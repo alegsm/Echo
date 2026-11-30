@@ -103,7 +103,7 @@ Build a package from the repository root:
 bun run tauri build --bundles deb
 ```
 
-Pass `--bundles rpm` or `--bundles appimage` for the other formats. Outputs are under `src-tauri/target/release/bundle`.
+Pass `--bundles rpm` or `--bundles appimage` for the other formats. Outputs are under `src-tauri/target/release/bundle`. A `.deb` built this way is a package named `echo`, because Tauri names it after `productName` and has no setting for the Debian package name. The release `.deb` is renamed to `echostt` by [build-linux.sh](#linux-release-packages), the recommended way to build Linux packages. Both packages own `/usr/bin/echostt`, so remove an installed `echo` package (`sudo apt remove echo`) before installing `echostt`, and the other way round.
 
 The [platform layer](../src-tauri/src/platform/linux.rs) picks its input path from the session. On X11 it uses XInput2 for Control+Super and XTest for paste. On Wayland it reads `/dev/input` for the chord and runs `wtype` or `ydotool` for paste. The X11 path has an integration test that drives a real X server; it needs `xvfb`, `xdotool` and `xclip`:
 
@@ -113,9 +113,26 @@ cd src-tauri && xvfb-run -a cargo test linux_x11 -- --ignored --test-threads=1
 
 Xvfb has only a synthetic keyboard, so that test proves the X11 protocol path, not a physical keyboard, the Wayland path or behavior in each desktop environment. Check those by hand as in [Physical acceptance](#physical-acceptance).
 
+## Linux release packages
+
+[build-linux.sh](../scripts/build-linux.sh) builds the two Linux release files in an x86_64 Ubuntu 22.04 container, so they run on glibc 2.35 or later. It needs Docker, either on an Apple Silicon Mac with Docker Desktop, where the container runs through Rosetta, or on an x86_64 Linux host. From the repository root:
+
+```sh
+scripts/build-linux.sh
+```
+
+The script removes any earlier release files from `src-tauri/target/linux-release/`, checks that Docker runs and stamps the checkout's commit, with `-dirty` when the checkout has changes, into the build as `ECHO_BUILD_COMMIT` (read by [build.rs](../src-tauri/build.rs)). In the container it installs the build packages, Bun 1.4.4 checked against its pinned SHA-256, and the Rust toolchain from [rust-toolchain.toml](../rust-toolchain.toml). It copies the checkout without `.git`, `node_modules` and build output, verifies the toolchains, installs from the frozen lockfile, runs `bun run check` and `bun test`, then runs `tauri build --ci` for the `.deb` and then for the AppImage. It renames the `.deb`'s package from `echo` to `echostt` and repacks it with gzip, so older dpkg versions can read it. Only when both bundles come from this run does it move them into place:
+
+- `src-tauri/target/linux-release/Echo-linux-x86_64.AppImage`
+- `src-tauri/target/linux-release/Echo-linux-amd64.deb`
+
+Any failed step exits non-zero and leaves neither file. The checkout is mounted read-only, so the script changes no tracked file. The image is pinned by digest and the Bun download by hash, both in the script with their source; apt packages come from Ubuntu's signed archive at their current versions. The first run takes about 10 minutes on an Apple Silicon Mac. Later runs reuse the Docker volumes `echo-linux-build-target`, `echo-linux-build-cargo`, `echo-linux-build-rustup` and `echo-linux-build-tauri-cache`; remove them with `docker volume rm` to start clean. Pass `--skip-check` to skip `bun run check` and `bun test`; avoid it for release builds.
+
+The script needs no signing key and never passes the release overlay: Linux copies only open the releases page to update (see [architecture](architecture.md#updates)), so no updater artifact or `.sig` is made. Under Rosetta the kernel refuses the AppImage tools Tauri downloads into its cache, because their ELF header carries the AppImage marker. When the AppImage build fails that way, the script clears bytes 8 to 10 of each cached tool and builds the AppImage once more; Echo's own AppImage keeps its marker. On an x86_64 Linux host the tools run as downloaded and nothing is patched.
+
 ## Publish a release
 
-A release puts signed builds for both platforms, their checksums and the `latest.json` manifest on a draft GitHub release, then publishes it. Installed copies of Echo read `latest.json` to offer the update. [Architecture](architecture.md#updates) describes the update client. Installed copies never downgrade, so a bad release is corrected only by a higher fixed version or a manual reinstall.
+A release puts builds for macOS, Windows and Linux, their checksums and the `latest.json` manifest on a draft GitHub release, then publishes it. The macOS and Windows builds are signed for the updater; the Linux files need no key. Installed copies of Echo read `latest.json` to offer the update. [Architecture](architecture.md#updates) describes the update client. Installed copies never downgrade, so a bad release is corrected only by a higher fixed version or a manual reinstall.
 
 **Immutable releases.** The repository has immutable releases turned on. Publishing locks the release's files and its tag: no file can be added, replaced or deleted afterwards, and the tag cannot be moved, deleted or reused. Only the title, the notes, the pre-release mark and the Latest mark can still change. Every file therefore goes on the draft, and the draft is checked before it is published. While it is a draft, `gh release upload --clobber` replaces any file.
 
@@ -137,6 +154,15 @@ A release puts signed builds for both platforms, their checksums and the `latest
    ```
 
    Notarize and staple the DMG from `src-tauri/target/release/bundle/dmg/` and upload it as `Echo-macos.dmg`. From the same build, upload `src-tauri/target/release/bundle/macos/Echo.app.tar.gz` as `Echo-macos.app.tar.gz` and its `.sig` as `Echo-macos.app.tar.gz.sig`. The app inside the tar.gz is not stapled: the DMG's notarization covers its code hash, and the updater's own download carries no quarantine flag.
+
+   On the same Mac, or on an x86_64 Linux host, build the Linux files from the same clean checkout with [build-linux.sh](#linux-release-packages) and upload both:
+
+   ```sh
+   scripts/build-linux.sh
+   gh release upload v<version> src-tauri/target/linux-release/Echo-linux-x86_64.AppImage src-tauri/target/linux-release/Echo-linux-amd64.deb
+   ```
+
+   The script prints the commit it stamped; it must be the tagged commit without `-dirty`.
 3. On Windows, with the key in the environment, run:
 
    ```powershell
@@ -144,11 +170,11 @@ A release puts signed builds for both platforms, their checksums and the `latest
    ```
 
    `-Release` builds the NSIS installer only, refuses a missing key or the placeholder pubkey, passes the release overlay and copies the signed installer to `Echo-windows-setup.exe` and `Echo-windows-setup.exe.sig` in `src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis`. Upload both. A Windows build regenerates `src-tauri/gen/schemas/windows-schema.json`; a Mac build cannot. Commit that file from the Windows checkout when it changes, and never edit it by hand.
-4. The builds come from two machines, so download the draft's files to one directory before writing anything that describes them. Then write `SHA256SUMS.txt` for the DMG, the tar.gz and the setup exe, and upload it:
+4. The builds come from at least two machines, so download the draft's files to one directory before writing anything that describes them. Then write `SHA256SUMS.txt` for the DMG, the tar.gz, the setup exe, the AppImage and the `.deb`, and upload it:
 
    ```sh
    gh release download v<version> --dir <dir>
-   (cd <dir> && shasum -a 256 Echo-macos.dmg Echo-macos.app.tar.gz Echo-windows-setup.exe > SHA256SUMS.txt)
+   (cd <dir> && shasum -a 256 Echo-macos.dmg Echo-macos.app.tar.gz Echo-windows-setup.exe Echo-linux-x86_64.AppImage Echo-linux-amd64.deb > SHA256SUMS.txt)
    gh release upload v<version> <dir>/SHA256SUMS.txt
    ```
 
@@ -159,14 +185,14 @@ A release puts signed builds for both platforms, their checksums and the `latest
    gh release upload v<version> <dir>/latest.json
    ```
 
-   The script reads both `.sig` files from `<dir>`, because a draft's files have no public download URL yet; `gh release download` reads them with your login. It exits non-zero, writing nothing, when one is missing, when a signature's key id differs from the configured pubkey, when the pubkey is the placeholder or not a minisign public key, or when the tag is not exactly `v` followed by package.json's version. The manifest lists `darwin-aarch64` and `windows-x86_64` with URLs under `releases/download/<tag>/`, which resolve once the release is published. Current Windows builds ignore the Windows `.sig` and the `windows-x86_64` entry, because they only open the releases page ([architecture](architecture.md#updates)); the scripts still produce and require both, for 0.5.0 installs, which install their own updates, and for signed builds once the switch includes Windows.
-6. Check that the draft holds exactly the seven files:
+   The script reads both `.sig` files from `<dir>`, because a draft's files have no public download URL yet; `gh release download` reads them with your login. It exits non-zero, writing nothing, when one is missing, when a signature's key id differs from the configured pubkey, when the pubkey is the placeholder or not a minisign public key, or when the tag is not exactly `v` followed by package.json's version. The manifest lists `darwin-aarch64` and `windows-x86_64` with URLs under `releases/download/<tag>/`, which resolve once the release is published. Current Windows builds ignore the Windows `.sig` and the `windows-x86_64` entry, and Linux builds, which have no entry, read only the version, because both only open the releases page ([architecture](architecture.md#updates)); the scripts still produce and require both, for 0.5.0 installs, which install their own updates, and for signed builds once the switch includes Windows.
+6. Check that the draft holds exactly the nine files:
 
    ```sh
    gh release view v<version> --json isDraft,assets --jq '[.isDraft, (.assets | map(.name) | sort)]'
    ```
 
-   It must print `true` and `Echo-macos.app.tar.gz`, `Echo-macos.app.tar.gz.sig`, `Echo-macos.dmg`, `Echo-windows-setup.exe`, `Echo-windows-setup.exe.sig`, `SHA256SUMS.txt` and `latest.json`. A file missing at publication cannot be added later. A published release without `latest.json` that is marked Latest leaves both update endpoints answering 404, so no installed copy is offered any update until another release is marked Latest.
+   It must print `true` and `Echo-linux-amd64.deb`, `Echo-linux-x86_64.AppImage`, `Echo-macos.app.tar.gz`, `Echo-macos.app.tar.gz.sig`, `Echo-macos.dmg`, `Echo-windows-setup.exe`, `Echo-windows-setup.exe.sig`, `SHA256SUMS.txt` and `latest.json`. A file missing at publication cannot be added later. Every release must carry both Linux files: Linux copies read `latest.json` and offer every newer release, and their download button opens the release marked Latest. A published release without `latest.json` that is marked Latest leaves both update endpoints answering 404, so no installed copy is offered any update until another release is marked Latest.
 7. Publish the draft, mark it Latest and check GitHub's release attestation:
 
    ```sh
@@ -182,7 +208,7 @@ Before publication, replace a draft's file with `gh release upload --clobber`. A
 gh release edit v<previous version> --latest
 ```
 
-Both update endpoints, the README's download links, echostt.app's download links and the Windows download button (`releases/latest`) follow the release marked Latest. Installed copies of the bad version keep it, because Echo never downgrades. Copies older than the previous version are offered the previous version. The bad release still heads the releases page, so add a warning to its notes or mark it pre-release; both stay editable. Ship the fix as a higher version, then mark that release Latest.
+Both update endpoints, the README's download links, echostt.app's download links and the Windows and Linux download button (`releases/latest`) follow the release marked Latest. Releases before the first Linux release carry no Linux files, so marking one of them Latest makes the README's Linux download links answer 404. Installed copies of the bad version keep it, because Echo never downgrades. Copies older than the previous version are offered the previous version. The bad release still heads the releases page, so add a warning to its notes or mark it pre-release; both stay editable. Ship the fix as a higher version, then mark that release Latest.
 
 ## Stage an update
 
@@ -263,7 +289,7 @@ Measure release-to-paste time on a release build for speech across pauses and se
 
 ### Linux
 
-Run these on an installed `.deb`, `.rpm` or AppImage, on an X11 session and on a Wayland session. Record the distribution, desktop and session type with each run.
+Run these on the release AppImage and the release `.deb` from [build-linux.sh](#linux-release-packages), on an X11 session and on a Wayland session. Record the distribution, desktop, session type and file with each run.
 
 1. X11: hold Control+Super in a text editor, dictate and confirm the paste lands. Repeat in a terminal and confirm it pastes with Control+Shift+V.
 2. Wayland with the user in the `input` group and `ydotool` 1.0 or newer running: hold Control+Super, dictate and confirm the paste lands in a text editor. In a terminal the transcript stays on the clipboard for a manual Control+Shift+V.
@@ -271,7 +297,10 @@ Run these on an installed `.deb`, `.rpm` or AppImage, on an X11 session and on a
 4. Clipboard: after a paste with **Restore clipboard after paste** on, Control+V gives back what was copied before.
 5. Background mode, with a tray that supports app indicators (on GNOME, the AppIndicator extension): the icon appears, Open Echo shows the dashboard and Quit Echo ends the process.
 6. Start Echo at login writes `~/.config/autostart/Echo.desktop`. Sign out and in and confirm Echo starts hidden with background mode on. Turning the switch off removes the file.
-7. The app menu lists Echo under Utility, the dock or taskbar shows Echo's icon, and `/usr/bin/echo` still belongs to coreutils after a `.deb` install.
+7. AppImage record: start the AppImage from a folder whose name has a space, such as `~/My Apps/`, and turn on **Start Echo at login**. The file's `Exec` line names the AppImage file in double quotes, never a `/tmp/.mount_` path, and signing out and in starts Echo.
+8. A `.deb` Echo started from inside another AppImage app, such as a terminal shipped as an AppImage, registers `Exec="/usr/bin/echostt" --launched-at-login`, never that app. Then edit `Echo.desktop` so `Exec` names that other AppImage, leave the switch on and start the `.deb` Echo again: the record names `/usr/bin/echostt` again. With the switch off, or with the file deleted, starting Echo writes no file.
+9. Before installing, `dpkg-deb -f Echo-linux-amd64.deb Package` prints `echostt`. After `sudo apt install ./Echo-linux-amd64.deb`, the app menu lists Echo under Utility, the dock or taskbar shows Echo's icon, and `/usr/bin/echo --version` still reports GNU coreutils. `dpkg -S /bin/echo` names coreutils; on systems where `/bin` links to `/usr/bin`, such as Ubuntu 22.04, dpkg records coreutils' file only under `/bin`, so `dpkg -S /usr/bin/echo` finds no package there before or after the install.
+10. Updates, once a release newer than the installed one is marked Latest: start the AppImage and the `.deb` Echo. The sidebar shows "Download Echo v<N+1>", whose tooltip adds "Opens the download page in your browser; download the new AppImage or .deb there to update", the tray menu (with background mode on) reads Open Echo, Download Echo Update, a separator and Quit Echo, and the log shows `update_check outcome=available`. Selecting the button, then the tray item, opens `https://github.com/alegsm/Echo/releases/latest` each time, Echo keeps running and the log shows `update_open outcome=opened`. Run this from the AppImage once with Firefox and once with Chromium as the default browser, because an AppImage's bundled libraries can reach the programs it starts. With `xdg-utils` removed, the button reads "Could not open your browser. Download Echo v<N+1> from github.com/alegsm/Echo/releases".
 
 ### Background mode
 
@@ -289,7 +318,7 @@ Run these on a packaged build on each OS, started from `/Applications` or a simi
 
 ### Updates
 
-Run these with [update-staging.ts](../scripts/update-staging.ts) on each OS, quitting any other Echo first. Echo writes `update_check`, `update_install` and, on Windows, `update_open` lines to its log (see [locations](../README.md#locations)).
+Run these with [update-staging.ts](../scripts/update-staging.ts) on macOS and Windows, quitting any other Echo first. The script does not build Linux packages; Linux update checks are item 10 under [Linux](#linux). Echo writes `update_check`, `update_install` and, on Windows and Linux, `update_open` lines to its log (see [locations](../README.md#locations)).
 
 On macOS:
 
