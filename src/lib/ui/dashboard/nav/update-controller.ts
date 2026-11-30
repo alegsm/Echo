@@ -37,9 +37,15 @@ export function updateLabel(view: Exclude<UpdateView, { kind: 'hidden' }>) {
   }
 }
 
-/** Supplementary text for the button's tooltip and description, never part of its name. */
-export function updateDescription(view: UpdateView) {
-  return view.kind === 'download_page' ? 'Opens the download page in your browser; run the installer there to update' : '';
+/**
+ * Supplementary text for the button's tooltip and description, never part of its name. Linux names its
+ * two release files because it has no installer to run.
+ */
+export function updateDescription(view: UpdateView, platform: string) {
+  if (view.kind !== 'download_page') return '';
+  return platform === 'linux'
+    ? 'Opens the download page in your browser; download the new AppImage or .deb there to update'
+    : 'Opens the download page in your browser; run the installer there to update';
 }
 
 /** Live-region text: the download start, the wait and the failures, never each percent. */

@@ -42,6 +42,8 @@ fn launcher_config_matches_the_registered_record() {
         assert_eq!(builder.app_name.as_deref(), Some("Echo"));
         let expected_path = if cfg!(windows) {
             format!("\"{exe}\"")
+        } else if cfg!(target_os = "linux") {
+            desktop_exec_path(exe)
         } else {
             exe.to_owned()
         };
@@ -251,16 +253,154 @@ fn windows_registry_adapter_refuses_other_hives() {
     }
 }
 
-// Keep: an AppImage registers its own file, not the temporary mount it runs from.
+// Keep: on Linux an AppImage registers its own file, not the temporary mount it runs
+// from, and only while Echo's executable is inside APPDIR, so a .deb Echo started from
+// another AppImage app never registers that app. Other platforms ignore both variables.
 #[test]
-fn login_record_points_at_the_appimage_file_on_linux() {
-    let mounted = PathBuf::from("/tmp/.mount_EchoXYZ/usr/bin/echo");
-    let registered = login_exe(mounted.clone(), Some("/home/me/Apps/Echo.AppImage".into()));
-    if cfg!(target_os = "linux") {
-        assert_eq!(registered, PathBuf::from("/home/me/Apps/Echo.AppImage"));
-    } else {
-        assert_eq!(registered, mounted);
+fn login_record_names_the_appimage_only_from_inside_its_mount() {
+    let mounted = "/tmp/.mount_EchoX/usr/bin/echostt";
+    let echo_file = "/home/me/Apps/Echo.AppImage";
+    let (echo_appimage, echo_mount) = (Some(echo_file), Some("/tmp/.mount_EchoX"));
+    for (case, exe, appimage, appdir, on_linux) in [
+        (
+            "Echo's AppImage",
+            mounted,
+            echo_appimage,
+            echo_mount,
+            echo_file,
+        ),
+        (
+            ".deb Echo started from another AppImage",
+            "/usr/bin/echostt",
+            Some("/opt/Other.AppImage"),
+            Some("/tmp/.mount_OtherY"),
+            "/usr/bin/echostt",
+        ),
+        (
+            "a mount whose name extends APPDIR",
+            "/tmp/.mount_EchoXY/usr/bin/echostt",
+            echo_appimage,
+            echo_mount,
+            "/tmp/.mount_EchoXY/usr/bin/echostt",
+        ),
+        ("APPDIR unset", mounted, echo_appimage, None, mounted),
+        ("APPDIR empty", mounted, echo_appimage, Some(""), mounted),
+        ("APPIMAGE empty", mounted, Some(""), echo_mount, mounted),
+        ("APPIMAGE unset", mounted, None, echo_mount, mounted),
+    ] {
+        let registered = login_exe(exe.into(), appimage.map(Into::into), appdir.map(Into::into));
+        let expected = if cfg!(target_os = "linux") {
+            on_linux
+        } else {
+            exe
+        };
+        assert_eq!(registered, PathBuf::from(expected), "{case}");
     }
-    assert_eq!(login_exe(mounted.clone(), None), mounted);
-    assert_eq!(login_exe(mounted.clone(), Some("".into())), mounted);
+}
+
+/// Reads an `Exec` value as the Desktop Entry specification does: string escapes, then
+/// `%%`, then double-quoted arguments with `\"`, `` \` ``, `\$` and `\\` escapes.
+fn exec_arguments(value: &str) -> Vec<String> {
+    let mut unescaped = String::new();
+    let mut characters = value.chars();
+    while let Some(character) = characters.next() {
+        match character {
+            '\\' => unescaped.push(match characters.next().unwrap() {
+                's' => ' ',
+                'n' => '\n',
+                't' => '\t',
+                'r' => '\r',
+                other => other,
+            }),
+            '%' => {
+                assert_eq!(characters.next(), Some('%'), "field code in {value}");
+                unescaped.push('%');
+            }
+            _ => unescaped.push(character),
+        }
+    }
+    let (mut arguments, mut current, mut quoted) = (Vec::new(), String::new(), false);
+    let mut characters = unescaped.chars();
+    while let Some(character) = characters.next() {
+        match character {
+            '"' => quoted = !quoted,
+            '\\' if quoted => current.push(characters.next().unwrap()),
+            ' ' if !quoted => arguments.push(std::mem::take(&mut current)),
+            _ => current.push(character),
+        }
+    }
+    assert!(!quoted, "unterminated quote in {value}");
+    arguments.push(current);
+    arguments
+}
+
+// Keep: on Linux the autostart Exec line quotes the path per the Desktop Entry
+// specification, so a path with spaces or reserved characters runs whole, and enabling
+// refuses a path the file cannot hold.
+#[test]
+fn autostart_exec_runs_the_whole_path() {
+    for (path, exec) in [
+        (
+            "/home/me/My Apps/Echo.AppImage",
+            r#""/home/me/My Apps/Echo.AppImage""#,
+        ),
+        ("/home/me/a\"b", r#""/home/me/a\\"b""#),
+        ("/home/me/`id`", r#""/home/me/\\`id\\`""#),
+        ("/home/me/$HOME", r#""/home/me/\\$HOME""#),
+        ("/home/me/back\\slash", r#""/home/me/back\\\\slash""#),
+        ("/home/me/100%f", r#""/home/me/100%%f""#),
+        ("/home/me/a;b|c&d", r#""/home/me/a;b|c&d""#),
+    ] {
+        let value = desktop_exec_path(path);
+        assert_eq!(value, exec, "{path}");
+        assert_eq!(
+            exec_arguments(&format!("{value} {LAUNCHED_AT_LOGIN_ARG}")),
+            [path, LAUNCHED_AT_LOGIN_ARG],
+            "{path}"
+        );
+    }
+    let (name, identifier) = configured_identity();
+    let broken = Path::new("/home/me/line\nbreak/Echo.AppImage");
+    let refused = launcher_for(&name, &identifier, broken, true);
+    if cfg!(target_os = "linux") {
+        assert!(refused.unwrap_err().contains("Move Echo"));
+        let spaced = Path::new("/home/me/My Apps/Echo.AppImage");
+        let builder = launcher_for(&name, &identifier, spaced, true).unwrap();
+        assert_eq!(
+            builder.app_path.as_deref(),
+            Some(r#""/home/me/My Apps/Echo.AppImage""#)
+        );
+    }
+    assert!(launcher_for(&name, &identifier, broken, false).is_ok());
+}
+
+// Keep: a .deb Echo whose record names another AppImage, started from that AppImage,
+// rewrites the record to its own executable while the setting is on and the file is
+// present, and writes nothing otherwise.
+#[cfg(target_os = "linux")]
+#[test]
+fn startup_refresh_points_a_foreign_record_back_at_the_deb() {
+    let (name, identifier) = configured_identity();
+    for (saved_on, present, expected) in [
+        (true, true, Some(r#""/usr/bin/echostt""#)),
+        (false, true, None),
+        (true, false, None),
+    ] {
+        let mut written = None;
+        refresh(
+            saved_on,
+            || Ok(present),
+            || {
+                let exe = login_exe(
+                    "/usr/bin/echostt".into(),
+                    Some("/opt/Other.AppImage".into()),
+                    Some("/tmp/.mount_OtherY".into()),
+                );
+                written = launcher_for(&name, &identifier, &exe, true)?.app_path;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(written.as_deref(), expected, "{saved_on} {present}");
+    }
 }

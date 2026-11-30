@@ -2302,3 +2302,54 @@ fn notify_loop_walks_from_offer_to_the_download_page_over_loopback() {
     assert_sequences_rise_by_one(&published);
     assert_eq!(server.requests(), ["/latest.json"]);
 }
+
+// Keep: a Linux build is a notify build. Against a manifest with no Linux entry, the
+// schedule's first check logs the offer, the dashboard status reads download_page and the
+// tray offers Download Echo Update.
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_offers_the_download_page_from_a_manifest_without_a_linux_entry() {
+    if !in_log_child(
+        "ECHO_TEST_LINUX_NOTIFY_LOG_CHILD",
+        "linux_offers_the_download_page_from_a_manifest_without_a_linux_entry",
+    ) {
+        return;
+    }
+    let log = record_update_log();
+    let server = Loopback::start(|base, path| match path {
+        "/latest.json" => Reply::body(
+            serde_json::json!({
+                "version": "0.5.1",
+                "platforms": {
+                    "darwin-aarch64": {"url": format!("{base}/mac"), "signature": "sig"},
+                    "windows-x86_64": {"url": format!("{base}/windows"), "signature": "sig"}
+                }
+            })
+            .to_string(),
+        ),
+        _ => Reply::status(404),
+    });
+    let app = manifest_app(&[server.url("/latest.json")], true);
+    assert_eq!(app.package_info().version.to_string(), "0.5.0");
+    let (service, _) = service::<()>();
+
+    run_schedule(
+        &service,
+        &ManifestSource::new(app.handle().clone()),
+        SystemTime::now,
+        |_| false,
+    );
+
+    assert_eq!(
+        logged(log),
+        ["update_check outcome=available version=0.5.1"]
+    );
+    assert_eq!(
+        service.status().status,
+        UpdateStatus::DownloadPage {
+            version: "0.5.1".into()
+        }
+    );
+    assert_eq!(service.tray_offer(), TrayOffer::DownloadPage);
+    assert_eq!(server.requests(), ["/latest.json"]);
+}

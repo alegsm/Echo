@@ -112,13 +112,15 @@ pub fn change_fn_key_preference(
     }
 }
 
-/// Opens `url` in the default browser. Notify builds use it for the fixed download page;
-/// other targets have no opener yet.
+/// Opens `url` in the default browser: through ShellExecuteW on Windows and `xdg-open` on
+/// Linux. Notify builds use it for the fixed download page; macOS has no opener.
 #[cfg_attr(echo_update_install, allow(dead_code))]
 pub fn open_url(url: &str) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     return windows_shell::shell_open(url).map_err(|result| format!("ShellExecuteW: {result}"));
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
+    return linux::open_url(url);
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         let _ = url;
         Err("unsupported".to_string())
