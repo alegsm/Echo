@@ -9,34 +9,7 @@ macro_rules! declare_echo_command_names {
 for_each_echo_command!(declare_echo_command_names);
 
 fn main() {
-    let git_commit = git_output(&["rev-parse", "--short=12", "HEAD"])
-        .unwrap_or_else(|| "unavailable".to_string());
-    let is_dirty = std::process::Command::new("git")
-        .args(["status", "--porcelain"])
-        .output()
-        .is_ok_and(|output| output.status.success() && !output.stdout.is_empty());
-    let git_provenance = if is_dirty {
-        format!("{git_commit}-dirty")
-    } else {
-        git_commit
-    };
-
-    println!("cargo:rustc-env=ECHO_GIT_COMMIT={git_provenance}");
-    if let Some(head_path) = git_output(&["rev-parse", "--git-path", "HEAD"]) {
-        println!("cargo:rerun-if-changed={head_path}");
-    }
-    if let Some(head_reference) = git_output(&["symbolic-ref", "-q", "HEAD"]) {
-        if let Some(reference_path) =
-            git_output(&["rev-parse", "--git-path", head_reference.as_str()])
-        {
-            println!("cargo:rerun-if-changed={reference_path}");
-        }
-    }
-    for git_path in ["packed-refs", "index"] {
-        if let Some(path) = git_output(&["rev-parse", "--git-path", git_path]) {
-            println!("cargo:rerun-if-changed={path}");
-        }
-    }
+    println!("cargo:rustc-env=ECHO_GIT_COMMIT={}", git_provenance());
     println!("cargo:rerun-if-changed=../src");
     println!("cargo:rerun-if-changed=../package.json");
     println!("cargo:rerun-if-changed=src");
@@ -84,6 +57,47 @@ fn embeds_windows_manifest_with_linker() -> bool {
     println!("cargo:rustc-link-arg=/MANIFESTINPUT:{}", manifest.display());
     println!("cargo:rustc-link-arg=/MANIFESTUAC:NO");
     true
+}
+
+/// The commit stamped into diagnostics: 12 hex digits of HEAD, with `-dirty` when the
+/// checkout has changes. scripts/build-linux.sh builds from a copy without `.git`, so it
+/// computes the stamp in the checkout and passes it in `ECHO_BUILD_COMMIT`, which wins
+/// whenever it is set. Every input is a rerun trigger, so a warm build cache never keeps
+/// a stale stamp.
+fn git_provenance() -> String {
+    println!("cargo:rerun-if-env-changed=ECHO_BUILD_COMMIT");
+    if let Some(commit) = std::env::var("ECHO_BUILD_COMMIT")
+        .ok()
+        .filter(|commit| !commit.is_empty())
+    {
+        return commit;
+    }
+    if let Some(head_path) = git_output(&["rev-parse", "--git-path", "HEAD"]) {
+        println!("cargo:rerun-if-changed={head_path}");
+    }
+    if let Some(head_reference) = git_output(&["symbolic-ref", "-q", "HEAD"]) {
+        if let Some(reference_path) =
+            git_output(&["rev-parse", "--git-path", head_reference.as_str()])
+        {
+            println!("cargo:rerun-if-changed={reference_path}");
+        }
+    }
+    for git_path in ["packed-refs", "index"] {
+        if let Some(path) = git_output(&["rev-parse", "--git-path", git_path]) {
+            println!("cargo:rerun-if-changed={path}");
+        }
+    }
+    let git_commit = git_output(&["rev-parse", "--short=12", "HEAD"])
+        .unwrap_or_else(|| "unavailable".to_string());
+    let is_dirty = std::process::Command::new("git")
+        .args(["status", "--porcelain"])
+        .output()
+        .is_ok_and(|output| output.status.success() && !output.stdout.is_empty());
+    if is_dirty {
+        format!("{git_commit}-dirty")
+    } else {
+        git_commit
+    }
 }
 
 fn git_output(arguments: &[&str]) -> Option<String> {
