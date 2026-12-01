@@ -8,8 +8,8 @@
 //! monitoring consent outside sandboxes, so those report `not_required`. URLs open
 //! through `xdg-open`.
 
-use std::ffi::OsStr;
-use std::path::PathBuf;
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 pub(super) mod clipboard;
@@ -78,18 +78,78 @@ pub fn open_privacy_settings(kind: &str) -> Result<(), String> {
 }
 
 /// Opens `url` with the desktop's default handler. `xdg-open` comes from an absolute
-/// `PATH` entry and receives the URL as its only argument, with no shell. The call
-/// returns once the helper has started, because callers run on the main thread and
-/// `xdg-open` can wait for as long as the browser it starts runs; a named thread waits
-/// for it and logs a failed exit, which is not shown to the user.
+/// `PATH` entry and receives the URL as its only argument, with no shell. When Echo runs
+/// from its AppImage, `xdg-open` and the browser it starts get the environment without the
+/// AppImage's own entries (`without_appdir`). The call returns once the helper has
+/// started, because callers run on the main thread and `xdg-open` can wait for as long as
+/// the browser it starts runs; a named thread waits for it and logs a failed exit, which
+/// is not shown to the user.
 pub fn open_url(url: &str) -> Result<(), String> {
-    open_with_xdg_open(url, std::env::var_os("PATH").as_deref())
+    let appdir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| running_appdir(&exe, std::env::var_os("APPDIR")));
+    let environment = appdir
+        .map(|appdir| without_appdir(&appdir, std::env::vars_os()))
+        .unwrap_or_default();
+    open_with_xdg_open(url, std::env::var_os("PATH").as_deref(), &environment)
 }
 
-fn open_with_xdg_open(url: &str, path: Option<&OsStr>) -> Result<(), String> {
+/// The AppImage mount Echo runs from: `APPDIR` when it is non-empty and holds the running
+/// executable, the rule `login_exe` applies. A `.deb` Echo started from another AppImage
+/// app inherits that app's `APPDIR` and gets None.
+fn running_appdir(exe: &Path, appdir: Option<OsString>) -> Option<PathBuf> {
+    let appdir = PathBuf::from(appdir.filter(|appdir| !appdir.is_empty())?);
+    exe.starts_with(&appdir).then_some(appdir)
+}
+
+/// An AppImage's AppRun and GTK hook put the mount first in `LD_LIBRARY_PATH`, `PATH`,
+/// `XDG_DATA_DIRS` and similar lists, and point GTK, GIO, GStreamer and Python at it. A
+/// browser started with them loads Echo's bundled libraries, and system tools its launcher
+/// runs fail when those are older than the system's: on Debian 13, Chromium's launcher
+/// runs `findmnt`, which refuses the bundled libmount. Each variable holding an entry inside
+/// `appdir` is therefore given without those entries, or removed (None) when nothing is
+/// left. Empty entries go too: AppRun leaves a trailing `:`, and an empty `PATH` entry
+/// means the working directory. Variables without such an entry are not listed.
+fn without_appdir(
+    appdir: &Path,
+    variables: impl IntoIterator<Item = (OsString, OsString)>,
+) -> Vec<(OsString, Option<OsString>)> {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let inside = |entry: &[u8]| Path::new(OsStr::from_bytes(entry)).starts_with(appdir);
+    variables
+        .into_iter()
+        .filter_map(|(name, value)| {
+            let entries: Vec<&[u8]> = value.as_bytes().split(|byte| *byte == b':').collect();
+            if !entries.iter().any(|entry| inside(entry)) {
+                return None;
+            }
+            let kept: Vec<&[u8]> = entries
+                .into_iter()
+                .filter(|entry| !entry.is_empty() && !inside(entry))
+                .collect();
+            Some((
+                name,
+                (!kept.is_empty()).then(|| OsString::from_vec(kept.join(&b':'))),
+            ))
+        })
+        .collect()
+}
+
+fn open_with_xdg_open(
+    url: &str,
+    path: Option<&OsStr>,
+    environment: &[(OsString, Option<OsString>)],
+) -> Result<(), String> {
     let program = find_in_path("xdg-open", path)
         .ok_or("xdg-open was not found on PATH. Install xdg-utils.")?;
-    let child = Command::new(program)
+    let mut command = Command::new(program);
+    for (name, value) in environment {
+        match value {
+            Some(value) => command.env(name, value),
+            None => command.env_remove(name),
+        };
+    }
+    let child = command
         .arg(url)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -211,10 +271,64 @@ mod tests {
         std::fs::remove_dir_all(first.parent().unwrap()).unwrap();
     }
 
+    // Keep: only the AppImage Echo runs from counts, and from the AppImage's environment
+    // a started program gets every list without the mount's entries, so it loads no
+    // bundled library and runs no bundled tool; everything else is left as it is.
+    #[test]
+    fn programs_started_from_the_appimage_get_the_environment_without_it() {
+        let mount = Path::new("/tmp/.mount_EchoX");
+        let exe = mount.join("usr/bin/echostt");
+        let appdir = |value: &str| Some(OsString::from(value));
+        assert_eq!(
+            running_appdir(&exe, appdir("/tmp/.mount_EchoX")),
+            Some(mount.to_path_buf())
+        );
+        for (case, exe, value) in [
+            (
+                ".deb Echo from another AppImage",
+                Path::new("/usr/bin/echostt"),
+                appdir("/tmp/.mount_EchoX"),
+            ),
+            ("lookalike mount", exe.as_path(), appdir("/tmp/.mount_Echo")),
+            ("empty", exe.as_path(), appdir("")),
+            ("unset", exe.as_path(), None),
+        ] {
+            assert_eq!(running_appdir(exe, value), None, "{case}");
+        }
+
+        let variables = [
+            (
+                "LD_LIBRARY_PATH",
+                "/tmp/.mount_EchoX/usr/lib/:/tmp/.mount_EchoX/lib/x86_64-linux-gnu/:",
+            ),
+            ("PATH", "/tmp/.mount_EchoX/usr/bin/:/usr/local/bin:/usr/bin"),
+            (
+                "XDG_DATA_DIRS",
+                "/tmp/.mount_EchoX/usr/share/:/tmp/.mount_EchoX//usr/share:/usr/share:",
+            ),
+            ("GTK_PATH", "/tmp/.mount_EchoX//usr/lib/gtk-3.0"),
+            ("APPDIR", "/tmp/.mount_EchoX"),
+            ("HOME", "/home/me"),
+            ("DISPLAY", ":0"),
+            ("OTHER_APP", "/tmp/.mount_EchoXY/usr/lib:"),
+        ]
+        .map(|(name, value)| (OsString::from(name), OsString::from(value)));
+        let expected = [
+            ("LD_LIBRARY_PATH", None),
+            ("PATH", Some("/usr/local/bin:/usr/bin")),
+            ("XDG_DATA_DIRS", Some("/usr/share")),
+            ("GTK_PATH", None),
+            ("APPDIR", None),
+        ]
+        .map(|(name, value)| (OsString::from(name), value.map(OsString::from)));
+        assert_eq!(without_appdir(mount, variables), expected);
+    }
+
     // Keep: the download page reaches xdg-open as exactly one argument, byte for byte,
-    // with no shell to split it or run the command it carries. A helper that is missing,
-    // only on a relative entry, not executable or not runnable is an error and runs
-    // nothing; a helper that fails after it started still counts as opened.
+    // with no shell to split it or run the command it carries, and with the given
+    // environment changes. A helper that is missing, only on a relative entry, not
+    // executable or not runnable is an error and runs nothing; a helper that fails after
+    // it started still counts as opened.
     #[test]
     fn open_url_passes_the_url_to_xdg_open_without_a_shell() {
         let [record, bin, relative, plain, broken, failing, empty] = fixture_directory(
@@ -223,9 +337,10 @@ mod tests {
                 "record", "bin", "relative", "plain", "broken", "failing", "empty",
             ],
         );
-        // Writes its argument count and first argument, each renamed into place whole.
+        // Writes its first argument, two variables and its argument count, each renamed
+        // into place whole; the count comes last.
         let recorder = format!(
-            "#!/bin/sh\nprintf %s \"$1\" > '{0}/argv.tmp' && mv '{0}/argv.tmp' '{0}/argv'\nprintf %s \"$#\" > '{0}/argc.tmp' && mv '{0}/argc.tmp' '{0}/argc'\n",
+            "#!/bin/sh\nprintf %s \"$1\" > '{0}/argv.tmp' && mv '{0}/argv.tmp' '{0}/argv'\nprintf %s \"${{HOME-unset}}|${{ECHO_TEST_LIST-unset}}\" > '{0}/env.tmp' && mv '{0}/env.tmp' '{0}/env'\nprintf %s \"$#\" > '{0}/argc.tmp' && mv '{0}/argc.tmp' '{0}/argc'\n",
             record.display()
         );
         for directory in [&bin, &relative] {
@@ -239,7 +354,8 @@ mod tests {
             "https://github.com/alegsm/Echo/releases/latest?q=a b;$(touch {})",
             marker.display()
         );
-        let open = |directory: PathBuf| open_with_xdg_open(&url, Some(&path_value(&[directory])));
+        let open =
+            |directory: PathBuf| open_with_xdg_open(&url, Some(&path_value(&[directory])), &[]);
 
         for (case, directory) in [
             ("relative entry", relative_entry(&relative)),
@@ -252,7 +368,18 @@ mod tests {
         assert!(!record.join("argv").exists(), "a refused helper ran");
         assert_eq!(open(failing), Ok(()));
 
-        open(bin).unwrap();
+        assert!(
+            std::env::var_os("HOME").is_some(),
+            "the removal needs HOME set"
+        );
+        let environment = [
+            (OsString::from("HOME"), None),
+            (
+                OsString::from("ECHO_TEST_LIST"),
+                Some(OsString::from("/opt/lib")),
+            ),
+        ];
+        open_with_xdg_open(&url, Some(&path_value(&[bin])), &environment).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while !record.join("argc").exists() {
             assert!(std::time::Instant::now() < deadline, "xdg-open never ran");
@@ -260,6 +387,10 @@ mod tests {
         }
         assert_eq!(std::fs::read_to_string(record.join("argc")).unwrap(), "1");
         assert_eq!(std::fs::read(record.join("argv")).unwrap(), url.as_bytes());
+        assert_eq!(
+            std::fs::read_to_string(record.join("env")).unwrap(),
+            "unset|/opt/lib"
+        );
         assert!(!marker.exists(), "the URL ran as a command");
         std::fs::remove_dir_all(record.parent().unwrap()).unwrap();
     }
