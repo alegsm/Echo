@@ -164,7 +164,7 @@ A release puts builds for macOS, Windows and Linux, their checksums and the `lat
    gh release upload v<version> src-tauri/target/linux-release/Echo-linux-x86_64.AppImage src-tauri/target/linux-release/Echo-linux-amd64.deb
    ```
 
-   The script prints the commit it stamped; it must be the tagged commit without `-dirty`.
+   The script prints the commit it stamped; it must be the tagged commit without `-dirty`. Upload only after a run that exits 0. When a run names a file it could not remove, delete that file by hand and run the script again before uploading.
 3. On Windows, with the key in the environment, run:
 
    ```powershell
