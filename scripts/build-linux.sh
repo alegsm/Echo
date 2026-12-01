@@ -68,21 +68,28 @@ run_on_host() {
   # Files from an earlier run are removed first, and again on any failure, so the folder
   # never holds a release file this run did not build.
   mkdir -p "$OUT"
-  remove_outputs
+  remove_outputs || exit 1
   trap 'remove_outputs_on_failure $?' EXIT
 
-  command -v docker >/dev/null 2>&1 || fail "Docker is not installed or not on PATH."
-  docker info >/dev/null 2>&1 || fail "Docker is not running. Start Docker Desktop or the Docker service."
-
-  # The container copies the tree without .git, so the commit is stamped here.
-  local commit
-  commit="$(git -C "$root" rev-parse --short=12 HEAD)"
-  if [ -n "$(git -C "$root" status --porcelain)" ]; then
+  # The container copies the tree without .git, so the commit is stamped here. A failing
+  # `git status` must stop the run: read as empty, it would stamp a dirty checkout as clean.
+  local commit changes
+  commit="$(git -C "$root" rev-parse --short=12 HEAD)" || fail "git rev-parse could not read the checkout's commit."
+  changes="$(git -C "$root" status --porcelain)" ||
+    fail "git status failed, so the build cannot tell whether the checkout has changes."
+  if [ -n "$changes" ]; then
     commit="$commit-dirty"
   fi
 
+  command -v docker >/dev/null 2>&1 || fail "Docker is not installed or not on PATH."
+  local docker_error
+  docker_error="$(docker info 2>&1 >/dev/null)" ||
+    fail "Docker is not running or cannot be reached. Start Docker Desktop or the Docker service. Docker said: $docker_error"
+
   step "Building Echo for Linux x86_64 from $root at $commit"
-  local inside_args=(--inside)
+  local inside_args=(--inside) uid gid
+  uid="$(id -u)"
+  gid="$(id -g)"
   if [ "$skip_check" = 1 ]; then
     inside_args+=(--skip-check)
   fi
@@ -94,21 +101,34 @@ run_on_host() {
     -v "$VOLUME_PREFIX-rustup:/root/.rustup" \
     -v "$VOLUME_PREFIX-tauri-cache:$TAURI_CACHE" \
     -e ECHO_BUILD_COMMIT="$commit" \
-    -e ECHO_HOST_OWNER="$(id -u):$(id -g)" \
+    -e ECHO_HOST_OWNER="$uid:$gid" \
     "$UBUNTU_IMAGE" bash /src/scripts/build-linux.sh "${inside_args[@]}"
 
   step "Linux release files"
   (cd "$OUT" && ls -l "$APPIMAGE_ASSET" "$DEB_ASSET")
 }
 
+# Removes the two release files and the staging folder from $OUT. Returns non-zero after
+# naming each one that is still there, for example because the folder is read-only.
 remove_outputs() {
-  rm -rf "${OUT:?}/$STAGING" 2>/dev/null || true
-  rm -f "$OUT/$APPIMAGE_ASSET" "$OUT/$DEB_ASSET" 2>/dev/null || true
+  local path leftover=()
+  for path in "${OUT:?}/$STAGING" "$OUT/$APPIMAGE_ASSET" "$OUT/$DEB_ASSET"; do
+    if ! rm -rf -- "$path" && { [ -e "$path" ] || [ -L "$path" ]; }; then
+      leftover+=("$path")
+    fi
+  done
+  if [ "${#leftover[@]}" -gt 0 ]; then
+    printf 'build-linux: could not remove %s\n' "${leftover[@]}" >&2
+    echo "build-linux: delete each by hand; the folder must hold only files a successful run built." >&2
+    return 1
+  fi
 }
 
+# The EXIT trap: after a failure, removes what the run left and exits with the failure's status.
 remove_outputs_on_failure() {
-  if [ "$1" -ne 0 ]; then
-    remove_outputs
+  local status="$1"
+  if [ "$status" -ne 0 ]; then
+    remove_outputs || exit "$status"
   fi
 }
 
