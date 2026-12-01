@@ -28,19 +28,29 @@ readonly BUN_ZIP_SHA256="e0446eb55995772eb9894bebae9a6be368d985a8b9271ee124486f9
 readonly RUSTUP_INIT_URL="https://static.rust-lang.org/rustup/archive/1.29.3/x86_64-unknown-linux-gnu/rustup-init"
 readonly RUSTUP_INIT_SHA256="b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55"
 # The AppImage tools Tauri CLI 2.12.4 downloads into ~/.cache/tauri, as name, URL and SHA-256.
-# Names and URLs come from Tauri's crates/tauri-bundler/src/bundle/linux/appimage/linuxdeploy.rs
-# at tag tauri-cli-v2.12.4 (LINUXDEPLOY_COMMIT_HASH 07333c6). Tauri checks no hash, reuses any
-# cached file and takes the plugin from the rolling `continuous` tag, so the script puts these
-# checked copies in the cache and Tauri downloads nothing. Each SHA-256 equals GitHub's published
-# digest for the asset, checked on 2026-11-30. A Tauri CLI upgrade needs a re-pin; see
-# docs/development.md, Linux release packages.
+# Names come from Tauri's crates/tauri-bundler/src/bundle/linux/appimage/linuxdeploy.rs at tag
+# tauri-cli-v2.12.4 (LINUXDEPLOY_COMMIT_HASH 07333c6). Tauri checks no hash, reuses any cached
+# file and takes the plugin from the `continuous` tag, whose assets upstream rebuilds in place,
+# so the script puts these checked copies in the cache and Tauri downloads nothing. AppRun and
+# linuxdeploy use Tauri's URLs; each SHA-256 equals GitHub's published digest for the asset,
+# checked on 2026-11-30. The plugin comes from the fixed release 1-alpha-20250213-1 instead;
+# GitHub lists no digest for that asset, so its SHA-256 is from a download on 2026-12-01.
+# A Tauri CLI upgrade needs a re-pin; see docs/development.md, Linux release packages.
 readonly TAURI_CLI_VERSION="2.12.4"
 readonly APPIMAGE_TOOLS=(
   "AppRun-x86_64 https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64 f30140a43a0a59e46db21bdefdf749b9e9f2c6946e92afabbacf98b8ae73fb4f"
   "linuxdeploy-07333c6-x86_64.AppImage https://github.com/tauri-apps/binary-releases/releases/download/linuxdeploy-07333c6/linuxdeploy-x86_64.AppImage 36a2d7e274d12e1050d0e9ecfe11d339ed54720b2bec464c286d53f8b07f5c62"
-  "linuxdeploy-plugin-appimage.AppImage https://github.com/linuxdeploy/linuxdeploy-plugin-appimage/releases/download/continuous/linuxdeploy-plugin-appimage-x86_64.AppImage 49d6a17160675a6bd1781699aae6bdf7692d98552e02a3671d2183d10547842e"
+  "linuxdeploy-plugin-appimage.AppImage https://github.com/linuxdeploy/linuxdeploy-plugin-appimage/releases/download/1-alpha-20250213-1/linuxdeploy-plugin-appimage-x86_64.AppImage 992d502a248e14ab185448ddf6f6e7d25558cb84d4623c354c3af350c25fccb3"
 )
 readonly TAURI_CACHE="/root/.cache/tauri"
+# The AppImage runtime, the ELF program that becomes the head of Echo's AppImage. The plugin's
+# bundled appimagetool would download it unchecked from the `continuous` tag; the script fetches
+# the fixed release 20251108 and passes it through LDAI_RUNTIME_FILE. The SHA-256 equals GitHub's
+# published digest for the asset, checked on 2026-12-01. The file name has no .AppImage suffix,
+# so the Rosetta marker clearing in run_inside never touches it.
+readonly APPIMAGE_RUNTIME_URL="https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64"
+readonly APPIMAGE_RUNTIME_SHA256="2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d"
+readonly APPIMAGE_RUNTIME="$TAURI_CACHE/runtime-x86_64"
 readonly APPIMAGE_ASSET="Echo-linux-x86_64.AppImage"
 readonly DEB_ASSET="Echo-linux-amd64.deb"
 # Tauri names the package after productName ("echo"), which is too generic and would claim the
@@ -189,6 +199,8 @@ run_inside() {
   step "Building the .deb"
   bun run tauri build --ci --bundles deb
   step "Building the AppImage"
+  # The plugin hands this file to appimagetool as --runtime-file, for both attempts below.
+  export LDAI_RUNTIME_FILE="$APPIMAGE_RUNTIME"
   if ! bun run tauri build --ci --bundles appimage; then
     appimage_tools_refused || fail "the AppImage build failed."
     # Under Rosetta the kernel refuses an AppImage whose ELF header carries the AppImage
@@ -203,10 +215,13 @@ run_inside() {
     bun run tauri build --ci --bundles appimage
   fi
 
-  step "Renaming the .deb package to $DEB_PACKAGE"
   local deb appimage
-  deb="$(single_file "$bundle/deb" '*.deb')"
   appimage="$(single_file "$bundle/appimage" '*.AppImage')"
+  step "Checking that the AppImage starts with the pinned runtime"
+  check_appimage_runtime "$appimage"
+
+  step "Renaming the .deb package to $DEB_PACKAGE"
+  deb="$(single_file "$bundle/deb" '*.deb')"
   rm -rf "$staging" && mkdir -p "$staging/deb"
   dpkg-deb -R "$deb" "$staging/deb"
   local control="$staging/deb/DEBIAN/control"
@@ -242,8 +257,9 @@ fetch_pinned() {
   fi
 }
 
-# Empties Tauri's tool cache and puts the pinned AppImage tools in it, so Tauri downloads none
-# and never runs a copy left by an earlier run, such as one patched for Rosetta below.
+# Empties Tauri's tool cache and puts the pinned AppImage tools and runtime in it, so nothing
+# is downloaded during the build and no copy left by an earlier run, such as one patched for
+# Rosetta below, is used.
 install_appimage_tools() {
   local entry name url sha256
   find "$TAURI_CACHE" -mindepth 1 -delete
@@ -252,6 +268,32 @@ install_appimage_tools() {
     fetch_pinned "$url" "$sha256" "$TAURI_CACHE/$name"
     chmod +x "$TAURI_CACHE/$name"
   done
+  fetch_pinned "$APPIMAGE_RUNTIME_URL" "$APPIMAGE_RUNTIME_SHA256" "$APPIMAGE_RUNTIME"
+}
+
+# Fails the run unless appimage starts with the pinned runtime. appimagetool writes the
+# AppImage's MD5 digest, update information and signature into four ELF sections of the
+# runtime, so those bytes are zeroed in copies of both heads before they are compared.
+check_appimage_runtime() {
+  local appimage="$1" size work sections copy name offset length
+  size="$(stat -c %s "$APPIMAGE_RUNTIME")"
+  work="$(mktemp -d)"
+  head -c "$size" "$appimage" >"$work/head"
+  cp "$APPIMAGE_RUNTIME" "$work/runtime"
+  sections="$(readelf -SW "$APPIMAGE_RUNTIME" | awk '{
+    for (i = 1; i <= NF; i++)
+      if ($i ~ /^\.(digest_md5|upd_info|sha256_sig|sig_key)$/) print $i, $(i + 3), $(i + 4)
+  }')"
+  [ "$(wc -l <<<"$sections")" = 4 ] ||
+    fail "expected the four appimagetool sections in the pinned runtime, found: ${sections:-none}."
+  while read -r name offset length; do
+    for copy in "$work/head" "$work/runtime"; do
+      dd if=/dev/zero of="$copy" bs=1 seek="$((16#$offset))" count="$((16#$length))" conv=notrunc status=none
+    done
+  done <<<"$sections"
+  cmp -s "$work/head" "$work/runtime" ||
+    fail "$appimage does not carry the pinned AppImage runtime ($APPIMAGE_RUNTIME_URL)."
+  rm -rf "$work"
 }
 
 # True when a cached Tauri AppImage tool cannot run because the kernel refuses its format.
