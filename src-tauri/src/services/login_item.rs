@@ -1,10 +1,12 @@
 //! Start Echo at login: the per-user OS record that launches Echo with
 //! `--launched-at-login`. On macOS it is `~/Library/LaunchAgents/Echo.plist`; on
-//! Windows it is the `Echo` value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
+//! Windows it is the `Echo` value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`;
+//! on Linux it is the XDG autostart file `~/.config/autostart/Echo.desktop`.
 //! The record is named after `productName`, which is also the NSIS uninstaller's
 //! `${PRODUCTNAME}`, so the uninstaller removes the Windows value. Each call builds the
 //! launcher from the running executable, so a moved Echo registers its new location.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use auto_launch::{AutoLaunchBuilder, MacOSLaunchMode, WindowsEnableMode};
@@ -75,24 +77,38 @@ fn launcher<R: Runtime>(app: &AppHandle<R>, for_enable: bool) -> Result<AutoLaun
     launcher_for(
         &app.package_info().name,
         &app.config().identifier,
-        &login_exe(current_exe()?, std::env::var_os("APPIMAGE")),
+        &login_exe(
+            current_exe()?,
+            std::env::var_os("APPIMAGE"),
+            std::env::var_os("APPDIR"),
+        ),
         for_enable,
     )
 }
 
-/// An AppImage runs from a temporary mount that disappears when Echo quits, so the
-/// login record must point at the AppImage file itself, which its runtime names in
-/// `APPIMAGE`.
-fn login_exe(exe: PathBuf, appimage: Option<std::ffi::OsString>) -> PathBuf {
-    match appimage {
-        Some(appimage) if cfg!(target_os = "linux") && !appimage.is_empty() => appimage.into(),
+/// An AppImage runs from a temporary mount that disappears when Echo quits, so on Linux
+/// the login record must point at the AppImage file itself. The AppImage runtime names
+/// that file in `APPIMAGE` and the mount in `APPDIR`, and child processes inherit both,
+/// so a `.deb` Echo started from another AppImage app sees that app's values.
+/// `APPIMAGE` therefore counts only while the running executable is inside a non-empty
+/// `APPDIR`; otherwise Echo registers its own executable.
+fn login_exe(exe: PathBuf, appimage: Option<OsString>, appdir: Option<OsString>) -> PathBuf {
+    if !cfg!(target_os = "linux") {
+        return exe;
+    }
+    match (appimage, appdir) {
+        (Some(appimage), Some(appdir))
+            if !appimage.is_empty() && !appdir.is_empty() && exe.starts_with(&appdir) =>
+        {
+            appimage.into()
+        }
         _ => exe,
     }
 }
 
 /// The launcher configuration for one executable path. Only enabling writes the path,
-/// so only enabling refuses a path the macOS plist cannot hold; removal and status
-/// work from any location.
+/// so only enabling refuses a path the macOS plist or the Linux desktop entry cannot
+/// hold; removal and status work from any location.
 fn launcher_for(
     name: &str,
     identifier: &str,
@@ -105,8 +121,13 @@ fn launcher_for(
     if for_enable && cfg!(target_os = "macos") {
         refuse_unescaped_plist_path(exe)?;
     }
+    if for_enable && cfg!(target_os = "linux") {
+        refuse_desktop_entry_control_characters(exe)?;
+    }
     let path = if cfg!(windows) {
         run_value_path(exe)
+    } else if cfg!(target_os = "linux") {
+        desktop_exec_path(exe)
     } else {
         exe.to_owned()
     };
@@ -137,6 +158,39 @@ fn refuse_unescaped_plist_path(exe: &str) -> Result<(), String> {
 /// lets Windows run an earlier partial path such as `C:\Program.exe`.
 fn run_value_path(exe: &str) -> String {
     format!("\"{exe}\"")
+}
+
+/// A desktop entry value cannot hold a line break or other control character.
+fn refuse_desktop_entry_control_characters(exe: &str) -> Result<(), String> {
+    if exe.contains(char::is_control) {
+        return Err(
+            "Echo's location contains a line break or control character. Move Echo to another folder."
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// auto-launch writes `Exec=<path> <args>` without escaping. The Desktop Entry
+/// specification runs a quoted argument whole: double quotes, with `"`, `` ` ``, `$` and
+/// `\` each preceded by a backslash. The file format reads `\\` as one backslash, so each
+/// backslash after quoting is doubled again (`$` becomes `\\$`, `\` becomes `\\\\`), and
+/// it reads `%` as a field code, so `%` becomes `%%`.
+fn desktop_exec_path(exe: &str) -> String {
+    let mut quoted = String::from("\"");
+    for character in exe.chars() {
+        match character {
+            '"' | '`' | '$' => {
+                quoted.push_str(r"\\");
+                quoted.push(character);
+            }
+            '\\' => quoted.push_str(r"\\\\"),
+            '%' => quoted.push_str("%%"),
+            _ => quoted.push(character),
+        }
+    }
+    quoted.push('"');
+    quoted
 }
 
 /// macOS registers the resolved path so the plist names the real bundle executable.

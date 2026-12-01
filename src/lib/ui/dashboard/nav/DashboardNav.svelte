@@ -23,7 +23,8 @@
   const labels = ['History', 'Phrasebook', 'Settings'];
   let page = $derived(activeTab === 'setup' ? undefined : activeTab === 'history' || activeTab === 'phrasebook' ? activeTab : 'settings');
   let provider = $derived(providerOptions.find((item) => item.id === ctx.settings().providerId));
-  let shortcut = $derived(shortcutLabel(ctx.settings().pushToTalkShortcut, desktopPlatform(ctx.permissions())));
+  let platform = $derived(desktopPlatform(ctx.permissions()));
+  let shortcut = $derived(shortcutLabel(ctx.settings().pushToTalkShortcut, platform));
   let missing = $derived(ctx.permissions() ? applicablePermissionKinds(ctx.permissions()).some((kind) => !ctx.permissions()![kind]?.granted) : undefined);
   let permissionStatus = $derived(ctx.permissionCheckState() === 'unknown' ? 'Permissions unknown'
     : missing === undefined ? 'Checking permissions'
@@ -58,7 +59,7 @@
     <p><span class="sr-only">Version </span><span aria-hidden="true">v</span>{__APP_VERSION__}</p>
     {#if updateView.kind !== 'hidden'}
       {@const label = updateLabel(updateView)}
-      {@const description = updateDescription(updateView)}
+      {@const description = updateDescription(updateView, platform)}
       <button class="update-button" class:failed={updateView.kind === 'failed' || updateView.kind === 'download_page_failed'} type="button" aria-label={label} title={description ? `${label}. ${description}` : label} aria-describedby={description ? 'update-description' : undefined} aria-disabled={updateBusy(updateView) ? 'true' : undefined} onclick={() => void updates?.install()}>
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           {#if updateView.kind === 'available' || updateView.kind === 'failed' || updateView.kind === 'download_page' || updateView.kind === 'download_page_failed'}<path d="M12 4v11M7.5 10.5 12 15l4.5-4.5M5 19h14" />

@@ -7,12 +7,15 @@ import type { UpdateClient, UpdateEnvelope } from '../src/lib/runtime/desktop/up
 const appVersion: string = (await Bun.file(new URL('../package.json', import.meta.url)).json()).version;
 
 // The intact navigation inside a minimal dashboard context. `motion` mirrors DashboardApp's motionAllowed.
-async function mountNav(options: { tauri: boolean }) {
+// `platform` is the one native permissions report; without it the nav falls back to happy-dom's
+// user agent, which names Linux.
+async function mountNav(options: { tauri: boolean; platform: 'macos' | 'windows' | 'linux' }) {
   const harness = await clientHarness(`<script>
     import DashboardNav from '${sourcePath('src/lib/ui/dashboard/nav/DashboardNav.svelte')}';
     import { provideDashboardContext } from '${sourcePath('src/lib/ui/dashboard/context.ts')}';
     import { defaultSettings } from '${sourcePath('src/lib/core/settings.ts')}';
-    provideDashboardContext({ settings: () => defaultSettings, permissions: () => undefined, permissionCheckState: () => 'checking' });
+    const permissions = { platform: '${options.platform}' };
+    provideDashboardContext({ settings: () => defaultSettings, permissions: () => permissions, permissionCheckState: () => 'checking' });
     let motion = $state(true);
     export const view = { motion: (next) => { motion = next; } };
   </script><DashboardNav motionAllowed={motion} activeTab="history" onselect={() => {}} />`);
@@ -51,7 +54,7 @@ async function mountNav(options: { tauri: boolean }) {
 
 // Keep: the sidebar loop from offer to retry through the real Tauri event and invoke APIs.
 test('sidebar update button walks available, downloading, waiting, installing and failed, and retries', async () => {
-  const nav = await mountNav({ tauri: true });
+  const nav = await mountNav({ tauri: true, platform: 'macos' });
   try {
     // Subscribe before reading, so a change between the two is never lost.
     expect(nav.commands.slice(0, 2)).toEqual([['plugin:event|listen', 'echo-update-status'], ['get_update_status', {}]]);
@@ -133,7 +136,7 @@ test('sidebar update button walks available, downloading, waiting, installing an
 
 // Keep: outside Tauri the navigation makes no update request, like BackgroundPanel's login-item read.
 test('sidebar outside Tauri makes no update request and shows only the version', async () => {
-  const nav = await mountNav({ tauri: false });
+  const nav = await mountNav({ tauri: false, platform: 'macos' });
   try {
     expect(nav.commands).toEqual([]);
     expect(nav.button()).toBeNull();
@@ -162,14 +165,17 @@ test('controller drops a status read older than an event it already applied', as
   expect(calls).toEqual(['listen', 'status', 'unlisten']);
 });
 
-// Keep: a notify build's sidebar loop: the offer opens the download page through the same command,
-// a failed browser open shows the address and announces it, and a retry sends the request again.
-test('sidebar download button on a notify build opens the download page and shows the address when it cannot', async () => {
-  const nav = await mountNav({ tauri: true });
+// Keep: a notify build's sidebar loop on Windows and Linux: the offer opens the download page through
+// the same command, with each platform's instruction in its tooltip, a failed browser open shows the
+// address and announces it, and a retry sends the request again.
+for (const [platform, instruction] of [
+  ['windows', 'Opens the download page in your browser; run the installer there to update'],
+  ['linux', 'Opens the download page in your browser; download the new AppImage or .deb there to update']
+] as const) test(`sidebar download button on a ${platform} notify build opens the download page and shows the address when it cannot`, async () => {
+  const nav = await mountNav({ tauri: true, platform });
   try {
     nav.emit({ sequence: 2, status: { state: 'download_page', version: '0.5.1' } });
     const offer = 'Download Echo v0.5.1';
-    const instruction = 'Opens the download page in your browser; run the installer there to update';
     const description = () => nav.harness.target.querySelector('#update-description');
     expect(nav.button()!.getAttribute('aria-label')).toBe(offer);
     expect(nav.button()!.getAttribute('title')).toBe(`${offer}. ${instruction}`);
@@ -214,9 +220,12 @@ test('controller labels the download page views and requests from both', async (
   const page: UpdateView = { kind: 'download_page', version: '0.5.1' };
   const failed: UpdateView = { kind: 'download_page_failed', version: '0.5.1' };
   expect(updateLabel(page)).toBe('Download Echo v0.5.1');
-  expect(updateDescription(page)).toBe('Opens the download page in your browser; run the installer there to update');
-  expect(updateDescription(failed)).toBe('');
-  expect(updateDescription({ kind: 'available', version: '0.5.1' })).toBe('');
+  expect(updateDescription(page, 'windows')).toBe('Opens the download page in your browser; run the installer there to update');
+  expect(updateDescription(page, 'linux')).toBe('Opens the download page in your browser; download the new AppImage or .deb there to update');
+  for (const platform of ['windows', 'linux']) {
+    expect(updateDescription(failed, platform)).toBe('');
+    expect(updateDescription({ kind: 'available', version: '0.5.1' }, platform)).toBe('');
+  }
   expect(updateLabel(failed)).toBe('Could not open your browser. Download Echo v0.5.1 from github.com/alegsm/Echo/releases');
   expect(updateAnnouncement(page)).toBe('');
   expect(updateAnnouncement(failed)).toBe(updateLabel(failed));

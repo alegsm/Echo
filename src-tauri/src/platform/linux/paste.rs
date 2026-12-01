@@ -1,6 +1,5 @@
 //! Synthesizes the paste keystroke for the user's session.
 
-use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use super::Session;
@@ -24,7 +23,7 @@ fn wayland_paste() -> Result<(), String> {
     ];
     let mut failures = Vec::new();
     for (name, args) in helpers {
-        let Some(program) = find_in_path(name) else {
+        let Some(program) = super::find_in_path(name, std::env::var_os("PATH").as_deref()) else {
             continue;
         };
         match Command::new(&program)
@@ -49,33 +48,5 @@ fn wayland_paste() -> Result<(), String> {
             "Echo could not synthesize paste on Wayland ({}).",
             failures.join("; ")
         ))
-    }
-}
-
-/// Resolves a helper to an absolute path from absolute PATH entries only.
-fn find_in_path(name: &str) -> Option<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-    std::env::var_os("PATH").and_then(|path| {
-        std::env::split_paths(&path)
-            .filter(|directory| directory.is_absolute())
-            .map(|directory| directory.join(name))
-            .find(|candidate| {
-                candidate
-                    .metadata()
-                    .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-            })
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn find_in_path_returns_absolute_executables_only() {
-        if let Some(sh) = find_in_path("sh") {
-            assert!(sh.is_absolute());
-        }
-        assert!(find_in_path("echo-definitely-not-installed").is_none());
     }
 }

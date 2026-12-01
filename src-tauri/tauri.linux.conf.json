@@ -2,6 +2,11 @@
   "$schema": "https://schema.tauri.app/config/2",
   "mainBinaryName": "echostt",
   "bundle": {
-    "category": "Utility"
+    "category": "Utility",
+    "linux": {
+      "deb": {
+        "depends": ["libasound2t64 | libasound2"]
+      }
+    }
   }
 }

@@ -4,8 +4,9 @@
 //! [`request_update`]. What a request does depends on the build. Where build.rs sets
 //! `echo_update_install` (macOS), the `install` module downloads and verifies the release,
 //! waits until Echo is idle, installs it and restarts. Every other build (Windows, until its
-//! builds are code-signed) downloads and runs nothing: it reads only the manifest's version
-//! and opens [`DOWNLOAD_PAGE_URL`] in the browser.
+//! builds are code-signed, and Linux, whose AppImage and .deb are installed by hand) downloads
+//! and runs nothing: it reads only the manifest's version and opens [`DOWNLOAD_PAGE_URL`] in
+//! the browser.
 
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
@@ -253,10 +254,6 @@ pub fn manage(app: &AppHandle) {
 /// and other debug builds never contact the update endpoints.
 pub fn start<R: Runtime>(app: &AppHandle<R>) {
     if cfg!(debug_assertions) {
-        return;
-    }
-    // No Linux release is published, so a check would offer a page with nothing to download.
-    if cfg!(target_os = "linux") {
         return;
     }
     let service = app.state::<UpdaterService>().inner().clone();
