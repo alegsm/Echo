@@ -170,7 +170,8 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
       }
       state.recordingProgress = null;
       state.warningAnnouncement = '';
-      state.shell = reduceShell(state.shell, { type: 'released', reducedMotion: reducedMotion() });
+      // The cancelled tap's idle may arrive after the copy notice; the pill stays until the notice ends.
+      if (!state.copyNotice) state.shell = reduceShell(state.shell, { type: 'released', reducedMotion: reducedMotion() });
     }
     const nextPreview = reduceOverlayPreview(state.preview, event);
     if (nextPreview !== state.preview) {

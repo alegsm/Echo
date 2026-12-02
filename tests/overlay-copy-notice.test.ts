@@ -2,6 +2,7 @@ import { expect, test } from 'bun:test';
 import type { HTMLButtonElement } from 'happy-dom';
 import type { EchoRuntime, EchoRuntimeEvent, EchoSnapshot } from '../src/lib/core/types';
 import { createOverlayController, initialOverlayState, overlayPresentation } from '../src/lib/ui/overlay/overlay-controller';
+import { MORPH_MS } from '../src/lib/ui/overlay/overlay-shell-phase';
 import { resolveTonePose, TONE_COLOR, TONE_SPEED } from '../src/lib/ui/overlay/state-tone';
 import { clientHarness } from './helpers/mount-svelte';
 
@@ -200,6 +201,166 @@ test('the overlay shows the copy notice in the preview pill, or as "Copied" whil
       for (const [id, timer] of [...h.timers]) if (timer.delay === 2_000) { h.timers.delete(id); timer.fn(); }
       await settle();
       expect([ending.name, detailButtons()]).toEqual([ending.name, ending.afterNotice]);
+    } finally { await h.cleanup(); }
+  }
+}, 60_000);
+
+// Mounts the intact overlay on a millisecond clock. The harness only records each timer's delay;
+// this stamps every new timer with its due time and runs them in due order, so the morph's
+// fallback finish (MORPH_MS + 32), the light timers and the notice's 2-second timer interleave
+// as they would in a browser. Animation frames never run: they only tween the orb's colour.
+async function noticeTimeline(reducedMotion: boolean) {
+  const h = await clientHarness(new URL('../src/lib/ui/overlay/OverlayApp.svelte', import.meta.url));
+  h.reduced(reducedMotion);
+  let listener: (event: EchoRuntimeEvent) => void = () => undefined;
+  const requests: { command: string; args: any }[] = [];
+  // Only the unavailable Tauri window and native runtime are simulated.
+  (h.window as any).__TAURI_INTERNALS__ = {
+    metadata: { currentWindow: { label: 'overlay' }, currentWebview: { label: 'overlay' } },
+    invoke: async (command: string, args: unknown) => { requests.push({ command, args }); }
+  };
+  const runtime = {
+    getSnapshot: async () => initialOverlayState().snapshot,
+    subscribe(fn: typeof listener) { listener = fn; return () => undefined; },
+    dispose() {}
+  } as unknown as EchoRuntime;
+  let now = -1_000;
+  const due = new Map<number, number>();
+  const pillTrace: [number, boolean][] = [];
+  const pill = () => h.target.querySelector('[data-preview-pill] [data-transcription-notice]')?.textContent?.trim();
+  const main = () => h.target.querySelector('main')!;
+  // Records each moment the "Copied latest message" pill appears or leaves.
+  const observe = () => {
+    const shown = pill() === 'Copied latest message';
+    if (shown !== (pillTrace.at(-1)?.[1] ?? false)) pillTrace.push([now, shown]);
+  };
+  const settle = async () => {
+    for (let i = 0; i < 20; i++) { await Promise.resolve(); h.flush(); }
+    for (const [id, timer] of h.timers) if (!due.has(id)) due.set(id, now + (timer.delay ?? 0));
+    observe();
+  };
+  async function advance(to: number) {
+    for (;;) {
+      const next = [...h.timers.keys()].map((id) => [id, due.get(id)!] as const)
+        .filter(([, at]) => at <= to).sort((a, b) => a[1] - b[1])[0];
+      if (!next) break;
+      const [id, at] = next;
+      now = at;
+      const timer = h.timers.get(id)!;
+      h.timers.delete(id);
+      timer.fn();
+      h.flush();
+      await settle();
+    }
+    now = to;
+  }
+  async function send(at: number, event: EchoRuntimeEvent) {
+    await advance(at);
+    listener(event);
+    h.flush();
+    await settle();
+  }
+  h.mount({ createRuntime: () => runtime });
+  await settle();
+  return {
+    ...h, send, advance, pillTrace, pill,
+    phase: () => main().getAttribute('data-morph-phase'),
+    tone: () => main().getAttribute('data-tone'),
+    warning: () => h.target.querySelector('[data-recording-limit]')?.textContent?.trim(),
+    warningAnnouncement: () => h.target.querySelector('[data-warning-announcement]')?.textContent?.trim() ?? '',
+    // The window shape the overlay asked for last, as the native side would hold it.
+    lastShape: () => ({
+      position: requests.filter(({ command }) => command === 'position_overlay').at(-1)?.args,
+      size: requests.filter(({ command }) => command === 'plugin:window|set_size').at(-1)?.args
+    })
+  };
+}
+
+// The cancelled first tap's idle snapshot reaches the overlay before the notice (the order the
+// simulated runtime uses) or after it (the native order: cancel returns before the actor
+// publishes idle). Times are in ms after `transcript_recopied`; recording begins 250 ms earlier.
+const idleOrders = [
+  { name: 'idle before the notice', idleAt: -10 },
+  { name: 'idle 20 ms after the notice', idleAt: 20 },
+  { name: 'idle 500 ms after the notice', idleAt: 500 }
+];
+async function recopyWithIdle(reducedMotion: boolean, idleAt: number) {
+  const h = await noticeTimeline(reducedMotion);
+  const events = [[-250, stateEvent('recording')], [0, recopied], [idleAt, stateEvent('idle')]] as const;
+  for (const [at, event] of [...events].sort((a, b) => a[0] - b[0])) await h.send(at, event);
+  return h;
+}
+
+// Keep: in every order the pill lands once and stays until the notice ends at 2 000 ms. Before the
+// fix an idle snapshot during the notice sent the pill back (returning, or resting under reduced motion).
+test('the copy notice pill stays from landing until the notice ends, whichever side of the notice idle arrives', async () => {
+  const traces = [], expected = [];
+  for (const reducedMotion of [false, true]) {
+    // Under reduced motion the pill lands at once; otherwise the outward morph finishes after MORPH_MS + 32.
+    const landsAt = reducedMotion ? 0 : MORPH_MS + 32;
+    for (const order of idleOrders) {
+      const h = await recopyWithIdle(reducedMotion, order.idleAt);
+      try {
+        await h.advance(3_000);
+        traces.push({ reducedMotion, order: order.name, pill: h.pillTrace });
+        expected.push({ reducedMotion, order: order.name, pill: [[landsAt, true], [2_000, false]] as [number, boolean][] });
+      } finally { await h.cleanup(); }
+    }
+  }
+  expect(traces).toEqual(expected);
+}, 60_000);
+
+// Keep: once the notice ends in the native order, the shell and the window end where the old
+// order ends: the orb resting in its compact cell, with no pill left landed and empty.
+test('after the notice the native order ends in the same shell phase and window shape as the old order', async () => {
+  for (const reducedMotion of [false, true]) {
+    const ends = [];
+    for (const order of idleOrders) {
+      const h = await recopyWithIdle(reducedMotion, order.idleAt);
+      try {
+        await h.advance(3_000);
+        ends.push({ phase: h.phase(), pill: h.target.querySelector('[data-preview-pill]') !== null, ...h.lastShape() });
+      } finally { await h.cleanup(); }
+    }
+    expect(ends[0]).toMatchObject({ phase: 'resting', pill: false, position: { width: 80, height: 80 } });
+    expect([reducedMotion, ends[1], ends[2]]).toEqual([reducedMotion, ends[0], ends[0]]);
+  }
+}, 60_000);
+
+// Keep: a new recording during the notice still clears it and sends the pill back, whether or not
+// the cancelled tap's idle arrived first; these are the values the controller test above pins.
+test('a new recording during the notice clears it and returns the pill', async () => {
+  for (const reducedMotion of [false, true]) {
+    const h = await recopyWithIdle(reducedMotion, 20);
+    try {
+      await h.send(1_000, stateEvent('recording'));
+      expect([reducedMotion, h.pill(), h.tone(), h.phase()]).toEqual([reducedMotion, undefined, 'active', reducedMotion ? 'resting' : 'returning']);
+      await h.advance(1_500);
+      expect(h.phase()).toBe('resting');
+    } finally { await h.cleanup(); }
+  }
+}, 60_000);
+
+// Keep: the idle snapshot during the notice skips only the pill's release; the rest of its reset
+// still runs. Driven from a hands-free recording in its final minute, so each field was set.
+test('idle during the notice still ends hands-free, the countdown and its announcement', async () => {
+  for (const reducedMotion of [false, true]) {
+    const h = await noticeTimeline(reducedMotion);
+    try {
+      await h.send(-400, { type: 'partial_transcript_changed', projection: {
+        dictationId: 'a', ordinal: -1, text: '', eligible: false, phase: 'active'
+      } });
+      await h.send(-390, stateEvent('recording'));
+      await h.send(-380, { type: 'hands_free_changed', active: true });
+      await h.send(-370, { type: 'recording_progress', intentId: 'a', sessionId: 'session-a', elapsedMs: 540_000, limitMs: 600_000 });
+      expect([h.warning(), h.warningAnnouncement()]).toEqual(['Recording stops in 0:59', 'Recording stops in one minute.']);
+      await h.send(0, recopied);
+      await h.send(20, stateEvent('idle'));
+      expect([reducedMotion, h.warning(), h.warningAnnouncement()]).toEqual([reducedMotion, undefined, '']);
+      // Hands-free shows only while recording, so the next push-to-talk recording reveals it.
+      await h.advance(3_000);
+      await h.send(3_100, stateEvent('recording'));
+      expect([reducedMotion, h.tone()]).toEqual([reducedMotion, 'active']);
     } finally { await h.cleanup(); }
   }
 }, 60_000);
