@@ -64,9 +64,9 @@ class DictationController {
     return this.runTranscription(proof, ordinal);
   }
 
-  async cancel() {
+  async cancel(reason = 'dictation_cancelled') {
     const ordinal = this.activeCaptureOrdinal;
-    await this.options.capture.cancel('dictation_cancelled');
+    await this.options.capture.cancel(reason);
     if (this.activeCaptureOrdinal === ordinal) this.activeCaptureOrdinal = undefined;
     return this.refreshSnapshot();
   }

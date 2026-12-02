@@ -39,6 +39,7 @@ struct RuntimeInner {
     capture_phase: CapturePhase,
     capture_intent_id: Option<String>,
     capture_overlaps_older_job: bool,
+    recopy_cancel_intent_id: Option<String>,
     newest_capture_intent_id: Option<String>,
     superseded_jobs: BTreeSet<u64>,
     active_jobs: BTreeSet<u64>,
@@ -68,6 +69,7 @@ impl Default for EchoRuntime {
                 capture_phase: CapturePhase::Idle,
                 capture_intent_id: None,
                 capture_overlaps_older_job: false,
+                recopy_cancel_intent_id: None,
                 newest_capture_intent_id: None,
                 superseded_jobs: BTreeSet::new(),
                 active_jobs: BTreeSet::new(),
@@ -122,14 +124,26 @@ impl EchoRuntime {
                 event.error,
                 Some(CaptureErrorCode::CaptureCancelled | CaptureErrorCode::RecordingTooShort)
             );
+        // Matched by the capture's intent, not the event's: a cancel during start is
+        // reported by an event that may carry no intent id.
+        let is_marked_capture = inner.capture_intent_id.is_some()
+            && inner.capture_intent_id == inner.recopy_cancel_intent_id;
+        let is_recopy_cancel =
+            is_marked_capture && event.error == Some(CaptureErrorCode::CaptureCancelled);
         if inner.capture_phase != CapturePhase::Idle && event.phase == CapturePhase::Idle {
             inner.work_ended_at = Some(Instant::now());
         }
         inner.capture_phase = event.phase;
         if event.phase == CapturePhase::Idle && event.outcome != "stop_requested" {
+            if is_marked_capture {
+                inner.recopy_cancel_intent_id = None;
+            }
             inner.capture_intent_id = None;
         }
-        if let Some(error) = event.error.filter(|_| !preserve_job_outcome) {
+        if let Some(error) = event
+            .error
+            .filter(|_| !preserve_job_outcome && !is_recopy_cancel)
+        {
             inner.last_error = Some(capture_error(error));
             inner.settled_state = EchoState::Error;
         } else if event.phase != CapturePhase::Idle {
@@ -137,6 +151,22 @@ impl EchoRuntime {
         }
         inner.advance();
         Ok(inner.envelope())
+    }
+
+    /// Marks the capture a re-copy double tap is about to cancel, so that cancel settles with
+    /// no error. One mark exists at a time; the capture reaching idle spends it.
+    pub fn mark_recopy_cancel(&self, intent_id: &str) -> Result<(), RuntimeError> {
+        self.lock()?.recopy_cancel_intent_id = Some(intent_id.to_owned());
+        Ok(())
+    }
+
+    /// Withdraws the mark when the cancel it was set for did not reach the capture.
+    pub fn clear_recopy_cancel(&self, intent_id: &str) -> Result<(), RuntimeError> {
+        let mut inner = self.lock()?;
+        if inner.recopy_cancel_intent_id.as_deref() == Some(intent_id) {
+            inner.recopy_cancel_intent_id = None;
+        }
+        Ok(())
     }
 
     pub fn job_started_for_capture(

@@ -1,6 +1,8 @@
 // @ts-nocheck
 import { expect, test } from 'bun:test';
 import { createNativeSettingsStore } from '../src/lib/runtime/desktop/native-settings-store';
+import { createNativeStorageClient } from '../src/lib/runtime/desktop/native-storage-client';
+import { defaultSettings } from '../src/lib/core/settings';
 
 test('settings store subscribes before read and rejects a stale startup snapshot', async () => {
   const firstRead = deferred();
@@ -31,6 +33,31 @@ test('revision conflict reloads committed settings before returning the error', 
   await store.start();
   await expect(store.update({ language: 'de' })).rejects.toBe(conflict);
   expect(store.get()?.language).toBe('fr');
+});
+
+// Keep: the re-copy switch reaches native storage as a plain boolean and reads back from the committed row.
+test('recopyOnDoubleTap round-trips through the native settings client', async () => {
+  let revision = 1;
+  let settings = { ...defaultSettings };
+  const patches = [];
+  const store = createNativeSettingsStore(createNativeStorageClient({
+    async invoke(command, args) {
+      if (command === 'get_persisted_settings') return { revision, settings };
+      if (command !== 'update_persisted_settings') throw new Error(`Unexpected native command: ${command}`);
+      patches.push(args.patch);
+      const previous = { revision, settings };
+      settings = { ...settings, ...args.patch };
+      revision += 1;
+      return { cleanupStatus: 'not_required', previous, current: { revision, settings }, changedFields: ['recopyOnDoubleTap'] };
+    },
+    listen: async () => () => {}
+  }));
+  await store.start();
+  expect(store.get().recopyOnDoubleTap).toBe(true);
+  await store.update({ recopyOnDoubleTap: false });
+  expect(patches).toEqual([{ recopyOnDoubleTap: false }]);
+  expect(store.get().recopyOnDoubleTap).toBe(false);
+  expect(await store.reload()).toMatchObject({ recopyOnDoubleTap: false });
 });
 
 function createHarness(options) {

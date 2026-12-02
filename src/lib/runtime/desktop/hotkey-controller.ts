@@ -3,13 +3,15 @@ const WINDOWS_CONTROL_SHORTCUT = 'Control+Windows';
 const LEGACY_UNREGISTERABLE_SHORTCUTS = new Set(['Ctrl+Opt', 'Control+Option']);
 const TAP_MAX_MS = 300;
 const RELEASE_DEBOUNCE_MS = 80;
+/** A second press within this time of an armed tap's press re-copies instead of finishing. */
+const DOUBLE_TAP_MAX_MS = 500;
 
 export type HotkeyClock = {
   now(): number;
   schedule(callback: () => void, delayMs: number): () => void;
 };
 
-const monotonicClock: HotkeyClock = {
+export const monotonicClock: HotkeyClock = {
   now: () => performance.now(),
   schedule(callback, delayMs) {
     const timer = setTimeout(callback, delayMs);
@@ -17,25 +19,36 @@ const monotonicClock: HotkeyClock = {
   }
 };
 
-type HotkeyState =
+// `recopy` is the binding the tap's own press received, so a window that closes or a setting that
+// turns off between the two presses still completes the gesture, bound to what that press read.
+type HotkeyState<Binding> =
   | { phase: 'idle' }
-  | { phase: 'hands-free' }
-  | { phase: 'initial-held' | 'finishing-held'; pressedAt: number; releasedAt?: number };
-type HotkeyInput = { type: 'press' | 'release' | 'debounce'; at: number };
-type HotkeyEffect = 'start' | 'stop' | 'latch';
-type HotkeyTransition = { state: HotkeyState; effect?: HotkeyEffect };
+  | HandsFree<Binding>
+  | { phase: 'initial-held'; pressedAt: number; releasedAt?: number; recopy?: Binding }
+  | { phase: 'finishing-held'; pressedAt: number; releasedAt?: number };
+type HandsFree<Binding> = { phase: 'hands-free'; tapPressedAt: number; recopy?: Binding };
+type HotkeyInput<Binding> =
+  | { type: 'press'; at: number; recopy?: Binding }
+  | { type: 'release' | 'debounce'; at: number };
+type HotkeyEffect = 'start' | 'stop' | 'latch' | 'recopy';
+type HotkeyTransition<Binding> = { state: HotkeyState<Binding>; effect?: HotkeyEffect; recopy?: Binding };
 
 /** Pure edge transitions; timestamps always describe physical edges, not timer delivery. */
-function transitionHotkey(state: HotkeyState, input: HotkeyInput): HotkeyTransition {
+function transitionHotkey<Binding>(state: HotkeyState<Binding>, input: HotkeyInput<Binding>): HotkeyTransition<Binding> {
   if (input.type === 'press') {
     if (state.phase === 'idle') {
-      return { state: { phase: 'initial-held', pressedAt: input.at }, effect: 'start' };
+      return {
+        state: { phase: 'initial-held', pressedAt: input.at, recopy: input.recopy },
+        effect: 'start'
+      };
     }
     if (state.phase === 'hands-free') {
+      if (isDoubleTap(state, input.at)) return { state: { phase: 'idle' }, effect: 'recopy', recopy: state.recopy };
       return { state: { phase: 'finishing-held', pressedAt: input.at } };
     }
     if (state.releasedAt !== undefined) {
-      return { state: { phase: state.phase, pressedAt: state.pressedAt } };
+      const { releasedAt: _bounced, ...held } = state;
+      return { state: held };
     }
     return { state };
   }
@@ -49,9 +62,20 @@ function transitionHotkey(state: HotkeyState, input: HotkeyInput): HotkeyTransit
     return { state };
   }
   if (state.phase === 'initial-held' && state.releasedAt - state.pressedAt <= TAP_MAX_MS) {
-    return { state: { phase: 'hands-free' }, effect: 'latch' };
+    return {
+      state: { phase: 'hands-free', tapPressedAt: state.pressedAt, recopy: state.recopy },
+      effect: 'latch'
+    };
   }
   return { state: { phase: 'idle' }, effect: 'stop' };
+}
+
+function isDoubleTap<Binding>(
+  state: HotkeyState<Binding>,
+  pressedAt: number
+): state is HandsFree<Binding> & { recopy: Binding } {
+  return state.phase === 'hands-free' && state.recopy !== undefined
+    && pressedAt - state.tapPressedAt <= DOUBLE_TAP_MAX_MS;
 }
 
 type ShortcutEvent = { state: 'Pressed' | 'Released' };
@@ -72,22 +96,33 @@ export class HotkeyConfigurationError extends Error {
   }
 }
 
-type HotkeyControllerOptions = {
+type HotkeyControllerOptions<Binding extends object> = {
   boundary: HotkeyBoundary;
+  /**
+   * Read once at each press from idle, with that press's timestamp. A returned binding arms a double tap
+   * starting at this press and is handed back unchanged to `onRecopy`; `undefined` leaves the press unarmed.
+   */
+  bindRecopy?(pressedAt: number): Binding | undefined;
   clock?: HotkeyClock;
-  onCancel(): void | Promise<void>;
+  /**
+   * `cause` is `recopy` when a double tap cancels the recording its first tap started.
+   * Returning `false` reports a failed cancel, and the re-copy does not run.
+   */
+  onCancel(cause?: 'recopy'): void | boolean | Promise<void | boolean>;
   onHandsFreeChanged?(active: boolean): void;
   onError?(error: unknown): void;
   onPress(): void | boolean | Promise<void | boolean>;
+  /** Runs after the first tap's capture is cancelled, with the binding its first press received. */
+  onRecopy?(binding: Binding): void | Promise<void>;
   onRelease(): void | Promise<void>;
 };
 
 /** Owns tap/hold intent, debounce and registration for every desktop shortcut source. */
-export function createHotkeyController(options: HotkeyControllerOptions) {
+export function createHotkeyController<Binding extends object>(options: HotkeyControllerOptions<Binding>) {
   return new HotkeyController(options);
 }
 
-class HotkeyController {
+class HotkeyController<Binding extends object> {
   private activeShortcut: string | undefined;
   private registrationGeneration = 0;
   private configuredFallback: string | undefined;
@@ -99,14 +134,14 @@ class HotkeyController {
   private nativeAvailable = true;
   private configuredNativeAvailable = true;
   private isDisposed = false;
-  private state: HotkeyState = { phase: 'idle' };
+  private state: HotkeyState<Binding> = { phase: 'idle' };
   private generation = 0;
   private suppressUntilRelease = false;
   private cancelTimer: (() => void) | undefined;
   private readonly clock: HotkeyClock;
   private unlistenFn: (() => void) | undefined;
 
-  constructor(private readonly options: HotkeyControllerOptions) {
+  constructor(private readonly options: HotkeyControllerOptions<Binding>) {
     this.clock = options.clock ?? monotonicClock;
   }
 
@@ -220,28 +255,33 @@ class HotkeyController {
     await cancelling;
   }
 
-  private press() {
-    this.edge('press');
+  private press(at?: number) {
+    this.edge('press', at);
   }
 
-  private release() {
-    this.edge('release');
+  private release(at?: number) {
+    this.edge('release', at);
   }
 
-  private edge(type: 'press' | 'release') {
+  /** Each physical edge reads the clock once; every decision about that edge uses this reading. */
+  private edge(type: 'press' | 'release', at = this.clock.now()) {
     if (this.isDisposed) return;
     if (this.suppressUntilRelease) {
       if (type === 'release') this.suppressUntilRelease = false;
       return;
     }
-    const at = this.clock.now();
     this.dispatch({ type: 'debounce', at });
-    this.dispatch({ type, at });
+    this.dispatch(type === 'press' ? this.pressInput(at) : { type, at });
   }
 
-  private dispatch(input: HotkeyInput) {
+  private pressInput(at: number): HotkeyInput<Binding> {
+    const recopy = this.state.phase === 'idle' ? this.options.bindRecopy?.(at) : undefined;
+    return { type: 'press', at, recopy };
+  }
+
+  private dispatch(input: HotkeyInput<Binding>) {
     const previous = this.state;
-    const { state, effect } = transitionHotkey(previous, input);
+    const { state, effect, recopy } = transitionHotkey(previous, input);
     if (state === previous) return;
     this.cancelTimer?.();
     this.cancelTimer = undefined;
@@ -274,6 +314,20 @@ class HotkeyController {
     if (effect === 'stop') {
       this.reset();
       void this.options.onRelease();
+    }
+    if (effect === 'recopy' && recopy) void this.recopy(recopy);
+  }
+
+  private async recopy(binding: Binding) {
+    this.reset();
+    // The gesture fires on the second press edge, so that press is still held. Its repeats
+    // and its release must not start or stop anything.
+    this.suppressUntilRelease = true;
+    try {
+      if (await this.options.onCancel('recopy') === false || this.isDisposed) return;
+      await this.options.onRecopy?.(binding);
+    } catch (error) {
+      this.options.onError?.(error);
     }
   }
 
@@ -311,16 +365,20 @@ class HotkeyController {
         if (event.state === 'Released') this.release();
         return;
       }
-      if (event.state === 'Released') { held = false; return; }
+      // Toggle mode never passes releases to `release()`, so the release ends suppression here.
+      if (event.state === 'Released') { held = false; this.suppressUntilRelease = false; return; }
       if (held) return;
       held = true;
-      if (this.hasIntent()) {
+      const at = this.clock.now();
+      if (isDoubleTap(this.state, at)) {
+        this.press(at);
+      } else if (this.hasIntent()) {
         this.reset();
         void this.options.onRelease();
       } else {
-        this.press();
-        this.release();
-        this.dispatch({ type: 'debounce', at: this.clock.now() + RELEASE_DEBOUNCE_MS });
+        this.press(at);
+        this.release(at);
+        this.dispatch({ type: 'debounce', at: at + RELEASE_DEBOUNCE_MS });
       }
     });
     this.activeShortcut = shortcut;

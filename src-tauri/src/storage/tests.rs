@@ -643,6 +643,50 @@ fn retired_settings_rows_load_save_and_reopen_without_resetting_live_values() {
     }
 }
 
+// Keep: rows written before the re-copy switch existed read it as on, and the switch commits alone.
+#[test]
+fn recopy_on_double_tap_reads_on_for_older_rows_and_commits_alone() {
+    let path = test_database("recopy-setting");
+    let storage = initialized(&path);
+    let mut old = serde_json::to_value(PersistedSettings {
+        recopy_on_double_tap: false,
+        ..Default::default()
+    })
+    .unwrap();
+    old.as_object_mut().unwrap().remove("recopyOnDoubleTap");
+    let connection = rusqlite::Connection::open(&path).unwrap();
+    connection
+        .execute(
+            "UPDATE settings SET revision=3,value_json=?1 WHERE id=1",
+            [old.to_string()],
+        )
+        .unwrap();
+    assert!(
+        storage
+            .read_settings()
+            .unwrap()
+            .settings
+            .recopy_on_double_tap
+    );
+    let update = storage
+        .update_settings(
+            3,
+            SettingsPatch {
+                recopy_on_double_tap: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(!update.current.settings.recopy_on_double_tap);
+    assert_eq!(update.changed_fields, [SettingsField::RecopyOnDoubleTap]);
+    drop(storage);
+    let reopened = initialized(&path);
+    assert_eq!(reopened.read_settings().unwrap(), update.current);
+    drop(reopened);
+    drop(connection);
+    cleanup(&path);
+}
+
 // Keep: compatibility filtering must preserve storage and command trust boundaries.
 #[test]
 fn retired_settings_filter_keeps_live_validation_and_patch_rejection_strict() {
@@ -662,6 +706,8 @@ fn retired_settings_filter_keeps_live_validation_and_patch_rejection_strict() {
         serde_json::json!({"runInBackground": null}),
         serde_json::json!({"launchAtLogin": 1}),
         serde_json::json!({"launchAtLogin": null}),
+        serde_json::json!({"recopyOnDoubleTap": "true"}),
+        serde_json::json!({"recopyOnDoubleTap": null}),
     ] {
         let mut row = serde_json::to_value(PersistedSettings::default()).unwrap();
         row["turboModeEnabled"] = serde_json::json!(false);
@@ -683,6 +729,7 @@ fn retired_settings_filter_keeps_live_validation_and_patch_rejection_strict() {
         serde_json::json!({"turboModeEnabled": null, "providerEnvVarNames": null}),
         serde_json::json!({"runInBackground": "true"}),
         serde_json::json!({"launchAtLogin": 1}),
+        serde_json::json!({"recopyOnDoubleTap": 1}),
     ] {
         assert!(serde_json::from_value::<SettingsPatch>(patch).is_err());
     }

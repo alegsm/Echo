@@ -154,6 +154,10 @@ export function createKeybindsController(ctx: KeybindsContext, state: KeybindsSt
     await commitSettings({ restoreClipboard: on });
   }
 
+  async function saveRecopyOnDoubleTap(on: boolean) {
+    await commitSettings({ recopyOnDoubleTap: on });
+  }
+
   return { startHotkeyCapture, cancelHotkeyCapture, cancelHotkeyCaptureOutside, captureHotkey,
-    savePasteAfterTranscription, saveRestoreClipboard };
+    savePasteAfterTranscription, saveRestoreClipboard, saveRecopyOnDoubleTap };
 }

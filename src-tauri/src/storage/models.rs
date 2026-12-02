@@ -63,6 +63,9 @@ pub struct PersistedSettings {
     pub custom_prompt: Option<String>,
     pub paste_after_transcription: bool,
     pub restore_clipboard: bool,
+    /// Rows written before this switch existed read it as on.
+    #[serde(default = "default_recopy_on_double_tap")]
+    pub recopy_on_double_tap: bool,
     pub debug_logging_enabled: bool,
     pub history_retention_days: Option<u32>,
     /// Rows written by 0.3.2 lack the Background fields; they read as off.
@@ -70,6 +73,10 @@ pub struct PersistedSettings {
     pub run_in_background: bool,
     #[serde(default)]
     pub launch_at_login: bool,
+}
+
+fn default_recopy_on_double_tap() -> bool {
+    true
 }
 
 impl Default for PersistedSettings {
@@ -93,6 +100,7 @@ impl Default for PersistedSettings {
             custom_prompt: None,
             paste_after_transcription: true,
             restore_clipboard: true,
+            recopy_on_double_tap: true,
             debug_logging_enabled: false,
             history_retention_days: Some(30),
             run_in_background: false,
@@ -118,6 +126,7 @@ pub struct SettingsPatch {
     pub custom_prompt: PatchValue<String>,
     pub paste_after_transcription: Option<bool>,
     pub restore_clipboard: Option<bool>,
+    pub recopy_on_double_tap: Option<bool>,
     pub debug_logging_enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "PatchValue::is_missing")]
     pub history_retention_days: PatchValue<u32>,
@@ -179,6 +188,7 @@ pub enum SettingsField {
     CustomPrompt,
     PasteAfterTranscription,
     RestoreClipboard,
+    RecopyOnDoubleTap,
     DebugLoggingEnabled,
     HistoryRetentionDays,
     RunInBackground,

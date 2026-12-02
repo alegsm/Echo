@@ -7,6 +7,7 @@ use crate::audio::{
     CapturePhase, CapturePurpose, CaptureReservation, CaptureSessionMetadata, DesktopAudioCapture,
     StopCapture, TrustedCaptureOwner,
 };
+use crate::services::runtime::EchoRuntime;
 use crate::services::transcription_jobs::TranscriptionJobs;
 
 #[derive(Deserialize)]
@@ -175,6 +176,7 @@ pub fn cancel_audio_capture(
     capture: State<'_, DesktopAudioCapture>,
     dictations: State<'_, CaptureDictations>,
     jobs: State<'_, TranscriptionJobs>,
+    runtime: State<'_, EchoRuntime>,
 ) -> Result<(), CaptureError> {
     validate_identifier(&request.intent_id, "intent_id")?;
     if let Some(session_id) = request.session_id.as_deref() {
@@ -185,11 +187,14 @@ pub fn cancel_audio_capture(
             .validate_session(&request.intent_id, request.session_id.as_deref())
             .map_err(|_| CaptureError::new(CaptureErrorCode::InvalidReservation, "cancel"))?;
     }
-    capture.cancel(CancelCapture {
-        owner: trusted_owner(&window),
-        intent_id: request.intent_id.clone(),
-        session_id: request.session_id.clone(),
-        reason: cancel_reason(&request.reason),
+    let reason = cancel_reason(&request.reason);
+    cancel_marking_recopy(&runtime, window.label(), &request.intent_id, reason, || {
+        capture.cancel(CancelCapture {
+            owner: trusted_owner(&window),
+            intent_id: request.intent_id.clone(),
+            session_id: request.session_id.clone(),
+            reason,
+        })
     })?;
     if window.label() == "overlay" {
         dictations.cancel(&request.intent_id);
@@ -202,6 +207,27 @@ pub fn cancel_audio_capture(
     Ok(())
 }
 
+/// A re-copy double tap cancels the recording its first tap started. The mark is set before
+/// the cancel because the capture actor may report the cancel before `cancel` returns.
+fn cancel_marking_recopy(
+    runtime: &EchoRuntime,
+    window_label: &str,
+    intent_id: &str,
+    reason: &'static str,
+    cancel: impl FnOnce() -> Result<(), CaptureError>,
+) -> Result<(), CaptureError> {
+    let marks = reason == "recopy_gesture" && window_label == "overlay";
+    // A lock failure leaves no mark, so the cancel is reported as capture_failed, as before.
+    if marks {
+        let _ = runtime.mark_recopy_cancel(intent_id);
+    }
+    let result = cancel();
+    if marks && result.is_err() {
+        let _ = runtime.clear_recopy_cancel(intent_id);
+    }
+    result
+}
+
 fn trusted_owner(window: &WebviewWindow) -> TrustedCaptureOwner {
     TrustedCaptureOwner::from_window_label(window.label())
 }
@@ -212,6 +238,7 @@ fn cancel_reason(reason: &str) -> &'static str {
         "window_closed" => "window_closed",
         "user_cancelled" => "user_cancelled",
         "superseded" => "superseded",
+        "recopy_gesture" => "recopy_gesture",
         _ => "unspecified",
     }
 }
@@ -313,6 +340,69 @@ mod tests {
         for purpose in ["compare", "unknown"] {
             let request = serde_json::json!({"purpose": purpose, "intentId": "intent-a"});
             assert!(serde_json::from_value::<StartAudioCaptureRequest>(request).is_err());
+        }
+    }
+
+    fn cancel_leaves_capture_failed(runtime: &EchoRuntime) -> bool {
+        use crate::audio::{CaptureEvent, CapturePurpose};
+        for (phase, error) in [
+            (CapturePhase::Recording, None),
+            (CapturePhase::Idle, Some(CaptureErrorCode::CaptureCancelled)),
+        ] {
+            let event = CaptureEvent {
+                elapsed_ms: 0,
+                limit_ms: 600_000,
+                sequence: 1,
+                phase,
+                purpose: Some(CapturePurpose::PushToTalk),
+                intent_id: Some("intent-a".into()),
+                session_id: Some("session-a".into()),
+                artifact_id: None,
+                outcome: "test",
+                error,
+                has_observed_callback: true,
+                callback_count: 1,
+                sample_count: 0,
+                last_error: error,
+                artifact_count: 0,
+                artifact_bytes: 0,
+            };
+            runtime.apply_capture_event(&event).unwrap();
+        }
+        runtime
+            .desktop_snapshot()
+            .unwrap()
+            .snapshot
+            .last_error
+            .is_some()
+    }
+
+    // Keep: only the overlay's re-copy cancel spares its capture the error, and a cancel that
+    // fails withdraws the mark so a later cancel of that capture still reports.
+    #[test]
+    fn only_the_overlays_recopy_cancel_settles_without_an_error() {
+        for (label, reason, cancel_succeeds, settles_cleanly) in [
+            ("overlay", "recopy_gesture", true, true),
+            ("overlay", "recopy_gesture", false, false),
+            ("dashboard", "recopy_gesture", true, false),
+            ("overlay", "user_cancelled", true, false),
+            ("overlay", "dictation_cancelled", true, false),
+        ] {
+            let runtime = EchoRuntime::default();
+            let result =
+                cancel_marking_recopy(&runtime, label, "intent-a", cancel_reason(reason), || {
+                    if cancel_succeeds {
+                        Ok(())
+                    } else {
+                        Err(unavailable("cancel"))
+                    }
+                });
+            assert_eq!(result.is_ok(), cancel_succeeds);
+            assert_eq!(
+                cancel_leaves_capture_failed(&runtime),
+                !settles_cleanly,
+                "{label} {reason} {cancel_succeeds}"
+            );
         }
     }
 

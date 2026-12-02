@@ -68,7 +68,8 @@ test('Shortcut shows the current key and Change; Paste exposes both named switch
   expect(html).toContain('hands-free');
   expect(html).toMatch(/Hold [^<]*release to transcribe\./);
   expect(html).toMatch(/Tap once [^<]*tap again to transcribe\./);
-  const instructions = html.match(/>\s*(Hold [^<]*Tap once [^<]*)</)?.[1];
+  // The tap and hold instructions name no timing; the re-copy sentence after them names its 10-second window.
+  const instructions = html.match(/>\s*(Hold [^<]*Tap once [^<]*?tap again to transcribe\.)/)?.[1];
   expect(instructions).toBeDefined();
   expect(instructions!).not.toMatch(/\d|\bms\b/);
   for (const [label, checked] of [['Paste after transcription', true], ['Restore clipboard after paste', false]]) {
@@ -219,12 +220,29 @@ test('page navigation preserves focus; the rail permission action opens and focu
   }
 });
 
-test('both Paste switches persist through settings updates and preserve unrelated settings', async () => {
+test('every Paste switch persists through settings updates and preserves unrelated settings', async () => {
   const h = await handlers();
   await h.actions.savePasteAfterTranscription(false);
   await h.actions.saveRestoreClipboard(false);
-  expect(h.patches).toEqual([{ pasteAfterTranscription: false }, { restoreClipboard: false }]);
-  expect(h.settings()).toMatchObject({ pasteAfterTranscription: false, restoreClipboard: false, language: 'es', providerId: defaultSettings.providerId });
+  await h.actions.saveRecopyOnDoubleTap(false);
+  expect(h.patches).toEqual([{ pasteAfterTranscription: false }, { restoreClipboard: false }, { recopyOnDoubleTap: false }]);
+  expect(h.settings()).toMatchObject({ pasteAfterTranscription: false, restoreClipboard: false, recopyOnDoubleTap: false, language: 'es', providerId: defaultSettings.providerId });
+});
+
+// Keep: the third Paste switch shows the saved value, and the Shortcut help names the gesture only while it is on.
+test('Double tap to copy again sits below Restore clipboard and its help follows the saved value', () => {
+  for (const on of [true, false]) {
+    const html = render({ recopyOnDoubleTap: on });
+    const switches = [...html.matchAll(/<button[^>]*role="switch"[^>]*aria-label="([^"]+)"/g)].map((match) => match[1]);
+    expect(switches.slice(0, 3)).toEqual(['Paste after transcription', 'Restore clipboard after paste', 'Double tap to copy again']);
+    expect(html).toMatch(new RegExp(`<button[^>]*role="switch"[^>]*aria-checked="${on}"[^>]*aria-label="Double tap to copy again"`));
+    expect(html).toContain('Within 10 seconds of a dictation, double-tap the shortcut to copy it again.');
+    expect(html.includes('Double-tap within 10 seconds of a dictation to copy it again.')).toBe(on);
+  }
+  // The degraded fallback branch carries the same sentence.
+  const degraded = renderKeybinds(false);
+  expect(degraded).toContain('Native shortcut unavailable.');
+  expect(degraded).toContain('Double-tap within 10 seconds of a dictation to copy it again.');
 });
 
 test('Change captures a shortcut targeting its button; Escape on Cancel cancels without saving', async () => {

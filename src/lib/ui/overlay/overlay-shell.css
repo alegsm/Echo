@@ -145,6 +145,15 @@ main[data-tone='loading'] {
   --echo-glow: rgba(184, 168, 255, 0.58);
 }
 
+/* The re-copy notice: a saturated violet, distinct from the lavender transcribing tone. */
+main[data-tone='copied'] {
+  --glass-glow: rgba(178, 107, 255, 0.65);
+  --outline-core: #b26bff;
+  --echo-fg: rgba(206, 170, 255, 0.95);
+  --echo-dim: rgba(206, 170, 255, 0.15);
+  --echo-glow: rgba(206, 170, 255, 0.55);
+}
+
 main[data-tone='idle'][data-morph-phase='resting'] .orb-shell {
   --glass-fade-ms: 120ms;
   width: 33px;
@@ -160,6 +169,7 @@ main[data-tone='warning'] .orb-halo { width: 68px; height: 68px; }
 main[data-tone='loading'] .orb-halo { width: 68px; height: 68px; }
 main[data-tone='success'] .orb-halo { width: 68px; height: 68px; }
 main[data-tone='error']   .orb-halo { width: 68px; height: 68px; }
+main[data-tone='copied']  .orb-halo { width: 68px; height: 68px; }
 
 .overlay {
   position: relative;

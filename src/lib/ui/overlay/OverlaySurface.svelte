@@ -36,6 +36,7 @@
     statusTone: string;
     warningText?: string;
     transcriptionNotice?: string;
+    copyNotice?: string;
     warningAnnouncement?: string;
   };
 
@@ -57,6 +58,8 @@
   const expanded = $derived(model.expanded);
   const documentVisible = $derived(model.documentVisible !== false);
   const reducedMotion = $derived(Boolean(model.reducedMotion));
+  // A re-copy notice is newer than any transcription notice of the cancelled first tap.
+  const notice = $derived(model.copyNotice || model.transcriptionNotice);
 
   let haloEligible = $state(true);
   let outlineEligible = $state(false);
@@ -231,7 +234,7 @@
   data-mode="orb"
   data-morph-phase={model.shell.phase}
   class:expanded={model.expanded}
-  class:has-preview={(Boolean(model.warningText) || Boolean(model.transcriptionNotice) || Boolean(model.previewText) || model.shell.phase !== 'resting') && !model.expanded}
+  class:has-preview={(Boolean(model.warningText) || Boolean(notice) || Boolean(model.previewText) || model.shell.phase !== 'resting') && !model.expanded}
 >
   <section class="overlay" aria-label="Echo overlay">
     <div role="status" aria-live="polite" aria-atomic="true" class="sr-only">{model.ariaStatusText}</div>
@@ -241,13 +244,14 @@
       <p data-recording-limit class="recording-limit">{model.warningText}</p>
     {/if}
     <div role="status" aria-live="polite" aria-atomic="true" class="sr-only">{model.transcriptionNotice ?? ''}</div>
+    <div role="status" aria-live="polite" aria-atomic="true" class="sr-only">{model.copyNotice ?? ''}</div>
     <div class="morph-anchor" aria-hidden="true">
       <div data-morph-shell data-morph-phase={model.shell.phase} class="orb-shell" aria-hidden="true" {@attach trackShell}>
         <OutlineParticles warning={model.statusTone === 'warning'} eligible={outlineEligible} reducedMotion={Boolean(model.reducedMotion)} />
-        {#if (model.previewText || model.transcriptionNotice) && !model.expanded && model.shell.phase === 'landed'}
+        {#if (model.previewText || notice) && !model.expanded && model.shell.phase === 'landed'}
           <div data-preview-pill class="preview-pill" class:fading={model.previewFading} aria-hidden="true">
-            {#if model.transcriptionNotice}
-              <p data-transcription-notice class="transcription-notice">{model.transcriptionNotice}</p>
+            {#if notice}
+              <p data-transcription-notice class="transcription-notice">{notice}</p>
             {:else}
             <div data-preview-clip class="preview-clip" {@attach measurePreview}>
               <div data-preview-content class="preview-content">
@@ -324,8 +328,9 @@
         {/if}
       </div>
       <div class="detail-actions">
-        {#if model.hasVisibleSuccess && model.snapshot.lastTranscript?.id}
-          <button type="button" onclick={onCopy}>{model.copyStatus || 'Copy'}</button>
+        <!-- A re-copy ends visible success with its first tap, so the notice keeps the button on screen. It reads "Copied" while the notice shows. -->
+        {#if (model.hasVisibleSuccess || model.copyNotice) && model.snapshot.lastTranscript?.id}
+          <button type="button" onclick={onCopy}>{model.copyNotice ? 'Copied' : model.copyStatus || 'Copy'}</button>
         {:else if model.snapshot.state === 'recording'}
           <button type="button" onclick={onStop}>Stop</button>
         {/if}

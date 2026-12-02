@@ -71,6 +71,7 @@ export type EchoRuntimeEvent =
   | { type: 'history_changed'; recordId?: string }
   | { type: 'credentials_updated' }
   | { type: 'settings_changed' }
+  | { type: 'transcript_recopied' }
   | { type: 'error'; code: EchoErrorCode; message: string };
 
 export interface EchoRuntime {
