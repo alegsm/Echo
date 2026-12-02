@@ -220,13 +220,47 @@ test('page navigation preserves focus; the rail permission action opens and focu
   }
 });
 
+// Keep: the intact Paste card. Each switch commits its own flip and keeps unrelated settings; the
+// third switch then reads the committed value both ways, and every switch is disabled while a save is pending.
 test('every Paste switch persists through settings updates and preserves unrelated settings', async () => {
-  const h = await handlers();
-  await h.actions.savePasteAfterTranscription(false);
-  await h.actions.saveRestoreClipboard(false);
-  await h.actions.saveRecopyOnDoubleTap(false);
-  expect(h.patches).toEqual([{ pasteAfterTranscription: false }, { restoreClipboard: false }, { recopyOnDoubleTap: false }]);
-  expect(h.settings()).toMatchObject({ pasteAfterTranscription: false, restoreClipboard: false, recopyOnDoubleTap: false, language: 'es', providerId: defaultSettings.providerId });
+  const harness = await clientHarness(`<script>
+    import KeybindsPanel from '${sourcePath('src/lib/ui/dashboard/panels/KeybindsPanel.svelte')}';
+    import { provideDashboardContext } from '${sourcePath('src/lib/ui/dashboard/context.ts')}';
+    let { save, initial, native } = $props();
+    let settings = $state(initial), draft = initial.pushToTalkShortcut;
+    provideDashboardContext({
+      settings: () => settings, snapshot: () => ({ nativeModifierAvailable: true }), permissions: () => native,
+      hotkeyDraft: () => draft, setHotkeyDraft: (next) => { draft = next; }, setActionError: () => {},
+      async updateSettings(patch) { await save(patch); return settings = { ...settings, ...patch }; }
+    });
+    export const view = { settings: () => settings };
+  </script><KeybindsPanel />`);
+  const patches: unknown[] = [];
+  let hold: Promise<void> | undefined;
+  const save = async (patch: unknown) => { patches.push(patch); await hold; };
+  const { view } = harness.mount({ save, initial: { ...defaultSettings, language: 'es' }, native: permissions(true) }) as { view: { settings(): EchoSettings } };
+  const settle = async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); harness.flush(); };
+  const labels = ['Paste after transcription', 'Restore clipboard after paste', 'Double tap to copy again'];
+  const toggle = (label: string) => harness.target.querySelector(`[role="switch"][aria-label="${label}"]`) as unknown as HTMLButtonElement;
+  const press = async (label: string) => { toggle(label).click(); harness.settleEvents(); await settle(); };
+  try {
+    for (const label of labels) await press(label);
+    expect(patches).toEqual([{ pasteAfterTranscription: false }, { restoreClipboard: false }, { recopyOnDoubleTap: false }]);
+    expect(view.settings()).toMatchObject({ pasteAfterTranscription: false, restoreClipboard: false, recopyOnDoubleTap: false, language: 'es', providerId: defaultSettings.providerId });
+    const recopy = labels[2];
+    expect(toggle(recopy).getAttribute('aria-checked')).toBe('false');
+    let release!: () => void;
+    hold = new Promise<void>((resolve) => { release = resolve; });
+    await press(recopy);
+    expect(patches.at(-1)).toEqual({ recopyOnDoubleTap: true });
+    for (const label of labels) expect([label, toggle(label).hasAttribute('disabled')]).toEqual([label, true]);
+    release();
+    hold = undefined;
+    await settle();
+    expect(toggle(recopy).getAttribute('aria-checked')).toBe('true');
+    for (const label of labels) expect([label, toggle(label).hasAttribute('disabled')]).toEqual([label, false]);
+    expect(patches).toHaveLength(4);
+  } finally { await harness.cleanup(); }
 });
 
 // Keep: the third Paste switch shows the saved value, and the Shortcut help names the gesture only while it is on.

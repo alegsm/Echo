@@ -346,20 +346,27 @@ test.each([[10_000, 1], [10_001, 0]])('a double tap starting %d ms after deliver
 
 // Keep: the first press binds the gesture to the re-copy slot it read, and every step after an await
 // checks that binding. Disposal, a stopped recording or a newer delivery while the gesture waits for
-// native state means no copy; while it waits for the clipboard, no notice and no error. The window
-// running out or the setting turning off after the first press does not stop a bound gesture.
+// native state means nothing is copied. While it waits for the clipboard, the write is already sent
+// and stands, so only the notice (or the error of a failing copy) is withheld; that includes native
+// publishing the bound transcript's deletion, which leaves the slot in place. The window running out
+// or the setting turning off after the first press does not stop a bound gesture.
+const nothingCopied = 'nothing is copied and no notice shows';
+const stillCopies = 'it still copies and shows the notice';
+const writeStands = 'the write already sent stands and no notice shows';
 test.each([
-  ['a newer delivery', 'cancel', 0, {}],
-  ['disposal', 'cancel', 0, {}],
-  ['the window running out', 'cancel', 1, {}],
-  ['the setting turning off', 'cancel', 1, {}],
-  ['disposal', 'snapshot refresh', 0, {}],
-  ['a stopped recording', 'snapshot refresh', 0, {}],
-  ['a newer delivery', 'snapshot refresh', 0, {}],
-  ['disposal', 'copy', 0, {}],
-  ['a newer delivery', 'copy', 0, {}],
-  ['a stopped recording', 'copy', 0, { copyFails: true }]
-] as const)('%s during the gesture\'s %s gives %d copy notices', async (interference, phase, notices, options) => {
+  ['a newer delivery', 'cancel', nothingCopied, 0, {}],
+  ['disposal', 'cancel', nothingCopied, 0, {}],
+  ['the window running out', 'cancel', stillCopies, 1, {}],
+  ['the setting turning off', 'cancel', stillCopies, 1, {}],
+  ['disposal', 'snapshot refresh', nothingCopied, 0, {}],
+  ['a stopped recording', 'snapshot refresh', nothingCopied, 0, {}],
+  ['a newer delivery', 'snapshot refresh', nothingCopied, 0, {}],
+  ['disposal', 'copy', writeStands, 0, {}],
+  ['a newer delivery', 'copy', writeStands, 0, {}],
+  ['a stopped recording', 'copy', 'the failing write already sent stands and no error shows', 0, { copyFails: true }],
+  ['the transcript\'s deletion', 'copy', writeStands, 0, {}],
+  ['the transcript\'s deletion', 'copy', 'the failing write already sent stands and no error shows', 0, { copyFails: true }]
+] as const)('%s during the gesture\'s %s: %s', async (interference, phase, _outcome, notices, options) => {
   const h = await recopyHarness(options);
   try {
     // Dictation 1 is delivered and opens the window; dictation 2 is still transcribing.
@@ -396,9 +403,14 @@ test.each([
       await h.dictate();
       expect(h.count('stop_audio_capture')).toBe(3);
     }
+    // Native drops the deleted record from the snapshot but has no way to clear the renderer's slot.
+    if (interference === 'the transcript\'s deletion') h.publish({ lastTranscript: undefined });
     if (interference === 'the window running out') await h.advance(1_000);
     if (interference === 'the setting turning off') await h.commitSettings({ recopyOnDoubleTap: false });
+    const snapshotReads = h.count('get_desktop_runtime_snapshot');
     await h.releaseHeldCalls();
+    // The cancel refreshes native state once; the gesture sends its own refresh only while still bound.
+    if (phase === 'cancel') expect(h.count('get_desktop_runtime_snapshot') - snapshotReads).toBe(1 + notices);
     // The first tap's recording is cancelled in every case.
     expect(h.cancelReasons()).toEqual(['recopy_gesture']);
     expect(h.calls.filter(([name]) => name === 'copy_transcript').map(([, args]) => args))

@@ -146,6 +146,12 @@ impl EchoRuntime {
         {
             inner.last_error = Some(capture_error(error));
             inner.settled_state = EchoState::Error;
+        } else if is_recopy_cancel && !preserve_job_outcome && event.phase == CapturePhase::Idle {
+            // Settles like a cancelled job. Without this the snapshot would fall back to the
+            // outcome of the delivery that opened the re-copy window (`done`, or `error` for a
+            // warning), which reads as feedback for the cancelled tap. An older job's outcome
+            // that `preserve_job_outcome` protects stays.
+            inner.settled_state = EchoState::Idle;
         } else if event.phase != CapturePhase::Idle {
             inner.last_error = None;
         }

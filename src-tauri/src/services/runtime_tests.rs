@@ -458,13 +458,31 @@ fn cancelled_or_short_capture_after_a_finished_job_reports_capture_failed() {
 }
 
 fn runtime_after_delivered_job() -> EchoRuntime {
+    runtime_after_job_with_warning(None)
+}
+
+/// A finished job whose outcome is `done`, or `error` with a warning such as an unsaved transcript.
+fn runtime_after_job_with_warning(warning: Option<EchoErrorCode>) -> EchoRuntime {
     let runtime = EchoRuntime::default();
     runtime.job_started_for_capture(1, "older").unwrap();
-    runtime
-        .job_completed(1, transcript("older"), Some(1))
-        .unwrap();
+    let delivered = match warning {
+        Some(warning) => {
+            runtime.job_completed_with_warning(1, transcript("older"), Some(1), warning)
+        }
+        None => runtime.job_completed(1, transcript("older"), Some(1)),
+    };
+    let expected = if warning.is_some() {
+        EchoState::Error
+    } else {
+        EchoState::Done
+    };
+    assert_eq!(delivered.unwrap().snapshot.state, expected);
     runtime
 }
+
+// The delivery that opened the re-copy window settled `done`, or `error` with an unsaved transcript.
+const DELIVERED_OUTCOMES: [Option<EchoErrorCode>; 2] =
+    [None, Some(EchoErrorCode::HistoryWriteFailed)];
 
 fn cancel_event(phase_before: CapturePhase, outcome: &'static str) -> [CaptureEvent; 2] {
     let mut terminal = capture_event(CapturePhase::Idle, Some(CaptureErrorCode::CaptureCancelled));
@@ -472,46 +490,49 @@ fn cancel_event(phase_before: CapturePhase, outcome: &'static str) -> [CaptureEv
     [capture_event(phase_before, None), terminal]
 }
 
-// Keep: the re-copy double tap cancels its first tap's recording without error feedback,
-// and the update gate still sees the capture end.
+// Keep: the re-copy double tap cancels its first tap's recording without error or success
+// feedback: the snapshot settles idle, not back to the delivery's `done` or warning `error`,
+// the transcript stays, and the update gate still sees the capture end.
 #[test]
-fn recopy_cancel_of_a_recording_settles_without_an_error() {
-    let runtime = runtime_after_delivered_job();
-    runtime.mark_recopy_cancel("intent-1").unwrap();
-    for event in cancel_event(CapturePhase::Recording, "user_cancelled") {
-        runtime.apply_capture_event(&event).unwrap();
+fn recopy_cancel_of_a_recording_settles_idle_without_an_error() {
+    for warning in DELIVERED_OUTCOMES {
+        let runtime = runtime_after_job_with_warning(warning);
+        runtime.mark_recopy_cancel("intent-1").unwrap();
+        for event in cancel_event(CapturePhase::Recording, "user_cancelled") {
+            runtime.apply_capture_event(&event).unwrap();
+        }
+        let after = runtime.desktop_snapshot().unwrap().snapshot;
+        assert_eq!(after.state, EchoState::Idle, "{warning:?}");
+        assert_eq!(after.last_error, None, "{warning:?}");
+        assert_eq!(after.last_transcript.unwrap().id, "older");
+        assert!(matches!(
+            runtime.activity().unwrap(),
+            super::Activity::Quiet(Some(_))
+        ));
     }
-    let after = runtime.desktop_snapshot().unwrap().snapshot;
-    assert_eq!(after.state, EchoState::Done);
-    assert_eq!(after.last_error, None);
-    assert_eq!(after.last_transcript.unwrap().id, "older");
-    assert!(matches!(
-        runtime.activity().unwrap(),
-        super::Activity::Quiet(Some(_))
-    ));
 }
 
 // Keep: a cancel that lands while capture is still starting carries its own outcome, and the
 // late-stream event carries no intent id, so the mark is matched by the capture's intent.
 #[test]
-fn recopy_cancel_while_capture_starts_settles_without_an_error() {
-    for outcome in ["cancelled_during_start", "cancelled_before_callback"] {
-        for terminal_has_intent in [true, false] {
-            let runtime = runtime_after_delivered_job();
-            runtime.mark_recopy_cancel("intent-1").unwrap();
-            let [opening, mut terminal] = cancel_event(CapturePhase::Opening, outcome);
-            if !terminal_has_intent {
-                terminal.intent_id = None;
-                terminal.session_id = None;
+fn recopy_cancel_while_capture_starts_settles_idle_without_an_error() {
+    for warning in DELIVERED_OUTCOMES {
+        for outcome in ["cancelled_during_start", "cancelled_before_callback"] {
+            for terminal_has_intent in [true, false] {
+                let case = format!("{warning:?} {outcome} {terminal_has_intent}");
+                let runtime = runtime_after_job_with_warning(warning);
+                runtime.mark_recopy_cancel("intent-1").unwrap();
+                let [opening, mut terminal] = cancel_event(CapturePhase::Opening, outcome);
+                if !terminal_has_intent {
+                    terminal.intent_id = None;
+                    terminal.session_id = None;
+                }
+                runtime.apply_capture_event(&opening).unwrap();
+                let after = runtime.apply_capture_event(&terminal).unwrap().snapshot;
+                assert_eq!(after.state, EchoState::Idle, "{case}");
+                assert_eq!(after.last_error, None, "{case}");
+                assert_eq!(after.last_transcript.unwrap().id, "older", "{case}");
             }
-            runtime.apply_capture_event(&opening).unwrap();
-            let after = runtime.apply_capture_event(&terminal).unwrap().snapshot;
-            assert_eq!(
-                after.state,
-                EchoState::Done,
-                "{outcome} {terminal_has_intent}"
-            );
-            assert_eq!(after.last_error, None, "{outcome} {terminal_has_intent}");
         }
     }
 }
@@ -584,27 +605,44 @@ fn recopy_mark_applies_only_to_its_own_capture_once() {
     assert!(cancel_reports_error(&withdrawn));
 }
 
-// Keep: a re-copy while an older dictation still transcribes leaves that job's outcome intact.
+// Keep: a re-copy while an older dictation still transcribes leaves that job's outcome intact,
+// whether the job finishes after the cancel or while the cancelled tap was still recording. The
+// second case separates this rule from the idle settle above: the job's `done` must survive.
 #[test]
 fn recopy_cancel_keeps_a_running_older_jobs_outcome() {
-    let runtime = EchoRuntime::default();
-    runtime.job_started_for_capture(1, "older").unwrap();
-    runtime.mark_recopy_cancel("intent-1").unwrap();
-    for event in cancel_event(CapturePhase::Recording, "user_cancelled") {
-        let envelope = runtime.apply_capture_event(&event).unwrap();
+    for job_finishes_during_the_tap in [false, true] {
+        let runtime = EchoRuntime::default();
+        runtime.job_started_for_capture(1, "older").unwrap();
+        runtime.mark_recopy_cancel("intent-1").unwrap();
+        let [recording, cancelled] = cancel_event(CapturePhase::Recording, "user_cancelled");
+        runtime.apply_capture_event(&recording).unwrap();
+        if job_finishes_during_the_tap {
+            runtime
+                .job_completed(1, transcript("older"), Some(1))
+                .unwrap();
+        }
+        let envelope = runtime.apply_capture_event(&cancelled).unwrap();
         assert_eq!(envelope.snapshot.last_error, None);
+        let expected = if job_finishes_during_the_tap {
+            EchoState::Done
+        } else {
+            EchoState::Transcribing
+        };
+        assert_eq!(envelope.snapshot.state, expected);
+        if !job_finishes_during_the_tap {
+            runtime
+                .job_completed(1, transcript("older"), Some(1))
+                .unwrap();
+        }
+        let after = runtime.desktop_snapshot().unwrap().snapshot;
+        assert_eq!(
+            after.state,
+            EchoState::Done,
+            "{job_finishes_during_the_tap}"
+        );
+        assert_eq!(after.last_error, None);
+        assert_eq!(after.last_transcript.unwrap().id, "older");
     }
-    assert_eq!(
-        runtime.desktop_snapshot().unwrap().snapshot.state,
-        EchoState::Transcribing
-    );
-    let after = runtime
-        .job_completed(1, transcript("older"), Some(1))
-        .unwrap()
-        .snapshot;
-    assert_eq!(after.state, EchoState::Done);
-    assert_eq!(after.last_error, None);
-    assert_eq!(after.last_transcript.unwrap().id, "older");
 }
 
 // Keep: a dashboard opened after failure or recovery reads the latest sequenced health.

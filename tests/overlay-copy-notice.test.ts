@@ -48,7 +48,6 @@ test('a re-copy shows the violet notice through idle and clears on a new recordi
       h.send(stateEvent('idle'));
       h.send(recopied);
       expect(h.state.copyNotice).toBe('Copied latest message');
-      expect(h.state.copyStatus).toBe('Copied');
       expect(h.tone()).toBe('copied');
       h.send(stateEvent('idle'));
       expect([h.state.copyNotice, h.tone()]).toEqual(['Copied latest message', 'copied']);
@@ -79,6 +78,29 @@ test('the notice clears 2 seconds after the latest re-copy and refreshes the pre
     expect(h.state.copyNotice).toBe('');
     expect(h.tone()).toBe('idle');
     expect(h.refreshes()).toBeGreaterThan(shown);
+  } finally { h.dispose(); }
+});
+
+// Keep: a re-copy while the notice shows is a new notice, so the polite region's content must change
+// for a screen reader to announce it again; the visible notice text stays exactly the same.
+test('each re-copy while the notice shows changes the announcement but not the notice text', () => {
+  const h = noticeTrace();
+  try {
+    const announcements: string[] = [];
+    for (const at of [0, 1_000, 1_500]) {
+      h.advance(at);
+      h.send(recopied);
+      expect(h.state.copyNotice).toBe('Copied latest message');
+      expect(h.state.copyAnnouncement.trim()).toBe('Copied latest message');
+      announcements.push(h.state.copyAnnouncement);
+    }
+    expect(announcements[0]).toBe('Copied latest message');
+    expect(announcements[1]).not.toBe(announcements[0]);
+    expect(announcements[2]).not.toBe(announcements[1]);
+    h.advance(3_500);
+    expect([h.state.copyNotice, h.state.copyAnnouncement]).toEqual(['', '']);
+    h.send(recopied);
+    expect(h.state.copyAnnouncement).toBe('Copied latest message');
   } finally { h.dispose(); }
 });
 
@@ -147,6 +169,18 @@ test('the overlay shows the copy notice in the preview pill, or as "Copied" whil
       expect(pill()).toBe('Copied latest message');
       expect(h.target.querySelector('main')?.getAttribute('data-tone')).toBe('copied');
       expect(announced()).toContain('Copied latest message');
+      // A second re-copy changes the polite region's content in place, so it is announced again,
+      // while the pill keeps the same node and text (no flicker).
+      const region = h.target.querySelector('[data-copy-announcement]');
+      const pillNotice = h.target.querySelector('[data-preview-pill] [data-transcription-notice]');
+      const firstAnnouncement = region?.textContent;
+      expect(firstAnnouncement).toBe('Copied latest message');
+      await send(recopied);
+      expect(h.target.querySelector('[data-copy-announcement]')).toBe(region);
+      expect(region?.textContent).not.toBe(firstAnnouncement);
+      expect(region?.textContent?.trim()).toBe('Copied latest message');
+      expect(h.target.querySelector('[data-preview-pill] [data-transcription-notice]')).toBe(pillNotice);
+      expect(pill()).toBe('Copied latest message');
       expect(requests.filter(({ command }) => command === 'position_overlay').at(-1)?.args)
         .toMatchObject({ width: 380, height: 144 });
       h.target.querySelector<HTMLButtonElement>('.matrix-shell')!.click();

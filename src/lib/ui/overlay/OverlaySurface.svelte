@@ -37,6 +37,7 @@
     warningText?: string;
     transcriptionNotice?: string;
     copyNotice?: string;
+    copyAnnouncement?: string;
     warningAnnouncement?: string;
   };
 
@@ -244,7 +245,7 @@
       <p data-recording-limit class="recording-limit">{model.warningText}</p>
     {/if}
     <div role="status" aria-live="polite" aria-atomic="true" class="sr-only">{model.transcriptionNotice ?? ''}</div>
-    <div role="status" aria-live="polite" aria-atomic="true" class="sr-only">{model.copyNotice ?? ''}</div>
+    <div data-copy-announcement role="status" aria-live="polite" aria-atomic="true" class="sr-only">{model.copyAnnouncement ?? ''}</div>
     <div class="morph-anchor" aria-hidden="true">
       <div data-morph-shell data-morph-phase={model.shell.phase} class="orb-shell" aria-hidden="true" {@attach trackShell}>
         <OutlineParticles warning={model.statusTone === 'warning'} eligible={outlineEligible} reducedMotion={Boolean(model.reducedMotion)} />

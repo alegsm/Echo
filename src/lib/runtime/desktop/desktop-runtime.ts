@@ -346,23 +346,30 @@ class DesktopRuntime implements EchoRuntime {
   /**
    * Runs after the first tap's capture is cancelled, bound to the slot its first press read. After every
    * await the gesture ends silently once the runtime is disposed or that slot was cleared or replaced.
+   * Native state decides whether the bound transcript still exists: it must be the snapshot's latest
+   * transcript before the copy and still be there once the copy settles. Native drops a deleted record
+   * from the snapshot without clearing the slot, so the slot check alone cannot see a deletion.
+   * A check that fails before the copy is sent stops the copy; one that fails after it only withholds
+   * the notice or the error, because a clipboard write the native side already has cannot be withdrawn.
    * The window running out or the setting turning off after the first press does not end it.
-   * Native state decides whether the bound transcript still exists.
    */
   private async recopyLatestTranscript(slot: RecopySlot) {
     const isBound = () => !this.isDisposed && this.recopySlot === slot;
+    const holdsBoundTranscript = () => this.state.getSnapshot()?.lastTranscript?.id === slot.transcriptId;
     if (!isBound()) return;
     try {
       await this.state.refresh();
-      if (!isBound()) return;
-      const transcript = this.state.getSnapshot()?.lastTranscript;
-      if (transcript?.id !== slot.transcriptId || !transcript.text) return;
-      await this.transcriptDelivery.copy(transcript);
     } catch (error) {
       if (isBound()) this.emitError('clipboard_failed', runtimeErrorMessage(error, 'clipboard_failed'));
       return;
     }
-    if (isBound()) this.emit({ type: 'transcript_recopied' });
+    const transcript = this.state.getSnapshot()?.lastTranscript;
+    if (!isBound() || transcript?.id !== slot.transcriptId || !transcript.text) return;
+    const copy = await this.transcriptDelivery.copy(transcript)
+      .then(() => ({ ok: true as const }), (error: unknown) => ({ ok: false as const, error }));
+    if (!isBound() || !holdsBoundTranscript()) return;
+    if (copy.ok) this.emit({ type: 'transcript_recopied' });
+    else this.emitError('clipboard_failed', runtimeErrorMessage(copy.error, 'clipboard_failed'));
   }
 
   private async listenForCredentialChanges() {

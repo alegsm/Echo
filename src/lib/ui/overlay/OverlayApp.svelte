@@ -251,6 +251,7 @@
     warningText: expanded || overlayWindow.previewReady ? presentation.warningText : '',
     transcriptionNotice: expanded || overlayWindow.previewReady ? viewState.transcriptionNotice : '',
     copyNotice: expanded || overlayWindow.previewReady ? viewState.copyNotice : '',
+    copyAnnouncement: expanded || overlayWindow.previewReady ? viewState.copyAnnouncement : '',
     warningAnnouncement: viewState.warningAnnouncement
   }}
   onCollapse={(event) => void overlayWindow.collapseFrom(event).then(syncShell)}
