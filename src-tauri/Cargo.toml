@@ -65,5 +65,12 @@ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Syste
 [profile.test]
 opt-level = 1
 
+# Without this, release builds on macOS 27 fail with "can't find crate" for every proc macro:
+# the loader refuses proc-macro libraries that Rust 1.94.1's strip leaves with a misaligned string table.
+# Build scripts and proc macros never ship, so the app binary keeps the release strip.
+# Remove it once a pinned Rust toolchain's stripped proc macros load on macOS 27.
+[profile.release.build-override]
+strip = "none"
+
 [dev-dependencies]
 tauri = { version = "2.12.5", features = ["test"] }

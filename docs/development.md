@@ -51,6 +51,8 @@ codesign --force --deep --sign - --identifier app.echostt.desktop src-tauri/targ
 codesign --verify --deep --strict src-tauri/target/release/bundle/macos/Echo.app
 ```
 
+On macOS 27, a release build without `strip = "none"` under `[profile.release.build-override]` in [Cargo.toml](../src-tauri/Cargo.toml) fails with `can't find crate` for every proc macro. Rust 1.94.1's strip step leaves each proc-macro library with a misaligned string table, and the macOS 27 loader refuses to load it. The setting covers only build scripts, proc macros and their dependencies, so the shipped `echo` binary is still stripped. Remove it when a pinned Rust toolchain's stripped proc macros load on macOS 27.
+
 For a distribution build, supply an installed signing identity through Tauri's `APPLE_SIGNING_IDENTITY` environment variable:
 
 ```sh
