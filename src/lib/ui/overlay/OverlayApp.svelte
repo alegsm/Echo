@@ -43,7 +43,7 @@
   const expanded = $derived(overlayWindow.expanded);
 
   const presentation = $derived(overlayPresentation(viewState));
-  const retainedPreview = $derived(Boolean(presentation.warningText) || Boolean(viewState.transcriptionNotice) || retainsPreviewWindow(viewState.shell, Boolean(viewState.preview.text)));
+  const retainedPreview = $derived(Boolean(presentation.warningText) || Boolean(viewState.transcriptionNotice) || Boolean(viewState.copyNotice) || retainsPreviewWindow(viewState.shell, Boolean(viewState.preview.text)));
   const isBusy = $derived(presentation.isBusy);
   const isLoading = $derived(presentation.isLoading);
   const hasVisibleError = $derived(presentation.hasVisibleError);
@@ -153,7 +153,7 @@
 
   function syncShell() {
     viewState.shell = reduceShell(viewState.shell, {
-      type: 'sync', hasText: Boolean(viewState.preview.text || viewState.transcriptionNotice), ready: overlayWindow.previewReady, reducedMotion
+      type: 'sync', hasText: Boolean(viewState.preview.text || viewState.transcriptionNotice || viewState.copyNotice), ready: overlayWindow.previewReady, reducedMotion
     });
   }
 
@@ -200,6 +200,8 @@
       await runtime.copyTranscript(transcript.id);
       viewState.copyStatus = 'Copied';
     } catch (error: unknown) {
+      // A failed copy ends a re-copy notice, as a runtime error does, so the button cannot read "Copied".
+      controller.hideCopyNotice();
       viewState.actionError = error instanceof Error ? error.message : errorLabels.clipboard_failed;
       viewState.terminalStateVisible = true;
       viewState.copyStatus = null;
@@ -248,6 +250,8 @@
     statusTone,
     warningText: expanded || overlayWindow.previewReady ? presentation.warningText : '',
     transcriptionNotice: expanded || overlayWindow.previewReady ? viewState.transcriptionNotice : '',
+    copyNotice: expanded || overlayWindow.previewReady ? viewState.copyNotice : '',
+    copyAnnouncement: expanded || overlayWindow.previewReady ? viewState.copyAnnouncement : '',
     warningAnnouncement: viewState.warningAnnouncement
   }}
   onCollapse={(event) => void overlayWindow.collapseFrom(event).then(syncShell)}

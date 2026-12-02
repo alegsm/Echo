@@ -418,12 +418,248 @@ test('dispose tolerates unregister failure and awaits capture cancellation', asy
   await expect(disposing).resolves.toBeUndefined();
 });
 
+// Keep: a double tap inside the re-copy window cancels the first tap's capture and re-copies.
+// The second press is timed from the first press edge; everything else keeps today's tap and hold.
+async function doubleTap(h, { secondPressAt, releaseAt = 100, source = 'Fn' }) {
+  const edge = (pressed) => ['Fn', 'Control+Windows'].includes(source)
+    ? h.fnListener({ state: pressed ? 'pressed' : 'released' })
+    : h.shortcutListener({ state: pressed ? 'Pressed' : 'Released' });
+  edge(true);
+  h.clock.advance(releaseAt);
+  edge(false);
+  h.clock.advance(secondPressAt - releaseAt);
+  edge(true);
+  for (let i = 0; i < 5; i += 1) await Promise.resolve();
+  return edge;
+}
+
+// The clock moves on every read, so a second reading for one press edge would push 500 ms past the limit.
+for (const [secondPressAt, recopies] of [[300, true], [500, true], [501, false]]) {
+  test(`armed double tap with the second press at ${secondPressAt} ms ${recopies ? 're-copies' : 'finishes hands-free'}`, async () => {
+    const h = createHarness({ recopyArmed: true, readStepMs: 0.1 });
+    const controller = createHotkeyController(h.options);
+    await controller.start();
+    await controller.configure('Fn');
+    const edge = await doubleTap(h, { secondPressAt });
+    if (recopies) {
+      expect(h.actions).toEqual(['press', 'cancel', 'recopy']);
+      expect(h.modes).toEqual([true, false]);
+      expect(controller.hasIntent()).toBe(false);
+    } else {
+      expect(h.actions).toEqual(['press']);
+      edge(false);
+      h.clock.advance(80);
+      expect(h.actions).toEqual(['press', 'release']);
+    }
+    await controller.dispose();
+  });
+}
+
+// Keep: the fallback toggle takes one clock reading per press, and its double-tap check and the press
+// transition both use it. With a clock that moves on every read, a second reading would push this
+// press past 500 ms and into finishing-held.
+test('Fallback: a second press at exactly 500 ms re-copies when the clock moves on every read', async () => {
+  const h = createHarness({ nativeAvailable: false, recopyArmed: true, readStepMs: 0.1 });
+  const controller = createHotkeyController(h.options);
+  await controller.start();
+  await controller.configure('Control+Windows', 'Fallback');
+  await doubleTap(h, { secondPressAt: 500, source: 'Fallback' });
+  expect(h.actions).toEqual(['press', 'cancel', 'recopy']);
+  expect(controller.isHandsFree()).toBe(false);
+  expect(controller.hasIntent()).toBe(false);
+  await controller.dispose();
+});
+
+// Keep: holding the second press does nothing. Its repeats are ignored until it is released,
+// that release starts nothing, and the next press starts a new recording.
+for (const source of ['Fn', 'Control+Windows', 'Global', 'Fallback']) {
+  test(`${source}: a held second press after a re-copy repeats nothing until released`, async () => {
+    const h = createHarness({ nativeAvailable: source === 'Fallback' ? false : undefined, recopyArmed: true });
+    const controller = createHotkeyController(h.options);
+    await controller.start();
+    await controller.configure(source === 'Fallback' ? 'Control+Windows' : source, 'Fallback');
+    const edge = await doubleTap(h, { secondPressAt: 300, source });
+    h.clock.advance(500);
+    edge(true);
+    for (let i = 0; i < 5; i += 1) await Promise.resolve();
+    expect(h.actions).toEqual(['press', 'cancel', 'recopy']);
+    expect(controller.hasIntent()).toBe(false);
+    expect(controller.isHandsFree()).toBe(false);
+    expect(h.modes).toEqual([true, false]);
+    edge(false);
+    h.clock.advance(1000);
+    expect(h.actions).toEqual(['press', 'cancel', 'recopy']);
+    edge(true);
+    expect(h.actions).toEqual(['press', 'cancel', 'recopy', 'press']);
+    await controller.dispose();
+  });
+}
+
+test('a repeat of the second press while the cancel is pending starts nothing', async () => {
+  const h = createHarness({ recopyArmed: true });
+  const cancellation = deferred();
+  h.options.onCancel = () => { h.actions.push('cancel'); return cancellation.promise; };
+  const controller = createHotkeyController(h.options);
+  await controller.start();
+  await controller.configure('Fn');
+  await doubleTap(h, { secondPressAt: 300 });
+  expect(h.actions).toEqual(['press', 'cancel']);
+  h.clock.advance(100);
+  h.fnListener({ state: 'pressed' });
+  cancellation.resolve();
+  await waitUntil(() => h.actions.includes('recopy'));
+  expect(h.actions).toEqual(['press', 'cancel', 'recopy']);
+  expect(controller.hasIntent()).toBe(false);
+  await controller.dispose();
+});
+
+// Keep: disposal while the gesture's cancel is pending ends the gesture, so the re-copy never runs.
+test('disposal while the re-copy cancel is pending skips the re-copy', async () => {
+  const h = createHarness({ recopyArmed: true });
+  const cancellation = deferred();
+  h.options.onCancel = () => { h.actions.push('cancel'); return cancellation.promise; };
+  const controller = createHotkeyController(h.options);
+  await controller.start();
+  await controller.configure('Fn');
+  await doubleTap(h, { secondPressAt: 300 });
+  expect(h.actions).toEqual(['press', 'cancel']);
+  await controller.dispose();
+  cancellation.resolve();
+  for (let i = 0; i < 10; i += 1) await Promise.resolve();
+  expect(h.actions).toEqual(['press', 'cancel']);
+});
+
+test('an unarmed double tap, a bounce and a long hold keep today\'s stop and send', async () => {
+  for (const sequence of ['unarmed', 'bounce', 'hold']) {
+    const h = createHarness({ recopyArmed: sequence !== 'unarmed' });
+    const controller = createHotkeyController(h.options);
+    await controller.start();
+    await controller.configure('Fn');
+    if (sequence === 'hold') {
+      h.fnListener({ state: 'pressed' });
+      h.clock.advance(400);
+    } else {
+      // A bounce re-press 40 ms after the release continues the first press.
+      await doubleTap(h, { secondPressAt: sequence === 'bounce' ? 140 : 300 });
+      expect(h.actions).toEqual(['press']);
+      h.clock.advance(400);
+    }
+    h.fnListener({ state: 'released' });
+    h.clock.advance(80);
+    for (let i = 0; i < 5; i += 1) await Promise.resolve();
+    expect(h.actions).toEqual(['press', 'release']);
+    await controller.dispose();
+  }
+});
+
+for (const source of ['Fn', 'Fallback']) {
+  // Keep: the first press binds the gesture once, and the re-copy receives that binding, not a later read.
+  test(`${source}: the first press binds the gesture, so disarming before the second press still re-copies it`, async () => {
+    const h = createHarness({ nativeAvailable: source === 'Fallback' ? false : undefined, recopyArmed: true });
+    const controller = createHotkeyController(h.options);
+    await controller.start();
+    await controller.configure(source === 'Fallback' ? 'Control+Windows' : source, 'Fallback');
+    const edge = (pressed) => source === 'Fn'
+      ? h.fnListener({ state: pressed ? 'pressed' : 'released' })
+      : h.shortcutListener({ state: pressed ? 'Pressed' : 'Released' });
+    edge(true);
+    h.recopyArmed = false;
+    h.clock.advance(100);
+    edge(false);
+    h.clock.advance(200);
+    edge(true);
+    await waitUntil(() => h.actions.includes('recopy'));
+    expect(h.actions).toEqual(['press', 'cancel', 'recopy']);
+    expect(h.bindings).toHaveLength(1);
+    expect(h.recopied).toEqual([h.bindings[0]]);
+    expect(h.recopied[0]).toBe(h.bindings[0]);
+    await controller.dispose();
+  });
+}
+
+// Keep: only a press from idle can begin the gesture. A press that finishes hands-free is not a first
+// tap, so a quick press after it starts a new recording.
+test('a press soon after a finishing press starts a recording instead of re-copying', async () => {
+  const h = createHarness({ recopyArmed: true });
+  const controller = createHotkeyController(h.options);
+  await controller.start();
+  await controller.configure('Fn');
+  const edge = await doubleTap(h, { secondPressAt: 600 });
+  h.clock.advance(50);
+  edge(false);
+  h.clock.advance(150);
+  edge(true);
+  for (let i = 0; i < 5; i += 1) await Promise.resolve();
+  expect(h.actions).toEqual(['press', 'release', 'press']);
+  await controller.dispose();
+});
+
+// Keep: when the first tap's recording fails to start, the controller is idle again and the second
+// press is a fresh first press, not a re-copy.
+test('a second press after a failed start begins a new recording', async () => {
+  const starting = deferred();
+  const h = createHarness({ recopyArmed: true, starting });
+  const controller = createHotkeyController(h.options);
+  await controller.start();
+  await controller.configure('Fn');
+  h.fnListener({ state: 'pressed' });
+  starting.resolve(false);
+  await waitUntil(() => h.actions.includes('cancel'));
+  h.clock.advance(100);
+  h.fnListener({ state: 'released' });
+  h.clock.advance(200);
+  h.fnListener({ state: 'pressed' });
+  for (let i = 0; i < 5; i += 1) await Promise.resolve();
+  expect(h.actions).toEqual(['press', 'cancel', 'press']);
+  expect(controller.hasIntent()).toBe(true);
+  await controller.dispose();
+});
+
+test('fallback toggle re-copies on two presses within 500 ms and stops as today when farther apart', async () => {
+  for (const [secondPressAt, expected] of [[300, ['press', 'cancel', 'recopy']], [600, ['press', 'release']]]) {
+    const h = createHarness({ nativeAvailable: false, recopyArmed: true });
+    const controller = createHotkeyController(h.options);
+    await controller.start();
+    expect(await controller.configure('Control+Windows', 'Fallback')).toBe('Fallback');
+    await doubleTap(h, { secondPressAt, releaseAt: 50, source: 'Fallback' });
+    expect(h.actions).toEqual(expected);
+    expect(controller.hasIntent()).toBe(false);
+    await controller.dispose();
+  }
+});
+
+// Keep: a failed cancel never re-copies and leaves the controller idle. A thrown error goes to
+// onError; `false` means the caller already reported it.
+test.each(['throws', 'returns false'])('a cancel that %s skips the re-copy and leaves the controller idle', async (failure) => {
+  const h = createHarness({ recopyArmed: true });
+  const errors = [];
+  h.options.onCancel = async () => {
+    h.actions.push('cancel');
+    if (failure === 'throws') throw new Error('cancel failed');
+    return false;
+  };
+  h.options.onError = (error) => errors.push(error.message);
+  const controller = createHotkeyController(h.options);
+  await controller.start();
+  await controller.configure('Fn');
+  await doubleTap(h, { secondPressAt: 300 });
+  await waitUntil(() => h.actions.includes('cancel'));
+  for (let i = 0; i < 5; i += 1) await Promise.resolve();
+  expect(h.actions).toEqual(['press', 'cancel']);
+  expect(errors).toEqual(failure === 'throws' ? ['cancel failed'] : []);
+  expect(controller.hasIntent()).toBe(false);
+  await controller.dispose();
+});
+
 function createHarness(config = {}) {
   const harness = {
     actions: [],
     actionTimes: [],
-    clock: createClock(config.timerSkewMs),
+    clock: createClock(config.timerSkewMs, config.readStepMs),
     modes: [],
+    recopyArmed: config.recopyArmed ?? false,
+    bindings: [],
+    recopied: [],
     fnEnabled: [],
     fnListener: undefined,
     shortcutListener: undefined,
@@ -456,6 +692,14 @@ function createHarness(config = {}) {
         if (harness.unregistration) await harness.unregistration.promise;
       }
     },
+    // Each armed press gets a fresh binding, so a test can tell which read a re-copy received.
+    bindRecopy: (pressedAt) => {
+      if (!harness.recopyArmed) return undefined;
+      const binding = { pressedAt };
+      harness.bindings.push(binding);
+      return binding;
+    },
+    onRecopy: (binding) => { harness.actions.push('recopy'); harness.recopied.push(binding); },
     onCancel: () => { harness.actions.push('cancel'); harness.actionTimes.push(harness.clock.now()); },
     onHandsFreeChanged: (active) => harness.modes.push(active),
     onPress: () => {
@@ -477,30 +721,34 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
-function createClock(timerSkewMs = 0) {
+// `readStepMs` moves the clock forward on every read after the first at one instant, as a real clock
+// does between two reads, so code that reads it twice for one edge sees two different times.
+function createClock(timerSkewMs = 0, readStepMs = 0) {
   let time = 0;
+  let reads = 0;
+  const setTime = (value) => { time = value; reads = 0; };
   const timers = new Set();
   const callbacks = [];
   return {
     callbacks,
-    now: () => time,
+    now: () => time + readStepMs * reads++,
     schedule(callback, delay) {
       const timer = { at: time + delay - timerSkewMs, callback };
       timers.add(timer);
       callbacks.push(callback);
       return () => timers.delete(timer);
     },
-    elapse(duration) { time += duration; },
+    elapse(duration) { setTime(time + duration); },
     advance(duration) {
       const target = time + duration;
       for (;;) {
         const next = [...timers].sort((a, b) => a.at - b.at)[0];
         if (!next || next.at > target) break;
-        time = next.at;
+        setTime(next.at);
         timers.delete(next);
         next.callback();
       }
-      time = target;
+      setTime(target);
     }
   };
 }

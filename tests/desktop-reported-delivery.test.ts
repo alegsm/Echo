@@ -91,3 +91,26 @@ test('marker-only failures skip delivery and reporting; disposal suppresses queu
   await pending;
   expect(delivered).toEqual(['hello']);
 });
+
+// Keep: the re-copy window opens once per settled native delivery, success or failure, never for a marker.
+test('onDelivered fires once per settled delivery and never for a provider-failed marker', async () => {
+  for (const [outcome, expected] of [['pasted', 1], ['copied', 1], ['rejected', 1], ['marker', 0]]) {
+    const delivered = [];
+    const queue = createReportedTranscriptDelivery({
+      client: { async reportDelivery() {} },
+      delivery: {
+        async deliver() {
+          if (outcome === 'rejected') throw Object.assign(new Error('paste failed'), { code: 'insertion_failed' });
+          return outcome;
+        }
+      },
+      onDelivered: (transcript) => delivered.push(transcript.id)
+    });
+    const job = task(true);
+    if (outcome === 'marker') {
+      job.transcript = { ...job.transcript, errorCode: 'provider_failed', insertionMode: 'failed' };
+    }
+    await queue.enqueue(Promise.resolve(job)).catch(() => undefined);
+    expect(delivered).toEqual(Array(expected).fill('transcript-a'));
+  }
+});

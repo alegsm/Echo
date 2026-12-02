@@ -225,6 +225,12 @@ fn apply_output_settings(
         changed,
     );
     apply(
+        &mut next.recopy_on_double_tap,
+        patch.recopy_on_double_tap,
+        SettingsField::RecopyOnDoubleTap,
+        changed,
+    );
+    apply(
         &mut next.debug_logging_enabled,
         patch.debug_logging_enabled,
         SettingsField::DebugLoggingEnabled,

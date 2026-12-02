@@ -3,6 +3,9 @@ import type { EchoErrorCode, EchoRuntimeEvent, EchoSnapshot } from '#lib/core/ty
 import { emptyShell, reduceShell } from './overlay-shell-phase';
 import { emptyPreview, PREVIEW_FADE_MS, reduceOverlayPreview } from './overlay-preview';
 
+const COPY_NOTICE_MS = 2_000;
+const COPY_NOTICE_TEXT = 'Copied latest message';
+
 export const errorLabels: Record<EchoErrorCode, string> = {
   shortcut_conflict: 'Shortcut unavailable',
   microphone_permission_denied: 'Microphone denied',
@@ -26,7 +29,9 @@ export function initialOverlayState() {
     recordingProgress: null as Extract<EchoRuntimeEvent, { type: 'recording_progress' }> | null,
     warningAnnouncement: '',
     captureIntentId: undefined as string | undefined,
-    transcriptionNotice: ''
+    transcriptionNotice: '',
+    copyNotice: '',
+    copyAnnouncement: ''
   };
 }
 export type OverlayState = ReturnType<typeof initialOverlayState>;
@@ -53,6 +58,7 @@ export function overlayPresentation(state: OverlayState) {
   const hasVisibleSuccess = terminalStateVisible && snapshot.state === 'done';
   const recordingTone = snapshot.state === 'recording' && handsFree ? 'handsFree' : 'active';
   const statusTone = hasVisibleError ? 'error'
+    : state.copyNotice ? 'copied'
     : hasVisibleSuccess ? 'success'
     : isLoading ? 'loading'
     : warningText ? 'warning'
@@ -86,10 +92,39 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
     state.transcriptionNotice = '';
     effects.refreshPreviewWindow();
   }
+  // The copy notice has its own field and timer: the cancelled first tap's idle snapshot,
+  // which clears transcription notices, must not clear it. While it shows, the expanded Copy
+  // button reads "Copied" from copyNotice itself. Hiding it also drops copyStatus, which a Copy
+  // click during the notice sets, so "Copied" never outlives the notice.
+  // copyAnnouncement feeds the polite live region. A re-copy while the notice shows is a new notice,
+  // but a screen reader may skip a region set to the text it already holds, so repeats alternate a
+  // trailing no-break space, which is not read aloud. copyNotice, and so the pill, keeps one text.
+  let copyNoticeTimer: ReturnType<typeof setTimeout> | undefined;
+  function showCopyNotice() {
+    state.copyNotice = COPY_NOTICE_TEXT;
+    state.copyAnnouncement = state.copyAnnouncement === COPY_NOTICE_TEXT ? `${COPY_NOTICE_TEXT}\u00a0` : COPY_NOTICE_TEXT;
+    clearTimeout(copyNoticeTimer);
+    copyNoticeTimer = setTimeout(hideCopyNotice, COPY_NOTICE_MS);
+    effects.refreshPreviewWindow();
+  }
+  function hideCopyNotice() {
+    clearTimeout(copyNoticeTimer);
+    copyNoticeTimer = undefined;
+    if (!state.copyNotice) return;
+    state.copyNotice = '';
+    state.copyAnnouncement = '';
+    state.copyStatus = null;
+    effects.refreshPreviewWindow();
+  }
   let previewFadeTimer: ReturnType<typeof setTimeout> | undefined;
   function handleRuntimeEvent(event: EchoRuntimeEvent) {
     if (disposed) return;
     const hadWarning = Boolean(overlayPresentation(state).warningText);
+    if (event.type === 'transcript_recopied') showCopyNotice();
+    if (event.type === 'error' || (event.type === 'state_changed' &&
+        (event.snapshot.state === 'recording' || event.snapshot.state === 'requesting_microphone'))) {
+      hideCopyNotice();
+    }
     if (event.type === 'partial_transcript_changed') {
       const projection = event.projection;
       if (projection.phase === 'active' && projection.ordinal === -1 &&
@@ -135,7 +170,8 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
       }
       state.recordingProgress = null;
       state.warningAnnouncement = '';
-      state.shell = reduceShell(state.shell, { type: 'released', reducedMotion: reducedMotion() });
+      // The cancelled tap's idle may arrive after the copy notice; the pill stays until the notice ends.
+      if (!state.copyNotice) state.shell = reduceShell(state.shell, { type: 'released', reducedMotion: reducedMotion() });
     }
     const nextPreview = reduceOverlayPreview(state.preview, event);
     if (nextPreview !== state.preview) {
@@ -196,11 +232,15 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
 
   return {
     handleRuntimeEvent,
+    hideCopyNotice,
     motionChanged() {
       if (disposed || !reducedMotion()) return;
       clearTimeout(previewFadeTimer);
       finishPreviewFade?.();
     },
-    dispose() { disposed = true; finishPreviewFade = undefined; clearTimeout(previewFadeTimer); clearTimeout(noticeTimer); }
+    dispose() {
+      disposed = true; finishPreviewFade = undefined;
+      clearTimeout(previewFadeTimer); clearTimeout(noticeTimer); clearTimeout(copyNoticeTimer);
+    }
   };
 }

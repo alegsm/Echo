@@ -1,5 +1,5 @@
 /** Palette, animation speed and ParticleHalo pose for each overlay tone. */
-export type StatusTone = 'idle' | 'active' | 'handsFree' | 'warning' | 'loading' | 'success' | 'error';
+export type StatusTone = 'idle' | 'active' | 'handsFree' | 'warning' | 'loading' | 'success' | 'error' | 'copied';
 
 /** ParticleHalo pose values. Mirrors the upstream `Pose` union. */
 export type TonePose = 'rest' | 'halo' | 'ring';
@@ -15,6 +15,7 @@ export const TONE_COLOR: Record<StatusTone, string> = {
   loading: '#c9b8ff',
   success: '#47f08a',
   error: '#ff5a2d',
+  copied: '#b26bff',
 };
 
 /** Halo `animationSpeed` per tone — matches `orbMotionSpeed` in OverlayApp. */
@@ -26,6 +27,7 @@ export const TONE_SPEED: Record<StatusTone, number> = {
   loading: 3,
   success: 1,
   error: 1,
+  copied: 1,
 };
 
 const TONE_POSE: Record<StatusTone, { pose: TonePose; haloMode?: ToneHaloMode }> = {
@@ -36,6 +38,7 @@ const TONE_POSE: Record<StatusTone, { pose: TonePose; haloMode?: ToneHaloMode }>
   loading: { pose: 'ring' },
   success: { pose: 'halo', haloMode: 'live' },
   error: { pose: 'halo', haloMode: 'live' },
+  copied: { pose: 'halo', haloMode: 'live' },
 };
 
 export function resolveTonePose(tone: StatusTone): {

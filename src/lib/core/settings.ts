@@ -46,6 +46,7 @@ export type EchoSettings = {
   customPrompt?: string;
   pasteAfterTranscription: boolean;
   restoreClipboard: boolean;
+  recopyOnDoubleTap: boolean;
   debugLoggingEnabled: boolean;
   runInBackground: boolean;
   launchAtLogin: boolean;
@@ -71,6 +72,7 @@ export const defaultSettings: EchoSettings = {
   providerKeySaved: Object.fromEntries(providerOptions.map((provider) => [provider.id, false])),
   pasteAfterTranscription: true,
   restoreClipboard: true,
+  recopyOnDoubleTap: true,
   debugLoggingEnabled: false,
   runInBackground: false,
   launchAtLogin: false,

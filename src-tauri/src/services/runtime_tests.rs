@@ -457,6 +457,194 @@ fn cancelled_or_short_capture_after_a_finished_job_reports_capture_failed() {
     }
 }
 
+fn runtime_after_delivered_job() -> EchoRuntime {
+    runtime_after_job_with_warning(None)
+}
+
+/// A finished job whose outcome is `done`, or `error` with a warning such as an unsaved transcript.
+fn runtime_after_job_with_warning(warning: Option<EchoErrorCode>) -> EchoRuntime {
+    let runtime = EchoRuntime::default();
+    runtime.job_started_for_capture(1, "older").unwrap();
+    let delivered = match warning {
+        Some(warning) => {
+            runtime.job_completed_with_warning(1, transcript("older"), Some(1), warning)
+        }
+        None => runtime.job_completed(1, transcript("older"), Some(1)),
+    };
+    let expected = if warning.is_some() {
+        EchoState::Error
+    } else {
+        EchoState::Done
+    };
+    assert_eq!(delivered.unwrap().snapshot.state, expected);
+    runtime
+}
+
+// The delivery that opened the re-copy window settled `done`, or `error` with an unsaved transcript.
+const DELIVERED_OUTCOMES: [Option<EchoErrorCode>; 2] =
+    [None, Some(EchoErrorCode::HistoryWriteFailed)];
+
+fn cancel_event(phase_before: CapturePhase, outcome: &'static str) -> [CaptureEvent; 2] {
+    let mut terminal = capture_event(CapturePhase::Idle, Some(CaptureErrorCode::CaptureCancelled));
+    terminal.outcome = outcome;
+    [capture_event(phase_before, None), terminal]
+}
+
+// Keep: the re-copy double tap cancels its first tap's recording without error or success
+// feedback: the snapshot settles idle, not back to the delivery's `done` or warning `error`,
+// the transcript stays, and the update gate still sees the capture end.
+#[test]
+fn recopy_cancel_of_a_recording_settles_idle_without_an_error() {
+    for warning in DELIVERED_OUTCOMES {
+        let runtime = runtime_after_job_with_warning(warning);
+        runtime.mark_recopy_cancel("intent-1").unwrap();
+        for event in cancel_event(CapturePhase::Recording, "user_cancelled") {
+            runtime.apply_capture_event(&event).unwrap();
+        }
+        let after = runtime.desktop_snapshot().unwrap().snapshot;
+        assert_eq!(after.state, EchoState::Idle, "{warning:?}");
+        assert_eq!(after.last_error, None, "{warning:?}");
+        assert_eq!(after.last_transcript.unwrap().id, "older");
+        assert!(matches!(
+            runtime.activity().unwrap(),
+            super::Activity::Quiet(Some(_))
+        ));
+    }
+}
+
+// Keep: a cancel that lands while capture is still starting carries its own outcome, and the
+// late-stream event carries no intent id, so the mark is matched by the capture's intent.
+#[test]
+fn recopy_cancel_while_capture_starts_settles_idle_without_an_error() {
+    for warning in DELIVERED_OUTCOMES {
+        for outcome in ["cancelled_during_start", "cancelled_before_callback"] {
+            for terminal_has_intent in [true, false] {
+                let case = format!("{warning:?} {outcome} {terminal_has_intent}");
+                let runtime = runtime_after_job_with_warning(warning);
+                runtime.mark_recopy_cancel("intent-1").unwrap();
+                let [opening, mut terminal] = cancel_event(CapturePhase::Opening, outcome);
+                if !terminal_has_intent {
+                    terminal.intent_id = None;
+                    terminal.session_id = None;
+                }
+                runtime.apply_capture_event(&opening).unwrap();
+                let after = runtime.apply_capture_event(&terminal).unwrap().snapshot;
+                assert_eq!(after.state, EchoState::Idle, "{case}");
+                assert_eq!(after.last_error, None, "{case}");
+                assert_eq!(after.last_transcript.unwrap().id, "older", "{case}");
+            }
+        }
+    }
+}
+
+// Keep: the mark only excuses the cancel; device, permission, stream and too-short failures of
+// the same capture are reported as before.
+#[test]
+fn recopy_mark_does_not_hide_other_capture_failures() {
+    for (error, expected) in [
+        (
+            CaptureErrorCode::DeviceUnavailable,
+            EchoErrorCode::MicrophoneUnavailable,
+        ),
+        (
+            CaptureErrorCode::MicrophonePermissionDenied,
+            EchoErrorCode::MicrophonePermissionDenied,
+        ),
+        (
+            CaptureErrorCode::StreamBackendError,
+            EchoErrorCode::CaptureFailed,
+        ),
+        (
+            CaptureErrorCode::RecordingTooShort,
+            EchoErrorCode::CaptureFailed,
+        ),
+    ] {
+        let runtime = runtime_after_delivered_job();
+        runtime.mark_recopy_cancel("intent-1").unwrap();
+        runtime
+            .apply_capture_event(&capture_event(CapturePhase::Recording, None))
+            .unwrap();
+        let after = runtime
+            .apply_capture_event(&capture_event(CapturePhase::Idle, Some(error)))
+            .unwrap()
+            .snapshot;
+        assert_eq!(after.state, EchoState::Error, "{error:?}");
+        assert_eq!(after.last_error, Some(expected), "{error:?}");
+    }
+}
+
+// Keep: a mark for another intent, a replaced mark, and a mark already spent at idle leave
+// every other cancel reporting capture_failed as before.
+#[test]
+fn recopy_mark_applies_only_to_its_own_capture_once() {
+    let cancel_reports_error = |runtime: &EchoRuntime| {
+        for event in cancel_event(CapturePhase::Recording, "user_cancelled") {
+            runtime.apply_capture_event(&event).unwrap();
+        }
+        runtime.desktop_snapshot().unwrap().snapshot.last_error
+            == Some(EchoErrorCode::CaptureFailed)
+    };
+
+    let other_intent = runtime_after_delivered_job();
+    other_intent.mark_recopy_cancel("intent-other").unwrap();
+    assert!(cancel_reports_error(&other_intent));
+
+    let replaced = runtime_after_delivered_job();
+    replaced.mark_recopy_cancel("intent-1").unwrap();
+    replaced.mark_recopy_cancel("intent-2").unwrap();
+    assert!(cancel_reports_error(&replaced));
+
+    let spent = runtime_after_delivered_job();
+    spent.mark_recopy_cancel("intent-1").unwrap();
+    assert!(!cancel_reports_error(&spent));
+    assert!(cancel_reports_error(&spent));
+
+    let withdrawn = runtime_after_delivered_job();
+    withdrawn.mark_recopy_cancel("intent-1").unwrap();
+    withdrawn.clear_recopy_cancel("intent-1").unwrap();
+    assert!(cancel_reports_error(&withdrawn));
+}
+
+// Keep: a re-copy while an older dictation still transcribes leaves that job's outcome intact,
+// whether the job finishes after the cancel or while the cancelled tap was still recording. The
+// second case separates this rule from the idle settle above: the job's `done` must survive.
+#[test]
+fn recopy_cancel_keeps_a_running_older_jobs_outcome() {
+    for job_finishes_during_the_tap in [false, true] {
+        let runtime = EchoRuntime::default();
+        runtime.job_started_for_capture(1, "older").unwrap();
+        runtime.mark_recopy_cancel("intent-1").unwrap();
+        let [recording, cancelled] = cancel_event(CapturePhase::Recording, "user_cancelled");
+        runtime.apply_capture_event(&recording).unwrap();
+        if job_finishes_during_the_tap {
+            runtime
+                .job_completed(1, transcript("older"), Some(1))
+                .unwrap();
+        }
+        let envelope = runtime.apply_capture_event(&cancelled).unwrap();
+        assert_eq!(envelope.snapshot.last_error, None);
+        let expected = if job_finishes_during_the_tap {
+            EchoState::Done
+        } else {
+            EchoState::Transcribing
+        };
+        assert_eq!(envelope.snapshot.state, expected);
+        if !job_finishes_during_the_tap {
+            runtime
+                .job_completed(1, transcript("older"), Some(1))
+                .unwrap();
+        }
+        let after = runtime.desktop_snapshot().unwrap().snapshot;
+        assert_eq!(
+            after.state,
+            EchoState::Done,
+            "{job_finishes_during_the_tap}"
+        );
+        assert_eq!(after.last_error, None);
+        assert_eq!(after.last_transcript.unwrap().id, "older");
+    }
+}
+
 // Keep: a dashboard opened after failure or recovery reads the latest sequenced health.
 #[test]
 fn hook_health_snapshot_retains_lifecycle_changes_for_late_readers() {

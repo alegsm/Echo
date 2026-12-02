@@ -330,6 +330,18 @@ Run these on a packaged build on each OS, started from `/Applications` or a simi
 8. Windows: uninstall Echo with the NSIS installer while **Start Echo at login** is on. Startup apps no longer lists Echo and the `Echo` value is gone from `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`. Record the installer type, because an MSI uninstall is not covered by this check.
 9. Turn both settings off. The icon disappears at once, the OS no longer lists Echo, and on macOS `Echo.plist` is gone. On Windows the `Echo` values under `Run` and `Explorer\StartupApproved\Run` are gone.
 
+### Double tap to copy again
+
+Run these with the shortcut on each OS (Fn on macOS) and **Restore clipboard after paste** on. Record what you saw for each step.
+
+1. Copy the word `before`, dictate a sentence into a text field, then double-tap the shortcut within 10 seconds. The pill shows "Copied latest message" with a violet running light for about 2 seconds. Pasting gives the sentence, not `before`.
+2. History shows one new entry, not two. No `[Transcription gap]` or empty entry appears. With the dashboard open, no "Action failed" alert appears for the cancelled tap.
+3. Wait 11 seconds after a dictation and double-tap: a short recording is sent as before (or "No speech detected").
+4. Inside the 10 seconds, hold the shortcut and dictate: the first word is not clipped.
+5. Inside the 10 seconds, tap once, keep talking for 3 seconds, then tap: the hands-free dictation is delivered.
+6. Turn **Double tap to copy again** off in Settings > Paste, dictate and double-tap: no notice, and the gesture leaves the clipboard unchanged.
+7. Expand the overlay, dictate and double-tap: the Copy button reads "Copied".
+
 ### Updates
 
 Run these with [update-staging.ts](../scripts/update-staging.ts) on macOS and Windows, quitting any other Echo first. The script does not build Linux packages; Linux update checks are item 10 under [Linux](#linux). Echo writes `update_check`, `update_install` and, on Windows and Linux, `update_open` lines to its log (see [locations](../README.md#locations)).

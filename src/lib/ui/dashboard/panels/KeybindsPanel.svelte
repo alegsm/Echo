@@ -11,9 +11,10 @@
     ctx.snapshot().nativeModifierAvailable === false);
   const isLinux = $derived(desktopPlatform(ctx.permissions()) === 'linux');
   const fallbackShortcut = $derived(ctx.settings().fallbackShortcut?.replace(/CommandOrControl|Control/g, 'Ctrl').replace(/Super/g, isLinux ? 'Super' : 'Windows'));
+  const recopyHelp = $derived(ctx.settings().recopyOnDoubleTap ? ' Double-tap within 10 seconds of a dictation to copy it again.' : '');
   let currentShortcut = $derived(shortcutLabel(ctx.settings().pushToTalkShortcut, desktopPlatform(ctx.permissions())));
   const { startHotkeyCapture, cancelHotkeyCapture, cancelHotkeyCaptureOutside, captureHotkey,
-    savePasteAfterTranscription, saveRestoreClipboard } = createKeybindsController(ctx, viewState, {
+    savePasteAfterTranscription, saveRestoreClipboard, saveRecopyOnDoubleTap } = createKeybindsController(ctx, viewState, {
     contains: (target) => target instanceof Node && !!shortcutCard?.contains(target),
     isEditable: (target) => target instanceof Element && !!target.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"])'),
     isChangeButton: (target) => target instanceof Element && !!target.closest('.change-shortcut')
@@ -34,9 +35,9 @@
     </div>
     <div class="shortcut-help">
       {#if degraded}
-        <p role="status">Native shortcut unavailable. {#if isLinux}On Wayland, add your user to the input group and sign in again. {/if}{#if ctx.settings().fallbackShortcut}Fallback: {fallbackShortcut}. Press once to record, then press again to transcribe.{:else}Choose another shortcut to record.{/if}</p>
+        <p role="status">Native shortcut unavailable. {#if isLinux}On Wayland, add your user to the input group and sign in again. {/if}{#if ctx.settings().fallbackShortcut}Fallback: {fallbackShortcut}. Press once to record, then press again to transcribe.{:else}Choose another shortcut to record.{/if}{recopyHelp}</p>
       {:else}
-        <p>Hold this key to record and release to transcribe. Tap once to record hands-free, then tap again to transcribe.</p>
+        <p>Hold this key to record and release to transcribe. Tap once to record hands-free, then tap again to transcribe.{recopyHelp}</p>
       {/if}
     </div>
   </DashboardCard>
@@ -52,6 +53,10 @@
     <div class="paste-row">
       <div><span>Restore clipboard after paste</span><p>Puts back what you had copied.</p></div>
       <button type="button" class="echo-switch" role="switch" aria-checked={ctx.settings().restoreClipboard} aria-label="Restore clipboard after paste" disabled={viewState.savingSettings} onclick={() => void saveRestoreClipboard(!ctx.settings().restoreClipboard)}></button>
+    </div>
+    <div class="paste-row">
+      <div><span>Double tap to copy again</span><p>Within 10 seconds of a dictation, double-tap the shortcut to copy it again.</p></div>
+      <button type="button" class="echo-switch" role="switch" aria-checked={ctx.settings().recopyOnDoubleTap} aria-label="Double tap to copy again" disabled={viewState.savingSettings} onclick={() => void saveRecopyOnDoubleTap(!ctx.settings().recopyOnDoubleTap)}></button>
     </div>
   </DashboardCard>
 </section>
