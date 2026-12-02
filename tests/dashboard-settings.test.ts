@@ -58,7 +58,14 @@ test('Settings composes the available sections in order without section navigati
   expect(headings).toEqual(['Shortcut', 'Paste', 'Provider', 'Transcription', 'Permissions', 'Background', 'Debug log']);
   expect(html).not.toContain('Settings sections');
   for (const control of ['Keychain', 'Check key', 'Desktop permissions', 'Detailed logging']) expect(html).toContain(control);
-  expect(html).toMatch(/class="[^"]*dashboard-brand[^\"]*" aria-hidden="true"[^>]*>[\s\S]*class="[^"]*brand-wordmark[^\"]*"[^>]*>Echo<\/span>/);
+});
+
+test('the sidebar brand shows the Echo mark alone, without the word Echo', () => {
+  const html = render();
+  const brand = html.match(/<span[^>]*class="[^"]*dashboard-brand[^"]*"[^>]*>([\s\S]*?)<\/span>/)?.[1];
+  expect(brand).toContain('<svg');
+  expect(brand?.replace(/<[^>]*>/g, '')).not.toContain('Echo');
+  expect(html).not.toContain('brand-wordmark');
 });
 
 test('Shortcut shows the current key and Change; Paste exposes both named switches and shows both saved values', () => {

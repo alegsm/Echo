@@ -5,6 +5,7 @@ import type { TranscriptRecord } from '../src/lib/core/transcript';
 import { createDesktopRuntime } from '../src/lib/runtime/desktop/desktop-runtime';
 import type { FnEvent, HotkeyClock } from '../src/lib/runtime/desktop/hotkey-controller';
 import type { NativeCaptureBoundary } from '../src/lib/runtime/desktop/native-capture-client';
+import { createOverlayController, initialOverlayState, overlayPresentation } from '../src/lib/ui/overlay/overlay-controller';
 
 // Keep: real runtime composition from the injected native boundary through delivery and disposal.
 test.each([false, true])('desktop wiring smoke (overlay owner: %s)', async (hotkeyOwner) => {
@@ -115,6 +116,8 @@ test.each([false, true])('desktop wiring smoke (overlay owner: %s)', async (hotk
 type RecopyOptions = {
   recopyOnDoubleTap?: boolean; copyFails?: boolean; cancelFails?: boolean; hotkeyOwner?: boolean;
   deliverFails?: 'insertion_failed' | 'clipboard_failed'; unsaved?: boolean;
+  /** Native order: `cancel_audio_capture` returns while the snapshot still reads `recording`; `nativeCancelSettles()` publishes idle. */
+  cancelReturnsBeforeIdle?: boolean;
   /** Moves the hotkey clock forward on every read after the first at one instant, so a second read shows. */
   readStepMs?: number;
 };
@@ -184,7 +187,7 @@ async function recopyHarness(options: RecopyOptions = {}) {
           for (let i = 0; i < 10; i++) await Promise.resolve();
           if (holdCancels) await new Promise<void>((resolve) => heldCancels.push(resolve));
           if (options.cancelFails) throw new Error('native cancel refused');
-          publish({ state: 'idle' });
+          if (!options.cancelReturnsBeforeIdle) publish({ state: 'idle' });
           break;
         case 'copy_transcript':
           if (holdCopies) await new Promise<void>((resolve) => heldCopies.push(resolve));
@@ -279,6 +282,9 @@ async function recopyHarness(options: RecopyOptions = {}) {
       await settle();
     },
     fnListening: () => fnListener !== undefined,
+    nativeState: () => snapshot.state,
+    /** The capture actor finishes a cancel that returned before idle and publishes the idle snapshot. */
+    async nativeCancelSettles() { publish({ state: 'idle' }); await settle(); },
     async dictate(holdMs = 400) { await edge('pressed'); await advance(holdMs); await edge('released'); await advance(80); },
     async doubleTap() { await edge('pressed'); await advance(100); await edge('released'); await advance(200); await edge('pressed'); },
     async dispose() { await runtime.dispose(); }
@@ -307,6 +313,7 @@ test('a double tap inside the window cancels the first tap and copies the delive
     expect(h.events.filter((event) => event.type === 'transcript_recopied')).toHaveLength(1);
     expect(h.events.filter((event) => event.type === 'error')).toEqual([]);
     // The first tap shows its recording state, then the cancel's idle snapshot precedes the notice.
+    // This simulated cancel publishes idle before it returns; the next test covers the native order.
     const order = ['event:state_changed:recording', 'cancel_audio_capture', 'event:state_changed:idle', 'copy_transcript',
       'event:transcript_recopied']
       .map((entry) => h.log.lastIndexOf(entry));
@@ -317,6 +324,62 @@ test('a double tap inside the window cancels the first tap and copies the delive
     await h.doubleTap();
     expect(h.count('copy_transcript')).toBe(2);
   } finally { await h.dispose(); }
+});
+
+// Keep: native `cancel_audio_capture` only queues the cancel and returns; the capture actor publishes
+// idle later. The notice is then emitted while native still reads `recording`, and the overlay keeps
+// it through the late idle snapshot for its full 2 000 ms.
+test('in the native cancel order the overlay keeps the copy notice through the later idle snapshot', async () => {
+  const h = await recopyHarness({ cancelReturnsBeforeIdle: true });
+  // The overlay's notice timer uses the global timer API; a manual overlay clock replaces it here.
+  // The runtime's own timers run on the harness's hotkey clock and are not affected.
+  let overlayNow = 0;
+  const overlayTimers = new Set<{ due: number; run: () => void }>();
+  const globalSetTimeout = globalThis.setTimeout, globalClearTimeout = globalThis.clearTimeout;
+  (globalThis as any).setTimeout = (run: () => void, delay = 0) => {
+    const timer = { due: overlayNow + delay, run };
+    overlayTimers.add(timer);
+    return timer;
+  };
+  (globalThis as any).clearTimeout = (timer: { due: number; run: () => void }) => overlayTimers.delete(timer);
+  const advanceOverlay = (to: number) => {
+    overlayNow = to;
+    for (const timer of [...overlayTimers]) if (timer.due <= overlayNow) { overlayTimers.delete(timer); timer.run(); }
+  };
+  const overlay = initialOverlayState();
+  const controller = createOverlayController(overlay, {
+    reducedMotion: true, refreshPreviewWindow() {}, clearTerminalStateTimer() {},
+    showTerminalStateTemporarily() { overlay.terminalStateVisible = true; }
+  });
+  const nativeStateAtNotice: string[] = [];
+  const unsubscribe = h.runtime.subscribe((event) => {
+    if (event.type === 'transcript_recopied') nativeStateAtNotice.push(h.nativeState());
+    controller.handleRuntimeEvent(event);
+  });
+  try {
+    await h.dictate();
+    await h.advance(5_000);
+    await h.doubleTap();
+    expect(h.calls.filter(([name]) => name === 'copy_transcript'))
+      .toEqual([['copy_transcript', { request: { text: 'Dictation 1' } }]]);
+    expect(nativeStateAtNotice).toEqual(['recording']);
+    expect(h.log.slice(h.log.lastIndexOf('cancel_audio_capture'))).not.toContain('event:state_changed:idle');
+    expect([overlay.copyNotice, overlayPresentation(overlay).statusTone]).toEqual(['Copied latest message', 'copied']);
+    advanceOverlay(500);
+    await h.nativeCancelSettles();
+    expect(h.log.at(-1)).toBe('event:state_changed:idle');
+    expect([overlay.copyNotice, overlayPresentation(overlay).statusTone]).toEqual(['Copied latest message', 'copied']);
+    advanceOverlay(1_999);
+    expect(overlay.copyNotice).toBe('Copied latest message');
+    advanceOverlay(2_000);
+    expect(overlay.copyNotice).toBe('');
+    expect(h.events.filter((event) => event.type === 'error')).toEqual([]);
+  } finally {
+    unsubscribe();
+    controller.dispose();
+    globalThis.setTimeout = globalSetTimeout; globalThis.clearTimeout = globalClearTimeout;
+    await h.dispose();
+  }
 });
 
 // Keep: the window is measured from the delivery; an earlier re-copy inside it does not extend it.

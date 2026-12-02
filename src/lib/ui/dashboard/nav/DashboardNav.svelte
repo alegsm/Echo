@@ -39,7 +39,7 @@
 </script>
 
 <header class="dashboard-nav">
-  <span {@attach observeMark} class="dashboard-brand" aria-hidden="true"><EchoMark motionAllowed={motionAllowed && markVisible} shinePeriodMs={MARK_SHINE_PERIOD_MS} observeFrame={observeMarkFrame} /><span class="brand-wordmark">Echo</span></span>
+  <span {@attach observeMark} class="dashboard-brand" aria-hidden="true"><EchoMark motionAllowed={motionAllowed && markVisible} shinePeriodMs={MARK_SHINE_PERIOD_MS} observeFrame={observeMarkFrame} /></span>
   <nav class="dashboard-destinations" aria-label="Echo">
     {#each pages as tab, i}
       <button {@attach dashboardGlow} type="button" class:echo-lit={page === tab} aria-label={labels[i]} title={labels[i]} aria-current={page === tab ? 'page' : undefined} onclick={() => onselect(tab)}>
@@ -96,8 +96,7 @@
     overflow-y: auto;
     scrollbar-width: none;
   }
-  .dashboard-brand { display: flex; align-items: center; justify-content: center; gap: 10px; flex: none; }
-  .brand-wordmark { font: 500 13px/1.3 var(--font); color: var(--echo-fg); }
+  .dashboard-brand { display: flex; align-items: center; justify-content: center; flex: none; }
   .dashboard-destinations { display: flex; flex-direction: column; gap: 10px; padding: 4px; }
   button { border: 0; cursor: pointer; color: var(--echo-fg-3); font: 500 13px/1.3 var(--font); }
   .dashboard-destinations button {
@@ -148,7 +147,7 @@
     .dashboard-nav { margin-left: 8px; padding: 16px 4px; gap: 20px; }
     .dashboard-destinations { padding: 4px; }
     .dashboard-destinations button { justify-content: center; padding: 10px 0; }
-    .nav-label, .brand-wordmark { display: none; }
+    .nav-label { display: none; }
     .status-copy { display: none; }
     .dashboard-status { min-height: 44px; padding: 12px 0; }
     .dashboard-version { margin-top: -12px; }
