@@ -1,6 +1,6 @@
 [package]
 name = "echo"
-version = "0.5.1"
+version = "0.5.2"
 description = "Lightweight desktop-first dictation app."
 authors = ["Alejandro Sanchez"]
 license = "MIT"
