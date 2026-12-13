@@ -18,20 +18,24 @@ struct FnHotkeyEvent {
 pub fn setup_application(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let audio_capture = initialize_runtime(app)?;
     updater::manage(app.handle());
-    create_windows(app)?;
+    let launched_at_login =
+        std::env::args().any(|argument| argument == background_mode::LAUNCHED_AT_LOGIN_ARG);
+    let dashboard_visible =
+        background_mode::dashboard_visible_at_start(launched_at_login, &app.state::<EchoRuntime>());
+    create_startup_windows(app, dashboard_visible)?;
     configure_overlay(app, &audio_capture);
-    configure_dashboard(app, &audio_capture);
     #[cfg(target_os = "windows")]
-    for label in ["dashboard", "overlay"] {
-        if let Some(window) = app.get_webview_window(label) {
-            use_executable_icons(&window);
-        }
+    if let Some(overlay) = app.get_webview_window("overlay") {
+        use_executable_icons(&overlay);
+    }
+    if let Some(dashboard) = app.get_webview_window(background_mode::DASHBOARD_LABEL) {
+        configure_dashboard(app.handle(), &dashboard);
     }
     start_modifier_monitor(app);
     if let Err(error) = diagnostics::harden_log_directory_permissions(app.handle()) {
         log::warn!("Could not harden diagnostic log permissions: {error}");
     }
-    show_tray_and_dashboard(app);
+    show_tray_and_dashboard(app, dashboard_visible);
     updater::start(app.handle());
     Ok(())
 }
@@ -40,25 +44,50 @@ pub fn setup_application(app: &mut tauri::App) -> Result<(), Box<dyn std::error:
 // state its commands read is managed. A command that reads unmanaged state panics, and
 // on Windows WebView2 delivers a loaded window's calls while the next window is still
 // being built, inside a callback a panic cannot unwind through: Echo aborts.
-fn create_windows<R: tauri::Runtime>(app: &tauri::App<R>) -> tauri::Result<()> {
+// On a hidden login launch, only the overlay is created at startup; the dashboard is
+// built on first open.
+fn create_startup_windows<R: tauri::Runtime>(
+    app: &tauri::App<R>,
+    create_dashboard: bool,
+) -> tauri::Result<()> {
     for window in app.config().app.windows.iter().filter(|w| !w.create) {
+        if !create_dashboard && window.label == background_mode::DASHBOARD_LABEL {
+            continue;
+        }
         tauri::WebviewWindowBuilder::from_config(app.handle(), window)?.build()?;
     }
+    if !create_dashboard {
+        background_mode::defer_dashboard(app.handle());
+    }
     Ok(())
+}
+
+pub(crate) fn build_and_configure_dashboard<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+) -> tauri::Result<tauri::WebviewWindow<R>> {
+    let config = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|window| window.label == background_mode::DASHBOARD_LABEL)
+        .cloned()
+        .ok_or(tauri::Error::WindowNotFound)?;
+    let dashboard = tauri::WebviewWindowBuilder::from_config(app, &config)?.build()?;
+    configure_dashboard(app, &dashboard);
+    Ok(dashboard)
 }
 
 // tauri.conf.json keeps the dashboard hidden when it is built, so a login launch never
 // flashes it.
 // The tray is applied first because a hidden start leaves the Dock only with a tray.
-fn show_tray_and_dashboard(app: &tauri::App) {
+fn show_tray_and_dashboard(app: &tauri::App, dashboard_visible: bool) {
     let runtime = app.state::<EchoRuntime>();
     background_mode::apply_run_in_background(
         app.handle(),
         runtime.run_in_background().unwrap_or(false),
     );
-    let launched_at_login =
-        std::env::args().any(|argument| argument == background_mode::LAUNCHED_AT_LOGIN_ARG);
-    if background_mode::dashboard_visible_at_start(launched_at_login, &runtime) {
+    if dashboard_visible {
         background_mode::show_dashboard(app.handle());
     } else {
         background_mode::apply_dock_visibility(
@@ -170,13 +199,8 @@ fn configure_overlay(app: &tauri::App, audio_capture: &DesktopAudioCapture) {
     });
 }
 
-fn configure_dashboard(app: &tauri::App, audio_capture: &DesktopAudioCapture) {
-    let Some(dashboard) = app.get_webview_window("dashboard") else {
-        return;
-    };
-    let app_handle = app.handle().clone();
-    let capture = audio_capture.clone();
-    let jobs = app.state::<TranscriptionJobs>().inner().clone();
+fn configure_dashboard<R: tauri::Runtime>(app: &AppHandle<R>, dashboard: &tauri::WebviewWindow<R>) {
+    let app_handle = app.clone();
     let runtime = app.state::<EchoRuntime>().inner().clone();
     let window = dashboard.clone();
     dashboard.on_window_event(move |event| {
@@ -199,18 +223,25 @@ fn configure_dashboard(app: &tauri::App, audio_capture: &DesktopAudioCapture) {
             );
             return;
         }
-        let _ = capture.cleanup_owner(TrustedCaptureOwner::from_window_label("dashboard"));
-        let _ = jobs.cancel_owner("dashboard");
+        if let Some(capture) = app_handle.try_state::<DesktopAudioCapture>() {
+            let _ = capture.cleanup_owner(TrustedCaptureOwner::from_window_label("dashboard"));
+        }
+        if let Some(jobs) = app_handle.try_state::<TranscriptionJobs>() {
+            let _ = jobs.cancel_owner("dashboard");
+        }
         app_handle.exit(0);
     });
     #[cfg(target_os = "windows")]
-    let _ = dashboard.set_decorations(false);
+    {
+        let _ = dashboard.set_decorations(false);
+        use_executable_icons(dashboard);
+    }
 }
 
 // Tauri sets only a stretched small icon. The overlay skips the taskbar but still
 // appears in Alt-Tab, so both windows use the executable's sized icon frames.
 #[cfg(target_os = "windows")]
-fn use_executable_icons(window: &tauri::WebviewWindow) {
+fn use_executable_icons<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) {
     let Ok(handle) = window.hwnd() else {
         log::warn!("Window handle unavailable; keeping the default window icons");
         return;

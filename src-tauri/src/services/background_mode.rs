@@ -4,11 +4,14 @@
 //! found: Update Echo on builds that install, Download Echo Update on builds that only
 //! open the download page.
 
+use std::sync::{Mutex, MutexGuard};
+
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Manager, Runtime, WebviewWindow};
 
+use crate::app_setup;
 use crate::services::runtime::EchoRuntime;
 use crate::services::updater::{self, TrayOffer, UpdateStatus};
 
@@ -19,7 +22,85 @@ const TRAY_ID: &str = "echo-background";
 const OPEN_MENU_ID: &str = "tray-open";
 const UPDATE_MENU_ID: &str = "tray-update";
 const QUIT_MENU_ID: &str = "tray-quit";
-const DASHBOARD_LABEL: &str = "dashboard";
+pub(crate) const DASHBOARD_LABEL: &str = "dashboard";
+#[cfg(target_os = "windows")]
+const OVERLAY_LABEL: &str = "overlay";
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum DeferredDashboardPhase {
+    #[default]
+    NotDeferred,
+    Deferred,
+    Building,
+}
+
+/// Tracks whether a hidden login launch deferred creating the dashboard window.
+/// Defaults to `NotDeferred` so normal starts and pre-setup single-instance callbacks
+/// never start a lazy build.
+#[derive(Default)]
+pub struct DeferredDashboard {
+    phase: Mutex<DeferredDashboardPhase>,
+}
+
+impl DeferredDashboard {
+    fn lock(&self) -> MutexGuard<'_, DeferredDashboardPhase> {
+        self.phase
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+pub(crate) fn defer_dashboard<R: Runtime>(app: &AppHandle<R>) {
+    *app.state::<DeferredDashboard>().lock() = DeferredDashboardPhase::Deferred;
+}
+
+pub(crate) fn is_dashboard_building<R: Runtime>(app: &AppHandle<R>) -> bool {
+    *app.state::<DeferredDashboard>().lock() == DeferredDashboardPhase::Building
+}
+
+/// Unwind guard owned by the one lazy dashboard build worker. Any exit that does not
+/// disarm it via `complete` — an error or a panic — destroys a dashboard window this
+/// build registered and resets the phase to `Deferred` so a later open retries.
+pub(crate) struct DashboardBuildGuard<R: Runtime> {
+    app: AppHandle<R>,
+    active: bool,
+}
+
+impl<R: Runtime> DashboardBuildGuard<R> {
+    pub(crate) fn try_begin(app: &AppHandle<R>) -> Option<Self> {
+        let deferred = app.state::<DeferredDashboard>();
+        let mut phase = deferred.lock();
+        if *phase != DeferredDashboardPhase::Deferred {
+            return None;
+        }
+        *phase = DeferredDashboardPhase::Building;
+        Some(Self {
+            app: app.clone(),
+            active: true,
+        })
+    }
+
+    pub(crate) fn complete(mut self) {
+        *self.app.state::<DeferredDashboard>().lock() = DeferredDashboardPhase::NotDeferred;
+        self.active = false;
+    }
+}
+
+impl<R: Runtime> Drop for DashboardBuildGuard<R> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        if is_dashboard_building(&self.app) {
+            if let Some(window) = self.app.get_webview_window(DASHBOARD_LABEL) {
+                if let Err(destroy_error) = window.destroy() {
+                    log::warn!("Could not clean up failed dashboard window: {destroy_error}");
+                }
+            }
+            *self.app.state::<DeferredDashboard>().lock() = DeferredDashboardPhase::Deferred;
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CloseAction {
@@ -47,7 +128,7 @@ pub fn dock_icon_visible(dashboard_visible: bool, tray_present: bool) -> bool {
     dashboard_visible || !tray_present
 }
 
-pub fn tray_present(app: &AppHandle) -> bool {
+pub fn tray_present<R: Runtime>(app: &AppHandle<R>) -> bool {
     app.tray_by_id(TRAY_ID).is_some()
 }
 
@@ -55,7 +136,7 @@ pub fn tray_present(app: &AppHandle) -> bool {
 /// Accessory hides both and keeps Echo out of Cmd+Tab. A failure is logged and the
 /// caller carries on, so the dashboard still shows or hides.
 #[cfg(target_os = "macos")]
-pub fn apply_dock_visibility(app: &AppHandle, visible: bool) {
+pub fn apply_dock_visibility<R: Runtime>(app: &AppHandle<R>, visible: bool) {
     use tauri::ActivationPolicy;
     let policy = if visible {
         ActivationPolicy::Regular
@@ -68,15 +149,9 @@ pub fn apply_dock_visibility(app: &AppHandle, visible: bool) {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn apply_dock_visibility(_app: &AppHandle, _visible: bool) {}
+pub fn apply_dock_visibility<R: Runtime>(_app: &AppHandle<R>, _visible: bool) {}
 
-/// The one way Echo brings the dashboard back: tray Open Echo, a Windows left-click,
-/// a macOS Dock click, a second launch and a normal start all use it. On macOS it
-/// returns Echo to the Dock before showing the window, so the dashboard can take focus.
-pub fn show_dashboard(app: &AppHandle) {
-    let Some(dashboard) = app.get_webview_window(DASHBOARD_LABEL) else {
-        return;
-    };
+fn present_dashboard<R: Runtime>(app: &AppHandle<R>, dashboard: &WebviewWindow<R>) {
     apply_dock_visibility(app, true);
     let shown = dashboard
         .show()
@@ -85,6 +160,46 @@ pub fn show_dashboard(app: &AppHandle) {
     if let Err(error) = shown {
         log::warn!("Could not show the dashboard: {error}");
     }
+}
+
+/// The one way Echo brings the dashboard back: tray Open Echo, a Windows left-click,
+/// a macOS Dock click, a second launch, a failed tray update open and a normal start
+/// all use it. When the dashboard already exists it presents synchronously. When a
+/// hidden login launch deferred the dashboard, one worker builds and configures it on
+/// `spawn_blocking` (avoiding Windows WebView2 deadlocks in synchronous event handlers),
+/// then switches macOS to Regular and shows, unminimizes and focuses it.
+pub fn show_dashboard<R: Runtime>(app: &AppHandle<R>) {
+    let _ = open_dashboard(app);
+}
+
+pub(crate) fn open_dashboard<R: Runtime>(
+    app: &AppHandle<R>,
+) -> Option<tauri::async_runtime::JoinHandle<()>> {
+    let existing = {
+        let deferred = app.state::<DeferredDashboard>();
+        let phase = deferred.lock();
+        if *phase == DeferredDashboardPhase::Building {
+            return None;
+        }
+        app.get_webview_window(DASHBOARD_LABEL)
+    };
+    if let Some(dashboard) = existing {
+        present_dashboard(app, &dashboard);
+        return None;
+    }
+    let guard = DashboardBuildGuard::try_begin(app)?;
+    Some(tauri::async_runtime::spawn_blocking(move || {
+        let handle = guard.app.clone();
+        match app_setup::build_and_configure_dashboard(&handle) {
+            Ok(dashboard) => {
+                guard.complete();
+                present_dashboard(&handle, &dashboard);
+            }
+            Err(error) => {
+                log::warn!("Could not build the dashboard: {error}");
+            }
+        }
+    }))
 }
 
 /// Adds the tray icon when the setting is on and removes it when off. Safe to call
@@ -107,18 +222,29 @@ pub fn apply_run_in_background(app: &AppHandle, on: bool) {
 /// Registered once on the app builder: Tauri adds a tray builder's menu handler to the
 /// app-wide list on every build, so a per-tray handler would repeat after each toggle.
 /// The handler also receives app-menu events, which it ignores.
-pub fn handle_menu_event(app: &AppHandle, event: MenuEvent) {
+pub fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, event: MenuEvent) {
+    let _ = dispatch_menu_event(app, event);
+}
+
+pub(crate) fn dispatch_menu_event<R: Runtime>(
+    app: &AppHandle<R>,
+    event: MenuEvent,
+) -> Option<tauri::async_runtime::JoinHandle<()>> {
     match event.id().as_ref() {
-        OPEN_MENU_ID => show_dashboard(app),
+        OPEN_MENU_ID => open_dashboard(app),
         UPDATE_MENU_ID => {
             // A browser that could not open leaves the address in the dashboard, so show it.
             let requested = updater::request_update(app);
             if matches!(requested.status, UpdateStatus::DownloadPageFailed { .. }) {
-                show_dashboard(app);
+                return open_dashboard(app);
             }
+            None
         }
-        QUIT_MENU_ID => app.exit(0),
-        _ => {}
+        QUIT_MENU_ID => {
+            app.exit(0);
+            None
+        }
+        _ => None,
     }
 }
 
@@ -209,13 +335,17 @@ fn tray_image(_app: &AppHandle) -> Image<'static> {
     tauri::include_image!("icons/tray/windows-32.png")
 }
 
-/// Picks the frame once, from the dashboard's scale when the icon is built; a later
-/// DPI change does not re-cut it.
+/// Picks the frame once, from the dashboard's scale when the icon is built, falling
+/// back to the overlay's scale when a hidden login launch has not built the dashboard
+/// yet; a later DPI change does not re-cut it.
 #[cfg(target_os = "windows")]
 fn tray_image(app: &AppHandle) -> Image<'static> {
-    let scale = app
-        .get_webview_window(DASHBOARD_LABEL)
-        .and_then(|dashboard| dashboard.scale_factor().ok())
+    let scale = [DASHBOARD_LABEL, OVERLAY_LABEL]
+        .into_iter()
+        .find_map(|label| {
+            app.get_webview_window(label)
+                .and_then(|window| window.scale_factor().ok())
+        })
         .unwrap_or(1.0);
     if scale >= 1.5 {
         tauri::include_image!("icons/tray/windows-32.png")

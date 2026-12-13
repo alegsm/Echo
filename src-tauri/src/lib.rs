@@ -87,6 +87,7 @@ pub fn run() {
         .manage(providers::http_client().expect("Provider HTTP client should initialize"))
         .manage(EchoRuntime::default())
         .manage(TranscriptionJobs::default())
+        .manage(background_mode::DeferredDashboard::default())
         .on_menu_event(background_mode::handle_menu_event)
         .setup(app_setup::setup_application)
         .invoke_handler(for_each_echo_command!(generate_echo_handlers))
