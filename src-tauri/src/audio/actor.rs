@@ -17,6 +17,8 @@ mod maintenance;
 mod setup;
 mod telemetry;
 
+const ACTIVE_MAINTENANCE_INTERVAL: Duration = Duration::from_millis(20);
+
 pub(crate) enum ActorCommand {
     Reserved(CaptureReservation),
     Begin(
@@ -127,7 +129,7 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
 
     pub(crate) fn run(mut self, commands: Receiver<ActorCommand>) {
         loop {
-            match commands.recv_timeout(Duration::from_millis(20)) {
+            match self.recv_command(&commands) {
                 Ok(ActorCommand::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
                 Ok(command) => self.handle_command(command),
                 Err(RecvTimeoutError::Timeout) => {}
@@ -138,6 +140,23 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
             self.reap_artifacts();
         }
         self.cancel_active(CaptureErrorCode::CaptureCancelled, "shutdown");
+    }
+
+    fn recv_command(
+        &self,
+        commands: &Receiver<ActorCommand>,
+    ) -> Result<ActorCommand, RecvTimeoutError> {
+        if self.active.is_some() {
+            return commands.recv_timeout(ACTIVE_MAINTENANCE_INTERVAL);
+        }
+        let Some(deadline) = self.artifacts.next_reap_at() else {
+            return commands.recv().map_err(|_| RecvTimeoutError::Disconnected);
+        };
+        let wait = deadline.saturating_duration_since(self.now());
+        if wait.is_zero() {
+            return Err(RecvTimeoutError::Timeout);
+        }
+        commands.recv_timeout(wait)
     }
 
     fn now(&self) -> Instant {

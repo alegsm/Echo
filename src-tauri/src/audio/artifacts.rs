@@ -43,6 +43,19 @@ struct StoredArtifact {
     state: BundleState,
 }
 
+impl StoredArtifact {
+    fn next_reap_at(&self) -> Option<Instant> {
+        if self.state == BundleState::Recording {
+            return None;
+        }
+        match self.leases.values().copied().max() {
+            Some(last_lease_expires_at) if !self.is_available => Some(last_lease_expires_at),
+            Some(last_lease_expires_at) => Some(self.expires_at.max(last_lease_expires_at)),
+            None => Some(self.expires_at),
+        }
+    }
+}
+
 pub(crate) struct ArtifactStore {
     entries: HashMap<String, StoredArtifact>,
     maximum_count: usize,
@@ -265,6 +278,13 @@ impl ArtifactStore {
             }
             entry.is_available && entry.expires_at > now
         });
+    }
+
+    pub(crate) fn next_reap_at(&self) -> Option<Instant> {
+        self.entries
+            .values()
+            .filter_map(StoredArtifact::next_reap_at)
+            .min()
     }
 
     pub(crate) fn usage(&self) -> (usize, usize) {
