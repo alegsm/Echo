@@ -665,4 +665,15 @@ fn hook_health_snapshot_retains_lifecycle_changes_for_late_readers() {
         assert_eq!(read["snapshot"]["nativeModifierAvailable"], available);
         assert_eq!(event.snapshot.native_modifier_available, Some(available));
     }
+    // A failed fallback stays readable until a later registration or availability change.
+    assert!(value["snapshot"]["fallbackShortcutRegistered"].is_null());
+    let failed = runtime.set_fallback_shortcut_registered(false).unwrap();
+    assert!(failed.sequence > sequence);
+    let read = serde_json::to_value(runtime.desktop_snapshot().unwrap()).unwrap();
+    assert_eq!(read["snapshot"]["fallbackShortcutRegistered"], false);
+    let recovered = runtime.set_native_modifier_available(true).unwrap();
+    assert_eq!(recovered.snapshot.fallback_shortcut_registered, None);
+    runtime.set_fallback_shortcut_registered(false).unwrap();
+    let registered = runtime.set_fallback_shortcut_registered(true).unwrap();
+    assert_eq!(registered.snapshot.fallback_shortcut_registered, Some(true));
 }

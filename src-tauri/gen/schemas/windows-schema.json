@@ -345,6 +345,12 @@
           "markdownDescription": "Enables the request_desktop_permission command without any pre-configured scope."
         },
         {
+          "description": "Enables the set_fallback_shortcut_registered command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-set-fallback-shortcut-registered",
+          "markdownDescription": "Enables the set_fallback_shortcut_registered command without any pre-configured scope."
+        },
+        {
           "description": "Enables the set_fn_hotkey_capture_enabled command without any pre-configured scope.",
           "type": "string",
           "const": "allow-set-fn-hotkey-capture-enabled",
@@ -547,6 +553,12 @@
           "type": "string",
           "const": "deny-request-desktop-permission",
           "markdownDescription": "Denies the request_desktop_permission command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the set_fallback_shortcut_registered command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-set-fallback-shortcut-registered",
+          "markdownDescription": "Denies the set_fallback_shortcut_registered command without any pre-configured scope."
         },
         {
           "description": "Denies the set_fn_hotkey_capture_enabled command without any pre-configured scope.",

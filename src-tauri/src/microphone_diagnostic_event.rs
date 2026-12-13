@@ -5,9 +5,9 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
-static RUN_ID: LazyLock<String> = LazyLock::new(|| uuid::Uuid::new_v4().to_string());
-static STARTED_AT: LazyLock<Instant> = LazyLock::new(Instant::now);
-static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+pub(crate) static RUN_ID: LazyLock<String> = LazyLock::new(|| uuid::Uuid::new_v4().to_string());
+pub(crate) static STARTED_AT: LazyLock<Instant> = LazyLock::new(Instant::now);
+pub(crate) static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Default)]
 pub struct DiagnosticControl {
@@ -278,7 +278,7 @@ pub struct MicrophoneFields {
     pub telemetry_dropped_count: Option<u64>,
 }
 
-fn write_record(level: log::Level, record: serde_json::Value) {
+pub(crate) fn write_record(level: log::Level, record: serde_json::Value) {
     let message = format!("[echo-diagnostic] {record}");
     match level {
         log::Level::Error => log::error!("{message}"),

@@ -108,6 +108,10 @@ fn initialize_runtime(
     audio_capture
         .apply_diagnostics_setting(persisted.revision, persisted.settings.debug_logging_enabled)
         .map_err(|error| std::io::Error::other(error.to_string()))?;
+    crate::hotkey_diagnostic_event::apply(
+        persisted.revision,
+        persisted.settings.debug_logging_enabled,
+    );
     app.manage(audio_capture.clone());
     Ok(audio_capture)
 }

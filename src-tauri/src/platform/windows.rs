@@ -41,7 +41,10 @@ unsafe extern "system" {
 pub(super) mod clipboard;
 pub(super) mod window_icon;
 pub(super) mod window_topmost;
-use super::windows_hook_health::{HookHealth, HookObservation, HookPlatform};
+use super::windows_hook_health::{
+    AvailableReason, HookHealth, HookObservation, HookPlatform, HookRecord, ProbeOutcome,
+    UnavailableReason,
+};
 use super::windows_input;
 
 use super::windows_hotkey_reducer::{HotkeyReducer, KeyInput};
@@ -244,6 +247,7 @@ where
             }
             platform.wake.0.store(0, Ordering::SeqCst);
             drop(notifications);
+            platform.record(HookRecord::Unavailable(UnavailableReason::Shutdown));
             platform.lifecycle(false);
             platform.stop();
             if let Some(worker) = platform.worker.take() {
@@ -375,6 +379,43 @@ impl<H: Fn(bool)> HookPlatform for WindowsHook<H> {
             set_fn_hotkey_capture_enabled(false);
         }
         (self.health)(available);
+    }
+
+    fn probe(&mut self) -> bool {
+        send_unassigned_key_pair() == 2
+    }
+
+    fn record(&mut self, record: HookRecord) {
+        let (event, field, value) = match record {
+            HookRecord::Available(reason) => (
+                "hook_available",
+                "reason",
+                match reason {
+                    AvailableReason::Installed => "installed",
+                    AvailableReason::CallbackConfirmed => "callback_confirmed",
+                },
+            ),
+            HookRecord::Unavailable(reason) => (
+                "hook_unavailable",
+                "reason",
+                match reason {
+                    UnavailableReason::Starting => "starting",
+                    UnavailableReason::WorkerExited => "worker_exited",
+                    UnavailableReason::CallbacksMissing => "callbacks_missing",
+                    UnavailableReason::Shutdown => "shutdown",
+                },
+            ),
+            HookRecord::Probe(outcome) => (
+                "hook_probe",
+                "outcome",
+                match outcome {
+                    ProbeOutcome::CallbackReceived => "callback_received",
+                    ProbeOutcome::NoCallback => "no_callback",
+                    ProbeOutcome::SendFailed => "send_failed",
+                },
+            ),
+        };
+        crate::hotkey_diagnostic_event::record(event, field, value);
     }
 }
 
@@ -565,7 +606,16 @@ unsafe extern "system" fn keyboard_proc(code: i32, w_param: WPARAM, l_param: LPA
 }
 
 fn mask_start_menu() {
-    // VK_E8 is unassigned. A balanced pair cancels a bare-Win menu activation.
+    // A balanced pair cancels a bare-Win menu activation.
+    if send_unassigned_key_pair() != 2 {
+        eprintln!("Echo could not suppress the Windows Start menu for the hotkey.");
+    }
+}
+
+/// Sends a balanced VK_E8 down/up pair and returns how many events Windows accepted.
+/// VK_E8 is unassigned and types no character. Windows stamps `time: 0` on the
+/// GetLastInputInfo clock, and the reducer ignores the injected events.
+fn send_unassigned_key_pair() -> u32 {
     let inputs = [0, KEYEVENTF_KEYUP].map(|flags| INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
@@ -590,13 +640,9 @@ fn mask_start_menu() {
         // SAFETY: The second INPUT is the initialized key-up for a partially sent pair.
         let released =
             unsafe { SendInput(1, inputs[1..].as_ptr(), std::mem::size_of::<INPUT>() as i32) };
-        if released == 1 {
-            return;
-        }
+        return sent + released;
     }
-    if sent != inputs.len() as u32 {
-        eprintln!("Echo could not suppress the Windows Start menu for the hotkey.");
-    }
+    sent
 }
 
 fn dispatch_modifier_transition(is_pressed: bool) {

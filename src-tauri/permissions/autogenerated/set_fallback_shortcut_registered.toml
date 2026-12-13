@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-set-fallback-shortcut-registered"
+description = "Enables the set_fallback_shortcut_registered command without any pre-configured scope."
+commands.allow = ["set_fallback_shortcut_registered"]
+
+[[permission]]
+identifier = "deny-set-fallback-shortcut-registered"
+description = "Denies the set_fallback_shortcut_registered command without any pre-configured scope."
+commands.deny = ["set_fallback_shortcut_registered"]

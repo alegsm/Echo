@@ -38,6 +38,8 @@ export type EchoErrorCode =
 
 export type EchoSnapshot = {
   nativeModifierAvailable?: boolean | null;
+  /** Windows: `false` when the fallback failed to register while native capture is unavailable. */
+  fallbackShortcutRegistered?: boolean | null;
   mode: EchoMode;
   state: EchoState;
   activeProviderId: string;

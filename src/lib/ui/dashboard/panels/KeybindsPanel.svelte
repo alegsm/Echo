@@ -9,6 +9,8 @@
   let shortcutCard = $state<HTMLElement | null>(null);
   const degraded = $derived(ctx.settings().pushToTalkShortcut === 'Control+Windows' &&
     ctx.snapshot().nativeModifierAvailable === false);
+  // Windows: another app holds the fallback, so the overlay showed no pill for it.
+  const fallbackFailed = $derived(ctx.snapshot().fallbackShortcutRegistered === false);
   const isLinux = $derived(desktopPlatform(ctx.permissions()) === 'linux');
   const fallbackShortcut = $derived(ctx.settings().fallbackShortcut?.replace(/CommandOrControl|Control/g, 'Ctrl').replace(/Super/g, isLinux ? 'Super' : 'Windows'));
   const recopyHelp = $derived(ctx.settings().recopyOnDoubleTap ? ' Double-tap within 10 seconds of a dictation to copy it again.' : '');
@@ -35,7 +37,7 @@
     </div>
     <div class="shortcut-help">
       {#if degraded}
-        <p role="status">Native shortcut unavailable. {#if isLinux}On Wayland, add your user to the input group and sign in again. {/if}{#if ctx.settings().fallbackShortcut}Fallback: {fallbackShortcut}. Press once to record, then press again to transcribe.{:else}Choose another shortcut to record.{/if}{recopyHelp}</p>
+        <p role="status">Native shortcut unavailable. {#if isLinux}On Wayland, add your user to the input group and sign in again. {/if}{#if ctx.settings().fallbackShortcut && fallbackFailed}Fallback {fallbackShortcut} could not be registered; another app may be using it. Choose another shortcut to record.{:else if ctx.settings().fallbackShortcut}Fallback: {fallbackShortcut}. Press once to record, then press again to transcribe.{recopyHelp}{:else}Choose another shortcut to record.{recopyHelp}{/if}</p>
       {:else}
         <p>Hold this key to record and release to transcribe. Tap once to record hands-free, then tap again to transcribe.{recopyHelp}</p>
       {/if}

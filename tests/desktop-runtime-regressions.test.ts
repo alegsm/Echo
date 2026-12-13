@@ -79,8 +79,8 @@ const boundary = {
     };
   }
 };
-function createRuntime({ hotkeyOwner = false, hotkeyBoundary } = {}) {
-  return createDesktopRuntime({ boundary, hotkeyOwner,
+function createRuntime({ hotkeyOwner = false, hotkeyBoundary, windowsShortcutHealth } = {}) {
+  return createDesktopRuntime({ boundary, hotkeyOwner, windowsShortcutHealth,
     hotkeyBoundary: hotkeyBoundary ?? { listenFn: async () => () => {}, register: async () => {}, unregister: async () => {}, setFnCaptureEnabled: async () => {} },
     hotkeyClock: { now: () => 0, schedule() { throw new Error('Unexpected timer'); } },
     syncDiagnostics: async () => {}
@@ -418,5 +418,71 @@ test.each(['missing-fallback', 'unregister'])('shortcut %s failure has distinct 
   } finally {
     await runtime.dispose().catch(() => {});
     committedSettings = previousSettings;
+  }
+});
+
+// Keep: on Windows a fallback another app holds is reported to Keybinds and the Debug log when an
+// availability change registers it; a shortcut the user chose still shows the pill, as other platforms do.
+test.each([
+  ['automatic', true],
+  ['automatic', false],
+  ['settings', true]
+])('a rejected %s fallback registration with Windows shortcut health %p', async (cause, windowsShortcutHealth) => {
+  const previousSettings = committedSettings;
+  committedSettings = { ...settings(), pushToTalkShortcut: 'Control+Windows', fallbackShortcut: 'Control+Shift+Space', debugLoggingEnabled: true };
+  const records = [];
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  // The Debug log writer reaches native code through the Tauri global.
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: { __TAURI_INTERNALS__: {
+    invoke: async (command, args) => { if (command === 'record_diagnostic_event') records.push(args.request); return true; }
+  } } });
+  let available = true;
+  let listener;
+  const runtime = createRuntime({ hotkeyOwner: true, windowsShortcutHealth, hotkeyBoundary: {
+    listenFn: async (callback) => { listener = callback; return () => {}; },
+    register: async () => { throw 'HotKey already registered'; },
+    unregister: async () => {},
+    setFnCaptureEnabled: async () => available
+  } });
+  const errors = [];
+  runtime.subscribe(event => { if (event.type === 'error') errors.push(event.message); });
+  const settle = async () => { for (let i = 0; i < 5; i++) await new Promise(resolve => setTimeout(resolve, 0)); };
+  const first = calls.length;
+  try {
+    await runtime.getSnapshot();
+    await settle();
+    available = false;
+    listener({ state: 'unavailable' });
+    await settle();
+    if (cause === 'settings') {
+      committedSettings = { ...committedSettings, fallbackShortcut: 'Control+Alt+Space' };
+      settingsRevision += 1;
+      eventListeners.get('echo-settings-committed')({ payload: { revision: settingsRevision } });
+      await settle();
+    }
+    const reported = calls.slice(first)
+      .filter(([command]) => command === 'set_fallback_shortcut_registered').map(([, args]) => args);
+    const logged = records.map(({ area, event, fields }) => [area, event, fields]);
+    if (!windowsShortcutHealth) {
+      expect(errors).toEqual(['Shortcut is already in use.']);
+      expect(reported).toEqual([]);
+      expect(logged).toEqual([]);
+    } else if (cause === 'automatic') {
+      expect(errors).toEqual([]);
+      expect(reported).toEqual([{ registered: false }]);
+      expect(logged).toEqual([['hotkey', 'fallback_failed', { stage: 'automatic' }]]);
+    } else {
+      expect(errors).toEqual(['Shortcut is already in use.']);
+      expect(reported).toEqual([{ registered: false }, { registered: false }]);
+      expect(logged).toEqual([
+        ['hotkey', 'fallback_failed', { stage: 'automatic' }],
+        ['hotkey', 'fallback_failed', { stage: 'settings' }]
+      ]);
+    }
+  } finally {
+    await runtime.dispose().catch(() => {});
+    committedSettings = previousSettings;
+    if (descriptor) Object.defineProperty(globalThis, 'window', descriptor);
+    else Reflect.deleteProperty(globalThis, 'window');
   }
 });

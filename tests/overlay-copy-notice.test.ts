@@ -5,6 +5,18 @@ import { createOverlayController, initialOverlayState, overlayPresentation } fro
 import { MORPH_MS } from '../src/lib/ui/overlay/overlay-shell-phase';
 import { resolveTonePose, TONE_COLOR, TONE_SPEED } from '../src/lib/ui/overlay/state-tone';
 import { clientHarness } from './helpers/mount-svelte';
+import { sourcePath } from './helpers/render-svelte';
+
+// The intact overlay with Debug log on, as committed settings turn it on in the real runtime.
+const loggedOverlay = () => clientHarness(`<script>
+  import OverlayApp from '${sourcePath('src/lib/ui/overlay/OverlayApp.svelte')}';
+  import { setNativeDebugLoggingEnabled } from '${sourcePath('src/lib/runtime/debug-logging.ts')}';
+  let props = $props();
+  setNativeDebugLoggingEnabled(true);
+</script><OverlayApp {...props} />`);
+const errorRecords = (requests: { command: string; args: any }[]) => requests
+  .filter(({ command, args }) => command === 'record_diagnostic_event' && args.request.area === 'overlay')
+  .map(({ args }) => [args.request.event, args.request.fields]);
 
 const recopied: EchoRuntimeEvent = { type: 'transcript_recopied' };
 const stateEvent = (state: EchoSnapshot['state']): EchoRuntimeEvent => ({
@@ -142,7 +154,7 @@ test('the overlay shows the copy notice in the preview pill, or as "Copied" whil
     { name: 'copy button fails', during: [], copy: 'fails', label: [], afterNotice: [] }
   ];
   for (const ending of endings) {
-    const h = await clientHarness(new URL('../src/lib/ui/overlay/OverlayApp.svelte', import.meta.url));
+    const h = await loggedOverlay();
     h.reduced(true);
     let listener: (event: EchoRuntimeEvent) => void = () => undefined;
     const requests: { command: string; args: any }[] = [];
@@ -201,9 +213,37 @@ test('the overlay shows the copy notice in the preview pill, or as "Copied" whil
       for (const [id, timer] of [...h.timers]) if (timer.delay === 2_000) { h.timers.delete(id); timer.fn(); }
       await settle();
       expect([ending.name, detailButtons()]).toEqual([ending.name, ending.afterNotice]);
+      // A failed copy shows its error and logs its code.
+      expect([ending.name, errorRecords(requests)]).toEqual([ending.name,
+        ending.copy === 'fails' ? [['error_shown', { code: 'clipboard_failed' }]] : []]);
     } finally { await h.cleanup(); }
   }
 }, 60_000);
+
+// Keep: a window shape the overlay cannot apply shows the error state and logs overlay_window_failed.
+test('a failed overlay window shape shows the error and writes its code to the Debug log', async () => {
+  const h = await loggedOverlay();
+  const requests: { command: string; args: any }[] = [];
+  (h.window as any).__TAURI_INTERNALS__ = {
+    metadata: { currentWindow: { label: 'overlay' }, currentWebview: { label: 'overlay' } },
+    invoke: async (command: string, args: unknown) => {
+      requests.push({ command, args });
+      if (command === 'position_overlay') throw new Error('Window placement failed');
+    }
+  };
+  const runtime = {
+    getSnapshot: async () => initialOverlayState().snapshot,
+    subscribe() { return () => undefined; },
+    dispose() {}
+  } as unknown as EchoRuntime;
+  try {
+    h.mount({ createRuntime: () => runtime });
+    for (let i = 0; i < 20; i++) { await Promise.resolve(); h.flush(); }
+    expect(h.target.querySelector('main')?.getAttribute('data-tone')).toBe('error');
+    expect(errorRecords(requests)).toEqual([['error_shown', { code: 'overlay_window_failed' }]]);
+    expect(JSON.stringify(requests.filter(({ command }) => command === 'record_diagnostic_event'))).not.toContain('placement');
+  } finally { await h.cleanup(); }
+});
 
 // Mounts the intact overlay on a millisecond clock. The harness only records each timer's delay;
 // this stamps every new timer with its due time and runs them in due order, so the morph's

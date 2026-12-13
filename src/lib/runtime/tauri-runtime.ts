@@ -27,9 +27,17 @@ export function createTauriRuntime(options: TauriRuntimeOptions = {}): EchoRunti
       unregister
     },
     hotkeyOwner: options.hotkeyOwner ?? true,
+    windowsShortcutHealth: isWindowsHost(),
     syncDiagnostics: async (enabled) => {
       if (enabled) await attachTauriFileLogging();
       else await detachTauriFileLogging();
     }
   });
+}
+
+// The Windows half of the host test in core/settings.ts. macOS and Linux keep today's pill.
+function isWindowsHost() {
+  const platform = typeof navigator !== 'undefined' ? navigator.platform.toLowerCase() : '';
+  const userAgent = typeof navigator !== 'undefined' ? navigator.userAgent.toLowerCase() : '';
+  return platform.includes('win') || userAgent.includes('windows');
 }

@@ -71,6 +71,11 @@ fn write_diagnostic(
                 | "paste_failed"
                 | "paste_suppressed"
         ),
+        "hotkey" => matches!(
+            request.event.as_str(),
+            "fallback_registered" | "fallback_failed"
+        ),
+        "overlay" => request.event == "error_shown",
         _ => false,
     };
     if !allowed_event || request.fields.len() > 64 {
@@ -114,11 +119,29 @@ fn valid_diagnostic_id(id: &str) -> bool {
 // text is not safe merely because it lacks punctuation. Nested values are dropped.
 fn allowed_field(name: &str, value: &serde_json::Value) -> bool {
     match name {
-        "stage" => matches!(value.as_str(), Some("clipboard" | "paste")),
+        "stage" => matches!(
+            value.as_str(),
+            Some("clipboard" | "paste" | "automatic" | "settings")
+        ),
         "outcome" => matches!(value.as_str(), Some("success" | "failed" | "disabled")),
+        // Every EchoErrorCode in src/lib/core/types.ts, plus the overlay's own window failure.
         "code" => matches!(
             value.as_str(),
-            Some("clipboard_failed" | "insertion_failed")
+            Some(
+                "shortcut_conflict"
+                    | "microphone_permission_denied"
+                    | "microphone_unavailable"
+                    | "capture_failed"
+                    | "empty_audio"
+                    | "missing_provider_key"
+                    | "provider_timeout"
+                    | "provider_failed"
+                    | "clipboard_failed"
+                    | "insertion_failed"
+                    | "history_write_failed"
+                    | "not_implemented"
+                    | "overlay_window_failed"
+            )
         ),
         _ => false,
     }
@@ -351,6 +374,40 @@ mod tests {
         ] {
             assert!(!allowed_field("sessionId", &value));
         }
+        // Shortcut and overlay records keep their closed values and drop shortcut text.
+        let shortcut_request = |area: &str, event: &str, field: &str, value: &str| {
+            serde_json::from_value::<DiagnosticRequest>(serde_json::json!({
+                "area": area, "event": event,
+                "fields": { field: value, "shortcut": "Ctrl+Shift+Space", "reason": "privateAlphanumericText" }
+            }))
+            .unwrap()
+        };
+        for (area, event, field, value) in [
+            ("hotkey", "fallback_failed", "stage", "automatic"),
+            ("hotkey", "fallback_registered", "stage", "settings"),
+            ("overlay", "error_shown", "code", "shortcut_conflict"),
+            ("overlay", "error_shown", "code", "clipboard_failed"),
+            ("overlay", "error_shown", "code", "overlay_window_failed"),
+        ] {
+            assert!(write_diagnostic(
+                "overlay",
+                &storage,
+                shortcut_request(area, event, field, value),
+                |_, r| records.push(r.to_owned())
+            )
+            .unwrap());
+            let record: serde_json::Value = serde_json::from_str(records.last().unwrap()).unwrap();
+            assert_eq!(record["event"], event);
+            assert_eq!(record["fields"], serde_json::json!({ field: value }));
+        }
+        assert!(write_diagnostic(
+            "overlay",
+            &storage,
+            shortcut_request("overlay", "error_shown", "code", "Ctrl+Shift+Space"),
+            |_, r| records.push(r.to_owned())
+        )
+        .unwrap());
+        assert!(!records.last().unwrap().contains("Ctrl+Shift+Space"));
         storage
             .update_settings(
                 1,
@@ -366,6 +423,13 @@ mod tests {
             ))
             .unwrap()
         );
+        assert!(!write_diagnostic(
+            "overlay",
+            &storage,
+            shortcut_request("hotkey", "fallback_failed", "stage", "automatic"),
+            |_, _| panic!("disabled write")
+        )
+        .unwrap());
         drop(storage);
         fs::remove_dir_all(directory).unwrap();
     }

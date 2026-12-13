@@ -24,13 +24,13 @@ const windowsPermissions = {
   accessibility: { granted: false, status: 'not_required', message: 'Not required on this platform.' },
   input_monitoring: { granted: false, status: 'not_required', message: 'Not required on this platform.' }
 } satisfies DesktopPermissions;
-let renderKeybinds: (available?: boolean | null, permissions?: DesktopPermissions) => string;
+let renderKeybinds: (available?: boolean | null, permissions?: DesktopPermissions, fallbackShortcutRegistered?: boolean | null) => string;
 beforeAll(async () => {
   const fixture = await compileRenderer(new URL('./helpers/DashboardFixture.svelte', import.meta.url));
-  renderKeybinds = (available, permissions = windowsPermissions) => fixture({ component: 'keybinds',
+  renderKeybinds = (available, permissions = windowsPermissions, fallbackShortcutRegistered) => fixture({ component: 'keybinds',
     initialState: { settings: { pushToTalkShortcut: 'Control+Windows', fallbackShortcut: 'CommandOrControl+Shift+Space' },
       permissions },
-    snapshot: { nativeModifierAvailable: available }
+    snapshot: { nativeModifierAvailable: available, fallbackShortcutRegistered }
   });
   render = (settings = {}, presence = {}, permissions, state = permissions ? 'ready' : 'checking') => fixture({
     initialState: { tab: 'settings', settings: { restoreClipboard: false, ...settings },
@@ -166,6 +166,18 @@ test.each(['input', 'textarea', 'select', 'contenteditable'])('keydown in an out
   expect(prevented).toBe(false);
   expect(h.state.capturingHotkey).toBe(false);
   expect(h.draft()).toBe(defaultSettings.pushToTalkShortcut);
+});
+
+// Keep: the hook probe's unassigned key reaches the webview as an unidentified key and changes nothing.
+test('an unidentified keydown leaves shortcut capture and settings unchanged', async () => {
+  const h = await handlers(false, 'Win32');
+  h.actions.startHotkeyCapture();
+  await h.actions.captureHotkey({ ...key('Unidentified', ''), target: new CaptureControl() });
+  expect(h.patches).toEqual([]);
+  expect(h.state.capturingHotkey).toBe(true);
+  expect(h.draft()).toBe('');
+  await h.actions.captureHotkey({ ...key('k', 'KeyK'), ctrlKey: true, target: new CaptureControl() });
+  expect(h.patches).toEqual([{ pushToTalkShortcut: 'Control+K' }]);
 });
 
 test('pointer and focus moving within Shortcut keep chord capture active', async () => {
@@ -699,6 +711,17 @@ test('Shortcut uses native availability and formats the Windows fallback', () =>
   expect(html).toContain('Press once to record, then press again to transcribe.');
   expect(html).not.toContain('Hold this key to record');
   for (const available of [true, undefined, null]) expect(renderKeybinds(available)).not.toContain('Native shortcut unavailable.');
+});
+
+// Keep: a fallback another app holds is named here, because the overlay shows no pill for it.
+test('Shortcut names a fallback that could not be registered', () => {
+  const text = (html: string) => html.replace(/<!--.*?-->/g, '');
+  expect(text(renderKeybinds(false, windowsPermissions, false))).toContain('Native shortcut unavailable. Fallback Ctrl+Shift+Space could not be registered; another app may be using it. Choose another shortcut to record.</p>');
+  for (const registered of [true, null]) {
+    const html = text(renderKeybinds(false, windowsPermissions, registered));
+    expect(html).toContain('Fallback: Ctrl+Shift+Space. Press once to record, then press again to transcribe.');
+    expect(html).not.toContain('could not be registered');
+  }
 });
 
 // Keep: fresh installs expose the sole credential path directly.
