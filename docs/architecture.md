@@ -161,6 +161,8 @@ The current `app.echostt.desktop` identifier supplies app directories and the cr
 
 Startup reads no renderer localStorage. The retained `legacy_migrations` SQLite table contains opaque receipt rows that runtime code never reads, parses, updates or deletes. Schema version remains 1.
 
+The optional timing table `transcript_stages` stores one duration per transcript and stage. Deleting a transcript cascades to its samples. Existing History readers still read the original `timings_json` shape. The [report](development.md#history-timing-report) also works before the table exists.
+
 Provider requests use [the shared HTTP client](../src-tauri/src/providers/mod.rs), which ignores system proxy settings, requires HTTPS, refuses redirects and retains 10-second connect and 30-second overall timeouts.
 
 ## IPC and events

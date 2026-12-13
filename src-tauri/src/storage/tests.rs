@@ -455,11 +455,17 @@ fn startup_applies_persisted_retention_before_the_first_read() {
         storage
             .append_transcript(transcript("new", "9998-01-01T00:00:00Z"))
             .unwrap();
+        insert_stage(&storage, "old");
+        insert_stage(&storage, "new");
     }
     let reopened = initialized(&path);
+    assert_eq!(stage_count(&reopened), 1);
     let page = reopened.list_history(10, None).unwrap();
     assert_eq!(page.records.len(), 1);
     assert_eq!(page.records[0].record.id, "new");
+    reopened.clear_history(page.revision).unwrap();
+    assert_eq!(stage_count(&reopened), 0);
+    drop(reopened);
     cleanup(&path);
 }
 
@@ -1187,10 +1193,10 @@ fn failed_commit_undoes_the_login_item_change() {
     }
 }
 
-// Keep: existing v1 databases without transcripts_created_instant gain it idempotently
-// on initialize while keeping schema_version 1, transcripts_created_at and full CRUD.
+// Existing v1 databases gain the sort index and stage table without losing old rows,
+// stage samples, schema version 1, the original index or full CRUD.
 #[test]
-fn initialize_adds_created_instant_index_to_v1_database_without_it_and_keeps_crud_working() {
+fn initialize_upgrades_v1_history_idempotently_and_keeps_crud_working() {
     let path = test_database("upgrade-created-instant-index");
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     {
@@ -1273,6 +1279,9 @@ fn initialize_adds_created_instant_index_to_v1_database_without_it_and_keeps_cru
     let appended = storage.append_transcript(added).unwrap();
     assert_eq!(appended.history_revision, 2);
     assert_eq!(appended.affected_count, 1);
+    insert_stage(&storage, "post-upgrade");
+    storage.initialize().unwrap();
+    assert_eq!(stage_count(&storage), 1);
 
     let updated = storage
         .update_transcript_delivery("post-upgrade", 1, "copied", None)
@@ -1294,6 +1303,7 @@ fn initialize_adds_created_instant_index_to_v1_database_without_it_and_keeps_cru
     assert_eq!(deleted.affected_count, 1);
     assert!(storage.get_transcript("post-upgrade").unwrap().is_none());
     assert!(storage.get_transcript("pre-upgrade").unwrap().is_some());
+    assert_eq!(stage_count(&storage), 0);
 
     let integrity: String = storage
         .lock()
@@ -1304,4 +1314,25 @@ fn initialize_adds_created_instant_index_to_v1_database_without_it_and_keeps_cru
 
     drop(storage);
     cleanup(&path);
+}
+
+fn insert_stage(storage: &EchoStorage, id: &str) {
+    storage
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO transcript_stages(transcript_id,name,ms) VALUES(?1,'stopToPasteMs',42.5)",
+            [id],
+        )
+        .unwrap();
+}
+
+fn stage_count(storage: &EchoStorage) -> u64 {
+    storage
+        .lock()
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM transcript_stages", [], |row| {
+            row.get(0)
+        })
+        .unwrap()
 }

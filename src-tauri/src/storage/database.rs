@@ -114,6 +114,11 @@ pub fn initialize(connection: &Connection) -> StorageResult<()> {
            migration_id TEXT PRIMARY KEY, status TEXT NOT NULL,
            source_checksum TEXT NOT NULL, receipt_json TEXT NOT NULL, updated_at TEXT NOT NULL
          );
+         CREATE TABLE IF NOT EXISTS transcript_stages(
+           transcript_id TEXT NOT NULL REFERENCES transcripts(id) ON DELETE CASCADE,
+           name TEXT NOT NULL, ms REAL NOT NULL CHECK(ms>=0),
+           PRIMARY KEY(transcript_id, name)
+         );
          INSERT OR IGNORE INTO schema_meta(key,value) VALUES('schema_version','1');
          INSERT OR IGNORE INTO history_meta(id,revision) VALUES(1,0);
          COMMIT;",

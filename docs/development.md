@@ -240,6 +240,10 @@ On macOS, set `APPLE_SIGNING_IDENTITY` to a personal Developer ID, never the ide
 bun scripts/update-staging.ts --serve <staging directory> --tamper
 ```
 
+## History timing report
+
+Run `bun scripts/perf-report.ts <database-path>` on an explicit Echo SQLite database. The read-only report groups valid samples by provider and timing name and prints counts, nearest-rank p50, p90 and p95 in milliseconds, and UTC date ranges. Older databases show `stages: unavailable` alongside the original timings. Missing measurements do not count as zero.
+
 ## Required checks
 
 Run all six from the repository root before submitting a change:
