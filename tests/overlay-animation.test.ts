@@ -1,12 +1,49 @@
 import { expect, test } from 'bun:test';
+import type { Element, HTMLCanvasElement, Window } from 'happy-dom';
 import type { EchoRuntime, EchoRuntimeEvent } from '../src/lib/core/types';
 import { initialOverlayState } from '../src/lib/ui/overlay/overlay-controller';
 import { clientHarness } from './helpers/mount-svelte';
 import { sourcePath } from './helpers/render-svelte';
 
-// Keep: intact components with only the native window/runtime and browser clock simulated.
+// Substitute only the unavailable Canvas 2D context in happy-dom (code-health Tests 8).
+function installCanvas2D(win: Window) {
+  const composites = new Map<HTMLCanvasElement, number>();
+  const created: HTMLCanvasElement[] = [];
+  const contexts = new Map<HTMLCanvasElement, Record<string, unknown>>();
+  const proto = win.HTMLCanvasElement.prototype as unknown as { getContext: (kind: string) => unknown };
+  const originalGetContext = proto.getContext;
+  proto.getContext = function (
+    this: HTMLCanvasElement,
+    kind: string
+  ) {
+    if (kind !== '2d') return null;
+    let ctx = contexts.get(this);
+    if (!ctx) {
+      created.push(this);
+      composites.set(this, 0);
+      ctx = {
+        canvas: this, lineWidth: 1, lineCap: 'butt', lineJoin: 'miter', lineDashOffset: 0, globalAlpha: 1, strokeStyle: '#000',
+        setTransform() {}, clearRect() {}, beginPath() {}, moveTo() {}, lineTo() {}, arc() {}, closePath() {}, setLineDash() {}, stroke() {},
+        drawImage: () => { composites.set(this, (composites.get(this) ?? 0) + 1); }
+      };
+      contexts.set(this, ctx);
+    }
+    return ctx;
+  };
+  return {
+    created,
+    restore() { proto.getContext = originalGetContext; },
+    draws(target: Element) {
+      const canvas = target.querySelector<HTMLCanvasElement>('[data-outline-particles]');
+      return canvas ? (composites.get(canvas) ?? 0) : 0;
+    }
+  };
+}
+
+// Keep: intact components with only the native window/runtime, canvas context and browser clock simulated.
 async function overlay() {
   const h = await clientHarness(new URL('../src/lib/ui/overlay/OverlayApp.svelte', import.meta.url));
+  const canvas2d = installCanvas2D(h.window);
   let listener: (event: EchoRuntimeEvent) => void = () => {};
   let snapshot = initialOverlayState().snapshot;
   (h.window as any).__TAURI_INTERNALS__ = {
@@ -30,7 +67,7 @@ async function overlay() {
   }
   function frames(from: number, to: number) { for (let now = from; now <= to; now += 16) h.frame(now); }
   h.mount({ createRuntime: () => runtime }); await settle();
-  return { ...h, send, state, settle, hidden, framesThrough: frames };
+  return { ...h, canvas2d, send, state, settle, hidden, framesThrough: frames, async cleanup() { canvas2d.restore(); await h.cleanup(); } };
 }
 
 test('idle settles without callbacks; hidden and live motion preferences stop and resume one loop', async () => {
@@ -59,6 +96,7 @@ test('expanded recording and warning updates do not schedule visual frames', asy
   const h = await overlay();
   try {
     (h.target.querySelector('.matrix-shell') as any).click(); await h.settle();
+    const drawsBefore = h.canvas2d.draws(h.target);
     await h.send({ type: 'partial_transcript_changed', projection: { dictationId: 'a', ordinal: -1, text: '', eligible: false, phase: 'active' } });
     await h.state('recording');
     await h.send({ type: 'recording_progress', intentId: 'a', sessionId: 's', elapsedMs: 540000, limitMs: 600000 });
@@ -68,6 +106,8 @@ test('expanded recording and warning updates do not schedule visual frames', asy
     expect(h.frames.size).toBe(0);
     h.elapse(6000); await h.settle();
     expect(h.frames.size).toBe(0);
+    h.frame(6100);
+    expect(h.canvas2d.draws(h.target)).toBe(drawsBefore);
   } finally { await h.cleanup(); }
 });
 
@@ -79,6 +119,7 @@ async function surface() {
     let model = $state(initial);
     export function update(patch) { Object.assign(model, patch); }
   </script><Surface {model} onMorphFinished={finished} onCollapse={()=>{}} onCopy={()=>{}} onDragEnd={()=>{}} onDragMove={()=>{}} onDragStart={()=>{}} onStop={()=>{}} onToggle={()=>{}} />`);
+  const canvas2d = installCanvas2D(h.window);
   const completions: number[] = [];
   const initial = {
     ...initialOverlayState(), snapshot: initialOverlayState().snapshot,
@@ -89,28 +130,37 @@ async function surface() {
   };
   const component = h.mount({ initial, finished: (generation: number) => completions.push(generation) }) as { update(patch: object): void };
   function update(patch: object) { component.update(patch); h.flush(); }
-  return { ...h, update, completions };
+  return { ...h, canvas2d, update, completions, async cleanup() { canvas2d.restore(); await h.cleanup(); } };
 }
 
 test('halo and outline stop at their opacity boundaries and stale morph completions cannot finish a newer leg', async () => {
   const h = await surface();
   try {
     h.frame(0);
+    const drawsBeforeOutward = h.canvas2d.draws(h.target);
     h.update({ shell: { phase: 'outward', generation: 1 } });
     const oldTimers = [...h.timers.values()];
     expect(h.frames.size).toBe(2);
+    expect(h.canvas2d.draws(h.target)).toBeGreaterThan(drawsBeforeOutward);
     // Only fire the halo fade deadline, leaving morph completion pending.
     for (const [id, timer] of h.timers) if (timer.delay === 240) { h.timers.delete(id); timer.fn(); }
     h.flush(); expect(h.frames.size).toBe(1);
+    const drawsAfterHaloStop = h.canvas2d.draws(h.target);
+    h.frame(256);
+    expect(h.canvas2d.draws(h.target)).toBeGreaterThan(drawsAfterHaloStop);
     h.update({ shell: { phase: 'returning', generation: 2 } });
     expect(h.frames.size).toBe(2);
     for (const timer of oldTimers) timer.fn();
     h.flush(); expect(h.completions).toEqual([]); expect(h.frames.size).toBe(2);
     for (const [id, timer] of h.timers) if (timer.delay === 80) { h.timers.delete(id); timer.fn(); }
     h.flush(); expect(h.frames.size).toBe(1);
+    const drawsAfterReturnStop = h.canvas2d.draws(h.target);
+    h.frame(350);
+    expect(h.canvas2d.draws(h.target)).toBe(drawsAfterReturnStop);
     h.update({ documentVisible: false }); await Promise.resolve(); h.flush();
     expect(h.frames.size).toBe(0); expect(h.completions).toEqual([2]);
     await h.unmount(); expect(h.timers.size).toBe(0);
+    expect(h.canvas2d.created.every((c) => c.width === 0 && c.height === 0)).toBe(true);
   } finally { await h.cleanup(); }
 });
 
@@ -144,14 +194,21 @@ test('preview batches geometry reads, moves the caret by transform, then sleeps 
     expect(reads).toBe(measured);
     h.frame(60); expect(reads).toBeGreaterThan(measured);
     h.update({ documentVisible: false }); expect(h.frames.size).toBe(0);
+    const drawsWhileHidden = h.canvas2d.draws(h.target);
     h.frame(500);
+    expect(h.canvas2d.draws(h.target)).toBe(drawsWhileHidden);
     h.update({ documentVisible: true });
     expect(h.target.querySelectorAll('.preview-word-settled')).toHaveLength(2);
+    const drawsAfterVisible = h.canvas2d.draws(h.target);
     h.frame(500);
-    // The outline remains active; the caret stops after its final fade.
+    // The outline canvas painter remains active; the caret stops after its final fade.
     expect(h.frames.size).toBe(1);
+    expect(h.canvas2d.draws(h.target)).toBeGreaterThan(drawsAfterVisible);
+    const drawsBeforeReduce = h.canvas2d.draws(h.target);
     h.update({ reducedMotion: true });
     expect(h.frames.size).toBe(0);
+    h.frame(550);
+    expect(h.canvas2d.draws(h.target)).toBe(drawsBeforeReduce);
     expect(h.target.querySelectorAll('.preview-word-settled')).toHaveLength(2);
     h.update({ previewText: '', previewWords: [], shell: { phase: 'resting', generation: 2 } });
     resize.forEach(fn => fn()); mutations.forEach(fn => fn()); h.frame(600);

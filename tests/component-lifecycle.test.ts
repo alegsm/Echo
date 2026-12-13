@@ -170,9 +170,31 @@ test('dashboard snapshot alerts distinguish provider errors from local failures'
   } finally { await dashboard.cleanup(); }
 });
 
-// Keep: controller.dispose is the owner of the pending preview fade timer.
-test('OverlayApp unmount disposes its controller, fade timer and runtime listeners', async () => {
+// Keep: controller.dispose owns the preview fade timer; unmount also disposes the sweep painter and its canvases.
+test('OverlayApp unmount disposes its controller, fade timer, sweep painter and runtime listeners', async () => {
   const overlay = await clientHarness(new URL('../src/lib/ui/overlay/OverlayApp.svelte', import.meta.url));
+  const canvases: any[] = [];
+  let composites = 0;
+  const contexts = new Map<unknown, Record<string, unknown>>();
+  const canvasProto = overlay.window.HTMLCanvasElement.prototype as unknown as { getContext: (kind: string) => unknown };
+  const originalGetContext = canvasProto.getContext;
+  canvasProto.getContext = function (
+    this: unknown,
+    kind: string
+  ) {
+    if (kind !== '2d') return null;
+    let ctx = contexts.get(this);
+    if (!ctx) {
+      canvases.push(this);
+      ctx = {
+        canvas: this, lineWidth: 1, lineCap: 'butt', lineJoin: 'miter', lineDashOffset: 0, globalAlpha: 1, strokeStyle: '#000',
+        setTransform() {}, clearRect() {}, beginPath() {}, moveTo() {}, lineTo() {}, arc() {}, closePath() {}, setLineDash() {}, stroke() {},
+        drawImage() { composites++; }
+      };
+      contexts.set(this, ctx);
+    }
+    return ctx;
+  };
   try {
     const snapshot = { mode: 'desktop', state: 'recording', activeProviderId: 'groq-whisper-turbo', activeShortcut: 'Fn' };
     const listeners = new Set<(event: any) => void>();
@@ -185,16 +207,25 @@ test('OverlayApp unmount disposes its controller, fade timer and runtime listene
     await Promise.resolve(); overlay.flush();
     const emit = (event: unknown) => { listeners.forEach(listener => listener(event)); overlay.flush(); };
     emit({ type: 'partial_transcript_changed', projection: { dictationId: 'capture', phase: 'active', eligible: true, text: 'hello', ordinal: -1 } });
+    for (let i = 0; i < 10; i++) { await Promise.resolve(); overlay.flush(); }
+    // Main sweep canvas + 3 offscreen layer canvases hold active backing stores before teardown.
+    expect(canvases).toHaveLength(4);
+    expect(canvases.every((c) => c.width > 0 && c.height > 0)).toBe(true);
+    const staleFrames = [...overlay.frames.values()];
     emit({ type: 'transcript_completed', dictationId: 'capture', transcript: { id: 'result', text: 'hello' } });
     expect([...overlay.timers.values()].some(timer => timer.delay === 200)).toBe(true);
     expect(listeners.size).toBe(1);
     await overlay.unmount();
     expect(disposed).toBe(true); expect(listeners.size).toBe(0);
     expect(overlay.timers.size).toBe(0);
+    expect(canvases.every((c) => c.width === 0 && c.height === 0)).toBe(true);
+    const compositesAfterUnmount = composites;
+    staleFrames.forEach((fn) => fn(900));
     // Svelte owns one shared tween frame, which drains after the final subscriber leaves.
     overlay.frame(1000); expect(overlay.frames.size).toBe(0);
+    expect(composites).toBe(compositesAfterUnmount);
     expect(overlay.listeners.size).toBe(0);
-  } finally { await overlay.cleanup(); }
+  } finally { canvasProto.getContext = originalGetContext; await overlay.cleanup(); }
 });
 
 // Keep: native platform wins over a conflicting webview hint, including late hydration.
