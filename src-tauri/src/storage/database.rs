@@ -108,6 +108,8 @@ pub fn initialize(connection: &Connection) -> StorageResult<()> {
          );
          CREATE INDEX IF NOT EXISTS transcripts_created_at
            ON transcripts(created_at DESC, id DESC);
+         CREATE INDEX IF NOT EXISTS transcripts_created_instant
+           ON transcripts(julianday(created_at) DESC, id DESC);
          CREATE TABLE IF NOT EXISTS legacy_migrations(
            migration_id TEXT PRIMARY KEY, status TEXT NOT NULL,
            source_checksum TEXT NOT NULL, receipt_json TEXT NOT NULL, updated_at TEXT NOT NULL

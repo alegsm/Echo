@@ -1186,3 +1186,122 @@ fn failed_commit_undoes_the_login_item_change() {
         cleanup(&path);
     }
 }
+
+// Keep: existing v1 databases without transcripts_created_instant gain it idempotently
+// on initialize while keeping schema_version 1, transcripts_created_at and full CRUD.
+#[test]
+fn initialize_adds_created_instant_index_to_v1_database_without_it_and_keeps_crud_working() {
+    let path = test_database("upgrade-created-instant-index");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    {
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE schema_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+                 CREATE TABLE settings(
+                   id INTEGER PRIMARY KEY CHECK(id=1), schema_version INTEGER NOT NULL,
+                   revision INTEGER NOT NULL, value_json TEXT NOT NULL, updated_at TEXT NOT NULL
+                 );
+                 CREATE TABLE history_meta(
+                   id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL
+                 );
+                 CREATE TABLE transcripts(
+                   id TEXT PRIMARY KEY, record_revision INTEGER NOT NULL, created_at TEXT NOT NULL,
+                   text TEXT NOT NULL, duration_ms INTEGER NOT NULL CHECK(duration_ms>=0),
+                   provider_id TEXT NOT NULL, provider_model TEXT, language TEXT, prompt TEXT,
+                   timings_json TEXT NOT NULL, audio_mime_type TEXT NOT NULL,
+                   audio_byte_size INTEGER NOT NULL CHECK(audio_byte_size>=0),
+                   insertion_mode TEXT NOT NULL, source TEXT NOT NULL, error_code TEXT,
+                   updated_at TEXT NOT NULL
+                 );
+                 CREATE INDEX transcripts_created_at ON transcripts(created_at DESC, id DESC);
+                 CREATE TABLE legacy_migrations(
+                   migration_id TEXT PRIMARY KEY, status TEXT NOT NULL,
+                   source_checksum TEXT NOT NULL, receipt_json TEXT NOT NULL, updated_at TEXT NOT NULL
+                 );
+                 INSERT INTO schema_meta(key,value) VALUES('schema_version','1');
+                 INSERT INTO history_meta(id,revision) VALUES(1,1);
+                 INSERT INTO transcripts(
+                   id,record_revision,created_at,text,duration_ms,provider_id,provider_model,
+                   language,prompt,timings_json,audio_mime_type,audio_byte_size,insertion_mode,
+                   source,error_code,updated_at
+                 ) VALUES(
+                   'pre-upgrade',1,'9998-09-09T05:00:00Z','placeholder-existing',1000,
+                   'groq-whisper-turbo',NULL,'en',NULL,
+                   '{\"recordingMs\":1000.0,\"blobReadyMs\":0.0,\"uploadMs\":0.0,\"stopToTranscriptMs\":500.0}',
+                   'audio/wav',4096,'pasted','desktop',NULL,'9998-09-09T05:00:00Z'
+                 );",
+            )
+            .unwrap();
+        let has_instant: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='transcripts_created_instant')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!has_instant);
+    }
+
+    let storage = EchoStorage::open(&path).unwrap();
+    for _ in 0..2 {
+        storage.initialize().unwrap();
+        let connection = storage.lock().unwrap();
+        for index_name in ["transcripts_created_at", "transcripts_created_instant"] {
+            let exists: bool = connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name=?1)",
+                    [index_name],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(exists, "expected index {index_name} to exist");
+        }
+        let version: String = connection
+            .query_row(
+                "SELECT value FROM schema_meta WHERE key='schema_version'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(version, "1");
+    }
+
+    let mut added = transcript("post-upgrade", "9998-09-09T06:00:00Z");
+    added.text = "placeholder-added".into();
+    added.prompt = None;
+    let appended = storage.append_transcript(added).unwrap();
+    assert_eq!(appended.history_revision, 2);
+    assert_eq!(appended.affected_count, 1);
+
+    let updated = storage
+        .update_transcript_delivery("post-upgrade", 1, "copied", None)
+        .unwrap();
+    let updated_row = updated.transcript.unwrap();
+    assert_eq!(updated_row.revision, 2);
+    assert_eq!(updated_row.record.insertion_mode, "copied");
+
+    let page = storage.list_history(10, None).unwrap();
+    let ids: Vec<_> = page
+        .records
+        .iter()
+        .map(|stored| stored.record.id.as_str())
+        .collect();
+    assert_eq!(ids, ["post-upgrade", "pre-upgrade"]);
+
+    let deleted = storage.delete_transcript("post-upgrade", 2).unwrap();
+    assert_eq!(deleted.record_id.as_deref(), Some("post-upgrade"));
+    assert_eq!(deleted.affected_count, 1);
+    assert!(storage.get_transcript("post-upgrade").unwrap().is_none());
+    assert!(storage.get_transcript("pre-upgrade").unwrap().is_some());
+
+    let integrity: String = storage
+        .lock()
+        .unwrap()
+        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(integrity, "ok");
+
+    drop(storage);
+    cleanup(&path);
+}
