@@ -1,5 +1,6 @@
 import { defaultSettings } from '#lib/core/settings.ts';
 import type { EchoErrorCode, EchoRuntimeEvent, EchoSnapshot } from '#lib/core/types.ts';
+import { recordDiagnosticEvent } from '#lib/runtime/debug-logging.ts';
 import { emptyShell, reduceShell } from './overlay-shell-phase';
 import { emptyPreview, PREVIEW_FADE_MS, reduceOverlayPreview } from './overlay-preview';
 
@@ -20,6 +21,11 @@ export const errorLabels: Record<EchoErrorCode, string> = {
   history_write_failed: 'History write failed',
   not_implemented: 'Unavailable'
 };
+
+/** The only writer of overlay `error_shown`: the code alone, never the message. */
+export function recordOverlayError(code: EchoErrorCode | 'overlay_window_failed') {
+  void recordDiagnosticEvent({ area: 'overlay', event: 'error_shown', level: 'warn', fields: { code } });
+}
 
 export function initialOverlayState() {
   return {
@@ -213,6 +219,7 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
     }
 
     if (event.type === 'error') {
+      recordOverlayError(event.code);
       state.actionError = event.message || errorLabels[event.code];
       state.copyStatus = null;
       effects.showTerminalStateTemporarily();

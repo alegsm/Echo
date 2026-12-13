@@ -6,7 +6,7 @@
   import { TONE_SPEED, TONE_COLOR, resolveTonePose } from './state-tone';
   import { createOverlayWindowController } from './overlay-window.svelte';
   import { reduceShell, retainsPreviewWindow } from './overlay-shell-phase';
-  import { createOverlayController, initialOverlayState, overlayPresentation, errorLabels } from './overlay-controller';
+  import { createOverlayController, initialOverlayState, overlayPresentation, errorLabels, recordOverlayError } from './overlay-controller';
   import { providerOptions } from '#lib/core/settings.ts';
   import { createEchoRuntime } from '#lib/runtime/runtime.ts';
   import type { EchoRuntime } from '#lib/core/types.ts';
@@ -36,6 +36,7 @@
   let terminalStateTimer: ReturnType<typeof setTimeout> | undefined;
   const overlayWindow = createOverlayWindowController({
     onError: (message) => {
+      recordOverlayError('overlay_window_failed');
       viewState.actionError = message;
       showTerminalStateTemporarily();
     }
@@ -202,6 +203,7 @@
     } catch (error: unknown) {
       // A failed copy ends a re-copy notice, as a runtime error does, so the button cannot read "Copied".
       controller.hideCopyNotice();
+      recordOverlayError('clipboard_failed');
       viewState.actionError = error instanceof Error ? error.message : errorLabels.clipboard_failed;
       viewState.terminalStateVisible = true;
       viewState.copyStatus = null;

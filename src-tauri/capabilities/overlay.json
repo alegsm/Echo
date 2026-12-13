@@ -18,6 +18,7 @@
     "allow-deliver-transcript",
     "allow-position-overlay",
     "allow-set-fn-hotkey-capture-enabled",
+    "allow-set-fallback-shortcut-registered",
     "allow-start-audio-capture",
     "allow-stop-audio-capture",
     "allow-cancel-audio-capture",

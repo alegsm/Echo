@@ -24,6 +24,10 @@ pub(super) fn apply_settings(
             log::warn!("Native diagnostics setting could not reach the capture actor");
         }
     }
+    crate::hotkey_diagnostic_event::apply(
+        settings.revision,
+        settings.settings.debug_logging_enabled,
+    );
     let _ = app.emit("echo-desktop-state", &envelope);
     Ok(envelope)
 }

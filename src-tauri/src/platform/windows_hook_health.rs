@@ -12,12 +12,46 @@ pub(super) struct HookObservation {
     pub last_callback_tick: u32,
 }
 
+/// Closed Debug log vocabulary for hook availability and probe outcomes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum HookRecord {
+    Available(AvailableReason),
+    Unavailable(UnavailableReason),
+    Probe(ProbeOutcome),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum AvailableReason {
+    Installed,
+    CallbackConfirmed,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum UnavailableReason {
+    Starting,
+    WorkerExited,
+    CallbacksMissing,
+    // Recorded by the Windows supervisor as it stops.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    Shutdown,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ProbeOutcome {
+    CallbackReceived,
+    NoCallback,
+    SendFailed,
+}
+
 pub(super) trait HookPlatform {
     fn install(&mut self) -> bool;
     fn observe(&mut self) -> HookObservation;
     fn stop(&mut self);
     fn resync(&mut self);
     fn lifecycle(&mut self, available: bool);
+    /// Sends input a live hook receives; true only when Windows accepted all of it.
+    fn probe(&mut self) -> bool;
+    fn record(&mut self, record: HookRecord);
 }
 
 #[derive(Default)]
@@ -34,6 +68,10 @@ pub(super) struct HookHealth {
     input_baseline_tick: Option<u32>,
     session_active: Option<bool>,
     unlock_generation: u32,
+    // Callback tick observed when the pending probe was sent.
+    probe_baseline: Option<u32>,
+    // A run of answered probes logs its first answer only.
+    probe_run_answered: bool,
 }
 
 impl HookHealth {
@@ -41,7 +79,10 @@ impl HookHealth {
         let observation = platform.observe();
         if !self.initialized {
             self.initialized = true;
-            platform.lifecycle(false);
+            self.publish(
+                platform,
+                HookRecord::Unavailable(UnavailableReason::Starting),
+            );
         }
         if (self.session_active == Some(false) && observation.session_active)
             || self.unlock_generation != observation.unlock_generation
@@ -49,6 +90,7 @@ impl HookHealth {
             self.attempts = 0;
             self.next_attempt_ms = now_ms;
             self.suspect_since_ms = None;
+            self.probe_baseline = None;
             self.input_baseline_tick = observation.last_input_tick;
             if self.available {
                 platform.resync();
@@ -70,7 +112,10 @@ impl HookHealth {
                 self.available = true;
                 self.stable_since_ms = now_ms;
                 self.input_baseline_tick = observation.last_input_tick;
-                platform.lifecycle(true);
+                self.publish(
+                    platform,
+                    HookRecord::Available(AvailableReason::CallbackConfirmed),
+                );
             } else {
                 self.awaiting_callback = None;
                 platform.stop();
@@ -94,22 +139,52 @@ impl HookHealth {
                 let delta = input.wrapping_sub(observation.last_callback_tick);
                 newer_than_baseline && delta > SILENCE_MS as u32 && delta < i32::MAX as u32
             });
-            if !observation.session_active || !missing_callbacks {
-                self.suspect_since_ms = None;
-            } else if self.last_callback_tick != observation.last_callback_tick {
-                self.suspect_since_ms = Some(now_ms);
+            if self
+                .probe_baseline
+                .is_some_and(|baseline| baseline != observation.last_callback_tick)
+            {
+                self.probe_baseline = None;
+                if !self.probe_run_answered {
+                    self.probe_run_answered = true;
+                    platform.record(HookRecord::Probe(ProbeOutcome::CallbackReceived));
+                }
             }
+            let suspecting = observation.session_active && missing_callbacks;
+            let callback_moved = self.last_callback_tick != observation.last_callback_tick;
             self.last_callback_tick = observation.last_callback_tick;
-            let silent_removal = observation.session_active
-                && missing_callbacks
-                && now_ms.saturating_sub(*self.suspect_since_ms.get_or_insert(now_ms))
-                    >= SILENCE_MS;
+            if !suspecting {
+                self.suspect_since_ms = None;
+            } else if callback_moved || self.suspect_since_ms.is_none() {
+                self.suspect_since_ms = Some(now_ms);
+                // GetLastInputInfo also counts input the hooks never see (touchpad
+                // gestures, touch, pen). A live hook receives this probe's callback.
+                if self.probe_baseline.is_none() {
+                    if platform.probe() {
+                        self.probe_baseline = Some(observation.last_callback_tick);
+                    } else {
+                        self.probe_run_answered = false;
+                        platform.record(HookRecord::Probe(ProbeOutcome::SendFailed));
+                    }
+                }
+            }
+            let silent_removal = suspecting
+                && self
+                    .suspect_since_ms
+                    .is_some_and(|since| now_ms.saturating_sub(since) >= SILENCE_MS);
             if observation.alive && !silent_removal {
                 return;
             }
             self.require_callback |= silent_removal;
             self.available = false;
-            platform.lifecycle(false);
+            let reason = if !observation.alive {
+                UnavailableReason::WorkerExited
+            } else {
+                if self.probe_baseline.is_some() {
+                    platform.record(HookRecord::Probe(ProbeOutcome::NoCallback));
+                }
+                UnavailableReason::CallbacksMissing
+            };
+            self.publish(platform, HookRecord::Unavailable(reason));
             platform.stop();
             self.next_attempt_ms = now_ms.saturating_add(if self.attempts >= MAX_ATTEMPTS {
                 COOLDOWN_MS
@@ -136,7 +211,7 @@ impl HookHealth {
             self.stable_since_ms = now_ms;
             self.input_baseline_tick = observation.last_input_tick;
             self.suspect_since_ms = None;
-            platform.lifecycle(true);
+            self.publish(platform, HookRecord::Available(AvailableReason::Installed));
         } else {
             platform.stop();
             self.next_attempt_ms = now_ms.saturating_add(if self.attempts == MAX_ATTEMPTS {
@@ -145,6 +220,14 @@ impl HookHealth {
                 100 << (self.attempts - 1)
             });
         }
+    }
+
+    /// Every availability change ends the probe run and drops a pending probe.
+    fn publish(&mut self, platform: &mut impl HookPlatform, record: HookRecord) {
+        self.probe_baseline = None;
+        self.probe_run_answered = false;
+        platform.record(record);
+        platform.lifecycle(matches!(record, HookRecord::Available(_)));
     }
 
     pub fn next_delay_ms(&self, now_ms: u64) -> u64 {
@@ -177,6 +260,12 @@ mod tests {
         input_tick: Option<u32>,
         callback_tick: u32,
         reset_callback_on_install: bool,
+        // SendInput accepted the probe pair.
+        probe_sends: bool,
+        // A live hook sees the probe: its callback stamps the injected input's tick.
+        probe_answers: bool,
+        probes: usize,
+        records: Vec<HookRecord>,
     }
     impl HookPlatform for Platform {
         fn install(&mut self) -> bool {
@@ -205,7 +294,20 @@ mod tests {
         fn lifecycle(&mut self, available: bool) {
             self.events.push(available);
         }
+        fn probe(&mut self) -> bool {
+            self.probes += 1;
+            if self.probe_answers {
+                self.callback_tick = self.input_tick.unwrap_or(0);
+            }
+            self.probe_sends
+        }
+        fn record(&mut self, record: HookRecord) {
+            self.records.push(record);
+        }
     }
+
+    use super::HookRecord::{Available, Probe, Unavailable};
+    use super::{AvailableReason::*, ProbeOutcome::*, UnavailableReason::*};
 
     // Keep: failures retry with bounded backoff and leave the runtime on fallback.
     #[test]
@@ -251,6 +353,15 @@ mod tests {
         assert_eq!(platform.events, [false, true, false, true]);
         assert_eq!(platform.resyncs, 2);
         assert_eq!(platform.stops, 2);
+        assert_eq!(
+            platform.records,
+            [
+                Unavailable(Starting),
+                Available(Installed),
+                Unavailable(WorkerExited),
+                Available(Installed)
+            ]
+        );
     }
 
     // Keep: an exhausted episode can recover without restarting the process.
@@ -315,6 +426,9 @@ mod tests {
         health.tick(50_000, &mut platform);
         health.tick(54_999, &mut platform);
         assert_eq!(platform.events, [false, true]);
+        // The probe could not be sent, so the passive timing still decides the loss.
+        assert_eq!(platform.probes, 1);
+        assert_eq!(platform.records.last(), Some(&Probe(SendFailed)));
         health.tick(55_000, &mut platform);
         assert_eq!(platform.events, [false, true, false]);
         health.tick(55_100, &mut platform);
@@ -322,6 +436,61 @@ mod tests {
         platform.callback_tick = 55_101;
         health.tick(55_101, &mut platform);
         assert_eq!(platform.events, [false, true, false, true]);
+        assert_eq!(
+            platform.records,
+            [
+                Unavailable(Starting),
+                Available(Installed),
+                Probe(SendFailed),
+                Unavailable(CallbacksMissing),
+                Available(CallbackConfirmed)
+            ]
+        );
+    }
+
+    // Keep: input the hooks never see (touchpad gestures, touch, pen) is not a lost hook.
+    #[test]
+    fn hook_health_a_live_hook_answers_the_probe() {
+        let mut health = HookHealth::default();
+        let mut platform = Platform {
+            installs: [true].into(),
+            alive: true,
+            probe_sends: true,
+            probe_answers: true,
+            ..Platform::default()
+        };
+        health.tick(0, &mut platform);
+        for time in (1_000..=31_000).step_by(1_000) {
+            platform.input_tick = Some(time as u32);
+            health.tick(time, &mut platform);
+        }
+        assert_eq!(platform.events, [false, true]);
+        assert!(platform.probes > 1, "{}", platform.probes);
+        // One record for the whole run of answered probes, not one per probe.
+        assert_eq!(
+            platform.records,
+            [
+                Unavailable(Starting),
+                Available(Installed),
+                Probe(CallbackReceived)
+            ]
+        );
+        // A dead hook leaves the probe unanswered, and the loss stands after SILENCE_MS.
+        platform.probe_answers = false;
+        let probes = platform.probes;
+        for time in (32_000..=40_000).step_by(1_000) {
+            platform.input_tick = Some(time as u32);
+            health.tick(time, &mut platform);
+        }
+        assert_eq!(platform.events, [false, true]);
+        platform.input_tick = Some(41_000);
+        health.tick(41_000, &mut platform);
+        assert_eq!(platform.events, [false, true, false]);
+        assert_eq!(platform.probes, probes + 1);
+        assert_eq!(
+            platform.records[3..],
+            [Probe(NoCallback), Unavailable(CallbacksMissing)]
+        );
     }
 
     // Keep: elevated-window input must not repeatedly swap fallback and native sources.
@@ -340,6 +509,8 @@ mod tests {
         health.tick(15_000, &mut platform);
         assert_eq!(platform.events, [false, true, false]);
         health.tick(15_100, &mut platform);
+        // Awaiting its own callback, the replacement sends no probe.
+        let probes = platform.probes;
         for time in [16_000, 21_000, 80_000] {
             platform.input_tick = Some(time as u32);
             health.tick(time, &mut platform);
@@ -355,6 +526,7 @@ mod tests {
         health.tick(80_102, &mut platform);
         assert_eq!(platform.attempts, 3);
         assert_eq!(platform.events, [false, true, false]);
+        assert_eq!(platform.probes, probes);
         platform.callback_tick = 80_103;
         health.tick(80_103, &mut platform);
         assert_eq!(platform.events, [false, true, false, true]);

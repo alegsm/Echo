@@ -5,6 +5,7 @@ macro_rules! for_each_echo_command {
             copy_transcript => crate::commands::clipboard::copy_transcript,
             position_overlay => crate::commands::overlay_position::position_overlay,
             set_fn_hotkey_capture_enabled => crate::commands::modifier::set_fn_hotkey_capture_enabled,
+            set_fallback_shortcut_registered => crate::commands::modifier::set_fallback_shortcut_registered,
             get_desktop_permissions => crate::commands::permissions::get_desktop_permissions,
             request_desktop_permission => crate::commands::permissions::request_desktop_permission,
             open_desktop_permission_settings => crate::commands::permissions::open_desktop_permission_settings,
@@ -315,6 +316,7 @@ mod tests {
                 "allow-deliver-transcript",
                 "allow-position-overlay",
                 "allow-set-fn-hotkey-capture-enabled",
+                "allow-set-fallback-shortcut-registered",
                 "allow-start-audio-capture",
                 "allow-stop-audio-capture",
                 "allow-cancel-audio-capture",
@@ -326,6 +328,46 @@ mod tests {
                 "allow-get-persisted-transcript",
                 "allow-probe-diagnostic-log"
             ])
+        );
+    }
+
+    // Keep: only the overlay, which owns shortcut registration, reports the fallback outcome.
+    #[test]
+    fn fallback_registration_status_is_overlay_only() {
+        let names = for_each_echo_command!(collect_command_names);
+        assert!(names.contains(&"set_fallback_shortcut_registered"));
+        let grant = "allow-set-fallback-shortcut-registered";
+        let compiled: serde_json::Value =
+            serde_json::from_str(include_str!("../gen/schemas/capabilities.json")).unwrap();
+        for (source, surface, granted) in [
+            (
+                include_str!("../capabilities/dashboard.json"),
+                "dashboard",
+                0,
+            ),
+            (include_str!("../capabilities/overlay.json"), "overlay", 1),
+        ] {
+            let capability: serde_json::Value = serde_json::from_str(source).unwrap();
+            for grants in [
+                &capability["permissions"],
+                &compiled[surface]["permissions"],
+            ] {
+                let count = grants
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|p| *p == grant)
+                    .count();
+                assert_eq!(count, granted, "{surface}");
+            }
+        }
+        let handler = include_str!("commands/modifier.rs")
+            .split("pub fn set_fallback_shortcut_registered(")
+            .nth(1)
+            .unwrap();
+        assert!(
+            handler.find("require_overlay(&window)?").unwrap()
+                < handler.find("set_fallback_shortcut_registered(").unwrap()
         );
     }
 

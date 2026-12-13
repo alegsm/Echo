@@ -15,6 +15,7 @@ import {
   createHotkeyController,
   HotkeyConfigurationError,
   monotonicClock,
+  type FallbackRegistrationCause,
   type HotkeyBoundary,
   type HotkeyClock
 } from '#lib/runtime/desktop/hotkey-controller.ts';
@@ -31,7 +32,7 @@ import { createNativeTranscriptionClient } from '#lib/runtime/desktop/native-tra
 import { createPartialTranscriptState } from '#lib/runtime/desktop/partial-transcript-state.ts';
 import { createDesktopTranscriptDelivery } from '#lib/runtime/desktop/transcript-delivery.ts';
 import { createReportedTranscriptDelivery } from '#lib/runtime/desktop/reported-transcript-delivery.ts';
-import { setNativeDebugLoggingEnabled } from '#lib/runtime/debug-logging.ts';
+import { recordDiagnosticEvent, setNativeDebugLoggingEnabled } from '#lib/runtime/debug-logging.ts';
 
 /** How long after a delivery settles a double tap of the shortcut copies that transcript again. */
 const RECOPY_WINDOW_MS = 10_000;
@@ -45,6 +46,11 @@ type DesktopRuntimeOptions = {
   hotkeyClock?: HotkeyClock;
   hotkeyOwner: boolean;
   syncDiagnostics(enabled: boolean): Promise<void>;
+  /**
+   * Windows only: a fallback that fails to register after an availability change, rather than
+   * after the user's own shortcut change, goes to Keybinds and the Debug log instead of the pill.
+   */
+  windowsShortcutHealth?: boolean;
 };
 
 /** Composes the disposable metadata-only desktop runtime over native authority. */
@@ -116,6 +122,10 @@ class DesktopRuntime implements EchoRuntime {
       boundary: options.hotkeyBoundary,
       bindRecopy: (pressedAt) => this.bindRecopy(pressedAt),
       onError: (error) => this.emitShortcutError(error),
+      onFallbackRegistration: options.windowsShortcutHealth
+        ? (registered, cause) => this.reportFallbackRegistration(registered, cause)
+        : undefined,
+      quietAutomaticFallbackFailure: options.windowsShortcutHealth,
       clock: this.clock,
       onCancel: async (cause) => (await this.cancelCapture(cause === 'recopy' ? 'recopy_gesture' : undefined)).ok,
       onHandsFreeChanged: (active) => {
@@ -409,6 +419,17 @@ class DesktopRuntime implements EchoRuntime {
   private emit(event: EchoRuntimeEvent) {
     if (this.isDisposed) return;
     for (const listener of this.listeners) listener(event);
+  }
+
+  /** Keybinds reads the outcome from the native snapshot, so a dashboard opened later sees it. */
+  private reportFallbackRegistration(registered: boolean, cause: FallbackRegistrationCause) {
+    void this.options.boundary.invoke<void>('set_fallback_shortcut_registered', { registered }).catch(() => undefined);
+    void recordDiagnosticEvent({
+      area: 'hotkey',
+      event: registered ? 'fallback_registered' : 'fallback_failed',
+      level: registered ? 'info' : 'warn',
+      fields: { stage: cause }
+    });
   }
 
   private emitShortcutError(error: unknown) {

@@ -32,6 +32,7 @@ pub enum EchoErrorCode {
 pub struct EchoSnapshot {
     pub mode: &'static str,
     pub native_modifier_available: Option<bool>,
+    pub fallback_shortcut_registered: Option<bool>,
     pub state: EchoState,
     pub active_provider_id: String,
     pub active_shortcut: String,

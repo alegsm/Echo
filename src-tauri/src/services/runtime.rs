@@ -34,6 +34,7 @@ pub enum Activity {
 struct RuntimeInner {
     sequence: u64,
     native_modifier_available: Option<bool>,
+    fallback_shortcut_registered: Option<bool>,
     settings_revision: Option<u64>,
     settings: PersistedSettings,
     capture_phase: CapturePhase,
@@ -64,6 +65,7 @@ impl Default for EchoRuntime {
             inner: Arc::new(Mutex::new(RuntimeInner {
                 sequence: 0,
                 native_modifier_available: None,
+                fallback_shortcut_registered: None,
                 settings_revision: None,
                 settings: PersistedSettings::default(),
                 capture_phase: CapturePhase::Idle,
@@ -98,6 +100,19 @@ impl EchoRuntime {
     ) -> Result<DesktopStateEnvelope, RuntimeError> {
         let mut inner = self.lock()?;
         inner.native_modifier_available = Some(available);
+        // The renderer registers the fallback again after each availability change.
+        inner.fallback_shortcut_registered = None;
+        inner.advance();
+        Ok(inner.envelope())
+    }
+
+    /// The overlay reports whether its fallback shortcut registered while native capture is down.
+    pub fn set_fallback_shortcut_registered(
+        &self,
+        registered: bool,
+    ) -> Result<DesktopStateEnvelope, RuntimeError> {
+        let mut inner = self.lock()?;
+        inner.fallback_shortcut_registered = Some(registered);
         inner.advance();
         Ok(inner.envelope())
     }
@@ -414,6 +429,7 @@ impl RuntimeInner {
         EchoSnapshot {
             mode: "desktop",
             native_modifier_available: self.native_modifier_available,
+            fallback_shortcut_registered: self.fallback_shortcut_registered,
             state: self.display_state(),
             active_provider_id: self.settings.provider_id.clone(),
             active_shortcut: self.settings.push_to_talk_shortcut.clone(),

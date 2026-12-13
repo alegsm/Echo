@@ -96,6 +96,9 @@ export class HotkeyConfigurationError extends Error {
   }
 }
 
+/** `settings` when the primary/fallback pair differs from the previous `configure()` call. */
+export type FallbackRegistrationCause = 'automatic' | 'settings';
+
 type HotkeyControllerOptions<Binding extends object> = {
   boundary: HotkeyBoundary;
   /**
@@ -111,10 +114,14 @@ type HotkeyControllerOptions<Binding extends object> = {
   onCancel(cause?: 'recopy'): void | boolean | Promise<void | boolean>;
   onHandsFreeChanged?(active: boolean): void;
   onError?(error: unknown): void;
+  /** Reports the fallback registration that runs only after native capture failed. */
+  onFallbackRegistration?(registered: boolean, cause: FallbackRegistrationCause): void;
   onPress(): void | boolean | Promise<void | boolean>;
   /** Runs after the first tap's capture is cancelled, with the binding its first press received. */
   onRecopy?(binding: Binding): void | Promise<void>;
   onRelease(): void | Promise<void>;
+  /** An `automatic` fallback rejection resolves with no shortcut instead of rejecting `configure()`. */
+  quietAutomaticFallbackFailure?: boolean;
 };
 
 /** Owns tap/hold intent, debounce and registration for every desktop shortcut source. */
@@ -167,11 +174,16 @@ class HotkeyController<Binding extends object> {
 
   async configure(primaryValue: string | undefined, fallbackValue?: string) {
     if (this.isDisposed) return undefined;
-    this.requestedPrimary = normalizeShortcut(primaryValue);
-    this.requestedFallback = normalizeShortcut(fallbackValue);
+    const primary = normalizeShortcut(primaryValue);
+    const fallback = normalizeShortcut(fallbackValue);
+    // Startup, availability events and unrelated settings changes keep the pair.
+    const cause: FallbackRegistrationCause = this.configurationRevision > 0
+      && (primary !== this.requestedPrimary || fallback !== this.requestedFallback) ? 'settings' : 'automatic';
+    this.requestedPrimary = primary;
+    this.requestedFallback = fallback;
     const revision = ++this.configurationRevision;
     const configured = this.configurationTail.then(() =>
-      this.applyConfiguration(primaryValue, fallbackValue, revision)
+      this.applyConfiguration(primaryValue, fallbackValue, revision, cause)
     );
     this.configurationTail = configured.catch(() => undefined);
     return configured;
@@ -180,7 +192,8 @@ class HotkeyController<Binding extends object> {
   private async applyConfiguration(
     primaryValue: string | undefined,
     fallbackValue: string | undefined,
-    revision: number
+    revision: number,
+    cause: FallbackRegistrationCause
   ) {
     const primary = normalizeShortcut(primaryValue);
     const fallback = normalizeShortcut(fallbackValue);
@@ -199,8 +212,9 @@ class HotkeyController<Binding extends object> {
       return undefined;
     }
     if (isNativeModifierShortcut(primary)) {
-      const active = await this.configureNative(primary, fallback, revision);
-      if (!this.configurationChanged(revision)) this.rememberConfiguration(primary, fallback);
+      const active = await this.configureNative(primary, fallback, revision, cause);
+      // A quiet fallback failure stays unremembered, so the next configure() registers again.
+      if (active !== undefined && !this.configurationChanged(revision)) this.rememberConfiguration(primary, fallback);
       return active;
     }
     await this.options.boundary.setFnCaptureEnabled(false);
@@ -331,7 +345,12 @@ class HotkeyController<Binding extends object> {
     }
   }
 
-  private async configureNative(shortcut: string, fallback: string | undefined, revision: number): Promise<string | undefined> {
+  private async configureNative(
+    shortcut: string,
+    fallback: string | undefined,
+    revision: number,
+    cause: FallbackRegistrationCause
+  ): Promise<string | undefined> {
     // Query health while capture is disabled. Recovery removes the old fallback first.
     const available = await this.options.boundary.setFnCaptureEnabled(false);
     if (this.configurationChanged(revision)) return undefined;
@@ -351,7 +370,16 @@ class HotkeyController<Binding extends object> {
     if (!fallback || isNativeModifierShortcut(fallback)) {
       throw new HotkeyConfigurationError('missing_fallback');
     }
-    await this.registerGlobal(fallback, revision, true);
+    // Native capture failed above, so a fallback failure leaves no working shortcut.
+    let registered: boolean;
+    try {
+      registered = await this.registerGlobal(fallback, revision, true);
+    } catch (error) {
+      if (!this.configurationChanged(revision)) this.options.onFallbackRegistration?.(false, cause);
+      if (cause === 'automatic' && this.options.quietAutomaticFallbackFailure) return undefined;
+      throw error;
+    }
+    if (registered) this.options.onFallbackRegistration?.(true, cause);
     return this.activeShortcut;
   }
 

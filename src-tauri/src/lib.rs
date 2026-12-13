@@ -7,6 +7,7 @@ mod bounded_log;
 mod command_registry;
 mod commands;
 mod diagnostics;
+mod hotkey_diagnostic_event;
 mod microphone_diagnostic_event;
 mod microphone_diagnostics;
 mod microphone_metrics;
