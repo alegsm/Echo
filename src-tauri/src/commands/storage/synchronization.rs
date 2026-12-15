@@ -24,6 +24,12 @@ pub(super) fn apply_settings(
             log::warn!("Native diagnostics setting could not reach the capture actor");
         }
     }
+    #[cfg(target_os = "macos")]
+    crate::services::performance::apply_setting(
+        app,
+        settings.revision,
+        settings.settings.debug_logging_enabled,
+    );
     let _ = app.emit("echo-desktop-state", &envelope);
     Ok(envelope)
 }

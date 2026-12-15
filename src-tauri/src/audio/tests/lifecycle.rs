@@ -946,3 +946,132 @@ fn stale_stream_notifications_cannot_affect_a_newer_recording() {
         })
         .unwrap();
 }
+
+// Keep: CASES 1, 3, 6 — fake capture emits first nonempty PCM once, one sample-derived stop on
+// automatic limit with no duplicate on repeated stop, and unpaired boundaries across cancel/restart.
+#[cfg(target_os = "macos")]
+#[test]
+fn capture_lifecycle_emits_deduplicated_stop_and_unpaired_perf_boundaries() {
+    const CHILD: &str = "ECHO_TEST_PERF_LIFECYCLE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.env(CHILD, "1").args([
+            "--exact",
+            "audio::tests::lifecycle::capture_lifecycle_emits_deduplicated_stop_and_unpaired_perf_boundaries",
+            "--nocapture",
+        ]);
+        assert!(
+            child.status().unwrap().success(),
+            "perf lifecycle child failed"
+        );
+        return;
+    }
+
+    let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let sink_lines = std::sync::Arc::clone(&lines);
+    crate::services::performance::enable_global_for_test(
+        1,
+        Duration::from_millis(25),
+        move |line| sink_lines.lock().unwrap().push(line.to_owned()),
+    );
+
+    let backend = FakeBackend::sequence([
+        PlayBehavior::Script(vec![
+            FakeCallback::Pcm(Vec::new()),
+            FakeCallback::Pcm(vec![0.2; 7_200]),
+            FakeCallback::Pcm(vec![0.2; 7_200]),
+        ]),
+        PlayBehavior::Samples(vec![0.2; 4_800]),
+        PlayBehavior::Samples(vec![0.2; 9_600]),
+    ]);
+    let (capture, events) = spawn_with_events(backend, test_policy());
+    capture.freeze_time();
+
+    // 1. Automatic 10-minute deadline seals once; repeated manual stop does not duplicate stop_us.
+    let capped = begin(&capture, owner("overlay"), "deadline");
+    capture.advance_time(Duration::from_secs(600));
+    let _ = event_with_outcome(&events, "artifact_created");
+    let metadata = capture
+        .stop(StopCapture {
+            owner: owner("overlay"),
+            intent_id: "deadline".into(),
+            session_id: capped.session_id.clone(),
+        })
+        .unwrap();
+    assert_eq!(metadata.duration_ms, 300);
+
+    // 2. Cancelled capture leaves an unpaired pcm_us before a rapid restart completes cleanly.
+    let cancelled = begin(&capture, owner("overlay"), "cancelled");
+    capture
+        .cancel(CancelCapture {
+            owner: owner("overlay"),
+            intent_id: "cancelled".into(),
+            session_id: Some(cancelled.session_id),
+            reason: "user_cancelled",
+        })
+        .unwrap();
+    let restarted = begin(&capture, owner("overlay"), "restarted");
+    let restarted_meta = capture
+        .stop(StopCapture {
+            owner: owner("overlay"),
+            intent_id: "restarted".into(),
+            session_id: restarted.session_id,
+        })
+        .unwrap();
+    assert_eq!(restarted_meta.duration_ms, 200);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while std::time::Instant::now() < deadline {
+        let guard = lines.lock().unwrap();
+        let non_sample_count = guard
+            .iter()
+            .filter(|line| !line.starts_with("perf sample_us="))
+            .count();
+        if non_sample_count >= 5
+            && guard
+                .last()
+                .is_some_and(|line| line.starts_with("perf sample_us="))
+        {
+            break;
+        }
+        drop(guard);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let recorded = lines.lock().unwrap().clone();
+    let perf_events: Vec<_> = recorded
+        .iter()
+        .filter(|line| !line.starts_with("perf sample_us="))
+        .collect();
+    let kinds: Vec<_> = perf_events
+        .iter()
+        .map(|line| line.split('=').next().unwrap())
+        .collect();
+    assert_eq!(
+        kinds,
+        vec![
+            "perf pcm_us",
+            "perf stop_us",
+            "perf pcm_us",
+            "perf pcm_us",
+            "perf stop_us",
+        ],
+        "recorded lines: {recorded:?}"
+    );
+    assert!(
+        recorded
+            .last()
+            .is_some_and(|line| line.starts_with("perf sample_us=")),
+        "expected trailing sample line in {recorded:?}"
+    );
+    assert!(
+        perf_events[1].ends_with(" recording_ms=300"),
+        "expected 300ms sample duration: {}",
+        perf_events[1]
+    );
+    assert!(
+        perf_events[4].ends_with(" recording_ms=200"),
+        "expected 200ms sample duration: {}",
+        perf_events[4]
+    );
+}

@@ -92,12 +92,18 @@ pub fn deliver(
         .publish_protected(text)
         .map_err(|_| DeliveryError::ClipboardFailed)?;
     if !paste_after_transcription {
+        #[cfg(target_os = "macos")]
+        crate::services::performance::mark_copy();
         return Ok(DeliveryOutcome::Copied);
     }
     sleep(Duration::from_millis(250));
     let outcome = platform
         .paste()
-        .map(|()| DeliveryOutcome::Pasted)
+        .map(|()| {
+            #[cfg(target_os = "macos")]
+            crate::services::performance::mark_paste();
+            DeliveryOutcome::Pasted
+        })
         .map_err(|_| DeliveryError::InsertionFailed);
     if let Some(previous) = previous {
         sleep(Duration::from_millis(150));
@@ -266,6 +272,34 @@ mod tests {
     // Keep: one native operation owns snapshot, protected publication, both waits and cleanup.
     #[test]
     fn transcript_delivery_policy_and_failure_matrix() {
+        #[cfg(target_os = "macos")]
+        {
+            const CHILD: &str = "ECHO_TEST_PERF_DELIVERY_CHILD";
+            if std::env::var_os(CHILD).is_none() {
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+                child.env(CHILD, "1").args([
+                    "--exact",
+                    "services::transcript_delivery::tests::transcript_delivery_policy_and_failure_matrix",
+                    "--nocapture",
+                ]);
+                assert!(
+                    child.status().unwrap().success(),
+                    "perf delivery child failed"
+                );
+                return;
+            }
+        }
+        #[cfg(target_os = "macos")]
+        let perf_events = {
+            let events = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
+            let sink = std::sync::Arc::clone(&events);
+            crate::services::performance::enable_global_for_test(
+                1,
+                Duration::from_millis(15),
+                move |line| sink.lock().unwrap().push(line.to_owned()),
+            );
+            events
+        };
         for (paste, restore, failure, expected, calls, waits, text) in [
             (
                 true,
@@ -351,21 +385,89 @@ mod tests {
         ] {
             let platform = Platform::new(failure);
             let slept = RefCell::new(vec![]);
-            assert_eq!(
-                deliver(
-                    &platform,
-                    |d| slept.borrow_mut().push(d.as_millis()),
-                    "transcript",
-                    paste,
-                    restore
-                ),
-                expected,
-                "{failure}/{paste}/{restore}"
+            #[cfg(target_os = "macos")]
+            perf_events.lock().unwrap().clear();
+            let result = deliver(
+                &platform,
+                |d| {
+                    slept.borrow_mut().push(d.as_millis());
+                    #[cfg(target_os = "macos")]
+                    if d == Duration::from_millis(150) {
+                        let timeout = if matches!(expected, Ok(DeliveryOutcome::Pasted)) {
+                            Duration::from_secs(2)
+                        } else {
+                            Duration::from_millis(60)
+                        };
+                        let deadline = Instant::now() + timeout;
+                        while Instant::now() < deadline {
+                            if perf_events
+                                .lock()
+                                .unwrap()
+                                .iter()
+                                .any(|line| line.starts_with("perf sample_us="))
+                            {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        perf_events.lock().unwrap().push("restore_wait".to_owned());
+                    }
+                },
+                "transcript",
+                paste,
+                restore,
             );
+            assert_eq!(result, expected, "{failure}/{paste}/{restore}");
             let clipboard = platform.0.borrow();
             assert_eq!(clipboard.calls, calls, "{failure}");
             assert_eq!(*slept.borrow(), waits, "{failure}");
             assert_eq!(clipboard.text, text, "{failure}");
+            #[cfg(target_os = "macos")]
+            {
+                if expected.is_ok() {
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while Instant::now() < deadline {
+                        if perf_events
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .any(|line| line.starts_with("perf sample_us="))
+                        {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    if calls.contains(&"restore") {
+                        // Allow any buggy post-restore mark to flush before asserting order.
+                        std::thread::sleep(Duration::from_millis(40));
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(60));
+                }
+                let observed: Vec<&'static str> = perf_events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|entry| match entry.as_str() {
+                        "restore_wait" => Some("restore_wait"),
+                        line if line.starts_with("perf copy_us=") => Some("perf_copy"),
+                        line if line.starts_with("perf paste_us=") => Some("perf_paste"),
+                        _ => None,
+                    })
+                    .collect();
+                let expected_perf: Vec<&'static str> = match (&expected, calls.contains(&"restore"))
+                {
+                    (Ok(DeliveryOutcome::Copied), _) => vec!["perf_copy"],
+                    (Ok(DeliveryOutcome::Pasted), true) => vec!["perf_paste", "restore_wait"],
+                    (Ok(DeliveryOutcome::Pasted), false) => vec!["perf_paste"],
+                    (Err(_), true) => vec!["restore_wait"],
+                    (Err(_), false) => vec![],
+                };
+                assert_eq!(
+                    observed, expected_perf,
+                    "perf order for {failure}/{paste}/{restore}"
+                );
+            }
         }
     }
 

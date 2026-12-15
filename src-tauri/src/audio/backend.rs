@@ -181,6 +181,10 @@ impl CaptureBuffer {
         buffer.outstanding_samples += count;
         self.sample_count.fetch_add(count, Ordering::Relaxed);
         drop(buffer);
+        #[cfg(target_os = "macos")]
+        if accepted == 0 && count > 0 {
+            crate::services::performance::mark_pcm();
+        }
         // A start response may only follow data becoming observable to stop().
         self.report_first_callback();
         if wanted > available {
@@ -883,6 +887,75 @@ mod tests {
         assert_eq!(
             blocks.iter().flatten().copied().collect::<Vec<_>>(),
             vec![0.25; 960]
+        );
+    }
+
+    // Keep: CASE 1 — empty callbacks keep readiness intact without marking PCM; only the first
+    // accepted nonempty PCM block marks once.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn first_nonempty_pcm_marks_once_without_changing_callback_readiness() {
+        const CHILD: &str = "ECHO_TEST_PERF_BACKEND_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.env(CHILD, "1").args([
+                "--exact",
+                "audio::backend::tests::first_nonempty_pcm_marks_once_without_changing_callback_readiness",
+                "--nocapture",
+            ]);
+            assert!(
+                child.status().unwrap().success(),
+                "perf backend child failed"
+            );
+            return;
+        }
+
+        let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink_lines = Arc::clone(&lines);
+        crate::services::performance::enable_global_for_test(
+            1,
+            Duration::from_millis(25),
+            move |line| sink_lines.lock().unwrap().push(line.to_owned()),
+        );
+
+        let (buffer, events) = test_buffer();
+        buffer.append::<f32>(&[]);
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            BackendEvent::FirstCallback(_)
+        ));
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(
+            lines.lock().unwrap().is_empty(),
+            "empty callback must not emit perf pcm_us: {:?}",
+            lines.lock().unwrap()
+        );
+
+        buffer.append(&[0.25_f32; 16]);
+        buffer.append(&[0.5_f32; 16]);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if lines
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|line| line.starts_with("perf sample_us="))
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let recorded = lines.lock().unwrap().clone();
+        let kinds: Vec<_> = recorded
+            .iter()
+            .map(|line| line.split('=').next().unwrap())
+            .collect();
+        assert_eq!(
+            kinds,
+            vec!["perf pcm_us", "perf sample_us"],
+            "recorded lines: {recorded:?}"
         );
     }
 }

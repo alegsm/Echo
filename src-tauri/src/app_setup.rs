@@ -138,6 +138,12 @@ fn initialize_runtime(
         .apply_diagnostics_setting(persisted.revision, persisted.settings.debug_logging_enabled)
         .map_err(|error| std::io::Error::other(error.to_string()))?;
     app.manage(audio_capture.clone());
+    #[cfg(target_os = "macos")]
+    crate::services::performance::apply_setting(
+        app.handle(),
+        persisted.revision,
+        persisted.settings.debug_logging_enabled,
+    );
     Ok(audio_capture)
 }
 
@@ -270,6 +276,10 @@ fn start_modifier_monitor(app: &tauri::App) {
     let health_handle = handle.clone();
     let result = platform::start_modifier_monitor(
         move |pressed| {
+            #[cfg(target_os = "macos")]
+            if pressed {
+                crate::services::performance::mark_key();
+            }
             let _ = handle.emit(
                 "echo-fn-hotkey",
                 FnHotkeyEvent {

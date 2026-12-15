@@ -244,6 +244,31 @@ bun scripts/update-staging.ts --serve <staging directory> --tamper
 
 Run `bun scripts/perf-report.ts <database-path>` on an explicit Echo SQLite database. The read-only report groups valid samples by provider and timing name and prints counts, nearest-rank p50, p90 and p95 in milliseconds, and UTC date ranges. Older databases show `stages: unavailable` alongside the original timings. Missing measurements do not count as zero.
 
+## macOS performance log lines
+
+On macOS, [services/performance.rs](../src-tauri/src/services/performance.rs) writes deferred native timing and post-dictation memory lines to Echo's existing debug log at `~/Library/Logs/app.echostt.desktop/Echo.log` while **Debug log** (`debug_logging_enabled`) is turned on in Settings. Nothing is emitted, and no worker thread or timer runs, while the setting stays off from process start. Turning the setting off discards buffered lines and parks the worker without periodic wakeups.
+
+All lines travel through the existing `Info` dispatch in [lib.rs](../src-tauri/src/lib.rs) and the bounded writer in [bounded_log.rs](../src-tauri/src/bounded_log.rs): `Echo.log` rotates at `1,048,576` bytes (1 MiB) into two archives (`Echo.1.log` and `Echo.2.log`, at most three 1 MiB files retained), individual writes are capped at `65,536` bytes (suffixed with ` [record-truncated]`), and the log directory and files keep `0700` and `0600` permissions. Rotation and retention are unchanged.
+
+Marks are buffered in arrival order and written only after two quiet seconds once capture reservations, runtime capture/jobs and transcript deliveries are idle. No line is written while a capture is active. A single line already past its check may still be written when a recording starts or the setting is turned off, and nothing follows it. Every line carries fixed labels and unsigned decimal integers only:
+
+- `perf key_us=N` — native Fn press edge in [app_setup.rs](../src-tauri/src/app_setup.rs). Releases and registered shortcuts emit no `key_us`.
+- `perf start_us=N` — accepted `start_audio_capture` request before permission work in [commands/audio_capture.rs](../src-tauri/src/commands/audio_capture.rs) (both Fn and registered shortcuts; excludes renderer dispatch latency).
+- `perf pcm_us=N` — first accepted nonempty PCM callback for a capture in [audio/backend.rs](../src-tauri/src/audio/backend.rs).
+- `perf stop_us=N recording_ms=N` — original stop entry time and sample-derived duration on successful sealing in [audio/actor/lifecycle.rs](../src-tauri/src/audio/actor/lifecycle.rs). Automatic recording limits emit once; repeated stop calls emit no duplicate.
+- `perf copy_us=N` — successful protected clipboard publication for copy-only delivery in [services/transcript_delivery.rs](../src-tauri/src/services/transcript_delivery.rs). Explicit Copy and double-tap re-copy emit neither `copy_us` nor `paste_us`.
+- `perf paste_us=N` — successful paste dispatch before clipboard restoration in [services/transcript_delivery.rs](../src-tauri/src/services/transcript_delivery.rs).
+- `perf sample_us=N [host_bytes=N] [overlay_bytes=N] [dashboard_bytes=N]` — post-dictation `ri_phys_footprint` (`proc_pid_rusage` V4) for the host and existing webview processes, written after the buffered marks.
+
+**Units and subtraction.** Every `*_us` value is unsigned microseconds from one process-local monotonic origin, `recording_ms` is unsigned milliseconds, and `*_bytes` values are unsigned bytes. For a clean sequence, compute:
+
+- Key press to first audio (Fn path): `pcm_us - key_us` when a `key_us` precedes `start_us`.
+- Native start to first audio: `pcm_us - start_us`.
+- Stop to delivery: `paste_us - stop_us` or `copy_us - stop_us`.
+- Captured recording length: `recording_ms`.
+
+**Missing fields and ambiguous sequences.** Optional memory fields (`host_bytes`, `overlay_bytes`, `dashboard_bytes`) are omitted when a window does not exist (such as a deferred dashboard), the WebKit `_webProcessIdentifier` selector is unavailable, or the `libproc` query fails. Events carry no per-dictation identity and are written unpaired in arrival order: cancellation, rapid restarts or overlapping transcription jobs can leave incomplete or interleaved sequences, which readers should discard rather than guess.
+
 ## Required checks
 
 Run all six from the repository root before submitting a change:
