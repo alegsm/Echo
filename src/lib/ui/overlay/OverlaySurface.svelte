@@ -259,7 +259,6 @@
                 {#each model.previewWords as word (word.id)}
                   <span
                     data-preview-word
-                    data-text={word.text}
                     data-word-id={word.id}
                     data-chunk-ordinal={word.chunkOrdinal}
                     data-reveal-delay-ms={word.revealDelayMs}
@@ -267,7 +266,7 @@
                     data-reveal-duration-ms={word.revealDurationMs}
                     class="preview-word"
                     {@attach (node) => revealWord(node, word)}
-                  >{word.text}</span>{' '}
+                  >{word.text}<span class="preview-trail" data-text={word.text} aria-hidden="true"></span></span>{' '}
                 {/each}
                 {#if !model.reducedMotion && !model.previewFading}
                   <span data-preview-caret class="preview-caret"></span>

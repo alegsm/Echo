@@ -525,8 +525,8 @@ main[data-tone='warning'] .outline-light {
 }
 
 main[data-visual-paused='true'],
-main[data-visual-paused='true'] :is(.overlay, .orb-shell, .orb-halo, .echo-threaded-ring, .outline-particles, .warning-light, .preview-pill, .preview-word),
-main[data-visual-paused='true'] .preview-word::after {
+main[data-visual-paused='true'] :is(.overlay, .orb-shell, .orb-halo, .echo-threaded-ring, .outline-particles, .warning-light, .preview-pill, .preview-word, .preview-trail),
+main[data-visual-paused='true'] .preview-trail::after {
   animation-play-state: paused !important;
   transition: none !important;
 }
@@ -598,12 +598,6 @@ main.expanded .recording-limit {
   transform: translateY(var(--preview-offset, 0px));
 }
 
-@property --preview-trail-edge {
-  syntax: '<length-percentage>';
-  inherits: false;
-  initial-value: 12px;
-}
-
 .preview-word {
   position: relative;
   display: inline-block;
@@ -618,30 +612,42 @@ main.expanded .recording-limit {
   clip-path: none;
 }
 
-/* Repeat each word's light without adding layout or per-character elements. */
-.preview-word::after {
-  content: attr(data-text);
+/* Move a static mask across each word with opposing transforms so styles stay fixed per frame. */
+.preview-trail {
   position: absolute;
   inset: -12px;
   padding: 12px;
-  font: inherit;
-  color: transparent;
   opacity: 0;
   pointer-events: none;
-  text-shadow: 0 0 3px rgba(255, 255, 255, 0.9), 0 0 8px rgba(189, 238, 255, 0.65);
+  transform-box: content-box;
   /* Opacity gates the soft trailing window until the reveal starts. */
-  mask-image: linear-gradient(90deg, transparent calc(var(--preview-trail-edge) - 56px), #fff calc(var(--preview-trail-edge) - 8px), #fff var(--preview-trail-edge), transparent var(--preview-trail-edge));
-  -webkit-mask-image: linear-gradient(90deg, transparent calc(var(--preview-trail-edge) - 56px), #fff calc(var(--preview-trail-edge) - 8px), #fff var(--preview-trail-edge), transparent var(--preview-trail-edge));
+  -webkit-mask-image: linear-gradient(to left, transparent 12px, #fff 12px, #fff 20px, transparent 68px);
+  mask-image: linear-gradient(to left, transparent 12px, #fff 12px, #fff 20px, transparent 68px);
   animation:
-    preview-word-trail var(--reveal-duration) linear var(--reveal-delay) forwards,
-    preview-word-trail-fade 400ms ease calc(var(--reveal-delay) + var(--reveal-duration)) forwards;
+    preview-word-trail var(--reveal-duration) linear var(--reveal-delay),
+    preview-word-trail-fade 400ms ease calc(var(--reveal-delay) + var(--reveal-duration));
 }
 
-.preview-word-suspended::after {
+.preview-trail::after {
+  content: attr(data-text);
+  position: absolute;
+  inset: 0;
+  padding: 12px;
+  font: inherit;
+  color: transparent;
+  pointer-events: none;
+  text-shadow: 0 0 3px rgba(255, 255, 255, 0.9), 0 0 8px rgba(189, 238, 255, 0.65);
+  transform-box: content-box;
+  animation: preview-word-trail-glyphs var(--reveal-duration) linear var(--reveal-delay);
+}
+
+.preview-word-suspended .preview-trail,
+.preview-word-suspended .preview-trail::after {
   animation: none !important;
 }
 
-.preview-word-settled::after {
+.preview-word-settled .preview-trail,
+.preview-word-settled .preview-trail::after {
   display: none;
 }
 
@@ -667,8 +673,13 @@ main.expanded .recording-limit {
 }
 
 @keyframes preview-word-trail {
-  from { --preview-trail-edge: 12px; opacity: 1; }
-  to { --preview-trail-edge: calc(100% - 12px); opacity: 1; }
+  from { transform: translateX(-100%); opacity: 1; }
+  to { transform: translateX(0%); opacity: 1; }
+}
+
+@keyframes preview-word-trail-glyphs {
+  from { transform: translateX(100%); }
+  to { transform: translateX(0%); }
 }
 
 @keyframes preview-word-trail-fade {
@@ -689,7 +700,8 @@ main.expanded .recording-limit {
   }
 
   .preview-caret,
-  .preview-word::after {
+  .preview-trail,
+  .preview-trail::after {
     display: none;
   }
 }

@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test';
+import { readFileSync } from 'node:fs';
 import type { Element, HTMLCanvasElement, Window } from 'happy-dom';
 import type { EchoRuntime, EchoRuntimeEvent } from '../src/lib/core/types';
 import { initialOverlayState } from '../src/lib/ui/overlay/overlay-controller';
@@ -181,6 +182,20 @@ test('preview batches geometry reads, moves the caret by transform, then sleeps 
       { id: 'one', text: 'first', arrivedAt: 0, revealDelayMs: 0, revealDurationMs: 60, chunkOrdinal: 0 },
       { id: 'two', text: 'words', arrivedAt: 0, revealDelayMs: 72, revealDurationMs: 60, chunkOrdinal: 0 }
     ] });
+    const main = h.target.querySelector('main')!;
+    const words = [...h.target.querySelectorAll<any>('[data-preview-word]')];
+    const trails = words.map((word) => word.querySelector('.preview-trail'));
+    expect(words.map((word) => word.textContent)).toEqual(['first', 'words']);
+    expect(h.target.querySelector('[data-preview-content]')?.textContent?.trim()).toBe('first words');
+    expect(words.every((word) => !word.hasAttribute('data-text'))).toBe(true);
+    expect(trails.map((trail) => [trail?.getAttribute('aria-hidden'), trail?.getAttribute('data-text'), trail?.textContent])).toEqual([
+      ['true', 'first', ''],
+      ['true', 'words', '']
+    ]);
+    expect(words.map((word) => [word.style.getPropertyValue('--reveal-duration'), word.style.getPropertyValue('--reveal-delay')])).toEqual([
+      ['60ms', '0ms'],
+      ['60ms', '72ms']
+    ]);
     h.frame(0);
     const measured = reads;
     expect(measured).toBeGreaterThan(0);
@@ -194,11 +209,25 @@ test('preview batches geometry reads, moves the caret by transform, then sleeps 
     expect(reads).toBe(measured);
     h.frame(60); expect(reads).toBeGreaterThan(measured);
     h.update({ documentVisible: false }); expect(h.frames.size).toBe(0);
+    expect(main.getAttribute('data-visual-paused')).toBe('true');
+    expect(h.target.querySelectorAll('.preview-word-suspended')).toHaveLength(2);
     const drawsWhileHidden = h.canvas2d.draws(h.target);
-    h.frame(500);
+    h.frame(90);
     expect(h.canvas2d.draws(h.target)).toBe(drawsWhileHidden);
     h.update({ documentVisible: true });
+    expect(main.getAttribute('data-visual-paused')).toBe('false');
+    expect(h.target.querySelectorAll('.preview-word-suspended')).toHaveLength(0);
+    expect(words[1].style.getPropertyValue('--reveal-delay')).toBe('-18ms');
+    expect(words[1].classList.contains('preview-word-settled')).toBe(false);
+    expect([...h.target.querySelectorAll('[data-preview-word]')]).toEqual(words);
+    expect([...h.target.querySelectorAll('.preview-trail')]).toEqual(trails);
+    h.update({ documentVisible: false }); expect(h.frames.size).toBe(0);
+    const drawsWhileHiddenAgain = h.canvas2d.draws(h.target);
+    h.frame(500);
+    expect(h.canvas2d.draws(h.target)).toBe(drawsWhileHiddenAgain);
+    h.update({ documentVisible: true });
     expect(h.target.querySelectorAll('.preview-word-settled')).toHaveLength(2);
+    expect([...h.target.querySelectorAll('.preview-trail')]).toEqual(trails);
     const drawsAfterVisible = h.canvas2d.draws(h.target);
     h.frame(500);
     // The outline canvas painter remains active; the caret stops after its final fade.
@@ -212,6 +241,8 @@ test('preview batches geometry reads, moves the caret by transform, then sleeps 
     expect(h.target.querySelectorAll('.preview-word-settled')).toHaveLength(2);
     h.update({ previewText: '', previewWords: [], shell: { phase: 'resting', generation: 2 } });
     resize.forEach(fn => fn()); mutations.forEach(fn => fn()); h.frame(600);
+    expect(h.target.querySelectorAll('[data-preview-word]')).toHaveLength(0);
+    expect(h.target.querySelectorAll('.preview-trail')).toHaveLength(0);
     expect(h.target.querySelector('[data-preview-caret]')).toBeNull(); expect(h.frames.size).toBe(0);
   } finally { prototype.getBoundingClientRect = original; await h.cleanup(); }
 });
@@ -330,4 +361,56 @@ test('preview append remeasures the last wrapped row while earlier rows stay cac
     resize.forEach(fn => fn()); h.frame(32);
     expect(reads.get('0')).toBe(2); expect(reads.get('4')).toBe(2);
   } finally { prototype.getBoundingClientRect = original; await h.cleanup(); }
+});
+
+// Keep: guards against per-frame WebKit style calculation retention from animated registered lengths or trail gradient calc().
+test('overlay stylesheet moves a static word-trail mask with transforms instead of animated gradient calculations', () => {
+  const css = readFileSync(new URL('../src/lib/ui/overlay/overlay-shell.css', import.meta.url), 'utf8')
+    .replace(/\/\*[\s\S]*?\*\//g, '');
+
+  const propertyBlocks = [...css.matchAll(/@property\s+(--[\w-]+)\s*\{([^}]*)\}/g)];
+  for (const [, name, body] of propertyBlocks) {
+    expect(name).not.toBe('--preview-trail-edge');
+    expect(body).not.toMatch(/syntax\s*:\s*['"][^'"]*(?:length|percentage)[^'"]*['"]/i);
+  }
+  expect(css).not.toContain('--preview-trail-edge');
+  expect(css).not.toMatch(/\.preview-word(?:-[a-z]+)?::after/);
+
+  const trailRule = css.match(/(?:^|\})\s*\.preview-trail\s*\{([^}]*)\}/)?.[1] ?? '';
+  const trailAfterRule = css.match(/(?:^|\})\s*\.preview-trail::after\s*\{([^}]*)\}/)?.[1] ?? '';
+  expect(trailRule).not.toBe('');
+  expect(trailAfterRule).not.toBe('');
+
+  // Static mask on the span (prefixed and unprefixed) with no dynamic var() or calc() stops.
+  const maskValues = [...trailRule.matchAll(/(?:-webkit-)?mask-image\s*:\s*([^;]+);/g)].map((m) => m[1]);
+  expect(maskValues).toHaveLength(2);
+  for (const value of maskValues) {
+    expect(value).toContain('linear-gradient(');
+    expect(value).not.toMatch(/\b(?:var|calc)\(/);
+  }
+  expect(trailRule).toMatch(/transform-box\s*:\s*content-box/);
+  expect(trailAfterRule).toMatch(/transform-box\s*:\s*content-box/);
+  expect(trailAfterRule).toMatch(/content\s*:\s*attr\(data-text\)/);
+  expect(trailRule).not.toMatch(/\bwill-change\s*:/);
+  expect(trailAfterRule).not.toMatch(/\bwill-change\s*:/);
+
+  // Trail keyframes must animate only transform/opacity without calc(), custom properties or mask animation.
+  const trailKeyframes = [...css.matchAll(/@keyframes\s+(preview-word-trail[\w-]*)\s*\{((?:[^{}]|\{[^}]*\})*)\}/g)];
+  expect(trailKeyframes.length).toBeGreaterThanOrEqual(3);
+  const keyframeBodies = new Map(trailKeyframes.map(([, name, body]) => [name, body]));
+  for (const [, body] of keyframeBodies) {
+    expect(body).not.toMatch(/\bcalc\(/);
+    expect(body).not.toMatch(/--[\w-]+\s*:/);
+    expect(body).not.toMatch(/(?:-webkit-)?mask(?:-position|-image)?\s*:/);
+  }
+  const travelBodies = [...keyframeBodies.values()].filter((body) => body.includes('translateX'));
+  expect(travelBodies).toHaveLength(2);
+  expect(travelBodies.some((body) => body.includes('translateX(-100%)') && body.includes('translateX(0%)'))).toBe(true);
+  expect(travelBodies.some((body) => body.includes('translateX(100%)') && body.includes('translateX(0%)'))).toBe(true);
+
+  // Pause, suspension, settlement and reduced-motion rules cover both trail layers.
+  expect(css).toMatch(/main\[data-visual-paused='true'\][^\{]*\.preview-trail[^\{]*\.preview-trail::after\s*\{[^}]*animation-play-state\s*:\s*paused\s*!important/);
+  expect(css).toMatch(/\.preview-word-suspended\s+\.preview-trail[\s\S]*?\.preview-word-suspended\s+\.preview-trail::after\s*\{[^}]*animation\s*:\s*none\s*!important/);
+  expect(css).toMatch(/\.preview-word-settled\s+\.preview-trail[\s\S]*?\.preview-word-settled\s+\.preview-trail::after\s*\{[^}]*display\s*:\s*none/);
+  expect(css).toMatch(/@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*?\.preview-trail[\s\S]*?\.preview-trail::after\s*\{[^}]*display\s*:\s*none/);
 });
