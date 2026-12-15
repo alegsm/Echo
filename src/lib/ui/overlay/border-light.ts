@@ -15,7 +15,8 @@ export const LIGHT_GLOW_PX = 2;
 export const TONE_SPREAD_DEG = 25;
 export const TONE_MIN_SATURATION = 0.92;
 export const TONE_MAX_LIGHTNESS = 0.62;
-export const TONE_NEUTRAL_SATURATION = 0.5;
+export const TONE_RAMP_LOW = 0.35;
+export const TONE_RAMP_HIGH = 0.7;
 
 export const PROFILE_HALF_SPAN_PX = 2.5;
 export const PROFILE_SPAN_PX = PROFILE_HALF_SPAN_PX * 2;
@@ -27,6 +28,19 @@ export const CYCLE_PEEL_S = CYCLE_DURATION_S - CYCLE_REST_END_S;
 export const SPIN_LAP_S = 4.17;
 
 export const ORB_BINS = 64;
+export const PILL_BINS = 256;
+export const PILL_HALF_STRAIGHT_BINS = 51;
+export const PILL_END_BINS = 26;
+export const PILL_BOTTOM_STRAIGHT_BINS = 102;
+
+export const PILL_VIEW_WIDTH_PX = 332;
+export const PILL_VIEW_HEIGHT_PX = 48;
+export const PILL_RECT_X_PX = 1;
+export const PILL_RECT_Y_PX = 1;
+export const PILL_RECT_WIDTH_PX = 330;
+export const PILL_RECT_HEIGHT_PX = 46;
+export const PILL_RADIUS_PX = 23;
+export const PILL_BLEED_PX = 4;
 
 export const ORB_BOX_PX = 68;
 export const ORB_CENTER_PX = ORB_BOX_PX / 2;
@@ -46,8 +60,8 @@ const ORB_COLOR_WIDTH = 0.19;
 const PILL_PRIMARY_LEN = 0.118;
 const PILL_COLOR_WIDTH = 0.169;
 
-const PILL_HALF_STRAIGHT = 142;
-const PILL_END_ARC = 23 * Math.PI;
+const PILL_HALF_STRAIGHT = (PILL_RECT_WIDTH_PX - PILL_RADIUS_PX * 2) / 2;
+const PILL_END_ARC = PILL_RADIUS_PX * Math.PI;
 const PILL_PERIMETER = 2 * (PILL_HALF_STRAIGHT * 2 + PILL_END_ARC);
 
 const WHITE: Rgb = [255, 255, 255];
@@ -202,8 +216,9 @@ export function parseRgb(color: string, out: Rgb): Rgb | null {
 /**
  * Compute the two highlight tones flanking a state colour's hue by ±25°,
  * clamped to saturation >= 0.92 and lightness <= 0.62, writing into `out`
- * without allocating. Near-neutral colours (HSL saturation < 0.5) pass
- * through unchanged in both tones.
+ * without allocating. Saturation between 0.35 and 0.70 ramps smoothly from
+ * the input colour toward the full pair tone, so idle (#f7f4ef) stays untinted
+ * and colour tweens cross into the pair without a one-frame jump.
  */
 export function pair(color: string, out: TonePair): TonePair {
   const first = out[0];
@@ -224,7 +239,8 @@ export function pair(color: string, out: TonePair): TonePair {
   const d = max - min;
   const l = (max + min) / 2;
   const s = d ? d / (1 - Math.abs(2 * l - 1)) : 0;
-  if (s < TONE_NEUTRAL_SATURATION) {
+  const k = smoothstep((s - TONE_RAMP_LOW) / (TONE_RAMP_HIGH - TONE_RAMP_LOW));
+  if (k <= 0) {
     second[0] = r8;
     second[1] = g8;
     second[2] = b8;
@@ -235,6 +251,14 @@ export function pair(color: string, out: TonePair): TonePair {
   const light = l < TONE_MAX_LIGHTNESS ? l : TONE_MAX_LIGHTNESS;
   writeHslToRgb((h - TONE_SPREAD_DEG + 360) % 360, sat, light, first);
   writeHslToRgb((h + TONE_SPREAD_DEG) % 360, sat, light, second);
+  if (k < 1) {
+    first[0] = Math.round(r8 + (first[0] - r8) * k);
+    first[1] = Math.round(g8 + (first[1] - g8) * k);
+    first[2] = Math.round(b8 + (first[2] - b8) * k);
+    second[0] = Math.round(r8 + (second[0] - r8) * k);
+    second[1] = Math.round(g8 + (second[1] - g8) * k);
+    second[2] = Math.round(b8 + (second[2] - b8) * k);
+  }
   return out;
 }
 

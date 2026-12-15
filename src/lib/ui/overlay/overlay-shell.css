@@ -107,22 +107,18 @@ main[data-tone='handsFree'] {
 }
 
 main[data-tone='warning'] {
-  --glass-glow: rgba(255, 91, 100, 0.65);
   --outline-core: #ff5b64;
 }
 
 main[data-tone='active'] {
-  --glass-glow: rgba(189, 238, 255, 0.65);
   --outline-core: #bdeeff;
 }
 
 main[data-tone='handsFree'] {
-  --glass-glow: rgba(255, 209, 138, 0.65);
   --outline-core: #ffd18a;
 }
 
 main[data-tone='success'] {
-  --glass-glow: rgba(71, 240, 138, 0.65);
   --outline-core: #47f08a;
   --echo-fg: rgba(170, 218, 188, 0.95);
   --echo-dim: rgba(170, 218, 188, 0.15);
@@ -130,7 +126,6 @@ main[data-tone='success'] {
 }
 
 main[data-tone='error'] {
-  --glass-glow: rgba(255, 90, 45, 0.65);
   --outline-core: #ff5a2d;
   --echo-fg: rgba(255, 119, 119, 0.96);
   --echo-dim: rgba(255, 119, 119, 0.14);
@@ -138,7 +133,6 @@ main[data-tone='error'] {
 }
 
 main[data-tone='loading'] {
-  --glass-glow: rgba(201, 184, 255, 0.65);
   --outline-core: #c9b8ff;
   --echo-fg:   rgba(184, 168, 255, 0.95);
   --echo-dim:  rgba(184, 168, 255, 0.16);
@@ -147,7 +141,6 @@ main[data-tone='loading'] {
 
 /* The re-copy notice: a saturated violet, distinct from the lavender transcribing tone. */
 main[data-tone='copied'] {
-  --glass-glow: rgba(178, 107, 255, 0.65);
   --outline-core: #b26bff;
   --echo-fg: rgba(206, 170, 255, 0.95);
   --echo-dim: rgba(206, 170, 255, 0.15);
@@ -468,10 +461,8 @@ main[data-morph-phase='returning'] .outline-particles {
   opacity: 0.55;
 }
 
-.outline-light {
-  fill: none;
-  stroke: color-mix(in srgb, var(--outline-core, #bdeeff), #fff 70%);
-  stroke-width: 2px;
+.border-light {
+  stroke: var(--outline-core, #bdeeff);
 }
 
 /* Only warning light layers animate opacity; their parents retain morph opacity. */
@@ -510,10 +501,6 @@ main[data-morph-phase='returning'] .outline-particles {
 main[data-tone='warning'] .warning-light {
   animation: recording-limit-pulse 1s ease-in-out infinite;
   will-change: opacity;
-}
-
-main[data-tone='warning'] .outline-light {
-  stroke: color-mix(in srgb, var(--outline-core), #fff 20%);
 }
 
 @keyframes recording-limit-pulse {
@@ -734,11 +721,6 @@ main.expanded .recording-limit {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .outline-light,
-  .outline-head {
-    display: none;
-  }
-
   .preview-reveal,
   .preview-reveal::after {
     animation: none !important;

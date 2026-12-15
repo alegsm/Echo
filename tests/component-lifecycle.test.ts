@@ -203,8 +203,8 @@ test('dashboard snapshot alerts distinguish provider errors from local failures'
   } finally { await dashboard.cleanup(); }
 });
 
-// Keep: controller.dispose owns the preview fade timer; unmount also disposes the sweep painter and its canvases.
-test('OverlayApp unmount disposes its controller, fade timer, sweep painter and runtime listeners', async () => {
+// Keep: controller.dispose owns the preview fade timer; unmount also disposes the border-light painters and their canvases.
+test('OverlayApp unmount disposes its controller, fade timer, border-light painters and runtime listeners', async () => {
   const overlay = await clientHarness(new URL('../src/lib/ui/overlay/OverlayApp.svelte', import.meta.url));
   const canvases: any[] = [];
   let composites = 0;
@@ -244,8 +244,8 @@ test('OverlayApp unmount disposes its controller, fade timer, sweep painter and 
     const emit = (event: unknown) => { listeners.forEach(listener => listener(event)); overlay.flush(); };
     emit({ type: 'partial_transcript_changed', projection: { dictationId: 'capture', phase: 'active', eligible: true, text: 'hello', ordinal: -1 } });
     for (let i = 0; i < 10; i++) { await Promise.resolve(); overlay.flush(); }
-    // Main sweep canvas + 3 offscreen sweep layers + orb main canvas + orb texture canvas hold active backing stores before teardown.
-    expect(canvases).toHaveLength(6);
+    // Pill main canvas + pill texture canvas + orb main canvas + orb texture canvas hold active backing stores before teardown.
+    expect(canvases).toHaveLength(4);
     expect(canvases.every((c) => c.width > 0 && c.height > 0)).toBe(true);
     const staleFrames = [...overlay.frames.values()];
     emit({ type: 'transcript_completed', dictationId: 'capture', transcript: { id: 'result', text: 'hello' } });

@@ -7,6 +7,18 @@ import {
   ORB_DRIFT_Y_PERIOD_S,
   ORB_DRIFT_Y_PX,
   ORB_RADIUS_PX,
+  PILL_BINS,
+  PILL_BLEED_PX,
+  PILL_BOTTOM_STRAIGHT_BINS,
+  PILL_END_BINS,
+  PILL_HALF_STRAIGHT_BINS,
+  PILL_RADIUS_PX,
+  PILL_RECT_HEIGHT_PX,
+  PILL_RECT_WIDTH_PX,
+  PILL_RECT_X_PX,
+  PILL_RECT_Y_PX,
+  PILL_VIEW_HEIGHT_PX,
+  PILL_VIEW_WIDTH_PX,
   PROFILE_HALF_SPAN_PX,
   PROFILE_SPAN_PX,
   REST_LINE_COLOR,
@@ -20,8 +32,10 @@ import {
   evalSpinPhase,
   fillLightTexture,
   pair,
+  parseRgb,
   profileRows,
   type LightPhase,
+  type Rgb,
   type TonePair
 } from './border-light';
 import type { TonePose } from './state-tone';
@@ -31,6 +45,33 @@ const BIN_ANGLE_STEP = TAU / ORB_BINS;
 // Tangent chord at radius + 1 px (0.1 px wider than at r = 20) closes rotated slice joins without double-brightening glow.
 const ORB_SLICE_W = 2 * (ORB_RADIUS_PX + 1) * Math.tan(BIN_ANGLE_STEP / 2);
 const ORB_SLICE_HALF_W = ORB_SLICE_W / 2;
+
+const PILL_DEFAULT_COLOR = '#bdeeff';
+const PILL_RIGHT_END_START = PILL_HALF_STRAIGHT_BINS;
+const PILL_BOTTOM_START = PILL_RIGHT_END_START + PILL_END_BINS;
+const PILL_LEFT_END_START = PILL_BOTTOM_START + PILL_BOTTOM_STRAIGHT_BINS;
+const PILL_TOP_LEFT_START = PILL_LEFT_END_START + PILL_END_BINS;
+
+const PILL_LEFT_CENTER_X = PILL_RECT_X_PX + PILL_RADIUS_PX;
+const PILL_RIGHT_CENTER_X = PILL_RECT_X_PX + PILL_RECT_WIDTH_PX - PILL_RADIUS_PX;
+const PILL_MID_X = PILL_RECT_X_PX + PILL_RECT_WIDTH_PX / 2;
+const PILL_TOP_Y = PILL_RECT_Y_PX;
+const PILL_BOTTOM_Y = PILL_RECT_Y_PX + PILL_RECT_HEIGHT_PX;
+const PILL_MID_Y = PILL_RECT_Y_PX + PILL_RADIUS_PX;
+const PILL_STRAIGHT_PX = PILL_RECT_WIDTH_PX - PILL_RADIUS_PX * 2;
+const PILL_HALF_STRAIGHT_PX = PILL_STRAIGHT_PX / 2;
+
+const PILL_END_ANGLE_STEP = Math.PI / PILL_END_BINS;
+// Match the orb's tangent chord at radius + 1 px to close rotated slice joins on the semicircular ends.
+const PILL_SLICE_W = 2 * (PILL_RADIUS_PX + 1) * Math.tan(PILL_END_ANGLE_STEP / 2);
+const PILL_SLICE_HALF_W = PILL_SLICE_W / 2;
+const PILL_END_COS = new Float64Array(PILL_END_BINS);
+const PILL_END_SIN = new Float64Array(PILL_END_BINS);
+for (let k = 0; k < PILL_END_BINS; k++) {
+  const angle = (k + 0.5) * PILL_END_ANGLE_STEP;
+  PILL_END_COS[k] = Math.cos(angle);
+  PILL_END_SIN[k] = Math.sin(angle);
+}
 
 export type OrbPainterUpdate = {
   pose: TonePose;
@@ -431,4 +472,348 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
   }
 
   return { setLightCanvas, clearLightCanvas, setBaseCanvas, clearBaseCanvas, update, dispose };
+}
+
+export type PillPainterUpdate = {
+  eligible: boolean;
+  reducedMotion: boolean;
+  warning: boolean;
+};
+
+export type PillLightPainter = {
+  update(options: PillPainterUpdate): void;
+  dispose(): void;
+};
+
+const NOOP_PILL_PAINTER: PillLightPainter = {
+  update() {},
+  dispose() {}
+};
+
+function rangeLit(light: Float32Array, start: number, count: number): boolean {
+  const end = (start + count) * 3;
+  for (let j = start * 3; j < end; j += 3) {
+    if (light[j] >= 0.5 || light[j + 1] >= 0.5 || light[j + 2] >= 0.5) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function createPillLightPainter(canvas: HTMLCanvasElement): PillLightPainter {
+  const ctx2d = canvas.getContext('2d');
+  if (!ctx2d) return NOOP_PILL_PAINTER;
+  const mainCtx: CanvasRenderingContext2D = ctx2d;
+
+  const doc = canvas.ownerDocument;
+  const texCanvas = doc.createElement('canvas');
+  const tex2d = texCanvas.getContext('2d');
+  if (!tex2d) return NOOP_PILL_PAINTER;
+  const texCtx: CanvasRenderingContext2D = tex2d;
+
+  const host = canvas.parentElement ?? canvas;
+  const toneHost = canvas.closest('[data-tone]');
+
+  const lightBuffer = new Float32Array(PILL_BINS * 3);
+  const endA = new Float64Array(PILL_END_BINS);
+  const endB = new Float64Array(PILL_END_BINS);
+  const endC = new Float64Array(PILL_END_BINS);
+  const endD = new Float64Array(PILL_END_BINS);
+  const phase: LightPhase = { white: 0, color: 0, gap: 0, stretch: 1 };
+  const probeRgb: Rgb = [0, 0, 0];
+
+  let dpr = 0;
+  let hostWidth = 0;
+  let hostHeight = 0;
+  let pixelWidth = 0;
+  let pixelHeight = 0;
+  let texRows = 0;
+  let profile: Float32Array = new Float32Array(0);
+  let texImageData: ImageData | null = null;
+  let sx = 1;
+  let sy = 1;
+  let offsetX = PILL_BLEED_PX;
+  let offsetY = PILL_BLEED_PX;
+
+  let toneColor = PILL_DEFAULT_COLOR;
+  let lastTone = toneHost?.getAttribute('data-tone') ?? null;
+  const cachedPair: TonePair = pair(toneColor, [
+    [0, 0, 0],
+    [0, 0, 0]
+  ]);
+
+  let eligible = false;
+  let reducedMotion = false;
+  let initialized = false;
+  let disposed = false;
+  let frame: number | undefined;
+  let loopGeneration = 0;
+
+  function readToneColor(): void {
+    lastTone = toneHost?.getAttribute('data-tone') ?? null;
+    const raw = getComputedStyle(canvas).stroke.trim();
+    if (!raw) return;
+    mainCtx.fillStyle = toneColor;
+    mainCtx.fillStyle = raw;
+    const normalized = typeof mainCtx.fillStyle === 'string' ? mainCtx.fillStyle : '';
+    if (!normalized || !parseRgb(normalized, probeRgb)) return;
+    toneColor = normalized;
+    pair(toneColor, cachedPair);
+  }
+
+  function syncSize(): boolean {
+    const rawDpr = window.devicePixelRatio;
+    const nextDpr = Number.isFinite(rawDpr) && rawDpr > 0 ? rawDpr : 1;
+    const nextHostWidth = host.clientWidth || PILL_VIEW_WIDTH_PX;
+    const nextHostHeight = host.clientHeight || PILL_VIEW_HEIGHT_PX;
+    if (nextDpr === dpr && nextHostWidth === hostWidth && nextHostHeight === hostHeight) {
+      return false;
+    }
+
+    const dprChanged = nextDpr !== dpr;
+    dpr = nextDpr;
+    hostWidth = nextHostWidth;
+    hostHeight = nextHostHeight;
+
+    const nextPixelWidth = Math.round((nextHostWidth + PILL_BLEED_PX * 2) * nextDpr);
+    const nextPixelHeight = Math.round((nextHostHeight + PILL_BLEED_PX * 2) * nextDpr);
+    if (nextPixelWidth !== pixelWidth || nextPixelHeight !== pixelHeight) {
+      pixelWidth = nextPixelWidth;
+      pixelHeight = nextPixelHeight;
+      canvas.width = pixelWidth;
+      canvas.height = pixelHeight;
+    }
+
+    const nextRows = profileRows(nextDpr);
+    if (dprChanged || nextRows !== texRows || !texImageData) {
+      texRows = nextRows;
+      profile = buildProfile(nextDpr);
+      texCanvas.width = PILL_BINS;
+      texCanvas.height = texRows;
+      texImageData = texCtx.createImageData(PILL_BINS, texRows);
+    }
+
+    sx = dpr * (hostWidth / PILL_VIEW_WIDTH_PX);
+    sy = dpr * (hostHeight / PILL_VIEW_HEIGHT_PX);
+    offsetX = dpr * PILL_BLEED_PX;
+    offsetY = dpr * PILL_BLEED_PX;
+    for (let k = 0; k < PILL_END_BINS; k++) {
+      const cos = PILL_END_COS[k];
+      const sin = PILL_END_SIN[k];
+      endA[k] = sx * cos;
+      endB[k] = sy * sin;
+      endC[k] = -sx * sin;
+      endD[k] = sy * cos;
+    }
+    return true;
+  }
+
+  function paint(now: number): void {
+    if (disposed) return;
+    const rawDpr = window.devicePixelRatio;
+    const currentDpr = Number.isFinite(rawDpr) && rawDpr > 0 ? rawDpr : 1;
+    if (currentDpr !== dpr || !texImageData) {
+      syncSize();
+    }
+    if (!texImageData) return;
+
+    lightBuffer.fill(0);
+    if (reducedMotion) {
+      addHighlights(lightBuffer, PILL_BINS, STILL_PHASE, cachedPair, 'pill', 1);
+    } else {
+      evalCyclePhase(now / 1000, phase);
+      addHighlights(lightBuffer, PILL_BINS, phase, cachedPair, 'pill', 1);
+    }
+
+    fillLightTexture(lightBuffer, profile, PILL_BINS, texRows, texImageData.data);
+    texCtx.putImageData(texImageData, 0, 0);
+
+    mainCtx.setTransform(1, 0, 0, 1, 0, 0);
+    mainCtx.globalCompositeOperation = 'source-over';
+    mainCtx.globalAlpha = 1;
+    mainCtx.clearRect(0, 0, pixelWidth, pixelHeight);
+
+    const topLeftLit = rangeLit(lightBuffer, PILL_TOP_LEFT_START, PILL_HALF_STRAIGHT_BINS);
+    const topRightLit = rangeLit(lightBuffer, 0, PILL_HALF_STRAIGHT_BINS);
+    if (topLeftLit || topRightLit) {
+      mainCtx.setTransform(sx, 0, 0, sy, offsetX, offsetY);
+      if (topLeftLit) {
+        mainCtx.drawImage(
+          texCanvas,
+          PILL_TOP_LEFT_START,
+          0,
+          PILL_HALF_STRAIGHT_BINS,
+          texRows,
+          PILL_LEFT_CENTER_X,
+          PILL_TOP_Y - PROFILE_HALF_SPAN_PX,
+          PILL_HALF_STRAIGHT_PX,
+          PROFILE_SPAN_PX
+        );
+      }
+      if (topRightLit) {
+        mainCtx.drawImage(
+          texCanvas,
+          0,
+          0,
+          PILL_HALF_STRAIGHT_BINS,
+          texRows,
+          PILL_MID_X,
+          PILL_TOP_Y - PROFILE_HALF_SPAN_PX,
+          PILL_HALF_STRAIGHT_PX,
+          PROFILE_SPAN_PX
+        );
+      }
+    }
+
+    if (rangeLit(lightBuffer, PILL_BOTTOM_START, PILL_BOTTOM_STRAIGHT_BINS)) {
+      mainCtx.setTransform(
+        -sx,
+        0,
+        0,
+        -sy,
+        offsetX + PILL_RIGHT_CENTER_X * sx,
+        offsetY + PILL_BOTTOM_Y * sy
+      );
+      mainCtx.drawImage(
+        texCanvas,
+        PILL_BOTTOM_START,
+        0,
+        PILL_BOTTOM_STRAIGHT_BINS,
+        texRows,
+        0,
+        -PROFILE_HALF_SPAN_PX,
+        PILL_STRAIGHT_PX,
+        PROFILE_SPAN_PX
+      );
+    }
+
+    const sliceTop = -PILL_RADIUS_PX - PROFILE_HALF_SPAN_PX;
+    const rightCx = offsetX + PILL_RIGHT_CENTER_X * sx;
+    const rightCy = offsetY + PILL_MID_Y * sy;
+    for (let k = 0; k < PILL_END_BINS; k++) {
+      const bin = PILL_RIGHT_END_START + k;
+      const j = bin * 3;
+      if (lightBuffer[j] < 0.5 && lightBuffer[j + 1] < 0.5 && lightBuffer[j + 2] < 0.5) continue;
+      mainCtx.setTransform(endA[k], endB[k], endC[k], endD[k], rightCx, rightCy);
+      mainCtx.drawImage(
+        texCanvas,
+        bin,
+        0,
+        1,
+        texRows,
+        -PILL_SLICE_HALF_W,
+        sliceTop,
+        PILL_SLICE_W,
+        PROFILE_SPAN_PX
+      );
+    }
+
+    const leftCx = offsetX + PILL_LEFT_CENTER_X * sx;
+    const leftCy = offsetY + PILL_MID_Y * sy;
+    for (let k = 0; k < PILL_END_BINS; k++) {
+      const bin = PILL_LEFT_END_START + k;
+      const j = bin * 3;
+      if (lightBuffer[j] < 0.5 && lightBuffer[j + 1] < 0.5 && lightBuffer[j + 2] < 0.5) continue;
+      mainCtx.setTransform(-endA[k], -endB[k], -endC[k], -endD[k], leftCx, leftCy);
+      mainCtx.drawImage(
+        texCanvas,
+        bin,
+        0,
+        1,
+        texRows,
+        -PILL_SLICE_HALF_W,
+        sliceTop,
+        PILL_SLICE_W,
+        PROFILE_SPAN_PX
+      );
+    }
+  }
+
+  function stopLoop(): void {
+    loopGeneration++;
+    if (frame !== undefined) {
+      cancelAnimationFrame(frame);
+      frame = undefined;
+    }
+  }
+
+  function startLoop(): void {
+    const generation = ++loopGeneration;
+    const tick = (now: number) => {
+      if (disposed || generation !== loopGeneration) return;
+      frame = undefined;
+      if (!eligible || reducedMotion) return;
+      paint(now);
+      frame = requestAnimationFrame(tick);
+    };
+    frame = requestAnimationFrame(tick);
+  }
+
+  function update(next: PillPainterUpdate): void {
+    if (disposed) return;
+    const prevCanAnimate = initialized && eligible && !reducedMotion;
+    const prevReduced = reducedMotion;
+    eligible = next.eligible;
+    reducedMotion = next.reducedMotion;
+    const canAnimate = eligible && !reducedMotion;
+    const now = performance.now();
+
+    const toneChanged = (toneHost?.getAttribute('data-tone') ?? null) !== lastTone;
+    if (!initialized || toneChanged) {
+      readToneColor();
+    }
+
+    if (!canAnimate) {
+      stopLoop();
+      if (reducedMotion && (!initialized || !prevReduced || toneChanged)) {
+        syncSize();
+        paint(now);
+      }
+      initialized = true;
+      return;
+    }
+
+    if (!initialized || !prevCanAnimate) {
+      syncSize();
+      paint(now);
+      initialized = true;
+      startLoop();
+    }
+  }
+
+  const resizeObserver = new ResizeObserver(() => {
+    if (disposed) return;
+    if ((eligible || reducedMotion) && syncSize()) {
+      paint(performance.now());
+    }
+  });
+  resizeObserver.observe(host);
+
+  let toneObserver: MutationObserver | undefined;
+  if (toneHost) {
+    toneObserver = new MutationObserver(() => {
+      if (disposed || toneHost.getAttribute('data-tone') === lastTone) return;
+      readToneColor();
+      if (reducedMotion) {
+        syncSize();
+        paint(performance.now());
+      }
+    });
+    toneObserver.observe(toneHost, { attributes: true, attributeFilter: ['data-tone'] });
+  }
+
+  function dispose(): void {
+    if (disposed) return;
+    disposed = true;
+    stopLoop();
+    resizeObserver.disconnect();
+    toneObserver?.disconnect();
+    canvas.width = 0;
+    canvas.height = 0;
+    texCanvas.width = 0;
+    texCanvas.height = 0;
+    texImageData = null;
+  }
+
+  return { update, dispose };
 }

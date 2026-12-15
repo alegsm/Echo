@@ -3,6 +3,10 @@ import type { HTMLCanvasElement, Window } from 'happy-dom';
 import {
   CYCLE_DURATION_S,
   ORB_BINS,
+  PILL_BINS,
+  PILL_BOTTOM_STRAIGHT_BINS,
+  PILL_END_BINS,
+  PILL_HALF_STRAIGHT_BINS,
   REST_LINE_COLOR,
   STILL_PHASE,
   addHighlights,
@@ -81,7 +85,7 @@ test('pair() computes ±25° flanking tones with saturation >= 0.92 and lightnes
   }
 });
 
-test('pair() passes near-neutral #f7f4ef through unchanged and keeps the 7 state tone pairs identical', () => {
+test('pair() ramps smoothly across saturation 0.35..0.70, keeps #f7f4ef untinted and leaves the 7 state pairs unchanged', () => {
   const out: TonePair = [
     [0, 0, 0],
     [0, 0, 0]
@@ -103,6 +107,53 @@ test('pair() passes near-neutral #f7f4ef through unchanged and keeps the 7 state
   for (const tone of ACTIVE_TONES) {
     expect(pair(TONE_COLOR[tone], out)).toEqual(expectedStatePairs[tone]);
   }
+
+  // Mid-ramp saturation (s = 0.6 -> k = smoothstep((0.6 - 0.35) / 0.35)) mixes channel-by-channel
+  // from the input RGB toward the full pair tone at the same hue (180°) and lightness (0.5).
+  const midInput: Rgb = [51, 204, 204];
+  const t = (0.6 - 0.35) / (0.7 - 0.35);
+  const k = t * t * (3 - 2 * t);
+  // rgb(25, 230, 230) has exact h = 180°, l = 0.5, s = 205/255 ≈ 0.804 (k = 1, sat clamped to 0.92).
+  const fullPair = pair('rgb(25, 230, 230)', [
+    [0, 0, 0],
+    [0, 0, 0]
+  ]);
+  const midPair = pair('rgb(51, 204, 204)', [
+    [0, 0, 0],
+    [0, 0, 0]
+  ]);
+  for (let side = 0; side < 2; side++) {
+    for (let ch = 0; ch < 3; ch++) {
+      expect(midPair[side][ch]).toBe(Math.round(midInput[ch] + (fullPair[side][ch] - midInput[ch]) * k));
+    }
+  }
+
+  // Sweeping across saturation 0.30..0.80 produces continuous steps with no single-frame jump at s = 0.5.
+  let prev: TonePair | null = null;
+  let maxChannelJump = 0;
+  for (let step = 0; step <= 50; step++) {
+    const s = 0.3 + (step / 50) * 0.5;
+    // Construct a cyan-ish RGB with l = 0.5 and exact saturation s (h = 195°).
+    const r = Math.round(255 * (0.5 - 0.5 * s));
+    const g = Math.round(255 * (0.5 + 0.25 * s));
+    const b = Math.round(255 * (0.5 + 0.5 * s));
+    const curr = pair(`rgb(${r}, ${g}, ${b})`, [
+      [0, 0, 0],
+      [0, 0, 0]
+    ]);
+    if (prev) {
+      for (let side = 0; side < 2; side++) {
+        for (let ch = 0; ch < 3; ch++) {
+          maxChannelJump = Math.max(maxChannelJump, Math.abs(curr[side][ch] - prev[side][ch]));
+        }
+      }
+    }
+    prev = [
+      [curr[0][0], curr[0][1], curr[0][2]],
+      [curr[1][0], curr[1][1], curr[1][2]]
+    ];
+  }
+  expect(maxChannelJump).toBeLessThan(12);
 });
 
 test('cycle and spin laws satisfy lap timing, gap schedule, wrap continuity and stretch bounds', () => {
@@ -209,12 +260,15 @@ test('still pose is deterministic, places white at top and bottom centre flanked
   expect(rgba[glowFlank + 3]).toBeLessThan(255);
   expect(Math.max(rgba[glowFlank], rgba[glowFlank + 1], rgba[glowFlank + 2])).toBe(255);
 
-  // Pill track mapping aligns with segment boundaries.
+  // Pill track mapping and 51 | 26 | 102 | 26 | 51 bin partitioning align with segment boundaries.
+  expect(PILL_HALF_STRAIGHT_BINS * 2 + PILL_END_BINS * 2 + PILL_BOTTOM_STRAIGHT_BINS).toBe(PILL_BINS);
   expect(mapPillPosition(0)).toBeCloseTo(0, 9);
   expect(mapPillPosition(0.5)).toBeCloseTo(0.5, 9);
   const perimeter = 2 * (284 + 23 * Math.PI);
   expect(mapPillPosition(0.15)).toBeCloseTo(142 / perimeter, 9);
   expect(mapPillPosition(0.35)).toBeCloseTo((142 + 23 * Math.PI) / perimeter, 9);
+  expect(Math.round(mapPillPosition(0.15) * PILL_BINS)).toBe(PILL_HALF_STRAIGHT_BINS);
+  expect(Math.round(mapPillPosition(0.35) * PILL_BINS)).toBe(PILL_HALF_STRAIGHT_BINS + PILL_END_BINS);
 });
 
 function installDetailedCanvas2D(win: Window) {

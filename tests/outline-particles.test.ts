@@ -4,6 +4,17 @@ import { Window, type Element, type HTMLCanvasElement } from 'happy-dom';
 import { clientHarness } from './helpers/mount-svelte';
 import { compileRenderer, sourcePath } from './helpers/render-svelte';
 import * as outline from '../src/lib/ui/overlay/outline-particles';
+import {
+  PILL_BINS,
+  PILL_BOTTOM_STRAIGHT_BINS,
+  PILL_HALF_STRAIGHT_BINS,
+  STILL_PHASE,
+  addHighlights,
+  buildProfile,
+  evalCyclePhase,
+  fillLightTexture,
+  pair
+} from '../src/lib/ui/overlay/border-light';
 
 const overlayShellCss = readFileSync(new URL('../src/lib/ui/overlay/overlay-shell.css', import.meta.url), 'utf8');
 
@@ -13,29 +24,16 @@ function tailOpacity(behind: number, perimeter: number): number {
   return Math.max(0, 1 - behind / (80 + perimeter * 400 / 2400));
 }
 
-type PathOp =
-  | { type: 'beginPath' }
-  | { type: 'moveTo'; x: number; y: number }
-  | { type: 'lineTo'; x: number; y: number }
-  | { type: 'arc'; x: number; y: number; r: number; start: number; end: number; ccw: boolean }
-  | { type: 'closePath' };
-
-type StrokeCall = {
-  dash: number[];
-  offset: number;
-  lineWidth: number;
-  lineCap: string;
-  lineJoin: string;
-  alpha: number;
-  compositeOp: string;
-  strokeStyle: string;
-  transform: number[];
-};
-
-type CompositeCall = {
+type DrawCall = {
   source: HTMLCanvasElement;
+  sx: number;
+  sy: number;
+  sw: number;
+  sh: number;
   dx: number;
   dy: number;
+  dw: number;
+  dh: number;
   alpha: number;
   compositeOp: string;
   transform: number[];
@@ -43,17 +41,37 @@ type CompositeCall = {
 
 type RecordedContext = {
   canvas: HTMLCanvasElement;
-  path: PathOp[];
-  strokes: StrokeCall[];
-  composites: CompositeCall[];
-  totalComposites: number;
+  draws: DrawCall[];
+  totalDraws: number;
+  putCount: number;
+  lastTexture: Uint8ClampedArray | null;
+  lastTextureSize: { width: number; height: number } | null;
   globalCompositeOperation: string;
 };
+
+function expectedPillTexture(color: string, clockMs: number | null, dpr = 1): Uint8ClampedArray {
+  const profile = buildProfile(dpr);
+  const light = new Float32Array(PILL_BINS * 3);
+  const tonePair = pair(color, [
+    [0, 0, 0],
+    [0, 0, 0]
+  ]);
+  if (clockMs === null) {
+    addHighlights(light, PILL_BINS, STILL_PHASE, tonePair, 'pill');
+  } else {
+    const phase = { white: 0, color: 0, gap: 0, stretch: 1 };
+    evalCyclePhase(clockMs / 1000, phase);
+    addHighlights(light, PILL_BINS, phase, tonePair, 'pill');
+  }
+  const rgba = new Uint8ClampedArray(PILL_BINS * profile.length * 4);
+  fillLightTexture(light, profile, PILL_BINS, profile.length, rgba);
+  return rgba;
+}
 
 // Substitute only the unavailable Canvas 2D context in happy-dom (code-health Tests 8).
 function installCanvas2D(
   win: Window,
-  isValidStroke: (value: string) => boolean = (value) => value.length > 0 && value !== 'none'
+  isValidColor: (value: string) => boolean = (value) => value.length > 0 && value !== 'none'
 ) {
   const contexts = new Map<HTMLCanvasElement, RecordedContext>();
   const createdCanvases: HTMLCanvasElement[] = [];
@@ -84,85 +102,67 @@ function installCanvas2D(
 
   const proto = win.HTMLCanvasElement.prototype as unknown as { getContext: (kind: string) => unknown };
   const originalGetContext = proto.getContext;
-  proto.getContext = function (
-    this: HTMLCanvasElement,
-    kind: string
-  ) {
+  proto.getContext = function (this: HTMLCanvasElement, kind: string) {
     if (kind !== '2d') return null;
     trackCanvas(this);
     let record = contexts.get(this);
     if (!record) {
-      let currentDash: number[] = [];
       let currentTransform = [1, 0, 0, 1, 0, 0];
-      let currentStrokeStyle = '#000000';
+      let currentFillStyle = '#000000';
       const state: RecordedContext & Record<string, unknown> = {
         canvas: this,
-        path: [],
-        strokes: [],
-        composites: [],
-        totalComposites: 0,
-        lineWidth: 1,
-        lineCap: 'butt',
-        lineJoin: 'miter',
-        lineDashOffset: 0,
+        draws: [],
+        totalDraws: 0,
+        putCount: 0,
+        lastTexture: null,
+        lastTextureSize: null,
         globalAlpha: 1,
         globalCompositeOperation: 'source-over',
-        get strokeStyle() {
-          return currentStrokeStyle;
+        get fillStyle() {
+          return currentFillStyle;
         },
-        set strokeStyle(value: string) {
-          if (typeof value === 'string' && isValidStroke(value)) {
-            currentStrokeStyle = value;
+        set fillStyle(value: string) {
+          if (typeof value === 'string' && isValidColor(value)) {
+            currentFillStyle = value;
           }
         },
         setTransform(a: number, b: number, c: number, d: number, e: number, f: number) {
           currentTransform = [a, b, c, d, e, f];
         },
         clearRect() {
-          state.path = [];
-          state.strokes = [];
-          state.composites = [];
+          state.draws = [];
         },
-        beginPath() {
-          state.path = [{ type: 'beginPath' }];
+        createImageData(w: number, h: number) {
+          return { width: w, height: h, data: new Uint8ClampedArray(w * h * 4) };
         },
-        moveTo(x: number, y: number) {
-          state.path.push({ type: 'moveTo', x, y });
+        putImageData(image: { width: number; height: number; data: Uint8ClampedArray }) {
+          state.putCount++;
+          state.lastTextureSize = { width: image.width, height: image.height };
+          state.lastTexture = image.data.slice();
         },
-        lineTo(x: number, y: number) {
-          state.path.push({ type: 'lineTo', x, y });
-        },
-        arc(x: number, y: number, r: number, start: number, end: number, ccw = false) {
-          state.path.push({ type: 'arc', x, y, r, start, end, ccw });
-        },
-        closePath() {
-          state.path.push({ type: 'closePath' });
-        },
-        roundRect() {
-          throw new Error('roundRect is unavailable on required Chrome 111 / Safari 16.4 / WebKitGTK targets');
-        },
-        setLineDash(segments: number[]) {
-          currentDash = [...segments];
-        },
-        stroke() {
-          state.strokes.push({
-            dash: [...currentDash],
-            offset: state.lineDashOffset as number,
-            lineWidth: state.lineWidth as number,
-            lineCap: state.lineCap as string,
-            lineJoin: state.lineJoin as string,
-            alpha: state.globalAlpha as number,
-            compositeOp: state.globalCompositeOperation,
-            strokeStyle: state.strokeStyle as string,
-            transform: [...currentTransform]
-          });
-        },
-        drawImage(source: HTMLCanvasElement, dx: number, dy: number) {
-          state.totalComposites++;
-          state.composites.push({
+        fillRect() {},
+        drawImage(
+          source: HTMLCanvasElement,
+          sx = 0,
+          sy = 0,
+          sw = source.width,
+          sh = source.height,
+          dx = 0,
+          dy = 0,
+          dw = sw,
+          dh = sh
+        ) {
+          state.totalDraws++;
+          state.draws.push({
             source,
+            sx,
+            sy,
+            sw,
+            sh,
             dx,
             dy,
+            dw,
+            dh,
             alpha: state.globalAlpha as number,
             compositeOp: state.globalCompositeOperation,
             transform: [...currentTransform]
@@ -179,18 +179,16 @@ function installCanvas2D(
     contexts,
     createdCanvases,
     resizeCounts,
-    restore() { proto.getContext = originalGetContext; },
+    restore() {
+      proto.getContext = originalGetContext;
+    },
     mainContext(target: Element): RecordedContext {
       const canvas = target.querySelector<HTMLCanvasElement>('[data-outline-particles]')!;
       return contexts.get(canvas)!;
     },
-    layerContexts(target: Element): RecordedContext[] {
-      return this.mainContext(target).composites.map((composite) => contexts.get(composite.source)!);
-    },
-    readHead(target: Element): number {
-      const core = this.layerContexts(target)[2];
-      const firstStroke = core.strokes[0];
-      return firstStroke.dash[0] - firstStroke.offset;
+    textureContext(target: Element): RecordedContext {
+      const firstDraw = this.mainContext(target).draws[0];
+      return contexts.get(firstDraw.source)!;
     }
   };
 }
@@ -236,8 +234,8 @@ test('nested light layers composite to the linear tail within a 0.06 step', () =
   }
 });
 
-// Keep: explicit eligibility and remounts paint the current lap and own one cancellable loop.
-test('one frame loop follows explicit eligibility and motion and releases on detach', async () => {
+// Keep: explicit eligibility, reduced-motion still pose, zero per-frame DOM writes and detach cleanup.
+test('one frame loop follows explicit eligibility and motion, writes no DOM per frame and releases on detach', async () => {
   const mounted = await clientHarness(`<script>
     import Outline from '${sourcePath('src/lib/ui/overlay/OutlineParticles.svelte')}';
     let visible = $state(true), eligible = $state(false), reducedMotion = $state(false);
@@ -247,41 +245,91 @@ test('one frame loop follows explicit eligibility and motion and releases on det
   </script>{#if visible}<Outline {eligible} {reducedMotion} />{/if}`);
   const canvas2d = installCanvas2D(mounted.window);
   try {
+    Object.defineProperty(mounted.window, 'devicePixelRatio', { configurable: true, writable: true, value: 1 });
     const component = mounted.mount() as { show(value: boolean): void; allow(value: boolean): void; reduce(value: boolean): void };
     const canvas = () => mounted.target.querySelector<HTMLCanvasElement>('[data-outline-particles]')!;
     expect(canvas().tagName).toBe('CANVAS');
     expect(canvas().getAttribute('aria-hidden')).toBe('true');
+    expect(canvas().classList.contains('border-light')).toBe(true);
     expect(canvas().style.getPropertyValue('--sweep-head')).toBe('');
     expect(mounted.frames.size).toBe(0);
-    mounted.elapse(600); component.allow(true); mounted.flush();
-    expect(canvas2d.readHead(mounted.target)).toBeCloseTo(outline.sweepHeadDistance(600, perimeter));
+    expect(canvas2d.mainContext(mounted.target).totalDraws).toBe(0);
+
+    mounted.elapse(600);
+    component.allow(true);
+    mounted.flush();
+    expect(canvas2d.textureContext(mounted.target).lastTexture).toEqual(expectedPillTexture('#bdeeff', 600, 1));
     expect(mounted.frames.size).toBe(1);
-    mounted.frame(3600); expect(canvas2d.readHead(mounted.target)).toBeCloseTo(perimeter / 2);
+
+    // Zero setAttribute or style writes inside .outline-particles across 30 animated frames.
+    const outlineRoot = mounted.target.querySelector('.outline-particles')!;
+    // An inline style write also arrives here: the DOM under test stores it with setAttribute('style').
+    let outlineDomWrites = 0;
+    const origSetAttr = mounted.window.Element.prototype.setAttribute;
+    mounted.window.Element.prototype.setAttribute = function (this: Element, name: string, value: string) {
+      if (outlineRoot.contains(this)) outlineDomWrites++;
+      return origSetAttr.call(this, name, value);
+    };
+    try {
+      for (let i = 1; i <= 30; i++) mounted.frame(600 + i * 16);
+    } finally {
+      mounted.window.Element.prototype.setAttribute = origSetAttr;
+    }
+    expect(outlineDomWrites).toBe(0);
+    expect(canvas().getAttribute('style')).toBeNull();
+    expect(outlineRoot.getAttribute('style')).toBeNull();
+
+    mounted.frame(3600);
+    expect(canvas2d.textureContext(mounted.target).lastTexture).toEqual(expectedPillTexture('#bdeeff', 3600, 1));
     const stale = [...mounted.frames.values()][0];
-    component.allow(false); mounted.flush(); expect(mounted.frames.size).toBe(0);
+    component.allow(false);
+    mounted.flush();
+    expect(mounted.frames.size).toBe(0);
     mounted.elapse(3900);
-    component.allow(true); mounted.flush(); expect(mounted.frames.size).toBe(1);
-    stale(4000); expect(mounted.frames.size).toBe(1);
-    expect(canvas2d.readHead(mounted.target)).toBeCloseTo(outline.sweepHeadDistance(3900, perimeter));
-    const compositesBeforeReduce = canvas2d.mainContext(mounted.target).totalComposites;
-    component.reduce(true); mounted.flush(); expect(mounted.frames.size).toBe(0);
-    expect(canvas2d.mainContext(mounted.target).totalComposites).toBe(compositesBeforeReduce);
-    expect(canvas2d.mainContext(mounted.target).composites).toHaveLength(0);
+    component.allow(true);
+    mounted.flush();
+    expect(mounted.frames.size).toBe(1);
+    stale(4000);
+    expect(mounted.frames.size).toBe(1);
+    expect(canvas2d.textureContext(mounted.target).lastTexture).toEqual(expectedPillTexture('#bdeeff', 3900, 1));
+
+    // Reduced motion stops the loop and paints one deterministic still rest pose (3 straight segments, 0 frames).
+    component.reduce(true);
+    mounted.flush();
+    expect(mounted.frames.size).toBe(0);
+    expect(canvas2d.textureContext(mounted.target).lastTexture).toEqual(expectedPillTexture('#bdeeff', null, 1));
+    const drawsAfterReduce = canvas2d.mainContext(mounted.target).totalDraws;
+    expect(canvas2d.mainContext(mounted.target).draws).toHaveLength(3);
+    mounted.frame(4100);
+    expect(canvas2d.mainContext(mounted.target).totalDraws).toBe(drawsAfterReduce);
+
+    // Resuming normal motion continues on the page clock.
     mounted.elapse(4200);
-    component.reduce(false); mounted.flush(); expect(mounted.frames.size).toBe(1);
-    expect(canvas2d.readHead(mounted.target)).toBeCloseTo(outline.sweepHeadDistance(4200, perimeter));
+    component.reduce(false);
+    mounted.flush();
+    expect(mounted.frames.size).toBe(1);
+    expect(canvas2d.textureContext(mounted.target).lastTexture).toEqual(expectedPillTexture('#bdeeff', 4200, 1));
+
     const firstCanvases = [...canvas2d.createdCanvases];
-    component.show(false); mounted.flush(); expect(mounted.frames.size).toBe(0);
+    component.show(false);
+    mounted.flush();
+    expect(mounted.frames.size).toBe(0);
     expect(firstCanvases.every((c) => c.width === 0 && c.height === 0)).toBe(true);
     mounted.elapse(4500);
-    component.show(true); mounted.flush();
-    expect(canvas2d.readHead(mounted.target)).toBeCloseTo(outline.sweepHeadDistance(4500, perimeter));
+    component.show(true);
+    mounted.flush();
+    expect(canvas2d.textureContext(mounted.target).lastTexture).toEqual(expectedPillTexture('#bdeeff', 4500, 1));
     expect(mounted.frames.size).toBe(1);
     await mounted.unmount();
-    expect(mounted.frames.size).toBe(0); expect(mounted.listeners.size).toBe(0);
+    expect(mounted.frames.size).toBe(0);
+    expect(mounted.listeners.size).toBe(0);
     expect(canvas2d.createdCanvases.every((c) => c.width === 0 && c.height === 0)).toBe(true);
-    stale(4800); expect(mounted.frames.size).toBe(0);
-  } finally { canvas2d.restore(); await mounted.cleanup(); }
+    stale(4800);
+    expect(mounted.frames.size).toBe(0);
+  } finally {
+    canvas2d.restore();
+    await mounted.cleanup();
+  }
 });
 
 function installResizeObserver(mounted: Awaited<ReturnType<typeof clientHarness>>) {
@@ -312,41 +360,33 @@ function installResizeObserver(mounted: Awaited<ReturnType<typeof clientHarness>
   };
 }
 
-// Keep: unfiltered canvas bloom and core share the same tapered sweep, isolated from the static glow and warning base.
-test('static outline glow is isolated from the tapered bloom and clean sweep head', async () => {
+// Keep: no permanent static outline or SVG filter; warning mounts its own dim-red base; backing/texture match DPR 1 and 2.
+test('pill outline drops static SVG filter, keeps warning base, and maps 256-bin texture at DPR 1 and 2', async () => {
   const render = await compileRenderer(`<script>import Outline from '${sourcePath('src/lib/ui/overlay/OutlineParticles.svelte')}';</script><Outline /><Outline warning />`);
   const window = new Window();
   try {
     window.document.body.innerHTML = render();
     const outlines = [...window.document.querySelectorAll('.outline-particles')];
     expect(outlines).toHaveLength(2);
-    const ids = outlines.flatMap(root => [...root.querySelectorAll('filter')].map(filter => filter.id));
-    expect(ids).toHaveLength(2);
-    expect(new Set(ids).size).toBe(ids.length);
     expect(outlines[0].querySelector('.outline-warning-base')).toBeNull();
+    expect(outlines[0].querySelector('.outline-layers')?.classList.contains('warning-light')).toBe(false);
     expect(outlines[1].querySelector('.outline-warning-base .outline-line')).not.toBeNull();
     expect(outlines[1].querySelector('.outline-layers')?.classList.contains('warning-light')).toBe(true);
     for (const root of outlines) {
-      const sweep = root.querySelector('[data-outline-particles]')!;
-      expect(sweep.tagName).toBe('CANVAS');
-      expect(sweep.getAttribute('aria-hidden')).toBe('true');
-      expect(root.querySelector('.outline-tail-core')).toBeNull();
-      expect(root.querySelector('.outline-tail-bloom')).toBeNull();
-      for (let node: Element | null = sweep; node; node = node.parentElement) {
-        expect(node.hasAttribute('filter')).toBe(false);
-      }
-      const line = root.querySelector('.outline-static .outline-line')!;
-      expect(line.hasAttribute('filter')).toBe(true);
-      expect(line.closest('svg')).not.toBeNull();
-      expect(root.querySelectorAll('feDropShadow')).toHaveLength(1);
+      const canvas = root.querySelector('[data-outline-particles]')!;
+      expect(canvas.tagName).toBe('CANVAS');
+      expect(canvas.getAttribute('aria-hidden')).toBe('true');
+      expect(canvas.classList.contains('border-light')).toBe(true);
+      expect(canvas.classList.contains('outline-light')).toBe(false);
+      expect(root.querySelector('.outline-static')).toBeNull();
+      expect(root.querySelectorAll('filter')).toHaveLength(0);
+      expect(root.querySelectorAll('feDropShadow')).toHaveLength(0);
       expect(root.querySelector('.outline-core')).toBeNull();
       expect(root.querySelector('.outline-head')).toBeNull();
-      const local = [...root.querySelectorAll('filter')].map(filter => `url(#${filter.id})`);
-      const references = [...root.querySelectorAll('[filter]')].map(node => node.getAttribute('filter'));
-      expect(references).toHaveLength(1);
-      expect(references.every(reference => local.includes(reference!))).toBe(true);
     }
-  } finally { await window.happyDOM.close(); }
+  } finally {
+    await window.happyDOM.close();
+  }
 
   const mounted = await clientHarness(`<script>
     import Outline from '${sourcePath('src/lib/ui/overlay/OutlineParticles.svelte')}';
@@ -358,85 +398,57 @@ test('static outline glow is isolated from the tapered bloom and clean sweep hea
     Object.defineProperty(mounted.window, 'devicePixelRatio', { configurable: true, writable: true, value: 1 });
     mounted.mount();
     const layersHost = mounted.target.querySelector('.outline-layers')!;
-    Object.defineProperty(layersHost, 'clientWidth', { configurable: true, get: () => 300 });
-    Object.defineProperty(layersHost, 'clientHeight', { configurable: true, get: () => 40 });
+    let hostWidth = 332;
+    let hostHeight = 48;
+    Object.defineProperty(layersHost, 'clientWidth', { configurable: true, get: () => hostWidth });
+    Object.defineProperty(layersHost, 'clientHeight', { configurable: true, get: () => hostHeight });
     resizeObserver.notify(layersHost);
-    mounted.frame(600);
-    const head = outline.sweepHeadDistance(600, perimeter);
     const main = canvas2d.mainContext(mounted.target);
-    expect(main.composites).toHaveLength(3);
-    expect(main.composites.map((c) => c.alpha)).toEqual([0.08, 0.24, 1]);
-    expect(main.composites.every((c) => c.compositeOp === 'source-over')).toBe(true);
-    expect(new Set(main.composites.map((c) => c.source)).size).toBe(3);
-    expect(main.composites.every((c) => c.dx === 0 && c.dy === 0 && c.transform.join(',') === '1,0,0,1,0,0')).toBe(true);
-
-    const corePieces = outline.sweepLightPieces(perimeter, 128);
-    const bloomPieces = outline.sweepLightPieces(perimeter, 32);
-    const expectedLayers = [
-      { lineWidth: 8, pieces: bloomPieces },
-      { lineWidth: 4, pieces: bloomPieces },
-      { lineWidth: 2, pieces: corePieces }
-    ];
-    const layers = canvas2d.layerContexts(mounted.target);
-    for (let index = 0; index < expectedLayers.length; index++) {
-      const layer = layers[index];
-      const expected = expectedLayers[index];
-      const count = expected.pieces.length;
-      const step = expected.pieces[0].length;
-      expect(layer.path).toEqual([
-        { type: 'beginPath' },
-        { type: 'moveTo', x: 24, y: 1 },
-        { type: 'lineTo', x: 308, y: 1 },
-        { type: 'arc', x: 308, y: 24, r: 23, start: -Math.PI / 2, end: Math.PI / 2, ccw: false },
-        { type: 'lineTo', x: 24, y: 47 },
-        { type: 'arc', x: 24, y: 24, r: 23, start: Math.PI / 2, end: Math.PI * 1.5, ccw: false },
-        { type: 'closePath' }
-      ]);
-      expect(layer.strokes).toHaveLength(count);
-      expect(Math.abs(layer.strokes[0].alpha - 1)).toBeLessThanOrEqual(1e-9);
-      expect(Math.abs(layer.strokes[count - 1].alpha - 1 / count)).toBeLessThanOrEqual(1e-9);
-      for (let i = 0; i < count; i++) {
-        const stroke = layer.strokes[i];
-        const piece = expected.pieces[i];
-        const derivedAlpha =
-          1 - expected.pieces.slice(i).reduce((transmission, item) => transmission * (1 - item.opacity), 1);
-        expect(stroke.lineWidth).toBe(expected.lineWidth);
-        expect(stroke.lineCap).toBe('butt');
-        expect(stroke.lineJoin).toBe('miter');
-        expect(stroke.compositeOp).toBe('lighter');
-        expect(stroke.dash).toHaveLength(2);
-        expect(stroke.dash[0]).toBeCloseTo(step);
-        expect(stroke.dash[1]).toBeCloseTo(perimeter - step);
-        expect(stroke.offset).toBeCloseTo(piece.length - head);
-        expect(stroke.alpha).toBeCloseTo(derivedAlpha, 12);
-        expect(stroke.strokeStyle).toBe('color-mix(in srgb, #bdeeff, #fff 70%)');
-        expect(stroke.transform[0]).toBeCloseTo(300 / 332);
-        expect(stroke.transform[3]).toBeCloseTo(40 / 48);
-        expect(stroke.transform.slice(4)).toEqual([4, 4]);
-      }
-    }
-
-    // Steady frames do not resize backing stores; DPR change resizes main and offscreen buffers once.
+    const tex = canvas2d.textureContext(mounted.target);
     const mainCanvas = main.canvas;
-    expect([mainCanvas.width, mainCanvas.height]).toEqual([308, 48]);
-    expect(layers.every((layer) => layer.canvas.width === 308 && layer.canvas.height === 48)).toBe(true);
+
+    // Default 332x48 host with 4 px bleed: 340x56 backing and 256x11 texture at DPR 1.
+    expect([mainCanvas.width, mainCanvas.height]).toEqual([340, 56]);
+    expect(tex.lastTextureSize).toEqual({ width: PILL_BINS, height: 11 });
+
+    // Travel frame at t = 600 ms exercises both straight stretches and rotated end slices, skipping dark bins.
+    mounted.frame(600);
+    expect(main.draws.length).toBeGreaterThan(3);
+    expect(main.draws.length).toBeLessThanOrEqual(55);
+    expect(main.draws.every((d) => d.source === tex.canvas && d.compositeOp === 'source-over' && d.alpha === 1)).toBe(true);
+    expect(main.draws.some((d) => d.sw === PILL_HALF_STRAIGHT_BINS && d.dw === 142 && d.dh === 5)).toBe(true);
+    expect(main.draws.some((d) => d.sw === PILL_BOTTOM_STRAIGHT_BINS && d.dw === 284 && d.dh === 5)).toBe(true);
+    expect(main.draws.some((d) => d.sw === 1 && d.dh === 5)).toBe(true);
+
+    // Steady frames do not resize backing stores; DPR 2 resizes once to 680x112 and texture 256x21.
     const resizesAtDpr1 = canvas2d.resizeCounts.get(mainCanvas)!;
     mounted.frame(616);
     mounted.frame(632);
     expect(canvas2d.resizeCounts.get(mainCanvas)).toBe(resizesAtDpr1);
     (mounted.window as unknown as { devicePixelRatio: number }).devicePixelRatio = 2;
     mounted.frame(648);
-    expect([mainCanvas.width, mainCanvas.height]).toEqual([616, 96]);
-    expect(layers.every((layer) => layer.canvas.width === 616 && layer.canvas.height === 96)).toBe(true);
-    expect(layers[2].strokes[0].transform[0]).toBeCloseTo(2 * (300 / 332));
-    expect(layers[2].strokes[0].transform[3]).toBeCloseTo(2 * (40 / 48));
-    expect(layers[2].strokes[0].transform.slice(4)).toEqual([8, 8]);
+    expect([mainCanvas.width, mainCanvas.height]).toEqual([680, 112]);
+    expect(tex.lastTextureSize).toEqual({ width: PILL_BINS, height: 21 });
     const resizesAtDpr2 = canvas2d.resizeCounts.get(mainCanvas)!;
     expect(resizesAtDpr2).toBe(resizesAtDpr1 + 1);
     mounted.frame(664);
     expect(canvas2d.resizeCounts.get(mainCanvas)).toBe(resizesAtDpr2);
+
+    // Non-uniform morph dimensions scale straight transforms and keep 4*dpr bleed offset.
+    hostWidth = 300;
+    hostHeight = 40;
+    resizeObserver.notify(layersHost);
+    expect([mainCanvas.width, mainCanvas.height]).toEqual([616, 96]);
+    const topStraight = main.draws.find((d) => d.sw === PILL_HALF_STRAIGHT_BINS)!;
+    expect(topStraight.transform[0]).toBeCloseTo(2 * (300 / 332));
+    expect(topStraight.transform[3]).toBeCloseTo(2 * (40 / 48));
+    expect(topStraight.transform.slice(4)).toEqual([8, 8]);
+
     await mounted.unmount();
-  } finally { canvas2d.restore(); await mounted.cleanup(); }
+  } finally {
+    canvas2d.restore();
+    await mounted.cleanup();
+  }
 });
 
 test('ResizeObserver resizes backing stores and repaints before the next animation frame', async () => {
@@ -459,62 +471,70 @@ test('ResizeObserver resizes backing stores and repaints before the next animati
     mounted.frame(100);
 
     const main = canvas2d.mainContext(mounted.target);
+    const tex = canvas2d.textureContext(mounted.target);
     const mainCanvas = main.canvas;
-    const layers = canvas2d.layerContexts(mounted.target);
     expect([mainCanvas.width, mainCanvas.height]).toEqual([308, 48]);
-    const compositesBefore = main.totalComposites;
+    const putsBefore = tex.putCount;
     const resizesBefore = canvas2d.resizeCounts.get(mainCanvas)!;
+    const texResizesBefore = canvas2d.resizeCounts.get(tex.canvas)!;
     expect(mounted.frames.size).toBe(1);
 
-    // Changing host size resizes and repaints inside the ResizeObserver callback before the next rAF.
+    // Changing host size resizes main canvas and repaints inside the ResizeObserver callback without resizing texture.
     width = 260;
     height = 44;
     mounted.elapse(116);
     resizeObserver.notify(layersHost);
     expect([mainCanvas.width, mainCanvas.height]).toEqual([268, 52]);
-    expect(layers.every((layer) => layer.canvas.width === 268 && layer.canvas.height === 52)).toBe(true);
     expect(canvas2d.resizeCounts.get(mainCanvas)).toBe(resizesBefore + 1);
-    expect(main.totalComposites).toBe(compositesBefore + 3);
-    expect(layers[2].strokes[0].transform[0]).toBeCloseTo(260 / 332);
-    expect(layers[2].strokes[0].transform[3]).toBeCloseTo(44 / 48);
-    expect(layers[2].strokes[0].transform.slice(4)).toEqual([4, 4]);
-    expect(canvas2d.readHead(mounted.target)).toBeCloseTo(outline.sweepHeadDistance(116, perimeter));
+    expect(canvas2d.resizeCounts.get(tex.canvas)).toBe(texResizesBefore);
+    expect(tex.putCount).toBe(putsBefore + 1);
+    const topAfterResize = main.draws.find((d) => d.sw === PILL_HALF_STRAIGHT_BINS)!;
+    expect(topAfterResize.transform[0]).toBeCloseTo(260 / 332);
+    expect(topAfterResize.transform[3]).toBeCloseTo(44 / 48);
+    expect(topAfterResize.transform.slice(4)).toEqual([4, 4]);
+    expect(tex.lastTexture).toEqual(expectedPillTexture('#bdeeff', 116, 1));
     expect(mounted.frames.size).toBe(1);
 
     // Duplicate ResizeObserver notification with the same size neither reallocates nor repaints.
-    const compositesAt260 = main.totalComposites;
+    const putsAt260 = tex.putCount;
     const resizesAt260 = canvas2d.resizeCounts.get(mainCanvas)!;
     resizeObserver.notify(layersHost);
     expect(canvas2d.resizeCounts.get(mainCanvas)).toBe(resizesAt260);
-    expect(main.totalComposites).toBe(compositesAt260);
+    expect(tex.putCount).toBe(putsAt260);
 
-    // Changing host size and DPR while keeping pixel dimensions identical repaints without reallocating.
+    // Changing host size and DPR while keeping pixel dimensions identical repaints without reallocating main canvas.
     (mounted.window as unknown as { devicePixelRatio: number }).devicePixelRatio = 2;
     width = 126;
     height = 18;
     resizeObserver.notify(layersHost);
     expect([mainCanvas.width, mainCanvas.height]).toEqual([268, 52]);
     expect(canvas2d.resizeCounts.get(mainCanvas)).toBe(resizesAt260);
-    expect(main.totalComposites).toBe(compositesAt260 + 3);
-    expect(layers[2].strokes[0].transform[0]).toBeCloseTo(2 * (126 / 332));
-    expect(layers[2].strokes[0].transform[3]).toBeCloseTo(2 * (18 / 48));
-    expect(layers[2].strokes[0].transform.slice(4)).toEqual([8, 8]);
+    expect(tex.lastTextureSize).toEqual({ width: PILL_BINS, height: 21 });
+    expect(tex.putCount).toBe(putsAt260 + 1);
+    const topAtDpr2 = main.draws.find((d) => d.sw === PILL_HALF_STRAIGHT_BINS)!;
+    expect(topAtDpr2.transform[0]).toBeCloseTo(2 * (126 / 332));
+    expect(topAtDpr2.transform[3]).toBeCloseTo(2 * (18 / 48));
+    expect(topAtDpr2.transform.slice(4)).toEqual([8, 8]);
 
     await mounted.unmount();
     expect(resizeObserver.count).toBe(0);
-  } finally { canvas2d.restore(); await mounted.cleanup(); }
+  } finally {
+    canvas2d.restore();
+    await mounted.cleanup();
+  }
 });
 
-test('tone changes read computed canvas stroke once, apply in the same frame, ignore unrelated mutations and keep last accepted colour', async () => {
+test('tone changes read computed canvas stroke once, encode the tone pair in texture bytes, ignore unrelated mutations and keep last accepted colour', async () => {
   const mounted = await clientHarness(`<script>
     import Outline from '${sourcePath('src/lib/ui/overlay/OutlineParticles.svelte')}';
-    let eligible = $state(true), warning = $state(false);
+    let eligible = $state(true), reducedMotion = $state(false), warning = $state(false);
     let tone = $state('active');
     export function setTone(nextTone, nextWarning = false) {
       tone = nextTone; warning = nextWarning;
     }
     export function allow(value) { eligible = value; }
-  </script><main data-tone={tone}><Outline {eligible} reducedMotion={false} {warning} /></main>`);
+    export function reduce(value) { reducedMotion = value; }
+  </script><main data-tone={tone}><Outline {eligible} {reducedMotion} {warning} /></main>`);
   mounted.window.document.head.innerHTML = `<style>${overlayShellCss}</style>`;
   const canvas2d = installCanvas2D(
     mounted.window,
@@ -539,15 +559,17 @@ test('tone changes read computed canvas stroke once, apply in the same frame, ig
   mounted.window.getComputedStyle = trackedGetComputedStyle;
   mounted.install('getComputedStyle', trackedGetComputedStyle);
   try {
+    Object.defineProperty(mounted.window, 'devicePixelRatio', { configurable: true, writable: true, value: 1 });
     const component = mounted.mount() as {
       setTone(tone: string, warning?: boolean): void;
       allow(value: boolean): void;
+      reduce(value: boolean): void;
     };
     const canvas = mounted.target.querySelector<HTMLCanvasElement>('[data-outline-particles]')!;
     const main = mounted.target.querySelector('main')!;
-    const coreColor = () => canvas2d.layerContexts(mounted.target)[2].strokes[0].strokeStyle;
+    const tex = () => canvas2d.textureContext(mounted.target);
 
-    expect(coreColor()).toBe('color-mix(in srgb, #bdeeff, #fff 70%)');
+    expect(tex().lastTexture).toEqual(expectedPillTexture('#bdeeff', 0, 1));
     expect(styleReads).toBe(1);
     mounted.frame(16);
     mounted.frame(32);
@@ -560,27 +582,27 @@ test('tone changes read computed canvas stroke once, apply in the same frame, ig
     await Promise.resolve();
     expect(styleReads).toBe(1);
 
-    // Transition active -> handsFree at t=100 applies the new stroke in the same frame with one style read.
+    // Transition active -> handsFree at t=100 keeps position and applies the new pair on the next frame with one style read.
     mounted.elapse(100);
     component.setTone('handsFree', false);
     mounted.flush();
     await Promise.resolve();
     expect(styleReads).toBe(2);
     mounted.frame(100);
-    expect(coreColor()).toBe('color-mix(in srgb, #ffd18a, #fff 70%)');
+    expect(tex().lastTexture).toEqual(expectedPillTexture('#ffd18a', 100, 1));
     mounted.frame(180);
     mounted.frame(260);
-    expect(coreColor()).toBe('color-mix(in srgb, #ffd18a, #fff 70%)');
+    expect(tex().lastTexture).toEqual(expectedPillTexture('#ffd18a', 260, 1));
     expect(styleReads).toBe(2);
 
-    // Transition to warning applies the 20% warning rule in the same frame with one style read.
+    // Transition to warning applies raw --outline-core (#ff5b64, no white mix) with one style read.
     mounted.elapse(300);
     component.setTone('warning', true);
     mounted.flush();
     await Promise.resolve();
     expect(styleReads).toBe(3);
     mounted.frame(300);
-    expect(coreColor()).toBe('color-mix(in srgb, #ff5b64, #fff 20%)');
+    expect(tex().lastTexture).toEqual(expectedPillTexture('#ff5b64', 300, 1));
 
     // Tone change while suppressed paints the new colour immediately on resume with one style read.
     component.allow(false);
@@ -592,24 +614,34 @@ test('tone changes read computed canvas stroke once, apply in the same frame, ig
     mounted.elapse(360);
     component.allow(true);
     mounted.flush();
-    expect(coreColor()).toBe('color-mix(in srgb, #b26bff, #fff 70%)');
+    expect(tex().lastTexture).toEqual(expectedPillTexture('#b26bff', 360, 1));
     expect(styleReads).toBe(4);
-
-    // Warning prop change alone still re-reads computed stroke.
-    component.setTone('copied', true);
-    mounted.flush();
-    await Promise.resolve();
-    expect(styleReads).toBe(5);
 
     // A stroke string rejected by the Canvas 2D context keeps the last accepted colour.
     overrideStroke = 'not-a-color';
     component.setTone('error', false);
     mounted.flush();
     await Promise.resolve();
-    expect(styleReads).toBe(6);
+    expect(styleReads).toBe(5);
     mounted.frame(400);
-    expect(coreColor()).toBe('color-mix(in srgb, #b26bff, #fff 70%)');
+    expect(tex().lastTexture).toEqual(expectedPillTexture('#b26bff', 400, 1));
+
+    // Tone change under reduced motion repaints the still rest pose in the new colour with zero frames.
+    overrideStroke = null;
+    component.reduce(true);
+    mounted.flush();
+    expect(mounted.frames.size).toBe(0);
+    component.setTone('success', false);
+    mounted.flush();
+    await Promise.resolve();
+    expect(styleReads).toBe(6);
+    expect(tex().lastTexture).toEqual(expectedPillTexture('#47f08a', null, 1));
+    expect(mounted.frames.size).toBe(0);
+
     expect(styleTargets.every((el) => el === canvas)).toBe(true);
     await mounted.unmount();
-  } finally { canvas2d.restore(); await mounted.cleanup(); }
+  } finally {
+    canvas2d.restore();
+    await mounted.cleanup();
+  }
 });

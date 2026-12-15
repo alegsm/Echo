@@ -113,7 +113,6 @@ test('the copied tone uses one violet in the halo table and the outline styleshe
   const css = await Bun.file(new URL('../src/lib/ui/overlay/overlay-shell.css', import.meta.url)).text();
   const block = css.match(/main\[data-tone='copied'\] \{([^}]*)\}/)?.[1] ?? '';
   expect(block).toContain(`--outline-core: ${TONE_COLOR.copied};`);
-  expect(block).toContain('--glass-glow: rgba(178, 107, 255, 0.65);');
   expect(css).toMatch(/main\[data-tone='copied'\]\s+\.orb-halo \{ width: 68px; height: 68px; \}/);
 });
 
