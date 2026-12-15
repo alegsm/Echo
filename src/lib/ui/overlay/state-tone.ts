@@ -1,9 +1,9 @@
-/** Palette, animation speed and ParticleHalo pose for each overlay tone. */
+/** Palette, animation speed and orb light pose for each overlay tone. */
 export type StatusTone = 'idle' | 'active' | 'handsFree' | 'warning' | 'loading' | 'success' | 'error' | 'copied';
 
-/** ParticleHalo pose values. Mirrors the upstream `Pose` union. */
+/** Orb light pose values: resting line, active cycle, or loading spin. */
 export type TonePose = 'rest' | 'halo' | 'ring';
-/** ParticleHalo halo mode used by the overlay. */
+/** Orb light halo mode used by the overlay. */
 export type ToneHaloMode = 'live';
 
 /** Halo color for each tone. */

@@ -2,9 +2,9 @@
   import { untrack } from 'svelte';
   import OutlineParticles from './OutlineParticles.svelte';
   import { MORPH_MS, type ShellPhase } from './overlay-shell-phase';
-  import ParticleHalo from './ParticleHalo.svelte';
+  import OrbLight from './OrbLight.svelte';
   import type { EchoSnapshot } from '#lib/core/types.ts';
-  import type { ToneHaloMode, TonePose } from './state-tone';
+  import type { TonePose } from './state-tone';
   import { PREVIEW_CARET_FADE_MS, previewCaretState, previewContentOffset, previewWordAnimation, type PreviewWord } from './overlay-preview';
 
   type SurfaceModel = {
@@ -19,13 +19,11 @@
     currentModelText: string;
     errorLabel: string;
     expanded: boolean;
-    haloMode?: ToneHaloMode;
     haloPose: TonePose;
     hasVisibleError: boolean;
     hasVisibleSuccess: boolean;
     isBusy: boolean;
     isLoading: boolean;
-    particleCount: number;
     shell: ShellPhase;
     previewText?: string;
     previewWords: PreviewWord[];
@@ -284,7 +282,7 @@
       ondblclick={(event) => event.stopPropagation()}
     >
       <span data-halo-ring class="orb-halo" aria-hidden="true">
-        <ParticleHalo
+        <OrbLight
           warning={model.statusTone === 'warning'}
           class="echo-threaded-ring"
           eligible={haloEligible}
@@ -292,8 +290,6 @@
           motion={model.motion}
           colors={model.ringColors}
           pose={model.haloPose}
-          haloMode={model.haloMode}
-          particleCount={model.particleCount}
           animationSpeed={model.animationSpeed}
           transitionMs={model.reducedMotion ? 0 : 300}
         />

@@ -1,0 +1,95 @@
+<script lang="ts">
+  import { onMount } from 'svelte';
+  import { REST_LINE_COLOR } from './border-light';
+  import { createOrbLightPainter, type OrbLightPainter } from './border-light-painter';
+  import type { TonePose } from './state-tone';
+
+  type Props = {
+    class?: string;
+    eligible?: boolean;
+    warning?: boolean;
+    reducedMotion?: boolean;
+    motion?: { colors: string[]; speed: number };
+    colors: string[];
+    pose: TonePose;
+    animationSpeed: number;
+    transitionMs: number;
+  };
+
+  let {
+    class: className = '',
+    colors,
+    pose,
+    animationSpeed,
+    transitionMs,
+    eligible = true,
+    reducedMotion = false,
+    warning = false,
+    motion
+  }: Props = $props();
+
+  let painter: OrbLightPainter | undefined;
+
+  function ensurePainter(doc: Document): OrbLightPainter {
+    if (!painter) painter = createOrbLightPainter(doc);
+    return painter;
+  }
+
+  function attachLight(canvas: HTMLCanvasElement) {
+    const active = ensurePainter(canvas.ownerDocument);
+    active.setLightCanvas(canvas);
+    return () => {
+      active.clearLightCanvas(canvas);
+    };
+  }
+
+  function attachBase(canvas: HTMLCanvasElement) {
+    const active = ensurePainter(canvas.ownerDocument);
+    active.setBaseCanvas(canvas);
+    return () => {
+      active.clearBaseCanvas(canvas);
+    };
+  }
+
+  // Read live motion samples without subscribing frames to Svelte reactivity.
+  const readColor = () => (reducedMotion ? colors[0] : motion?.colors[0] ?? colors[0]) ?? REST_LINE_COLOR;
+  const readSpeed = () => motion?.speed ?? animationSpeed;
+
+  onMount(() => {
+    return () => {
+      painter?.dispose();
+      painter = undefined;
+    };
+  });
+
+  $effect(() => {
+    pose;
+    colors;
+    motion;
+    animationSpeed;
+    transitionMs;
+    eligible;
+    reducedMotion;
+    warning;
+    painter?.update({
+      pose,
+      eligible,
+      reducedMotion,
+      warning,
+      transitionMs,
+      readColor,
+      readSpeed
+    });
+  });
+</script>
+
+{#snippet drawing()}
+  <canvas class={className} aria-hidden="true" {@attach attachLight}></canvas>
+{/snippet}
+
+{#if warning}
+  <canvas class="warning-base" aria-hidden="true" {@attach attachBase}></canvas>
+  <span class="warning-light">{@render drawing()}</span>
+{:else}
+  {@render drawing()}
+{/if}

@@ -320,7 +320,7 @@ Manual workflow runs perform the full age audit; compare a change against its ba
 
 CI uses `bun audit --audit-level=moderate`: moderate, high and critical npm advisories block it. From `src-tauri`, run `cargo deny --locked --config deny.toml check` for advisories, licenses, duplicate versions and dependency sources. [SECURITY](../SECURITY.md#accepted-dependency-exceptions) records accepted exceptions and their rationale. The Cargo policy lives in [deny.toml](../src-tauri/deny.toml).
 
-Keep bundled font license and source records with their assets. Keep the ParticleHalo source notice equal to its shipped notice; [README](../README.md#contribute) identifies both. The static build copies the shipped notice into `build/licenses/ParticleHalo-MIT.txt`.
+Keep bundled font license and source records with their assets.
 
 ## Physical acceptance
 

@@ -3,6 +3,17 @@ import { readFileSync } from 'node:fs';
 import type { Element, HTMLCanvasElement, Window } from 'happy-dom';
 import type { EchoRuntime, EchoRuntimeEvent } from '../src/lib/core/types';
 import { initialOverlayState } from '../src/lib/ui/overlay/overlay-controller';
+import {
+  ORB_BINS,
+  REST_LINE_COLOR,
+  STILL_PHASE,
+  WARNING_BASE_COLOR,
+  addHighlights,
+  buildProfile,
+  evalCyclePhase,
+  fillLightTexture,
+  pair
+} from '../src/lib/ui/overlay/border-light';
 import { clientHarness } from './helpers/mount-svelte';
 import { sourcePath } from './helpers/render-svelte';
 
@@ -11,6 +22,10 @@ function installCanvas2D(win: Window) {
   const composites = new Map<HTMLCanvasElement, number>();
   const created: HTMLCanvasElement[] = [];
   const contexts = new Map<HTMLCanvasElement, Record<string, unknown>>();
+  const fillRects = new Map<HTMLCanvasElement, { fillStyle: string; op: string; width: number; height: number }[]>();
+  const drawSources = new Map<HTMLCanvasElement, HTMLCanvasElement[]>();
+  let lastTexture: Uint8ClampedArray | null = null;
+  let putImageCount = 0;
   const proto = win.HTMLCanvasElement.prototype as unknown as { getContext: (kind: string) => unknown };
   const originalGetContext = proto.getContext;
   proto.getContext = function (
@@ -22,17 +37,38 @@ function installCanvas2D(win: Window) {
     if (!ctx) {
       created.push(this);
       composites.set(this, 0);
-      ctx = {
-        canvas: this, lineWidth: 1, lineCap: 'butt', lineJoin: 'miter', lineDashOffset: 0, globalAlpha: 1, strokeStyle: '#000',
+      fillRects.set(this, []);
+      drawSources.set(this, []);
+      const state: Record<string, unknown> = {
+        canvas: this, lineWidth: 1, lineCap: 'butt', lineJoin: 'miter', lineDashOffset: 0, globalAlpha: 1,
+        globalCompositeOperation: 'source-over', strokeStyle: '#000', fillStyle: '#000',
         setTransform() {}, clearRect() {}, beginPath() {}, moveTo() {}, lineTo() {}, arc() {}, closePath() {}, setLineDash() {}, stroke() {},
-        drawImage: () => { composites.set(this, (composites.get(this) ?? 0) + 1); }
+        createImageData(w: number, h: number) { return { width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }; },
+        putImageData: (image: { data: Uint8ClampedArray }) => { putImageCount++; lastTexture = image.data.slice(); },
+        fillRect: (_x: number, _y: number, width: number, height: number) => {
+          fillRects.get(this)!.push({
+            fillStyle: String(state.fillStyle),
+            op: String(state.globalCompositeOperation),
+            width,
+            height
+          });
+        },
+        drawImage: (source: HTMLCanvasElement) => {
+          composites.set(this, (composites.get(this) ?? 0) + 1);
+          drawSources.get(this)!.push(source);
+        }
       };
+      ctx = state;
       contexts.set(this, ctx);
     }
     return ctx;
   };
   return {
     created,
+    fillRects,
+    drawSources,
+    lastTexture: () => lastTexture,
+    putImageCount: () => putImageCount,
     restore() { proto.getContext = originalGetContext; },
     draws(target: Element) {
       const canvas = target.querySelector<HTMLCanvasElement>('[data-outline-particles]');
@@ -76,19 +112,52 @@ test('idle settles without callbacks; hidden and live motion preferences stop an
   try {
     h.framesThrough(0, 2000);
     expect(h.frames.size).toBe(0);
-    expect([...h.target.querySelectorAll('circle')].every(n => n.getAttribute('cy') === '50')).toBe(true);
+    const orbCanvas = h.target.querySelector<HTMLCanvasElement>('.orb-halo canvas.echo-threaded-ring')!;
+    expect(orbCanvas).not.toBeNull();
+    expect(h.target.querySelectorAll('.orb-halo circle')).toHaveLength(0);
+    expect(h.canvas2d.putImageCount()).toBe(0);
+    expect(h.canvas2d.fillRects.get(orbCanvas)?.at(-1)).toEqual({
+      fillStyle: REST_LINE_COLOR, op: 'source-over', width: 20, height: 0.45
+    });
+
     await h.state('recording'); h.framesThrough(2016, 2400);
     expect(h.frames.size).toBe(1);
-    const nodes = [...h.target.querySelectorAll('circle')];
+
+    // Zero setAttribute or style writes inside .orb-halo across 30 animated frames.
+    const orbHalo = h.target.querySelector('.orb-halo')!;
+    let orbDomWrites = 0;
+    const origSetAttr = h.window.Element.prototype.setAttribute;
+    const origSetProp = h.window.CSSStyleDeclaration.prototype.setProperty;
+    h.window.Element.prototype.setAttribute = function (this: Element, name: string, value: string) {
+      if (orbHalo.contains(this)) orbDomWrites++;
+      return origSetAttr.call(this, name, value);
+    };
+    h.window.CSSStyleDeclaration.prototype.setProperty = function (this: any, name: string, value: string, priority?: '' | 'important') {
+      if (this._ownerElement && orbHalo.contains(this._ownerElement)) orbDomWrites++;
+      return origSetProp.call(this, name, value, priority);
+    };
+    try {
+      for (let i = 1; i <= 30; i++) h.frame(2400 + i * 16);
+    } finally {
+      h.window.Element.prototype.setAttribute = origSetAttr;
+      h.window.CSSStyleDeclaration.prototype.setProperty = origSetProp;
+    }
+    expect(orbDomWrites).toBe(0);
+    expect(orbCanvas.getAttribute('style')).toBeNull();
+    expect(orbHalo.getAttribute('style')).toBeNull();
+
+    const textureBeforeHide = h.canvas2d.lastTexture()!;
+    expect(textureBeforeHide).not.toBeNull();
     h.hidden(true); expect(h.frames.size).toBe(0);
     h.frame(100000); expect(h.frames.size).toBe(0);
     h.hidden(false); expect(h.frames.size).toBe(1);
-    const x = nodes[0].getAttribute('cx'); h.frame(100016);
-    expect(nodes[0].getAttribute('cx')).toBe(x);
+    h.frame(100016);
+    expect(h.canvas2d.lastTexture()).toEqual(textureBeforeHide);
     h.reduced(true); expect(h.frames.size).toBe(0);
     h.reduced(false); expect(h.frames.size).toBe(1);
-    expect([...h.target.querySelectorAll('circle')]).toEqual(nodes);
+    expect(h.target.querySelector('.orb-halo canvas.echo-threaded-ring')).toBe(orbCanvas);
     await h.unmount(); expect(h.frames.size).toBe(0); expect(h.listeners.size).toBe(0);
+    expect(h.canvas2d.created.every((c) => c.width === 0 && c.height === 0)).toBe(true);
     h.hidden(true); h.reduced(true); expect(h.frames.size).toBe(0);
   } finally { await h.cleanup(); }
 });
@@ -260,34 +329,40 @@ test('preview batches geometry reads, moves the caret by transform, then sleeps 
   } finally { prototype.getBoundingClientRect = original; await h.cleanup(); }
 });
 
-// Keep: warning-only layers share geometry; host renders and traces verify colour and compositing.
+// Keep: warning-only layers mirror the orb canvas shape; host renders and traces verify colour and compositing.
 test('warning layers share geometry and mount only during warnings', async () => {
   const h = await surface();
   try {
-    expect(h.target.querySelector('.orb-halo > .echo-threaded-ring')).not.toBeNull();
+    expect(h.target.querySelector('.orb-halo > canvas.echo-threaded-ring')).not.toBeNull();
     expect(h.target.querySelector('.orb-halo .warning-light')).toBeNull();
+    expect(h.target.querySelector('.orb-halo .warning-base')).toBeNull();
     h.update({ statusTone: 'warning', ringColors: Array(6).fill('#ff5b64') });
     h.frame(0); h.frame(16);
-    const base = [...h.target.querySelectorAll('.orb-halo .warning-base circle')];
-    const bright = [...h.target.querySelectorAll('.orb-halo .warning-light circle')];
-    expect(base).toHaveLength(60); expect(bright).toHaveLength(60);
-    for (let i = 0; i < base.length; i++) {
-      expect(base[i].getAttribute('cx')).toBe(bright[i].getAttribute('cx'));
-      expect(base[i].getAttribute('cy')).toBe(bright[i].getAttribute('cy'));
-    }
+    const base = h.target.querySelector<HTMLCanvasElement>('.orb-halo canvas.warning-base')!;
+    const bright = h.target.querySelector<HTMLCanvasElement>('.orb-halo .warning-light canvas.echo-threaded-ring')!;
+    expect(base).not.toBeNull(); expect(bright).not.toBeNull();
+    expect(base.width).toBeGreaterThan(0);
+    expect(base.width).toBe(bright.width);
+    expect(base.height).toBe(bright.height);
+    expect(h.canvas2d.drawSources.get(base)?.at(-1)).toBe(bright);
+    expect(h.canvas2d.fillRects.get(base)?.at(-1)).toEqual({
+      fillStyle: WARNING_BASE_COLOR, op: 'source-in', width: base.width, height: base.height
+    });
     expect(h.frames.size).toBe(1);
     expect(h.target.querySelector('main')!.style.getPropertyValue('--warning-delay')).toBe('');
     h.update({ reducedMotion: true }); expect(h.frames.size).toBe(0);
     for (const statusTone of ['loading', 'success', 'error']) {
       h.update({ statusTone, reducedMotion: false });
-      expect(h.target.querySelector('.orb-halo > .echo-threaded-ring')).not.toBeNull();
+      expect(h.target.querySelector('.orb-halo > canvas.echo-threaded-ring')).not.toBeNull();
       expect(h.target.querySelector('.orb-halo .warning-base')).toBeNull();
       expect(h.target.querySelector('.orb-halo .warning-light')).toBeNull();
     }
+    expect(base.width).toBe(0);
+    expect(base.height).toBe(0);
   } finally { await h.cleanup(); }
 });
 
-// Keep: intact app tone changes must repaint a suppressed halo without any frame.
+// Keep: intact app tone changes must repaint a suppressed orb light without any frame.
 test.each(['handsFree', 'transcribing'] as const)('reduced motion paints the target colour on transition to %s', async (target) => {
   const h = await overlay();
   try {
@@ -303,9 +378,15 @@ test.each(['handsFree', 'transcribing'] as const)('reduced motion paints the tar
     } else {
       await h.send({ type: 'hands_free_changed', active: true });
     }
-    const circles = [...h.target.querySelectorAll('.orb-halo .echo-threaded-ring circle')];
-    expect(circles).toHaveLength(60);
-    expect(circles.every(node => node.getAttribute('fill') === (target === 'handsFree' ? '#ffd18a' : '#c9b8ff'))).toBe(true);
+    expect(h.target.querySelector('.orb-halo canvas.echo-threaded-ring')).not.toBeNull();
+    const expectedHex = target === 'handsFree' ? '#ffd18a' : '#c9b8ff';
+    const dpr = h.window.devicePixelRatio || 1;
+    const profile = buildProfile(dpr);
+    const light = new Float32Array(ORB_BINS * 3);
+    addHighlights(light, ORB_BINS, STILL_PHASE, pair(expectedHex, [[0, 0, 0], [0, 0, 0]]), 'orb');
+    const expected = new Uint8ClampedArray(ORB_BINS * profile.length * 4);
+    fillLightTexture(light, profile, ORB_BINS, profile.length, expected);
+    expect(h.canvas2d.lastTexture()).toEqual(expected);
     expect(h.frames.size).toBe(0);
   } finally { await h.cleanup(); }
 });
@@ -313,12 +394,25 @@ test.each(['handsFree', 'transcribing'] as const)('reduced motion paints the tar
 // Keep: preserves halo-before-parent colour sampling when waking from a settled idle loop.
 test('first active frame paints the previous colour sample and hidden terminal feedback expires without frames', async () => {
   const h = await overlay();
+  const expectedFrameTexture = (hex: string, clockSeconds: number) => {
+    const dpr = h.window.devicePixelRatio || 1;
+    const profile = buildProfile(dpr);
+    const light = new Float32Array(ORB_BINS * 3);
+    const phase = { white: 0, color: 0, gap: 0, stretch: 1 };
+    evalCyclePhase(clockSeconds, phase);
+    addHighlights(light, ORB_BINS, phase, pair(hex, [[0, 0, 0], [0, 0, 0]]), 'orb');
+    const out = new Uint8ClampedArray(ORB_BINS * profile.length * 4);
+    fillLightTexture(light, profile, ORB_BINS, profile.length, out);
+    return out;
+  };
   try {
     await h.state('recording');
     h.frame(16);
-    expect(h.target.querySelector('circle')?.getAttribute('fill')).toBe('#f7f4ef');
+    expect(h.canvas2d.lastTexture()).toEqual(expectedFrameTexture('#f7f4ef', 0));
     h.frame(32);
-    expect(h.target.querySelector('circle')?.getAttribute('fill')).toBe('#f1f3f1');
+    // Between frame 16 and 32, OverlayApp's first tween tick eased speed from 1 -> 1.542 (at t = 0.1).
+    const speedAt16 = 1 + (3 - 1) * (1 - Math.pow(1 - 0.1, 3));
+    expect(h.canvas2d.lastTexture()).toEqual(expectedFrameTexture('#f1f3f1', (0.016 * speedAt16) / 3));
     const stale = [...h.frames.values()];
     h.hidden(true); expect(h.frames.size).toBe(0);
     stale.forEach(fn => fn(48)); h.flush(); expect(h.frames.size).toBe(0);

@@ -1,0 +1,383 @@
+import { expect, test } from 'bun:test';
+import type { HTMLCanvasElement, Window } from 'happy-dom';
+import {
+  CYCLE_DURATION_S,
+  ORB_BINS,
+  REST_LINE_COLOR,
+  STILL_PHASE,
+  addHighlights,
+  buildProfile,
+  evalCyclePhase,
+  evalSpinPhase,
+  fillLightTexture,
+  mapPillPosition,
+  pair,
+  parseRgb,
+  profileRows,
+  type LightPhase,
+  type Rgb,
+  type TonePair
+} from '../src/lib/ui/overlay/border-light';
+import { TONE_COLOR, type StatusTone } from '../src/lib/ui/overlay/state-tone';
+import { clientHarness } from './helpers/mount-svelte';
+import { sourcePath } from './helpers/render-svelte';
+
+function rgbToHsl([r8, g8, b8]: Rgb): { h: number; s: number; l: number } {
+  const r = r8 / 255;
+  const g = g8 / 255;
+  const b = b8 / 255;
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  const d = max - min;
+  const l = (max + min) / 2;
+  const h = d
+    ? 60 * (max === r ? ((g - b) / d + 6) % 6 : max === g ? (b - r) / d + 2 : (r - g) / d + 4)
+    : 0;
+  const s = d ? d / (1 - Math.abs(2 * l - 1)) : 0;
+  return { h: (h + 360) % 360, s, l };
+}
+
+function signedHueDelta(a: number, b: number): number {
+  return ((a - b + 540) % 360) - 180;
+}
+
+function circularDelta(a: number, b: number): number {
+  const diff = Math.abs(a - b) % 1;
+  return Math.min(diff, 1 - diff);
+}
+
+const ACTIVE_TONES: readonly Exclude<StatusTone, 'idle'>[] = [
+  'active',
+  'handsFree',
+  'warning',
+  'loading',
+  'success',
+  'error',
+  'copied'
+];
+
+test('pair() computes ±25° flanking tones with saturation >= 0.92 and lightness <= 0.62 for all 7 tones', () => {
+  const baseRgb: Rgb = [0, 0, 0];
+  const out: TonePair = [
+    [0, 0, 0],
+    [0, 0, 0]
+  ];
+  for (const tone of ACTIVE_TONES) {
+    const hex = TONE_COLOR[tone];
+    expect(parseRgb(hex, baseRgb)).toBe(baseRgb);
+    const baseHsl = rgbToHsl(baseRgb);
+    const returned = pair(hex, out);
+    expect(returned).toBe(out);
+    const firstHsl = rgbToHsl(out[0]);
+    const secondHsl = rgbToHsl(out[1]);
+
+    // Allow tiny 8-bit integer rounding tolerance (~0.01 on S/L, ~1.5° on hue).
+    expect(firstHsl.s).toBeGreaterThanOrEqual(0.91);
+    expect(secondHsl.s).toBeGreaterThanOrEqual(0.91);
+    expect(firstHsl.l).toBeLessThanOrEqual(0.625);
+    expect(secondHsl.l).toBeLessThanOrEqual(0.625);
+    expect(signedHueDelta(firstHsl.h, baseHsl.h)).toBeCloseTo(-25, 0);
+    expect(signedHueDelta(secondHsl.h, baseHsl.h)).toBeCloseTo(25, 0);
+  }
+});
+
+test('pair() passes near-neutral #f7f4ef through unchanged and keeps the 7 state tone pairs identical', () => {
+  const out: TonePair = [
+    [0, 0, 0],
+    [0, 0, 0]
+  ];
+  expect(pair(REST_LINE_COLOR, out)).toEqual([
+    [247, 244, 239],
+    [247, 244, 239]
+  ]);
+
+  const expectedStatePairs: Record<Exclude<StatusTone, 'idle'>, TonePair> = {
+    active: [[61, 255, 224], [61, 124, 255]],
+    handsFree: [[255, 98, 61], [250, 255, 61]],
+    warning: [[255, 61, 153], [255, 131, 61]],
+    loading: [[61, 96, 255], [188, 61, 255]],
+    success: [[68, 247, 64], [64, 247, 213]],
+    error: [[255, 45, 87], [255, 178, 45]],
+    copied: [[73, 61, 255], [235, 61, 255]]
+  };
+  for (const tone of ACTIVE_TONES) {
+    expect(pair(TONE_COLOR[tone], out)).toEqual(expectedStatePairs[tone]);
+  }
+});
+
+test('cycle and spin laws satisfy lap timing, gap schedule, wrap continuity and stretch bounds', () => {
+  const p0: LightPhase = { white: 0, color: 0, gap: 0, stretch: 1 };
+  evalCyclePhase(0, p0);
+  expect(p0.white).toBeCloseTo(0, 9);
+  expect(p0.gap).toBeCloseTo(0.28, 9);
+  expect(p0.stretch).toBeCloseTo(1, 9);
+
+  // First half-lap peaks at 0.725 s (stretch = 1.8), completes one lap at 1.45 s.
+  const mid: LightPhase = { white: 0, color: 0, gap: 0, stretch: 1 };
+  evalCyclePhase(0.725, mid);
+  expect(mid.white).toBeCloseTo(0.5, 9);
+  expect(mid.stretch).toBeCloseTo(1.8, 9);
+
+  const lap1: LightPhase = { white: 0, color: 0, gap: 0, stretch: 1 };
+  evalCyclePhase(1.45, lap1);
+  expect(circularDelta(lap1.white, 0)).toBeLessThan(1e-9);
+  expect(lap1.stretch).toBeCloseTo(1, 9);
+
+  // Rest window from 2.9 s to 4.8 s holds gap <= 0.04 and stretch = 1.
+  const probe: LightPhase = { white: 0, color: 0, gap: 0, stretch: 1 };
+  for (let t = 2.9; t <= 4.8 + 1e-9; t += 0.1) {
+    evalCyclePhase(t, probe);
+    expect(probe.gap).toBeLessThanOrEqual(0.04);
+    expect(probe.stretch).toBeCloseTo(1, 9);
+  }
+
+  // Bounded step per 16 ms across the full 5.4 s cycle including the wrap.
+  const prev: LightPhase = { white: 0, color: 0, gap: 0, stretch: 1 };
+  const curr: LightPhase = { white: 0, color: 0, gap: 0, stretch: 1 };
+  evalCyclePhase(0, prev);
+  let maxWhiteStep = 0;
+  let maxColorStep = 0;
+  let maxGapStep = 0;
+  let minStretch = Infinity;
+  let maxStretch = -Infinity;
+  for (let ms = 16; ms <= CYCLE_DURATION_S * 1000 + 32; ms += 16) {
+    evalCyclePhase(ms / 1000, curr);
+    maxWhiteStep = Math.max(maxWhiteStep, circularDelta(curr.white, prev.white));
+    maxColorStep = Math.max(maxColorStep, circularDelta(curr.color, prev.color));
+    maxGapStep = Math.max(maxGapStep, Math.abs(curr.gap - prev.gap));
+    minStretch = Math.min(minStretch, curr.stretch);
+    maxStretch = Math.max(maxStretch, curr.stretch);
+    prev.white = curr.white;
+    prev.color = curr.color;
+    prev.gap = curr.gap;
+    prev.stretch = curr.stretch;
+  }
+  expect(maxWhiteStep).toBeLessThan(0.05);
+  expect(maxColorStep).toBeLessThan(0.05);
+  expect(maxGapStep).toBeLessThan(0.02);
+  expect(minStretch).toBeGreaterThanOrEqual(1);
+  expect(maxStretch).toBeLessThanOrEqual(1.8 + 1e-9);
+
+  // Spin law: steady lap in 4.17 s, g = 0.03, stretch = 1.
+  const spin: LightPhase = { white: 0, color: 0, gap: 0, stretch: 1 };
+  evalSpinPhase(4.17 / 4, spin);
+  expect(spin.white).toBeCloseTo(0.25, 9);
+  expect(spin.color).toBeCloseTo(0.28, 9);
+  expect(spin.gap).toBeCloseTo(0.03, 9);
+  expect(spin.stretch).toBe(1);
+});
+
+test('still pose is deterministic, places white at top and bottom centre flanked by tones, and encodes unpremultiplied texture', () => {
+  const tonePair = pair(TONE_COLOR.active, [
+    [0, 0, 0],
+    [0, 0, 0]
+  ]);
+  const a = new Float32Array(ORB_BINS * 3);
+  const b = new Float32Array(ORB_BINS * 3);
+  addHighlights(a, ORB_BINS, STILL_PHASE, tonePair, 'orb');
+  addHighlights(b, ORB_BINS, STILL_PHASE, tonePair, 'orb');
+  expect(Array.from(a)).toEqual(Array.from(b));
+
+  // Top centre (bin 0 / 63) and bottom centre (bin 31 / 32) are bright white.
+  for (const bin of [0, 63, 31, 32]) {
+    expect(a[bin * 3]).toBeGreaterThan(200);
+    expect(a[bin * 3 + 1]).toBeGreaterThan(200);
+    expect(a[bin * 3 + 2]).toBeGreaterThan(200);
+  }
+  // Flanking bins carry coloured light from the tone pair (not neutral white) and sides (bin 16 / 48) are dark.
+  expect(a[16 * 3] + a[16 * 3 + 1] + a[16 * 3 + 2]).toBe(0);
+  expect(a[48 * 3] + a[48 * 3 + 1] + a[48 * 3 + 2]).toBe(0);
+  const flank = 5;
+  expect(Math.max(a[flank * 3], a[flank * 3 + 1], a[flank * 3 + 2])).toBeGreaterThan(20);
+  expect(a[flank * 3]).not.toBeCloseTo(a[flank * 3 + 2], 0);
+
+  // Profile rows and unpremultiplied texture encoding (alpha = max channel).
+  expect(profileRows(1)).toBe(11);
+  expect(profileRows(2)).toBe(21);
+  const profile = buildProfile(2);
+  expect(profile).toHaveLength(21);
+  expect(profile[10]).toBeCloseTo(1, 5);
+  expect(profile[0]).toBeLessThan(0.01);
+
+  const rgba = new Uint8ClampedArray(ORB_BINS * 21 * 4);
+  fillLightTexture(a, profile, ORB_BINS, 21, rgba);
+  const centerTop = (10 * ORB_BINS + 0) * 4;
+  expect([rgba[centerTop], rgba[centerTop + 1], rgba[centerTop + 2], rgba[centerTop + 3]]).toEqual([255, 255, 255, 255]);
+  // A semi-transparent glow row unpremultiplies its brightest channel to 255.
+  const glowFlank = (5 * ORB_BINS + flank) * 4;
+  expect(rgba[glowFlank + 3]).toBeGreaterThan(0);
+  expect(rgba[glowFlank + 3]).toBeLessThan(255);
+  expect(Math.max(rgba[glowFlank], rgba[glowFlank + 1], rgba[glowFlank + 2])).toBe(255);
+
+  // Pill track mapping aligns with segment boundaries.
+  expect(mapPillPosition(0)).toBeCloseTo(0, 9);
+  expect(mapPillPosition(0.5)).toBeCloseTo(0.5, 9);
+  const perimeter = 2 * (284 + 23 * Math.PI);
+  expect(mapPillPosition(0.15)).toBeCloseTo(142 / perimeter, 9);
+  expect(mapPillPosition(0.35)).toBeCloseTo((142 + 23 * Math.PI) / perimeter, 9);
+});
+
+function installDetailedCanvas2D(win: Window) {
+  const created: HTMLCanvasElement[] = [];
+  const lastImageData = new Map<HTMLCanvasElement, Uint8ClampedArray>();
+  const textureSizes = new Map<HTMLCanvasElement, { width: number; height: number }>();
+  const fillRects = new Map<HTMLCanvasElement, { fillStyle: string; op: string; width: number; height: number }[]>();
+  const drawImages = new Map<HTMLCanvasElement, { source: HTMLCanvasElement }[]>();
+  const contexts = new Map<HTMLCanvasElement, Record<string, unknown>>();
+  const proto = win.HTMLCanvasElement.prototype as unknown as { getContext: (kind: string) => unknown };
+  const original = proto.getContext;
+  proto.getContext = function (this: HTMLCanvasElement, kind: string) {
+    if (kind !== '2d') return null;
+    let ctx = contexts.get(this);
+    if (!ctx) {
+      created.push(this);
+      fillRects.set(this, []);
+      drawImages.set(this, []);
+      const state: Record<string, unknown> = {
+        canvas: this,
+        globalAlpha: 1,
+        globalCompositeOperation: 'source-over',
+        fillStyle: '#000000',
+        setTransform() {},
+        clearRect() {},
+        createImageData(w: number, h: number) {
+          return { width: w, height: h, data: new Uint8ClampedArray(w * h * 4) };
+        },
+        putImageData: (image: { width: number; height: number; data: Uint8ClampedArray }) => {
+          textureSizes.set(this, { width: image.width, height: image.height });
+          lastImageData.set(this, image.data.slice());
+        },
+        drawImage: (source: HTMLCanvasElement) => {
+          drawImages.get(this)!.push({ source });
+        },
+        fillRect: (_x: number, _y: number, width: number, height: number) => {
+          fillRects.get(this)!.push({
+            fillStyle: String(state.fillStyle),
+            op: String(state.globalCompositeOperation),
+            width,
+            height
+          });
+        }
+      };
+      ctx = state;
+      contexts.set(this, ctx);
+    }
+    return ctx;
+  };
+  return {
+    created,
+    lastImageData,
+    textureSizes,
+    fillRects,
+    drawImages,
+    restore() {
+      proto.getContext = original;
+    }
+  };
+}
+
+test('OrbLight sizes backing and texture stores at DPR 1 and 2, crossfades poses, and paints warning base with one style read', async () => {
+  const h = await clientHarness(`<script>
+    import OrbLight from '${sourcePath('src/lib/ui/overlay/OrbLight.svelte')}';
+    let { initial } = $props();
+    let props = $state(initial);
+    export function update(patch) { Object.assign(props, patch); }
+  </script><OrbLight {...props} />`);
+  const canvas2d = installDetailedCanvas2D(h.window);
+  let baseStyleReads = 0;
+  const origGetComputedStyle = globalThis.getComputedStyle;
+  h.install('getComputedStyle', (el: Element) => {
+    if (el.classList?.contains('warning-base')) baseStyleReads++;
+    const style = origGetComputedStyle(el);
+    return el.classList?.contains('warning-base') ? { ...style, color: 'rgb(77, 27, 30)' } : style;
+  });
+
+  try {
+    Object.defineProperty(h.window, 'devicePixelRatio', { configurable: true, value: 1 });
+    const comp = h.mount({
+      initial: {
+        class: 'echo-threaded-ring',
+        pose: 'rest',
+        colors: Array(6).fill(REST_LINE_COLOR),
+        animationSpeed: 1,
+        transitionMs: 300,
+        eligible: true,
+        reducedMotion: false,
+        warning: false
+      }
+    }) as { update(patch: object): void };
+
+    // Idle paints rest line once and schedules zero frames.
+    const lightAt1x = h.target.querySelector<HTMLCanvasElement>('.echo-threaded-ring')!;
+    expect(lightAt1x.width).toBe(68);
+    expect(lightAt1x.height).toBe(68);
+    expect(h.frames.size).toBe(0);
+    expect(canvas2d.fillRects.get(lightAt1x)).toEqual([
+      { fillStyle: REST_LINE_COLOR, op: 'source-over', width: 20, height: 0.45 }
+    ]);
+
+    // Switch to active at DPR 1 -> texture is 64x11.
+    comp.update({ pose: 'halo', colors: Array(6).fill(TONE_COLOR.active), animationSpeed: 3 });
+    h.flush();
+    h.frame(320);
+    const texCanvas = canvas2d.created.find((c) => canvas2d.textureSizes.has(c))!;
+    expect(canvas2d.textureSizes.get(texCanvas)).toEqual({ width: 64, height: 11 });
+    expect(h.frames.size).toBe(1);
+
+    // DPR 2 -> backing 136x136, texture 64x21.
+    Object.defineProperty(h.window, 'devicePixelRatio', { configurable: true, value: 2 });
+    h.frame(336);
+    expect(lightAt1x.width).toBe(136);
+    expect(lightAt1x.height).toBe(136);
+    expect(canvas2d.textureSizes.get(texCanvas)).toEqual({ width: 64, height: 21 });
+
+    // Warning mounts base canvas matching 136x136, reads computed color once across 10 frames, fills source-in,
+    // and keeps the integrated clock moving from where it was instead of resetting to 0.
+    const textureAt336 = canvas2d.lastImageData.get(texCanvas)!.slice();
+    comp.update({ warning: true, colors: Array(6).fill(TONE_COLOR.warning) });
+    h.flush();
+    for (let t = 352; t <= 512; t += 16) h.frame(t);
+    const baseCanvas = h.target.querySelector<HTMLCanvasElement>('.warning-base')!;
+    const warningLightCanvas = h.target.querySelector<HTMLCanvasElement>('.warning-light .echo-threaded-ring')!;
+    expect(baseStyleReads).toBe(1);
+    expect(baseCanvas.width).toBe(136);
+    expect(baseCanvas.height).toBe(136);
+    expect(warningLightCanvas.width).toBe(136);
+    expect(warningLightCanvas.height).toBe(136);
+    expect(canvas2d.drawImages.get(baseCanvas)!.at(-1)?.source).toBe(warningLightCanvas);
+    expect(canvas2d.fillRects.get(baseCanvas)!.at(-1)).toEqual({
+      fillStyle: 'rgb(77, 27, 30)',
+      op: 'source-in',
+      width: 136,
+      height: 136
+    });
+    expect(canvas2d.lastImageData.get(texCanvas)).not.toEqual(textureAt336);
+    // Detached pre-warning light canvas was zeroed.
+    expect(lightAt1x.width).toBe(0);
+    expect(lightAt1x.height).toBe(0);
+
+    // Cycle -> spin crossfade (loading) runs over 300 ms and continues spinning without resetting.
+    comp.update({ warning: false, pose: 'ring', colors: Array(6).fill(TONE_COLOR.loading), animationSpeed: 3 });
+    h.flush();
+    h.frame(662);
+    const midCrossfade = canvas2d.lastImageData.get(texCanvas)!.slice();
+    h.frame(820);
+    expect(canvas2d.lastImageData.get(texCanvas)).not.toEqual(midCrossfade);
+    expect(h.frames.size).toBe(1);
+
+    // Crossfade back to rest settles after 300 ms and stops scheduling frames.
+    comp.update({ warning: false, pose: 'rest', colors: Array(6).fill(REST_LINE_COLOR), animationSpeed: 1 });
+    h.flush();
+    expect(h.frames.size).toBe(1);
+    h.frame(960);
+    expect(h.frames.size).toBe(1);
+    h.frame(1200);
+    expect(h.frames.size).toBe(0);
+
+    await h.unmount();
+    expect(canvas2d.created.every((c) => c.width === 0 && c.height === 0)).toBe(true);
+  } finally {
+    canvas2d.restore();
+    await h.cleanup();
+  }
+});

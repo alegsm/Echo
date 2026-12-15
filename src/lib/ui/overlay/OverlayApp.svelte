@@ -60,7 +60,6 @@
   const orbRingColors = $derived(Array<string>(6).fill(orbRingColor));
 
   const haloProps = $derived(resolveTonePose(statusTone));
-  const particleCount = 60;
 
   const ariaStatusText = $derived.by(() => {
     if (viewState.snapshot.state === 'recording') return 'Recording';
@@ -233,13 +232,11 @@
     currentModelText,
     errorLabel: viewState.snapshot.lastError ? errorLabels[viewState.snapshot.lastError] : 'Something went wrong',
     expanded,
-    haloMode: haloProps.haloMode,
     haloPose: haloProps.pose,
     hasVisibleError,
     hasVisibleSuccess,
     isBusy,
     isLoading,
-    particleCount,
     previewText: overlayWindow.previewReady ? viewState.preview.text : '',
     previewWords: viewState.preview.words,
     shell: viewState.shell,

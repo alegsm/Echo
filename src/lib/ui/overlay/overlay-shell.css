@@ -349,11 +349,6 @@ main.has-preview[data-tone]:not([data-tone='idle']) .orb-shell {
   box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28);
 }
 
-main[data-tone]:not([data-tone='idle']) .orb-halo .echo-threaded-ring {
-  filter: drop-shadow(0 0 2px rgba(255, 255, 255, 0.9)) drop-shadow(0 0 7px var(--glass-glow));
-  transition: filter 160ms ease;
-}
-
 /* Halo wrapper — positioned absolutely, centered on the grid cell, scales by data-tone.
    z-index: 2 sits the threaded ring on top of the dark disc. */
 .orb-halo {
@@ -367,15 +362,15 @@ main[data-tone]:not([data-tone='idle']) .orb-halo .echo-threaded-ring {
   z-index: 2;
 }
 
-/* Let the glow linger after the halo shrinks so a stop reads as settling. */
+/* Keep the orb canvas a fixed 68 px box centred in .orb-halo so 25<->68 px transitions never resize it. */
 .overlay .orb-halo .echo-threaded-ring {
-  filter: none;
-  transition: filter 1200ms ease 240ms;
   display: block;
-  height: 100%;
-  overflow: visible;
-  transform: none;
-  width: 100%;
+  height: 68px;
+  left: 50%;
+  position: absolute;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: 68px;
 }
 
 /* Both destinations use one element, so interrupted transitions keep their computed geometry. */
@@ -497,13 +492,15 @@ main[data-morph-phase='returning'] .outline-particles {
 }
 
 .orb-halo .warning-base {
+  color: #4d1b1e;
   display: block;
-  height: 100%;
-  width: 100%;
-}
-
-.warning-base circle {
-  fill: #4d1b1e;
+  height: 68px;
+  inset: auto;
+  left: 50%;
+  position: absolute;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: 68px;
 }
 
 .outline-warning-base .outline-line {
