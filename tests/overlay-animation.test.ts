@@ -244,12 +244,16 @@ test('preview batches geometry reads, moves the caret by transform, then sleeps 
     reads++;
     return { left: 0, top: 0, width: 50, height: 18, bottom: 18, right: 50, x: 0, y: 0, toJSON() {} } as any;
   };
+  const contentStyleObserver = new h.window.MutationObserver(() => {});
   try {
     h.update({ shell: { phase: 'landed', generation: 1 }, previewText: 'first words', previewWords: [
       { id: 'one', text: 'first', arrivedAt: 0, revealDelayMs: 0, revealDurationMs: 60, chunkOrdinal: 0 },
       { id: 'two', text: 'words', arrivedAt: 0, revealDelayMs: 72, revealDurationMs: 60, chunkOrdinal: 0 }
     ] });
     const main = h.target.querySelector('main')!;
+    const clip = h.target.querySelector('[data-preview-clip]') as any;
+    const content = h.target.querySelector('[data-preview-content]') as any;
+    contentStyleObserver.observe(content, { attributes: true, attributeFilter: ['style'] });
     const words = [...h.target.querySelectorAll<any>('[data-preview-word]')];
     const reveals = words.map((word) => {
       const matches = [...word.querySelectorAll('.preview-reveal')];
@@ -258,7 +262,7 @@ test('preview batches geometry reads, moves the caret by transform, then sleeps 
     });
     const trails = words.map((word) => word.querySelector('.preview-trail'));
     expect(words.map((word) => word.textContent)).toEqual(['first', 'words']);
-    expect(h.target.querySelector('[data-preview-content]')?.textContent?.trim()).toBe('first words');
+    expect(content?.textContent?.trim()).toBe('first words');
     expect(words.every((word) => !word.hasAttribute('data-text'))).toBe(true);
     expect(reveals.map((reveal) => [reveal.getAttribute('aria-hidden'), reveal.getAttribute('data-text'), reveal.textContent])).toEqual([
       ['true', 'first', ''],
@@ -276,15 +280,22 @@ test('preview batches geometry reads, moves the caret by transform, then sleeps 
     h.frame(0);
     const measured = reads;
     expect(measured).toBeGreaterThan(0);
+    expect(contentStyleObserver.takeRecords()).toHaveLength(1);
+    expect(content.style.transform).toBe('translateY(0px)');
+    expect(content.style.getPropertyValue('--preview-offset')).toBe('');
     const caret = h.target.querySelector('[data-preview-caret]') as any;
     h.frame(30);
     expect(reads).toBe(measured);
+    expect(contentStyleObserver.takeRecords()).toHaveLength(0);
     expect(caret.style.transform).toContain('translate');
     expect(caret.style.left).toBe(''); expect(caret.style.top).toBe('');
+    Object.defineProperty(clip, 'clientHeight', { configurable: true, value: 36 });
     resize.forEach(fn => fn()); resize.forEach(fn => fn());
     mutations.forEach(fn => fn());
     expect(reads).toBe(measured);
     h.frame(60); expect(reads).toBeGreaterThan(measured);
+    expect(contentStyleObserver.takeRecords()).toHaveLength(1);
+    expect(content.style.transform).toBe('translateY(18px)');
     h.update({ documentVisible: false }); expect(h.frames.size).toBe(0);
     expect(main.getAttribute('data-visual-paused')).toBe('true');
     expect(h.target.querySelectorAll('.preview-word-suspended')).toHaveLength(2);
@@ -326,7 +337,7 @@ test('preview batches geometry reads, moves the caret by transform, then sleeps 
     expect(h.target.querySelectorAll('.preview-reveal')).toHaveLength(0);
     expect(h.target.querySelectorAll('.preview-trail')).toHaveLength(0);
     expect(h.target.querySelector('[data-preview-caret]')).toBeNull(); expect(h.frames.size).toBe(0);
-  } finally { prototype.getBoundingClientRect = original; await h.cleanup(); }
+  } finally { contentStyleObserver.disconnect(); prototype.getBoundingClientRect = original; await h.cleanup(); }
 });
 
 // Keep: warning-only layers mirror the orb canvas shape; host renders and traces verify colour and compositing.

@@ -137,6 +137,7 @@
     let words = untrack(() => model.previewWords);
     let caret: HTMLElement | null = null;
     let caretEnd = 0;
+    let lastOffset = NaN;
     const caretOutput = { wordIndex: 0, progress: 0, opacity: 0 };
     const rows: { left: number; top: number; width: number; bottom: number; revealAt: number }[] = [];
 
@@ -176,7 +177,10 @@
       if (dirty) measure();
       // All layout reads above precede every DOM write in this pass.
       const offset = previewContentOffset(rows, clipHeight, now, reduce);
-      content.style.setProperty('--preview-offset', `${offset}px`);
+      if (offset !== lastOffset) {
+        lastOffset = offset;
+        content.style.transform = `translateY(${offset}px)`;
+      }
       clip.classList.toggle('overflowing', offset < -lineHeight / 2);
       if (caret) {
         const state = previewCaretState(words, now, reduce, caretOutput);

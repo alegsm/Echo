@@ -580,7 +580,7 @@ main.expanded .recording-limit {
 
 .preview-content {
   position: relative;
-  transform: translateY(var(--preview-offset, 0px));
+  transform: translateY(0px);
 }
 
 .preview-word {
