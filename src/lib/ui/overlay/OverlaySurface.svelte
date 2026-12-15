@@ -113,7 +113,6 @@
     if (!documentVisible) {
       wordAnimations.delete(node);
       node.classList.add('preview-word-suspended');
-      node.style.animation = 'none';
       return;
     }
     node.classList.remove('preview-word-suspended');
@@ -125,12 +124,6 @@
     node.style.setProperty('--reveal-duration', `${word.revealDurationMs}ms`);
     node.style.setProperty('--reveal-delay', `${delay ?? 0}ms`);
     node.classList.toggle('preview-word-settled', delay === null);
-    if (delay === null) node.style.animation = 'none';
-    else {
-      node.style.removeProperty('animation');
-      node.style.animationDuration = `${word.revealDurationMs}ms`;
-      node.style.animationDelay = `${delay}ms`;
-    }
   }
 
   function measurePreview(clip: HTMLElement) {
@@ -266,7 +259,7 @@
                     data-reveal-duration-ms={word.revealDurationMs}
                     class="preview-word"
                     {@attach (node) => revealWord(node, word)}
-                  >{word.text}<span class="preview-trail" data-text={word.text} aria-hidden="true"></span></span>{' '}
+                  >{word.text}<span class="preview-reveal" data-text={word.text} aria-hidden="true"></span><span class="preview-trail" data-text={word.text} aria-hidden="true"></span></span>{' '}
                 {/each}
                 {#if !model.reducedMotion && !model.previewFading}
                   <span data-preview-caret class="preview-caret"></span>

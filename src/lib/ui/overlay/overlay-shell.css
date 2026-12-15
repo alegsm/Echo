@@ -525,7 +525,8 @@ main[data-tone='warning'] .outline-light {
 }
 
 main[data-visual-paused='true'],
-main[data-visual-paused='true'] :is(.overlay, .orb-shell, .orb-halo, .echo-threaded-ring, .outline-particles, .warning-light, .preview-pill, .preview-word, .preview-trail),
+main[data-visual-paused='true'] :is(.overlay, .orb-shell, .orb-halo, .echo-threaded-ring, .outline-particles, .warning-light, .preview-pill, .preview-reveal, .preview-trail),
+main[data-visual-paused='true'] .preview-reveal::after,
 main[data-visual-paused='true'] .preview-trail::after {
   animation-play-state: paused !important;
   transition: none !important;
@@ -604,12 +605,49 @@ main.expanded .recording-limit {
   max-width: 100%;
   vertical-align: top;
   visibility: hidden;
-  animation: preview-word-reveal 0ms linear forwards;
 }
 
-.preview-word-settled {
+/* Wipe each word with opposing transforms on fixed geometry so clip-path never resolves per frame. */
+.preview-reveal {
+  position: absolute;
+  inset: -12px;
+  padding-left: 12px;
+  overflow: hidden;
   visibility: visible;
-  clip-path: none;
+  pointer-events: none;
+  transform-box: content-box;
+  animation:
+    preview-reveal-gate max(0ms, var(--reveal-delay)) linear,
+    preview-reveal-wipe var(--reveal-duration) linear var(--reveal-delay);
+}
+
+.preview-reveal::after {
+  content: attr(data-text);
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  right: 12px;
+  padding: 12px 0 12px 12px;
+  font: inherit;
+  pointer-events: none;
+  transform-box: border-box;
+  animation: preview-reveal-glyphs var(--reveal-duration) linear var(--reveal-delay);
+}
+
+.preview-word-suspended .preview-reveal,
+.preview-word-suspended .preview-reveal::after {
+  animation: none !important;
+  visibility: hidden;
+}
+
+.preview-word-settled .preview-reveal,
+.preview-word-settled .preview-reveal::after {
+  animation: none;
+}
+
+.preview-word-settled .preview-reveal {
+  overflow: visible;
 }
 
 /* Move a static mask across each word with opposing transforms so styles stay fixed per frame. */
@@ -618,6 +656,7 @@ main.expanded .recording-limit {
   inset: -12px;
   padding: 12px;
   opacity: 0;
+  visibility: visible;
   pointer-events: none;
   transform-box: content-box;
   /* Opacity gates the soft trailing window until the reveal starts. */
@@ -667,9 +706,19 @@ main.expanded .recording-limit {
   opacity: 0;
 }
 
-@keyframes preview-word-reveal {
-  from { visibility: visible; clip-path: inset(-12px 100% -12px -12px); }
-  to { visibility: visible; clip-path: inset(-12px); }
+@keyframes preview-reveal-gate {
+  from { opacity: 0; }
+  to { opacity: 0; }
+}
+
+@keyframes preview-reveal-wipe {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(0%); }
+}
+
+@keyframes preview-reveal-glyphs {
+  from { transform: translateX(100%); }
+  to { transform: translateX(0%); }
 }
 
 @keyframes preview-word-trail {
@@ -693,10 +742,13 @@ main.expanded .recording-limit {
     display: none;
   }
 
-  .preview-word {
-    visibility: visible;
-    clip-path: none;
+  .preview-reveal,
+  .preview-reveal::after {
     animation: none !important;
+  }
+
+  .preview-reveal {
+    overflow: visible;
   }
 
   .preview-caret,
