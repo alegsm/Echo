@@ -255,6 +255,8 @@ Marks are buffered in arrival order and written only after two quiet seconds onc
 - `perf key_us=N` — native Fn press edge in [app_setup.rs](../src-tauri/src/app_setup.rs). Releases and registered shortcuts emit no `key_us`.
 - `perf start_us=N` — accepted `start_audio_capture` request before permission work in [commands/audio_capture.rs](../src-tauri/src/commands/audio_capture.rs) (both Fn and registered shortcuts; excludes renderer dispatch latency).
 - `perf pcm_us=N` — first accepted nonempty PCM callback for a capture in [audio/backend.rs](../src-tauri/src/audio/backend.rs).
+- `perf piece_us=N` — first piece cut (`segment_closed`) of a capture in [audio/actor/maintenance.rs](../src-tauri/src/audio/actor/maintenance.rs). Later piece cuts of the same capture emit no duplicate; captures that stop before cutting a piece emit no `piece_us`.
+- `perf partial_us=N` — first nonempty partial transcript published to the overlay for a dictation in [commands/stt/segments.rs](../src-tauri/src/commands/stt/segments.rs). Empty status updates and later partial transcripts of the same dictation emit no duplicate.
 - `perf stop_us=N recording_ms=N` — original stop entry time and sample-derived duration on successful sealing in [audio/actor/lifecycle.rs](../src-tauri/src/audio/actor/lifecycle.rs). Automatic recording limits emit once; repeated stop calls emit no duplicate.
 - `perf copy_us=N` — successful protected clipboard publication for copy-only delivery in [services/transcript_delivery.rs](../src-tauri/src/services/transcript_delivery.rs). Explicit Copy and double-tap re-copy emit neither `copy_us` nor `paste_us`.
 - `perf paste_us=N` — successful paste dispatch before clipboard restoration in [services/transcript_delivery.rs](../src-tauri/src/services/transcript_delivery.rs).
@@ -265,6 +267,9 @@ Marks are buffered in arrival order and written only after two quiet seconds onc
 
 - Key press to first audio (Fn path): `pcm_us - key_us` when a `key_us` precedes `start_us`.
 - Native start to first audio: `pcm_us - start_us`.
+- Key press to first piece cut (Fn path): `piece_us - key_us` when a `key_us` precedes `start_us`.
+- Key press to first preview text (Fn path): `partial_us - key_us` when a `key_us` precedes `start_us`.
+- First audio to first preview text: `partial_us - pcm_us`.
 - Stop to delivery: `paste_us - stop_us` or `copy_us - stop_us`.
 - Captured recording length: `recording_ms`.
 

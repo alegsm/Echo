@@ -186,6 +186,25 @@ impl CaptureDictations {
         }
     }
 
+    fn partial_publisher_for_dictation(&self) -> SegmentPublisher {
+        let publish = self.partial_publisher.clone();
+        #[cfg(target_os = "macos")]
+        {
+            let marked = AtomicBool::new(false);
+            Arc::new(move |event| {
+                let has_text = !event.text.trim().is_empty();
+                publish(event);
+                if has_text && !marked.swap(true, Ordering::AcqRel) {
+                    crate::services::performance::mark_partial();
+                }
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            publish
+        }
+    }
+
     fn get(
         &self,
         app: &AppHandle,
@@ -245,7 +264,7 @@ impl CaptureDictations {
                 jobs,
                 provider,
                 start_job,
-                self.partial_publisher.clone(),
+                self.partial_publisher_for_dictation(),
             ),
             request,
             reads: tauri::async_runtime::Mutex::new(()),

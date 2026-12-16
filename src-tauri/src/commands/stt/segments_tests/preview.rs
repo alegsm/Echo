@@ -207,3 +207,239 @@ fn segments_seams_match_ordered_preview_and_final_stitch() {
         }
     });
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn partial_publisher_marks_once_per_dictation_for_nonempty_text_only() {
+    const CHILD: &str = "ECHO_TEST_PERF_PARTIAL_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.env(CHILD, "1").args([
+            "--exact",
+            "commands::stt::segments::tests::preview::partial_publisher_marks_once_per_dictation_for_nonempty_text_only",
+            "--nocapture",
+        ]);
+        assert!(
+            child.status().unwrap().success(),
+            "perf partial child failed"
+        );
+        return;
+    }
+
+    let make_request = |id: &str| JobRequest {
+        owner: "overlay".into(),
+        artifact_id: format!("artifact-{id}"),
+        session_id: format!("session-{id}"),
+        intent_id: id.into(),
+        artifact_intent_id: id.into(),
+        created_at: "2026-11-01T00:00:00Z".into(),
+    };
+    let make_audio = |id: &str, count: u8, complete: bool| {
+        let mut bundle = audio(count, complete, None);
+        bundle.metadata.artifact_id = format!("artifact-{id}");
+        bundle.metadata.session_id = format!("session-{id}");
+        bundle.metadata.intent_id = id.into();
+        bundle
+    };
+
+    tauri::async_runtime::block_on(async {
+        let published = Arc::new(Mutex::new(Vec::<PartialTranscriptEvent>::new()));
+        let sink_published = Arc::clone(&published);
+        let registry = CaptureDictations::with_partial_publisher(Arc::new(move |event| {
+            sink_published.lock().unwrap().push(event);
+        }));
+        let jobs = TranscriptionJobs::default();
+        let admission = jobs.clone();
+        let start: crate::services::dictation::StartJob =
+            Arc::new(move |req| admission.admit_initial(req.clone(), settings()));
+
+        // Before Debug log is enabled, publishing non-empty partials emits and buffers no mark.
+        let before_provider = Arc::new(FakeProvider {
+            delay_ms: Some(1),
+            ..Default::default()
+        });
+        let before_entry = registry
+            .get_with(
+                make_request("before-enable"),
+                jobs.clone(),
+                before_provider,
+                start.clone(),
+            )
+            .unwrap();
+        before_entry
+            .run
+            .submit(&make_audio("before-enable", 1, true))
+            .unwrap();
+        let _ = before_entry.run.finish().await.unwrap();
+        assert_eq!(published.lock().unwrap().len(), 1);
+
+        let perf_lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink_perf = Arc::clone(&perf_lines);
+        crate::services::performance::enable_global_for_test(
+            1,
+            Duration::from_millis(25),
+            move |line| sink_perf.lock().unwrap().push(line.to_owned()),
+        );
+
+        // Dictation 1: empty status partials (Retrying, Recovered) and silence emit no partial_us;
+        // then two non-empty partials emit partial_us exactly once.
+        let first_provider = Arc::new(FakeProvider {
+            fail_once: Some(0),
+            outcomes: vec![
+                (
+                    0,
+                    Err(SttJobError::new(
+                        SttJobErrorCode::ProviderSilence,
+                        SttJobStage::Provider,
+                        true,
+                        "Fixture silence.",
+                    )),
+                ),
+                (1, Ok("   ".into())),
+                (2, Ok("first preview".into())),
+                (3, Ok("second preview".into())),
+            ],
+            delay_ms: Some(1),
+            ..Default::default()
+        });
+        let first_entry = registry
+            .get_with(
+                make_request("first"),
+                jobs.clone(),
+                first_provider.clone(),
+                start.clone(),
+            )
+            .unwrap();
+        first_entry
+            .run
+            .submit(&make_audio("first", 2, false))
+            .unwrap();
+        wait_until(|| first_provider.completed.load(Ordering::SeqCst) == 3).await;
+        // Confirm empty status events crossed the publisher, yet produced no perf mark.
+        assert!(published
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| event.dictation_id == "first"
+                && event.text.is_empty()
+                && event.status.is_some()));
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(
+            perf_lines.lock().unwrap().is_empty(),
+            "empty/status partials must not emit perf partial_us: {:?}",
+            perf_lines.lock().unwrap()
+        );
+
+        first_entry
+            .run
+            .submit(&make_audio("first", 4, true))
+            .unwrap();
+        let _ = first_entry.run.finish().await.unwrap();
+        wait_until(|| {
+            perf_lines
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|line| line.starts_with("perf sample_us="))
+        })
+        .await;
+        assert_eq!(
+            published
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|event| event.dictation_id == "first" && !event.text.is_empty())
+                .count(),
+            2
+        );
+        assert_eq!(
+            perf_lines
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|line| line.starts_with("perf partial_us="))
+                .count(),
+            1,
+            "first dictation must emit partial_us once: {:?}",
+            perf_lines.lock().unwrap()
+        );
+
+        // Dictation 2: an empty-only dictation emits no partial_us.
+        let empty_provider = Arc::new(FakeProvider {
+            outcomes: vec![(0, Ok("   ".into()))],
+            delay_ms: Some(1),
+            ..Default::default()
+        });
+        let empty_entry = registry
+            .get_with(
+                make_request("empty-only"),
+                jobs.clone(),
+                empty_provider,
+                start.clone(),
+            )
+            .unwrap();
+        empty_entry
+            .run
+            .submit(&make_audio("empty-only", 1, true))
+            .unwrap();
+        assert_eq!(
+            empty_entry.run.finish().await.unwrap_err().code,
+            SttJobErrorCode::InvalidAudio
+        );
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(
+            perf_lines
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|line| line.starts_with("perf partial_us="))
+                .count(),
+            1,
+            "empty-only dictation must not emit partial_us: {:?}",
+            perf_lines.lock().unwrap()
+        );
+
+        // Dictation 3: a second speech-bearing dictation emits its own single partial_us.
+        let second_provider = Arc::new(FakeProvider {
+            outcomes: vec![(0, Ok("next dictation".into()))],
+            delay_ms: Some(1),
+            ..Default::default()
+        });
+        let second_entry = registry
+            .get_with(make_request("second"), jobs, second_provider, start)
+            .unwrap();
+        second_entry
+            .run
+            .submit(&make_audio("second", 1, true))
+            .unwrap();
+        let _ = second_entry.run.finish().await.unwrap();
+        wait_until(|| {
+            perf_lines
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|line| line.starts_with("perf partial_us="))
+                .count()
+                == 2
+        })
+        .await;
+
+        let partial_lines: Vec<String> = perf_lines
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|line| line.starts_with("perf partial_us="))
+            .cloned()
+            .collect();
+        assert_eq!(partial_lines.len(), 2, "perf lines: {:?}", perf_lines);
+        for line in &partial_lines {
+            let value = line
+                .strip_prefix("perf partial_us=")
+                .expect("partial_us prefix");
+            assert!(
+                !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()),
+                "partial_us line must contain only a timestamp: {line}"
+            );
+        }
+    });
+}

@@ -1075,3 +1075,156 @@ fn capture_lifecycle_emits_deduplicated_stop_and_unpaired_perf_boundaries() {
         perf_events[4]
     );
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn capture_first_piece_cut_marks_once_per_capture_and_never_when_disabled() {
+    const CHILD: &str = "ECHO_TEST_PERF_PIECE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.env(CHILD, "1").args([
+            "--exact",
+            "audio::tests::lifecycle::capture_first_piece_cut_marks_once_per_capture_and_never_when_disabled",
+            "--nocapture",
+        ]);
+        assert!(child.status().unwrap().success(), "perf piece child failed");
+        return;
+    }
+
+    let policy = AudioCapturePolicy {
+        minimum_capture_duration: Duration::ZERO,
+        minimum_sample_count: 0,
+        ..Default::default()
+    };
+    let (backend, input) = FakeBackend::continuous();
+    let (capture, events) = spawn_with_events(backend, policy);
+
+    // Before Debug log is enabled, a real piece cut emits nothing and buffers no mark.
+    let before_enable = begin(&capture, owner("overlay"), "before-enable");
+    input.feed(&capture, 0.2, 2_000);
+    input.feed(&capture, 0.0, 500);
+    assert_eq!(
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| event.outcome == "segment_closed"
+                && event.intent_id.as_deref() == Some("before-enable"))
+            .count(),
+        1
+    );
+    capture
+        .stop(StopCapture {
+            owner: owner("overlay"),
+            intent_id: "before-enable".into(),
+            session_id: before_enable.session_id,
+        })
+        .unwrap();
+
+    let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let sink_lines = std::sync::Arc::clone(&lines);
+    crate::services::performance::enable_global_for_test(
+        1,
+        Duration::from_millis(25),
+        move |line| sink_lines.lock().unwrap().push(line.to_owned()),
+    );
+
+    // Capture 1 cuts two pieces; piece_us must fire once at the first cut.
+    let first = begin(&capture, owner("overlay"), "two-pieces");
+    input.feed(&capture, 0.2, 2_000);
+    input.feed(&capture, 0.0, 500);
+    input.feed(&capture, 0.2, 2_000);
+    input.feed(&capture, 0.0, 500);
+    assert_eq!(
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| event.outcome == "segment_closed"
+                && event.intent_id.as_deref() == Some("two-pieces"))
+            .count(),
+        2
+    );
+    capture
+        .stop(StopCapture {
+            owner: owner("overlay"),
+            intent_id: "two-pieces".into(),
+            session_id: first.session_id,
+        })
+        .unwrap();
+
+    // Capture 2 cuts one piece; it gets its own single piece_us mark.
+    let second = begin(&capture, owner("overlay"), "second-capture");
+    input.feed(&capture, 0.2, 2_000);
+    input.feed(&capture, 0.0, 500);
+    capture
+        .stop(StopCapture {
+            owner: owner("overlay"),
+            intent_id: "second-capture".into(),
+            session_id: second.session_id,
+        })
+        .unwrap();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while std::time::Instant::now() < deadline {
+        let guard = lines.lock().unwrap();
+        let non_sample_count = guard
+            .iter()
+            .filter(|line| !line.starts_with("perf sample_us="))
+            .count();
+        if non_sample_count >= 6
+            && guard
+                .last()
+                .is_some_and(|line| line.starts_with("perf sample_us="))
+        {
+            break;
+        }
+        drop(guard);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let recorded = lines.lock().unwrap().clone();
+    let perf_events: Vec<_> = recorded
+        .iter()
+        .filter(|line| !line.starts_with("perf sample_us="))
+        .collect();
+    let kinds: Vec<_> = perf_events
+        .iter()
+        .map(|line| line.split('=').next().unwrap())
+        .collect();
+    assert_eq!(
+        kinds,
+        vec![
+            "perf pcm_us",
+            "perf piece_us",
+            "perf stop_us",
+            "perf pcm_us",
+            "perf piece_us",
+            "perf stop_us",
+        ],
+        "recorded lines: {recorded:?}"
+    );
+    let parse_us = |line: &str| -> u64 {
+        line.split(' ')
+            .nth(1)
+            .unwrap()
+            .split_once('=')
+            .unwrap()
+            .1
+            .parse::<u64>()
+            .unwrap()
+    };
+    for piece_line in [perf_events[1], perf_events[4]] {
+        let value = piece_line
+            .strip_prefix("perf piece_us=")
+            .expect("piece_us line");
+        assert!(
+            !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()),
+            "piece_us line must contain only a timestamp: {piece_line}"
+        );
+    }
+    assert!(parse_us(perf_events[0]) <= parse_us(perf_events[1]));
+    assert!(parse_us(perf_events[1]) <= parse_us(perf_events[2]));
+    assert!(parse_us(perf_events[3]) <= parse_us(perf_events[4]));
+    assert!(parse_us(perf_events[4]) <= parse_us(perf_events[5]));
+}

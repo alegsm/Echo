@@ -17,7 +17,13 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
         self.active = Some(active);
         match result {
             Err(error) => self.cancel_active(error.code, "segment_failed"),
-            Ok(()) if closed => self.emit_active("segment_closed", None, Some(&artifact_id)),
+            Ok(()) if closed => {
+                #[cfg(target_os = "macos")]
+                if before == 0 {
+                    crate::services::performance::mark_piece();
+                }
+                self.emit_active("segment_closed", None, Some(&artifact_id));
+            }
             Ok(()) => {}
         }
     }
