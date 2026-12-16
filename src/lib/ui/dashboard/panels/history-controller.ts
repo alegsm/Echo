@@ -26,17 +26,29 @@ export function timeLabel(value: string) {
 
 export function createHistoryController(ctx: HistoryContext, state: HistoryState, effects: HistoryEffects) {
   let copyTimer: ReturnType<typeof setTimeout> | undefined;
+  let stale = false;
   function dispose() { clearTimeout(copyTimer); }
   function mount() {
     const runtime = ctx.runtime();
     if (!runtime) return;
+    const doc = typeof document !== 'undefined' ? document : undefined;
+    const onVisibilityChange = () => {
+      if (doc && doc.visibilityState !== 'hidden' && stale) void loadHistory();
+    };
     const unsubscribe = runtime.subscribe((event) => {
-      if (event.type === 'history_changed') void loadHistory();
+      if (event.type !== 'history_changed') return;
+      if (doc?.visibilityState === 'hidden') stale = true;
+      else void loadHistory();
     });
+    doc?.addEventListener('visibilitychange', onVisibilityChange);
     void loadHistory();
-    return unsubscribe;
+    return () => {
+      doc?.removeEventListener('visibilitychange', onVisibilityChange);
+      unsubscribe();
+    };
   }
   async function loadHistory(limit?: number) {
+    stale = false;
     state.historyLoadError = null;
     try {
       await ctx.loadHistory(limit);
