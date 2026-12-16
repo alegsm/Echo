@@ -210,7 +210,10 @@
 
   function refreshPreviewWindow() {
     syncShell();
-    void overlayWindow.setPreview(retainedPreview).then(syncShell);
+    void Promise.all([
+      overlayWindow.setPreview(retainedPreview),
+      overlayWindow.setWarning(Boolean(presentation.warningText))
+    ]).then(syncShell);
   }
 
   function finishShell(generation: number) {
@@ -297,7 +300,7 @@
     ringColors: orbRingColors,
     snapshot: viewState.snapshot,
     statusTone,
-    warningText: expanded || overlayWindow.previewReady ? presentation.warningText : '',
+    warningText: expanded || overlayWindow.warningReady ? presentation.warningText : '',
     transcriptionNotice: expanded || overlayWindow.previewReady ? viewState.transcriptionNotice : '',
     copyNotice: expanded || overlayWindow.previewReady ? viewState.copyNotice : '',
     copyAnnouncement: expanded || overlayWindow.previewReady ? viewState.copyAnnouncement : '',

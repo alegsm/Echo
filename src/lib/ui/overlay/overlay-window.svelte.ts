@@ -17,6 +17,7 @@ export function createOverlayWindowController(options: OverlayWindowOptions) {
 class OverlayWindowController {
   expanded = $state(false);
   previewReady = $state(false);
+  warningReady = $state(false);
   private dragStart: DragStart | undefined;
   private suppressNextClick = false;
   private window: TauriWindow | undefined;
@@ -28,6 +29,7 @@ class OverlayWindowController {
       onChanged: (state) => {
         this.expanded = state.expanded;
         this.previewReady = state.previewReady;
+        this.warningReady = state.warningReady;
       }
     });
   }
@@ -71,6 +73,10 @@ class OverlayWindowController {
 
   setPreview(retained: boolean) {
     return this.shapes.setPreview(retained);
+  }
+
+  setWarning(warning: boolean) {
+    return this.shapes.setWarning(warning);
   }
 
   async toggle(event: MouseEvent) {

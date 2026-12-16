@@ -182,7 +182,7 @@ test('the overlay shows the copy notice in the preview pill, or as "Copied" whil
       expect(h.target.querySelector('[data-preview-pill] [data-transcription-notice]')).toBe(pillNotice);
       expect(pill()).toBe('Copied latest message');
       expect(requests.filter(({ command }) => command === 'position_overlay').at(-1)?.args)
-        .toMatchObject({ width: 380, height: 144 });
+        .toMatchObject({ width: 380, height: 80 });
       h.target.querySelector<HTMLButtonElement>('.matrix-shell')!.click();
       await settle();
       expect(h.target.querySelector('main')?.classList.contains('expanded')).toBe(true);

@@ -12,6 +12,7 @@ function deferred() {
 function harness() {
   const requests: unknown[] = [];
   const errors: string[] = [];
+  const states: { expanded: boolean; previewReady: boolean; warningReady: boolean }[] = [];
   let pause: { step: string; gate: ReturnType<typeof deferred>; entered: ReturnType<typeof deferred> } | undefined;
   let failure: string | undefined;
   async function request(step: string, value?: unknown) {
@@ -28,7 +29,7 @@ function harness() {
     }
   }
   const shapes = new OverlayWindowShapes({
-    onChanged: () => undefined,
+    onChanged: (state) => states.push(state),
     onError: (message) => errors.push(message)
   });
   const native = {
@@ -37,7 +38,7 @@ function harness() {
     show: () => request('show')
   };
   return {
-    shapes, requests, errors,
+    shapes, requests, errors, states,
     initialize: (resumed = false) => shapes.initialize(native, resumed),
     pause(step: string) {
       const gate = deferred();
@@ -167,16 +168,16 @@ test('user loop: three chunks, timed reveals, expand/collapse, reduced motion, f
   expect(h.shapes.previewReady).toBe(false);
   expect(h.requests).toEqual([
     ...shapeRequests(80, 80, { x: 0, y: 0 }, false),
-    ...shapeRequests(380, 144),
-    ...shapeRequests(380, 210, { x: 150, y: 64 }),
-    ...shapeRequests(380, 144, { x: 150, y: 130 }),
-    ...shapeRequests(80, 80, { x: 150, y: 64 }),
-    ...shapeRequests(380, 144),
-    ...shapeRequests(380, 210, { x: 150, y: 64 }),
-    ...shapeRequests(380, 144, { x: 150, y: 130 }),
-    ...shapeRequests(80, 80, { x: 150, y: 64 }),
-    ...shapeRequests(380, 144),
-    ...shapeRequests(80, 80, { x: 150, y: 64 })
+    ...shapeRequests(380, 80),
+    ...shapeRequests(380, 210, { x: 150, y: 0 }),
+    ...shapeRequests(380, 80, { x: 150, y: 130 }),
+    ...shapeRequests(80, 80, { x: 150, y: 0 }),
+    ...shapeRequests(380, 80),
+    ...shapeRequests(380, 210, { x: 150, y: 0 }),
+    ...shapeRequests(380, 80, { x: 150, y: 130 }),
+    ...shapeRequests(80, 80, { x: 150, y: 0 }),
+    ...shapeRequests(380, 80),
+    ...shapeRequests(80, 80, { x: 150, y: 0 })
   ]);
 });
 
@@ -210,7 +211,7 @@ test('latest details request wins while startup or preview resizing is pending',
   const latestCollapse = h.shapes.setExpanded(false);
   releaseCollapse();
   await Promise.all([collapse, reexpand, latestCollapse]);
-  expect(h.requests.slice(6)).toEqual(shapeRequests(380, 144, { x: 150, y: 130 }));
+  expect(h.requests.slice(6)).toEqual(shapeRequests(380, 80, { x: 150, y: 130 }));
   expect(h.shapes.previewReady).toBe(true);
 });
 
@@ -223,8 +224,8 @@ test.each(['size', 'position', 'show'])('%s failure hides preview, reports error
   expect(h.errors).toEqual([`${step} failed`]);
   await h.shapes.setPreview(true);
   expect(h.shapes.previewReady).toBe(true);
-  expect(h.requests.slice(-3)).toEqual(shapeRequests(380, 144,
-    step === 'show' ? { x: 150, y: 64 } : { x: 0, y: 0 }));
+  expect(h.requests.slice(-3)).toEqual(shapeRequests(380, 80,
+    step === 'show' ? { x: 150, y: 0 } : { x: 0, y: 0 }));
 });
 
 test.each(['size', 'position', 'show'])('startup %s failure remembers only completed placement', async (step) => {
@@ -232,7 +233,7 @@ test.each(['size', 'position', 'show'])('startup %s failure remembers only compl
   h.fail(step);
   await h.initialize();
   await h.shapes.setPreview(true);
-  expect(h.requests.slice(-3)).toEqual(shapeRequests(380, 144, { x: 0, y: 0 }, step === 'show'));
+  expect(h.requests.slice(-3)).toEqual(shapeRequests(380, 80, { x: 0, y: 0 }, step === 'show'));
   expect(h.shapes.previewReady).toBe(true);
 });
 
@@ -258,7 +259,7 @@ test('failed expansion restores retained preview text', async () => {
   await h.shapes.setExpanded(true);
   expect(h.shapes.expanded).toBe(false);
   expect(h.shapes.previewReady).toBe(true);
-  expect(h.requests.slice(-3)).toEqual(shapeRequests(380, 144, { x: 150, y: 64 }));
+  expect(h.requests.slice(-3)).toEqual(shapeRequests(380, 80, { x: 150, y: 0 }));
 });
 
 test('cancellation during a failing resize still reconciles compact', async () => {
@@ -282,7 +283,7 @@ test('text before native initialization is retained and duplicate text does not 
   expect(h.shapes.previewReady).toBe(false);
   await h.initialize();
   await h.shapes.setPreview(true);
-  expect(h.requests).toEqual(shapeRequests(380, 144, { x: 0, y: 0 }, false));
+  expect(h.requests).toEqual(shapeRequests(380, 80, { x: 0, y: 0 }, false));
   expect(h.shapes.previewReady).toBe(true);
 });
 
@@ -292,7 +293,7 @@ test('a shape change immediately after a settled no-op still resizes', async () 
   const noop = h.shapes.setPreview(false);
   const text = h.shapes.setPreview(true);
   await Promise.all([noop, text]);
-  expect(h.requests).toEqual([...shapeRequests(80, 80, { x: 0, y: 0 }, false), ...shapeRequests(380, 144)]);
+  expect(h.requests).toEqual([...shapeRequests(80, 80, { x: 0, y: 0 }, false), ...shapeRequests(380, 80)]);
   expect(h.shapes.previewReady).toBe(true);
 });
 
@@ -313,7 +314,7 @@ test('a request queued at geometry commit is reconciled before its promise settl
   await shapes.setPreview(true);
   await latest;
   expect(sizes).toEqual([
-    { width: 80, height: 80 }, { width: 380, height: 144 }, { width: 380, height: 210 }
+    { width: 80, height: 80 }, { width: 380, height: 80 }, { width: 380, height: 210 }
   ]);
 });
 
@@ -339,6 +340,95 @@ test('synchronous native failure releases the worker so the next request can ret
   fail = false;
   await shapes.setPreview(true);
   expect(errors).toEqual(['synchronous resize failure']);
-  expect(sizes).toEqual([{ width: 380, height: 144 }]);
+  expect(sizes).toEqual([{ width: 380, height: 80 }]);
   expect(shapes.previewReady).toBe(true);
+});
+
+test.each(['size', 'position', 'show'])('preview to warning and back keeps previewReady through %s and gates warningReady on commit', async (step) => {
+  const h = harness();
+  await h.initialize();
+  await h.shapes.setPreview(true);
+  expect(h.shapes.previewReady).toBe(true);
+  expect(h.shapes.warningReady).toBe(false);
+  h.states.length = 0;
+
+  const releaseWarning = h.pause(step);
+  const toWarning = h.shapes.setWarning(true);
+  await releaseWarning.entered;
+  expect(h.shapes.previewReady).toBe(true);
+  expect(h.shapes.warningReady).toBe(false);
+  releaseWarning();
+  await toWarning;
+  expect(h.shapes.previewReady).toBe(true);
+  expect(h.shapes.warningReady).toBe(true);
+  expect(h.states.every((state) => state.previewReady)).toBe(true);
+  expect(h.states.slice(0, -1).every((state) => !state.warningReady)).toBe(true);
+  expect(h.states.at(-1)?.warningReady).toBe(true);
+
+  h.states.length = 0;
+  const releasePreview = h.pause(step);
+  const toPreview = h.shapes.setWarning(false);
+  await releasePreview.entered;
+  expect(h.shapes.previewReady).toBe(true);
+  expect(h.shapes.warningReady).toBe(false);
+  releasePreview();
+  await toPreview;
+  expect(h.shapes.previewReady).toBe(true);
+  expect(h.shapes.warningReady).toBe(false);
+  expect(h.states.every((state) => state.previewReady && !state.warningReady)).toBe(true);
+  expect(h.requests.slice(-6)).toEqual([
+    ...shapeRequests(380, 144, { x: 150, y: 0 }),
+    ...shapeRequests(380, 80, { x: 150, y: 64 })
+  ]);
+});
+
+test('a warning from compact resizes directly to 380x144 in one resize and returns to compact in one resize', async () => {
+  const h = harness();
+  await h.initialize();
+  const release = h.pause('position');
+  const growing = Promise.all([h.shapes.setPreview(true), h.shapes.setWarning(true)]);
+  await release.entered;
+  expect(h.shapes.previewReady).toBe(false);
+  expect(h.shapes.warningReady).toBe(false);
+  release();
+  await growing;
+  expect(h.shapes.previewReady).toBe(true);
+  expect(h.shapes.warningReady).toBe(true);
+  expect(h.shapes.atRest).toBe(false);
+  await Promise.all([h.shapes.setPreview(false), h.shapes.setWarning(false)]);
+  expect(h.shapes.previewReady).toBe(false);
+  expect(h.shapes.warningReady).toBe(false);
+  expect(h.shapes.atRest).toBe(true);
+  expect(h.requests).toEqual([
+    ...shapeRequests(80, 80, { x: 0, y: 0 }, false),
+    ...shapeRequests(380, 144, { x: 0, y: 0 }),
+    ...shapeRequests(80, 80, { x: 150, y: 64 })
+  ]);
+});
+
+test.each(['size', 'position', 'show'])('%s failure between preview and warning clears readiness, reports error, and allows retry', async (step) => {
+  const h = harness();
+  await h.initialize();
+  await h.shapes.setPreview(true);
+  h.fail(step);
+  await h.shapes.setWarning(true);
+  expect(h.shapes.previewReady).toBe(false);
+  expect(h.shapes.warningReady).toBe(false);
+  expect(h.errors).toEqual([`${step} failed`]);
+  await h.shapes.setWarning(true);
+  expect(h.shapes.previewReady).toBe(true);
+  expect(h.shapes.warningReady).toBe(true);
+  expect(h.requests.slice(-3)).toEqual(shapeRequests(380, 144,
+    step === 'show' ? { x: 150, y: 64 } : { x: 150, y: 0 }));
+
+  h.fail(step);
+  await h.shapes.setWarning(false);
+  expect(h.shapes.previewReady).toBe(false);
+  expect(h.shapes.warningReady).toBe(false);
+  expect(h.errors).toEqual([`${step} failed`, `${step} failed`]);
+  await h.shapes.setWarning(false);
+  expect(h.shapes.previewReady).toBe(true);
+  expect(h.shapes.warningReady).toBe(false);
+  expect(h.requests.slice(-3)).toEqual(shapeRequests(380, 80,
+    step === 'show' ? { x: 150, y: 0 } : { x: 150, y: 64 }));
 });

@@ -5,13 +5,13 @@ export type OverlayPlacement = OverlaySize & {
   sourceCellOffset: { x: number; y: number };
 };
 
-type Shape = 'compact' | 'preview' | 'expanded';
+type Shape = 'compact' | 'preview' | 'warning' | 'expanded';
 type NativeWindow = {
   setSize(size: OverlaySize): Promise<void>;
   position(placement: OverlayPlacement): Promise<void>;
   show(): Promise<void>;
 };
-type ShapeState = { expanded: boolean; previewReady: boolean };
+type ShapeState = { expanded: boolean; previewReady: boolean; warningReady: boolean };
 type ShapeOptions = {
   onChanged(state: ShapeState): void;
   onError(message: string): void;
@@ -19,24 +19,36 @@ type ShapeOptions = {
 
 const SHAPES = {
   compact: { width: 80, height: 80, cellOffset: { x: 0, y: 0 } },
-  preview: { width: 380, height: 144, cellOffset: { x: 150, y: 64 } },
+  preview: { width: 380, height: 80, cellOffset: { x: 150, y: 0 } },
+  warning: { width: 380, height: 144, cellOffset: { x: 150, y: 64 } },
   expanded: { width: 380, height: 210, cellOffset: { x: 150, y: 130 } }
 };
 
-/** Serializes native geometry and exposes only placement-complete preview readiness. */
+function isPreviewShape(shape: Shape | undefined): shape is 'preview' | 'warning' {
+  return shape === 'preview' || shape === 'warning';
+}
+
+/** Serializes native geometry and exposes placement-complete preview and warning readiness. */
 export class OverlayWindowShapes {
   expanded = false;
   private preview = false;
+  private warning = false;
   private committed: Shape | undefined;
   // Placement may succeed before show fails; its cell offset still owns the next transition.
   private placed: Shape | undefined;
+  // True while an in-flight resize moves between preview and warning so the pill stays ready.
+  private preservingPreview = false;
   private native: NativeWindow | undefined;
   private running: Promise<void> | undefined;
 
   constructor(private readonly options: ShapeOptions) {}
 
   get previewReady() {
-    return this.requested === 'preview' && this.committed === 'preview';
+    return isPreviewShape(this.requested) && (isPreviewShape(this.committed) || this.preservingPreview);
+  }
+
+  get warningReady() {
+    return this.requested === 'warning' && this.committed === 'warning';
   }
 
   get atRest() {
@@ -44,7 +56,7 @@ export class OverlayWindowShapes {
   }
 
   private get requested(): Shape {
-    return this.expanded ? 'expanded' : this.preview ? 'preview' : 'compact';
+    return this.expanded ? 'expanded' : this.warning ? 'warning' : this.preview ? 'preview' : 'compact';
   }
 
   initialize(native: NativeWindow, resumed = false) {
@@ -58,13 +70,22 @@ export class OverlayWindowShapes {
     return this.reconcile();
   }
 
+  setWarning(warning: boolean) {
+    this.warning = warning;
+    return this.reconcile();
+  }
+
   setExpanded(expanded: boolean) {
     this.expanded = expanded;
     return this.reconcile();
   }
 
   private publish() {
-    this.options.onChanged({ expanded: this.expanded, previewReady: this.previewReady });
+    this.options.onChanged({
+      expanded: this.expanded,
+      previewReady: this.previewReady,
+      warningReady: this.warningReady
+    });
   }
 
   private reconcile() {
@@ -79,14 +100,17 @@ export class OverlayWindowShapes {
 
   private async resizeUntilCurrent(native: NativeWindow) {
     try {
+      // Yield before reading target so paired synchronous updates (setPreview + setWarning)
+      // coalesce into one resize and the worker is registered before native code can throw.
+      await Promise.resolve();
       while (this.committed !== this.requested) {
         const target = this.requested;
         const { width, height } = SHAPES[target];
+        this.preservingPreview = isPreviewShape(this.committed) && isPreviewShape(target);
         this.committed = undefined;
         this.publish();
         try {
-          // Yield before native code can throw so the worker is registered before cleanup.
-          await Promise.resolve().then(() => native.setSize({ width, height }));
+          await native.setSize({ width, height });
           await native.position({
             width, height, bottomGap: 0,
             keepCell: this.placed !== undefined,
@@ -95,8 +119,13 @@ export class OverlayWindowShapes {
           this.placed = target;
           await native.show();
           this.committed = target;
+          this.preservingPreview = false;
           this.publish();
         } catch (error) {
+          if (this.preservingPreview) {
+            this.preservingPreview = false;
+            this.publish();
+          }
           this.options.onError(error instanceof Error ? error.message : 'Window resize failed');
           if (this.requested === target) {
             if (target !== 'expanded') return;
@@ -107,6 +136,7 @@ export class OverlayWindowShapes {
       }
     } finally {
       // Clear before resolving; requests queued at commit must start a new worker.
+      this.preservingPreview = false;
       this.running = undefined;
     }
   }
