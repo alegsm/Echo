@@ -60,6 +60,9 @@ jobs:
       - name: Build frontend
         run: bun run build
 
+      - name: Check frontend size budget
+        run: bun scripts/perf-sizes.ts --frontend build
+
       - name: Audit frontend dependencies
         # Three known low advisories are accepted; moderate and higher block CI.
         run: bun audit --audit-level=moderate
