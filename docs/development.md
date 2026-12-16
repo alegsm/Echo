@@ -275,6 +275,30 @@ Marks are buffered in arrival order and written only after two quiet seconds onc
 
 **Missing fields and ambiguous sequences.** Optional memory fields (`host_bytes`, `overlay_bytes`, `dashboard_bytes`, `recycle_after_bytes`) are omitted when a window does not exist (such as a deferred dashboard), the WebKit `_webProcessIdentifier` selector is unavailable, the `libproc` query fails, or (for `recycle_after_bytes`) Echo is no longer idle at the post-request read. Events carry no per-dictation identity and are written unpaired in arrival order: cancellation, rapid restarts or overlapping transcription jobs can leave incomplete or interleaved sequences, which readers should discard rather than guess.
 
+## Performance acceptance
+
+[perf-budgets.json](../scripts/perf-budgets.json) holds the inclusive size limits checked by [perf-sizes.ts](../scripts/perf-sizes.ts):
+
+| Metric | Scope | Limit (bytes) |
+| --- | --- | --- |
+| `frontendBytes` | `.js` and `.css` files under `build/` | 350,000 |
+| `macMainBytes` | `Contents/MacOS/echo` in `Echo.app` | 14,000,000 |
+| `macBundleBytes` | Regular files in `Echo.app` | 20,000,000 |
+
+Run the frontend check after `bun run build` (the `web` job in [ci.yml](../.github/workflows/ci.yml) runs the same command):
+
+```sh
+bun scripts/perf-sizes.ts --frontend build
+```
+
+Run the macOS check by hand after `bun run tauri:build --bundles app`, because CI builds no macOS app bundle:
+
+```sh
+bun scripts/perf-sizes.ts --macos-app src-tauri/target/release/bundle/macos/Echo.app
+```
+
+Change a limit only by editing [perf-budgets.json](../scripts/perf-budgets.json) in a reviewed change.
+
 ## Required checks
 
 Run all six from the repository root before submitting a change:
@@ -296,7 +320,7 @@ Extract every `(selector, property)` pair from `build/**/*.css` in both builds a
 
 ## CI
 
-The checked-in [CI workflow](../.github/workflows/ci.yml) runs on manual dispatch only; nothing runs on pushes or pull requests. Start it from the Actions tab and run the [required checks](#required-checks) locally before submitting a change. Its frontend job installs, checks, tests, builds and audits dependencies. Separate macOS, Windows and Linux jobs run native formatting, Clippy and tests, in parallel with the frontend job. The Linux job also runs the X11 integration test under Xvfb. A separate Windows job runs `bun run tauri build --ci --no-bundle`, and a cargo-deny job checks Rust advisories, licenses, duplicate versions and sources against `src-tauri/deny.toml`.
+The checked-in [CI workflow](../.github/workflows/ci.yml) runs on manual dispatch only; nothing runs on pushes or pull requests. Start it from the Actions tab and run the [required checks](#required-checks) locally before submitting a change. Its frontend job installs, checks, tests, builds, checks the [frontend size budget](#performance-acceptance) and audits dependencies. Separate macOS, Windows and Linux jobs run native formatting, Clippy and tests, in parallel with the frontend job. The Linux job also runs the X11 integration test under Xvfb. A separate Windows job runs `bun run tauri build --ci --no-bundle`, and a cargo-deny job checks Rust advisories, licenses, duplicate versions and sources against `src-tauri/deny.toml`.
 
 CI uploads no package artifact and publishes no release. Its Windows build check does not create an installer. Passing CI proves neither signing and notarization nor physical microphone, shortcut or paste behavior. Branch protection determines required checks.
 
