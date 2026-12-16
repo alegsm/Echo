@@ -6,6 +6,9 @@ import { initialOverlayState } from '../src/lib/ui/overlay/overlay-controller';
 import {
   CYCLE_ENTRY_S,
   ORB_BINS,
+  ORB_GATHER_MS,
+  ORB_RISE_MS,
+  PILL_BINS,
   STILL_PHASE,
   WARNING_BASE_COLOR,
   addHighlights,
@@ -16,6 +19,7 @@ import {
   fillRestLight,
   pair
 } from '../src/lib/ui/overlay/border-light';
+import { createShellSizeModel } from '../src/lib/ui/overlay/shell-motion';
 import { clientHarness } from './helpers/mount-svelte';
 import { sourcePath } from './helpers/render-svelte';
 
@@ -26,7 +30,10 @@ function installCanvas2D(win: Window) {
   const contexts = new Map<HTMLCanvasElement, Record<string, unknown>>();
   const fillRects = new Map<HTMLCanvasElement, { fillStyle: string; op: string; width: number; height: number }[]>();
   const drawSources = new Map<HTMLCanvasElement, HTMLCanvasElement[]>();
+  const drawCalls = new Map<HTMLCanvasElement, { sw: number | undefined; dw: number | undefined; dh: number | undefined }[]>();
+  const clearCounts = new Map<HTMLCanvasElement, number>();
   let lastTexture: Uint8ClampedArray | null = null;
+  let lastShellTexture: Uint8ClampedArray | null = null;
   let putImageCount = 0;
   const proto = win.HTMLCanvasElement.prototype as unknown as { getContext: (kind: string) => unknown };
   const originalGetContext = proto.getContext;
@@ -41,14 +48,22 @@ function installCanvas2D(win: Window) {
       composites.set(this, 0);
       fillRects.set(this, []);
       drawSources.set(this, []);
+      drawCalls.set(this, []);
+      clearCounts.set(this, 0);
       const state: Record<string, unknown> = {
         canvas: this, lineWidth: 1, lineCap: 'butt', lineJoin: 'miter', lineDashOffset: 0, globalAlpha: 1,
         globalCompositeOperation: 'source-over', strokeStyle: '#000', fillStyle: '#000',
-        setTransform() {}, clearRect() {}, beginPath() {}, moveTo() {}, lineTo() {}, arc() {}, closePath() {}, setLineDash() {}, stroke() {},
+        setTransform() {},
+        clearRect: () => {
+          clearCounts.set(this, (clearCounts.get(this) ?? 0) + 1);
+          drawCalls.set(this, []);
+        },
+        beginPath() {}, moveTo() {}, lineTo() {}, arc() {}, closePath() {}, setLineDash() {}, stroke() {},
         createImageData(w: number, h: number) { return { width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }; },
         putImageData: (image: { width: number; data: Uint8ClampedArray }) => {
           putImageCount++;
           if (image.width === ORB_BINS) lastTexture = image.data.slice();
+          else if (image.width === PILL_BINS) lastShellTexture = image.data.slice();
         },
         fillRect: (_x: number, _y: number, width: number, height: number) => {
           fillRects.get(this)!.push({
@@ -58,9 +73,20 @@ function installCanvas2D(win: Window) {
             height
           });
         },
-        drawImage: (source: HTMLCanvasElement) => {
+        drawImage: (
+          source: HTMLCanvasElement,
+          _sx?: number,
+          _sy?: number,
+          sw?: number,
+          _sh?: number,
+          _dx?: number,
+          _dy?: number,
+          dw?: number,
+          dh?: number
+        ) => {
           composites.set(this, (composites.get(this) ?? 0) + 1);
           drawSources.get(this)!.push(source);
+          drawCalls.get(this)!.push({ sw, dw, dh });
         }
       };
       ctx = state;
@@ -72,11 +98,14 @@ function installCanvas2D(win: Window) {
     created,
     fillRects,
     drawSources,
+    drawCalls,
+    clearCounts,
     lastTexture: () => lastTexture,
+    lastShellTexture: () => lastShellTexture,
     putImageCount: () => putImageCount,
     restore() { proto.getContext = originalGetContext; },
     draws(target: Element) {
-      const canvas = target.querySelector<HTMLCanvasElement>('[data-outline-particles]');
+      const canvas = target.querySelector<HTMLCanvasElement>('.shell-light');
       return canvas ? (composites.get(canvas) ?? 0) : 0;
     }
   };
@@ -219,33 +248,157 @@ async function surface() {
   return { ...h, canvas2d, update, completions, async cleanup() { canvas2d.restore(); await h.cleanup(); } };
 }
 
-test('halo and outline stop at their opacity boundaries and stale morph completions cannot finish a newer leg', async () => {
+test('one light loop tracks outward->landed->returning->resting, clears orb, releases shell at rest, delays idle gather, rejects stale completions and writes no DOM per frame', async () => {
   const h = await surface();
   try {
+    const dpr = h.window.devicePixelRatio || 1;
+    const orbCanvas = h.target.querySelector<HTMLCanvasElement>('.orb-halo canvas.echo-threaded-ring')!;
+    const shellCanvas = h.target.querySelector<HTMLCanvasElement>('.orb-halo canvas.shell-light')!;
+    const orbHalo = h.target.querySelector('.orb-halo')!;
+
+    // At rest, only the orb canvas holds a backing store; the shell canvas is released at 0x0.
+    expect([shellCanvas.width, shellCanvas.height]).toEqual([0, 0]);
+    expect(h.frames.size).toBe(1);
     h.frame(0);
-    const drawsBeforeOutward = h.canvas2d.draws(h.target);
-    h.update({ shell: { phase: 'outward', generation: 1 } });
-    const oldTimers = [...h.timers.values()];
-    expect(h.frames.size).toBe(2);
-    expect(h.canvas2d.draws(h.target)).toBeGreaterThan(drawsBeforeOutward);
-    // Only fire the halo fade deadline, leaving morph completion pending.
-    for (const [id, timer] of h.timers) if (timer.delay === 240) { h.timers.delete(id); timer.fn(); }
-    h.flush(); expect(h.frames.size).toBe(1);
-    const drawsAfterHaloStop = h.canvas2d.draws(h.target);
-    h.frame(256);
-    expect(h.canvas2d.draws(h.target)).toBeGreaterThan(drawsAfterHaloStop);
-    h.update({ shell: { phase: 'returning', generation: 2 } });
-    expect(h.frames.size).toBe(2);
-    for (const timer of oldTimers) timer.fn();
-    h.flush(); expect(h.completions).toEqual([]); expect(h.frames.size).toBe(2);
-    for (const [id, timer] of h.timers) if (timer.delay === 80) { h.timers.delete(id); timer.fn(); }
-    h.flush(); expect(h.frames.size).toBe(1);
-    const drawsAfterReturnStop = h.canvas2d.draws(h.target);
-    h.frame(350);
-    expect(h.canvas2d.draws(h.target)).toBe(drawsAfterReturnStop);
-    h.update({ documentVisible: false }); await Promise.resolve(); h.flush();
-    expect(h.frames.size).toBe(0); expect(h.completions).toEqual([2]);
-    await h.unmount(); expect(h.timers.size).toBe(0);
+
+    // Zero DOM/attribute writes during frames, and zero style or non-backing-store attribute writes across the whole morph.
+    let inFrame = false;
+    let frameDomWrites = 0;
+    let nonBackingDomWrites = 0;
+    const origSetAttr = h.window.Element.prototype.setAttribute;
+    h.window.Element.prototype.setAttribute = function (this: Element, name: string, value: string) {
+      if (orbHalo.contains(this)) {
+        if (inFrame) frameDomWrites++;
+        if (name !== 'width' && name !== 'height') nonBackingDomWrites++;
+      }
+      return origSetAttr.call(this, name, value);
+    };
+    const tickFrame = (now: number) => {
+      inFrame = true;
+      try {
+        h.frame(now);
+      } finally {
+        inFrame = false;
+      }
+    };
+
+    try {
+      const orbClearsBefore = h.canvas2d.clearCounts.get(orbCanvas) ?? 0;
+      const orbDrawsBefore = h.canvas2d.drawSources.get(orbCanvas)!.length;
+
+      // Outward morph: still one frame loop, orb cleared once, shell sized to 340x56 (* dpr) and kept constant.
+      h.update({ shell: { phase: 'outward', generation: 1 } });
+      const oldTimers = [...h.timers.values()];
+      expect(h.frames.size).toBe(1);
+      expect(h.canvas2d.clearCounts.get(orbCanvas)).toBe(orbClearsBefore + 1);
+      expect(h.canvas2d.drawCalls.get(orbCanvas)).toEqual([]);
+      expect([shellCanvas.width, shellCanvas.height]).toEqual([Math.round(340 * dpr), Math.round(56 * dpr)]);
+
+      // At outward +160 ms, straight draws span the size model's w - h and the orb canvas stays untouched.
+      const sizeModel = createShellSizeModel('resting', 'active');
+      sizeModel.update('outward', 'active', 0, false);
+      const midSize = sizeModel.sample(160, { width: 0, height: 0 });
+      const expectedStraight = midSize.width - midSize.height;
+      tickFrame(160);
+      expect(h.frames.size).toBe(1);
+      expect(h.canvas2d.drawSources.get(orbCanvas)!.length).toBe(orbDrawsBefore);
+      expect([shellCanvas.width, shellCanvas.height]).toEqual([Math.round(340 * dpr), Math.round(56 * dpr)]);
+      const midDraws = h.canvas2d.drawCalls.get(shellCanvas)!;
+      expect(midDraws.some((d) => d.dw !== undefined && Math.abs(d.dw - expectedStraight / 2) < 1e-6)).toBe(true);
+      expect(midDraws.some((d) => d.dw !== undefined && Math.abs(d.dw - expectedStraight) < 1e-6)).toBe(true);
+
+      // Advance to landed at 320 ms: the 256-bin texture equals the cycle on the orb's integrated clock (0.32 s).
+      tickFrame(320);
+      h.update({ shell: { phase: 'landed', generation: 1 } });
+      tickFrame(336);
+      expect(h.frames.size).toBe(1);
+      expect([shellCanvas.width, shellCanvas.height]).toEqual([Math.round(340 * dpr), Math.round(56 * dpr)]);
+      const expectedLanded = (() => {
+        const profile = buildProfile(dpr);
+        const light = new Float32Array(PILL_BINS * 3);
+        const phase = { white: 0, color: 0, gap: 0, stretch: 1 };
+        evalCyclePhase(0.336, phase);
+        addHighlights(light, PILL_BINS, phase, pair('#bdeeff', [[0, 0, 0], [0, 0, 0]]), 'pill');
+        const rgba = new Uint8ClampedArray(PILL_BINS * profile.length * 4);
+        fillLightTexture(light, profile, PILL_BINS, profile.length, rgba);
+        return rgba;
+      })();
+      expect(h.canvas2d.lastShellTexture()).toEqual(expectedLanded);
+
+      // Start returning in idle (copy notice ends): stale outward completion timers are rejected,
+      // shell canvas width stays constant, and the light keeps cycling instead of gathering during returning.
+      h.update({
+        shell: { phase: 'returning', generation: 2 },
+        statusTone: 'idle',
+        haloPose: 'rest',
+        ringColors: Array(6).fill('#f7f4ef'),
+        animationSpeed: 1
+      });
+      expect(h.frames.size).toBe(1);
+      for (const timer of oldTimers) timer.fn();
+      h.flush();
+      expect(h.completions).toEqual([]);
+      expect(h.frames.size).toBe(1);
+      tickFrame(496);
+      expect([shellCanvas.width, shellCanvas.height]).toEqual([Math.round(340 * dpr), Math.round(56 * dpr)]);
+      expect(h.canvas2d.drawSources.get(orbCanvas)!.length).toBe(orbDrawsBefore);
+      tickFrame(656);
+      expect(h.frames.size).toBe(1);
+
+      // Entering resting releases the shell canvas to 0x0 and starts the idle gather -> drop sequence on the orb.
+      h.update({ shell: { phase: 'resting', generation: 2 } });
+      expect([shellCanvas.width, shellCanvas.height]).toEqual([0, 0]);
+      expect(h.frames.size).toBe(1);
+      // Mid-gather: still animating on the orb canvas (not yet settled at the rest strip).
+      tickFrame(656 + ORB_GATHER_MS);
+      expect(h.frames.size).toBe(1);
+      const expectedRestArc = (() => {
+        const profile = buildProfile(dpr);
+        const light = new Float32Array(ORB_BINS * 3);
+        addRestArc(light, ORB_BINS, 1);
+        const rgba = new Uint8ClampedArray(ORB_BINS * profile.length * 4);
+        fillLightTexture(light, profile, ORB_BINS, profile.length, rgba);
+        return rgba;
+      })();
+      expect(h.canvas2d.lastTexture()).toEqual(expectedRestArc);
+      // After gather + drop: exact rest strip painted and frame loop stops.
+      tickFrame(656 + ORB_GATHER_MS + ORB_RISE_MS + 16);
+      expect(h.frames.size).toBe(0);
+      const expectedRest = (() => {
+        const profile = buildProfile(dpr);
+        const light = new Float32Array(ORB_BINS * 3);
+        fillRestLight(light, ORB_BINS);
+        const rgba = new Uint8ClampedArray(ORB_BINS * profile.length * 4);
+        fillLightTexture(light, profile, ORB_BINS, profile.length, rgba);
+        return rgba;
+      })();
+      expect(h.canvas2d.lastTexture()).toEqual(expectedRest);
+
+      // Hiding mid-returning still completes the morph via trackShell microtask and stops frames.
+      h.update({
+        shell: { phase: 'returning', generation: 3 },
+        statusTone: 'active',
+        haloPose: 'halo',
+        ringColors: Array(6).fill('#bdeeff'),
+        animationSpeed: 3
+      });
+      h.update({ documentVisible: false });
+      await Promise.resolve();
+      h.flush();
+      expect(h.frames.size).toBe(0);
+      expect(h.completions).toEqual([3]);
+    } finally {
+      h.window.Element.prototype.setAttribute = origSetAttr;
+    }
+
+    expect(frameDomWrites).toBe(0);
+    expect(nonBackingDomWrites).toBe(0);
+    expect(orbCanvas.getAttribute('style')).toBeNull();
+    expect(shellCanvas.getAttribute('style')).toBeNull();
+    expect(orbHalo.getAttribute('style')).toBeNull();
+
+    await h.unmount();
+    expect(h.timers.size).toBe(0);
     expect(h.canvas2d.created.every((c) => c.width === 0 && c.height === 0)).toBe(true);
   } finally { await h.cleanup(); }
 });
@@ -369,7 +522,8 @@ test('warning layers share geometry and mount only during warnings', async () =>
     h.frame(0); h.frame(16);
     const base = h.target.querySelector<HTMLCanvasElement>('.orb-halo canvas.warning-base')!;
     const bright = h.target.querySelector<HTMLCanvasElement>('.orb-halo .warning-light canvas.echo-threaded-ring')!;
-    expect(base).not.toBeNull(); expect(bright).not.toBeNull();
+    const brightShell = h.target.querySelector<HTMLCanvasElement>('.orb-halo .warning-light canvas.shell-light')!;
+    expect(base).not.toBeNull(); expect(bright).not.toBeNull(); expect(brightShell).not.toBeNull();
     expect(base.width).toBeGreaterThan(0);
     expect(base.width).toBe(bright.width);
     expect(base.height).toBe(bright.height);

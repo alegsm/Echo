@@ -1,5 +1,4 @@
 import { expect, test } from 'bun:test';
-import { readFileSync } from 'node:fs';
 import { Window, type Element, type HTMLCanvasElement } from 'happy-dom';
 import { clientHarness } from './helpers/mount-svelte';
 import { compileRenderer, sourcePath } from './helpers/render-svelte';
@@ -15,8 +14,7 @@ import {
   fillLightTexture,
   pair
 } from '../src/lib/ui/overlay/border-light';
-
-const overlayShellCss = readFileSync(new URL('../src/lib/ui/overlay/overlay-shell.css', import.meta.url), 'utf8');
+import { TONE_COLOR } from '../src/lib/ui/overlay/state-tone';
 
 const perimeter = outline.roundedRectPerimeter(330, 46, 23);
 const tailLength = 80 + perimeter * 400 / 2400;
@@ -49,18 +47,18 @@ type RecordedContext = {
   globalCompositeOperation: string;
 };
 
-function expectedPillTexture(color: string, clockMs: number | null, dpr = 1): Uint8ClampedArray {
+function expectedPillTexture(color: string, clockSeconds: number | null, dpr = 1): Uint8ClampedArray {
   const profile = buildProfile(dpr);
   const light = new Float32Array(PILL_BINS * 3);
   const tonePair = pair(color, [
     [0, 0, 0],
     [0, 0, 0]
   ]);
-  if (clockMs === null) {
+  if (clockSeconds === null) {
     addHighlights(light, PILL_BINS, STILL_PHASE, tonePair, 'pill');
   } else {
     const phase = { white: 0, color: 0, gap: 0, stretch: 1 };
-    evalCyclePhase(clockMs / 1000, phase);
+    evalCyclePhase(clockSeconds, phase);
     addHighlights(light, PILL_BINS, phase, tonePair, 'pill');
   }
   const rgba = new Uint8ClampedArray(PILL_BINS * profile.length * 4);
@@ -69,10 +67,7 @@ function expectedPillTexture(color: string, clockMs: number | null, dpr = 1): Ui
 }
 
 // Substitute only the unavailable Canvas 2D context in happy-dom (code-health Tests 8).
-function installCanvas2D(
-  win: Window,
-  isValidColor: (value: string) => boolean = (value) => value.length > 0 && value !== 'none'
-) {
+function installCanvas2D(win: Window) {
   const contexts = new Map<HTMLCanvasElement, RecordedContext>();
   const createdCanvases: HTMLCanvasElement[] = [];
   const resizeCounts = new Map<HTMLCanvasElement, number>();
@@ -122,7 +117,7 @@ function installCanvas2D(
           return currentFillStyle;
         },
         set fillStyle(value: string) {
-          if (typeof value === 'string' && isValidColor(value)) {
+          if (typeof value === 'string' && value.length > 0 && value !== 'none') {
             currentFillStyle = value;
           }
         },
@@ -182,12 +177,12 @@ function installCanvas2D(
     restore() {
       proto.getContext = originalGetContext;
     },
-    mainContext(target: Element): RecordedContext {
-      const canvas = target.querySelector<HTMLCanvasElement>('[data-outline-particles]')!;
+    shellContext(target: Element): RecordedContext {
+      const canvas = target.querySelector<HTMLCanvasElement>('.shell-light')!;
       return contexts.get(canvas)!;
     },
     textureContext(target: Element): RecordedContext {
-      const firstDraw = this.mainContext(target).draws[0];
+      const firstDraw = this.shellContext(target).draws[0];
       return contexts.get(firstDraw.source)!;
     }
   };
@@ -234,53 +229,57 @@ test('nested light layers composite to the linear tail within a 0.06 step', () =
   }
 });
 
-// Keep: explicit eligibility, reduced-motion still pose, zero per-frame DOM writes and detach cleanup.
-test('one frame loop follows explicit eligibility and motion, writes no DOM per frame and releases on detach', async () => {
+// Keep: landed-pill eligibility, reduced-motion still pose, zero per-frame DOM writes and detach cleanup on merged painter.
+test('merged painter landed-pill loop follows explicit eligibility and motion, writes no DOM per frame and releases on detach', async () => {
   const mounted = await clientHarness(`<script>
-    import Outline from '${sourcePath('src/lib/ui/overlay/OutlineParticles.svelte')}';
+    import OrbLight from '${sourcePath('src/lib/ui/overlay/OrbLight.svelte')}';
     let visible = $state(true), eligible = $state(false), reducedMotion = $state(false);
+    let tone = $state('active'), colors = $state(Array(6).fill('${TONE_COLOR.active}'));
     export function show(value) { visible = value; }
     export function allow(value) { eligible = value; }
     export function reduce(value) { reducedMotion = value; }
-  </script>{#if visible}<Outline {eligible} {reducedMotion} />{/if}`);
+    export function setTone(nextTone, hex) { tone = nextTone; colors = Array(6).fill(hex); }
+  </script>{#if visible}<span class="orb-halo"><OrbLight class="echo-threaded-ring" {eligible} {reducedMotion} {tone} pose="halo" {colors} animationSpeed={3} transitionMs={300} shell={{ phase: 'landed', generation: 1 }} /></span>{/if}`);
   const canvas2d = installCanvas2D(mounted.window);
   try {
     Object.defineProperty(mounted.window, 'devicePixelRatio', { configurable: true, writable: true, value: 1 });
-    const component = mounted.mount() as { show(value: boolean): void; allow(value: boolean): void; reduce(value: boolean): void };
-    const canvas = () => mounted.target.querySelector<HTMLCanvasElement>('[data-outline-particles]')!;
+    const component = mounted.mount() as {
+      show(value: boolean): void;
+      allow(value: boolean): void;
+      reduce(value: boolean): void;
+      setTone(tone: string, hex: string): void;
+    };
+    const canvas = () => mounted.target.querySelector<HTMLCanvasElement>('.shell-light')!;
     expect(canvas().tagName).toBe('CANVAS');
     expect(canvas().getAttribute('aria-hidden')).toBe('true');
-    expect(canvas().classList.contains('border-light')).toBe(true);
-    expect(canvas().style.getPropertyValue('--sweep-head')).toBe('');
     expect(mounted.frames.size).toBe(0);
-    expect(canvas2d.mainContext(mounted.target).totalDraws).toBe(0);
 
-    mounted.elapse(600);
+    // Enabling eligibility starts one loop on the orb's integrated clock (starting at 0 s).
     component.allow(true);
     mounted.flush();
-    expect(canvas2d.textureContext(mounted.target).lastTexture).toEqual(expectedPillTexture('#bdeeff', 600, 1));
     expect(mounted.frames.size).toBe(1);
+    expect(canvas2d.textureContext(mounted.target).lastTexture).toEqual(expectedPillTexture(TONE_COLOR.active, 0, 1));
 
-    // Zero setAttribute or style writes inside .outline-particles across 30 animated frames.
-    const outlineRoot = mounted.target.querySelector('.outline-particles')!;
-    // An inline style write also arrives here: the DOM under test stores it with setAttribute('style').
-    let outlineDomWrites = 0;
+    // Zero setAttribute or style writes inside .orb-halo across 30 animated landed-pill frames.
+    const haloRoot = mounted.target.querySelector('.orb-halo')!;
+    let domWrites = 0;
     const origSetAttr = mounted.window.Element.prototype.setAttribute;
     mounted.window.Element.prototype.setAttribute = function (this: Element, name: string, value: string) {
-      if (outlineRoot.contains(this)) outlineDomWrites++;
+      if (haloRoot.contains(this)) domWrites++;
       return origSetAttr.call(this, name, value);
     };
     try {
-      for (let i = 1; i <= 30; i++) mounted.frame(600 + i * 16);
+      for (let i = 0; i < 30; i++) mounted.frame(i * 16);
     } finally {
       mounted.window.Element.prototype.setAttribute = origSetAttr;
     }
-    expect(outlineDomWrites).toBe(0);
+    expect(domWrites).toBe(0);
     expect(canvas().getAttribute('style')).toBeNull();
-    expect(outlineRoot.getAttribute('style')).toBeNull();
+    expect(haloRoot.getAttribute('style')).toBeNull();
 
-    mounted.frame(3600);
-    expect(canvas2d.textureContext(mounted.target).lastTexture).toEqual(expectedPillTexture('#bdeeff', 3600, 1));
+    // Integrated clock after 29 steps of 16 ms = 0.464 s.
+    expect(canvas2d.textureContext(mounted.target).lastTexture).toEqual(expectedPillTexture(TONE_COLOR.active, (29 * 16) / 1000, 1));
+
     const stale = [...mounted.frames.values()][0];
     component.allow(false);
     mounted.flush();
@@ -291,39 +290,33 @@ test('one frame loop follows explicit eligibility and motion, writes no DOM per 
     expect(mounted.frames.size).toBe(1);
     stale(4000);
     expect(mounted.frames.size).toBe(1);
-    expect(canvas2d.textureContext(mounted.target).lastTexture).toEqual(expectedPillTexture('#bdeeff', 3900, 1));
+    expect(canvas2d.textureContext(mounted.target).lastTexture).toEqual(expectedPillTexture(TONE_COLOR.active, (29 * 16) / 1000, 1));
 
     // Reduced motion stops the loop and paints one deterministic still rest pose (3 straight segments, 0 frames).
     component.reduce(true);
     mounted.flush();
     expect(mounted.frames.size).toBe(0);
-    expect(canvas2d.textureContext(mounted.target).lastTexture).toEqual(expectedPillTexture('#bdeeff', null, 1));
-    const drawsAfterReduce = canvas2d.mainContext(mounted.target).totalDraws;
-    expect(canvas2d.mainContext(mounted.target).draws).toHaveLength(3);
+    expect(canvas2d.textureContext(mounted.target).lastTexture).toEqual(expectedPillTexture(TONE_COLOR.active, null, 1));
+    const drawsAfterReduce = canvas2d.shellContext(mounted.target).totalDraws;
+    expect(canvas2d.shellContext(mounted.target).draws).toHaveLength(3);
     mounted.frame(4100);
-    expect(canvas2d.mainContext(mounted.target).totalDraws).toBe(drawsAfterReduce);
+    expect(canvas2d.shellContext(mounted.target).totalDraws).toBe(drawsAfterReduce);
 
-    // Resuming normal motion continues on the page clock.
-    mounted.elapse(4200);
-    component.reduce(false);
+    // Tone change under reduced motion repaints the still rest pose in the new colour with zero frames.
+    component.setTone('success', TONE_COLOR.success);
     mounted.flush();
-    expect(mounted.frames.size).toBe(1);
-    expect(canvas2d.textureContext(mounted.target).lastTexture).toEqual(expectedPillTexture('#bdeeff', 4200, 1));
+    expect(mounted.frames.size).toBe(0);
+    expect(canvas2d.textureContext(mounted.target).lastTexture).toEqual(expectedPillTexture(TONE_COLOR.success, null, 1));
 
+    // Detaching zeroes every canvas backing store and stops frames.
     const firstCanvases = [...canvas2d.createdCanvases];
     component.show(false);
     mounted.flush();
     expect(mounted.frames.size).toBe(0);
     expect(firstCanvases.every((c) => c.width === 0 && c.height === 0)).toBe(true);
-    mounted.elapse(4500);
-    component.show(true);
-    mounted.flush();
-    expect(canvas2d.textureContext(mounted.target).lastTexture).toEqual(expectedPillTexture('#bdeeff', 4500, 1));
-    expect(mounted.frames.size).toBe(1);
     await mounted.unmount();
     expect(mounted.frames.size).toBe(0);
     expect(mounted.listeners.size).toBe(0);
-    expect(canvas2d.createdCanvases.every((c) => c.width === 0 && c.height === 0)).toBe(true);
     stale(4800);
     expect(mounted.frames.size).toBe(0);
   } finally {
@@ -332,36 +325,8 @@ test('one frame loop follows explicit eligibility and motion, writes no DOM per 
   }
 });
 
-function installResizeObserver(mounted: Awaited<ReturnType<typeof clientHarness>>) {
-  const active = new Map<{ callback: () => void }, Set<Element>>();
-  mounted.install(
-    'ResizeObserver',
-    class {
-      private entry: { callback: () => void };
-      constructor(callback: () => void) {
-        this.entry = { callback };
-        active.set(this.entry, new Set());
-      }
-      observe(target: Element) {
-        active.get(this.entry)?.add(target);
-      }
-      disconnect() {
-        active.delete(this.entry);
-      }
-    }
-  );
-  return {
-    get count() {
-      return active.size;
-    },
-    notify(target: Element) {
-      for (const [{ callback }, targets] of [...active]) if (targets.has(target)) callback();
-    }
-  };
-}
-
-// Keep: no permanent static outline or SVG filter; warning mounts its own dim-red base; backing/texture match DPR 1 and 2.
-test('pill outline drops static SVG filter, keeps warning base, and maps 256-bin texture at DPR 1 and 2', async () => {
+// Keep: OutlineParticles keeps only the warning-base SVG; merged painter maps 256-bin landed texture at DPR 1 and 2.
+test('OutlineParticles mounts only warning base SVG, and merged painter maps 256-bin texture at DPR 1 and 2', async () => {
   const render = await compileRenderer(`<script>import Outline from '${sourcePath('src/lib/ui/overlay/OutlineParticles.svelte')}';</script><Outline /><Outline warning />`);
   const window = new Window();
   try {
@@ -369,276 +334,65 @@ test('pill outline drops static SVG filter, keeps warning base, and maps 256-bin
     const outlines = [...window.document.querySelectorAll('.outline-particles')];
     expect(outlines).toHaveLength(2);
     expect(outlines[0].querySelector('.outline-warning-base')).toBeNull();
-    expect(outlines[0].querySelector('.outline-layers')?.classList.contains('warning-light')).toBe(false);
     expect(outlines[1].querySelector('.outline-warning-base .outline-line')).not.toBeNull();
-    expect(outlines[1].querySelector('.outline-layers')?.classList.contains('warning-light')).toBe(true);
     for (const root of outlines) {
-      const canvas = root.querySelector('[data-outline-particles]')!;
-      expect(canvas.tagName).toBe('CANVAS');
-      expect(canvas.getAttribute('aria-hidden')).toBe('true');
-      expect(canvas.classList.contains('border-light')).toBe(true);
-      expect(canvas.classList.contains('outline-light')).toBe(false);
+      expect(root.querySelector('canvas')).toBeNull();
+      expect(root.querySelector('[data-outline-particles]')).toBeNull();
+      expect(root.querySelector('.outline-layers')).toBeNull();
       expect(root.querySelector('.outline-static')).toBeNull();
       expect(root.querySelectorAll('filter')).toHaveLength(0);
       expect(root.querySelectorAll('feDropShadow')).toHaveLength(0);
-      expect(root.querySelector('.outline-core')).toBeNull();
-      expect(root.querySelector('.outline-head')).toBeNull();
     }
   } finally {
     await window.happyDOM.close();
   }
 
   const mounted = await clientHarness(`<script>
-    import Outline from '${sourcePath('src/lib/ui/overlay/OutlineParticles.svelte')}';
-  </script><main data-tone="active"><Outline eligible /></main>`);
-  mounted.window.document.head.innerHTML = `<style>${overlayShellCss}</style>`;
+    import OrbLight from '${sourcePath('src/lib/ui/overlay/OrbLight.svelte')}';
+    let shell = $state({ phase: 'landed', generation: 1 });
+    export function setShell(next) { shell = next; }
+  </script><OrbLight class="echo-threaded-ring" eligible tone="active" pose="halo" colors={Array(6).fill('${TONE_COLOR.active}')} animationSpeed={3} transitionMs={300} {shell} />`);
   const canvas2d = installCanvas2D(mounted.window);
-  const resizeObserver = installResizeObserver(mounted);
   try {
     Object.defineProperty(mounted.window, 'devicePixelRatio', { configurable: true, writable: true, value: 1 });
-    mounted.mount();
-    const layersHost = mounted.target.querySelector('.outline-layers')!;
-    let hostWidth = 332;
-    let hostHeight = 48;
-    Object.defineProperty(layersHost, 'clientWidth', { configurable: true, get: () => hostWidth });
-    Object.defineProperty(layersHost, 'clientHeight', { configurable: true, get: () => hostHeight });
-    resizeObserver.notify(layersHost);
-    const main = canvas2d.mainContext(mounted.target);
+    const comp = mounted.mount() as { setShell(next: { phase: string; generation: number }): void };
+    const shell = canvas2d.shellContext(mounted.target);
     const tex = canvas2d.textureContext(mounted.target);
-    const mainCanvas = main.canvas;
+    const shellCanvas = shell.canvas;
 
-    // Default 332x48 host with 4 px bleed: 340x56 backing and 256x11 texture at DPR 1.
-    expect([mainCanvas.width, mainCanvas.height]).toEqual([340, 56]);
+    // Landed 332x48 pill with 4 px bleed: 340x56 backing and 256x11 texture at DPR 1.
+    expect([shellCanvas.width, shellCanvas.height]).toEqual([340, 56]);
     expect(tex.lastTextureSize).toEqual({ width: PILL_BINS, height: 11 });
 
-    // Travel frame at t = 600 ms exercises both straight stretches and rotated end slices, skipping dark bins.
+    // Travel frame at t = 600 ms exercises both straight stretches (51 | 26 | 102 | 26 | 51) and rotated end slices.
+    mounted.frame(0);
     mounted.frame(600);
-    expect(main.draws.length).toBeGreaterThan(3);
-    expect(main.draws.length).toBeLessThanOrEqual(55);
-    expect(main.draws.every((d) => d.source === tex.canvas && d.compositeOp === 'source-over' && d.alpha === 1)).toBe(true);
-    expect(main.draws.some((d) => d.sw === PILL_HALF_STRAIGHT_BINS && d.dw === 142 && d.dh === 5)).toBe(true);
-    expect(main.draws.some((d) => d.sw === PILL_BOTTOM_STRAIGHT_BINS && d.dw === 284 && d.dh === 5)).toBe(true);
-    expect(main.draws.some((d) => d.sw === 1 && d.dh === 5)).toBe(true);
+    expect(shell.draws.length).toBeGreaterThan(3);
+    expect(shell.draws.length).toBeLessThanOrEqual(55);
+    expect(shell.draws.every((d) => d.source === tex.canvas && d.compositeOp === 'source-over' && d.alpha === 1)).toBe(true);
+    expect(shell.draws.some((d) => d.sw === PILL_HALF_STRAIGHT_BINS && d.dw === 142 && d.dh === 5)).toBe(true);
+    expect(shell.draws.some((d) => d.sw === PILL_BOTTOM_STRAIGHT_BINS && d.dw === 284 && d.dh === 5)).toBe(true);
+    expect(shell.draws.some((d) => d.sw === 1 && d.dh === 5)).toBe(true);
 
     // Steady frames do not resize backing stores; DPR 2 resizes once to 680x112 and texture 256x21.
-    const resizesAtDpr1 = canvas2d.resizeCounts.get(mainCanvas)!;
+    const resizesAtDpr1 = canvas2d.resizeCounts.get(shellCanvas)!;
     mounted.frame(616);
     mounted.frame(632);
-    expect(canvas2d.resizeCounts.get(mainCanvas)).toBe(resizesAtDpr1);
+    expect(canvas2d.resizeCounts.get(shellCanvas)).toBe(resizesAtDpr1);
     (mounted.window as unknown as { devicePixelRatio: number }).devicePixelRatio = 2;
     mounted.frame(648);
-    expect([mainCanvas.width, mainCanvas.height]).toEqual([680, 112]);
+    expect([shellCanvas.width, shellCanvas.height]).toEqual([680, 112]);
     expect(tex.lastTextureSize).toEqual({ width: PILL_BINS, height: 21 });
-    const resizesAtDpr2 = canvas2d.resizeCounts.get(mainCanvas)!;
+    const resizesAtDpr2 = canvas2d.resizeCounts.get(shellCanvas)!;
     expect(resizesAtDpr2).toBe(resizesAtDpr1 + 1);
     mounted.frame(664);
-    expect(canvas2d.resizeCounts.get(mainCanvas)).toBe(resizesAtDpr2);
+    expect(canvas2d.resizeCounts.get(shellCanvas)).toBe(resizesAtDpr2);
 
-    // Non-uniform morph dimensions scale straight transforms and keep 4*dpr bleed offset.
-    hostWidth = 300;
-    hostHeight = 40;
-    resizeObserver.notify(layersHost);
-    expect([mainCanvas.width, mainCanvas.height]).toEqual([616, 96]);
-    const topStraight = main.draws.find((d) => d.sw === PILL_HALF_STRAIGHT_BINS)!;
-    expect(topStraight.transform[0]).toBeCloseTo(2 * (300 / 332));
-    expect(topStraight.transform[3]).toBeCloseTo(2 * (40 / 48));
-    expect(topStraight.transform.slice(4)).toEqual([8, 8]);
-
-    await mounted.unmount();
-  } finally {
-    canvas2d.restore();
-    await mounted.cleanup();
-  }
-});
-
-test('ResizeObserver resizes backing stores and repaints before the next animation frame', async () => {
-  const mounted = await clientHarness(`<script>
-    import Outline from '${sourcePath('src/lib/ui/overlay/OutlineParticles.svelte')}';
-  </script><main data-tone="active"><Outline eligible /></main>`);
-  mounted.window.document.head.innerHTML = `<style>${overlayShellCss}</style>`;
-  const canvas2d = installCanvas2D(mounted.window);
-  const resizeObserver = installResizeObserver(mounted);
-  try {
-    Object.defineProperty(mounted.window, 'devicePixelRatio', { configurable: true, writable: true, value: 1 });
-    mounted.mount();
-    expect(resizeObserver.count).toBe(1);
-    const layersHost = mounted.target.querySelector('.outline-layers')!;
-    let width = 300;
-    let height = 40;
-    Object.defineProperty(layersHost, 'clientWidth', { configurable: true, get: () => width });
-    Object.defineProperty(layersHost, 'clientHeight', { configurable: true, get: () => height });
-    resizeObserver.notify(layersHost);
-    mounted.frame(100);
-
-    const main = canvas2d.mainContext(mounted.target);
-    const tex = canvas2d.textureContext(mounted.target);
-    const mainCanvas = main.canvas;
-    expect([mainCanvas.width, mainCanvas.height]).toEqual([308, 48]);
-    const putsBefore = tex.putCount;
-    const resizesBefore = canvas2d.resizeCounts.get(mainCanvas)!;
-    const texResizesBefore = canvas2d.resizeCounts.get(tex.canvas)!;
-    expect(mounted.frames.size).toBe(1);
-
-    // Changing host size resizes main canvas and repaints inside the ResizeObserver callback without resizing texture.
-    width = 260;
-    height = 44;
-    mounted.elapse(116);
-    resizeObserver.notify(layersHost);
-    expect([mainCanvas.width, mainCanvas.height]).toEqual([268, 52]);
-    expect(canvas2d.resizeCounts.get(mainCanvas)).toBe(resizesBefore + 1);
-    expect(canvas2d.resizeCounts.get(tex.canvas)).toBe(texResizesBefore);
-    expect(tex.putCount).toBe(putsBefore + 1);
-    const topAfterResize = main.draws.find((d) => d.sw === PILL_HALF_STRAIGHT_BINS)!;
-    expect(topAfterResize.transform[0]).toBeCloseTo(260 / 332);
-    expect(topAfterResize.transform[3]).toBeCloseTo(44 / 48);
-    expect(topAfterResize.transform.slice(4)).toEqual([4, 4]);
-    expect(tex.lastTexture).toEqual(expectedPillTexture('#bdeeff', 116, 1));
-    expect(mounted.frames.size).toBe(1);
-
-    // Duplicate ResizeObserver notification with the same size neither reallocates nor repaints.
-    const putsAt260 = tex.putCount;
-    const resizesAt260 = canvas2d.resizeCounts.get(mainCanvas)!;
-    resizeObserver.notify(layersHost);
-    expect(canvas2d.resizeCounts.get(mainCanvas)).toBe(resizesAt260);
-    expect(tex.putCount).toBe(putsAt260);
-
-    // Changing host size and DPR while keeping pixel dimensions identical repaints without reallocating main canvas.
-    (mounted.window as unknown as { devicePixelRatio: number }).devicePixelRatio = 2;
-    width = 126;
-    height = 18;
-    resizeObserver.notify(layersHost);
-    expect([mainCanvas.width, mainCanvas.height]).toEqual([268, 52]);
-    expect(canvas2d.resizeCounts.get(mainCanvas)).toBe(resizesAt260);
-    expect(tex.lastTextureSize).toEqual({ width: PILL_BINS, height: 21 });
-    expect(tex.putCount).toBe(putsAt260 + 1);
-    const topAtDpr2 = main.draws.find((d) => d.sw === PILL_HALF_STRAIGHT_BINS)!;
-    expect(topAtDpr2.transform[0]).toBeCloseTo(2 * (126 / 332));
-    expect(topAtDpr2.transform[3]).toBeCloseTo(2 * (18 / 48));
-    expect(topAtDpr2.transform.slice(4)).toEqual([8, 8]);
-
-    await mounted.unmount();
-    expect(resizeObserver.count).toBe(0);
-  } finally {
-    canvas2d.restore();
-    await mounted.cleanup();
-  }
-});
-
-test('tone changes read computed canvas stroke once, encode the tone pair in texture bytes, ignore unrelated mutations and keep last accepted colour', async () => {
-  const mounted = await clientHarness(`<script>
-    import Outline from '${sourcePath('src/lib/ui/overlay/OutlineParticles.svelte')}';
-    let eligible = $state(true), reducedMotion = $state(false), warning = $state(false);
-    let tone = $state('active');
-    export function setTone(nextTone, nextWarning = false) {
-      tone = nextTone; warning = nextWarning;
-    }
-    export function allow(value) { eligible = value; }
-    export function reduce(value) { reducedMotion = value; }
-  </script><main data-tone={tone}><Outline {eligible} {reducedMotion} {warning} /></main>`);
-  mounted.window.document.head.innerHTML = `<style>${overlayShellCss}</style>`;
-  const canvas2d = installCanvas2D(
-    mounted.window,
-    (value) => value.length > 0 && value !== 'none' && value !== 'not-a-color'
-  );
-  let styleReads = 0;
-  let overrideStroke: string | null = null;
-  const styleTargets: Element[] = [];
-  const originalGetComputedStyle = mounted.window.getComputedStyle.bind(mounted.window);
-  const trackedGetComputedStyle = ((el: Element) => {
-    styleReads++;
-    styleTargets.push(el);
-    if (overrideStroke !== null) {
-      const stroke = overrideStroke;
-      return {
-        stroke,
-        getPropertyValue: (name: string) => (name === 'stroke' ? stroke : '')
-      } as unknown as ReturnType<typeof originalGetComputedStyle>;
-    }
-    return originalGetComputedStyle(el);
-  }) as typeof mounted.window.getComputedStyle;
-  mounted.window.getComputedStyle = trackedGetComputedStyle;
-  mounted.install('getComputedStyle', trackedGetComputedStyle);
-  try {
-    Object.defineProperty(mounted.window, 'devicePixelRatio', { configurable: true, writable: true, value: 1 });
-    const component = mounted.mount() as {
-      setTone(tone: string, warning?: boolean): void;
-      allow(value: boolean): void;
-      reduce(value: boolean): void;
-    };
-    const canvas = mounted.target.querySelector<HTMLCanvasElement>('[data-outline-particles]')!;
-    const main = mounted.target.querySelector('main')!;
-    const tex = () => canvas2d.textureContext(mounted.target);
-
-    expect(tex().lastTexture).toEqual(expectedPillTexture('#bdeeff', 0, 1));
-    expect(styleReads).toBe(1);
-    mounted.frame(16);
-    mounted.frame(32);
-    mounted.frame(48);
-    expect(styleReads).toBe(1);
-
-    // Unrelated style and class writes on the tone host do not trigger computed style reads.
-    main.classList.add('has-preview');
-    main.setAttribute('style', '--unrelated: 1');
-    await Promise.resolve();
-    expect(styleReads).toBe(1);
-
-    // Transition active -> handsFree at t=100 keeps position and applies the new pair on the next frame with one style read.
-    mounted.elapse(100);
-    component.setTone('handsFree', false);
+    // Returning to resting releases the shell canvas backing store.
+    comp.setShell({ phase: 'resting', generation: 2 });
     mounted.flush();
-    await Promise.resolve();
-    expect(styleReads).toBe(2);
-    mounted.frame(100);
-    expect(tex().lastTexture).toEqual(expectedPillTexture('#ffd18a', 100, 1));
-    mounted.frame(180);
-    mounted.frame(260);
-    expect(tex().lastTexture).toEqual(expectedPillTexture('#ffd18a', 260, 1));
-    expect(styleReads).toBe(2);
+    expect([shellCanvas.width, shellCanvas.height]).toEqual([0, 0]);
 
-    // Transition to warning applies raw --outline-core (#ff5b64, no white mix) with one style read.
-    mounted.elapse(300);
-    component.setTone('warning', true);
-    mounted.flush();
-    await Promise.resolve();
-    expect(styleReads).toBe(3);
-    mounted.frame(300);
-    expect(tex().lastTexture).toEqual(expectedPillTexture('#ff5b64', 300, 1));
-
-    // Tone change while suppressed paints the new colour immediately on resume with one style read.
-    component.allow(false);
-    mounted.flush();
-    component.setTone('copied', false);
-    mounted.flush();
-    await Promise.resolve();
-    expect(styleReads).toBe(4);
-    mounted.elapse(360);
-    component.allow(true);
-    mounted.flush();
-    expect(tex().lastTexture).toEqual(expectedPillTexture('#b26bff', 360, 1));
-    expect(styleReads).toBe(4);
-
-    // A stroke string rejected by the Canvas 2D context keeps the last accepted colour.
-    overrideStroke = 'not-a-color';
-    component.setTone('error', false);
-    mounted.flush();
-    await Promise.resolve();
-    expect(styleReads).toBe(5);
-    mounted.frame(400);
-    expect(tex().lastTexture).toEqual(expectedPillTexture('#b26bff', 400, 1));
-
-    // Tone change under reduced motion repaints the still rest pose in the new colour with zero frames.
-    overrideStroke = null;
-    component.reduce(true);
-    mounted.flush();
-    expect(mounted.frames.size).toBe(0);
-    component.setTone('success', false);
-    mounted.flush();
-    await Promise.resolve();
-    expect(styleReads).toBe(6);
-    expect(tex().lastTexture).toEqual(expectedPillTexture('#47f08a', null, 1));
-    expect(mounted.frames.size).toBe(0);
-
-    expect(styleTargets.every((el) => el === canvas)).toBe(true);
     await mounted.unmount();
   } finally {
     canvas2d.restore();

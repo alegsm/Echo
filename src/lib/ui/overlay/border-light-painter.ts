@@ -8,21 +8,20 @@ import {
   ORB_RISE_MS,
   ORB_SPLIT_MS,
   PILL_BINS,
-  PILL_BLEED_PX,
   PILL_BOTTOM_STRAIGHT_BINS,
   PILL_END_BINS,
   PILL_HALF_STRAIGHT_BINS,
-  PILL_RADIUS_PX,
-  PILL_RECT_HEIGHT_PX,
-  PILL_RECT_WIDTH_PX,
-  PILL_RECT_X_PX,
-  PILL_RECT_Y_PX,
+  PILL_STRAIGHT_PX,
   PILL_VIEW_HEIGHT_PX,
   PILL_VIEW_WIDTH_PX,
   PROFILE_HALF_SPAN_PX,
   PROFILE_SPAN_PX,
   REST_LINE_COLOR,
   REST_LINE_WIDTH_PX,
+  SHELL_CENTER_X_PX,
+  SHELL_CENTER_Y_PX,
+  SHELL_HEIGHT_PX,
+  SHELL_WIDTH_PX,
   STILL_PHASE,
   WARNING_BASE_COLOR,
   addHighlights,
@@ -35,20 +34,23 @@ import {
   fillRestLight,
   gatherPhase,
   pair,
-  parseRgb,
   profileRows,
   spinLaps,
   type LightPhase,
-  type Rgb,
+  type LightShape,
   type TonePair
 } from './border-light';
-import { ease } from './shell-motion';
+import type { ShellPhase } from './overlay-shell-phase';
+import { IDLE_ORB_DIAMETER_PX, createShellSizeModel, ease, type ShellSize } from './shell-motion';
 import { restartsOrbCycle, type StatusTone, type TonePose } from './state-tone';
 
 const TAU = Math.PI * 2;
+/** The pill's light keeps one tempo in every tone, idle included, as it did on its own page clock. */
+const PILL_TONE_SPEED = 3;
 const BIN_ANGLE_STEP = TAU / ORB_BINS;
+const ORB_HALF_TAN = Math.tan(BIN_ANGLE_STEP / 2);
 // Tangent chord at radius + 1 px (0.1 px wider than at r = 21) closes rotated slice joins without double-brightening glow.
-const ORB_SLICE_W = 2 * (ORB_RADIUS_PX + 1) * Math.tan(BIN_ANGLE_STEP / 2);
+const ORB_SLICE_W = 2 * (ORB_RADIUS_PX + 1) * ORB_HALF_TAN;
 const ORB_SLICE_HALF_W = ORB_SLICE_W / 2;
 const ORB_BIN_PHI = new Float64Array(ORB_BINS);
 const ORB_BIN_COS = new Float64Array(ORB_BINS);
@@ -62,25 +64,9 @@ for (let i = 0; i < ORB_BINS; i++) {
 
 type RestRimStage = 'idle' | 'rise' | 'split' | 'live' | 'gather' | 'drop';
 
-const PILL_DEFAULT_COLOR = '#bdeeff';
-const PILL_RIGHT_END_START = PILL_HALF_STRAIGHT_BINS;
-const PILL_BOTTOM_START = PILL_RIGHT_END_START + PILL_END_BINS;
-const PILL_LEFT_END_START = PILL_BOTTOM_START + PILL_BOTTOM_STRAIGHT_BINS;
-const PILL_TOP_LEFT_START = PILL_LEFT_END_START + PILL_END_BINS;
-
-const PILL_LEFT_CENTER_X = PILL_RECT_X_PX + PILL_RADIUS_PX;
-const PILL_RIGHT_CENTER_X = PILL_RECT_X_PX + PILL_RECT_WIDTH_PX - PILL_RADIUS_PX;
-const PILL_MID_X = PILL_RECT_X_PX + PILL_RECT_WIDTH_PX / 2;
-const PILL_TOP_Y = PILL_RECT_Y_PX;
-const PILL_BOTTOM_Y = PILL_RECT_Y_PX + PILL_RECT_HEIGHT_PX;
-const PILL_MID_Y = PILL_RECT_Y_PX + PILL_RADIUS_PX;
-const PILL_STRAIGHT_PX = PILL_RECT_WIDTH_PX - PILL_RADIUS_PX * 2;
-const PILL_HALF_STRAIGHT_PX = PILL_STRAIGHT_PX / 2;
-
 const PILL_END_ANGLE_STEP = Math.PI / PILL_END_BINS;
 // Match the orb's tangent chord at radius + 1 px to close rotated slice joins on the semicircular ends.
-const PILL_SLICE_W = 2 * (PILL_RADIUS_PX + 1) * Math.tan(PILL_END_ANGLE_STEP / 2);
-const PILL_SLICE_HALF_W = PILL_SLICE_W / 2;
+const PILL_END_HALF_TAN = Math.tan(PILL_END_ANGLE_STEP / 2);
 const PILL_END_COS = new Float64Array(PILL_END_BINS);
 const PILL_END_SIN = new Float64Array(PILL_END_BINS);
 for (let k = 0; k < PILL_END_BINS; k++) {
@@ -92,6 +78,7 @@ for (let k = 0; k < PILL_END_BINS; k++) {
 export type OrbPainterUpdate = {
   tone: StatusTone;
   pose: TonePose;
+  shell?: ShellPhase;
   eligible: boolean;
   reducedMotion: boolean;
   warning: boolean;
@@ -103,6 +90,8 @@ export type OrbPainterUpdate = {
 export type OrbLightPainter = {
   setLightCanvas(canvas: HTMLCanvasElement): void;
   clearLightCanvas(canvas: HTMLCanvasElement): void;
+  setShellCanvas(canvas: HTMLCanvasElement): void;
+  clearShellCanvas(canvas: HTMLCanvasElement): void;
   setBaseCanvas(canvas: HTMLCanvasElement): void;
   clearBaseCanvas(canvas: HTMLCanvasElement): void;
   update(options: OrbPainterUpdate): void;
@@ -117,29 +106,59 @@ function readBaseColor(canvas: HTMLCanvasElement, ctx: CanvasRenderingContext2D)
   return typeof ctx.fillStyle === 'string' && ctx.fillStyle ? ctx.fillStyle : WARNING_BASE_COLOR;
 }
 
+function timelineNow(doc: Document): number {
+  const currentTime = doc.timeline?.currentTime;
+  return typeof currentTime === 'number' && Number.isFinite(currentTime) ? currentTime : performance.now();
+}
+
+function rangeLit(light: Float32Array, start: number, count: number): boolean {
+  if (count <= 0) return false;
+  const first = Math.max(0, Math.floor(start));
+  const last = Math.min(PILL_BINS, Math.ceil(start + count));
+  for (let i = first; i < last; i++) {
+    const j = i * 3;
+    if (light[j] >= 0.5 || light[j + 1] >= 0.5 || light[j + 2] >= 0.5) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function createOrbLightPainter(doc: Document): OrbLightPainter {
   const texCanvas = doc.createElement('canvas');
   const texCtx = texCanvas.getContext('2d');
+  const shellTexCanvas = doc.createElement('canvas');
+  const shellTexCtx = shellTexCanvas.getContext('2d');
 
   const lightBuffer = new Float32Array(ORB_BINS * 3);
   const restLightBuffer = new Float32Array(ORB_BINS * 3);
   fillRestLight(restLightBuffer, ORB_BINS);
+  const shellLightBuffer = new Float32Array(PILL_BINS * 3);
   const cosDpr = new Float64Array(ORB_BINS);
   const sinDpr = new Float64Array(ORB_BINS);
+  const endCosDpr = new Float64Array(PILL_END_BINS);
+  const endSinDpr = new Float64Array(PILL_END_BINS);
   const phase: LightPhase = { white: 0, color: 0, gap: 0, stretch: 1 };
+  const glassSize: ShellSize = { width: IDLE_ORB_DIAMETER_PX, height: IDLE_ORB_DIAMETER_PX };
+  const sizeModel = createShellSizeModel('resting', 'idle');
 
   let lightCanvas: HTMLCanvasElement | undefined;
   let lightCtx: CanvasRenderingContext2D | null = null;
+  let shellCanvas: HTMLCanvasElement | undefined;
+  let shellCtx: CanvasRenderingContext2D | null = null;
   let baseCanvas: HTMLCanvasElement | undefined;
   let baseCtx: CanvasRenderingContext2D | null = null;
   let baseColor = WARNING_BASE_COLOR;
 
   let dpr = 0;
   let pixelSize = 0;
+  let shellPixelWidth = 0;
+  let shellPixelHeight = 0;
   let texRows = 0;
   let profile: Float32Array = new Float32Array(0);
   let texImageData: ImageData | null = null;
   let restImageData: ImageData | null = null;
+  let shellTexImageData: ImageData | null = null;
   let texHasRest = false;
 
   let cachedColorStr = '';
@@ -152,6 +171,7 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
   let reducedMotion = false;
   let warning = false;
   let lastTone: StatusTone = 'idle';
+  let shellPhase: ShellPhase['phase'] = 'resting';
   let targetPose: TonePose = 'rest';
   let transitionMs = 300;
   let readColor: () => string = () => REST_LINE_COLOR;
@@ -185,9 +205,47 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
   const resizeObserver = new ResizeObserver(() => {
     if (disposed || !lightCanvas) return;
     if (syncSize() && (eligible || reducedMotion)) {
-      paint(performance.now(), !eligible || reducedMotion);
+      const now = performance.now();
+      paint(now, !eligible || reducedMotion, timelineNow(doc));
     }
   });
+
+  function clearOrbCanvases(): void {
+    if (lightCtx && lightCanvas && lightCanvas.width > 0 && lightCanvas.height > 0) {
+      lightCtx.setTransform(1, 0, 0, 1, 0, 0);
+      lightCtx.globalCompositeOperation = 'source-over';
+      lightCtx.globalAlpha = 1;
+      lightCtx.clearRect(0, 0, lightCanvas.width, lightCanvas.height);
+    }
+    if (baseCtx && baseCanvas && baseCanvas.width > 0 && baseCanvas.height > 0) {
+      baseCtx.setTransform(1, 0, 0, 1, 0, 0);
+      baseCtx.globalCompositeOperation = 'source-over';
+      baseCtx.globalAlpha = 1;
+      baseCtx.clearRect(0, 0, baseCanvas.width, baseCanvas.height);
+    }
+  }
+
+  function releaseShellBackingStores(): void {
+    if (shellCanvas && (shellCanvas.width !== 0 || shellCanvas.height !== 0)) {
+      shellCanvas.width = 0;
+      shellCanvas.height = 0;
+    }
+    if (shellTexCanvas.width !== 0 || shellTexCanvas.height !== 0) {
+      shellTexCanvas.width = 0;
+      shellTexCanvas.height = 0;
+    }
+    shellTexImageData = null;
+  }
+
+  function clearAndReleaseShell(): void {
+    if (shellCtx && shellCanvas && shellCanvas.width > 0 && shellCanvas.height > 0) {
+      shellCtx.setTransform(1, 0, 0, 1, 0, 0);
+      shellCtx.globalCompositeOperation = 'source-over';
+      shellCtx.globalAlpha = 1;
+      shellCtx.clearRect(0, 0, shellCanvas.width, shellCanvas.height);
+    }
+    releaseShellBackingStores();
+  }
 
   function syncBackingStores(): void {
     if (lightCanvas && (lightCanvas.width !== pixelSize || lightCanvas.height !== pixelSize)) {
@@ -198,23 +256,51 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
       baseCanvas.width = pixelSize;
       baseCanvas.height = pixelSize;
     }
+    if (shellPhase === 'resting') {
+      releaseShellBackingStores();
+    } else {
+      if (shellCanvas && (shellCanvas.width !== shellPixelWidth || shellCanvas.height !== shellPixelHeight)) {
+        shellCanvas.width = shellPixelWidth;
+        shellCanvas.height = shellPixelHeight;
+      }
+      if (shellTexCtx && texRows > 0) {
+        if (shellTexCanvas.width !== PILL_BINS || shellTexCanvas.height !== texRows || !shellTexImageData) {
+          shellTexCanvas.width = PILL_BINS;
+          shellTexCanvas.height = texRows;
+          shellTexImageData = shellTexCtx.createImageData(PILL_BINS, texRows);
+        }
+      }
+    }
   }
 
   function syncSize(): boolean {
     const rawDpr = window.devicePixelRatio;
     const nextDpr = Number.isFinite(rawDpr) && rawDpr > 0 ? rawDpr : 1;
     const nextPixelSize = Math.round(ORB_BOX_PX * nextDpr);
+    const nextShellWidth = Math.round(SHELL_WIDTH_PX * nextDpr);
+    const nextShellHeight = Math.round(SHELL_HEIGHT_PX * nextDpr);
     const nextRows = profileRows(nextDpr);
-    const changed = nextDpr !== dpr || nextPixelSize !== pixelSize || nextRows !== texRows;
+    const changed =
+      nextDpr !== dpr ||
+      nextPixelSize !== pixelSize ||
+      nextShellWidth !== shellPixelWidth ||
+      nextShellHeight !== shellPixelHeight ||
+      nextRows !== texRows;
 
     if (changed) {
       dpr = nextDpr;
       pixelSize = nextPixelSize;
+      shellPixelWidth = nextShellWidth;
+      shellPixelHeight = nextShellHeight;
       texRows = nextRows;
       profile = buildProfile(dpr);
       for (let i = 0; i < ORB_BINS; i++) {
         cosDpr[i] = dpr * ORB_BIN_COS[i];
         sinDpr[i] = dpr * ORB_BIN_SIN[i];
+      }
+      for (let k = 0; k < PILL_END_BINS; k++) {
+        endCosDpr[k] = dpr * PILL_END_COS[k];
+        endSinDpr[k] = dpr * PILL_END_SIN[k];
       }
       if (texCtx) {
         texCanvas.width = ORB_BINS;
@@ -224,6 +310,7 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
         fillLightTexture(restLightBuffer, profile, ORB_BINS, texRows, restImageData.data);
         texHasRest = false;
       }
+      shellTexImageData = null;
     }
 
     syncBackingStores();
@@ -344,19 +431,47 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
     }
   }
 
-  function paint(now: number, settle: boolean): void {
-    if (!lightCanvas || !lightCtx || !texCtx) return;
-    const currentDpr = window.devicePixelRatio;
-    if ((Number.isFinite(currentDpr) && currentDpr > 0 ? currentDpr : 1) !== dpr || !texImageData || !restImageData) {
-      syncSize();
+  function fillBuffer(buf: Float32Array, bins: number, shape: LightShape, perimeter?: number): void {
+    buf.fill(0);
+    if (reducedMotion) {
+      const colorStr = readColor();
+      if (colorStr !== cachedColorStr) {
+        cachedColorStr = colorStr;
+        pair(colorStr, cachedPair);
+      }
+      addHighlights(buf, bins, STILL_PHASE, cachedPair, shape, 1);
+      return;
     }
-    if (!texImageData || !restImageData) return;
+    if (spread < 1) {
+      addRestArc(buf, bins, 1 - spread, perimeter);
+    }
+    if (spread > 0) {
+      const colorStr = readColor();
+      if (colorStr !== cachedColorStr) {
+        cachedColorStr = colorStr;
+        pair(colorStr, cachedPair);
+      }
+      const opposite = 0.5 * spread;
+      if (curHalo > 0.001) {
+        const cycleT = orbClock - cycleOrigin;
+        evalCyclePhase(cycleT, phase);
+        if (spread < 1) {
+          gatherPhase(phase, cycleLaps(cycleT), cycleAnchor, spread, phase);
+        }
+        addHighlights(buf, bins, phase, cachedPair, shape, curHalo * spread, opposite);
+      }
+      if (curRing > 0.001) {
+        evalSpinPhase(orbClock, phase);
+        if (spread < 1) {
+          gatherPhase(phase, spinLaps(orbClock), spinAnchor, spread, phase);
+        }
+        addHighlights(buf, bins, phase, cachedPair, shape, curRing * spread, opposite);
+      }
+    }
+  }
 
-    if (settle || reducedMotion) {
-      snapToTarget();
-    } else if (isTransitioning()) {
-      advanceTweens(now);
-    }
+  function paintOrb(): void {
+    if (!lightCanvas || !lightCtx || !texCtx || !texImageData || !restImageData) return;
 
     lightCtx.setTransform(1, 0, 0, 1, 0, 0);
     lightCtx.globalCompositeOperation = 'source-over';
@@ -382,59 +497,26 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
         PROFILE_SPAN_PX
       );
     } else {
-      lightBuffer.fill(0);
-      if (reducedMotion) {
-        const colorStr = readColor();
-        if (colorStr !== cachedColorStr) {
-          cachedColorStr = colorStr;
-          pair(colorStr, cachedPair);
-        }
-        addHighlights(lightBuffer, ORB_BINS, STILL_PHASE, cachedPair, 'orb', 1);
-      } else {
-        if (spread < 1) {
-          addRestArc(lightBuffer, ORB_BINS, 1 - spread);
-        }
-        if (spread > 0) {
-          const colorStr = readColor();
-          if (colorStr !== cachedColorStr) {
-            cachedColorStr = colorStr;
-            pair(colorStr, cachedPair);
-          }
-          const opposite = 0.5 * spread;
-          if (curHalo > 0.001) {
-            const cycleT = orbClock - cycleOrigin;
-            evalCyclePhase(cycleT, phase);
-            if (spread < 1) {
-              gatherPhase(phase, cycleLaps(cycleT), cycleAnchor, spread, phase);
-            }
-            addHighlights(lightBuffer, ORB_BINS, phase, cachedPair, 'orb', curHalo * spread, opposite);
-          }
-          if (curRing > 0.001) {
-            evalSpinPhase(orbClock, phase);
-            if (spread < 1) {
-              gatherPhase(phase, spinLaps(orbClock), spinAnchor, spread, phase);
-            }
-            addHighlights(lightBuffer, ORB_BINS, phase, cachedPair, 'orb', curRing * spread, opposite);
-          }
-        }
-      }
-
+      fillBuffer(lightBuffer, ORB_BINS, 'orb');
       fillLightTexture(lightBuffer, profile, ORB_BINS, texRows, texImageData.data);
       texCtx.putImageData(texImageData, 0, 0);
       texHasRest = false;
 
       lightCtx.globalAlpha = 1;
       if (lift >= 1) {
+        const r = glassSize.height / 2 - 1;
+        const sliceW = 2 * (r + 1) * ORB_HALF_TAN;
+        const sliceHalfW = sliceW / 2;
         const cx = ORB_CENTER_PX * dpr;
         const cy = ORB_CENTER_PX * dpr;
-        const sliceTop = -ORB_RADIUS_PX - PROFILE_HALF_SPAN_PX;
+        const sliceTop = -r - PROFILE_HALF_SPAN_PX;
         for (let i = 0; i < ORB_BINS; i++) {
           const j = i * 3;
           if (lightBuffer[j] < 0.5 && lightBuffer[j + 1] < 0.5 && lightBuffer[j + 2] < 0.5) continue;
           const c = cosDpr[i];
           const s = sinDpr[i];
           lightCtx.setTransform(c, s, -s, c, cx, cy);
-          lightCtx.drawImage(texCanvas, i, 0, 1, texRows, -ORB_SLICE_HALF_W, sliceTop, ORB_SLICE_W, PROFILE_SPAN_PX);
+          lightCtx.drawImage(texCanvas, i, 0, 1, texRows, -sliceHalfW, sliceTop, sliceW, PROFILE_SPAN_PX);
         }
       } else {
         for (let i = 0; i < ORB_BINS; i++) {
@@ -478,6 +560,255 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
     }
   }
 
+  function paintShell(): void {
+    if (!shellCanvas || !shellCtx || !shellTexCtx || !shellTexImageData) return;
+
+    shellCtx.setTransform(1, 0, 0, 1, 0, 0);
+    shellCtx.globalCompositeOperation = 'source-over';
+    shellCtx.globalAlpha = 1;
+    shellCtx.clearRect(0, 0, shellPixelWidth, shellPixelHeight);
+
+    if (lift <= 0 && spread <= 0) {
+      if (texCtx && restImageData) {
+        if (!texHasRest) {
+          texCtx.putImageData(restImageData, 0, 0);
+          texHasRest = true;
+        }
+        shellCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        shellCtx.drawImage(
+          texCanvas,
+          0,
+          0,
+          ORB_BINS,
+          texRows,
+          SHELL_CENTER_X_PX - REST_LINE_WIDTH_PX / 2,
+          SHELL_CENTER_Y_PX - PROFILE_HALF_SPAN_PX,
+          REST_LINE_WIDTH_PX,
+          PROFILE_SPAN_PX
+        );
+      }
+      return;
+    }
+
+    const w = glassSize.width;
+    const h = glassSize.height;
+    const r = h / 2 - 1;
+    const straight = w > h ? w - h : 0;
+    const halfStraight = straight / 2;
+    const endArc = Math.PI * r;
+    const perimeter = 2 * (straight + endArc);
+    const sigma = straight >= PILL_STRAIGHT_PX ? 1 : straight / PILL_STRAIGHT_PX;
+
+    fillBuffer(shellLightBuffer, PILL_BINS, sigma, perimeter);
+    fillLightTexture(shellLightBuffer, profile, PILL_BINS, texRows, shellTexImageData.data);
+    shellTexCtx.putImageData(shellTexImageData, 0, 0);
+
+    if (lift < 1) {
+      const binW = (perimeter / PILL_BINS) * ((r + 1) / r);
+      const halfBinW = binW / 2;
+      for (let i = 0; i < PILL_BINS; i++) {
+        const j = i * 3;
+        if (shellLightBuffer[j] < 0.5 && shellLightBuffer[j + 1] < 0.5 && shellLightBuffer[j + 2] < 0.5) continue;
+        const u = (i + 0.5) / PILL_BINS;
+        const d = (u > 0.5 ? u - 1 : u) * perimeter;
+        const absD = d < 0 ? -d : d;
+        const sign = d < 0 ? -1 : 1;
+        const x0 = SHELL_CENTER_X_PX + d;
+        const y0 = SHELL_CENTER_Y_PX;
+        let x1: number;
+        let y1: number;
+        let phi: number;
+        if (absD <= halfStraight) {
+          x1 = SHELL_CENTER_X_PX + d;
+          y1 = SHELL_CENTER_Y_PX - r;
+          phi = 0;
+        } else if (absD <= halfStraight + endArc) {
+          const alpha = (absD - halfStraight) / r;
+          x1 = SHELL_CENTER_X_PX + sign * (halfStraight + r * Math.sin(alpha));
+          y1 = SHELL_CENTER_Y_PX - r * Math.cos(alpha);
+          phi = sign * alpha;
+        } else {
+          const rem = absD - halfStraight - endArc;
+          x1 = SHELL_CENTER_X_PX + sign * (halfStraight - rem);
+          y1 = SHELL_CENTER_Y_PX + r;
+          phi = sign * Math.PI;
+        }
+        const px = x0 + (x1 - x0) * lift;
+        const py = y0 + (y1 - y0) * lift;
+        const rot = lift * phi;
+        const c = dpr * Math.cos(rot);
+        const s = dpr * Math.sin(rot);
+        shellCtx.setTransform(c, s, -s, c, px * dpr, py * dpr);
+        shellCtx.drawImage(
+          shellTexCanvas,
+          i,
+          0,
+          1,
+          texRows,
+          -halfBinW,
+          -PROFILE_HALF_SPAN_PX,
+          binW,
+          PROFILE_SPAN_PX
+        );
+      }
+      return;
+    }
+
+    const isLanded =
+      Math.abs(w - PILL_VIEW_WIDTH_PX) < 1e-6 && Math.abs(h - PILL_VIEW_HEIGHT_PX) < 1e-6;
+    let halfBins: number;
+    let endBins: number;
+    let bottomBins: number;
+    if (straight <= 0) {
+      halfBins = 0;
+      endBins = PILL_BINS / 2;
+      bottomBins = 0;
+    } else if (isLanded) {
+      halfBins = PILL_HALF_STRAIGHT_BINS;
+      endBins = PILL_END_BINS;
+      bottomBins = PILL_BOTTOM_STRAIGHT_BINS;
+    } else {
+      halfBins = (PILL_BINS * halfStraight) / perimeter;
+      endBins = PILL_BINS / 2 - 2 * halfBins;
+      bottomBins = 2 * halfBins;
+    }
+    const rightEndStart = halfBins;
+    const bottomStart = halfBins + endBins;
+    const leftEndStart = bottomStart + bottomBins;
+    const topLeftStart = leftEndStart + endBins;
+
+    if (halfStraight > 0 && halfBins > 0) {
+      const topLeftW = topLeftStart + halfBins > PILL_BINS ? PILL_BINS - topLeftStart : halfBins;
+      const topLeftLit = rangeLit(shellLightBuffer, topLeftStart, topLeftW);
+      const topRightLit = rangeLit(shellLightBuffer, 0, halfBins);
+      if (topLeftLit || topRightLit) {
+        shellCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        const topDy = SHELL_CENTER_Y_PX - r - PROFILE_HALF_SPAN_PX;
+        if (topLeftLit) {
+          shellCtx.drawImage(
+            shellTexCanvas,
+            topLeftStart,
+            0,
+            topLeftW,
+            texRows,
+            SHELL_CENTER_X_PX - halfStraight,
+            topDy,
+            halfStraight,
+            PROFILE_SPAN_PX
+          );
+        }
+        if (topRightLit) {
+          shellCtx.drawImage(
+            shellTexCanvas,
+            0,
+            0,
+            halfBins,
+            texRows,
+            SHELL_CENTER_X_PX,
+            topDy,
+            halfStraight,
+            PROFILE_SPAN_PX
+          );
+        }
+      }
+      if (rangeLit(shellLightBuffer, bottomStart, bottomBins)) {
+        shellCtx.setTransform(
+          -dpr,
+          0,
+          0,
+          -dpr,
+          (SHELL_CENTER_X_PX + halfStraight) * dpr,
+          (SHELL_CENTER_Y_PX + r) * dpr
+        );
+        shellCtx.drawImage(
+          shellTexCanvas,
+          bottomStart,
+          0,
+          bottomBins,
+          texRows,
+          0,
+          -PROFILE_HALF_SPAN_PX,
+          straight,
+          PROFILE_SPAN_PX
+        );
+      }
+    }
+
+    const endStep = endBins / PILL_END_BINS;
+    const sliceW = 2 * (r + 1) * PILL_END_HALF_TAN;
+    const sliceHalfW = sliceW / 2;
+    const sliceTop = -r - PROFILE_HALF_SPAN_PX;
+    const rightCx = (SHELL_CENTER_X_PX + halfStraight) * dpr;
+    const leftCx = (SHELL_CENTER_X_PX - halfStraight) * dpr;
+    const endCy = SHELL_CENTER_Y_PX * dpr;
+
+    for (let k = 0; k < PILL_END_BINS; k++) {
+      const srcX = rightEndStart + k * endStep;
+      const srcW = srcX + endStep > PILL_BINS ? PILL_BINS - srcX : endStep;
+      if (!rangeLit(shellLightBuffer, srcX, srcW)) continue;
+      const c = endCosDpr[k];
+      const s = endSinDpr[k];
+      shellCtx.setTransform(c, s, -s, c, rightCx, endCy);
+      shellCtx.drawImage(
+        shellTexCanvas,
+        srcX,
+        0,
+        srcW,
+        texRows,
+        -sliceHalfW,
+        sliceTop,
+        sliceW,
+        PROFILE_SPAN_PX
+      );
+    }
+
+    for (let k = 0; k < PILL_END_BINS; k++) {
+      const srcX = leftEndStart + k * endStep;
+      const srcW = srcX + endStep > PILL_BINS ? PILL_BINS - srcX : endStep;
+      if (!rangeLit(shellLightBuffer, srcX, srcW)) continue;
+      const c = endCosDpr[k];
+      const s = endSinDpr[k];
+      shellCtx.setTransform(-c, -s, s, -c, leftCx, endCy);
+      shellCtx.drawImage(
+        shellTexCanvas,
+        srcX,
+        0,
+        srcW,
+        texRows,
+        -sliceHalfW,
+        sliceTop,
+        sliceW,
+        PROFILE_SPAN_PX
+      );
+    }
+  }
+
+  function paint(now: number, settle: boolean, sizeNow = now): void {
+    const currentDpr = window.devicePixelRatio;
+    if (
+      (Number.isFinite(currentDpr) && currentDpr > 0 ? currentDpr : 1) !== dpr ||
+      !texImageData ||
+      !restImageData ||
+      (shellPhase !== 'resting' && !shellTexImageData)
+    ) {
+      syncSize();
+    }
+
+    if (settle || reducedMotion) {
+      snapToTarget();
+    } else if (isTransitioning()) {
+      advanceTweens(now);
+    }
+
+    sizeModel.sample(sizeNow, glassSize);
+
+    if (shellPhase === 'resting') {
+      paintOrb();
+    } else {
+      paintShell();
+    }
+  }
+
   function stopLoop(): void {
     loopGeneration++;
     if (frame !== undefined) {
@@ -497,10 +828,10 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
         return;
       }
       if (lastFrameTime !== undefined && now > lastFrameTime) {
-        orbClock += ((now - lastFrameTime) / 1000) * (readSpeed() / 3);
+        orbClock += ((now - lastFrameTime) / 1000) * ((shellPhase === 'resting' ? readSpeed() : PILL_TONE_SPEED) / 3);
       }
       lastFrameTime = now;
-      paint(now, false);
+      paint(now, false, now);
       if (targetPose !== 'rest' || isTransitioning()) {
         frame = requestAnimationFrame(tick);
       } else {
@@ -531,6 +862,22 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
     }
   }
 
+  function setShellCanvas(canvas: HTMLCanvasElement): void {
+    if (disposed) return;
+    shellCanvas = canvas;
+    shellCtx = canvas.getContext('2d');
+    syncBackingStores();
+  }
+
+  function clearShellCanvas(canvas: HTMLCanvasElement): void {
+    canvas.width = 0;
+    canvas.height = 0;
+    if (shellCanvas === canvas) {
+      shellCanvas = undefined;
+      shellCtx = null;
+    }
+  }
+
   function setBaseCanvas(canvas: HTMLCanvasElement): void {
     if (disposed) return;
     baseCanvas = canvas;
@@ -553,25 +900,36 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
   function update(next: OrbPainterUpdate): void {
     if (disposed) return;
     const now = performance.now();
+    const sizeNow = timelineNow(doc);
     const prevWarning = warning;
     const prevPose = targetPose;
+    const nextShellPhase: ShellPhase['phase'] = next.shell?.phase ?? 'resting';
+    const wasResting = shellPhase === 'resting';
+    const isResting = nextShellPhase === 'resting';
+    const effectivePose: TonePose = isResting ? next.pose : 'halo';
+
     eligible = next.eligible;
     reducedMotion = next.reducedMotion;
     warning = next.warning;
     transitionMs = next.transitionMs;
     readColor = next.readColor;
     readSpeed = next.readSpeed;
+    shellPhase = nextShellPhase;
 
     if (!initialized) {
-      targetPose = next.pose;
+      targetPose = effectivePose;
       lastTone = next.tone;
+      sizeModel.update(shellPhase, next.tone, sizeNow, true);
       snapToTarget();
       syncSize();
+      if (!isResting) {
+        clearOrbCanvases();
+      }
       if (!eligible || reducedMotion || targetPose === 'rest') {
         stopLoop();
-        paint(now, true);
+        paint(now, true, sizeNow);
       } else {
-        paint(now, false);
+        paint(now, false, sizeNow);
         startLoop();
       }
       initialized = true;
@@ -583,6 +941,16 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
     }
     const wasMoving = isTransitioning();
 
+    sizeModel.update(shellPhase, next.tone, sizeNow, reducedMotion || !eligible);
+
+    if (wasResting !== isResting) {
+      if (wasResting) {
+        clearOrbCanvases();
+      } else {
+        clearAndReleaseShell();
+      }
+    }
+
     if (next.tone !== lastTone) {
       // Mid split or gather the showing cycle keeps its place; a cycle that is not showing can restart unseen.
       if ((!(spread > 0 && spread < 1) || curHalo <= 0) && restartsOrbCycle(lastTone, next.tone)) {
@@ -592,8 +960,8 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
       lastTone = next.tone;
     }
 
-    if (next.pose !== prevPose) {
-      targetPose = next.pose;
+    if (effectivePose !== prevPose) {
+      targetPose = effectivePose;
       if (reducedMotion || !eligible || transitionMs <= 0) {
         snapToTarget();
       } else if (targetPose === 'rest') {
@@ -653,16 +1021,16 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
       stopLoop();
       snapToTarget();
       syncSize();
-      paint(now, true);
+      paint(now, true, sizeNow);
       return;
     }
 
     if (!eligible) {
       stopLoop();
       snapToTarget();
-      if (wasMoving) {
+      if (wasMoving || wasResting !== isResting) {
         syncSize();
-        paint(now, true);
+        paint(now, true, sizeNow);
       }
       return;
     }
@@ -670,17 +1038,17 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
     if (targetPose === 'rest' && !isTransitioning()) {
       stopLoop();
       syncSize();
-      paint(now, true);
+      paint(now, true, sizeNow);
       return;
     }
 
     if (frame === undefined) {
       syncSize();
-      paint(now, false);
+      paint(now, false, sizeNow);
       startLoop();
-    } else if (prevWarning !== warning) {
+    } else if (prevWarning !== warning || wasResting !== isResting) {
       syncSize();
-      paint(now, false);
+      paint(now, false, sizeNow);
     }
   }
 
@@ -695,6 +1063,12 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
       lightCanvas = undefined;
       lightCtx = null;
     }
+    if (shellCanvas) {
+      shellCanvas.width = 0;
+      shellCanvas.height = 0;
+      shellCanvas = undefined;
+      shellCtx = null;
+    }
     if (baseCanvas) {
       baseCanvas.width = 0;
       baseCanvas.height = 0;
@@ -703,354 +1077,22 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
     }
     texCanvas.width = 0;
     texCanvas.height = 0;
+    shellTexCanvas.width = 0;
+    shellTexCanvas.height = 0;
     texImageData = null;
     restImageData = null;
+    shellTexImageData = null;
     texHasRest = false;
   }
 
-  return { setLightCanvas, clearLightCanvas, setBaseCanvas, clearBaseCanvas, update, dispose };
-}
-
-export type PillPainterUpdate = {
-  eligible: boolean;
-  reducedMotion: boolean;
-  warning: boolean;
-};
-
-export type PillLightPainter = {
-  update(options: PillPainterUpdate): void;
-  dispose(): void;
-};
-
-const NOOP_PILL_PAINTER: PillLightPainter = {
-  update() {},
-  dispose() {}
-};
-
-function rangeLit(light: Float32Array, start: number, count: number): boolean {
-  const end = (start + count) * 3;
-  for (let j = start * 3; j < end; j += 3) {
-    if (light[j] >= 0.5 || light[j + 1] >= 0.5 || light[j + 2] >= 0.5) {
-      return true;
-    }
-  }
-  return false;
-}
-
-export function createPillLightPainter(canvas: HTMLCanvasElement): PillLightPainter {
-  const ctx2d = canvas.getContext('2d');
-  if (!ctx2d) return NOOP_PILL_PAINTER;
-  const mainCtx: CanvasRenderingContext2D = ctx2d;
-
-  const doc = canvas.ownerDocument;
-  const texCanvas = doc.createElement('canvas');
-  const tex2d = texCanvas.getContext('2d');
-  if (!tex2d) return NOOP_PILL_PAINTER;
-  const texCtx: CanvasRenderingContext2D = tex2d;
-
-  const host = canvas.parentElement ?? canvas;
-  const toneHost = canvas.closest('[data-tone]');
-
-  const lightBuffer = new Float32Array(PILL_BINS * 3);
-  const endA = new Float64Array(PILL_END_BINS);
-  const endB = new Float64Array(PILL_END_BINS);
-  const endC = new Float64Array(PILL_END_BINS);
-  const endD = new Float64Array(PILL_END_BINS);
-  const phase: LightPhase = { white: 0, color: 0, gap: 0, stretch: 1 };
-  const probeRgb: Rgb = [0, 0, 0];
-
-  let dpr = 0;
-  let hostWidth = 0;
-  let hostHeight = 0;
-  let pixelWidth = 0;
-  let pixelHeight = 0;
-  let texRows = 0;
-  let profile: Float32Array = new Float32Array(0);
-  let texImageData: ImageData | null = null;
-  let sx = 1;
-  let sy = 1;
-  let offsetX = PILL_BLEED_PX;
-  let offsetY = PILL_BLEED_PX;
-
-  let toneColor = PILL_DEFAULT_COLOR;
-  let lastTone = toneHost?.getAttribute('data-tone') ?? null;
-  const cachedPair: TonePair = pair(toneColor, [
-    [0, 0, 0],
-    [0, 0, 0]
-  ]);
-
-  let eligible = false;
-  let reducedMotion = false;
-  let initialized = false;
-  let disposed = false;
-  let frame: number | undefined;
-  let loopGeneration = 0;
-
-  function readToneColor(): void {
-    lastTone = toneHost?.getAttribute('data-tone') ?? null;
-    const raw = getComputedStyle(canvas).stroke.trim();
-    if (!raw) return;
-    mainCtx.fillStyle = toneColor;
-    mainCtx.fillStyle = raw;
-    const normalized = typeof mainCtx.fillStyle === 'string' ? mainCtx.fillStyle : '';
-    if (!normalized || !parseRgb(normalized, probeRgb)) return;
-    toneColor = normalized;
-    pair(toneColor, cachedPair);
-  }
-
-  function syncSize(): boolean {
-    const rawDpr = window.devicePixelRatio;
-    const nextDpr = Number.isFinite(rawDpr) && rawDpr > 0 ? rawDpr : 1;
-    const nextHostWidth = host.clientWidth || PILL_VIEW_WIDTH_PX;
-    const nextHostHeight = host.clientHeight || PILL_VIEW_HEIGHT_PX;
-    if (nextDpr === dpr && nextHostWidth === hostWidth && nextHostHeight === hostHeight) {
-      return false;
-    }
-
-    const dprChanged = nextDpr !== dpr;
-    dpr = nextDpr;
-    hostWidth = nextHostWidth;
-    hostHeight = nextHostHeight;
-
-    const nextPixelWidth = Math.round((nextHostWidth + PILL_BLEED_PX * 2) * nextDpr);
-    const nextPixelHeight = Math.round((nextHostHeight + PILL_BLEED_PX * 2) * nextDpr);
-    if (nextPixelWidth !== pixelWidth || nextPixelHeight !== pixelHeight) {
-      pixelWidth = nextPixelWidth;
-      pixelHeight = nextPixelHeight;
-      canvas.width = pixelWidth;
-      canvas.height = pixelHeight;
-    }
-
-    const nextRows = profileRows(nextDpr);
-    if (dprChanged || nextRows !== texRows || !texImageData) {
-      texRows = nextRows;
-      profile = buildProfile(nextDpr);
-      texCanvas.width = PILL_BINS;
-      texCanvas.height = texRows;
-      texImageData = texCtx.createImageData(PILL_BINS, texRows);
-    }
-
-    sx = dpr * (hostWidth / PILL_VIEW_WIDTH_PX);
-    sy = dpr * (hostHeight / PILL_VIEW_HEIGHT_PX);
-    offsetX = dpr * PILL_BLEED_PX;
-    offsetY = dpr * PILL_BLEED_PX;
-    for (let k = 0; k < PILL_END_BINS; k++) {
-      const cos = PILL_END_COS[k];
-      const sin = PILL_END_SIN[k];
-      endA[k] = sx * cos;
-      endB[k] = sy * sin;
-      endC[k] = -sx * sin;
-      endD[k] = sy * cos;
-    }
-    return true;
-  }
-
-  function paint(now: number): void {
-    if (disposed) return;
-    const rawDpr = window.devicePixelRatio;
-    const currentDpr = Number.isFinite(rawDpr) && rawDpr > 0 ? rawDpr : 1;
-    if (currentDpr !== dpr || !texImageData) {
-      syncSize();
-    }
-    if (!texImageData) return;
-
-    lightBuffer.fill(0);
-    if (reducedMotion) {
-      addHighlights(lightBuffer, PILL_BINS, STILL_PHASE, cachedPair, 'pill', 1);
-    } else {
-      evalCyclePhase(now / 1000, phase);
-      addHighlights(lightBuffer, PILL_BINS, phase, cachedPair, 'pill', 1);
-    }
-
-    fillLightTexture(lightBuffer, profile, PILL_BINS, texRows, texImageData.data);
-    texCtx.putImageData(texImageData, 0, 0);
-
-    mainCtx.setTransform(1, 0, 0, 1, 0, 0);
-    mainCtx.globalCompositeOperation = 'source-over';
-    mainCtx.globalAlpha = 1;
-    mainCtx.clearRect(0, 0, pixelWidth, pixelHeight);
-
-    const topLeftLit = rangeLit(lightBuffer, PILL_TOP_LEFT_START, PILL_HALF_STRAIGHT_BINS);
-    const topRightLit = rangeLit(lightBuffer, 0, PILL_HALF_STRAIGHT_BINS);
-    if (topLeftLit || topRightLit) {
-      mainCtx.setTransform(sx, 0, 0, sy, offsetX, offsetY);
-      if (topLeftLit) {
-        mainCtx.drawImage(
-          texCanvas,
-          PILL_TOP_LEFT_START,
-          0,
-          PILL_HALF_STRAIGHT_BINS,
-          texRows,
-          PILL_LEFT_CENTER_X,
-          PILL_TOP_Y - PROFILE_HALF_SPAN_PX,
-          PILL_HALF_STRAIGHT_PX,
-          PROFILE_SPAN_PX
-        );
-      }
-      if (topRightLit) {
-        mainCtx.drawImage(
-          texCanvas,
-          0,
-          0,
-          PILL_HALF_STRAIGHT_BINS,
-          texRows,
-          PILL_MID_X,
-          PILL_TOP_Y - PROFILE_HALF_SPAN_PX,
-          PILL_HALF_STRAIGHT_PX,
-          PROFILE_SPAN_PX
-        );
-      }
-    }
-
-    if (rangeLit(lightBuffer, PILL_BOTTOM_START, PILL_BOTTOM_STRAIGHT_BINS)) {
-      mainCtx.setTransform(
-        -sx,
-        0,
-        0,
-        -sy,
-        offsetX + PILL_RIGHT_CENTER_X * sx,
-        offsetY + PILL_BOTTOM_Y * sy
-      );
-      mainCtx.drawImage(
-        texCanvas,
-        PILL_BOTTOM_START,
-        0,
-        PILL_BOTTOM_STRAIGHT_BINS,
-        texRows,
-        0,
-        -PROFILE_HALF_SPAN_PX,
-        PILL_STRAIGHT_PX,
-        PROFILE_SPAN_PX
-      );
-    }
-
-    const sliceTop = -PILL_RADIUS_PX - PROFILE_HALF_SPAN_PX;
-    const rightCx = offsetX + PILL_RIGHT_CENTER_X * sx;
-    const rightCy = offsetY + PILL_MID_Y * sy;
-    for (let k = 0; k < PILL_END_BINS; k++) {
-      const bin = PILL_RIGHT_END_START + k;
-      const j = bin * 3;
-      if (lightBuffer[j] < 0.5 && lightBuffer[j + 1] < 0.5 && lightBuffer[j + 2] < 0.5) continue;
-      mainCtx.setTransform(endA[k], endB[k], endC[k], endD[k], rightCx, rightCy);
-      mainCtx.drawImage(
-        texCanvas,
-        bin,
-        0,
-        1,
-        texRows,
-        -PILL_SLICE_HALF_W,
-        sliceTop,
-        PILL_SLICE_W,
-        PROFILE_SPAN_PX
-      );
-    }
-
-    const leftCx = offsetX + PILL_LEFT_CENTER_X * sx;
-    const leftCy = offsetY + PILL_MID_Y * sy;
-    for (let k = 0; k < PILL_END_BINS; k++) {
-      const bin = PILL_LEFT_END_START + k;
-      const j = bin * 3;
-      if (lightBuffer[j] < 0.5 && lightBuffer[j + 1] < 0.5 && lightBuffer[j + 2] < 0.5) continue;
-      mainCtx.setTransform(-endA[k], -endB[k], -endC[k], -endD[k], leftCx, leftCy);
-      mainCtx.drawImage(
-        texCanvas,
-        bin,
-        0,
-        1,
-        texRows,
-        -PILL_SLICE_HALF_W,
-        sliceTop,
-        PILL_SLICE_W,
-        PROFILE_SPAN_PX
-      );
-    }
-  }
-
-  function stopLoop(): void {
-    loopGeneration++;
-    if (frame !== undefined) {
-      cancelAnimationFrame(frame);
-      frame = undefined;
-    }
-  }
-
-  function startLoop(): void {
-    const generation = ++loopGeneration;
-    const tick = (now: number) => {
-      if (disposed || generation !== loopGeneration) return;
-      frame = undefined;
-      if (!eligible || reducedMotion) return;
-      paint(now);
-      frame = requestAnimationFrame(tick);
-    };
-    frame = requestAnimationFrame(tick);
-  }
-
-  function update(next: PillPainterUpdate): void {
-    if (disposed) return;
-    const prevCanAnimate = initialized && eligible && !reducedMotion;
-    const prevReduced = reducedMotion;
-    eligible = next.eligible;
-    reducedMotion = next.reducedMotion;
-    const canAnimate = eligible && !reducedMotion;
-    const now = performance.now();
-
-    const toneChanged = (toneHost?.getAttribute('data-tone') ?? null) !== lastTone;
-    if (!initialized || toneChanged) {
-      readToneColor();
-    }
-
-    if (!canAnimate) {
-      stopLoop();
-      if (reducedMotion && (!initialized || !prevReduced || toneChanged)) {
-        syncSize();
-        paint(now);
-      }
-      initialized = true;
-      return;
-    }
-
-    if (!initialized || !prevCanAnimate) {
-      syncSize();
-      paint(now);
-      initialized = true;
-      startLoop();
-    }
-  }
-
-  const resizeObserver = new ResizeObserver(() => {
-    if (disposed) return;
-    if ((eligible || reducedMotion) && syncSize()) {
-      paint(performance.now());
-    }
-  });
-  resizeObserver.observe(host);
-
-  let toneObserver: MutationObserver | undefined;
-  if (toneHost) {
-    toneObserver = new MutationObserver(() => {
-      if (disposed || toneHost.getAttribute('data-tone') === lastTone) return;
-      readToneColor();
-      if (reducedMotion) {
-        syncSize();
-        paint(performance.now());
-      }
-    });
-    toneObserver.observe(toneHost, { attributes: true, attributeFilter: ['data-tone'] });
-  }
-
-  function dispose(): void {
-    if (disposed) return;
-    disposed = true;
-    stopLoop();
-    resizeObserver.disconnect();
-    toneObserver?.disconnect();
-    canvas.width = 0;
-    canvas.height = 0;
-    texCanvas.width = 0;
-    texCanvas.height = 0;
-    texImageData = null;
-  }
-
-  return { update, dispose };
+  return {
+    setLightCanvas,
+    clearLightCanvas,
+    setShellCanvas,
+    clearShellCanvas,
+    setBaseCanvas,
+    clearBaseCanvas,
+    update,
+    dispose
+  };
 }

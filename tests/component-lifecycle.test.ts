@@ -235,16 +235,21 @@ test('OverlayApp unmount disposes its controller, fade timer, border-light paint
     const snapshot = { mode: 'desktop', state: 'recording', activeProviderId: 'groq-whisper-turbo', activeShortcut: 'Fn' };
     const listeners = new Set<(event: any) => void>();
     let disposed = false;
+    (overlay.window as any).__TAURI_INTERNALS__ = {
+      metadata: { currentWindow: { label: 'overlay' }, currentWebview: { label: 'overlay' } },
+      invoke: async () => undefined
+    };
     overlay.mount({ createRuntime: () => ({
       subscribe(listener: (event: any) => void) { listeners.add(listener); return () => listeners.delete(listener); },
       getSnapshot: async () => snapshot,
       dispose() { disposed = true; }
     }) });
-    await Promise.resolve(); overlay.flush();
+    const settle = async () => { for (let i = 0; i < 20; i++) { await Promise.resolve(); overlay.flush(); } };
+    await settle();
     const emit = (event: unknown) => { listeners.forEach(listener => listener(event)); overlay.flush(); };
     emit({ type: 'partial_transcript_changed', projection: { dictationId: 'capture', phase: 'active', eligible: true, text: 'hello', ordinal: -1 } });
-    for (let i = 0; i < 10; i++) { await Promise.resolve(); overlay.flush(); }
-    // Pill main canvas + pill texture canvas + orb main canvas + orb texture canvas hold active backing stores before teardown.
+    await settle();
+    // Orb main canvas + orb texture canvas + shell main canvas + shell texture canvas hold active backing stores before teardown.
     expect(canvases).toHaveLength(4);
     expect(canvases.every((c) => c.width > 0 && c.height > 0)).toBe(true);
     const staleFrames = [...overlay.frames.values()];

@@ -1,6 +1,7 @@
 export type Rgb = [number, number, number];
 export type TonePair = [Rgb, Rgb];
 export type LightShapeKind = 'orb' | 'pill';
+export type LightShape = LightShapeKind | number;
 
 export type LightPhase = {
   white: number;
@@ -36,12 +37,15 @@ export const PILL_BOTTOM_STRAIGHT_BINS = 102;
 
 export const PILL_VIEW_WIDTH_PX = 332;
 export const PILL_VIEW_HEIGHT_PX = 48;
-export const PILL_RECT_X_PX = 1;
-export const PILL_RECT_Y_PX = 1;
 export const PILL_RECT_WIDTH_PX = 330;
 export const PILL_RECT_HEIGHT_PX = 46;
 export const PILL_RADIUS_PX = 23;
 export const PILL_BLEED_PX = 4;
+export const PILL_STRAIGHT_PX = PILL_VIEW_WIDTH_PX - PILL_VIEW_HEIGHT_PX;
+export const SHELL_WIDTH_PX = PILL_VIEW_WIDTH_PX + PILL_BLEED_PX * 2;
+export const SHELL_HEIGHT_PX = PILL_VIEW_HEIGHT_PX + PILL_BLEED_PX * 2;
+export const SHELL_CENTER_X_PX = SHELL_WIDTH_PX / 2;
+export const SHELL_CENTER_Y_PX = SHELL_HEIGHT_PX / 2;
 
 export const ORB_BOX_PX = 68;
 export const ORB_CENTER_PX = ORB_BOX_PX / 2;
@@ -361,6 +365,36 @@ export function mapPillPosition(position: number): number {
   return side * 0.5 + arcLen / PILL_PERIMETER;
 }
 
+/**
+ * Piecewise-linear lap-time to arc-length fraction for a morphing stadium
+ * parameterized by `sigma = clamp((w - h) / 284)` (0 = orb circle, 1 = landed pill).
+ * Half-lap time splits `0.15*sigma | 0.5 - 0.3*sigma | 0.15*sigma`: uniform at
+ * `sigma = 0` and identical to `mapPillPosition` at `sigma = 1`.
+ */
+export function mapStadiumPosition(position: number, sigma: number): number {
+  const s = clamp(sigma);
+  if (s <= 0) return mod1(position);
+  if (s >= 1) return mapPillPosition(position);
+  const q = mod1(position);
+  const side = q < 0.5 ? 0 : 1;
+  const f = q - side * 0.5;
+  const tStraight = 0.15 * s;
+  const tEnd = 0.5 - 0.3 * s;
+  const halfStraight = PILL_HALF_STRAIGHT * s;
+  const r = ORB_RADIUS_PX + (PILL_RADIUS_PX - ORB_RADIUS_PX) * s;
+  const endArc = r * Math.PI;
+  const perimeter = 2 * (halfStraight * 2 + endArc);
+  let arcLen: number;
+  if (f < tStraight) {
+    arcLen = (f / tStraight) * halfStraight;
+  } else if (f < tStraight + tEnd) {
+    arcLen = halfStraight + ((f - tStraight) / tEnd) * endArc;
+  } else {
+    arcLen = halfStraight + endArc + ((f - tStraight - tEnd) / tStraight) * halfStraight;
+  }
+  return side * 0.5 + arcLen / perimeter;
+}
+
 export function profileRows(dpr: number): number {
   const safeDpr = Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
   return Math.round(5 * safeDpr) * 2 + 1;
@@ -429,23 +463,34 @@ export function addHighlights(
   bins: number,
   phase: Readonly<LightPhase>,
   tonePair: TonePair,
-  shape: LightShapeKind,
+  shape: LightShape,
   weight = 1,
   opposite = 0.5
 ): void {
   if (weight <= 0) return;
-  const x = shape === 'orb' ? mod1(phase.white) : mapPillPosition(phase.white);
-  const y = shape === 'orb' ? mod1(phase.color) : mapPillPosition(phase.color);
+  const sigma = shape === 'orb' ? 0 : shape === 'pill' ? 1 : clamp(shape);
+  const x =
+    sigma <= 0
+      ? mod1(phase.white)
+      : sigma >= 1
+        ? mapPillPosition(phase.white)
+        : mapStadiumPosition(phase.white, sigma);
+  const y =
+    sigma <= 0
+      ? mod1(phase.color)
+      : sigma >= 1
+        ? mapPillPosition(phase.color)
+        : mapStadiumPosition(phase.color, sigma);
   const b = tonePair[0];
   const m = tonePair[1];
   const gap = phase.gap;
   const joined = clamp(1 - gap / 0.15);
-  const len = (shape === 'orb' ? ORB_PRIMARY_LEN : PILL_PRIMARY_LEN) * phase.stretch;
+  const len = (ORB_PRIMARY_LEN + (PILL_PRIMARY_LEN - ORB_PRIMARY_LEN) * sigma) * phase.stretch;
 
   softArc(out, bins, x, len * 1.57, b, b, 0.35 * weight, true);
   softArc(out, bins, x, len, WHITE, WHITE, 1.24 * weight, true);
 
-  const width = (shape === 'orb' ? ORB_COLOR_WIDTH : PILL_COLOR_WIDTH) * (1 - 0.31 * joined);
+  const width = (ORB_COLOR_WIDTH + (PILL_COLOR_WIDTH - ORB_COLOR_WIDTH) * sigma) * (1 - 0.31 * joined);
   const split = clamp((gap - 0.037) / 0.093);
   if (split > 0) {
     softArc(out, bins, y, width, b, m, 1.05 * split * weight, false);
@@ -473,9 +518,13 @@ parseRgb(REST_LINE_COLOR, REST_LINE_RGB);
  * Accumulate the 20 px tapered rest highlight in `REST_LINE_COLOR` centred at
  * the rim top (position 0) into `out`, without allocating.
  */
-export function addRestArc(out: Float32Array, bins: number, weight = 1): void {
+export function addRestArc(out: Float32Array, bins: number, weight = 1, perimeter?: number): void {
   if (weight <= 0) return;
-  softArc(out, bins, 0, REST_ARC_SPAN, REST_LINE_RGB, REST_LINE_RGB, weight, true);
+  const span =
+    perimeter !== undefined && perimeter > 0
+      ? REST_LINE_WIDTH_PX / 2 / perimeter / LIGHT_LENGTH_SCALE
+      : REST_ARC_SPAN;
+  softArc(out, bins, 0, span, REST_LINE_RGB, REST_LINE_RGB, weight, true);
 }
 
 /**

@@ -16,10 +16,14 @@ import {
   PILL_BOTTOM_STRAIGHT_BINS,
   PILL_END_BINS,
   PILL_HALF_STRAIGHT_BINS,
+  PILL_VIEW_HEIGHT_PX,
+  PILL_VIEW_WIDTH_PX,
   PROFILE_HALF_SPAN_PX,
   PROFILE_SPAN_PX,
   REST_LINE_COLOR,
   REST_LINE_WIDTH_PX,
+  SHELL_HEIGHT_PX,
+  SHELL_WIDTH_PX,
   STILL_PHASE,
   addHighlights,
   addRestArc,
@@ -31,6 +35,7 @@ import {
   fillRestLight,
   gatherPhase,
   mapPillPosition,
+  mapStadiumPosition,
   pair,
   parseRgb,
   profileRows,
@@ -39,7 +44,14 @@ import {
   type Rgb,
   type TonePair
 } from '../src/lib/ui/overlay/border-light';
-import { ease, easeInOut, easeOut } from '../src/lib/ui/overlay/shell-motion';
+import { MORPH_MS } from '../src/lib/ui/overlay/overlay-shell-phase';
+import {
+  IDLE_ORB_DIAMETER_PX,
+  createShellSizeModel,
+  ease,
+  easeInOut,
+  easeOut
+} from '../src/lib/ui/overlay/shell-motion';
 import { TONE_COLOR, TONE_SPEED, restartsOrbCycle, type StatusTone } from '../src/lib/ui/overlay/state-tone';
 import { clientHarness } from './helpers/mount-svelte';
 import { sourcePath } from './helpers/render-svelte';
@@ -413,6 +425,108 @@ test('still pose is deterministic, places white at top and bottom centre flanked
   expect(mapPillPosition(0.35)).toBeCloseTo((142 + 23 * Math.PI) / perimeter, 9);
   expect(Math.round(mapPillPosition(0.15) * PILL_BINS)).toBe(PILL_HALF_STRAIGHT_BINS);
   expect(Math.round(mapPillPosition(0.35) * PILL_BINS)).toBe(PILL_HALF_STRAIGHT_BINS + PILL_END_BINS);
+
+  // Stadium mapping is uniform at sigma = 0, equals mapPillPosition at sigma = 1, and blends smoothly in between.
+  for (const pos of [0, 0.075, 0.15, 0.25, 0.35, 0.5, 0.65, 0.85]) {
+    expect(mapStadiumPosition(pos, 0)).toBeCloseTo(pos, 9);
+    expect(mapStadiumPosition(pos, 1)).toBeCloseTo(mapPillPosition(pos), 9);
+    const mid = mapStadiumPosition(pos, 0.5);
+    expect(mid).toBeGreaterThanOrEqual(0);
+    expect(mid).toBeLessThan(1);
+  }
+  const orbBuf = new Float32Array(PILL_BINS * 3);
+  const sigma0Buf = new Float32Array(PILL_BINS * 3);
+  const pillBuf = new Float32Array(PILL_BINS * 3);
+  const sigma1Buf = new Float32Array(PILL_BINS * 3);
+  const sigmaMidBuf = new Float32Array(PILL_BINS * 3);
+  const samplePhase: LightPhase = { white: 0, color: 0, gap: 0, stretch: 1 };
+  evalCyclePhase(0.725, samplePhase);
+  addHighlights(orbBuf, PILL_BINS, samplePhase, tonePair, 'orb');
+  addHighlights(sigma0Buf, PILL_BINS, samplePhase, tonePair, 0);
+  addHighlights(pillBuf, PILL_BINS, samplePhase, tonePair, 'pill');
+  addHighlights(sigma1Buf, PILL_BINS, samplePhase, tonePair, 1);
+  addHighlights(sigmaMidBuf, PILL_BINS, samplePhase, tonePair, 0.5);
+  expect(Array.from(sigma0Buf)).toEqual(Array.from(orbBuf));
+  expect(Array.from(sigma1Buf)).toEqual(Array.from(pillBuf));
+  expect(Array.from(sigmaMidBuf)).not.toEqual(Array.from(orbBuf));
+  expect(Array.from(sigmaMidBuf)).not.toEqual(Array.from(pillBuf));
+});
+
+test('shell-motion size model tracks CSS legs, reversing shortening, idle gather delay and snap', () => {
+  const model = createShellSizeModel('resting', 'active');
+  const size = { width: 0, height: 0 };
+
+  // Outward leg: 44x44 -> 332x48 over MORPH_MS (320 ms) ease-out for both axes.
+  model.update('outward', 'active', 0, false);
+  expect(model.sample(0, size)).toEqual({ width: ORB_DIAMETER_PX, height: ORB_DIAMETER_PX });
+  model.sample(160, size);
+  expect(size.width).toBeCloseTo(ORB_DIAMETER_PX + (PILL_VIEW_WIDTH_PX - ORB_DIAMETER_PX) * easeOut(0.5), 6);
+  expect(size.height).toBeCloseTo(ORB_DIAMETER_PX + (PILL_VIEW_HEIGHT_PX - ORB_DIAMETER_PX) * easeOut(0.5), 6);
+  expect(size.width).toBeGreaterThanOrEqual(size.height);
+  expect(model.sample(320, size)).toEqual({ width: PILL_VIEW_WIDTH_PX, height: PILL_VIEW_HEIGHT_PX });
+
+  // Landed keeps 332x48 without restarting; returning leg uses ease-out for width and ease-in-out for height.
+  model.update('landed', 'active', 320, false);
+  expect(model.sample(350, size)).toEqual({ width: PILL_VIEW_WIDTH_PX, height: PILL_VIEW_HEIGHT_PX });
+  model.update('returning', 'active', 400, false);
+  expect(model.sample(400, size)).toEqual({ width: PILL_VIEW_WIDTH_PX, height: PILL_VIEW_HEIGHT_PX });
+  model.sample(560, size);
+  expect(size.width).toBeCloseTo(PILL_VIEW_WIDTH_PX - (PILL_VIEW_WIDTH_PX - ORB_DIAMETER_PX) * easeOut(0.5), 6);
+  expect(size.height).toBeCloseTo(PILL_VIEW_HEIGHT_PX - (PILL_VIEW_HEIGHT_PX - ORB_DIAMETER_PX) * easeInOut(0.5), 6);
+  expect(size.width).toBeGreaterThanOrEqual(size.height);
+  expect(model.sample(720, size)).toEqual({ width: ORB_DIAMETER_PX, height: ORB_DIAMETER_PX });
+
+  // Reversal at +100 ms mid-outward ends at the CSS-shortened time: 100 + 320 * easeOut(100 / 320).
+  model.update('resting', 'active', 1000, true);
+  model.update('outward', 'active', 1000, false);
+  const p100 = easeOut(100 / MORPH_MS);
+  const shortenedDuration = MORPH_MS * p100;
+  model.sample(1100, size);
+  const wAt100 = size.width;
+  const hAt100 = size.height;
+  model.update('returning', 'active', 1100, false);
+  model.sample(1100, size);
+  expect(size.width).toBeCloseTo(wAt100, 6);
+  expect(size.height).toBeCloseTo(hAt100, 6);
+  model.sample(1100 + shortenedDuration - 16, size);
+  expect(size.width).toBeGreaterThan(ORB_DIAMETER_PX);
+  expect(model.sample(1100 + shortenedDuration, size)).toEqual({ width: ORB_DIAMETER_PX, height: ORB_DIAMETER_PX });
+
+  // Idle resting holds 44 px through ORB_GATHER_MS (240 ms), then shrinks to 33 px over ORB_RISE_MS (180 ms) on ease.
+  model.update('resting', 'active', 2000, true);
+  model.update('resting', 'idle', 2000, false);
+  expect(model.sample(2000, size)).toEqual({ width: ORB_DIAMETER_PX, height: ORB_DIAMETER_PX });
+  expect(model.sample(2000 + ORB_GATHER_MS, size)).toEqual({ width: ORB_DIAMETER_PX, height: ORB_DIAMETER_PX });
+  model.sample(2000 + ORB_GATHER_MS + ORB_RISE_MS / 2, size);
+  const expectedMidIdle = ORB_DIAMETER_PX + (IDLE_ORB_DIAMETER_PX - ORB_DIAMETER_PX) * ease(0.5);
+  expect(size.width).toBeCloseTo(expectedMidIdle, 6);
+  expect(size.height).toBeCloseTo(expectedMidIdle, 6);
+  expect(model.sample(2000 + ORB_GATHER_MS + ORB_RISE_MS, size)).toEqual({
+    width: IDLE_ORB_DIAMETER_PX,
+    height: IDLE_ORB_DIAMETER_PX
+  });
+
+  // Positive delay is preserved on reversal back to idle mid-rise.
+  model.update('resting', 'active', 3000, false);
+  const riseMid = ease(90 / ORB_RISE_MS);
+  model.sample(3090, size);
+  const wAtRiseMid = size.width;
+  model.update('resting', 'idle', 3090, false);
+  model.sample(3090 + ORB_GATHER_MS, size);
+  expect(size.width).toBeCloseTo(wAtRiseMid, 6);
+  model.sample(3090 + ORB_GATHER_MS + ORB_RISE_MS * riseMid - 16, size);
+  expect(size.width).toBeGreaterThan(IDLE_ORB_DIAMETER_PX);
+  expect(model.sample(3090 + ORB_GATHER_MS + ORB_RISE_MS * riseMid, size)).toEqual({
+    width: IDLE_ORB_DIAMETER_PX,
+    height: IDLE_ORB_DIAMETER_PX
+  });
+
+  // Snap settles an active transition immediately.
+  model.update('outward', 'active', 4000, false);
+  model.sample(4080, size);
+  expect(size.width).toBeLessThan(PILL_VIEW_WIDTH_PX);
+  model.update('outward', 'active', 4080, true);
+  expect(model.sample(4080, size)).toEqual({ width: PILL_VIEW_WIDTH_PX, height: PILL_VIEW_HEIGHT_PX });
 });
 
 function installDetailedCanvas2D(win: Window) {
@@ -888,7 +1002,98 @@ test('OrbLight sizes backing and texture stores at DPR 1 and 2, crossfades poses
     h.frame(unseenStart + 452 + ORB_RISE_MS + 60 + 600);
     expect(canvas2d.lastImageData.get(texCanvas)).toEqual(expectedOrbTexture(TONE_COLOR.success, CYCLE_ENTRY_S + 0.6, 2));
 
-    const css = readFileSync(new URL('../src/lib/ui/overlay/overlay-shell.css', import.meta.url), 'utf8');
+    // AMENDMENT 1: entering success, error or copied while the pill is landed restarts the cycle at CYCLE_ENTRY_S.
+    const landedStart = unseenStart + 452 + ORB_RISE_MS + 60 + 600;
+    comp.update({
+      tone: 'active',
+      pose: 'halo',
+      shell: { phase: 'landed', generation: 1 },
+      colors: Array(6).fill(TONE_COLOR.active),
+      animationSpeed: 3
+    });
+    h.flush();
+    h.frame(landedStart + 1000);
+    const shellTexCanvas = canvas2d.created.find((c) => canvas2d.textureSizes.get(c)?.width === PILL_BINS)!;
+    expect(shellTexCanvas).toBeDefined();
+    const expectedLandedPillTexture = (hex: string, clockSeconds: number) => {
+      const light = new Float32Array(PILL_BINS * 3);
+      const phase: LightPhase = { white: 0, color: 0, gap: 0, stretch: 1 };
+      evalCyclePhase(clockSeconds, phase);
+      addHighlights(light, PILL_BINS, phase, pair(hex, [[0, 0, 0], [0, 0, 0]]), 'pill');
+      const profile = buildProfile(2);
+      const out = new Uint8ClampedArray(PILL_BINS * profile.length * 4);
+      fillLightTexture(light, profile, PILL_BINS, profile.length, out);
+      return out;
+    };
+    let landedNow = landedStart + 1000;
+    for (const restartTone of ['success', 'error', 'copied'] as const) {
+      comp.update({ tone: restartTone, colors: Array(6).fill(TONE_COLOR[restartTone]), animationSpeed: 3 });
+      h.flush();
+      landedNow += 16;
+      h.frame(landedNow);
+      expect(canvas2d.lastImageData.get(shellTexCanvas)).toEqual(
+        expectedLandedPillTexture(TONE_COLOR[restartTone], CYCLE_ENTRY_S + 0.016)
+      );
+      landedNow += 1000;
+      h.frame(landedNow);
+    }
+
+    // Returning to resting releases the shell canvas backing store back to 0x0.
+    comp.update({ shell: { phase: 'resting', generation: 2 } });
+    h.flush();
+    const shellCanvas = h.target.querySelector<HTMLCanvasElement>('.shell-light')!;
+    expect([shellCanvas.width, shellCanvas.height]).toEqual([0, 0]);
+
+    // Loading spin crossfades into the pill cycle during an outward morph (effective pose becomes 'halo').
+    comp.update({
+      tone: 'loading',
+      pose: 'ring',
+      shell: { phase: 'resting', generation: 2 },
+      colors: Array(6).fill(TONE_COLOR.loading),
+      animationSpeed: 3
+    });
+    h.flush();
+    landedNow += 400;
+    h.frame(landedNow);
+    comp.update({ shell: { phase: 'outward', generation: 3 } });
+    h.flush();
+    canvas2d.drawImages.get(shellCanvas)!.length = 0;
+    landedNow += 150;
+    h.frame(landedNow);
+    const loadingMidTex = canvas2d.lastImageData.get(shellTexCanvas)!.slice();
+    landedNow += 200;
+    h.frame(landedNow);
+    expect(canvas2d.lastImageData.get(shellTexCanvas)).not.toEqual(loadingMidTex);
+
+    // Leaving idle straight into outward lifts the 20 px rest arc toward the stadium's top edge.
+    comp.update({
+      tone: 'idle',
+      pose: 'rest',
+      shell: { phase: 'resting', generation: 4 },
+      colors: Array(6).fill(REST_LINE_COLOR),
+      animationSpeed: 1
+    });
+    h.flush();
+    landedNow += ORB_GATHER_MS + ORB_RISE_MS + 16;
+    h.frame(landedNow);
+    expect(h.frames.size).toBe(0);
+    comp.update({
+      tone: 'copied',
+      pose: 'halo',
+      shell: { phase: 'outward', generation: 5 },
+      colors: Array(6).fill(TONE_COLOR.copied),
+      animationSpeed: 3
+    });
+    h.flush();
+    canvas2d.drawImages.get(shellCanvas)!.length = 0;
+    landedNow += 90;
+    h.frame(landedNow);
+    const stadiumLiftSlices = canvas2d.drawImages.get(shellCanvas)!;
+    expect(stadiumLiftSlices.length).toBeGreaterThan(0);
+    expect(stadiumLiftSlices.every((d) => d.f < 28 * 2 && d.f > (28 - 23) * 2)).toBe(true);
+
+    const css = readFileSync(new URL('../src/lib/ui/overlay/overlay-shell.css', import.meta.url), 'utf8')
+      .replace(/\/\*[\s\S]*?\*\//g, '');
     expect(css).toContain(`--orb-size: ${ORB_DIAMETER_PX}px;`);
     expect(css).toContain(`--orb-rise-ms: ${ORB_RISE_MS}ms;`);
     expect(css).toContain(`--orb-gather-ms: ${ORB_GATHER_MS}ms;`);
@@ -897,10 +1102,28 @@ test('OrbLight sizes backing and texture stores at DPR 1 and 2, crossfades poses
     expect(restingRule).toContain('height var(--orb-rise-ms) ease');
     expect(restingRule).toContain('top var(--orb-rise-ms) ease');
     const idleRestingRule = css.match(/main\[data-tone='idle'\]\[data-morph-phase='resting'\]\s+\.orb-shell\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(idleRestingRule).toContain(`width: ${IDLE_ORB_DIAMETER_PX}px;`);
+    expect(idleRestingRule).toContain(`height: ${IDLE_ORB_DIAMETER_PX}px;`);
     expect(idleRestingRule).toContain('--glass-fade-delay: var(--orb-gather-ms);');
     expect(idleRestingRule).toContain('width var(--orb-rise-ms) ease var(--orb-gather-ms)');
     expect(idleRestingRule).toContain('height var(--orb-rise-ms) ease var(--orb-gather-ms)');
     expect(idleRestingRule).toContain('top var(--orb-rise-ms) ease var(--orb-gather-ms)');
+    const orbShellRule = css.match(/(?:^|\})\s*\.orb-shell\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(orbShellRule).toContain(`width ${MORPH_MS}ms ease-out`);
+    expect(orbShellRule).toContain(`height ${MORPH_MS}ms ease-out`);
+    const outwardRule = css.match(/main\[data-morph-phase='outward'\]\s+\.orb-shell,\s*main\[data-morph-phase='landed'\]\s+\.orb-shell\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(outwardRule).toContain(`width: ${PILL_VIEW_WIDTH_PX}px;`);
+    expect(outwardRule).toContain(`height: ${PILL_VIEW_HEIGHT_PX}px;`);
+    const returningRule = css.match(/main\[data-morph-phase='returning'\]\s+\.orb-shell\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(returningRule).toContain(`width ${MORPH_MS}ms ease-out`);
+    expect(returningRule).toContain(`height ${MORPH_MS}ms ease-in-out`);
+    const shellLightRule = css.match(/\.overlay\s+\.orb-halo\s+\.shell-light\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(shellLightRule).toContain(`width: ${SHELL_WIDTH_PX}px;`);
+    expect(shellLightRule).toContain(`height: ${SHELL_HEIGHT_PX}px;`);
+    expect(shellLightRule).toContain('pointer-events: none;');
+    expect(css).not.toContain('--halo-opacity');
+    expect(css).not.toMatch(/main\[data-tone='idle'\]\[data-morph-phase='returning'\]\s+\.orb-shell/);
+    expect(css).not.toMatch(/(?:^|\})\s*\.border-light\s*\{/);
     expect(css).toMatch(/main\[data-visual-paused='true'\][^\{]*\.orb-shell[^\{]*\{[^}]*transition\s*:\s*none\s*!important/);
     expect(css).toMatch(/@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[^}]*transition\s*:\s*none\s*!important/);
 

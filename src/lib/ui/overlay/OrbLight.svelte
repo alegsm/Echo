@@ -2,6 +2,7 @@
   import { onMount } from 'svelte';
   import { REST_LINE_COLOR } from './border-light';
   import { createOrbLightPainter, type OrbLightPainter } from './border-light-painter';
+  import { emptyShell, type ShellPhase } from './overlay-shell-phase';
   import type { StatusTone, TonePose } from './state-tone';
 
   type Props = {
@@ -9,6 +10,7 @@
     eligible?: boolean;
     warning?: boolean;
     reducedMotion?: boolean;
+    shell?: ShellPhase;
     motion?: { colors: string[]; speed: number };
     colors: string[];
     tone: StatusTone;
@@ -27,6 +29,7 @@
     eligible = true,
     reducedMotion = false,
     warning = false,
+    shell = emptyShell,
     motion
   }: Props = $props();
 
@@ -42,6 +45,14 @@
     active.setLightCanvas(canvas);
     return () => {
       active.clearLightCanvas(canvas);
+    };
+  }
+
+  function attachShell(canvas: HTMLCanvasElement) {
+    const active = ensurePainter(canvas.ownerDocument);
+    active.setShellCanvas(canvas);
+    return () => {
+      active.clearShellCanvas(canvas);
     };
   }
 
@@ -67,6 +78,7 @@
   $effect(() => {
     tone;
     pose;
+    shell;
     colors;
     motion;
     animationSpeed;
@@ -77,6 +89,7 @@
     painter?.update({
       tone,
       pose,
+      shell,
       eligible,
       reducedMotion,
       warning,
@@ -89,6 +102,7 @@
 
 {#snippet drawing()}
   <canvas class={className} aria-hidden="true" {@attach attachLight}></canvas>
+  <canvas class="shell-light" aria-hidden="true" {@attach attachShell}></canvas>
 {/snippet}
 
 {#if warning}

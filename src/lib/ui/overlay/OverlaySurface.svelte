@@ -59,26 +59,7 @@
   const reducedMotion = $derived(Boolean(model.reducedMotion));
   // A re-copy notice is newer than any transcription notice of the cancelled first tap.
   const notice = $derived(model.copyNotice || model.transcriptionNotice);
-
-  let haloEligible = $state(true);
-  let outlineEligible = $state(false);
-
-  function trackLights() {
-    const phase = shell.phase;
-    const generation = shell.generation;
-    const suppressed = expanded || !documentVisible || reducedMotion;
-    let active = true;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    haloEligible = !suppressed && phase !== 'landed';
-    outlineEligible = !suppressed && phase !== 'resting';
-    const delay = phase === 'outward' ? 240 : phase === 'returning' ? 80 : 0;
-    if (!suppressed && delay) timer = setTimeout(() => {
-      if (!active || model.shell.generation !== generation) return;
-      if (phase === 'outward') haloEligible = false;
-      else outlineEligible = false;
-    }, delay);
-    return () => { active = false; clearTimeout(timer); };
-  }
+  const lightEligible = $derived(!expanded && documentVisible && !reducedMotion);
 
   function trackShell(node: HTMLElement) {
     const { phase, generation } = shell;
@@ -222,7 +203,6 @@
 </script>
 
 <main
-  {@attach trackLights}
   data-state={model.snapshot.state}
   data-visual-paused={model.expanded || model.documentVisible === false}
   data-reduced-motion={Boolean(model.reducedMotion)}
@@ -243,7 +223,7 @@
     <div data-copy-announcement role="status" aria-live="polite" aria-atomic="true" class="sr-only">{model.copyAnnouncement ?? ''}</div>
     <div class="morph-anchor" aria-hidden="true">
       <div data-morph-shell data-morph-phase={model.shell.phase} class="orb-shell" aria-hidden="true" {@attach trackShell}>
-        <OutlineParticles warning={model.statusTone === 'warning'} eligible={outlineEligible} reducedMotion={Boolean(model.reducedMotion)} />
+        <OutlineParticles warning={model.statusTone === 'warning'} />
         {#if (model.previewText || notice) && !model.expanded && model.shell.phase === 'landed'}
           <div data-preview-pill class="preview-pill" class:fading={model.previewFading} aria-hidden="true">
             {#if notice}
@@ -289,8 +269,9 @@
         <OrbLight
           warning={model.statusTone === 'warning'}
           class="echo-threaded-ring"
-          eligible={haloEligible}
+          eligible={lightEligible}
           reducedMotion={Boolean(model.reducedMotion)}
+          shell={shell}
           motion={model.motion}
           colors={model.ringColors}
           tone={model.statusTone}

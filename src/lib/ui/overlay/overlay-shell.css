@@ -371,6 +371,18 @@ main.has-preview[data-tone]:not([data-tone='idle']) .orb-shell {
   width: 68px;
 }
 
+/* Keep the shell canvas a fixed 340x56 px box centred in .orb-halo so morphs never resize it. */
+.overlay .orb-halo .shell-light {
+  display: block;
+  height: 56px;
+  left: 50%;
+  pointer-events: none;
+  position: absolute;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: 340px;
+}
+
 /* Both destinations use one element, so interrupted transitions keep their computed geometry. */
 main[data-morph-phase='outward'] .orb-shell,
 main[data-morph-phase='landed'] .orb-shell {
@@ -392,39 +404,14 @@ main[data-morph-phase='returning'] .orb-shell {
   transition: color 160ms ease, width 320ms ease-out, height 320ms ease-in-out, top 320ms ease-in-out, border-radius 320ms ease-out, opacity var(--glass-fade-ms, 160ms) ease var(--glass-fade-delay, 0ms), box-shadow 200ms ease;
 }
 
-/* Fade during the last 120ms of return, before resting shrinks the bare idle halo. */
-main[data-tone='idle'][data-morph-phase='returning'] .orb-shell {
-  --glass-fade-ms: 120ms;
-  --glass-fade-delay: 200ms;
-  opacity: 0;
-}
-
 main[data-morph-phase='resting'],
 main[data-morph-phase='returning'] {
-  --halo-opacity: 1;
   --outline-opacity: 0;
 }
 
 main[data-morph-phase='outward'],
 main[data-morph-phase='landed'] {
-  --halo-opacity: 0;
   --outline-opacity: 1;
-}
-
-main[data-morph-phase='outward'] .orb-halo,
-main[data-morph-phase='landed'] .orb-halo {
-  opacity: var(--halo-opacity);
-  transition: opacity 240ms linear, width 180ms ease, height 180ms ease;
-}
-
-main[data-morph-phase='returning'] .orb-halo {
-  opacity: var(--halo-opacity);
-  transition: opacity 160ms linear 160ms, width 180ms ease, height 180ms ease;
-}
-
-main[data-morph-phase='resting'] .orb-halo {
-  opacity: var(--halo-opacity);
-  transition: width 180ms ease, height 180ms ease;
 }
 
 .outline-particles {
@@ -462,13 +449,8 @@ main[data-morph-phase='returning'] .outline-particles {
   opacity: 0.55;
 }
 
-.border-light {
-  stroke: var(--outline-core, #bdeeff);
-}
-
 /* Only warning light layers animate opacity; their parents retain morph opacity. */
 .warning-light,
-.outline-layers,
 .outline-drawing {
   display: block;
   width: 100%;
@@ -476,7 +458,6 @@ main[data-morph-phase='returning'] .outline-particles {
   overflow: visible;
 }
 
-.outline-layers,
 .outline-drawing,
 .warning-base {
   position: absolute;
