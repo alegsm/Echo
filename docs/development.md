@@ -277,7 +277,7 @@ Marks are buffered in arrival order and written only after two quiet seconds onc
 
 ## Performance acceptance
 
-[perf-budgets.json](../scripts/perf-budgets.json) holds the inclusive size limits checked by [perf-sizes.ts](../scripts/perf-sizes.ts). The limits are alarms, not targets: each sits well above the current size, so a feature has room and only accidental growth fails the check, such as a lost release profile setting or a heavy dependency.
+[perf-budgets.json](../scripts/perf-budgets.json) holds the inclusive size limits checked by [perf-sizes.ts](../scripts/perf-sizes.ts) and the inclusive macOS runtime limits checked by [perf-runtime.ts](../scripts/perf-runtime.ts). The size limits are alarms, not targets: each sits well above the current size, so a feature has room and only accidental growth fails the check, such as a lost release profile setting or a heavy dependency. The runtime limits are the performance budgets themselves, so a figure can be over its limit on a normal day; treat that as a finding to look into.
 
 | Metric | Scope | Limit (bytes) |
 | --- | --- | --- |
@@ -296,6 +296,24 @@ Run the macOS check by hand after `bun run tauri:build --bundles app`, because C
 ```sh
 bun scripts/perf-sizes.ts --macos-app src-tauri/target/release/bundle/macos/Echo.app
 ```
+
+| Metric | Scope | Limit |
+| --- | --- | --- |
+| `keyToAudioP50Ms` | Key press to first audio, p50 (`pcm_us - key_us`) | 150 ms |
+| `keyToAudioP95Ms` | Key press to first audio, p95 (`pcm_us - key_us`) | 300 ms |
+| `stopToPasteP50Ms` | Stop to delivery, p50 (`paste_us - stop_us` or `copy_us - stop_us`) | 750 ms |
+| `stopToPasteP90Ms` | Stop to delivery, p90 (`paste_us - stop_us` or `copy_us - stop_us`) | 1,200 ms |
+| `hostP90Bytes` | Post-dictation host physical footprint, p90 (`host_bytes`) | 80,000,000 bytes |
+| `overlayP90Bytes` | Post-dictation overlay physical footprint, p90 (`overlay_bytes`) | 120,000,000 bytes |
+| `totalP90Bytes` | Post-dictation combined physical footprint, p90 (host, overlay and dashboard when present) | 200,000,000 bytes |
+
+Run the runtime check by hand on a Mac with **Debug log** turned on after at least 20 dictations, and before a release; CI cannot run it because it needs a real log. The log rotates into two archives, so pass every file that exists:
+
+```sh
+bun scripts/perf-runtime.ts ~/Library/Logs/app.echostt.desktop/Echo*.log
+```
+
+Stop to delivery includes the provider's response time, so a slow network can put it over. On macOS, [overlay_recycle.rs](../src-tauri/src/services/overlay_recycle.rs) arms an idle overlay reload when the overlay web process reaches 200 MiB. The script does not cover idle CPU, wakeups or launch time.
 
 Change a limit only by editing [perf-budgets.json](../scripts/perf-budgets.json) in a reviewed change. A feature that needs more room raises its limit in the same change.
 

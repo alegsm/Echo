@@ -3,5 +3,14 @@
     "frontendBytes": 500000,
     "macMainBytes": 16000000,
     "macBundleBytes": 20000000
+  },
+  "runtime": {
+    "keyToAudioP50Ms": 150,
+    "keyToAudioP95Ms": 300,
+    "stopToPasteP50Ms": 750,
+    "stopToPasteP90Ms": 1200,
+    "hostP90Bytes": 80000000,
+    "overlayP90Bytes": 120000000,
+    "totalP90Bytes": 200000000
   }
 }
