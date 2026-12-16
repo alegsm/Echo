@@ -115,6 +115,9 @@ test.each([
   ['recording progress before warning threshold', false, (s) => { s.recordingProgress = { type: 'recording_progress', intentId: 'i1', sessionId: 's1', elapsedMs: 10_000, limitMs: 600_000 }; }],
   ['preview visible', false, (s) => { s.preview = { ...s.preview, phase: 'visible', text: 'hello' }; }],
   ['preview fading', false, (s) => { s.preview = { ...s.preview, phase: 'fading', text: 'hello' }; }],
+  ['shell morphing outward', false, (s) => { s.shell = { ...s.shell, phase: 'outward' }; }],
+  ['shell landed', false, (s) => { s.shell = { ...s.shell, phase: 'landed' }; }],
+  ['shell morphing back', false, (s) => { s.shell = { ...s.shell, phase: 'returning' }; }],
   ['hands-free latched', false, (s) => { s.handsFree = true; }],
 ] as [string, boolean, (state: ReturnType<typeof initialOverlayState>) => void][])('overlayAtRest: %s', (_label, expected, mutate) => {
   const state = initialOverlayState();

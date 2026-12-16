@@ -75,14 +75,33 @@
   let motionGeneration = 0;
   let mounted = false;
   let flushAfterDictation = false;
-  const styleCacheAtRest = $derived(
-    overlayAtRest(viewState) && viewState.shell.phase === 'resting' && !expanded
-  );
+  let unsubscribeRuntime: (() => void) | undefined;
+  const styleCacheAtRest = $derived(overlayAtRest(viewState) && !expanded);
 
   const controller = createOverlayController(viewState, {
     reducedMotion: () => reducedMotion, refreshPreviewWindow, clearTerminalStateTimer, showTerminalStateTemporarily
   });
   const { handleRuntimeEvent } = controller;
+
+  async function recycleOverlay() {
+    if (!mounted || !overlayAtRest(viewState) || !overlayWindow.atRest) return;
+    unsubscribeRuntime?.();
+    unsubscribeRuntime = undefined;
+    flushAfterDictation = false;
+    if (typeof document !== 'undefined') cancelStyleCacheFlush(document);
+    overlayWindow.markResumed();
+    clearTerminalStateTimer();
+    controller.dispose();
+    const currentRuntime = runtime;
+    runtime = undefined;
+    try {
+      await currentRuntime?.dispose();
+    } catch {
+      // Reload even if teardown rejects so the overlay does not stay detached from its runtime.
+    }
+    if (!mounted) return;
+    window.location.reload();
+  }
 
   onMount(() => {
     mounted = true;
@@ -93,7 +112,13 @@
     preference.addEventListener('change', syncMotion);
     document.addEventListener('visibilitychange', syncVisibility);
     runtime = createRuntime({ hotkeyOwner: true });
-    const unsubscribe = runtime.subscribe(handleRuntimeEvent);
+    unsubscribeRuntime = runtime.subscribe((event) => {
+      if (event.type === 'recycle_requested') {
+        void recycleOverlay();
+        return;
+      }
+      handleRuntimeEvent(event);
+    });
 
     void overlayWindow.initialize().then(() => { if (mounted) syncShell(); });
 
@@ -112,8 +137,10 @@
       document.removeEventListener('visibilitychange', syncVisibility);
       motionGeneration++;
       if (motionFrame !== undefined) cancelAnimationFrame(motionFrame);
-      unsubscribe();
+      unsubscribeRuntime?.();
+      unsubscribeRuntime = undefined;
       void runtime?.dispose();
+      runtime = undefined;
       clearTerminalStateTimer();
       controller.dispose();
       cancelStyleCacheFlush(document);

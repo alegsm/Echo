@@ -68,6 +68,7 @@ class DesktopRuntime implements EchoRuntime {
   private readonly state;
   private readonly transcriptDelivery;
   private unlistenCredentials: (() => void) | undefined;
+  private unlistenRecycle: (() => void) | undefined;
   private readonly clock: HotkeyClock;
   private recopyOnDoubleTap = false;
   /** The delivered transcript a double tap may copy again; the text stays in native state. */
@@ -280,6 +281,8 @@ class DesktopRuntime implements EchoRuntime {
     this.listeners.clear();
     this.unlistenCredentials?.();
     this.unlistenCredentials = undefined;
+    this.unlistenRecycle?.();
+    this.unlistenRecycle = undefined;
     this.settings.dispose();
     this.history.dispose();
     this.state.dispose();
@@ -294,7 +297,12 @@ class DesktopRuntime implements EchoRuntime {
     if (this.options.hotkeyOwner) await this.partialTranscript.start(this.options.boundary, (event) => this.onCapture(event));
     if (this.isDisposed) return;
     await this.listenForCredentialChanges();
-    if (this.options.hotkeyOwner) await this.hotkeys.start();
+    if (this.isDisposed) return;
+    if (this.options.hotkeyOwner) {
+      await this.listenForRecycleRequests();
+      if (this.isDisposed) return;
+      await this.hotkeys.start();
+    }
   }
 
   private onCapture(event: CaptureEvent) {
@@ -378,6 +386,14 @@ class DesktopRuntime implements EchoRuntime {
     });
     if (this.isDisposed) pending();
     else this.unlistenCredentials = pending;
+  }
+
+  private async listenForRecycleRequests() {
+    const pending = await this.options.boundary.listen('echo-overlay-recycle', () => {
+      this.emit({ type: 'recycle_requested' });
+    });
+    if (this.isDisposed) pending();
+    else this.unlistenRecycle = pending;
   }
 
   private async settle(action: () => Promise<EchoSnapshot | undefined>) {

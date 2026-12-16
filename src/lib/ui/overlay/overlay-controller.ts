@@ -77,6 +77,7 @@ export function overlayAtRest(state: OverlayState): boolean {
   return overlayPresentation(state).statusTone === 'idle'
     && !state.transcriptionNotice
     && state.preview.phase === 'hidden'
+    && state.shell.phase === 'resting'
     && !state.handsFree
     && state.recordingProgress === null;
 }

@@ -39,12 +39,17 @@ export class OverlayWindowShapes {
     return this.requested === 'preview' && this.committed === 'preview';
   }
 
+  get atRest() {
+    return this.requested === 'compact' && this.committed === 'compact' && this.running === undefined;
+  }
+
   private get requested(): Shape {
     return this.expanded ? 'expanded' : this.preview ? 'preview' : 'compact';
   }
 
-  initialize(native: NativeWindow) {
+  initialize(native: NativeWindow, resumed = false) {
     this.native = native;
+    if (resumed) this.placed = 'compact';
     return this.reconcile();
   }
 

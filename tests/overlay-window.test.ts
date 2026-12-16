@@ -38,7 +38,7 @@ function harness() {
   };
   return {
     shapes, requests, errors,
-    initialize: () => shapes.initialize(native),
+    initialize: (resumed = false) => shapes.initialize(native, resumed),
     pause(step: string) {
       const gate = deferred();
       const entered = deferred();
@@ -56,6 +56,45 @@ function shapeRequests(width: number, height: number, sourceCellOffset = { x: 0,
     ['show', undefined]
   ];
 }
+
+test('resumed initialization keeps the current cell and atRest tracks compact settled geometry', async () => {
+  const fresh = harness();
+  expect(fresh.shapes.atRest).toBe(false);
+  const releaseInit = fresh.pause('size');
+  const starting = fresh.initialize();
+  await releaseInit.entered;
+  expect(fresh.shapes.atRest).toBe(false);
+  releaseInit();
+  await starting;
+  expect(fresh.requests).toEqual(shapeRequests(80, 80, { x: 0, y: 0 }, false));
+  expect(fresh.shapes.atRest).toBe(true);
+
+  const releasePreview = fresh.pause('position');
+  const growing = fresh.shapes.setPreview(true);
+  await releasePreview.entered;
+  expect(fresh.shapes.atRest).toBe(false);
+  releasePreview();
+  await growing;
+  expect(fresh.shapes.atRest).toBe(false);
+
+  await fresh.shapes.setExpanded(true);
+  expect(fresh.shapes.atRest).toBe(false);
+  await fresh.shapes.setExpanded(false);
+  expect(fresh.shapes.atRest).toBe(false);
+
+  const releaseCompact = fresh.pause('show');
+  const shrinking = fresh.shapes.setPreview(false);
+  await releaseCompact.entered;
+  expect(fresh.shapes.atRest).toBe(false);
+  releaseCompact();
+  await shrinking;
+  expect(fresh.shapes.atRest).toBe(true);
+
+  const resumed = harness();
+  await resumed.initialize(true);
+  expect(resumed.requests).toEqual(shapeRequests(80, 80, { x: 0, y: 0 }, true));
+  expect(resumed.shapes.atRest).toBe(true);
+});
 
 test('user loop: three chunks, timed reveals, expand/collapse, reduced motion, fade and cancel', async () => {
   const h = harness();

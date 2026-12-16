@@ -82,19 +82,23 @@ function installCanvas2D(win: Window) {
 }
 
 // Keep: intact components with only the native window/runtime, canvas context and browser clock simulated.
-async function overlay() {
+async function overlay(options: {
+  onDispose?: () => void | Promise<void>;
+  onInvoke?: (command: string, args: unknown) => unknown;
+  beforeMount?: (win: Window) => void;
+} = {}) {
   const h = await clientHarness(new URL('../src/lib/ui/overlay/OverlayApp.svelte', import.meta.url));
   const canvas2d = installCanvas2D(h.window);
   let listener: (event: EchoRuntimeEvent) => void = () => {};
   let snapshot = initialOverlayState().snapshot;
   (h.window as any).__TAURI_INTERNALS__ = {
     metadata: { currentWindow: { label: 'overlay' }, currentWebview: { label: 'overlay' } },
-    invoke: async () => undefined
+    invoke: async (command: string, args: unknown) => options.onInvoke?.(command, args)
   };
   const runtime = {
     getSnapshot: async () => snapshot,
     subscribe(fn: typeof listener) { listener = fn; return () => { listener = () => {}; }; },
-    dispose() {}
+    dispose() { return options.onDispose?.(); }
   } as unknown as EchoRuntime;
   async function settle() { for (let i = 0; i < 20; i++) { await Promise.resolve(); h.flush(); } }
   async function send(event: EchoRuntimeEvent) {
@@ -107,6 +111,7 @@ async function overlay() {
     h.window.document.dispatchEvent(new h.window.Event('visibilitychange')); h.flush();
   }
   function frames(from: number, to: number) { for (let now = from; now <= to; now += 16) h.frame(now); }
+  options.beforeMount?.(h.window);
   h.mount({ createRuntime: () => runtime }); await settle();
   return { ...h, canvas2d, send, state, settle, hidden, framesThrough: frames, async cleanup() { canvas2d.restore(); await h.cleanup(); } };
 }
@@ -663,7 +668,7 @@ test('OverlayApp flushes WebKit style cache once 500 ms after post-dictation res
       projection: { dictationId: 'd1', phase: 'active', eligible: true, text: 'hello world', ordinal: -1 }
     });
     expect(timersWithDelay(500)).toHaveLength(0);
-    // Cancel directly to idle while shell is morphing back: overlayAtRest is true, but shell is not resting yet.
+    // Cancel directly to idle while shell is morphing back: shell is not resting yet, so overlayAtRest is false.
     await h.state('idle');
     expect(h.target.querySelector('main')?.getAttribute('data-morph-phase')).toBe('returning');
     expect(timersWithDelay(500)).toHaveLength(0);
@@ -735,5 +740,121 @@ test('OverlayApp flushes WebKit style cache once 500 ms after post-dictation res
     expect(h.timers.size).toBe(0);
   } finally {
     await h.cleanup();
+  }
+});
+
+test('OverlayApp recycles only at rest: cancels pending flush timers, marks resumed, disposes once, then reloads once', async () => {
+  const trace: string[] = [];
+  let resolveDispose!: () => void;
+  let disposePromise: Promise<void> | undefined;
+  const h = await overlay({
+    onDispose() {
+      trace.push('dispose:start');
+      disposePromise = new Promise<void>((resolve) => {
+        resolveDispose = () => {
+          trace.push('dispose:end');
+          resolve();
+        };
+      });
+      return disposePromise;
+    }
+  });
+  try {
+    h.window.location.reload = () => { trace.push('reload'); };
+
+    const fontEvents: { op: 'add' | 'delete'; face: unknown }[] = [];
+    class FakeFontFace {
+      constructor(public family: string, public source: string) {}
+    }
+    Object.defineProperty(h.window, 'FontFace', { configurable: true, value: FakeFontFace });
+    Object.defineProperty(h.window.document, 'fonts', {
+      configurable: true,
+      value: {
+        add(face: unknown) { fontEvents.push({ op: 'add', face }); return this; },
+        delete(face: unknown) { fontEvents.push({ op: 'delete', face }); return true; },
+        addEventListener() {},
+        removeEventListener() {}
+      }
+    });
+
+    const timersWithDelay = (delay: number) => [...h.timers.entries()].filter(([, t]) => t.delay === delay);
+    const fireDelay = (delay: number) => {
+      for (const [id, timer] of timersWithDelay(delay)) {
+        h.timers.delete(id);
+        timer.fn();
+      }
+      h.flush();
+    };
+    const clickButton = async (selector: string) => {
+      (h.target.querySelector(selector) as unknown as { click(): void }).click();
+      h.settleEvents();
+      await h.settle();
+    };
+
+    // Refused while recording.
+    await h.state('recording');
+    await h.send({ type: 'recycle_requested' });
+    expect(trace).toEqual([]);
+    expect(h.window.sessionStorage.getItem('echo-overlay-resumed')).toBeNull();
+    await h.state('idle');
+
+    // Refused while expanded.
+    await clickButton('button.matrix-shell');
+    await h.send({ type: 'recycle_requested' });
+    expect(trace).toEqual([]);
+    await clickButton('button.collapse-button');
+
+    // Refused while copy notice is visible.
+    await h.send({ type: 'transcript_recopied' });
+    await h.send({ type: 'recycle_requested' });
+    expect(trace).toEqual([]);
+    fireDelay(2000);
+    await h.settle();
+    // Finish any shell return morph from the copy notice.
+    fireDelay(352);
+    await h.settle();
+
+    // Start the 300 ms style-cache flush delete hold before requesting recycle.
+    expect(timersWithDelay(500)).toHaveLength(1);
+    fireDelay(500);
+    expect(timersWithDelay(300)).toHaveLength(1);
+    expect(fontEvents.map((e) => e.op)).toEqual(['add']);
+
+    // At rest: cancels the pending flush timer, marks resumed, awaits dispose, then reloads once.
+    await h.send({ type: 'recycle_requested' });
+    expect(trace).toEqual(['dispose:start']);
+    expect(h.window.sessionStorage.getItem('echo-overlay-resumed')).not.toBeNull();
+    expect(timersWithDelay(300)).toHaveLength(0);
+    expect(fontEvents.map((e) => e.op)).toEqual(['add', 'delete']);
+
+    resolveDispose();
+    await disposePromise;
+    await h.settle();
+    expect(trace).toEqual(['dispose:start', 'dispose:end', 'reload']);
+
+    // Unmounting after recycle does not dispose a second time.
+    await h.unmount();
+    expect(trace).toEqual(['dispose:start', 'dispose:end', 'reload']);
+  } finally {
+    await h.cleanup();
+  }
+
+  // A resumed mount consumes the sessionStorage marker and passes keepCell: true to position_overlay.
+  const placements: unknown[] = [];
+  const resumed = await overlay({
+    beforeMount(win) {
+      win.sessionStorage.setItem('echo-overlay-resumed', '1');
+    },
+    onInvoke(command, args) {
+      if (command === 'position_overlay') placements.push(args);
+    }
+  });
+  try {
+    expect(placements).toEqual([{
+      width: 80, height: 80, bottomGap: 0, keepCell: true, sourceCellOffset: { x: 0, y: 0 }
+    }]);
+    expect(resumed.window.sessionStorage.getItem('echo-overlay-resumed')).toBeNull();
+  } finally {
+    await resumed.cleanup();
   }
 });
