@@ -139,11 +139,14 @@ fn initialize_runtime(
         .map_err(|error| std::io::Error::other(error.to_string()))?;
     app.manage(audio_capture.clone());
     #[cfg(target_os = "macos")]
-    crate::services::performance::apply_setting(
-        app.handle(),
-        persisted.revision,
-        persisted.settings.debug_logging_enabled,
-    );
+    {
+        crate::services::performance::apply_setting(
+            app.handle(),
+            persisted.revision,
+            persisted.settings.debug_logging_enabled,
+        );
+        crate::services::overlay_recycle::start(app.handle());
+    }
     Ok(audio_capture)
 }
 

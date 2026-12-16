@@ -3,6 +3,8 @@ pub mod credentials;
 pub mod dictation;
 pub mod login_item;
 #[cfg(target_os = "macos")]
+pub mod overlay_recycle;
+#[cfg(target_os = "macos")]
 pub mod performance;
 pub mod runtime;
 pub mod transcript_delivery;

@@ -78,11 +78,7 @@ pub fn request_install<R: Runtime>(app: &AppHandle<R>) -> UpdateEnvelope {
     };
     let admitted = service.status();
     let source = PluginSource::new(app.clone());
-    let gate = IdleGate {
-        capture: app.state::<DesktopAudioCapture>().inner().clone(),
-        runtime: app.state::<EchoRuntime>().inner().clone(),
-        deliveries: transcript_delivery::activity,
-    };
+    let gate = IdleGate::for_app(app);
     let worker = service.clone();
     let failed_version = version.clone();
     let spawned = std::thread::Builder::new()
@@ -160,7 +156,7 @@ pub(crate) fn run_install<S: UpdateSource>(
 /// The one definition of idle for an install: no capture reservation or session, no
 /// capture phase other than Idle, no active job, no pending delivery, and the quiet
 /// period since the last of those ended.
-pub(super) fn is_idle(
+pub(crate) fn is_idle(
     capture_reserved: bool,
     work: Activity,
     deliveries: Activity,
@@ -184,7 +180,15 @@ pub(crate) struct IdleGate {
 }
 
 impl IdleGate {
-    pub(super) fn is_idle_at(&self, now: Instant) -> bool {
+    pub(crate) fn for_app<R: Runtime>(app: &AppHandle<R>) -> Self {
+        Self {
+            capture: app.state::<DesktopAudioCapture>().inner().clone(),
+            runtime: app.state::<EchoRuntime>().inner().clone(),
+            deliveries: transcript_delivery::activity,
+        }
+    }
+
+    pub(crate) fn is_idle_at(&self, now: Instant) -> bool {
         let work = self.runtime.activity().unwrap_or(Activity::Running);
         is_idle(
             self.capture.has_reservation(),

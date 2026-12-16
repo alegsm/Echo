@@ -259,6 +259,7 @@ Marks are buffered in arrival order and written only after two quiet seconds onc
 - `perf copy_us=N` — successful protected clipboard publication for copy-only delivery in [services/transcript_delivery.rs](../src-tauri/src/services/transcript_delivery.rs). Explicit Copy and double-tap re-copy emit neither `copy_us` nor `paste_us`.
 - `perf paste_us=N` — successful paste dispatch before clipboard restoration in [services/transcript_delivery.rs](../src-tauri/src/services/transcript_delivery.rs).
 - `perf sample_us=N [host_bytes=N] [overlay_bytes=N] [dashboard_bytes=N]` — post-dictation `ri_phys_footprint` (`proc_pid_rusage` V4) for the host and existing webview processes, written after the buffered marks.
+- `perf recycle_before_bytes=N [recycle_after_bytes=N]` — overlay `ri_phys_footprint` before and 10 seconds after an idle recycle request in [services/overlay_recycle.rs](../src-tauri/src/services/overlay_recycle.rs). Unlike the marks above, this line is written whether **Debug log** is on or off.
 
 **Units and subtraction.** Every `*_us` value is unsigned microseconds from one process-local monotonic origin, `recording_ms` is unsigned milliseconds, and `*_bytes` values are unsigned bytes. For a clean sequence, compute:
 
@@ -267,7 +268,7 @@ Marks are buffered in arrival order and written only after two quiet seconds onc
 - Stop to delivery: `paste_us - stop_us` or `copy_us - stop_us`.
 - Captured recording length: `recording_ms`.
 
-**Missing fields and ambiguous sequences.** Optional memory fields (`host_bytes`, `overlay_bytes`, `dashboard_bytes`) are omitted when a window does not exist (such as a deferred dashboard), the WebKit `_webProcessIdentifier` selector is unavailable, or the `libproc` query fails. Events carry no per-dictation identity and are written unpaired in arrival order: cancellation, rapid restarts or overlapping transcription jobs can leave incomplete or interleaved sequences, which readers should discard rather than guess.
+**Missing fields and ambiguous sequences.** Optional memory fields (`host_bytes`, `overlay_bytes`, `dashboard_bytes`, `recycle_after_bytes`) are omitted when a window does not exist (such as a deferred dashboard), the WebKit `_webProcessIdentifier` selector is unavailable, the `libproc` query fails, or (for `recycle_after_bytes`) Echo is no longer idle at the post-request read. Events carry no per-dictation identity and are written unpaired in arrival order: cancellation, rapid restarts or overlapping transcription jobs can leave incomplete or interleaved sequences, which readers should discard rather than guess.
 
 ## Required checks
 

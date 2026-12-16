@@ -407,7 +407,7 @@ fn format_sample(sample_us: u64, sample: [Option<u64>; 3]) -> String {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PositivePid(i32);
+pub(crate) struct PositivePid(i32);
 
 fn positive_pid(pid: i32) -> Option<PositivePid> {
     (pid > 0).then_some(PositivePid(pid))
@@ -420,7 +420,7 @@ fn sample_memory_from_pids(
     pids.map(|pid| pid.and_then(&mut query))
 }
 
-fn webview_pid(app: &AppHandle, label: &'static str) -> Option<PositivePid> {
+pub(crate) fn webview_pid(app: &AppHandle, label: &'static str) -> Option<PositivePid> {
     let (tx, rx) = mpsc::sync_channel(1);
     app.get_webview_window(label)?
         .with_webview(move |webview| {
@@ -461,7 +461,7 @@ extern "C" {
     fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut std::ffi::c_void) -> i32;
 }
 
-fn phys_footprint(pid: PositivePid) -> Option<u64> {
+pub(crate) fn phys_footprint(pid: PositivePid) -> Option<u64> {
     let mut info = std::mem::MaybeUninit::<RusageInfoV4>::zeroed();
     // SAFETY: `info` is an aligned, zeroed buffer matching macOS `struct rusage_info_v4` for
     // `RUSAGE_INFO_V4` (4); `proc_pid_rusage` populates it synchronously and returns 0 on success.
