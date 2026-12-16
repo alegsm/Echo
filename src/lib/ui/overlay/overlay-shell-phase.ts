@@ -1,4 +1,5 @@
-export const MORPH_MS = 320;
+export const MORPH_OUTWARD_MS = 200;
+export const MORPH_RETURN_MS = 320;
 
 export type ShellPhase = {
   phase: 'resting' | 'outward' | 'landed' | 'returning';

@@ -1,7 +1,7 @@
 <script lang="ts">
   import { untrack } from 'svelte';
   import OutlineParticles from './OutlineParticles.svelte';
-  import { MORPH_MS, type ShellPhase } from './overlay-shell-phase';
+  import { MORPH_OUTWARD_MS, MORPH_RETURN_MS, type ShellPhase } from './overlay-shell-phase';
   import OrbLight from './OrbLight.svelte';
   import type { EchoSnapshot } from '#lib/core/types.ts';
   import type { StatusTone, TonePose } from './state-tone';
@@ -76,9 +76,10 @@
       if (event.target === node && event.propertyName === 'top') finish();
     };
     node.addEventListener('transitionend', landed);
+    const duration = phase === 'outward' ? MORPH_OUTWARD_MS : MORPH_RETURN_MS;
     // Hidden details have no CSS transition. Also cover a reversal before its first paint.
     if (hidden) queueMicrotask(finish);
-    else timer = setTimeout(finish, MORPH_MS + 32);
+    else timer = setTimeout(finish, duration + 32);
     return () => {
       finished = true;
       node.removeEventListener('transitionend', landed);
@@ -224,7 +225,7 @@
     <div class="morph-anchor" aria-hidden="true">
       <div data-morph-shell data-morph-phase={model.shell.phase} class="orb-shell" aria-hidden="true" {@attach trackShell}>
         <OutlineParticles warning={model.statusTone === 'warning'} />
-        {#if (model.previewText || notice) && !model.expanded && model.shell.phase === 'landed'}
+        {#if (model.previewText || notice) && !model.expanded && (model.shell.phase === 'outward' || model.shell.phase === 'landed')}
           <div data-preview-pill class="preview-pill" class:fading={model.previewFading} aria-hidden="true">
             {#if notice}
               <p data-transcription-notice class="transcription-notice">{notice}</p>

@@ -1,12 +1,13 @@
 import { expect, test } from 'bun:test';
-import { emptyShell, MORPH_MS, reduceShell, retainsPreviewWindow } from '../src/lib/ui/overlay/overlay-shell-phase';
+import { emptyShell, MORPH_OUTWARD_MS, MORPH_RETURN_MS, reduceShell, retainsPreviewWindow } from '../src/lib/ui/overlay/overlay-shell-phase';
 import { emptyPreview, previewWordDelay, reduceOverlayPreview } from '../src/lib/ui/overlay/overlay-preview';
 
 const arrive = { type: 'sync', hasText: true, ready: true } as const;
 const clear = { type: 'sync', hasText: false, ready: true } as const;
 
-test('placement gates arrival; appends preserve the outward leg; landing permits text', () => {
-  expect(MORPH_MS).toBe(320);
+test('placement gates arrival; appends preserve the outward leg; landing finishes it', () => {
+  expect(MORPH_OUTWARD_MS).toBe(200);
+  expect(MORPH_RETURN_MS).toBe(320);
   expect(reduceShell(emptyShell, { ...arrive, ready: false })).toBe(emptyShell);
   const outward = reduceShell(emptyShell, arrive);
   expect(outward.phase).toBe('outward');
