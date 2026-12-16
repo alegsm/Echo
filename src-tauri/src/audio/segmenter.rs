@@ -12,6 +12,7 @@ use super::wav::encode_wav;
 const HALF_SECOND: usize = 0;
 const QUARTER_SECOND: usize = 1;
 const BOUNDARY_FRAME: usize = 2;
+const QUARTER_SECOND_SEGMENT_SECONDS: usize = 3;
 const QUIET_RATIO: f64 = 0.25;
 const BOUNDARY_BLOCK_MS: usize = 100;
 const SPEECH_BLOCK_MS: usize = 10;
@@ -79,7 +80,7 @@ impl Segmenter {
             let quiet =
                 |index: usize| self.windows[index].quiet(self.channels, quiet_energy, quiet_peak);
             let boundary = if (frames >= rate * MINIMUM_SEGMENT_SECONDS && quiet(HALF_SECOND))
-                || (frames >= rate * 6 && quiet(QUARTER_SECOND))
+                || (frames >= rate * QUARTER_SECOND_SEGMENT_SECONDS && quiet(QUARTER_SECOND))
             {
                 Some((frames, SegmentCutKind::QuietWindow))
             } else if frames >= rate * 12 {
