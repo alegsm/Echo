@@ -108,7 +108,7 @@ test('each re-copy while the notice shows changes the announcement but not the n
 // Keep: parity pin between the tone table and the stylesheet that colours the running light.
 test('the copied tone uses one violet in the halo table and the outline stylesheet', async () => {
   expect(TONE_COLOR.copied).toBe('#b26bff');
-  expect(TONE_SPEED.copied).toBe(1);
+  expect(TONE_SPEED.copied).toBe(3);
   expect(resolveTonePose('copied')).toEqual({ pose: 'halo', haloMode: 'live' });
   const css = await Bun.file(new URL('../src/lib/ui/overlay/overlay-shell.css', import.meta.url)).text();
   const block = css.match(/main\[data-tone='copied'\] \{([^}]*)\}/)?.[1] ?? '';

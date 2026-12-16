@@ -4,7 +4,7 @@
   import { MORPH_MS, type ShellPhase } from './overlay-shell-phase';
   import OrbLight from './OrbLight.svelte';
   import type { EchoSnapshot } from '#lib/core/types.ts';
-  import type { TonePose } from './state-tone';
+  import type { StatusTone, TonePose } from './state-tone';
   import { PREVIEW_CARET_FADE_MS, previewCaretState, previewContentOffset, previewWordAnimation, type PreviewWord } from './overlay-preview';
 
   type SurfaceModel = {
@@ -31,7 +31,7 @@
     reducedMotion?: boolean;
     ringColors: string[];
     snapshot: EchoSnapshot;
-    statusTone: string;
+    statusTone: StatusTone;
     warningText?: string;
     transcriptionNotice?: string;
     copyNotice?: string;
@@ -293,6 +293,7 @@
           reducedMotion={Boolean(model.reducedMotion)}
           motion={model.motion}
           colors={model.ringColors}
+          tone={model.statusTone}
           pose={model.haloPose}
           animationSpeed={model.animationSpeed}
           transitionMs={model.reducedMotion ? 0 : 300}

@@ -2,7 +2,7 @@
   import { onMount } from 'svelte';
   import { REST_LINE_COLOR } from './border-light';
   import { createOrbLightPainter, type OrbLightPainter } from './border-light-painter';
-  import type { TonePose } from './state-tone';
+  import type { StatusTone, TonePose } from './state-tone';
 
   type Props = {
     class?: string;
@@ -11,6 +11,7 @@
     reducedMotion?: boolean;
     motion?: { colors: string[]; speed: number };
     colors: string[];
+    tone: StatusTone;
     pose: TonePose;
     animationSpeed: number;
     transitionMs: number;
@@ -19,6 +20,7 @@
   let {
     class: className = '',
     colors,
+    tone,
     pose,
     animationSpeed,
     transitionMs,
@@ -63,6 +65,7 @@
   });
 
   $effect(() => {
+    tone;
     pose;
     colors;
     motion;
@@ -72,6 +75,7 @@
     reducedMotion;
     warning;
     painter?.update({
+      tone,
       pose,
       eligible,
       reducedMotion,

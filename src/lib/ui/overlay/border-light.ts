@@ -25,6 +25,7 @@ export const CYCLE_DURATION_S = 5.4;
 export const CYCLE_TRAVEL_S = 2.9;
 export const CYCLE_REST_END_S = 4.8;
 export const CYCLE_PEEL_S = CYCLE_DURATION_S - CYCLE_REST_END_S;
+export const CYCLE_ENTRY_S = 0.36;
 export const SPIN_LAP_S = 4.17;
 
 export const ORB_BINS = 64;
@@ -44,11 +45,8 @@ export const PILL_BLEED_PX = 4;
 
 export const ORB_BOX_PX = 68;
 export const ORB_CENTER_PX = ORB_BOX_PX / 2;
-export const ORB_RADIUS_PX = 20;
-export const ORB_DRIFT_X_PX = 1.5;
-export const ORB_DRIFT_Y_PX = 1.2;
-export const ORB_DRIFT_X_PERIOD_S = 5.3;
-export const ORB_DRIFT_Y_PERIOD_S = 7.1;
+export const ORB_DIAMETER_PX = 44;
+export const ORB_RADIUS_PX = ORB_DIAMETER_PX / 2 - 1;
 
 export const REST_LINE_WIDTH_PX = 20;
 export const REST_LINE_HEIGHT_PX = 0.45;

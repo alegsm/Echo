@@ -25,9 +25,9 @@ export const TONE_SPEED: Record<StatusTone, number> = {
   handsFree: 3,
   warning: 3,
   loading: 3,
-  success: 1,
-  error: 1,
-  copied: 1,
+  success: 3,
+  error: 3,
+  copied: 3,
 };
 
 const TONE_POSE: Record<StatusTone, { pose: TonePose; haloMode?: ToneHaloMode }> = {
@@ -46,4 +46,11 @@ export function resolveTonePose(tone: StatusTone): {
   haloMode?: ToneHaloMode;
 } {
   return { ...TONE_POSE[tone] };
+}
+
+/** Whether a tone change restarts the orb cycle at its moving entry pose. */
+export function restartsOrbCycle(from: StatusTone, to: StatusTone): boolean {
+  if (from === to) return false;
+  if (to === 'success' || to === 'error' || to === 'copied') return true;
+  return from === 'idle' && (to === 'active' || to === 'handsFree');
 }

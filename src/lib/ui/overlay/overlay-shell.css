@@ -67,6 +67,7 @@ main {
   --glass-tint-warm: radial-gradient(120% 150% at 100% 100%, rgba(238, 229, 210, 0.07), transparent 58%);
   --glass-white: linear-gradient(rgba(255, 255, 255, 0.05), rgba(255, 255, 255, 0.05));
   --glass-grain: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+  --orb-size: 44px;
   --echo-fg: rgba(208, 204, 200, 0.82);
   --echo-dim: rgba(208, 204, 200, 0.18);
   --echo-glow: rgba(208, 204, 200, 0.45);
@@ -327,9 +328,9 @@ main.expanded .matrix-shell {
 
 /* The sphere hugs the particles without adding a rim. */
 main[data-tone]:not([data-tone='idle'])[data-morph-phase='resting'] .orb-shell {
-  top: 10px;
-  width: 60px;
-  height: 60px;
+  top: calc((80px - var(--orb-size)) / 2);
+  width: var(--orb-size);
+  height: var(--orb-size);
 }
 
 main[data-tone]:not([data-tone='idle']) .orb-shell,
@@ -385,9 +386,9 @@ main[data-morph-phase='resting'] .orb-shell {
 
 /* Return to a sphere before restoring the tone's compact appearance. */
 main[data-morph-phase='returning'] .orb-shell {
-  top: 10px;
-  width: 60px;
-  height: 60px;
+  top: calc((80px - var(--orb-size)) / 2);
+  width: var(--orb-size);
+  height: var(--orb-size);
   transition: color 160ms ease, background-color 320ms ease-out, width 320ms ease-out, height 320ms ease-in-out, top 320ms ease-in-out, border-radius 320ms ease-out, opacity var(--glass-fade-ms, 160ms) ease var(--glass-fade-delay, 0ms), box-shadow 200ms ease;
 }
 

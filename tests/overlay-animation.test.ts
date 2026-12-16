@@ -4,6 +4,7 @@ import type { Element, HTMLCanvasElement, Window } from 'happy-dom';
 import type { EchoRuntime, EchoRuntimeEvent } from '../src/lib/core/types';
 import { initialOverlayState } from '../src/lib/ui/overlay/overlay-controller';
 import {
+  CYCLE_ENTRY_S,
   ORB_BINS,
   REST_LINE_COLOR,
   STILL_PHASE,
@@ -419,18 +420,25 @@ test('first active frame paints the previous colour sample and hidden terminal f
   try {
     await h.state('recording');
     h.frame(16);
-    expect(h.canvas2d.lastTexture()).toEqual(expectedFrameTexture('#f7f4ef', 0));
+    expect(h.canvas2d.lastTexture()).toEqual(expectedFrameTexture('#f7f4ef', CYCLE_ENTRY_S));
     h.frame(32);
     // Between frame 16 and 32, OverlayApp's first tween tick eased speed from 1 -> 1.542 (at t = 0.1).
     const speedAt16 = 1 + (3 - 1) * (1 - Math.pow(1 - 0.1, 3));
-    expect(h.canvas2d.lastTexture()).toEqual(expectedFrameTexture('#f1f3f1', (0.016 * speedAt16) / 3));
+    expect(h.canvas2d.lastTexture()).toEqual(expectedFrameTexture('#f1f3f1', CYCLE_ENTRY_S + (0.016 * speedAt16) / 3));
+    // Run >1 s of animated frames so a missed restart on hidden error lands far from CYCLE_ENTRY_S.
+    h.framesThrough(48, 1808);
     const stale = [...h.frames.values()];
     h.hidden(true); expect(h.frames.size).toBe(0);
-    stale.forEach(fn => fn(48)); h.flush(); expect(h.frames.size).toBe(0);
+    stale.forEach(fn => fn(1824)); h.flush(); expect(h.frames.size).toBe(0);
     await h.send({ type: 'error', code: 'capture_failed', message: 'Failed' });
     expect(h.target.querySelector('main')?.getAttribute('data-tone')).toBe('error');
     expect(h.frames.size).toBe(0);
-    h.elapse(5000);
+    // A restart while hidden opens rotating at CYCLE_ENTRY_S when the overlay returns.
+    h.hidden(false); expect(h.frames.size).toBe(1);
+    h.frame(1840);
+    expect(h.canvas2d.lastTexture()).toEqual(expectedFrameTexture('#ff5a2d', CYCLE_ENTRY_S));
+    h.hidden(true); expect(h.frames.size).toBe(0);
+    h.elapse(6840);
     expect(h.target.querySelector('main')?.getAttribute('data-tone')).toBe('active');
     expect(h.frames.size).toBe(0);
   } finally { await h.cleanup(); }

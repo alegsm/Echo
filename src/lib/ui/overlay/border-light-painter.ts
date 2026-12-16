@@ -1,11 +1,8 @@
 import {
+  CYCLE_ENTRY_S,
   ORB_BINS,
   ORB_BOX_PX,
   ORB_CENTER_PX,
-  ORB_DRIFT_X_PERIOD_S,
-  ORB_DRIFT_X_PX,
-  ORB_DRIFT_Y_PERIOD_S,
-  ORB_DRIFT_Y_PX,
   ORB_RADIUS_PX,
   PILL_BINS,
   PILL_BLEED_PX,
@@ -38,11 +35,11 @@ import {
   type Rgb,
   type TonePair
 } from './border-light';
-import type { TonePose } from './state-tone';
+import { restartsOrbCycle, type StatusTone, type TonePose } from './state-tone';
 
 const TAU = Math.PI * 2;
 const BIN_ANGLE_STEP = TAU / ORB_BINS;
-// Tangent chord at radius + 1 px (0.1 px wider than at r = 20) closes rotated slice joins without double-brightening glow.
+// Tangent chord at radius + 1 px (0.1 px wider than at r = 21) closes rotated slice joins without double-brightening glow.
 const ORB_SLICE_W = 2 * (ORB_RADIUS_PX + 1) * Math.tan(BIN_ANGLE_STEP / 2);
 const ORB_SLICE_HALF_W = ORB_SLICE_W / 2;
 
@@ -74,6 +71,7 @@ for (let k = 0; k < PILL_END_BINS; k++) {
 }
 
 export type OrbPainterUpdate = {
+  tone: StatusTone;
   pose: TonePose;
   eligible: boolean;
   reducedMotion: boolean;
@@ -130,6 +128,7 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
   let eligible = false;
   let reducedMotion = false;
   let warning = false;
+  let lastTone: StatusTone = 'idle';
   let targetPose: TonePose = 'rest';
   let transitionMs = 300;
   let readColor: () => string = () => REST_LINE_COLOR;
@@ -146,6 +145,7 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
   let transitioning = false;
 
   let orbClock = 0;
+  let cycleOrigin = 0;
   let lastFrameTime: number | undefined;
   let frame: number | undefined;
   let loopGeneration = 0;
@@ -264,7 +264,7 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
         addHighlights(lightBuffer, ORB_BINS, STILL_PHASE, cachedPair, 'orb', 1);
       } else {
         if (curHalo > 0.001) {
-          evalCyclePhase(orbClock, phase);
+          evalCyclePhase(orbClock - cycleOrigin, phase);
           addHighlights(lightBuffer, ORB_BINS, phase, cachedPair, 'orb', curHalo / lightAlpha);
         }
         if (curRing > 0.001) {
@@ -276,11 +276,8 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
       fillLightTexture(lightBuffer, profile, ORB_BINS, texRows, texImageData.data);
       texCtx.putImageData(texImageData, 0, 0);
 
-      const pageSec = now / 1000;
-      const ox = reducedMotion ? 0 : ORB_DRIFT_X_PX * Math.sin((TAU * pageSec) / ORB_DRIFT_X_PERIOD_S);
-      const oy = reducedMotion ? 0 : ORB_DRIFT_Y_PX * Math.cos((TAU * pageSec) / ORB_DRIFT_Y_PERIOD_S);
-      const cx = (ORB_CENTER_PX + ox) * dpr;
-      const cy = (ORB_CENTER_PX + oy) * dpr;
+      const cx = ORB_CENTER_PX * dpr;
+      const cy = ORB_CENTER_PX * dpr;
 
       lightCtx.globalAlpha = lightAlpha;
       const sliceTop = -ORB_RADIUS_PX - PROFILE_HALF_SPAN_PX;
@@ -392,6 +389,7 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
 
     if (!initialized) {
       targetPose = next.pose;
+      lastTone = next.tone;
       snapWeights(targetPose);
       syncSize();
       if (!eligible || reducedMotion || targetPose === 'rest') {
@@ -403,6 +401,13 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
       }
       initialized = true;
       return;
+    }
+
+    if (next.tone !== lastTone) {
+      if (restartsOrbCycle(lastTone, next.tone)) {
+        cycleOrigin = orbClock - CYCLE_ENTRY_S;
+      }
+      lastTone = next.tone;
     }
 
     if (next.pose !== prevPose) {

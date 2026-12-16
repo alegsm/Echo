@@ -1,12 +1,18 @@
 import { expect, test } from 'bun:test';
+import { readFileSync } from 'node:fs';
 import type { HTMLCanvasElement, Window } from 'happy-dom';
 import {
   CYCLE_DURATION_S,
+  CYCLE_ENTRY_S,
   ORB_BINS,
+  ORB_CENTER_PX,
+  ORB_DIAMETER_PX,
+  ORB_RADIUS_PX,
   PILL_BINS,
   PILL_BOTTOM_STRAIGHT_BINS,
   PILL_END_BINS,
   PILL_HALF_STRAIGHT_BINS,
+  PROFILE_HALF_SPAN_PX,
   REST_LINE_COLOR,
   STILL_PHASE,
   addHighlights,
@@ -22,7 +28,7 @@ import {
   type Rgb,
   type TonePair
 } from '../src/lib/ui/overlay/border-light';
-import { TONE_COLOR, type StatusTone } from '../src/lib/ui/overlay/state-tone';
+import { TONE_COLOR, TONE_SPEED, restartsOrbCycle, type StatusTone } from '../src/lib/ui/overlay/state-tone';
 import { clientHarness } from './helpers/mount-svelte';
 import { sourcePath } from './helpers/render-svelte';
 
@@ -276,7 +282,7 @@ function installDetailedCanvas2D(win: Window) {
   const lastImageData = new Map<HTMLCanvasElement, Uint8ClampedArray>();
   const textureSizes = new Map<HTMLCanvasElement, { width: number; height: number }>();
   const fillRects = new Map<HTMLCanvasElement, { fillStyle: string; op: string; width: number; height: number }[]>();
-  const drawImages = new Map<HTMLCanvasElement, { source: HTMLCanvasElement }[]>();
+  const drawImages = new Map<HTMLCanvasElement, { source: HTMLCanvasElement; dy: number | undefined; e: number; f: number }[]>();
   const contexts = new Map<HTMLCanvasElement, Record<string, unknown>>();
   const proto = win.HTMLCanvasElement.prototype as unknown as { getContext: (kind: string) => unknown };
   const original = proto.getContext;
@@ -287,12 +293,17 @@ function installDetailedCanvas2D(win: Window) {
       created.push(this);
       fillRects.set(this, []);
       drawImages.set(this, []);
+      let tx = 0;
+      let ty = 0;
       const state: Record<string, unknown> = {
         canvas: this,
         globalAlpha: 1,
         globalCompositeOperation: 'source-over',
         fillStyle: '#000000',
-        setTransform() {},
+        setTransform(_a: number, _b: number, _c: number, _d: number, e: number, f: number) {
+          tx = e;
+          ty = f;
+        },
         clearRect() {},
         createImageData(w: number, h: number) {
           return { width: w, height: h, data: new Uint8ClampedArray(w * h * 4) };
@@ -301,8 +312,16 @@ function installDetailedCanvas2D(win: Window) {
           textureSizes.set(this, { width: image.width, height: image.height });
           lastImageData.set(this, image.data.slice());
         },
-        drawImage: (source: HTMLCanvasElement) => {
-          drawImages.get(this)!.push({ source });
+        drawImage: (
+          source: HTMLCanvasElement,
+          _a?: number,
+          _b?: number,
+          _c?: number,
+          _d?: number,
+          _e?: number,
+          dy?: number
+        ) => {
+          drawImages.get(this)!.push({ source, dy, e: tx, f: ty });
         },
         fillRect: (_x: number, _y: number, width: number, height: number) => {
           fillRects.get(this)!.push({
@@ -346,11 +365,38 @@ test('OrbLight sizes backing and texture stores at DPR 1 and 2, crossfades poses
     return el.classList?.contains('warning-base') ? { ...style, color: 'rgb(77, 27, 30)' } : style;
   });
 
+  const expectedCrossfadeTexture = (
+    hex: string,
+    cycleClockSeconds: number,
+    spinClockSeconds: number,
+    haloWeight: number,
+    dpr: number
+  ) => {
+    const light = new Float32Array(ORB_BINS * 3);
+    const phase: LightPhase = { white: 0, color: 0, gap: 0, stretch: 1 };
+    const tonePair = pair(hex, [[0, 0, 0], [0, 0, 0]]);
+    if (haloWeight > 0) {
+      evalCyclePhase(cycleClockSeconds, phase);
+      addHighlights(light, ORB_BINS, phase, tonePair, 'orb', haloWeight);
+    }
+    if (haloWeight < 1) {
+      evalSpinPhase(spinClockSeconds, phase);
+      addHighlights(light, ORB_BINS, phase, tonePair, 'orb', 1 - haloWeight);
+    }
+    const profile = buildProfile(dpr);
+    const out = new Uint8ClampedArray(ORB_BINS * profile.length * 4);
+    fillLightTexture(light, profile, ORB_BINS, profile.length, out);
+    return out;
+  };
+  const expectedOrbTexture = (hex: string, clockSeconds: number, dpr: number) =>
+    expectedCrossfadeTexture(hex, clockSeconds, 0, 1, dpr);
+
   try {
     Object.defineProperty(h.window, 'devicePixelRatio', { configurable: true, value: 1 });
     const comp = h.mount({
       initial: {
         class: 'echo-threaded-ring',
+        tone: 'idle',
         pose: 'rest',
         colors: Array(6).fill(REST_LINE_COLOR),
         animationSpeed: 1,
@@ -370,13 +416,21 @@ test('OrbLight sizes backing and texture stores at DPR 1 and 2, crossfades poses
       { fillStyle: REST_LINE_COLOR, op: 'source-over', width: 20, height: 0.45 }
     ]);
 
-    // Switch to active at DPR 1 -> texture is 64x11.
-    comp.update({ pose: 'halo', colors: Array(6).fill(TONE_COLOR.active), animationSpeed: 3 });
+    // Switch to active at DPR 1 -> texture is 64x11, opens at CYCLE_ENTRY_S, centred at (34, 34) with r = 21.
+    comp.update({ tone: 'active', pose: 'halo', colors: Array(6).fill(TONE_COLOR.active), animationSpeed: 3 });
     h.flush();
+    canvas2d.drawImages.get(lightAt1x)!.length = 0;
     h.frame(320);
     const texCanvas = canvas2d.created.find((c) => canvas2d.textureSizes.has(c))!;
     expect(canvas2d.textureSizes.get(texCanvas)).toEqual({ width: 64, height: 11 });
     expect(h.frames.size).toBe(1);
+    expect(canvas2d.lastImageData.get(texCanvas)).toEqual(expectedOrbTexture(TONE_COLOR.active, CYCLE_ENTRY_S, 1));
+    const slicesAt320 = canvas2d.drawImages.get(lightAt1x)!;
+    expect(slicesAt320.length).toBeGreaterThan(0);
+    expect(
+      slicesAt320.every((d) => d.e === ORB_CENTER_PX && d.f === ORB_CENTER_PX && d.dy === -(ORB_RADIUS_PX + PROFILE_HALF_SPAN_PX))
+    ).toBe(true);
+    expect([ORB_CENTER_PX, ORB_RADIUS_PX, -(ORB_RADIUS_PX + PROFILE_HALF_SPAN_PX)]).toEqual([34, 21, -23.5]);
 
     // DPR 2 -> backing 136x136, texture 64x21.
     Object.defineProperty(h.window, 'devicePixelRatio', { configurable: true, value: 2 });
@@ -388,7 +442,7 @@ test('OrbLight sizes backing and texture stores at DPR 1 and 2, crossfades poses
     // Warning mounts base canvas matching 136x136, reads computed color once across 10 frames, fills source-in,
     // and keeps the integrated clock moving from where it was instead of resetting to 0.
     const textureAt336 = canvas2d.lastImageData.get(texCanvas)!.slice();
-    comp.update({ warning: true, colors: Array(6).fill(TONE_COLOR.warning) });
+    comp.update({ tone: 'warning', warning: true, colors: Array(6).fill(TONE_COLOR.warning) });
     h.flush();
     for (let t = 352; t <= 512; t += 16) h.frame(t);
     const baseCanvas = h.target.querySelector<HTMLCanvasElement>('.warning-base')!;
@@ -406,12 +460,15 @@ test('OrbLight sizes backing and texture stores at DPR 1 and 2, crossfades poses
       height: 136
     });
     expect(canvas2d.lastImageData.get(texCanvas)).not.toEqual(textureAt336);
+    expect(canvas2d.lastImageData.get(texCanvas)).toEqual(
+      expectedOrbTexture(TONE_COLOR.warning, CYCLE_ENTRY_S + (512 - 320) / 1000, 2)
+    );
     // Detached pre-warning light canvas was zeroed.
     expect(lightAt1x.width).toBe(0);
     expect(lightAt1x.height).toBe(0);
 
     // Cycle -> spin crossfade (loading) runs over 300 ms and continues spinning without resetting.
-    comp.update({ warning: false, pose: 'ring', colors: Array(6).fill(TONE_COLOR.loading), animationSpeed: 3 });
+    comp.update({ tone: 'loading', warning: false, pose: 'ring', colors: Array(6).fill(TONE_COLOR.loading), animationSpeed: 3 });
     h.flush();
     h.frame(662);
     const midCrossfade = canvas2d.lastImageData.get(texCanvas)!.slice();
@@ -420,7 +477,7 @@ test('OrbLight sizes backing and texture stores at DPR 1 and 2, crossfades poses
     expect(h.frames.size).toBe(1);
 
     // Crossfade back to rest settles after 300 ms and stops scheduling frames.
-    comp.update({ warning: false, pose: 'rest', colors: Array(6).fill(REST_LINE_COLOR), animationSpeed: 1 });
+    comp.update({ tone: 'idle', warning: false, pose: 'rest', colors: Array(6).fill(REST_LINE_COLOR), animationSpeed: 1 });
     h.flush();
     expect(h.frames.size).toBe(1);
     h.frame(960);
@@ -428,10 +485,70 @@ test('OrbLight sizes backing and texture stores at DPR 1 and 2, crossfades poses
     h.frame(1200);
     expect(h.frames.size).toBe(0);
 
+    // Re-enter active, advance past 3 s at DPR 2: centre stays fixed at (34 * 2, 34 * 2) with no drift,
+    // and active -> success (halo -> halo) restarts the cycle at CYCLE_ENTRY_S on the next frame.
+    const lightAt2x = h.target.querySelector<HTMLCanvasElement>('.echo-threaded-ring')!;
+    comp.update({ tone: 'active', pose: 'halo', colors: Array(6).fill(TONE_COLOR.active), animationSpeed: 3 });
+    h.flush();
+    h.frame(1500);
+    canvas2d.drawImages.get(lightAt2x)!.length = 0;
+    h.frame(4500);
+    const slicesAt4500 = canvas2d.drawImages.get(lightAt2x)!;
+    expect(slicesAt4500.length).toBeGreaterThan(0);
+    expect(slicesAt4500.every((d) => d.e === 34 * 2 && d.f === 34 * 2 && d.dy === -(21 + 2.5))).toBe(true);
+    expect(canvas2d.lastImageData.get(texCanvas)).toEqual(expectedOrbTexture(TONE_COLOR.active, CYCLE_ENTRY_S + 3, 2));
+
+    comp.update({ tone: 'success', colors: Array(6).fill(TONE_COLOR.success), animationSpeed: 3 });
+    h.flush();
+    h.frame(4516);
+    expect(canvas2d.lastImageData.get(texCanvas)).toEqual(expectedOrbTexture(TONE_COLOR.success, CYCLE_ENTRY_S + 0.016, 2));
+
+    // loading -> success restarts the incoming halo cycle at CYCLE_ENTRY_S while keeping the
+    // outgoing spin on the uninterrupted orb clock during the 300 ms ring -> halo crossfade.
+    comp.update({ tone: 'loading', pose: 'ring', colors: Array(6).fill(TONE_COLOR.loading), animationSpeed: 3 });
+    h.flush();
+    h.frame(4816);
+    h.frame(5816);
+    const spinClockAt5816 = (820 - 320) / 1000 + (960 - 820) / 3000 + (1200 - 960) / 3000 + (5816 - 1500) / 1000;
+    expect(canvas2d.lastImageData.get(texCanvas)).toEqual(
+      expectedCrossfadeTexture(TONE_COLOR.loading, 0, spinClockAt5816, 0, 2)
+    );
+
+    comp.update({ tone: 'success', pose: 'halo', colors: Array(6).fill(TONE_COLOR.success), animationSpeed: 3 });
+    h.flush();
+    h.frame(5876);
+    const easedAt60 = 1 - Math.pow(1 - 60 / 300, 3);
+    expect(canvas2d.lastImageData.get(texCanvas)).toEqual(
+      expectedCrossfadeTexture(TONE_COLOR.success, CYCLE_ENTRY_S + 0.06, spinClockAt5816 + 0.06, easedAt60, 2)
+    );
+    h.frame(6116);
+    expect(canvas2d.lastImageData.get(texCanvas)).toEqual(expectedOrbTexture(TONE_COLOR.success, CYCLE_ENTRY_S + 0.3, 2));
+
+    const css = readFileSync(new URL('../src/lib/ui/overlay/overlay-shell.css', import.meta.url), 'utf8');
+    expect(css).toContain(`--orb-size: ${ORB_DIAMETER_PX}px;`);
+
     await h.unmount();
     expect(canvas2d.created.every((c) => c.width === 0 && c.height === 0)).toBe(true);
   } finally {
     canvas2d.restore();
     await h.cleanup();
   }
+});
+
+test('restartsOrbCycle covers all 8x8 tone pairs and terminal tones run at active tempo', () => {
+  const allTones: readonly StatusTone[] = ['idle', ...ACTIVE_TONES];
+  expect(allTones).toHaveLength(8);
+  const expectedRestart = new Set([
+    'idle->active',
+    'idle->handsFree',
+    ...allTones.filter((t) => t !== 'success').map((t) => `${t}->success`),
+    ...allTones.filter((t) => t !== 'error').map((t) => `${t}->error`),
+    ...allTones.filter((t) => t !== 'copied').map((t) => `${t}->copied`)
+  ]);
+  for (const from of allTones) {
+    for (const to of allTones) {
+      expect(restartsOrbCycle(from, to)).toBe(expectedRestart.has(`${from}->${to}`));
+    }
+  }
+  expect([TONE_SPEED.idle, TONE_SPEED.success, TONE_SPEED.error, TONE_SPEED.copied]).toEqual([1, 3, 3, 3]);
 });
