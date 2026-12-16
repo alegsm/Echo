@@ -4,6 +4,7 @@ import type { HTMLCanvasElement, Window } from 'happy-dom';
 import {
   CYCLE_DURATION_S,
   CYCLE_ENTRY_S,
+  LIGHT_GLOW_PX,
   ORB_BINS,
   ORB_CENTER_PX,
   ORB_DIAMETER_PX,
@@ -13,13 +14,16 @@ import {
   PILL_END_BINS,
   PILL_HALF_STRAIGHT_BINS,
   PROFILE_HALF_SPAN_PX,
+  PROFILE_SPAN_PX,
   REST_LINE_COLOR,
+  REST_LINE_WIDTH_PX,
   STILL_PHASE,
   addHighlights,
   buildProfile,
   evalCyclePhase,
   evalSpinPhase,
   fillLightTexture,
+  fillRestLight,
   mapPillPosition,
   pair,
   parseRgb,
@@ -248,13 +252,61 @@ test('still pose is deterministic, places white at top and bottom centre flanked
   expect(Math.max(a[flank * 3], a[flank * 3 + 1], a[flank * 3 + 2])).toBeGreaterThan(20);
   expect(a[flank * 3]).not.toBeCloseTo(a[flank * 3 + 2], 0);
 
-  // Profile rows and unpremultiplied texture encoding (alpha = max channel).
+  // Profile rows (2.5 px glow across +-2.5 px keeps last row < 2% of peak) and unpremultiplied texture encoding.
+  expect(LIGHT_GLOW_PX).toBe(2.5);
   expect(profileRows(1)).toBe(11);
   expect(profileRows(2)).toBe(21);
   const profile = buildProfile(2);
   expect(profile).toHaveLength(21);
   expect(profile[10]).toBeCloseTo(1, 5);
-  expect(profile[0]).toBeLessThan(0.01);
+  expect(profile[5]).toBeGreaterThan(0.2);
+  expect(profile[0]).toBeLessThan(0.02);
+
+  // Rest highlight uses the white taper in #f7f4ef at peak level 1.0: symmetric, no channel exceeding #f7f4ef,
+  // zero at both ends, with glow rows and no white-clamping or hue shift.
+  const restLight = new Float32Array(ORB_BINS * 3);
+  fillRestLight(restLight, ORB_BINS);
+  for (let i = 0; i < ORB_BINS; i++) {
+    expect(restLight[i * 3]).toBeLessThanOrEqual(247);
+    expect(restLight[i * 3 + 1]).toBeLessThanOrEqual(244);
+    expect(restLight[i * 3 + 2]).toBeLessThanOrEqual(239);
+  }
+  for (let i = 0; i < ORB_BINS / 2; i++) {
+    const mirror = ORB_BINS - 1 - i;
+    expect(restLight[i * 3]).toBeCloseTo(restLight[mirror * 3], 5);
+    expect(restLight[i * 3 + 1]).toBeCloseTo(restLight[mirror * 3 + 1], 5);
+    expect(restLight[i * 3 + 2]).toBeCloseTo(restLight[mirror * 3 + 2], 5);
+  }
+  const restRgba = new Uint8ClampedArray(ORB_BINS * 21 * 4);
+  fillLightTexture(restLight, profile, ORB_BINS, 21, restRgba);
+  const restMid = (10 * ORB_BINS + ORB_BINS / 2) * 4;
+  const restLeftEnd = (10 * ORB_BINS + 0) * 4;
+  const restRightEnd = (10 * ORB_BINS + ORB_BINS - 1) * 4;
+  const restGlow = (5 * ORB_BINS + ORB_BINS / 2) * 4;
+  // Unpremultiplied encoding sets alpha = max channel (247 at core centre) and scales RGB by 255 / alpha;
+  // premultiplied (composited) RGB at the core centre is exact #f7f4ef (247, 244, 239) and never exceeds it anywhere.
+  expect([restRgba[restMid], restRgba[restMid + 1], restRgba[restMid + 2], restRgba[restMid + 3]]).toEqual([255, 252, 247, 247]);
+  expect([
+    Math.round((restRgba[restMid] * restRgba[restMid + 3]) / 255),
+    Math.round((restRgba[restMid + 1] * restRgba[restMid + 3]) / 255),
+    Math.round((restRgba[restMid + 2] * restRgba[restMid + 3]) / 255)
+  ]).toEqual([247, 244, 239]);
+  for (let k = 0; k < restRgba.length; k += 4) {
+    const a = restRgba[k + 3];
+    expect(a).toBeLessThanOrEqual(247);
+    if (a > 0) {
+      expect([restRgba[k], restRgba[k + 1], restRgba[k + 2]]).toEqual([255, 252, 247]);
+      expect(Math.round((restRgba[k] * a) / 255)).toBeLessThanOrEqual(247);
+      expect(Math.round((restRgba[k + 1] * a) / 255)).toBeLessThanOrEqual(244);
+      expect(Math.round((restRgba[k + 2] * a) / 255)).toBeLessThanOrEqual(239);
+    }
+  }
+  expect([restRgba[restLeftEnd], restRgba[restLeftEnd + 1], restRgba[restLeftEnd + 2], restRgba[restLeftEnd + 3]]).toEqual([0, 0, 0, 0]);
+  expect([restRgba[restRightEnd], restRgba[restRightEnd + 1], restRgba[restRightEnd + 2], restRgba[restRightEnd + 3]]).toEqual([0, 0, 0, 0]);
+  expect(restRgba[restGlow + 3]).toBeGreaterThan(0);
+  expect(restRgba[restGlow + 3]).toBeLessThan(247);
+  expect(restRgba[restGlow]).toBeGreaterThan(restRgba[restGlow + 1]);
+  expect(restRgba[restGlow + 1]).toBeGreaterThan(restRgba[restGlow + 2]);
 
   const rgba = new Uint8ClampedArray(ORB_BINS * 21 * 4);
   fillLightTexture(a, profile, ORB_BINS, 21, rgba);
@@ -282,7 +334,19 @@ function installDetailedCanvas2D(win: Window) {
   const lastImageData = new Map<HTMLCanvasElement, Uint8ClampedArray>();
   const textureSizes = new Map<HTMLCanvasElement, { width: number; height: number }>();
   const fillRects = new Map<HTMLCanvasElement, { fillStyle: string; op: string; width: number; height: number }[]>();
-  const drawImages = new Map<HTMLCanvasElement, { source: HTMLCanvasElement; dy: number | undefined; e: number; f: number }[]>();
+  const drawImages = new Map<
+    HTMLCanvasElement,
+    {
+      source: HTMLCanvasElement;
+      dx: number | undefined;
+      dy: number | undefined;
+      dw: number | undefined;
+      dh: number | undefined;
+      alpha: number;
+      e: number;
+      f: number;
+    }[]
+  >();
   const contexts = new Map<HTMLCanvasElement, Record<string, unknown>>();
   const proto = win.HTMLCanvasElement.prototype as unknown as { getContext: (kind: string) => unknown };
   const original = proto.getContext;
@@ -318,10 +382,12 @@ function installDetailedCanvas2D(win: Window) {
           _b?: number,
           _c?: number,
           _d?: number,
-          _e?: number,
-          dy?: number
+          dx?: number,
+          dy?: number,
+          dw?: number,
+          dh?: number
         ) => {
-          drawImages.get(this)!.push({ source, dy, e: tx, f: ty });
+          drawImages.get(this)!.push({ source, dx, dy, dw, dh, alpha: Number(state.globalAlpha), e: tx, f: ty });
         },
         fillRect: (_x: number, _y: number, width: number, height: number) => {
           fillRects.get(this)!.push({
@@ -390,6 +456,14 @@ test('OrbLight sizes backing and texture stores at DPR 1 and 2, crossfades poses
   };
   const expectedOrbTexture = (hex: string, clockSeconds: number, dpr: number) =>
     expectedCrossfadeTexture(hex, clockSeconds, 0, 1, dpr);
+  const expectedRestTexture = (dpr: number) => {
+    const light = new Float32Array(ORB_BINS * 3);
+    fillRestLight(light, ORB_BINS);
+    const profile = buildProfile(dpr);
+    const out = new Uint8ClampedArray(ORB_BINS * profile.length * 4);
+    fillLightTexture(light, profile, ORB_BINS, profile.length, out);
+    return out;
+  };
 
   try {
     Object.defineProperty(h.window, 'devicePixelRatio', { configurable: true, value: 1 });
@@ -407,13 +481,26 @@ test('OrbLight sizes backing and texture stores at DPR 1 and 2, crossfades poses
       }
     }) as { update(patch: object): void };
 
-    // Idle paints rest line once and schedules zero frames.
+    // Idle paints the tapered rest highlight once from the shared texture and schedules zero frames.
     const lightAt1x = h.target.querySelector<HTMLCanvasElement>('.echo-threaded-ring')!;
     expect(lightAt1x.width).toBe(68);
     expect(lightAt1x.height).toBe(68);
     expect(h.frames.size).toBe(0);
-    expect(canvas2d.fillRects.get(lightAt1x)).toEqual([
-      { fillStyle: REST_LINE_COLOR, op: 'source-over', width: 20, height: 0.45 }
+    expect(canvas2d.fillRects.get(lightAt1x)).toEqual([]);
+    const texCanvas = canvas2d.created.find((c) => canvas2d.textureSizes.has(c))!;
+    expect(canvas2d.textureSizes.get(texCanvas)).toEqual({ width: ORB_BINS, height: 11 });
+    expect(canvas2d.lastImageData.get(texCanvas)).toEqual(expectedRestTexture(1));
+    expect(canvas2d.drawImages.get(lightAt1x)).toEqual([
+      {
+        source: texCanvas,
+        dx: ORB_CENTER_PX - REST_LINE_WIDTH_PX / 2,
+        dy: ORB_CENTER_PX - PROFILE_HALF_SPAN_PX,
+        dw: REST_LINE_WIDTH_PX,
+        dh: PROFILE_SPAN_PX,
+        alpha: 1,
+        e: 0,
+        f: 0
+      }
     ]);
 
     // Switch to active at DPR 1 -> texture is 64x11, opens at CYCLE_ENTRY_S, centred at (34, 34) with r = 21.
@@ -421,7 +508,6 @@ test('OrbLight sizes backing and texture stores at DPR 1 and 2, crossfades poses
     h.flush();
     canvas2d.drawImages.get(lightAt1x)!.length = 0;
     h.frame(320);
-    const texCanvas = canvas2d.created.find((c) => canvas2d.textureSizes.has(c))!;
     expect(canvas2d.textureSizes.get(texCanvas)).toEqual({ width: 64, height: 11 });
     expect(h.frames.size).toBe(1);
     expect(canvas2d.lastImageData.get(texCanvas)).toEqual(expectedOrbTexture(TONE_COLOR.active, CYCLE_ENTRY_S, 1));
@@ -476,18 +562,43 @@ test('OrbLight sizes backing and texture stores at DPR 1 and 2, crossfades poses
     expect(canvas2d.lastImageData.get(texCanvas)).not.toEqual(midCrossfade);
     expect(h.frames.size).toBe(1);
 
-    // Crossfade back to rest settles after 300 ms and stops scheduling frames.
+    // Crossfade back to rest blends the rest highlight over 300 ms, settles at DPR 2, and stops scheduling frames.
+    const lightAt2x = h.target.querySelector<HTMLCanvasElement>('.echo-threaded-ring')!;
     comp.update({ tone: 'idle', warning: false, pose: 'rest', colors: Array(6).fill(REST_LINE_COLOR), animationSpeed: 1 });
     h.flush();
     expect(h.frames.size).toBe(1);
+    canvas2d.drawImages.get(lightAt2x)!.length = 0;
     h.frame(960);
     expect(h.frames.size).toBe(1);
+    const midRestDraw = canvas2d.drawImages.get(lightAt2x)![0];
+    expect(midRestDraw).toMatchObject({
+      source: texCanvas,
+      dx: ORB_CENTER_PX - REST_LINE_WIDTH_PX / 2,
+      dy: ORB_CENTER_PX - PROFILE_HALF_SPAN_PX,
+      dw: REST_LINE_WIDTH_PX,
+      dh: PROFILE_SPAN_PX
+    });
+    expect(midRestDraw.alpha).toBeGreaterThan(0);
+    expect(midRestDraw.alpha).toBeLessThan(1);
+    canvas2d.drawImages.get(lightAt2x)!.length = 0;
     h.frame(1200);
     expect(h.frames.size).toBe(0);
+    expect(canvas2d.lastImageData.get(texCanvas)).toEqual(expectedRestTexture(2));
+    expect(canvas2d.drawImages.get(lightAt2x)).toEqual([
+      {
+        source: texCanvas,
+        dx: ORB_CENTER_PX - REST_LINE_WIDTH_PX / 2,
+        dy: ORB_CENTER_PX - PROFILE_HALF_SPAN_PX,
+        dw: REST_LINE_WIDTH_PX,
+        dh: PROFILE_SPAN_PX,
+        alpha: 1,
+        e: 0,
+        f: 0
+      }
+    ]);
 
     // Re-enter active, advance past 3 s at DPR 2: centre stays fixed at (34 * 2, 34 * 2) with no drift,
     // and active -> success (halo -> halo) restarts the cycle at CYCLE_ENTRY_S on the next frame.
-    const lightAt2x = h.target.querySelector<HTMLCanvasElement>('.echo-threaded-ring')!;
     comp.update({ tone: 'active', pose: 'halo', colors: Array(6).fill(TONE_COLOR.active), animationSpeed: 3 });
     h.flush();
     h.frame(1500);

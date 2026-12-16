@@ -6,13 +6,13 @@ import { initialOverlayState } from '../src/lib/ui/overlay/overlay-controller';
 import {
   CYCLE_ENTRY_S,
   ORB_BINS,
-  REST_LINE_COLOR,
   STILL_PHASE,
   WARNING_BASE_COLOR,
   addHighlights,
   buildProfile,
   evalCyclePhase,
   fillLightTexture,
+  fillRestLight,
   pair
 } from '../src/lib/ui/overlay/border-light';
 import { clientHarness } from './helpers/mount-svelte';
@@ -119,10 +119,16 @@ test('idle settles without callbacks; hidden and live motion preferences stop an
     const orbCanvas = h.target.querySelector<HTMLCanvasElement>('.orb-halo canvas.echo-threaded-ring')!;
     expect(orbCanvas).not.toBeNull();
     expect(h.target.querySelectorAll('.orb-halo circle')).toHaveLength(0);
-    expect(h.canvas2d.putImageCount()).toBe(0);
-    expect(h.canvas2d.fillRects.get(orbCanvas)?.at(-1)).toEqual({
-      fillStyle: REST_LINE_COLOR, op: 'source-over', width: 20, height: 0.45
-    });
+    expect(h.canvas2d.putImageCount()).toBe(1);
+    expect(h.canvas2d.fillRects.get(orbCanvas)).toEqual([]);
+    expect(h.canvas2d.drawSources.get(orbCanvas)!.length).toBeGreaterThan(0);
+    const dpr = h.window.devicePixelRatio || 1;
+    const restProfile = buildProfile(dpr);
+    const restLight = new Float32Array(ORB_BINS * 3);
+    fillRestLight(restLight, ORB_BINS);
+    const expectedRest = new Uint8ClampedArray(ORB_BINS * restProfile.length * 4);
+    fillLightTexture(restLight, restProfile, ORB_BINS, restProfile.length, expectedRest);
+    expect(h.canvas2d.lastTexture()).toEqual(expectedRest);
 
     await h.state('recording'); h.framesThrough(2016, 2400);
     expect(h.frames.size).toBe(1);

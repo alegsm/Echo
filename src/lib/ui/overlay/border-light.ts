@@ -11,7 +11,7 @@ export type LightPhase = {
 
 export const LIGHT_LENGTH_SCALE = 0.75;
 export const LIGHT_THICKNESS_PX = 0.5;
-export const LIGHT_GLOW_PX = 2;
+export const LIGHT_GLOW_PX = 2.5;
 export const TONE_SPREAD_DEG = 25;
 export const TONE_MIN_SATURATION = 0.92;
 export const TONE_MAX_LIGHTNESS = 0.62;
@@ -49,7 +49,6 @@ export const ORB_DIAMETER_PX = 44;
 export const ORB_RADIUS_PX = ORB_DIAMETER_PX / 2 - 1;
 
 export const REST_LINE_WIDTH_PX = 20;
-export const REST_LINE_HEIGHT_PX = 0.45;
 export const REST_LINE_COLOR = '#f7f4ef';
 export const WARNING_BASE_COLOR = '#4d1b1e';
 
@@ -64,6 +63,8 @@ const PILL_PERIMETER = 2 * (PILL_HALF_STRAIGHT * 2 + PILL_END_ARC);
 
 const WHITE: Rgb = [255, 255, 255];
 const FALLBACK_TONE: Rgb = [189, 238, 255];
+const WHITE_ARC_EXPONENT = 2.7;
+const COLOR_ARC_EXPONENT = 1.9;
 
 export const STILL_PHASE: Readonly<LightPhase> = Object.freeze({
   white: 0,
@@ -354,7 +355,7 @@ function softArc(
   const width = Math.min(0.49, span * LIGHT_LENGTH_SCALE) * bins;
   if (width <= 0 || level <= 0) return;
   const p = center * bins - 0.5;
-  const exp = whiteArc ? 2.7 : 1.9;
+  const exp = whiteArc ? WHITE_ARC_EXPONENT : COLOR_ARC_EXPONENT;
   const mask = bins - 1;
   const r1 = c1[0];
   const g1 = c1[1];
@@ -418,6 +419,28 @@ export function addHighlights(
   }
 
   softArc(out, bins, x + 0.5, len, WHITE, WHITE, 1.2 * weight, true);
+}
+
+const REST_LINE_RGB: Rgb = [0, 0, 0];
+parseRgb(REST_LINE_COLOR, REST_LINE_RGB);
+
+/**
+ * Fill a straight-strip RGB buffer with one rest highlight: brightest at the
+ * middle (peak level 1.0) and tapering to zero at both ends with the white
+ * highlight's `softArc` profile, in `REST_LINE_COLOR`, without allocating.
+ */
+export function fillRestLight(out: Float32Array, bins: number): void {
+  const r = REST_LINE_RGB[0];
+  const g = REST_LINE_RGB[1];
+  const b = REST_LINE_RGB[2];
+  for (let i = 0; i < bins; i++) {
+    const u = ((i + 0.5) / bins) * 2 - 1;
+    const f = Math.pow(Math.cos((Math.abs(u) * Math.PI) / 2), WHITE_ARC_EXPONENT);
+    const j = i * 3;
+    out[j] = f * r;
+    out[j + 1] = f * g;
+    out[j + 2] = f * b;
+  }
 }
 
 /**

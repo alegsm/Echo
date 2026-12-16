@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test';
+import { readFileSync } from 'node:fs';
 import { compileRenderer } from './helpers/render-svelte';
 import type { EchoRuntimeEvent, EchoSnapshot } from '../src/lib/core/types';
 import { emptyShell } from '../src/lib/ui/overlay/overlay-shell-phase';
@@ -119,4 +120,40 @@ test.each([
   const state = initialOverlayState();
   mutate(state);
   expect(overlayAtRest(state)).toBe(expected);
+});
+
+// Keep: happy-dom paints nothing; pin the black glass surface for orb/pill, media overrides and preserved popup/capsule glass.
+test('overlay stylesheet sets black glass on orb and pill while preserving expanded popup and countdown capsule glass', () => {
+  const css = readFileSync(new URL('../src/lib/ui/overlay/overlay-shell.css', import.meta.url), 'utf8')
+    .replace(/\/\*[\s\S]*?\*\//g, '');
+
+  const mainRule = css.match(/(?:^|\})\s*main\s*\{([^}]*)\}/)?.[1] ?? '';
+  expect(mainRule).toMatch(/--glass-base\s*:\s*rgba\(\s*0\s*,\s*0\s*,\s*0\s*,\s*0\.96\s*\)\s*;/);
+  expect(mainRule).toContain('--glass-tint-cool:');
+  expect(mainRule).toContain('--glass-tint-warm:');
+  expect(mainRule).toContain('--glass-white:');
+
+  const orbShellRule = css.match(/(?:^|\})\s*\.orb-shell\s*\{([^}]*)\}/)?.[1] ?? '';
+  expect(orbShellRule).toMatch(/background\s*:\s*var\(--glass-base\)\s*;/);
+  expect(orbShellRule).not.toContain('--glass-white');
+  expect(orbShellRule).not.toContain('--glass-tint-cool');
+  expect(orbShellRule).not.toContain('--glass-tint-warm');
+  expect(orbShellRule).not.toMatch(/\bbackground-color\b/);
+  expect(css).not.toMatch(/(?:^|\})\s*main\[data-morph-phase='landed'\]\s+\.orb-shell\s*\{/);
+
+  const expandedRule = css.match(/\.expanded\s+\.overlay\s*,\s*main\[data-mode='orb'\]\.expanded\s+\.overlay\s*\{([^}]*)\}/)?.[1] ?? '';
+  expect(expandedRule).toContain('var(--glass-tint-cool), var(--glass-tint-warm), var(--glass-white), rgba(10, 13, 19, 0.95)');
+
+  const limitRule = css.match(/(?:^|\})\s*\.recording-limit\s*\{([^}]*)\}/)?.[1] ?? '';
+  expect(limitRule).toContain('var(--glass-tint-cool), var(--glass-tint-warm), var(--glass-white), rgba(10, 13, 19, 0.91)');
+
+  const reducedTransparency = css.match(/@media\s*\(prefers-reduced-transparency:\s*reduce\)\s*\{((?:[^{}]|\{[^}]*\})*)\}/)?.[1] ?? '';
+  expect(reducedTransparency).toMatch(/(?:^|\})\s*\.orb-shell\s*\{[^}]*background\s*:\s*rgba\(\s*0\s*,\s*0\s*,\s*0\s*,\s*0\.98\s*\)/);
+  expect(reducedTransparency).not.toContain("main[data-morph-phase='landed'] .orb-shell");
+  expect(reducedTransparency).toMatch(/\.expanded\s+\.overlay[\s\S]*?background\s*:\s*rgba\(\s*16\s*,\s*18\s*,\s*24\s*,\s*0\.94\s*\)/);
+
+  const highContrast = css.match(/@media\s*\(prefers-contrast:\s*more\)\s*\{((?:[^{}]|\{[^}]*\})*)\}/)?.[1] ?? '';
+  expect(highContrast).toMatch(/(?:^|\})\s*\.orb-shell\s*\{[^}]*background\s*:\s*rgba\(\s*0\s*,\s*0\s*,\s*0\s*,\s*0\.98\s*\)/);
+  expect(highContrast).not.toContain("main[data-morph-phase='landed'] .orb-shell");
+  expect(highContrast).toMatch(/\.expanded\s+\.overlay[\s\S]*?background\s*:\s*rgba\(\s*12\s*,\s*14\s*,\s*18\s*,\s*0\.95\s*\)/);
 });

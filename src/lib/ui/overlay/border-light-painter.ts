@@ -19,7 +19,6 @@ import {
   PROFILE_HALF_SPAN_PX,
   PROFILE_SPAN_PX,
   REST_LINE_COLOR,
-  REST_LINE_HEIGHT_PX,
   REST_LINE_WIDTH_PX,
   STILL_PHASE,
   WARNING_BASE_COLOR,
@@ -28,6 +27,7 @@ import {
   evalCyclePhase,
   evalSpinPhase,
   fillLightTexture,
+  fillRestLight,
   pair,
   parseRgb,
   profileRows,
@@ -103,6 +103,8 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
   const texCtx = texCanvas.getContext('2d');
 
   const lightBuffer = new Float32Array(ORB_BINS * 3);
+  const restLightBuffer = new Float32Array(ORB_BINS * 3);
+  fillRestLight(restLightBuffer, ORB_BINS);
   const cosDpr = new Float64Array(ORB_BINS);
   const sinDpr = new Float64Array(ORB_BINS);
   const phase: LightPhase = { white: 0, color: 0, gap: 0, stretch: 1 };
@@ -118,6 +120,8 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
   let texRows = 0;
   let profile: Float32Array = new Float32Array(0);
   let texImageData: ImageData | null = null;
+  let restImageData: ImageData | null = null;
+  let texHasRest = false;
 
   let cachedColorStr = '';
   const cachedPair: TonePair = pair('#bdeeff', [
@@ -191,6 +195,9 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
         texCanvas.width = ORB_BINS;
         texCanvas.height = texRows;
         texImageData = texCtx.createImageData(ORB_BINS, texRows);
+        restImageData = texCtx.createImageData(ORB_BINS, texRows);
+        fillLightTexture(restLightBuffer, profile, ORB_BINS, texRows, restImageData.data);
+        texHasRest = false;
       }
     }
 
@@ -211,10 +218,10 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
   function paint(now: number, settle: boolean): void {
     if (!lightCanvas || !lightCtx || !texCtx) return;
     const currentDpr = window.devicePixelRatio;
-    if ((Number.isFinite(currentDpr) && currentDpr > 0 ? currentDpr : 1) !== dpr || !texImageData) {
+    if ((Number.isFinite(currentDpr) && currentDpr > 0 ? currentDpr : 1) !== dpr || !texImageData || !restImageData) {
       syncSize();
     }
-    if (!texImageData) return;
+    if (!texImageData || !restImageData) return;
 
     if (settle || reducedMotion || !transitioning) {
       snapWeights(targetPose);
@@ -240,14 +247,22 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
     lightCtx.clearRect(0, 0, pixelSize, pixelSize);
 
     if (curRest > 0.001) {
+      if (!texHasRest) {
+        texCtx.putImageData(restImageData, 0, 0);
+        texHasRest = true;
+      }
       lightCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
       lightCtx.globalAlpha = curRest;
-      lightCtx.fillStyle = REST_LINE_COLOR;
-      lightCtx.fillRect(
+      lightCtx.drawImage(
+        texCanvas,
+        0,
+        0,
+        ORB_BINS,
+        texRows,
         ORB_CENTER_PX - REST_LINE_WIDTH_PX / 2,
-        ORB_CENTER_PX - REST_LINE_HEIGHT_PX / 2,
+        ORB_CENTER_PX - PROFILE_HALF_SPAN_PX,
         REST_LINE_WIDTH_PX,
-        REST_LINE_HEIGHT_PX
+        PROFILE_SPAN_PX
       );
     }
 
@@ -275,6 +290,7 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
 
       fillLightTexture(lightBuffer, profile, ORB_BINS, texRows, texImageData.data);
       texCtx.putImageData(texImageData, 0, 0);
+      texHasRest = false;
 
       const cx = ORB_CENTER_PX * dpr;
       const cy = ORB_CENTER_PX * dpr;
@@ -474,6 +490,8 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
     texCanvas.width = 0;
     texCanvas.height = 0;
     texImageData = null;
+    restImageData = null;
+    texHasRest = false;
   }
 
   return { setLightCanvas, clearLightCanvas, setBaseCanvas, clearBaseCanvas, update, dispose };
