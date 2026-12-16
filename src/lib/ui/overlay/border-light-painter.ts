@@ -3,7 +3,10 @@ import {
   ORB_BINS,
   ORB_BOX_PX,
   ORB_CENTER_PX,
+  ORB_GATHER_MS,
   ORB_RADIUS_PX,
+  ORB_RISE_MS,
+  ORB_SPLIT_MS,
   PILL_BINS,
   PILL_BLEED_PX,
   PILL_BOTTOM_STRAIGHT_BINS,
@@ -23,18 +26,23 @@ import {
   STILL_PHASE,
   WARNING_BASE_COLOR,
   addHighlights,
+  addRestArc,
   buildProfile,
+  cycleLaps,
   evalCyclePhase,
   evalSpinPhase,
   fillLightTexture,
   fillRestLight,
+  gatherPhase,
   pair,
   parseRgb,
   profileRows,
+  spinLaps,
   type LightPhase,
   type Rgb,
   type TonePair
 } from './border-light';
+import { ease } from './shell-motion';
 import { restartsOrbCycle, type StatusTone, type TonePose } from './state-tone';
 
 const TAU = Math.PI * 2;
@@ -42,6 +50,17 @@ const BIN_ANGLE_STEP = TAU / ORB_BINS;
 // Tangent chord at radius + 1 px (0.1 px wider than at r = 21) closes rotated slice joins without double-brightening glow.
 const ORB_SLICE_W = 2 * (ORB_RADIUS_PX + 1) * Math.tan(BIN_ANGLE_STEP / 2);
 const ORB_SLICE_HALF_W = ORB_SLICE_W / 2;
+const ORB_BIN_PHI = new Float64Array(ORB_BINS);
+const ORB_BIN_COS = new Float64Array(ORB_BINS);
+const ORB_BIN_SIN = new Float64Array(ORB_BINS);
+for (let i = 0; i < ORB_BINS; i++) {
+  const angle = (i + 0.5) * BIN_ANGLE_STEP;
+  ORB_BIN_PHI[i] = angle > Math.PI ? angle - TAU : angle;
+  ORB_BIN_COS[i] = Math.cos(angle);
+  ORB_BIN_SIN[i] = Math.sin(angle);
+}
+
+type RestRimStage = 'idle' | 'rise' | 'split' | 'live' | 'gather' | 'drop';
 
 const PILL_DEFAULT_COLOR = '#bdeeff';
 const PILL_RIGHT_END_START = PILL_HALF_STRAIGHT_BINS;
@@ -138,15 +157,22 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
   let readColor: () => string = () => REST_LINE_COLOR;
   let readSpeed: () => number = () => 1;
 
-  let fromRest = 1;
-  let fromHalo = 0;
+  let fromHalo = 1;
   let fromRing = 0;
-  let curRest = 1;
-  let curHalo = 0;
+  let curHalo = 1;
   let curRing = 0;
-  let tweenStart = 0;
-  let tweenDuration = 0;
-  let transitioning = false;
+  let poseTweenStart = 0;
+  let poseTweenDuration = 0;
+  let poseTransitioning = false;
+
+  let lift = 0;
+  let spread = 0;
+  let stage: RestRimStage = 'idle';
+  let stageFrom = 0;
+  let stageStart = 0;
+  let stageDuration = 0;
+  let cycleAnchor = 0;
+  let spinAnchor = 0;
 
   let orbClock = 0;
   let cycleOrigin = 0;
@@ -187,9 +213,8 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
       texRows = nextRows;
       profile = buildProfile(dpr);
       for (let i = 0; i < ORB_BINS; i++) {
-        const angle = (i + 0.5) * BIN_ANGLE_STEP;
-        cosDpr[i] = dpr * Math.cos(angle);
-        sinDpr[i] = dpr * Math.sin(angle);
+        cosDpr[i] = dpr * ORB_BIN_COS[i];
+        sinDpr[i] = dpr * ORB_BIN_SIN[i];
       }
       if (texCtx) {
         texCanvas.width = ORB_BINS;
@@ -205,14 +230,118 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
     return changed;
   }
 
-  function snapWeights(pose: TonePose): void {
-    curRest = pose === 'rest' ? 1 : 0;
+  function isTransitioning(): boolean {
+    return poseTransitioning || (stage !== 'idle' && stage !== 'live');
+  }
+
+  function snapPoseWeights(pose: 'halo' | 'ring'): void {
     curHalo = pose === 'halo' ? 1 : 0;
     curRing = pose === 'ring' ? 1 : 0;
-    fromRest = curRest;
     fromHalo = curHalo;
     fromRing = curRing;
-    transitioning = false;
+    poseTransitioning = false;
+  }
+
+  function snapToTarget(): void {
+    if (targetPose === 'rest') {
+      lift = 0;
+      spread = 0;
+      stage = 'idle';
+      poseTransitioning = false;
+    } else {
+      lift = 1;
+      spread = 1;
+      stage = 'live';
+      snapPoseWeights(targetPose);
+    }
+    stageFrom = 0;
+    stageDuration = 0;
+  }
+
+  function captureAnchors(mode: 'split' | 'gather'): void {
+    const cLaps = cycleLaps(orbClock - cycleOrigin);
+    const sLaps = spinLaps(orbClock);
+    if (mode === 'split') {
+      cycleAnchor = Math.floor(cLaps);
+      spinAnchor = Math.floor(sLaps);
+    } else {
+      cycleAnchor = Math.ceil(cLaps);
+      spinAnchor = Math.ceil(sLaps);
+    }
+  }
+
+  function advanceTweens(now: number): void {
+    if (poseTransitioning && targetPose !== 'rest') {
+      const raw = poseTweenDuration > 0 ? (now - poseTweenStart) / poseTweenDuration : 1;
+      const progress = raw < 0 ? 0 : raw > 1 ? 1 : raw;
+      const inv = 1 - progress;
+      const eased = 1 - inv * inv * inv;
+      const goalHalo = targetPose === 'halo' ? 1 : 0;
+      const goalRing = targetPose === 'ring' ? 1 : 0;
+      curHalo = fromHalo + (goalHalo - fromHalo) * eased;
+      curRing = fromRing + (goalRing - fromRing) * eased;
+      if (progress >= 1) {
+        snapPoseWeights(targetPose);
+      }
+    }
+
+    if (stage === 'rise') {
+      const raw = stageDuration > 0 ? (now - stageStart) / stageDuration : 1;
+      if (raw >= 1) {
+        lift = 1;
+        stage = 'split';
+        stageFrom = 0;
+        stageStart = stageStart + stageDuration;
+        stageDuration = ORB_SPLIT_MS;
+        captureAnchors('split');
+      } else {
+        const progress = raw < 0 ? 0 : raw;
+        lift = stageFrom + (1 - stageFrom) * ease(progress);
+        spread = 0;
+      }
+    }
+
+    if (stage === 'split') {
+      lift = 1;
+      const raw = stageDuration > 0 ? (now - stageStart) / stageDuration : 1;
+      if (raw >= 1) {
+        spread = 1;
+        stage = 'live';
+      } else {
+        const progress = raw < 0 ? 0 : raw;
+        const eased = progress * progress * (3 - 2 * progress);
+        spread = stageFrom + (1 - stageFrom) * eased;
+      }
+    }
+
+    if (stage === 'gather') {
+      lift = 1;
+      const raw = stageDuration > 0 ? (now - stageStart) / stageDuration : 1;
+      if (raw >= 1) {
+        spread = 0;
+        stage = 'drop';
+        stageFrom = 1;
+        stageStart = stageStart + stageDuration;
+        stageDuration = ORB_RISE_MS;
+      } else {
+        const progress = raw < 0 ? 0 : raw;
+        const eased = progress * progress * (3 - 2 * progress);
+        spread = stageFrom * (1 - eased);
+      }
+    }
+
+    if (stage === 'drop') {
+      spread = 0;
+      const raw = stageDuration > 0 ? (now - stageStart) / stageDuration : 1;
+      if (raw >= 1) {
+        lift = 0;
+        stage = 'idle';
+        poseTransitioning = false;
+      } else {
+        const progress = raw < 0 ? 0 : raw;
+        lift = stageFrom * (1 - ease(progress));
+      }
+    }
   }
 
   function paint(now: number, settle: boolean): void {
@@ -223,22 +352,10 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
     }
     if (!texImageData || !restImageData) return;
 
-    if (settle || reducedMotion || !transitioning) {
-      snapWeights(targetPose);
-    } else {
-      const raw = tweenDuration > 0 ? (now - tweenStart) / tweenDuration : 1;
-      const progress = raw < 0 ? 0 : raw > 1 ? 1 : raw;
-      const inv = 1 - progress;
-      const eased = 1 - inv * inv * inv;
-      const goalRest = targetPose === 'rest' ? 1 : 0;
-      const goalHalo = targetPose === 'halo' ? 1 : 0;
-      const goalRing = targetPose === 'ring' ? 1 : 0;
-      curRest = fromRest + (goalRest - fromRest) * eased;
-      curHalo = fromHalo + (goalHalo - fromHalo) * eased;
-      curRing = fromRing + (goalRing - fromRing) * eased;
-      if (progress >= 1) {
-        snapWeights(targetPose);
-      }
+    if (settle || reducedMotion) {
+      snapToTarget();
+    } else if (isTransitioning()) {
+      advanceTweens(now);
     }
 
     lightCtx.setTransform(1, 0, 0, 1, 0, 0);
@@ -246,13 +363,13 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
     lightCtx.globalAlpha = 1;
     lightCtx.clearRect(0, 0, pixelSize, pixelSize);
 
-    if (curRest > 0.001) {
+    if (lift <= 0 && spread <= 0) {
       if (!texHasRest) {
         texCtx.putImageData(restImageData, 0, 0);
         texHasRest = true;
       }
       lightCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      lightCtx.globalAlpha = curRest;
+      lightCtx.globalAlpha = 1;
       lightCtx.drawImage(
         texCanvas,
         0,
@@ -264,27 +381,41 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
         REST_LINE_WIDTH_PX,
         PROFILE_SPAN_PX
       );
-    }
-
-    const lightAlpha = curHalo + curRing;
-    if (lightAlpha > 0.001) {
-      const colorStr = readColor();
-      if (colorStr !== cachedColorStr) {
-        cachedColorStr = colorStr;
-        pair(colorStr, cachedPair);
-      }
-
+    } else {
       lightBuffer.fill(0);
       if (reducedMotion) {
+        const colorStr = readColor();
+        if (colorStr !== cachedColorStr) {
+          cachedColorStr = colorStr;
+          pair(colorStr, cachedPair);
+        }
         addHighlights(lightBuffer, ORB_BINS, STILL_PHASE, cachedPair, 'orb', 1);
       } else {
-        if (curHalo > 0.001) {
-          evalCyclePhase(orbClock - cycleOrigin, phase);
-          addHighlights(lightBuffer, ORB_BINS, phase, cachedPair, 'orb', curHalo / lightAlpha);
+        if (spread < 1) {
+          addRestArc(lightBuffer, ORB_BINS, 1 - spread);
         }
-        if (curRing > 0.001) {
-          evalSpinPhase(orbClock, phase);
-          addHighlights(lightBuffer, ORB_BINS, phase, cachedPair, 'orb', curRing / lightAlpha);
+        if (spread > 0) {
+          const colorStr = readColor();
+          if (colorStr !== cachedColorStr) {
+            cachedColorStr = colorStr;
+            pair(colorStr, cachedPair);
+          }
+          const opposite = 0.5 * spread;
+          if (curHalo > 0.001) {
+            const cycleT = orbClock - cycleOrigin;
+            evalCyclePhase(cycleT, phase);
+            if (spread < 1) {
+              gatherPhase(phase, cycleLaps(cycleT), cycleAnchor, spread, phase);
+            }
+            addHighlights(lightBuffer, ORB_BINS, phase, cachedPair, 'orb', curHalo * spread, opposite);
+          }
+          if (curRing > 0.001) {
+            evalSpinPhase(orbClock, phase);
+            if (spread < 1) {
+              gatherPhase(phase, spinLaps(orbClock), spinAnchor, spread, phase);
+            }
+            addHighlights(lightBuffer, ORB_BINS, phase, cachedPair, 'orb', curRing * spread, opposite);
+          }
         }
       }
 
@@ -292,18 +423,46 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
       texCtx.putImageData(texImageData, 0, 0);
       texHasRest = false;
 
-      const cx = ORB_CENTER_PX * dpr;
-      const cy = ORB_CENTER_PX * dpr;
-
-      lightCtx.globalAlpha = lightAlpha;
-      const sliceTop = -ORB_RADIUS_PX - PROFILE_HALF_SPAN_PX;
-      for (let i = 0; i < ORB_BINS; i++) {
-        const j = i * 3;
-        if (lightBuffer[j] < 0.5 && lightBuffer[j + 1] < 0.5 && lightBuffer[j + 2] < 0.5) continue;
-        const c = cosDpr[i];
-        const s = sinDpr[i];
-        lightCtx.setTransform(c, s, -s, c, cx, cy);
-        lightCtx.drawImage(texCanvas, i, 0, 1, texRows, -ORB_SLICE_HALF_W, sliceTop, ORB_SLICE_W, PROFILE_SPAN_PX);
+      lightCtx.globalAlpha = 1;
+      if (lift >= 1) {
+        const cx = ORB_CENTER_PX * dpr;
+        const cy = ORB_CENTER_PX * dpr;
+        const sliceTop = -ORB_RADIUS_PX - PROFILE_HALF_SPAN_PX;
+        for (let i = 0; i < ORB_BINS; i++) {
+          const j = i * 3;
+          if (lightBuffer[j] < 0.5 && lightBuffer[j + 1] < 0.5 && lightBuffer[j + 2] < 0.5) continue;
+          const c = cosDpr[i];
+          const s = sinDpr[i];
+          lightCtx.setTransform(c, s, -s, c, cx, cy);
+          lightCtx.drawImage(texCanvas, i, 0, 1, texRows, -ORB_SLICE_HALF_W, sliceTop, ORB_SLICE_W, PROFILE_SPAN_PX);
+        }
+      } else {
+        for (let i = 0; i < ORB_BINS; i++) {
+          const j = i * 3;
+          if (lightBuffer[j] < 0.5 && lightBuffer[j + 1] < 0.5 && lightBuffer[j + 2] < 0.5) continue;
+          const phi = ORB_BIN_PHI[i];
+          const x0 = ORB_CENTER_PX + ORB_RADIUS_PX * phi;
+          const y0 = ORB_CENTER_PX;
+          const x1 = ORB_CENTER_PX + ORB_RADIUS_PX * ORB_BIN_SIN[i];
+          const y1 = ORB_CENTER_PX - ORB_RADIUS_PX * ORB_BIN_COS[i];
+          const px = x0 + (x1 - x0) * lift;
+          const py = y0 + (y1 - y0) * lift;
+          const rot = lift * phi;
+          const c = dpr * Math.cos(rot);
+          const s = dpr * Math.sin(rot);
+          lightCtx.setTransform(c, s, -s, c, px * dpr, py * dpr);
+          lightCtx.drawImage(
+            texCanvas,
+            i,
+            0,
+            1,
+            texRows,
+            -ORB_SLICE_HALF_W,
+            -PROFILE_HALF_SPAN_PX,
+            ORB_SLICE_W,
+            PROFILE_SPAN_PX
+          );
+        }
       }
     }
 
@@ -342,7 +501,7 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
       }
       lastFrameTime = now;
       paint(now, false);
-      if (targetPose !== 'rest' || transitioning) {
+      if (targetPose !== 'rest' || isTransitioning()) {
         frame = requestAnimationFrame(tick);
       } else {
         lastFrameTime = undefined;
@@ -406,7 +565,7 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
     if (!initialized) {
       targetPose = next.pose;
       lastTone = next.tone;
-      snapWeights(targetPose);
+      snapToTarget();
       syncSize();
       if (!eligible || reducedMotion || targetPose === 'rest') {
         stopLoop();
@@ -419,9 +578,16 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
       return;
     }
 
+    if (eligible && !reducedMotion && isTransitioning()) {
+      advanceTweens(now);
+    }
+    const wasMoving = isTransitioning();
+
     if (next.tone !== lastTone) {
-      if (restartsOrbCycle(lastTone, next.tone)) {
+      // Mid split or gather the showing cycle keeps its place; a cycle that is not showing can restart unseen.
+      if ((!(spread > 0 && spread < 1) || curHalo <= 0) && restartsOrbCycle(lastTone, next.tone)) {
         cycleOrigin = orbClock - CYCLE_ENTRY_S;
+        cycleAnchor = Math.floor(cycleLaps(CYCLE_ENTRY_S));
       }
       lastTone = next.tone;
     }
@@ -429,19 +595,63 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
     if (next.pose !== prevPose) {
       targetPose = next.pose;
       if (reducedMotion || !eligible || transitionMs <= 0) {
-        snapWeights(targetPose);
+        snapToTarget();
+      } else if (targetPose === 'rest') {
+        if (stage === 'live') {
+          captureAnchors('gather');
+          stage = 'gather';
+          stageFrom = 1;
+          stageStart = now;
+          stageDuration = ORB_GATHER_MS;
+        } else if (stage === 'split') {
+          stage = 'gather';
+          stageFrom = spread;
+          stageStart = now;
+          stageDuration = ORB_GATHER_MS * spread;
+        } else if (stage === 'rise') {
+          stage = 'drop';
+          stageFrom = lift;
+          stageStart = now;
+          stageDuration = ORB_RISE_MS * lift;
+        }
+      } else if (stage === 'idle') {
+        snapPoseWeights(targetPose);
+        stage = 'rise';
+        stageFrom = 0;
+        stageStart = now;
+        stageDuration = ORB_RISE_MS;
+      } else if (stage === 'drop') {
+        snapPoseWeights(targetPose);
+        stage = 'rise';
+        stageFrom = lift;
+        stageStart = now;
+        stageDuration = ORB_RISE_MS * (1 - lift);
+      } else if (stage === 'gather') {
+        if ((targetPose === 'halo' && curHalo < 1) || (targetPose === 'ring' && curRing < 1)) {
+          fromHalo = curHalo;
+          fromRing = curRing;
+          poseTweenStart = now;
+          poseTweenDuration = transitionMs;
+          poseTransitioning = true;
+        }
+        stage = 'split';
+        stageFrom = spread;
+        stageStart = now;
+        stageDuration = ORB_SPLIT_MS * (1 - spread);
+      } else if (spread <= 0) {
+        snapPoseWeights(targetPose);
       } else {
-        fromRest = curRest;
         fromHalo = curHalo;
         fromRing = curRing;
-        tweenStart = now;
-        tweenDuration = transitionMs;
-        transitioning = true;
+        poseTweenStart = now;
+        poseTweenDuration = transitionMs;
+        poseTransitioning = true;
       }
     }
 
     if (reducedMotion) {
       stopLoop();
+      snapToTarget();
       syncSize();
       paint(now, true);
       return;
@@ -449,11 +659,15 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
 
     if (!eligible) {
       stopLoop();
-      snapWeights(targetPose);
+      snapToTarget();
+      if (wasMoving) {
+        syncSize();
+        paint(now, true);
+      }
       return;
     }
 
-    if (targetPose === 'rest' && !transitioning) {
+    if (targetPose === 'rest' && !isTransitioning()) {
       stopLoop();
       syncSize();
       paint(now, true);

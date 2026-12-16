@@ -48,9 +48,18 @@ export const ORB_CENTER_PX = ORB_BOX_PX / 2;
 export const ORB_DIAMETER_PX = 44;
 export const ORB_RADIUS_PX = ORB_DIAMETER_PX / 2 - 1;
 
+/** How long the rest highlight takes to rise and bend onto the orb rim (and drop back to centre). */
+export const ORB_RISE_MS = 180;
+/** How long the merged top highlight takes to split into the three travelling highlights. */
+export const ORB_SPLIT_MS = 240;
+/** How long the travelling highlights take to gather and merge at the top before returning to rest. */
+export const ORB_GATHER_MS = 240;
+
 export const REST_LINE_WIDTH_PX = 20;
 export const REST_LINE_COLOR = '#f7f4ef';
 export const WARNING_BASE_COLOR = '#4d1b1e';
+
+const REST_ARC_SPAN = REST_LINE_WIDTH_PX / 2 / (2 * Math.PI * ORB_RADIUS_PX) / LIGHT_LENGTH_SCALE;
 
 const ORB_PRIMARY_LEN = 0.135;
 const ORB_COLOR_WIDTH = 0.19;
@@ -261,6 +270,41 @@ export function pair(color: string, out: TonePair): TonePair {
   return out;
 }
 
+/** Unwrapped white highlight lap position for the 5.4 s cycle law (two laps per cycle). */
+export function cycleLaps(clockSeconds: number): number {
+  const cycles = Math.floor(clockSeconds / CYCLE_DURATION_S);
+  const tau = clockSeconds - cycles * CYCLE_DURATION_S;
+  const u = Math.min(tau / CYCLE_TRAVEL_S, 1);
+  return 2 * cycles + 2 * u - Math.sin(4 * Math.PI * u) / (2 * Math.PI);
+}
+
+/** Unwrapped white highlight lap position for the steady joined spin law. */
+export function spinLaps(clockSeconds: number): number {
+  return clockSeconds / SPIN_LAP_S;
+}
+
+/**
+ * Blend a live highlight phase toward a single merged highlight at `anchor`
+ * (an integer lap at the rim top) by `spread` (0 = gathered, 1 = live),
+ * writing into `out` without allocating.
+ */
+export function gatherPhase(
+  source: Readonly<LightPhase>,
+  laps: number,
+  anchor: number,
+  spread: number,
+  out: LightPhase
+): LightPhase {
+  const s = clamp(spread);
+  const white = mod1(anchor + (laps - anchor) * s);
+  const gap = 0.03 + (source.gap - 0.03) * s;
+  out.white = white;
+  out.color = mod1(white + gap);
+  out.gap = gap;
+  out.stretch = 1 + (source.stretch - 1) * s;
+  return out;
+}
+
 /** Evaluate the 5.4 s travel-rest-peel cycle law into `out` without allocating. */
 export function evalCyclePhase(clockSeconds: number, out: LightPhase): LightPhase {
   const tau = ((clockSeconds % CYCLE_DURATION_S) + CYCLE_DURATION_S) % CYCLE_DURATION_S;
@@ -386,7 +430,8 @@ export function addHighlights(
   phase: Readonly<LightPhase>,
   tonePair: TonePair,
   shape: LightShapeKind,
-  weight = 1
+  weight = 1,
+  opposite = 0.5
 ): void {
   if (weight <= 0) return;
   const x = shape === 'orb' ? mod1(phase.white) : mapPillPosition(phase.white);
@@ -418,11 +463,20 @@ export function addHighlights(
     softArc(out, bins, x + flankB, spanB, b, b, 0.58 * restWeight, true);
   }
 
-  softArc(out, bins, x + 0.5, len, WHITE, WHITE, 1.2 * weight, true);
+  softArc(out, bins, x - opposite, len, WHITE, WHITE, 1.2 * weight, true);
 }
 
 const REST_LINE_RGB: Rgb = [0, 0, 0];
 parseRgb(REST_LINE_COLOR, REST_LINE_RGB);
+
+/**
+ * Accumulate the 20 px tapered rest highlight in `REST_LINE_COLOR` centred at
+ * the rim top (position 0) into `out`, without allocating.
+ */
+export function addRestArc(out: Float32Array, bins: number, weight = 1): void {
+  if (weight <= 0) return;
+  softArc(out, bins, 0, REST_ARC_SPAN, REST_LINE_RGB, REST_LINE_RGB, weight, true);
+}
 
 /**
  * Fill a straight-strip RGB buffer with one rest highlight: brightest at the

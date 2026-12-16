@@ -8,7 +8,10 @@ import {
   ORB_BINS,
   ORB_CENTER_PX,
   ORB_DIAMETER_PX,
+  ORB_GATHER_MS,
   ORB_RADIUS_PX,
+  ORB_RISE_MS,
+  ORB_SPLIT_MS,
   PILL_BINS,
   PILL_BOTTOM_STRAIGHT_BINS,
   PILL_END_BINS,
@@ -19,19 +22,24 @@ import {
   REST_LINE_WIDTH_PX,
   STILL_PHASE,
   addHighlights,
+  addRestArc,
   buildProfile,
+  cycleLaps,
   evalCyclePhase,
   evalSpinPhase,
   fillLightTexture,
   fillRestLight,
+  gatherPhase,
   mapPillPosition,
   pair,
   parseRgb,
   profileRows,
+  spinLaps,
   type LightPhase,
   type Rgb,
   type TonePair
 } from '../src/lib/ui/overlay/border-light';
+import { ease, easeInOut, easeOut } from '../src/lib/ui/overlay/shell-motion';
 import { TONE_COLOR, TONE_SPEED, restartsOrbCycle, type StatusTone } from '../src/lib/ui/overlay/state-tone';
 import { clientHarness } from './helpers/mount-svelte';
 import { sourcePath } from './helpers/render-svelte';
@@ -226,6 +234,66 @@ test('cycle and spin laws satisfy lap timing, gap schedule, wrap continuity and 
   expect(spin.color).toBeCloseTo(0.28, 9);
   expect(spin.gap).toBeCloseTo(0.03, 9);
   expect(spin.stretch).toBe(1);
+
+  // Unwrapped laps are continuous across cycle and spin wraps; gatherPhase hits STILL_PHASE at spread 0,
+  // live phase at spread 1, and keeps 16 ms steps bounded across a laps wrap.
+  expect(cycleLaps(0)).toBeCloseTo(0, 9);
+  expect(cycleLaps(1.45)).toBeCloseTo(1, 9);
+  expect(cycleLaps(2.9)).toBeCloseTo(2, 9);
+  expect(cycleLaps(CYCLE_DURATION_S)).toBeCloseTo(2, 9);
+  expect(cycleLaps(CYCLE_DURATION_S - 1e-6)).toBeCloseTo(2, 5);
+  expect(spinLaps(0)).toBe(0);
+  expect(spinLaps(4.17)).toBeCloseTo(1, 9);
+
+  const gathered: LightPhase = { white: 0, color: 0, gap: 0, stretch: 1 };
+  const sampleLive: LightPhase = { white: 0, color: 0, gap: 0, stretch: 1 };
+  evalCyclePhase(0.725, sampleLive);
+  gatherPhase(sampleLive, cycleLaps(0.725), 1, 0, gathered);
+  expect(gathered).toEqual(STILL_PHASE);
+  gatherPhase(sampleLive, cycleLaps(0.725), 1, 1, gathered);
+  expect(gathered.white).toBeCloseTo(sampleLive.white, 9);
+  expect(gathered.color).toBeCloseTo(sampleLive.color, 9);
+  expect(gathered.gap).toBeCloseTo(sampleLive.gap, 9);
+  expect(gathered.stretch).toBeCloseTo(sampleLive.stretch, 9);
+
+  // Sweep across the cycle laps=1 wrap (1.45 s), cycle laps=2 wrap (5.4 s), and spin laps=1 wrap (4.17 s).
+  for (const [startMs, endMs, anchor, lapsFn, evalFn] of [
+    [1300, 1600, 1, cycleLaps, evalCyclePhase],
+    [5250, 5550, 2, cycleLaps, evalCyclePhase],
+    [4000, 4340, 1, spinLaps, evalSpinPhase]
+  ] as const) {
+    const prevG: LightPhase = { white: 0, color: 0, gap: 0, stretch: 1 };
+    const currG: LightPhase = { white: 0, color: 0, gap: 0, stretch: 1 };
+    const src: LightPhase = { white: 0, color: 0, gap: 0, stretch: 1 };
+    evalFn(startMs / 1000, src);
+    gatherPhase(src, lapsFn(startMs / 1000), anchor, 0.5, prevG);
+    for (let ms = startMs + 16; ms <= endMs; ms += 16) {
+      evalFn(ms / 1000, src);
+      gatherPhase(src, lapsFn(ms / 1000), anchor, 0.5, currG);
+      expect(circularDelta(currG.white, prevG.white)).toBeLessThan(0.05);
+      expect(circularDelta(currG.color, prevG.color)).toBeLessThan(0.05);
+      prevG.white = currG.white;
+      prevG.color = currG.color;
+    }
+  }
+
+  // CSS cubic-bezier curves in shell-motion.ts hit endpoints, stay monotonic, and match CSS reference midpoints.
+  for (const curve of [ease, easeOut, easeInOut]) {
+    expect(curve(-0.5)).toBe(0);
+    expect(curve(0)).toBe(0);
+    expect(curve(1)).toBe(1);
+    expect(curve(1.5)).toBe(1);
+    let last = 0;
+    for (let i = 1; i <= 20; i++) {
+      const v = curve(i / 20);
+      expect(v).toBeGreaterThanOrEqual(last);
+      last = v;
+    }
+  }
+  expect(ease(0.5)).toBeCloseTo(0.8024, 3);
+  expect(easeOut(0.5)).toBeCloseTo(0.6845, 3);
+  expect(easeInOut(0.5)).toBeCloseTo(0.5, 5);
+  expect(easeInOut(0.25) + easeInOut(0.75)).toBeCloseTo(1, 5);
 });
 
 test('still pose is deterministic, places white at top and bottom centre flanked by tones, and encodes unpremultiplied texture', () => {
@@ -248,6 +316,24 @@ test('still pose is deterministic, places white at top and bottom centre flanked
   // Flanking bins carry coloured light from the tone pair (not neutral white) and sides (bin 16 / 48) are dark.
   expect(a[16 * 3] + a[16 * 3 + 1] + a[16 * 3 + 2]).toBe(0);
   expect(a[48 * 3] + a[48 * 3 + 1] + a[48 * 3 + 2]).toBe(0);
+  // With opposite = 0 the third highlight sits at white instead of the opposite side (bins 31 / 32 stay dark).
+  const mergedThird = new Float32Array(ORB_BINS * 3);
+  addHighlights(mergedThird, ORB_BINS, STILL_PHASE, tonePair, 'orb', 1, 0);
+  expect(mergedThird[31 * 3] + mergedThird[32 * 3]).toBe(0);
+  // addRestArc places a symmetric ~20 px (<= 10 lit bins) #f7f4ef arc at the rim top.
+  const restArc = new Float32Array(ORB_BINS * 3);
+  addRestArc(restArc, ORB_BINS, 1);
+  let litRestArcBins = 0;
+  for (let i = 0; i < ORB_BINS; i++) {
+    if (restArc[i * 3] >= 0.5 || restArc[i * 3 + 1] >= 0.5 || restArc[i * 3 + 2] >= 0.5) litRestArcBins++;
+    expect(restArc[i * 3]).toBeLessThanOrEqual(247);
+    expect(restArc[i * 3 + 1]).toBeLessThanOrEqual(244);
+    expect(restArc[i * 3 + 2]).toBeLessThanOrEqual(239);
+  }
+  expect(litRestArcBins).toBeGreaterThan(0);
+  expect(litRestArcBins).toBeLessThanOrEqual(10);
+  expect(restArc[0]).toBeCloseTo(restArc[63 * 3], 5);
+  expect(restArc[31 * 3] + restArc[32 * 3]).toBe(0);
   const flank = 5;
   expect(Math.max(a[flank * 3], a[flank * 3 + 1], a[flank * 3 + 2])).toBeGreaterThan(20);
   expect(a[flank * 3]).not.toBeCloseTo(a[flank * 3 + 2], 0);
@@ -464,6 +550,27 @@ test('OrbLight sizes backing and texture stores at DPR 1 and 2, crossfades poses
     fillLightTexture(light, profile, ORB_BINS, profile.length, out);
     return out;
   };
+  const expectedRestArcTexture = (dpr: number, weight = 1) => {
+    const light = new Float32Array(ORB_BINS * 3);
+    addRestArc(light, ORB_BINS, weight);
+    const profile = buildProfile(dpr);
+    const out = new Uint8ClampedArray(ORB_BINS * profile.length * 4);
+    fillLightTexture(light, profile, ORB_BINS, profile.length, out);
+    return out;
+  };
+  const expectedSplitTexture = (hex: string, clockSeconds: number, anchor: number, spread: number, dpr: number) => {
+    const light = new Float32Array(ORB_BINS * 3);
+    const phase: LightPhase = { white: 0, color: 0, gap: 0, stretch: 1 };
+    const tonePair = pair(hex, [[0, 0, 0], [0, 0, 0]]);
+    addRestArc(light, ORB_BINS, 1 - spread);
+    evalCyclePhase(clockSeconds, phase);
+    gatherPhase(phase, cycleLaps(clockSeconds), anchor, spread, phase);
+    addHighlights(light, ORB_BINS, phase, tonePair, 'orb', spread, 0.5 * spread);
+    const profile = buildProfile(dpr);
+    const out = new Uint8ClampedArray(ORB_BINS * profile.length * 4);
+    fillLightTexture(light, profile, ORB_BINS, profile.length, out);
+    return out;
+  };
 
   try {
     Object.defineProperty(h.window, 'devicePixelRatio', { configurable: true, value: 1 });
@@ -503,34 +610,70 @@ test('OrbLight sizes backing and texture stores at DPR 1 and 2, crossfades poses
       }
     ]);
 
-    // Switch to active at DPR 1 -> texture is 64x11, opens at CYCLE_ENTRY_S, centred at (34, 34) with r = 21.
+    // Switch to active at DPR 1: rest arc rises 0->1 over ORB_RISE_MS (180), then splits 0->1 over ORB_SPLIT_MS (240).
     comp.update({ tone: 'active', pose: 'halo', colors: Array(6).fill(TONE_COLOR.active), animationSpeed: 3 });
     h.flush();
+    // First frame (+16 ms) lifts off centre immediately.
     canvas2d.drawImages.get(lightAt1x)!.length = 0;
-    h.frame(320);
-    expect(canvas2d.textureSizes.get(texCanvas)).toEqual({ width: 64, height: 11 });
+    h.frame(16);
     expect(h.frames.size).toBe(1);
-    expect(canvas2d.lastImageData.get(texCanvas)).toEqual(expectedOrbTexture(TONE_COLOR.active, CYCLE_ENTRY_S, 1));
-    const slicesAt320 = canvas2d.drawImages.get(lightAt1x)!;
-    expect(slicesAt320.length).toBeGreaterThan(0);
+    const slicesAt16 = canvas2d.drawImages.get(lightAt1x)!;
+    expect(slicesAt16.length).toBeGreaterThan(0);
+    expect(slicesAt16.length).toBeLessThanOrEqual(10);
+    expect(slicesAt16.every((d) => d.dw !== REST_LINE_WIDTH_PX && d.f < ORB_CENTER_PX && d.f > ORB_CENTER_PX - ORB_RADIUS_PX)).toBe(true);
+
+    // At +90 ms every lit slice sits between y 34 and 13 (x dpr) and the rest strip is not drawn.
+    canvas2d.drawImages.get(lightAt1x)!.length = 0;
+    h.frame(90);
+    expect(canvas2d.textureSizes.get(texCanvas)).toEqual({ width: 64, height: 11 });
+    expect(canvas2d.lastImageData.get(texCanvas)).toEqual(expectedRestArcTexture(1));
+    const slicesAt90 = canvas2d.drawImages.get(lightAt1x)!;
+    expect(slicesAt90.length).toBeGreaterThan(0);
+    expect(slicesAt90.every((d) => d.dw !== REST_LINE_WIDTH_PX && d.f < ORB_CENTER_PX && d.f > ORB_CENTER_PX - ORB_RADIUS_PX)).toBe(true);
+
+    // At +180 ms the slices lie on r = 21 about (34, 34).
+    canvas2d.drawImages.get(lightAt1x)!.length = 0;
+    h.frame(180);
+    expect(canvas2d.lastImageData.get(texCanvas)).toEqual(expectedRestArcTexture(1));
+    const slicesAt180 = canvas2d.drawImages.get(lightAt1x)!;
+    expect(slicesAt180.length).toBeGreaterThan(0);
     expect(
-      slicesAt320.every((d) => d.e === ORB_CENTER_PX && d.f === ORB_CENTER_PX && d.dy === -(ORB_RADIUS_PX + PROFILE_HALF_SPAN_PX))
+      slicesAt180.every((d) => d.e === ORB_CENTER_PX && d.f === ORB_CENTER_PX && d.dy === -(ORB_RADIUS_PX + PROFILE_HALF_SPAN_PX))
     ).toBe(true);
     expect([ORB_CENTER_PX, ORB_RADIUS_PX, -(ORB_RADIUS_PX + PROFILE_HALF_SPAN_PX)]).toEqual([34, 21, -23.5]);
 
+    // At +300 ms (120 ms into split -> smoothstep(0.5) = 0.5) the texture equals a composition from the pure functions.
+    h.frame(300);
+    expect(canvas2d.lastImageData.get(texCanvas)).toEqual(
+      expectedSplitTexture(TONE_COLOR.active, CYCLE_ENTRY_S + (300 - 16) / 1000, 0, 0.5, 1)
+    );
+
+    // At +436 ms (past 180 + 240 = 420 ms) the texture equals the plain cycle.
+    canvas2d.drawImages.get(lightAt1x)!.length = 0;
+    h.frame(436);
+    expect(h.frames.size).toBe(1);
+    expect(canvas2d.lastImageData.get(texCanvas)).toEqual(
+      expectedOrbTexture(TONE_COLOR.active, CYCLE_ENTRY_S + (436 - 16) / 1000, 1)
+    );
+    const slicesAt436 = canvas2d.drawImages.get(lightAt1x)!;
+    expect(slicesAt436.length).toBeGreaterThan(0);
+    expect(
+      slicesAt436.every((d) => d.e === ORB_CENTER_PX && d.f === ORB_CENTER_PX && d.dy === -(ORB_RADIUS_PX + PROFILE_HALF_SPAN_PX))
+    ).toBe(true);
+
     // DPR 2 -> backing 136x136, texture 64x21.
     Object.defineProperty(h.window, 'devicePixelRatio', { configurable: true, value: 2 });
-    h.frame(336);
+    h.frame(452);
     expect(lightAt1x.width).toBe(136);
     expect(lightAt1x.height).toBe(136);
     expect(canvas2d.textureSizes.get(texCanvas)).toEqual({ width: 64, height: 21 });
 
     // Warning mounts base canvas matching 136x136, reads computed color once across 10 frames, fills source-in,
     // and keeps the integrated clock moving from where it was instead of resetting to 0.
-    const textureAt336 = canvas2d.lastImageData.get(texCanvas)!.slice();
+    const textureAt452 = canvas2d.lastImageData.get(texCanvas)!.slice();
     comp.update({ tone: 'warning', warning: true, colors: Array(6).fill(TONE_COLOR.warning) });
     h.flush();
-    for (let t = 352; t <= 512; t += 16) h.frame(t);
+    for (let t = 468; t <= 628; t += 16) h.frame(t);
     const baseCanvas = h.target.querySelector<HTMLCanvasElement>('.warning-base')!;
     const warningLightCanvas = h.target.querySelector<HTMLCanvasElement>('.warning-light .echo-threaded-ring')!;
     expect(baseStyleReads).toBe(1);
@@ -545,9 +688,9 @@ test('OrbLight sizes backing and texture stores at DPR 1 and 2, crossfades poses
       width: 136,
       height: 136
     });
-    expect(canvas2d.lastImageData.get(texCanvas)).not.toEqual(textureAt336);
+    expect(canvas2d.lastImageData.get(texCanvas)).not.toEqual(textureAt452);
     expect(canvas2d.lastImageData.get(texCanvas)).toEqual(
-      expectedOrbTexture(TONE_COLOR.warning, CYCLE_ENTRY_S + (512 - 320) / 1000, 2)
+      expectedOrbTexture(TONE_COLOR.warning, CYCLE_ENTRY_S + (628 - 16) / 1000, 2)
     );
     // Detached pre-warning light canvas was zeroed.
     expect(lightAt1x.width).toBe(0);
@@ -556,32 +699,39 @@ test('OrbLight sizes backing and texture stores at DPR 1 and 2, crossfades poses
     // Cycle -> spin crossfade (loading) runs over 300 ms and continues spinning without resetting.
     comp.update({ tone: 'loading', warning: false, pose: 'ring', colors: Array(6).fill(TONE_COLOR.loading), animationSpeed: 3 });
     h.flush();
-    h.frame(662);
+    h.frame(778);
     const midCrossfade = canvas2d.lastImageData.get(texCanvas)!.slice();
-    h.frame(820);
+    h.frame(936);
     expect(canvas2d.lastImageData.get(texCanvas)).not.toEqual(midCrossfade);
     expect(h.frames.size).toBe(1);
 
-    // Crossfade back to rest blends the rest highlight over 300 ms, settles at DPR 2, and stops scheduling frames.
+    // Return to idle gathers over ORB_GATHER_MS (240) to the rest arc only, then drops over ORB_RISE_MS (180)
+    // to the exact rest strip and stops scheduling frames.
     const lightAt2x = h.target.querySelector<HTMLCanvasElement>('.echo-threaded-ring')!;
     comp.update({ tone: 'idle', warning: false, pose: 'rest', colors: Array(6).fill(REST_LINE_COLOR), animationSpeed: 1 });
     h.flush();
     expect(h.frames.size).toBe(1);
     canvas2d.drawImages.get(lightAt2x)!.length = 0;
-    h.frame(960);
+    h.frame(936 + ORB_GATHER_MS);
     expect(h.frames.size).toBe(1);
-    const midRestDraw = canvas2d.drawImages.get(lightAt2x)![0];
-    expect(midRestDraw).toMatchObject({
-      source: texCanvas,
-      dx: ORB_CENTER_PX - REST_LINE_WIDTH_PX / 2,
-      dy: ORB_CENTER_PX - PROFILE_HALF_SPAN_PX,
-      dw: REST_LINE_WIDTH_PX,
-      dh: PROFILE_SPAN_PX
-    });
-    expect(midRestDraw.alpha).toBeGreaterThan(0);
-    expect(midRestDraw.alpha).toBeLessThan(1);
+    expect(canvas2d.lastImageData.get(texCanvas)).toEqual(expectedRestArcTexture(2));
+    const slicesAtGatherEnd = canvas2d.drawImages.get(lightAt2x)!;
+    expect(slicesAtGatherEnd.length).toBeGreaterThan(0);
+    expect(
+      slicesAtGatherEnd.every((d) => d.e === ORB_CENTER_PX * 2 && d.f === ORB_CENTER_PX * 2 && d.dy === -(ORB_RADIUS_PX + PROFILE_HALF_SPAN_PX))
+    ).toBe(true);
+
     canvas2d.drawImages.get(lightAt2x)!.length = 0;
-    h.frame(1200);
+    h.frame(936 + ORB_GATHER_MS + 90);
+    expect(h.frames.size).toBe(1);
+    const midDropSlices = canvas2d.drawImages.get(lightAt2x)!;
+    expect(midDropSlices.length).toBeGreaterThan(0);
+    expect(
+      midDropSlices.every((d) => d.dw !== REST_LINE_WIDTH_PX && d.f < ORB_CENTER_PX * 2 && d.f > (ORB_CENTER_PX - ORB_RADIUS_PX) * 2)
+    ).toBe(true);
+
+    canvas2d.drawImages.get(lightAt2x)!.length = 0;
+    h.frame(936 + ORB_GATHER_MS + ORB_RISE_MS + 16);
     expect(h.frames.size).toBe(0);
     expect(canvas2d.lastImageData.get(texCanvas)).toEqual(expectedRestTexture(2));
     expect(canvas2d.drawImages.get(lightAt2x)).toEqual([
@@ -597,46 +747,162 @@ test('OrbLight sizes backing and texture stores at DPR 1 and 2, crossfades poses
       }
     ]);
 
-    // Re-enter active, advance past 3 s at DPR 2: centre stays fixed at (34 * 2, 34 * 2) with no drift,
-    // and active -> success (halo -> halo) restarts the cycle at CYCLE_ENTRY_S on the next frame.
+    // Reversal at +90 ms mid-rise continues from current height with no jump (top slice moves <= one frame's step).
+    const revStart = 936 + ORB_GATHER_MS + ORB_RISE_MS + 16; // 1372
     comp.update({ tone: 'active', pose: 'halo', colors: Array(6).fill(TONE_COLOR.active), animationSpeed: 3 });
     h.flush();
-    h.frame(1500);
     canvas2d.drawImages.get(lightAt2x)!.length = 0;
-    h.frame(4500);
-    const slicesAt4500 = canvas2d.drawImages.get(lightAt2x)!;
-    expect(slicesAt4500.length).toBeGreaterThan(0);
-    expect(slicesAt4500.every((d) => d.e === 34 * 2 && d.f === 34 * 2 && d.dy === -(21 + 2.5))).toBe(true);
+    h.frame(revStart + 74);
+    const topYBefore = Math.min(...canvas2d.drawImages.get(lightAt2x)!.map((d) => d.f));
+    canvas2d.drawImages.get(lightAt2x)!.length = 0;
+    h.frame(revStart + 90);
+    const topYAt90 = Math.min(...canvas2d.drawImages.get(lightAt2x)!.map((d) => d.f));
+    const oneFrameStep = Math.abs(topYAt90 - topYBefore);
+    expect(oneFrameStep).toBeGreaterThan(0);
+    comp.update({ tone: 'idle', pose: 'rest', colors: Array(6).fill(REST_LINE_COLOR), animationSpeed: 1 });
+    h.flush();
+    canvas2d.drawImages.get(lightAt2x)!.length = 0;
+    h.frame(revStart + 106);
+    const topYAfterRev = Math.min(...canvas2d.drawImages.get(lightAt2x)!.map((d) => d.f));
+    expect(topYAfterRev).toBeGreaterThan(topYAt90);
+    expect(Math.abs(topYAfterRev - topYAt90)).toBeLessThanOrEqual(oneFrameStep);
+    // Settle drop back to rest.
+    h.frame(revStart + 300);
+    expect(h.frames.size).toBe(0);
+
+    // Hidden mid-rise jumps immediately to the end state with zero frames.
+    const hideStart = revStart + 300; // 1672
+    comp.update({ tone: 'active', pose: 'halo', colors: Array(6).fill(TONE_COLOR.active), animationSpeed: 3 });
+    h.flush();
+    h.frame(hideStart + 90);
+    expect(h.frames.size).toBe(1);
+    canvas2d.drawImages.get(lightAt2x)!.length = 0;
+    comp.update({ eligible: false });
+    h.flush();
+    expect(h.frames.size).toBe(0);
+    const hiddenEndSlices = canvas2d.drawImages.get(lightAt2x)!;
+    expect(hiddenEndSlices.length).toBeGreaterThan(0);
+    expect(
+      hiddenEndSlices.every((d) => d.e === ORB_CENTER_PX * 2 && d.f === ORB_CENTER_PX * 2 && d.dy === -(ORB_RADIUS_PX + PROFILE_HALF_SPAN_PX))
+    ).toBe(true);
+    expect(canvas2d.lastImageData.get(texCanvas)).toEqual(expectedOrbTexture(TONE_COLOR.active, CYCLE_ENTRY_S, 2));
+
+    // Reduced motion paints end states once with zero frames for both active and idle.
+    comp.update({ eligible: true, reducedMotion: true, tone: 'idle', pose: 'rest', colors: Array(6).fill(REST_LINE_COLOR), animationSpeed: 1 });
+    h.flush();
+    expect(h.frames.size).toBe(0);
+    expect(canvas2d.lastImageData.get(texCanvas)).toEqual(expectedRestTexture(2));
+    canvas2d.drawImages.get(lightAt2x)!.length = 0;
+    comp.update({ tone: 'active', pose: 'halo', colors: Array(6).fill(TONE_COLOR.active), animationSpeed: 3 });
+    h.flush();
+    expect(h.frames.size).toBe(0);
+    expect(canvas2d.drawImages.get(lightAt2x)!.length).toBeGreaterThan(0);
+    const stillLight = new Float32Array(ORB_BINS * 3);
+    addHighlights(stillLight, ORB_BINS, STILL_PHASE, pair(TONE_COLOR.active, [[0, 0, 0], [0, 0, 0]]), 'orb', 1);
+    const stillExpected = new Uint8ClampedArray(ORB_BINS * 21 * 4);
+    fillLightTexture(stillLight, buildProfile(2), ORB_BINS, 21, stillExpected);
+    expect(canvas2d.lastImageData.get(texCanvas)).toEqual(stillExpected);
+    comp.update({ tone: 'idle', pose: 'rest', colors: Array(6).fill(REST_LINE_COLOR), animationSpeed: 1 });
+    h.flush();
+    expect(h.frames.size).toBe(0);
+    expect(canvas2d.lastImageData.get(texCanvas)).toEqual(expectedRestTexture(2));
+
+    // Re-enter active with motion allowed, settle past 420 ms, then advance 3 s at DPR 2: centre stays fixed
+    // at (34 * 2, 34 * 2) with no drift, and active -> success (halo -> halo) restarts the cycle at CYCLE_ENTRY_S.
+    comp.update({ reducedMotion: false, tone: 'active', pose: 'halo', colors: Array(6).fill(TONE_COLOR.active), animationSpeed: 3 });
+    h.flush();
+    const reenterStart = hideStart + 90; // 1762
+    h.frame(reenterStart + 436); // first tick after idle stop -> orbClock unchanged, settled at live
+    canvas2d.drawImages.get(lightAt2x)!.length = 0;
+    h.frame(reenterStart + 3436);
+    const slicesAt3s = canvas2d.drawImages.get(lightAt2x)!;
+    expect(slicesAt3s.length).toBeGreaterThan(0);
+    expect(slicesAt3s.every((d) => d.e === 34 * 2 && d.f === 34 * 2 && d.dy === -(21 + 2.5))).toBe(true);
     expect(canvas2d.lastImageData.get(texCanvas)).toEqual(expectedOrbTexture(TONE_COLOR.active, CYCLE_ENTRY_S + 3, 2));
 
     comp.update({ tone: 'success', colors: Array(6).fill(TONE_COLOR.success), animationSpeed: 3 });
     h.flush();
-    h.frame(4516);
+    h.frame(reenterStart + 3452);
     expect(canvas2d.lastImageData.get(texCanvas)).toEqual(expectedOrbTexture(TONE_COLOR.success, CYCLE_ENTRY_S + 0.016, 2));
 
     // loading -> success restarts the incoming halo cycle at CYCLE_ENTRY_S while keeping the
     // outgoing spin on the uninterrupted orb clock during the 300 ms ring -> halo crossfade.
     comp.update({ tone: 'loading', pose: 'ring', colors: Array(6).fill(TONE_COLOR.loading), animationSpeed: 3 });
     h.flush();
-    h.frame(4816);
-    h.frame(5816);
-    const spinClockAt5816 = (820 - 320) / 1000 + (960 - 820) / 3000 + (1200 - 960) / 3000 + (5816 - 1500) / 1000;
+    h.frame(reenterStart + 3752);
+    h.frame(reenterStart + 4752);
+    const spinClockAtLoading =
+      (936 - 16) / 1000 +
+      (1372 - 936) / 3000 +
+      (revStart + 90 - (revStart + 74)) / 1000 +
+      (revStart + 300 - (revStart + 90)) / 3000 +
+      (4752 - 436) / 1000;
     expect(canvas2d.lastImageData.get(texCanvas)).toEqual(
-      expectedCrossfadeTexture(TONE_COLOR.loading, 0, spinClockAt5816, 0, 2)
+      expectedCrossfadeTexture(TONE_COLOR.loading, 0, spinClockAtLoading, 0, 2)
     );
 
     comp.update({ tone: 'success', pose: 'halo', colors: Array(6).fill(TONE_COLOR.success), animationSpeed: 3 });
     h.flush();
-    h.frame(5876);
+    h.frame(reenterStart + 4812);
     const easedAt60 = 1 - Math.pow(1 - 60 / 300, 3);
     expect(canvas2d.lastImageData.get(texCanvas)).toEqual(
-      expectedCrossfadeTexture(TONE_COLOR.success, CYCLE_ENTRY_S + 0.06, spinClockAt5816 + 0.06, easedAt60, 2)
+      expectedCrossfadeTexture(TONE_COLOR.success, CYCLE_ENTRY_S + 0.06, spinClockAtLoading + 0.06, easedAt60, 2)
     );
-    h.frame(6116);
+    h.frame(reenterStart + 5052);
     expect(canvas2d.lastImageData.get(texCanvas)).toEqual(expectedOrbTexture(TONE_COLOR.success, CYCLE_ENTRY_S + 0.3, 2));
+
+    // Mid-gather reversal (success -> idle -> active at +120 ms) ignores restartsOrbCycle while 0 < spread < 1
+    // and keeps the gather anchor fixed so the texture continues without a jump.
+    const gatherRevStart = reenterStart + 5052;
+    const gatherClockAtStart = CYCLE_ENTRY_S + 0.3;
+    const gatherAnchor = Math.ceil(cycleLaps(gatherClockAtStart));
+    comp.update({ tone: 'idle', pose: 'rest', colors: Array(6).fill(REST_LINE_COLOR), animationSpeed: 1 });
+    h.flush();
+    h.frame(gatherRevStart + ORB_GATHER_MS / 2);
+    comp.update({ tone: 'active', pose: 'halo', colors: Array(6).fill(TONE_COLOR.active), animationSpeed: 3 });
+    h.flush();
+    h.frame(gatherRevStart + ORB_GATHER_MS / 2 + 16);
+    const revSpread = 0.5 + 0.5 * (() => {
+      const u = 16 / (ORB_SPLIT_MS * 0.5);
+      return u * u * (3 - 2 * u);
+    })();
+    const revClock = gatherClockAtStart + (ORB_GATHER_MS / 2) / 3000 + 16 / 1000;
+    expect(canvas2d.lastImageData.get(texCanvas)).toEqual(
+      expectedSplitTexture(TONE_COLOR.active, revClock, gatherAnchor, revSpread, 2)
+    );
+
+    // A cycle that is not showing restarts even mid-split: idle -> loading, then success 60 ms into the
+    // split, opens the halo cycle at CYCLE_ENTRY_S instead of continuing from a stale origin.
+    const unseenStart = gatherRevStart + ORB_GATHER_MS / 2 + 16 + 300;
+    h.frame(unseenStart);
+    comp.update({ tone: 'idle', pose: 'rest', colors: Array(6).fill(REST_LINE_COLOR), animationSpeed: 1 });
+    h.flush();
+    h.frame(unseenStart + 436);
+    expect(h.frames.size).toBe(0);
+    comp.update({ tone: 'loading', pose: 'ring', colors: Array(6).fill(TONE_COLOR.loading), animationSpeed: 3 });
+    h.flush();
+    h.frame(unseenStart + 452);
+    h.frame(unseenStart + 452 + ORB_RISE_MS + 60);
+    comp.update({ tone: 'success', pose: 'halo', colors: Array(6).fill(TONE_COLOR.success), animationSpeed: 3 });
+    h.flush();
+    h.frame(unseenStart + 452 + ORB_RISE_MS + 60 + 600);
+    expect(canvas2d.lastImageData.get(texCanvas)).toEqual(expectedOrbTexture(TONE_COLOR.success, CYCLE_ENTRY_S + 0.6, 2));
 
     const css = readFileSync(new URL('../src/lib/ui/overlay/overlay-shell.css', import.meta.url), 'utf8');
     expect(css).toContain(`--orb-size: ${ORB_DIAMETER_PX}px;`);
+    expect(css).toContain(`--orb-rise-ms: ${ORB_RISE_MS}ms;`);
+    expect(css).toContain(`--orb-gather-ms: ${ORB_GATHER_MS}ms;`);
+    const restingRule = css.match(/main\[data-morph-phase='resting'\]\s+\.orb-shell\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(restingRule).toContain('width var(--orb-rise-ms) ease');
+    expect(restingRule).toContain('height var(--orb-rise-ms) ease');
+    expect(restingRule).toContain('top var(--orb-rise-ms) ease');
+    const idleRestingRule = css.match(/main\[data-tone='idle'\]\[data-morph-phase='resting'\]\s+\.orb-shell\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(idleRestingRule).toContain('--glass-fade-delay: var(--orb-gather-ms);');
+    expect(idleRestingRule).toContain('width var(--orb-rise-ms) ease var(--orb-gather-ms)');
+    expect(idleRestingRule).toContain('height var(--orb-rise-ms) ease var(--orb-gather-ms)');
+    expect(idleRestingRule).toContain('top var(--orb-rise-ms) ease var(--orb-gather-ms)');
+    expect(css).toMatch(/main\[data-visual-paused='true'\][^\{]*\.orb-shell[^\{]*\{[^}]*transition\s*:\s*none\s*!important/);
+    expect(css).toMatch(/@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[^}]*transition\s*:\s*none\s*!important/);
 
     await h.unmount();
     expect(canvas2d.created.every((c) => c.width === 0 && c.height === 0)).toBe(true);

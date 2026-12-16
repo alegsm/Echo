@@ -9,6 +9,7 @@ import {
   STILL_PHASE,
   WARNING_BASE_COLOR,
   addHighlights,
+  addRestArc,
   buildProfile,
   evalCyclePhase,
   fillLightTexture,
@@ -135,10 +136,7 @@ test('idle settles without callbacks; hidden and live motion preferences stop an
     fillLightTexture(restLight, restProfile, ORB_BINS, restProfile.length, expectedRest);
     expect(h.canvas2d.lastTexture()).toEqual(expectedRest);
 
-    await h.state('recording'); h.framesThrough(2016, 2400);
-    expect(h.frames.size).toBe(1);
-
-    // Zero setAttribute or style writes inside .orb-halo across 30 animated frames.
+    // Zero setAttribute or style writes inside .orb-halo across the whole idle -> active -> idle transitions and settled frames.
     // An inline style write also arrives here: the DOM under test stores it with setAttribute('style').
     const orbHalo = h.target.querySelector('.orb-halo')!;
     let orbDomWrites = 0;
@@ -148,7 +146,15 @@ test('idle settles without callbacks; hidden and live motion preferences stop an
       return origSetAttr.call(this, name, value);
     };
     try {
-      for (let i = 1; i <= 30; i++) h.frame(2400 + i * 16);
+      await h.state('recording');
+      h.framesThrough(2016, 2880);
+      expect(h.frames.size).toBe(1);
+      await h.state('idle');
+      h.framesThrough(2896, 3360);
+      expect(h.frames.size).toBe(0);
+      await h.state('recording');
+      h.framesThrough(3376, 3880);
+      expect(h.frames.size).toBe(1);
     } finally {
       h.window.Element.prototype.setAttribute = origSetAttr;
     }
@@ -414,8 +420,8 @@ test.each(['handsFree', 'transcribing'] as const)('reduced motion paints the tar
   } finally { await h.cleanup(); }
 });
 
-// Keep: preserves halo-before-parent colour sampling when waking from a settled idle loop.
-test('first active frame paints the previous colour sample and hidden terminal feedback expires without frames', async () => {
+// Keep: idle -> active lifts the rest arc before splitting, and hidden terminal feedback restarts at CYCLE_ENTRY_S and expires without frames.
+test('idle to active lifts the rest arc and hidden terminal feedback expires without frames', async () => {
   const h = await overlay();
   const expectedFrameTexture = (hex: string, clockSeconds: number) => {
     const dpr = h.window.devicePixelRatio || 1;
@@ -428,15 +434,22 @@ test('first active frame paints the previous colour sample and hidden terminal f
     fillLightTexture(light, profile, ORB_BINS, profile.length, out);
     return out;
   };
+  const expectedRestArcTexture = () => {
+    const dpr = h.window.devicePixelRatio || 1;
+    const profile = buildProfile(dpr);
+    const light = new Float32Array(ORB_BINS * 3);
+    addRestArc(light, ORB_BINS, 1);
+    const out = new Uint8ClampedArray(ORB_BINS * profile.length * 4);
+    fillLightTexture(light, profile, ORB_BINS, profile.length, out);
+    return out;
+  };
   try {
     await h.state('recording');
     h.frame(16);
-    expect(h.canvas2d.lastTexture()).toEqual(expectedFrameTexture('#f7f4ef', CYCLE_ENTRY_S));
+    expect(h.canvas2d.lastTexture()).toEqual(expectedRestArcTexture());
     h.frame(32);
-    // Between frame 16 and 32, OverlayApp's first tween tick eased speed from 1 -> 1.542 (at t = 0.1).
-    const speedAt16 = 1 + (3 - 1) * (1 - Math.pow(1 - 0.1, 3));
-    expect(h.canvas2d.lastTexture()).toEqual(expectedFrameTexture('#f1f3f1', CYCLE_ENTRY_S + (0.016 * speedAt16) / 3));
-    // Run >1 s of animated frames so a missed restart on hidden error lands far from CYCLE_ENTRY_S.
+    expect(h.canvas2d.lastTexture()).toEqual(expectedRestArcTexture());
+    // Run >1 s of animated frames (past the 420 ms rise+split) so a missed restart on hidden error lands far from CYCLE_ENTRY_S.
     h.framesThrough(48, 1808);
     const stale = [...h.frames.values()];
     h.hidden(true); expect(h.frames.size).toBe(0);
