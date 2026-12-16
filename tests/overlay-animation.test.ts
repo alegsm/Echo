@@ -1,22 +1,134 @@
 import { expect, test } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import type { Element, HTMLCanvasElement, Window } from 'happy-dom';
 import type { EchoRuntime, EchoRuntimeEvent } from '../src/lib/core/types';
 import { initialOverlayState } from '../src/lib/ui/overlay/overlay-controller';
+import {
+  CYCLE_ENTRY_S,
+  ORB_BINS,
+  ORB_GATHER_MS,
+  ORB_RISE_MS,
+  PILL_BINS,
+  STILL_PHASE,
+  WARNING_BASE_COLOR,
+  addHighlights,
+  addRestArc,
+  buildProfile,
+  evalCyclePhase,
+  fillLightTexture,
+  fillRestLight,
+  pair
+} from '../src/lib/ui/overlay/border-light';
+import { createShellSizeModel } from '../src/lib/ui/overlay/shell-motion';
 import { clientHarness } from './helpers/mount-svelte';
 import { sourcePath } from './helpers/render-svelte';
 
-// Keep: intact components with only the native window/runtime and browser clock simulated.
-async function overlay() {
+// Substitute only the unavailable Canvas 2D context in happy-dom (code-health Tests 8).
+function installCanvas2D(win: Window) {
+  const composites = new Map<HTMLCanvasElement, number>();
+  const created: HTMLCanvasElement[] = [];
+  const contexts = new Map<HTMLCanvasElement, Record<string, unknown>>();
+  const fillRects = new Map<HTMLCanvasElement, { fillStyle: string; op: string; width: number; height: number }[]>();
+  const drawSources = new Map<HTMLCanvasElement, HTMLCanvasElement[]>();
+  const drawCalls = new Map<HTMLCanvasElement, { sw: number | undefined; dw: number | undefined; dh: number | undefined }[]>();
+  const clearCounts = new Map<HTMLCanvasElement, number>();
+  let lastTexture: Uint8ClampedArray | null = null;
+  let lastShellTexture: Uint8ClampedArray | null = null;
+  let putImageCount = 0;
+  const proto = win.HTMLCanvasElement.prototype as unknown as { getContext: (kind: string) => unknown };
+  const originalGetContext = proto.getContext;
+  proto.getContext = function (
+    this: HTMLCanvasElement,
+    kind: string
+  ) {
+    if (kind !== '2d') return null;
+    let ctx = contexts.get(this);
+    if (!ctx) {
+      created.push(this);
+      composites.set(this, 0);
+      fillRects.set(this, []);
+      drawSources.set(this, []);
+      drawCalls.set(this, []);
+      clearCounts.set(this, 0);
+      const state: Record<string, unknown> = {
+        canvas: this, lineWidth: 1, lineCap: 'butt', lineJoin: 'miter', lineDashOffset: 0, globalAlpha: 1,
+        globalCompositeOperation: 'source-over', strokeStyle: '#000', fillStyle: '#000',
+        setTransform() {},
+        clearRect: () => {
+          clearCounts.set(this, (clearCounts.get(this) ?? 0) + 1);
+          drawCalls.set(this, []);
+        },
+        beginPath() {}, moveTo() {}, lineTo() {}, arc() {}, closePath() {}, setLineDash() {}, stroke() {},
+        createImageData(w: number, h: number) { return { width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }; },
+        putImageData: (image: { width: number; data: Uint8ClampedArray }) => {
+          putImageCount++;
+          if (image.width === ORB_BINS) lastTexture = image.data.slice();
+          else if (image.width === PILL_BINS) lastShellTexture = image.data.slice();
+        },
+        fillRect: (_x: number, _y: number, width: number, height: number) => {
+          fillRects.get(this)!.push({
+            fillStyle: String(state.fillStyle),
+            op: String(state.globalCompositeOperation),
+            width,
+            height
+          });
+        },
+        drawImage: (
+          source: HTMLCanvasElement,
+          _sx?: number,
+          _sy?: number,
+          sw?: number,
+          _sh?: number,
+          _dx?: number,
+          _dy?: number,
+          dw?: number,
+          dh?: number
+        ) => {
+          composites.set(this, (composites.get(this) ?? 0) + 1);
+          drawSources.get(this)!.push(source);
+          drawCalls.get(this)!.push({ sw, dw, dh });
+        }
+      };
+      ctx = state;
+      contexts.set(this, ctx);
+    }
+    return ctx;
+  };
+  return {
+    created,
+    fillRects,
+    drawSources,
+    drawCalls,
+    clearCounts,
+    lastTexture: () => lastTexture,
+    lastShellTexture: () => lastShellTexture,
+    putImageCount: () => putImageCount,
+    restore() { proto.getContext = originalGetContext; },
+    draws(target: Element) {
+      const canvas = target.querySelector<HTMLCanvasElement>('.shell-light');
+      return canvas ? (composites.get(canvas) ?? 0) : 0;
+    }
+  };
+}
+
+// Keep: intact components with only the native window/runtime, canvas context and browser clock simulated.
+async function overlay(options: {
+  onDispose?: () => void | Promise<void>;
+  onInvoke?: (command: string, args: unknown) => unknown;
+  beforeMount?: (win: Window) => void;
+} = {}) {
   const h = await clientHarness(new URL('../src/lib/ui/overlay/OverlayApp.svelte', import.meta.url));
+  const canvas2d = installCanvas2D(h.window);
   let listener: (event: EchoRuntimeEvent) => void = () => {};
   let snapshot = initialOverlayState().snapshot;
   (h.window as any).__TAURI_INTERNALS__ = {
     metadata: { currentWindow: { label: 'overlay' }, currentWebview: { label: 'overlay' } },
-    invoke: async () => undefined
+    invoke: async (command: string, args: unknown) => options.onInvoke?.(command, args)
   };
   const runtime = {
     getSnapshot: async () => snapshot,
     subscribe(fn: typeof listener) { listener = fn; return () => { listener = () => {}; }; },
-    dispose() {}
+    dispose() { return options.onDispose?.(); }
   } as unknown as EchoRuntime;
   async function settle() { for (let i = 0; i < 20; i++) { await Promise.resolve(); h.flush(); } }
   async function send(event: EchoRuntimeEvent) {
@@ -29,8 +141,9 @@ async function overlay() {
     h.window.document.dispatchEvent(new h.window.Event('visibilitychange')); h.flush();
   }
   function frames(from: number, to: number) { for (let now = from; now <= to; now += 16) h.frame(now); }
+  options.beforeMount?.(h.window);
   h.mount({ createRuntime: () => runtime }); await settle();
-  return { ...h, send, state, settle, hidden, framesThrough: frames };
+  return { ...h, canvas2d, send, state, settle, hidden, framesThrough: frames, async cleanup() { canvas2d.restore(); await h.cleanup(); } };
 }
 
 test('idle settles without callbacks; hidden and live motion preferences stop and resume one loop', async () => {
@@ -38,19 +151,58 @@ test('idle settles without callbacks; hidden and live motion preferences stop an
   try {
     h.framesThrough(0, 2000);
     expect(h.frames.size).toBe(0);
-    expect([...h.target.querySelectorAll('circle')].every(n => n.getAttribute('cy') === '50')).toBe(true);
-    await h.state('recording'); h.framesThrough(2016, 2400);
-    expect(h.frames.size).toBe(1);
-    const nodes = [...h.target.querySelectorAll('circle')];
+    const orbCanvas = h.target.querySelector<HTMLCanvasElement>('.orb-halo canvas.echo-threaded-ring')!;
+    expect(orbCanvas).not.toBeNull();
+    expect(h.target.querySelectorAll('.orb-halo circle')).toHaveLength(0);
+    expect(h.canvas2d.putImageCount()).toBe(1);
+    expect(h.canvas2d.fillRects.get(orbCanvas)).toEqual([]);
+    expect(h.canvas2d.drawSources.get(orbCanvas)!.length).toBeGreaterThan(0);
+    const dpr = h.window.devicePixelRatio || 1;
+    const restProfile = buildProfile(dpr);
+    const restLight = new Float32Array(ORB_BINS * 3);
+    fillRestLight(restLight, ORB_BINS);
+    const expectedRest = new Uint8ClampedArray(ORB_BINS * restProfile.length * 4);
+    fillLightTexture(restLight, restProfile, ORB_BINS, restProfile.length, expectedRest);
+    expect(h.canvas2d.lastTexture()).toEqual(expectedRest);
+
+    // Zero setAttribute or style writes inside .orb-halo across the whole idle -> active -> idle transitions and settled frames.
+    // An inline style write also arrives here: the DOM under test stores it with setAttribute('style').
+    const orbHalo = h.target.querySelector('.orb-halo')!;
+    let orbDomWrites = 0;
+    const origSetAttr = h.window.Element.prototype.setAttribute;
+    h.window.Element.prototype.setAttribute = function (this: Element, name: string, value: string) {
+      if (orbHalo.contains(this)) orbDomWrites++;
+      return origSetAttr.call(this, name, value);
+    };
+    try {
+      await h.state('recording');
+      h.framesThrough(2016, 2880);
+      expect(h.frames.size).toBe(1);
+      await h.state('idle');
+      h.framesThrough(2896, 3360);
+      expect(h.frames.size).toBe(0);
+      await h.state('recording');
+      h.framesThrough(3376, 3880);
+      expect(h.frames.size).toBe(1);
+    } finally {
+      h.window.Element.prototype.setAttribute = origSetAttr;
+    }
+    expect(orbDomWrites).toBe(0);
+    expect(orbCanvas.getAttribute('style')).toBeNull();
+    expect(orbHalo.getAttribute('style')).toBeNull();
+
+    const textureBeforeHide = h.canvas2d.lastTexture()!;
+    expect(textureBeforeHide).not.toBeNull();
     h.hidden(true); expect(h.frames.size).toBe(0);
     h.frame(100000); expect(h.frames.size).toBe(0);
     h.hidden(false); expect(h.frames.size).toBe(1);
-    const x = nodes[0].getAttribute('cx'); h.frame(100016);
-    expect(nodes[0].getAttribute('cx')).toBe(x);
+    h.frame(100016);
+    expect(h.canvas2d.lastTexture()).toEqual(textureBeforeHide);
     h.reduced(true); expect(h.frames.size).toBe(0);
     h.reduced(false); expect(h.frames.size).toBe(1);
-    expect([...h.target.querySelectorAll('circle')]).toEqual(nodes);
+    expect(h.target.querySelector('.orb-halo canvas.echo-threaded-ring')).toBe(orbCanvas);
     await h.unmount(); expect(h.frames.size).toBe(0); expect(h.listeners.size).toBe(0);
+    expect(h.canvas2d.created.every((c) => c.width === 0 && c.height === 0)).toBe(true);
     h.hidden(true); h.reduced(true); expect(h.frames.size).toBe(0);
   } finally { await h.cleanup(); }
 });
@@ -59,6 +211,7 @@ test('expanded recording and warning updates do not schedule visual frames', asy
   const h = await overlay();
   try {
     (h.target.querySelector('.matrix-shell') as any).click(); await h.settle();
+    const drawsBefore = h.canvas2d.draws(h.target);
     await h.send({ type: 'partial_transcript_changed', projection: { dictationId: 'a', ordinal: -1, text: '', eligible: false, phase: 'active' } });
     await h.state('recording');
     await h.send({ type: 'recording_progress', intentId: 'a', sessionId: 's', elapsedMs: 540000, limitMs: 600000 });
@@ -68,6 +221,8 @@ test('expanded recording and warning updates do not schedule visual frames', asy
     expect(h.frames.size).toBe(0);
     h.elapse(6000); await h.settle();
     expect(h.frames.size).toBe(0);
+    h.frame(6100);
+    expect(h.canvas2d.draws(h.target)).toBe(drawsBefore);
   } finally { await h.cleanup(); }
 });
 
@@ -79,6 +234,7 @@ async function surface() {
     let model = $state(initial);
     export function update(patch) { Object.assign(model, patch); }
   </script><Surface {model} onMorphFinished={finished} onCollapse={()=>{}} onCopy={()=>{}} onDragEnd={()=>{}} onDragMove={()=>{}} onDragStart={()=>{}} onStop={()=>{}} onToggle={()=>{}} />`);
+  const canvas2d = installCanvas2D(h.window);
   const completions: number[] = [];
   const initial = {
     ...initialOverlayState(), snapshot: initialOverlayState().snapshot,
@@ -89,28 +245,161 @@ async function surface() {
   };
   const component = h.mount({ initial, finished: (generation: number) => completions.push(generation) }) as { update(patch: object): void };
   function update(patch: object) { component.update(patch); h.flush(); }
-  return { ...h, update, completions };
+  return { ...h, canvas2d, update, completions, async cleanup() { canvas2d.restore(); await h.cleanup(); } };
 }
 
-test('halo and outline stop at their opacity boundaries and stale morph completions cannot finish a newer leg', async () => {
+test('one light loop tracks outward->landed->returning->resting, clears orb, releases shell at rest, delays idle gather, rejects stale completions and writes no DOM per frame', async () => {
   const h = await surface();
   try {
+    const dpr = h.window.devicePixelRatio || 1;
+    const orbCanvas = h.target.querySelector<HTMLCanvasElement>('.orb-halo canvas.echo-threaded-ring')!;
+    const shellCanvas = h.target.querySelector<HTMLCanvasElement>('.orb-halo canvas.shell-light')!;
+    const orbHalo = h.target.querySelector('.orb-halo')!;
+
+    // At rest, only the orb canvas holds a backing store; the shell canvas is released at 0x0.
+    expect([shellCanvas.width, shellCanvas.height]).toEqual([0, 0]);
+    expect(h.frames.size).toBe(1);
     h.frame(0);
-    h.update({ shell: { phase: 'outward', generation: 1 } });
-    const oldTimers = [...h.timers.values()];
-    expect(h.frames.size).toBe(2);
-    // Only fire the halo fade deadline, leaving morph completion pending.
-    for (const [id, timer] of h.timers) if (timer.delay === 240) { h.timers.delete(id); timer.fn(); }
-    h.flush(); expect(h.frames.size).toBe(1);
-    h.update({ shell: { phase: 'returning', generation: 2 } });
-    expect(h.frames.size).toBe(2);
-    for (const timer of oldTimers) timer.fn();
-    h.flush(); expect(h.completions).toEqual([]); expect(h.frames.size).toBe(2);
-    for (const [id, timer] of h.timers) if (timer.delay === 80) { h.timers.delete(id); timer.fn(); }
-    h.flush(); expect(h.frames.size).toBe(1);
-    h.update({ documentVisible: false }); await Promise.resolve(); h.flush();
-    expect(h.frames.size).toBe(0); expect(h.completions).toEqual([2]);
-    await h.unmount(); expect(h.timers.size).toBe(0);
+
+    // Zero DOM/attribute writes during frames, and zero style or non-backing-store attribute writes across the whole morph.
+    let inFrame = false;
+    let frameDomWrites = 0;
+    let nonBackingDomWrites = 0;
+    const origSetAttr = h.window.Element.prototype.setAttribute;
+    h.window.Element.prototype.setAttribute = function (this: Element, name: string, value: string) {
+      if (orbHalo.contains(this)) {
+        if (inFrame) frameDomWrites++;
+        if (name !== 'width' && name !== 'height') nonBackingDomWrites++;
+      }
+      return origSetAttr.call(this, name, value);
+    };
+    const tickFrame = (now: number) => {
+      inFrame = true;
+      try {
+        h.frame(now);
+      } finally {
+        inFrame = false;
+      }
+    };
+
+    try {
+      const orbClearsBefore = h.canvas2d.clearCounts.get(orbCanvas) ?? 0;
+      const orbDrawsBefore = h.canvas2d.drawSources.get(orbCanvas)!.length;
+
+      // Outward morph: still one frame loop, orb cleared once, shell sized to 340x56 (* dpr) and kept constant.
+      h.update({ shell: { phase: 'outward', generation: 1 } });
+      const oldTimers = [...h.timers.values()];
+      expect(h.frames.size).toBe(1);
+      expect(h.canvas2d.clearCounts.get(orbCanvas)).toBe(orbClearsBefore + 1);
+      expect(h.canvas2d.drawCalls.get(orbCanvas)).toEqual([]);
+      expect([shellCanvas.width, shellCanvas.height]).toEqual([Math.round(340 * dpr), Math.round(56 * dpr)]);
+
+      // At outward +160 ms, straight draws span the size model's w - h and the orb canvas stays untouched.
+      const sizeModel = createShellSizeModel('resting', 'active');
+      sizeModel.update('outward', 'active', 0, false);
+      const midSize = sizeModel.sample(160, { width: 0, height: 0 });
+      const expectedStraight = midSize.width - midSize.height;
+      tickFrame(160);
+      expect(h.frames.size).toBe(1);
+      expect(h.canvas2d.drawSources.get(orbCanvas)!.length).toBe(orbDrawsBefore);
+      expect([shellCanvas.width, shellCanvas.height]).toEqual([Math.round(340 * dpr), Math.round(56 * dpr)]);
+      const midDraws = h.canvas2d.drawCalls.get(shellCanvas)!;
+      expect(midDraws.some((d) => d.dw !== undefined && Math.abs(d.dw - expectedStraight / 2) < 1e-6)).toBe(true);
+      expect(midDraws.some((d) => d.dw !== undefined && Math.abs(d.dw - expectedStraight) < 1e-6)).toBe(true);
+
+      // Advance to landed at 320 ms: the 256-bin texture equals the cycle on the orb's integrated clock (0.32 s).
+      tickFrame(320);
+      h.update({ shell: { phase: 'landed', generation: 1 } });
+      tickFrame(336);
+      expect(h.frames.size).toBe(1);
+      expect([shellCanvas.width, shellCanvas.height]).toEqual([Math.round(340 * dpr), Math.round(56 * dpr)]);
+      const expectedLanded = (() => {
+        const profile = buildProfile(dpr);
+        const light = new Float32Array(PILL_BINS * 3);
+        const phase = { white: 0, color: 0, gap: 0, stretch: 1 };
+        evalCyclePhase(0.336, phase);
+        addHighlights(light, PILL_BINS, phase, pair('#bdeeff', [[0, 0, 0], [0, 0, 0]]), 'pill');
+        const rgba = new Uint8ClampedArray(PILL_BINS * profile.length * 4);
+        fillLightTexture(light, profile, PILL_BINS, profile.length, rgba);
+        return rgba;
+      })();
+      expect(h.canvas2d.lastShellTexture()).toEqual(expectedLanded);
+
+      // Start returning in idle (copy notice ends): stale outward completion timers are rejected,
+      // shell canvas width stays constant, and the light keeps cycling instead of gathering during returning.
+      h.update({
+        shell: { phase: 'returning', generation: 2 },
+        statusTone: 'idle',
+        haloPose: 'rest',
+        ringColors: Array(6).fill('#f7f4ef'),
+        animationSpeed: 1
+      });
+      expect(h.frames.size).toBe(1);
+      for (const timer of oldTimers) timer.fn();
+      h.flush();
+      expect(h.completions).toEqual([]);
+      expect(h.frames.size).toBe(1);
+      tickFrame(496);
+      expect([shellCanvas.width, shellCanvas.height]).toEqual([Math.round(340 * dpr), Math.round(56 * dpr)]);
+      expect(h.canvas2d.drawSources.get(orbCanvas)!.length).toBe(orbDrawsBefore);
+      tickFrame(656);
+      expect(h.frames.size).toBe(1);
+
+      // Entering resting releases the shell canvas to 0x0 and starts the idle gather -> drop sequence on the orb.
+      h.update({ shell: { phase: 'resting', generation: 2 } });
+      expect([shellCanvas.width, shellCanvas.height]).toEqual([0, 0]);
+      expect(h.frames.size).toBe(1);
+      // Mid-gather: still animating on the orb canvas (not yet settled at the rest strip).
+      tickFrame(656 + ORB_GATHER_MS);
+      expect(h.frames.size).toBe(1);
+      const expectedRestArc = (() => {
+        const profile = buildProfile(dpr);
+        const light = new Float32Array(ORB_BINS * 3);
+        addRestArc(light, ORB_BINS, 1);
+        const rgba = new Uint8ClampedArray(ORB_BINS * profile.length * 4);
+        fillLightTexture(light, profile, ORB_BINS, profile.length, rgba);
+        return rgba;
+      })();
+      expect(h.canvas2d.lastTexture()).toEqual(expectedRestArc);
+      // After gather + drop: exact rest strip painted and frame loop stops.
+      tickFrame(656 + ORB_GATHER_MS + ORB_RISE_MS + 16);
+      expect(h.frames.size).toBe(0);
+      const expectedRest = (() => {
+        const profile = buildProfile(dpr);
+        const light = new Float32Array(ORB_BINS * 3);
+        fillRestLight(light, ORB_BINS);
+        const rgba = new Uint8ClampedArray(ORB_BINS * profile.length * 4);
+        fillLightTexture(light, profile, ORB_BINS, profile.length, rgba);
+        return rgba;
+      })();
+      expect(h.canvas2d.lastTexture()).toEqual(expectedRest);
+
+      // Hiding mid-returning still completes the morph via trackShell microtask and stops frames.
+      h.update({
+        shell: { phase: 'returning', generation: 3 },
+        statusTone: 'active',
+        haloPose: 'halo',
+        ringColors: Array(6).fill('#bdeeff'),
+        animationSpeed: 3
+      });
+      h.update({ documentVisible: false });
+      await Promise.resolve();
+      h.flush();
+      expect(h.frames.size).toBe(0);
+      expect(h.completions).toEqual([3]);
+    } finally {
+      h.window.Element.prototype.setAttribute = origSetAttr;
+    }
+
+    expect(frameDomWrites).toBe(0);
+    expect(nonBackingDomWrites).toBe(0);
+    expect(orbCanvas.getAttribute('style')).toBeNull();
+    expect(shellCanvas.getAttribute('style')).toBeNull();
+    expect(orbHalo.getAttribute('style')).toBeNull();
+
+    await h.unmount();
+    expect(h.timers.size).toBe(0);
+    expect(h.canvas2d.created.every((c) => c.width === 0 && c.height === 0)).toBe(true);
   } finally { await h.cleanup(); }
 });
 
@@ -126,67 +415,137 @@ test('preview batches geometry reads, moves the caret by transform, then sleeps 
     reads++;
     return { left: 0, top: 0, width: 50, height: 18, bottom: 18, right: 50, x: 0, y: 0, toJSON() {} } as any;
   };
+  const contentStyleObserver = new h.window.MutationObserver(() => {});
   try {
     h.update({ shell: { phase: 'landed', generation: 1 }, previewText: 'first words', previewWords: [
       { id: 'one', text: 'first', arrivedAt: 0, revealDelayMs: 0, revealDurationMs: 60, chunkOrdinal: 0 },
       { id: 'two', text: 'words', arrivedAt: 0, revealDelayMs: 72, revealDurationMs: 60, chunkOrdinal: 0 }
     ] });
+    const main = h.target.querySelector('main')!;
+    const clip = h.target.querySelector('[data-preview-clip]') as any;
+    const content = h.target.querySelector('[data-preview-content]') as any;
+    contentStyleObserver.observe(content, { attributes: true, attributeFilter: ['style'] });
+    const words = [...h.target.querySelectorAll<any>('[data-preview-word]')];
+    const reveals = words.map((word) => {
+      const matches = [...word.querySelectorAll('.preview-reveal')];
+      expect(matches).toHaveLength(1);
+      return matches[0];
+    });
+    const trails = words.map((word) => word.querySelector('.preview-trail'));
+    expect(words.map((word) => word.textContent)).toEqual(['first', 'words']);
+    expect(content?.textContent?.trim()).toBe('first words');
+    expect(words.every((word) => !word.hasAttribute('data-text'))).toBe(true);
+    expect(reveals.map((reveal) => [reveal.getAttribute('aria-hidden'), reveal.getAttribute('data-text'), reveal.textContent])).toEqual([
+      ['true', 'first', ''],
+      ['true', 'words', '']
+    ]);
+    expect(reveals.every((reveal, i) => reveal.nextElementSibling === trails[i])).toBe(true);
+    expect(trails.map((trail) => [trail?.getAttribute('aria-hidden'), trail?.getAttribute('data-text'), trail?.textContent])).toEqual([
+      ['true', 'first', ''],
+      ['true', 'words', '']
+    ]);
+    expect(words.map((word) => [word.style.getPropertyValue('--reveal-duration'), word.style.getPropertyValue('--reveal-delay')])).toEqual([
+      ['60ms', '0ms'],
+      ['60ms', '72ms']
+    ]);
     h.frame(0);
     const measured = reads;
     expect(measured).toBeGreaterThan(0);
+    expect(contentStyleObserver.takeRecords()).toHaveLength(1);
+    expect(content.style.transform).toBe('translateY(0px)');
+    expect(content.style.getPropertyValue('--preview-offset')).toBe('');
     const caret = h.target.querySelector('[data-preview-caret]') as any;
     h.frame(30);
     expect(reads).toBe(measured);
+    expect(contentStyleObserver.takeRecords()).toHaveLength(0);
     expect(caret.style.transform).toContain('translate');
     expect(caret.style.left).toBe(''); expect(caret.style.top).toBe('');
+    Object.defineProperty(clip, 'clientHeight', { configurable: true, value: 36 });
     resize.forEach(fn => fn()); resize.forEach(fn => fn());
     mutations.forEach(fn => fn());
     expect(reads).toBe(measured);
     h.frame(60); expect(reads).toBeGreaterThan(measured);
+    expect(contentStyleObserver.takeRecords()).toHaveLength(1);
+    expect(content.style.transform).toBe('translateY(18px)');
     h.update({ documentVisible: false }); expect(h.frames.size).toBe(0);
+    expect(main.getAttribute('data-visual-paused')).toBe('true');
+    expect(h.target.querySelectorAll('.preview-word-suspended')).toHaveLength(2);
+    const drawsWhileHidden = h.canvas2d.draws(h.target);
+    h.frame(90);
+    expect(h.canvas2d.draws(h.target)).toBe(drawsWhileHidden);
+    h.update({ documentVisible: true });
+    expect(main.getAttribute('data-visual-paused')).toBe('false');
+    expect(h.target.querySelectorAll('.preview-word-suspended')).toHaveLength(0);
+    expect(words[1].style.getPropertyValue('--reveal-delay')).toBe('-18ms');
+    expect(words[1].classList.contains('preview-word-settled')).toBe(false);
+    expect([...h.target.querySelectorAll('[data-preview-word]')]).toEqual(words);
+    expect([...h.target.querySelectorAll('.preview-reveal')]).toEqual(reveals);
+    expect([...h.target.querySelectorAll('.preview-trail')]).toEqual(trails);
+    h.update({ documentVisible: false }); expect(h.frames.size).toBe(0);
+    const drawsWhileHiddenAgain = h.canvas2d.draws(h.target);
     h.frame(500);
+    expect(h.canvas2d.draws(h.target)).toBe(drawsWhileHiddenAgain);
     h.update({ documentVisible: true });
     expect(h.target.querySelectorAll('.preview-word-settled')).toHaveLength(2);
+    expect([...h.target.querySelectorAll('.preview-reveal')]).toEqual(reveals);
+    expect([...h.target.querySelectorAll('.preview-trail')]).toEqual(trails);
+    const drawsAfterVisible = h.canvas2d.draws(h.target);
     h.frame(500);
-    // The outline remains active; the caret stops after its final fade.
+    // The outline canvas painter remains active; the caret stops after its final fade.
     expect(h.frames.size).toBe(1);
+    expect(h.canvas2d.draws(h.target)).toBeGreaterThan(drawsAfterVisible);
+    const drawsBeforeReduce = h.canvas2d.draws(h.target);
     h.update({ reducedMotion: true });
     expect(h.frames.size).toBe(0);
+    const drawsAfterReduce = h.canvas2d.draws(h.target);
+    expect(drawsAfterReduce).toBeGreaterThan(drawsBeforeReduce);
+    h.frame(550);
+    expect(h.canvas2d.draws(h.target)).toBe(drawsAfterReduce);
     expect(h.target.querySelectorAll('.preview-word-settled')).toHaveLength(2);
     h.update({ previewText: '', previewWords: [], shell: { phase: 'resting', generation: 2 } });
     resize.forEach(fn => fn()); mutations.forEach(fn => fn()); h.frame(600);
+    expect(h.target.querySelectorAll('[data-preview-word]')).toHaveLength(0);
+    expect(h.target.querySelectorAll('.preview-reveal')).toHaveLength(0);
+    expect(h.target.querySelectorAll('.preview-trail')).toHaveLength(0);
     expect(h.target.querySelector('[data-preview-caret]')).toBeNull(); expect(h.frames.size).toBe(0);
-  } finally { prototype.getBoundingClientRect = original; await h.cleanup(); }
+  } finally { contentStyleObserver.disconnect(); prototype.getBoundingClientRect = original; await h.cleanup(); }
 });
 
-// Keep: warning-only layers share geometry; host renders and traces verify colour and compositing.
+// Keep: warning-only layers mirror the orb canvas shape; host renders and traces verify colour and compositing.
 test('warning layers share geometry and mount only during warnings', async () => {
   const h = await surface();
   try {
-    expect(h.target.querySelector('.orb-halo > .echo-threaded-ring')).not.toBeNull();
+    expect(h.target.querySelector('.orb-halo > canvas.echo-threaded-ring')).not.toBeNull();
     expect(h.target.querySelector('.orb-halo .warning-light')).toBeNull();
+    expect(h.target.querySelector('.orb-halo .warning-base')).toBeNull();
     h.update({ statusTone: 'warning', ringColors: Array(6).fill('#ff5b64') });
     h.frame(0); h.frame(16);
-    const base = [...h.target.querySelectorAll('.orb-halo .warning-base circle')];
-    const bright = [...h.target.querySelectorAll('.orb-halo .warning-light circle')];
-    expect(base).toHaveLength(60); expect(bright).toHaveLength(60);
-    for (let i = 0; i < base.length; i++) {
-      expect(base[i].getAttribute('cx')).toBe(bright[i].getAttribute('cx'));
-      expect(base[i].getAttribute('cy')).toBe(bright[i].getAttribute('cy'));
-    }
+    const base = h.target.querySelector<HTMLCanvasElement>('.orb-halo canvas.warning-base')!;
+    const bright = h.target.querySelector<HTMLCanvasElement>('.orb-halo .warning-light canvas.echo-threaded-ring')!;
+    const brightShell = h.target.querySelector<HTMLCanvasElement>('.orb-halo .warning-light canvas.shell-light')!;
+    expect(base).not.toBeNull(); expect(bright).not.toBeNull(); expect(brightShell).not.toBeNull();
+    expect(base.width).toBeGreaterThan(0);
+    expect(base.width).toBe(bright.width);
+    expect(base.height).toBe(bright.height);
+    expect(h.canvas2d.drawSources.get(base)?.at(-1)).toBe(bright);
+    expect(h.canvas2d.fillRects.get(base)?.at(-1)).toEqual({
+      fillStyle: WARNING_BASE_COLOR, op: 'source-in', width: base.width, height: base.height
+    });
     expect(h.frames.size).toBe(1);
     expect(h.target.querySelector('main')!.style.getPropertyValue('--warning-delay')).toBe('');
     h.update({ reducedMotion: true }); expect(h.frames.size).toBe(0);
     for (const statusTone of ['loading', 'success', 'error']) {
       h.update({ statusTone, reducedMotion: false });
-      expect(h.target.querySelector('.orb-halo > .echo-threaded-ring')).not.toBeNull();
+      expect(h.target.querySelector('.orb-halo > canvas.echo-threaded-ring')).not.toBeNull();
       expect(h.target.querySelector('.orb-halo .warning-base')).toBeNull();
       expect(h.target.querySelector('.orb-halo .warning-light')).toBeNull();
     }
+    expect(base.width).toBe(0);
+    expect(base.height).toBe(0);
   } finally { await h.cleanup(); }
 });
 
-// Keep: intact app tone changes must repaint a suppressed halo without any frame.
+// Keep: intact app tone changes must repaint a suppressed orb light without any frame.
 test.each(['handsFree', 'transcribing'] as const)('reduced motion paints the target colour on transition to %s', async (target) => {
   const h = await overlay();
   try {
@@ -202,29 +561,62 @@ test.each(['handsFree', 'transcribing'] as const)('reduced motion paints the tar
     } else {
       await h.send({ type: 'hands_free_changed', active: true });
     }
-    const circles = [...h.target.querySelectorAll('.orb-halo .echo-threaded-ring circle')];
-    expect(circles).toHaveLength(60);
-    expect(circles.every(node => node.getAttribute('fill') === (target === 'handsFree' ? '#ffd18a' : '#c9b8ff'))).toBe(true);
+    expect(h.target.querySelector('.orb-halo canvas.echo-threaded-ring')).not.toBeNull();
+    const expectedHex = target === 'handsFree' ? '#ffd18a' : '#c9b8ff';
+    const dpr = h.window.devicePixelRatio || 1;
+    const profile = buildProfile(dpr);
+    const light = new Float32Array(ORB_BINS * 3);
+    addHighlights(light, ORB_BINS, STILL_PHASE, pair(expectedHex, [[0, 0, 0], [0, 0, 0]]), 'orb');
+    const expected = new Uint8ClampedArray(ORB_BINS * profile.length * 4);
+    fillLightTexture(light, profile, ORB_BINS, profile.length, expected);
+    expect(h.canvas2d.lastTexture()).toEqual(expected);
     expect(h.frames.size).toBe(0);
   } finally { await h.cleanup(); }
 });
 
-// Keep: preserves halo-before-parent colour sampling when waking from a settled idle loop.
-test('first active frame paints the previous colour sample and hidden terminal feedback expires without frames', async () => {
+// Keep: idle -> active lifts the rest arc before splitting, and hidden terminal feedback restarts at CYCLE_ENTRY_S and expires without frames.
+test('idle to active lifts the rest arc and hidden terminal feedback expires without frames', async () => {
   const h = await overlay();
+  const expectedFrameTexture = (hex: string, clockSeconds: number) => {
+    const dpr = h.window.devicePixelRatio || 1;
+    const profile = buildProfile(dpr);
+    const light = new Float32Array(ORB_BINS * 3);
+    const phase = { white: 0, color: 0, gap: 0, stretch: 1 };
+    evalCyclePhase(clockSeconds, phase);
+    addHighlights(light, ORB_BINS, phase, pair(hex, [[0, 0, 0], [0, 0, 0]]), 'orb');
+    const out = new Uint8ClampedArray(ORB_BINS * profile.length * 4);
+    fillLightTexture(light, profile, ORB_BINS, profile.length, out);
+    return out;
+  };
+  const expectedRestArcTexture = () => {
+    const dpr = h.window.devicePixelRatio || 1;
+    const profile = buildProfile(dpr);
+    const light = new Float32Array(ORB_BINS * 3);
+    addRestArc(light, ORB_BINS, 1);
+    const out = new Uint8ClampedArray(ORB_BINS * profile.length * 4);
+    fillLightTexture(light, profile, ORB_BINS, profile.length, out);
+    return out;
+  };
   try {
     await h.state('recording');
     h.frame(16);
-    expect(h.target.querySelector('circle')?.getAttribute('fill')).toBe('#f7f4ef');
+    expect(h.canvas2d.lastTexture()).toEqual(expectedRestArcTexture());
     h.frame(32);
-    expect(h.target.querySelector('circle')?.getAttribute('fill')).toBe('#f1f3f1');
+    expect(h.canvas2d.lastTexture()).toEqual(expectedRestArcTexture());
+    // Run >1 s of animated frames (past the 420 ms rise+split) so a missed restart on hidden error lands far from CYCLE_ENTRY_S.
+    h.framesThrough(48, 1808);
     const stale = [...h.frames.values()];
     h.hidden(true); expect(h.frames.size).toBe(0);
-    stale.forEach(fn => fn(48)); h.flush(); expect(h.frames.size).toBe(0);
+    stale.forEach(fn => fn(1824)); h.flush(); expect(h.frames.size).toBe(0);
     await h.send({ type: 'error', code: 'capture_failed', message: 'Failed' });
     expect(h.target.querySelector('main')?.getAttribute('data-tone')).toBe('error');
     expect(h.frames.size).toBe(0);
-    h.elapse(5000);
+    // A restart while hidden opens rotating at CYCLE_ENTRY_S when the overlay returns.
+    h.hidden(false); expect(h.frames.size).toBe(1);
+    h.frame(1840);
+    expect(h.canvas2d.lastTexture()).toEqual(expectedFrameTexture('#ff5a2d', CYCLE_ENTRY_S));
+    h.hidden(true); expect(h.frames.size).toBe(0);
+    h.elapse(6840);
     expect(h.target.querySelector('main')?.getAttribute('data-tone')).toBe('active');
     expect(h.frames.size).toBe(0);
   } finally { await h.cleanup(); }
@@ -273,4 +665,363 @@ test('preview append remeasures the last wrapped row while earlier rows stay cac
     resize.forEach(fn => fn()); h.frame(32);
     expect(reads.get('0')).toBe(2); expect(reads.get('4')).toBe(2);
   } finally { prototype.getBoundingClientRect = original; await h.cleanup(); }
+});
+
+// Keep: guards against per-frame WebKit style calculation retention from animated clip-path, registered lengths or gradient calc().
+test('overlay stylesheet drives word reveal and trail with transforms instead of animated clip-path or gradient calculations', () => {
+  const css = readFileSync(new URL('../src/lib/ui/overlay/overlay-shell.css', import.meta.url), 'utf8')
+    .replace(/\/\*[\s\S]*?\*\//g, '');
+
+  const propertyBlocks = [...css.matchAll(/@property\s+(--[\w-]+)\s*\{([^}]*)\}/g)];
+  for (const [, name, body] of propertyBlocks) {
+    expect(name).not.toBe('--preview-trail-edge');
+    expect(body).not.toMatch(/syntax\s*:\s*['"][^'"]*(?:length|percentage)[^'"]*['"]/i);
+  }
+  expect(css).not.toContain('--preview-trail-edge');
+  expect(css).not.toMatch(/\.preview-word(?:-[a-z]+)?::after/);
+
+  const wordRule = css.match(/(?:^|\})\s*\.preview-word\s*\{([^}]*)\}/)?.[1] ?? '';
+  expect(wordRule).toMatch(/visibility\s*:\s*hidden/);
+  expect(wordRule).not.toMatch(/\banimation(?:-name|-duration|-delay)?\s*:/);
+  expect(wordRule).not.toMatch(/\bclip-path\s*:/);
+  expect(css).not.toMatch(/(?:^|\})\s*\.preview-word-settled\s*\{/);
+
+  const revealRule = css.match(/(?:^|\})\s*\.preview-reveal\s*\{([^}]*)\}/)?.[1] ?? '';
+  const revealAfterRule = css.match(/(?:^|\})\s*\.preview-reveal::after\s*\{([^}]*)\}/)?.[1] ?? '';
+  expect(revealRule).not.toBe('');
+  expect(revealAfterRule).not.toBe('');
+  expect(revealRule).toMatch(/visibility\s*:\s*visible/);
+  expect(revealRule).toMatch(/overflow\s*:\s*hidden/);
+  expect(revealRule).toMatch(/transform-box\s*:\s*content-box/);
+  expect(revealRule).toMatch(/animation\s*:[^;]*max\(\s*0ms\s*,\s*var\(--reveal-delay\)\s*\)/);
+  expect(revealRule).toMatch(/animation\s*:[^;]*var\(--reveal-duration\)\s+linear\s+var\(--reveal-delay\)/);
+  expect(revealRule).not.toMatch(/\b(?:clip-path|will-change)\s*:/);
+  expect(revealRule).not.toMatch(/\bforwards\b/);
+  expect(revealAfterRule).toMatch(/content\s*:\s*attr\(data-text\)/);
+  expect(revealAfterRule).toMatch(/font\s*:\s*inherit/);
+  expect(revealAfterRule).toMatch(/transform-box\s*:\s*border-box/);
+  expect(revealAfterRule).toMatch(/animation\s*:[^;]*var\(--reveal-duration\)\s+linear\s+var\(--reveal-delay\)/);
+  expect(revealAfterRule).not.toMatch(/\b(?:clip-path|will-change)\s*:/);
+  expect(revealAfterRule).not.toMatch(/\bforwards\b/);
+
+  const trailRule = css.match(/(?:^|\})\s*\.preview-trail\s*\{([^}]*)\}/)?.[1] ?? '';
+  const trailAfterRule = css.match(/(?:^|\})\s*\.preview-trail::after\s*\{([^}]*)\}/)?.[1] ?? '';
+  expect(trailRule).not.toBe('');
+  expect(trailAfterRule).not.toBe('');
+  expect(trailRule).toMatch(/visibility\s*:\s*visible/);
+
+  // Static mask on the span (prefixed and unprefixed) with no dynamic var() or calc() stops.
+  const maskValues = [...trailRule.matchAll(/(?:-webkit-)?mask-image\s*:\s*([^;]+);/g)].map((m) => m[1]);
+  expect(maskValues).toHaveLength(2);
+  for (const value of maskValues) {
+    expect(value).toContain('linear-gradient(');
+    expect(value).not.toMatch(/\b(?:var|calc)\(/);
+  }
+  expect(trailRule).toMatch(/transform-box\s*:\s*content-box/);
+  expect(trailAfterRule).toMatch(/transform-box\s*:\s*content-box/);
+  expect(trailAfterRule).toMatch(/content\s*:\s*attr\(data-text\)/);
+  expect(trailRule).not.toMatch(/\bwill-change\s*:/);
+  expect(trailAfterRule).not.toMatch(/\bwill-change\s*:/);
+
+  // Every @keyframes block in the stylesheet must avoid clip-path, calc() and custom properties.
+  const allKeyframes = [...css.matchAll(/@keyframes\s+([\w-]+)\s*\{((?:[^{}]|\{[^}]*\})*)\}/g)];
+  expect(allKeyframes.length).toBeGreaterThan(0);
+  const allKeyframeBodies = new Map(allKeyframes.map(([, name, body]) => [name, body]));
+  expect(allKeyframeBodies.has('preview-word-reveal')).toBe(false);
+  for (const [, body] of allKeyframeBodies) {
+    expect(body).not.toMatch(/\bclip-path\s*:/i);
+    expect(body).not.toMatch(/\bcalc\(/i);
+    expect(body).not.toMatch(/--[\w-]+/);
+  }
+
+  // Reveal keyframes must animate only transform and opacity (opposing travels plus opacity gate).
+  const revealKeyframes = [...allKeyframeBodies.entries()].filter(([name]) => name.startsWith('preview-reveal'));
+  expect(revealKeyframes.length).toBeGreaterThanOrEqual(3);
+  for (const [, body] of revealKeyframes) {
+    const stepBlocks = [...body.matchAll(/\{([^}]*)\}/g)].map((m) => m[1]);
+    expect(stepBlocks.length).toBeGreaterThanOrEqual(2);
+    for (const block of stepBlocks) {
+      const props = [...block.matchAll(/([\w-]+)\s*:/g)].map((m) => m[1]);
+      expect(props.length).toBeGreaterThan(0);
+      expect(props.every((prop) => prop === 'transform' || prop === 'opacity')).toBe(true);
+    }
+  }
+  const revealTravelBodies = revealKeyframes.map(([, body]) => body).filter((body) => body.includes('translateX'));
+  expect(revealTravelBodies).toHaveLength(2);
+  expect(revealTravelBodies.some((body) => body.includes('translateX(-100%)') && body.includes('translateX(0%)'))).toBe(true);
+  expect(revealTravelBodies.some((body) => body.includes('translateX(100%)') && body.includes('translateX(0%)'))).toBe(true);
+  expect(revealKeyframes.some(([, body]) => /from\s*\{\s*opacity\s*:\s*0\s*;?\s*\}[\s\S]*to\s*\{\s*opacity\s*:\s*0\s*;?\s*\}/.test(body))).toBe(true);
+
+  // Trail keyframes must animate only transform/opacity without calc(), custom properties or mask animation.
+  const trailKeyframes = [...allKeyframeBodies.entries()].filter(([name]) => name.startsWith('preview-word-trail'));
+  expect(trailKeyframes.length).toBeGreaterThanOrEqual(3);
+  for (const [, body] of trailKeyframes) {
+    expect(body).not.toMatch(/(?:-webkit-)?mask(?:-position|-image)?\s*:/);
+  }
+  const trailTravelBodies = trailKeyframes.map(([, body]) => body).filter((body) => body.includes('translateX'));
+  expect(trailTravelBodies).toHaveLength(2);
+  expect(trailTravelBodies.some((body) => body.includes('translateX(-100%)') && body.includes('translateX(0%)'))).toBe(true);
+  expect(trailTravelBodies.some((body) => body.includes('translateX(100%)') && body.includes('translateX(0%)'))).toBe(true);
+
+  // Pause, suspension, settlement and reduced-motion rules cover both reveal and trail layers.
+  expect(css).toMatch(/main\[data-visual-paused='true'\][^\{]*\.preview-reveal[^\{]*\.preview-reveal::after[^\{]*\{[^}]*animation-play-state\s*:\s*paused\s*!important/);
+  expect(css).toMatch(/main\[data-visual-paused='true'\][^\{]*\.preview-trail[^\{]*\.preview-trail::after\s*\{[^}]*animation-play-state\s*:\s*paused\s*!important/);
+  expect(css).toMatch(/\.preview-word-suspended\s+\.preview-reveal[\s\S]*?\.preview-word-suspended\s+\.preview-reveal::after\s*\{[^}]*animation\s*:\s*none\s*!important[^}]*visibility\s*:\s*hidden/);
+  expect(css).toMatch(/\.preview-word-suspended\s+\.preview-trail[\s\S]*?\.preview-word-suspended\s+\.preview-trail::after\s*\{[^}]*animation\s*:\s*none\s*!important/);
+  expect(css).toMatch(/\.preview-word-settled\s+\.preview-reveal[\s\S]*?\.preview-word-settled\s+\.preview-reveal::after\s*\{[^}]*animation\s*:\s*none/);
+  expect(css).toMatch(/\.preview-word-settled\s+\.preview-reveal\s*\{[^}]*overflow\s*:\s*visible/);
+  expect(css).toMatch(/\.preview-word-settled\s+\.preview-trail[\s\S]*?\.preview-word-settled\s+\.preview-trail::after\s*\{[^}]*display\s*:\s*none/);
+
+  const reducedMotionCss = [...css.matchAll(/@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{((?:[^{}]|\{[^}]*\})*)\}/g)]
+    .map((m) => m[1])
+    .join('\n');
+  expect(reducedMotionCss).not.toMatch(/\.preview-word\s*\{[^}]*visibility\s*:\s*visible/);
+  expect(reducedMotionCss).toMatch(/\.preview-reveal\s*,\s*\.preview-reveal::after\s*\{[^}]*animation\s*:\s*none\s*!important/);
+  expect(reducedMotionCss).toMatch(/\.preview-reveal\s*\{[^}]*overflow\s*:\s*visible/);
+  expect(reducedMotionCss).toMatch(/\.preview-trail[\s\S]*?\.preview-trail::after\s*\{[^}]*display\s*:\s*none/);
+});
+
+test('OverlayApp flushes WebKit style cache once 500 ms after post-dictation rest, never at startup, while active or when rest is interrupted', async () => {
+  const h = await overlay();
+  try {
+    // Substitute unavailable FontFace/FontFaceSet in happy-dom (code-health Tests 8).
+    const created: { family: string; source: string }[] = [];
+    let loadCalls = 0;
+    const events: { op: 'add' | 'delete'; face: unknown }[] = [];
+    class FakeFontFace {
+      constructor(public family: string, public source: string) {
+        created.push(this);
+      }
+      load() {
+        loadCalls++;
+        return Promise.resolve(this);
+      }
+    }
+    const fakeFonts = {
+      add(face: unknown) { events.push({ op: 'add', face }); return this; },
+      delete(face: unknown) { events.push({ op: 'delete', face }); return true; },
+      addEventListener() {},
+      removeEventListener() {}
+    };
+    Object.defineProperty(h.window, 'FontFace', { configurable: true, value: FakeFontFace });
+    Object.defineProperty(h.window.document, 'fonts', { configurable: true, value: fakeFonts });
+
+    const timersWithDelay = (delay: number) => [...h.timers.entries()].filter(([, t]) => t.delay === delay);
+    const fireDelay = (delay: number) => {
+      for (const [id, timer] of timersWithDelay(delay)) {
+        h.timers.delete(id);
+        timer.fn();
+      }
+      h.flush();
+    };
+
+    const clickButton = async (selector: string) => {
+      (h.target.querySelector(selector) as unknown as { click(): void }).click();
+      h.settleEvents();
+      await h.settle();
+    };
+
+    // No flush at startup or after expanding/collapsing without a dictation.
+    expect(timersWithDelay(500)).toHaveLength(0);
+    await clickButton('button.matrix-shell');
+    await clickButton('button.collapse-button');
+    expect(timersWithDelay(500)).toHaveLength(0);
+    expect(events).toEqual([]);
+
+    // Recording with preview words, cancelling into a returning morph, and visible terminal feedback do not schedule a flush.
+    await h.state('recording');
+    await h.send({
+      type: 'partial_transcript_changed',
+      projection: { dictationId: 'd1', phase: 'active', eligible: true, text: 'hello world', ordinal: -1 }
+    });
+    expect(timersWithDelay(500)).toHaveLength(0);
+    // Cancel directly to idle while shell is morphing back: shell is not resting yet, so overlayAtRest is false.
+    await h.state('idle');
+    expect(h.target.querySelector('main')?.getAttribute('data-morph-phase')).toBe('returning');
+    expect(timersWithDelay(500)).toHaveLength(0);
+    // Finish the returning morph (352 ms timer from trackShell): now shell is resting and the 500 ms wait starts.
+    fireDelay(352);
+    expect(h.target.querySelector('main')?.getAttribute('data-morph-phase')).toBe('resting');
+    expect(timersWithDelay(500)).toHaveLength(1);
+    expect(events).toEqual([]);
+
+    // Interrupting rest within 500 ms cancels the wait without flushing.
+    await h.state('recording');
+    expect(timersWithDelay(500)).toHaveLength(0);
+    expect(events).toEqual([]);
+
+    // Terminal feedback hides after 4000 ms, entering rest and scheduling the 500 ms wait.
+    await h.send({
+      type: 'state_changed',
+      snapshot: { ...initialOverlayState().snapshot, state: 'done', lastTranscript: { id: 't1', text: 'hello world' } as any }
+    });
+    await h.send({ type: 'transcript_completed', dictationId: 'd2', transcript: { id: 't1', text: 'hello world' } as any });
+    expect(timersWithDelay(500)).toHaveLength(0);
+    fireDelay(4000);
+    expect(timersWithDelay(500)).toHaveLength(1);
+
+    // Expanding within 500 ms also cancels the wait; collapsing starts a fresh 500 ms wait.
+    await clickButton('button.matrix-shell');
+    expect(timersWithDelay(500)).toHaveLength(0);
+    await clickButton('button.collapse-button');
+    expect(timersWithDelay(500)).toHaveLength(1);
+
+    // Waiting the full 500 ms adds one FontFace once, and deletes it 300 ms later.
+    fireDelay(500);
+    expect(created).toHaveLength(1);
+    expect(created[0]).toEqual({ family: 'echo-style-cache-flush', source: 'local("Helvetica")' });
+    expect(loadCalls).toBe(0);
+    expect(events).toEqual([{ op: 'add', face: created[0] }]);
+    expect(timersWithDelay(300)).toHaveLength(1);
+    fireDelay(300);
+    expect(events).toEqual([
+      { op: 'add', face: created[0] },
+      { op: 'delete', face: created[0] }
+    ]);
+
+    // No second flush while remaining at rest or after expanding/collapsing without another dictation.
+    await h.state('idle');
+    await clickButton('button.matrix-shell');
+    await clickButton('button.collapse-button');
+    expect(timersWithDelay(500)).toHaveLength(0);
+    expect(events).toHaveLength(2);
+
+    // Unmounting while the 300 ms delete hold is active cancels its timer and deletes the pending face.
+    await h.state('recording');
+    await h.state('idle');
+    fireDelay(500);
+    expect(created).toHaveLength(1);
+    expect(events).toEqual([
+      { op: 'add', face: created[0] },
+      { op: 'delete', face: created[0] },
+      { op: 'add', face: created[0] }
+    ]);
+    expect(timersWithDelay(300)).toHaveLength(1);
+    await h.unmount();
+    expect(events).toEqual([
+      { op: 'add', face: created[0] },
+      { op: 'delete', face: created[0] },
+      { op: 'add', face: created[0] },
+      { op: 'delete', face: created[0] }
+    ]);
+    expect(h.timers.size).toBe(0);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('OverlayApp recycles only at rest: cancels pending flush timers, marks resumed, disposes once, then reloads once', async () => {
+  const trace: string[] = [];
+  let resolveDispose!: () => void;
+  let disposePromise: Promise<void> | undefined;
+  const h = await overlay({
+    onDispose() {
+      trace.push('dispose:start');
+      disposePromise = new Promise<void>((resolve) => {
+        resolveDispose = () => {
+          trace.push('dispose:end');
+          resolve();
+        };
+      });
+      return disposePromise;
+    }
+  });
+  try {
+    h.window.location.reload = () => { trace.push('reload'); };
+
+    const fontEvents: { op: 'add' | 'delete'; face: unknown }[] = [];
+    class FakeFontFace {
+      constructor(public family: string, public source: string) {}
+    }
+    Object.defineProperty(h.window, 'FontFace', { configurable: true, value: FakeFontFace });
+    Object.defineProperty(h.window.document, 'fonts', {
+      configurable: true,
+      value: {
+        add(face: unknown) { fontEvents.push({ op: 'add', face }); return this; },
+        delete(face: unknown) { fontEvents.push({ op: 'delete', face }); return true; },
+        addEventListener() {},
+        removeEventListener() {}
+      }
+    });
+
+    const timersWithDelay = (delay: number) => [...h.timers.entries()].filter(([, t]) => t.delay === delay);
+    const fireDelay = (delay: number) => {
+      for (const [id, timer] of timersWithDelay(delay)) {
+        h.timers.delete(id);
+        timer.fn();
+      }
+      h.flush();
+    };
+    const clickButton = async (selector: string) => {
+      (h.target.querySelector(selector) as unknown as { click(): void }).click();
+      h.settleEvents();
+      await h.settle();
+    };
+
+    // Refused while recording.
+    await h.state('recording');
+    await h.send({ type: 'recycle_requested' });
+    expect(trace).toEqual([]);
+    expect(h.window.sessionStorage.getItem('echo-overlay-resumed')).toBeNull();
+    await h.state('idle');
+
+    // Refused while expanded.
+    await clickButton('button.matrix-shell');
+    await h.send({ type: 'recycle_requested' });
+    expect(trace).toEqual([]);
+    await clickButton('button.collapse-button');
+
+    // Refused while copy notice is visible.
+    await h.send({ type: 'transcript_recopied' });
+    await h.send({ type: 'recycle_requested' });
+    expect(trace).toEqual([]);
+    fireDelay(2000);
+    await h.settle();
+    // Finish any shell return morph from the copy notice.
+    fireDelay(352);
+    await h.settle();
+
+    // Start the 300 ms style-cache flush delete hold before requesting recycle.
+    expect(timersWithDelay(500)).toHaveLength(1);
+    fireDelay(500);
+    expect(timersWithDelay(300)).toHaveLength(1);
+    expect(fontEvents.map((e) => e.op)).toEqual(['add']);
+
+    // At rest: cancels the pending flush timer, marks resumed, awaits dispose, then reloads once.
+    await h.send({ type: 'recycle_requested' });
+    expect(trace).toEqual(['dispose:start']);
+    expect(h.window.sessionStorage.getItem('echo-overlay-resumed')).not.toBeNull();
+    expect(timersWithDelay(300)).toHaveLength(0);
+    expect(fontEvents.map((e) => e.op)).toEqual(['add', 'delete']);
+
+    resolveDispose();
+    await disposePromise;
+    await h.settle();
+    expect(trace).toEqual(['dispose:start', 'dispose:end', 'reload']);
+
+    // Unmounting after recycle does not dispose a second time.
+    await h.unmount();
+    expect(trace).toEqual(['dispose:start', 'dispose:end', 'reload']);
+  } finally {
+    await h.cleanup();
+  }
+
+  // A resumed mount consumes the sessionStorage marker and passes keepCell: true to position_overlay.
+  const placements: unknown[] = [];
+  const resumed = await overlay({
+    beforeMount(win) {
+      win.sessionStorage.setItem('echo-overlay-resumed', '1');
+    },
+    onInvoke(command, args) {
+      if (command === 'position_overlay') placements.push(args);
+    }
+  });
+  try {
+    expect(placements).toEqual([{
+      width: 80, height: 80, bottomGap: 0, keepCell: true, sourceCellOffset: { x: 0, y: 0 }
+    }]);
+    expect(resumed.window.sessionStorage.getItem('echo-overlay-resumed')).toBeNull();
+  } finally {
+    await resumed.cleanup();
+  }
 });

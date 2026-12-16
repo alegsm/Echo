@@ -1,6 +1,8 @@
 use super::fixtures::*;
+use crate::audio::artifacts::{ArtifactRelease, ArtifactStore, BundleIdentity};
 use crate::audio::*;
-use std::time::Duration;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 fn speech_capture() -> PlayBehavior {
     PlayBehavior::Samples(vec![0.2; 48_000 * 300 / 1_000])
@@ -300,4 +302,287 @@ fn normalized_size_admits_device_pcm_above_artifact_cap() {
         })
         .expect("one second normalizes below the cap");
     assert_eq!(artifact.byte_size, 32_044);
+}
+
+fn spawn_with_event_channel(
+    backend: FakeBackend,
+    policy: AudioCapturePolicy,
+) -> (DesktopAudioCapture, mpsc::Receiver<CaptureEvent>) {
+    let (tx, rx) = mpsc::channel();
+    let coordinator = DesktopAudioCapture::start_with_backend(
+        backend,
+        policy,
+        std::sync::Arc::new(move |event| {
+            let _ = tx.send(event);
+        }),
+    )
+    .unwrap();
+    (coordinator, rx)
+}
+
+fn wait_for_outcome(
+    events: &mpsc::Receiver<CaptureEvent>,
+    outcome: &'static str,
+    timeout: Duration,
+) -> (CaptureEvent, Instant) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let event = events
+            .recv_timeout(remaining)
+            .unwrap_or_else(|_| panic!("expected {outcome} event before timeout"));
+        if event.outcome == outcome {
+            return (event, Instant::now());
+        }
+    }
+}
+
+#[test]
+fn sealed_idle_artifact_expires_autonomously_within_deadline_bounds() {
+    let (backend, _) = FakeBackend::immediate(speech_capture());
+    let mut policy = test_policy();
+    policy.artifact_ttl = Duration::from_millis(100);
+    let (coordinator, events) = spawn_with_event_channel(backend, policy.clone());
+    let capture_owner = owner("overlay");
+    let session = begin(&coordinator, capture_owner.clone(), "idle-autonomous");
+
+    let before_stop = Instant::now();
+    let artifact = coordinator
+        .stop(StopCapture {
+            owner: capture_owner.clone(),
+            intent_id: "idle-autonomous".to_owned(),
+            session_id: session.session_id,
+        })
+        .unwrap();
+    let after_stop = Instant::now();
+
+    let (expired, expired_at) = wait_for_outcome(
+        &events,
+        "artifact_expired",
+        policy.artifact_ttl + Duration::from_secs(1),
+    );
+    assert!(
+        expired_at >= before_stop + policy.artifact_ttl,
+        "artifact expired earlier than its real TTL deadline"
+    );
+    assert!(
+        expired_at <= after_stop + policy.artifact_ttl + Duration::from_secs(1),
+        "artifact expired more than one second after its real TTL deadline"
+    );
+    assert_eq!(expired.phase, CapturePhase::Idle);
+    assert_eq!(expired.artifact_count, 0);
+    assert_eq!(
+        coordinator
+            .lease_artifact(capture_owner, artifact.artifact_id)
+            .unwrap_err()
+            .code,
+        CaptureErrorCode::ArtifactExpired
+    );
+}
+
+#[test]
+fn retained_release_recomputes_idle_deadline_without_intervening_command() {
+    let (backend, _) = FakeBackend::immediate(speech_capture());
+    let mut policy = test_policy();
+    policy.artifact_ttl = Duration::from_secs(60);
+    policy.lease_ttl = Duration::from_secs(60);
+    policy.release_ttl = Duration::from_millis(100);
+    let (coordinator, events) = spawn_with_event_channel(backend, policy.clone());
+    let capture_owner = owner("overlay");
+    let session = begin(&coordinator, capture_owner.clone(), "retained-release");
+    let artifact = coordinator
+        .stop(StopCapture {
+            owner: capture_owner.clone(),
+            intent_id: "retained-release".to_owned(),
+            session_id: session.session_id,
+        })
+        .unwrap();
+
+    let lease = coordinator
+        .lease_artifact(capture_owner.clone(), artifact.artifact_id.clone())
+        .unwrap();
+    coordinator
+        .read_artifact(
+            capture_owner.clone(),
+            artifact.artifact_id.clone(),
+            lease.lease_id.clone(),
+        )
+        .unwrap();
+
+    let before_release = Instant::now();
+    coordinator
+        .release_artifact(ArtifactReleaseRequest {
+            owner: capture_owner.clone(),
+            artifact_id: artifact.artifact_id.clone(),
+            lease_id: lease.lease_id.clone(),
+            disposition: ArtifactReleaseDisposition::RetainUntilIdleExpiry,
+        })
+        .unwrap();
+    let after_release = Instant::now();
+
+    let (expired, expired_at) = wait_for_outcome(
+        &events,
+        "artifact_expired",
+        policy.release_ttl + Duration::from_secs(1),
+    );
+    assert!(
+        expired_at >= before_release + policy.release_ttl,
+        "retained artifact expired earlier than its reset TTL deadline"
+    );
+    assert!(
+        expired_at <= after_release + policy.release_ttl + Duration::from_secs(1),
+        "retained artifact expired more than one second after its reset TTL deadline"
+    );
+    assert_eq!(expired.phase, CapturePhase::Idle);
+    assert_eq!(expired.artifact_count, 0);
+    assert_eq!(
+        coordinator
+            .read_artifact(
+                capture_owner.clone(),
+                artifact.artifact_id.clone(),
+                lease.lease_id,
+            )
+            .err()
+            .expect("expired artifact read must fail")
+            .code,
+        CaptureErrorCode::ArtifactExpired
+    );
+    assert_eq!(
+        coordinator
+            .lease_artifact(capture_owner, artifact.artifact_id)
+            .unwrap_err()
+            .code,
+        CaptureErrorCode::ArtifactExpired
+    );
+}
+
+#[test]
+fn next_reap_at_reports_only_actionable_deadlines_and_advances_past_reap() {
+    let mut policy = test_policy();
+    policy.artifact_ttl = Duration::from_secs(60);
+    policy.lease_ttl = Duration::from_secs(45);
+    policy.release_ttl = Duration::from_secs(30);
+    let mut store = ArtifactStore::new(&policy);
+    let capture_owner = owner("overlay");
+    let bundle = |id: &str| BundleIdentity {
+        owner: capture_owner.clone(),
+        artifact_id: id.to_owned(),
+        session_id: format!("session-{id}"),
+        intent_id: format!("intent-{id}"),
+        purpose: CapturePurpose::PushToTalk,
+    };
+    let reap_and_check = |store: &mut ArtifactStore, now: Instant| {
+        store.reap(now);
+        assert!(
+            store.next_reap_at().is_none_or(|deadline| deadline > now),
+            "next_reap_at must be absent or strictly later than now after reap"
+        );
+    };
+
+    assert_eq!(store.next_reap_at(), None);
+    let t0 = Instant::now();
+
+    // Recording entries produce no deadline even when leased or past idle TTL.
+    store.create(bundle("recording"), t0).unwrap();
+    assert_eq!(store.next_reap_at(), None);
+    let _recording_lease = store.lease(&capture_owner, "recording", t0).unwrap();
+    assert_eq!(store.next_reap_at(), None);
+    reap_and_check(&mut store, t0 + Duration::from_secs(100));
+    assert_eq!(store.usage().0, 1);
+    assert_eq!(store.next_reap_at(), None);
+
+    // Abandoned (discarded while recording with an active lease) uses the lease expiry.
+    let t1 = t0 + Duration::from_secs(100);
+    let _abandoned_lease = store.lease(&capture_owner, "recording", t1).unwrap();
+    store.discard(&capture_owner, "recording").unwrap();
+    let abandoned_deadline = t1 + policy.lease_ttl;
+    assert_eq!(store.next_reap_at(), Some(abandoned_deadline));
+    reap_and_check(&mut store, t1 + Duration::from_secs(20));
+    assert_eq!(store.usage().0, 1);
+    assert_eq!(store.next_reap_at(), Some(abandoned_deadline));
+    reap_and_check(&mut store, abandoned_deadline);
+    assert_eq!(store.usage().0, 0);
+    assert_eq!(store.next_reap_at(), None);
+
+    // Sealed available entry: lease shorter than idle TTL does not advance deadline;
+    // leases longer than idle TTL protect audio and set deadline to the latest lease expiry.
+    let t2 = t1 + Duration::from_secs(50);
+    store.create(bundle("sealed"), t2).unwrap();
+    store.seal(&capture_owner, "sealed", 1_000, t2, t2).unwrap();
+    let sealed_deadline = t2 + policy.artifact_ttl;
+    assert_eq!(store.next_reap_at(), Some(sealed_deadline));
+
+    let _short_lease = store.lease(&capture_owner, "sealed", t2).unwrap();
+    assert_eq!(store.next_reap_at(), Some(sealed_deadline));
+    let short_expiry = t2 + policy.lease_ttl;
+    reap_and_check(&mut store, short_expiry);
+    assert_eq!(store.usage().0, 1);
+    assert_eq!(store.next_reap_at(), Some(sealed_deadline));
+
+    let l1_at = t2 + Duration::from_secs(50);
+    let _l1 = store.lease(&capture_owner, "sealed", l1_at).unwrap();
+    let l2_at = t2 + Duration::from_secs(55);
+    let l2 = store.lease(&capture_owner, "sealed", l2_at).unwrap();
+    let l1_expiry = l1_at + policy.lease_ttl;
+    let l2_expiry = l2_at + policy.lease_ttl;
+    assert_eq!(store.next_reap_at(), Some(l2_expiry));
+
+    // Past idle TTL, active leases still protect the entry and keep the deadline at the latest expiry.
+    reap_and_check(&mut store, sealed_deadline);
+    assert_eq!(store.usage().0, 1);
+    assert_eq!(store.next_reap_at(), Some(l2_expiry));
+
+    // When the earlier lease expires, the later lease still protects the entry and sets the deadline.
+    reap_and_check(&mut store, l1_expiry);
+    assert_eq!(store.usage().0, 1);
+    assert_eq!(store.next_reap_at(), Some(l2_expiry));
+
+    // Retained release resets idle expiry and updates next_reap_at.
+    let release_at = l1_expiry + Duration::from_secs(1);
+    store
+        .release(ArtifactRelease {
+            owner: &capture_owner,
+            artifact_id: "sealed",
+            lease_id: &l2.lease_id,
+            retain_until_idle_expiry: true,
+            now: release_at,
+        })
+        .unwrap();
+    let reset_deadline = release_at + policy.release_ttl;
+    assert_eq!(store.next_reap_at(), Some(reset_deadline));
+    reap_and_check(&mut store, reset_deadline);
+    assert_eq!(store.usage().0, 0);
+    assert_eq!(store.next_reap_at(), None);
+
+    // Unavailable sealed entry (discarded while leased) uses lease expiry even when earlier than idle TTL.
+    let t3 = reset_deadline + Duration::from_secs(10);
+    store.create(bundle("unavailable"), t3).unwrap();
+    store
+        .seal(&capture_owner, "unavailable", 1_000, t3, t3)
+        .unwrap();
+    let _unavail_lease = store.lease(&capture_owner, "unavailable", t3).unwrap();
+    store.discard(&capture_owner, "unavailable").unwrap();
+    let unavail_deadline = t3 + policy.lease_ttl;
+    assert_eq!(store.next_reap_at(), Some(unavail_deadline));
+    reap_and_check(&mut store, unavail_deadline);
+    assert_eq!(store.usage().0, 0);
+    assert_eq!(store.next_reap_at(), None);
+
+    // Multiple entries: earliest actionable deadline wins and recording entries are ignored.
+    let t4 = unavail_deadline + Duration::from_secs(10);
+    store.create(bundle("rec-2"), t4).unwrap();
+    store.create(bundle("early"), t4).unwrap();
+    store.seal(&capture_owner, "early", 1_000, t4, t4).unwrap();
+    let t4_late = t4 + Duration::from_secs(10);
+    store.create(bundle("late"), t4_late).unwrap();
+    store
+        .seal(&capture_owner, "late", 1_000, t4_late, t4_late)
+        .unwrap();
+    assert_eq!(store.next_reap_at(), Some(t4 + policy.artifact_ttl));
+    reap_and_check(&mut store, t4 + policy.artifact_ttl);
+    assert_eq!(store.usage().0, 2);
+    assert_eq!(store.next_reap_at(), Some(t4_late + policy.artifact_ttl));
+    reap_and_check(&mut store, t4_late + policy.artifact_ttl);
+    assert_eq!(store.usage().0, 1);
+    assert_eq!(store.next_reap_at(), None);
 }

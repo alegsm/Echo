@@ -11,11 +11,28 @@ async function recordingOverlay(reducedMotion = false) {
   let snapshot = initialOverlayState().snapshot;
   let listener: (event: EchoRuntimeEvent) => void = () => undefined;
   const requests: { command: string; args: any }[] = [];
+  let paused: { command: string; release: () => void; promise: Promise<void>; entered: () => void; enteredPromise: Promise<void> } | undefined;
   // Only the unavailable Tauri window and native runtime are simulated.
   (h.window as any).__TAURI_INTERNALS__ = {
     metadata: { currentWindow: { label: 'overlay' }, currentWebview: { label: 'overlay' } },
-    invoke: async (command: string, args: unknown) => { requests.push({ command, args }); }
+    invoke: async (command: string, args: unknown) => {
+      requests.push({ command, args });
+      if (paused?.command === command) {
+        const current = paused;
+        paused = undefined;
+        current.entered();
+        await current.promise;
+      }
+    }
   };
+  function pause(command: string) {
+    let release!: () => void;
+    let entered!: () => void;
+    const promise = new Promise<void>((done) => { release = done; });
+    const enteredPromise = new Promise<void>((done) => { entered = done; });
+    paused = { command, release, promise, entered, enteredPromise };
+    return Object.assign(release, { entered: enteredPromise });
+  }
   const runtime = {
     getSnapshot: async () => snapshot,
     subscribe(fn: typeof listener) { listener = fn; return () => undefined; },
@@ -47,7 +64,7 @@ async function recordingOverlay(reducedMotion = false) {
   const announcement = () => h.target.querySelector('[data-warning-announcement]')?.textContent?.trim() ?? '';
   h.mount({ createRuntime: () => runtime });
   await settle();
-  return { ...h, send, state, begin, progress, requests, warning, announcement };
+  return { ...h, send, state, begin, progress, requests, warning, announcement, pause, settle };
 }
 
 // Keep: exercises the intact overlay, native progress stream and serialized window adapter.
@@ -173,7 +190,11 @@ test('retry and gap notices expire while later partials and the countdown contin
     partial.apply({ dictationId: 'a', ordinal: 0, text: 'saved preview words' });
     partial.apply({ dictationId: 'a', ordinal: 1, text: '', status: 'retrying' });
     await project();
+    expect(h.requests.filter(({ command }) => command === 'position_overlay').at(-1)?.args)
+      .toMatchObject({ width: 380, height: 80, sourceCellOffset: { x: 0, y: 0 }, keepCell: true });
     await h.progress(540_000);
+    expect(h.requests.filter(({ command }) => command === 'position_overlay').at(-1)?.args)
+      .toMatchObject({ width: 380, height: 144, sourceCellOffset: { x: 150, y: 0 }, keepCell: true });
     expect(h.target.querySelector('[data-transcription-notice]')?.textContent).toContain('Retrying');
     await advance(3_000);
     partial.apply({ dictationId: 'a', ordinal: 1, text: '', status: 'gap' });
@@ -243,5 +264,48 @@ test('warning follows live reduced motion and visibility while native seconds re
     expect(h.frames.size).toBe(0);
     await h.progress(542_000); expect(h.warning()).toBe('Recording stops in 0:57');
     expect(h.frames.size).toBe(0);
+  } finally { await h.cleanup(); }
+});
+
+test('countdown capsule stays absent until the 380x144 warning shape commits while preview stays on screen', async () => {
+  const h = await recordingOverlay(true);
+  try {
+    await h.begin();
+    await h.send({ type: 'partial_transcript_changed', projection: {
+      dictationId: 'a', ordinal: 0, text: 'Live preview stays mounted', eligible: true, phase: 'active'
+    } });
+    const positions = () => h.requests.filter(({ command }) => command === 'position_overlay').map(({ args }) => args);
+    expect(positions().at(-1)).toMatchObject({ width: 380, height: 80, sourceCellOffset: { x: 0, y: 0 }, keepCell: true });
+    expect(h.target.querySelector('[data-preview-pill]')?.textContent).toContain('Live preview stays mounted');
+    expect(h.warning()).toBeUndefined();
+
+    const releaseGrow = h.pause('position_overlay');
+    const warn = h.progress(540_000);
+    await releaseGrow.entered;
+    h.flush();
+    // While resizing 380x80 -> 380x144, the preview pill stays landed and the capsule waits for warningReady.
+    expect(h.target.querySelector('[data-preview-pill]')?.textContent).toContain('Live preview stays mounted');
+    expect(h.target.querySelector('main')?.getAttribute('data-morph-phase')).toBe('landed');
+    expect(h.warning()).toBeUndefined();
+    releaseGrow();
+    await warn;
+    expect(h.warning()).toBe('Recording stops in 0:59');
+    expect(positions().at(-1)).toMatchObject({ width: 380, height: 144, sourceCellOffset: { x: 150, y: 0 }, keepCell: true });
+
+    // A warning from the compact orb goes straight to 380x144 in one resize and withholds the capsule until commit.
+    await h.state('idle');
+    await h.begin('b');
+    const beforeCompactWarn = positions().length;
+    const releaseCompactWarn = h.pause('position_overlay');
+    const compactWarn = h.progress(540_000, 'b');
+    await releaseCompactWarn.entered;
+    h.flush();
+    expect(h.warning()).toBeUndefined();
+    releaseCompactWarn();
+    await compactWarn;
+    expect(h.warning()).toBe('Recording stops in 0:59');
+    expect(positions().slice(beforeCompactWarn)).toEqual([
+      { width: 380, height: 144, bottomGap: 0, keepCell: true, sourceCellOffset: { x: 0, y: 0 } }
+    ]);
   } finally { await h.cleanup(); }
 });

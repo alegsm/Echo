@@ -19,6 +19,8 @@ use crate::services::background_mode;
 #[cfg(echo_update_install)]
 mod install;
 #[cfg(echo_update_install)]
+pub(crate) use install::IdleGate;
+#[cfg(echo_update_install)]
 pub use install::ProductionPending;
 /// What an offer carries on builds that only open the download page: nothing.
 #[cfg(not(echo_update_install))]

@@ -305,6 +305,8 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
         self.gate.release(active.reservation.generation);
         match result {
             Ok(metadata) => {
+                #[cfg(target_os = "macos")]
+                crate::services::performance::mark_stop(stopped_at, duration_ms);
                 self.emit_terminal(&active, "artifact_created", None, CapturePhase::Idle);
                 Ok(metadata)
             }

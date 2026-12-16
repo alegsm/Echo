@@ -209,41 +209,434 @@ fn bootstrap_opens_only_current_storage_without_restoring_other_directories() {
 
 // Keep: a renderer command that reads unmanaged state panics, and inside a WebView2
 // callback that panic aborts Echo. Tauri's own startup step must build no window from
-// tauri.conf.json; create_windows builds both, and they then read the managed storage.
+// tauri.conf.json; create_startup_windows builds both except on a hidden login launch,
+// where only the overlay is created, and created windows read the managed storage.
 // The order of the calls inside setup_application is not driven here.
 #[test]
 fn windows_are_created_only_after_startup_manages_command_state() {
-    let path = test_database("window-order");
-    let directory = path.parent().unwrap();
-    std::fs::create_dir_all(directory).unwrap();
     let config: serde_json::Value =
         serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+    let cases = [
+        ("normal launch, background off", false, false, true),
+        ("normal launch, background on", false, true, true),
+        ("login launch, background off", true, false, true),
+        ("login launch, background on", true, true, false),
+    ];
+    for (case, launched_at_login, run_in_background, expects_dashboard) in cases {
+        let path = test_database("window-order");
+        let directory = path.parent().unwrap();
+        let storage = initialized(&path);
+        if run_in_background {
+            let current = storage.read_settings().unwrap();
+            storage
+                .update_settings(
+                    current.revision,
+                    crate::storage::SettingsPatch {
+                        run_in_background: Some(true),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        }
+        drop(storage);
+
+        let mut context = tauri::test::mock_context(tauri::test::noop_assets());
+        context.config_mut().app.windows =
+            serde_json::from_value(config["app"]["windows"].clone()).unwrap();
+        let mut app = tauri::test::mock_builder()
+            .manage(EchoRuntime::default())
+            .manage(CredentialService::new(CountingStore::default()))
+            .manage(background_mode::DeferredDashboard::default())
+            .build(context)
+            .unwrap();
+        // Runs the step in which Tauri builds every config window it is asked to create.
+        #[allow(deprecated)]
+        app.run_iteration(|_, _| {});
+        assert!(
+            app.webview_windows().is_empty(),
+            "{case}: Tauri built a window before startup managed the state its commands read"
+        );
+        let persisted = bootstrap(&app, directory).unwrap();
+        let dashboard_visible = background_mode::dashboard_visible_at_start(
+            launched_at_login,
+            &app.state::<EchoRuntime>(),
+        );
+        assert_eq!(dashboard_visible, expects_dashboard, "{case}");
+        create_startup_windows(&app, dashboard_visible).unwrap();
+        let expected_labels: &[&str] = if expects_dashboard {
+            &["overlay", "dashboard"]
+        } else {
+            &["overlay"]
+        };
+        assert_eq!(app.webview_windows().len(), expected_labels.len(), "{case}");
+        for &label in expected_labels {
+            // The read get_persisted_settings makes, which found no storage and panicked.
+            let window = app.get_webview_window(label).unwrap();
+            assert_eq!(
+                window.state::<EchoStorage>().read_settings().unwrap(),
+                persisted,
+                "{case}: {label}"
+            );
+        }
+        assert_eq!(
+            app.get_webview_window("dashboard").is_some(),
+            expects_dashboard,
+            "{case}"
+        );
+        drop(app);
+        cleanup(&path);
+    }
+}
+
+fn config_windows() -> Vec<tauri::utils::config::WindowConfig> {
+    let config: serde_json::Value =
+        serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+    serde_json::from_value(config["app"]["windows"].clone()).unwrap()
+}
+
+fn count_dashboard_window_created(
+    app: &tauri::App<tauri::test::MockRuntime>,
+) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tauri::Listener;
+
+    let count = Arc::new(AtomicUsize::new(0));
+    let seen = count.clone();
+    app.listen("tauri://window-created", move |event| {
+        if serde_json::from_str::<serde_json::Value>(event.payload())
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("label")
+                    .and_then(|label| label.as_str())
+                    .map(str::to_owned)
+            })
+            .as_deref()
+            == Some("dashboard")
+        {
+            seen.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    count
+}
+
+fn hidden_login_app(
+    name: &str,
+    windows: Vec<tauri::utils::config::WindowConfig>,
+) -> (tauri::App<tauri::test::MockRuntime>, std::path::PathBuf) {
+    let path = test_database(name);
+    let directory = path.parent().unwrap();
+    let storage = initialized(&path);
+    storage
+        .append_transcript(transcript("pre-open dictation", "9998-01-01T00:00:00Z"))
+        .unwrap();
+    let persisted = storage.read_settings().unwrap();
+    storage
+        .update_settings(
+            persisted.revision,
+            crate::storage::SettingsPatch {
+                run_in_background: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    drop(storage);
+
     let mut context = tauri::test::mock_context(tauri::test::noop_assets());
-    context.config_mut().app.windows =
-        serde_json::from_value(config["app"]["windows"].clone()).unwrap();
-    let mut app = tauri::test::mock_builder()
+    context.config_mut().app.windows = windows;
+    let app = tauri::test::mock_builder()
         .manage(EchoRuntime::default())
         .manage(CredentialService::new(CountingStore::default()))
+        .manage(background_mode::DeferredDashboard::default())
+        .manage(updater::UpdaterService::<updater::ProductionPending>::new(
+            |_| {},
+        ))
         .build(context)
         .unwrap();
-    // Runs the step in which Tauri builds every config window it is asked to create.
-    #[allow(deprecated)]
-    app.run_iteration(|_, _| {});
-    assert!(
-        app.webview_windows().is_empty(),
-        "Tauri built a window before startup managed the state its commands read"
-    );
-    let persisted = bootstrap(&app, directory).unwrap();
-    create_windows(&app).unwrap();
-    assert_eq!(app.webview_windows().len(), 2);
-    for label in ["overlay", "dashboard"] {
-        // The read get_persisted_settings makes, which found no storage and panicked.
-        let window = app.get_webview_window(label).unwrap();
+    bootstrap(&app, directory).unwrap();
+    let dashboard_visible =
+        background_mode::dashboard_visible_at_start(true, &app.state::<EchoRuntime>());
+    assert!(!dashboard_visible);
+    create_startup_windows(&app, dashboard_visible).unwrap();
+    (app, path)
+}
+
+// Keep: hidden login startup builds only the overlay; first open through either
+// show_dashboard or Open Echo builds and configures one dashboard with live state
+// and window authorization, and later opens reuse it.
+#[test]
+fn hidden_login_startup_defers_dashboard_until_first_open() {
+    use std::sync::atomic::Ordering;
+
+    for caller in ["show_dashboard", "tray_open_menu"] {
+        let (app, path) = hidden_login_app("hidden-login", config_windows());
+        let created = count_dashboard_window_created(&app);
+        assert!(app.get_webview_window("overlay").is_some());
+        assert!(
+            app.get_webview_window("dashboard").is_none(),
+            "{caller}: hidden login launch must not create the dashboard at startup"
+        );
+
+        let build = match caller {
+            "show_dashboard" => background_mode::open_dashboard(app.handle()),
+            "tray_open_menu" => background_mode::dispatch_menu_event(
+                app.handle(),
+                tauri::menu::MenuEvent {
+                    id: tauri::menu::MenuId::new("tray-open"),
+                },
+            ),
+            _ => unreachable!(),
+        };
+        tauri::async_runtime::block_on(build.expect("first open should start one build")).unwrap();
+
+        assert_eq!(created.load(Ordering::SeqCst), 1, "{caller}");
+        assert_eq!(app.webview_windows().len(), 2, "{caller}");
+        let dashboard = app.get_webview_window("dashboard").unwrap();
+        let overlay = app.get_webview_window("overlay").unwrap();
+        assert!(
+            dashboard
+                .state::<EchoStorage>()
+                .read_settings()
+                .unwrap()
+                .settings
+                .run_in_background,
+            "{caller}"
+        );
         assert_eq!(
-            window.state::<EchoStorage>().read_settings().unwrap(),
-            persisted
+            dashboard
+                .state::<EchoStorage>()
+                .list_history(10, None)
+                .unwrap()
+                .records
+                .len(),
+            1,
+            "{caller}"
+        );
+        assert!(
+            dashboard.state::<EchoRuntime>().desktop_snapshot().is_ok(),
+            "{caller}"
+        );
+        assert_eq!(
+            dashboard.state::<updater::UpdaterService>().status().status,
+            updater::UpdateStatus::None,
+            "{caller}"
+        );
+        assert!(
+            tauri::async_runtime::block_on(commands::credentials::provider_api_key_presence(
+                dashboard.clone()
+            ))
+            .is_ok(),
+            "{caller}"
+        );
+        assert_eq!(
+            tauri::async_runtime::block_on(commands::credentials::provider_api_key_presence(
+                overlay
+            )),
+            Err("window_not_authorized".into()),
+            "{caller}"
+        );
+
+        // Later opens reuse the existing dashboard synchronously without starting a new build.
+        assert!(
+            background_mode::open_dashboard(app.handle()).is_none(),
+            "{caller}: reopen should present synchronously without spawning a build"
+        );
+        assert_eq!(created.load(Ordering::SeqCst), 1, "{caller}");
+        assert_eq!(app.webview_windows().len(), 2, "{caller}");
+
+        drop(dashboard);
+        drop(app);
+        cleanup(&path);
+    }
+}
+
+// Keep: concurrent first opens admit one build and emit one dashboard creation.
+#[test]
+fn concurrent_first_opens_admit_one_build() {
+    use std::sync::atomic::Ordering;
+
+    let (app, path) = hidden_login_app("concurrent-open", config_windows());
+    let created = count_dashboard_window_created(&app);
+    let callers = 8;
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(callers));
+    let mut threads = Vec::with_capacity(callers);
+    for _ in 0..callers {
+        let handle = app.handle().clone();
+        let barrier = barrier.clone();
+        threads.push(std::thread::spawn(move || {
+            barrier.wait();
+            background_mode::open_dashboard(&handle)
+        }));
+    }
+    let mut started = Vec::new();
+    for thread in threads {
+        if let Some(build) = thread.join().unwrap() {
+            started.push(build);
+        }
+    }
+    assert_eq!(
+        started.len(),
+        1,
+        "concurrent first opens must start exactly one dashboard build"
+    );
+    for build in started {
+        tauri::async_runtime::block_on(build).unwrap();
+    }
+    assert_eq!(
+        created.load(Ordering::SeqCst),
+        1,
+        "concurrent first opens must create the dashboard window once"
+    );
+    assert!(app.get_webview_window("dashboard").is_some());
+    assert!(
+        background_mode::open_dashboard(app.handle()).is_none(),
+        "open after build completes must reuse the existing dashboard"
+    );
+    assert_eq!(created.load(Ordering::SeqCst), 1);
+
+    drop(app);
+    cleanup(&path);
+}
+
+// Keep: a failed lazy dashboard build leaves the overlay running and no dashboard
+// registered, and resets state to Deferred so a later open retries.
+// Note: MockRuntime cannot build a tray icon or fail after registering a window
+// (tray-icon/muda require the OS main thread on macOS), so tray preservation and
+// post-registration window cleanup are not exercised here.
+#[test]
+fn failed_lazy_dashboard_build_leaves_overlay_unchanged_and_retries() {
+    use std::sync::atomic::Ordering;
+
+    let windows = config_windows()
+        .into_iter()
+        .filter(|window| window.label != "dashboard")
+        .collect();
+    let (app, path) = hidden_login_app("failed-open", windows);
+    let created = count_dashboard_window_created(&app);
+
+    for attempt in 1..=2 {
+        let build = background_mode::open_dashboard(app.handle())
+            .unwrap_or_else(|| panic!("attempt {attempt}: deferred state must admit a build"));
+        tauri::async_runtime::block_on(build).unwrap();
+        assert!(
+            app.get_webview_window("overlay").is_some(),
+            "attempt {attempt}: overlay must stay running"
+        );
+        assert!(
+            app.get_webview_window("dashboard").is_none(),
+            "attempt {attempt}: no dashboard webview may be registered"
+        );
+        assert_eq!(
+            app.webview_windows().len(),
+            1,
+            "attempt {attempt}: only overlay may remain registered"
+        );
+        assert_eq!(
+            created.load(Ordering::SeqCst),
+            0,
+            "attempt {attempt}: failed build must not create a dashboard window"
         );
     }
+
+    drop(app);
+    cleanup(&path);
+}
+
+// Keep: with the default NotDeferred state and no dashboard window (e.g. a single-instance
+// request arriving during setup on a normal start), show_dashboard starts no lazy build.
+#[test]
+fn show_dashboard_in_not_deferred_state_without_window_builds_nothing() {
+    use std::sync::atomic::Ordering;
+
+    let path = test_database("not-deferred");
+    let directory = path.parent().unwrap();
+    drop(initialized(&path));
+
+    let mut context = tauri::test::mock_context(tauri::test::noop_assets());
+    context.config_mut().app.windows = config_windows();
+    let app = tauri::test::mock_builder()
+        .manage(EchoRuntime::default())
+        .manage(CredentialService::new(CountingStore::default()))
+        .manage(background_mode::DeferredDashboard::default())
+        .build(context)
+        .unwrap();
+    let created = count_dashboard_window_created(&app);
+    bootstrap(&app, directory).unwrap();
+    assert!(app.get_webview_window("dashboard").is_none());
+
+    assert!(
+        background_mode::open_dashboard(app.handle()).is_none(),
+        "NotDeferred state with no dashboard window must not start a lazy build"
+    );
+    background_mode::show_dashboard(app.handle());
+    assert!(
+        app.get_webview_window("dashboard").is_none(),
+        "NotDeferred state with no dashboard window must not build a dashboard"
+    );
+    assert_eq!(created.load(Ordering::SeqCst), 0);
+
+    drop(app);
+    cleanup(&path);
+}
+
+// Keep: a panicking dashboard build worker unwinds its guard so DeferredDashboard does
+// not stay stuck in Building, and unwinding back to Deferred lets a later open retry.
+#[test]
+fn panicking_dashboard_build_unwinds_guard_and_allows_retry() {
+    use std::sync::atomic::Ordering;
+
+    // Real open_dashboard worker path: omitting EchoRuntime panics inside configure_dashboard
+    // after the window is built; without the unwind guard, phase stays Building forever.
+    let mut context = tauri::test::mock_context(tauri::test::noop_assets());
+    context.config_mut().app.windows = config_windows();
+    let panicking_app = tauri::test::mock_builder()
+        .manage(background_mode::DeferredDashboard::default())
+        .build(context)
+        .unwrap();
+    background_mode::defer_dashboard(panicking_app.handle());
+
+    let build = background_mode::open_dashboard(panicking_app.handle())
+        .expect("deferred state must admit a build");
+    let result = tauri::async_runtime::block_on(build);
+    assert!(
+        result.is_err(),
+        "omitting EchoRuntime must panic the build worker inside configure_dashboard"
+    );
+    assert!(
+        !background_mode::is_dashboard_building(panicking_app.handle()),
+        "a panicking build worker must not leave DeferredDashboard stuck in Building"
+    );
+    drop(panicking_app);
+
+    // Direct unwind-guard path: because MockRuntime's window.destroy() only queues, also
+    // prove that unwinding DashboardBuildGuard resets Building back to Deferred (not
+    // NotDeferred) so a subsequent open_dashboard retries and builds the dashboard.
+    let (app, path) = hidden_login_app("panic-retry", config_windows());
+    let created = count_dashboard_window_created(&app);
+    let guard = background_mode::DashboardBuildGuard::try_begin(app.handle())
+        .expect("deferred state must admit a build guard");
+    assert!(background_mode::is_dashboard_building(app.handle()));
+    assert!(
+        background_mode::open_dashboard(app.handle()).is_none(),
+        "while Building, another open must not start a concurrent build"
+    );
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _guard = guard;
+        panic!("simulated build worker panic");
+    }));
+    assert!(unwound.is_err());
+    assert!(
+        !background_mode::is_dashboard_building(app.handle()),
+        "unwinding the guard must clear Building"
+    );
+
+    let retry = background_mode::open_dashboard(app.handle())
+        .expect("unwinding the guard must reset phase to Deferred so a later open retries");
+    tauri::async_runtime::block_on(retry).unwrap();
+    assert_eq!(created.load(Ordering::SeqCst), 1);
+    assert!(app.get_webview_window("dashboard").is_some());
+
     drop(app);
     cleanup(&path);
 }

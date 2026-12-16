@@ -116,4 +116,4 @@ Deletion does not retroactively compact free pages left by older versions, erase
 
 Start with [CONTRIBUTING](CONTRIBUTING.md), then use the canonical [development guide](docs/development.md) and [architecture reference](docs/architecture.md). Report security issues through [SECURITY](SECURITY.md).
 
-The overlay's [ParticleHalo implementation](src/lib/ui/overlay/ParticleHalo.svelte) points to the upstream MIT notice in its source comment. The [source MIT notice](src/lib/ui/overlay/ParticleHalo.LICENSE), copyright 2026 Alejandro Sanchez, is also [shipped with the app](static/licenses/ParticleHalo-MIT.txt). Bundled fonts have [source and license records](static/fonts/SOURCES.md). Artwork maintenance lives in [the brand guide](design/brand/README.md).
+Bundled fonts have [source and license records](static/fonts/SOURCES.md). Artwork maintenance lives in [the brand guide](design/brand/README.md).

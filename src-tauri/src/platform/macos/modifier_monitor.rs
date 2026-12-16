@@ -15,7 +15,7 @@ use super::super::ModifierState;
 const MONITOR_READY_TIMEOUT: Duration = Duration::from_secs(3);
 const MONITOR_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 const MONITOR_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
-const RUN_LOOP_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const RUN_LOOP_POLL_INTERVAL: Duration = Duration::from_secs(1);
 static FN_EVENT_TAP_AVAILABLE: AtomicBool = AtomicBool::new(false);
 static IS_MONITOR_STARTED: AtomicBool = AtomicBool::new(false);
 type ModifierHandler = Arc<dyn Fn(bool) + Send + Sync>;

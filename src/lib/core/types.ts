@@ -72,6 +72,7 @@ export type EchoRuntimeEvent =
   | { type: 'credentials_updated' }
   | { type: 'settings_changed' }
   | { type: 'transcript_recopied' }
+  | { type: 'recycle_requested' }
   | { type: 'error'; code: EchoErrorCode; message: string };
 
 export interface EchoRuntime {

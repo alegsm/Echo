@@ -33,7 +33,9 @@ fn main() {
 // Targets listed here register the updater plugin and install releases in place; every
 // other target only offers the release page in the browser. See "Updates" in
 // docs/architecture.md. Adding `|| target_os == "windows"` re-enables the full updater on
-// Windows once its builds are code-signed.
+// Windows once its builds are code-signed. The macOS overlay reload failsafe
+// (services/overlay_recycle.rs) borrows the updater's idle gate, so macOS must stay listed
+// here for that module to compile.
 fn installs_updates() -> bool {
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     target_os == "macos"

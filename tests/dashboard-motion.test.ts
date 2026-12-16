@@ -27,10 +27,21 @@ async function motionHarness(component: URL | string) {
     }
   };
   (h.window as any).__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
-  h.window.HTMLCanvasElement.prototype.getContext = (() => ({
+  const canvasProto = h.window.HTMLCanvasElement.prototype;
+  const originalGetContext = Object.getOwnPropertyDescriptor(canvasProto, 'getContext');
+  canvasProto.getContext = (() => ({
     clearRect() {}, beginPath() {}, rect() {}, fill() {}, fillStyle: '', globalAlpha: 1
   })) as any;
   h.window.Element.prototype.getAnimations = () => [];
+  const cleanup = h.cleanup;
+  h.cleanup = async () => {
+    try {
+      await cleanup();
+    } finally {
+      if (originalGetContext) Object.defineProperty(canvasProto, 'getContext', originalGetContext);
+      else delete (canvasProto as any).getContext;
+    }
+  };
   return h;
 }
 

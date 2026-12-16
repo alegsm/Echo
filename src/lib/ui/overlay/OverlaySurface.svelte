@@ -2,9 +2,9 @@
   import { untrack } from 'svelte';
   import OutlineParticles from './OutlineParticles.svelte';
   import { MORPH_MS, type ShellPhase } from './overlay-shell-phase';
-  import ParticleHalo from './ParticleHalo.svelte';
+  import OrbLight from './OrbLight.svelte';
   import type { EchoSnapshot } from '#lib/core/types.ts';
-  import type { ToneHaloMode, TonePose } from './state-tone';
+  import type { StatusTone, TonePose } from './state-tone';
   import { PREVIEW_CARET_FADE_MS, previewCaretState, previewContentOffset, previewWordAnimation, type PreviewWord } from './overlay-preview';
 
   type SurfaceModel = {
@@ -19,13 +19,11 @@
     currentModelText: string;
     errorLabel: string;
     expanded: boolean;
-    haloMode?: ToneHaloMode;
     haloPose: TonePose;
     hasVisibleError: boolean;
     hasVisibleSuccess: boolean;
     isBusy: boolean;
     isLoading: boolean;
-    particleCount: number;
     shell: ShellPhase;
     previewText?: string;
     previewWords: PreviewWord[];
@@ -33,7 +31,7 @@
     reducedMotion?: boolean;
     ringColors: string[];
     snapshot: EchoSnapshot;
-    statusTone: string;
+    statusTone: StatusTone;
     warningText?: string;
     transcriptionNotice?: string;
     copyNotice?: string;
@@ -61,26 +59,7 @@
   const reducedMotion = $derived(Boolean(model.reducedMotion));
   // A re-copy notice is newer than any transcription notice of the cancelled first tap.
   const notice = $derived(model.copyNotice || model.transcriptionNotice);
-
-  let haloEligible = $state(true);
-  let outlineEligible = $state(false);
-
-  function trackLights() {
-    const phase = shell.phase;
-    const generation = shell.generation;
-    const suppressed = expanded || !documentVisible || reducedMotion;
-    let active = true;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    haloEligible = !suppressed && phase !== 'landed';
-    outlineEligible = !suppressed && phase !== 'resting';
-    const delay = phase === 'outward' ? 240 : phase === 'returning' ? 80 : 0;
-    if (!suppressed && delay) timer = setTimeout(() => {
-      if (!active || model.shell.generation !== generation) return;
-      if (phase === 'outward') haloEligible = false;
-      else outlineEligible = false;
-    }, delay);
-    return () => { active = false; clearTimeout(timer); };
-  }
+  const lightEligible = $derived(!expanded && documentVisible && !reducedMotion);
 
   function trackShell(node: HTMLElement) {
     const { phase, generation } = shell;
@@ -113,7 +92,6 @@
     if (!documentVisible) {
       wordAnimations.delete(node);
       node.classList.add('preview-word-suspended');
-      node.style.animation = 'none';
       return;
     }
     node.classList.remove('preview-word-suspended');
@@ -125,12 +103,6 @@
     node.style.setProperty('--reveal-duration', `${word.revealDurationMs}ms`);
     node.style.setProperty('--reveal-delay', `${delay ?? 0}ms`);
     node.classList.toggle('preview-word-settled', delay === null);
-    if (delay === null) node.style.animation = 'none';
-    else {
-      node.style.removeProperty('animation');
-      node.style.animationDuration = `${word.revealDurationMs}ms`;
-      node.style.animationDelay = `${delay}ms`;
-    }
   }
 
   function measurePreview(clip: HTMLElement) {
@@ -146,6 +118,7 @@
     let words = untrack(() => model.previewWords);
     let caret: HTMLElement | null = null;
     let caretEnd = 0;
+    let lastOffset = NaN;
     const caretOutput = { wordIndex: 0, progress: 0, opacity: 0 };
     const rows: { left: number; top: number; width: number; bottom: number; revealAt: number }[] = [];
 
@@ -185,7 +158,10 @@
       if (dirty) measure();
       // All layout reads above precede every DOM write in this pass.
       const offset = previewContentOffset(rows, clipHeight, now, reduce);
-      content.style.setProperty('--preview-offset', `${offset}px`);
+      if (offset !== lastOffset) {
+        lastOffset = offset;
+        content.style.transform = `translateY(${offset}px)`;
+      }
       clip.classList.toggle('overflowing', offset < -lineHeight / 2);
       if (caret) {
         const state = previewCaretState(words, now, reduce, caretOutput);
@@ -227,7 +203,6 @@
 </script>
 
 <main
-  {@attach trackLights}
   data-state={model.snapshot.state}
   data-visual-paused={model.expanded || model.documentVisible === false}
   data-reduced-motion={Boolean(model.reducedMotion)}
@@ -248,7 +223,7 @@
     <div data-copy-announcement role="status" aria-live="polite" aria-atomic="true" class="sr-only">{model.copyAnnouncement ?? ''}</div>
     <div class="morph-anchor" aria-hidden="true">
       <div data-morph-shell data-morph-phase={model.shell.phase} class="orb-shell" aria-hidden="true" {@attach trackShell}>
-        <OutlineParticles warning={model.statusTone === 'warning'} eligible={outlineEligible} reducedMotion={Boolean(model.reducedMotion)} />
+        <OutlineParticles warning={model.statusTone === 'warning'} />
         {#if (model.previewText || notice) && !model.expanded && model.shell.phase === 'landed'}
           <div data-preview-pill class="preview-pill" class:fading={model.previewFading} aria-hidden="true">
             {#if notice}
@@ -259,7 +234,6 @@
                 {#each model.previewWords as word (word.id)}
                   <span
                     data-preview-word
-                    data-text={word.text}
                     data-word-id={word.id}
                     data-chunk-ordinal={word.chunkOrdinal}
                     data-reveal-delay-ms={word.revealDelayMs}
@@ -267,7 +241,7 @@
                     data-reveal-duration-ms={word.revealDurationMs}
                     class="preview-word"
                     {@attach (node) => revealWord(node, word)}
-                  >{word.text}</span>{' '}
+                  >{word.text}<span class="preview-reveal" data-text={word.text} aria-hidden="true"></span><span class="preview-trail" data-text={word.text} aria-hidden="true"></span></span>{' '}
                 {/each}
                 {#if !model.reducedMotion && !model.previewFading}
                   <span data-preview-caret class="preview-caret"></span>
@@ -292,16 +266,16 @@
       ondblclick={(event) => event.stopPropagation()}
     >
       <span data-halo-ring class="orb-halo" aria-hidden="true">
-        <ParticleHalo
+        <OrbLight
           warning={model.statusTone === 'warning'}
           class="echo-threaded-ring"
-          eligible={haloEligible}
+          eligible={lightEligible}
           reducedMotion={Boolean(model.reducedMotion)}
+          shell={shell}
           motion={model.motion}
           colors={model.ringColors}
+          tone={model.statusTone}
           pose={model.haloPose}
-          haloMode={model.haloMode}
-          particleCount={model.particleCount}
           animationSpeed={model.animationSpeed}
           transitionMs={model.reducedMotion ? 0 : 300}
         />

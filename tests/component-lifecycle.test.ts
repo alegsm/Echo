@@ -1,31 +1,64 @@
 import { expect, test } from 'bun:test';
 import { clientHarness } from './helpers/mount-svelte';
 import { sourcePath } from './helpers/render-svelte';
-import { particleTarget } from '../src/lib/ui/overlay/particle-halo-geometry';
+import { ORB_BINS, addHighlights, buildProfile, evalCyclePhase, fillLightTexture, pair } from '../src/lib/ui/overlay/border-light';
 
-// Keep: a parent colour update between frames must not reach HaloCircles early.
-test('ParticleHalo renders tick-sampled colours and coordinates through HaloCircles', async () => {
+// Keep: a parent colour update between frames must not reach OrbLight early.
+test('OrbLight renders tick-sampled colours and integrated clock progress without repainting between frames', async () => {
   const halo = await clientHarness(`<script>
-    import Halo from '${sourcePath('src/lib/ui/overlay/ParticleHalo.svelte')}';
+    import OrbLight from '${sourcePath('src/lib/ui/overlay/OrbLight.svelte')}';
     let colors = $state(Array(6).fill('#112233'));
     export function recolor() { colors = Array(6).fill('#aabbcc'); }
-  </script><Halo {colors} pose="halo" particleCount={60} animationSpeed={1} transitionMs={0} />`);
+  </script><OrbLight {colors} class="echo-threaded-ring" pose="halo" animationSpeed={1} transitionMs={0} />`);
+  const canvases: any[] = [];
+  let lastTexture: Uint8ClampedArray | undefined;
+  const getLastTexture = () => lastTexture;
+  let putCalls = 0;
+  const contexts = new Map<unknown, Record<string, unknown>>();
+  const canvasProto = halo.window.HTMLCanvasElement.prototype as unknown as { getContext: (kind: string) => unknown };
+  const originalGetContext = canvasProto.getContext;
+  canvasProto.getContext = function (this: unknown, kind: string) {
+    if (kind !== '2d') return null;
+    let ctx = contexts.get(this);
+    if (!ctx) {
+      canvases.push(this);
+      ctx = {
+        canvas: this, globalAlpha: 1, globalCompositeOperation: 'source-over', fillStyle: '#000',
+        setTransform() {}, clearRect() {}, fillRect() {}, drawImage() {},
+        createImageData(w: number, h: number) { return { width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }; },
+        putImageData(image: { data: Uint8ClampedArray }) { putCalls++; lastTexture = image.data.slice(); }
+      };
+      contexts.set(this, ctx);
+    }
+    return ctx;
+  };
+  const expectedTexture = (hex: string, clockSeconds: number) => {
+    const light = new Float32Array(ORB_BINS * 3);
+    const phase = { white: 0, color: 0, gap: 0, stretch: 1 };
+    evalCyclePhase(clockSeconds, phase);
+    addHighlights(light, ORB_BINS, phase, pair(hex, [[0, 0, 0], [0, 0, 0]]), 'orb');
+    const profile = buildProfile(1);
+    const out = new Uint8ClampedArray(ORB_BINS * profile.length * 4);
+    fillLightTexture(light, profile, ORB_BINS, profile.length, out);
+    return out;
+  };
   try {
+    Object.defineProperty(halo.window, 'devicePixelRatio', { configurable: true, value: 1 });
     const component = halo.mount() as { recolor(): void };
-    const circles = () => [...halo.target.querySelectorAll('circle')];
-    expect(circles()).toHaveLength(60);
+    expect(halo.target.querySelector('canvas.echo-threaded-ring')).not.toBeNull();
+    expect(halo.target.querySelectorAll('circle')).toHaveLength(0);
     halo.frame(0);
+    const putsAtZero = putCalls;
+    expect(getLastTexture()).toEqual(expectedTexture('#112233', 0));
     component.recolor(); halo.flush();
-    expect(circles().map(circle => circle.getAttribute('fill'))).toEqual(Array(60).fill('#112233'));
+    expect(putCalls).toBe(putsAtZero);
+    expect(getLastTexture()).toEqual(expectedTexture('#112233', 0));
     halo.frame(1000);
-    expect(circles().map(circle => circle.getAttribute('fill'))).toEqual(Array(60).fill('#aabbcc'));
-    circles().forEach((circle, i) => {
-      const target = particleTarget('halo', i, 60, 1);
-      expect(Number(circle.getAttribute('cx'))).toBeCloseTo(target.x, 9);
-      expect(Number(circle.getAttribute('cy'))).toBeCloseTo(target.y, 9);
-    });
+    expect(putCalls).toBe(putsAtZero + 1);
+    expect(getLastTexture()).toEqual(expectedTexture('#aabbcc', 1 / 3));
     await halo.unmount(); expect(halo.frames.size).toBe(0);
-  } finally { await halo.cleanup(); }
+    expect(canvases.every((c) => c.width === 0 && c.height === 0)).toBe(true);
+  } finally { canvasProto.getContext = originalGetContext; await halo.cleanup(); }
 });
 
 // Keep: neither initial hydration nor an unsupported refresh reveals the Fn row.
@@ -170,31 +203,70 @@ test('dashboard snapshot alerts distinguish provider errors from local failures'
   } finally { await dashboard.cleanup(); }
 });
 
-// Keep: controller.dispose is the owner of the pending preview fade timer.
-test('OverlayApp unmount disposes its controller, fade timer and runtime listeners', async () => {
+// Keep: controller.dispose owns the preview fade timer; unmount also disposes the border-light painters and their canvases.
+test('OverlayApp unmount disposes its controller, fade timer, border-light painters and runtime listeners', async () => {
   const overlay = await clientHarness(new URL('../src/lib/ui/overlay/OverlayApp.svelte', import.meta.url));
+  const canvases: any[] = [];
+  let composites = 0;
+  const contexts = new Map<unknown, Record<string, unknown>>();
+  const canvasProto = overlay.window.HTMLCanvasElement.prototype as unknown as { getContext: (kind: string) => unknown };
+  const originalGetContext = canvasProto.getContext;
+  canvasProto.getContext = function (
+    this: unknown,
+    kind: string
+  ) {
+    if (kind !== '2d') return null;
+    let ctx = contexts.get(this);
+    if (!ctx) {
+      canvases.push(this);
+      ctx = {
+        canvas: this, lineWidth: 1, lineCap: 'butt', lineJoin: 'miter', lineDashOffset: 0, globalAlpha: 1,
+        globalCompositeOperation: 'source-over', strokeStyle: '#000', fillStyle: '#000',
+        setTransform() {}, clearRect() {}, beginPath() {}, moveTo() {}, lineTo() {}, arc() {}, closePath() {}, setLineDash() {}, stroke() {},
+        createImageData(w: number, h: number) { return { width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }; },
+        putImageData() {}, fillRect() {},
+        drawImage() { composites++; }
+      };
+      contexts.set(this, ctx);
+    }
+    return ctx;
+  };
   try {
     const snapshot = { mode: 'desktop', state: 'recording', activeProviderId: 'groq-whisper-turbo', activeShortcut: 'Fn' };
     const listeners = new Set<(event: any) => void>();
     let disposed = false;
+    (overlay.window as any).__TAURI_INTERNALS__ = {
+      metadata: { currentWindow: { label: 'overlay' }, currentWebview: { label: 'overlay' } },
+      invoke: async () => undefined
+    };
     overlay.mount({ createRuntime: () => ({
       subscribe(listener: (event: any) => void) { listeners.add(listener); return () => listeners.delete(listener); },
       getSnapshot: async () => snapshot,
       dispose() { disposed = true; }
     }) });
-    await Promise.resolve(); overlay.flush();
+    const settle = async () => { for (let i = 0; i < 20; i++) { await Promise.resolve(); overlay.flush(); } };
+    await settle();
     const emit = (event: unknown) => { listeners.forEach(listener => listener(event)); overlay.flush(); };
     emit({ type: 'partial_transcript_changed', projection: { dictationId: 'capture', phase: 'active', eligible: true, text: 'hello', ordinal: -1 } });
+    await settle();
+    // Orb main canvas + orb texture canvas + shell main canvas + shell texture canvas hold active backing stores before teardown.
+    expect(canvases).toHaveLength(4);
+    expect(canvases.every((c) => c.width > 0 && c.height > 0)).toBe(true);
+    const staleFrames = [...overlay.frames.values()];
     emit({ type: 'transcript_completed', dictationId: 'capture', transcript: { id: 'result', text: 'hello' } });
     expect([...overlay.timers.values()].some(timer => timer.delay === 200)).toBe(true);
     expect(listeners.size).toBe(1);
     await overlay.unmount();
     expect(disposed).toBe(true); expect(listeners.size).toBe(0);
     expect(overlay.timers.size).toBe(0);
+    expect(canvases.every((c) => c.width === 0 && c.height === 0)).toBe(true);
+    const compositesAfterUnmount = composites;
+    staleFrames.forEach((fn) => fn(900));
     // Svelte owns one shared tween frame, which drains after the final subscriber leaves.
     overlay.frame(1000); expect(overlay.frames.size).toBe(0);
+    expect(composites).toBe(compositesAfterUnmount);
     expect(overlay.listeners.size).toBe(0);
-  } finally { await overlay.cleanup(); }
+  } finally { canvasProto.getContext = originalGetContext; await overlay.cleanup(); }
 });
 
 // Keep: native platform wins over a conflicting webview hint, including late hydration.

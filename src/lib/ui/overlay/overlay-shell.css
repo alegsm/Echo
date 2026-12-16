@@ -63,10 +63,14 @@ html[data-echo-surface='overlay'][data-echo-tauri='yes'] #app-root {
 }
 
 main {
+  --glass-base: rgba(0, 0, 0, 0.96);
   --glass-tint-cool: radial-gradient(120% 150% at 0% 0%, rgba(170, 195, 222, 0.09), transparent 62%);
   --glass-tint-warm: radial-gradient(120% 150% at 100% 100%, rgba(238, 229, 210, 0.07), transparent 58%);
   --glass-white: linear-gradient(rgba(255, 255, 255, 0.05), rgba(255, 255, 255, 0.05));
   --glass-grain: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+  --orb-size: 44px;
+  --orb-rise-ms: 180ms;
+  --orb-gather-ms: 240ms;
   --echo-fg: rgba(208, 204, 200, 0.82);
   --echo-dim: rgba(208, 204, 200, 0.18);
   --echo-glow: rgba(208, 204, 200, 0.45);
@@ -107,22 +111,18 @@ main[data-tone='handsFree'] {
 }
 
 main[data-tone='warning'] {
-  --glass-glow: rgba(255, 91, 100, 0.65);
   --outline-core: #ff5b64;
 }
 
 main[data-tone='active'] {
-  --glass-glow: rgba(189, 238, 255, 0.65);
   --outline-core: #bdeeff;
 }
 
 main[data-tone='handsFree'] {
-  --glass-glow: rgba(255, 209, 138, 0.65);
   --outline-core: #ffd18a;
 }
 
 main[data-tone='success'] {
-  --glass-glow: rgba(71, 240, 138, 0.65);
   --outline-core: #47f08a;
   --echo-fg: rgba(170, 218, 188, 0.95);
   --echo-dim: rgba(170, 218, 188, 0.15);
@@ -130,7 +130,6 @@ main[data-tone='success'] {
 }
 
 main[data-tone='error'] {
-  --glass-glow: rgba(255, 90, 45, 0.65);
   --outline-core: #ff5a2d;
   --echo-fg: rgba(255, 119, 119, 0.96);
   --echo-dim: rgba(255, 119, 119, 0.14);
@@ -138,7 +137,6 @@ main[data-tone='error'] {
 }
 
 main[data-tone='loading'] {
-  --glass-glow: rgba(201, 184, 255, 0.65);
   --outline-core: #c9b8ff;
   --echo-fg:   rgba(184, 168, 255, 0.95);
   --echo-dim:  rgba(184, 168, 255, 0.16);
@@ -147,7 +145,6 @@ main[data-tone='loading'] {
 
 /* The re-copy notice: a saturated violet, distinct from the lavender transcribing tone. */
 main[data-tone='copied'] {
-  --glass-glow: rgba(178, 107, 255, 0.65);
   --outline-core: #b26bff;
   --echo-fg: rgba(206, 170, 255, 0.95);
   --echo-dim: rgba(206, 170, 255, 0.15);
@@ -156,9 +153,11 @@ main[data-tone='copied'] {
 
 main[data-tone='idle'][data-morph-phase='resting'] .orb-shell {
   --glass-fade-ms: 120ms;
+  --glass-fade-delay: var(--orb-gather-ms);
   width: 33px;
   height: 33px;
   top: 23.5px;
+  transition: color 160ms ease, width var(--orb-rise-ms) ease var(--orb-gather-ms), height var(--orb-rise-ms) ease var(--orb-gather-ms), top var(--orb-rise-ms) ease var(--orb-gather-ms), opacity var(--glass-fade-ms, 160ms) ease var(--glass-fade-delay, 0ms), box-shadow 200ms ease;
 }
 
 /* Halo scaling driven by data-tone — halo grows outward from the core center. */
@@ -311,8 +310,7 @@ main.expanded .matrix-shell {
 /* Keep the material mounted so entering idle can fade the shell. */
 .orb-shell {
   align-items: center;
-  background: var(--glass-tint-cool), var(--glass-tint-warm), var(--glass-white);
-  background-color: rgba(10, 13, 19, 0.81);
+  background: var(--glass-base);
   border: 0;
   border-radius: 999px;
   box-shadow: none;
@@ -321,7 +319,7 @@ main.expanded .matrix-shell {
   justify-content: center;
   place-items: stretch;
   opacity: 0;
-  transition: color 160ms ease, background-color 320ms ease-out, width 320ms ease-out, height 320ms ease-out, top 320ms ease-out, border-radius 320ms ease-out, opacity var(--glass-fade-ms, 160ms) ease var(--glass-fade-delay, 0ms), box-shadow 200ms ease;
+  transition: color 160ms ease, width 320ms ease-out, height 320ms ease-out, top 320ms ease-out, border-radius 320ms ease-out, opacity var(--glass-fade-ms, 160ms) ease var(--glass-fade-delay, 0ms), box-shadow 200ms ease;
   position: absolute;
   left: 50%;
   top: 29.5px;
@@ -334,9 +332,9 @@ main.expanded .matrix-shell {
 
 /* The sphere hugs the particles without adding a rim. */
 main[data-tone]:not([data-tone='idle'])[data-morph-phase='resting'] .orb-shell {
-  top: 10px;
-  width: 60px;
-  height: 60px;
+  top: calc((80px - var(--orb-size)) / 2);
+  width: var(--orb-size);
+  height: var(--orb-size);
 }
 
 main[data-tone]:not([data-tone='idle']) .orb-shell,
@@ -347,11 +345,6 @@ main[data-morph-phase]:not([data-morph-phase='resting']) .orb-shell {
 /* The compact 80px window clips the shadow, so show it only with the preview. */
 main.has-preview[data-tone]:not([data-tone='idle']) .orb-shell {
   box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28);
-}
-
-main[data-tone]:not([data-tone='idle']) .orb-halo .echo-threaded-ring {
-  filter: drop-shadow(0 0 2px rgba(255, 255, 255, 0.9)) drop-shadow(0 0 7px var(--glass-glow));
-  transition: filter 160ms ease;
 }
 
 /* Halo wrapper — positioned absolutely, centered on the grid cell, scales by data-tone.
@@ -367,15 +360,27 @@ main[data-tone]:not([data-tone='idle']) .orb-halo .echo-threaded-ring {
   z-index: 2;
 }
 
-/* Let the glow linger after the halo shrinks so a stop reads as settling. */
+/* Keep the orb canvas a fixed 68 px box centred in .orb-halo so 25<->68 px transitions never resize it. */
 .overlay .orb-halo .echo-threaded-ring {
-  filter: none;
-  transition: filter 1200ms ease 240ms;
   display: block;
-  height: 100%;
-  overflow: visible;
-  transform: none;
-  width: 100%;
+  height: 68px;
+  left: 50%;
+  position: absolute;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: 68px;
+}
+
+/* Keep the shell canvas a fixed 340x56 px box centred in .orb-halo so morphs never resize it. */
+.overlay .orb-halo .shell-light {
+  display: block;
+  height: 56px;
+  left: 50%;
+  pointer-events: none;
+  position: absolute;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: 340px;
 }
 
 /* Both destinations use one element, so interrupted transitions keep their computed geometry. */
@@ -387,55 +392,26 @@ main[data-morph-phase='landed'] .orb-shell {
   border-radius: 24px;
 }
 
-main[data-morph-phase='landed'] .orb-shell {
-  background-color: rgba(10, 13, 19, 0.91);
-}
-
 main[data-morph-phase='resting'] .orb-shell {
-  transition: color 160ms ease, background-color 320ms ease-out, width 180ms ease, height 180ms ease, top 180ms ease, opacity var(--glass-fade-ms, 160ms) ease var(--glass-fade-delay, 0ms), box-shadow 200ms ease;
+  transition: color 160ms ease, width var(--orb-rise-ms) ease, height var(--orb-rise-ms) ease, top var(--orb-rise-ms) ease, opacity var(--glass-fade-ms, 160ms) ease var(--glass-fade-delay, 0ms), box-shadow 200ms ease;
 }
 
 /* Return to a sphere before restoring the tone's compact appearance. */
 main[data-morph-phase='returning'] .orb-shell {
-  top: 10px;
-  width: 60px;
-  height: 60px;
-  transition: color 160ms ease, background-color 320ms ease-out, width 320ms ease-out, height 320ms ease-in-out, top 320ms ease-in-out, border-radius 320ms ease-out, opacity var(--glass-fade-ms, 160ms) ease var(--glass-fade-delay, 0ms), box-shadow 200ms ease;
-}
-
-/* Fade during the last 120ms of return, before resting shrinks the bare idle halo. */
-main[data-tone='idle'][data-morph-phase='returning'] .orb-shell {
-  --glass-fade-ms: 120ms;
-  --glass-fade-delay: 200ms;
-  opacity: 0;
+  top: calc((80px - var(--orb-size)) / 2);
+  width: var(--orb-size);
+  height: var(--orb-size);
+  transition: color 160ms ease, width 320ms ease-out, height 320ms ease-in-out, top 320ms ease-in-out, border-radius 320ms ease-out, opacity var(--glass-fade-ms, 160ms) ease var(--glass-fade-delay, 0ms), box-shadow 200ms ease;
 }
 
 main[data-morph-phase='resting'],
 main[data-morph-phase='returning'] {
-  --halo-opacity: 1;
   --outline-opacity: 0;
 }
 
 main[data-morph-phase='outward'],
 main[data-morph-phase='landed'] {
-  --halo-opacity: 0;
   --outline-opacity: 1;
-}
-
-main[data-morph-phase='outward'] .orb-halo,
-main[data-morph-phase='landed'] .orb-halo {
-  opacity: var(--halo-opacity);
-  transition: opacity 240ms linear, width 180ms ease, height 180ms ease;
-}
-
-main[data-morph-phase='returning'] .orb-halo {
-  opacity: var(--halo-opacity);
-  transition: opacity 160ms linear 160ms, width 180ms ease, height 180ms ease;
-}
-
-main[data-morph-phase='resting'] .orb-halo {
-  opacity: var(--halo-opacity);
-  transition: width 180ms ease, height 180ms ease;
 }
 
 .outline-particles {
@@ -473,15 +449,8 @@ main[data-morph-phase='returning'] .outline-particles {
   opacity: 0.55;
 }
 
-.outline-light {
-  fill: none;
-  stroke: color-mix(in srgb, var(--outline-core, #bdeeff), #fff 70%);
-  stroke-width: 2px;
-}
-
 /* Only warning light layers animate opacity; their parents retain morph opacity. */
 .warning-light,
-.outline-layers,
 .outline-drawing {
   display: block;
   width: 100%;
@@ -489,7 +458,6 @@ main[data-morph-phase='returning'] .outline-particles {
   overflow: visible;
 }
 
-.outline-layers,
 .outline-drawing,
 .warning-base {
   position: absolute;
@@ -497,13 +465,15 @@ main[data-morph-phase='returning'] .outline-particles {
 }
 
 .orb-halo .warning-base {
+  color: #4d1b1e;
   display: block;
-  height: 100%;
-  width: 100%;
-}
-
-.warning-base circle {
-  fill: #4d1b1e;
+  height: 68px;
+  inset: auto;
+  left: 50%;
+  position: absolute;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: 68px;
 }
 
 .outline-warning-base .outline-line {
@@ -515,18 +485,15 @@ main[data-tone='warning'] .warning-light {
   will-change: opacity;
 }
 
-main[data-tone='warning'] .outline-light {
-  stroke: color-mix(in srgb, var(--outline-core), #fff 20%);
-}
-
 @keyframes recording-limit-pulse {
   0%, 100% { opacity: 1; }
   50% { opacity: 0; }
 }
 
 main[data-visual-paused='true'],
-main[data-visual-paused='true'] :is(.overlay, .orb-shell, .orb-halo, .echo-threaded-ring, .outline-particles, .warning-light, .preview-pill, .preview-word),
-main[data-visual-paused='true'] .preview-word::after {
+main[data-visual-paused='true'] :is(.overlay, .orb-shell, .orb-halo, .echo-threaded-ring, .outline-particles, .warning-light, .preview-pill, .preview-reveal, .preview-trail),
+main[data-visual-paused='true'] .preview-reveal::after,
+main[data-visual-paused='true'] .preview-trail::after {
   animation-play-state: paused !important;
   transition: none !important;
 }
@@ -595,13 +562,7 @@ main.expanded .recording-limit {
 
 .preview-content {
   position: relative;
-  transform: translateY(var(--preview-offset, 0px));
-}
-
-@property --preview-trail-edge {
-  syntax: '<length-percentage>';
-  inherits: false;
-  initial-value: 12px;
+  transform: translateY(0px);
 }
 
 .preview-word {
@@ -610,38 +571,88 @@ main.expanded .recording-limit {
   max-width: 100%;
   vertical-align: top;
   visibility: hidden;
-  animation: preview-word-reveal 0ms linear forwards;
 }
 
-.preview-word-settled {
+/* Wipe each word with opposing transforms on fixed geometry so clip-path never resolves per frame. */
+.preview-reveal {
+  position: absolute;
+  inset: -12px;
+  padding-left: 12px;
+  overflow: hidden;
   visibility: visible;
-  clip-path: none;
+  pointer-events: none;
+  transform-box: content-box;
+  animation:
+    preview-reveal-gate max(0ms, var(--reveal-delay)) linear,
+    preview-reveal-wipe var(--reveal-duration) linear var(--reveal-delay);
 }
 
-/* Repeat each word's light without adding layout or per-character elements. */
-.preview-word::after {
+.preview-reveal::after {
   content: attr(data-text);
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  right: 12px;
+  padding: 12px 0 12px 12px;
+  font: inherit;
+  pointer-events: none;
+  transform-box: border-box;
+  animation: preview-reveal-glyphs var(--reveal-duration) linear var(--reveal-delay);
+}
+
+.preview-word-suspended .preview-reveal,
+.preview-word-suspended .preview-reveal::after {
+  animation: none !important;
+  visibility: hidden;
+}
+
+.preview-word-settled .preview-reveal,
+.preview-word-settled .preview-reveal::after {
+  animation: none;
+}
+
+.preview-word-settled .preview-reveal {
+  overflow: visible;
+}
+
+/* Move a static mask across each word with opposing transforms so styles stay fixed per frame. */
+.preview-trail {
   position: absolute;
   inset: -12px;
   padding: 12px;
-  font: inherit;
-  color: transparent;
   opacity: 0;
+  visibility: visible;
   pointer-events: none;
-  text-shadow: 0 0 3px rgba(255, 255, 255, 0.9), 0 0 8px rgba(189, 238, 255, 0.65);
+  transform-box: content-box;
   /* Opacity gates the soft trailing window until the reveal starts. */
-  mask-image: linear-gradient(90deg, transparent calc(var(--preview-trail-edge) - 56px), #fff calc(var(--preview-trail-edge) - 8px), #fff var(--preview-trail-edge), transparent var(--preview-trail-edge));
-  -webkit-mask-image: linear-gradient(90deg, transparent calc(var(--preview-trail-edge) - 56px), #fff calc(var(--preview-trail-edge) - 8px), #fff var(--preview-trail-edge), transparent var(--preview-trail-edge));
+  -webkit-mask-image: linear-gradient(to left, transparent 12px, #fff 12px, #fff 20px, transparent 68px);
+  mask-image: linear-gradient(to left, transparent 12px, #fff 12px, #fff 20px, transparent 68px);
   animation:
-    preview-word-trail var(--reveal-duration) linear var(--reveal-delay) forwards,
-    preview-word-trail-fade 400ms ease calc(var(--reveal-delay) + var(--reveal-duration)) forwards;
+    preview-word-trail var(--reveal-duration) linear var(--reveal-delay),
+    preview-word-trail-fade 400ms ease calc(var(--reveal-delay) + var(--reveal-duration));
 }
 
-.preview-word-suspended::after {
+.preview-trail::after {
+  content: attr(data-text);
+  position: absolute;
+  inset: 0;
+  padding: 12px;
+  font: inherit;
+  color: transparent;
+  pointer-events: none;
+  text-shadow: 0 0 3px rgba(255, 255, 255, 0.9), 0 0 8px rgba(189, 238, 255, 0.65);
+  transform-box: content-box;
+  animation: preview-word-trail-glyphs var(--reveal-duration) linear var(--reveal-delay);
+}
+
+.preview-word-suspended .preview-trail,
+.preview-word-suspended .preview-trail::after {
   animation: none !important;
 }
 
-.preview-word-settled::after {
+.preview-word-settled .preview-trail,
+.preview-word-settled .preview-trail::after {
   display: none;
 }
 
@@ -661,14 +672,29 @@ main.expanded .recording-limit {
   opacity: 0;
 }
 
-@keyframes preview-word-reveal {
-  from { visibility: visible; clip-path: inset(-12px 100% -12px -12px); }
-  to { visibility: visible; clip-path: inset(-12px); }
+@keyframes preview-reveal-gate {
+  from { opacity: 0; }
+  to { opacity: 0; }
+}
+
+@keyframes preview-reveal-wipe {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(0%); }
+}
+
+@keyframes preview-reveal-glyphs {
+  from { transform: translateX(100%); }
+  to { transform: translateX(0%); }
 }
 
 @keyframes preview-word-trail {
-  from { --preview-trail-edge: 12px; opacity: 1; }
-  to { --preview-trail-edge: calc(100% - 12px); opacity: 1; }
+  from { transform: translateX(-100%); opacity: 1; }
+  to { transform: translateX(0%); opacity: 1; }
+}
+
+@keyframes preview-word-trail-glyphs {
+  from { transform: translateX(100%); }
+  to { transform: translateX(0%); }
 }
 
 @keyframes preview-word-trail-fade {
@@ -677,27 +703,25 @@ main.expanded .recording-limit {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .outline-light,
-  .outline-head {
-    display: none;
-  }
-
-  .preview-word {
-    visibility: visible;
-    clip-path: none;
+  .preview-reveal,
+  .preview-reveal::after {
     animation: none !important;
   }
 
+  .preview-reveal {
+    overflow: visible;
+  }
+
   .preview-caret,
-  .preview-word::after {
+  .preview-trail,
+  .preview-trail::after {
     display: none;
   }
 }
 
 @media (prefers-reduced-transparency: reduce) {
-  .orb-shell,
-  main[data-morph-phase='landed'] .orb-shell {
-    background: rgba(16, 18, 24, 0.92);
+  .orb-shell {
+    background: rgba(0, 0, 0, 0.98);
   }
 
   .expanded .overlay,
@@ -711,9 +735,8 @@ main.expanded .recording-limit {
 }
 
 @media (prefers-contrast: more) {
-  .orb-shell,
-  main[data-morph-phase='landed'] .orb-shell {
-    background: rgba(12, 14, 18, 0.9);
+  .orb-shell {
+    background: rgba(0, 0, 0, 0.98);
     border: 1px solid rgba(255, 255, 255, 0.46);
   }
 

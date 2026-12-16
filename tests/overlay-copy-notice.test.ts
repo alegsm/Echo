@@ -108,12 +108,11 @@ test('each re-copy while the notice shows changes the announcement but not the n
 // Keep: parity pin between the tone table and the stylesheet that colours the running light.
 test('the copied tone uses one violet in the halo table and the outline stylesheet', async () => {
   expect(TONE_COLOR.copied).toBe('#b26bff');
-  expect(TONE_SPEED.copied).toBe(1);
+  expect(TONE_SPEED.copied).toBe(3);
   expect(resolveTonePose('copied')).toEqual({ pose: 'halo', haloMode: 'live' });
   const css = await Bun.file(new URL('../src/lib/ui/overlay/overlay-shell.css', import.meta.url)).text();
   const block = css.match(/main\[data-tone='copied'\] \{([^}]*)\}/)?.[1] ?? '';
   expect(block).toContain(`--outline-core: ${TONE_COLOR.copied};`);
-  expect(block).toContain('--glass-glow: rgba(178, 107, 255, 0.65);');
   expect(css).toMatch(/main\[data-tone='copied'\]\s+\.orb-halo \{ width: 68px; height: 68px; \}/);
 });
 
@@ -183,7 +182,7 @@ test('the overlay shows the copy notice in the preview pill, or as "Copied" whil
       expect(h.target.querySelector('[data-preview-pill] [data-transcription-notice]')).toBe(pillNotice);
       expect(pill()).toBe('Copied latest message');
       expect(requests.filter(({ command }) => command === 'position_overlay').at(-1)?.args)
-        .toMatchObject({ width: 380, height: 144 });
+        .toMatchObject({ width: 380, height: 80 });
       h.target.querySelector<HTMLButtonElement>('.matrix-shell')!.click();
       await settle();
       expect(h.target.querySelector('main')?.classList.contains('expanded')).toBe(true);

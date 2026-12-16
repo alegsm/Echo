@@ -1,8 +1,9 @@
 import { expect, test } from 'bun:test';
+import { readFileSync } from 'node:fs';
 import { compileRenderer } from './helpers/render-svelte';
 import type { EchoRuntimeEvent, EchoSnapshot } from '../src/lib/core/types';
 import { emptyShell } from '../src/lib/ui/overlay/overlay-shell-phase';
-import { createOverlayController, initialOverlayState, overlayPresentation } from '../src/lib/ui/overlay/overlay-controller';
+import { createOverlayController, initialOverlayState, overlayAtRest, overlayPresentation } from '../src/lib/ui/overlay/overlay-controller';
 
 // Render the intact overlay surface. Native window placement and browser events
 // remain host-harness proof; this checks the content for each runtime state.
@@ -95,4 +96,67 @@ test('overlay runtime events clear capture feedback and present terminal errors'
   controller.handleRuntimeEvent(stateEvent('recording'));
   expect([state.actionError, state.copyStatus, state.terminalStateVisible, clears]).toEqual([null, null, false, 1]);
   controller.dispose();
+});
+
+test.each([
+  ['initial idle state', true, () => {}],
+  ['settled done snapshot after terminal feedback hides', true, (s) => { s.snapshot = { ...s.snapshot, state: 'done' }; }],
+  ['settled error snapshot after terminal feedback hides', true, (s) => { s.snapshot = { ...s.snapshot, state: 'error', lastError: 'provider_failed' }; }],
+  ['requesting_microphone snapshot', false, (s) => { s.snapshot = { ...s.snapshot, state: 'requesting_microphone' }; }],
+  ['recording snapshot', false, (s) => { s.snapshot = { ...s.snapshot, state: 'recording' }; }],
+  ['stopping snapshot', false, (s) => { s.snapshot = { ...s.snapshot, state: 'stopping' }; }],
+  ['transcribing snapshot', false, (s) => { s.snapshot = { ...s.snapshot, state: 'transcribing' }; }],
+  ['inserting snapshot', false, (s) => { s.snapshot = { ...s.snapshot, state: 'inserting' }; }],
+  ['visible success terminal state', false, (s) => { s.snapshot = { ...s.snapshot, state: 'done' }; s.terminalStateVisible = true; }],
+  ['visible error terminal state', false, (s) => { s.actionError = 'Provider timed out'; s.terminalStateVisible = true; }],
+  ['copy notice active', false, (s) => { s.copyNotice = 'Copied latest message'; }],
+  ['transcription notice active', false, (s) => { s.transcriptionNotice = 'Retrying a transcription piece…'; }],
+  ['final-minute recording warning active', false, (s) => { s.recordingProgress = { type: 'recording_progress', intentId: 'i1', sessionId: 's1', elapsedMs: 550_000, limitMs: 600_000 }; }],
+  ['recording progress before warning threshold', false, (s) => { s.recordingProgress = { type: 'recording_progress', intentId: 'i1', sessionId: 's1', elapsedMs: 10_000, limitMs: 600_000 }; }],
+  ['preview visible', false, (s) => { s.preview = { ...s.preview, phase: 'visible', text: 'hello' }; }],
+  ['preview fading', false, (s) => { s.preview = { ...s.preview, phase: 'fading', text: 'hello' }; }],
+  ['shell morphing outward', false, (s) => { s.shell = { ...s.shell, phase: 'outward' }; }],
+  ['shell landed', false, (s) => { s.shell = { ...s.shell, phase: 'landed' }; }],
+  ['shell morphing back', false, (s) => { s.shell = { ...s.shell, phase: 'returning' }; }],
+  ['hands-free latched', false, (s) => { s.handsFree = true; }],
+] as [string, boolean, (state: ReturnType<typeof initialOverlayState>) => void][])('overlayAtRest: %s', (_label, expected, mutate) => {
+  const state = initialOverlayState();
+  mutate(state);
+  expect(overlayAtRest(state)).toBe(expected);
+});
+
+// Keep: happy-dom paints nothing; pin the black glass surface for orb/pill, media overrides and preserved popup/capsule glass.
+test('overlay stylesheet sets black glass on orb and pill while preserving expanded popup and countdown capsule glass', () => {
+  const css = readFileSync(new URL('../src/lib/ui/overlay/overlay-shell.css', import.meta.url), 'utf8')
+    .replace(/\/\*[\s\S]*?\*\//g, '');
+
+  const mainRule = css.match(/(?:^|\})\s*main\s*\{([^}]*)\}/)?.[1] ?? '';
+  expect(mainRule).toMatch(/--glass-base\s*:\s*rgba\(\s*0\s*,\s*0\s*,\s*0\s*,\s*0\.96\s*\)\s*;/);
+  expect(mainRule).toContain('--glass-tint-cool:');
+  expect(mainRule).toContain('--glass-tint-warm:');
+  expect(mainRule).toContain('--glass-white:');
+
+  const orbShellRule = css.match(/(?:^|\})\s*\.orb-shell\s*\{([^}]*)\}/)?.[1] ?? '';
+  expect(orbShellRule).toMatch(/background\s*:\s*var\(--glass-base\)\s*;/);
+  expect(orbShellRule).not.toContain('--glass-white');
+  expect(orbShellRule).not.toContain('--glass-tint-cool');
+  expect(orbShellRule).not.toContain('--glass-tint-warm');
+  expect(orbShellRule).not.toMatch(/\bbackground-color\b/);
+  expect(css).not.toMatch(/(?:^|\})\s*main\[data-morph-phase='landed'\]\s+\.orb-shell\s*\{/);
+
+  const expandedRule = css.match(/\.expanded\s+\.overlay\s*,\s*main\[data-mode='orb'\]\.expanded\s+\.overlay\s*\{([^}]*)\}/)?.[1] ?? '';
+  expect(expandedRule).toContain('var(--glass-tint-cool), var(--glass-tint-warm), var(--glass-white), rgba(10, 13, 19, 0.95)');
+
+  const limitRule = css.match(/(?:^|\})\s*\.recording-limit\s*\{([^}]*)\}/)?.[1] ?? '';
+  expect(limitRule).toContain('var(--glass-tint-cool), var(--glass-tint-warm), var(--glass-white), rgba(10, 13, 19, 0.91)');
+
+  const reducedTransparency = css.match(/@media\s*\(prefers-reduced-transparency:\s*reduce\)\s*\{((?:[^{}]|\{[^}]*\})*)\}/)?.[1] ?? '';
+  expect(reducedTransparency).toMatch(/(?:^|\})\s*\.orb-shell\s*\{[^}]*background\s*:\s*rgba\(\s*0\s*,\s*0\s*,\s*0\s*,\s*0\.98\s*\)/);
+  expect(reducedTransparency).not.toContain("main[data-morph-phase='landed'] .orb-shell");
+  expect(reducedTransparency).toMatch(/\.expanded\s+\.overlay[\s\S]*?background\s*:\s*rgba\(\s*16\s*,\s*18\s*,\s*24\s*,\s*0\.94\s*\)/);
+
+  const highContrast = css.match(/@media\s*\(prefers-contrast:\s*more\)\s*\{((?:[^{}]|\{[^}]*\})*)\}/)?.[1] ?? '';
+  expect(highContrast).toMatch(/(?:^|\})\s*\.orb-shell\s*\{[^}]*background\s*:\s*rgba\(\s*0\s*,\s*0\s*,\s*0\s*,\s*0\.98\s*\)/);
+  expect(highContrast).not.toContain("main[data-morph-phase='landed'] .orb-shell");
+  expect(highContrast).toMatch(/\.expanded\s+\.overlay[\s\S]*?background\s*:\s*rgba\(\s*12\s*,\s*14\s*,\s*18\s*,\s*0\.95\s*\)/);
 });

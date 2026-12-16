@@ -7,6 +7,7 @@ import { OverlayWindowShapes } from './overlay-window-shape';
 
 type OverlayWindowOptions = { onError(message: string): void };
 type DragStart = { dragging: boolean; x: number; y: number };
+const RESUMED_STORAGE_KEY = 'echo-overlay-resumed';
 
 /** Owns Tauri overlay sizing and pointer-drag transitions. */
 export function createOverlayWindowController(options: OverlayWindowOptions) {
@@ -16,6 +17,7 @@ export function createOverlayWindowController(options: OverlayWindowOptions) {
 class OverlayWindowController {
   expanded = $state(false);
   previewReady = $state(false);
+  warningReady = $state(false);
   private dragStart: DragStart | undefined;
   private suppressNextClick = false;
   private window: TauriWindow | undefined;
@@ -27,13 +29,27 @@ class OverlayWindowController {
       onChanged: (state) => {
         this.expanded = state.expanded;
         this.previewReady = state.previewReady;
+        this.warningReady = state.warningReady;
       }
     });
+  }
+
+  get atRest() {
+    return this.shapes.atRest;
+  }
+
+  markResumed() {
+    try {
+      window.sessionStorage.setItem(RESUMED_STORAGE_KEY, '1');
+    } catch {
+      // Best-effort cell preservation hint: never block a recycle reload.
+    }
   }
 
   async initialize() {
     if (typeof window === 'undefined' || !(window as any).__TAURI_INTERNALS__) return;
     if (getCurrentWebviewWindow().label !== 'overlay') return;
+    const resumed = this.consumeResumed();
     this.window = getCurrentWindow();
     void this.window.setBackgroundColor([0, 0, 0, 0]).catch(() => undefined);
     void getCurrentWebview().setAutoResize(false).catch(() => undefined);
@@ -42,11 +58,25 @@ class OverlayWindowController {
       setSize: ({ width, height }) => nativeWindow.setSize(new LogicalSize(width, height)),
       position: (placement) => invoke('position_overlay', placement),
       show: () => nativeWindow.show()
-    });
+    }, resumed);
+  }
+
+  private consumeResumed(): boolean {
+    try {
+      const resumed = window.sessionStorage.getItem(RESUMED_STORAGE_KEY) !== null;
+      if (resumed) window.sessionStorage.removeItem(RESUMED_STORAGE_KEY);
+      return resumed;
+    } catch {
+      return false;
+    }
   }
 
   setPreview(retained: boolean) {
     return this.shapes.setPreview(retained);
+  }
+
+  setWarning(warning: boolean) {
+    return this.shapes.setWarning(warning);
   }
 
   async toggle(event: MouseEvent) {

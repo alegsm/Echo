@@ -6,7 +6,8 @@
   import { TONE_SPEED, TONE_COLOR, resolveTonePose } from './state-tone';
   import { createOverlayWindowController } from './overlay-window.svelte';
   import { reduceShell, retainsPreviewWindow } from './overlay-shell-phase';
-  import { createOverlayController, initialOverlayState, overlayPresentation, errorLabels } from './overlay-controller';
+  import { createOverlayController, initialOverlayState, overlayAtRest, overlayPresentation, errorLabels } from './overlay-controller';
+  import { cancelStyleCacheFlush, flushStyleCache } from './style-cache-flush';
   import { providerOptions } from '#lib/core/settings.ts';
   import { createEchoRuntime } from '#lib/runtime/runtime.ts';
   import type { EchoRuntime } from '#lib/core/types.ts';
@@ -29,6 +30,7 @@
   }
 
   const TERMINAL_STATE_MS = 4000;
+  const STYLE_CACHE_FLUSH_DELAY_MS = 500;
 
   let runtime: EchoRuntime | undefined = $state();
   const viewState = $state(initialOverlayState());
@@ -60,7 +62,6 @@
   const orbRingColors = $derived(Array<string>(6).fill(orbRingColor));
 
   const haloProps = $derived(resolveTonePose(statusTone));
-  const particleCount = 60;
 
   const ariaStatusText = $derived.by(() => {
     if (viewState.snapshot.state === 'recording') return 'Recording';
@@ -73,11 +74,34 @@
   let motionFrame: number | undefined;
   let motionGeneration = 0;
   let mounted = false;
+  let flushAfterDictation = false;
+  let unsubscribeRuntime: (() => void) | undefined;
+  const styleCacheAtRest = $derived(overlayAtRest(viewState) && !expanded);
 
   const controller = createOverlayController(viewState, {
     reducedMotion: () => reducedMotion, refreshPreviewWindow, clearTerminalStateTimer, showTerminalStateTemporarily
   });
   const { handleRuntimeEvent } = controller;
+
+  async function recycleOverlay() {
+    if (!mounted || !overlayAtRest(viewState) || !overlayWindow.atRest) return;
+    unsubscribeRuntime?.();
+    unsubscribeRuntime = undefined;
+    flushAfterDictation = false;
+    if (typeof document !== 'undefined') cancelStyleCacheFlush(document);
+    overlayWindow.markResumed();
+    clearTerminalStateTimer();
+    controller.dispose();
+    const currentRuntime = runtime;
+    runtime = undefined;
+    try {
+      await currentRuntime?.dispose();
+    } catch {
+      // Reload even if teardown rejects so the overlay does not stay detached from its runtime.
+    }
+    if (!mounted) return;
+    window.location.reload();
+  }
 
   onMount(() => {
     mounted = true;
@@ -88,7 +112,13 @@
     preference.addEventListener('change', syncMotion);
     document.addEventListener('visibilitychange', syncVisibility);
     runtime = createRuntime({ hotkeyOwner: true });
-    const unsubscribe = runtime.subscribe(handleRuntimeEvent);
+    unsubscribeRuntime = runtime.subscribe((event) => {
+      if (event.type === 'recycle_requested') {
+        void recycleOverlay();
+        return;
+      }
+      handleRuntimeEvent(event);
+    });
 
     void overlayWindow.initialize().then(() => { if (mounted) syncShell(); });
 
@@ -107,11 +137,32 @@
       document.removeEventListener('visibilitychange', syncVisibility);
       motionGeneration++;
       if (motionFrame !== undefined) cancelAnimationFrame(motionFrame);
-      unsubscribe();
+      unsubscribeRuntime?.();
+      unsubscribeRuntime = undefined;
       void runtime?.dispose();
+      runtime = undefined;
       clearTerminalStateTimer();
       controller.dispose();
+      cancelStyleCacheFlush(document);
     };
+  });
+
+  $effect(() => {
+    const dictationActive = isBusy || isLoading || viewState.preview.phase !== 'hidden';
+    if (dictationActive) flushAfterDictation = true;
+    if (!styleCacheAtRest || !flushAfterDictation) return;
+    const timer = setTimeout(() => {
+      if (!mounted || !flushAfterDictation || !styleCacheAtRest) return;
+      flushAfterDictation = false;
+      // After a dictation, WebKit keeps computed-style copies for the removed preview words in its
+      // matched-declarations cache, and changing the document's font set makes WebKit drop that
+      // cache; measured on macOS 27 (WKWebView) in one process, the cache went from 13,070 entries
+      // to 51. This is observed behaviour, not a documented contract, so if WebKit changes it the
+      // call simply stops freeing memory; it is untested on WebView2 and WebKitGTK, where it is an
+      // ordinary font-set change.
+      if (typeof document !== 'undefined') flushStyleCache(document);
+    }, STYLE_CACHE_FLUSH_DELAY_MS);
+    return () => clearTimeout(timer);
   });
 
   $effect(() => {
@@ -159,7 +210,10 @@
 
   function refreshPreviewWindow() {
     syncShell();
-    void overlayWindow.setPreview(retainedPreview).then(syncShell);
+    void Promise.all([
+      overlayWindow.setPreview(retainedPreview),
+      overlayWindow.setWarning(Boolean(presentation.warningText))
+    ]).then(syncShell);
   }
 
   function finishShell(generation: number) {
@@ -233,13 +287,11 @@
     currentModelText,
     errorLabel: viewState.snapshot.lastError ? errorLabels[viewState.snapshot.lastError] : 'Something went wrong',
     expanded,
-    haloMode: haloProps.haloMode,
     haloPose: haloProps.pose,
     hasVisibleError,
     hasVisibleSuccess,
     isBusy,
     isLoading,
-    particleCount,
     previewText: overlayWindow.previewReady ? viewState.preview.text : '',
     previewWords: viewState.preview.words,
     shell: viewState.shell,
@@ -248,7 +300,7 @@
     ringColors: orbRingColors,
     snapshot: viewState.snapshot,
     statusTone,
-    warningText: expanded || overlayWindow.previewReady ? presentation.warningText : '',
+    warningText: expanded || overlayWindow.warningReady ? presentation.warningText : '',
     transcriptionNotice: expanded || overlayWindow.previewReady ? viewState.transcriptionNotice : '',
     copyNotice: expanded || overlayWindow.previewReady ? viewState.copyNotice : '',
     copyAnnouncement: expanded || overlayWindow.previewReady ? viewState.copyAnnouncement : '',

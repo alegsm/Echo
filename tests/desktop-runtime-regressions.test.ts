@@ -420,3 +420,30 @@ test.each(['missing-fallback', 'unregister'])('shortcut %s failure has distinct 
     committedSettings = previousSettings;
   }
 });
+
+// Keep: only the overlay (hotkeyOwner) listens for host recycle requests and unlistens on dispose.
+test('overlay runtime listens for echo-overlay-recycle, dashboard does not, and dispose unlistens', async () => {
+  const dashboard = createRuntime({ hotkeyOwner: false });
+  const overlay = createRuntime({ hotkeyOwner: true });
+  const dashboardEvents = [];
+  const overlayEvents = [];
+  dashboard.subscribe((event) => { if (event.type === 'recycle_requested') dashboardEvents.push(event); });
+  overlay.subscribe((event) => { if (event.type === 'recycle_requested') overlayEvents.push(event); });
+  try {
+    await dashboard.getSnapshot();
+    await overlay.getSnapshot();
+    expect(listenerSets.get('echo-overlay-recycle')?.size).toBe(1);
+
+    eventListeners.get('echo-overlay-recycle')?.({ payload: undefined });
+    expect(overlayEvents).toEqual([{ type: 'recycle_requested' }]);
+    expect(dashboardEvents).toEqual([]);
+
+    await overlay.dispose();
+    expect(listenerSets.has('echo-overlay-recycle')).toBe(false);
+    eventListeners.get('echo-overlay-recycle')?.({ payload: undefined });
+    expect(overlayEvents).toHaveLength(1);
+  } finally {
+    await overlay.dispose().catch(() => {});
+    await dashboard.dispose().catch(() => {});
+  }
+});
