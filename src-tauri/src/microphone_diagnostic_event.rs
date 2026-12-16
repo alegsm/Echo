@@ -159,7 +159,7 @@ impl PermissionDiagnostics {
                 ..Default::default()
             },
         );
-        if status == "not_determined" {
+        if status == crate::platform::MICROPHONE_PERMISSION_NOT_DETERMINED {
             self.emit(
                 "native_permission_request_started",
                 log::Level::Info,
@@ -169,7 +169,7 @@ impl PermissionDiagnostics {
     }
 
     pub fn request_succeeded(&self, initial_status: &str, status: &str) {
-        if initial_status != "not_determined" {
+        if initial_status != crate::platform::MICROPHONE_PERMISSION_NOT_DETERMINED {
             return;
         }
         self.emit(
@@ -305,7 +305,9 @@ fn permission_status_name(status: &str) -> &'static str {
         "authorized" => "authorized",
         "denied" => "denied",
         "restricted" => "restricted",
-        "not_determined" => "not_determined",
+        crate::platform::MICROPHONE_PERMISSION_NOT_DETERMINED => {
+            crate::platform::MICROPHONE_PERMISSION_NOT_DETERMINED
+        }
         "unsupported" => "unsupported",
         _ => "unknown",
     }

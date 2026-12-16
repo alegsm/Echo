@@ -35,6 +35,9 @@ pub use windows::window_icon::WindowIcons;
 #[cfg(target_os = "windows")]
 pub use windows::window_topmost::raise_to_topmost;
 
+/// Status label for an undecided OS microphone prompt; only this state needs a request call.
+pub(crate) const MICROPHONE_PERMISSION_NOT_DETERMINED: &str = "not_determined";
+
 pub fn microphone_permission_status() -> String {
     selected_platform::microphone_permission_status()
 }
