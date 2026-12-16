@@ -7,7 +7,9 @@ mod release;
 mod repair_lifecycle;
 mod seam;
 
-use super::{maintain_lease, CaptureDictation, CaptureDictations, TestDeadlines};
+use super::{
+    maintain_lease, transcribe_segment_with, CaptureDictation, CaptureDictations, TestDeadlines,
+};
 
 use std::future::Future;
 use std::pin::Pin;

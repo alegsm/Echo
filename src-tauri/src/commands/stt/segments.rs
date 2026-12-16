@@ -67,6 +67,44 @@ struct TestDeadline {
 struct NativeProvider {
     app: AppHandle,
     client: reqwest::Client,
+    credential: pipeline::DictationCredential,
+}
+
+async fn transcribe_segment_with<R, RFut, T, TFut>(
+    credential: &pipeline::DictationCredential,
+    can_dispatch: DispatchGate,
+    resolve: R,
+    send: T,
+) -> Result<TranscriptionResult, SttJobError>
+where
+    R: FnOnce() -> RFut,
+    RFut: Future<Output = Result<String, SttJobError>>,
+    T: FnOnce(Arc<pipeline::CachedApiKey>) -> TFut,
+    TFut: Future<Output = Result<TranscriptionResult, providers::ProviderError>>,
+{
+    let key = credential.resolve_with(resolve).await?;
+    if !can_dispatch() {
+        return Err(job_canceled());
+    }
+    let result = send(Arc::clone(&key)).await;
+    if matches!(
+        &result,
+        Err(error) if error.code == providers::ProviderErrorCode::CredentialRejected
+    ) {
+        credential.clear(&key).await;
+    }
+    result.map_err(|error| {
+        if error.code == providers::ProviderErrorCode::Silence {
+            SttJobError::new(
+                SttJobErrorCode::ProviderSilence,
+                SttJobStage::Provider,
+                true,
+                "The segment contained no speech.",
+            )
+        } else {
+            provider_error(error)
+        }
+    })
 }
 
 impl SegmentProvider for NativeProvider {
@@ -77,29 +115,23 @@ impl SegmentProvider for NativeProvider {
         can_dispatch: DispatchGate,
     ) -> Pin<Box<dyn Future<Output = Result<TranscriptionResult, SttJobError>> + Send + '_>> {
         Box::pin(async move {
-            let key = resolve_credential(&self.app, settings.clone()).await?;
-            if !can_dispatch() {
-                return Err(job_canceled());
-            }
-            providers::transcribe_segment(
-                &self.client,
-                settings.provider_id,
-                &pipeline::build_wav_request(audio, &settings),
-                &key,
+            let resolve_settings = settings.clone();
+            transcribe_segment_with(
+                &self.credential,
+                can_dispatch,
+                move || resolve_credential(&self.app, resolve_settings),
+                move |key| async move {
+                    let request = pipeline::build_wav_request(audio, &settings);
+                    providers::transcribe_segment(
+                        &self.client,
+                        settings.provider_id,
+                        &request,
+                        key.as_str(),
+                    )
+                    .await
+                },
             )
             .await
-            .map_err(|error| {
-                if error.code == providers::ProviderErrorCode::Silence {
-                    SttJobError::new(
-                        SttJobErrorCode::ProviderSilence,
-                        SttJobStage::Provider,
-                        true,
-                        "The segment contained no speech.",
-                    )
-                } else {
-                    provider_error(error)
-                }
-            })
         })
     }
     fn transcribe_pair(
@@ -113,6 +145,7 @@ impl SegmentProvider for NativeProvider {
             pipeline::transcribe_strict_wav(
                 &self.app,
                 &self.client,
+                &self.credential,
                 settings,
                 request,
                 can_dispatch,
@@ -132,6 +165,7 @@ impl SegmentProvider for NativeProvider {
             pipeline::transcribe_strict_wav(
                 &self.app,
                 &self.client,
+                &self.credential,
                 settings,
                 request,
                 can_dispatch,
@@ -177,6 +211,7 @@ impl CaptureDictations {
             Arc::new(NativeProvider {
                 app: app.clone(),
                 client: app.state::<reqwest::Client>().inner().clone(),
+                credential: pipeline::DictationCredential::default(),
             }),
             start_job,
         )
