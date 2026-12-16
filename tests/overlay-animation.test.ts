@@ -19,6 +19,7 @@ import {
   fillRestLight,
   pair
 } from '../src/lib/ui/overlay/border-light';
+import { MORPH_OUTWARD_MS, MORPH_RETURN_MS } from '../src/lib/ui/overlay/overlay-shell-phase';
 import { createShellSizeModel } from '../src/lib/ui/overlay/shell-motion';
 import { clientHarness } from './helpers/mount-svelte';
 import { sourcePath } from './helpers/render-svelte';
@@ -289,17 +290,18 @@ test('one light loop tracks outward->landed->returning->resting, clears orb, rel
       // Outward morph: still one frame loop, orb cleared once, shell sized to 340x56 (* dpr) and kept constant.
       h.update({ shell: { phase: 'outward', generation: 1 } });
       const oldTimers = [...h.timers.values()];
+      expect(oldTimers.some((timer) => timer.delay === MORPH_OUTWARD_MS + 32)).toBe(true);
       expect(h.frames.size).toBe(1);
       expect(h.canvas2d.clearCounts.get(orbCanvas)).toBe(orbClearsBefore + 1);
       expect(h.canvas2d.drawCalls.get(orbCanvas)).toEqual([]);
       expect([shellCanvas.width, shellCanvas.height]).toEqual([Math.round(340 * dpr), Math.round(56 * dpr)]);
 
-      // At outward +160 ms, straight draws span the size model's w - h and the orb canvas stays untouched.
+      // At outward +100 ms (midpoint of 200 ms), straight draws span the size model's w - h and the orb canvas stays untouched.
       const sizeModel = createShellSizeModel('resting', 'active');
       sizeModel.update('outward', 'active', 0, false);
-      const midSize = sizeModel.sample(160, { width: 0, height: 0 });
+      const midSize = sizeModel.sample(100, { width: 0, height: 0 });
       const expectedStraight = midSize.width - midSize.height;
-      tickFrame(160);
+      tickFrame(100);
       expect(h.frames.size).toBe(1);
       expect(h.canvas2d.drawSources.get(orbCanvas)!.length).toBe(orbDrawsBefore);
       expect([shellCanvas.width, shellCanvas.height]).toEqual([Math.round(340 * dpr), Math.round(56 * dpr)]);
@@ -307,17 +309,17 @@ test('one light loop tracks outward->landed->returning->resting, clears orb, rel
       expect(midDraws.some((d) => d.dw !== undefined && Math.abs(d.dw - expectedStraight / 2) < 1e-6)).toBe(true);
       expect(midDraws.some((d) => d.dw !== undefined && Math.abs(d.dw - expectedStraight) < 1e-6)).toBe(true);
 
-      // Advance to landed at 320 ms: the 256-bin texture equals the cycle on the orb's integrated clock (0.32 s).
-      tickFrame(320);
+      // Advance to landed at 200 ms: the 256-bin texture equals the cycle on the orb's integrated clock (0.216 s).
+      tickFrame(200);
       h.update({ shell: { phase: 'landed', generation: 1 } });
-      tickFrame(336);
+      tickFrame(216);
       expect(h.frames.size).toBe(1);
       expect([shellCanvas.width, shellCanvas.height]).toEqual([Math.round(340 * dpr), Math.round(56 * dpr)]);
       const expectedLanded = (() => {
         const profile = buildProfile(dpr);
         const light = new Float32Array(PILL_BINS * 3);
         const phase = { white: 0, color: 0, gap: 0, stretch: 1 };
-        evalCyclePhase(0.336, phase);
+        evalCyclePhase(0.216, phase);
         addHighlights(light, PILL_BINS, phase, pair('#bdeeff', [[0, 0, 0], [0, 0, 0]]), 'pill');
         const rgba = new Uint8ClampedArray(PILL_BINS * profile.length * 4);
         fillLightTexture(light, profile, PILL_BINS, profile.length, rgba);
@@ -326,7 +328,7 @@ test('one light loop tracks outward->landed->returning->resting, clears orb, rel
       expect(h.canvas2d.lastShellTexture()).toEqual(expectedLanded);
 
       // Start returning in idle (copy notice ends): stale outward completion timers are rejected,
-      // shell canvas width stays constant, and the light keeps cycling instead of gathering during returning.
+      // returning uses MORPH_RETURN_MS + 32, shell canvas width stays constant, and the light keeps cycling.
       h.update({
         shell: { phase: 'returning', generation: 2 },
         statusTone: 'idle',
@@ -334,15 +336,16 @@ test('one light loop tracks outward->landed->returning->resting, clears orb, rel
         ringColors: Array(6).fill('#f7f4ef'),
         animationSpeed: 1
       });
+      expect([...h.timers.values()].some((timer) => timer.delay === MORPH_RETURN_MS + 32)).toBe(true);
       expect(h.frames.size).toBe(1);
       for (const timer of oldTimers) timer.fn();
       h.flush();
       expect(h.completions).toEqual([]);
       expect(h.frames.size).toBe(1);
-      tickFrame(496);
+      tickFrame(376);
       expect([shellCanvas.width, shellCanvas.height]).toEqual([Math.round(340 * dpr), Math.round(56 * dpr)]);
       expect(h.canvas2d.drawSources.get(orbCanvas)!.length).toBe(orbDrawsBefore);
-      tickFrame(656);
+      tickFrame(536);
       expect(h.frames.size).toBe(1);
 
       // Entering resting releases the shell canvas to 0x0 and starts the idle gather -> drop sequence on the orb.
@@ -350,7 +353,7 @@ test('one light loop tracks outward->landed->returning->resting, clears orb, rel
       expect([shellCanvas.width, shellCanvas.height]).toEqual([0, 0]);
       expect(h.frames.size).toBe(1);
       // Mid-gather: still animating on the orb canvas (not yet settled at the rest strip).
-      tickFrame(656 + ORB_GATHER_MS);
+      tickFrame(536 + ORB_GATHER_MS);
       expect(h.frames.size).toBe(1);
       const expectedRestArc = (() => {
         const profile = buildProfile(dpr);
@@ -362,7 +365,7 @@ test('one light loop tracks outward->landed->returning->resting, clears orb, rel
       })();
       expect(h.canvas2d.lastTexture()).toEqual(expectedRestArc);
       // After gather + drop: exact rest strip painted and frame loop stops.
-      tickFrame(656 + ORB_GATHER_MS + ORB_RISE_MS + 16);
+      tickFrame(536 + ORB_GATHER_MS + ORB_RISE_MS + 16);
       expect(h.frames.size).toBe(0);
       const expectedRest = (() => {
         const profile = buildProfile(dpr);
@@ -417,11 +420,14 @@ test('preview batches geometry reads, moves the caret by transform, then sleeps 
   };
   const contentStyleObserver = new h.window.MutationObserver(() => {});
   try {
-    h.update({ shell: { phase: 'landed', generation: 1 }, previewText: 'first words', previewWords: [
+    // Content mounts during outward and stays mounted through landed without remounting or remeasuring.
+    h.update({ shell: { phase: 'outward', generation: 1 }, previewText: 'first words', previewWords: [
       { id: 'one', text: 'first', arrivedAt: 0, revealDelayMs: 0, revealDurationMs: 60, chunkOrdinal: 0 },
       { id: 'two', text: 'words', arrivedAt: 0, revealDelayMs: 72, revealDurationMs: 60, chunkOrdinal: 0 }
     ] });
     const main = h.target.querySelector('main')!;
+    const pillDuringOutward = h.target.querySelector('[data-preview-pill]');
+    expect(pillDuringOutward).not.toBeNull();
     const clip = h.target.querySelector('[data-preview-clip]') as any;
     const content = h.target.querySelector('[data-preview-content]') as any;
     contentStyleObserver.observe(content, { attributes: true, attributeFilter: ['style'] });
@@ -454,6 +460,9 @@ test('preview batches geometry reads, moves the caret by transform, then sleeps 
     expect(contentStyleObserver.takeRecords()).toHaveLength(1);
     expect(content.style.transform).toBe('translateY(0px)');
     expect(content.style.getPropertyValue('--preview-offset')).toBe('');
+    h.update({ shell: { phase: 'landed', generation: 1 } });
+    expect(h.target.querySelector('[data-preview-pill]')).toBe(pillDuringOutward);
+    expect([...h.target.querySelectorAll('[data-preview-word]')]).toEqual(words);
     const caret = h.target.querySelector('[data-preview-caret]') as any;
     h.frame(30);
     expect(reads).toBe(measured);
@@ -502,6 +511,8 @@ test('preview batches geometry reads, moves the caret by transform, then sleeps 
     h.frame(550);
     expect(h.canvas2d.draws(h.target)).toBe(drawsAfterReduce);
     expect(h.target.querySelectorAll('.preview-word-settled')).toHaveLength(2);
+    h.update({ shell: { phase: 'returning', generation: 2 } });
+    expect(h.target.querySelector('[data-preview-pill]')).toBeNull();
     h.update({ previewText: '', previewWords: [], shell: { phase: 'resting', generation: 2 } });
     resize.forEach(fn => fn()); mutations.forEach(fn => fn()); h.frame(600);
     expect(h.target.querySelectorAll('[data-preview-word]')).toHaveLength(0);

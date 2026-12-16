@@ -599,3 +599,534 @@ fn ten_minute_dictation_ordinal_boundary() {
         run.cancel();
     }
 }
+
+struct CountingCredentialProvider {
+    credential: crate::commands::stt::pipeline::DictationCredential,
+    service: Arc<crate::services::credentials::CredentialService>,
+    storage: Arc<crate::storage::EchoStorage>,
+    fail_once: Option<u8>,
+    fail_always: Option<u8>,
+    reject_ordinal: Option<u8>,
+    segment_keys: Mutex<Vec<(u8, String)>>,
+    pair_keys: Mutex<Vec<String>>,
+    whole_keys: Mutex<Vec<String>>,
+    pair_attempts: AtomicUsize,
+}
+
+impl CountingCredentialProvider {
+    fn new(
+        service: Arc<crate::services::credentials::CredentialService>,
+        storage: Arc<crate::storage::EchoStorage>,
+    ) -> Self {
+        Self {
+            credential: crate::commands::stt::pipeline::DictationCredential::default(),
+            service,
+            storage,
+            fail_once: None,
+            fail_always: None,
+            reject_ordinal: None,
+            segment_keys: Mutex::default(),
+            pair_keys: Mutex::default(),
+            whole_keys: Mutex::default(),
+            pair_attempts: AtomicUsize::new(0),
+        }
+    }
+
+    async fn fetch_key(&self, provider_id: ProviderId) -> Result<String, SttJobError> {
+        let service = Arc::clone(&self.service);
+        let storage = Arc::clone(&self.storage);
+        tauri::async_runtime::spawn_blocking(move || {
+            service
+                .resolve(&storage, provider_id, |_| {})
+                .map_err(crate::commands::stt::errors::credential_error)
+        })
+        .await
+        .map_err(|_| crate::commands::stt::errors::credential_unavailable())?
+    }
+}
+
+impl SegmentProvider for CountingCredentialProvider {
+    fn transcribe(
+        &self,
+        settings: FrozenJobSettings,
+        audio: Arc<[u8]>,
+        can_dispatch: crate::services::dictation::DispatchGate,
+    ) -> Pin<Box<dyn Future<Output = Result<TranscriptionResult, SttJobError>> + Send + '_>> {
+        Box::pin(async move {
+            let ordinal = audio[44];
+            transcribe_segment_with(
+                &self.credential,
+                can_dispatch,
+                || self.fetch_key(settings.provider_id),
+                |key| async move {
+                    let first_attempt = {
+                        let mut seen = self.segment_keys.lock().unwrap();
+                        let first = !seen.iter().any(|(id, _)| *id == ordinal);
+                        seen.push((ordinal, key.as_str().to_owned()));
+                        first
+                    };
+                    if self.reject_ordinal == Some(ordinal) {
+                        return Err(crate::providers::ProviderError::new(
+                            crate::providers::ProviderErrorCode::CredentialRejected,
+                            "Fixture key rejected.",
+                        ));
+                    }
+                    if self.fail_always == Some(ordinal)
+                        || (self.fail_once == Some(ordinal) && first_attempt)
+                    {
+                        return Err(crate::providers::ProviderError::new(
+                            crate::providers::ProviderErrorCode::Timeout,
+                            "Fixture timeout.",
+                        ));
+                    }
+                    Ok(TranscriptionResult {
+                        transcript: format!("piece-{ordinal}"),
+                        provider_id: settings.provider_id,
+                        provider_model: settings.provider_id.model(),
+                        provider_ms: 1,
+                        edges: Some(confident_edges()),
+                    })
+                },
+            )
+            .await
+        })
+    }
+
+    fn transcribe_pair(
+        &self,
+        settings: FrozenJobSettings,
+        _audio: Arc<[u8]>,
+        can_dispatch: crate::services::dictation::DispatchGate,
+    ) -> Pin<Box<dyn Future<Output = Result<TranscriptionResult, SttJobError>> + Send + '_>> {
+        Box::pin(async move {
+            crate::commands::stt::pipeline::transcribe_strict_wav_with(
+                &self.credential,
+                can_dispatch,
+                || self.fetch_key(settings.provider_id),
+                |key| async move {
+                    self.pair_keys.lock().unwrap().push(key.as_str().to_owned());
+                    self.pair_attempts.fetch_add(1, Ordering::SeqCst);
+                    Ok(TranscriptionResult {
+                        transcript: "repaired-pair".into(),
+                        provider_id: settings.provider_id,
+                        provider_model: settings.provider_id.model(),
+                        provider_ms: 1,
+                        edges: Some(confident_edges()),
+                    })
+                },
+            )
+            .await
+        })
+    }
+
+    fn transcribe_whole(
+        &self,
+        settings: FrozenJobSettings,
+        _audio: NativeAudioArtifact,
+        can_dispatch: crate::services::dictation::DispatchGate,
+    ) -> Pin<Box<dyn Future<Output = Result<TranscriptionResult, SttJobError>> + Send + '_>> {
+        Box::pin(async move {
+            crate::commands::stt::pipeline::transcribe_strict_wav_with(
+                &self.credential,
+                can_dispatch,
+                || self.fetch_key(settings.provider_id),
+                |key| async move {
+                    self.whole_keys
+                        .lock()
+                        .unwrap()
+                        .push(key.as_str().to_owned());
+                    Ok(TranscriptionResult {
+                        transcript: "recovered-whole".into(),
+                        provider_id: settings.provider_id,
+                        provider_model: settings.provider_id.model(),
+                        provider_ms: 1,
+                        edges: Some(confident_edges()),
+                    })
+                },
+            )
+            .await
+        })
+    }
+}
+
+#[test]
+fn dictation_reuses_one_credential_read_across_pieces_retry_repair_and_fallback() {
+    use crate::services::credentials::{tests::CountingStore, CredentialService};
+    use crate::storage::test_support::{cleanup, initialized, test_database};
+
+    tauri::async_runtime::block_on(async {
+        let path = test_database("echo-dictation-cred-cache");
+        let storage = Arc::new(initialized(&path));
+        let store = CountingStore::default();
+        let service = Arc::new(CredentialService::new(store.clone()));
+        service
+            .save(
+                &storage,
+                ProviderId::GroqWhisperTurbo,
+                "synthetic-fixture-1",
+                |_| {},
+            )
+            .unwrap();
+        store.reset_calls();
+
+        // Dictation 1: concurrent pieces, a retry, a pair repair and whole-audio fallback all share one read.
+        let jobs = TranscriptionJobs::default();
+        let provider = Arc::new(CountingCredentialProvider {
+            fail_once: Some(1),
+            fail_always: Some(2),
+            ..CountingCredentialProvider::new(Arc::clone(&service), Arc::clone(&storage))
+        });
+        let registry = jobs.clone();
+        let first = SegmentedDictation::new(
+            request(),
+            jobs.clone(),
+            provider.clone(),
+            Arc::new(move |request| registry.admit_initial(request.clone(), settings())),
+        );
+        let mut recording = release_audio(10_000, 2);
+        recording.is_complete = false;
+        Arc::make_mut(&mut recording.segments)[0].cut_kind = crate::audio::SegmentCutKind::Valley;
+        first.submit(&recording).unwrap();
+        wait_until(|| provider.pair_attempts.load(Ordering::SeqCst) == 1).await;
+        let mut sealed = release_audio(15_000, 3);
+        Arc::make_mut(&mut sealed.segments)[0].cut_kind = crate::audio::SegmentCutKind::Valley;
+        let (_, completion) = first.release(&sealed).await.unwrap();
+        assert_eq!(completion.provider.transcript, "recovered-whole");
+        assert_eq!(provider.segment_keys.lock().unwrap().len(), 5);
+        assert_eq!(provider.pair_keys.lock().unwrap().len(), 1);
+        assert_eq!(provider.whole_keys.lock().unwrap().len(), 1);
+        assert!(provider
+            .segment_keys
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(_, used)| used == "synthetic-fixture-1"));
+        assert_eq!(*provider.pair_keys.lock().unwrap(), ["synthetic-fixture-1"]);
+        assert_eq!(
+            *provider.whole_keys.lock().unwrap(),
+            ["synthetic-fixture-1"]
+        );
+        assert_eq!(store.calls(), ["construct", "read"]);
+
+        // A key replaced in Settings mid-dictation stays unchanged until that dictation ends.
+        let third_provider = Arc::new(CountingCredentialProvider::new(
+            Arc::clone(&service),
+            Arc::clone(&storage),
+        ));
+        let registry = jobs.clone();
+        let third = SegmentedDictation::new(
+            JobRequest {
+                intent_id: "intent-3".into(),
+                ..request()
+            },
+            jobs.clone(),
+            third_provider.clone(),
+            Arc::new(move |request| registry.admit_initial(request.clone(), settings())),
+        );
+        let mut first_piece = release_audio(2_000, 1);
+        first_piece.is_complete = false;
+        third.submit(&first_piece).unwrap();
+        wait_until(|| third_provider.segment_keys.lock().unwrap().len() == 1).await;
+        service
+            .save(
+                &storage,
+                ProviderId::GroqWhisperTurbo,
+                "synthetic-fixture-2",
+                |_| {},
+            )
+            .unwrap();
+        store.reset_calls();
+        third.release(&release_audio(4_000, 2)).await.unwrap();
+        assert_eq!(
+            third_provider
+                .segment_keys
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(_, key)| key.as_str())
+                .collect::<Vec<_>>(),
+            ["synthetic-fixture-1", "synthetic-fixture-1"]
+        );
+        assert!(store.calls().is_empty());
+
+        // Two requests entering an empty cell together coalesce into one read.
+        let cell = Arc::new(crate::commands::stt::pipeline::DictationCredential::default());
+        let (entered, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let first_cell = Arc::clone(&cell);
+        let first_fetches = Arc::clone(&fetches);
+        let task_a = tauri::async_runtime::spawn(async move {
+            first_cell
+                .resolve_with(|| async move {
+                    first_fetches.fetch_add(1, Ordering::SeqCst);
+                    entered.send(()).unwrap();
+                    tauri::async_runtime::spawn_blocking(move || release_rx.recv().unwrap())
+                        .await
+                        .unwrap();
+                    Ok("synthetic-fixture-1".into())
+                })
+                .await
+                .unwrap()
+                .as_str()
+                .to_owned()
+        });
+        entered_rx.recv().unwrap();
+        let second_cell = Arc::clone(&cell);
+        let second_fetches = Arc::clone(&fetches);
+        let task_b = tauri::async_runtime::spawn(async move {
+            second_cell
+                .resolve_with(|| async move {
+                    second_fetches.fetch_add(1, Ordering::SeqCst);
+                    Ok("synthetic-fixture-2".into())
+                })
+                .await
+                .unwrap()
+                .as_str()
+                .to_owned()
+        });
+        tauri::async_runtime::spawn_blocking(|| std::thread::sleep(Duration::from_millis(20)))
+            .await
+            .unwrap();
+        release_tx.send(()).unwrap();
+        assert_eq!(task_a.await.unwrap(), "synthetic-fixture-1");
+        assert_eq!(task_b.await.unwrap(), "synthetic-fixture-1");
+        assert_eq!(fetches.load(Ordering::SeqCst), 1);
+
+        drop(storage);
+        cleanup(&path);
+    });
+}
+
+#[test]
+fn failed_or_rejected_credential_reads_are_not_cached_and_cancellation_gates_hold() {
+    use crate::services::credentials::{tests::CountingStore, CredentialService};
+    use crate::storage::test_support::{cleanup, initialized, test_database};
+
+    tauri::async_runtime::block_on(async {
+        let path = test_database("echo-dictation-cred-retry");
+        let storage = Arc::new(initialized(&path));
+        let store = CountingStore::default();
+        let service = Arc::new(CredentialService::new(store.clone()));
+        service
+            .save(
+                &storage,
+                ProviderId::GroqWhisperTurbo,
+                "synthetic-fixture-1",
+                |_| {},
+            )
+            .unwrap();
+
+        // A failed first read is not cached; the next request of the same dictation reads again.
+        store.deny_reads(true);
+        store.reset_calls();
+        let jobs = TranscriptionJobs::default();
+        let published = Arc::new(Mutex::new(Vec::new()));
+        let provider = Arc::new(CountingCredentialProvider::new(
+            Arc::clone(&service),
+            Arc::clone(&storage),
+        ));
+        let registry = jobs.clone();
+        let events = Arc::clone(&published);
+        let run = SegmentedDictation::new_with_publisher(
+            request(),
+            jobs.clone(),
+            provider.clone(),
+            Arc::new(move |request| registry.admit_initial(request.clone(), settings())),
+            Arc::new(move |event| events.lock().unwrap().push(event)),
+        );
+        let mut piece_0 = release_audio(2_000, 1);
+        piece_0.is_complete = false;
+        run.submit(&piece_0).unwrap();
+        wait_until(|| {
+            published.lock().unwrap().iter().any(|event| {
+                event.status == Some(crate::services::dictation::PartialTranscriptStatus::Gap)
+            })
+        })
+        .await;
+        assert!(provider.segment_keys.lock().unwrap().is_empty());
+        assert_eq!(store.calls(), ["construct", "read"]);
+
+        store.deny_reads(false);
+        let (_, completion) = run.release(&release_audio(4_000, 2)).await.unwrap();
+        assert_eq!(completion.provider.transcript, "recovered-whole");
+        assert_eq!(provider.segment_keys.lock().unwrap().len(), 1);
+        assert_eq!(provider.whole_keys.lock().unwrap().len(), 1);
+        assert_eq!(store.calls(), ["construct", "read", "construct", "read"]);
+
+        // Provider rejection clears the cached key so the next request of the same dictation reads again.
+        store.reset_calls();
+        let published = Arc::new(Mutex::new(Vec::new()));
+        let rejecting = Arc::new(CountingCredentialProvider {
+            reject_ordinal: Some(0),
+            ..CountingCredentialProvider::new(Arc::clone(&service), Arc::clone(&storage))
+        });
+        let registry = jobs.clone();
+        let events = Arc::clone(&published);
+        let run = SegmentedDictation::new_with_publisher(
+            JobRequest {
+                intent_id: "intent-reject".into(),
+                ..request()
+            },
+            jobs,
+            rejecting.clone(),
+            Arc::new(move |request| registry.admit_initial(request.clone(), settings())),
+            Arc::new(move |event| events.lock().unwrap().push(event)),
+        );
+        run.submit(&piece_0).unwrap();
+        wait_until(|| {
+            published.lock().unwrap().iter().any(|event| {
+                event.status == Some(crate::services::dictation::PartialTranscriptStatus::Gap)
+            })
+        })
+        .await;
+        assert_eq!(store.calls(), ["construct", "read"]);
+        service
+            .save(
+                &storage,
+                ProviderId::GroqWhisperTurbo,
+                "synthetic-fixture-2",
+                |_| {},
+            )
+            .unwrap();
+        store.reset_calls();
+        let (_, completion) = run.release(&release_audio(4_000, 2)).await.unwrap();
+        assert_eq!(completion.provider.transcript, "recovered-whole");
+        assert_eq!(
+            rejecting
+                .segment_keys
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(_, key)| key.as_str())
+                .collect::<Vec<_>>(),
+            ["synthetic-fixture-1", "synthetic-fixture-2"]
+        );
+        assert_eq!(
+            *rejecting.whole_keys.lock().unwrap(),
+            ["synthetic-fixture-2"]
+        );
+        assert_eq!(store.calls(), ["construct", "read"]);
+
+        // Strict WAV rejection also clears the cell, and cancellation gates block dispatch.
+        let cell = crate::commands::stt::pipeline::DictationCredential::default();
+        let resolves = Arc::new(AtomicUsize::new(0));
+        let sends = Arc::new(AtomicUsize::new(0));
+        let allow: crate::services::dictation::DispatchGate = Arc::new(|| true);
+        let deny: crate::services::dictation::DispatchGate = Arc::new(|| false);
+
+        // Pre-resolve gate in transcribe_strict_wav_with prevents both resolve and send.
+        let r = Arc::clone(&resolves);
+        let s = Arc::clone(&sends);
+        let err = crate::commands::stt::pipeline::transcribe_strict_wav_with(
+            &cell,
+            deny.clone(),
+            || async move {
+                r.fetch_add(1, Ordering::SeqCst);
+                Ok("synthetic-fixture-1".into())
+            },
+            |_| async move {
+                s.fetch_add(1, Ordering::SeqCst);
+                unreachable!()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, SttJobErrorCode::JobCanceled);
+        assert_eq!(resolves.load(Ordering::SeqCst), 0);
+        assert_eq!(sends.load(Ordering::SeqCst), 0);
+
+        // Post-resolve gate in both transcribe_segment_with and transcribe_strict_wav_with blocks send.
+        for strict in [false, true] {
+            let cell = crate::commands::stt::pipeline::DictationCredential::default();
+            let open = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let gate_open = Arc::clone(&open);
+            let gate: crate::services::dictation::DispatchGate =
+                Arc::new(move || gate_open.load(Ordering::SeqCst));
+            let sends = Arc::new(AtomicUsize::new(0));
+            let s = Arc::clone(&sends);
+            let flip = Arc::clone(&open);
+            let err = if strict {
+                crate::commands::stt::pipeline::transcribe_strict_wav_with(
+                    &cell,
+                    gate,
+                    || async move {
+                        flip.store(false, Ordering::SeqCst);
+                        Ok("synthetic-fixture-1".into())
+                    },
+                    |_| async move {
+                        s.fetch_add(1, Ordering::SeqCst);
+                        unreachable!()
+                    },
+                )
+                .await
+                .unwrap_err()
+            } else {
+                transcribe_segment_with(
+                    &cell,
+                    gate,
+                    || async move {
+                        flip.store(false, Ordering::SeqCst);
+                        Ok("synthetic-fixture-1".into())
+                    },
+                    |_| async move {
+                        s.fetch_add(1, Ordering::SeqCst);
+                        unreachable!()
+                    },
+                )
+                .await
+                .unwrap_err()
+            };
+            assert_eq!(err.code, SttJobErrorCode::JobCanceled);
+            assert_eq!(sends.load(Ordering::SeqCst), 0);
+        }
+
+        // Strict WAV rejection clears the cached key so the next call resolves again.
+        let r1 = Arc::clone(&resolves);
+        let err = crate::commands::stt::pipeline::transcribe_strict_wav_with(
+            &cell,
+            allow.clone(),
+            || async move {
+                r1.fetch_add(1, Ordering::SeqCst);
+                Ok("synthetic-fixture-1".into())
+            },
+            |_| async move {
+                Err(crate::providers::ProviderError::new(
+                    crate::providers::ProviderErrorCode::CredentialRejected,
+                    "Fixture key rejected.",
+                ))
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, SttJobErrorCode::ProviderCredentialRejected);
+        let r2 = Arc::clone(&resolves);
+        let observed = Arc::new(Mutex::new(String::new()));
+        let seen = Arc::clone(&observed);
+        crate::commands::stt::pipeline::transcribe_strict_wav_with(
+            &cell,
+            allow,
+            || async move {
+                r2.fetch_add(1, Ordering::SeqCst);
+                Ok("synthetic-fixture-2".into())
+            },
+            |key| async move {
+                *seen.lock().unwrap() = key.as_str().to_owned();
+                Ok(TranscriptionResult {
+                    transcript: "ok".into(),
+                    provider_id: ProviderId::GroqWhisperTurbo,
+                    provider_model: ProviderId::GroqWhisperTurbo.model(),
+                    provider_ms: 1,
+                    edges: None,
+                })
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(resolves.load(Ordering::SeqCst), 2);
+        assert_eq!(*observed.lock().unwrap(), "synthetic-fixture-2");
+
+        drop(storage);
+        cleanup(&path);
+    });
+}

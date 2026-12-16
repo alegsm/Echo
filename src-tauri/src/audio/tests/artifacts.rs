@@ -40,7 +40,7 @@ impl crate::audio::backend::CaptureBackend for DeviceChannels {
 
 fn check_normalized_capture(channels: u16) {
     let mut samples = vec![0.25; 480_000 * usize::from(channels)];
-    // After 2 s, a complete 500 ms quiet window closes the first piece at 5 s.
+    // From 3 s, a complete 250 ms quiet window closes the first piece at 4.75 s.
     samples[216_000 * usize::from(channels)..240_000 * usize::from(channels)].fill(0.0);
     let (backend, _) = FakeBackend::immediate(PlayBehavior::Samples(samples));
     let policy = AudioCapturePolicy {

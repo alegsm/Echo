@@ -44,7 +44,7 @@ import {
   type Rgb,
   type TonePair
 } from '../src/lib/ui/overlay/border-light';
-import { MORPH_MS } from '../src/lib/ui/overlay/overlay-shell-phase';
+import { MORPH_OUTWARD_MS, MORPH_RETURN_MS } from '../src/lib/ui/overlay/overlay-shell-phase';
 import {
   IDLE_ORB_DIAMETER_PX,
   createShellSizeModel,
@@ -456,31 +456,35 @@ test('shell-motion size model tracks CSS legs, reversing shortening, idle gather
   const model = createShellSizeModel('resting', 'active');
   const size = { width: 0, height: 0 };
 
-  // Outward leg: 44x44 -> 332x48 over MORPH_MS (320 ms) ease-out for both axes.
+  // Outward leg: 44x44 -> 332x48 over MORPH_OUTWARD_MS (200 ms) ease-out for both axes.
   model.update('outward', 'active', 0, false);
   expect(model.sample(0, size)).toEqual({ width: ORB_DIAMETER_PX, height: ORB_DIAMETER_PX });
-  model.sample(160, size);
+  model.sample(100, size);
   expect(size.width).toBeCloseTo(ORB_DIAMETER_PX + (PILL_VIEW_WIDTH_PX - ORB_DIAMETER_PX) * easeOut(0.5), 6);
   expect(size.height).toBeCloseTo(ORB_DIAMETER_PX + (PILL_VIEW_HEIGHT_PX - ORB_DIAMETER_PX) * easeOut(0.5), 6);
   expect(size.width).toBeGreaterThanOrEqual(size.height);
-  expect(model.sample(320, size)).toEqual({ width: PILL_VIEW_WIDTH_PX, height: PILL_VIEW_HEIGHT_PX });
+  model.sample(MORPH_OUTWARD_MS - 16, size);
+  expect(size.width).toBeLessThan(PILL_VIEW_WIDTH_PX);
+  expect(model.sample(MORPH_OUTWARD_MS, size)).toEqual({ width: PILL_VIEW_WIDTH_PX, height: PILL_VIEW_HEIGHT_PX });
 
-  // Landed keeps 332x48 without restarting; returning leg uses ease-out for width and ease-in-out for height.
-  model.update('landed', 'active', 320, false);
-  expect(model.sample(350, size)).toEqual({ width: PILL_VIEW_WIDTH_PX, height: PILL_VIEW_HEIGHT_PX });
+  // Landed keeps 332x48 without restarting; returning leg takes MORPH_RETURN_MS (320 ms) with ease-out width and ease-in-out height.
+  model.update('landed', 'active', 200, false);
+  expect(model.sample(250, size)).toEqual({ width: PILL_VIEW_WIDTH_PX, height: PILL_VIEW_HEIGHT_PX });
   model.update('returning', 'active', 400, false);
   expect(model.sample(400, size)).toEqual({ width: PILL_VIEW_WIDTH_PX, height: PILL_VIEW_HEIGHT_PX });
   model.sample(560, size);
   expect(size.width).toBeCloseTo(PILL_VIEW_WIDTH_PX - (PILL_VIEW_WIDTH_PX - ORB_DIAMETER_PX) * easeOut(0.5), 6);
   expect(size.height).toBeCloseTo(PILL_VIEW_HEIGHT_PX - (PILL_VIEW_HEIGHT_PX - ORB_DIAMETER_PX) * easeInOut(0.5), 6);
   expect(size.width).toBeGreaterThanOrEqual(size.height);
-  expect(model.sample(720, size)).toEqual({ width: ORB_DIAMETER_PX, height: ORB_DIAMETER_PX });
+  model.sample(400 + MORPH_RETURN_MS - 16, size);
+  expect(size.width).toBeGreaterThan(ORB_DIAMETER_PX);
+  expect(model.sample(400 + MORPH_RETURN_MS, size)).toEqual({ width: ORB_DIAMETER_PX, height: ORB_DIAMETER_PX });
 
-  // Reversal at +100 ms mid-outward ends at the CSS-shortened time: 100 + 320 * easeOut(100 / 320).
+  // Reversal at +100 ms mid-outward (200 ms) into returning (320 ms) stays continuous and ends at 100 + 320 * easeOut(100 / 200).
   model.update('resting', 'active', 1000, true);
   model.update('outward', 'active', 1000, false);
-  const p100 = easeOut(100 / MORPH_MS);
-  const shortenedDuration = MORPH_MS * p100;
+  const pOut100 = easeOut(100 / MORPH_OUTWARD_MS);
+  const shortenedReturn = MORPH_RETURN_MS * pOut100;
   model.sample(1100, size);
   const wAt100 = size.width;
   const hAt100 = size.height;
@@ -488,9 +492,32 @@ test('shell-motion size model tracks CSS legs, reversing shortening, idle gather
   model.sample(1100, size);
   expect(size.width).toBeCloseTo(wAt100, 6);
   expect(size.height).toBeCloseTo(hAt100, 6);
-  model.sample(1100 + shortenedDuration - 16, size);
+  model.sample(1100 + shortenedReturn - 16, size);
   expect(size.width).toBeGreaterThan(ORB_DIAMETER_PX);
-  expect(model.sample(1100 + shortenedDuration, size)).toEqual({ width: ORB_DIAMETER_PX, height: ORB_DIAMETER_PX });
+  expect(model.sample(1100 + shortenedReturn, size)).toEqual({ width: ORB_DIAMETER_PX, height: ORB_DIAMETER_PX });
+
+  // Reversal at +160 ms mid-return (320 ms) back into outward (200 ms) stays continuous and shortens each axis against 200 ms.
+  model.update('landed', 'active', 1500, true);
+  model.update('returning', 'active', 1500, false);
+  const pRetW = easeOut(160 / MORPH_RETURN_MS);
+  const pRetH = easeInOut(160 / MORPH_RETURN_MS);
+  const shortenedOutW = MORPH_OUTWARD_MS * pRetW;
+  const shortenedOutH = MORPH_OUTWARD_MS * pRetH;
+  model.sample(1660, size);
+  const wAtRetMid = size.width;
+  const hAtRetMid = size.height;
+  model.update('outward', 'active', 1660, false);
+  model.sample(1660, size);
+  expect(size.width).toBeCloseTo(wAtRetMid, 6);
+  expect(size.height).toBeCloseTo(hAtRetMid, 6);
+  model.sample(1660 + shortenedOutH - 16, size);
+  expect(size.height).toBeLessThan(PILL_VIEW_HEIGHT_PX);
+  model.sample(1660 + shortenedOutH, size);
+  expect(size.height).toBe(PILL_VIEW_HEIGHT_PX);
+  expect(size.width).toBeLessThan(PILL_VIEW_WIDTH_PX);
+  model.sample(1660 + shortenedOutW - 16, size);
+  expect(size.width).toBeLessThan(PILL_VIEW_WIDTH_PX);
+  expect(model.sample(1660 + shortenedOutW, size)).toEqual({ width: PILL_VIEW_WIDTH_PX, height: PILL_VIEW_HEIGHT_PX });
 
   // Idle resting holds 44 px through ORB_GATHER_MS (240 ms), then shrinks to 33 px over ORB_RISE_MS (180 ms) on ease.
   model.update('resting', 'active', 2000, true);
@@ -1109,14 +1136,25 @@ test('OrbLight sizes backing and texture stores at DPR 1 and 2, crossfades poses
     expect(idleRestingRule).toContain('height var(--orb-rise-ms) ease var(--orb-gather-ms)');
     expect(idleRestingRule).toContain('top var(--orb-rise-ms) ease var(--orb-gather-ms)');
     const orbShellRule = css.match(/(?:^|\})\s*\.orb-shell\s*\{([^}]*)\}/)?.[1] ?? '';
-    expect(orbShellRule).toContain(`width ${MORPH_MS}ms ease-out`);
-    expect(orbShellRule).toContain(`height ${MORPH_MS}ms ease-out`);
+    expect(orbShellRule).toContain(`width ${MORPH_OUTWARD_MS}ms ease-out`);
+    expect(orbShellRule).toContain(`height ${MORPH_OUTWARD_MS}ms ease-out`);
+    expect(orbShellRule).toContain(`top ${MORPH_OUTWARD_MS}ms ease-out`);
+    expect(orbShellRule).toContain(`border-radius ${MORPH_OUTWARD_MS}ms ease-out`);
+    expect(orbShellRule).toContain('overflow: hidden;');
     const outwardRule = css.match(/main\[data-morph-phase='outward'\]\s+\.orb-shell,\s*main\[data-morph-phase='landed'\]\s+\.orb-shell\s*\{([^}]*)\}/)?.[1] ?? '';
     expect(outwardRule).toContain(`width: ${PILL_VIEW_WIDTH_PX}px;`);
     expect(outwardRule).toContain(`height: ${PILL_VIEW_HEIGHT_PX}px;`);
     const returningRule = css.match(/main\[data-morph-phase='returning'\]\s+\.orb-shell\s*\{([^}]*)\}/)?.[1] ?? '';
-    expect(returningRule).toContain(`width ${MORPH_MS}ms ease-out`);
-    expect(returningRule).toContain(`height ${MORPH_MS}ms ease-in-out`);
+    expect(returningRule).toContain(`width ${MORPH_RETURN_MS}ms ease-out`);
+    expect(returningRule).toContain(`height ${MORPH_RETURN_MS}ms ease-in-out`);
+    const outlineOutwardRule = css.match(/main\[data-morph-phase='outward'\]\s+\.outline-particles,\s*main\[data-morph-phase='landed'\]\s+\.outline-particles\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(outlineOutwardRule).toContain(`opacity ${MORPH_OUTWARD_MS / 2}ms linear ${MORPH_OUTWARD_MS / 2}ms`);
+    const previewPillRule = css.match(/(?:^|\})\s*\.preview-pill\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(previewPillRule).toContain(`width: ${PILL_VIEW_WIDTH_PX}px;`);
+    expect(previewPillRule).toContain(`height: ${PILL_VIEW_HEIGHT_PX}px;`);
+    expect(previewPillRule).toContain('transition: opacity 200ms ease;');
+    const previewPillOutwardRule = css.match(/main\[data-morph-phase='outward'\]\s+\.preview-pill:not\(\.fading\)\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(previewPillOutwardRule).toContain(`preview-pill-enter ${MORPH_OUTWARD_MS / 2}ms ease-out ${MORPH_OUTWARD_MS / 2}ms backwards`);
     const shellLightRule = css.match(/\.overlay\s+\.orb-halo\s+\.shell-light\s*\{([^}]*)\}/)?.[1] ?? '';
     expect(shellLightRule).toContain(`width: ${SHELL_WIDTH_PX}px;`);
     expect(shellLightRule).toContain(`height: ${SHELL_HEIGHT_PX}px;`);

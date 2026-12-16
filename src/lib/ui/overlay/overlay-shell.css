@@ -309,22 +309,18 @@ main.expanded .matrix-shell {
 
 /* Keep the material mounted so entering idle can fade the shell. */
 .orb-shell {
-  align-items: center;
   background: var(--glass-base);
   border: 0;
   border-radius: 999px;
   box-shadow: none;
-  display: grid;
   height: 21px;
-  justify-content: center;
-  place-items: stretch;
   opacity: 0;
-  transition: color 160ms ease, width 320ms ease-out, height 320ms ease-out, top 320ms ease-out, border-radius 320ms ease-out, opacity var(--glass-fade-ms, 160ms) ease var(--glass-fade-delay, 0ms), box-shadow 200ms ease;
+  transition: color 160ms ease, width 200ms ease-out, height 200ms ease-out, top 200ms ease-out, border-radius 200ms ease-out, opacity var(--glass-fade-ms, 160ms) ease var(--glass-fade-delay, 0ms), box-shadow 200ms ease;
   position: absolute;
   left: 50%;
   top: 29.5px;
   translate: -50% 0;
-  overflow: visible;
+  overflow: hidden;
   pointer-events: none;
   width: 21px;
   z-index: 1;
@@ -428,7 +424,7 @@ main[data-morph-phase='landed'] {
 main[data-morph-phase='outward'] .outline-particles,
 main[data-morph-phase='landed'] .outline-particles {
   opacity: var(--outline-opacity);
-  transition: opacity 160ms linear 160ms;
+  transition: opacity 100ms linear 100ms;
 }
 
 main[data-morph-phase='resting'] .outline-particles {
@@ -530,14 +526,23 @@ main.expanded .recording-limit {
   top: 10px;
 }
 
+/* Keep landed pill geometry fixed and centred inside .orb-shell so words wrap once while clipped during expansion. */
 /* Delivery during recording retains its text fade; release removes content immediately. */
 .preview-pill {
-  width: 100%;
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  translate: -50% -50%;
+  width: 332px;
   height: 48px;
   overflow: hidden;
   padding: 6px 18px;
   pointer-events: none;
   transition: opacity 200ms ease;
+}
+
+main[data-morph-phase='outward'] .preview-pill:not(.fading) {
+  animation: preview-pill-enter 100ms ease-out 100ms backwards;
 }
 
 .preview-clip {
@@ -670,6 +675,11 @@ main.expanded .recording-limit {
 .preview-pill.fading {
   animation: none;
   opacity: 0;
+}
+
+@keyframes preview-pill-enter {
+  from { opacity: 0; }
+  to { opacity: 1; }
 }
 
 @keyframes preview-reveal-gate {

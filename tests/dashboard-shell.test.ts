@@ -229,6 +229,86 @@ test.each(['copy', 'failDelete'])('History preserves a %s failure across focus a
   expect(panel.error).toBe(expected);
 });
 
+async function withVisibilityDocument(hidden: boolean, run: (doc: { setHidden(value: boolean): void; dispatch(): void }) => void | Promise<void>) {
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  const listeners = new Set<() => void>();
+  let state: DocumentVisibilityState = hidden ? 'hidden' : 'visible';
+  Object.defineProperty(globalThis, 'document', {
+    configurable: true,
+    value: {
+      get visibilityState() { return state; },
+      addEventListener(type: string, fn: () => void) { if (type === 'visibilitychange') listeners.add(fn); },
+      removeEventListener(type: string, fn: () => void) { if (type === 'visibilitychange') listeners.delete(fn); }
+    }
+  });
+  try {
+    await run({
+      setHidden(value: boolean) { state = value ? 'hidden' : 'visible'; },
+      dispatch() { for (const fn of [...listeners]) fn(); }
+    });
+  } finally {
+    if (descriptor) Object.defineProperty(globalThis, 'document', descriptor);
+    else Reflect.deleteProperty(globalThis, 'document');
+  }
+}
+
+test('History defers hidden history_changed reloads until visible and loads visible events immediately', async () => {
+  await withVisibilityDocument(true, (doc) => {
+    const panel = historyLifecycle();
+    expect(panel.loads).toBe(1);
+    panel.emit({ type: 'history_changed' });
+    panel.emit({ type: 'history_changed' });
+    expect(panel.loads).toBe(1);
+    doc.dispatch();
+    expect(panel.loads).toBe(1);
+    doc.setHidden(false);
+    doc.dispatch();
+    expect(panel.loads).toBe(2);
+    doc.dispatch();
+    expect(panel.loads).toBe(2);
+    panel.unsubscribe();
+  });
+
+  await withVisibilityDocument(false, (doc) => {
+    const panel = historyLifecycle();
+    expect(panel.loads).toBe(1);
+    panel.emit({ type: 'history_changed' });
+    panel.emit({ type: 'history_changed' });
+    expect(panel.loads).toBe(3);
+    doc.dispatch();
+    expect(panel.loads).toBe(3);
+    panel.unsubscribe();
+  });
+});
+
+test('History focus reload clears hidden staleness before visibilitychange', async () => {
+  await withVisibilityDocument(true, async (doc) => {
+    const panel = historyLifecycle();
+    expect(panel.loads).toBe(1);
+    panel.emit({ type: 'history_changed' });
+    expect(panel.loads).toBe(1);
+    await panel.focus();
+    expect(panel.loads).toBe(2);
+    doc.setHidden(false);
+    doc.dispatch();
+    expect(panel.loads).toBe(2);
+    panel.unsubscribe();
+  });
+});
+
+test('History unmount stops visibilitychange reloads after hidden changes', async () => {
+  await withVisibilityDocument(true, (doc) => {
+    const panel = historyLifecycle();
+    expect(panel.loads).toBe(1);
+    panel.emit({ type: 'history_changed' });
+    expect(panel.loads).toBe(1);
+    panel.unsubscribe();
+    doc.setHidden(false);
+    doc.dispatch();
+    expect(panel.loads).toBe(1);
+  });
+});
+
 test('Globe configuration does not change the three-permission status', async () => {
   const granted = { granted: true };
   const html = await renderDashboard([], { days: 30 }, { microphone: granted, accessibility: granted, input_monitoring: granted });

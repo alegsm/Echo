@@ -26,7 +26,9 @@ use crate::services::transcript_delivery;
 
 const RING_CAPACITY: usize = 128;
 const MAX_BUFFERED_EVENTS: usize = 256;
-const EVENT_LABELS: [&str; 6] = ["key", "start", "pcm", "stop", "copy", "paste"];
+const EVENT_LABELS: [&str; 8] = [
+    "key", "start", "pcm", "stop", "copy", "paste", "piece", "partial",
+];
 const SAMPLE_LABELS: [&str; 3] = ["host_bytes", "overlay_bytes", "dashboard_bytes"];
 const KIND_KEY: u8 = 0;
 const KIND_START: u8 = 1;
@@ -34,6 +36,8 @@ const KIND_PCM: u8 = 2;
 const KIND_STOP: u8 = 3;
 const KIND_COPY: u8 = 4;
 const KIND_PASTE: u8 = 5;
+const KIND_PIECE: u8 = 6;
+const KIND_PARTIAL: u8 = 7;
 
 static GLOBAL: PerfController = PerfController {
     worker: OnceLock::new(),
@@ -285,6 +289,12 @@ pub fn mark_copy() {
 }
 pub fn mark_paste() {
     GLOBAL.mark(KIND_PASTE, None, 0);
+}
+pub fn mark_piece() {
+    GLOBAL.mark(KIND_PIECE, None, 0);
+}
+pub fn mark_partial() {
+    GLOBAL.mark(KIND_PARTIAL, None, 0);
 }
 
 fn combine_activity(reserved: bool, runtime: Option<Activity>, delivery: Activity) -> BusyState {
@@ -546,6 +556,8 @@ mod tests {
                     "key_us"
                         | "start_us"
                         | "pcm_us"
+                        | "piece_us"
+                        | "partial_us"
                         | "stop_us"
                         | "recording_ms"
                         | "copy_us"
@@ -717,6 +729,8 @@ mod tests {
         assert!(controller.worker.get().is_none());
         controller.mark(KIND_KEY, None, 0);
         controller.mark(KIND_START, None, 0);
+        controller.mark(KIND_PIECE, None, 0);
+        controller.mark(KIND_PARTIAL, None, 0);
         assert!(controller.worker.get().is_none());
 
         // Stale revision enabling is rejected without spawning a worker.

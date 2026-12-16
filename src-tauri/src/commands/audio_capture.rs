@@ -98,34 +98,41 @@ async fn authorize_capture(
         );
     let initial_permission = crate::platform::microphone_permission_status();
     permission_diagnostics.checked(&initial_permission);
-    let permission_result =
-        tauri::async_runtime::spawn_blocking(crate::platform::request_microphone_permission).await;
-    let permission = match permission_result {
-        Err(_) => {
-            cancel_reservation(
-                capture,
-                &pending.owner,
-                &pending.intent_id,
-                "permission_task_failed",
-            );
-            return Err(unavailable("permission_task"));
-        }
-        Ok(permission) => permission,
+    let permission = if initial_permission == crate::platform::MICROPHONE_PERMISSION_NOT_DETERMINED
+    {
+        let permission_result =
+            tauri::async_runtime::spawn_blocking(crate::platform::request_microphone_permission)
+                .await;
+        let permission = match permission_result {
+            Err(_) => {
+                cancel_reservation(
+                    capture,
+                    &pending.owner,
+                    &pending.intent_id,
+                    "permission_task_failed",
+                );
+                return Err(unavailable("permission_task"));
+            }
+            Ok(permission) => permission,
+        };
+        let permission = match permission {
+            Ok(permission) => permission,
+            Err(_) => {
+                permission_diagnostics.request_failed();
+                cancel_reservation(
+                    capture,
+                    &pending.owner,
+                    &pending.intent_id,
+                    "permission_request_failed",
+                );
+                return Err(permission_error("unknown", cfg!(target_os = "windows")));
+            }
+        };
+        permission_diagnostics.request_succeeded(&initial_permission, &permission);
+        permission
+    } else {
+        initial_permission
     };
-    let permission = match permission {
-        Ok(permission) => permission,
-        Err(_) => {
-            permission_diagnostics.request_failed();
-            cancel_reservation(
-                capture,
-                &pending.owner,
-                &pending.intent_id,
-                "permission_request_failed",
-            );
-            return Err(permission_error("unknown", cfg!(target_os = "windows")));
-        }
-    };
-    permission_diagnostics.request_succeeded(&initial_permission, &permission);
     if !permission_allows_native_capture(&permission) {
         cancel_reservation(
             capture,

@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test';
 import type { HTMLButtonElement } from 'happy-dom';
 import type { EchoRuntime, EchoRuntimeEvent, EchoSnapshot } from '../src/lib/core/types';
 import { createOverlayController, initialOverlayState, overlayPresentation } from '../src/lib/ui/overlay/overlay-controller';
-import { MORPH_MS } from '../src/lib/ui/overlay/overlay-shell-phase';
+import { MORPH_OUTWARD_MS } from '../src/lib/ui/overlay/overlay-shell-phase';
 import { resolveTonePose, TONE_COLOR, TONE_SPEED } from '../src/lib/ui/overlay/state-tone';
 import { clientHarness } from './helpers/mount-svelte';
 
@@ -206,8 +206,8 @@ test('the overlay shows the copy notice in the preview pill, or as "Copied" whil
 
 // Mounts the intact overlay on a millisecond clock. The harness only records each timer's delay;
 // this stamps every new timer with its due time and runs them in due order, so the morph's
-// fallback finish (MORPH_MS + 32), the light timers and the notice's 2-second timer interleave
-// as they would in a browser. Animation frames never run: they only tween the orb's colour.
+// fallback finish (MORPH_OUTWARD_MS + 32 / MORPH_RETURN_MS + 32), the light timers and the notice's
+// 2-second timer interleave as they would in a browser. Animation frames never run: they only tween the orb's colour.
 async function noticeTimeline(reducedMotion: boolean) {
   const h = await clientHarness(new URL('../src/lib/ui/overlay/OverlayApp.svelte', import.meta.url));
   h.reduced(reducedMotion);
@@ -226,12 +226,15 @@ async function noticeTimeline(reducedMotion: boolean) {
   let now = -1_000;
   const due = new Map<number, number>();
   const pillTrace: [number, boolean][] = [];
+  const phaseTrace: [number, string | null][] = [];
   const pill = () => h.target.querySelector('[data-preview-pill] [data-transcription-notice]')?.textContent?.trim();
   const main = () => h.target.querySelector('main')!;
-  // Records each moment the "Copied latest message" pill appears or leaves.
+  // Records each moment the "Copied latest message" pill appears or leaves, and each morph phase change.
   const observe = () => {
     const shown = pill() === 'Copied latest message';
     if (shown !== (pillTrace.at(-1)?.[1] ?? false)) pillTrace.push([now, shown]);
+    const phase = main().getAttribute('data-morph-phase');
+    if (phase !== phaseTrace.at(-1)?.[1]) phaseTrace.push([now, phase]);
   };
   const settle = async () => {
     for (let i = 0; i < 20; i++) { await Promise.resolve(); h.flush(); }
@@ -262,7 +265,7 @@ async function noticeTimeline(reducedMotion: boolean) {
   h.mount({ createRuntime: () => runtime });
   await settle();
   return {
-    ...h, send, advance, pillTrace, pill,
+    ...h, send, advance, pillTrace, phaseTrace, pill,
     phase: () => main().getAttribute('data-morph-phase'),
     tone: () => main().getAttribute('data-tone'),
     warning: () => h.target.querySelector('[data-recording-limit]')?.textContent?.trim(),
@@ -290,19 +293,20 @@ async function recopyWithIdle(reducedMotion: boolean, idleAt: number) {
   return h;
 }
 
-// Keep: in every order the pill lands once and stays until the notice ends at 2 000 ms. Before the
+// Keep: in every order the pill mounts as expansion starts, lands after MORPH_OUTWARD_MS + 32
+// (or immediately under reduced motion) and stays until the notice ends at 2 000 ms. Before the
 // fix an idle snapshot during the notice sent the pill back (returning, or resting under reduced motion).
-test('the copy notice pill stays from landing until the notice ends, whichever side of the notice idle arrives', async () => {
+test('the copy notice pill stays from outward expansion until the notice ends, whichever side of the notice idle arrives', async () => {
   const traces = [], expected = [];
   for (const reducedMotion of [false, true]) {
-    // Under reduced motion the pill lands at once; otherwise the outward morph finishes after MORPH_MS + 32.
-    const landsAt = reducedMotion ? 0 : MORPH_MS + 32;
+    const landsAt = reducedMotion ? 0 : MORPH_OUTWARD_MS + 32;
     for (const order of idleOrders) {
       const h = await recopyWithIdle(reducedMotion, order.idleAt);
       try {
         await h.advance(3_000);
-        traces.push({ reducedMotion, order: order.name, pill: h.pillTrace });
-        expected.push({ reducedMotion, order: order.name, pill: [[landsAt, true], [2_000, false]] as [number, boolean][] });
+        const landedAt = h.phaseTrace.find(([, phase]) => phase === 'landed')?.[0];
+        traces.push({ reducedMotion, order: order.name, pill: h.pillTrace, landedAt });
+        expected.push({ reducedMotion, order: order.name, pill: [[0, true], [2_000, false]] as [number, boolean][], landedAt: landsAt });
       } finally { await h.cleanup(); }
     }
   }

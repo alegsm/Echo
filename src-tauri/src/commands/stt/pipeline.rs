@@ -1,3 +1,6 @@
+use std::future::Future;
+use std::sync::Arc;
+
 use tauri::{AppHandle, Manager};
 
 use crate::audio::{
@@ -16,23 +19,96 @@ use super::persistence::{persist_success, SuccessfulTranscription};
 use super::settings::resolve_credential;
 use super::TranscribeArtifactResult;
 
+/// Per-dictation API key cell. Holds no `Debug`, `Display` or `Serialize` impls so the key
+/// cannot reach logs, errors or events, and drops when the dictation ends.
+#[derive(Default)]
+pub(super) struct DictationCredential {
+    slot: tauri::async_runtime::Mutex<Option<Arc<CachedApiKey>>>,
+}
+
+pub(super) struct CachedApiKey(String);
+
+impl CachedApiKey {
+    pub(super) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl DictationCredential {
+    pub(super) async fn resolve_with<F, Fut>(
+        &self,
+        fetch: F,
+    ) -> Result<Arc<CachedApiKey>, SttJobError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<String, SttJobError>>,
+    {
+        let mut slot = self.slot.lock().await;
+        if let Some(key) = slot.as_ref() {
+            return Ok(Arc::clone(key));
+        }
+        let key = Arc::new(CachedApiKey(fetch().await?));
+        *slot = Some(Arc::clone(&key));
+        Ok(key)
+    }
+
+    pub(super) async fn clear(&self, rejected: &Arc<CachedApiKey>) {
+        let mut slot = self.slot.lock().await;
+        if slot
+            .as_ref()
+            .is_some_and(|cached| Arc::ptr_eq(cached, rejected))
+        {
+            *slot = None;
+        }
+    }
+}
+
 pub(super) async fn transcribe_strict_wav(
     app: &AppHandle,
     client: &reqwest::Client,
+    credential: &DictationCredential,
     settings: FrozenJobSettings,
     request: TranscriptionRequest,
     can_dispatch: DispatchGate,
 ) -> Result<TranscriptionResult, SttJobError> {
+    transcribe_strict_wav_with(
+        credential,
+        can_dispatch,
+        || resolve_credential(app, settings.clone()),
+        |api_key| async move {
+            providers::transcribe(client, settings.provider_id, &request, api_key.as_str()).await
+        },
+    )
+    .await
+}
+
+pub(super) async fn transcribe_strict_wav_with<R, RFut, T, TFut>(
+    credential: &DictationCredential,
+    can_dispatch: DispatchGate,
+    resolve: R,
+    send: T,
+) -> Result<TranscriptionResult, SttJobError>
+where
+    R: FnOnce() -> RFut,
+    RFut: Future<Output = Result<String, SttJobError>>,
+    T: FnOnce(Arc<CachedApiKey>) -> TFut,
+    TFut: Future<Output = Result<TranscriptionResult, providers::ProviderError>>,
+{
     if !can_dispatch() {
         return Err(job_canceled());
     }
-    let api_key = resolve_credential(app, settings.clone()).await?;
+    let api_key = credential.resolve_with(resolve).await?;
     if !can_dispatch() {
         return Err(job_canceled());
     }
-    providers::transcribe(client, settings.provider_id, &request, &api_key)
-        .await
-        .map_err(provider_error)
+    let result = send(Arc::clone(&api_key)).await;
+    if matches!(
+        &result,
+        Err(error) if error.code == providers::ProviderErrorCode::CredentialRejected
+    ) {
+        credential.clear(&api_key).await;
+    }
+    result.map_err(provider_error)
 }
 
 pub(super) fn build_transcription_request(

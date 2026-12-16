@@ -78,7 +78,7 @@ fn status_label(status: AVAuthorizationStatus) -> &'static str {
         AVAuthorizationStatus::Authorized => "authorized",
         AVAuthorizationStatus::Denied => "denied",
         AVAuthorizationStatus::Restricted => "restricted",
-        AVAuthorizationStatus::NotDetermined => "not_determined",
+        AVAuthorizationStatus::NotDetermined => super::MICROPHONE_PERMISSION_NOT_DETERMINED,
         _ => "unknown",
     }
 }

@@ -121,13 +121,14 @@ fn segments_relative_room_noise_between_speech_has_no_audio_in_the_sealed_bundle
 }
 
 #[test]
-fn segment_boundaries_use_first_quiet_window_from_two_seconds_and_shorter_gap_after_six() {
+fn segment_boundaries_use_first_quiet_window_from_two_seconds_and_shorter_gap_after_three() {
     for noise in [0.0, 0.002, 0.006] {
         for (speech_ms, quiet_ms, expected_ms) in [
             (1_500, 500, 2_000),
             (2_000, 500, 2_500),
-            (5_750, 250, 6_000),
-            (6_000, 250, 6_250),
+            (2_749, 251, 3_000),
+            (2_750, 250, 3_000),
+            (3_000, 250, 3_250),
         ] {
             let mut segmenter = Segmenter::new(48_000, 1, &signal_policy());
             let mut samples = (0..speech_ms * 48)
@@ -152,14 +153,23 @@ fn segment_boundaries_use_first_quiet_window_from_two_seconds_and_shorter_gap_af
 
 #[test]
 fn interrupted_quiet_window_does_not_close_until_a_full_window_finishes() {
-    let mut segmenter = Segmenter::new(16_000, 2, &signal_policy());
-    segmenter.push(&vec![0.2; 5 * 16_000 * 2]).unwrap();
-    segmenter.push(&vec![0.0; 499 * 16 * 2]).unwrap();
-    segmenter.push(&[0.0, 0.2]).unwrap();
-    segmenter.push(&vec![0.0; 500 * 16 * 2 - 2]).unwrap();
-    assert!(segmenter.segments().is_empty());
-    segmenter.push(&[0.0, 0.0]).unwrap();
-    assert_eq!(segmenter.segments()[0].duration_ms, 5_999);
+    for (speech_seconds, window_ms, expected_ms) in [(2, 500, 2_999), (3, 250, 3_499)] {
+        let mut segmenter = Segmenter::new(16_000, 2, &signal_policy());
+        segmenter
+            .push(&vec![0.2; speech_seconds * 16_000 * 2])
+            .unwrap();
+        segmenter
+            .push(&vec![0.0; (window_ms - 1) * 16 * 2])
+            .unwrap();
+        segmenter.push(&[0.0, 0.2]).unwrap();
+        segmenter.push(&vec![0.0; window_ms * 16 * 2 - 2]).unwrap();
+        assert!(
+            segmenter.segments().is_empty(),
+            "early close: {speech_seconds}s/{window_ms}ms"
+        );
+        segmenter.push(&[0.0, 0.0]).unwrap();
+        assert_eq!(segmenter.segments()[0].duration_ms, expected_ms);
+    }
 }
 
 #[test]
@@ -196,7 +206,7 @@ fn continuous_capture_closes_before_release_and_keeps_cumulative_counters() {
     assert_eq!(input.feed(&coordinator, 0.3, 4_000).len(), 1);
     let closed = input.feed(&coordinator, 0.0, 500);
     assert_eq!(closed.len(), 2);
-    assert_eq!(closed[1].duration_ms, 4_500);
+    assert_eq!(closed[1].duration_ms, 4_250);
     let snapshot = coordinator.snapshot().unwrap();
     assert_eq!(snapshot.sample_count, 7_000 * 48);
     assert_eq!(snapshot.callback_count, 7_000 / 20 + 1);
@@ -421,7 +431,7 @@ fn normalized_segment_bytes_enforce_the_artifact_limit_during_capture() {
 #[test]
 fn quiet_window_requires_both_rms_and_peak_thresholds() {
     for (sample_rate, channels) in [(16_000, 1), (16_000, 2), (16_001, 1), (16_001, 2)] {
-        for (age_seconds, window_ms) in [(2, 500), (6, 250)] {
+        for (age_seconds, window_ms) in [(2, 500), (3, 250)] {
             for (amplitude, peak_spike, closes) in [
                 (0.002, false, true),
                 (0.06, false, false),
@@ -474,11 +484,11 @@ fn actor_tick_closes_a_segment_without_stop_or_test_drain_commands() {
 #[test]
 fn quiet_window_waits_a_full_half_second_at_odd_device_rates() {
     let mut segmenter = Segmenter::new(16_001, 1, &signal_policy());
-    segmenter.push(&vec![0.2; 5 * 16_001]).unwrap();
+    segmenter.push(&vec![0.2; 2 * 16_001]).unwrap();
     segmenter.push(&vec![0.0; 8_000]).unwrap();
     assert!(segmenter.segments().is_empty());
     segmenter.push(&[0.0]).unwrap();
-    assert_eq!(segmenter.segments()[0].duration_ms, 5_500);
+    assert_eq!(segmenter.segments()[0].duration_ms, 2_500);
 }
 
 #[test]
@@ -671,14 +681,23 @@ fn speech_run_stop_tap_does_not_keep_the_logged_silent_wait() {
     ];
     let mut failures = Vec::new();
     for ((name, profile), expected_sizes) in profiles.into_iter().zip([
-        [Some(216_042), Some(134_674), Some(200_316), None, None],
+        [
+            Some(151_670),
+            Some(72_416),
+            Some(119_284),
+            Some(207_708),
+            None,
+            None,
+        ]
+        .as_slice(),
         [
             Some(64_044),
             Some(64_044),
             Some(64_044),
-            Some(124_608),
+            Some(118_148),
             None,
-        ],
+        ]
+        .as_slice(),
     ]) {
         let (samples, tail_noise) = logged_profile_samples(profile);
         let mut before_tail = Segmenter::new(48_000, 1, &signal_policy());

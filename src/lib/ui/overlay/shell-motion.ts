@@ -5,7 +5,7 @@ import {
   PILL_VIEW_HEIGHT_PX,
   PILL_VIEW_WIDTH_PX
 } from './border-light';
-import { MORPH_MS, type ShellPhase } from './overlay-shell-phase';
+import { MORPH_OUTWARD_MS, MORPH_RETURN_MS, type ShellPhase } from './overlay-shell-phase';
 import type { StatusTone } from './state-tone';
 
 /** Diameter of `.orb-shell` in idle resting (`overlay-shell.css`). */
@@ -200,11 +200,11 @@ export function createShellSizeModel(
 
   function update(phase: ShellPhase['phase'], tone: StatusTone, now: number, snap: boolean): void {
     if (phase === 'outward' || phase === 'landed') {
-      setAxisTarget(w, PILL_VIEW_WIDTH_PX, MORPH_MS, 0, easeOut, now, snap);
-      setAxisTarget(h, PILL_VIEW_HEIGHT_PX, MORPH_MS, 0, easeOut, now, snap);
+      setAxisTarget(w, PILL_VIEW_WIDTH_PX, MORPH_OUTWARD_MS, 0, easeOut, now, snap);
+      setAxisTarget(h, PILL_VIEW_HEIGHT_PX, MORPH_OUTWARD_MS, 0, easeOut, now, snap);
     } else if (phase === 'returning') {
-      setAxisTarget(w, ORB_DIAMETER_PX, MORPH_MS, 0, easeOut, now, snap);
-      setAxisTarget(h, ORB_DIAMETER_PX, MORPH_MS, 0, easeInOut, now, snap);
+      setAxisTarget(w, ORB_DIAMETER_PX, MORPH_RETURN_MS, 0, easeOut, now, snap);
+      setAxisTarget(h, ORB_DIAMETER_PX, MORPH_RETURN_MS, 0, easeInOut, now, snap);
     } else if (tone === 'idle') {
       setAxisTarget(w, IDLE_ORB_DIAMETER_PX, ORB_RISE_MS, ORB_GATHER_MS, ease, now, snap);
       setAxisTarget(h, IDLE_ORB_DIAMETER_PX, ORB_RISE_MS, ORB_GATHER_MS, ease, now, snap);
