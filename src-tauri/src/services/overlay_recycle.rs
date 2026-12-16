@@ -18,7 +18,7 @@ use crate::services::updater::IdleGate;
 
 const RECYCLE_EVENT: &str = "echo-overlay-recycle";
 /// Set to `None` to disable the backstop without starting a worker thread.
-const RECYCLE_THRESHOLD_BYTES: Option<u64> = Some(500 * 1024 * 1024);
+const RECYCLE_THRESHOLD_BYTES: Option<u64> = Some(200 * 1024 * 1024);
 const MIN_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const AWAY: Duration = Duration::from_secs(60);
 const ARMED_POLL: Duration = Duration::from_secs(30);
