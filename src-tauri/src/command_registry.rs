@@ -20,6 +20,8 @@ macro_rules! for_each_echo_command {
             report_transcript_delivery => crate::commands::stt::report_transcript_delivery,
             get_persisted_settings => crate::commands::storage::settings::get_persisted_settings,
             update_persisted_settings => crate::commands::storage::settings::update_persisted_settings,
+            get_replacement_rules => crate::commands::storage::replacements::get_replacement_rules,
+            save_replacement_rules => crate::commands::storage::replacements::save_replacement_rules,
             get_launch_at_login_status => crate::commands::login_item::get_launch_at_login_status,
             get_update_status => crate::commands::update::get_update_status,
             install_update => crate::commands::update::install_update,
@@ -521,6 +523,26 @@ mod tests {
     fn transcript_editing_is_not_registered() {
         let names = for_each_echo_command!(collect_command_names);
         assert!(!names.contains(&"update_persisted_transcript_text"));
+    }
+
+    #[test]
+    fn replacement_commands_are_registered_for_the_dashboard_only() {
+        let names = for_each_echo_command!(collect_command_names);
+        let compiled: serde_json::Value =
+            serde_json::from_str(include_str!("../gen/schemas/capabilities.json")).unwrap();
+        for command in ["get_replacement_rules", "save_replacement_rules"] {
+            assert!(names.contains(&command));
+            let grant = format!("allow-{}", command.replace('_', "-"));
+            for (label, capability) in compiled.as_object().unwrap() {
+                let count = capability["permissions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|p| **p == grant)
+                    .count();
+                assert_eq!(count, usize::from(label == "dashboard"), "{label} {grant}");
+            }
+        }
     }
 
     #[test]

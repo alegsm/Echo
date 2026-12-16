@@ -1,4 +1,4 @@
-//! Owner-only SQLite persistence for Echo settings and transcript history.
+//! Owner-only SQLite persistence for Echo settings, replacement rules and transcript history.
 //!
 //! The facade serializes revision-checked transactions across windows. Native
 //! setup publishes storage only after initialization and settings reads succeed.
@@ -11,6 +11,7 @@ mod database;
 mod history;
 mod models;
 mod record_validation;
+mod replacements;
 mod retention;
 mod settings;
 mod validation;
@@ -24,6 +25,7 @@ use std::sync::{
 use rusqlite::Connection;
 
 pub use models::*;
+pub use replacements::ReplacementSnapshot;
 
 pub struct EchoStorage {
     pub(super) connection: Mutex<Connection>,
@@ -83,3 +85,6 @@ mod tests;
 #[cfg(test)]
 #[path = "timestamp_tests.rs"]
 mod timestamp_tests;
+
+#[cfg(test)]
+mod replacements_tests;

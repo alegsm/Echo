@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-get-replacement-rules"
+description = "Enables the get_replacement_rules command without any pre-configured scope."
+commands.allow = ["get_replacement_rules"]
+
+[[permission]]
+identifier = "deny-get-replacement-rules"
+description = "Denies the get_replacement_rules command without any pre-configured scope."
+commands.deny = ["get_replacement_rules"]
