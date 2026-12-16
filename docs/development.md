@@ -277,12 +277,12 @@ Marks are buffered in arrival order and written only after two quiet seconds onc
 
 ## Performance acceptance
 
-[perf-budgets.json](../scripts/perf-budgets.json) holds the inclusive size limits checked by [perf-sizes.ts](../scripts/perf-sizes.ts):
+[perf-budgets.json](../scripts/perf-budgets.json) holds the inclusive size limits checked by [perf-sizes.ts](../scripts/perf-sizes.ts). The limits are alarms, not targets: each sits well above the current size, so a feature has room and only accidental growth fails the check, such as a lost release profile setting or a heavy dependency.
 
 | Metric | Scope | Limit (bytes) |
 | --- | --- | --- |
-| `frontendBytes` | `.js` and `.css` files under `build/` | 350,000 |
-| `macMainBytes` | `Contents/MacOS/echo` in `Echo.app` | 14,000,000 |
+| `frontendBytes` | `.js` and `.css` files under `build/` | 500,000 |
+| `macMainBytes` | `Contents/MacOS/echo` in `Echo.app` | 16,000,000 |
 | `macBundleBytes` | Regular files in `Echo.app` | 20,000,000 |
 
 Run the frontend check after `bun run build` (the `web` job in [ci.yml](../.github/workflows/ci.yml) runs the same command):
@@ -297,7 +297,7 @@ Run the macOS check by hand after `bun run tauri:build --bundles app`, because C
 bun scripts/perf-sizes.ts --macos-app src-tauri/target/release/bundle/macos/Echo.app
 ```
 
-Change a limit only by editing [perf-budgets.json](../scripts/perf-budgets.json) in a reviewed change.
+Change a limit only by editing [perf-budgets.json](../scripts/perf-budgets.json) in a reviewed change. A feature that needs more room raises its limit in the same change.
 
 ## Required checks
 

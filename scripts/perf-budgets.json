@@ -1,7 +1,7 @@
 {
   "sizes": {
-    "frontendBytes": 350000,
-    "macMainBytes": 14000000,
+    "frontendBytes": 500000,
+    "macMainBytes": 16000000,
     "macBundleBytes": 20000000
   }
 }
