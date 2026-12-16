@@ -6,7 +6,8 @@
   import { TONE_SPEED, TONE_COLOR, resolveTonePose } from './state-tone';
   import { createOverlayWindowController } from './overlay-window.svelte';
   import { reduceShell, retainsPreviewWindow } from './overlay-shell-phase';
-  import { createOverlayController, initialOverlayState, overlayPresentation, errorLabels } from './overlay-controller';
+  import { createOverlayController, initialOverlayState, overlayAtRest, overlayPresentation, errorLabels } from './overlay-controller';
+  import { cancelStyleCacheFlush, flushStyleCache } from './style-cache-flush';
   import { providerOptions } from '#lib/core/settings.ts';
   import { createEchoRuntime } from '#lib/runtime/runtime.ts';
   import type { EchoRuntime } from '#lib/core/types.ts';
@@ -29,6 +30,7 @@
   }
 
   const TERMINAL_STATE_MS = 4000;
+  const STYLE_CACHE_FLUSH_DELAY_MS = 500;
 
   let runtime: EchoRuntime | undefined = $state();
   const viewState = $state(initialOverlayState());
@@ -72,6 +74,10 @@
   let motionFrame: number | undefined;
   let motionGeneration = 0;
   let mounted = false;
+  let flushAfterDictation = false;
+  const styleCacheAtRest = $derived(
+    overlayAtRest(viewState) && viewState.shell.phase === 'resting' && !expanded
+  );
 
   const controller = createOverlayController(viewState, {
     reducedMotion: () => reducedMotion, refreshPreviewWindow, clearTerminalStateTimer, showTerminalStateTemporarily
@@ -110,7 +116,26 @@
       void runtime?.dispose();
       clearTerminalStateTimer();
       controller.dispose();
+      cancelStyleCacheFlush(document);
     };
+  });
+
+  $effect(() => {
+    const dictationActive = isBusy || isLoading || viewState.preview.phase !== 'hidden';
+    if (dictationActive) flushAfterDictation = true;
+    if (!styleCacheAtRest || !flushAfterDictation) return;
+    const timer = setTimeout(() => {
+      if (!mounted || !flushAfterDictation || !styleCacheAtRest) return;
+      flushAfterDictation = false;
+      // After a dictation, WebKit keeps computed-style copies for the removed preview words in its
+      // matched-declarations cache, and changing the document's font set makes WebKit drop that
+      // cache; measured on macOS 27 (WKWebView) in one process, the cache went from 13,070 entries
+      // to 51. This is observed behaviour, not a documented contract, so if WebKit changes it the
+      // call simply stops freeing memory; it is untested on WebView2 and WebKitGTK, where it is an
+      // ordinary font-set change.
+      if (typeof document !== 'undefined') flushStyleCache(document);
+    }, STYLE_CACHE_FLUSH_DELAY_MS);
+    return () => clearTimeout(timer);
   });
 
   $effect(() => {

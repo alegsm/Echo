@@ -73,6 +73,14 @@ export function overlayPresentation(state: OverlayState) {
   return { isBusy, isLoading, hasVisibleError, hasVisibleSuccess, statusTone, activityText, warningText } as const;
 }
 
+export function overlayAtRest(state: OverlayState): boolean {
+  return overlayPresentation(state).statusTone === 'idle'
+    && !state.transcriptionNotice
+    && state.preview.phase === 'hidden'
+    && !state.handsFree
+    && state.recordingProgress === null;
+}
+
 export function createOverlayController(state: OverlayState, effects: OverlayEffects) {
   const reducedMotion = () => typeof effects.reducedMotion === 'function' ? effects.reducedMotion() : effects.reducedMotion;
   let disposed = false;

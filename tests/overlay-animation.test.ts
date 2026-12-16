@@ -602,3 +602,132 @@ test('overlay stylesheet drives word reveal and trail with transforms instead of
   expect(reducedMotionCss).toMatch(/\.preview-reveal\s*\{[^}]*overflow\s*:\s*visible/);
   expect(reducedMotionCss).toMatch(/\.preview-trail[\s\S]*?\.preview-trail::after\s*\{[^}]*display\s*:\s*none/);
 });
+
+test('OverlayApp flushes WebKit style cache once 500 ms after post-dictation rest, never at startup, while active or when rest is interrupted', async () => {
+  const h = await overlay();
+  try {
+    // Substitute unavailable FontFace/FontFaceSet in happy-dom (code-health Tests 8).
+    const created: { family: string; source: string }[] = [];
+    let loadCalls = 0;
+    const events: { op: 'add' | 'delete'; face: unknown }[] = [];
+    class FakeFontFace {
+      constructor(public family: string, public source: string) {
+        created.push(this);
+      }
+      load() {
+        loadCalls++;
+        return Promise.resolve(this);
+      }
+    }
+    const fakeFonts = {
+      add(face: unknown) { events.push({ op: 'add', face }); return this; },
+      delete(face: unknown) { events.push({ op: 'delete', face }); return true; },
+      addEventListener() {},
+      removeEventListener() {}
+    };
+    Object.defineProperty(h.window, 'FontFace', { configurable: true, value: FakeFontFace });
+    Object.defineProperty(h.window.document, 'fonts', { configurable: true, value: fakeFonts });
+
+    const timersWithDelay = (delay: number) => [...h.timers.entries()].filter(([, t]) => t.delay === delay);
+    const fireDelay = (delay: number) => {
+      for (const [id, timer] of timersWithDelay(delay)) {
+        h.timers.delete(id);
+        timer.fn();
+      }
+      h.flush();
+    };
+
+    const clickButton = async (selector: string) => {
+      (h.target.querySelector(selector) as unknown as { click(): void }).click();
+      h.settleEvents();
+      await h.settle();
+    };
+
+    // No flush at startup or after expanding/collapsing without a dictation.
+    expect(timersWithDelay(500)).toHaveLength(0);
+    await clickButton('button.matrix-shell');
+    await clickButton('button.collapse-button');
+    expect(timersWithDelay(500)).toHaveLength(0);
+    expect(events).toEqual([]);
+
+    // Recording with preview words, cancelling into a returning morph, and visible terminal feedback do not schedule a flush.
+    await h.state('recording');
+    await h.send({
+      type: 'partial_transcript_changed',
+      projection: { dictationId: 'd1', phase: 'active', eligible: true, text: 'hello world', ordinal: -1 }
+    });
+    expect(timersWithDelay(500)).toHaveLength(0);
+    // Cancel directly to idle while shell is morphing back: overlayAtRest is true, but shell is not resting yet.
+    await h.state('idle');
+    expect(h.target.querySelector('main')?.getAttribute('data-morph-phase')).toBe('returning');
+    expect(timersWithDelay(500)).toHaveLength(0);
+    // Finish the returning morph (352 ms timer from trackShell): now shell is resting and the 500 ms wait starts.
+    fireDelay(352);
+    expect(h.target.querySelector('main')?.getAttribute('data-morph-phase')).toBe('resting');
+    expect(timersWithDelay(500)).toHaveLength(1);
+    expect(events).toEqual([]);
+
+    // Interrupting rest within 500 ms cancels the wait without flushing.
+    await h.state('recording');
+    expect(timersWithDelay(500)).toHaveLength(0);
+    expect(events).toEqual([]);
+
+    // Terminal feedback hides after 4000 ms, entering rest and scheduling the 500 ms wait.
+    await h.send({
+      type: 'state_changed',
+      snapshot: { ...initialOverlayState().snapshot, state: 'done', lastTranscript: { id: 't1', text: 'hello world' } as any }
+    });
+    await h.send({ type: 'transcript_completed', dictationId: 'd2', transcript: { id: 't1', text: 'hello world' } as any });
+    expect(timersWithDelay(500)).toHaveLength(0);
+    fireDelay(4000);
+    expect(timersWithDelay(500)).toHaveLength(1);
+
+    // Expanding within 500 ms also cancels the wait; collapsing starts a fresh 500 ms wait.
+    await clickButton('button.matrix-shell');
+    expect(timersWithDelay(500)).toHaveLength(0);
+    await clickButton('button.collapse-button');
+    expect(timersWithDelay(500)).toHaveLength(1);
+
+    // Waiting the full 500 ms adds one FontFace once, and deletes it 300 ms later.
+    fireDelay(500);
+    expect(created).toHaveLength(1);
+    expect(created[0]).toEqual({ family: 'echo-style-cache-flush', source: 'local("Helvetica")' });
+    expect(loadCalls).toBe(0);
+    expect(events).toEqual([{ op: 'add', face: created[0] }]);
+    expect(timersWithDelay(300)).toHaveLength(1);
+    fireDelay(300);
+    expect(events).toEqual([
+      { op: 'add', face: created[0] },
+      { op: 'delete', face: created[0] }
+    ]);
+
+    // No second flush while remaining at rest or after expanding/collapsing without another dictation.
+    await h.state('idle');
+    await clickButton('button.matrix-shell');
+    await clickButton('button.collapse-button');
+    expect(timersWithDelay(500)).toHaveLength(0);
+    expect(events).toHaveLength(2);
+
+    // Unmounting while the 300 ms delete hold is active cancels its timer and deletes the pending face.
+    await h.state('recording');
+    await h.state('idle');
+    fireDelay(500);
+    expect(created).toHaveLength(1);
+    expect(events).toEqual([
+      { op: 'add', face: created[0] },
+      { op: 'delete', face: created[0] },
+      { op: 'add', face: created[0] }
+    ]);
+    expect(timersWithDelay(300)).toHaveLength(1);
+    await h.unmount();
+    expect(events).toEqual([
+      { op: 'add', face: created[0] },
+      { op: 'delete', face: created[0] },
+      { op: 'add', face: created[0] },
+      { op: 'delete', face: created[0] }
+    ]);
+    expect(h.timers.size).toBe(0);
+  } finally {
+    await h.cleanup();
+  }
+});

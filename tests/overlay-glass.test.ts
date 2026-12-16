@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test';
 import { compileRenderer } from './helpers/render-svelte';
 import type { EchoRuntimeEvent, EchoSnapshot } from '../src/lib/core/types';
 import { emptyShell } from '../src/lib/ui/overlay/overlay-shell-phase';
-import { createOverlayController, initialOverlayState, overlayPresentation } from '../src/lib/ui/overlay/overlay-controller';
+import { createOverlayController, initialOverlayState, overlayAtRest, overlayPresentation } from '../src/lib/ui/overlay/overlay-controller';
 
 // Render the intact overlay surface. Native window placement and browser events
 // remain host-harness proof; this checks the content for each runtime state.
@@ -95,4 +95,28 @@ test('overlay runtime events clear capture feedback and present terminal errors'
   controller.handleRuntimeEvent(stateEvent('recording'));
   expect([state.actionError, state.copyStatus, state.terminalStateVisible, clears]).toEqual([null, null, false, 1]);
   controller.dispose();
+});
+
+test.each([
+  ['initial idle state', true, () => {}],
+  ['settled done snapshot after terminal feedback hides', true, (s) => { s.snapshot = { ...s.snapshot, state: 'done' }; }],
+  ['settled error snapshot after terminal feedback hides', true, (s) => { s.snapshot = { ...s.snapshot, state: 'error', lastError: 'provider_failed' }; }],
+  ['requesting_microphone snapshot', false, (s) => { s.snapshot = { ...s.snapshot, state: 'requesting_microphone' }; }],
+  ['recording snapshot', false, (s) => { s.snapshot = { ...s.snapshot, state: 'recording' }; }],
+  ['stopping snapshot', false, (s) => { s.snapshot = { ...s.snapshot, state: 'stopping' }; }],
+  ['transcribing snapshot', false, (s) => { s.snapshot = { ...s.snapshot, state: 'transcribing' }; }],
+  ['inserting snapshot', false, (s) => { s.snapshot = { ...s.snapshot, state: 'inserting' }; }],
+  ['visible success terminal state', false, (s) => { s.snapshot = { ...s.snapshot, state: 'done' }; s.terminalStateVisible = true; }],
+  ['visible error terminal state', false, (s) => { s.actionError = 'Provider timed out'; s.terminalStateVisible = true; }],
+  ['copy notice active', false, (s) => { s.copyNotice = 'Copied latest message'; }],
+  ['transcription notice active', false, (s) => { s.transcriptionNotice = 'Retrying a transcription piece…'; }],
+  ['final-minute recording warning active', false, (s) => { s.recordingProgress = { type: 'recording_progress', intentId: 'i1', sessionId: 's1', elapsedMs: 550_000, limitMs: 600_000 }; }],
+  ['recording progress before warning threshold', false, (s) => { s.recordingProgress = { type: 'recording_progress', intentId: 'i1', sessionId: 's1', elapsedMs: 10_000, limitMs: 600_000 }; }],
+  ['preview visible', false, (s) => { s.preview = { ...s.preview, phase: 'visible', text: 'hello' }; }],
+  ['preview fading', false, (s) => { s.preview = { ...s.preview, phase: 'fading', text: 'hello' }; }],
+  ['hands-free latched', false, (s) => { s.handsFree = true; }],
+] as [string, boolean, (state: ReturnType<typeof initialOverlayState>) => void][])('overlayAtRest: %s', (_label, expected, mutate) => {
+  const state = initialOverlayState();
+  mutate(state);
+  expect(overlayAtRest(state)).toBe(expected);
 });
