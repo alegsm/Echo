@@ -1,6 +1,7 @@
 use crate::audio::{AudioCapturePolicy, DesktopAudioCapture, TrustedCaptureOwner};
 use crate::commands::stt::segments::CaptureDictations;
 use crate::services::background_mode::{self, CloseAction};
+use crate::services::local_models::LocalModels;
 use crate::services::login_item;
 use crate::services::runtime::EchoRuntime;
 use crate::services::transcription_jobs::TranscriptionJobs;
@@ -99,6 +100,9 @@ fn show_tray_and_dashboard(app: &tauri::App, dashboard_visible: bool) {
 }
 
 pub fn shutdown_application<R: tauri::Runtime>(app: &AppHandle<R>) {
+    if let Some(models) = app.try_state::<std::sync::Arc<LocalModels>>() {
+        models.shutdown();
+    }
     if let Some(dictations) = app.try_state::<CaptureDictations>() {
         dictations.cancel_all();
     }
@@ -120,6 +124,7 @@ fn initialize_runtime(
 ) -> Result<DesktopAudioCapture, Box<dyn std::error::Error>> {
     let directory = commands::storage::setup::directory(app)?;
     let persisted = bootstrap(app, &directory)?;
+    app.manage(std::sync::Arc::new(LocalModels::new(directory)));
     app.manage(CaptureDictations::with_partial_publisher(
         commands::stt::events::overlay_partial_publisher(app.handle().clone()),
     ));

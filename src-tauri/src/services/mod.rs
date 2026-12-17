@@ -1,6 +1,7 @@
 pub mod background_mode;
 pub mod credentials;
 pub mod dictation;
+pub mod local_models;
 pub mod login_item;
 #[cfg(target_os = "macos")]
 pub mod overlay_recycle;

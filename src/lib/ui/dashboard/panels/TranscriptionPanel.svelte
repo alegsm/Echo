@@ -1,6 +1,7 @@
 <script lang="ts">
   import { getDashboardContext } from '../context.js';
   import { createTranscriptionController, type TranscriptionState } from './transcription-controller';
+  import LocalSettings from './LocalSettings.svelte';
   import DashboardCard from '../layout/DashboardCard.svelte';
 
   const ctx = getDashboardContext();
@@ -18,6 +19,7 @@
 <section aria-labelledby="settings-transcription">
   <DashboardCard padding="var(--card-pad)">
     <div class="card-head"><h2 id="settings-transcription" tabindex="-1">Transcription</h2></div>
+    <h3>Hosted</h3>
     <div class="language-row">
       <div><label for="transcription-language">Language</label><p id="language-help">Auto-detect identifies the spoken language; a fixed language is faster and steadier for short dictations.</p></div>
       <select id="transcription-language" value={savedLanguage} disabled={viewState.savingLanguage} aria-invalid={!!viewState.languageError} aria-describedby={viewState.languageError ? 'language-help language-error' : 'language-help'} onchange={saveLanguage}>
@@ -32,6 +34,7 @@
       <textarea id="transcription-prompt" rows="3" value={currentPrompt()} readonly={viewState.savingPrompt} aria-busy={viewState.savingPrompt} aria-invalid={!!viewState.promptError} aria-describedby={viewState.promptError ? 'prompt-help prompt-error' : 'prompt-help'} oninput={editPrompt} onblur={savePrompt}></textarea>
       {#if viewState.promptError}<p class="error" id="prompt-error" role="alert">{viewState.promptError}</p>{/if}
     </div>
+    <LocalSettings />
   </DashboardCard>
 </section>
 
@@ -39,6 +42,7 @@
   section { grid-column: 1 / -1; min-width: 0; }
   .card-head { display: flex; align-items: center; min-height: 28px; margin-bottom: 8px; }
   h2 { margin: 0; font: var(--t-caps); letter-spacing: 0.08em; text-transform: uppercase; color: var(--echo-fg-3); }
+  h3 { margin: 6px 0 0; font: var(--t-label); font-weight: 600; }
   .language-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 18px; align-items: center; padding: 12px 0; }
   .prompt-row { display: grid; gap: 10px; padding-top: 12px; border-top: 1px solid var(--echo-divider); }
   label { font: var(--t-label); color: var(--echo-fg); }

@@ -183,6 +183,12 @@
           "markdownDescription": "Enables the cancel_audio_capture command without any pre-configured scope."
         },
         {
+          "description": "Enables the cancel_local_model_download command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-cancel-local-model-download",
+          "markdownDescription": "Enables the cancel_local_model_download command without any pre-configured scope."
+        },
+        {
           "description": "Enables the cancel_transcription_job command without any pre-configured scope.",
           "type": "string",
           "const": "allow-cancel-transcription-job",
@@ -225,6 +231,18 @@
           "markdownDescription": "Enables the deliver_transcript command without any pre-configured scope."
         },
         {
+          "description": "Enables the discard_local_model_partial command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-discard-local-model-partial",
+          "markdownDescription": "Enables the discard_local_model_partial command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the download_local_model command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-download-local-model",
+          "markdownDescription": "Enables the download_local_model command without any pre-configured scope."
+        },
+        {
           "description": "Enables the find_provider_api_key command without any pre-configured scope.",
           "type": "string",
           "const": "allow-find-provider-api-key",
@@ -259,6 +277,12 @@
           "type": "string",
           "const": "allow-get-launch-at-login-status",
           "markdownDescription": "Enables the get_launch_at_login_status command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the get_local_model_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-get-local-model-status",
+          "markdownDescription": "Enables the get_local_model_status command without any pre-configured scope."
         },
         {
           "description": "Enables the get_persisted_settings command without any pre-configured scope.",
@@ -339,6 +363,12 @@
           "markdownDescription": "Enables the record_diagnostic_event command without any pre-configured scope."
         },
         {
+          "description": "Enables the remove_local_model command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-remove-local-model",
+          "markdownDescription": "Enables the remove_local_model command without any pre-configured scope."
+        },
+        {
           "description": "Enables the report_transcript_delivery command without any pre-configured scope.",
           "type": "string",
           "const": "allow-report-transcript-delivery",
@@ -393,10 +423,22 @@
           "markdownDescription": "Enables the update_persisted_settings command without any pre-configured scope."
         },
         {
+          "description": "Enables the verify_local_model command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-verify-local-model",
+          "markdownDescription": "Enables the verify_local_model command without any pre-configured scope."
+        },
+        {
           "description": "Denies the cancel_audio_capture command without any pre-configured scope.",
           "type": "string",
           "const": "deny-cancel-audio-capture",
           "markdownDescription": "Denies the cancel_audio_capture command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the cancel_local_model_download command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-cancel-local-model-download",
+          "markdownDescription": "Denies the cancel_local_model_download command without any pre-configured scope."
         },
         {
           "description": "Denies the cancel_transcription_job command without any pre-configured scope.",
@@ -441,6 +483,18 @@
           "markdownDescription": "Denies the deliver_transcript command without any pre-configured scope."
         },
         {
+          "description": "Denies the discard_local_model_partial command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-discard-local-model-partial",
+          "markdownDescription": "Denies the discard_local_model_partial command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the download_local_model command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-download-local-model",
+          "markdownDescription": "Denies the download_local_model command without any pre-configured scope."
+        },
+        {
           "description": "Denies the find_provider_api_key command without any pre-configured scope.",
           "type": "string",
           "const": "deny-find-provider-api-key",
@@ -475,6 +529,12 @@
           "type": "string",
           "const": "deny-get-launch-at-login-status",
           "markdownDescription": "Denies the get_launch_at_login_status command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the get_local_model_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-get-local-model-status",
+          "markdownDescription": "Denies the get_local_model_status command without any pre-configured scope."
         },
         {
           "description": "Denies the get_persisted_settings command without any pre-configured scope.",
@@ -555,6 +615,12 @@
           "markdownDescription": "Denies the record_diagnostic_event command without any pre-configured scope."
         },
         {
+          "description": "Denies the remove_local_model command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-remove-local-model",
+          "markdownDescription": "Denies the remove_local_model command without any pre-configured scope."
+        },
+        {
           "description": "Denies the report_transcript_delivery command without any pre-configured scope.",
           "type": "string",
           "const": "deny-report-transcript-delivery",
@@ -607,6 +673,12 @@
           "type": "string",
           "const": "deny-update-persisted-settings",
           "markdownDescription": "Denies the update_persisted_settings command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the verify_local_model command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-verify-local-model",
+          "markdownDescription": "Denies the verify_local_model command without any pre-configured scope."
         },
         {
           "description": "No features are enabled by default, as we believe\nthe clipboard can be inherently dangerous and it is \napplication specific if read and/or write access is needed.\n\nClipboard interaction needs to be explicitly enabled.\n",

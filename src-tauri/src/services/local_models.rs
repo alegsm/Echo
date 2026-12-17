@@ -1,0 +1,343 @@
+//! One manager owns both names. Only an explicit download may contact the network.
+mod catalog;
+mod files;
+mod operation;
+#[cfg(test)]
+mod tests;
+mod transport;
+
+use catalog::{Model, MODEL};
+use files::{Inventory, Paths, Stamp};
+use operation::Operation;
+use serde::Serialize;
+use std::{
+    io,
+    path::PathBuf,
+    sync::{Arc, Mutex, MutexGuard},
+    task::Waker,
+    thread,
+    time::Instant,
+};
+use uuid::Uuid;
+
+const CHUNK: usize = 64 * 1024;
+type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Error {
+    UnsafePath,
+    Conflict,
+    Filesystem,
+    Busy,
+    Space,
+    Http,
+    Redirect,
+    Protocol,
+    Overflow,
+    Incomplete,
+    Network,
+    Timeout,
+    Checksum,
+    Cancelled,
+    Interrupted,
+    Worker,
+}
+
+impl From<io::Error> for Error {
+    fn from(_: io::Error) -> Self {
+        Self::Filesystem
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum Phase {
+    Missing,
+    Partial,
+    DiscardRequired,
+    Downloading,
+    Verifying,
+    Cancelling,
+    PresentUnverified,
+    Installed,
+    Invalid,
+    Unavailable,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Status {
+    state: Phase,
+    downloaded_bytes: u64,
+    total_bytes: u64,
+    generation: String,
+    operation_id: Option<String>,
+    error: Option<Error>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct Envelope {
+    sequence: u64,
+    status: Status,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    catalog: Option<Model>,
+}
+
+pub(crate) enum Action {
+    Read,
+    Download,
+    Verify,
+    Cancel(String),
+    Discard(String),
+    Remove(String),
+}
+
+struct Active {
+    id: Uuid,
+    partial: bool,
+    phase: Phase,
+    bytes: u64,
+    last_progress: Instant,
+    sealed: bool,
+    stop: Option<Error>,
+    waiting: Option<Waker>,
+}
+
+#[derive(Default)]
+struct State {
+    active: Option<Active>,
+    shutdown: bool,
+    sequence: u64,
+    generation: Uuid,
+    observed: Option<Result<Inventory>>,
+    checked: Option<(Stamp, bool)>,
+    error: Option<Error>,
+}
+
+impl State {
+    fn invalidate(&mut self) {
+        self.generation = Uuid::new_v4();
+        self.error = None;
+        self.sequence += 1;
+    }
+
+    fn refresh(&mut self, paths: &Paths) {
+        if self.active.is_some() {
+            return;
+        }
+        let files = paths.inventory();
+        if self.observed != Some(files) {
+            self.invalidate();
+            self.observed = Some(files);
+            let installed = files.ok().and_then(|f| f.installed);
+            self.checked = self.checked.filter(|(stamp, _)| Some(*stamp) == installed);
+        }
+    }
+
+    fn phase(&self, total: u64) -> (Phase, u64) {
+        if let Some(active) = &self.active {
+            return (active.phase, active.bytes);
+        }
+        let Some(Ok(files)) = self.observed else {
+            return (Phase::Unavailable, 0);
+        };
+        if let Some(part) = files.partial {
+            if files.installed.is_some() || part.bytes > total {
+                return (Phase::DiscardRequired, part.bytes);
+            }
+            return (Phase::Partial, part.bytes);
+        }
+        let Some(file) = files.installed else {
+            return (Phase::Missing, 0);
+        };
+        let phase = if file.bytes != total {
+            Phase::Invalid
+        } else {
+            match self.checked {
+                Some((_, true)) => Phase::Installed,
+                Some((_, false)) => Phase::Invalid,
+                None => Phase::PresentUnverified,
+            }
+        };
+        (phase, file.bytes)
+    }
+
+    fn snapshot(&self, total: u64) -> Envelope {
+        let (state, downloaded_bytes) = self.phase(total);
+        Envelope {
+            sequence: self.sequence,
+            status: Status {
+                state,
+                downloaded_bytes,
+                total_bytes: total,
+                generation: self.generation.to_string(),
+                operation_id: self
+                    .active
+                    .as_ref()
+                    .filter(|a| a.partial && a.stop.is_none() && !a.sealed)
+                    .map(|a| a.id.to_string()),
+                error: self.observed.and_then(Result::err).or(self.error),
+            },
+            catalog: None,
+        }
+    }
+}
+
+pub(crate) struct LocalModels {
+    root: PathBuf,
+    model: Model,
+    state: Mutex<State>,
+    #[cfg(test)]
+    fixture: tests::Fixture,
+}
+
+type Publish = Arc<dyn Fn(Envelope) + Send + Sync>;
+
+impl LocalModels {
+    pub fn new(root: PathBuf) -> Self {
+        Self {
+            root,
+            model: MODEL,
+            state: Mutex::default(),
+            #[cfg(test)]
+            fixture: Default::default(),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn shutdown(&self) {
+        let mut state = self.lock();
+        state.shutdown = true;
+        if let Some(active) = state
+            .active
+            .as_mut()
+            .filter(|a| !a.sealed && a.stop.is_none())
+        {
+            active.stop = Some(Error::Interrupted);
+            let wake = active.waiting.take();
+            drop(state);
+            if let Some(waker) = wake {
+                waker.wake();
+            }
+        }
+    }
+
+    // Called on a blocking thread. Hold the admission lock across inspection
+    // and deletion so a confirmation can only consume the generation it saw.
+    pub fn request(self: &Arc<Self>, action: Action, publish: Publish) -> Result<Envelope> {
+        let paths = Paths::new(&self.root, self.model);
+        let total = self.model.bytes;
+        let mut state = self.lock();
+        state.refresh(&paths);
+        if matches!(action, Action::Read) {
+            let mut reply = state.snapshot(total);
+            reply.catalog = Some(self.model);
+            return Ok(reply);
+        }
+        if state.shutdown {
+            return Err(Error::Interrupted);
+        }
+        if let Action::Cancel(id) = action {
+            let active = state
+                .active
+                .as_mut()
+                .filter(|a| a.partial && !a.sealed && a.stop.is_none() && a.id.to_string() == id)
+                .ok_or(Error::Conflict)?;
+            active.stop = Some(Error::Cancelled);
+            active.phase = Phase::Cancelling;
+            let wake = active.waiting.take();
+            state.sequence += 1;
+            let reply = state.snapshot(total);
+            drop(state);
+            if let Some(waker) = wake {
+                waker.wake();
+            }
+            publish(reply.clone());
+            return Ok(reply);
+        }
+        if state.active.is_some() {
+            return Err(Error::Busy);
+        }
+        let files = state.observed.ok_or(Error::Conflict)??;
+        let partial = matches!(action, Action::Discard(_));
+        if let Action::Discard(generation) | Action::Remove(generation) = action {
+            if generation != state.generation.to_string() {
+                return Err(Error::Conflict);
+            }
+            let stamp = if partial {
+                files.partial
+            } else {
+                files.installed
+            }
+            .ok_or(Error::Conflict)?;
+            let result = paths.delete(stamp, partial);
+            state.refresh(&paths);
+            state.error = result.err();
+            state.sequence += 1;
+            let reply = state.snapshot(total);
+            drop(state);
+            publish(reply.clone());
+            return Ok(reply);
+        }
+        let (phase, bytes) = state.phase(total);
+        let operation_phase = match (action, phase) {
+            (Action::Download, Phase::Missing | Phase::Partial) if bytes < total => {
+                Phase::Downloading
+            }
+            (Action::Verify, Phase::Partial | Phase::PresentUnverified) if bytes == total => {
+                Phase::Verifying
+            }
+            _ => return Err(Error::Conflict),
+        };
+        let id = Uuid::new_v4();
+        state.invalidate();
+        state.active = Some(Active {
+            id,
+            partial: files.installed.is_none(),
+            phase: operation_phase,
+            bytes,
+            last_progress: Instant::now(),
+            sealed: false,
+            stop: None,
+            waiting: None,
+        });
+        let op = Operation {
+            manager: self.clone(),
+            paths,
+            model: self.model,
+            id,
+            publish: publish.clone(),
+        };
+        if thread::Builder::new().spawn(move || op.run(files)).is_err() {
+            state.active = None;
+            state.error = Some(Error::Worker);
+        }
+        let reply = state.snapshot(total);
+        drop(state);
+        publish(reply.clone());
+        Ok(reply)
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Point {
+    Written,
+    Hash,
+    BeforePublish,
+    Publishing,
+}
+
+#[cfg(test)]
+impl LocalModels {
+    fn reach(&self, point: Point) -> Result<()> {
+        if let Some(hook) = &self.fixture.hook {
+            hook(point)?;
+        }
+        Ok(())
+    }
+}
