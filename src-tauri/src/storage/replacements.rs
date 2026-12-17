@@ -1,5 +1,7 @@
 //! Ordered literal rules. No rule text belongs in errors or diagnostics.
+use crate::services::dictation::replacements::{source_key, Matcher};
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use rusqlite::{params, Connection, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -47,7 +49,7 @@ fn decode_rules(value: &Value) -> StorageResult<Vec<ReplacementRule>> {
                 return Err(StorageError::Validation("heard_as_empty"));
             }
             // The matcher must use this same key, including for disabled rules on re-enable.
-            if !sources.insert(rule.heard_as.to_lowercase()) {
+            if !sources.insert(source_key(&rule.heard_as)) {
                 return Err(StorageError::Validation("duplicate_heard_as"));
             }
             if rule.write.len() > MAX_FIELD_BYTES {
@@ -72,7 +74,39 @@ fn read(connection: &Connection) -> StorageResult<ReplacementSnapshot> {
     Ok(ReplacementSnapshot { revision, rules })
 }
 
+fn compile(rules: &[ReplacementRule]) -> Arc<Matcher> {
+    Arc::new(Matcher::compile(
+        rules
+            .iter()
+            .filter(|r| r.enabled)
+            .map(|r| (r.heard_as.as_str(), r.write.as_str())),
+    ))
+}
+
 impl EchoStorage {
+    pub(super) fn initialize_replacements(&self, connection: &Connection) {
+        self.publish_matcher(
+            read(connection)
+                .map(|snapshot| compile(&snapshot.rules))
+                .unwrap_or_default(),
+        );
+    }
+
+    // The connection guard orders publications. Capture only takes this pointer lock.
+    fn publish_matcher(&self, mut next: Arc<Matcher>) {
+        std::mem::swap(
+            &mut *self.matcher.lock().unwrap_or_else(|e| e.into_inner()),
+            &mut next,
+        );
+    }
+
+    pub(crate) fn replacement_matcher(&self) -> Arc<Matcher> {
+        self.matcher
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     pub fn read_replacement_rules(&self) -> StorageResult<ReplacementSnapshot> {
         let connection = self.lock()?;
         read(&connection)
@@ -101,7 +135,9 @@ impl EchoStorage {
             "UPDATE replacement_rules SET revision=?1, value_json=?2 WHERE id=1",
             params![revision, json],
         )?;
+        let next = compile(&rules);
         transaction.commit()?;
+        self.publish_matcher(next);
         Ok(ReplacementSnapshot { revision, rules })
     }
 }

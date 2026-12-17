@@ -37,7 +37,11 @@ In the final minute before the ten-minute recording limit, the overlay shows a c
 
 Settings controls language, custom prompts, automatic paste, clipboard restoration, the double tap that copies the last transcript again, Debug log, keeping Echo running when the dashboard closes and starting Echo at login. Phrasebook lets you add, search and remove spelling terms. Terms bias recognition on all providers; they do not guarantee a spelling. Custom prompts apply only to Groq and OpenAI.
 
-In **Phrasebook → Replacements**, enter the text you expect to hear in **Heard as** and the exact spelling or wording in **Write**. Choose **Add rule**. Rules start enabled and stay in the order you add them. Use the switch to disable or re-enable a rule, **Edit** to change it or **Delete** to remove it. This version saves rules locally. It doesn’t apply them to dictation yet.
+In **Phrasebook → Replacements**, enter the text you expect to hear in **Heard as** and the exact spelling or wording in **Write**. Choose **Add rule**. Rules start enabled and stay in the order you add them. Use the switch to disable or re-enable a rule, **Edit** to change it or **Delete** to remove it. Changes apply from the next recording. Echo keeps the rules on your device and applies them locally with every provider.
+
+Echo scans from left to right, ignoring case and matching whole words or phrases. The longest match at each position wins. For example, a rule for “echo studio” takes precedence over one for “echo” as soon as the second word arrives. Punctuation and spaces inside a phrase must match exactly. Echo inserts **Write** once and skips over the inserted text.
+
+Only the changed words briefly light up in the preview. Reduced motion shows them immediately. Echo applies the same rules independently to the final transcript. History, paste and Copy use that result, even if no preview appeared.
 
 Save up to 256 rules, including disabled rules. Both fields require text and accept up to 128 UTF-8 bytes each. Echo trims outer whitespace from **Heard as** and ignores case when checking for duplicates. **Write** keeps spaces exactly as entered.
 

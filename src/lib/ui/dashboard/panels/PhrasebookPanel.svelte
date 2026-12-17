@@ -27,7 +27,7 @@
 </script>
 
 <div class="phrasebook-panel">
-  <PageHeader title="Phrasebook" subtitle={editor.selected ? 'Saved locally. Dictation is unchanged.' : countLabel}>
+  <PageHeader title="Phrasebook" subtitle={editor.selected ? 'Enabled rules apply from your next dictation.' : countLabel}>
     {#snippet actions()}
       <div class="views" role="group" aria-label="Phrasebook view">
         <button type="button" aria-pressed={!editor.selected} onclick={() => { editor.selected = false; }}>Terms</button>

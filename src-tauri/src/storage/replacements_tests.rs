@@ -74,6 +74,7 @@ fn replacement_rule_limits_and_conflicts_preserve_the_committed_snapshot() {
     storage.save_replacement_rules(0, &json!(rules)).unwrap();
     let original = snapshot(&storage);
     assert_eq!(original["rules"], json!(rules));
+    let frozen = storage.replacement_matcher();
     let other = initialized(&path);
     assert!(matches!(
         other.save_replacement_rules(0, &json!([])),
@@ -103,6 +104,25 @@ fn replacement_rule_limits_and_conflicts_preserve_the_committed_snapshot() {
         );
         assert_eq!(snapshot(&other), original);
     }
+    assert!(std::sync::Arc::ptr_eq(
+        &frozen,
+        &storage.replacement_matcher()
+    ));
+    assert!(std::sync::Arc::ptr_eq(&frozen, &{
+        let _connection = storage.lock().unwrap();
+        storage.replacement_matcher()
+    }));
+    let mut input = "Écho Écho É  CHO".to_string();
+    other.replacement_matcher().apply_final(&mut input, &[]);
+    assert_eq!(input, "Écho B C");
+    storage
+        .save_replacement_rules(1, &json!([rule("Écho", "new", true)]))
+        .unwrap();
+    storage.replacement_matcher().apply_final(&mut input, &[]);
+    assert_eq!(input, "new B C");
+    let mut previous = "Écho É  CHO".to_owned();
+    frozen.apply_final(&mut previous, &[]);
+    assert_eq!(previous, "Écho C");
     drop(other);
     drop(storage);
     cleanup(&path);
@@ -139,6 +159,11 @@ fn replacement_unreadable_snapshot_refuses_overwrite_and_hides_literals() {
             )
             .unwrap();
         assert_eq!(raw, (0, bad.to_string()));
+        let reopened = initialized(&path);
+        let mut text = "private".to_string();
+        reopened.replacement_matcher().apply_final(&mut text, &[]);
+        assert_eq!(text, "private");
+        assert!(reopened.read_replacement_rules().is_err());
     }
     drop(storage);
     cleanup(&path);

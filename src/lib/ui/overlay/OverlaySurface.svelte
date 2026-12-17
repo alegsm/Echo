@@ -5,7 +5,7 @@
   import OrbLight from './OrbLight.svelte';
   import type { EchoSnapshot } from '#lib/core/types.ts';
   import type { StatusTone, TonePose } from './state-tone';
-  import { PREVIEW_CARET_FADE_MS, previewCaretState, previewContentOffset, previewWordAnimation, type PreviewWord } from './overlay-preview';
+  import { EMPHASIS_MS, PREVIEW_CARET_FADE_MS, previewCaretState, previewContentOffset, previewWordAnimation, type PreviewWord } from './overlay-preview';
 
   type SurfaceModel = {
     actionError: string | null;
@@ -89,7 +89,36 @@
 
   const wordAnimations = new WeakMap<HTMLElement, ReturnType<typeof previewWordAnimation>>();
 
+  const emphasized = new Set<string>();
+  const settled = new Set<string>();
+
+  // The preview can be unmounted while the overlay is expanded.
+  function suppressMotion() {
+    const current = new Set(model.previewWords.map(word => word.id));
+    for (const id of emphasized) if (!current.has(id)) emphasized.delete(id);
+    for (const id of settled) if (!current.has(id)) settled.delete(id);
+    if (expanded || !documentVisible || reducedMotion || notice) {
+      for (const word of model.previewWords) {
+        emphasized.add(word.id);
+        if (reducedMotion) settled.add(word.id);
+      }
+    }
+  }
+
   function revealWord(node: HTMLElement, word: PreviewWord) {
+    const now = performance.now();
+    if (!documentVisible || reducedMotion || notice) {
+      node.classList.remove('preview-replaced');
+      emphasized.add(word.id);
+      if (reducedMotion) settled.add(word.id);
+    } else if (word.emphasisUntil && !emphasized.has(word.id)) {
+      emphasized.add(word.id);
+      if (now < word.emphasisUntil) {
+        node.style.setProperty('--emphasis-delay', `${word.emphasisUntil - EMPHASIS_MS - now}ms`);
+        node.style.setProperty('--emphasis-duration', `${EMPHASIS_MS}ms`);
+        node.classList.add('preview-replaced');
+      }
+    }
     if (!documentVisible) {
       wordAnimations.delete(node);
       node.classList.add('preview-word-suspended');
@@ -97,7 +126,7 @@
     }
     node.classList.remove('preview-word-suspended');
     const previous = wordAnimations.get(node);
-    const animation = previewWordAnimation(word, performance.now(), reducedMotion, previous);
+    const animation = previewWordAnimation(word, now, reducedMotion || settled.has(word.id), previous);
     if (animation === previous) return;
     wordAnimations.set(node, animation);
     const delay = animation.delayMs;
@@ -109,7 +138,7 @@
   function measurePreview(clip: HTMLElement) {
     const content = clip.firstElementChild as HTMLElement;
     const reduce = reducedMotion;
-    const suppressed = expanded || !documentVisible;
+    const suppressed = expanded || !documentVisible || Boolean(notice);
     let frame: number | undefined;
     let active = true;
     let dirty = true;
@@ -124,15 +153,18 @@
     const rows: { left: number; top: number; width: number; bottom: number; revealAt: number }[] = [];
 
     function measure() {
+      const previous = words;
       words = untrack(() => model.previewWords);
       clipHeight = clip.clientHeight;
       lineHeight = parseFloat(getComputedStyle(content).lineHeight);
       const contentRect = content.getBoundingClientRect();
       const nodes = content.querySelectorAll<HTMLElement>('[data-preview-word]');
-      // Appends can re-centre or wrap the last row; earlier rows retain their layout.
+      // An edit can pull a word back onto the preceding row, even at equal length.
       let first = 0;
-      if (!fullMeasure && rows.length && nodes.length >= rows.length) {
-        first = rows.length - 1;
+      if (!fullMeasure && rows.length) {
+        while (first < previous.length && previous[first].id === words[first]?.id &&
+          previous[first].separator === words[first].separator && previous[first].trailing === words[first].trailing) first++;
+        first = Math.max(0, first - 1);
         while (first > 0 && rows[first - 1].top === rows[first].top) first--;
       }
       rows.length = Math.min(rows.length, nodes.length);
@@ -144,11 +176,11 @@
         row.top = rect.top - contentRect.top;
         row.width = rect.width;
         row.bottom = node.offsetTop + node.offsetHeight;
-        row.revealAt = Number(node.dataset.revealAtMs);
+        row.revealAt = settled.has(words[i].id) || words[i].revised ? 0 : Number(node.dataset.revealAtMs);
       }
       caret = content.querySelector<HTMLElement>('[data-preview-caret]');
       const last = words.at(-1);
-      caretEnd = last ? last.arrivedAt + last.revealDelayMs + last.revealDurationMs + PREVIEW_CARET_FADE_MS : 0;
+      caretEnd = last && !settled.has(last.id) ? last.arrivedAt + last.revealDelayMs + last.revealDurationMs + PREVIEW_CARET_FADE_MS : 0;
       dirty = false;
       fullMeasure = false;
     }
@@ -165,7 +197,7 @@
       }
       clip.classList.toggle('overflowing', offset < -lineHeight / 2);
       if (caret) {
-        const state = previewCaretState(words, now, reduce, caretOutput);
+        const state = caretEnd ? previewCaretState(words, now, reduce, caretOutput) : null;
         caret.style.opacity = `${state?.opacity ?? 0}`;
         if (state) {
           const row = rows[state.wordIndex];
@@ -183,9 +215,9 @@
     }
     const observer = new ResizeObserver(() => invalidate(true));
     observer.observe(clip);
-    // Content height can change on append; the mutation observer invalidates its last row.
+    // Literal whitespace edits can update a text node without changing any keys.
     const wordsObserver = new MutationObserver(() => invalidate());
-    wordsObserver.observe(content, { childList: true, subtree: true });
+    wordsObserver.observe(content, { childList: true, subtree: true, characterData: true });
     const fonts = document.fonts;
     const fontChanged = () => invalidate(true);
     fonts?.addEventListener('loadingdone', fontChanged);
@@ -204,6 +236,7 @@
 </script>
 
 <main
+  {@attach suppressMotion}
   data-state={model.snapshot.state}
   data-visual-paused={model.expanded || model.documentVisible === false}
   data-reduced-motion={Boolean(model.reducedMotion)}
@@ -229,11 +262,11 @@
           <div data-preview-pill class="preview-pill" class:fading={model.previewFading} aria-hidden="true">
             {#if notice}
               <p data-transcription-notice class="transcription-notice">{notice}</p>
-            {:else}
-            <div data-preview-clip class="preview-clip" {@attach measurePreview}>
-              <div data-preview-content class="preview-content">
-                {#each model.previewWords as word (word.id)}
-                  <span
+            {/if}
+            <div data-preview-clip hidden={Boolean(notice)} class="preview-clip" {@attach measurePreview}>
+              <div data-preview-content class="preview-content" class:literal={model.previewWords[0]?.separator !== undefined}>
+                {#each model.previewWords as word, index (word.id)}
+                  {word.separator ?? (index ? ' ' : '')}<span
                     data-preview-word
                     data-word-id={word.id}
                     data-chunk-ordinal={word.chunkOrdinal}
@@ -242,14 +275,12 @@
                     data-reveal-duration-ms={word.revealDurationMs}
                     class="preview-word"
                     {@attach (node) => revealWord(node, word)}
-                  >{word.text}<span class="preview-reveal" data-text={word.text} aria-hidden="true"></span><span class="preview-trail" data-text={word.text} aria-hidden="true"></span></span>{' '}
-                {/each}
-                {#if !model.reducedMotion && !model.previewFading}
+                  >{word.text}<span class="preview-reveal" data-text={word.text} aria-hidden="true"></span><span class="preview-trail" data-text={word.text} aria-hidden="true"></span></span>{word.trailing ?? ''}
+                {/each}{#if !model.reducedMotion && !model.previewFading}
                   <span data-preview-caret class="preview-caret"></span>
                 {/if}
               </div>
             </div>
-            {/if}
           </div>
         {/if}
       </div>

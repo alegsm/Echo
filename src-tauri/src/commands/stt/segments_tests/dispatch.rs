@@ -288,24 +288,28 @@ fn partial_events_publish_contiguous_segment_results_once_and_in_ordinal_order()
             *published.lock().unwrap(),
             vec![
                 PartialTranscriptEvent {
+                    changed_words: None,
                     status: None,
                     dictation_id: "intent".into(),
                     ordinal: 0,
                     text: "piece-0".into()
                 },
                 PartialTranscriptEvent {
+                    changed_words: None,
                     status: None,
                     dictation_id: "intent".into(),
                     ordinal: 1,
                     text: "piece-1".into()
                 },
                 PartialTranscriptEvent {
+                    changed_words: None,
                     status: None,
                     dictation_id: "intent".into(),
                     ordinal: 2,
                     text: "piece-2".into()
                 },
                 PartialTranscriptEvent {
+                    changed_words: None,
                     status: None,
                     dictation_id: "intent".into(),
                     ordinal: 3,
@@ -325,12 +329,14 @@ fn partial_events_publish_contiguous_segment_results_once_and_in_ordinal_order()
             *published.lock().unwrap(),
             vec![
                 PartialTranscriptEvent {
+                    changed_words: None,
                     status: None,
                     dictation_id: "intent".into(),
                     ordinal: 0,
                     text: "piece-0".into()
                 },
                 PartialTranscriptEvent {
+                    changed_words: None,
                     status: None,
                     dictation_id: "intent".into(),
                     ordinal: 2,

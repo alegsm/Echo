@@ -1,6 +1,7 @@
-import type { EchoRuntimeEvent } from '#lib/core/types.ts';
+import type { EchoRuntimeEvent, PartialTranscriptProjection } from '#lib/core/types.ts';
 
 export const PREVIEW_FADE_MS = 200;
+export const EMPHASIS_MS = 320;
 const PREVIEW_CHARACTER_MS = 12;
 const PREVIEW_CHUNK_MAX_MS = 900;
 export const PREVIEW_CARET_FADE_MS = 300;
@@ -20,6 +21,10 @@ export function previewContentOffset(rows: PreviewWordRow[], clipHeight: number,
 export type PreviewWord = {
   id: string;
   text: string;
+  separator?: string;
+  trailing?: string;
+  emphasisUntil?: number;
+  revised?: boolean;
   chunkOrdinal: number;
   arrivedAt: number;
   revealDelayMs: number;
@@ -29,7 +34,7 @@ export type PreviewWord = {
 /** A remounted word resumes its original timeline, or stays fully revealed. */
 export function previewWordDelay(word: PreviewWord, now: number, reducedMotion = false): number | null {
   const delay = word.arrivedAt + word.revealDelayMs - now;
-  return reducedMotion || delay <= -word.revealDurationMs ? null : delay;
+  return reducedMotion || word.revised || delay <= -word.revealDurationMs ? null : delay;
 }
 
 type PreviewWordAnimation = { wordId: string; delayMs: number | null };
@@ -85,6 +90,100 @@ type PreviewEvent = EchoRuntimeEvent | {
   generation: number;
 };
 
+// Native snapshots contain at most 768 words. Trim the stable prefix and suffix
+// before aligning the middle, so ordinary appends need no alignment matrix.
+function align(previous: string[], next: string[]): (number | undefined)[] {
+  const matches = new Array<number | undefined>(next.length);
+  let start = 0, a = previous.length, b = next.length;
+  while (start < a && start < b && previous[start] === next[start]) {
+    matches[start] = start;
+    start++;
+  }
+  while (a > start && b > start && previous[a - 1] === next[b - 1]) matches[--b] = --a;
+  if (a === start || b === start) return matches;
+  const width = b - start + 1;
+  const lengths = new Uint16Array((a - start + 1) * width);
+  for (let i = a - 1; i >= start; i--) {
+    for (let j = b - 1; j >= start; j--) {
+      const k = (i - start) * width + j - start;
+      lengths[k] = previous[i] === next[j] ? 1 + lengths[k + width + 1] : Math.max(lengths[k + 1], lengths[k + width]);
+    }
+  }
+  for (let i = start, j = start; i < a && j < b;) {
+    const k = (i - start) * width + j - start;
+    if (previous[i] === next[j]) matches[j++] = i++;
+    else if (lengths[k + width] >= lengths[k + 1]) i++;
+    else j++;
+  }
+  return matches;
+}
+
+function snapshotWords(previous: PreviewWord[], projection: PartialTranscriptProjection, now: number): PreviewWord[] {
+  const { text, changedWords = [], dictationId, ordinal } = projection;
+  const tokens = [...text.matchAll(/\P{White_Space}+/gu)];
+  const matches = align(previous.map(word => word.text), tokens.map(token => token[0]));
+  let range = 0;
+  const changed = tokens.map(token => {
+    while (range < changedWords.length && changedWords[range].end <= token.index) range++;
+    return range < changedWords.length && changedWords[range].start < token.index + token[0].length;
+  });
+  let appendFrom = 0;
+  let consumed = 0;
+  // New text inside an edit borrows the old timeline. Only a genuine tail
+  // extends the writing edge, even when a correction arrives after it faded.
+  for (let i = 0; i < matches.length; i++) {
+    const index = matches[i];
+    if (index !== undefined) {
+      appendFrom = i + 1;
+      consumed = index + 1;
+    }
+  }
+  appendFrom = Math.min(tokens.length, appendFrom + previous.length - consumed);
+  if (consumed < previous.length) {
+    while (changed[appendFrom]) appendFrom++;
+  }
+  const appended = tokens.slice(appendFrom).map(token => token[0]);
+  const tail = schedule(previous, appended, dictationId, ordinal, now, appendFrom);
+  let old = 0, end = 0;
+  return tokens.map(([value], i) => {
+    const start = tokens[i].index;
+    const separator = text.slice(end, start);
+    end = start + value.length;
+    const trailing = i === tokens.length - 1 ? text.slice(end) : '';
+    const index = matches[i];
+    if (index !== undefined) {
+      old = index + 1;
+      const word = previous[index];
+      return word.separator === separator && word.trailing === trailing ? word : { ...word, separator, trailing };
+    }
+    const revised = i < appendFrom;
+    const word = revised ? {
+      ...previous[Math.min(old++, previous.length - 1)],
+      text: value, id: JSON.stringify([dictationId, ordinal, i]), chunkOrdinal: ordinal, revised
+    } : tail[i - appendFrom];
+    const emphasisUntil = changed[i] ? now + (revised ? 0 : word.revealDelayMs) + EMPHASIS_MS : undefined;
+    return { ...word, separator, trailing, emphasisUntil };
+  });
+}
+
+function schedule(previous: PreviewWord[], appended: string[], dictationId: string, ordinal: number, now: number, offset = 0) {
+  const characterCount = appended.reduce((count, word) => count + Array.from(word).length, 0)
+    + Math.max(0, appended.length - 1);
+  const intervalMs = characterCount ? Math.min(PREVIEW_CHARACTER_MS, PREVIEW_CHUNK_MAX_MS / characterCount) : 0;
+  const last = previous.at(-1);
+  const previousEnd = last ? last.arrivedAt + last.revealDelayMs + last.revealDurationMs : now;
+  let revealDelayMs = Math.max(0, previousEnd - now);
+  return appended.map((word, index) => {
+    const revealDurationMs = Array.from(word).length * intervalMs;
+    const scheduled = {
+      id: JSON.stringify([dictationId, ordinal, index + offset]),
+      text: word, chunkOrdinal: ordinal, arrivedAt: now, revealDelayMs, revealDurationMs
+    };
+    revealDelayMs += revealDurationMs + intervalMs;
+    return scheduled;
+  });
+}
+
 /** Release clears display text immediately; delivery during capture keeps its guarded fade. */
 export function reduceOverlayPreview(state: OverlayPreview, event: PreviewEvent, now = performance.now()): OverlayPreview {
   if (event.type === 'state_changed' && event.snapshot.state !== 'recording' &&
@@ -100,30 +199,15 @@ export function reduceOverlayPreview(state: OverlayPreview, event: PreviewEvent,
       if (isNew && state.dictationId && projection.ordinal !== -1) return state;
       if (!isNew && (state.cleared || state.phase === 'fading')) return state;
       if (!isNew && projection.ordinal < state.ordinal) return state;
-      const text = projection.eligible ? projection.text.trim() : '';
-      if (!isNew && text === state.text && projection.ordinal === state.ordinal) return state;
+      const text = projection.eligible ? (projection.changedWords ? projection.text : projection.text.trim()) : '';
+      if (!isNew && text === state.text) {
+        return projection.ordinal === state.ordinal ? state : { ...state, ordinal: projection.ordinal };
+      }
       const previous = isNew ? [] : state.words;
       const suffix = text.slice(isNew ? 0 : state.text.length).trim();
-      const appended = suffix ? suffix.split(/\s+/u) : [];
-      const characterCount = appended.reduce((count, word) => count + Array.from(word).length, 0)
-        + Math.max(0, appended.length - 1);
-      const intervalMs = characterCount ? Math.min(PREVIEW_CHARACTER_MS, PREVIEW_CHUNK_MAX_MS / characterCount) : 0;
-      const last = previous.at(-1);
-      const previousEnd = last ? last.arrivedAt + last.revealDelayMs + last.revealDurationMs : now;
-      let revealDelayMs = Math.max(0, previousEnd - now);
-      const words = [...previous, ...appended.map((word, index) => {
-        const revealDurationMs = Array.from(word).length * intervalMs;
-        const scheduled = {
-          id: JSON.stringify([projection.dictationId, projection.ordinal, index]),
-          text: word,
-          chunkOrdinal: projection.ordinal,
-          arrivedAt: now,
-          revealDelayMs,
-          revealDurationMs
-        };
-        revealDelayMs += revealDurationMs + intervalMs;
-        return scheduled;
-      })];
+      const words = projection.changedWords
+        ? (text ? snapshotWords(previous, projection, now) : [])
+        : [...previous, ...schedule(previous, suffix ? suffix.split(/\s+/u) : [], projection.dictationId, projection.ordinal, now)];
       return {
         dictationId: projection.dictationId,
         generation: state.generation + (isNew ? 1 : 0),

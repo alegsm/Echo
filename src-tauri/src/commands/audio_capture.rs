@@ -44,8 +44,9 @@ pub async fn start_audio_capture(
     request: StartAudioCaptureRequest,
     window: WebviewWindow,
     capture: State<'_, DesktopAudioCapture>,
+    storage: State<'_, crate::storage::EchoStorage>,
 ) -> Result<CaptureSessionMetadata, CaptureError> {
-    let pending = prepare_capture(&request, &window, &capture)?;
+    let mut pending = prepare_capture(&request, &window, &capture)?;
     #[cfg(target_os = "macos")]
     {
         crate::services::performance::mark_start();
@@ -55,6 +56,7 @@ pub async fn start_audio_capture(
     // still compact at capture start, so no `position_overlay` call re-raises it yet.
     super::overlay_position::keep_on_top(&window);
     authorize_capture(&pending, &capture).await?;
+    pending.reservation.replacements = storage.replacement_matcher();
     begin_capture(pending, &capture).await
 }
 

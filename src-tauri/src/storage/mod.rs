@@ -19,17 +19,20 @@ mod validation;
 use std::path::Path;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Mutex, MutexGuard,
+    Arc, Mutex, MutexGuard,
 };
 
 use rusqlite::Connection;
 
+use crate::services::dictation::replacements::Matcher;
 pub use models::*;
 pub use replacements::ReplacementSnapshot;
+pub(crate) use validation::MAX_TRANSCRIPT_BYTES;
 
 pub struct EchoStorage {
     pub(super) connection: Mutex<Connection>,
     cleanup_pending: AtomicBool,
+    matcher: Mutex<Arc<Matcher>>,
 }
 
 impl EchoStorage {
@@ -37,6 +40,7 @@ impl EchoStorage {
         let connection = database::open(path.as_ref())?;
         Ok(Self {
             connection: Mutex::new(connection),
+            matcher: Mutex::default(),
             cleanup_pending: AtomicBool::new(false),
         })
     }
@@ -51,6 +55,7 @@ impl EchoStorage {
             .history_retention_days;
         retention::purge_with_current_time(&transaction, retention)?;
         transaction.commit()?;
+        self.initialize_replacements(&connection);
         Ok(self.cleanup_deleted_pages(&connection))
     }
 

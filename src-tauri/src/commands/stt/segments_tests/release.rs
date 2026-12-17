@@ -54,15 +54,25 @@ fn segments_whole_success_or_failure_retains_partial_at_duration_boundary() {
                         ..Default::default()
                     });
                     let run = dictation(&jobs, provider.clone(), Arc::new(Mutex::new(settings())));
+                    run.bind_replacements(Arc::new(
+                        crate::services::dictation::replacements::Matcher::compile([
+                            ("recovered whole", "Recovered"),
+                            ("Recovered", "cascade"),
+                            ("piece-0", "first"),
+                            ("piece-1", "second"),
+                            ("gap", "wrong"),
+                            ("piece-0 [Transcription gap]", "wrong"),
+                        ]),
+                    ));
                     let (_, result) = run.release(&release_audio(duration, 2)).await.unwrap();
                     if duration < 60_000 && whole_succeeds {
-                        assert_eq!(result.provider.transcript, "recovered whole text");
+                        assert_eq!(result.provider.transcript, "Recovered text");
                         assert!(!result.partial);
                     } else {
                         let expected = if failed_ordinal == 0 {
-                            "[Transcription gap] piece-1"
+                            "[Transcription gap] second"
                         } else {
-                            "piece-0 [Transcription gap]"
+                            "first [Transcription gap]"
                         };
                         assert_eq!(result.provider.transcript, expected);
                         assert!(result.partial);

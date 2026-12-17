@@ -570,6 +570,19 @@ main[data-morph-phase='outward'] .preview-pill:not(.fading) {
   transform: translateY(0px);
 }
 
+.preview-content.literal {
+  white-space: pre-wrap;
+}
+
+.preview-replaced {
+  animation: preview-substitution var(--emphasis-duration) ease-out var(--emphasis-delay);
+}
+
+@keyframes preview-substitution {
+  from { color: #bdeeff; text-shadow: 0 0 5px rgba(189, 238, 255, 0.65); }
+  to { color: #fff; text-shadow: inherit; }
+}
+
 .preview-word {
   position: relative;
   display: inline-block;
@@ -713,6 +726,8 @@ main[data-morph-phase='outward'] .preview-pill:not(.fading) {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .preview-replaced { animation: none !important; }
+
   .preview-reveal,
   .preview-reveal::after {
     animation: none !important;
