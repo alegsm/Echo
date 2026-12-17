@@ -65,13 +65,6 @@
             <HostedModels />
           {/if}
         </div>
-      {:else}
-        <p class="hint">
-          <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" fill="none">
-            <circle cx="12" cy="12" r="9" /><path d="M12 11v5m0-9v.1" />
-          </svg>
-          Browse either section without changing where the next recording goes.
-        </p>
       {/if}
     {/snippet}
   </LocalModelSession>
@@ -79,14 +72,11 @@
 
 <style>
   .providers-page { display: flex; flex-direction: column; flex: 1; min-height: 0; }
-  .destination, .hint { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; font: var(--t-meta); color: var(--echo-fg-2); text-shadow: var(--echo-field-halo); }
-  .destination { padding: 0 0 3px; }
+  .destination { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 0 0 3px; font: var(--t-meta); color: var(--echo-fg-2); text-shadow: var(--echo-field-halo); }
   .destination::before { content: ''; background: var(--tone-record); width: 6px; height: 6px; border-radius: 50%; margin-right: 2px; }
   strong { color: var(--echo-fg); font-weight: 550; }
   .sections { display: grid; flex: none; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--card-gap); margin: 10px 4px 0; }
   .compact { gap: 10px; }
-  .hint { flex-wrap: nowrap; gap: 9px; margin: 15px 7px; }
-  .hint svg { flex: none; color: var(--tone-record); }
   .section-heading { display: flex; flex: none; align-items: center; justify-content: space-between; gap: 8px; margin: 12px 4px 6px; text-shadow: var(--echo-field-halo); }
   h2 { margin: 0; font: 600 19px/1.3 var(--font); letter-spacing: -.025em; }
   .overview { min-height: 32px; padding: 0 4px; display: flex; align-items: center; gap: 6px; background: transparent; border: 0; cursor: pointer; font: 500 12.5px/1.4 var(--font); color: var(--tone-record); }
