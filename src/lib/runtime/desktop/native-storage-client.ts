@@ -97,6 +97,10 @@ function encodeSettingsPatch(patch: Partial<EchoSettings>): NativeSettingsPatch 
 }
 
 function normalizeSettingsEnvelope(envelope: PersistedSettings): PersistedSettings {
+  // Native storage resolves legacy rows before IPC. A missing source here is never evidence of Hosted.
+  if (envelope.settings.transcriptionSource !== 'hosted' && envelope.settings.transcriptionSource !== 'local') {
+    throw new Error('Transcription source unavailable.');
+  }
   const settings = { ...envelope.settings } as EchoSettings & Record<string, unknown>;
   for (const field of ['fallbackShortcut', 'language', 'customPrompt', 'historyRetentionDays'] as const) {
     if (settings[field] === null) settings[field] = undefined;

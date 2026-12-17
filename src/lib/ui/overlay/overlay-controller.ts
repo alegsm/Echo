@@ -1,5 +1,5 @@
 import { defaultSettings } from '#lib/core/settings.ts';
-import type { EchoErrorCode, EchoRuntimeEvent, EchoSnapshot } from '#lib/core/types.ts';
+import type { DictationActions, EchoErrorCode, EchoRuntimeEvent, EchoSnapshot } from '#lib/core/types.ts';
 import { emptyShell, reduceShell } from './overlay-shell-phase';
 import { emptyPreview, PREVIEW_FADE_MS, reduceOverlayPreview } from './overlay-preview';
 
@@ -15,6 +15,7 @@ export const errorLabels: Record<EchoErrorCode, string> = {
   missing_provider_key: 'Provider key missing',
   provider_timeout: 'Provider timed out',
   provider_failed: 'Provider failed',
+  local_failed: 'Local transcription failed',
   clipboard_failed: 'Clipboard failed',
   insertion_failed: 'Paste failed',
   history_write_failed: 'History write failed',
@@ -24,6 +25,7 @@ export const errorLabels: Record<EchoErrorCode, string> = {
 export function initialOverlayState() {
   return {
     snapshot: { mode: 'desktop', state: 'idle', activeProviderId: 'groq-whisper-turbo', activeShortcut: defaultSettings.pushToTalkShortcut } as EchoSnapshot,
+    actions: {} as DictationActions,
     handsFree: false, actionError: null as string | null, terminalStateVisible: false,
     copyStatus: null as string | null, preview: emptyPreview, shell: emptyShell,
     recordingProgress: null as Extract<EchoRuntimeEvent, { type: 'recording_progress' }> | null,
@@ -54,10 +56,13 @@ export function overlayPresentation(state: OverlayState) {
   }
   const isBusy = snapshot.state === 'requesting_microphone' || snapshot.state === 'recording';
   const isLoading = snapshot.state === 'stopping' || snapshot.state === 'transcribing' || snapshot.state === 'inserting';
+  const recovery = state.actions.recovery;
+  const recoveryNotice = recovery && !isBusy && !isLoading && !state.copyNotice
+    ? `Local failed · Open to retry · ${recovery.secondsRemaining}s` : '';
   const hasVisibleError = terminalStateVisible && Boolean(actionError || snapshot.lastError || snapshot.state === 'error');
   const hasVisibleSuccess = terminalStateVisible && snapshot.state === 'done';
   const recordingTone = snapshot.state === 'recording' && handsFree ? 'handsFree' : 'active';
-  const statusTone = hasVisibleError ? 'error'
+  const statusTone = hasVisibleError || recoveryNotice ? 'error'
     : state.copyNotice ? 'copied'
     : hasVisibleSuccess ? 'success'
     : isLoading ? 'loading'
@@ -70,11 +75,12 @@ export function overlayPresentation(state: OverlayState) {
     : snapshot.state === 'inserting' ? 'Pasting'
     : snapshot.state === 'requesting_microphone' ? 'Requesting microphone'
     : 'Working';
-  return { isBusy, isLoading, hasVisibleError, hasVisibleSuccess, statusTone, activityText, warningText } as const;
+  return { isBusy, isLoading, recoveryNotice, hasVisibleError, hasVisibleSuccess, statusTone, activityText, warningText } as const;
 }
 
 export function overlayAtRest(state: OverlayState): boolean {
   return overlayPresentation(state).statusTone === 'idle'
+    && !state.actions.recovery && state.actions.pendingJob === undefined
     && !state.transcriptionNotice
     && state.preview.phase === 'hidden'
     && state.shell.phase === 'resting'
@@ -128,7 +134,10 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
   let previewFadeTimer: ReturnType<typeof setTimeout> | undefined;
   function handleRuntimeEvent(event: EchoRuntimeEvent) {
     if (disposed) return;
-    const hadWarning = Boolean(overlayPresentation(state).warningText);
+    const before = overlayPresentation(state);
+    if (event.type === 'dictation_actions_changed') {
+      state.actions = { pendingJob: event.pendingJob, recovery: event.recovery };
+    }
     if (event.type === 'transcript_recopied') showCopyNotice();
     if (event.type === 'error' || (event.type === 'state_changed' &&
         (event.snapshot.state === 'recording' || event.snapshot.state === 'requesting_microphone'))) {
@@ -180,7 +189,7 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
       state.recordingProgress = null;
       state.warningAnnouncement = '';
       // The cancelled tap's idle may arrive after the copy notice; the pill stays until the notice ends.
-      if (!state.copyNotice) state.shell = reduceShell(state.shell, { type: 'released', reducedMotion: reducedMotion() });
+      if (!state.copyNotice && !before.recoveryNotice) state.shell = reduceShell(state.shell, { type: 'released', reducedMotion: reducedMotion() });
     }
     const nextPreview = reduceOverlayPreview(state.preview, event);
     if (nextPreview !== state.preview) {
@@ -226,7 +235,9 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
       state.copyStatus = null;
       effects.showTerminalStateTemporarily();
     }
-    if (hadWarning !== Boolean(overlayPresentation(state).warningText)) effects.refreshPreviewWindow();
+    const after = overlayPresentation(state);
+    if (Boolean(before.warningText) !== Boolean(after.warningText)
+      || Boolean(before.recoveryNotice) !== Boolean(after.recoveryNotice)) effects.refreshPreviewWindow();
   }
 
   function isRuntimeBusyState(state: EchoSnapshot['state']) {

@@ -115,6 +115,7 @@ function installCanvas2D(win: Window) {
 
 // Keep: intact components with only the native window/runtime, canvas context and browser clock simulated.
 async function overlay(options: {
+  onAction?: (name: string, id: number) => void;
   onDispose?: () => void | Promise<void>;
   onInvoke?: (command: string, args: unknown) => unknown;
   beforeMount?: (win: Window) => void;
@@ -130,6 +131,9 @@ async function overlay(options: {
   const runtime = {
     getSnapshot: async () => snapshot,
     subscribe(fn: typeof listener) { listener = fn; return () => { listener = () => {}; }; },
+    retryLocal(id: number) { options.onAction?.('retry', id); },
+    dismissLocal(id: number) { options.onAction?.('dismiss', id); },
+    cancelRecording(id: number) { options.onAction?.('cancel', id); },
     dispose() { return options.onDispose?.(); }
   } as unknown as EchoRuntime;
   async function settle() { for (let i = 0; i < 20; i++) { await Promise.resolve(); h.flush(); } }
@@ -1093,4 +1097,43 @@ test('OverlayApp recycles only at rest: cancels pending flush timers, marks resu
   } finally {
     await resumed.cleanup();
   }
+});
+
+test('Local recovery survives the feedback timer, opens by keyboard and retires on expiry', async () => {
+  const actions: [string, number][] = [];
+  const h = await overlay({ onAction: (name, id) => actions.push([name, id]) });
+  try {
+    h.reduced(true);
+    const button = (selector: string) => h.target.querySelector<import('happy-dom').HTMLButtonElement>(selector)!;
+    const recovery = { id: 9, secondsRemaining: 35, count: 1 };
+    await h.send({ type: 'state_changed', snapshot: { ...initialOverlayState().snapshot, transcriptionSource: 'local', state: 'error', lastError: 'local_failed' } });
+    await h.send({ type: 'error', code: 'local_failed', message: 'Local transcription failed.' });
+    await h.send({ type: 'dictation_actions_changed', recovery });
+    for (const timer of h.timers.values()) if (timer.delay === 4000) timer.fn();
+    await h.settle();
+    expect(h.target.querySelector('[data-preview-pill]')?.textContent).toContain('35s');
+    expect(h.window.document.activeElement).toBe(h.window.document.body);
+    const orb = button('.matrix-shell');
+    orb.focus();
+    orb.click();
+    h.settleEvents();
+    await h.settle();
+    expect(h.window.document.activeElement).toBe(button('.retry-local'));
+    button('.retry-local').click();
+    await h.send({ type: 'dictation_actions_changed', pendingJob: 10 });
+    expect(h.window.document.activeElement === button('.cancel-job')).toBe(true);
+    button('.cancel-job').click();
+    await h.send({ type: 'dictation_actions_changed', recovery: { ...recovery, id: 11 } });
+    expect(h.window.document.activeElement === button('.retry-local')).toBe(true);
+    button('.dismiss-local').focus();
+    button('.dismiss-local').click();
+    await h.send({ type: 'dictation_actions_changed' });
+    expect(h.window.document.activeElement === button('.collapse-button')).toBe(true);
+    expect(button('.retry-local')).toBeNull();
+    await h.send({ type: 'dictation_actions_changed', pendingJob: 12 });
+    expect(h.window.document.activeElement === button('.collapse-button')).toBe(true);
+    await h.send({ type: 'dictation_actions_changed' });
+    expect(h.target.querySelector('.idle-grid')?.textContent).toContain('Local · Parakeet');
+    expect(actions).toEqual([['retry', 9], ['cancel', 10], ['dismiss', 11]]);
+  } finally { await h.cleanup(); }
 });

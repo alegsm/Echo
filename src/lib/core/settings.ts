@@ -35,7 +35,10 @@ export type ProviderId = (typeof providerOptions)[number]['id'];
 export type ProviderKeyStatus = 'unchecked' | 'valid' | 'invalid';
 type ProviderKeyStatuses = Partial<Record<ProviderId, ProviderKeyStatus>>;
 
+export type TranscriptionSource = 'hosted' | 'local';
+
 export type EchoSettings = {
+  transcriptionSource: TranscriptionSource;
   pushToTalkShortcut: string;
   fallbackShortcut?: string;
   providerId: ProviderId;
@@ -66,6 +69,7 @@ function defaultPushToTalkShortcut() {
 }
 
 export const defaultSettings: EchoSettings = {
+  transcriptionSource: 'hosted',
   pushToTalkShortcut: defaultPushToTalkShortcut(),
   fallbackShortcut: 'CommandOrControl+Shift+Space',
   providerId: 'groq-whisper-turbo',

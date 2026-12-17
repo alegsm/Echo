@@ -22,7 +22,7 @@ export type ModelStatus = {
     | 'protocol' | 'overflow' | 'incomplete' | 'network' | 'timeout' | 'checksum' | 'worker' | null;
 };
 
-export type ModelEnvelope = { sequence: number; status: ModelStatus };
+export type ModelEnvelope = { sequence: number; engineAvailable: boolean; status: ModelStatus };
 
 export function createLocalModelClient(boundary: NativeCaptureBoundary) {
   return {

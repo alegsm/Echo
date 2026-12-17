@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import './overlay-shell.css';
   import './overlay-details.css';
   import OverlaySurface from './OverlaySurface.svelte';
@@ -45,7 +45,7 @@
   const expanded = $derived(overlayWindow.expanded);
 
   const presentation = $derived(overlayPresentation(viewState));
-  const retainedPreview = $derived(Boolean(presentation.warningText) || Boolean(viewState.transcriptionNotice) || Boolean(viewState.copyNotice) || retainsPreviewWindow(viewState.shell, Boolean(viewState.preview.text)));
+  const retainedPreview = $derived(Boolean(presentation.recoveryNotice) || Boolean(presentation.warningText) || Boolean(viewState.transcriptionNotice) || Boolean(viewState.copyNotice) || retainsPreviewWindow(viewState.shell, Boolean(viewState.preview.text)));
   const isBusy = $derived(presentation.isBusy);
   const isLoading = $derived(presentation.isLoading);
   const hasVisibleError = $derived(presentation.hasVisibleError);
@@ -53,6 +53,7 @@
   const statusTone = $derived(presentation.statusTone);
   const activeProvider = $derived(providerOptions.find((provider) => provider.id === viewState.snapshot.activeProviderId));
   const currentModelText = $derived(
+    viewState.snapshot.transcriptionSource === 'local' ? 'Local · Parakeet v3 Q4_K_M' :
     activeProvider ? `${activeProvider.label} / ${activeProvider.model}` : viewState.snapshot.activeProviderId
   );
   const activityText = $derived(presentation.activityText);
@@ -112,12 +113,16 @@
     preference.addEventListener('change', syncMotion);
     document.addEventListener('visibilitychange', syncVisibility);
     runtime = createRuntime({ hotkeyOwner: true });
+    let receivedState = false;
     unsubscribeRuntime = runtime.subscribe((event) => {
+      if (event.type === 'state_changed') receivedState = true;
       if (event.type === 'recycle_requested') {
         void recycleOverlay();
         return;
       }
+      const focused = event.type === 'dictation_actions_changed' && expanded ? document.activeElement : null;
       handleRuntimeEvent(event);
+      if (focused?.matches('.detail-actions button')) void restoreActionFocus(focused);
     });
 
     void overlayWindow.initialize().then(() => { if (mounted) syncShell(); });
@@ -125,7 +130,7 @@
     runtime
       .getSnapshot()
       .then((nextSnapshot) => {
-        if (mounted) viewState.snapshot = nextSnapshot;
+        if (mounted && !receivedState) viewState.snapshot = nextSnapshot;
       })
       .catch((error: unknown) => {
         if (mounted) viewState.actionError = error instanceof Error ? error.message : 'Runtime failed';
@@ -204,7 +209,7 @@
 
   function syncShell() {
     viewState.shell = reduceShell(viewState.shell, {
-      type: 'sync', hasText: Boolean(viewState.preview.text || viewState.transcriptionNotice || viewState.copyNotice), ready: overlayWindow.previewReady, reducedMotion
+      type: 'sync', hasText: Boolean(presentation.recoveryNotice || viewState.preview.text || viewState.transcriptionNotice || viewState.copyNotice), ready: overlayWindow.previewReady, reducedMotion
     });
   }
 
@@ -265,7 +270,27 @@
   async function stop() {
     if (!runtime) return;
     viewState.actionError = null;
-    viewState.snapshot = await runtime.stopRecording();
+    await runtime.stopRecording();
+  }
+
+  const detailFocusTarget = '.detail-actions button:not(:disabled), .collapse-button';
+
+  async function restoreActionFocus(previous: Element) {
+    await tick();
+    if (!mounted || !expanded || previous.isConnected || document.activeElement !== document.body) return;
+    document.querySelector<HTMLButtonElement>(detailFocusTarget)?.focus({ preventScroll: true });
+  }
+
+  async function toggleDetails(event: MouseEvent, collapse = false) {
+    const keyboard = event.detail === 0;
+    if (collapse) await overlayWindow.collapseFrom(event);
+    else await overlayWindow.toggle(event);
+    syncShell();
+    if (!keyboard || !mounted) return;
+    await tick();
+    if (!mounted) return;
+    const selector = expanded ? detailFocusTarget : '.matrix-shell';
+    document.querySelector<HTMLButtonElement>(selector)?.focus({ preventScroll: true });
   }
 
 </script>
@@ -276,6 +301,8 @@
 
 <OverlaySurface
   model={{
+    actions: viewState.actions,
+    recoveryNotice: overlayWindow.previewReady ? presentation.recoveryNotice : '',
     actionError: viewState.actionError,
     activityText,
     animationSpeed: orbMotionSpeed,
@@ -306,12 +333,15 @@
     copyAnnouncement: expanded || overlayWindow.previewReady ? viewState.copyAnnouncement : '',
     warningAnnouncement: viewState.warningAnnouncement
   }}
-  onCollapse={(event) => void overlayWindow.collapseFrom(event).then(syncShell)}
+  onCollapse={(event) => void toggleDetails(event, true)}
+  onRetry={(id) => void runtime?.retryLocal(id)}
+  onDismiss={(id) => void runtime?.dismissLocal(id)}
+  onCancel={(id) => void runtime?.cancelRecording(id)}
   onCopy={copyLastTranscript}
   onMorphFinished={finishShell}
   onDragEnd={() => overlayWindow.handleDragEnd()}
   onDragMove={(event) => void overlayWindow.handleDragMove(event)}
   onDragStart={(event) => overlayWindow.handleDragStart(event)}
   onStop={stop}
-  onToggle={(event) => void overlayWindow.toggle(event).then(syncShell)}
+  onToggle={(event) => void toggleDetails(event)}
 />

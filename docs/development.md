@@ -86,6 +86,8 @@ Inside it, `Contents/MacOS/echo-local-engine` sits beside Echo and
 The bundle contains no model weights. For local installation, use the ad-hoc
 signing commands above with this app path.
 
+Use an isolated test account with a pre-Local database backup. Follow [Local setup](../README.md#on-this-device) without a key. Restart offline and check short speech, speech over a minute and automatic stop. Check Replacements in the preview and final text, one paste, and Local provenance after reopening History. Switch sources during capture and verify that only the next recording changes destination. Check failure, local retry, dismissal, expiry and cancellation before paste. Restore the backup before testing a downgrade.
+
 ## Windows source build
 
 Run on Windows with the pinned Bun and Rust toolchains, Microsoft C++ build tools, Windows SDK, WebView2 and the `x86_64-pc-windows-msvc` Rust target. Install the C++ desktop development workload and the installer tooling required by the selected NSIS or MSI bundle. Add the Rust target if absent:
@@ -267,7 +269,7 @@ bun scripts/update-staging.ts --serve <staging directory> --tamper
 
 ## History timing report
 
-Run `bun scripts/perf-report.ts <database-path>` on an explicit Echo SQLite database. The read-only report groups valid samples by provider and timing name and prints counts, nearest-rank p50, p90 and p95 in milliseconds, and UTC date ranges. Older databases show `stages: unavailable` alongside the original timings. Missing measurements do not count as zero.
+Run `bun scripts/perf-report.ts <database-path>` on an explicit Echo SQLite database. The read-only report groups valid samples by provider and timing name and prints counts, nearest-rank p50, p90 and p95 in milliseconds, and UTC date ranges. For Local, `engineLoadMs` measures OPEN to READY and `localTranscribeMs` sums elapsed RUN times. Older databases show `stages: unavailable` alongside the original timings. Missing measurements do not count as zero.
 
 ## macOS performance log lines
 

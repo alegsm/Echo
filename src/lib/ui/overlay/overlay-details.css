@@ -138,3 +138,35 @@ main.expanded .collapse-button:hover {
     color: #fff;
   }
 }
+
+main[data-mode='orb']:not(.expanded) .matrix-shell.recovery-target {
+  aspect-ratio: auto;
+  width: 100%;
+}
+
+.detail-actions:has(.cancel-job) {
+  display: grid;
+  gap: 6px;
+  align-content: start;
+}
+
+.detail .local-recovery {
+  display: flex;
+  grid-column: 1 / -1;
+  gap: 8px;
+  align-items: center;
+}
+
+.detail .local-recovery span {
+  flex: 1;
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.local-recovery button {
+  padding-inline: 12px;
+}
+
+.detail:has(.local-recovery) .detail-content span {
+  max-height: 2.9em;
+}

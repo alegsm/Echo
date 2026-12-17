@@ -42,7 +42,7 @@
 
 <section aria-labelledby="settings-provider">
   <DashboardCard padding="var(--card-pad)">
-    <div class="card-head"><h2 id="settings-provider" tabindex="-1">Provider</h2><span>One model each</span></div>
+    <div class="card-head"><h2 id="settings-provider" tabindex="-1">Provider</h2><span>{ctx.settings().transcriptionSource === 'local' ? 'Saved for Hosted' : 'One model each'}</span></div>
     <div class="providers" role="group" aria-label="Provider">
       {#each providerOptions as option}
         <button {@attach dashboardGlow} id="provider-{option.id}" type="button" class="provider" class:echo-lit={provider.id === option.id} aria-pressed={provider.id === option.id} disabled={providerLocked() && provider.id !== option.id} onclick={() => void selectProvider(option.id)}>
@@ -52,17 +52,19 @@
         </button>
       {/each}
     </div>
-    <div class="credential-row">
-      <div class="field-wrap">
-        <label class="sr-only" for="provider-key">{provider.label} API key</label>
-        <input id="provider-key" type="password" autocomplete="off" spellcheck="false" disabled={providerLocked()} placeholder="Paste your {provider.label} key" value={ctx.apiKeyDrafts()[provider.id]} oninput={(event) => ctx.setApiKeyDraft(provider.id, event.currentTarget.value)} />
+    {#if ctx.settings().transcriptionSource === 'hosted'}
+      <div class="credential-row">
+        <div class="field-wrap">
+          <label class="sr-only" for="provider-key">{provider.label} API key</label>
+          <input id="provider-key" type="password" autocomplete="off" spellcheck="false" disabled={providerLocked()} placeholder="Paste your {provider.label} key" value={ctx.apiKeyDrafts()[provider.id]} oninput={(event) => ctx.setApiKeyDraft(provider.id, event.currentTarget.value)} />
+        </div>
+        {#if warning(provider.id)}<span class="warning" role="img" aria-label="Credential needs attention">⚠</span>{/if}
+        <button bind:this={checkButton} type="button" class="key-action check-key" class:running={checking} aria-busy={checking} disabled={providerLocked()} onclick={() => void verifyProvider(provider.id)}>{#if checking}<ProviderCheckLight />{/if}<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="16" r="4" /><path d="m11 13 9-9m-3 3 3 3" /></svg>Check key</button>
       </div>
-      {#if warning(provider.id)}<span class="warning" role="img" aria-label="Credential needs attention">⚠</span>{/if}
-      <button bind:this={checkButton} type="button" class="key-action check-key" class:running={checking} aria-busy={checking} disabled={providerLocked()} onclick={() => void verifyProvider(provider.id)}>{#if checking}<ProviderCheckLight />{/if}<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="16" r="4" /><path d="m11 13 9-9m-3 3 3 3" /></svg>Check key</button>
-    </div>
+    {/if}
     {#if removable(provider.id)}
       <button type="button" class="key-action remove-key" disabled={providerLocked()} onclick={() => requestRemoveKey(provider.id)}><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M4 7h16M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2M6.5 7l.8 12.1a2 2 0 0 0 2 1.9h5.4a2 2 0 0 0 2-1.9L17.5 7M10 11v6M14 11v6" /></svg>Remove key</button>
-    {:else}
+    {:else if ctx.settings().transcriptionSource === 'hosted'}
       <div class="find-saved">
         <button bind:this={findButton} type="button" class="key-action find-key" class:running={finding} aria-busy={finding} disabled={providerLocked()} onclick={() => void findSavedKey(provider.id)}>{#if finding}<ProviderCheckLight />{/if}<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true" focusable="false"><circle cx="10.5" cy="10.5" r="6" /><path d="m15 15 5 5" /></svg>Find saved key</button>
         {#if platform === 'macos'}<span>macOS may ask you to allow Echo access.</span>{/if}
@@ -125,7 +127,7 @@
   .result-dot.success { background: var(--tone-success); }
   .result-dot.error { background: var(--tone-error); }
   .check-result { display: flex; align-items: center; gap: 7px; margin: 10px 0 0; font: var(--t-meta); color: var(--echo-fg-2); }
-  .check-result:empty { display: none; }
+  .check-result:empty { margin: 0; }
   .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   dialog { box-sizing: border-box; max-width: min(380px, calc(100vw - 32px)); padding: var(--card-pad); border: 1px solid var(--echo-hairline); border-radius: var(--r-card); background: var(--echo-canvas); color: var(--echo-fg); }
   dialog::backdrop { background: rgba(0, 0, 0, 0.6); }

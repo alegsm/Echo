@@ -8,9 +8,11 @@ Private vulnerability reporting is enabled on this repository. If the action is 
 
 ## Boundaries
 
-Echo is a desktop dictation app that sends audio to a provider using the user's credential. Native window identity authorizes commands, OS consent gates microphone access, and provider keys authenticate remote requests. These are separate controls. A renderer-selected label or a successful Check key does not grant OS consent.
+Hosted dictation sends audio to a provider using the user's credential. Local dictation runs in the bundled Mac helper without provider credentials. Native window identity authorizes commands, OS consent gates microphone access, and provider keys authenticate remote requests. These are separate controls. A renderer-selected label or a successful Check key does not grant OS consent.
 
 Rust owns raw audio, credential resolution, provider calls, SQLite and native paste. Dashboard key drafts pass through the dedicated credential commands. Capture and transcription IPC returns identifiers, text and metadata. Capabilities limit each window; neither renderer can emit arbitrary backend events or use generic clipboard read/write commands. Settings updates, which include registering or removing the login item, and the login item status command are dashboard-only. The overlay can read settings but cannot change them or read the login record. See [IPC and events](docs/architecture.md#ipc-and-events) for authorization and targeted-event disclosure limits.
+
+Only the dashboard can change the transcription source. Local selection requires an available engine and verified model. Native capture binds the source after microphone authorization. A Local error never authorizes a Hosted request. The overlay can claim a failed Local recording once for retry or dismissal with a short-lived native token. The token stays out of settings, History, snapshots and diagnostics.
 
 Provider calls share an HTTPS-only client that rejects redirects, ignores system proxy settings and bounds connect time, request time and response size. Diagnostic events accept fixed fields and omit sensitive payloads. The [architecture reference](docs/architecture.md) owns these mechanisms; [README](README.md#privacy-and-local-data) owns the data inventory, locations and deletion instructions.
 
@@ -22,6 +24,7 @@ Updates cross three boundaries. From the network to Rust, on macOS [updater.rs](
 
 ## Accepted residual risks
 
+- The optional Mac helper runs with the user's privileges. Echo verifies the model and passes an open descriptor, but a same-user process can still modify files during use. Failed Local audio can remain in native memory for up to 60 seconds.
 - Providers process uploaded audio and request context under their own policies. Cancellation cannot recall a sent request.
 - Local transcript text, prompts and settings are plaintext SQLite data. Filesystem restrictions do not protect them from software running with the user's access.
 - Clipboard privacy markers request exclusion. Third-party clipboard managers can ignore them; explicit Copy uses ordinary clipboard behavior. Restoration preserves text only. On macOS, a foreign copy between the final `changeCount` check and restoration can be overwritten. See [delivery](docs/architecture.md#transcript-delivery).

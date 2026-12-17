@@ -3,11 +3,13 @@
   import OutlineParticles from './OutlineParticles.svelte';
   import { MORPH_OUTWARD_MS, MORPH_RETURN_MS, type ShellPhase } from './overlay-shell-phase';
   import OrbLight from './OrbLight.svelte';
-  import type { EchoSnapshot } from '#lib/core/types.ts';
+  import type { DictationActions, EchoSnapshot } from '#lib/core/types.ts';
   import type { StatusTone, TonePose } from './state-tone';
   import { EMPHASIS_MS, PREVIEW_CARET_FADE_MS, previewCaretState, previewContentOffset, previewWordAnimation, type PreviewWord } from './overlay-preview';
 
   type SurfaceModel = {
+    actions?: DictationActions;
+    recoveryNotice?: string;
     actionError: string | null;
     activityText: string;
     animationSpeed: number;
@@ -41,24 +43,29 @@
 
   type Props = {
     model: SurfaceModel;
-    onCollapse(event?: MouseEvent): void;
+    onCollapse(event: MouseEvent): void;
     onCopy(event?: MouseEvent): void;
     onDragEnd(): void;
     onDragMove(event: PointerEvent): void;
     onDragStart(event: PointerEvent): void;
     onMorphFinished(generation: number): void;
+    onRetry?(id: number): void;
+    onDismiss?(id: number): void;
+    onCancel?(id: number): void;
     onStop(): void;
     onToggle(event: MouseEvent): void;
   };
 
-  let { model, onCollapse, onCopy, onDragEnd, onDragMove, onDragStart, onMorphFinished, onStop, onToggle }: Props = $props();
+  let { model, onCollapse, onCopy, onDragEnd, onDragMove, onDragStart, onMorphFinished, onStop, onToggle, onRetry, onDismiss, onCancel }: Props = $props();
 
   const shell = $derived(model.shell);
   const expanded = $derived(model.expanded);
   const documentVisible = $derived(model.documentVisible !== false);
   const reducedMotion = $derived(Boolean(model.reducedMotion));
   // A re-copy notice is newer than any transcription notice of the cancelled first tap.
-  const notice = $derived(model.copyNotice || model.transcriptionNotice);
+  const recovery = $derived(model.actions?.recovery);
+  const pendingJob = $derived(model.actions?.pendingJob);
+  const notice = $derived(model.copyNotice || model.recoveryNotice || model.transcriptionNotice);
   const lightEligible = $derived(!expanded && documentVisible && !reducedMotion);
 
   function trackShell(node: HTMLElement) {
@@ -254,6 +261,7 @@
       <p data-recording-limit class="recording-limit">{model.warningText}</p>
     {/if}
     <div role="status" aria-live="polite" aria-atomic="true" class="sr-only">{model.transcriptionNotice ?? ''}</div>
+    <div class="sr-only" role="status">{recovery ? 'Local transcription failed. Expand Echo to retry locally or dismiss.' : ''}</div>
     <div data-copy-announcement role="status" aria-live="polite" aria-atomic="true" class="sr-only">{model.copyAnnouncement ?? ''}</div>
     <div class="morph-anchor" aria-hidden="true">
       <div data-morph-shell data-morph-phase={model.shell.phase} class="orb-shell" aria-hidden="true" {@attach trackShell}>
@@ -288,7 +296,8 @@
     <button
       class="matrix-shell"
       type="button"
-      aria-label="Expand Echo overlay"
+      class:recovery-target={Boolean(model.recoveryNotice)}
+      aria-label={model.recoveryNotice ? 'Expand Echo overlay to retry locally or dismiss' : 'Expand Echo overlay'}
       aria-hidden={model.expanded}
       onpointerdown={onDragStart}
       onpointermove={(event) => void onDragMove(event)}
@@ -316,8 +325,11 @@
 
     <div class="detail" aria-hidden={!model.expanded}>
       <div class="detail-content">
-        {#if model.transcriptionNotice}<p class="transcription-notice">{model.transcriptionNotice}</p>{/if}
-        {#if model.hasVisibleError}
+        {#if model.transcriptionNotice && !recovery}<p class="transcription-notice">{model.transcriptionNotice}</p>{/if}
+        {#if recovery && !model.isBusy && !model.isLoading && pendingJob === undefined}
+          <p>Local transcription failed</p>
+          <span>Audio stays on this device.</span>
+        {:else if model.hasVisibleError}
           <p>Error</p>
           <span>{model.actionError || model.errorLabel}</span>
         {:else if model.hasVisibleSuccess}
@@ -325,7 +337,9 @@
           <span>{model.snapshot.lastTranscript?.text || 'Last transcript copied.'}</span>
         {:else if model.isBusy || model.isLoading}
           <p>{model.activityText}</p>
-          <span>{model.currentModelText}</span>
+          <span>Next recording · {model.currentModelText}</span>
+        {:else if pendingJob !== undefined}
+          <p>Finishing dictation</p>
         {:else}
           <p>Ready</p>
           <dl class="idle-grid" aria-label="Current overlay configuration">
@@ -336,12 +350,29 @@
       </div>
       <div class="detail-actions">
         <!-- A re-copy ends visible success with its first tap, so the notice keeps the button on screen. It reads "Copied" while the notice shows. -->
-        {#if (model.hasVisibleSuccess || model.copyNotice) && model.snapshot.lastTranscript?.id}
-          <button type="button" onclick={onCopy}>{model.copyNotice ? 'Copied' : model.copyStatus || 'Copy'}</button>
-        {:else if model.snapshot.state === 'recording'}
+        {#if model.snapshot.state === 'recording'}
           <button type="button" onclick={onStop}>Stop</button>
         {/if}
+        {#if pendingJob !== undefined}
+          {#key pendingJob}
+            {@const id = pendingJob}
+            <button class="cancel-job" type="button" onclick={() => onCancel?.(id)}>{model.isBusy ? 'Cancel pending' : 'Cancel'}</button>
+          {/key}
+        {:else if (model.hasVisibleSuccess || model.copyNotice) && model.snapshot.lastTranscript?.id}
+          <button type="button" onclick={onCopy}>{model.copyNotice ? 'Copied' : model.copyStatus || 'Copy'}</button>
+        {/if}
       </div>
+      {#if recovery}
+        {#key recovery.id}
+          {@const id = recovery.id}
+          <div class="detail-actions local-recovery">
+            <span>{recovery.count > 1 ? `${recovery.count} failed · ` : 'Local · '}{recovery.secondsRemaining}s</span>
+            <button class="retry-local" type="button"
+              onclick={() => onRetry?.(id)}>Retry locally</button>
+            <button class="dismiss-local" type="button" onclick={() => onDismiss?.(id)}>Dismiss</button>
+          </div>
+        {/key}
+      {/if}
     </div>
     <button
       class="collapse-button"

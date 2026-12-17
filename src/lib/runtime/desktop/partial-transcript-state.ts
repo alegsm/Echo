@@ -13,7 +13,7 @@ export function createPartialTranscriptState(onChanged: (projection: PartialTran
   const unlisteners: (() => void)[] = [];
 
   function clear(dictationId: string | undefined = projection?.dictationId, phase: 'completed' | 'cleared' = 'cleared') {
-    if (isDisposed || !projection || projection.dictationId !== dictationId || projection.phase === 'cleared') return;
+    if (isDisposed || !projection || projection.dictationId !== dictationId || projection.phase === 'cleared' || projection.phase === phase) return;
     current = undefined;
     publish({ ...projection, text: '', changedWords: undefined, phase });
   }

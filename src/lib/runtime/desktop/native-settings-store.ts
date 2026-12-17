@@ -20,7 +20,7 @@ class NativeSettingsStore {
   async start() {
     if (this.isDisposed || this.unlisten) return;
     const pendingUnlisten = await this.client.listenSettings((event) => {
-      if (!this.current || event.revision > this.current.revision) void this.reload();
+      if (!this.current || event.revision > this.current.revision) void this.reload().catch(() => undefined);
     });
     if (this.isDisposed) {
       pendingUnlisten();
@@ -38,11 +38,12 @@ class NativeSettingsStore {
 
   async update(patch: Partial<EchoSettings>) {
     if (!this.current) await this.reload();
-    const expectedRevision = this.current?.revision ?? 0;
+    if (!this.current || this.isDisposed) throw new Error('Desktop settings are unavailable.');
+    const expectedRevision = this.current.revision;
     try {
       const result = await this.client.updateSettings(expectedRevision, patch);
       this.apply(result.current);
-      return result.current.settings;
+      return this.current.settings;
     } catch (error) {
       await this.reload();
       throw error;

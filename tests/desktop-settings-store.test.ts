@@ -101,3 +101,25 @@ async function waitFor(predicate) {
   }
   throw new Error('Condition was not met');
 }
+
+test('a late Local commit response cannot return a superseded source to the dashboard', async () => {
+  const late = deferred();
+  const hosted = revision => ({ revision, settings: { ...defaultSettings, transcriptionSource: 'hosted' } });
+  const harness = createHarness({ reads: [hosted(1), hosted(3)], update: () => late.promise });
+  const store = createNativeSettingsStore(harness.client);
+  await store.start();
+  const saving = store.update({ transcriptionSource: 'local' });
+  await store.reload();
+  late.resolve({ current: { revision: 2, settings: { ...defaultSettings, transcriptionSource: 'local' } } });
+  expect((await saving).transcriptionSource).toBe('hosted');
+  store.dispose();
+});
+
+test('only native storage may resolve a legacy source, missing or damaged IPC evidence fails closed', async () => {
+  for (const transcriptionSource of [null, undefined, 'fallback']) {
+    const client = createNativeStorageClient({
+      async invoke() { return { revision: 3, settings: { ...defaultSettings, transcriptionSource } }; }
+    });
+    await expect(client.getSettings()).rejects.toThrow('Transcription source unavailable');
+  }
+});

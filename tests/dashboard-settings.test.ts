@@ -317,7 +317,7 @@ test('Transcription renders named languages, saved tags and a multiline prompt w
   expect(html).toMatch(/<textarea[^>]*id="transcription-prompt"[^>]*rows="3"/);
   expect(html.match(/<textarea[^>]*id="transcription-prompt"[^>]*>/)![0]).not.toContain('maxlength');
   expect(html).toContain('Use &lt;plain> words.');
-  expect(html).toContain('Style or context sent with every recording.');
+  expect(html).toContain('Style or context sent to Groq or OpenAI for Hosted recordings.');
 });
 
 async function transcriptionHandlers(initial: Partial<EchoSettings> = {}) {

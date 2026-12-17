@@ -127,11 +127,12 @@ test('setup renders the shared controls in two ordered steps with the current st
   expect(first).not.toContain('Check key');
   expect(first).toMatch(/<li(?=[^>]*class="[^"]*echo-lit)(?=[^>]*aria-current="step")[^>]*>1[\s\S]*Permissions/);
   const second = render('setup', 2);
+  expect(second).toMatch(/<h2[^>]*>Transcription source<\/h2>/);
   expect(second).toContain('Check key'); expect(second).toContain('Paste your Groq key');
   expect(second).toMatch(/<button[^>]*>(?:<!--[^>]*-->)*<svg[^>]*aria-hidden="true"[^>]*>(?:(?!<\/svg>)[\s\S])*<\/svg>Find saved key<\/button>/);
   expect(first).not.toContain('Find saved key');
   expect(second).toContain('Start using Echo'); expect(second).not.toContain('Desktop permissions');
-  expect(second).toMatch(/<li(?=[^>]*class="[^"]*echo-lit)(?=[^>]*aria-current="step")[^>]*>2[\s\S]*Provider and key/);
+  expect(second).toMatch(/<li(?=[^>]*class="[^"]*echo-lit)(?=[^>]*aria-current="step")[^>]*>2[\s\S]*Transcription/);
 });
 
 test('setup leaves every rail page inactive while Settings section targets remain active', () => {

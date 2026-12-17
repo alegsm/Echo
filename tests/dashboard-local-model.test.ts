@@ -15,14 +15,14 @@ const catalog: ModelCatalog = {
 };
 
 function snapshot(sequence: number, state: ModelStatus['state'], extra: Partial<ModelStatus> = {}): ModelEnvelope {
-  return { sequence, status: { state, totalBytes: catalog.bytes, downloadedBytes: 0, error: null,
+  return { sequence, engineAvailable: true, status: { state, totalBytes: catalog.bytes, downloadedBytes: 0, error: null,
     operationId: null, generation: String(sequence), ...extra } };
 }
 
 const getStatus = 'get_local_model_status';
 const event = 'echo-local-model-status';
 
-async function mount(initial = snapshot(1, 'missing')) {
+async function mount(initial = snapshot(1, 'missing'), transcriptionSource: 'hosted' | 'local' = 'hosted', savedKey = false) {
   const h = await clientHarness(new URL('../src/lib/ui/dashboard/DashboardApp.svelte', import.meta.url));
   const callbacks = new Map<number, (value: unknown) => void>();
   let callbackId = 0, modelListener = 0;
@@ -30,7 +30,10 @@ async function mount(initial = snapshot(1, 'missing')) {
   const patches: unknown[] = [];
   let current = initial;
   let handle: (command: string) => Promise<ModelEnvelope> = async () => current;
-  let settings = { ...defaultSettings, language: 'pt-BR', customPrompt: 'Preserve' };
+  const credentials: string[] = [];
+  let rejectChange = false;
+  let settings = { ...defaultSettings, transcriptionSource, language: 'pt-BR', customPrompt: 'Preserve' };
+  if (savedKey) settings.providerKeySaved = { [settings.providerId]: true };
   const desktop = { mode: 'desktop', state: 'idle', activeProviderId: settings.providerId, activeShortcut: 'Fn' };
   (h.window as any).__TAURI_INTERNALS__ = {
     metadata: { currentWindow: { label: 'dashboard' } },
@@ -49,6 +52,7 @@ async function mount(initial = snapshot(1, 'missing')) {
         const response = await handle(command);
         return command === getStatus ? { ...response, catalog } : response;
       }
+      if (command.includes('provider') || command.includes('key')) credentials.push(command);
       switch (command) {
         case 'plugin:window|is_maximized': return false;
         case 'get_desktop_runtime_snapshot': return { sequence: 1, snapshot: desktop };
@@ -56,9 +60,12 @@ async function mount(initial = snapshot(1, 'missing')) {
         case 'get_desktop_permissions': return undefined;
         case 'get_launch_at_login_status': return { registered: false };
         case 'get_diagnostic_context': return { logFilePath: 'fixture' };
-        case 'provider_api_key_presence': return {};
+        case 'provider_api_key_presence': return settings.providerKeySaved;
+        case 'delete_provider_api_key': throw new Error('private native detail');
         case 'list_persisted_history': return { records: [], totalCount: 0, revision: 1, cleanupStatus: 'complete' };
         case 'update_persisted_settings':
+          expect(args.expectedRevision).toBe(patches.length + 1);
+          if (rejectChange) throw new Error('private native detail');
           const previous = { revision: patches.length + 1, settings };
           patches.push(args.patch);
           settings = { ...settings, ...args.patch };
@@ -81,7 +88,7 @@ async function mount(initial = snapshot(1, 'missing')) {
     node.focus(); node.click();
     await settle();
   }
-  return { h, calls, patches, button, click, settle,
+  return { h, calls, patches, credentials, reject: (reject: boolean) => { rejectChange = reject; }, button, click, settle,
     settings: () => click('nav [aria-label="Settings"]'),
     choose: (action: string) => click(`.local-model [data-action="${action}"]`),
     receive: async (value: ModelEnvelope) => { callbacks.get(modelListener)!({ payload: value }); await settle(); },
@@ -91,6 +98,23 @@ async function mount(initial = snapshot(1, 'missing')) {
     text: () => h.target.querySelector('.local-model')!.textContent!
   };
 }
+
+test('Local keeps the failed saved-key removal in the status region after the dialog closes', async () => {
+  const m = await mount(snapshot(1, 'installed'), 'local', true);
+  try {
+    await m.settings();
+    await m.click('.remove-key');
+    const dialog = 'dialog[aria-label="Remove saved key"]';
+    expect(m.h.target.querySelector(dialog)?.hasAttribute('open')).toBe(true);
+    await m.click(`${dialog} button:last-child`);
+    expect(m.h.target.querySelector(dialog)?.hasAttribute('open')).toBe(false);
+    expect(m.h.target.querySelector('.check-result[role="status"]')?.textContent).toBe('Key could not be removed. Try again.');
+    expect(m.h.target.textContent).not.toContain('private native detail');
+    expect(m.credentials.filter(command => command === 'delete_provider_api_key')).toHaveLength(1);
+    expect(m.button('local').getAttribute('aria-pressed')).toBe('true');
+    expect(m.patches).toEqual([]);
+  } finally { await m.h.cleanup(); }
+});
 
 test('keyless Settings loads only metadata and keeps Hosted and Setup available', async () => {
   const m = await mount();
@@ -237,5 +261,60 @@ test('unavailable storage leaves the Hosted language and prompt editable and ret
     expect(m.button('download').textContent).toBe('Download');
     expect(language.value).toBe('es');
     expect(prompt.value).toBe('Edited');
+  } finally { await m.h.cleanup(); }
+});
+
+test('Setup only commits verified Local by explicit choice, preserving Hosted settings across refusals and switches', async () => {
+  const m = await mount();
+  try {
+    await m.click('.first-launch .primary');
+    for (const [index, state] of (['missing', 'invalid', 'present_unverified', 'verifying'] as const).entries()) {
+      await m.receive(snapshot(index + 2, state));
+      expect(m.button('local').disabled).toBeTrue();
+    }
+    await m.receive({ ...snapshot(10, 'installed'), engineAvailable: false });
+    expect(m.button('local').disabled).toBeTrue();
+    expect(m.text()).toContain('unavailable');
+    const verified = snapshot(11, 'installed');
+    m.respond(verified);
+    await m.receive(verified);
+    expect(m.button('local').disabled).toBeFalse();
+    expect(m.patches).toEqual([]);
+    m.reject(true);
+    await m.choose('local');
+    expect(m.button('hosted').getAttribute('aria-pressed')).toBe('true');
+    expect(m.text()).toContain('couldn’t');
+    expect(m.text()).not.toContain('private native detail');
+    m.reject(false);
+    m.credentials.length = 0;
+    await m.choose('local');
+    expect(m.credentials).toEqual([]);
+    expect(m.h.target.querySelector('.local-model [role="alert"]')).toBeNull();
+    expect(m.button('local').getAttribute('aria-pressed')).toBe('true');
+    expect(m.button('remove')).toBeNull();
+    expect(m.h.target.querySelector('#provider-key')).toBeNull();
+    expect(m.text()).toContain('Replacements');
+    await m.click('.first-launch .primary');
+    expect(m.h.target.textContent).not.toContain('Finish setup');
+    expect(m.h.target.querySelector('.provider-label')?.textContent).toBe('Local');
+    await m.settings();
+    await m.choose('hosted');
+    expect(m.h.target.querySelector('#provider-groq-whisper-turbo')?.getAttribute('aria-pressed')).toBe('true');
+    expect(m.h.target.querySelector('textarea')?.value).toBe('Preserve');
+    expect(m.patches).toEqual([{ transcriptionSource: 'local' }, { transcriptionSource: 'hosted' }]);
+  } finally { await m.h.cleanup(); }
+});
+
+test('Local restart stays keyless with missing files or helper until the user switches', async () => {
+  const m = await mount({ ...snapshot(1, 'missing'), engineAvailable: false }, 'local');
+  try {
+    expect(m.h.target.querySelector('.history-panel')).not.toBeNull();
+    await m.settings();
+    expect(m.button('local').getAttribute('aria-pressed')).toBe('true');
+    expect(m.text()).toContain('unavailable');
+    expect(m.credentials).toEqual([]);
+    expect(m.patches).toEqual([]);
+    await m.choose('hosted');
+    expect(m.patches).toEqual([{ transcriptionSource: 'hosted' }]);
   } finally { await m.h.cleanup(); }
 });

@@ -1,4 +1,4 @@
-import type { EchoSettings } from './settings';
+import type { EchoSettings, TranscriptionSource } from './settings';
 import type { ProviderId } from './settings';
 import type { TranscriptRecord } from './transcript';
 
@@ -31,6 +31,7 @@ export type EchoErrorCode =
   | 'missing_provider_key'
   | 'provider_timeout'
   | 'provider_failed'
+  | 'local_failed'
   | 'clipboard_failed'
   | 'insertion_failed'
   | 'history_write_failed'
@@ -40,6 +41,7 @@ export type EchoSnapshot = {
   nativeModifierAvailable?: boolean | null;
   mode: EchoMode;
   state: EchoState;
+  transcriptionSource?: TranscriptionSource;
   activeProviderId: string;
   activeShortcut: string;
   lastError?: EchoErrorCode;
@@ -64,7 +66,13 @@ export type PartialTranscriptProjection = {
   phase: 'active' | 'completed' | 'cleared';
 };
 
+export type DictationActions = {
+  pendingJob?: number;
+  recovery?: { id: number; secondsRemaining: number; count: number };
+};
+
 export type EchoRuntimeEvent =
+  | ({ type: 'dictation_actions_changed' } & DictationActions)
   | { type: 'state_changed'; snapshot: EchoSnapshot }
   | { type: 'hands_free_changed'; active: boolean }
   | { type: 'recording_progress'; intentId: string; sessionId: string; elapsedMs: number; limitMs: number }
@@ -82,7 +90,9 @@ export interface EchoRuntime {
   kind: 'tauri';
   startRecording(): Promise<EchoSnapshot>;
   stopRecording(): Promise<EchoSnapshot>;
-  cancelRecording(): Promise<EchoSnapshot>;
+  cancelRecording(pendingJob?: number): Promise<EchoSnapshot>;
+  retryLocal(id: number): Promise<void>;
+  dismissLocal(id: number): Promise<void>;
   copyTranscript(id: string): Promise<void>;
   listHistory(limit: number): Promise<TranscriptRecord[]>;
   getHistoryCount(): Promise<number>;

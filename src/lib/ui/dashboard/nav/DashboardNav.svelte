@@ -22,7 +22,8 @@
   const pages = ['history', 'phrasebook', 'settings'] as const;
   const labels = ['History', 'Phrasebook', 'Settings'];
   let page = $derived(activeTab === 'setup' ? undefined : activeTab === 'history' || activeTab === 'phrasebook' ? activeTab : 'settings');
-  let provider = $derived(providerOptions.find((item) => item.id === ctx.settings().providerId));
+  let sourceLabel = $derived(ctx.settings().transcriptionSource === 'local'
+    ? 'Local' : providerOptions.find((item) => item.id === ctx.settings().providerId)?.label);
   let platform = $derived(desktopPlatform(ctx.permissions()));
   let shortcut = $derived(shortcutLabel(ctx.settings().pushToTalkShortcut, platform));
   let missing = $derived(ctx.permissions() ? applicablePermissionKinds(ctx.permissions()).some((kind) => !ctx.permissions()![kind]?.granted) : undefined);
@@ -51,9 +52,9 @@
       </button>
     {/each}
   </nav>
-  <button class="dashboard-status" type="button" onclick={() => onselect('permissions')} title={`${shortcut} · ${provider?.label} · ${permissionStatus}`} aria-label={`Shortcut ${shortcut}, ${provider?.label}. ${permissionStatus}`}>
+  <button class="dashboard-status" type="button" onclick={() => onselect('permissions')} title={`${shortcut} · ${sourceLabel} · ${permissionStatus}`} aria-label={`Shortcut ${shortcut}, ${sourceLabel}. ${permissionStatus}`}>
     <span class="status-copy"><kbd>{shortcut}</kbd></span>
-    <span aria-hidden="true" class="status-dot" class:needs-attention={ctx.permissionCheckState() === 'unknown' || missing !== false}></span><span class="status-copy provider-label">{provider?.label}</span>
+    <span aria-hidden="true" class="status-dot" class:needs-attention={ctx.permissionCheckState() === 'unknown' || missing !== false}></span><span class="status-copy provider-label">{sourceLabel}</span>
   </button>
   <div class="dashboard-version" class:has-update={updateView.kind !== 'hidden'}>
     <p><span class="sr-only">Version </span><span aria-hidden="true">v</span>{__APP_VERSION__}</p>

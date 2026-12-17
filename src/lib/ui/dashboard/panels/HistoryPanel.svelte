@@ -13,6 +13,7 @@
   import { createHistoryController, initialHistoryState, dayLabel, timeLabel } from './history-controller';
   import './history-panel.css';
   import { getDashboardContext } from '../context.js';
+  import { providerOptions } from '#lib/core/settings.ts';
   import type { TranscriptRecord } from '#lib/core/transcript.ts';
   import AlertBanner from '../AlertBanner.svelte';
   import HistoryConfirmations from './HistoryConfirmations.svelte';
@@ -37,6 +38,12 @@
     focusHeading: () => document.querySelector<HTMLElement>('.history-panel h1')?.focus(),
     retentionInputs: () => [...document.querySelectorAll<HTMLInputElement>('input[name="history-retention"]')]
   });
+  function sourceLabel(record: TranscriptRecord) {
+    if (record.providerId === 'local') return 'Local · Parakeet v3 Q4_K_M';
+    const provider = providerOptions.find(({ id }) => id === record.providerId);
+    return provider ? `Hosted · ${provider.label}` : record.providerId;
+  }
+
   onDestroy(dispose);
   $effect(() => { records.length; void refreshTotalCount(); });
   $effect(mount);
@@ -89,7 +96,7 @@
       {#if latest}
         <article {@attach dashboardGlow} class="history-latest echo-lit" aria-labelledby="latest-heading">
           <header class="history-row-header">
-            <h2 id="latest-heading">Latest · {dayLabel(latest.createdAt)} {timeLabel(latest.createdAt)}</h2>
+            <h2 id="latest-heading">Latest · {dayLabel(latest.createdAt)} {timeLabel(latest.createdAt)} · {sourceLabel(latest)}</h2>
             {@render transcriptActions(latest, true)}
           </header>
           <p class="transcript">{latest.text}</p>
@@ -102,7 +109,10 @@
             {#each records.slice(1).filter((record) => dayLabel(record.createdAt) === day) as record (record.id)}
               <li class="history-row">
                 <time datetime={record.createdAt}>{timeLabel(record.createdAt)}</time>
-                <p class="transcript">{record.text}</p>
+                <div>
+                  <div class="history-source">{sourceLabel(record)}</div>
+                  <p class="transcript">{record.text}</p>
+                </div>
                 {@render transcriptActions(record)}
               </li>
             {/each}
@@ -150,5 +160,6 @@
 />
 
 <style>
+  .history-source { font: var(--t-meta); color: var(--echo-fg-2); margin-bottom: 4px; overflow-wrap: anywhere; }
   .setup-entry { align-self: flex-start; padding: 6px 4px; border: 0; background: transparent; color: var(--echo-fg-2); font: var(--t-meta); cursor: pointer; }
 </style>

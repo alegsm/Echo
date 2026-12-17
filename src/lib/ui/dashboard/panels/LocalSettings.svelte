@@ -1,27 +1,62 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
+  import { providerOptions } from '#lib/core/settings.ts';
+  import { getDashboardContext } from '../context.js';
   import { invoke } from '@tauri-apps/api/core';
   import { listen } from '@tauri-apps/api/event';
   import { createLocalModelClient } from '#lib/runtime/desktop/local-model-client.ts';
   import { createLocalModelController, modelActions, modelError, phaseLabels, type LocalModelView } from './local-model-controller';
 
+  let { setup = false }: { setup?: boolean } = $props();
+  const ctx = getDashboardContext();
+  const source = $derived(ctx.settings().transcriptionSource);
+  const local = $derived(source === 'local');
+  const provider = $derived(providerOptions.find(({ id }) => id === ctx.settings().providerId)?.label);
   let dialog: HTMLDialogElement;
   let actions: HTMLDivElement;
-  const view = $state<LocalModelView>({ pending: false });
-  const { mount, choose, closeDialog, dialogKey } = createLocalModelController(
-    createLocalModelClient({ invoke, listen }), view, { tick, dialog: () => dialog, actions: () => actions }
+  const view = $state<LocalModelView>({ pending: false, savingSource: false });
+  const { mount, choose, closeDialog, dialogKey, select, canSelectLocal } = createLocalModelController(
+    createLocalModelClient({ invoke, listen }), ctx, view, { tick, dialog: () => dialog, actions: () => actions }
   );
   onMount(mount);
   const catalog = $derived(view.catalog);
   const status = $derived(view.status);
-  const choices = $derived(modelActions(view));
+  const eligible = $derived(canSelectLocal());
+  const choices = $derived(modelActions(view).filter(([action]) => action !== 'remove' || !local));
   const failure = $derived(view.failure ?? modelError(status));
   const bytes = new Intl.NumberFormat('en-US');
 </script>
 
 <div class="local-model">
-  <h3>On this device</h3>
-  <p>Install the model now for a future release. Dictation still uses your hosted provider. Parakeet ignores prompt hints.</p>
+  {#if setup}
+    <h2>Transcription source</h2>
+  {:else}
+    <h3>Transcription source</h3>
+  {/if}
+  <div class="actions sources" role="group" aria-label="Transcription source" aria-busy={view.savingSource}>
+    <button type="button" data-action="hosted" aria-pressed={!local} aria-disabled={view.savingSource}
+      onclick={() => select('hosted')}>Hosted · {provider}</button>
+    <button type="button" data-action="local" aria-pressed={local} aria-disabled={view.savingSource || (!local && !eligible)}
+      disabled={!local && !eligible} aria-describedby="local-help" onclick={() => select('local')}>Local · Parakeet</button>
+  </div>
+  <p role="status">{view.savingSource ? 'Saving source…' : local
+    ? 'Local selected. New recordings stay on this device.'
+    : `Hosted selected. New recordings go to ${provider}.`}</p>
+  {#if view.sourceError}<p class="error" role="alert">{view.sourceError}</p>{/if}
+  <h3 class="device">On this device</h3>
+  <p id="local-help">Local needs no key. Parakeet detects the language, ignores prompt hints and Phrasebook Terms, and supports Replacements.</p>
+  {#if view.engineAvailable === false}
+    <p class="error">Local dictation is unavailable. It requires an Apple silicon Mac and a build with the local engine.</p>
+  {:else if local && status?.state === 'present_unverified'}
+    <p>Echo will verify the file offline at the next recording. You can also verify it now.</p>
+  {:else if local && !eligible && !view.pending}
+    <p class="error">Local dictation is unavailable until the model is verified.</p>
+  {:else if !local && !eligible}
+    <p>Install and verify Parakeet to select Local.</p>
+  {/if}
+  {#if local && (status?.state === 'installed' || status?.state === 'invalid' || status?.state === 'present_unverified')}
+    <p>Switch to Hosted before removing Parakeet.</p>
+  {/if}
   <div class="model-row">
     <div>
       <p class="name">Parakeet TDT 0.6B v3 · Q4_K_M</p>
@@ -77,10 +112,14 @@
 </dialog>
 
 <style>
-  .local-model { min-width: 0; margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--echo-divider); overflow-wrap: anywhere; }
-  h3 { margin: 0; font: var(--t-label); font-weight: 600; }
+  .local-model { min-width: 0; overflow-wrap: anywhere; }
+  h2, h3 { margin: 0; font: var(--t-label); font-weight: 600; }
   p, dl, pre, .progress { margin: 4px 0 0; color: var(--echo-fg-2); font: var(--t-meta); }
   .model-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin: 14px 0 10px; }
+  .sources { margin: 10px 0 8px; }
+  .sources button[aria-pressed="true"] { background: var(--echo-light); color: var(--echo-ink-on-light); }
+  .sources button:disabled { color: var(--echo-fg-3); cursor: not-allowed; }
+  .device { margin-top: 18px; }
   .name { margin: 0; color: var(--echo-fg); font: var(--t-label); }
   .actions { display: flex; flex-wrap: wrap; gap: 8px; }
   button { min-height: 34px; padding: 6px 16px; border: 0; border-radius: var(--r-bar); background: var(--echo-fill-1); box-shadow: inset 0 0 0 1px var(--echo-hairline); color: var(--echo-fg); font: 500 13px/1.3 var(--font); cursor: pointer; }

@@ -56,6 +56,7 @@ export const errorLabels: Record<EchoErrorCode, string> = {
   missing_provider_key: 'Provider key missing. Add a key or use Find saved key in Settings > Provider.',
   provider_timeout: 'Provider timed out.',
   provider_failed: 'Provider transcription failed.',
+  local_failed: 'Local transcription failed. Check Parakeet in Settings > Transcription.',
   clipboard_failed: 'Transcript could not be copied.',
   insertion_failed: 'Transcript could not be inserted.',
   history_write_failed: 'Transcript saved locally, but history write failed.',
@@ -67,12 +68,15 @@ type DashboardEffects = { tick: () => Promise<void>; focusPermissions: () => voi
 export function createDashboardController(state: DashboardState, effects: DashboardEffects) {
   let setupEvaluated = false;
   let presenceRequest = 0;
+  let settingsRequest = 0;
+  let historyRequest = 0;
+  let snapshotReceived = false;
 
   function alert(): { label: string; message: string } | null {
     if (state.bootError) return { label: 'Network Failure', message: state.bootError };
     if (state.actionError) return { label: 'Action failed', message: state.actionError };
     const code = state.snapshot.lastError;
-    if (!code) return null;
+    if (!code || (code === 'missing_provider_key' && state.settings.transcriptionSource === 'local')) return null;
     const label = code === 'missing_provider_key' ? 'Provider setup'
       : code === 'provider_timeout' || code === 'provider_failed' ? 'Network Failure'
       : 'Action failed';
@@ -95,8 +99,10 @@ export function createDashboardController(state: DashboardState, effects: Dashbo
 
   async function updateSettings(patch: Partial<EchoSettings>): Promise<EchoSettings> {
     if (!state.runtime) throw new Error('Runtime not ready');
-    state.settings = await state.runtime.updateSettings(patch);
-    return state.settings;
+    const request = ++settingsRequest;
+    const committed = await state.runtime.updateSettings(patch);
+    if (request === settingsRequest) state.settings = committed;
+    return committed;
   }
 
   function setPermissions(next: DesktopPermissions) {
@@ -105,11 +111,18 @@ export function createDashboardController(state: DashboardState, effects: Dashbo
   }
 
   function needsSetup() {
-    return state.providerPresenceKnown && !Object.values(state.providerKeyPresence).some(Boolean);
+    return state.settings.transcriptionSource === 'hosted' && state.providerPresenceKnown && !Object.values(state.providerKeyPresence).some(Boolean);
   }
 
   async function refreshProviderKeyPresence() {
     const request = ++presenceRequest;
+    if (state.settings.transcriptionSource === 'local') {
+      setupEvaluated = true;
+      state.providerKeyPresence = Object.fromEntries(providerOptions.map(({ id }) =>
+        [id, state.settings.providerKeySaved?.[id] === true])) as Record<ProviderId, boolean>;
+      state.providerPresenceKnown = true;
+      return;
+    }
     try {
       const presence = await state.runtime?.getProviderApiKeyPresence();
       if (presence && request === presenceRequest) {
@@ -127,6 +140,7 @@ export function createDashboardController(state: DashboardState, effects: Dashbo
 
   function handleRuntimeEvent(event: EchoRuntimeEvent) {
     if (event.type === 'state_changed') {
+      snapshotReceived = true;
       state.snapshot = event.snapshot;
     }
 
@@ -135,8 +149,7 @@ export function createDashboardController(state: DashboardState, effects: Dashbo
     }
 
     if (event.type === 'settings_changed') {
-      void state.runtime?.getSettings().then((next) => { state.settings = next; void refreshProviderKeyPresence(); })
-        .catch(() => { state.actionError = 'Settings could not be refreshed. Try again.'; });
+      readSettings();
     }
 
     if (event.type === 'credentials_updated') {
@@ -164,7 +177,20 @@ export function createDashboardController(state: DashboardState, effects: Dashbo
     if (!state.runtime) return;
 
     state.historyLimit = Math.max(100, Math.floor(limit));
-    state.history = await state.runtime.listHistory(state.historyLimit);
+    const request = ++historyRequest;
+    const records = await state.runtime.listHistory(state.historyLimit);
+    if (request === historyRequest) state.history = records;
+  }
+
+  function readSettings(initial = false) {
+    const request = ++settingsRequest;
+    void state.runtime?.getSettings().then((next) => {
+      if (request === settingsRequest) setSettingsFromRuntime(next);
+    }).catch((error: unknown) => {
+      if (request !== settingsRequest) return;
+      if (initial) state.bootError = error instanceof Error ? error.message : 'Settings failed to load';
+      else state.actionError = 'Settings could not be refreshed. Try again.';
+    });
   }
 
   function setSettingsFromRuntime(nextSettings: EchoSettings) {
@@ -192,14 +218,12 @@ export function createDashboardController(state: DashboardState, effects: Dashbo
     html?.setAttribute('data-accent', 'chalk');
     state.runtime = createRuntime();
     const unsubscribe = state.runtime.subscribe(handleRuntimeEvent);
-    state.runtime.getSnapshot().then((next) => { state.snapshot = next; }).catch((error: unknown) => {
+    state.runtime.getSnapshot().then((next) => { if (!snapshotReceived) state.snapshot = next; }).catch((error: unknown) => {
       state.bootError = error instanceof Error ? error.message : 'Runtime failed to boot';
     });
-    state.runtime.getSettings().then(setSettingsFromRuntime).catch((error: unknown) => {
-      state.bootError = error instanceof Error ? error.message : 'Settings failed to load';
-    });
+    readSettings(true);
     void refreshPermissions();
-    return () => { unsubscribe(); void state.runtime?.dispose(); };
+    return () => { settingsRequest++; historyRequest++; presenceRequest++; unsubscribe(); void state.runtime?.dispose(); };
   }
 
   return { context, selectTab, handleRuntimeEvent, mount, alert };

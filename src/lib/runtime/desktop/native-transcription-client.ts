@@ -13,7 +13,7 @@ type SttJobErrorCode =
   | 'missing_provider_key' | 'credential_unavailable' | 'provider_credential_rejected'
   | 'artifact_not_found' | 'artifact_expired' | 'artifact_busy' | 'invalid_audio'
   | 'provider_timeout' | 'provider_failed' | 'provider_invalid_response'
-  | 'provider_empty_transcript' | 'provider_low_confidence' | 'history_write_failed';
+  | 'provider_empty_transcript' | 'provider_silence' | 'provider_low_confidence' | 'history_write_failed';
 
 type SttJobError = {
   code: SttJobErrorCode;

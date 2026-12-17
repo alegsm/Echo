@@ -1,7 +1,12 @@
+import type { TranscriptionSource } from '#lib/core/settings.ts';
+import type { DashboardContext } from '../context';
 import type { LocalModelClient, ModelCatalog, ModelEnvelope, ModelStatus } from '#lib/runtime/desktop/local-model-client.ts';
 
 export type LocalModelView = {
   catalog?: ModelCatalog;
+  engineAvailable?: boolean;
+  savingSource: boolean;
+  sourceError?: string;
   status?: ModelStatus;
   pending: boolean;
   failure?: string;
@@ -61,11 +66,34 @@ type Effects = {
   tick(): Promise<void>;
 };
 
-export function createLocalModelController(client: LocalModelClient, view: LocalModelView, effects: Effects) {
+export function createLocalModelController(
+  client: LocalModelClient, ctx: Pick<DashboardContext, 'settings' | 'updateSettings'>, view: LocalModelView, effects: Effects
+) {
   let disposed = false;
   let sequence = -1;
   let confirmation: string | undefined;
   let unlisten: (() => void) | undefined;
+
+  function canSelectLocal() {
+    return view.engineAvailable === true && view.status?.state === 'installed';
+  }
+
+  async function select(next: TranscriptionSource) {
+    if (disposed || view.savingSource || next === ctx.settings().transcriptionSource
+      || (next === 'local' && !canSelectLocal())) return;
+    view.savingSource = true;
+    view.sourceError = undefined;
+    try {
+      const committed = await ctx.updateSettings({ transcriptionSource: next });
+      if (!disposed && committed.transcriptionSource !== next) view.sourceError = 'Settings changed. Check the selected source.';
+    } catch {
+      if (disposed) return;
+      view.sourceError = 'Echo couldn’t confirm the change. Check the selected source and try again.';
+      void run('read');
+    } finally {
+      if (!disposed) view.savingSource = false;
+    }
+  }
 
   async function restoreFocus() {
     await effects.tick();
@@ -81,6 +109,7 @@ export function createLocalModelController(client: LocalModelClient, view: Local
     const ownedFocus = effects.actions().contains(document.activeElement);
     sequence = envelope.sequence;
     view.status = envelope.status;
+    view.engineAvailable = envelope.engineAvailable;
     if (view.catalog) view.failure = undefined;
     if (confirmation && confirmation !== view.status.generation) closeDialog();
     if (ownedFocus) void restoreFocus();
@@ -166,5 +195,5 @@ export function createLocalModelController(client: LocalModelClient, view: Local
     return () => { disposed = true; unlisten?.(); };
   }
 
-  return { mount, choose, closeDialog, dialogKey };
+  return { mount, choose, closeDialog, dialogKey, select, canSelectLocal };
 }
