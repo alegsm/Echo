@@ -151,3 +151,16 @@ test('new notices bypass text ordering without latching status onto later partia
   expect(state.get()?.text).toBe('speech later');
   expect(state.getProjection()?.status).toBeUndefined();
 });
+
+test('snapshot replaces the full preview, including whitespace and withdrawn matches', () => {
+  const state = createPartialTranscriptState();
+  state.begin('a');
+  state.apply({ dictationId: 'a', ordinal: 0, text: ' Echo ', changedWords: [{ start: 1, end: 5 }] });
+  expect(state.getProjection()).toMatchObject({ text: ' Echo ', changedWords: [{ start: 1, end: 5 }], eligible: false });
+  state.apply({ dictationId: 'a', ordinal: 1, text: ' Echo  studio\n', changedWords: [{ start: 1, end: 5 }] });
+  state.apply({ dictationId: 'a', ordinal: 0, text: 'late', changedWords: [] });
+  state.apply({ dictationId: 'a', ordinal: 3, text: '', status: 'retrying' });
+  expect(state.getProjection()).toMatchObject({ text: ' Echo  studio\n', ordinal: 1, eligible: true });
+  state.apply({ dictationId: 'a', ordinal: 2, text: 'echo stage', changedWords: [] });
+  expect(state.getProjection()).toMatchObject({ text: 'echo stage', ordinal: 2, changedWords: [] });
+});

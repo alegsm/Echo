@@ -20,6 +20,7 @@ import {
   pair
 } from '../src/lib/ui/overlay/border-light';
 import { MORPH_OUTWARD_MS, MORPH_RETURN_MS } from '../src/lib/ui/overlay/overlay-shell-phase';
+import { emptyPreview, reduceOverlayPreview } from '../src/lib/ui/overlay/overlay-preview';
 import { createShellSizeModel } from '../src/lib/ui/overlay/shell-motion';
 import { clientHarness } from './helpers/mount-svelte';
 import { sourcePath } from './helpers/render-svelte';
@@ -523,6 +524,58 @@ test('preview batches geometry reads, moves the caret by transform, then sleeps 
 });
 
 // Keep: warning-only layers mirror the orb canvas shape; host renders and traces verify colour and compositing.
+test('replacement motion keeps stable nodes and caret, and stops on notices or reduced motion', async () => {
+  const h = await surface();
+  let preview = emptyPreview;
+  const update = (ordinal: number, text: string, changedWords: { start: number; end: number }[]) => {
+    preview = reduceOverlayPreview(preview, { type: 'partial_transcript_changed', projection: {
+      dictationId: 'live', ordinal, text, changedWords, phase: 'active', eligible: true
+    } });
+    h.update({ previewText: preview.text, previewWords: preview.words });
+  };
+  const nodes = () => [...h.target.querySelectorAll('[data-preview-word]')];
+  const animated = () => [...h.target.querySelectorAll('.preview-replaced')].map(el => el.textContent);
+  const caret = () => h.target.querySelector('[data-preview-caret]');
+  try {
+    h.update({ shell: { phase: 'landed', generation: 1 } });
+    update(0, 'one two three four five', []);
+    h.frame(70);
+    const words = nodes(), edge = caret();
+    expect(edge).not.toBeNull();
+    update(1, 'one Two three Four five', [{ start: 4, end: 7 }, { start: 14, end: 18 }]);
+    expect(animated()).toEqual(['Two', 'Four']);
+    for (const i of [0, 2, 4]) expect(nodes()[i]).toBe(words[i]);
+    expect(caret()).toBe(edge);
+    const revised = nodes();
+    h.frame(85);
+    update(2, preview.text, [{ start: 4, end: 7 }, { start: 14, end: 18 }]);
+    h.update({ warningText: 'Recording stops soon.' });
+    expect(nodes()).toEqual(revised);
+    expect(caret()).toBe(edge);
+    h.update({ transcriptionNotice: 'Retrying' });
+    expect(animated()).toEqual([]);
+    h.update({ transcriptionNotice: '' });
+    expect(nodes()).toEqual(revised);
+    expect(caret()).toBe(edge);
+    expect(animated()).toEqual([]);
+    update(3, 'one  <Echo> three Four five ', [{ start: 5, end: 11 }]);
+    expect(h.target.querySelector('[data-preview-content]')?.textContent).toBe(preview.text);
+    expect(animated()).toEqual(['<Echo>']);
+    h.update({ reducedMotion: true });
+    expect(animated()).toEqual([]);
+    expect(caret()).toBeNull();
+    expect(h.target.querySelectorAll('.preview-word-settled')).toHaveLength(5);
+    h.update({ reducedMotion: false });
+    expect(animated()).toEqual([]);
+    h.update({ documentVisible: false });
+    update(4, 'one two THREE Four five', [{ start: 8, end: 13 }]);
+    h.update({ documentVisible: true });
+    expect(animated()).toEqual([]);
+    update(5, 'one two three four five', []);
+    expect(animated()).toEqual([]);
+  } finally { await h.cleanup(); }
+});
+
 test('warning layers share geometry and mount only during warnings', async () => {
   const h = await surface();
   try {
@@ -675,6 +728,11 @@ test('preview append remeasures the last wrapped row while earlier rows stay cac
     expect(reads.get('2')).toBe(2); expect(reads.get('3')).toBe(2); expect(reads.get('4')).toBe(1);
     resize.forEach(fn => fn()); h.frame(32);
     expect(reads.get('0')).toBe(2); expect(reads.get('4')).toBe(2);
+    const edited = [...words];
+    edited[1] = { ...words[1], id: 'new', text: 'Word' };
+    h.update({ previewText: 'word Word word word word', previewWords: edited });
+    mutation.forEach(fn => fn()); h.frame(48);
+    expect(reads.get('0')).toBe(3); expect(reads.get('new')).toBe(1); expect(reads.get('4')).toBe(3);
   } finally { prototype.getBoundingClientRect = original; await h.cleanup(); }
 });
 

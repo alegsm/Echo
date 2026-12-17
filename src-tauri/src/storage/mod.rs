@@ -1,4 +1,4 @@
-//! Owner-only SQLite persistence for Echo settings and transcript history.
+//! Owner-only SQLite persistence for Echo settings, replacement rules and transcript history.
 //!
 //! The facade serializes revision-checked transactions across windows. Native
 //! setup publishes storage only after initialization and settings reads succeed.
@@ -11,6 +11,7 @@ mod database;
 mod history;
 mod models;
 mod record_validation;
+mod replacements;
 mod retention;
 mod settings;
 mod validation;
@@ -18,16 +19,20 @@ mod validation;
 use std::path::Path;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Mutex, MutexGuard,
+    Arc, Mutex, MutexGuard,
 };
 
 use rusqlite::Connection;
 
+use crate::services::dictation::replacements::Matcher;
 pub use models::*;
+pub use replacements::ReplacementSnapshot;
+pub(crate) use validation::MAX_TRANSCRIPT_BYTES;
 
 pub struct EchoStorage {
     pub(super) connection: Mutex<Connection>,
     cleanup_pending: AtomicBool,
+    matcher: Mutex<Arc<Matcher>>,
 }
 
 impl EchoStorage {
@@ -35,6 +40,7 @@ impl EchoStorage {
         let connection = database::open(path.as_ref())?;
         Ok(Self {
             connection: Mutex::new(connection),
+            matcher: Mutex::default(),
             cleanup_pending: AtomicBool::new(false),
         })
     }
@@ -49,6 +55,7 @@ impl EchoStorage {
             .history_retention_days;
         retention::purge_with_current_time(&transaction, retention)?;
         transaction.commit()?;
+        self.initialize_replacements(&connection);
         Ok(self.cleanup_deleted_pages(&connection))
     }
 
@@ -83,3 +90,6 @@ mod tests;
 #[cfg(test)]
 #[path = "timestamp_tests.rs"]
 mod timestamp_tests;
+
+#[cfg(test)]
+mod replacements_tests;

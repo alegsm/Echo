@@ -274,3 +274,43 @@ test('stale preview timers cannot orphan a newer fade timer', async () => {
     controller.dispose(); globalThis.setTimeout = nativeSchedule; globalThis.clearTimeout = nativeCancel;
   }
 });
+
+test('revisions retain stable islands, caret timing and expiry through a duplicate and withdrawal', () => {
+  const initial = reduceOverlayPreview(emptyPreview, partial({ text: 'one two three four five', changedWords: [] }), 100);
+  const revised = reduceOverlayPreview(initial, partial({
+    ordinal: 1, text: 'one Two three Four five', changedWords: [{ start: 4, end: 7 }, { start: 14, end: 18 }]
+  }), 170);
+  expect(revised.words.map(w => w.text)).toEqual(['one', 'Two', 'three', 'Four', 'five']);
+  for (const i of [0, 2, 4]) expect(revised.words[i]).toBe(initial.words[i]);
+  expect(revised.words.filter(w => w.emphasisUntil).map(w => w.text)).toEqual(['Two', 'Four']);
+  expect(previewTiming.previewCaretState(revised.words, 170)).toEqual(previewTiming.previewCaretState(initial.words, 170));
+  const duplicate = reduceOverlayPreview(revised, partial({ ordinal: 2, text: revised.text, changedWords: [] }), 200);
+  expect(duplicate.ordinal).toBe(2);
+  expect(duplicate.words).toBe(revised.words);
+  const withdrawn = reduceOverlayPreview(duplicate, partial({ ordinal: 3, text: 'one  two three five ', changedWords: [] }), 3000);
+  expect(withdrawn.text).toBe('one  two three five ');
+  expect(withdrawn.words.map(w => w.text)).toEqual(['one', 'two', 'three', 'five']);
+  expect(withdrawn.words[3].id).toBe(initial.words[4].id);
+  expect(withdrawn.words.some(w => w.emphasisUntil)).toBe(false);
+  expect(previewTiming.previewCaretState(withdrawn.words, 3000)).toBeNull();
+});
+
+test('a longer phrase supersedes the short match and only emphasizes changed words', () => {
+  const short = reduceOverlayPreview(emptyPreview, partial({ text: '🎧 E', changedWords: [{ start: 3, end: 4 }] }), 0);
+  const phrase = reduceOverlayPreview(short, partial({ ordinal: 1, text: '🎧 Echo studio', changedWords: [{ start: 3, end: 7 }] }), 1000);
+  expect(phrase.words.map(w => w.text)).toEqual(['🎧', 'Echo', 'studio']);
+  expect(phrase.words.filter(w => w.emphasisUntil).map(w => w.text)).toEqual(['Echo']);
+  expect(phrase.words[0]).toBe(short.words[0]);
+  expect(phrase.words[2].revealDurationMs).toBe(72);
+  const next = reduceOverlayPreview(phrase, partial({ ordinal: 2, text: '🎧 Echo studio now', changedWords: [{ start: 3, end: 7 }] }), 1400);
+  expect(next.words[1]).toBe(phrase.words[1]);
+});
+
+test('expanding a settled replacement into several changed words leaves the caret asleep', () => {
+  const first = reduceOverlayPreview(emptyPreview, partial({ text: 'go short', changedWords: [{ start: 3, end: 8 }] }), 100);
+  const revised = reduceOverlayPreview(first, partial({
+    ordinal: 1, text: 'go Echo Studio', changedWords: [{ start: 3, end: 7 }, { start: 8, end: 14 }]
+  }), 1000);
+  expect(revised.words.filter(w => w.emphasisUntil).map(w => w.text)).toEqual(['Echo', 'Studio']);
+  expect(previewTiming.previewCaretState(revised.words, 1000)).toBeNull();
+});

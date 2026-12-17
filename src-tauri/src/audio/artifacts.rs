@@ -2,6 +2,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::services::dictation::replacements::Matcher;
+
 use super::resample::{CHANNEL_COUNT, SAMPLE_RATE};
 use super::types::{
     AudioArtifactLease, AudioArtifactMetadata, AudioCapturePolicy, CaptureError, CaptureErrorCode,
@@ -10,6 +12,7 @@ use super::types::{
 use super::{AudioSegment, CapturePurpose};
 
 pub(crate) struct BundleIdentity {
+    pub(crate) replacements: Arc<Matcher>,
     pub(crate) owner: TrustedCaptureOwner,
     pub(crate) artifact_id: String,
     pub(crate) session_id: String,
@@ -33,6 +36,7 @@ enum BundleState {
 }
 
 struct StoredArtifact {
+    replacements: Arc<Matcher>,
     stopped_at: Option<Instant>,
     owner: TrustedCaptureOwner,
     metadata: AudioArtifactMetadata,
@@ -100,6 +104,7 @@ impl ArtifactStore {
         self.entries.insert(
             identity.artifact_id,
             StoredArtifact {
+                replacements: identity.replacements,
                 owner: identity.owner,
                 metadata,
                 segments: Vec::new(),
@@ -188,7 +193,10 @@ impl ArtifactStore {
         }
         let lease_id = uuid::Uuid::new_v4().to_string();
         entry.leases.insert(lease_id.clone(), now + lease_ttl);
-        Ok(AudioArtifactLease { lease_id })
+        Ok(AudioArtifactLease {
+            lease_id,
+            replacements: entry.replacements.clone(),
+        })
     }
 
     pub(crate) fn read(

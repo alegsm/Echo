@@ -25,6 +25,7 @@
   import HistoryPanel from './panels/HistoryPanel.svelte';
   import SettingsPanel from './panels/SettingsPanel.svelte';
   import PhrasebookPanel from './panels/PhrasebookPanel.svelte';
+  import { initialReplacementsState } from './panels/replacements-controller';
   import FirstLaunchPanel from './panels/FirstLaunchPanel.svelte';
   import AlertBanner from './AlertBanner.svelte';
 
@@ -35,6 +36,7 @@
   const html = typeof document !== 'undefined' ? document.documentElement : null;
   // Component-owned proxies keep controller writes reactive across panel remounts.
   const viewState = $state(initialDashboardState(initial));
+  const editor = $state(initialReplacementsState());
   const controller = createDashboardController(viewState, {
     tick, focusPermissions: () => {
       const heading = document.getElementById('settings-permissions');
@@ -73,7 +75,7 @@
         {:else if viewState.settingsTab === 'history'}
           <HistoryPanel initialState={initial.historyPanel} />
         {:else if viewState.settingsTab === 'phrasebook'}
-          <PhrasebookPanel initialState={initial.phrasebook} />
+          <PhrasebookPanel initialState={initial.phrasebook} {editor} />
         {:else}
           <SettingsPanel />
         {/if}

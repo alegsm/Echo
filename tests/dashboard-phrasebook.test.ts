@@ -53,7 +53,9 @@ test('Unicode case-insensitive matching highlights the original substring', () =
 for (const provider of providerOptions) test(`${provider.label} keeps Add, search and removal available without a support notice`, () => {
   const html = render(['Saved'], '', provider.id);
   const controls = html.match(/<(?:input|button)\b[^>]*>/g) ?? [];
-  expect(controls).toHaveLength(4);
+  expect(controls).toHaveLength(6);
+  expect(html).toMatch(/aria-pressed="true"[^>]*>Terms<\/button>/);
+  expect(html).toMatch(/aria-pressed="false"[^>]*>Replacements<\/button>/);
   for (const control of controls) expect(/\bdisabled\b/.test(control)).toBe(false);
   expect(html).toContain('>Saved<');
   expect(html.includes(`${provider.label} ignores phrasebook terms. Your terms are kept.`)).toBe(false);

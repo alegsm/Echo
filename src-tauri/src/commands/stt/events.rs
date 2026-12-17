@@ -92,7 +92,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn partial_transcript_events_target_only_the_overlay_window() {
+    fn partial_transcript_events_target_only_the_overlay_and_tolerate_emit_failure() {
         let emitted = std::sync::Mutex::new(Vec::new());
         emit_partial_to_overlay(
             |target, name, payload| {
@@ -100,9 +100,10 @@ mod tests {
                     .lock()
                     .unwrap()
                     .push((target.to_string(), name.to_string(), payload));
-                Ok(())
+                Err(std::io::Error::other("overlay unavailable").into())
             },
             PartialTranscriptEvent {
+                changed_words: None,
                 status: None,
                 dictation_id: "intent".into(),
                 ordinal: 2,
@@ -115,6 +116,7 @@ mod tests {
                 "overlay".to_string(),
                 PARTIAL_TRANSCRIPT_EVENT.to_string(),
                 PartialTranscriptEvent {
+                    changed_words: None,
                     status: None,
                     dictation_id: "intent".into(),
                     ordinal: 2,

@@ -443,3 +443,197 @@ fn partial_publisher_marks_once_per_dictation_for_nonempty_text_only() {
         }
     });
 }
+
+#[test]
+fn replacements_use_raw_seams_and_independent_final_selection() {
+    use crate::services::dictation::replacements::Matcher;
+    tauri::async_runtime::block_on(async {
+        for repair in [false, true] {
+            let jobs = TranscriptionJobs::default();
+            let published = Arc::new(Mutex::new(Vec::new()));
+            let provider = Arc::new(FakeProvider {
+                wav_ordinals: true,
+                delay_ms: Some(1),
+                outcomes: vec![(0, Ok("🎧 echo".into())), (1, Ok("studio".into()))],
+                pair_outcomes: vec![(0, Ok("echo repaired".into()))],
+                ..Default::default()
+            });
+            let run = dictation_with_publisher(&jobs, provider.clone(), published.clone());
+            run.bind_replacements(Arc::new(Matcher::compile([
+                ("echo", "short"),
+                ("echo studio", "Echo studio"),
+                ("echo repaired", "corrected"),
+                ("corrected", "cascade"),
+            ])));
+            let mut bundle = release_audio(5_000, 2);
+            if repair {
+                Arc::make_mut(&mut bundle.segments)[0].cut_kind =
+                    crate::audio::SegmentCutKind::Valley;
+            }
+            let mut first = bundle.clone();
+            first.is_complete = false;
+            first.segments = bundle.segments[..1].to_vec().into();
+            run.submit(&first).unwrap();
+            wait_until(|| published.lock().unwrap().len() == 1).await;
+            run.bind_replacements(Arc::default());
+            let (_, result) = run.release(&bundle).await.unwrap();
+            let events = published.lock().unwrap();
+            assert_eq!(events.len(), 2);
+            assert_eq!(events[0].text, "🎧 short");
+            assert_eq!(
+                serde_json::to_value(&events[1]).unwrap(),
+                serde_json::json!({
+                    "dictationId":"intent", "ordinal":1, "text":"🎧 Echo studio", "changedWords":[{"start":3,"end":7}]
+                })
+            );
+            assert_eq!(
+                result.provider.transcript,
+                if repair { "corrected" } else { &events[1].text }
+            );
+            assert!(provider
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(_, s)| s.prompt == settings().prompt));
+        }
+    });
+}
+
+#[test]
+fn rolling_previews_keep_recent_speech_and_deliver_the_full_dictation() {
+    use crate::services::dictation::replacements::Matcher;
+    tauri::async_runtime::block_on(async {
+        let long = "é".repeat(48);
+        let expanded = "🦀".repeat(31);
+        for (source, write, count) in [
+            ("plain", "plain", 400),
+            (long.as_str(), long.as_str(), 90),
+            ("x", expanded.as_str(), 80),
+            ("x", "a b c d", 110),
+        ] {
+            let first = format!("start {}", format!("{source} ").repeat(count));
+            let second = format!("middle {}🎧 echo", format!("{source} ").repeat(count));
+            let chunks = [first.trim(), &second, "studio", "again"];
+            let jobs = TranscriptionJobs::default();
+            let published = Arc::new(Mutex::new(Vec::new()));
+            let provider = Arc::new(FakeProvider {
+                wav_ordinals: true,
+                delay_ms: Some(1),
+                outcomes: chunks
+                    .iter()
+                    .enumerate()
+                    .map(|(i, chunk)| (i as u8, Ok((*chunk).into())))
+                    .collect(),
+                ..Default::default()
+            });
+            let run = dictation_with_publisher(&jobs, provider, published.clone());
+            let active = source == "x";
+            let mut rules = vec![("unrelated", "ignored")];
+            if active {
+                rules.extend([
+                    ("x", write),
+                    ("echo", "short"),
+                    ("echo studio", "Echo studio"),
+                    ("short", "cascade"),
+                ]);
+            }
+            run.bind_replacements(Arc::new(Matcher::compile(rules)));
+            let (_, result) = run.release(&release_audio(600_000, 4)).await.unwrap();
+            let events = published.lock().unwrap();
+            assert_eq!(events.len(), 4);
+            let phrase = if active { "Echo studio" } else { "echo studio" };
+            assert!(events[1]
+                .text
+                .ends_with(if active { "🎧 short" } else { "🎧 echo" }));
+            assert!(events[2].text.ends_with(phrase));
+            assert!(events[3].text.ends_with(&format!("{phrase} again")));
+            let block = format!("{write} ").repeat(count);
+            let expected = format!("start {block}middle {block}🎧 {phrase} again");
+            assert_eq!(result.provider.transcript, expected);
+            assert!(expected.ends_with(&events[3].text));
+            for (i, event) in events.iter().enumerate() {
+                assert_eq!(event.ordinal as usize, i);
+                assert!(event.text.len() <= 16_384);
+                assert!(event.text.split_whitespace().count() <= 768);
+                let ranges = event.changed_words.as_ref().unwrap();
+                assert!(ranges.len() <= 256);
+                if !active {
+                    assert!(ranges.is_empty());
+                } else if i >= 2 {
+                    let offset = event
+                        .text
+                        .split_once("Echo")
+                        .unwrap()
+                        .0
+                        .encode_utf16()
+                        .count();
+                    assert_eq!(ranges.last(), Some(&(offset..offset + 4)));
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn replacements_still_deliver_when_preview_exceeds_budget() {
+    tauri::async_runtime::block_on(async {
+        let jobs = TranscriptionJobs::default();
+        let published = Arc::new(Mutex::new(Vec::new()));
+        let provider = Arc::new(FakeProvider {
+            wav_ordinals: true,
+            delay_ms: Some(1),
+            outcomes: vec![(0, Ok("echo ".repeat(800)))],
+            ..Default::default()
+        });
+        let run = dictation_with_publisher(&jobs, provider, published.clone());
+        run.bind_replacements(Arc::new(
+            crate::services::dictation::replacements::Matcher::compile([("echo", "Echo")]),
+        ));
+        let (_, result) = run.release(&release_audio(60_000, 1)).await.unwrap();
+        assert!(published.lock().unwrap().is_empty());
+        assert_eq!(result.provider.transcript, "Echo ".repeat(800).trim_end());
+    });
+}
+
+#[test]
+fn overlapping_releases_keep_their_own_rules_without_preview_delivery() {
+    use crate::services::dictation::replacements::Matcher;
+    tauri::async_runtime::block_on(async {
+        let jobs = TranscriptionJobs::default();
+        let (resume, paused) = std::sync::mpsc::channel();
+        let first = dictation(
+            &jobs,
+            Arc::new(FakeProvider {
+                release: Some(Arc::new(Mutex::new(paused))),
+                delay_ms: Some(1),
+                ..Default::default()
+            }),
+            Arc::new(Mutex::new(settings())),
+        );
+        first.bind_replacements(Arc::new(Matcher::compile([("piece-0", "first")])));
+        let old = first.clone();
+        let pending =
+            tauri::async_runtime::spawn(async move { old.release(&audio(1, true, None)).await });
+        wait_until(|| first.job().is_some()).await;
+        let registry = jobs.clone();
+        let second = SegmentedDictation::new(
+            JobRequest {
+                intent_id: "next".into(),
+                ..request()
+            },
+            jobs,
+            Arc::new(FakeProvider {
+                delay_ms: Some(1),
+                ..Default::default()
+            }),
+            Arc::new(move |request| registry.admit_initial(request.clone(), settings())),
+        );
+        second.bind_replacements(Arc::new(Matcher::compile([("piece-0", "second")])));
+        let (_, later) = second.release(&audio(1, true, None)).await.unwrap();
+        resume.send(()).unwrap();
+        let (_, earlier) = pending.await.unwrap().unwrap();
+        assert_eq!(later.provider.transcript, "second");
+        assert_eq!(earlier.provider.transcript, "first");
+    });
+}

@@ -94,6 +94,10 @@ pub fn initialize(connection: &Connection) -> StorageResult<()> {
            id INTEGER PRIMARY KEY CHECK(id=1), schema_version INTEGER NOT NULL,
            revision INTEGER NOT NULL, value_json TEXT NOT NULL, updated_at TEXT NOT NULL
          );
+         CREATE TABLE IF NOT EXISTS replacement_rules(
+           id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL, value_json TEXT NOT NULL
+         );
+         INSERT OR IGNORE INTO replacement_rules(id,revision,value_json) VALUES(1,0,'[]');
          CREATE TABLE IF NOT EXISTS history_meta(
            id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL
          );

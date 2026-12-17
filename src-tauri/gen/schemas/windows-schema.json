@@ -273,6 +273,12 @@
           "markdownDescription": "Enables the get_persisted_transcript command without any pre-configured scope."
         },
         {
+          "description": "Enables the get_replacement_rules command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-get-replacement-rules",
+          "markdownDescription": "Enables the get_replacement_rules command without any pre-configured scope."
+        },
+        {
           "description": "Enables the get_update_status command without any pre-configured scope.",
           "type": "string",
           "const": "allow-get-update-status",
@@ -343,6 +349,12 @@
           "type": "string",
           "const": "allow-request-desktop-permission",
           "markdownDescription": "Enables the request_desktop_permission command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the save_replacement_rules command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-save-replacement-rules",
+          "markdownDescription": "Enables the save_replacement_rules command without any pre-configured scope."
         },
         {
           "description": "Enables the set_fn_hotkey_capture_enabled command without any pre-configured scope.",
@@ -477,6 +489,12 @@
           "markdownDescription": "Denies the get_persisted_transcript command without any pre-configured scope."
         },
         {
+          "description": "Denies the get_replacement_rules command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-get-replacement-rules",
+          "markdownDescription": "Denies the get_replacement_rules command without any pre-configured scope."
+        },
+        {
           "description": "Denies the get_update_status command without any pre-configured scope.",
           "type": "string",
           "const": "deny-get-update-status",
@@ -547,6 +565,12 @@
           "type": "string",
           "const": "deny-request-desktop-permission",
           "markdownDescription": "Denies the request_desktop_permission command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the save_replacement_rules command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-save-replacement-rules",
+          "markdownDescription": "Denies the save_replacement_rules command without any pre-configured scope."
         },
         {
           "description": "Denies the set_fn_hotkey_capture_enabled command without any pre-configured scope.",

@@ -1,7 +1,7 @@
 import type { CaptureEvent, NativeCaptureBoundary } from '#lib/runtime/desktop/native-capture-client.ts';
-import type { PartialTranscriptProjection, PartialTranscriptStatus } from '#lib/core/types.ts';
+import type { PartialTranscriptProjection } from '#lib/core/types.ts';
 
-type PartialTranscript = { dictationId: string; ordinal: number; text: string; status?: PartialTranscriptStatus };
+type PartialTranscript = Pick<PartialTranscriptProjection, 'dictationId' | 'ordinal' | 'text' | 'status' | 'changedWords'>;
 
 /** Retains overlay preview text; final transcript delivery uses a separate path. */
 export function createPartialTranscriptState(onChanged: (projection: PartialTranscriptProjection) => void = () => undefined) {
@@ -15,7 +15,7 @@ export function createPartialTranscriptState(onChanged: (projection: PartialTran
   function clear(dictationId: string | undefined = projection?.dictationId, phase: 'completed' | 'cleared' = 'cleared') {
     if (isDisposed || !projection || projection.dictationId !== dictationId || projection.phase === 'cleared') return;
     current = undefined;
-    publish({ ...projection, text: '', phase });
+    publish({ ...projection, text: '', changedWords: undefined, phase });
   }
 
   function publish(next: PartialTranscriptProjection) {
@@ -30,7 +30,7 @@ export function createPartialTranscriptState(onChanged: (projection: PartialTran
       return;
     }
     if (event.ordinal <= current.ordinal) return;
-    current = {
+    current = event.changedWords ? event : {
       dictationId: event.dictationId,
       ordinal: event.ordinal,
       text: [current.text, event.text.trim()].filter(Boolean).join(' ')

@@ -23,6 +23,8 @@
     "allow-probe-provider",
     "allow-get-persisted-settings",
     "allow-update-persisted-settings",
+    "allow-get-replacement-rules",
+    "allow-save-replacement-rules",
     "allow-get-launch-at-login-status",
     "allow-get-update-status",
     "allow-install-update",

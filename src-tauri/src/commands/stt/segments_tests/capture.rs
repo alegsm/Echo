@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn dictation_user_loop_capture_provider_history_delivery_and_failure() {
-    use crate::audio::tests::fixtures::{begin, owner, spawn_coordinator, FakeBackend};
+    use crate::audio::tests::fixtures::{owner, spawn_coordinator, FakeBackend};
     use crate::audio::{AudioCapturePolicy, StopCapture};
     use crate::commands::stt::persistence::build_record;
     use crate::commands::stt::pipeline::{finish_provider_work, read_bundle};
@@ -32,7 +32,35 @@ fn dictation_user_loop_capture_provider_history_delivery_and_failure() {
             );
             capture.freeze_time();
             let owner = owner("overlay");
-            let session = begin(&capture, owner.clone(), "loop");
+            let revision = storage.read_replacement_rules().unwrap().revision;
+            let literal = format!(" Echo $1  {revision} ");
+            storage
+                .save_replacement_rules(
+                    revision,
+                    &serde_json::json!([
+                        {"heardAs":"PIECE-82","write":literal,"enabled":true},
+                        {"heardAs":"Echo","write":"cascade","enabled":true},
+                        {"heardAs":"gap","write":"unsafe","enabled":true}
+                    ]),
+                )
+                .unwrap();
+            let session = {
+                let _held = storage.lock().unwrap();
+                let mut reservation = capture
+                    .reserve(
+                        owner.clone(),
+                        crate::audio::CaptureIntent {
+                            intent_id: "loop".into(),
+                            purpose: CapturePurpose::PushToTalk,
+                        },
+                    )
+                    .unwrap();
+                reservation.replacements = storage.replacement_matcher();
+                capture.begin(reservation).unwrap()
+            };
+            storage
+                .save_replacement_rules(revision + 1, &serde_json::json!([]))
+                .unwrap();
             for _ in 0..duration / 2_500 {
                 input.feed(&capture, 0.2, 2_000);
                 input.feed(&capture, 0.0, 500);
@@ -94,6 +122,7 @@ fn dictation_user_loop_capture_provider_history_delivery_and_failure() {
             // Each 2 s burst plus its first 500 ms quiet window closes a piece.
             let expected_pieces = duration.div_ceil(2_500);
             assert_eq!(bundle.audio.segments.len(), expected_pieces);
+            run.bind_replacements(bundle.replacements.clone());
             let result = run.release(&bundle.audio).await;
             let job = run.job().unwrap();
             let history_before = storage.list_history(10, None).unwrap().total_count;
@@ -156,10 +185,23 @@ fn dictation_user_loop_capture_provider_history_delivery_and_failure() {
                     history_before + 1
                 );
                 assert!(provider.whole_calls.lock().unwrap().is_empty());
-                let expected = std::iter::repeat_n("piece-82", expected_pieces)
+                let expected = std::iter::repeat_n(literal.as_str(), expected_pieces)
                     .collect::<Vec<_>>()
                     .join(" ");
                 assert_eq!(saved.record.text, expected);
+                assert_eq!(published.lock().unwrap().last().unwrap().text, expected);
+                assert_eq!(
+                    storage
+                        .list_history(10, None)
+                        .unwrap()
+                        .records
+                        .iter()
+                        .find(|row| row.record.id == saved.record.id)
+                        .unwrap()
+                        .record
+                        .text,
+                    expected
+                );
                 assert_eq!(provider.calls.lock().unwrap().len(), expected_pieces);
                 assert_eq!(capture.snapshot().unwrap().artifact_count, 0);
                 assert!(run.finish().await.is_err());

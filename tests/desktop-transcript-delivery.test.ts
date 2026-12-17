@@ -11,12 +11,15 @@ for (const [pasteAfterTranscription, restoreClipboard, outcome] of [
     const delivery = createDesktopTranscriptDelivery({ boundary: {
       async invoke(command, args) { calls.push([command, args]); return outcome; }
     } });
-    expect(await delivery.deliver({ id: 'a', text: 'hello' }, {
+    const text = ' Echo  studio $1\\ ';
+    expect(await delivery.deliver({ id: 'a', text }, {
       pasteAfterTranscription, restoreClipboard
     })).toBe(outcome);
     expect(calls).toEqual([['deliver_transcript', {
-      request: { text: 'hello', pasteAfterTranscription, restoreClipboard }
+      request: { text, pasteAfterTranscription, restoreClipboard }
     }]]);
+    await delivery.copy({ id: 'a', text });
+    expect(calls[1]).toEqual(['copy_transcript', { request: { text } }]);
   });
 }
 

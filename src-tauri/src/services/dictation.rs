@@ -1,5 +1,7 @@
+pub(crate) mod replacements;
 mod stitching;
 
+use replacements::{Matcher, Transcript};
 use stitching::{clean_seam, clean_seam_details, stitch, strip_edge_ellipses};
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -135,6 +137,9 @@ pub(crate) struct PartialTranscriptEvent {
     pub dictation_id: String,
     pub ordinal: u32,
     pub text: String,
+    /// Present for full snapshots. Offsets are half-open UTF-16 ranges.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changed_words: Option<Vec<std::ops::Range<usize>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<PartialTranscriptStatus>,
 }
@@ -149,6 +154,7 @@ pub(crate) enum PartialTranscriptStatus {
 
 #[derive(Clone, Debug)]
 pub(crate) struct DictationCompletion {
+    pub gap_ranges: Vec<std::ops::Range<usize>>,
     pub provider: TranscriptionResult,
     pub partial: bool,
     pub credential_rejected: bool,
@@ -187,6 +193,7 @@ struct PairRepair {
 }
 
 struct SegmentState {
+    preview: Transcript,
     audio: Option<NativeAudioArtifact>,
     duration_ms: u64,
     repairs: BTreeMap<u32, PairRepair>,
@@ -213,6 +220,7 @@ struct SegmentState {
 
 /// One capture's provider work. Only release may consume its final result.
 pub(crate) struct SegmentedDictation {
+    replacements: std::sync::OnceLock<Arc<Matcher>>,
     request: JobRequest,
     jobs: TranscriptionJobs,
     provider: Arc<dyn SegmentProvider>,
@@ -243,12 +251,14 @@ impl SegmentedDictation {
     ) -> Arc<Self> {
         let (changed, changes) = tauri::async_runtime::channel(1);
         Arc::new(Self {
+            replacements: Default::default(),
             request,
             jobs,
             provider,
             start_job,
             publish_segment,
             state: Mutex::new(SegmentState {
+                preview: Transcript::default(),
                 audio: None,
                 duration_ms: 0,
                 repairs: BTreeMap::new(),
@@ -272,6 +282,10 @@ impl SegmentedDictation {
             changed,
             changes: tauri::async_runtime::Mutex::new(changes),
         })
+    }
+
+    pub(crate) fn bind_replacements(&self, matcher: Arc<Matcher>) {
+        self.replacements.get_or_init(|| matcher);
     }
 
     pub(crate) fn submit(self: &Arc<Self>, audio: &NativeAudioArtifact) -> Result<(), SttJobError> {
@@ -439,11 +453,10 @@ impl SegmentedDictation {
         {
             let mut state = self.state.lock().expect("dictation state lock");
             state.pending -= 1;
-            let published = if state.canceled || self.jobs.is_cancelled(&job).unwrap_or(true) {
+            if state.canceled || self.jobs.is_cancelled(&job).unwrap_or(true) {
                 state.canceled = true;
                 state.results.clear();
                 Self::wake_dispatchers(&mut state);
-                Vec::new()
             } else if Self::accepts_chunk(&state) {
                 match result {
                     Some(Ok(result)) => {
@@ -451,13 +464,12 @@ impl SegmentedDictation {
                             self.publish_status(ordinal, PartialTranscriptStatus::Recovered);
                         }
                         state.results.insert(ordinal, result);
-                        self.take_contiguous_results(&mut state)
+                        self.publish_contiguous_results(&mut state)
                     }
                     Some(Err(error)) => {
                         if error.code == SttJobErrorCode::JobCanceled {
                             state.canceled = true;
                             Self::wake_dispatchers(&mut state);
-                            Vec::new()
                         } else {
                             state.credential_rejected |= matches!(
                                 error.code,
@@ -466,18 +478,13 @@ impl SegmentedDictation {
                             );
                             state.failures.insert(ordinal);
                             self.publish_status(ordinal, PartialTranscriptStatus::Gap);
-                            self.take_contiguous_results(&mut state)
+                            self.publish_contiguous_results(&mut state)
                         }
                     }
-                    None => Vec::new(),
+                    None => {}
                 }
-            } else {
-                Vec::new()
-            };
-            self.schedule_repairs(&mut state);
-            for event in published {
-                (self.publish_segment)(event);
             }
+            self.schedule_repairs(&mut state);
             self.cleanup_canceled(&state);
             let _ = self.changed.try_send(());
         }
@@ -489,19 +496,38 @@ impl SegmentedDictation {
             ordinal,
             text: String::new(),
             status: Some(status),
+            changed_words: None,
         });
     }
 
-    fn take_contiguous_results(&self, state: &mut SegmentState) -> Vec<PartialTranscriptEvent> {
-        let mut published = Vec::new();
+    fn active_matcher(&self) -> Option<&Matcher> {
+        self.replacements
+            .get()
+            .map(Arc::as_ref)
+            .filter(|matcher| matcher.enabled())
+    }
+
+    fn publish_contiguous_results(&self, state: &mut SegmentState) {
+        let matcher = self.active_matcher();
         loop {
             let ordinal = state.next_published_ordinal;
-            let text = if state.failures.contains(&ordinal) {
-                TRANSCRIPTION_GAP.to_string()
+            let chunk = if state.failures.contains(&ordinal) {
+                None
             } else if state.silent_ordinals.contains(&ordinal) {
                 state.next_published_ordinal += 1;
                 continue;
             } else if let Some(result) = state.results.get(&ordinal) {
+                Some(result.transcript.as_str())
+            } else {
+                break;
+            };
+            state.next_published_ordinal += 1;
+            let (text, changed_words) = if let Some(matcher) = matcher {
+                let Some((text, ranges)) = state.preview.preview(matcher, chunk) else {
+                    continue;
+                };
+                (text, Some(ranges))
+            } else if let Some(chunk) = chunk {
                 let start = state
                     .failures
                     .range(..ordinal)
@@ -513,21 +539,20 @@ impl SegmentedDictation {
                         .range(start..ordinal)
                         .map(|(_, result)| result),
                 );
-                clean_seam(&previous, &result.transcript)
+                (clean_seam(&previous, chunk), None)
             } else {
-                break;
+                (TRANSCRIPTION_GAP.to_string(), None)
             };
             if !text.is_empty() {
-                published.push(PartialTranscriptEvent {
+                (self.publish_segment)(PartialTranscriptEvent {
                     dictation_id: self.request.intent_id.clone(),
                     ordinal,
                     text,
+                    changed_words,
                     status: None,
                 });
             }
-            state.next_published_ordinal += 1;
         }
-        published
     }
 
     async fn wait_for_capacity(&self) -> Option<super::transcription_jobs::ProviderPermit> {
@@ -653,6 +678,7 @@ impl SegmentedDictation {
             if let Ok(result) = whole {
                 if !result.transcript.trim().is_empty() {
                     completion.provider = result;
+                    completion.gap_ranges.clear();
                     completion.partial = false;
                     completion.credential_rejected = false;
                     completion.has_speech = true;
@@ -662,6 +688,9 @@ impl SegmentedDictation {
                 }
             }
             completion.provider.provider_ms = state.provider_ms;
+        }
+        if let Some(matcher) = self.active_matcher() {
+            matcher.apply_final(&mut completion.provider.transcript, &completion.gap_ranges);
         }
         completion.stop_to_transcript_ms = audio
             .stopped_at
@@ -932,21 +961,17 @@ impl SegmentedDictation {
                         .flatten()
                         .any(|piece| !strip_edge_ellipses(&piece.transcript).is_empty());
                     let mut run = Vec::new();
-                    let mut text = Vec::new();
+                    let mut text = Transcript::default();
                     for piece in pieces {
                         if let Some(piece) = piece {
                             run.push(piece);
                         } else {
-                            text.push(stitch(run.drain(..)));
-                            text.push(TRANSCRIPTION_GAP.into());
+                            text.append(&stitch(run.drain(..)), false);
+                            text.append(TRANSCRIPTION_GAP, self.active_matcher().is_some());
                         }
                     }
-                    text.push(stitch(run.into_iter()));
-                    result.transcript = text
-                        .into_iter()
-                        .filter(|text| !text.is_empty())
-                        .collect::<Vec<_>>()
-                        .join(" ");
+                    text.append(&stitch(run.into_iter()), false);
+                    result.transcript = text.text;
                     if result.transcript.is_empty() {
                         return Err(SttJobError::new(
                             SttJobErrorCode::InvalidAudio,
@@ -958,6 +983,7 @@ impl SegmentedDictation {
                     return Ok((
                         job,
                         DictationCompletion {
+                            gap_ranges: text.gaps,
                             provider: result,
                             partial: !state.failures.is_empty(),
                             credential_rejected: state.credential_rejected,

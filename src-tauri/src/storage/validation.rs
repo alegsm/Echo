@@ -41,10 +41,12 @@ impl PersistedSettings {
     }
 }
 
+pub(crate) const MAX_TRANSCRIPT_BYTES: usize = 1_000_000;
+
 impl TranscriptRecord {
     pub fn validate(&mut self) -> StorageResult<()> {
         self.id = bounded_trimmed(&self.id, 128, "transcript.id")?;
-        if self.text.len() > 1_000_000 {
+        if self.text.len() > MAX_TRANSCRIPT_BYTES {
             return Err(StorageError::Validation("transcript.text"));
         }
         if self.duration_ms > i64::MAX as u64 {

@@ -5,11 +5,16 @@
 <script lang="ts">
   import { tick, untrack } from 'svelte';
   import { createPhrasebookController, type PhrasebookState } from './phrasebook-controller';
+  import { initialReplacementsState, type ReplacementsState } from './replacements-controller';
+  import ReplacementsPanel from './ReplacementsPanel.svelte';
   import { getDashboardContext } from '../context.js';
   import PageHeader from '../layout/PageHeader.svelte';
   import DashboardCard from '../layout/DashboardCard.svelte';
 
-  let { initialState = {} }: { initialState?: PhrasebookInitialState } = $props();
+  let { initialState = {}, editor: suppliedEditor }: {
+    initialState?: PhrasebookInitialState; editor?: ReplacementsState;
+  } = $props();
+  const editor = $state(untrack(() => suppliedEditor ?? initialReplacementsState()));
   const initial = untrack(() => initialState);
   const ctx = getDashboardContext();
   const viewState = $state<PhrasebookState>({ searchQuery: initial.searchQuery ?? '', feedback: '', saving: false });
@@ -22,7 +27,18 @@
 </script>
 
 <div class="phrasebook-panel">
-  <PageHeader title="Phrasebook" subtitle={countLabel} />
+  <PageHeader title="Phrasebook" subtitle={editor.selected ? 'Enabled rules apply from your next dictation.' : countLabel}>
+    {#snippet actions()}
+      <div class="views" role="group" aria-label="Phrasebook view">
+        <button type="button" aria-pressed={!editor.selected} onclick={() => { editor.selected = false; }}>Terms</button>
+        <button type="button" aria-pressed={editor.selected} onclick={() => { editor.selected = true; }}>Replacements</button>
+      </div>
+    {/snippet}
+  </PageHeader>
+  <p class="explanation">Terms suggest spellings during recognition. Replacements specify what to write when text matches.</p>
+  {#if editor.selected}
+    <ReplacementsPanel {editor} />
+  {:else}
   <DashboardCard padding="var(--card-pad)">
     <form class="add-row" onsubmit={(event) => { event.preventDefault(); void addPhrasebookTerm(); }}>
       <div class="icon-field add-field">
@@ -57,10 +73,16 @@
     </ul>
     <p class="list-status" role="status">{#if !terms().length}No terms yet.{:else if !filteredTerms().length}No terms match “{viewState.searchQuery}”.{:else if query()}{filteredTerms().length} of {countLabel}{/if}</p>
   </DashboardCard>
+  {/if}
 </div>
 
 <style>
   .phrasebook-panel { display: flex; flex-direction: column; gap: var(--card-gap); min-width: 0; }
+  .views { display: flex; flex-wrap: wrap; gap: 4px; padding: 4px; border-radius: var(--r-bar); background: var(--echo-bar); box-shadow: inset 0 0 0 1px var(--echo-hairline); }
+  .views button { padding: 8px 14px; border-radius: var(--r-bar); font: 500 13px/1.2 var(--font); background: transparent; color: var(--echo-fg-2); }
+  .views button:hover { color: var(--echo-fg); }
+  .views button[aria-pressed='true'] { background: var(--echo-fill-3); color: var(--echo-fg); }
+  .explanation { margin: -6px 4px 0; color: var(--echo-fg-2); font: var(--t-meta); text-shadow: var(--echo-field-halo); }
   .add-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 10px; align-items: center; }
   .icon-field { position: relative; min-width: 0; }
   .icon-field input { padding-left: 38px; }

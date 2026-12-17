@@ -513,6 +513,7 @@ impl CaptureDictation {
         let owner = TrustedCaptureOwner::from_window_label("overlay");
         match pipeline::read_bundle(capture, &owner, &self.request, false).await {
             Ok(bundle) => {
+                self.run.bind_replacements(bundle.replacements.clone());
                 if let Err(error) = self.run.submit(&bundle.audio) {
                     self.run.fail(error);
                 }
@@ -595,6 +596,7 @@ async fn execute_released(
             };
         }
     };
+    entry.run.bind_replacements(bundle.replacements.clone());
     let audio = bundle.audio.clone();
     let result = maintain_lease(
         entry.run.release(&audio),

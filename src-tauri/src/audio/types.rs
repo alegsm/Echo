@@ -4,6 +4,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::services::dictation::replacements::Matcher;
+
 /// All production recording duration, piece and encoded-cache budgets derive from this cap.
 pub const MAXIMUM_CAPTURE_DURATION: Duration = Duration::from_secs(600);
 pub(crate) const MINIMUM_SEGMENT_SECONDS: usize = 2;
@@ -63,6 +65,7 @@ impl TrustedCaptureOwner {
 
 #[derive(Clone, Debug)]
 pub struct CaptureReservation {
+    pub(crate) replacements: Arc<Matcher>,
     pub(crate) owner: TrustedCaptureOwner,
     pub(crate) intent_id: String,
     pub(crate) purpose: CapturePurpose,
@@ -247,6 +250,7 @@ pub type CaptureEventSink = Arc<dyn Fn(CaptureEvent) + Send + Sync>;
 
 #[derive(Clone, Debug)]
 pub struct AudioArtifactLease {
+    pub(crate) replacements: Arc<Matcher>,
     pub lease_id: String,
 }
 

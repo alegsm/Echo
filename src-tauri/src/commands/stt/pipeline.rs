@@ -8,7 +8,8 @@ use crate::audio::{
 };
 use crate::providers::{self, TranscriptionRequest, TranscriptionResult};
 use crate::services::dictation::{
-    ActiveJob, DictationCompletion, DispatchGate, FrozenJobSettings, JobRequest, SttJobError,
+    replacements::Matcher, ActiveJob, DictationCompletion, DispatchGate, FrozenJobSettings,
+    JobRequest, SttJobError,
 };
 use crate::services::runtime::{EchoErrorCode, EchoRuntime};
 use crate::services::transcription_jobs::TranscriptionJobs;
@@ -141,6 +142,7 @@ pub(super) struct TranscriptionContext<'a> {
 }
 
 pub(super) struct LeasedArtifact {
+    pub replacements: Arc<Matcher>,
     pub lease_id: String,
     pub audio: crate::audio::NativeAudioArtifact,
 }
@@ -182,6 +184,7 @@ pub(super) async fn read_bundle(
             return Err(SttJobError::invalid());
         }
         Ok(LeasedArtifact {
+            replacements: lease.replacements,
             lease_id: lease.lease_id,
             audio,
         })

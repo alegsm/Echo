@@ -52,6 +52,8 @@ export type ProviderKeySearchOutcome = 'found' | 'not_found' | 'invalid' | 'unav
 export type PartialTranscriptStatus = 'retrying' | 'gap' | 'recovered';
 
 export type PartialTranscriptProjection = {
+  /** Present on full snapshots, even with no emphasis. Half-open UTF-16 offsets. */
+  changedWords?: { start: number; end: number }[];
   status?: PartialTranscriptStatus;
   /** Piece the status describes; text ordering still follows `ordinal`. */
   statusOrdinal?: number;
