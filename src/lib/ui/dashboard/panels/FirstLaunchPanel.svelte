@@ -11,6 +11,7 @@
   import { desktopPlatform } from './permissions-controller';
   import PermissionsPanel from './PermissionsPanel.svelte';
   import DashboardCard from '../layout/DashboardCard.svelte';
+  import LocalModelSession from './LocalModelSession.svelte';
   import LocalSettings from './LocalSettings.svelte';
   import ProviderPanel from './ProviderPanel.svelte';
 
@@ -44,7 +45,11 @@
     <footer><button type="button" onclick={() => ctx.setActiveTab('history')}>Browse Echo</button><button type="button" class="primary" onclick={() => setStep(2)}>Continue</button></footer>
   {:else}
     <DashboardCard padding="var(--card-pad)">
-      <LocalSettings setup />
+      <LocalModelSession>
+        {#snippet children(view, controller)}
+          <LocalSettings {view} {controller} setup />
+        {/snippet}
+      </LocalModelSession>
     </DashboardCard>
     {#if ctx.settings().transcriptionSource === 'hosted'}
       <details>

@@ -1,10 +1,15 @@
 <script lang="ts">
+  import { tick } from 'svelte';
   import { getDashboardContext } from '../context.js';
   import { createTranscriptionController, type TranscriptionState } from './transcription-controller';
-  import LocalSettings from './LocalSettings.svelte';
   import DashboardCard from '../layout/DashboardCard.svelte';
 
   const ctx = getDashboardContext();
+  async function openProviders() {
+    ctx.setActiveTab('providers');
+    await tick();
+    if (document.activeElement === document.body) document.querySelector<HTMLElement>('.providers-page h1')?.focus();
+  }
   const languages = [
     ['en', 'English'], ['es', 'Spanish'], ['pt', 'Portuguese'], ['fr', 'French'],
     ['de', 'German'], ['it', 'Italian'], ['nl', 'Dutch'], ['ja', 'Japanese'],
@@ -19,7 +24,7 @@
 <section aria-labelledby="settings-transcription">
   <DashboardCard padding="var(--card-pad)">
     <div class="card-head"><h2 id="settings-transcription" tabindex="-1">Transcription</h2></div>
-    <LocalSettings />
+    <button class="providers-entry" type="button" onclick={openProviders}>Manage models and API keys <span aria-hidden="true">→</span></button>
     <h3>Hosted</h3>
     <div class="language-row">
       <div><label for="transcription-language">Language</label><p id="language-help">Auto-detect identifies the spoken language; a fixed language is faster and steadier for short dictations.</p></div>
@@ -43,6 +48,7 @@
   .card-head { display: flex; align-items: center; min-height: 28px; margin-bottom: 8px; }
   h2 { margin: 0; font: var(--t-caps); letter-spacing: 0.08em; text-transform: uppercase; color: var(--echo-fg-3); }
   h3 { margin: 16px 0 0; padding-top: 16px; border-top: 1px solid var(--echo-divider); font: var(--t-label); font-weight: 600; }
+  .providers-entry { align-self: flex-start; padding: 8px 0; border: 0; background: transparent; color: var(--tone-record); font: var(--t-label); cursor: pointer; }
   .language-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 18px; align-items: center; padding: 12px 0; }
   .prompt-row { display: grid; gap: 10px; padding-top: 12px; border-top: 1px solid var(--echo-divider); }
   label { font: var(--t-label); color: var(--echo-fg); }

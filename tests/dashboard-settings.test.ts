@@ -24,9 +24,13 @@ const windowsPermissions = {
   accessibility: { granted: false, status: 'not_required', message: 'Not required on this platform.' },
   input_monitoring: { granted: false, status: 'not_required', message: 'Not required on this platform.' }
 } satisfies DesktopPermissions;
+let renderSetup: typeof render;
 let renderKeybinds: (available?: boolean | null, permissions?: DesktopPermissions) => string;
 beforeAll(async () => {
   const fixture = await compileRenderer(new URL('./helpers/DashboardFixture.svelte', import.meta.url));
+  renderSetup = (settings = {}, presence = {}) => fixture({
+    initialState: { tab: 'setup', setup: { step: 2 }, settings, providerKeyPresence: presence }
+  });
   renderKeybinds = (available, permissions = windowsPermissions) => fixture({ component: 'keybinds',
     initialState: { settings: { pushToTalkShortcut: 'Control+Windows', fallbackShortcut: 'CommandOrControl+Shift+Space' },
       permissions },
@@ -55,9 +59,11 @@ test('Settings composes the available sections in order without section navigati
   const html = render();
   expect(html).toMatch(/<h1[^>]*>Settings<\/h1>/);
   const headings = [...html.matchAll(/<h2[^>]*>([^<]+)<\/h2>/g)].map((match) => match[1]);
-  expect(headings).toEqual(['Shortcut', 'Paste', 'Provider', 'Transcription', 'Permissions', 'Background', 'Debug log']);
+  expect(headings).toEqual(['Shortcut', 'Paste', 'Transcription', 'Permissions', 'Background', 'Debug log']);
   expect(html).not.toContain('Settings sections');
-  for (const control of ['Keychain', 'Check key', 'Desktop permissions', 'Detailed logging']) expect(html).toContain(control);
+  expect(html).not.toContain('Check key');
+  expect(html).not.toContain('Transcription source');
+  for (const control of ['Manage models and API keys', 'Desktop permissions', 'Detailed logging']) expect(html).toContain(control);
 });
 
 test('the sidebar brand shows the Echo mark alone, without the word Echo', () => {
@@ -85,7 +91,7 @@ test('Shortcut shows the current key and Change; Paste exposes both named switch
 });
 
 test('Provider shows data-driven model tiles and the selected password field', () => {
-  const html = render();
+  const html = renderSetup();
   for (const [name, model] of [['Groq', 'whisper-large-v3-turbo'], ['OpenAI', 'gpt-transcribe'], ['xAI', 'grok-voice-transcribe-2.0'], ['ElevenLabs', 'scribe_v2'], ['Deepgram', 'nova-3'], ['Mistral', 'voxtral-mini-transcribe-3-0']]) {
     expect(html).toContain(name);
     expect(html).toContain(model);
@@ -104,12 +110,12 @@ for (const provider of providerOptions) test(`${provider.label} settings has no 
 test('Keychain presence configures an unchecked key; warnings appear on its tile and beside its empty password field', () => {
   const id = defaultSettings.providerId;
   const settings: Partial<EchoSettings> = {};
-  expect(render(settings, { [id]: true })).toContain('Configured');
-  expect(render(settings, { [id]: true })).toContain('Remove key');
-  expect(render(settings, { [id]: false })).not.toMatch(/class="[^"]*remove-key/);
-  expect(render({}, { [id]: true })).toMatch(/class="[^"]*remove-key/);
-  expect(render({ ...settings, providerKeyStatuses: { [id]: 'valid' } }, { [id]: false })).not.toContain('Configured');
-  const html = render({ ...settings, providerKeyStatuses: { [id]: 'invalid' } }, { [id]: true });
+  expect(renderSetup(settings, { [id]: true })).toContain('Configured');
+  expect(renderSetup(settings, { [id]: true })).toContain('Remove key');
+  expect(renderSetup(settings, { [id]: false })).not.toMatch(/class="[^"]*remove-key/);
+  expect(renderSetup({}, { [id]: true })).toMatch(/class="[^"]*remove-key/);
+  expect(renderSetup({ ...settings, providerKeyStatuses: { [id]: 'valid' } }, { [id]: false })).not.toContain('Configured');
+  const html = renderSetup({ ...settings, providerKeyStatuses: { [id]: 'invalid' } }, { [id]: true });
   expect(html).toMatch(/<input[^>]*id="provider-key"[^>]*type="password"/);
   expect(html).toContain('Paste your Groq key');
   expect(html.match(/aria-label="Credential needs attention"/g)).toHaveLength(2);
@@ -216,7 +222,7 @@ test('page navigation preserves focus; the rail permission action opens and focu
       calls.push('focus:settings-permissions', 'scroll:settings-permissions');
     }
   });
-  for (const tab of ['history', 'phrasebook', 'settings'] as const) selectTab(tab);
+  for (const tab of ['history', 'phrasebook', 'providers', 'settings'] as const) selectTab(tab);
   await Promise.resolve();
   expect(calls).toEqual([]);
   for (const [tab, section] of [['permissions', 'permissions']] as const) {
@@ -703,7 +709,7 @@ test('Shortcut uses native availability and formats the Windows fallback', () =>
 
 // Keep: fresh installs expose the sole credential path directly.
 test('fresh Provider offers a password without credential-source controls', () => {
-  const html = render();
+  const html = renderSetup();
   expect(html).toMatch(/<input[^>]*id="provider-key"[^>]*type="password"/);
   expect(html).not.toContain('Where the key lives');
   expect(html).not.toContain('Environment variable');

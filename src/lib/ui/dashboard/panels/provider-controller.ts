@@ -2,8 +2,8 @@ import { providerOptions, type ProviderId } from '#lib/core/settings.ts';
 import type { EchoRuntime, EchoSnapshot, ProviderKeySearchOutcome } from '#lib/core/types.ts';
 import type { DashboardContext } from '../context';
 import { credentialStoreName, desktopPlatform } from './permissions-controller';
+import { operationFor, recording, saveDestination, type ProviderOperation } from './provider-selection';
 
-export type ProviderOperation = { busy: boolean; checking: ProviderId | null; finding?: ProviderId | null };
 export type ProviderState = {
   operation: ProviderOperation;
   messages: Partial<Record<ProviderId, string>>;
@@ -17,6 +17,7 @@ type ProviderContext = Pick<DashboardContext, 'settings' | 'apiKeyDrafts'
   snapshot: () => Pick<EchoSnapshot, 'state'>;
 } & Partial<Pick<DashboardContext, 'permissions'>>;
 type ProviderEffects = {
+  editor?: () => ProviderId;
   tick: () => Promise<void>;
   dialog: () => Pick<HTMLDialogElement, 'showModal' | 'close'> | null | undefined;
   saveDialog?: () => Pick<HTMLDialogElement, 'showModal' | 'close'> | null | undefined;
@@ -27,21 +28,24 @@ type ProviderEffects = {
 };
 type ResultTone = ProviderState['resultTones'][ProviderId];
 
-// Context identity keeps the reactive operation lock alive across panel remounts.
-const operations = new WeakMap<ProviderContext, ProviderOperation>();
+export function keySaved(ctx: Pick<DashboardContext, 'settings' | 'providerKeyPresence'>, id: ProviderId) {
+  return ctx.settings().transcriptionSource === 'local'
+    ? ctx.settings().providerKeySaved?.[id] === true : ctx.providerKeyPresence()[id] === true;
+}
 
 export function createProviderController(ctx: ProviderContext, state: ProviderState, effects: ProviderEffects) {
-  state.operation = operations.get(ctx) ?? state.operation;
-  operations.set(ctx, state.operation);
+  state.operation = operationFor(ctx, state.operation);
+  const editor = effects.editor ?? (() => ctx.settings().providerId);
+  let removalDraft: string | undefined;
   let active = true;
 
   function providerLocked() {
-    return state.operation.busy || ['requesting_microphone', 'recording', 'stopping', 'transcribing', 'inserting'].includes(ctx.snapshot().state);
+    return state.operation.busy || recording(ctx);
   }
 
   function configured(id: ProviderId) {
     // Native presence reports metadata without opening the credential store.
-    return ctx.providerKeyPresence()[id];
+    return keySaved(ctx, id);
   }
 
   function removable(id: ProviderId) {
@@ -53,14 +57,9 @@ export function createProviderController(ctx: ProviderContext, state: ProviderSt
   }
 
   async function selectProvider(id: ProviderId) {
-    if (providerLocked()) return;
-    try {
-      if (ctx.settings().providerId !== id) {
-        await ctx.updateSettings({ providerId: id });
-      }
-    } catch {
-      ctx.setActionError('Provider could not be saved. Try again.');
-    }
+    if (!active || providerLocked() || id === ctx.settings().providerId) return;
+    const error = await saveDestination(ctx, state.operation, { providerId: id });
+    if (active && error) ctx.setActionError(error);
   }
 
   function trapDialogFocus(event: KeyboardEvent) {
@@ -73,32 +72,56 @@ export function createProviderController(ctx: ProviderContext, state: ProviderSt
   }
 
   function requestRemoveKey(id: ProviderId) {
-    if (providerLocked() || !removable(id)) return;
+    if (!active || editor() !== id || providerLocked() || !removable(id)) return;
+    removalDraft = ctx.apiKeyDrafts()[id];
     state.removalProvider = id;
+    state.operation.busy = true;
     effects.dialog()?.showModal();
+  }
+
+  function removalCurrent() {
+    const id = state.removalProvider;
+    return active && !!id && editor() === id && removable(id)
+      && ctx.apiKeyDrafts()[id] === removalDraft && !recording(ctx);
+  }
+
+  function invalidateRemoval() {
+    if (!state.removalProvider) return;
+    state.removalProvider = null;
+    removalDraft = undefined;
+    state.operation.busy = false;
+    effects.dialog()?.close();
   }
 
   async function removeProviderKey() {
     const id = state.removalProvider;
-    if (!id || providerLocked() || !removable(id)) return;
-    state.operation.busy = true;
-    const draft = ctx.apiKeyDrafts()[id];
+    if (!id || !removalCurrent()) { invalidateRemoval(); return; }
+    // Consent has been consumed. Only this operation can now release the lock.
+    state.removalProvider = null;
+    const draft = removalDraft;
+    removalDraft = undefined;
+    let removed = false;
+    let message = '';
     try {
       const runtime = ctx.runtime();
       if (!runtime) throw new Error('Runtime unavailable');
       await runtime.deleteProviderApiKey(id);
-      if (ctx.apiKeyDrafts()[id] === draft) ctx.setApiKeyDraft(id, '');
+      removed = true;
+      if (editor() === id && ctx.apiKeyDrafts()[id] === draft) ctx.setApiKeyDraft(id, '');
       await ctx.updateSettings({ providerKeyStatuses: { [id]: 'unchecked' } });
-      await ctx.refreshProviderKeyPresence();
-      state.messages[id] = '';
-      delete state.resultTones[id];
     } catch {
-      state.messages[id] = 'Key could not be removed. Try again.';
-      state.resultTones[id] = 'error';
+      message = removed ? 'Key removed. Check its saved status again.' : 'Key could not be removed. Try again.';
     } finally {
+      await ctx.refreshProviderKeyPresence().catch(() => {
+        if (removed) message = 'Key removed. Check its saved status again.';
+      });
       state.operation.busy = false;
-      state.removalProvider = null;
-      effects.dialog()?.close();
+      if (active && editor() === id) {
+        state.messages[id] = message;
+        if (message) state.resultTones[id] = 'error';
+        else delete state.resultTones[id];
+      }
+      if (active) effects.dialog()?.close();
     }
   }
 
@@ -125,11 +148,12 @@ export function createProviderController(ctx: ProviderContext, state: ProviderSt
 
   // Reads the OS store only on this explicit request; the key itself never reaches the renderer.
   async function findSavedKey(id: ProviderId) {
-    if (providerLocked() || !active || configured(id)) return;
+    if (providerLocked() || !active || editor() !== id || configured(id)) return;
     state.operation.busy = true;
     state.operation.finding = id;
     const label = providerOptions.find((p) => p.id === id)!.label;
-    const selected = () => ctx.settings().providerId === id;
+    const draft = ctx.apiKeyDrafts()[id];
+    const selected = () => editor() === id && ctx.apiKeyDrafts()[id] === draft;
     const current = () => active && selected();
     state.messages[id] = `Looking in ${credentialStore()}`;
     delete state.resultTones[id];
@@ -163,14 +187,18 @@ export function createProviderController(ctx: ProviderContext, state: ProviderSt
   }
 
   async function closeRemovalDialog() {
-    state.removalProvider = null;
+    if (state.removalProvider) {
+      state.removalProvider = null;
+      removalDraft = undefined;
+      state.operation.busy = false;
+    }
     await effects.tick();
-    effects.focusKey();
+    if (active && !providerLocked()) effects.focusKey();
   }
 
   function pendingCurrent() {
     const pending = state.pendingSave;
-    return active && !!pending && ctx.settings().providerId === pending.id
+    return active && !!pending && editor() === pending.id && !recording(ctx)
       && ctx.apiKeyDrafts()[pending.id] === pending.draft;
   }
 
@@ -197,12 +225,17 @@ export function createProviderController(ctx: ProviderContext, state: ProviderSt
   }
 
   async function verifyProvider(id: ProviderId) {
-    if (providerLocked() || !active) return;
+    if (providerLocked() || !active || editor() !== id) return;
     const draft = ctx.apiKeyDrafts()[id];
     if (draft.trim()) {
       state.pendingSave = { id, draft };
       state.operation.busy = true;
       effects.saveDialog?.()?.showModal();
+      return;
+    }
+    if (!configured(id)) {
+      state.messages[id] = 'Paste a key or choose Find saved key.';
+      state.resultTones[id] = 'error';
       return;
     }
     await runVerification(id);
@@ -213,7 +246,7 @@ export function createProviderController(ctx: ProviderContext, state: ProviderSt
     state.operation.checking = id;
     const selected = providerOptions.find((p) => p.id === id)!;
     let expectedDraft = ctx.apiKeyDrafts()[id];
-    const current = () => ctx.settings().providerId === id
+    const current = () => editor() === id
       && ctx.apiKeyDrafts()[id] === expectedDraft;
     state.messages[id] = `Checking key with ${selected.label}`;
     delete state.resultTones[id];
@@ -223,7 +256,10 @@ export function createProviderController(ctx: ProviderContext, state: ProviderSt
       const draft = expectedDraft.trim();
       if (draft) {
         await runtime.setProviderApiKey(id, draft);
-        if (!current()) return;
+        if (!current()) {
+          await ctx.refreshProviderKeyPresence().catch(() => undefined);
+          return;
+        }
         ctx.setApiKeyDraft(id, '');
         expectedDraft = '';
       }
@@ -233,7 +269,7 @@ export function createProviderController(ctx: ProviderContext, state: ProviderSt
       if (!current()) return;
       await ctx.updateSettings({ providerKeyStatuses: { [id]: 'valid' } });
       if (!current()) return;
-      await ctx.refreshProviderKeyPresence();
+      await ctx.refreshProviderKeyPresence().catch(() => undefined);
       if (!current()) return;
       if (!active) return;
       state.messages[id] = `Key works, checked at ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
@@ -247,7 +283,7 @@ export function createProviderController(ctx: ProviderContext, state: ProviderSt
         catch { /* Keep retry available when the warning cannot be persisted. */ }
       }
       if (!current()) return;
-      await ctx.refreshProviderKeyPresence();
+      await ctx.refreshProviderKeyPresence().catch(() => undefined);
       if (!current()) return;
       if (!active) return;
       state.resultTones[id] = 'error';
@@ -259,12 +295,17 @@ export function createProviderController(ctx: ProviderContext, state: ProviderSt
       }
       state.operation.checking = null;
       state.operation.busy = false;
+      if (active && current()) {
+        await effects.tick();
+        if (active && current() && !providerLocked()) effects.focusCheck?.();
+      }
     }
   }
   return {
     providerLocked, configured, removable, warning, selectProvider,
     trapDialogFocus, requestRemoveKey, removeProviderKey, closeRemovalDialog, verifyProvider,
     confirmSave, cancelSave, pendingCurrent, invalidatePendingSave, findSavedKey,
-    dispose() { active = false; invalidatePendingSave(); }
+    removalCurrent, invalidateRemoval,
+    dispose() { active = false; invalidatePendingSave(); invalidateRemoval(); }
   };
 }

@@ -37,3 +37,7 @@ html, body { background: var(--echo-canvas); color: var(--echo-fg); font: var(--
   .dashboard-main { --card-pad: 14px; }
   .dashboard-main .retention-control { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+/* Providers keeps navigation outside the scrolling model list. */
+.dashboard-scroller.providers-open { padding-bottom: 12px; }
+.providers-open .dashboard-column { height: 100%; }
+.providers-open .action-error-live:empty { display: none; }

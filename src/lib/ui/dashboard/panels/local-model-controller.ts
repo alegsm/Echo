@@ -1,4 +1,5 @@
 import type { TranscriptionSource } from '#lib/core/settings.ts';
+import { recording, saveDestination, type ProviderOperation } from './provider-selection';
 import type { DashboardContext } from '../context';
 import type { LocalModelClient, ModelCatalog, ModelEnvelope, ModelStatus } from '#lib/runtime/desktop/local-model-client.ts';
 
@@ -24,6 +25,19 @@ export const phaseLabels: Record<ModelStatus['state'], string> = {
   invalid: 'Invalid model file. Remove it to download again.',
   unavailable: 'Model storage unavailable'
 };
+
+export function localSummary(view: LocalModelView) {
+  const status = view.status;
+  if (!status) return view.failure ? 'Status unavailable' : 'Checking model…';
+  switch (status.state) {
+    case 'installed': return view.engineAvailable ? '1 installed' : 'Engine unavailable';
+    case 'missing': return 'None installed';
+    case 'downloading': return `Downloading · ${Math.floor(100 * status.downloadedBytes / status.totalBytes)}%`;
+    case 'present_unverified': return 'Needs verification';
+    case 'invalid': case 'discard_required': return 'Needs attention';
+    default: return phaseLabels[status.state];
+  }
+}
 
 export function modelError(status?: ModelStatus) {
   switch (status?.error) {
@@ -60,15 +74,22 @@ export function modelActions(view: LocalModelView): Choice[] {
   }
 }
 
-type Effects = {
-  dialog(): HTMLDialogElement;
-  actions(): HTMLElement;
-  tick(): Promise<void>;
-};
+export type LocalModelController = ReturnType<typeof createLocalModelController>;
 
 export function createLocalModelController(
-  client: LocalModelClient, ctx: Pick<DashboardContext, 'settings' | 'updateSettings'>, view: LocalModelView, effects: Effects
+  client: LocalModelClient, ctx: DashboardContext, view: LocalModelView, operation: ProviderOperation, tick: () => Promise<void>
 ) {
+  // The catalog stays subscribed while the controls are off screen.
+  let actions: HTMLElement | undefined;
+  let dialog: HTMLDialogElement | undefined;
+  function attachActions(node: HTMLElement) {
+    actions = node;
+    return () => { actions = undefined; view.sourceError = undefined; };
+  }
+  function attachDialog(node: HTMLDialogElement) {
+    dialog = node;
+    return () => { dialog = undefined; confirmation = undefined; };
+  }
   let disposed = false;
   let sequence = -1;
   let confirmation: string | undefined;
@@ -78,40 +99,49 @@ export function createLocalModelController(
     return view.engineAvailable === true && view.status?.state === 'installed';
   }
 
+  function locked() {
+    return operation.busy || recording(ctx);
+  }
+
+  function canRemove() {
+    return !locked() && ctx.settings().transcriptionSource !== 'local'
+      && modelActions(view).some(([action]) => action === 'remove');
+  }
+
   async function select(next: TranscriptionSource) {
-    if (disposed || view.savingSource || next === ctx.settings().transcriptionSource
-      || (next === 'local' && !canSelectLocal())) return;
+    if (disposed || locked() || view.savingSource || next === ctx.settings().transcriptionSource
+      || (next === 'local' && (!canSelectLocal() || view.pending))) return;
+    const origin = actions;
+    const ownedFocus = origin?.contains(document.activeElement);
     view.savingSource = true;
     view.sourceError = undefined;
-    try {
-      const committed = await ctx.updateSettings({ transcriptionSource: next });
-      if (!disposed && committed.transcriptionSource !== next) view.sourceError = 'Settings changed. Check the selected source.';
-    } catch {
-      if (disposed) return;
-      view.sourceError = 'Echo couldn’t confirm the change. Check the selected source and try again.';
-      void run('read');
-    } finally {
-      if (!disposed) view.savingSource = false;
-    }
+    const error = await saveDestination(ctx, operation, { transcriptionSource: next });
+    if (disposed) return;
+    view.savingSource = false;
+    if (origin !== actions) return;
+    view.sourceError = error;
+    if (error) void run('read');
+    if (ownedFocus) void restoreFocus();
   }
 
   async function restoreFocus() {
-    await effects.tick();
-    if (disposed) return;
-    const actions = effects.actions();
+    const origin = actions;
+    await tick();
+    if (disposed || !actions || actions !== origin) return;
     if (document.activeElement === document.body || document.activeElement === actions || !document.activeElement?.isConnected) {
-      (actions.querySelector('button') ?? actions).focus();
+      const details = actions.closest('.local-model')?.querySelector<HTMLElement>('summary');
+      (actions.querySelector('button') ?? details ?? actions).focus();
     }
   }
 
   function apply(envelope: ModelEnvelope) {
     if (disposed || envelope.sequence <= sequence) return;
-    const ownedFocus = effects.actions().contains(document.activeElement);
+    const ownedFocus = actions?.contains(document.activeElement);
     sequence = envelope.sequence;
     view.status = envelope.status;
     view.engineAvailable = envelope.engineAvailable;
     if (view.catalog) view.failure = undefined;
-    if (confirmation && confirmation !== view.status.generation) closeDialog();
+    if (confirmation && (confirmation !== view.status.generation || !canRemove())) closeDialog();
     if (ownedFocus) void restoreFocus();
   }
 
@@ -131,7 +161,7 @@ export function createLocalModelController(
   async function run(action: Action, generation?: string) {
     if (disposed || view.pending) return;
     const initial = sequence;
-    const ownedFocus = effects.actions().contains(document.activeElement);
+    const ownedFocus = actions?.contains(document.activeElement);
     view.pending = true;
     view.failure = undefined;
     try {
@@ -142,14 +172,16 @@ export function createLocalModelController(
         case 'download': case 'verify': apply(await client[action]()); break;
         case 'cancel': if (status.operationId) apply(await client.cancel(status.operationId)); break;
         case 'discard': apply(await client.discard(status.generation)); break;
-        case 'remove': if (generation === status.generation) apply(await client.remove(generation)); break;
+        case 'remove': if (generation === status.generation && canRemove()) apply(await client.remove(generation)); break;
       }
     } catch {
       if (disposed || (sequence !== initial && view.catalog)) return;
       if (action !== 'read') {
         try { await read(); } catch { /* Report only the safe message below. */ }
       }
-      if (!disposed && (sequence === initial || !view.catalog)) {
+      if (!disposed && action === 'remove' && view.status?.generation === generation) {
+        view.failure = 'Couldn’t remove Parakeet. Finish dictation or dismiss its retry, then try again.';
+      } else if (!disposed && (sequence === initial || !view.catalog)) {
         view.failure = 'Echo couldn’t update the model status. Try again.';
       }
     } finally {
@@ -161,29 +193,33 @@ export function createLocalModelController(
   }
 
   function choose(action: Action) {
-    if (view.pending || confirmation) return;
+    if (disposed || view.pending || confirmation || !modelActions(view).some(([next]) => next === action)) return;
+    if (action === 'remove' && (!canRemove() || !dialog)) return;
     if (action !== 'remove') return void run(action);
     confirmation = view.status?.generation;
-    const dialog = effects.dialog();
-    dialog.showModal();
-    dialog.querySelector('button')?.focus();
+    dialog?.showModal();
+    dialog?.querySelector('button')?.focus();
   }
 
   function closeDialog(remove = false) {
     const observed = confirmation;
+    if (!observed) return;
     confirmation = undefined;
-    effects.dialog().close();
-    effects.actions().querySelector<HTMLButtonElement>('[data-action="remove"]')?.focus();
+    dialog?.close();
+    if (document.activeElement === document.body || dialog?.contains(document.activeElement)) {
+      actions?.querySelector<HTMLButtonElement>('[data-action="remove"]')?.focus();
+    }
     if (remove && observed) void run('remove', observed);
     void restoreFocus();
   }
 
   function dialogKey(event: KeyboardEvent) {
+    if (!dialog) return;
     if (event.key === 'Escape') {
       event.preventDefault();
       closeDialog();
     } else if (event.key === 'Tab') {
-      const buttons = [...effects.dialog().querySelectorAll('button')];
+      const buttons = [...dialog.querySelectorAll('button')];
       const index = buttons.findIndex((item) => item === document.activeElement);
       event.preventDefault();
       buttons[(index + (event.shiftKey ? -1 : 1) + buttons.length) % buttons.length]?.focus();
@@ -195,5 +231,5 @@ export function createLocalModelController(
     return () => { disposed = true; unlisten?.(); };
   }
 
-  return { mount, choose, closeDialog, dialogKey, select, canSelectLocal };
+  return { mount, attachActions, attachDialog, locked, canRemove, choose, closeDialog, dialogKey, select, canSelectLocal };
 }

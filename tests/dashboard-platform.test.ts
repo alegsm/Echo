@@ -44,9 +44,9 @@ for (const platform of ['macos', 'windows'] as const) {
     });
   }
 
-  test(`${platform} names the credential store throughout Settings and setup`, () => {
-    for (const tab of ['settings', 'setup'] as const) {
-      const html = render({ initialState: { tab, permissions: permissions(platform), permissionCheckState: 'ready',
+  test(`${platform} names the credential store throughout Providers and setup`, () => {
+    for (const tab of ['providers', 'setup'] as const) {
+      const html = render({ component: tab === 'providers' ? 'editor' : 'app', initialState: { tab, permissions: permissions(platform), permissionCheckState: 'ready',
         setup: { step: 2 } } });
       const store = platform === 'windows' ? 'Credential Manager' : 'Keychain';
       expect(html).not.toContain('Where the key lives');
@@ -60,9 +60,9 @@ for (const platform of ['macos', 'windows'] as const) {
 
   // Keep: Find saved key renders only for an unconfigured provider, with the macOS consent note on macOS only.
   test(`${platform} offers Find saved key only for an unconfigured provider`, () => {
-    for (const tab of ['settings', 'setup'] as const) {
+    for (const tab of ['providers', 'setup'] as const) {
       for (const configured of [false, true]) {
-        const html = render({ initialState: { tab, permissions: permissions(platform), permissionCheckState: 'ready',
+        const html = render({ component: tab === 'providers' ? 'editor' : 'app', initialState: { tab, permissions: permissions(platform), permissionCheckState: 'ready',
           setup: { step: 2 }, providerKeyPresence: configured ? { 'groq-whisper-turbo': true } : {} } });
         const find = html.match(/<div class="find-saved[^"]*">([\s\S]*?)<\/div>/);
         expect(Boolean(find)).toBe(!configured);

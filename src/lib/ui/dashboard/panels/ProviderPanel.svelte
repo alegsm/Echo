@@ -1,17 +1,18 @@
 <script lang="ts">
   import { dashboardGlow } from '../dashboard-motion';
   import { onDestroy, tick } from 'svelte';
-  import { providerOptions } from '#lib/core/settings.ts';
+  import { providerOptions, type ProviderId } from '#lib/core/settings.ts';
   import { getDashboardContext } from '../context.js';
   import { createProviderController, type ProviderState } from './provider-controller';
   import { credentialStoreDescription, credentialStoreName, desktopPlatform } from './permissions-controller';
   import DashboardCard from '../layout/DashboardCard.svelte';
   import ProviderCheckLight from './ProviderCheckLight.svelte';
 
+  let { target }: { target?: ProviderId } = $props();
   const ctx = getDashboardContext();
   let platform = $derived(desktopPlatform(ctx.permissions()));
   let credentialStore = $derived(credentialStoreName(platform));
-  let provider = $derived(providerOptions.find((p) => p.id === ctx.settings().providerId)!);
+  let provider = $derived(providerOptions.find((p) => p.id === (target ?? ctx.settings().providerId))!);
   const viewState = $state<ProviderState>({
     operation: { busy: false, checking: null, finding: null }, messages: {}, resultTones: {}, removalProvider: null
   });
@@ -22,61 +23,82 @@
   // Search results move focus only when it was lost with the disabled or unmounted button.
   const focusUnclaimed = () => [null, document.body, findButton].includes(document.activeElement as HTMLButtonElement | null);
   const { providerLocked, configured, removable, warning, selectProvider,
-    trapDialogFocus, requestRemoveKey, removeProviderKey, closeRemovalDialog, verifyProvider, confirmSave, cancelSave, pendingCurrent, invalidatePendingSave, findSavedKey, dispose } = createProviderController(ctx, viewState, {
-    tick, dialog: () => removalDialog, saveDialog: () => ({
+    removalCurrent, invalidateRemoval, trapDialogFocus, requestRemoveKey, removeProviderKey, closeRemovalDialog, verifyProvider, confirmSave, cancelSave, pendingCurrent, invalidatePendingSave, findSavedKey, dispose } = createProviderController(ctx, viewState, {
+    tick, editor: () => target ?? ctx.settings().providerId,
+    dialog: () => ({
+      showModal() { removalDialog?.showModal(); removalDialog?.querySelector<HTMLButtonElement>('button')?.focus(); },
+      close() { removalDialog?.close(); }
+    }), saveDialog: () => ({
       showModal() { saveDialog?.showModal(); saveDialog?.querySelector<HTMLButtonElement>('button')?.focus(); },
       close() { saveDialog?.close(); }
     }), activeElement: () => document.activeElement,
-    focusKey: () => document.getElementById('provider-key')?.focus(),
-    focusCheck: () => { if (focusUnclaimed()) checkButton?.focus(); },
+    focusKey: () => { if (focusUnclaimed() || document.activeElement === checkButton || saveDialog?.contains(document.activeElement) || removalDialog?.contains(document.activeElement)) document.getElementById('provider-key')?.focus(); },
+    focusCheck: () => {
+      // A fast check can finish before focus leaves the closed save dialog.
+      if (focusUnclaimed() || (saveDialog && !saveDialog.open && saveDialog.contains(document.activeElement))) {
+        checkButton?.focus();
+      }
+    },
     focusFind: () => { if (focusUnclaimed()) findButton?.focus(); }
   });
   let checking = $derived(viewState.operation.checking === provider.id);
   let finding = $derived(viewState.operation.finding === provider.id);
   let pendingMessage = $derived(checking ? `Checking key with ${provider.label}` : finding ? `Looking in ${credentialStore}` : '');
   $effect(() => {
+    if (viewState.removalProvider && !removalCurrent()) invalidateRemoval();
     if (viewState.pendingSave && !pendingCurrent()) invalidatePendingSave();
   });
   onDestroy(dispose);
 </script>
 
-<section aria-labelledby="settings-provider">
-  <DashboardCard padding="var(--card-pad)">
-    <div class="card-head"><h2 id="settings-provider" tabindex="-1">Provider</h2><span>{ctx.settings().transcriptionSource === 'local' ? 'Saved for Hosted' : 'One model each'}</span></div>
-    <div class="providers" role="group" aria-label="Provider">
-      {#each providerOptions as option}
-        <button {@attach dashboardGlow} id="provider-{option.id}" type="button" class="provider" class:echo-lit={provider.id === option.id} aria-pressed={provider.id === option.id} disabled={providerLocked() && provider.id !== option.id} onclick={() => void selectProvider(option.id)}>
-          <span><b>{option.label}</b><small>{option.model}</small>{#if configured(option.id)}<small>Configured</small>{/if}</span>
-          {#if warning(option.id)}<span class="warning" role="img" aria-label="Credential needs attention">⚠</span>
-          {:else if provider.id === option.id}<svg class="selected-mark" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="m5 12 4 4L19 6" /></svg>{/if}
-        </button>
-      {/each}
+{#snippet keyEditor()}
+  <p class="disclosure">Check key sends silent audio to {provider.label}. Provider charges may apply.</p>
+  <div class="credential-row">
+    <div class="field-wrap">
+      <label class="sr-only" for="provider-key">{provider.label} API key</label>
+      <input id="provider-key" type="password" autocomplete="off" spellcheck="false" disabled={providerLocked()} placeholder="Paste your {provider.label} key" value={ctx.apiKeyDrafts()[provider.id]} oninput={(event) => ctx.setApiKeyDraft(provider.id, event.currentTarget.value)} />
     </div>
-    {#if ctx.settings().transcriptionSource === 'hosted'}
-      <div class="credential-row">
-        <div class="field-wrap">
-          <label class="sr-only" for="provider-key">{provider.label} API key</label>
-          <input id="provider-key" type="password" autocomplete="off" spellcheck="false" disabled={providerLocked()} placeholder="Paste your {provider.label} key" value={ctx.apiKeyDrafts()[provider.id]} oninput={(event) => ctx.setApiKeyDraft(provider.id, event.currentTarget.value)} />
-        </div>
-        {#if warning(provider.id)}<span class="warning" role="img" aria-label="Credential needs attention">⚠</span>{/if}
-        <button bind:this={checkButton} type="button" class="key-action check-key" class:running={checking} aria-busy={checking} disabled={providerLocked()} onclick={() => void verifyProvider(provider.id)}>{#if checking}<ProviderCheckLight />{/if}<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="16" r="4" /><path d="m11 13 9-9m-3 3 3 3" /></svg>Check key</button>
-      </div>
-    {/if}
-    {#if removable(provider.id)}
-      <button type="button" class="key-action remove-key" disabled={providerLocked()} onclick={() => requestRemoveKey(provider.id)}><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M4 7h16M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2M6.5 7l.8 12.1a2 2 0 0 0 2 1.9h5.4a2 2 0 0 0 2-1.9L17.5 7M10 11v6M14 11v6" /></svg>Remove key</button>
-    {:else if ctx.settings().transcriptionSource === 'hosted'}
-      <div class="find-saved">
-        <button bind:this={findButton} type="button" class="key-action find-key" class:running={finding} aria-busy={finding} disabled={providerLocked()} onclick={() => void findSavedKey(provider.id)}>{#if finding}<ProviderCheckLight />{/if}<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true" focusable="false"><circle cx="10.5" cy="10.5" r="6" /><path d="m15 15 5 5" /></svg>Find saved key</button>
-        {#if platform === 'macos'}<span>macOS may ask you to allow Echo access.</span>{/if}
-      </div>
-    {/if}
-    <p class="check-result" role="status">{#if pendingMessage || viewState.messages[provider.id]}{#if pendingMessage || viewState.resultTones[provider.id]}<span class="result-dot" class:loading={!!pendingMessage} class:success={viewState.resultTones[provider.id] === 'success'} class:error={viewState.resultTones[provider.id] === 'error'} aria-hidden="true"></span>{/if}{pendingMessage || viewState.messages[provider.id]}{/if}</p>
-  </DashboardCard>
-</section>
+    {#if warning(provider.id)}<span class="warning" role="img" aria-label="Credential needs attention">⚠</span>{/if}
+    <button bind:this={checkButton} type="button" class="key-action check-key" class:running={checking} aria-busy={checking} disabled={providerLocked()} onclick={() => void verifyProvider(provider.id)}>{#if checking}<ProviderCheckLight />{/if}<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="16" r="4" /><path d="m11 13 9-9m-3 3 3 3" /></svg>Check key</button>
+  </div>
+  {#if removable(provider.id)}
+    <button type="button" class="key-action remove-key" disabled={providerLocked()} onclick={() => requestRemoveKey(provider.id)}><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M4 7h16M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2M6.5 7l.8 12.1a2 2 0 0 0 2 1.9h5.4a2 2 0 0 0 2-1.9L17.5 7M10 11v6M14 11v6" /></svg>Remove key</button>
+  {:else}
+    <div class="find-saved">
+      <button bind:this={findButton} type="button" class="key-action find-key" class:running={finding} aria-busy={finding} disabled={providerLocked()} onclick={() => void findSavedKey(provider.id)}>{#if finding}<ProviderCheckLight />{/if}<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true" focusable="false"><circle cx="10.5" cy="10.5" r="6" /><path d="m15 15 5 5" /></svg>Find saved key</button>
+      {#if platform === 'macos'}<span>macOS may ask you to allow Echo access.</span>{/if}
+    </div>
+  {/if}
+  <p class="check-result" role="status">{#if pendingMessage || viewState.messages[provider.id]}{#if pendingMessage || viewState.resultTones[provider.id]}<span class="result-dot" class:loading={!!pendingMessage} class:success={viewState.resultTones[provider.id] === 'success'} class:error={viewState.resultTones[provider.id] === 'error'} aria-hidden="true"></span>{/if}{pendingMessage || viewState.messages[provider.id]}{/if}</p>
+{/snippet}
 
-<dialog bind:this={saveDialog} aria-labelledby="save-key-heading" onkeydown={trapDialogFocus} oncancel={(event) => { event.preventDefault(); void cancelSave(); }} onclose={() => void cancelSave()}>
+{#if target}
+  <div class="key-editor">
+    <h4>{provider.label} API key</h4>
+    {@render keyEditor()}
+  </div>
+{:else}
+  <section aria-labelledby="settings-provider">
+    <DashboardCard padding="var(--card-pad)">
+      <div class="card-head"><h2 id="settings-provider" tabindex="-1">Provider</h2><span>One model each</span></div>
+      <div class="providers" role="group" aria-label="Provider">
+        {#each providerOptions as option}
+          <button {@attach dashboardGlow} id="provider-{option.id}" type="button" class="provider" class:echo-lit={provider.id === option.id} aria-pressed={provider.id === option.id} disabled={providerLocked() && provider.id !== option.id} onclick={() => void selectProvider(option.id)}>
+            <span><b>{option.label}</b><small>{option.model}</small>{#if configured(option.id)}<small>Configured</small>{/if}</span>
+            {#if warning(option.id)}<span class="warning" role="img" aria-label="Credential needs attention">⚠</span>
+            {:else if provider.id === option.id}<svg class="selected-mark" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="m5 12 4 4L19 6" /></svg>{/if}
+          </button>
+        {/each}
+      </div>
+      {@render keyEditor()}
+    </DashboardCard>
+  </section>
+{/if}
+
+<dialog bind:this={saveDialog} aria-labelledby="save-key-heading" onkeydown={trapDialogFocus} oncancel={(event) => { event.preventDefault(); void cancelSave(); }} onclose={() => { if (!saveDialog?.open) void cancelSave(); }}>
   <h3 id="save-key-heading">Save {provider.label} key</h3>
   <p>Echo will save your key in {credentialStoreDescription(platform)} on this device. Echo reads it only to call {provider.label}.</p>
+  <p>Echo will send silent audio to {provider.label} to check the key. Provider charges may apply.</p>
   {#if credentialStore === 'Keychain'}<p>macOS may ask you to allow Echo access.</p>{/if}
   <div class="dialog-actions">
     <button type="button" onclick={() => void cancelSave()}>Cancel</button>
@@ -84,16 +106,19 @@
   </div>
 </dialog>
 
-<dialog bind:this={removalDialog} aria-label="Remove saved key" onkeydown={trapDialogFocus} oncancel={(event) => { if (viewState.operation.busy) event.preventDefault(); }} onclose={() => void closeRemovalDialog()}>
-  <p>Remove the saved {providerOptions.find((p) => p.id === viewState.removalProvider)?.label ?? ''} key from {credentialStore}?</p>
+<dialog bind:this={removalDialog} aria-label="Remove saved key" onkeydown={trapDialogFocus} oncancel={(event) => { event.preventDefault(); invalidateRemoval(); }} onclose={() => { if (!removalDialog?.open) void closeRemovalDialog(); }}>
+  <p>Remove the saved {provider.label} key from {credentialStore}?</p>
   <div class="dialog-actions">
-    <button type="button" disabled={viewState.operation.busy} onclick={() => removalDialog?.close()}>Cancel</button>
-    <button type="button" disabled={viewState.operation.busy} onclick={() => void removeProviderKey()}>Remove saved key</button>
+    <button type="button" disabled={viewState.operation.busy && !viewState.removalProvider} onclick={invalidateRemoval}>Cancel</button>
+    <button type="button" disabled={!viewState.removalProvider} onclick={() => void removeProviderKey()}>Remove saved key</button>
   </div>
 </dialog>
 
 <style>
   section { grid-column: 1 / -1; min-width: 0; }
+  .key-editor { padding-top: 12px; border-top: 1px solid var(--echo-divider); }
+  h4 { margin: 0; font: var(--t-label); }
+  .disclosure { margin: 4px 0 10px; font: var(--t-meta); color: var(--echo-fg-2); }
   .card-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
   h2 { margin: 0; font: var(--t-caps); letter-spacing: 0.08em; text-transform: uppercase; color: var(--echo-fg-3); }
   .card-head > span { font: var(--t-meta); color: var(--echo-fg-3); }

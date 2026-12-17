@@ -4,7 +4,7 @@ import type { EchoRuntime, EchoSnapshot, DesktopPermissions } from '#lib/core/ty
 import type { EchoSettings, ProviderId } from '#lib/core/settings.ts';
 export type { PermissionKind, PermissionItem, DesktopPermissions } from '#lib/core/types.ts';
 
-export type SettingsTab = 'history' | 'phrasebook' | 'settings' | 'setup' | 'permissions';
+export type SettingsTab = 'history' | 'phrasebook' | 'providers' | 'settings' | 'setup' | 'permissions';
 
 const KEY = Symbol('echo:dashboard');
 

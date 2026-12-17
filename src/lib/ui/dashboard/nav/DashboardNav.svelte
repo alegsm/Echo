@@ -19,9 +19,9 @@
     return observeDashboardFrame(document, listener);
   }
   const ctx = getDashboardContext();
-  const pages = ['history', 'phrasebook', 'settings'] as const;
-  const labels = ['History', 'Phrasebook', 'Settings'];
-  let page = $derived(activeTab === 'setup' ? undefined : activeTab === 'history' || activeTab === 'phrasebook' ? activeTab : 'settings');
+  const pages = ['history', 'phrasebook', 'providers', 'settings'] as const;
+  const labels = ['History', 'Phrasebook', 'Providers', 'Settings'];
+  let page = $derived(activeTab === 'setup' ? undefined : activeTab === 'permissions' ? 'settings' : activeTab);
   let sourceLabel = $derived(ctx.settings().transcriptionSource === 'local'
     ? 'Local' : providerOptions.find((item) => item.id === ctx.settings().providerId)?.label);
   let platform = $derived(desktopPlatform(ctx.permissions()));
@@ -47,6 +47,7 @@
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           {#if tab === 'history'}<circle cx="12" cy="12" r="8.5" /><path d="M12 7.5V12l3 2" />
           {:else if tab === 'phrasebook'}<path d="M5 4.5h10.5a3 3 0 0 1 3 3v12H8a3 3 0 0 1-3-3zM5 16.5a3 3 0 0 1 3-3h10.5M9 8h6" />
+          {:else if tab === 'providers'}<path d="M3 12h2m2-5v10m5-14v18m5-14v10m2-5h2" />
           {:else}<path d="M4 7h9M17 7h3M4 17h3M11 17h9" /><circle cx="15" cy="7" r="2" /><circle cx="9" cy="17" r="2" />{/if}
         </svg><span class="nav-label">{labels[i]}</span>
       </button>

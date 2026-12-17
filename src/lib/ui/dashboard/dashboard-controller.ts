@@ -53,10 +53,10 @@ export const errorLabels: Record<EchoErrorCode, string> = {
   microphone_unavailable: 'No microphone is available.',
   capture_failed: 'Recording failed.',
   empty_audio: 'No speech was captured.',
-  missing_provider_key: 'Provider key missing. Add a key or use Find saved key in Settings > Provider.',
+  missing_provider_key: 'Provider key missing. Add a key or use Find saved key in Providers > Hosted models.',
   provider_timeout: 'Provider timed out.',
   provider_failed: 'Provider transcription failed.',
-  local_failed: 'Local transcription failed. Check Parakeet in Settings > Transcription.',
+  local_failed: 'Local transcription failed. Check Parakeet in Providers > Local models.',
   clipboard_failed: 'Transcript could not be copied.',
   insertion_failed: 'Transcript could not be inserted.',
   history_write_failed: 'Transcript saved locally, but history write failed.',
@@ -157,7 +157,8 @@ export function createDashboardController(state: DashboardState, effects: Dashbo
     }
 
     if (event.type === 'error') {
-      state.actionError = event.message || errorLabels[event.code];
+      state.actionError = event.code === 'missing_provider_key' || event.code === 'local_failed'
+        ? errorLabels[event.code] : event.message || errorLabels[event.code];
     }
   }
 

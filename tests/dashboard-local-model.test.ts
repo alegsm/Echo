@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
-import type { HTMLButtonElement } from 'happy-dom';
+import type { HTMLButtonElement, HTMLInputElement } from 'happy-dom';
 import type { ModelCatalog, ModelEnvelope, ModelStatus } from '../src/lib/runtime/desktop/local-model-client';
-import { defaultSettings } from '../src/lib/core/settings';
+import { defaultSettings, providerOptions } from '../src/lib/core/settings';
 import { clientHarness } from './helpers/mount-svelte';
 
 const catalog: ModelCatalog = {
@@ -25,13 +25,18 @@ const event = 'echo-local-model-status';
 async function mount(initial = snapshot(1, 'missing'), transcriptionSource: 'hosted' | 'local' = 'hosted', savedKey = false) {
   const h = await clientHarness(new URL('../src/lib/ui/dashboard/DashboardApp.svelte', import.meta.url));
   const callbacks = new Map<number, (value: unknown) => void>();
-  let callbackId = 0, modelListener = 0;
+  let callbackId = 0, modelListener = 0, stateListener = 0, stateSequence = 1;
   const calls: [string, unknown][] = [];
   const patches: unknown[] = [];
   let current = initial;
   let handle: (command: string) => Promise<ModelEnvelope> = async () => current;
   const credentials: string[] = [];
   let rejectChange = false;
+  const keyTargets: string[] = [];
+  let barrier: Promise<void> | undefined;
+  let revision = 1;
+  let settingsListener = 0;
+  let registration: Promise<void> | undefined;
   let settings = { ...defaultSettings, transcriptionSource, language: 'pt-BR', customPrompt: 'Preserve' };
   if (savedKey) settings.providerKeySaved = { [settings.providerId]: true };
   const desktop = { mode: 'desktop', state: 'idle', activeProviderId: settings.providerId, activeShortcut: 'Fn' };
@@ -41,9 +46,14 @@ async function mount(initial = snapshot(1, 'missing'), transcriptionSource: 'hos
     unregisterCallback(id: number) { callbacks.delete(id); },
     async invoke(command: string, args: any) {
       if (command.startsWith('plugin:event|')) {
+        if (args.event === 'echo-settings-committed') settingsListener = args.handler;
+        if (args.event === 'echo-desktop-state') stateListener = args.handler;
         if (args.event === event) {
           calls.push([command, args.event]);
-          if (command.endsWith('|listen')) modelListener = args.handler;
+          if (command.endsWith('|listen')) {
+            modelListener = args.handler;
+            await registration;
+          }
         }
         return args.handler;
       }
@@ -56,20 +66,29 @@ async function mount(initial = snapshot(1, 'missing'), transcriptionSource: 'hos
       switch (command) {
         case 'plugin:window|is_maximized': return false;
         case 'get_desktop_runtime_snapshot': return { sequence: 1, snapshot: desktop };
-        case 'get_persisted_settings': return { revision: 1, settings };
+        case 'get_persisted_settings': return { revision, settings };
         case 'get_desktop_permissions': return undefined;
         case 'get_launch_at_login_status': return { registered: false };
         case 'get_diagnostic_context': return { logFilePath: 'fixture' };
         case 'provider_api_key_presence': return settings.providerKeySaved;
-        case 'delete_provider_api_key': throw new Error('private native detail');
+        case 'set_provider_api_key':
+        case 'find_provider_api_key':
+        case 'delete_provider_api_key':
+          keyTargets.push(args.providerId);
+          if (command === 'delete_provider_api_key' && args.providerId === defaultSettings.providerId) throw new Error('private native detail');
+          settings = { ...settings, providerKeySaved: { ...settings.providerKeySaved, [args.providerId]: command !== 'delete_provider_api_key' } };
+          revision++;
+          return { outcome: 'found' };
+        case 'probe_provider': keyTargets.push(args.request.providerId); return { ok: true };
         case 'list_persisted_history': return { records: [], totalCount: 0, revision: 1, cleanupStatus: 'complete' };
         case 'update_persisted_settings':
-          expect(args.expectedRevision).toBe(patches.length + 1);
+          expect(args.expectedRevision).toBe(revision);
+          await barrier;
           if (rejectChange) throw new Error('private native detail');
-          const previous = { revision: patches.length + 1, settings };
+          const previous = { revision, settings };
           patches.push(args.patch);
           settings = { ...settings, ...args.patch };
-          return { previous, current: { revision: patches.length + 1, settings }, changedFields: Object.keys(args.patch) };
+          return { previous, current: { revision: ++revision, settings }, changedFields: Object.keys(args.patch) };
         default: throw new Error('Unavailable');
       }
     }
@@ -89,6 +108,21 @@ async function mount(initial = snapshot(1, 'missing'), transcriptionSource: 'hos
     await settle();
   }
   return { h, calls, patches, credentials, reject: (reject: boolean) => { rejectChange = reject; }, button, click, settle,
+    keyTargets, read: () => settings,
+    hold() { let release!: () => void; barrier = new Promise<void>((resolve) => { release = resolve; }); return release; },
+    state: async (state: string) => { callbacks.get(stateListener)!({ payload: { sequence: ++stateSequence, snapshot: { ...desktop, state } } }); await settle(); },
+    holdRegistration() {
+      let release!: () => void;
+      registration = new Promise<void>((resolve) => { release = resolve; });
+      return release;
+    },
+    externalSelection: async () => {
+      settings = { ...settings, providerId: providerOptions[2].id, transcriptionSource: 'hosted' };
+      callbacks.get(settingsListener)!({ payload: { revision: ++revision, changedFields: ['providerId', 'transcriptionSource'] } });
+      await settle();
+    },
+    providers: () => click('nav [aria-label="Providers"]'),
+    local: async () => { await click('nav [aria-label="Providers"]'); await click('[data-section="local"]'); },
     settings: () => click('nav [aria-label="Settings"]'),
     choose: (action: string) => click(`.local-model [data-action="${action}"]`),
     receive: async (value: ModelEnvelope) => { callbacks.get(modelListener)!({ payload: value }); await settle(); },
@@ -102,7 +136,9 @@ async function mount(initial = snapshot(1, 'missing'), transcriptionSource: 'hos
 test('Local keeps the failed saved-key removal in the status region after the dialog closes', async () => {
   const m = await mount(snapshot(1, 'installed'), 'local', true);
   try {
-    await m.settings();
+    await m.providers();
+    await m.click('[data-section="hosted"]');
+    await m.click('[aria-label="Manage key for Groq"]');
     await m.click('.remove-key');
     const dialog = 'dialog[aria-label="Remove saved key"]';
     expect(m.h.target.querySelector(dialog)?.hasAttribute('open')).toBe(true);
@@ -111,7 +147,7 @@ test('Local keeps the failed saved-key removal in the status region after the di
     expect(m.h.target.querySelector('.check-result[role="status"]')?.textContent).toBe('Key could not be removed. Try again.');
     expect(m.h.target.textContent).not.toContain('private native detail');
     expect(m.credentials.filter(command => command === 'delete_provider_api_key')).toHaveLength(1);
-    expect(m.button('local').getAttribute('aria-pressed')).toBe('true');
+    expect(m.h.target.querySelector('.provider-label')?.textContent).toBe('Local');
     expect(m.patches).toEqual([]);
   } finally { await m.h.cleanup(); }
 });
@@ -123,9 +159,12 @@ test('keyless Settings loads only metadata and keeps Hosted and Setup available'
     await m.settings();
     expect(m.h.target.textContent).toContain('Finish setup to start transcribing');
     expect(m.h.target.textContent).toContain('Hosted');
-    expect(m.h.target.textContent).toContain('On this device');
+    expect(m.calls).toEqual([]);
     expect(m.h.target.querySelector('select#transcription-language')?.textContent).toContain('pt-BR');
     expect(m.h.target.querySelector('textarea')?.value).toBe('Preserve');
+    await m.click('.providers-entry');
+    expect(m.focus()).toBe('Providers');
+    await m.click('[data-section="local"]');
     expect(m.button('download').textContent).toBe('Download');
     for (const summary of m.h.target.querySelectorAll('.local-model summary')) {
       (summary as unknown as HTMLElement).focus();
@@ -136,6 +175,7 @@ test('keyless Settings loads only metadata and keeps Hosted and Setup available'
       catalog.filename, catalog.sha256, '485.4 MB', 'Not installed', 'ignores prompt hints']) expect(m.text()).toContain(item);
     expect(m.calls).toEqual([['plugin:event|listen', event], [getStatus, {}]]);
     expect(m.patches).toEqual([]);
+    await m.settings();
     await m.click('.setup-entry');
     expect(m.calls.at(-1)).toEqual(['plugin:event|unlisten', event]);
     expect(m.h.target.querySelector('.local-model')).toBeNull();
@@ -148,16 +188,23 @@ test('a late read or command cannot undo progress and remount resumes observatio
     const active = snapshot(3, 'downloading', { operationId: 'job', downloadedBytes: 23 });
     let release!: (value: ModelEnvelope) => void;
     m.intercept(() => new Promise((resolve) => { release = resolve; }));
-    await m.settings();
+    await m.local();
     await m.receive(active);
     release(snapshot(1, 'missing'));
     await m.settle();
     expect(m.button('download')).toBeNull();
     expect(m.text()).toContain(catalog.filename);
     expect(m.h.target.querySelector('progress')?.getAttribute('value')).toBe('23');
+    expect(m.h.target.querySelector('.phase[role="status"]')?.textContent).toBe('Downloading');
+    expect(m.h.target.querySelectorAll('.progress [role="status"]')).toHaveLength(0);
     m.respond(active);
-    await m.click('.setup-entry');
-    await m.settings();
+    await m.click('[data-section="hosted"]');
+    await m.receive(snapshot(4, 'downloading', { operationId: 'job', downloadedBytes: 24 }));
+    await m.click('[data-section="local"]');
+    expect(m.h.target.querySelector('progress')?.getAttribute('value')).toBe('24');
+    expect(m.calls).toHaveLength(2);
+    await m.click('nav [aria-label="History"]');
+    await m.local();
     expect(m.calls.map(([name]) => name)).toEqual(['plugin:event|listen', getStatus, 'plugin:event|unlisten', 'plugin:event|listen', getStatus]);
     await m.receive(snapshot(2, 'missing'));
     await m.choose('cancel');
@@ -178,7 +225,7 @@ test('a late read or command cannot undo progress and remount resumes observatio
 test('recovery actions use the observed partial and never expose rejected native details', async () => {
   const m = await mount(snapshot(1, 'partial', { downloadedBytes: 30, error: 'network' }));
   try {
-    await m.settings();
+    await m.local();
     expect(m.button('download').textContent).toBe('Resume');
     expect(m.h.target.querySelector('.local-model [role="alert"]')?.textContent).toContain('connection');
     m.respond(snapshot(2, 'downloading', { downloadedBytes: 30, operationId: 'job' }));
@@ -208,7 +255,7 @@ test('recovery actions use the observed partial and never expose rejected native
 test('Remove traps focus, cancels on Escape and invalidates a stale confirmation', async () => {
   const m = await mount(snapshot(1, 'installed'));
   try {
-    await m.settings();
+    await m.local();
     const dialog = m.h.target.querySelector('dialog[aria-labelledby="remove-model-title"]')!;
     const key = async (key: string, shiftKey = false) => {
       dialog.dispatchEvent(new m.h.window.KeyboardEvent('keydown', { key, shiftKey, bubbles: true, cancelable: true }));
@@ -230,7 +277,20 @@ test('Remove traps focus, cancels on Escape and invalidates a stale confirmation
     expect(dialog.hasAttribute('open')).toBeFalse();
     expect(m.calls).toHaveLength(2);
     await m.choose('remove');
-    m.respond(snapshot(3, 'missing'));
+    await m.state('recording');
+    expect(dialog.hasAttribute('open')).toBeFalse();
+    await m.state('idle');
+    expect(m.calls).toHaveLength(2);
+    await m.choose('remove');
+    m.intercept(async (command) => {
+      if (command === 'remove_local_model') throw new Error('private lease detail');
+      return snapshot(3, 'installed', { generation: '2' });
+    });
+    await m.click('dialog[open] [data-action="remove"]');
+    expect(m.text()).toContain('dismiss its retry');
+    expect(m.text()).not.toContain('private lease detail');
+    await m.choose('remove');
+    m.respond(snapshot(4, 'missing'));
     await m.click('dialog[open] [data-action="remove"]');
     expect(m.calls.at(-1)).toEqual(['remove_local_model', { generation: '2' }]);
     expect(m.focus()).toBe('Download');
@@ -241,9 +301,14 @@ test('Remove traps focus, cancels on Escape and invalidates a stale confirmation
 test('unavailable storage leaves the Hosted language and prompt editable and retries only the status read', async () => {
   const m = await mount(snapshot(1, 'unavailable', { error: 'unsafe_path' }));
   try {
-    await m.settings();
+    await m.local();
     expect(m.text()).toContain('storage unavailable');
     expect(m.button('download')).toBeNull();
+    m.respond(snapshot(2, 'missing'));
+    await m.choose('read');
+    expect(m.calls.slice(1)).toEqual([[getStatus, {}], [getStatus, {}]]);
+    expect(m.button('download').textContent).toBe('Download');
+    await m.settings();
     const language = m.h.target.querySelector('select')!;
     language.value = 'es';
     language.dispatchEvent(new m.h.window.Event('change', { bubbles: true }));
@@ -255,12 +320,10 @@ test('unavailable storage leaves the Hosted language and prompt editable and ret
     prompt.blur();
     await m.settle();
     expect(m.patches).toEqual([{ language: 'es' }, { customPrompt: 'Edited' }]);
-    m.respond(snapshot(2, 'missing'));
-    await m.choose('read');
-    expect(m.calls.slice(1)).toEqual([[getStatus, {}], [getStatus, {}]]);
-    expect(m.button('download').textContent).toBe('Download');
-    expect(language.value).toBe('es');
-    expect(prompt.value).toBe('Edited');
+    await m.local();
+    await m.settings();
+    expect(m.h.target.querySelector('select')?.value).toBe('es');
+    expect(m.h.target.querySelector('textarea')?.value).toBe('Edited');
   } finally { await m.h.cleanup(); }
 });
 
@@ -298,8 +361,11 @@ test('Setup only commits verified Local by explicit choice, preserving Hosted se
     expect(m.h.target.textContent).not.toContain('Finish setup');
     expect(m.h.target.querySelector('.provider-label')?.textContent).toBe('Local');
     await m.settings();
+    await m.click('.setup-entry');
+    await m.click('.first-launch .primary');
     await m.choose('hosted');
     expect(m.h.target.querySelector('#provider-groq-whisper-turbo')?.getAttribute('aria-pressed')).toBe('true');
+    await m.settings();
     expect(m.h.target.querySelector('textarea')?.value).toBe('Preserve');
     expect(m.patches).toEqual([{ transcriptionSource: 'local' }, { transcriptionSource: 'hosted' }]);
   } finally { await m.h.cleanup(); }
@@ -309,12 +375,191 @@ test('Local restart stays keyless with missing files or helper until the user sw
   const m = await mount({ ...snapshot(1, 'missing'), engineAvailable: false }, 'local');
   try {
     expect(m.h.target.querySelector('.history-panel')).not.toBeNull();
-    await m.settings();
-    expect(m.button('local').getAttribute('aria-pressed')).toBe('true');
+    await m.local();
+    expect(m.h.target.querySelector('.provider-label')?.textContent).toBe('Local');
     expect(m.text()).toContain('unavailable');
+    expect(m.button('hosted')?.textContent).toBe('Switch to Hosted');
     expect(m.credentials).toEqual([]);
     expect(m.patches).toEqual([]);
+    await m.click('[data-section="hosted"]');
+    expect(m.h.target.querySelector('.use-model')).toBeNull();
+    await m.settings();
+    await m.click('.setup-entry');
+    await m.click('.first-launch .primary');
     await m.choose('hosted');
     expect(m.patches).toEqual([{ transcriptionSource: 'hosted' }]);
+  } finally { await m.h.cleanup(); }
+});
+
+test('keyless Local can switch to Hosted before separately confirming removal of an invalid model', async () => {
+  const m = await mount(snapshot(1, 'invalid', { error: 'checksum' }), 'local');
+  try {
+    await m.local();
+    expect(m.button('hosted')?.textContent).toBe('Switch to Hosted');
+    const warning = m.button('hosted').getAttribute('aria-describedby')!;
+    expect(m.h.window.document.getElementById(warning)?.textContent).toContain('API key to transcribe');
+    await m.state('recording');
+    await m.choose('hosted');
+    expect(m.patches).toEqual([]);
+    await m.state('idle');
+    m.reject(true);
+    await m.choose('hosted');
+    expect(m.read().transcriptionSource).toBe('local');
+    expect(m.button('remove')).toBeNull();
+    expect(m.text()).toContain('couldn’t');
+    expect(m.text()).not.toContain('private native detail');
+    expect(m.focus()).toBe('Switch to Hosted');
+    m.reject(false);
+    const release = m.hold();
+    await m.choose('hosted');
+    await m.choose('hosted');
+    expect(m.button('remove')).toBeNull();
+    expect(m.credentials).toEqual([]);
+    release();
+    await m.settle();
+    expect(m.patches).toEqual([{ transcriptionSource: 'hosted' }]);
+    expect(m.read()).toMatchObject({ providerId: defaultSettings.providerId, language: 'pt-BR', customPrompt: 'Preserve' });
+    expect(m.h.target.querySelector('.destination')?.textContent).toContain('Key required');
+    expect(m.button('hosted')).toBeNull();
+    expect(m.focus()).toBe('Remove');
+    await m.choose('remove');
+    expect(m.focus()).toBe('Cancel');
+    await m.click('dialog[open] button:first-child');
+    expect(m.focus()).toBe('Remove');
+    expect(m.calls.filter(([name]) => name !== getStatus)).toEqual([['plugin:event|listen', event]]);
+    await m.choose('remove');
+    m.respond(snapshot(2, 'missing'));
+    await m.click('dialog[open] [data-action="remove"]');
+    expect(m.calls.at(-1)).toEqual(['remove_local_model', { generation: '1' }]);
+    expect(m.focus()).toBe('Download');
+    await m.click('[data-section="hosted"]');
+    await m.click('.model-card.active [aria-label="Add key for Groq"]');
+    expect(m.h.target.querySelector('.find-key')?.textContent).toContain('Find saved key');
+    expect(m.credentials).toEqual(['provider_api_key_presence']);
+  } finally { await m.h.cleanup(); }
+});
+
+test('Providers browsing is passive and selection commits only a verified, supported model', async () => {
+  const m = await mount(snapshot(1, 'present_unverified'), 'hosted', true);
+  try {
+    m.credentials.length = 0;
+    await m.providers();
+    expect(m.h.target.querySelectorAll('[data-section]')).toHaveLength(2);
+    expect(m.h.target.textContent).toContain('1 key saved');
+    await m.click('[data-section="hosted"]');
+    expect(m.focus()).toBe('Hosted models');
+    for (const option of providerOptions) expect(m.h.target.textContent).toContain(option.label);
+    expect(m.h.target.querySelectorAll('article')).toHaveLength(6);
+    await m.click('.overview');
+    expect(m.focus()).toBe('Providers');
+    await m.click('[data-section="local"]');
+    expect(m.focus()).toBe('Local models');
+    expect(m.button('local')).toBeNull();
+    await m.receive({ ...snapshot(2, 'installed'), engineAvailable: false });
+    expect(m.button('local')).toBeNull();
+    expect(m.calls).toEqual([['plugin:event|listen', event], [getStatus, {}]]);
+    expect(m.credentials).toEqual([]);
+    await m.receive(snapshot(3, 'installed'));
+    await m.state('recording');
+    await m.choose('local');
+    await m.choose('remove');
+    expect(m.h.target.querySelector('dialog[open]')).toBeNull();
+    expect(m.patches).toEqual([]);
+    await m.state('idle');
+    await m.choose('local');
+    expect(m.patches).toEqual([{ transcriptionSource: 'local' }]);
+    expect(m.read()).toMatchObject({ language: 'pt-BR', customPrompt: 'Preserve', providerId: defaultSettings.providerId });
+    expect(m.button('remove')).toBeNull();
+    expect(m.button('hosted')).toBeNull();
+    expect(m.focus()).toBe('Model details');
+  } finally { await m.h.cleanup(); }
+});
+
+test('Local can adopt, check, replace and remove another model’s key before explicitly switching in one commit', async () => {
+  const m = await mount(snapshot(1, 'installed'), 'local', true);
+  try {
+    const { id } = providerOptions[1];
+    await m.providers();
+    await m.click('[data-section="hosted"]');
+    await m.click('[aria-label="Add key for OpenAI"]');
+    expect(m.credentials).toEqual([]);
+    await m.click('.find-key');
+    await m.click('.check-key');
+    expect(m.keyTargets).toEqual([id, id]);
+    const field = m.h.target.querySelector<HTMLInputElement>('input[type="password"]')!;
+    field.value = '<redacted>';
+    field.dispatchEvent(new m.h.window.Event('input', { bubbles: true }));
+    await m.click('.check-key');
+    expect(m.keyTargets).toHaveLength(2);
+    expect(m.h.target.querySelector('dialog[open]')?.textContent).toContain('Save OpenAI key');
+    await m.click('dialog[open] button:first-child');
+    await m.click('[aria-label="Manage key for Groq"]');
+    expect(m.h.target.querySelector('input')?.value).toBe('');
+    await m.click('[aria-label="Manage key for OpenAI"]');
+    expect(m.h.target.querySelector('input')?.value).toBe('<redacted>');
+    await m.click('.check-key');
+    await m.click('dialog[open] button:last-child');
+    expect(m.keyTargets).toEqual([id, id, id, id]);
+    expect(m.h.window.document.activeElement?.matches('.check-key')).toBeTrue();
+    await m.click('.remove-key');
+    expect(m.focus()).toBe('Cancel');
+    await m.click('dialog[open] button:last-child');
+    expect(m.read().providerKeySaved?.[id]).toBeFalse();
+    await m.click('.find-key');
+    expect(m.keyTargets).toEqual(Array(6).fill(id));
+    expect(m.read()).toMatchObject({ transcriptionSource: 'local', providerId: defaultSettings.providerId });
+    expect(m.credentials).not.toContain('provider_api_key_presence');
+    const use = '#provider-' + id + ' .use-model';
+    await m.state('recording');
+    await m.click(use);
+    expect(m.read().transcriptionSource).toBe('local');
+    await m.state('idle');
+    m.reject(true);
+    await m.click(use);
+    expect(m.h.target.textContent).not.toContain('private native detail');
+    expect(m.h.target.querySelector('.provider-label')?.textContent).toBe('Local');
+    m.reject(false);
+    const release = m.hold();
+    await m.click(use);
+    await m.click('nav [aria-label="History"]');
+    await m.providers();
+    await m.click('[data-section="hosted"]');
+    await m.click(use);
+    expect(m.h.target.querySelector('.provider-label')?.textContent).toBe('Local');
+    release(); await m.settle();
+    expect(m.patches.filter((patch: any) => patch.providerId || patch.transcriptionSource))
+      .toEqual([{ providerId: id, transcriptionSource: 'hosted' }]);
+    expect(m.h.target.querySelector('.provider-label')?.textContent).toBe('OpenAI');
+  } finally { await m.h.cleanup(); }
+});
+
+test('leaving Providers before the listener resolves releases it without reading model status', async () => {
+  const m = await mount();
+  try {
+    const release = m.holdRegistration();
+    await m.providers();
+    await m.settings();
+    release();
+    await m.settle();
+    expect(m.calls).toEqual([['plugin:event|listen', event], ['plugin:event|unlisten', event]]);
+  } finally { await m.h.cleanup(); }
+});
+
+test('a later committed destination wins over a rejected activation without stale feedback', async () => {
+  const m = await mount(snapshot(1, 'installed'), 'local', true);
+  try {
+    await m.providers();
+    await m.click('[data-section="hosted"]');
+    const release = m.hold();
+    m.reject(true);
+    await m.click('.use-model');
+    await m.externalSelection();
+    release();
+    await m.settle();
+    expect(m.h.target.querySelector('.provider-label')?.textContent).toBe('xAI');
+    expect(m.h.target.querySelector('.model-card.active')?.textContent).toContain('Add key');
+    expect(m.h.target.querySelector('.model-card.active')?.textContent).toContain('A key is required');
+    expect(m.h.target.querySelector('[role="alert"]')).toBeNull();
+    expect(m.patches).toEqual([]);
   } finally { await m.h.cleanup(); }
 });

@@ -1,0 +1,12 @@
+.providers-page .catalog-note { margin: 0 0 3px; font: var(--t-meta); color: var(--echo-fg-2); text-shadow: var(--echo-field-halo); }
+.providers-page .model-card { min-width: 0; }
+.providers-page .model-card .dashboard-card { border-radius: 17px; }
+.providers-page .model-card.active .dashboard-card {
+  background: color-mix(in srgb, var(--tone-record) 5%, var(--echo-card));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tone-record) 50%, transparent);
+}
+.providers-page .model-card .dashboard-card__inner { gap: 12px; }
+.providers-page .model-row { display: flex; align-items: center; flex-wrap: wrap; justify-content: space-between; gap: 10px 8px; }
+.providers-page .active-tag { color: var(--tone-success); font: 500 12px/1.4 var(--font); white-space: nowrap; }
+.providers-page .use-model { background: var(--echo-light); color: var(--echo-ink-on-light); }
+.providers-page .use-model:hover { background: var(--tone-record); }

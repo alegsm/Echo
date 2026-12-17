@@ -348,14 +348,16 @@ test('drafts wait for acknowledgement, cancel cleanly and require it again', asy
   expect(h.calls).toEqual([]);
 });
 
-test.each(['provider', 'draft', 'unmount'])('changed %s invalidates pending acknowledgement', async (change) => {
+test.each(['provider', 'draft', 'unmount', 'recording'])('changed %s invalidates pending acknowledgement', async (change) => {
   const h = await providerHandlers();
   h.ctx.setApiKeyDraft(h.id, 'synthetic-input');
   await h.actions.verifyProvider(h.id);
   if (change === 'provider') await h.ctx.updateSettings({ providerId: providerOptions[1].id });
   if (change === 'draft') h.ctx.setApiKeyDraft(h.id, 'synthetic-newer');
   if (change === 'unmount') h.destroy();
+  if (change === 'recording') h.recording('recording');
   await h.actions.confirmSave();
+  h.recording('idle');
   expect(h.calls).not.toContain('store');
   expect(h.calls).not.toContain('probe');
   expect(h.actions.providerLocked()).toBe(false);
@@ -488,4 +490,25 @@ test.each(['reset', 'refresh'])('a failed %s after found keeps the found copy', 
   expect(h.actions.configured(h.id)).toBe(failure !== 'refresh');
   expect(h.ctx.settings().providerKeyStatuses?.[h.id]).toBe(failure === 'reset' ? 'invalid' : 'unchecked');
   expect(h.actions.providerLocked()).toBe(false);
+});
+
+test.each(['provider', 'draft', 'unmount', 'recording'])('changed %s invalidates pending key removal', async (change) => {
+  const h = await providerHandlers();
+  h.actions.requestRemoveKey(h.id);
+  if (change === 'provider') await h.ctx.updateSettings({ providerId: providerOptions[1].id });
+  if (change === 'draft') h.ctx.setApiKeyDraft(h.id, '<redacted>');
+  if (change === 'unmount') h.destroy();
+  if (change === 'recording') h.recording('recording');
+  await h.actions.removeProviderKey();
+  h.recording('idle');
+  await h.actions.removeProviderKey();
+  expect(h.calls).toEqual([]);
+  expect(h.remount().actions.providerLocked()).toBeFalse();
+});
+
+test('a keyless check explains how to add a key without probing', async () => {
+  const h = await providerHandlers(false);
+  await h.actions.verifyProvider(h.id);
+  expect(h.calls).toEqual([]);
+  expect(h.actions.message(h.id)).toContain('Find saved key');
 });

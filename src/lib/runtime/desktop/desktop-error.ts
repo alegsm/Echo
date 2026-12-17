@@ -22,7 +22,7 @@ export function runtimeErrorCode(error: unknown): EchoErrorCode {
 }
 
 export function runtimeErrorMessage(error: unknown, code: EchoErrorCode) {
-  if (code === 'local_failed') return 'Local transcription failed. Check Parakeet in Settings.';
+  if (code === 'local_failed') return 'Local transcription failed. Check Parakeet in Providers > Local models.';
   if (isSttJobError(error)) return error.message;
   if (code === 'empty_audio') return 'No usable speech was captured.';
   if (code === 'microphone_permission_denied') return 'Microphone permission was denied. Open Settings to allow access.';
