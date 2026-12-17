@@ -1,0 +1,69 @@
+# EIPC v1
+
+One process serves one session on private stdin and stdout pipes. The
+host sends OPEN once, waits for READY, then sends one RUN at a time.
+Wait for the complete reply before sending another frame. The sidecar
+flushes every reply. There are no request IDs, delimiters or retries.
+
+## Wire format
+
+Every frame starts with 12 bytes. Integers are unsigned little-endian.
+The payload follows immediately. The byte count excludes the header.
+
+| Offset | Bytes | Value |
+| --- | --- | --- |
+| 0 | 4 | ASCII `EIPC` |
+| 4 | 2 | Version 1 |
+| 6 | 2 | Opcode |
+| 8 | 4 | Payload byte count |
+
+| Opcode | Name | Payload |
+| --- | --- | --- |
+| 0x0001 | OPEN | Inherited descriptor name `/dev/fd/N`, 1 to 32,768 NUL-free UTF-8 bytes |
+| 0x0002 | RUN | 2 to 1,952,000 bytes of mono 16 kHz PCM16LE, even length |
+| 0x8001 | READY | Empty |
+| 0x8002 | TEXT | 1 to 65,536 UTF-8 bytes |
+| 0x8003 | SILENCE | Empty |
+| 0x8101 | OPEN_FAILED | Empty |
+| 0x8102 | PROTOCOL_ERROR | Empty |
+| 0x8103 | RUN_FAILED | Empty |
+
+[protocol.cpp](src/protocol.cpp) converts each signed sample to a float
+by dividing by 32768. The 61-second cap leaves rounding room around
+Echo's 60-second fallback threshold. Final pieces, adjacent-piece repairs
+and short whole recordings use identical RUN frames. Send raw samples
+without a container header.
+
+Successful empty recognition or a result containing only ASCII space,
+tab, LF, VT, FF or CR yields SILENCE. For other successful results TEXT
+preserves every UTF-8 byte, including surrounding whitespace. Strings
+on the wire have no trailing NUL.
+
+## Termination
+
+Clean EOF at a frame boundary, including before OPEN, exits zero without
+a reply. An invalid header, length or order, or EOF inside a frame,
+yields PROTOCOL_ERROR. The receiver never tries to resynchronize.
+
+An invalid descriptor, initialization or load failure, or architecture other
+than `parakeet` yields OPEN_FAILED. Inference failure, a null result,
+invalid UTF-8 or oversized text yields RUN_FAILED. Allocation failure
+maps to the failing operation. All three errors are terminal and exit
+nonzero. Pipe errors also exit nonzero and may leave no complete reply.
+Discard any partial frame and reap the process.
+
+## Host responsibilities
+
+The native host verifies the exact Parakeet v3 Q4_K_M length, identity
+and SHA-256 from the [catalog](../src-tauri/src/services/local_models/catalog.rs)
+on a read-only file descriptor. Pass that descriptor to the child along
+with private pipes. Keep it leased through child exit. The helper accepts
+only a regular file named by `/dev/fd/N`, where N is canonical decimal
+and at least 3. Never retry OPEN with a filesystem path. The helper checks
+the architecture. The host owns verification of the model and quantization.
+
+The host measures monotonic elapsed milliseconds from OPEN through READY
+and each RUN through its complete reply. It must enforce deadlines,
+terminate stalled children and reap them. The protocol carries no timing,
+diagnostic or model metadata. [main.cpp](src/main.cpp) reserves the reply
+pipe and suppresses native stdout and stderr.

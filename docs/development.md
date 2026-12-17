@@ -61,6 +61,31 @@ APPLE_SIGNING_IDENTITY='Developer ID Application: YOUR NAME (TEAMID)' bun run ta
 
 The placeholder must be replaced with your installed identity. Ad-hoc signing is neither a distribution signature nor notarization. These commands do not establish a published or notarized release. Keep signing credentials outside the repository. Record the source commit and whether the checkout was dirty with each acceptance build.
 
+### Optional local engine test bundle
+
+On Apple silicon, start with the dependencies above and an offline Cargo cache.
+Use CMake 3.21 or newer, Git 2.32 or newer, Python 3.8 or newer and a trusted
+local transcribe.cpp Git repository containing commit
+`fcdf11ce393741db1bf7a84c9d3b6d74c6684866` with vendored ggml.
+Set `ECHO_TRANSCRIBE_GIT` to its absolute directory, then run from the Echo root.
+
+```sh
+scripts/build-local-macos.sh
+```
+
+The [script](../scripts/build-local-macos.sh) builds the arm64 helper offline,
+runs [synthetic tests](../local-engine/README.md), then builds an unsigned app
+using [the optional override](../src-tauri/tauri.local-engine.conf.json).
+It checks the bundled helper and notices against their inputs. It skips
+distribution signing, notarization and updater artifacts. Add `--helper-only`
+to stop after staging the tested helper. Ordinary builds need no engine inputs.
+
+The app is `src-tauri/target/local-engine/cargo/aarch64-apple-darwin/release/bundle/macos/Echo.app`.
+Inside it, `Contents/MacOS/echo-local-engine` sits beside Echo and
+`Contents/Resources/local-engine/` contains the two license files.
+The bundle contains no model weights. For local installation, use the ad-hoc
+signing commands above with this app path.
+
 ## Windows source build
 
 Run on Windows with the pinned Bun and Rust toolchains, Microsoft C++ build tools, Windows SDK, WebView2 and the `x86_64-pc-windows-msvc` Rust target. Install the C++ desktop development workload and the installer tooling required by the selected NSIS or MSI bundle. Add the Rust target if absent:
