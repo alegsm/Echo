@@ -65,7 +65,7 @@ impl DictationCredential {
 }
 
 pub(super) async fn transcribe_strict_wav(
-    app: &AppHandle,
+    app: &AppHandle<impl tauri::Runtime>,
     client: &reqwest::Client,
     credential: &DictationCredential,
     settings: FrozenJobSettings,
@@ -134,14 +134,15 @@ pub(super) fn build_wav_request(
     }
 }
 
-pub(super) struct TranscriptionContext<'a> {
-    pub app: &'a AppHandle,
+pub(super) struct TranscriptionContext<'a, R: tauri::Runtime> {
+    pub app: &'a AppHandle<R>,
     pub jobs: &'a TranscriptionJobs,
     pub capture: &'a DesktopAudioCapture,
     pub owner: &'a TrustedCaptureOwner,
 }
 
 pub(super) struct LeasedArtifact {
+    pub route: Option<Arc<FrozenJobSettings>>,
     pub replacements: Arc<Matcher>,
     pub lease_id: String,
     pub audio: crate::audio::NativeAudioArtifact,
@@ -184,6 +185,7 @@ pub(super) async fn read_bundle(
             return Err(SttJobError::invalid());
         }
         Ok(LeasedArtifact {
+            route: lease.route,
             replacements: lease.replacements,
             lease_id: lease.lease_id,
             audio,
@@ -207,7 +209,7 @@ fn artifact_identity_matches(
 }
 
 pub(super) async fn finish_transcription(
-    context: &TranscriptionContext<'_>,
+    context: &TranscriptionContext<'_, impl tauri::Runtime>,
     job: ActiveJob,
     artifact: LeasedArtifact,
     result: Result<DictationCompletion, SttJobError>,
@@ -254,7 +256,8 @@ pub(super) async fn finish_provider_work(
     .await
     .err()
     .map(|_| EchoErrorCode::CaptureFailed);
-    if !jobs.complete_success(job)? {
+    if jobs.is_cancelled(job)? {
+        jobs.complete_failure(job)?;
         return Err(job_canceled());
     }
     Ok(SuccessfulTranscription {
@@ -309,7 +312,10 @@ async fn release(
     .map_err(|_| artifact_unavailable())?
 }
 
-pub(super) fn emit_started(app: &AppHandle, job: &ActiveJob) -> Result<(), SttJobError> {
+pub(super) fn emit_started(
+    app: &AppHandle<impl tauri::Runtime>,
+    job: &ActiveJob,
+) -> Result<(), SttJobError> {
     let snapshot = app
         .state::<EchoRuntime>()
         .job_started_for_capture(job.job_sequence, &job.request.artifact_intent_id)
@@ -329,7 +335,7 @@ pub(super) fn emit_started(app: &AppHandle, job: &ActiveJob) -> Result<(), SttJo
 }
 
 pub(super) fn finish_failure<T>(
-    app: &AppHandle,
+    app: &AppHandle<impl tauri::Runtime>,
     jobs: &TranscriptionJobs,
     job: &ActiveJob,
     error: SttJobError,
@@ -362,7 +368,10 @@ pub(super) fn finish_failure<T>(
     Err(error)
 }
 
-fn finish_canceled<T>(app: &AppHandle, job: &ActiveJob) -> Result<T, SttJobError> {
+fn finish_canceled<T>(
+    app: &AppHandle<impl tauri::Runtime>,
+    job: &ActiveJob,
+) -> Result<T, SttJobError> {
     let snapshot = app
         .state::<EchoRuntime>()
         .job_cancelled(job.job_sequence)

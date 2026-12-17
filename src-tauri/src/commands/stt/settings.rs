@@ -7,12 +7,9 @@ use crate::storage::{EchoStorage, PersistedSettings};
 
 use super::errors::{credential_error, credential_unavailable, settings_unavailable};
 
-pub(super) fn read_frozen_settings(app: &AppHandle) -> Result<FrozenJobSettings, SttJobError> {
-    let settings = read_persisted_settings(app)?;
-    freeze_settings(settings)
-}
-
-pub(super) fn read_persisted_settings(app: &AppHandle) -> Result<PersistedSettings, SttJobError> {
+pub(super) fn read_persisted_settings(
+    app: &AppHandle<impl tauri::Runtime>,
+) -> Result<PersistedSettings, SttJobError> {
     let storage = app.state::<EchoStorage>();
     Ok(storage
         .read_settings()
@@ -20,7 +17,10 @@ pub(super) fn read_persisted_settings(app: &AppHandle) -> Result<PersistedSettin
         .settings)
 }
 
-fn freeze_settings(settings: PersistedSettings) -> Result<FrozenJobSettings, SttJobError> {
+pub(crate) fn freeze_settings(
+    settings: PersistedSettings,
+    models: &std::sync::Arc<crate::services::local_models::LocalModels>,
+) -> Result<FrozenJobSettings, SttJobError> {
     let provider_id = ProviderId::try_from(settings.provider_id.as_str()).map_err(|_| {
         SttJobError::new(
             SttJobErrorCode::UnsupportedProvider,
@@ -29,7 +29,16 @@ fn freeze_settings(settings: PersistedSettings) -> Result<FrozenJobSettings, Stt
             "Unsupported transcription provider.",
         )
     })?;
-    freeze_provider_settings(&settings, provider_id)
+    let mut frozen = freeze_provider_settings(&settings, provider_id)?;
+    if settings.transcription_source == crate::storage::TranscriptionSource::Local {
+        frozen.prompt = None;
+        frozen.language = None;
+        frozen.keyterms.clear();
+        frozen.local = Some(crate::services::local_engine::Engine::start(
+            models.reserve(),
+        ));
+    }
+    Ok(frozen)
 }
 
 pub(super) fn freeze_provider_settings(
@@ -38,6 +47,7 @@ pub(super) fn freeze_provider_settings(
 ) -> Result<FrozenJobSettings, SttJobError> {
     let prompt = transcription_prompt(provider_id, settings);
     Ok(FrozenJobSettings {
+        local: None,
         provider_id,
         language: settings.language.clone(),
         prompt,
@@ -86,9 +96,12 @@ fn saved_language_is_english(settings: &PersistedSettings) -> bool {
 }
 
 pub(super) async fn resolve_credential(
-    app: &AppHandle,
+    app: &AppHandle<impl tauri::Runtime>,
     settings: FrozenJobSettings,
 ) -> Result<String, SttJobError> {
+    if settings.local.is_some() {
+        return Err(SttJobError::invalid());
+    }
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         resolve_credential_with(
@@ -114,7 +127,14 @@ fn resolve_credential_with(
 }
 
 // Status writes belong to native STT: the overlay cannot call dashboard-only settings commands.
-pub(super) fn persist_provider_status(app: &AppHandle, settings: &FrozenJobSettings, status: &str) {
+pub(super) fn persist_provider_status(
+    app: &AppHandle<impl tauri::Runtime>,
+    settings: &FrozenJobSettings,
+    status: &str,
+) {
+    if settings.local.is_some() {
+        return;
+    }
     let storage = app.state::<EchoStorage>();
     match save_provider_status(&storage, settings, status) {
         Ok(Some(update)) => {

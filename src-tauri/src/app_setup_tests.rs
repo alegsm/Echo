@@ -64,6 +64,7 @@ fn credentials_bootstrap_and_authorized_presence_never_access_the_store() {
                     .append_transcript(transcript("retained", "9998-01-01T00:00:00Z"))
                     .unwrap();
                 let mut row = serde_json::to_value(PersistedSettings::default()).unwrap();
+                row.as_object_mut().unwrap().remove("transcriptionSource");
                 row["providerCredentialModes"] = serde_json::json!({});
                 row["providerId"] = ProviderId::OpenAiTranscribe.as_str().into();
                 for provider in ProviderId::ALL {

@@ -1,9 +1,12 @@
 use crate::services::transcript_delivery::{self, DeliveryError, DeliveryOutcome};
+use crate::services::transcription_jobs::{AttemptProof, TranscriptionJobs};
+use tauri::Manager;
 use tauri_plugin_clipboard_manager::ClipboardExt;
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DeliverTranscriptRequest {
+    proof: AttemptProof,
     text: String,
     paste_after_transcription: bool,
     restore_clipboard: bool,
@@ -34,7 +37,17 @@ pub async fn deliver_transcript(
     tauri::async_runtime::spawn_blocking(move || {
         let _permit = permit;
         transcript_delivery::serialized(|| {
-            transcript_delivery::deliver(
+            let claim = window
+                .state::<TranscriptionJobs>()
+                .claim_delivery(
+                    window.label(),
+                    &request.proof,
+                    &request.text,
+                    (request.paste_after_transcription, request.restore_clipboard),
+                )
+                .ok_or(DeliveryError::ClipboardFailed)?;
+            transcript_delivery::deliver_authorized(
+                || claim.live(),
                 &crate::platform::TranscriptDeliveryPlatform,
                 std::thread::sleep,
                 &request.text,
@@ -77,7 +90,10 @@ mod tests {
     // Keep: malformed requests cannot smuggle caller identity or unbounded clipboard contents.
     #[test]
     fn clipboard_requests_are_closed_and_bounded() {
-        let valid = serde_json::json!({"text": "hello", "pasteAfterTranscription": true, "restoreClipboard": false});
+        let mut valid = serde_json::json!({"text": "hello", "pasteAfterTranscription": true, "restoreClipboard": false});
+        assert!(serde_json::from_value::<DeliverTranscriptRequest>(valid.clone()).is_err());
+        valid["proof"] =
+            serde_json::json!({"artifactId":"a","intentId":"i","sessionId":"s","transcriptId":"t"});
         assert!(serde_json::from_value::<DeliverTranscriptRequest>(valid.clone()).is_ok());
         for field in ["window", "snapshot", "label"] {
             let mut invalid = valid.clone();

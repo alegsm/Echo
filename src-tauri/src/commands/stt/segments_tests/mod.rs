@@ -1,6 +1,8 @@
 mod capture;
 mod deadline;
 mod dispatch;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod local;
 mod preview;
 mod registry;
 mod release;
@@ -140,7 +142,7 @@ impl SegmentProvider for FakeProvider {
                     .find(|(id, _)| *id == ordinal)
                     .map_or(Some(confident_edges()), |(_, edges)| *edges),
                 transcript,
-                provider_id: settings.provider_id,
+                provider_id: Some(settings.provider_id),
                 provider_model: settings.provider_id.model(),
                 provider_ms: u128::from(delay),
             })
@@ -172,7 +174,7 @@ impl SegmentProvider for FakeProvider {
             Ok(TranscriptionResult {
                 transcript: text,
                 edges: (!self.pair_missing_evidence).then_some(confident_edges()),
-                provider_id: settings.provider_id,
+                provider_id: Some(settings.provider_id),
                 provider_model: settings.provider_id.model(),
                 provider_ms: 1,
             })
@@ -198,7 +200,7 @@ impl SegmentProvider for FakeProvider {
                 return Ok(TranscriptionResult {
                     edges: Some(confident_edges()),
                     transcript: outcome.clone()?,
-                    provider_id: settings.provider_id,
+                    provider_id: Some(settings.provider_id),
                     provider_model: settings.provider_id.model(),
                     provider_ms: 1,
                 });
@@ -215,6 +217,7 @@ impl SegmentProvider for FakeProvider {
 
 fn settings() -> FrozenJobSettings {
     FrozenJobSettings {
+        local: None,
         provider_id: ProviderId::GroqWhisperTurbo,
         language: Some("en".into()),
         prompt: Some("original".into()),

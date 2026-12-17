@@ -483,6 +483,7 @@ fn replacements_use_raw_seams_and_independent_final_selection() {
             assert_eq!(
                 serde_json::to_value(&events[1]).unwrap(),
                 serde_json::json!({
+                    "sessionId":"session", "jobSequence":1,
                     "dictationId":"intent", "ordinal":1, "text":"🎧 Echo studio", "changedWords":[{"start":3,"end":7}]
                 })
             );

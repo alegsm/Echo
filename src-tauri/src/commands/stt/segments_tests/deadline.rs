@@ -231,6 +231,10 @@ fn expired_unreleased_capture_does_not_hold_registry_capacity() {
         registry.entries.lock().unwrap().insert(
             "intent".into(),
             Arc::new(CaptureDictation {
+                sealed: std::sync::atomic::AtomicBool::new(false),
+                route: Arc::default(),
+                recovery: None,
+                capture: None,
                 run: run.clone(),
                 request: request.clone(),
                 reads: tauri::async_runtime::Mutex::new(()),

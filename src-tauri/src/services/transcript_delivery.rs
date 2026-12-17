@@ -76,7 +76,26 @@ pub fn serialized<T>(operation: impl FnOnce() -> T) -> Result<T, DeliveryError> 
     Ok(operation())
 }
 
-pub fn deliver(
+#[cfg(test)]
+fn deliver(
+    platform: &impl DeliveryPlatform,
+    sleep: impl Fn(Duration),
+    text: &str,
+    paste_after_transcription: bool,
+    restore_clipboard: bool,
+) -> Result<DeliveryOutcome, DeliveryError> {
+    deliver_authorized(
+        || true,
+        platform,
+        sleep,
+        text,
+        paste_after_transcription,
+        restore_clipboard,
+    )
+}
+
+pub fn deliver_authorized(
+    live: impl Fn() -> bool,
     platform: &impl DeliveryPlatform,
     sleep: impl Fn(Duration),
     text: &str,
@@ -88,6 +107,9 @@ pub fn deliver(
     } else {
         None
     };
+    if !live() {
+        return Err(DeliveryError::ClipboardFailed);
+    }
     let generation = platform
         .publish_protected(text)
         .map_err(|_| DeliveryError::ClipboardFailed)?;
@@ -97,8 +119,7 @@ pub fn deliver(
         return Ok(DeliveryOutcome::Copied);
     }
     sleep(Duration::from_millis(250));
-    let outcome = platform
-        .paste()
+    let outcome = if live() { platform.paste() } else { Err(()) }
         .map(|()| {
             #[cfg(target_os = "macos")]
             crate::services::performance::mark_paste();
@@ -204,6 +225,27 @@ mod tests {
                 clipboard.generation += 1;
             }
             Ok(())
+        }
+    }
+
+    #[test]
+    fn revoked_delivery_skips_publication_or_paste_and_restores_if_owned() {
+        for before_publication in [true, false] {
+            let platform = Platform::new("");
+            let live = std::cell::Cell::new(!before_publication);
+            assert!(deliver_authorized(
+                || live.get(),
+                &platform,
+                |_| live.set(false),
+                "speech",
+                true,
+                true
+            )
+            .is_err());
+            let clipboard = platform.0.borrow();
+            assert!(!clipboard.calls.contains(&"paste"));
+            assert_eq!(clipboard.calls.contains(&"protected"), !before_publication);
+            assert_eq!(clipboard.text, "previous");
         }
     }
 

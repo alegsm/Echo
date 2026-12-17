@@ -179,7 +179,7 @@ pub(super) fn primary_language(request: &TranscriptionRequest) -> Option<&str> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct TranscriptionResult {
     pub transcript: String,
-    pub provider_id: ProviderId,
+    pub provider_id: Option<ProviderId>,
     pub provider_model: &'static str,
     pub provider_ms: u128,
     pub edges: Option<TranscriptionEdges>,
@@ -201,7 +201,9 @@ pub struct TranscriptionEdges {
 impl TranscriptionResult {
     pub(crate) fn usable_repair(&self) -> bool {
         !self.transcript.trim().is_empty()
-            && (!self.provider_id.reports_edge_confidence()
+            && (!self
+                .provider_id
+                .is_some_and(|id| id.reports_edge_confidence())
                 || self
                     .edges
                     .is_some_and(|edges| edges.first.is_some() && edges.last.is_some()))
@@ -388,7 +390,7 @@ async fn read_response(
 
     Ok(TranscriptionResult {
         transcript,
-        provider_id,
+        provider_id: Some(provider_id),
         provider_model: provider_id.model(),
         provider_ms: started_at.elapsed().as_millis(),
         edges: if provider_id == ProviderId::GroqWhisperTurbo {

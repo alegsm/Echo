@@ -4,12 +4,43 @@ use super::models::{
     PersistedSettings, SettingsEnvelope, SettingsField, SettingsPatch, SettingsUpdate,
     StorageError, StorageResult, SETTINGS_SCHEMA_VERSION,
 };
-use super::EchoStorage;
+use super::{EchoStorage, TranscriptionSource};
+use rusqlite::OptionalExtension;
+
+fn source_aware(connection: &Connection) -> StorageResult<bool> {
+    match connection
+        .query_row(
+            "SELECT value FROM schema_meta WHERE key='transcription_source'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .as_deref()
+    {
+        None => Ok(false),
+        Some("1") => Ok(true),
+        _ => Err(StorageError::Database),
+    }
+}
+
+fn encode(settings: &PersistedSettings, aware: bool) -> StorageResult<String> {
+    let mut value = serde_json::to_value(settings).map_err(|_| StorageError::Database)?;
+    if !aware {
+        value
+            .as_object_mut()
+            .ok_or(StorageError::Database)?
+            .remove("transcriptionSource");
+    }
+    Ok(value.to_string())
+}
 
 pub fn ensure_default(connection: &Connection) -> StorageResult<()> {
+    if source_aware(connection)? {
+        return read(connection).map(|_| ());
+    }
     let mut settings = PersistedSettings::default();
     settings.validate()?;
-    let value = serde_json::to_string(&settings).map_err(|_| StorageError::Database)?;
+    let value = encode(&settings, false)?;
     connection.execute(
         "INSERT OR IGNORE INTO settings(id,schema_version,revision,value_json,updated_at)
          VALUES(1,?1,0,?2,strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
@@ -175,6 +206,22 @@ pub(super) fn read(connection: &Connection) -> StorageResult<SettingsEnvelope> {
         [],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
+    // A Value alone silently keeps the last duplicate key. Check the raw
+    // source first so conflicting destinations can never become Hosted.
+    #[derive(serde::Deserialize)]
+    struct SourceEvidence {
+        #[serde(
+            default,
+            rename = "transcriptionSource",
+            deserialize_with = "super::models::explicit_source"
+        )]
+        source: Option<TranscriptionSource>,
+    }
+    let evidence: SourceEvidence =
+        serde_json::from_str(&value).map_err(|_| StorageError::Database)?;
+    if source_aware(connection)? != evidence.source.is_some() {
+        return Err(StorageError::Database);
+    }
     let mut value: serde_json::Value =
         serde_json::from_str(&value).map_err(|_| StorageError::Database)?;
     if let Some(fields) = value.as_object_mut() {
@@ -213,7 +260,13 @@ pub(super) fn write(
     revision: u64,
     settings: PersistedSettings,
 ) -> StorageResult<SettingsEnvelope> {
-    let value = serde_json::to_string(&settings).map_err(|_| StorageError::Database)?;
+    if settings.transcription_source == TranscriptionSource::Local {
+        connection.execute(
+            "INSERT OR IGNORE INTO schema_meta(key,value) VALUES('transcription_source','1')",
+            [],
+        )?;
+    }
+    let value = encode(&settings, source_aware(connection)?)?;
     connection.execute(
         "UPDATE settings SET schema_version=?1,revision=?2,value_json=?3,
          updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=1",

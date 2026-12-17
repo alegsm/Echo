@@ -237,6 +237,12 @@
           "markdownDescription": "Enables the discard_local_model_partial command without any pre-configured scope."
         },
         {
+          "description": "Enables the dismiss_local_dictation command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-dismiss-local-dictation",
+          "markdownDescription": "Enables the dismiss_local_dictation command without any pre-configured scope."
+        },
+        {
           "description": "Enables the download_local_model command without any pre-configured scope.",
           "type": "string",
           "const": "allow-download-local-model",
@@ -381,6 +387,12 @@
           "markdownDescription": "Enables the request_desktop_permission command without any pre-configured scope."
         },
         {
+          "description": "Enables the retry_local_dictation command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-retry-local-dictation",
+          "markdownDescription": "Enables the retry_local_dictation command without any pre-configured scope."
+        },
+        {
           "description": "Enables the save_replacement_rules command without any pre-configured scope.",
           "type": "string",
           "const": "allow-save-replacement-rules",
@@ -487,6 +499,12 @@
           "type": "string",
           "const": "deny-discard-local-model-partial",
           "markdownDescription": "Denies the discard_local_model_partial command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the dismiss_local_dictation command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-dismiss-local-dictation",
+          "markdownDescription": "Denies the dismiss_local_dictation command without any pre-configured scope."
         },
         {
           "description": "Denies the download_local_model command without any pre-configured scope.",
@@ -631,6 +649,12 @@
           "type": "string",
           "const": "deny-request-desktop-permission",
           "markdownDescription": "Denies the request_desktop_permission command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the retry_local_dictation command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-retry-local-dictation",
+          "markdownDescription": "Denies the retry_local_dictation command without any pre-configured scope."
         },
         {
           "description": "Denies the save_replacement_rules command without any pre-configured scope.",

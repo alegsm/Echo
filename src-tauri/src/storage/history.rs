@@ -67,12 +67,39 @@ impl EchoStorage {
         })
     }
 
-    pub fn append_transcript(
+    #[cfg(test)]
+    pub fn append_transcript(&self, record: TranscriptRecord) -> StorageResult<HistoryMutation> {
+        self.append_with_stages(record, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn append_with_stages(
         &self,
+        record: TranscriptRecord,
+        stages: Option<super::LocalStages>,
+    ) -> StorageResult<HistoryMutation> {
+        self.transcript_writer(record, stages)()
+    }
+
+    // Acquire the connection before entering the job registry's commit fence.
+    pub(crate) fn transcript_writer(
+        &self,
+        record: TranscriptRecord,
+        stages: Option<super::LocalStages>,
+    ) -> impl FnOnce() -> StorageResult<HistoryMutation> + '_ {
+        let connection = self.lock();
+        move || Self::append_locked(&mut *connection?, record, stages)
+    }
+
+    fn append_locked(
+        connection: &mut Connection,
         mut record: TranscriptRecord,
+        stages: Option<super::LocalStages>,
     ) -> StorageResult<HistoryMutation> {
         record.validate()?;
-        let mut connection = self.lock()?;
+        if (record.provider_id == "local") != stages.is_some() {
+            return Err(StorageError::Validation("transcript.stages"));
+        }
         let transaction = connection.transaction()?;
         validate_sqlite_timestamp(&transaction, &record.created_at)?;
         if let Some(existing) = find(&transaction, &record.id)? {
@@ -88,6 +115,9 @@ impl EchoStorage {
             return Err(StorageError::TranscriptConflict);
         }
         insert(&transaction, &record)?;
+        if let Some(stages) = stages {
+            transaction.execute("INSERT INTO transcript_stages(transcript_id,name,ms) VALUES(?1,'engineLoadMs',?2),(?1,'localTranscribeMs',?3)",params![record.id,stages.load_ms,stages.run_ms])?;
+        }
         let history_revision = increment_history_revision(&transaction)?;
         transaction.commit()?;
         Ok(HistoryMutation {

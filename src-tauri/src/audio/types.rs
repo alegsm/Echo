@@ -65,6 +65,7 @@ impl TrustedCaptureOwner {
 
 #[derive(Clone, Debug)]
 pub struct CaptureReservation {
+    pub(crate) route: Option<Arc<crate::services::dictation::FrozenJobSettings>>,
     pub(crate) replacements: Arc<Matcher>,
     pub(crate) owner: TrustedCaptureOwner,
     pub(crate) intent_id: String,
@@ -250,6 +251,7 @@ pub type CaptureEventSink = Arc<dyn Fn(CaptureEvent) + Send + Sync>;
 
 #[derive(Clone, Debug)]
 pub struct AudioArtifactLease {
+    pub(crate) route: Option<Arc<crate::services::dictation::FrozenJobSettings>>,
     pub(crate) replacements: Arc<Matcher>,
     pub lease_id: String,
 }

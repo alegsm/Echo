@@ -11,21 +11,21 @@ use crate::services::runtime::EchoRuntime;
 use crate::services::transcription_jobs::TranscriptionJobs;
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StartAudioCaptureRequest {
     purpose: CapturePurpose,
     intent_id: String,
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StopAudioCaptureRequest {
     session_id: String,
     intent_id: String,
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CancelAudioCaptureRequest {
     intent_id: String,
     session_id: Option<String>,
@@ -44,25 +44,82 @@ pub async fn start_audio_capture(
     request: StartAudioCaptureRequest,
     window: WebviewWindow,
     capture: State<'_, DesktopAudioCapture>,
-    storage: State<'_, crate::storage::EchoStorage>,
+    app: tauri::AppHandle,
 ) -> Result<CaptureSessionMetadata, CaptureError> {
-    let mut pending = prepare_capture(&request, &window, &capture)?;
-    #[cfg(target_os = "macos")]
-    {
-        crate::services::performance::mark_start();
-        crate::services::overlay_recycle::note_dictation();
-    }
-    // Only the overlay may start push-to-talk, so `window` is the overlay here. Its shape is
-    // still compact at capture start, so no `position_overlay` call re-raises it yet.
-    super::overlay_position::keep_on_top(&window);
-    authorize_capture(&pending, &capture).await?;
-    pending.reservation.replacements = storage.replacement_matcher();
-    begin_capture(pending, &capture).await
+    start_capture_with(
+        &request,
+        &window,
+        &capture,
+        app,
+        async |pending, capture| {
+            #[cfg(target_os = "macos")]
+            {
+                crate::services::performance::mark_start();
+                crate::services::overlay_recycle::note_dictation();
+            }
+            // The overlay is still compact, so position_overlay will not raise it yet.
+            super::overlay_position::keep_on_top(&window);
+            authorize_capture(pending, capture).await
+        },
+    )
+    .await
+}
+
+async fn start_capture_with<R: tauri::Runtime>(
+    request: &StartAudioCaptureRequest,
+    window: &WebviewWindow<R>,
+    capture: &DesktopAudioCapture,
+    app: tauri::AppHandle<R>,
+    authorize: impl AsyncFnOnce(&PendingCapture, &DesktopAudioCapture) -> Result<(), CaptureError>,
+) -> Result<CaptureSessionMetadata, CaptureError> {
+    let mut pending = prepare_capture(request, window, capture)?;
+    authorize(&pending, capture).await?;
+    let frozen = tauri::async_runtime::spawn_blocking(move || {
+        use tauri::Manager;
+        let models = app.state::<std::sync::Arc<crate::services::local_models::LocalModels>>();
+        let storage = app.state::<crate::storage::EchoStorage>();
+        let _guard = models.selection.lock().ok()?;
+        let settings = storage.read_settings().ok()?.settings;
+        let route = super::stt::settings::freeze_settings(settings, &models).ok()?;
+        Some((std::sync::Arc::new(route), storage.replacement_matcher()))
+    })
+    .await;
+    let Ok(Some((route, matcher))) = frozen else {
+        cancel_reservation(
+            capture,
+            &pending.owner,
+            &pending.intent_id,
+            "settings_unavailable",
+        );
+        return Err(unavailable("settings"));
+    };
+    pending.reservation.route = Some(route);
+    pending.reservation.replacements = matcher;
+    begin_capture(pending, capture).await
+}
+
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+pub(super) async fn start_fixture_capture(
+    window: &WebviewWindow<tauri::test::MockRuntime>,
+    intent_id: &str,
+) -> Result<CaptureSessionMetadata, CaptureError> {
+    use tauri::Manager;
+    start_capture_with(
+        &StartAudioCaptureRequest {
+            purpose: CapturePurpose::PushToTalk,
+            intent_id: intent_id.into(),
+        },
+        window,
+        &window.state::<DesktopAudioCapture>(),
+        window.app_handle().clone(),
+        async |_, _| Ok(()),
+    )
+    .await
 }
 
 fn prepare_capture(
     request: &StartAudioCaptureRequest,
-    window: &WebviewWindow,
+    window: &WebviewWindow<impl tauri::Runtime>,
     capture: &DesktopAudioCapture,
 ) -> Result<PendingCapture, CaptureError> {
     validate_identifier(&request.intent_id, "intent_id")?;
@@ -211,7 +268,7 @@ pub fn cancel_audio_capture(
         })
     })?;
     if window.label() == "overlay" {
-        dictations.cancel(&request.intent_id);
+        dictations.cancel_session(&request.intent_id, request.session_id.as_deref());
         let _ = jobs.cancel(
             "overlay",
             request.session_id.as_deref().unwrap_or("pending"),
@@ -242,7 +299,7 @@ fn cancel_marking_recopy(
     result
 }
 
-fn trusted_owner(window: &WebviewWindow) -> TrustedCaptureOwner {
+fn trusted_owner(window: &WebviewWindow<impl tauri::Runtime>) -> TrustedCaptureOwner {
     TrustedCaptureOwner::from_window_label(window.label())
 }
 
@@ -331,6 +388,133 @@ fn cancel_reservation(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_binds_after_permission_and_cancels_when_source_evidence_fails() {
+        use crate::audio::tests::fixtures::{spawn_coordinator, FakeBackend};
+        use crate::services::local_models::LocalModels;
+        use crate::storage::{EchoStorage, SettingsPatch, TranscriptionSource};
+        use tauri::Manager;
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.sqlite3");
+        let app = tauri::test::mock_builder()
+            .manage(crate::storage::test_support::initialized(&path))
+            .manage(std::sync::Arc::new(LocalModels::new(root.path().into())))
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let window = |label: &str| {
+            tauri::WebviewWindowBuilder::new(&app, label, Default::default())
+                .build()
+                .unwrap()
+        };
+        let dashboard = window("dashboard");
+        let overlay = window("overlay");
+        let storage = app.state::<EchoStorage>();
+        let (backend, input) = FakeBackend::continuous();
+        let capture = spawn_coordinator(
+            backend,
+            crate::audio::AudioCapturePolicy {
+                minimum_capture_duration: std::time::Duration::ZERO,
+                minimum_sample_count: 0,
+                ..Default::default()
+            },
+        );
+        let request = |id: &str| StartAudioCaptureRequest {
+            intent_id: id.into(),
+            purpose: CapturePurpose::PushToTalk,
+        };
+        let db = rusqlite::Connection::open(&path).unwrap();
+        tauri::async_runtime::block_on(async {
+            let denied = start_capture_with(
+                &request("dashboard"),
+                &dashboard,
+                &capture,
+                app.handle().clone(),
+                async |_, _| panic!("unauthorized permission request"),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(denied.code, CaptureErrorCode::InvalidOwner);
+            assert!(!capture.has_reservation());
+
+            let failed = start_capture_with(
+                &request("invalid"),
+                &overlay,
+                &capture,
+                app.handle().clone(),
+                async |_, capture| {
+                    assert!(capture.has_reservation());
+                    db.execute(
+                        "INSERT INTO schema_meta VALUES('transcription_source','1')",
+                        [],
+                    )
+                    .unwrap();
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(failed.stage, "settings");
+            assert!(!capture.has_reservation());
+            assert_eq!(capture.snapshot().unwrap().artifact_count, 0);
+            assert!(storage.read_settings().is_err());
+            db.execute(
+                "DELETE FROM schema_meta WHERE key='transcription_source'",
+                [],
+            )
+            .unwrap();
+
+            let select = |revision, source| {
+                storage
+                    .update_settings(
+                        revision,
+                        SettingsPatch {
+                            transcription_source: Some(source),
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap()
+            };
+            select(0, TranscriptionSource::Local);
+            let session = start_capture_with(
+                &request("next"),
+                &overlay,
+                &capture,
+                app.handle().clone(),
+                async |_, capture| {
+                    assert!(capture.has_reservation());
+                    select(1, TranscriptionSource::Hosted);
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+            select(2, TranscriptionSource::Local);
+            input.feed(&capture, 0.25, 500);
+            let owner = trusted_owner(&overlay);
+            let meta = capture
+                .stop(StopCapture {
+                    owner: owner.clone(),
+                    intent_id: session.intent_id,
+                    session_id: session.session_id,
+                })
+                .unwrap();
+            let lease = capture
+                .lease_artifact(owner.clone(), meta.artifact_id.clone())
+                .unwrap();
+            assert!(lease.route.unwrap().local.is_none());
+            capture
+                .release_artifact(crate::audio::ArtifactReleaseRequest {
+                    owner,
+                    artifact_id: meta.artifact_id,
+                    lease_id: lease.lease_id,
+                    disposition: crate::audio::ArtifactReleaseDisposition::Discard,
+                })
+                .unwrap();
+            assert!(!capture.has_reservation());
+        });
+    }
 
     #[test]
     fn only_overlay_may_start_dictation_capture() {

@@ -62,7 +62,7 @@ pub async fn probe_provider(
     let provider_ms = provider_started_at.elapsed().as_millis();
     match result {
         Ok(result) => Ok(response(
-            result.provider_id,
+            provider_id,
             result.provider_model,
             result.provider_ms,
             started_at,

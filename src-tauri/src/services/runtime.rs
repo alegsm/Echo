@@ -415,6 +415,7 @@ impl RuntimeInner {
             mode: "desktop",
             native_modifier_available: self.native_modifier_available,
             state: self.display_state(),
+            transcription_source: self.settings.transcription_source,
             active_provider_id: self.settings.provider_id.clone(),
             active_shortcut: self.settings.push_to_talk_shortcut.clone(),
             last_error: self.last_error,

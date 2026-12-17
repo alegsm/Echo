@@ -16,19 +16,21 @@ type ReportedDeliveryOptions = {
 
 /** Reports the one-shot native history outcome after ordered desktop delivery. */
 export function createReportedTranscriptDelivery(options: ReportedDeliveryOptions) {
-  return createTranscriptDeliveryQueue({ deliver: (task) => deliverAndReport(options, task) });
+  return createTranscriptDeliveryQueue({ deliver: (task, live) => deliverAndReport(options, task, live) });
 }
 
-async function deliverAndReport(options: ReportedDeliveryOptions, task: TranscriptDeliveryTask) {
+async function deliverAndReport(options: ReportedDeliveryOptions, task: TranscriptDeliveryTask, live: () => boolean) {
   if (task.transcript.errorCode === 'provider_failed' && task.transcript.insertionMode === 'failed') return;
   let insertionMode: 'pasted' | 'copied';
   try {
-    insertionMode = await options.delivery.deliver(task.transcript, task.delivery);
+    insertionMode = await options.delivery.deliver(task.transcript, task.delivery, task.proof);
   } catch (error) {
+    if (!live()) return;
     options.onDelivered?.(task.transcript);
     if (task.persistence.saved) await reportFailure(options.client, task, error);
     throw error;
   }
+  if (!live()) return;
   options.onDelivered?.(task.transcript);
 
   if (!task.persistence.saved) return;

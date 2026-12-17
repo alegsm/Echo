@@ -2,6 +2,8 @@ import type { TranscriptRecord } from '#lib/core/transcript.ts';
 import type { EchoErrorCode } from '#lib/core/types.ts';
 import { recordDiagnosticEvent } from '#lib/runtime/debug-logging.ts';
 
+import type { ArtifactProof } from './native-transcription-client.ts';
+
 type TranscriptDeliveryOptions = {
   boundary: { invoke<T>(command: string, args: Record<string, unknown>): Promise<T> };
 };
@@ -20,11 +22,12 @@ export function createDesktopTranscriptDelivery(options: TranscriptDeliveryOptio
     },
     async deliver(
       transcript: TranscriptRecord,
-      policy: { pasteAfterTranscription: boolean; restoreClipboard: boolean }
+      policy: { pasteAfterTranscription: boolean; restoreClipboard: boolean },
+      proof: ArtifactProof
     ) {
       try {
         const outcome = await options.boundary.invoke<'pasted' | 'copied'>('deliver_transcript', {
-          request: { text: transcript.text, ...policy }
+          request: { text: transcript.text, ...policy, proof: { ...proof, transcriptId: transcript.id } }
         });
         void diagnostic('clipboard_copy_completed', 'clipboard', 'success');
         if (outcome === 'copied') void diagnostic('paste_suppressed', 'paste', 'disabled');

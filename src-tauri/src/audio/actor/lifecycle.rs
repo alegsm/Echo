@@ -24,6 +24,7 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
         let artifact_id = uuid::Uuid::new_v4().to_string();
         if let Err(error) = self.artifacts.create(
             BundleIdentity {
+                route: reservation.route.clone(),
                 replacements: reservation.replacements.clone(),
                 owner: reservation.owner.clone(),
                 artifact_id: artifact_id.clone(),

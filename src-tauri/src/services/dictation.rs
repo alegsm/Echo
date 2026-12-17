@@ -24,6 +24,7 @@ pub enum SttJobStage {
     Credential,
     Artifact,
     Provider,
+    Local,
     History,
 }
 
@@ -47,6 +48,7 @@ pub enum SttJobErrorCode {
     ProviderEmptyTranscript,
     ProviderLowConfidence,
     ProviderSilence,
+    LocalFailed,
     HistoryWriteFailed,
 }
 
@@ -57,6 +59,21 @@ pub struct SttJobError {
     pub stage: SttJobStage,
     pub retryable: bool,
     pub message: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<LocalRecovery>,
+}
+
+#[derive(Clone, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalRecovery {
+    pub token: String,
+    pub expires_in_ms: u64,
+}
+
+impl std::fmt::Debug for LocalRecovery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LocalRecovery(<redacted>)")
+    }
 }
 
 impl SttJobError {
@@ -71,6 +88,7 @@ impl SttJobError {
             stage,
             retryable,
             message,
+            recovery: None,
         }
     }
 
@@ -94,6 +112,7 @@ impl std::error::Error for SttJobError {}
 
 #[derive(Clone, Debug)]
 pub struct FrozenJobSettings {
+    pub(crate) local: Option<Arc<super::local_engine::Engine>>,
     pub provider_id: ProviderId,
     pub language: Option<String>,
     pub prompt: Option<String>,
@@ -121,6 +140,21 @@ pub struct ActiveJob {
     pub settings: FrozenJobSettings,
 }
 
+async fn local_run(
+    engine: &super::local_engine::Engine,
+    audio: Arc<[u8]>,
+    gate: DispatchGate,
+) -> Result<TranscriptionResult, SttJobError> {
+    let transcript = engine.run(audio, gate).await?;
+    Ok(TranscriptionResult {
+        transcript,
+        provider_id: None,
+        provider_model: crate::storage::LOCAL_MODEL,
+        provider_ms: 0,
+        edges: None,
+    })
+}
+
 const TRANSCRIPTION_GAP: &str = "[Transcription gap]";
 const MAX_SEGMENTS: usize = crate::audio::MAXIMUM_SEGMENTS;
 const MAX_SEAM_REPAIRS: usize = 3;
@@ -134,6 +168,8 @@ pub(crate) type SegmentPublisher = Arc<dyn Fn(PartialTranscriptEvent) + Send + S
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PartialTranscriptEvent {
+    pub session_id: String,
+    pub job_sequence: u64,
     pub dictation_id: String,
     pub ordinal: u32,
     pub text: String,
@@ -410,11 +446,14 @@ impl SegmentedDictation {
             }
             retried = attempt == 1;
             let started = Instant::now();
-            result = Some(
-                self.provider
-                    .transcribe(settings.clone(), bytes.clone(), can_dispatch.clone())
-                    .await,
-            );
+            result = Some(match &settings.local {
+                Some(engine) => local_run(engine, bytes.clone(), can_dispatch.clone()).await,
+                None => {
+                    self.provider
+                        .transcribe(settings.clone(), bytes.clone(), can_dispatch.clone())
+                        .await
+                }
+            });
             {
                 let mut state = self.state.lock().expect("dictation state lock");
                 // Failed and quiet attempts report no provider timer; count the call's wall time.
@@ -432,7 +471,7 @@ impl SegmentedDictation {
                 {
                     result = Some(Ok(TranscriptionResult {
                         transcript: String::new(),
-                        provider_id: settings.provider_id,
+                        provider_id: Some(settings.provider_id),
                         provider_model: settings.provider_id.model(),
                         provider_ms: 0,
                         edges: None,
@@ -444,7 +483,7 @@ impl SegmentedDictation {
                     let state = self.state.lock().expect("dictation state lock");
                     if Self::accepts_chunk(&state) && !self.jobs.is_cancelled(&job).unwrap_or(true)
                     {
-                        self.publish_status(ordinal, PartialTranscriptStatus::Retrying);
+                        self.publish_status(&job, ordinal, PartialTranscriptStatus::Retrying);
                     }
                 }
                 _ => break,
@@ -461,14 +500,18 @@ impl SegmentedDictation {
                 match result {
                     Some(Ok(result)) => {
                         if retried {
-                            self.publish_status(ordinal, PartialTranscriptStatus::Recovered);
+                            self.publish_status(&job, ordinal, PartialTranscriptStatus::Recovered);
                         }
                         state.results.insert(ordinal, result);
-                        self.publish_contiguous_results(&mut state)
+                        self.publish_contiguous_results(&job, &mut state)
                     }
                     Some(Err(error)) => {
                         if error.code == SttJobErrorCode::JobCanceled {
                             state.canceled = true;
+                            Self::wake_dispatchers(&mut state);
+                        } else if settings.local.is_some() {
+                            state.error = Some(error);
+                            state.results.clear();
                             Self::wake_dispatchers(&mut state);
                         } else {
                             state.credential_rejected |= matches!(
@@ -477,8 +520,8 @@ impl SegmentedDictation {
                                     | SttJobErrorCode::ProviderCredentialRejected
                             );
                             state.failures.insert(ordinal);
-                            self.publish_status(ordinal, PartialTranscriptStatus::Gap);
-                            self.publish_contiguous_results(&mut state)
+                            self.publish_status(&job, ordinal, PartialTranscriptStatus::Gap);
+                            self.publish_contiguous_results(&job, &mut state)
                         }
                     }
                     None => {}
@@ -490,13 +533,17 @@ impl SegmentedDictation {
         }
     }
 
-    fn publish_status(&self, ordinal: u32, status: PartialTranscriptStatus) {
-        (self.publish_segment)(PartialTranscriptEvent {
-            dictation_id: self.request.intent_id.clone(),
-            ordinal,
-            text: String::new(),
-            status: Some(status),
-            changed_words: None,
+    fn publish_status(&self, job: &ActiveJob, ordinal: u32, status: PartialTranscriptStatus) {
+        self.jobs.publish_if_live(job, || {
+            (self.publish_segment)(PartialTranscriptEvent {
+                session_id: self.request.session_id.clone(),
+                job_sequence: job.job_sequence,
+                dictation_id: self.request.intent_id.clone(),
+                ordinal,
+                text: String::new(),
+                status: Some(status),
+                changed_words: None,
+            })
         });
     }
 
@@ -507,7 +554,7 @@ impl SegmentedDictation {
             .filter(|matcher| matcher.enabled())
     }
 
-    fn publish_contiguous_results(&self, state: &mut SegmentState) {
+    fn publish_contiguous_results(&self, job: &ActiveJob, state: &mut SegmentState) {
         let matcher = self.active_matcher();
         loop {
             let ordinal = state.next_published_ordinal;
@@ -544,12 +591,16 @@ impl SegmentedDictation {
                 (TRANSCRIPTION_GAP.to_string(), None)
             };
             if !text.is_empty() {
-                (self.publish_segment)(PartialTranscriptEvent {
-                    dictation_id: self.request.intent_id.clone(),
-                    ordinal,
-                    text,
-                    changed_words,
-                    status: None,
+                self.jobs.publish_if_live(job, || {
+                    (self.publish_segment)(PartialTranscriptEvent {
+                        session_id: self.request.session_id.clone(),
+                        job_sequence: job.job_sequence,
+                        dictation_id: self.request.intent_id.clone(),
+                        ordinal,
+                        text,
+                        changed_words,
+                        status: None,
+                    })
                 });
             }
         }
@@ -615,6 +666,9 @@ impl SegmentedDictation {
         state.results.clear();
         Self::wake_dispatchers(&mut state);
         if let Some(job) = &state.job {
+            if let Some(engine) = &job.settings.local {
+                engine.stop();
+            }
             let _ = self.jobs.cancel(
                 &job.request.owner,
                 &job.request.session_id,
@@ -654,10 +708,14 @@ impl SegmentedDictation {
                         return (Err(job_canceled()), 0);
                     }
                     let started = Instant::now();
-                    let result = self
-                        .provider
-                        .transcribe_whole(job.settings.clone(), audio.clone(), can_dispatch)
-                        .await;
+                    let result = match &job.settings.local {
+                        Some(engine) => local_run(engine, audio.whole_wav(), can_dispatch).await,
+                        None => {
+                            self.provider
+                                .transcribe_whole(job.settings.clone(), audio.clone(), can_dispatch)
+                                .await
+                        }
+                    };
                     (result, started.elapsed().as_millis())
                 })
                 .await?;
@@ -683,11 +741,14 @@ impl SegmentedDictation {
                     completion.credential_rejected = false;
                     completion.has_speech = true;
                     for ordinal in &state.failures {
-                        self.publish_status(*ordinal, PartialTranscriptStatus::Recovered);
+                        self.publish_status(&job, *ordinal, PartialTranscriptStatus::Recovered);
                     }
                 }
             }
             completion.provider.provider_ms = state.provider_ms;
+        }
+        if let Some(engine) = &job.settings.local {
+            engine.finish().await?;
         }
         if let Some(matcher) = self.active_matcher() {
             matcher.apply_final(&mut completion.provider.transcript, &completion.gap_ranges);
@@ -729,7 +790,9 @@ impl SegmentedDictation {
             }
             let prefix = stitch(state.results.range(..=left).map(|(_, result)| result));
             let overlap = clean_seam_details(&prefix, &second.transcript).1;
-            let missing_or_uncertain_edges = first.provider_id.reports_edge_confidence()
+            let missing_or_uncertain_edges = first
+                .provider_id
+                .is_some_and(|id| id.reports_edge_confidence())
                 && (!first
                     .edges
                     .and_then(|edges| edges.last)
@@ -807,10 +870,14 @@ impl SegmentedDictation {
                     return (Err(job_canceled()), 0);
                 }
                 let started = Instant::now();
-                let result = self
-                    .provider
-                    .transcribe_pair(job.settings.clone(), bytes, can_dispatch)
-                    .await;
+                let result = match &job.settings.local {
+                    Some(engine) => local_run(engine, bytes, can_dispatch).await,
+                    None => {
+                        self.provider
+                            .transcribe_pair(job.settings.clone(), bytes, can_dispatch)
+                            .await
+                    }
+                };
                 (result, started.elapsed().as_millis())
             })
             .await;
@@ -821,6 +888,12 @@ impl SegmentedDictation {
                 .map_or(*elapsed, |result| result.provider_ms);
         }
         if Self::accepts_repair(&state, left) && !self.jobs.is_cancelled(&job).unwrap_or(true) {
+            if let Some((Err(error), _)) = &result {
+                if job.settings.local.is_some() {
+                    state.error = Some(error.clone());
+                    Self::wake_dispatchers(&mut state);
+                }
+            }
             let repair = state.repairs.get_mut(&left).expect("reserved repair");
             repair.result = result
                 .and_then(|(outcome, _)| outcome.ok())
@@ -950,8 +1023,16 @@ impl SegmentedDictation {
                     let job = state.job.clone().ok_or_else(SttJobError::invalid)?;
                     let mut result = TranscriptionResult {
                         transcript: String::new(),
-                        provider_id: job.settings.provider_id,
-                        provider_model: job.settings.provider_id.model(),
+                        provider_id: job
+                            .settings
+                            .local
+                            .is_none()
+                            .then_some(job.settings.provider_id),
+                        provider_model: if job.settings.local.is_some() {
+                            crate::storage::LOCAL_MODEL
+                        } else {
+                            job.settings.provider_id.model()
+                        },
                         provider_ms: state.provider_ms,
                         edges: None,
                     };

@@ -583,6 +583,7 @@ fn retired_settings_rows_load_save_and_reopen_without_resetting_live_values() {
             ..Default::default()
         };
         let mut old = serde_json::to_value(&expected).unwrap();
+        old.as_object_mut().unwrap().remove("transcriptionSource");
         old.as_object_mut().unwrap().remove("turboModeEnabled");
         old.as_object_mut().unwrap().remove("providerEnvVarNames");
         // A 0.3.2 row predates the Background settings, which must read as off.
@@ -659,6 +660,7 @@ fn recopy_on_double_tap_reads_on_for_older_rows_and_commits_alone() {
         ..Default::default()
     })
     .unwrap();
+    old.as_object_mut().unwrap().remove("transcriptionSource");
     old.as_object_mut().unwrap().remove("recopyOnDoubleTap");
     let connection = rusqlite::Connection::open(&path).unwrap();
     connection
@@ -716,6 +718,7 @@ fn retired_settings_filter_keeps_live_validation_and_patch_rejection_strict() {
         serde_json::json!({"recopyOnDoubleTap": null}),
     ] {
         let mut row = serde_json::to_value(PersistedSettings::default()).unwrap();
+        row.as_object_mut().unwrap().remove("transcriptionSource");
         row["turboModeEnabled"] = serde_json::json!(false);
         row["providerEnvVarNames"] = serde_json::json!({});
         row.as_object_mut()
@@ -895,6 +898,7 @@ fn credentials_saved_marker_upgrades_legacy_rows_and_preserves_explicit_false() 
             let storage = initialized(&path);
             let connection = rusqlite::Connection::open(&path).unwrap();
             let mut row = serde_json::to_value(PersistedSettings::default()).unwrap();
+            row.as_object_mut().unwrap().remove("transcriptionSource");
             row.as_object_mut().unwrap().remove("providerKeySaved");
             row["providerCredentialModes"] = serde_json::json!({});
             for provider in ProviderId::ALL {
@@ -930,6 +934,10 @@ fn credentials_saved_marker_upgrades_legacy_rows_and_preserves_explicit_false() 
                 )
                 .unwrap();
             let mut explicit = serde_json::to_value(&saved.current.settings).unwrap();
+            explicit
+                .as_object_mut()
+                .unwrap()
+                .remove("transcriptionSource");
             for provider in ProviderId::ALL {
                 explicit["providerKeySaved"][provider.as_str()] = false.into();
             }
@@ -963,6 +971,7 @@ fn credentials_retire_modes_after_legacy_inference_and_reject_renderer_modes() {
         let storage = initialized(&path);
         let connection = rusqlite::Connection::open(&path).unwrap();
         let mut row = serde_json::to_value(PersistedSettings::default()).unwrap();
+        row.as_object_mut().unwrap().remove("transcriptionSource");
         row["providerCredentialModes"] = modes;
         row["providerKeySaved"]["groq-whisper-turbo"] = true.into();
         row["providerKeyStatuses"]["groq-whisper-turbo"] = "valid".into();
@@ -1335,4 +1344,106 @@ fn stage_count(storage: &EchoStorage) -> u64 {
             row.get(0)
         })
         .unwrap()
+}
+
+#[test]
+fn local_marker_survives_switches_and_damaged_source_never_defaults_to_hosted() {
+    for damage in [
+        "DELETE FROM settings",
+        "UPDATE settings SET value_json=json_remove(value_json,'$.transcriptionSource')",
+        "UPDATE settings SET value_json=json_set(value_json,'$.transcriptionSource',null)",
+        "UPDATE settings SET value_json=json_set(value_json,'$.transcriptionSource','unknown')",
+        r#"UPDATE settings SET value_json='{"transcriptionSource":"local",' || substr(value_json,2)"#,
+        "DELETE FROM schema_meta WHERE key='transcription_source'",
+        "UPDATE schema_meta SET value='0' WHERE key='transcription_source'",
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("settings.sqlite3");
+        let storage = initialized(&path);
+        let patch = |source| SettingsPatch {
+            transcription_source: Some(source),
+            ..Default::default()
+        };
+        let raw = || {
+            storage
+                .lock()
+                .unwrap()
+                .query_row("SELECT value_json FROM settings", [], |r| {
+                    r.get::<_, String>(0)
+                })
+                .unwrap()
+        };
+        storage
+            .update_settings(0, patch(TranscriptionSource::Hosted))
+            .unwrap();
+        assert!(!raw().contains("transcriptionSource"));
+        assert!(storage
+            .update_settings(0, patch(TranscriptionSource::Local))
+            .is_err());
+        assert!(!raw().contains("transcriptionSource"));
+        let update = storage
+            .update_settings(1, patch(TranscriptionSource::Local))
+            .unwrap();
+        assert_eq!(update.changed_fields, [SettingsField::TranscriptionSource]);
+        assert_eq!(initialized(&path).read_settings().unwrap(), update.current);
+        storage
+            .update_settings(2, patch(TranscriptionSource::Hosted))
+            .unwrap();
+        storage
+            .update_settings(3, SettingsPatch::default())
+            .unwrap();
+        assert!(raw().contains("transcriptionSource"));
+        storage.lock().unwrap().execute(damage, []).unwrap();
+        assert!(storage.read_settings().is_err());
+        assert!(storage
+            .update_settings(4, patch(TranscriptionSource::Hosted))
+            .is_err());
+        drop(storage);
+        assert!(EchoStorage::open(&path).unwrap().initialize().is_err());
+    }
+    assert!(serde_json::from_str::<SettingsPatch>(r#"{"transcriptionSource":null}"#).is_err());
+}
+
+#[test]
+fn local_stages_commit_and_expire_with_only_their_transcript() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("history.sqlite3");
+    let storage = initialized(&path);
+    storage
+        .append_transcript(transcript("hosted", "9998-01-01T00:00:00Z"))
+        .unwrap();
+    let mut row = transcript("local", "2000-01-01T00:00:00Z");
+    row.provider_id = "local".into();
+    row.provider_model = Some(LOCAL_MODEL.into());
+    let stages = Some(LocalStages {
+        load_ms: 14.,
+        run_ms: 28.,
+    });
+    assert!(storage.append_with_stages(row.clone(), stages).is_err());
+    row.language = None;
+    row.prompt = None;
+    assert!(storage
+        .append_with_stages(
+            row.clone(),
+            Some(LocalStages {
+                load_ms: 2.,
+                run_ms: -1.
+            })
+        )
+        .is_err());
+    assert!(storage.get_transcript("local").unwrap().is_none());
+    storage.append_with_stages(row, stages).unwrap();
+    let count = |s: &EchoStorage| {
+        s.lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM transcript_stages", [], |r| {
+                r.get::<_, usize>(0)
+            })
+            .unwrap()
+    };
+    assert_eq!(count(&storage), 2);
+    drop(storage);
+    let reopened = initialized(&path);
+    assert_eq!(count(&reopened), 0);
+    assert!(reopened.get_transcript("hosted").unwrap().is_some());
 }

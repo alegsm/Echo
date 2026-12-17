@@ -37,12 +37,16 @@ test('the report reads legacy and extended History without disclosing arbitrary 
     extended.run('CREATE TABLE transcript_stages(transcript_id INTEGER, name TEXT, ms REAL)');
     extended.run(`INSERT INTO transcript_stages VALUES (21,'stopToPasteMs',450.5),
       (1,'privateField',42), (2,'correctionMs',-2), (3,'engineLoadMs','invalid'), (4,'localTranscribeMs',1e999)`);
+    extended.run(`INSERT INTO transcripts VALUES (24,'2026-02-01','local','{}')`);
+    extended.run(`INSERT INTO transcript_stages VALUES (24,'engineLoadMs',12),(24,'localTranscribeMs',23)`);
     extended.close();
     const updated = readFileSync(file);
     const result = report(file);
     expect(result.code).toBe(0);
     expect(result.output.trim().split('\n').sort()).toEqual([
       'groq-whisper-turbo recordingMs n=1 p50=0 p90=0 p95=0 2026-02-01..2026-02-01',
+      'local engineLoadMs n=1 p50=12 p90=12 p95=12 2026-02-01..2026-02-01',
+      'local localTranscribeMs n=1 p50=23 p90=23 p95=23 2026-02-01..2026-02-01',
       'xai-stt providerMs n=20 p50=10 p90=18 p95=19 2026-01-01..2026-02-01',
       'xai-stt stopToPasteMs n=1 p50=450.5 p90=450.5 p95=450.5 2026-03-01..2026-03-01'
     ]);

@@ -79,6 +79,8 @@ struct Status {
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct Envelope {
     sequence: u64,
+    #[serde(rename = "engineAvailable")]
+    engine_available: bool,
     status: Status,
     #[serde(skip_serializing_if = "Option::is_none")]
     catalog: Option<Model>,
@@ -106,6 +108,7 @@ struct Active {
 
 #[derive(Default)]
 struct State {
+    leases: Arc<()>,
     active: Option<Active>,
     shutdown: bool,
     sequence: u64,
@@ -167,6 +170,7 @@ impl State {
         let (state, downloaded_bytes) = self.phase(total);
         Envelope {
             sequence: self.sequence,
+            engine_available: super::local_engine::available(),
             status: Status {
                 state,
                 downloaded_bytes,
@@ -185,23 +189,50 @@ impl State {
 }
 
 pub(crate) struct LocalModels {
+    // Source changes, removal and capture route snapshots take this lock first.
+    pub(crate) selection: Mutex<()>,
     root: PathBuf,
     model: Model,
     state: Mutex<State>,
     #[cfg(test)]
     fixture: tests::Fixture,
+    #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+    helper: Option<PathBuf>,
 }
 
 type Publish = Arc<dyn Fn(Envelope) + Send + Sync>;
 
 impl LocalModels {
+    #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn fixture(
+        root: PathBuf,
+        source: Option<&std::path::Path>,
+        helper: PathBuf,
+    ) -> Arc<Self> {
+        let mut manager = Self::new(root);
+        manager.helper = Some(helper);
+        let paths = Paths::new(&manager.root, manager.model);
+        std::fs::create_dir_all(&paths.directory).unwrap();
+        let installed = paths.directory.join(manager.model.filename);
+        if let Some(source) = source {
+            assert!(std::fs::copy(source, installed).is_ok());
+        } else {
+            manager.model = tests::SMALL;
+            std::fs::write(paths.directory.join(manager.model.filename), b"abc").unwrap();
+        }
+        Arc::new(manager)
+    }
+
     pub fn new(root: PathBuf) -> Self {
         Self {
             root,
+            selection: Mutex::default(),
             model: MODEL,
             state: Mutex::default(),
             #[cfg(test)]
             fixture: Default::default(),
+            #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+            helper: None,
         }
     }
 
@@ -265,6 +296,9 @@ impl LocalModels {
         let files = state.observed.ok_or(Error::Conflict)??;
         let partial = matches!(action, Action::Discard(_));
         if let Action::Discard(generation) | Action::Remove(generation) = action {
+            if !partial && Arc::strong_count(&state.leases) > 1 {
+                return Err(Error::Busy);
+            }
             if generation != state.generation.to_string() {
                 return Err(Error::Conflict);
             }
@@ -339,5 +373,99 @@ impl LocalModels {
             hook(point)?;
         }
         Ok(())
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Reservation {
+    models: Arc<LocalModels>,
+    _pin: Arc<()>,
+}
+
+pub(crate) struct VerifiedModel {
+    _reservation: Reservation,
+    paths: Paths,
+    opened: files::Opened,
+}
+
+impl LocalModels {
+    pub(crate) fn reserve(self: &Arc<Self>) -> Reservation {
+        Reservation {
+            models: self.clone(),
+            _pin: self.lock().leases.clone(),
+        }
+    }
+}
+
+impl Reservation {
+    #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn helper(&self) -> Option<PathBuf> {
+        self.models.helper.clone()
+    }
+
+    // Only a blocking worker opens or verifies the descriptor. A cached digest
+    // belongs to the complete file stamp, never to the filename alone.
+    pub(crate) fn verify(&self, live: impl Fn() -> bool) -> Result<VerifiedModel> {
+        let manager = &self.models;
+        let paths = Paths::new(&manager.root, manager.model);
+        let (stamp, cached) = {
+            let mut state = manager.lock();
+            state.refresh(&paths);
+            if state.active.is_some() || state.shutdown {
+                return Err(Error::Busy);
+            }
+            let stamp = state
+                .observed
+                .ok_or(Error::Conflict)??
+                .installed
+                .ok_or(Error::Conflict)?;
+            (stamp, state.checked == Some((stamp, true)))
+        };
+        let mut opened = paths.installed(stamp)?;
+        if !cached {
+            let result = operation::hash_model(
+                &paths,
+                manager.model,
+                &mut opened,
+                false,
+                || {
+                    if live() && !manager.lock().shutdown {
+                        Ok(())
+                    } else {
+                        Err(Error::Interrupted)
+                    }
+                },
+                || Ok(()),
+            );
+            let mut state = manager.lock();
+            state.refresh(&paths);
+            if state.observed.ok_or(Error::Conflict)??.installed != Some(stamp) {
+                return Err(Error::Conflict);
+            }
+            if matches!(result, Ok(()) | Err(Error::Checksum)) {
+                state.checked = Some((stamp, result.is_ok()));
+                state.sequence += 1;
+            }
+            result?;
+        }
+        let verified = VerifiedModel {
+            _reservation: self.clone(),
+            paths,
+            opened,
+        };
+        verified.check()?;
+        Ok(verified)
+    }
+}
+
+impl VerifiedModel {
+    // MAP_SHARED leaves a same-user write race between checks. Compare both
+    // descriptor and path to the original digest's stamp, including ctime.
+    pub(crate) fn check(&self) -> Result<()> {
+        self.paths.check(&self.opened, false)
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn file(&self) -> &std::fs::File {
+        &self.opened.file
     }
 }

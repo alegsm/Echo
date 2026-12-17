@@ -11,6 +11,7 @@ use super::dictation::{
     ActiveJob, FrozenJobSettings, JobRequest, SttJobError, SttJobErrorCode, SttJobStage,
 };
 use delivery::DeliveryRegistry;
+pub(crate) use delivery::{AttemptProof, DeliveryClaim};
 
 mod delivery;
 
@@ -102,6 +103,17 @@ impl TranscriptionJobs {
         registry.admit(request, settings)
     }
 
+    // Called only while claiming a live, single-use native recovery entry.
+    pub(crate) fn claim_local(&self, request: &JobRequest) -> Result<(), SttJobError> {
+        let mut registry = self.lock()?;
+        let key = JobKey::from_request(request);
+        if registry.active.contains_key(&key) {
+            return Err(SttJobError::invalid());
+        }
+        registry.tombstones.remove(&key);
+        Ok(())
+    }
+
     pub fn cancel(
         &self,
         owner: &str,
@@ -114,6 +126,7 @@ impl TranscriptionJobs {
         let mut registry = self.lock()?;
         registry.reap();
         let key = JobKey::new(owner, intent_id);
+        registry.deliveries.revoke(owner, intent_id, session_id);
         if let Some(job) = registry.active.get_mut(&key) {
             if job.active.request.session_id != session_id {
                 return Err(SttJobError::invalid());
@@ -131,6 +144,14 @@ impl TranscriptionJobs {
             .active
             .get(&JobKey::from_request(&job.request))
             .is_none_or(|entry| entry.canceled || entry.active.job_sequence != job.job_sequence))
+    }
+
+    pub(crate) fn publish_if_live(&self, job: &ActiveJob, publish: impl FnOnce()) {
+        // The caller holds the segment state until publication returns. Never hold
+        // the registry across a callback, which can synchronously cancel this job.
+        if matches!(self.is_cancelled(job), Ok(false)) {
+            publish();
+        }
     }
 
     pub fn complete_success(&self, job: &ActiveJob) -> Result<bool, SttJobError> {
@@ -170,6 +191,49 @@ impl TranscriptionJobs {
         Ok(canceled)
     }
 
+    pub(crate) fn claim_delivery(
+        &self,
+        owner: &str,
+        proof: &AttemptProof,
+        text: &str,
+        policy: (bool, bool),
+    ) -> Option<DeliveryClaim> {
+        let mut registry = self.lock().ok()?;
+        registry.reap();
+        registry.deliveries.claim(owner, proof, text, policy)
+    }
+
+    pub(crate) fn commit_transcript(
+        &self,
+        job: &ActiveJob,
+        record: &crate::storage::TranscriptRecord,
+        has_speech: bool,
+        write: impl FnOnce() -> crate::storage::StorageResult<crate::storage::HistoryMutation>,
+    ) -> Result<crate::storage::StorageResult<crate::storage::HistoryMutation>, SttJobError> {
+        let mut registry = self.lock()?;
+        let key = JobKey::from_request(&job.request);
+        let entry = registry
+            .remove_matching(&key, job)
+            .ok_or_else(job_canceled)?;
+        registry.add_tombstone(key);
+        if entry.canceled {
+            return Err(job_canceled());
+        }
+        let result = write();
+        if has_speech {
+            let revision = result
+                .as_ref()
+                .ok()
+                .and_then(|m| m.transcript.as_ref())
+                .map(|t| t.revision);
+            registry
+                .deliveries
+                .authorize(job, &record.id, &record.text, revision);
+        }
+        Ok(result)
+    }
+
+    #[cfg(test)]
     pub fn authorize_delivery(
         &self,
         job: &ActiveJob,
@@ -181,7 +245,7 @@ impl TranscriptionJobs {
         registry.reap();
         registry
             .deliveries
-            .authorize(job, transcript_id, record_revision);
+            .authorize(job, transcript_id, "", Some(record_revision));
         Ok(())
     }
 

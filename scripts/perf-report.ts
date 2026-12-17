@@ -5,7 +5,7 @@ import { pathToFileURL } from 'node:url';
 import { providerOptions } from '../src/lib/core/settings';
 
 // Only catalog IDs and known timing names can reach stdout, even for malformed rows.
-const providers = new Set<string>(providerOptions.map(({ id }) => id));
+const providers = new Set<string>(['local', ...providerOptions.map(({ id }) => id)]);
 const legacy = ['recordingMs', 'blobReadyMs', 'uploadMs', 'stopToTranscriptMs',
   'historyWriteMs', 'providerMs', 'backendMs'];
 const stages = new Set(['pressToRecordingMs', 'stopToPasteMs', 'correctionMs', 'engineLoadMs', 'localTranscribeMs']);

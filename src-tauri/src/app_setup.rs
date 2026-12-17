@@ -117,6 +117,8 @@ pub fn shutdown_application<R: tauri::Runtime>(app: &AppHandle<R>) {
     if let Some(capture) = app.try_state::<DesktopAudioCapture>() {
         capture.shutdown();
     }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    crate::services::local_engine::shutdown();
 }
 
 fn initialize_runtime(
@@ -124,7 +126,20 @@ fn initialize_runtime(
 ) -> Result<DesktopAudioCapture, Box<dyn std::error::Error>> {
     let directory = commands::storage::setup::directory(app)?;
     let persisted = bootstrap(app, &directory)?;
-    app.manage(std::sync::Arc::new(LocalModels::new(directory)));
+    let models = std::sync::Arc::new(LocalModels::new(directory));
+    app.manage(models.clone());
+    if persisted.settings.transcription_source == crate::storage::TranscriptionSource::Local {
+        let handle = app.handle().clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let _ = models.reserve().verify(|| true);
+            if let Ok(status) = models.request(
+                crate::services::local_models::Action::Read,
+                std::sync::Arc::new(|_| {}),
+            ) {
+                let _ = handle.emit_to("dashboard", "echo-local-model-status", status);
+            }
+        });
+    }
     app.manage(CaptureDictations::with_partial_publisher(
         commands::stt::events::overlay_partial_publisher(app.handle().clone()),
     ));
@@ -201,14 +216,17 @@ fn configure_overlay(app: &tauri::App, audio_capture: &DesktopAudioCapture) {
     let capture = audio_capture.clone();
     let jobs = app.state::<TranscriptionJobs>().inner().clone();
     overlay.on_window_event(move |event| {
-        if matches!(event, WindowEvent::CloseRequested { .. }) {
+        if matches!(
+            event,
+            WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed
+        ) {
             platform::set_fn_hotkey_capture_enabled(false);
             if let Err(error) = app_handle.global_shortcut().unregister_all() {
                 log::warn!("Could not unregister overlay shortcuts: {error}");
             }
-            let _ = capture.cleanup_owner(TrustedCaptureOwner::from_window_label("overlay"));
-            app_handle.state::<CaptureDictations>().cancel_all();
             let _ = jobs.cancel_owner("overlay");
+            app_handle.state::<CaptureDictations>().cancel_all();
+            let _ = capture.cleanup_owner(TrustedCaptureOwner::from_window_label("overlay"));
         }
     });
 }

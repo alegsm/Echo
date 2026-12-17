@@ -285,7 +285,7 @@ fn partial_completion_keeps_provider_error_and_reports_capture_cleanup_warning()
             gap_ranges: Vec::new(),
             provider: TranscriptionResult {
                 transcript: "speech [Transcription gap]".into(),
-                provider_id: ProviderId::GroqWhisperTurbo,
+                provider_id: Some(ProviderId::GroqWhisperTurbo),
                 provider_model: ProviderId::GroqWhisperTurbo.model(),
                 provider_ms: 1,
                 edges: None,

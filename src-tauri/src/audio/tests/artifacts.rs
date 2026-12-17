@@ -465,6 +465,7 @@ fn next_reap_at_reports_only_actionable_deadlines_and_advances_past_reap() {
     let mut store = ArtifactStore::new(&policy);
     let capture_owner = owner("overlay");
     let bundle = |id: &str| BundleIdentity {
+        route: None,
         replacements: Default::default(),
         owner: capture_owner.clone(),
         artifact_id: id.to_owned(),

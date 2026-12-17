@@ -40,6 +40,10 @@ fn capture_cancellation_requires_the_registered_session() {
     registry.entries.lock().unwrap().insert(
         "intent".into(),
         Arc::new(CaptureDictation {
+            sealed: std::sync::atomic::AtomicBool::new(false),
+            route: Arc::default(),
+            recovery: None,
+            capture: None,
             run,
             request: request(),
             reads: tauri::async_runtime::Mutex::new(()),

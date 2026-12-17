@@ -13,7 +13,7 @@ mod resample;
 mod segmenter;
 mod tail_level;
 mod types;
-mod wav;
+pub(crate) mod wav;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender};
@@ -205,6 +205,25 @@ impl DesktopAudioCapture {
 
     pub fn release_artifact(&self, request: ArtifactReleaseRequest) -> Result<(), CaptureError> {
         self.request(|reply| ActorCommand::Release(request, reply))?
+    }
+
+    // Called from the actor's event sink. Never wait for a reply here.
+    pub(crate) fn reject_sealed(
+        &self,
+        owner: TrustedCaptureOwner,
+        artifact_id: String,
+        at_capacity: bool,
+    ) {
+        let _ = self.inner.commands.send(ActorCommand::RejectSealed {
+            owner,
+            artifact_id,
+            at_capacity,
+        });
+    }
+
+    pub(crate) fn was_rejected(&self, request: StopCapture, artifact_id: String) -> bool {
+        self.request(|reply| ActorCommand::WasRejected(request, artifact_id, reply))
+            .unwrap_or(false)
     }
 
     pub fn cleanup_owner(&self, owner: TrustedCaptureOwner) -> Result<(), CaptureError> {

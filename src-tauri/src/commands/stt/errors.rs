@@ -64,6 +64,7 @@ pub(super) fn public_error(code: SttJobErrorCode) -> EchoErrorCode {
         SttJobErrorCode::MissingProviderKey | SttJobErrorCode::ProviderCredentialRejected => {
             EchoErrorCode::MissingProviderKey
         }
+        SttJobErrorCode::LocalFailed => EchoErrorCode::LocalFailed,
         SttJobErrorCode::ProviderTimeout => EchoErrorCode::ProviderTimeout,
         SttJobErrorCode::HistoryWriteFailed => EchoErrorCode::HistoryWriteFailed,
         SttJobErrorCode::InvalidAudio => EchoErrorCode::EmptyAudio,

@@ -53,7 +53,17 @@ impl TranscriptRecord {
             return Err(StorageError::Validation("transcript.durationMs"));
         }
         super::record_validation::validate_rfc3339(&self.created_at)?;
-        validate_provider_id(&self.provider_id)?;
+        if self.provider_id == "local" {
+            if self.provider_model.as_deref() != Some(super::LOCAL_MODEL)
+                || self.language.is_some()
+                || self.prompt.is_some()
+                || self.source != "desktop"
+            {
+                return Err(StorageError::Validation("transcript.providerModel"));
+            }
+        } else {
+            validate_provider_id(&self.provider_id)?;
+        }
         self.provider_model =
             optional_bounded(self.provider_model.take(), 128, "transcript.providerModel")?;
         self.language = super::record_validation::validate_language(self.language.take())?;
@@ -143,6 +153,12 @@ fn apply_provider_settings(
     patch: &SettingsPatch,
     changed: &mut Vec<SettingsField>,
 ) {
+    apply(
+        &mut next.transcription_source,
+        patch.transcription_source,
+        SettingsField::TranscriptionSource,
+        changed,
+    );
     apply(
         &mut next.provider_id,
         patch.provider_id.clone(),

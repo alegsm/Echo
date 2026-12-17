@@ -2,7 +2,8 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Manager};
 
@@ -12,8 +13,8 @@ use crate::audio::{
 };
 use crate::providers::{self, TranscriptionResult};
 use crate::services::dictation::{
-    ActiveJob, DispatchGate, FrozenJobSettings, JobRequest, SegmentProvider, SegmentPublisher,
-    SegmentedDictation, StartJob, SttJobError, SttJobErrorCode, SttJobStage,
+    ActiveJob, DispatchGate, FrozenJobSettings, JobRequest, LocalRecovery, SegmentProvider,
+    SegmentPublisher, SegmentedDictation, StartJob, SttJobError, SttJobErrorCode, SttJobStage,
 };
 use crate::services::transcription_jobs::{too_many_jobs, TranscriptionJobs, MAX_ACTIVE_JOBS};
 use crate::storage::EchoStorage;
@@ -22,7 +23,7 @@ use super::errors::{
     artifact_error, artifact_unavailable, history_error, job_canceled, provider_error,
 };
 use super::pipeline::{self, TranscriptionContext};
-use super::settings::{read_frozen_settings, resolve_credential};
+use super::settings::resolve_credential;
 use super::{TranscribeArtifactRequest, TranscribeArtifactResult};
 
 #[derive(Clone)]
@@ -41,7 +42,17 @@ impl Default for CaptureDictations {
     }
 }
 
+struct Recovery {
+    token: String,
+    expires: Instant,
+    original: Weak<FrozenJobSettings>,
+}
+
 struct CaptureDictation {
+    capture: Option<DesktopAudioCapture>,
+    sealed: AtomicBool,
+    route: Arc<OnceLock<FrozenJobSettings>>,
+    recovery: Option<Recovery>,
     run: Arc<SegmentedDictation>,
     request: JobRequest,
     reads: tauri::async_runtime::Mutex<()>,
@@ -60,12 +71,12 @@ struct TestDeadlines {
 struct TestDeadline {
     at: std::time::Duration,
     canceled: std::sync::mpsc::Receiver<()>,
-    artifact_id: String,
+    entry: Weak<CaptureDictation>,
     on_retired: Arc<dyn Fn(Vec<ActiveJob>) + Send + Sync>,
 }
 
-struct NativeProvider {
-    app: AppHandle,
+struct NativeProvider<R: tauri::Runtime> {
+    app: AppHandle<R>,
     client: reqwest::Client,
     credential: pipeline::DictationCredential,
 }
@@ -107,7 +118,7 @@ where
     })
 }
 
-impl SegmentProvider for NativeProvider {
+impl<R: tauri::Runtime> SegmentProvider for NativeProvider<R> {
     fn transcribe(
         &self,
         settings: FrozenJobSettings,
@@ -205,60 +216,61 @@ impl CaptureDictations {
         }
     }
 
-    fn get(
+    fn native_entry(
         &self,
-        app: &AppHandle,
+        app: &AppHandle<impl tauri::Runtime>,
         request: JobRequest,
-    ) -> Result<Arc<CaptureDictation>, SttJobError> {
+        recovery: Option<Recovery>,
+    ) -> Arc<CaptureDictation> {
         let jobs = app.state::<TranscriptionJobs>().inner().clone();
         let handle = app.clone();
         let registry = jobs.clone();
+        let route = Arc::new(OnceLock::<FrozenJobSettings>::new());
+        let frozen = route.clone();
         let start_job = Arc::new(move |request: &JobRequest| {
-            let settings = read_frozen_settings(&handle)?;
+            let settings = frozen.get().ok_or_else(SttJobError::invalid)?.clone();
             let mut request = request.clone();
             request.created_at = handle
                 .state::<EchoStorage>()
                 .current_timestamp()
                 .map_err(history_error)?;
             let job = registry.admit_initial(request, settings)?;
-            pipeline::emit_started(&handle, &job)?;
+            if let Err(e) = pipeline::emit_started(&handle, &job) {
+                registry.complete_failure(&job)?;
+                return Err(e);
+            }
             Ok(job)
         });
-        self.get_with(
-            request,
-            jobs,
-            Arc::new(NativeProvider {
-                app: app.clone(),
-                client: app.state::<reqwest::Client>().inner().clone(),
-                credential: pipeline::DictationCredential::default(),
-            }),
-            start_job,
-        )
+        let provider = Arc::new(NativeProvider {
+            app: app.clone(),
+            client: app.state::<reqwest::Client>().inner().clone(),
+            credential: pipeline::DictationCredential::default(),
+        });
+        #[cfg(test)]
+        let provider = app
+            .try_state::<Arc<dyn SegmentProvider>>()
+            .map_or(provider as Arc<dyn SegmentProvider>, |fake| {
+                fake.inner().clone()
+            });
+        let mut entry = self.entry(request, jobs, provider, start_job, route, recovery);
+        entry.capture = Some(app.state::<DesktopAudioCapture>().inner().clone());
+        Arc::new(entry)
     }
 
-    fn get_with(
+    fn entry(
         &self,
         request: JobRequest,
         jobs: TranscriptionJobs,
         provider: Arc<dyn SegmentProvider>,
         start_job: StartJob,
-    ) -> Result<Arc<CaptureDictation>, SttJobError> {
-        if request.owner != "overlay" {
-            return Err(SttJobError::invalid());
-        }
-        let mut entries = self.entries.lock().map_err(|_| SttJobError::invalid())?;
-        if let Some(entry) = entries.get(&request.intent_id) {
-            if entry.request.session_id != request.session_id
-                || entry.request.artifact_id != request.artifact_id
-            {
-                return Err(SttJobError::invalid());
-            }
-            return Ok(Arc::clone(entry));
-        }
-        if entries.len() >= MAX_ACTIVE_JOBS {
-            return Err(too_many_jobs());
-        }
-        let entry = Arc::new(CaptureDictation {
+        route: Arc<OnceLock<FrozenJobSettings>>,
+        recovery: Option<Recovery>,
+    ) -> CaptureDictation {
+        CaptureDictation {
+            capture: None,
+            sealed: AtomicBool::new(recovery.is_some()),
+            route,
+            recovery,
             run: SegmentedDictation::new_with_publisher(
                 request.clone(),
                 jobs,
@@ -270,26 +282,85 @@ impl CaptureDictations {
             reads: tauri::async_runtime::Mutex::new(()),
             released: AtomicBool::new(false),
             release_timer: Mutex::new(None),
+        }
+    }
+
+    #[cfg(test)]
+    fn get_with(
+        &self,
+        request: JobRequest,
+        jobs: TranscriptionJobs,
+        provider: Arc<dyn SegmentProvider>,
+        start_job: StartJob,
+    ) -> Result<Arc<CaptureDictation>, SttJobError> {
+        self.register(request, |request| {
+            Arc::new(self.entry(request, jobs, provider, start_job, Arc::default(), None))
+        })
+    }
+
+    // Only the native event sink can register an initial artifact.
+    fn register(
+        &self,
+        request: JobRequest,
+        create: impl FnOnce(JobRequest) -> Arc<CaptureDictation>,
+    ) -> Result<Arc<CaptureDictation>, SttJobError> {
+        if request.owner != "overlay" {
+            return Err(SttJobError::invalid());
+        }
+        let mut entries = self.entries.lock().map_err(|_| SttJobError::invalid())?;
+        entries.retain(|_, e| {
+            e.released.load(Ordering::Acquire) || e.recovery.as_ref().is_none_or(Recovery::live)
         });
-        entries.insert(entry.request.intent_id.clone(), Arc::clone(&entry));
+        if let Some(entry) = entries.get(&request.intent_id) {
+            if entry.request.session_id != request.session_id
+                || entry.request.artifact_id != request.artifact_id
+            {
+                return Err(SttJobError::invalid());
+            }
+            return Ok(entry.clone());
+        }
+        if entries.len() >= MAX_ACTIVE_JOBS {
+            return Err(too_many_jobs());
+        }
+        let entry = create(request);
+        entries.insert(entry.request.intent_id.clone(), entry.clone());
         Ok(entry)
     }
 
-    async fn expire_unreleased(&self, artifact_id: &str) -> Vec<ActiveJob> {
-        let entry = self.entries.lock().ok().and_then(|entries| {
-            entries
-                .values()
-                .find(|entry| entry.request.artifact_id == artifact_id)
-                .cloned()
-        });
-        let Some(entry) = entry else {
+    fn lookup(
+        &self,
+        owner: &TrustedCaptureOwner,
+        request: &TranscribeArtifactRequest,
+        token: Option<&str>,
+    ) -> Result<Arc<CaptureDictation>, SttJobError> {
+        self.entries
+            .lock()
+            .map_err(|_| SttJobError::invalid())?
+            .get(&request.intent_id)
+            .filter(|e| {
+                e.sealed.load(Ordering::Acquire)
+                    && e.request.owner == owner.as_str()
+                    && e.request.session_id == request.session_id
+                    && e.request.artifact_id == request.artifact_id
+                    && match (&e.recovery, token) {
+                        (None, None) => true,
+                        (Some(recovery), Some(token)) => recovery.token == token && recovery.live(),
+                        _ => false,
+                    }
+            })
+            .cloned()
+            .ok_or_else(SttJobError::invalid)
+    }
+
+    async fn expire_unreleased(&self, expected: &Weak<CaptureDictation>) -> Vec<ActiveJob> {
+        let Some(entry) = expected.upgrade() else {
             return Vec::new();
         };
         let _read = entry.reads.lock().await;
         if entry.released.load(Ordering::Acquire) {
             return Vec::new();
         }
-        self.cancel(&entry.request.intent_id);
+        self.retire(&entry);
         entry.run.job().into_iter().collect()
     }
 
@@ -312,13 +383,13 @@ impl CaptureDictations {
             clock.pending.push(TestDeadline {
                 at: clock.now + timeout,
                 canceled: timer,
-                artifact_id: artifact_id.to_owned(),
+                entry: Arc::downgrade(&entry),
                 on_retired,
             });
             return;
         }
         let registry = self.clone();
-        let artifact_id = artifact_id.to_owned();
+        let expected = Arc::downgrade(&entry);
         tauri::async_runtime::spawn(async move {
             let expired = tauri::async_runtime::spawn_blocking(move || {
                 matches!(
@@ -329,7 +400,7 @@ impl CaptureDictations {
             .await
             .unwrap_or(false);
             if expired {
-                on_retired(registry.expire_unreleased(&artifact_id).await);
+                on_retired(registry.expire_unreleased(&expected).await);
             }
         });
     }
@@ -351,7 +422,7 @@ impl CaptureDictations {
                 timer.canceled.try_recv(),
                 Err(std::sync::mpsc::TryRecvError::Empty)
             ) {
-                (timer.on_retired)(self.expire_unreleased(&timer.artifact_id).await);
+                (timer.on_retired)(self.expire_unreleased(&timer.entry).await);
             }
         }
     }
@@ -382,7 +453,7 @@ impl CaptureDictations {
         });
         if terminal_idle && event.error.is_some() {
             if let Some(intent_id) = &event.intent_id {
-                self.cancel(intent_id);
+                self.cancel_session(intent_id, event.session_id.as_deref());
             }
             return;
         }
@@ -418,35 +489,55 @@ impl CaptureDictations {
         Ok(())
     }
 
-    pub(crate) fn cancel(&self, intent_id: &str) {
-        if let Some(entry) = self
-            .entries
-            .lock()
-            .ok()
-            .and_then(|mut entries| entries.remove(intent_id))
-        {
-            entry.release();
-            entry.run.cancel();
+    fn retire(&self, entry: &Arc<CaptureDictation>) {
+        if let Ok(mut entries) = self.entries.lock() {
+            if !entries
+                .get(&entry.request.intent_id)
+                .is_some_and(|current| Arc::ptr_eq(current, entry))
+            {
+                return;
+            }
+            entries.remove(&entry.request.intent_id);
+        }
+        entry.cancel();
+    }
+
+    #[cfg(test)]
+    fn cancel(&self, intent_id: &str) {
+        self.cancel_session(intent_id, None);
+    }
+
+    pub(crate) fn cancel_session(&self, intent_id: &str, session: Option<&str>) {
+        let removed = self.entries.lock().ok().and_then(|mut entries| {
+            let entry = entries.get(intent_id)?;
+            if session.is_some_and(|id| entry.request.session_id != id) {
+                return None;
+            }
+            entries.remove(intent_id)
+        });
+        if let Some(entry) = removed {
+            entry.cancel();
         }
     }
 
     pub(crate) fn cancel_all(&self) {
         if let Ok(mut entries) = self.entries.lock() {
             for (_, entry) in entries.drain() {
-                entry.release();
-                entry.run.cancel();
+                entry.cancel();
             }
         }
     }
 }
 
-pub(crate) fn capture_event(app: &AppHandle, event: &CaptureEvent) {
+pub(crate) fn capture_event(app: &AppHandle<impl tauri::Runtime>, event: &CaptureEvent) {
     let dictations = app.state::<CaptureDictations>();
-    let entry = if event.outcome == "segment_closed" {
+    if event.purpose != Some(crate::audio::CapturePurpose::PushToTalk) {
+        return;
+    }
+    let entry = if matches!(event.outcome, "segment_closed" | "artifact_created") {
         match (&event.artifact_id, &event.session_id, &event.intent_id) {
             (Some(artifact_id), Some(session_id), Some(intent_id)) => dictations
-                .get(
-                    app,
+                .register(
                     JobRequest {
                         owner: "overlay".into(),
                         artifact_id: artifact_id.clone(),
@@ -455,19 +546,37 @@ pub(crate) fn capture_event(app: &AppHandle, event: &CaptureEvent) {
                         artifact_intent_id: intent_id.clone(),
                         created_at: String::new(),
                     },
+                    |request| dictations.native_entry(app, request, None),
                 )
+                .inspect_err(|error| {
+                    if event.outcome == "artifact_created" {
+                        app.state::<DesktopAudioCapture>().reject_sealed(
+                            TrustedCaptureOwner::from_window_label("overlay"),
+                            artifact_id.clone(),
+                            error.code == SttJobErrorCode::TooManyJobs,
+                        );
+                    }
+                })
                 .ok(),
             _ => None,
         }
     } else {
         None
     };
+    if event.outcome == "artifact_created" {
+        if let Some(e) = &entry {
+            e.sealed.store(true, Ordering::Release);
+        }
+    }
     let handle = app.clone();
     dictations.capture_deadline_event(
         event,
         crate::audio::AudioCapturePolicy::default().artifact_ttl,
         Arc::new(move |jobs| emit_retired(&handle, jobs)),
     );
+    if event.outcome != "segment_closed" {
+        return;
+    }
     let Some(entry) = entry else { return };
     let capture = app.state::<DesktopAudioCapture>().inner().clone();
     tauri::async_runtime::spawn(async move {
@@ -475,7 +584,7 @@ pub(crate) fn capture_event(app: &AppHandle, event: &CaptureEvent) {
     });
 }
 
-fn emit_retired(app: &AppHandle, retired: Vec<ActiveJob>) {
+fn emit_retired(app: &AppHandle<impl tauri::Runtime>, retired: Vec<ActiveJob>) {
     for job in retired {
         if let Ok(state) = app
             .state::<crate::services::runtime::EchoRuntime>()
@@ -486,7 +595,54 @@ fn emit_retired(app: &AppHandle, retired: Vec<ActiveJob>) {
     }
 }
 
+impl Recovery {
+    fn live(&self) -> bool {
+        self.expires > Instant::now() && self.original.strong_count() > 0
+    }
+}
 impl CaptureDictation {
+    fn discard(&self) {
+        let Some(capture) = self.capture.clone() else {
+            return;
+        };
+        let request = &self.request;
+        let id = request.artifact_id.clone();
+        let owner = TrustedCaptureOwner::from_window_label(&request.owner);
+        tauri::async_runtime::spawn_blocking(move || {
+            if let Ok(lease) = capture.lease_artifact(owner.clone(), id.clone()) {
+                let _ = capture.release_artifact(ArtifactReleaseRequest {
+                    owner,
+                    artifact_id: id,
+                    lease_id: lease.lease_id,
+                    disposition: ArtifactReleaseDisposition::Discard,
+                });
+            }
+        });
+    }
+
+    fn cancel(&self) {
+        if !self.release() && self.sealed.load(Ordering::Acquire) {
+            self.discard();
+        }
+        if let Some(engine) = self.route.get().and_then(|s| s.local.as_ref()) {
+            engine.stop();
+        }
+        self.run.cancel();
+    }
+
+    fn bind(&self, bundle: &pipeline::LeasedArtifact) {
+        if let Some(original) = &bundle.route {
+            self.route.get_or_init(|| {
+                let mut route = (**original).clone();
+                if self.recovery.is_some() {
+                    route.local = route.local.map(|engine| engine.restart());
+                }
+                route
+            });
+        }
+        self.run.bind_replacements(bundle.replacements.clone());
+    }
+
     fn release_deadline(&self) -> std::sync::mpsc::Receiver<()> {
         let (cancel, timer) = std::sync::mpsc::channel();
         let mut pending = self.release_timer.lock().expect("release timer lock");
@@ -513,7 +669,7 @@ impl CaptureDictation {
         let owner = TrustedCaptureOwner::from_window_label("overlay");
         match pipeline::read_bundle(capture, &owner, &self.request, false).await {
             Ok(bundle) => {
-                self.run.bind_replacements(bundle.replacements.clone());
+                self.bind(&bundle);
                 if let Err(error) = self.run.submit(&bundle.audio) {
                     self.run.fail(error);
                 }
@@ -547,41 +703,126 @@ async fn release_snapshot(
 }
 
 pub(super) async fn execute(
-    app: &AppHandle,
+    app: &AppHandle<impl tauri::Runtime>,
     owner: &TrustedCaptureOwner,
     request: TranscribeArtifactRequest,
 ) -> Result<TranscribeArtifactResult, SttJobError> {
-    let dictations = app.state::<CaptureDictations>();
-    let entry = dictations.get(
-        app,
-        JobRequest {
-            owner: owner.as_str().into(),
-            artifact_id: request.artifact_id,
-            session_id: request.session_id,
-            artifact_intent_id: request.intent_id.clone(),
-            intent_id: request.intent_id,
-            created_at: String::new(),
-        },
-    )?;
+    match app
+        .state::<CaptureDictations>()
+        .lookup(owner, &request, None)
     {
-        let _read = entry.reads.lock().await;
+        Ok(entry) => execute_entry(app, owner, entry).await,
+        Err(error) if owner.as_str() == "overlay" => {
+            let capture = app.state::<DesktopAudioCapture>().inner().clone();
+            let stop = crate::audio::StopCapture {
+                owner: owner.clone(),
+                session_id: request.session_id,
+                intent_id: request.intent_id,
+            };
+            let rejected = tauri::async_runtime::spawn_blocking(move || {
+                capture.was_rejected(stop, request.artifact_id)
+            })
+            .await
+            .unwrap_or(false);
+            Err(if rejected { too_many_jobs() } else { error })
+        }
+        Err(error) => Err(error),
+    }
+}
+
+pub(super) async fn recover(
+    app: &AppHandle<impl tauri::Runtime>,
+    owner: &TrustedCaptureOwner,
+    request: TranscribeArtifactRequest,
+    token: &str,
+    dismiss: bool,
+) -> Result<Option<TranscribeArtifactResult>, SttJobError> {
+    let dictations = app.state::<CaptureDictations>();
+    let entry = dictations.lookup(owner, &request, Some(token))?;
+    if dismiss {
         if entry.release() {
             return Err(SttJobError::invalid());
         }
+        dictations.retire(&entry);
+        entry.discard();
+        Ok(None)
+    } else {
+        execute_entry(app, owner, entry).await.map(Some)
     }
-    let outcome = execute_released(app, owner, &entry).await;
-    dictations
+}
+
+async fn execute_entry(
+    app: &AppHandle<impl tauri::Runtime>,
+    owner: &TrustedCaptureOwner,
+    entry: Arc<CaptureDictation>,
+) -> Result<TranscribeArtifactResult, SttJobError> {
+    let dictations = app.state::<CaptureDictations>();
+    {
+        let _read = entry.reads.lock().await;
+        let entries = dictations
+            .entries
+            .lock()
+            .map_err(|_| SttJobError::invalid())?;
+        if !entries
+            .get(&entry.request.intent_id)
+            .is_some_and(|e| Arc::ptr_eq(e, &entry))
+            || entry.recovery.as_ref().is_some_and(|r| !r.live())
+            || entry.release()
+        {
+            return Err(SttJobError::invalid());
+        }
+        if entry.recovery.is_some() {
+            app.state::<TranscriptionJobs>()
+                .claim_local(&entry.request)?;
+        }
+    }
+    let mut pending = None;
+    let mut outcome = execute_released(app, owner, &entry, &mut pending).await;
+    let mut entries = dictations
         .entries
         .lock()
-        .map_err(|_| SttJobError::invalid())?
-        .remove(&entry.request.intent_id);
+        .map_err(|_| SttJobError::invalid())?;
+    if !entries
+        .get(&entry.request.intent_id)
+        .is_some_and(|e| Arc::ptr_eq(e, &entry))
+    {
+        if pending.is_some() {
+            entry.discard();
+        }
+        return Err(job_canceled());
+    }
+    entries.remove(&entry.request.intent_id);
+    if let Err(error) = &mut outcome {
+        if let Some(recovery) = pending {
+            if error.code == SttJobErrorCode::LocalFailed && recovery.live() {
+                error.recovery = Some(LocalRecovery {
+                    token: recovery.token.clone(),
+                    expires_in_ms: recovery
+                        .expires
+                        .saturating_duration_since(Instant::now())
+                        .as_millis() as u64,
+                });
+                let next = dictations.native_entry(app, entry.request.clone(), Some(recovery));
+                entries.insert(entry.request.intent_id.clone(), next);
+                drop(entries);
+                dictations.arm_release_deadline(
+                    &entry.request.artifact_id,
+                    Duration::from_secs(60),
+                    Arc::new(|_| {}),
+                );
+            } else {
+                entry.discard();
+            }
+        }
+    }
     outcome
 }
 
 async fn execute_released(
-    app: &AppHandle,
+    app: &AppHandle<impl tauri::Runtime>,
     owner: &TrustedCaptureOwner,
     entry: &CaptureDictation,
+    pending: &mut Option<Recovery>,
 ) -> Result<TranscribeArtifactResult, SttJobError> {
     let capture = app.state::<DesktopAudioCapture>().inner().clone();
     let mut bundle = match pipeline::read_bundle(&capture, owner, &entry.request, true).await {
@@ -596,7 +837,7 @@ async fn execute_released(
             };
         }
     };
-    entry.run.bind_replacements(bundle.replacements.clone());
+    entry.bind(&bundle);
     let audio = bundle.audio.clone();
     let result = maintain_lease(
         entry.run.release(&audio),
@@ -625,6 +866,32 @@ async fn execute_released(
                 Ok(result),
             )
             .await
+        }
+        Err(error)
+            if error.code == SttJobErrorCode::LocalFailed
+                && bundle.route.as_ref().is_some_and(|r| r.local.is_some()) =>
+        {
+            let job = entry.run.job().ok_or_else(SttJobError::invalid)?;
+            if let Some(engine) = &job.settings.local {
+                engine.stop();
+            }
+            let original = Arc::downgrade(bundle.route.as_ref().unwrap());
+            if release_snapshot(
+                capture.clone(),
+                owner.clone(),
+                &entry.request,
+                bundle.lease_id,
+            )
+            .await
+            .is_ok()
+            {
+                *pending = Some(Recovery {
+                    original,
+                    token: uuid::Uuid::new_v4().to_string(),
+                    expires: Instant::now() + Duration::from_secs(60),
+                });
+            }
+            pipeline::finish_failure(app, &jobs, &job, error)
         }
         Err(error) => match entry.run.job() {
             Some(job) => {

@@ -4,6 +4,13 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::providers::ProviderId;
 
+pub const LOCAL_MODEL: &str = "parakeet-v3-q4-k-m";
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct LocalStages {
+    pub load_ms: f64,
+    pub run_ms: f64,
+}
+
 pub const SETTINGS_SCHEMA_VERSION: u32 = 1;
 pub const MAX_HISTORY_PAGE: u32 = 200;
 pub const MAX_AUDIO_BYTES: u64 = 25 * 1024 * 1024;
@@ -42,6 +49,20 @@ impl From<std::io::Error> for StorageError {
 
 pub type StorageResult<T> = Result<T, StorageError>;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TranscriptionSource {
+    #[default]
+    Hosted,
+    Local,
+}
+
+pub(super) fn explicit_source<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<Option<TranscriptionSource>, D::Error> {
+    TranscriptionSource::deserialize(d).map(Some)
+}
+
 /// Whether committed deletions have also removed historical WAL frames.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -53,6 +74,8 @@ pub enum CleanupStatus {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PersistedSettings {
+    #[serde(default)]
+    pub transcription_source: TranscriptionSource,
     pub push_to_talk_shortcut: String,
     pub fallback_shortcut: Option<String>,
     pub provider_id: String,
@@ -82,6 +105,7 @@ fn default_recopy_on_double_tap() -> bool {
 impl Default for PersistedSettings {
     fn default() -> Self {
         Self {
+            transcription_source: TranscriptionSource::Hosted,
             push_to_talk_shortcut: if cfg!(any(target_os = "windows", target_os = "linux")) {
                 "Control+Windows"
             } else {
@@ -112,6 +136,12 @@ impl Default for PersistedSettings {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SettingsPatch {
+    #[serde(
+        default,
+        deserialize_with = "explicit_source",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub transcription_source: Option<TranscriptionSource>,
     pub push_to_talk_shortcut: Option<String>,
     #[serde(default, skip_serializing_if = "PatchValue::is_missing")]
     pub fallback_shortcut: PatchValue<String>,
@@ -180,6 +210,7 @@ pub struct SettingsEnvelope {
 pub enum SettingsField {
     PushToTalkShortcut,
     FallbackShortcut,
+    TranscriptionSource,
     ProviderId,
     ProviderKeyStatuses,
     ProviderKeySaved,

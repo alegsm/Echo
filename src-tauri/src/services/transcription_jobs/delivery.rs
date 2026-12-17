@@ -1,4 +1,29 @@
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct AttemptProof {
+    pub intent_id: String,
+    pub session_id: String,
+    pub artifact_id: String,
+    pub transcript_id: String,
+}
+
+pub(crate) struct DeliveryClaim {
+    live: Arc<AtomicBool>,
+    expires: Instant,
+}
+impl DeliveryClaim {
+    pub(crate) fn live(&self) -> bool {
+        self.live.load(Ordering::Acquire) && self.expires > Instant::now()
+    }
+}
+
 use std::time::{Duration, Instant};
 
 use crate::services::dictation::ActiveJob;
@@ -14,7 +39,12 @@ pub(super) struct DeliveryRegistry {
 struct DeliveryProof {
     session_id: String,
     transcript_id: String,
-    record_revision: u64,
+    record_revision: Option<u64>,
+    artifact_id: String,
+    digest: [u8; 32],
+    policy: (bool, bool),
+    live: Arc<AtomicBool>,
+    claimed: bool,
     expires_at: Instant,
 }
 
@@ -24,8 +54,57 @@ struct DeliveryKey {
     intent_id: String,
 }
 
+impl Drop for DeliveryProof {
+    fn drop(&mut self) {
+        self.live.store(false, Ordering::Release);
+    }
+}
+
 impl DeliveryRegistry {
-    pub(super) fn authorize(&mut self, job: &ActiveJob, transcript_id: &str, record_revision: u64) {
+    pub(super) fn revoke(&mut self, owner: &str, intent: &str, session: &str) {
+        let key = DeliveryKey::new(owner, intent);
+        if self
+            .proofs
+            .get(&key)
+            .is_some_and(|p| p.session_id == session)
+        {
+            self.proofs.remove(&key);
+        }
+    }
+
+    pub(super) fn claim(
+        &mut self,
+        owner: &str,
+        id: &AttemptProof,
+        text: &str,
+        policy: (bool, bool),
+    ) -> Option<DeliveryClaim> {
+        let proof = self
+            .proofs
+            .get_mut(&DeliveryKey::new(owner, &id.intent_id))?;
+        if proof.claimed
+            || proof.session_id != id.session_id
+            || proof.artifact_id != id.artifact_id
+            || proof.transcript_id != id.transcript_id
+            || proof.policy != policy
+            || proof.digest != <[u8; 32]>::from(Sha256::digest(text))
+        {
+            return None;
+        }
+        proof.claimed = true;
+        Some(DeliveryClaim {
+            live: proof.live.clone(),
+            expires: proof.expires_at,
+        })
+    }
+
+    pub(super) fn authorize(
+        &mut self,
+        job: &ActiveJob,
+        transcript_id: &str,
+        text: &str,
+        record_revision: Option<u64>,
+    ) {
         if self.proofs.len() >= MAX_DELIVERY_PROOFS {
             if let Some(oldest) = self
                 .proofs
@@ -42,6 +121,14 @@ impl DeliveryRegistry {
                 session_id: job.request.session_id.clone(),
                 transcript_id: transcript_id.to_owned(),
                 record_revision,
+                artifact_id: job.request.artifact_id.clone(),
+                digest: Sha256::digest(text).into(),
+                policy: (
+                    job.settings.paste_after_transcription,
+                    job.settings.restore_clipboard,
+                ),
+                live: Arc::new(AtomicBool::new(true)),
+                claimed: false,
                 expires_at: Instant::now() + DELIVERY_PROOF_TTL,
             },
         );
@@ -57,7 +144,7 @@ impl DeliveryRegistry {
         self.proofs
             .get(&DeliveryKey::new(owner, intent_id))
             .filter(|proof| proof.session_id == session_id && proof.transcript_id == transcript_id)
-            .map(|proof| proof.record_revision)
+            .and_then(|proof| proof.record_revision)
     }
 
     pub(super) fn complete(&mut self, owner: &str, intent_id: &str) {

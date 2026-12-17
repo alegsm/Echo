@@ -9,6 +9,23 @@ async fn request<R: Runtime>(window: WebviewWindow<R>, action: Action) -> Result
     let models = window.state::<Arc<LocalModels>>().inner().clone();
     let app = window.app_handle().clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let _selection = if matches!(action, Action::Remove(_)) {
+            let guard = models
+                .selection
+                .lock()
+                .map_err(|_| "model_request_refused")?;
+            let current = app
+                .try_state::<crate::storage::EchoStorage>()
+                .ok_or("model_request_refused")?
+                .read_settings()
+                .map_err(|_| "model_request_refused")?;
+            if current.settings.transcription_source == crate::storage::TranscriptionSource::Local {
+                return Err("model_request_refused".into());
+            }
+            Some(guard)
+        } else {
+            None
+        };
         models
             .request(
                 action,
@@ -106,6 +123,60 @@ mod tests {
         )
         .map(|body| body.deserialize::<serde_json::Value>().unwrap())
         .map_err(|error| error.to_string())
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn removal_observes_committed_selection_then_the_outstanding_capture_pin() {
+        use crate::storage::{EchoStorage, SettingsPatch, TranscriptionSource};
+        let root = tempfile::tempdir().unwrap();
+        let models = LocalModels::fixture(root.path().into(), None, root.path().join("unused"));
+        let app = mock_builder()
+            .manage(models.clone())
+            .manage(crate::storage::test_support::initialized(
+                &root.path().join("settings.sqlite3"),
+            ))
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let window = tauri::WebviewWindowBuilder::new(&app, "dashboard", Default::default())
+            .build()
+            .unwrap();
+        let select = |revision, source| {
+            app.state::<EchoStorage>()
+                .update_settings(
+                    revision,
+                    SettingsPatch {
+                        transcription_source: Some(source),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        };
+        let status =
+            tauri::async_runtime::block_on(get_local_model_status(window.clone())).unwrap();
+        let generation = serde_json::to_value(status).unwrap()["status"]["generation"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let guard = models.selection.lock().unwrap();
+        let removal =
+            tauri::async_runtime::spawn(remove_local_model(window.clone(), generation.clone()));
+        select(0, TranscriptionSource::Local);
+        drop(guard);
+        assert!(tauri::async_runtime::block_on(removal).unwrap().is_err());
+
+        let pin = models.reserve().verify(|| true).unwrap();
+        select(1, TranscriptionSource::Hosted);
+        let remove = || {
+            tauri::async_runtime::block_on(remove_local_model(window.clone(), generation.clone()))
+        };
+        assert!(remove().is_err());
+        pin.check().unwrap();
+        drop(pin);
+        assert_eq!(
+            serde_json::to_value(remove().unwrap()).unwrap()["status"]["state"],
+            "missing"
+        );
     }
 
     #[test]

@@ -12,6 +12,7 @@ use super::types::{
 use super::{AudioSegment, CapturePurpose};
 
 pub(crate) struct BundleIdentity {
+    pub(crate) route: Option<Arc<crate::services::dictation::FrozenJobSettings>>,
     pub(crate) replacements: Arc<Matcher>,
     pub(crate) owner: TrustedCaptureOwner,
     pub(crate) artifact_id: String,
@@ -36,6 +37,7 @@ enum BundleState {
 }
 
 struct StoredArtifact {
+    route: Option<Arc<crate::services::dictation::FrozenJobSettings>>,
     replacements: Arc<Matcher>,
     stopped_at: Option<Instant>,
     owner: TrustedCaptureOwner,
@@ -61,6 +63,11 @@ impl StoredArtifact {
 }
 
 pub(crate) struct ArtifactStore {
+    // Automatic stop is replayed by the overlay. Keep only the latest
+    // refused seal's identity and metadata, never audio or a model pin.
+    // A newer refusal supersedes the previous one. An older transcription
+    // request then returns invalid_job instead of too_many_jobs.
+    rejected: Option<(TrustedCaptureOwner, AudioArtifactMetadata, Instant)>,
     entries: HashMap<String, StoredArtifact>,
     maximum_count: usize,
     maximum_bundle_bytes: usize,
@@ -73,6 +80,7 @@ pub(crate) struct ArtifactStore {
 impl ArtifactStore {
     pub(crate) fn new(policy: &AudioCapturePolicy) -> Self {
         Self {
+            rejected: None,
             entries: HashMap::new(),
             maximum_count: policy.maximum_artifact_count,
             maximum_bundle_bytes: policy.maximum_artifact_bytes,
@@ -104,6 +112,7 @@ impl ArtifactStore {
         self.entries.insert(
             identity.artifact_id,
             StoredArtifact {
+                route: identity.route,
                 replacements: identity.replacements,
                 owner: identity.owner,
                 metadata,
@@ -158,6 +167,35 @@ impl ArtifactStore {
         Ok(entry.metadata.clone())
     }
 
+    pub(crate) fn reject_sealed(
+        &mut self,
+        owner: TrustedCaptureOwner,
+        id: String,
+        at_capacity: bool,
+    ) {
+        let Some(entry) = self.entries.get(&id) else {
+            return;
+        };
+        if entry.owner != owner || entry.state != BundleState::Sealed {
+            return;
+        }
+        if at_capacity {
+            self.rejected = Some((owner.clone(), entry.metadata.clone(), entry.expires_at));
+        }
+        let _ = self.discard(&owner, &id);
+    }
+
+    pub(crate) fn rejected_session(
+        &self,
+        owner: &TrustedCaptureOwner,
+        session_id: &str,
+        intent_id: &str,
+    ) -> Option<&AudioArtifactMetadata> {
+        let (original, metadata, _) = self.rejected.as_ref()?;
+        (original == owner && metadata.session_id == session_id && metadata.intent_id == intent_id)
+            .then_some(metadata)
+    }
+
     pub(crate) fn find_session(
         &self,
         owner: &TrustedCaptureOwner,
@@ -174,6 +212,7 @@ impl ArtifactStore {
                     && entry.is_available
             })
             .map(|entry| entry.metadata.clone())
+            .or_else(|| self.rejected_session(owner, session_id, intent_id).cloned())
     }
 
     pub(crate) fn lease(
@@ -195,6 +234,7 @@ impl ArtifactStore {
         entry.leases.insert(lease_id.clone(), now + lease_ttl);
         Ok(AudioArtifactLease {
             lease_id,
+            route: entry.route.clone(),
             replacements: entry.replacements.clone(),
         })
     }
@@ -276,9 +316,11 @@ impl ArtifactStore {
 
     pub(crate) fn discard_owner(&mut self, owner: &TrustedCaptureOwner) {
         self.entries.retain(|_, entry| entry.owner != *owner);
+        self.rejected.take_if(|(original, _, _)| original == owner);
     }
 
     pub(crate) fn reap(&mut self, now: Instant) {
+        self.rejected.take_if(|(_, _, expires)| *expires <= now);
         self.entries.retain(|_, entry| {
             entry.leases.retain(|_, expires_at| *expires_at > now);
             if entry.state == BundleState::Recording || !entry.leases.is_empty() {
@@ -292,6 +334,7 @@ impl ArtifactStore {
         self.entries
             .values()
             .filter_map(StoredArtifact::next_reap_at)
+            .chain(self.rejected.as_ref().map(|(_, _, expires)| *expires))
             .min()
     }
 

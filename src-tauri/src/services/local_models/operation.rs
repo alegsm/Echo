@@ -113,34 +113,18 @@ impl Operation {
         self.active(&mut state)?.phase = Phase::Verifying;
         state.sequence += 1;
         self.emit(state);
-        self.paths.check(opened, partial)?;
-        if opened.stamp.bytes != self.model.bytes {
-            return Err(Error::Checksum);
-        }
-        opened.file.rewind()?;
-        let mut digest = Sha256::new();
-        let mut buffer = [0; CHUNK];
-        let mut count = 0;
-        loop {
-            self.check()?;
-            let n = opened.file.read(&mut buffer)?;
-            if n == 0 {
-                break;
-            }
-            count += n as u64;
-            if count > self.model.bytes {
-                return Err(Error::Checksum);
-            }
-            digest.update(&buffer[..n]);
-            #[cfg(test)]
-            self.manager.reach(super::Point::Hash)?;
-        }
-        self.paths.check(opened, partial)?;
-        if count != self.model.bytes || format!("{:x}", digest.finalize()) != self.model.sha256 {
-            return Err(Error::Checksum);
-        }
-        opened.file.rewind()?;
-        Ok(())
+        hash_model(
+            &self.paths,
+            self.model,
+            opened,
+            partial,
+            || self.check(),
+            || {
+                #[cfg(test)]
+                self.manager.reach(super::Point::Hash)?;
+                Ok(())
+            },
+        )
     }
 
     fn verify(&self, stamp: Stamp) -> Result<()> {
@@ -215,4 +199,41 @@ impl Operation {
         }
         result
     }
+}
+
+pub(super) fn hash_model(
+    paths: &Paths,
+    model: Model,
+    opened: &mut Opened,
+    partial: bool,
+    check: impl Fn() -> Result<()>,
+    progress: impl Fn() -> Result<()>,
+) -> Result<()> {
+    paths.check(opened, partial)?;
+    if opened.stamp.bytes != model.bytes {
+        return Err(Error::Checksum);
+    }
+    opened.file.rewind()?;
+    let mut digest = Sha256::new();
+    let mut buffer = [0; CHUNK];
+    let mut count = 0;
+    loop {
+        check()?;
+        let n = opened.file.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        count += n as u64;
+        if count > model.bytes {
+            return Err(Error::Checksum);
+        }
+        digest.update(&buffer[..n]);
+        progress()?;
+    }
+    paths.check(opened, partial)?;
+    if count != model.bytes || format!("{:x}", digest.finalize()) != model.sha256 {
+        return Err(Error::Checksum);
+    }
+    opened.file.rewind()?;
+    Ok(())
 }

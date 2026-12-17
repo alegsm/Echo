@@ -10,7 +10,7 @@ use tempfile::TempDir;
 mod loopback;
 
 const WAIT: Duration = Duration::from_secs(8);
-const SMALL: Model = Model {
+pub(super) const SMALL: Model = Model {
     filename: "small.gguf",
     bytes: 3,
     sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
@@ -393,4 +393,36 @@ fn installed_file_in_use_cannot_be_removed_even_with_the_active_generation() {
         .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_500_000_000))
         .unwrap();
     assert_eq!(client.read().state, Phase::PresentUnverified);
+}
+
+#[test]
+fn descriptor_pin_rejects_replacement_and_same_size_writes() {
+    for replace in [true, false] {
+        let dir = root();
+        fs::create_dir(models(&dir)).unwrap();
+        fs::write(installed(&dir), b"abc").unwrap();
+        let client = Client::new(&dir, Fixture::default());
+        let pin = client.manager.reserve().verify(|| true).unwrap();
+        assert_eq!(client.read().state, Phase::Installed);
+        assert_eq!(
+            client
+                .request(Action::Remove(client.read().generation))
+                .unwrap_err(),
+            Error::Busy
+        );
+        if replace {
+            fs::rename(installed(&dir), dir.path().join("old")).unwrap();
+        }
+        fs::write(installed(&dir), b"xyz").unwrap();
+        assert!(pin.check().is_err());
+        assert!(client.manager.reserve().verify(|| true).is_err());
+        drop(pin);
+        assert_eq!(
+            client
+                .request(Action::Remove(client.read().generation))
+                .unwrap()
+                .state,
+            Phase::Missing
+        );
+    }
 }
