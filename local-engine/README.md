@@ -53,6 +53,25 @@ alone until the helper exits. Recheck all three reads when changing the pin.
 The Mac build also runs [the offset regression](tests/gguf_offset.cpp) with
 a synthetic GGUF and [production OPEN tests](tests/production_open.py)
 with invalid descriptors and corrupt data. For real acceptance, send the
-bundled helper a verified Q4_K_M descriptor, repeated public speech samples
+bundled helper a verified descriptor for each variant in separate runs, repeated public speech samples
 and silence. Require READY, nonempty TEXT for speech, SILENCE, RESET after each FINISH and clean
 exit on EOF. Keep audio, paths and transcript text out of logs.
+
+## Opt-in capture test
+
+On Apple silicon, set `ECHO_TEST_HELPER` to the built helper and `ECHO_TEST_Q4`
+and `ECHO_TEST_Q8` to the corresponding local [pinned files](../src-tauri/src/services/local_models/catalog.rs).
+Set `ECHO_TEST_PCM` to a public speech fixture with two seven-second frames.
+Each frame starts with a little-endian 32-bit byte count followed by 224,000 bytes
+of mono 16 kHz PCM16LE. Run the test from the repository root.
+
+```sh
+CARGO_NET_OFFLINE=true cargo test --manifest-path src-tauri/Cargo.toml --locked installed_q4_q8_public_capture -- --ignored --nocapture
+```
+
+The [capture test](../src-tauri/src/commands/stt/segments_tests/local.rs)
+uses temporary storage and simulated capture and paste. It selects Q4_K_M,
+Q8_0 and Q4_K_M in order. Each selection exercises a cold start, warm reuse,
+short and long recordings, automatic stop and transcript provenance.
+It checks stale Stop rejection, final collection and reopened History.
+This test measures neither recognition quality nor physical delivery.

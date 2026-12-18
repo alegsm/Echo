@@ -64,13 +64,16 @@ on parent death independently of pipe EOF and blocked inference.
 
 ## Host responsibilities
 
-The native host verifies the exact Parakeet v3 Q4_K_M length, identity
+The native host verifies the selected Parakeet v3 file (Q4_K_M or Q8_0), its length, identity
 and SHA-256 from the [catalog](../src-tauri/src/services/local_models/catalog.rs)
 on a read-only file descriptor. Pass that descriptor to the child along
 with private pipes. Keep it leased through child exit. The helper accepts
 only a regular file named by `/dev/fd/N`, where N is canonical decimal
 and at least 3. Never retry OPEN with a filesystem path. The helper checks
 the architecture. The host owns verification of the model and quantization.
+Reuse a worker only for its original model ID after RESET and identity checks.
+Collect the old worker before loading the other quantization. The EIPC v2
+frames remain the same for both files.
 
 The host measures monotonic elapsed milliseconds from OPEN through READY
 and each RUN through its complete reply. It must enforce deadlines,

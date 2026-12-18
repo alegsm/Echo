@@ -1,9 +1,8 @@
 <script lang="ts">
   import { tick } from 'svelte';
-  import { localLabel, parakeet, parakeetQ8, providerOptions, type TranscriptionSource } from '#lib/core/settings.ts';
+  import { localLabel, providerOptions, type TranscriptionSource } from '#lib/core/settings.ts';
   import { getDashboardContext } from '../context';
   import PageHeader from '../layout/PageHeader.svelte';
-  import DashboardCard from '../layout/DashboardCard.svelte';
   import { keySaved } from './provider-controller';
   import { localSummary } from './local-model-controller';
   import { recording } from './provider-selection';
@@ -41,9 +40,9 @@
     {/snippet}
   </PageHeader>
   <LocalModelSession>
-    {#snippet children(view, controller, apple)}
+    {#snippet children(models, apple)}
       <div class="sections" class:compact={!!current}>
-        <ProviderEntry section="local" {current} {open} count={apple.visible() ? 2 : 1} status={local && ctx.settings().localModel === parakeetQ8 ? 'Q8_0 selected' : localSummary(view, apple)} />
+        <ProviderEntry section="local" {current} {open} count={models.length + Number(apple.visible())} status={localSummary(models, apple)} />
         <ProviderEntry section="hosted" {current} {open} count={providerOptions.length} status="{saved} {saved === 1 ? 'key' : 'keys'} saved" />
       </div>
       {#if current}
@@ -56,15 +55,11 @@
           {#if current === 'local'}
             <p class="catalog-note">
               {#if local}New recordings stay on this device.
-              {:else if apple.visible()}Choose a model for offline dictation. Installing a model keeps {destination} selected.
-              {:else if controller.canSelectLocal()}Parakeet is verified. Choose Use Parakeet Q4_K_M to switch from {destination}.
-              {:else}Download and verify Parakeet, then choose it for offline dictation.{/if}
+              {:else}Choose a model for offline dictation. Installing a model keeps {destination} selected.{/if}
             </p>
-            <article class="model-card" class:active={local && ctx.settings().localModel === parakeet}>
-              <DashboardCard padding="14px 15px">
-                <LocalSettings {view} {controller} noHostedKeys={saved === 0} />
-              </DashboardCard>
-            </article>
+            {#each models as controller (controller.modelId)}
+              <LocalSettings {controller} noHostedKeys={saved === 0} />
+            {/each}
             {#if apple.visible()}
               <AppleSpeechCard {apple} noHostedKeys={saved === 0} />
             {/if}

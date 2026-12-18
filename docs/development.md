@@ -24,7 +24,9 @@ The explicit build target is Chrome 111, Edge 111, Firefox 114 and Safari 16.4. 
 Background mode adds two behaviors that reach outside a checkout. Read both before you run `bun run tauri:dev` or a packaged build.
 
 - **Single instance.** Echo allows one running copy per app identifier. After a packaged Echo of this version has started, `bun run tauri:dev` with the same identifier (`app.echostt.desktop`) hands its launch to the packaged Echo through the single-instance plugin and exits, so no development window opens. Quit the packaged Echo first, from the tray's **Quit Echo** or, on macOS, with Cmd+Q while its dashboard is open. With the dashboard hidden, Echo is out of the Dock and Cmd+Tab, so use **Quit Echo**. A running development build does the same to a packaged launch. A development build also writes a real login item for its own executable if you turn on **Start Echo at login**. Turn it off before you quit.
-- **Settings downgrade.** This version stores `runInBackground` and `launchAtLogin` in the settings row, and any settings write adds both. Echo 0.3.2 rejects a row with unknown keys and does not start. Back up `echo.sqlite3` (see [locations](../README.md#locations)) before you run this version against a database you want to keep. To go back to 0.3.2, restore the backup or remove both keys from the row. [Storage](architecture.md#storage) has the details.
+- **Settings downgrade.** Quit Echo and back up [`echo.sqlite3`](../README.md#locations) before using a new build. Restore a backup from the target version before downgrading. Echo 0.3.2 rejects newer keys such as `runInBackground` and `launchAtLogin`. Removing those keys alone cannot undo later Local settings.
+
+Choosing Q8_0 without a saved Apple Speech language writes the marker `[3,source,model]`. With a saved Apple language, Echo uses `[2,source,model,locale]`. Switching back to Hosted or Q4_K_M keeps the explicit model field. Restore a pre-Q8 backup before returning to a build without Q8 support. See [Storage](architecture.md#storage) for the older formats.
 
 ## macOS source build
 
@@ -86,7 +88,9 @@ Inside it, `Contents/MacOS/echo-local-engine` sits beside Echo and
 The bundle contains no model weights. For local installation, use the ad-hoc
 signing commands above with this app path.
 
-Use an isolated test account with a pre-Local database backup. Follow [Local setup](../README.md#on-this-device) without a key. Restart offline and check short speech, speech over a minute and automatic stop. Check Replacements in the preview and final text, one paste, and Local provenance after reopening History. Try switching during capture, inference and delivery. Each attempt must leave the destination unchanged. Check that Stop frees memory and preserves Local and any pending retries. Confirm switching to Hosted, then switch back and check that the old retry has gone. Check failure, local retry, dismissal, expiry and cancellation before paste. Restore the backup before testing a downgrade.
+Use an isolated test account. Quit Echo and back up [the database](../README.md#locations) before first choosing Q8_0. Restore that backup before downgrading to a build without Q8_0, even after selecting Hosted or Q4_K_M. Keep a pre-Local backup for older builds.
+
+Follow [Local setup](../README.md#on-this-device) without a key. Check independent progress, cancellation, resume and verification for Q4_K_M and Q8_0. Confirm that installing either file leaves the destination unchanged. Select Q4_K_M, then Q8_0, then Q4_K_M. For each selection, restart offline and check short speech, speech over a minute and automatic stop. Check Replacements in the preview and final text, one paste, and Local provenance after reopening History. Try switching during capture, inference and delivery. Each attempt must leave the destination unchanged. Check that Stop frees memory and preserves Local and any pending retries. Confirm switching to Hosted, then switch back and check that the old retry has gone. Check failure, local retry, dismissal, expiry and cancellation before paste. Check the [opt-in capture test](../local-engine/README.md#opt-in-capture-test) separately from physical acceptance.
 
 ### Optional Apple Speech test bundle
 

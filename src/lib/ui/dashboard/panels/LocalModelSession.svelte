@@ -6,14 +6,18 @@
   import { createAppleController, languageName, type AppleController, type AppleView } from './apple-speech-controller';
   import { createLocalModelClient } from '#lib/runtime/desktop/local-model-client.ts';
   import { getDashboardContext } from '../context';
-  import { createLocalModelController, type LocalModelView, type LocalModelController } from './local-model-controller';
-  import { localName, providerOptions } from '#lib/core/settings.ts';
+  import { createLocalModelSession, type EngineView, type LocalModelView, type LocalModelController } from './local-model-controller';
+  import { localName, parakeet, parakeetQ8, providerOptions } from '#lib/core/settings.ts';
   import type { DestinationConsent } from '#lib/core/types.ts';
   import { names, operationFor, recording, type ProviderOperation } from './provider-selection';
 
-  let { children }: { children: Snippet<[LocalModelView, LocalModelController, AppleController]> } = $props();
+  let { children }: { children: Snippet<[LocalModelController[], AppleController]> } = $props();
   const ctx = getDashboardContext();
-  const view = $state<LocalModelView>({ pending: false, savingSource: false });
+  const views = $state<LocalModelView[]>([
+    { modelId: parakeet, pending: false, savingSource: false },
+    { modelId: parakeetQ8, pending: false, savingSource: false }
+  ]);
+  const engine = $state<EngineView>({});
   const initial = $state<ProviderOperation>({ busy: false, checking: null });
   const operation = operationFor(ctx, initial);
   let dialog: HTMLDialogElement;
@@ -28,13 +32,16 @@
   function close(approved = false) {
     if (!resolve) return;
     const settle = resolve;
+    const fromApple = !!trigger?.closest('#apple-speech');
+    const ownedFocus = dialog.contains(document.activeElement) || document.activeElement === document.body;
     resolve = undefined;
     pending = undefined;
     installation = undefined;
     dialog.close();
     settle(approved);
+    if (!ownedFocus) return;
     if (trigger?.isConnected) trigger.focus();
-    else void tick().then(() => {
+    else if (fromApple) void tick().then(() => {
       if (document.activeElement === document.body) apple.focusLanguage();
     });
   }
@@ -72,10 +79,10 @@
     };
   });
 
-  const controller = createLocalModelController(
-    createLocalModelClient({ invoke, listen }), ctx, view, operation, tick
+  const session = createLocalModelSession(
+    createLocalModelClient({ invoke, listen }), ctx, views, engine, operation, tick
   );
-  onMount(controller.mount);
+  onMount(session.mount);
   const speech = $state<AppleView>({});
   const apple = createAppleController(createAppleSpeechClient({ invoke, listen }), ctx, speech, operation, ask, tick);
   onMount(apple.mount);
@@ -85,7 +92,7 @@
   });
 </script>
 
-{@render children(view, controller, apple)}
+{@render children(session.models, apple)}
 
 <dialog bind:this={dialog} aria-labelledby="switch-title" aria-describedby="switch-detail" onkeydown={key}
   oncancel={event => { event.preventDefault(); close(); }}>

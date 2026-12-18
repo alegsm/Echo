@@ -30,7 +30,7 @@ Runtime requirements: macOS 13.3 or later, which ships WebKit 16.4, Windows WebV
 1. Open Echo's dashboard. It opens on History. When Hosted has no saved key, setup offers Permissions, then Transcription. You can keep browsing and reopen setup from Settings.
 2. Grant the permissions listed in setup or Settings > Permissions. macOS needs Microphone for capture, Input Monitoring for Fn and Accessibility for automatic paste. Windows lists Microphone; use Windows Settings if access is denied or unknown. Re-check after changing OS settings. On macOS, the separate Globe tap action control can change the system Fn action and restore its previous value.
 3. You can finish setup without a key. In setup, choose [an offline model](#on-this-device) or expand **Set up Hosted with a provider key** and select a provider. To choose later, open **Providers** between Phrasebook and Settings. **Next recording** shows the current destination.
-   - In **Local models**, choose **Use Parakeet** after verification or **Use Apple Speech** after choosing an installed language on a compatible Mac.
+   - In **Local models**, choose **Use Parakeet Q4_K_M** or **Use Parakeet Q8_0** after verification. For **Use Apple Speech**, choose an installed language on a compatible Mac.
    - In **Hosted models**, select **Add key** on a model and [set up its key](#transcription-providers). Choose **Use model** to switch. An active model with no saved key needs a key before you can record.
 4. Focus a text field in the app where you want the transcript. Hold the shortcut, speak and release, or tap once, speak and tap again. Echo finishes transcription and inserts the result when automatic paste is enabled. If the paste landed in the wrong place, double-tap the shortcut within 10 seconds to copy the transcript again; the overlay shows "Copied latest message". The double tap opens the microphone for a moment and sends no audio. Stop in the overlay also finishes a recording. Cancellation discards that dictation's pending result.
 5. Review the final result in History. Copy is available if insertion fails or automatic paste is disabled. If a Hosted transcription piece has a transient failure, Echo retries it once. It keeps other speech and marks any unrecovered piece with “[Transcription gap]”. The overlay reports retries and gaps during recording. If every piece fails, History keeps the gap markers for review without automatic paste or copy. Existing transcripts cannot be edited in Echo.
@@ -93,7 +93,7 @@ If you already have a key in the OS store, select **Find saved key** under **Add
 
 ### On this device
 
-Both Local models run offline without a provider key in [optional Apple silicon Mac builds](docs/development.md#optional-local-engine-test-bundle). Open Setup > Transcription or Providers > Local models. Local ignores Hosted language, custom prompts and Phrasebook Terms. Replacements still work.
+Local models run offline without a provider key in [optional Apple silicon Mac builds](docs/development.md#optional-local-engine-test-bundle). Open Setup > Transcription or Providers > Local models. Local ignores Hosted language, custom prompts and Phrasebook Terms. Replacements still work.
 
 #### Apple Speech
 
@@ -107,15 +107,19 @@ macOS manages language files and memory. Echo cannot remove those files or unloa
 
 #### Parakeet
 
-Download and verify NVIDIA Parakeet TDT 0.6B v3 Q4_K_M. Downloading the file leaves the current source selected.
+NVIDIA Parakeet TDT 0.6B v3 comes in two versions. Choose **Download** on Q4_K_M (485.4 MB), Q8_0 (739.5 MB) or both. Each file downloads and verifies independently. Your current source stays selected.
 
-After verification, select **Use Parakeet** in Providers or **Local · Parakeet** in setup. Parakeet detects the language. After a restart Echo verifies the model offline before use. A missing file or engine leaves Local selected. Changes apply to new recordings. History identifies the source of each transcript.
+After verification, choose **Use Parakeet Q4_K_M** or **Use Parakeet Q8_0** in Providers. In Setup, choose the matching **Local** button under **Transcription source**. Both versions detect the language automatically. Echo does not correct the detected language or use the Hosted language setting. History and the retry overlay identify the version.
 
-The first Parakeet recording starts its engine. **Providers > Local models** shows the engine state and memory use in MiB when available. Echo frees that memory after ten idle minutes. Choose **Stop engine** to free it sooner. Parakeet stays installed and selected. Recording again starts the engine.
+Echo checks the selected file offline after a restart. A missing or corrupt file or an unavailable engine leaves your choice in place. Echo never tries the other version or uploads the recording automatically.
+
+The first recording loads the selected version. Only one version runs at a time. **Providers > Local models** shows memory use in MiB on the loaded model when available. Echo frees that memory after ten idle minutes. Choose **Stop engine** to free it sooner. Stopping keeps the file, selection and pending retries. Recording again loads the model.
 
 Open **Model details** and expand **Supported languages** for all 25 languages. **Source and license** shows the pinned file, SHA-256, [conversion notice](src-tauri/src/services/local_models/NOTICE) and [CC BY 4.0 license](src-tauri/src/services/local_models/CC-BY-4.0.txt) offline.
 
-Choose **Download** for the 485.4 MB file. You can leave Providers while it downloads. Echo verifies the file before installing it. After an interruption, use **Resume** or **Retry**. **Cancel download** stops the download and clears the partial file. **Discard** clears an idle partial file. After restarting Echo, choose **Verify** to check a complete file locally. To delete an installed or invalid model, finish dictation, switch away from Parakeet, then choose **Remove** and confirm. Cancel or Escape keeps the file.
+You can leave Providers while either file downloads. After an interruption, use **Resume** or **Retry**. **Cancel download** stops the download and clears the partial file. **Discard** clears an idle partial file. After restarting Echo, choose **Verify** to check a complete file locally. To remove an installed or invalid file, finish dictation and switch away from that version if selected. Choose **Remove** on its card and confirm the version. Cancel or Escape keeps the file. To repair a corrupt file, download it again and select it after verification.
+
+Before first choosing Q8_0, quit Echo and back up [the database](#locations). Restore that backup before downgrading to a build without Q8_0, even after switching to Hosted or Q4_K_M.
 
 #### Switching and recovery
 
@@ -144,7 +148,7 @@ If Local fails, expand the overlay and choose **Retry locally** or **Dismiss** b
 | Logs | `~/Library/Logs/app.echostt.desktop/` | `%LOCALAPPDATA%\app.echostt.desktop\logs\` | `~/.local/share/app.echostt.desktop/logs/` |
 | Start Echo at login | `~/Library/LaunchAgents/Echo.plist` | `Echo` value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` | `~/.config/autostart/Echo.desktop` |
 
-Parakeet files live in the `models` folder beside `echo.sqlite3`. The installed file is `parakeet-tdt-0.6b-v3-Q4_K_M.gguf`. The partial download has the same name with `.part` appended.
+Parakeet files live in the `models` folder beside `echo.sqlite3`. Installed files are `parakeet-tdt-0.6b-v3-Q4_K_M.gguf` and `parakeet-tdt-0.6b-v3-Q8_0.gguf`. Each partial download has the corresponding name with `.part` appended.
 
 The log directory contains `Echo.log`, `Echo.1.log` and `Echo.2.log`. Each is bounded to 1 MiB by [the native log writer](src-tauri/src/bounded_log.rs).
 
@@ -156,7 +160,7 @@ For ordinary history cleanup, use History's Delete, Clear or retention controls.
 
 To remove diagnostic files, turn off Debug log, quit Echo, then delete `Echo.log`, `Echo.1.log` and `Echo.2.log` from the log directory above. This does not clear History, settings or credentials.
 
-For a full local reset, remove any Parakeet model or partial download in Providers > Local models. macOS controls Apple Speech files separately. If Parakeet is active and you have no saved keys, choose **Switch to Hosted** there before removing Parakeet. If model storage was unavailable, check the two model paths above after quitting Echo. Remove only the model files you recognize.
+For a full local reset, remove any Parakeet model or partial download in Providers > Local models. macOS controls Apple Speech files separately. If Parakeet is active and you have no saved keys, choose **Switch to Hosted** there before removing Parakeet. If model storage was unavailable, check the models folder after quitting Echo. Remove only the model files you recognize.
 
 Turn off **Start Echo at login** in Settings > Background, restore any Fn preference changed through Echo on macOS and remove saved provider keys through Providers > Hosted models > Manage key > Remove key. Confirm each removal. Quit Echo, then delete `echo.sqlite3` and any adjacent `echo.sqlite3-wal` and `echo.sqlite3-shm` files from the data directory above. Remove the three log files separately. Deleting the Echo app on macOS does not remove the login record, so turn the switch off before you delete or uninstall Echo on either OS. This resets local History, settings and replacement rules; removing the database alone does not remove OS credentials. Keys left in Keychain or Credential Manager can be reused through **Find saved key** after the reset, so remove them in Hosted models first if you don't want that.
 

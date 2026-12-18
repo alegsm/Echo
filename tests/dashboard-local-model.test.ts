@@ -17,6 +17,15 @@ const catalog: ModelCatalog = {
   license: 'Attribution 4.0 International'
 };
 
+const catalogQ8: ModelCatalog = {
+  ...catalog, modelId: q8, bytes: 739508576, filename: 'parakeet-tdt-0.6b-v3-Q8_0.gguf',
+  sha256: '5859f77944efcd8eafa23a6350731960b2b55b2203df51f319665c807d802cc7'
+};
+
+function snapshotQ8(sequence: number, state: ModelStatus['state'], extra: Partial<ModelStatus> = {}): ModelEnvelope {
+  return { ...snapshot(sequence, state, { totalBytes: catalogQ8.bytes, generation: 'q8-' + sequence, ...extra }), modelId: q8 };
+}
+
 function snapshot(sequence: number, state: ModelStatus['state'], extra: Partial<ModelStatus> = {}): ModelEnvelope {
   return { modelId: q4, sequence, engineAvailable: true, status: { state, totalBytes: catalog.bytes, downloadedBytes: 0, error: null,
     operationId: null, generation: String(sequence), ...extra } };
@@ -24,6 +33,8 @@ function snapshot(sequence: number, state: ModelStatus['state'], extra: Partial<
 
 const getStatus = 'get_local_model_status';
 const event = 'echo-local-model-status';
+const initialReads: [string, unknown][] = [['plugin:event|listen', event], [getStatus, { modelId: q4 }], [getStatus, { modelId: q8 }]];
+const engineEvent = 'echo-local-engine-status';
 const appleEvent = 'echo-apple-speech-status';
 const appleRead = 'get_apple_speech_status';
 const install = 'install_apple_speech';
@@ -43,7 +54,7 @@ async function mount(initial = snapshot(1, 'missing'), transcriptionSource: 'hos
   let callbackId = 0, modelListener = 0, stateListener = 0, stateSequence = 1;
   const calls: [string, unknown][] = [];
   const patches: unknown[] = [];
-  let current = initial;
+  const subscriptions: [string, string][] = [];
   let engineListener = 0, speechListener = 0;
   const permissionCalls: [string, unknown][] = [];
   const granted = { status: 'granted', granted: true };
@@ -55,7 +66,11 @@ async function mount(initial = snapshot(1, 'missing'), transcriptionSource: 'hos
     inventory(1, { availability: 'unsupported', generation: null, locales: {} });
   const stops: unknown[] = [];
   let engineRead: Promise<unknown> | undefined;
-  let handle: (command: string) => Promise<ModelEnvelope> = async () => current;
+  type Handler = (command: string) => Promise<ModelEnvelope>;
+  const handlers: Record<ModelCatalog['modelId'], Handler> = {
+    [q4]: async () => initial,
+    [q8]: async () => snapshotQ8(1, 'missing')
+  };
   const credentials: string[] = [];
   let rejectChange: boolean | 'apple_speech_unavailable' | 'engine_shutdown_failed' = false;
   const keyTargets: string[] = [];
@@ -73,6 +88,7 @@ async function mount(initial = snapshot(1, 'missing'), transcriptionSource: 'hos
     unregisterCallback(id: number) { callbacks.delete(id); },
     async invoke(command: string, args: any) {
       if (command.startsWith('plugin:event|')) {
+        if ([event, engineEvent, appleEvent].includes(args.event)) subscriptions.push([command, args.event]);
         if (args.event === appleEvent) {
           speechCalls.push([command, args.event]);
           if (command.endsWith('|listen')) {
@@ -98,8 +114,9 @@ async function mount(initial = snapshot(1, 'missing'), transcriptionSource: 'hos
       }
       if (command.includes('local_model')) {
         calls.push([command, args]);
-        const response = await handle(command);
-        return command === getStatus ? { catalog, ...response } : response;
+        const modelId: ModelCatalog['modelId'] = args.modelId;
+        const response = await handlers[modelId](command);
+        return command === getStatus ? { catalog: modelId === q4 ? catalog : catalogQ8, ...response } : response;
       }
       if (command.includes('provider') || command.includes('key')) credentials.push(command);
       switch (command) {
@@ -163,13 +180,19 @@ async function mount(initial = snapshot(1, 'missing'), transcriptionSource: 'hos
   }
   h.mount({ initialState: { providerPresenceKnown: true } });
   await settle();
-  const button = (action: string) => h.target.querySelector<HTMLButtonElement>(`.local-model [data-action="${action}"]`)!;
+  const cardSelector = (id: string) => `.local-model[data-model-id="${id}"]`;
+  const control = (action: string, id: string = q4) => {
+    if (action === 'hosted') return '[data-action="hosted"]';
+    if (action === 'local' && h.target.querySelector('.sources')) return `.sources [data-model-id="${id}"]`;
+    return `${cardSelector(id)} [data-action="${action}"]`;
+  };
+  const button = (action: string, id?: string) => h.target.querySelector<HTMLButtonElement>(control(action, id))!;
   async function click(selector: string) {
     const node = h.target.querySelector<HTMLButtonElement>(selector)!;
     node.focus(); node.click();
     await settle();
   }
-  return { h, calls, patches, credentials, reject: (reject: boolean | 'apple_speech_unavailable' | 'engine_shutdown_failed') => { rejectChange = reject; }, button, click, settle,
+  return { h, calls, subscriptions, patches, credentials, reject: (reject: boolean | 'apple_speech_unavailable' | 'engine_shutdown_failed') => { rejectChange = reject; }, button, click, settle,
     permissionCalls, speechCalls, writes, speech(next: typeof speech) { speech = next; },
     emit: async (payload: unknown) => { callbacks.get(speechListener)!({ payload }); await settle(); },
     draft: async (locale: string) => {
@@ -201,12 +224,12 @@ async function mount(initial = snapshot(1, 'missing'), transcriptionSource: 'hos
     providers: () => click('nav [aria-label="Providers"]'),
     local: async () => { await click('nav [aria-label="Providers"]'); await click('[data-section="local"]'); },
     settings: () => click('nav [aria-label="Settings"]'),
-    choose: (action: string) => click(`.local-model [data-action="${action}"]`),
+    choose: (action: string, id?: string) => click(control(action, id)),
     receive: async (value: ModelEnvelope) => { callbacks.get(modelListener)!({ payload: value }); await settle(); },
-    respond: (value: ModelEnvelope) => { current = value; handle = async () => current; },
-    intercept: (next: typeof handle) => { handle = next; },
+    respond: (value: ModelEnvelope, id: ModelCatalog['modelId'] = q4) => { handlers[id] = async () => value; },
+    intercept: (next: Handler, id: ModelCatalog['modelId'] = q4) => { handlers[id] = next; },
     focus: () => h.window.document.activeElement?.textContent?.trim(),
-    text: () => h.target.querySelector('.local-model')!.textContent!
+    text: (id: string = q4) => h.target.querySelector(cardSelector(id))!.textContent!
   };
 }
 
@@ -250,7 +273,7 @@ test('keyless Settings loads only metadata and keeps Hosted and Setup available'
     }
     for (const item of [...catalog.languages, catalog.notice, catalog.license, catalog.source, catalog.revision,
       catalog.filename, catalog.sha256, '485.4 MB', 'Not installed', 'ignores prompt hints']) expect(m.text()).toContain(item);
-    expect(m.calls).toEqual([['plugin:event|listen', event], [getStatus, { modelId: q4 }]]);
+    expect(m.calls).toEqual(initialReads);
     expect(m.patches).toEqual([]);
     await m.settings();
     await m.click('.setup-entry');
@@ -327,10 +350,10 @@ test('a late read or command cannot undo progress and remount resumes observatio
     await m.receive(snapshot(4, 'downloading', { operationId: 'job', downloadedBytes: 24 }));
     await m.click('[data-section="local"]');
     expect(m.h.target.querySelector('progress')?.getAttribute('value')).toBe('24');
-    expect(m.calls).toHaveLength(2);
+    expect(m.calls).toEqual(initialReads);
     await m.click('nav [aria-label="History"]');
     await m.local();
-    expect(m.calls.map(([name]) => name)).toEqual(['plugin:event|listen', getStatus, 'plugin:event|unlisten', 'plugin:event|listen', getStatus]);
+    expect(m.calls.map(([name]) => name)).toEqual(['plugin:event|listen', getStatus, getStatus, 'plugin:event|unlisten', 'plugin:event|listen', getStatus, getStatus]);
     await m.receive(snapshot(2, 'missing'));
     await m.choose('cancel');
     expect(m.calls.at(-1)).toEqual(['cancel_local_model_download', { modelId: q4, operationId: 'job' }]);
@@ -381,7 +404,7 @@ test('Remove traps focus, cancels on Escape and invalidates a stale confirmation
   const m = await mount(snapshot(1, 'installed'));
   try {
     await m.local();
-    const dialog = m.h.target.querySelector('dialog[aria-labelledby="remove-model-title"]')!;
+    const dialog = m.h.target.querySelector('dialog[aria-labelledby="remove-model-title-parakeet-v3-q4-k-m"]')!;
     const key = async (key: string, shiftKey = false) => {
       dialog.dispatchEvent(new m.h.window.KeyboardEvent('keydown', { key, shiftKey, bubbles: true, cancelable: true }));
       await m.settle();
@@ -400,12 +423,12 @@ test('Remove traps focus, cancels on Escape and invalidates a stale confirmation
     await m.choose('remove');
     await m.receive(snapshot(2, 'installed'));
     expect(dialog.hasAttribute('open')).toBeFalse();
-    expect(m.calls).toHaveLength(2);
+    expect(m.calls).toEqual(initialReads);
     await m.choose('remove');
     await m.state('recording');
     expect(dialog.hasAttribute('open')).toBeFalse();
     await m.state('idle');
-    expect(m.calls).toHaveLength(2);
+    expect(m.calls).toEqual(initialReads);
     await m.choose('remove');
     m.intercept(async (command) => {
       if (command === 'remove_local_model') throw new Error('private lease detail');
@@ -431,7 +454,7 @@ test('unavailable storage leaves the Hosted language and prompt editable and ret
     expect(m.button('download')).toBeNull();
     m.respond(snapshot(2, 'missing'));
     await m.choose('read');
-    expect(m.calls.slice(1)).toEqual([[getStatus, { modelId: q4 }], [getStatus, { modelId: q4 }]]);
+    expect(m.calls).toEqual([...initialReads, [getStatus, { modelId: q4 }]]);
     expect(m.button('download').textContent).toBe('Download');
     await m.settings();
     const language = m.h.target.querySelector('select')!;
@@ -586,7 +609,7 @@ test('Providers browsing is passive and selection commits only a verified, suppo
     expect(m.button('local')).toBeNull();
     await m.receive({ ...snapshot(2, 'installed'), engineAvailable: false });
     expect(m.button('local')).toBeNull();
-    expect(m.calls).toEqual([['plugin:event|listen', event], [getStatus, { modelId: q4 }]]);
+    expect(m.calls).toEqual(initialReads);
     expect(m.credentials).toEqual([]);
     await m.receive(snapshot(3, 'installed'));
     await m.state('recording');
@@ -813,10 +836,10 @@ test('Apple browsing, drafting and confirmed preparation are passive until exact
       ? inventory(2, { outcome: 'installed', locales: { ...languages, 'en-GB': 'installed' } }) : inventory(1));
     await m.providers();
     expect(m.speechCalls).toEqual([['plugin:event|listen', appleEvent], [appleRead, {}]]);
-    expect(m.h.target.querySelector('[data-section="local"]')?.textContent).toContain('2 models');
+    expect(m.h.target.querySelector('[data-section="local"]')?.textContent).toContain('3 models');
     expect(m.h.target.querySelector('[data-section="local"]')?.textContent).toContain('2 installed');
     await m.click('[data-section="local"]');
-    expect(m.h.target.querySelectorAll('article')).toHaveLength(2);
+    expect(m.h.target.querySelectorAll('article')).toHaveLength(3);
     expect(m.card()).toContain('English (United Kingdom)');
     expect(m.card()).toContain('en-GB');
     expect(m.h.target.querySelector(activate)).toBeNull();
@@ -850,7 +873,7 @@ test('Apple browsing, drafting and confirmed preparation are passive until exact
     expect(m.read()).toMatchObject({ language: 'pt-BR', customPrompt: 'Preserve' });
     expect(m.h.target.querySelector('.destination')?.textContent).toContain('Apple Speech · en-GB');
     expect(m.h.target.querySelector('#apple-speech')!.contains(m.h.window.document.activeElement)).toBeTrue();
-    expect(m.calls).toEqual([['plugin:event|listen', event], [getStatus, { modelId: q4 }]]);
+    expect(m.calls).toEqual(initialReads);
     expect(m.credentials).toEqual([]);
   } finally { await m.h.cleanup(); }
 });
@@ -1086,7 +1109,7 @@ test('Apple rechecks a lost installation reply and keeps Hosted switch errors wi
     expect(m.h.target.querySelector('#apple-speech [role="alert"]')?.textContent).toContain('couldn’t confirm');
     expect(m.focus()).toBe('Switch to Hosted');
     expect(m.h.target.textContent).not.toContain('private native detail');
-    expect(m.calls).toEqual([['plugin:event|listen', event], [getStatus, { modelId: q4 }]]);
+    expect(m.calls).toEqual(initialReads);
     expect(m.credentials).toEqual([]);
     expect(m.patches).toEqual([]);
   } finally { await m.h.cleanup(); }
@@ -1099,10 +1122,14 @@ test('saved Q8 stays distinct from Q4 across Providers, keyless Setup and Hosted
     const label = 'Local · Parakeet v3 Q8_0';
     expect(m.h.target.querySelector('.provider-label')?.textContent).toBe(label);
     expect(m.h.target.querySelector('.destination')?.textContent).toContain(label);
-    expect(!!m.h.target.querySelector('.model-card.active, .active-tag')).toBeFalse();
+    expect(m.h.target.querySelectorAll('.model-card.active')).toHaveLength(1);
+    expect(m.h.target.querySelector('.model-card.active')?.textContent).toContain('Q8_0');
+    expect(m.h.target.querySelector('.active-tag')?.textContent).toContain('Q8_0');
+    expect(!!m.button('remove', q8)).toBeFalse();
     expect(!!m.button('remove')).toBeTrue();
     await m.engine({ sequence: 2, modelId: q8, state: 'idle', idleGeneration: 1, footprintBytes: 1234 });
     expect(!!m.button('stop')).toBeFalse();
+    expect(!!m.button('stop', q8)).toBeTrue();
     await m.choose('remove');
     expect(m.h.target.querySelector('dialog[open]')?.textContent).toContain('Q4_K_M');
     await m.click('dialog[open] button:first-child');
@@ -1121,7 +1148,8 @@ test('saved Q8 stays distinct from Q4 across Providers, keyless Setup and Hosted
     await m.settings();
     await m.click('.setup-entry');
     await m.click('.first-launch .primary');
-    expect(m.text()).toContain(label);
+    expect(m.h.target.querySelector('.first-launch')?.textContent).toContain(label);
+    expect(m.button('local', q8).getAttribute('aria-pressed')).toBe('true');
     expect(m.button('local').getAttribute('aria-pressed')).toBe('false');
     expect(m.button('local').textContent).toContain('Q4_K_M');
     expect(m.credentials).toEqual([]);
@@ -1148,5 +1176,204 @@ test('saved Q8 switches to Q4 with exact consent and reloads the commit after a 
       consent: { revision: 1, from: 'local', fromLocalModel: q8, to: 'local', toLocalModel: q4, discardRetries: true } }]);
     expect(!!m.button('remove')).toBeFalse();
     expect(m.focus()).toBe('Switch to Hosted');
+  } finally { await m.h.cleanup(); }
+});
+
+test('both downloads advance independently across remount with one subscription per event', async () => {
+  const m = await mount();
+  try {
+    expect(m.credentials).toEqual(['provider_api_key_presence']);
+    m.credentials.length = 0;
+    await m.providers();
+    expect(m.h.target.querySelector('[data-section="local"]')?.textContent).toContain('2 models');
+    await m.click('[data-section="local"]');
+    expect(m.calls).toEqual(initialReads);
+    expect(m.text()).toContain('485.4 MB');
+    for (const item of ['739.5 MB', catalogQ8.filename, catalogQ8.sha256, catalogQ8.notice, catalogQ8.license]) {
+      expect(m.text(q8)).toContain(item);
+    }
+    const ids = [...m.h.target.querySelectorAll('[id]')].map(node => node.id);
+    expect(new Set(ids).size).toBe(ids.length);
+    for (const id of [q4, q8]) {
+      const name = id === q4 ? 'Q4_K_M' : 'Q8_0';
+      expect(m.button('download', id).getAttribute('aria-label')).toContain(name);
+      expect(m.button('download', id).id).toContain(id);
+      const phase = m.h.target.querySelector(`[data-model-id="${id}"] .phase`);
+      expect(phase?.getAttribute('aria-label')).toContain(name);
+      expect(phase?.id).toContain(id);
+      for (const summary of m.h.target.querySelectorAll(`[data-model-id="${id}"] summary`)) {
+        expect(summary.getAttribute('aria-label')).toContain(name);
+        expect(summary.id).toContain(id);
+      }
+    }
+    const pending = Promise.withResolvers<ModelEnvelope>();
+    m.intercept(() => pending.promise);
+    const q4Progress = snapshot(41, 'downloading', { operationId: 'job4', downloadedBytes: 41000 });
+    const q8Progress = snapshotQ8(3, 'downloading', { operationId: 'job8', downloadedBytes: 30000 });
+    m.respond(q8Progress, q8);
+    await m.choose('download');
+    await m.choose('download', q8);
+    expect(m.calls.slice(3)).toEqual([['download_local_model', { modelId: q4 }], ['download_local_model', { modelId: q8 }]]);
+    await m.receive(q4Progress);
+    pending.resolve(snapshot(40, 'missing'));
+    await m.receive(snapshotQ8(2, 'missing'));
+    await m.receive({ ...snapshotQ8(99, 'installed'), catalog });
+    await m.settle();
+    expect(m.h.window.document.activeElement === m.button('cancel', q8)).toBeTrue();
+    const progress = () => [...m.h.target.querySelectorAll('progress')].map(node =>
+      [node.getAttribute('aria-label'), node.getAttribute('value'), node.getAttribute('max')]);
+    const expected = [['Parakeet Q4_K_M download', '41000', String(catalog.bytes)], ['Parakeet Q8_0 download', '30000', String(catalogQ8.bytes)]];
+    expect(progress()).toEqual(expected);
+    expect([...m.h.target.querySelectorAll('progress')].map(node => node.id)).toEqual([q4 + '-progress', q8 + '-progress']);
+    m.respond(q4Progress);
+    await m.settings();
+    await m.local();
+    expect(progress()).toEqual(expected);
+    for (const name of [event, engineEvent, appleEvent]) {
+      expect(m.subscriptions.filter(([, id]) => name === id).map(([command]) => command))
+        .toEqual(['plugin:event|listen', 'plugin:event|unlisten', 'plugin:event|listen']);
+    }
+    m.respond(snapshotQ8(4, 'missing'), q8);
+    await m.choose('cancel', q8);
+    expect(m.calls.at(-1)).toEqual(['cancel_local_model_download', { modelId: q8, operationId: 'job8' }]);
+    expect(progress()).toEqual(expected.slice(0, 1));
+    await m.receive(snapshotQ8(5, 'partial', { downloadedBytes: 91 }));
+    expect(m.button('download', q8).textContent).toBe('Resume');
+    m.respond(snapshotQ8(6, 'missing'), q8);
+    await m.choose('discard', q8);
+    expect(m.calls.at(-1)).toEqual(['discard_local_model_partial', { modelId: q8, generation: 'q8-5' }]);
+    await m.receive(snapshotQ8(7, 'present_unverified'));
+    m.respond(snapshot(100, 'installed'), q8);
+    await m.choose('verify', q8);
+    expect(m.calls.at(-1)).toEqual(['verify_local_model', { modelId: q8 }]);
+    expect(!!m.button('local', q8)).toBeFalse();
+    expect(progress()).toEqual(expected.slice(0, 1));
+    m.respond({ ...snapshotQ8(100, 'installed'), catalog }, q8);
+    await m.choose('verify', q8);
+    expect(!!m.button('local', q8)).toBeFalse();
+    await m.receive(snapshotQ8(8, 'installed'));
+    await m.receive(snapshot(42, 'installed'));
+    expect(progress()).toEqual([]);
+    expect(m.h.target.querySelector('[data-section="local"]')?.textContent).toContain('2 installed');
+    await m.choose('remove', q8);
+    expect(m.h.target.querySelector('dialog[open]')?.textContent).toContain('Q8_0');
+    await m.receive(snapshot(43, 'missing'));
+    expect(m.focus()).toBe('Cancel');
+    await m.receive(snapshotQ8(9, 'installed'));
+    expect(!!m.h.target.querySelector('dialog[open]')).toBeFalse();
+    expect(m.h.window.document.activeElement === m.button('remove', q8)).toBeTrue();
+    await m.choose('remove', q8);
+    m.respond(snapshotQ8(10, 'missing'), q8);
+    await m.click(confirm);
+    expect(m.calls.at(-1)).toEqual(['remove_local_model', { modelId: q8, generation: 'q8-9' }]);
+    expect(m.h.window.document.activeElement === m.button('download', q8)).toBeTrue();
+    expect(m.writes).toEqual([]);
+    expect(m.credentials).toEqual([]);
+  } finally { await m.h.cleanup(); }
+});
+
+test('Setup selects Q8 explicitly and Providers fences activation and Stop by variant and generation', async () => {
+  const m = await mount(snapshot(1, 'installed'));
+  try {
+    expect(m.credentials).toEqual(['provider_api_key_presence']);
+    m.credentials.length = 0;
+    m.respond(snapshotQ8(1, 'installed'), q8);
+    await m.click('.first-launch .primary');
+    expect(m.h.target.querySelectorAll('.sources')).toHaveLength(1);
+    expect(m.h.target.querySelectorAll('[data-action="hosted"]')).toHaveLength(1);
+    expect(m.h.target.querySelectorAll('[data-action="local"]')).toHaveLength(2);
+    expect(m.writes).toEqual([]);
+    await m.choose('local', q8);
+    expect(m.writes).toEqual([{ expectedRevision: 1, patch: { transcriptionSource: 'local', localModel: q8 } }]);
+    expect(m.button('local', q8).getAttribute('aria-pressed')).toBe('true');
+    expect(m.text(q8)).toContain('Q8_0 selected');
+    expect(m.text()).not.toContain('Q4_K_M selected');
+    await m.click('.first-launch .primary');
+    await m.local();
+    await m.engine({ sequence: 2, modelId: q8, state: 'idle', idleGeneration: 18, footprintBytes: 1024 ** 2 });
+    const old = m.button('stop', q8);
+    expect(m.text(q8)).toContain('1 MiB');
+    expect(m.text()).not.toContain('MiB');
+    expect(m.text()).toContain('Not loaded');
+    await m.engine({ sequence: 3, modelId: q8, state: 'idle', idleGeneration: 19, footprintBytes: 2 * 1024 ** 2 });
+    old.click();
+    await m.settle();
+    expect(m.stops).toEqual([]);
+    await m.choose('stop', q8);
+    expect(m.stops).toEqual([{ modelId: q8, idleGeneration: 19 }]);
+    expect(m.text(q8)).not.toContain('MiB');
+    expect(m.text(q8)).toContain('Stopped');
+    expect(m.text()).not.toContain('Stopped');
+    expect(m.h.target.querySelectorAll('[data-action="hosted"]')).toHaveLength(1);
+    await m.choose('local');
+    await m.receive(snapshot(2, 'installed'));
+    await m.click(confirm);
+    expect(m.writes).toHaveLength(1);
+    await m.choose('local');
+    await m.click(confirm);
+    await m.choose('local', q8);
+    expect(m.h.target.querySelector('dialog[open]')?.textContent).toContain('Q4_K_M');
+    expect(m.h.target.querySelector(confirm)?.textContent).toContain('Q8_0');
+    await m.click(confirm);
+    expect(m.writes.at(-1)).toEqual({ expectedRevision: 3, patch: { transcriptionSource: 'local', localModel: q8 },
+      consent: { revision: 3, from: 'local', fromLocalModel: q4, to: 'local', toLocalModel: q8, discardRetries: true } });
+    expect(m.read()).toMatchObject({ language: 'pt-BR', customPrompt: 'Preserve', localModel: q8 });
+    expect(m.credentials).toEqual([]);
+  } finally { await m.h.cleanup(); }
+});
+
+test('selected Q8 reports file and helper failures without falling back or blocking keyless Hosted', async () => {
+  const m = await mount(snapshot(1, 'installed'), 'local', false, q8);
+  try {
+    await m.local();
+    const health = () => m.h.target.querySelector('[data-section="local"]')?.textContent;
+    expect(health()).toContain('Q8_0 · Not installed');
+    await m.receive(snapshotQ8(2, 'invalid', { error: 'checksum' }));
+    expect(health()).toContain('Q8_0 · Invalid');
+    await m.receive({ ...snapshotQ8(3, 'installed'), engineAvailable: false });
+    expect(health()).toContain('Engine unavailable');
+    expect(m.text(q8)).toContain('Engine unavailable');
+    expect(m.text(q8)).toContain('Switch to Hosted');
+    expect(m.text()).not.toContain('Switch to Hosted');
+    expect(!!m.button('remove', q8)).toBeFalse();
+    expect(!!m.button('remove')).toBeTrue();
+    expect(m.writes).toEqual([]);
+    expect(m.credentials).toEqual([]);
+    await m.choose('hosted');
+    expect(m.h.target.querySelector('dialog[open]')?.textContent).toContain('No API key');
+    await m.click(confirm);
+    expect(m.read()).toMatchObject({ transcriptionSource: 'hosted', localModel: q8 });
+  } finally { await m.h.cleanup(); }
+});
+
+test('Setup isolates a crossed Q8 snapshot and keeps both live downloads separate from selection', async () => {
+  const m = await mount(snapshot(4, 'downloading', { operationId: 'q4-job', downloadedBytes: 78 }));
+  try {
+    m.respond({ ...snapshotQ8(100, 'installed'), catalog }, q8);
+    await m.click('.first-launch .primary');
+    expect(m.h.target.querySelectorAll('.sources')).toHaveLength(1);
+    expect(m.button('local', q8).disabled).toBeTrue();
+    expect(m.text(q8)).not.toContain(catalog.filename);
+    expect(m.text()).toContain(catalog.filename);
+    const read = Promise.withResolvers<ModelEnvelope>();
+    m.intercept(() => read.promise, q8);
+    await m.choose('read', q8);
+    await m.receive(snapshotQ8(9, 'downloading', { operationId: 'q8-job', downloadedBytes: 123 }));
+    await m.receive(snapshot(5, 'downloading', { operationId: 'q4-job', downloadedBytes: 89 }));
+    m.button('cancel').focus();
+    read.resolve(snapshotQ8(8, 'installed'));
+    await m.settle();
+    expect(m.h.window.document.activeElement === m.button('cancel')).toBeTrue();
+    expect(m.h.target.querySelector('#' + q8 + '-progress')?.getAttribute('value')).toBe('123');
+    expect(m.h.target.querySelector('#' + q4 + '-progress')?.getAttribute('value')).toBe('89');
+    expect(m.button('local', q8).disabled).toBeTrue();
+    await m.receive(snapshotQ8(10, 'installed'));
+    expect(m.button('local', q8).disabled).toBeFalse();
+    expect(m.button('local').disabled).toBeTrue();
+    expect(m.button('hosted').getAttribute('aria-pressed')).toBe('true');
+    expect(m.calls).toEqual([...initialReads, [getStatus, { modelId: q8 }]]);
+    expect(m.speechCalls).toEqual([['plugin:event|listen', appleEvent], [appleRead, {}]]);
+    expect(m.credentials).toEqual(['provider_api_key_presence']);
+    expect(m.writes).toEqual([]);
   } finally { await m.h.cleanup(); }
 });
