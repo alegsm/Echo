@@ -4,6 +4,44 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::providers::ProviderId;
 
+pub const APPLE_MODEL: &str = "apple-speech";
+
+// Unit enums also accept externally tagged objects by default. Destination
+// evidence and dashboard consent must carry the exact string IDs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub enum LocalModel {
+    #[default]
+    #[serde(rename = "parakeet-v3-q4-k-m")]
+    Parakeet,
+    #[serde(rename = "parakeet-v3-q8-0")]
+    ParakeetQ8,
+    #[serde(rename = "apple-speech")]
+    AppleSpeech,
+}
+
+pub const LOCAL_MODEL: &str = "parakeet-v3-q4-k-m";
+pub const LOCAL_MODEL_Q8: &str = "parakeet-v3-q8-0";
+
+impl TryFrom<String> for LocalModel {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        match value.as_str() {
+            LOCAL_MODEL => Ok(Self::Parakeet),
+            LOCAL_MODEL_Q8 => Ok(Self::ParakeetQ8),
+            APPLE_MODEL => Ok(Self::AppleSpeech),
+            _ => Err("invalid local model"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct LocalStages {
+    pub load_ms: Option<f64>,
+    pub run_ms: f64,
+}
+
 pub const SETTINGS_SCHEMA_VERSION: u32 = 1;
 pub const MAX_HISTORY_PAGE: u32 = 200;
 pub const MAX_AUDIO_BYTES: u64 = 25 * 1024 * 1024;
@@ -42,6 +80,32 @@ impl From<std::io::Error> for StorageError {
 
 pub type StorageResult<T> = Result<T, StorageError>;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase", try_from = "String")]
+pub enum TranscriptionSource {
+    #[default]
+    Hosted,
+    Local,
+}
+
+impl TryFrom<String> for TranscriptionSource {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        match value.as_str() {
+            "local" => Ok(Self::Local),
+            "hosted" => Ok(Self::Hosted),
+            _ => Err("invalid transcription source"),
+        }
+    }
+}
+
+pub(super) fn explicit_value<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
 /// Whether committed deletions have also removed historical WAL frames.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -53,6 +117,11 @@ pub enum CleanupStatus {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PersistedSettings {
+    #[serde(default)]
+    pub transcription_source: TranscriptionSource,
+    #[serde(default)]
+    pub local_model: LocalModel,
+    pub apple_speech_locale: Option<String>,
     pub push_to_talk_shortcut: String,
     pub fallback_shortcut: Option<String>,
     pub provider_id: String,
@@ -82,6 +151,9 @@ fn default_recopy_on_double_tap() -> bool {
 impl Default for PersistedSettings {
     fn default() -> Self {
         Self {
+            transcription_source: TranscriptionSource::Hosted,
+            local_model: LocalModel::default(),
+            apple_speech_locale: None,
             push_to_talk_shortcut: if cfg!(any(target_os = "windows", target_os = "linux")) {
                 "Control+Windows"
             } else {
@@ -112,6 +184,24 @@ impl Default for PersistedSettings {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SettingsPatch {
+    #[serde(
+        default,
+        deserialize_with = "explicit_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub transcription_source: Option<TranscriptionSource>,
+    #[serde(
+        default,
+        deserialize_with = "explicit_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub local_model: Option<LocalModel>,
+    #[serde(
+        default,
+        deserialize_with = "explicit_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub apple_speech_locale: Option<String>,
     pub push_to_talk_shortcut: Option<String>,
     #[serde(default, skip_serializing_if = "PatchValue::is_missing")]
     pub fallback_shortcut: PatchValue<String>,
@@ -180,6 +270,9 @@ pub struct SettingsEnvelope {
 pub enum SettingsField {
     PushToTalkShortcut,
     FallbackShortcut,
+    TranscriptionSource,
+    LocalModel,
+    AppleSpeechLocale,
     ProviderId,
     ProviderKeyStatuses,
     ProviderKeySaved,

@@ -9,17 +9,18 @@ export type ArtifactProof = {
 };
 
 type SttJobErrorCode =
-  | 'invalid_job' | 'job_canceled' | 'too_many_jobs' | 'unsupported_provider'
+  | 'local_failed' | 'invalid_job' | 'job_canceled' | 'too_many_jobs' | 'unsupported_provider'
   | 'missing_provider_key' | 'credential_unavailable' | 'provider_credential_rejected'
   | 'artifact_not_found' | 'artifact_expired' | 'artifact_busy' | 'invalid_audio'
   | 'provider_timeout' | 'provider_failed' | 'provider_invalid_response'
-  | 'provider_empty_transcript' | 'provider_low_confidence' | 'history_write_failed';
+  | 'provider_empty_transcript' | 'provider_silence' | 'provider_low_confidence' | 'history_write_failed';
 
 type SttJobError = {
   code: SttJobErrorCode;
   message: string;
   retryable: boolean;
-  stage: 'settings' | 'credential' | 'artifact' | 'provider' | 'history';
+  recovery?: { token: string; expiresInMs: number; destinationEpoch: number };
+  stage: 'local' | 'settings' | 'credential' | 'artifact' | 'provider' | 'history';
 };
 
 export type NativeTranscriptionResult = {
@@ -43,6 +44,12 @@ export function createNativeTranscriptionClient(boundary: Pick<NativeCaptureBoun
   return {
     transcribe(proof: ArtifactProof) {
       return boundary.invoke<NativeTranscriptionResult>('transcribe_audio_artifact', { request: proof });
+    },
+    retryLocal(proof: ArtifactProof, token: string) {
+      return boundary.invoke<NativeTranscriptionResult>('retry_local_dictation', { request: { ...proof, token } });
+    },
+    dismissLocal(proof: ArtifactProof, token: string) {
+      return boundary.invoke<void>('dismiss_local_dictation', { request: { ...proof, token } });
     },
     cancel(sessionId: string, intentId: string) {
       return boundary.invoke<{

@@ -24,6 +24,7 @@ pub enum EchoErrorCode {
     MissingProviderKey,
     ProviderTimeout,
     ProviderFailed,
+    LocalFailed,
     HistoryWriteFailed,
 }
 
@@ -33,6 +34,9 @@ pub struct EchoSnapshot {
     pub mode: &'static str,
     pub native_modifier_available: Option<bool>,
     pub state: EchoState,
+    pub transcription_source: crate::storage::TranscriptionSource,
+    pub local_model: crate::storage::LocalModel,
+    pub apple_speech_locale: Option<String>,
     pub active_provider_id: String,
     pub active_shortcut: String,
     pub last_error: Option<EchoErrorCode>,

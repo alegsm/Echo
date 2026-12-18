@@ -1,4 +1,4 @@
-import type { EchoSettings } from './settings';
+import type { EchoSettings, TranscriptionSource } from './settings';
 import type { ProviderId } from './settings';
 import type { TranscriptRecord } from './transcript';
 
@@ -31,6 +31,7 @@ export type EchoErrorCode =
   | 'missing_provider_key'
   | 'provider_timeout'
   | 'provider_failed'
+  | 'local_failed'
   | 'clipboard_failed'
   | 'insertion_failed'
   | 'history_write_failed'
@@ -40,6 +41,9 @@ export type EchoSnapshot = {
   nativeModifierAvailable?: boolean | null;
   mode: EchoMode;
   state: EchoState;
+  transcriptionSource?: TranscriptionSource;
+  localModel?: EchoSettings['localModel'];
+  appleSpeechLocale?: string;
   activeProviderId: string;
   activeShortcut: string;
   lastError?: EchoErrorCode;
@@ -64,7 +68,13 @@ export type PartialTranscriptProjection = {
   phase: 'active' | 'completed' | 'cleared';
 };
 
+export type DictationActions = {
+  pendingJob?: number;
+  recovery?: { id: number; secondsRemaining: number; count: number };
+};
+
 export type EchoRuntimeEvent =
+  | ({ type: 'dictation_actions_changed' } & DictationActions)
   | { type: 'state_changed'; snapshot: EchoSnapshot }
   | { type: 'hands_free_changed'; active: boolean }
   | { type: 'recording_progress'; intentId: string; sessionId: string; elapsedMs: number; limitMs: number }
@@ -77,12 +87,28 @@ export type EchoRuntimeEvent =
   | { type: 'recycle_requested' }
   | { type: 'error'; code: EchoErrorCode; message: string };
 
+export type DestinationConsent = {
+  revision: number;
+  from: 'local';
+  fromLocalModel: EchoSettings['localModel'];
+  fromAppleSpeechLocale?: string;
+  discardRetries: true;
+} & (
+  | { to: 'hosted'; providerId: ProviderId; keySaved: boolean }
+  | { to: 'local'; toLocalModel: EchoSettings['localModel']; toAppleSpeechLocale?: string }
+);
+
+export type DestinationChange = { revision: number; consent?: DestinationConsent };
+
 export interface EchoRuntime {
+  getSettingsRevision?(): number;
   mode: EchoMode;
   kind: 'tauri';
   startRecording(): Promise<EchoSnapshot>;
   stopRecording(): Promise<EchoSnapshot>;
-  cancelRecording(): Promise<EchoSnapshot>;
+  cancelRecording(pendingJob?: number): Promise<EchoSnapshot>;
+  retryLocal(id: number): Promise<void>;
+  dismissLocal(id: number): Promise<void>;
   copyTranscript(id: string): Promise<void>;
   listHistory(limit: number): Promise<TranscriptRecord[]>;
   getHistoryCount(): Promise<number>;
@@ -93,7 +119,7 @@ export interface EchoRuntime {
     retainCount: number;
   }>;
   getSettings(): Promise<EchoSettings>;
-  updateSettings(patch: Partial<EchoSettings>): Promise<EchoSettings>;
+  updateSettings(patch: Partial<EchoSettings>, change?: DestinationChange): Promise<EchoSettings>;
   getSnapshot(): Promise<EchoSnapshot>;
   subscribe(listener: (event: EchoRuntimeEvent) => void): () => void;
   getDesktopPermissions(): Promise<DesktopPermissions>;

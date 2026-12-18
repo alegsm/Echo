@@ -1,6 +1,9 @@
 //! Initialized native settings reads and dashboard-only revision-checked updates.
 
-use tauri::{Manager, WebviewWindow};
+use crate::services::local_models::{LocalModels, ModelId};
+use crate::storage::{LocalModel, PersistedSettings, TranscriptionSource};
+use std::sync::Arc;
+use tauri::{Emitter, Manager, WebviewWindow};
 
 use crate::services::login_item;
 use crate::storage::{
@@ -10,12 +13,116 @@ use crate::storage::{
 use super::super::window_authorization::{require_dashboard, require_known_window};
 use super::{events, synchronization};
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsSnapshot {
+    #[serde(flatten)]
+    settings: SettingsEnvelope,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    destination_epoch: Option<u64>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DestinationConsent {
+    revision: u64,
+    from: TranscriptionSource,
+    to: TranscriptionSource,
+    provider_id: Option<String>,
+    key_saved: Option<bool>,
+    discard_retries: bool,
+    from_local_model: LocalModel,
+    to_local_model: Option<LocalModel>,
+    from_apple_speech_locale: Option<String>,
+    to_apple_speech_locale: Option<String>,
+}
+
+#[derive(PartialEq)]
+enum Destination<'a> {
+    Hosted(&'a str),
+    Parakeet(ModelId),
+    Apple(&'a str),
+}
+
+fn destination(settings: &PersistedSettings) -> Destination<'_> {
+    if settings.transcription_source == TranscriptionSource::Hosted {
+        Destination::Hosted(&settings.provider_id)
+    } else if let Some(id) = settings.selected_parakeet() {
+        Destination::Parakeet(id)
+    } else {
+        Destination::Apple(
+            settings
+                .apple_speech_locale
+                .as_deref()
+                .expect("validated Apple locale"),
+        )
+    }
+}
+
+fn validate_consent(
+    current: &SettingsEnvelope,
+    next: &PersistedSettings,
+    consent: Option<&DestinationConsent>,
+) -> Result<(), String> {
+    let settings = &current.settings;
+    let from = destination(settings);
+    let to = destination(next);
+    if settings.transcription_source == TranscriptionSource::Local && from != to {
+        let provider = match to {
+            Destination::Hosted(id) => Some(id),
+            _ => None,
+        };
+        let key_saved = provider.map(|id| {
+            settings
+                .provider_key_saved
+                .get(id)
+                .copied()
+                .unwrap_or(false)
+        });
+        if consent.is_some_and(|c| {
+            c.revision == current.revision
+                && c.from == settings.transcription_source
+                && c.to == next.transcription_source
+                && c.provider_id.as_deref() == provider
+                && c.key_saved == key_saved
+                && c.from_local_model == settings.local_model
+                && c.to_local_model
+                    == (next.transcription_source == TranscriptionSource::Local)
+                        .then_some(next.local_model)
+                && c.discard_retries
+                && c.from_apple_speech_locale.as_deref()
+                    == match from {
+                        Destination::Apple(tag) => Some(tag),
+                        _ => None,
+                    }
+                && c.to_apple_speech_locale.as_deref()
+                    == match to {
+                        Destination::Apple(tag) => Some(tag),
+                        _ => None,
+                    }
+        }) {
+            return Ok(());
+        }
+        return Err("destination_confirmation_required".into());
+    }
+    if consent.is_some() {
+        return Err("destination_changed".into());
+    }
+    Ok(())
+}
+
 #[tauri::command]
-pub fn get_persisted_settings(window: WebviewWindow) -> Result<SettingsEnvelope, String> {
-    read_authorized_settings(
+pub fn get_persisted_settings(window: WebviewWindow) -> Result<SettingsSnapshot, String> {
+    let settings = read_authorized_settings(
         require_known_window(&window),
         &window.state::<crate::storage::EchoStorage>(),
-    )
+    )?;
+    let destination_epoch =
+        (window.label() == "overlay").then(|| window.state::<Arc<LocalModels>>().engine.epoch());
+    Ok(SettingsSnapshot {
+        settings,
+        destination_epoch,
+    })
 }
 
 fn read_authorized_settings(
@@ -27,26 +134,122 @@ fn read_authorized_settings(
 }
 
 #[tauri::command]
-pub fn update_persisted_settings(
+pub async fn update_persisted_settings(
     expected_revision: u64,
     patch: SettingsPatch,
+    consent: Option<DestinationConsent>,
     window: WebviewWindow,
 ) -> Result<SettingsUpdate, String> {
-    require_dashboard(&window)?;
-    let app = window.app_handle();
-    commit_settings(
-        &window.state::<EchoStorage>(),
+    update_settings_with(
         expected_revision,
         patch,
-        |on| login_item::set_registered(app, on),
-        |update| {
-            let synchronization = synchronization::apply_settings(&window, &update.current);
-            events::emit_settings(&window, update);
-            let retention_event = emit_retention_change(&window, update);
+        consent,
+        window,
+        crate::services::local_engine::available,
+        |window, update| {
+            let synchronization = synchronization::apply_settings(window, &update.current);
+            events::emit_settings(window, update);
+            let retention_event = emit_retention_change(window, update);
             synchronization?;
             retention_event
         },
     )
+    .await
+}
+
+pub(crate) async fn update_settings_with<R: tauri::Runtime>(
+    expected_revision: u64,
+    patch: SettingsPatch,
+    consent: Option<DestinationConsent>,
+    window: WebviewWindow<R>,
+    helper_available: fn() -> bool,
+    publish: impl FnOnce(&WebviewWindow<R>, &SettingsUpdate) -> Result<(), String> + Send + 'static,
+) -> Result<SettingsUpdate, String> {
+    require_dashboard(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let app = window.app_handle();
+        let models = app.state::<std::sync::Arc<crate::services::local_models::LocalModels>>();
+        let transition = (patch.transcription_source.is_some()
+            || patch.provider_id.is_some()
+            || patch.local_model.is_some()
+            || patch.apple_speech_locale.is_some())
+        .then(|| models.engine.transition())
+        .transpose()?;
+        let mut verified = None;
+        if transition.is_some() || consent.is_some() {
+            let current = app
+                .state::<EchoStorage>()
+                .read_settings()
+                .map_err(|e| e.to_string())?;
+            if current.revision != expected_revision {
+                return Err(StorageError::RevisionConflict {
+                    resource: "settings",
+                    expected: expected_revision,
+                    actual: current.revision,
+                }
+                .to_string());
+            }
+            let (mut next, _) = current.settings.apply_patch(patch.clone());
+            next.validate().map_err(|e| e.to_string())?;
+            validate_consent(&current, &next, consent.as_ref())?;
+            if destination(&current.settings) != destination(&next) {
+                match destination(&next) {
+                    Destination::Hosted(_) => (),
+                    Destination::Parakeet(id) => {
+                        if !helper_available() {
+                            return Err("local_unavailable".into());
+                        }
+                        verified = Some(
+                            models
+                                .reserve(id)
+                                .verify(|| true)
+                                .map_err(|_| "local_unavailable")?,
+                        );
+                    }
+                    Destination::Apple(locale) => {
+                        if !app
+                            .try_state::<crate::services::apple_speech::AppleSpeech>()
+                            .is_some_and(|speech| speech.installed(locale))
+                        {
+                            return Err("apple_speech_unavailable".into());
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(model) = verified.as_ref() {
+            model.check().map_err(|_| "local_unavailable")?;
+        }
+        commit_settings(
+            &window.state::<EchoStorage>(),
+            expected_revision,
+            patch,
+            |on| login_item::set_registered(app, on),
+            |update| {
+                let mut unloaded = Ok(());
+                if destination(&update.previous.settings) != destination(&update.current.settings) {
+                    let epoch = transition
+                        .as_ref()
+                        .expect("destination transition")
+                        .advance();
+                    if let Some(entries) =
+                        app.try_state::<crate::commands::stt::segments::CaptureDictations>()
+                    {
+                        entries.revoke_recoveries();
+                    }
+                    let _ = app.emit_to("overlay", "echo-destination-epoch", epoch);
+                    if update.previous.settings.selected_parakeet().is_some() {
+                        unloaded = models.engine.unload(None).map_err(str::to_owned);
+                    }
+                }
+                drop(transition);
+                publish(&window, update)?;
+                unloaded
+            },
+        )
+    })
+    .await
+    .map_err(|_| "settings_worker_failed")?
 }
 
 /// The renderer matches this prefix to show the Background card's login-item alert.
@@ -107,6 +310,140 @@ fn emit_retention_change(window: &WebviewWindow, update: &SettingsUpdate) -> Res
 mod tests {
     use super::*;
     use crate::storage::PersistedSettings;
+
+    #[test]
+    fn local_selection_requires_dashboard_helper_verified_file_and_current_revision() {
+        use crate::services::{local_engine, local_models::LocalModels};
+        use crate::storage::TranscriptionSource;
+        use std::sync::{Arc, Mutex};
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.sqlite3");
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let models = LocalModels::fixture(root.path().into(), None, root.path().join("unused"));
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        let models = Arc::new(LocalModels::new(root.path().into()));
+        let app = tauri::test::mock_builder()
+            .manage(crate::storage::test_support::initialized(&path))
+            .manage(models)
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let window = |label: &str| {
+            tauri::WebviewWindowBuilder::new(&app, label, Default::default())
+                .build()
+                .unwrap()
+        };
+        let dashboard = window("dashboard");
+        let overlay = window("overlay");
+        let storage = app.state::<EchoStorage>();
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let marker = || {
+            db.query_row(
+                "SELECT count(*) FROM schema_meta WHERE key='transcription_source'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+        };
+        let published = Arc::new(Mutex::new(Vec::new()));
+        let before = storage.read_settings().unwrap();
+        let select = |window: &WebviewWindow<tauri::test::MockRuntime>,
+                      revision,
+                      available: fn() -> bool| {
+            let updates = published.clone();
+            tauri::async_runtime::block_on(update_settings_with(
+                revision,
+                SettingsPatch {
+                    transcription_source: Some(TranscriptionSource::Local),
+                    ..Default::default()
+                },
+                None,
+                window.clone(),
+                available,
+                move |_, update| {
+                    updates.lock().unwrap().push(update.current.clone());
+                    Ok(())
+                },
+            ))
+        };
+        let refused = |result: Result<SettingsUpdate, String>, expected: &str| {
+            assert_eq!(result.unwrap_err(), expected);
+            assert_eq!(storage.read_settings().unwrap(), before);
+            assert_eq!(marker(), 0);
+            assert!(published.lock().unwrap().is_empty());
+        };
+        refused(
+            select(&overlay, 0, || panic!("unauthorized helper probe")),
+            "window_not_authorized",
+        );
+        assert!(!local_engine::available());
+        refused(
+            select(&dashboard, 0, local_engine::available),
+            "local_unavailable",
+        );
+
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            let installed = root.path().join("models/small.gguf");
+            // A valid file populates the digest cache even when the revision loses.
+            refused(
+                select(&dashboard, 1, || true),
+                "settings revision conflict: expected 1, actual 0",
+            );
+            std::fs::write(&installed, b"bad").unwrap();
+            refused(select(&dashboard, 0, || true), "local_unavailable");
+            std::fs::rename(&installed, root.path().join("invalid")).unwrap();
+            refused(select(&dashboard, 0, || true), "local_unavailable");
+            std::fs::write(&installed, b"abc").unwrap();
+            db.execute_batch("CREATE TRIGGER refuse_source BEFORE UPDATE ON settings BEGIN SELECT RAISE(ABORT,'fixture'); END;").unwrap();
+            refused(
+                select(&dashboard, 0, || true),
+                "storage database operation failed",
+            );
+            db.execute_batch("DROP TRIGGER refuse_source").unwrap();
+            let saved = select(&dashboard, 0, || true).unwrap().current;
+            assert_eq!(saved.revision, 1);
+            assert_eq!(
+                saved.settings.transcription_source,
+                TranscriptionSource::Local
+            );
+            assert_eq!(storage.read_settings().unwrap(), saved);
+            assert_eq!(marker(), 1);
+            assert_eq!(*published.lock().unwrap(), vec![saved.clone()]);
+
+            // The installed Q4 cannot satisfy a Q8 selection, even with a warm digest cache.
+            let patch = SettingsPatch {
+                local_model: Some(LocalModel::ParakeetQ8),
+                ..Default::default()
+            };
+            let consent = serde_json::json!({
+                "revision": 1, "from": "local", "to": "local", "discardRetries": true,
+                "fromLocalModel": ModelId::Q4, "toLocalModel": ModelId::Q8
+            });
+            let mut missing = consent.clone();
+            missing.as_object_mut().unwrap().remove("fromLocalModel");
+            assert!(serde_json::from_value::<DestinationConsent>(missing).is_err());
+            let models = app.state::<Arc<LocalModels>>();
+            let q8 = root.path().join("models/small-q8.gguf");
+            std::fs::rename(&q8, root.path().join("absent-q8")).unwrap();
+            for bytes in [None, Some(b"bad!")] {
+                if let Some(bytes) = bytes {
+                    std::fs::write(&q8, bytes).unwrap();
+                }
+                let result = tauri::async_runtime::block_on(update_settings_with(
+                    1,
+                    patch.clone(),
+                    Some(serde_json::from_value(consent.clone()).unwrap()),
+                    dashboard.clone(),
+                    || true,
+                    |_, _| panic!("published unverified model"),
+                ));
+                assert_eq!(result.unwrap_err(), "local_unavailable");
+                assert_eq!(models.engine.epoch(), 1);
+                assert_eq!(storage.read_settings().unwrap(), saved);
+            }
+        }
+    }
 
     // Keep: launchAtLogin commits only when the OS accepts it; a refusal returns the
     // renderer's prefix, leaves the row and revision unchanged and publishes nothing to

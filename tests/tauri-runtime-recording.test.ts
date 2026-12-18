@@ -89,7 +89,8 @@ test.each([false, true])('desktop wiring smoke (overlay owner: %s)', async (hotk
     await runtime.stopRecording();
     expect(events.findLast(event => event.type === 'transcript_completed')).toMatchObject({ transcript, dictationId: intentId });
     expect(calls.filter(([name]) => name === 'deliver_transcript')).toEqual([
-      ['deliver_transcript', { request: { text: transcript.text, pasteAfterTranscription: true, restoreClipboard: false } }]
+      ['deliver_transcript', { request: { text: transcript.text, pasteAfterTranscription: true, restoreClipboard: false,
+        proof: { intentId, sessionId: 'native-session', artifactId: 'native-artifact', transcriptId: transcript.id } } }]
     ]);
     expect(calls.find(([name]) => name === 'report_transcript_delivery')?.[1]?.request)
       .toEqual({ intentId, sessionId: 'native-session', transcriptId: transcript.id, insertionMode: 'pasted' });

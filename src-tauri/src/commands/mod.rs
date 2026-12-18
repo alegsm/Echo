@@ -1,7 +1,9 @@
+pub mod apple_speech;
 pub mod audio_capture;
 pub mod clipboard;
 pub mod credentials;
 mod events;
+pub mod local_models;
 pub mod login_item;
 pub mod modifier;
 pub mod overlay_position;

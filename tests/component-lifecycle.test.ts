@@ -191,11 +191,12 @@ test('dashboard snapshot alerts distinguish provider errors from local failures'
       ['empty_audio', 'Action failed'], ['clipboard_failed', 'Action failed'],
       ['insertion_failed', 'Action failed'], ['not_implemented', 'Action failed'],
       ['provider_timeout', 'Network Failure'], ['provider_failed', 'Network Failure'],
-      ['missing_provider_key', 'Provider setup'], ['history_write_failed', 'Action failed']
+      ['local_failed', 'Action failed'], ['missing_provider_key', 'Provider setup'], ['history_write_failed', 'Action failed']
     ]) {
       stateListener({ payload: { sequence: ++sequence, snapshot: { ...snapshot, lastError } } }); dashboard.flush();
       const alert = dashboard.target.querySelector('[role="alert"]')!;
       expect(alert.textContent).toContain(label);
+      if (lastError === 'local_failed') expect(alert.textContent).toContain('Providers > Local models');
       if (label === 'Action failed') expect(alert.textContent).not.toContain('Network Failure');
     }
     stateListener({ payload: { sequence: ++sequence, snapshot } }); dashboard.flush();
@@ -295,7 +296,7 @@ test('TitleBar follows native permissions when they arrive', async () => {
 });
 
 // Keep: the intact dashboard and desktop runtime reach the OS store only through an explicit Find saved key.
-for (const outcome of ['found', 'not_found'] as const) for (const tab of ['settings', 'setup'] as const) {
+for (const outcome of ['found', 'not_found'] as const) for (const tab of ['providers', 'setup'] as const) {
   test(`Find saved key ${outcome} from ${tab} searches only on request and settles focus`, async () => {
     const dashboard = await clientHarness(new URL('../src/lib/ui/dashboard/DashboardApp.svelte', import.meta.url));
     try {
@@ -334,6 +335,13 @@ for (const outcome of ['found', 'not_found'] as const) for (const tab of ['setti
       const button = (text: string) => [...dashboard.target.querySelectorAll('button')].find((b) => b.textContent?.trim() === text);
       dashboard.mount({ initialState: { tab, setup: { step: 2 } } });
       await settle();
+      if (tab === 'providers') {
+        dashboard.target.querySelector<import('happy-dom').HTMLButtonElement>('[data-section="hosted"]')!.click();
+        await settle();
+        button('Add key')!.click();
+        await settle();
+        expect(dashboard.target.textContent).toContain('Windows Credential Manager on this device');
+      }
       const names = () => commands.map(([name]) => name);
       expect(names()).not.toContain('find_provider_api_key');
       const find = button('Find saved key')!;

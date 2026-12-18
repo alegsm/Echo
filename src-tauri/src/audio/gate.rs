@@ -74,6 +74,7 @@ impl CaptureGate {
         });
         self.current_generation.store(generation, Ordering::Release);
         Ok(CaptureReservation {
+            route: None,
             replacements: Default::default(),
             owner,
             intent_id: intent.intent_id,

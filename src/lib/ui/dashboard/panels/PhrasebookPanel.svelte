@@ -35,7 +35,7 @@
       </div>
     {/snippet}
   </PageHeader>
-  <p class="explanation">Terms suggest spellings during recognition. Replacements specify what to write when text matches.</p>
+  <p class="explanation">Terms suggest spellings for Hosted transcription. Replacements work with both Hosted and Local.</p>
   {#if editor.selected}
     <ReplacementsPanel {editor} />
   {:else}

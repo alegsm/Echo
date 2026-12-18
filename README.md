@@ -1,6 +1,6 @@
 # Echo
 
-Echo is an [MIT-licensed](LICENSE) desktop dictation app for macOS, Windows and Linux. Speak into a focused text field, then review the transcript in History. Echo uses your API key to send recorded audio to your selected transcription provider.
+Echo is an [MIT-licensed](LICENSE) desktop dictation app for macOS, Windows and Linux. Speak into a focused text field, then review the transcript in History. Hosted transcription uses your API key to send audio to your selected provider. The [optional Mac test build](docs/development.md#optional-local-engine-test-bundle) also supports offline Local transcription.
 
 ![An illustration of a dictation: Echo's overlay listens, shows the words as a live preview, then the sentence is pasted into the focused app.](docs/images/dictation.gif)
 
@@ -27,17 +27,19 @@ Runtime requirements: macOS 13.3 or later, which ships WebKit 16.4, Windows WebV
 
 ## Quick start
 
-1. Open Echo's dashboard. It opens on History. First-launch setup offers Permissions, then Provider and key when no provider has a key available yet. You can keep browsing and reopen setup from Settings.
+1. Open Echo's dashboard. It opens on History. When Hosted has no saved key, setup offers Permissions, then Transcription. You can keep browsing and reopen setup from Settings.
 2. Grant the permissions listed in setup or Settings > Permissions. macOS needs Microphone for capture, Input Monitoring for Fn and Accessibility for automatic paste. Windows lists Microphone; use Windows Settings if access is denied or unknown. Re-check after changing OS settings. On macOS, the separate Globe tap action control can change the system Fn action and restore its previous value.
-3. In Settings > Provider, choose a provider and paste your key into the password field. Keys are saved in Keychain on macOS or Credential Manager on Windows. Select **Check key**. For a nonempty key draft, Echo explains where the key will be saved and asks you to acknowledge with **Save to Keychain** or **Save to Credential Manager**. Cancel or Escape keeps the draft without saving or checking it. After acknowledgement, Echo saves and checks the credential with the provider without recording from the microphone. Each replacement requires acknowledgement again. If your settings are new but your key is still in Keychain or Credential Manager, select **Find saved key** instead of pasting it, then select **Check key**. Echo reads the store only when you select Find saved key.
+3. You can finish setup without a key. In setup, choose [an offline model](#on-this-device) or expand **Set up Hosted with a provider key** and select a provider. To choose later, open **Providers** between Phrasebook and Settings. **Next recording** shows the current destination.
+   - In **Local models**, choose **Use Parakeet Q4_K_M** or **Use Parakeet Q8_0** after verification. For **Use Apple Speech**, choose an installed language on a compatible Mac.
+   - In **Hosted models**, select **Add key** on a model and [set up its key](#transcription-providers). Choose **Use model** to switch. An active model with no saved key needs a key before you can record.
 4. Focus a text field in the app where you want the transcript. Hold the shortcut, speak and release, or tap once, speak and tap again. Echo finishes transcription and inserts the result when automatic paste is enabled. If the paste landed in the wrong place, double-tap the shortcut within 10 seconds to copy the transcript again; the overlay shows "Copied latest message". The double tap opens the microphone for a moment and sends no audio. Stop in the overlay also finishes a recording. Cancellation discards that dictation's pending result.
-5. Review the final result in History. Copy is available if insertion fails or automatic paste is disabled. If a transcription piece fails, Echo retries it once. It keeps other speech and marks any unrecovered piece with “[Transcription gap]”. The overlay reports retries and gaps during recording. If every piece fails, History keeps the gap markers for review without automatic paste or copy. Existing transcripts cannot be edited in Echo.
+5. Review the final result in History. Copy is available if insertion fails or automatic paste is disabled. If a Hosted transcription piece has a transient failure, Echo retries it once. It keeps other speech and marks any unrecovered piece with “[Transcription gap]”. The overlay reports retries and gaps during recording. If every piece fails, History keeps the gap markers for review without automatic paste or copy. Existing transcripts cannot be edited in Echo.
 
 In the final minute before the ten-minute recording limit, the overlay shows a countdown above the orb and pulses its light red once per second. Reduced motion keeps the red light steady. The warning also applies while holding the shortcut.
 
-Settings controls language, custom prompts, automatic paste, clipboard restoration, the double tap that copies the last transcript again, Debug log, keeping Echo running when the dashboard closes and starting Echo at login. Phrasebook lets you add, search and remove spelling terms. Terms bias recognition on all providers; they do not guarantee a spelling. Custom prompts apply only to Groq and OpenAI.
+Settings > Transcription links to Providers and keeps Hosted language and custom prompts. Settings also controls automatic paste, clipboard restoration, the double tap that copies the last transcript again, Debug log, keeping Echo running when the dashboard closes and starting Echo at login. Phrasebook lets you add, search and remove spelling terms. Terms suggest spellings to Hosted providers. Custom prompts apply only to Groq and OpenAI.
 
-In **Phrasebook → Replacements**, enter the text you expect to hear in **Heard as** and the exact spelling or wording in **Write**. Choose **Add rule**. Rules start enabled and stay in the order you add them. Use the switch to disable or re-enable a rule, **Edit** to change it or **Delete** to remove it. Changes apply from the next recording. Echo keeps the rules on your device and applies them locally with every provider.
+In **Phrasebook → Replacements**, enter the text you expect to hear in **Heard as** and the exact spelling or wording in **Write**. Choose **Add rule**. Rules start enabled and stay in the order you add them. Use the switch to disable or re-enable a rule, **Edit** to change it or **Delete** to remove it. Changes apply from the next recording. Echo keeps the rules on your device and applies them to both Local and Hosted dictation.
 
 Echo scans from left to right, ignoring case and matching whole words or phrases. The longest match at each position wins. For example, a rule for “echo studio” takes precedence over one for “echo” as soon as the second word arrives. Punctuation and spaces inside a phrase must match exactly. Echo inserts **Write** once and skips over the inserted text.
 
@@ -54,8 +56,8 @@ By default, closing the dashboard quits Echo. To keep dictating after you close 
 When a newer release of Echo is published, a download icon button appears beside the version at the bottom of the sidebar. Echo never offers an older version or a prerelease.
 
 - **macOS:** the button is named "Update Echo to v<version>", and while background mode is on the icon's menu adds **Update Echo**. Either one downloads the release, verifies its signature, waits until no dictation is running, installs it and restarts Echo. The button shows download progress and says when the install waits for a dictation to end; after a failure it reads "Update failed. Try again", and selecting it tries again. Nothing installs until you ask.
-- **Windows:** the button is named "Download Echo v<version>", and while background mode is on the icon's menu adds **Download Echo Update**. Either one opens the [Echo releases page](https://github.com/alegsm/Echo/releases/latest) on GitHub in your browser, where you download and run the installer. Until its Windows builds are code-signed, Echo downloads and installs nothing itself on Windows. If the browser cannot be opened, the button's name and tooltip change to "Could not open your browser. Download Echo v<version> from github.com/alegsm/Echo/releases", which screen readers also announce.
-- **Linux:** the button and the icon's menu work as on Windows and open the [Echo releases page](https://github.com/alegsm/Echo/releases/latest) in your default browser through `xdg-open`. Download the new AppImage there and replace the old file, or install the new `.deb` with `sudo apt install ./Echo-linux-amd64.deb`, then restart Echo. Echo downloads and installs nothing itself on Linux. Without `xdg-open` (from the `xdg-utils` package) the button shows the address instead.
+- **Windows:** the button is named "Download Echo v<version>", and while background mode is on the icon's menu adds **Download Echo Update**. Either one opens the [Echo releases page](https://github.com/alegsm/Echo/releases/latest) on GitHub in your browser, where you download and run the installer. Until its Windows builds are code-signed, Echo does not download or install app updates itself on Windows. If the browser cannot be opened, the button's name and tooltip change to "Could not open your browser. Download Echo v<version> from github.com/alegsm/Echo/releases", which screen readers also announce.
+- **Linux:** the button and the icon's menu work as on Windows and open the [Echo releases page](https://github.com/alegsm/Echo/releases/latest) in your default browser through `xdg-open`. Download the new AppImage there and replace the old file, or install the new `.deb` with `sudo apt install ./Echo-linux-amd64.deb`, then restart Echo. Echo does not download or install app updates itself on Linux. Without `xdg-open` (from the `xdg-utils` package) the button shows the address instead.
 
 ### Linux sessions
 
@@ -83,19 +85,59 @@ Echo offers one code-defined model per provider. These model names come from [th
 | Deepgram | `nova-3` |
 | Mistral | `voxtral-mini-transcribe-3-0` |
 
-![Settings > Provider: switch between providers, each showing its one model, then select Check key.](docs/images/providers.gif)
+In **Providers > Hosted models**, choose **Add key** or **Manage key** on the model you want. You can manage any provider’s key while Local or another provider stays active. Browsing, checking a key and removing a key leave the recording destination unchanged.
 
-Echo reads saved keys from the OS credential store when you explicitly find or check a saved key, or transcribe. Configured indicators use non-secret saved-key metadata, so they do not prove that an OS item still exists or that a key works. Dashboard load and settings refresh do not inspect saved secrets. Check key reports whether the configured credential worked at the time of the check; provider network access and account limits still apply to later dictations.
+Paste a key in the password field and select **Check key**. Echo asks before saving each new or replacement key in macOS Keychain, Windows Credential Manager or the Linux system keyring. Cancel or Escape keeps the draft without saving or checking it. Confirming saves the key and sends a short silent audio clip to that provider. Checking an existing key sends the same clip. The microphone stays off. Provider charges may apply.
+
+If you already have a key in the OS store, select **Find saved key** under **Add key**, then **Check key**. Echo reads saved keys when you explicitly find or check one, or use Hosted transcription. Saved-key indicators come from metadata. They cannot confirm that the OS item still exists or the key works. A successful check applies at that moment. Network access and account limits still apply to later dictations.
+
+### On this device
+
+Local models run offline without a provider key in [optional Apple silicon Mac builds](docs/development.md#optional-local-engine-test-bundle). Open Setup > Transcription or Providers > Local models. Local ignores Hosted language, custom prompts and Phrasebook Terms. Replacements still work.
+
+#### Apple Speech
+
+Apple Speech needs macOS 26 or later and a build with the Apple Speech helper. Choose a language and region from **Apple Speech language**. Check the exact tag and installation status. Echo treats `en-GB` and `en-US` as different choices.
+
+1. If the language says **Not installed**, choose **Install language** and confirm the tag. macOS may download files. If macOS reaches its reservation limit, choose an installed language. Use **Cancel installation** to stop a pending request or **Refresh** to check progress.
+2. When the language says **Installed**, choose **Use Apple Speech**. Browsing and installation leave the recording destination unchanged. Check **Next recording** in Providers.
+3. Echo keeps your selection across restarts. If that exact language becomes unavailable, refresh its status, reinstall it if offered or choose another destination. Echo never switches automatically. History shows Apple Speech and the exact tag.
+
+macOS manages language files and memory. Echo cannot remove those files or unload system memory. macOS may keep files after cancellation, switching models or deleting Echo.
+
+#### Parakeet
+
+NVIDIA Parakeet TDT 0.6B v3 comes in two versions. Choose **Download** on Q4_K_M (485.4 MB), Q8_0 (739.5 MB) or both. Each file downloads and verifies independently. Your current source stays selected.
+
+After verification, choose **Use Parakeet Q4_K_M** or **Use Parakeet Q8_0** in Providers. In Setup, choose the matching **Local** button under **Transcription source**. Both versions detect the language automatically. Echo does not correct the detected language or use the Hosted language setting. History and the retry overlay identify the version.
+
+Echo checks the selected file offline after a restart. A missing or corrupt file or an unavailable engine leaves your choice in place. Echo never tries the other version or uploads the recording automatically.
+
+The first recording loads the selected version. Only one version runs at a time. **Providers > Local models** shows memory use in MiB on the loaded model when available. Echo frees that memory after ten idle minutes. Choose **Stop engine** to free it sooner. Stopping keeps the file, selection and pending retries. Recording again loads the model.
+
+Open **Model details** and expand **Supported languages** for all 25 languages. **Source and license** shows the pinned file, SHA-256, [conversion notice](src-tauri/src/services/local_models/NOTICE) and [CC BY 4.0 license](src-tauri/src/services/local_models/CC-BY-4.0.txt) offline.
+
+You can leave Providers while either file downloads. After an interruption, use **Resume** or **Retry**. **Cancel download** stops the download and clears the partial file. **Discard** clears an idle partial file. After restarting Echo, choose **Verify** to check a complete file locally. To remove an installed or invalid file, finish dictation and switch away from that version if selected. Choose **Remove** on its card and confirm the version. Cancel or Escape keeps the file. To repair a corrupt file, download it again and select it after verification.
+
+Before first choosing Q8_0, quit Echo and back up [the database](#locations). Restore that backup before downgrading to a build without Q8_0, even after switching to Hosted or Q4_K_M.
+
+#### Switching and recovery
+
+Finish dictation and delivery before stopping the engine or switching models. Choose **Use model** in Hosted models or **Switch to Hosted** in Local models, even without a saved key. Check the provider and model before confirming. Future recordings upload to that provider and may incur charges. Echo keeps your previous provider, language and prompt. Open **Hosted models > Add key** to enter a key or choose **Find saved key** before recording.
+
+If Local fails, expand the overlay and choose **Retry locally** or **Dismiss** before the countdown ends. You can retry once within 60 seconds with the original recording, model, language and Replacements on this device. Stopping the engine preserves the retry. Dismiss discards that recording. Changing the recording destination, including the Apple Speech language, discards all pending retries, even if you immediately switch back. You can cancel a pending transcription or paste in the expanded overlay. Cancellation cannot undo a completed paste.
 
 ## Privacy and local data
 
-- **Audio:** Rust captures and holds audio in native memory. Raw capture bytes do not pass through renderer IPC and are not saved to SQLite or diagnostic files. Audio is discarded after completion, failure or cancellation, subject to active native work releasing it.
-- **Provider uploads:** recorded audio and the selected language, prompt and Phrasebook terms can leave the device for provider processing. Some chunks upload while recording continues. Cancellation suppresses results but cannot recall a request already sent. Provider retention and account policies apply.
+- **Audio:** Rust captures and holds audio in native memory. Raw capture bytes do not pass through renderer IPC and are not saved to SQLite or diagnostic files. A failed Local attempt can keep audio in native memory for up to 60 seconds for retry. Otherwise Echo discards audio after completion, failure or cancellation as active native work releases it.
+- **Apple Speech:** the helper transcribes audio on this Mac. Only a confirmed installation asks macOS to reserve and download a language. Echo never falls back to a cloud speech service.
+- **Parakeet downloads:** only Download, Resume or Retry for a download can contact `huggingface.co` and `us.aws.cdn.hf.co` over HTTPS. The hosts see your IP address, the requested model and any requested byte range. Echo sends no audio, transcript, API key or settings. Opening Providers, inspecting languages and verifying a file are offline model operations.
+- **Provider uploads:** in Hosted mode, recorded audio and the selected language, prompt and Phrasebook terms can leave the device for provider processing. Some chunks upload while recording continues. Cancellation suppresses results but cannot recall a request already sent. Provider retention and account policies apply.
 - **Renderer text:** the webviews receive transcript text and metadata. The overlay can show partial text during recording. Final transcripts reach History and clipboard delivery.
 - **Credentials:** keys entered in dashboard drafts pass to native code for OS credential storage. Capture and transcription responses do not return saved keys to the renderer. Keys are not stored in SQLite or logs.
 - **SQLite:** the local database stores plaintext transcript text, replacement rules, settings, prompts, language, provider/model, recording metadata, timings and delivery outcomes. It stores no recorded audio or API keys.
 - **Clipboard:** automatic delivery requests exclusion from OS history and clipboard managers. Third-party managers may ignore those markers. Restoration preserves text only, so images and files are not restored. Explicit Copy and the double-tap copy use ordinary clipboard behavior, so clipboard managers can record that text. See [delivery mechanics and limits](docs/architecture.md#transcript-delivery).
-- **Update checks:** packaged Echo asks `https://echostt.app/update/latest.json` and, when that has no answer, `https://github.com/alegsm/Echo/releases/latest/download/latest.json` whether a newer release exists, at launch and once a day. The request carries no account, settings, transcript, key or Echo version, but like any web request it shows your IP address and the time to those hosts and to GitHub's download host. On macOS, an install downloads the release from GitHub. On Windows and Linux, the download button opens `https://github.com/alegsm/Echo/releases/latest` in your browser and Echo itself requests nothing more.
+- **Update checks:** packaged Echo asks `https://echostt.app/update/latest.json` and, when that has no answer, `https://github.com/alegsm/Echo/releases/latest/download/latest.json` whether a newer release exists, at launch and once a day. The request carries no account, settings, transcript, key or Echo version, but like any web request it shows your IP address and the time to those hosts and to GitHub's download host. On macOS, an install downloads the release from GitHub. On Windows and Linux, the download button opens `https://github.com/alegsm/Echo/releases/latest` in your browser and Echo makes no further update request.
 - **Diagnostics:** Debug log is off by default. It records bounded lifecycle events and aggregate signal statistics, excluding audio, transcripts, replacement rules, prompts, credentials, clipboard contents, raw provider bodies and device names or IDs. Settings > Debug log displays the actual log file path. If Echo crashes, it writes where in its code the crash happened to the same log, whether or not Debug log is on, with the same exclusions. Logs stay local unless you share them.
 
 ### Locations
@@ -105,6 +147,8 @@ Echo reads saved keys from the OS credential store when you explicitly find or c
 | Database | `~/Library/Application Support/app.echostt.desktop/echo.sqlite3` | `%LOCALAPPDATA%\app.echostt.desktop\echo.sqlite3` | `~/.local/share/app.echostt.desktop/echo.sqlite3` |
 | Logs | `~/Library/Logs/app.echostt.desktop/` | `%LOCALAPPDATA%\app.echostt.desktop\logs\` | `~/.local/share/app.echostt.desktop/logs/` |
 | Start Echo at login | `~/Library/LaunchAgents/Echo.plist` | `Echo` value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` | `~/.config/autostart/Echo.desktop` |
+
+Parakeet files live in the `models` folder beside `echo.sqlite3`. Installed files are `parakeet-tdt-0.6b-v3-Q4_K_M.gguf` and `parakeet-tdt-0.6b-v3-Q8_0.gguf`. Each partial download has the corresponding name with `.part` appended.
 
 The log directory contains `Echo.log`, `Echo.1.log` and `Echo.2.log`. Each is bounded to 1 MiB by [the native log writer](src-tauri/src/bounded_log.rs).
 
@@ -116,7 +160,9 @@ For ordinary history cleanup, use History's Delete, Clear or retention controls.
 
 To remove diagnostic files, turn off Debug log, quit Echo, then delete `Echo.log`, `Echo.1.log` and `Echo.2.log` from the log directory above. This does not clear History, settings or credentials.
 
-For a full local reset, first turn off **Start Echo at login** in Settings > Background, restore any Fn preference changed through Echo on macOS and remove saved provider keys through Settings > Provider. Quit Echo, then delete `echo.sqlite3` and any adjacent `echo.sqlite3-wal` and `echo.sqlite3-shm` files from the data directory above. Remove the three log files separately. Deleting the Echo app on macOS does not remove the login record, so turn the switch off before you delete or uninstall Echo on either OS. This resets local History, settings and replacement rules; removing the database alone does not remove OS credentials. Keys left in Keychain or Credential Manager can be reused through **Find saved key** after the reset, so remove them in Settings > Provider first if you don't want that.
+For a full local reset, remove any Parakeet model or partial download in Providers > Local models. macOS controls Apple Speech files separately. If Parakeet is active and you have no saved keys, choose **Switch to Hosted** there before removing Parakeet. If model storage was unavailable, check the models folder after quitting Echo. Remove only the model files you recognize.
+
+Turn off **Start Echo at login** in Settings > Background, restore any Fn preference changed through Echo on macOS and remove saved provider keys through Providers > Hosted models > Manage key > Remove key. Confirm each removal. Quit Echo, then delete `echo.sqlite3` and any adjacent `echo.sqlite3-wal` and `echo.sqlite3-shm` files from the data directory above. Remove the three log files separately. Deleting the Echo app on macOS does not remove the login record, so turn the switch off before you delete or uninstall Echo on either OS. This resets local History, settings and replacement rules; removing the database alone does not remove OS credentials. Keys left in Keychain or Credential Manager can be reused through **Find saved key** after the reset, so remove them in Hosted models first if you don't want that.
 
 Deletion does not retroactively compact free pages left by older versions, erase backups, or erase data already sent to providers or copied by other apps. [Storage mechanics](docs/architecture.md#storage) explain these limits.
 

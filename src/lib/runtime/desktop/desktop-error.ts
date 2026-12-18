@@ -12,6 +12,8 @@ export function runtimeErrorCode(error: unknown): EchoErrorCode {
     return 'capture_failed';
   }
   if (isSttJobError(error)) {
+    if (error.code === 'provider_silence' || error.code === 'invalid_audio') return 'empty_audio';
+    if (error.code === 'local_failed') return 'local_failed';
     if (error.code === 'missing_provider_key' || error.code === 'provider_credential_rejected') return 'missing_provider_key';
     if (error.code === 'provider_timeout') return 'provider_timeout';
     if (error.code === 'history_write_failed') return 'history_write_failed';
@@ -20,6 +22,7 @@ export function runtimeErrorCode(error: unknown): EchoErrorCode {
 }
 
 export function runtimeErrorMessage(error: unknown, code: EchoErrorCode) {
+  if (code === 'local_failed') return 'Local transcription failed. Check Providers > Local models.';
   if (isSttJobError(error)) return error.message;
   if (code === 'empty_audio') return 'No usable speech was captured.';
   if (code === 'microphone_permission_denied') return 'Microphone permission was denied. Open Settings to allow access.';

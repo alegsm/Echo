@@ -4,7 +4,7 @@ mod persistence;
 mod pipeline;
 mod probe;
 pub(crate) mod segments;
-mod settings;
+pub(super) mod settings;
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, WebviewWindow};
@@ -20,7 +20,7 @@ pub use probe::{ProbeProviderRequest, ProbeProviderResponse};
 use errors::runtime_unavailable;
 use events::{emit_job, emit_state, JobEvent};
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TranscribeArtifactRequest {
     pub(super) artifact_id: String,
@@ -100,6 +100,51 @@ pub async fn transcribe_audio_artifact(
     segments::execute(&app, &owner, request).await
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LocalRecoveryRequest {
+    artifact_id: String,
+    session_id: String,
+    intent_id: String,
+    token: String,
+}
+
+async fn local_action(
+    request: LocalRecoveryRequest,
+    window: WebviewWindow,
+    app: AppHandle,
+    dismiss: bool,
+) -> Result<Option<TranscribeArtifactResult>, SttJobError> {
+    super::window_authorization::require_overlay(&window).map_err(|_| SttJobError::invalid())?;
+    let owner = TrustedCaptureOwner::from_window_label(window.label());
+    let original = TranscribeArtifactRequest {
+        artifact_id: request.artifact_id,
+        session_id: request.session_id,
+        intent_id: request.intent_id,
+    };
+    segments::recover(&app, &owner, original, &request.token, dismiss).await
+}
+
+#[tauri::command]
+pub async fn retry_local_dictation(
+    request: LocalRecoveryRequest,
+    window: WebviewWindow,
+    app: AppHandle,
+) -> Result<TranscribeArtifactResult, SttJobError> {
+    local_action(request, window, app, false)
+        .await?
+        .ok_or_else(SttJobError::invalid)
+}
+
+#[tauri::command]
+pub async fn dismiss_local_dictation(
+    request: LocalRecoveryRequest,
+    window: WebviewWindow,
+    app: AppHandle,
+) -> Result<(), SttJobError> {
+    local_action(request, window, app, true).await.map(|_| ())
+}
+
 #[tauri::command]
 pub async fn probe_provider(
     request: ProbeProviderRequest,
@@ -124,7 +169,7 @@ pub fn cancel_transcription_job(
     let sequence = jobs.cancel(window.label(), &request.session_id, &request.intent_id)?;
     if window.label() == "overlay" {
         app.state::<segments::CaptureDictations>()
-            .cancel(&request.intent_id);
+            .cancel_session(&request.intent_id, Some(&request.session_id));
     }
     let runtime = app.state::<EchoRuntime>();
     let snapshot = match sequence {

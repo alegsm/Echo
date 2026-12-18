@@ -298,6 +298,7 @@ test.each(['found', 'not_found', 'invalid', 'unavailable', 'already_saved', 'sav
 
 function settings() {
   return {
+    transcriptionSource: 'hosted',
     pushToTalkShortcut: 'Fn',
     fallbackShortcut: 'Alt+Space',
     providerId: 'groq-whisper-turbo',

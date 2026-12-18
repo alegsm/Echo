@@ -1,8 +1,9 @@
-import type { EchoSettings } from '#lib/core/settings.ts';
+import type { DestinationConsent } from '#lib/core/types.ts';
+import { parakeet, parakeetQ8, type EchoSettings } from '#lib/core/settings.ts';
 import type { TranscriptRecord } from '#lib/core/transcript.ts';
 import type { NativeCaptureBoundary } from '#lib/runtime/desktop/native-capture-client.ts';
 
-export type PersistedSettings = { revision: number; settings: EchoSettings };
+export type PersistedSettings = { revision: number; settings: EchoSettings; destinationEpoch?: number };
 type NativeSettingsPatch = Omit<Partial<EchoSettings>,
   'customPrompt' | 'fallbackShortcut' | 'historyRetentionDays' | 'language'
 > & {
@@ -55,9 +56,10 @@ export function createNativeStorageClient(boundary: NativeCaptureBoundary) {
     async getSettings() {
       return normalizeSettingsEnvelope(await boundary.invoke<PersistedSettings>('get_persisted_settings'));
     },
-    async updateSettings(expectedRevision: number, patch: Partial<EchoSettings>) {
+    async updateSettings(expectedRevision: number, patch: Partial<EchoSettings>, consent?: DestinationConsent) {
       const result = await boundary.invoke<SettingsCommit>('update_persisted_settings', {
         expectedRevision,
+        ...(consent && { consent }),
         patch: encodeSettingsPatch(patch)
       });
       return {
@@ -97,9 +99,24 @@ function encodeSettingsPatch(patch: Partial<EchoSettings>): NativeSettingsPatch 
 }
 
 function normalizeSettingsEnvelope(envelope: PersistedSettings): PersistedSettings {
+  // Native storage resolves legacy rows before IPC. A missing source here is never evidence of Hosted.
+  if (envelope.settings.transcriptionSource !== 'hosted' && envelope.settings.transcriptionSource !== 'local') {
+    throw new Error('Transcription source unavailable.');
+  }
   const settings = { ...envelope.settings } as EchoSettings & Record<string, unknown>;
   for (const field of ['fallbackShortcut', 'language', 'customPrompt', 'historyRetentionDays'] as const) {
     if (settings[field] === null) settings[field] = undefined;
   }
+  const { localModel, appleSpeechLocale } = settings;
+  if (localModel === undefined && appleSpeechLocale === undefined) {
+    // A pre-Apple client envelope has neither field.
+    settings.localModel = parakeet;
+  } else if ((localModel !== parakeet && localModel !== parakeetQ8 && localModel !== 'apple-speech')
+    || (localModel === 'apple-speech' && appleSpeechLocale == null)
+    || (appleSpeechLocale != null && (typeof appleSpeechLocale !== 'string' || appleSpeechLocale.length > 128
+      || !/^[a-zA-Z]{2,8}(?:-[a-zA-Z0-9]{1,8})*$/.test(appleSpeechLocale)))) {
+    throw new Error('Local model unavailable.');
+  }
+  if (settings.appleSpeechLocale === null) settings.appleSpeechLocale = undefined;
   return { ...envelope, settings };
 }

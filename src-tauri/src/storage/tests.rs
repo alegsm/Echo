@@ -582,7 +582,7 @@ fn retired_settings_rows_load_save_and_reopen_without_resetting_live_values() {
             restore_clipboard: false,
             ..Default::default()
         };
-        let mut old = serde_json::to_value(&expected).unwrap();
+        let mut old = crate::storage::test_support::legacy_settings(&expected);
         old.as_object_mut().unwrap().remove("turboModeEnabled");
         old.as_object_mut().unwrap().remove("providerEnvVarNames");
         // A 0.3.2 row predates the Background settings, which must read as off.
@@ -654,11 +654,10 @@ fn retired_settings_rows_load_save_and_reopen_without_resetting_live_values() {
 fn recopy_on_double_tap_reads_on_for_older_rows_and_commits_alone() {
     let path = test_database("recopy-setting");
     let storage = initialized(&path);
-    let mut old = serde_json::to_value(PersistedSettings {
+    let mut old = test_support::legacy_settings(&PersistedSettings {
         recopy_on_double_tap: false,
         ..Default::default()
-    })
-    .unwrap();
+    });
     old.as_object_mut().unwrap().remove("recopyOnDoubleTap");
     let connection = rusqlite::Connection::open(&path).unwrap();
     connection
@@ -715,7 +714,7 @@ fn retired_settings_filter_keeps_live_validation_and_patch_rejection_strict() {
         serde_json::json!({"recopyOnDoubleTap": "true"}),
         serde_json::json!({"recopyOnDoubleTap": null}),
     ] {
-        let mut row = serde_json::to_value(PersistedSettings::default()).unwrap();
+        let mut row = crate::storage::test_support::legacy_settings(&PersistedSettings::default());
         row["turboModeEnabled"] = serde_json::json!(false);
         row["providerEnvVarNames"] = serde_json::json!({});
         row.as_object_mut()
@@ -894,7 +893,8 @@ fn credentials_saved_marker_upgrades_legacy_rows_and_preserves_explicit_false() 
             let path = test_database("saved-marker");
             let storage = initialized(&path);
             let connection = rusqlite::Connection::open(&path).unwrap();
-            let mut row = serde_json::to_value(PersistedSettings::default()).unwrap();
+            let mut row =
+                crate::storage::test_support::legacy_settings(&PersistedSettings::default());
             row.as_object_mut().unwrap().remove("providerKeySaved");
             row["providerCredentialModes"] = serde_json::json!({});
             for provider in ProviderId::ALL {
@@ -929,7 +929,8 @@ fn credentials_saved_marker_upgrades_legacy_rows_and_preserves_explicit_false() 
                     },
                 )
                 .unwrap();
-            let mut explicit = serde_json::to_value(&saved.current.settings).unwrap();
+            let mut explicit =
+                crate::storage::test_support::legacy_settings(&saved.current.settings);
             for provider in ProviderId::ALL {
                 explicit["providerKeySaved"][provider.as_str()] = false.into();
             }
@@ -962,7 +963,7 @@ fn credentials_retire_modes_after_legacy_inference_and_reject_renderer_modes() {
         let path = test_database("retire-modes");
         let storage = initialized(&path);
         let connection = rusqlite::Connection::open(&path).unwrap();
-        let mut row = serde_json::to_value(PersistedSettings::default()).unwrap();
+        let mut row = crate::storage::test_support::legacy_settings(&PersistedSettings::default());
         row["providerCredentialModes"] = modes;
         row["providerKeySaved"]["groq-whisper-turbo"] = true.into();
         row["providerKeyStatuses"]["groq-whisper-turbo"] = "valid".into();
@@ -1335,4 +1336,406 @@ fn stage_count(storage: &EchoStorage) -> u64 {
             row.get(0)
         })
         .unwrap()
+}
+
+#[test]
+fn local_marker_survives_switches_and_damaged_source_never_defaults_to_hosted() {
+    for damage in [
+        "DELETE FROM settings",
+        "UPDATE settings SET value_json=json_remove(value_json,'$.transcriptionSource')",
+        "UPDATE settings SET value_json=json_set(value_json,'$.transcriptionSource',null)",
+        "UPDATE settings SET value_json=json_set(value_json,'$.transcriptionSource','unknown')",
+        r#"UPDATE settings SET value_json='{"transcriptionSource":"local",' || substr(value_json,2)"#,
+        "DELETE FROM schema_meta WHERE key='transcription_source'",
+        "UPDATE schema_meta SET value='0' WHERE key='transcription_source'",
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("settings.sqlite3");
+        let storage = initialized(&path);
+        let patch = |source| SettingsPatch {
+            transcription_source: Some(source),
+            ..Default::default()
+        };
+        let raw = || {
+            storage
+                .lock()
+                .unwrap()
+                .query_row("SELECT value_json FROM settings", [], |r| {
+                    r.get::<_, String>(0)
+                })
+                .unwrap()
+        };
+        storage
+            .update_settings(0, patch(TranscriptionSource::Hosted))
+            .unwrap();
+        assert!(!raw().contains("transcriptionSource"));
+        assert!(storage
+            .update_settings(0, patch(TranscriptionSource::Local))
+            .is_err());
+        assert!(!raw().contains("transcriptionSource"));
+        let update = storage
+            .update_settings(1, patch(TranscriptionSource::Local))
+            .unwrap();
+        assert_eq!(update.changed_fields, [SettingsField::TranscriptionSource]);
+        assert_eq!(initialized(&path).read_settings().unwrap(), update.current);
+        storage
+            .update_settings(2, patch(TranscriptionSource::Hosted))
+            .unwrap();
+        storage
+            .update_settings(3, SettingsPatch::default())
+            .unwrap();
+        assert!(raw().contains("transcriptionSource"));
+        storage.lock().unwrap().execute(damage, []).unwrap();
+        assert!(storage.read_settings().is_err());
+        assert!(storage
+            .update_settings(4, patch(TranscriptionSource::Hosted))
+            .is_err());
+        drop(storage);
+        assert!(EchoStorage::open(&path).unwrap().initialize().is_err());
+    }
+    assert!(serde_json::from_str::<SettingsPatch>(r#"{"transcriptionSource":null}"#).is_err());
+}
+
+#[test]
+fn local_stages_commit_and_expire_with_only_their_transcript() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("history.sqlite3");
+    let storage = initialized(&path);
+    storage
+        .append_transcript(transcript("hosted", "9998-01-01T00:00:00Z"))
+        .unwrap();
+    let mut row = transcript("local", "2000-01-01T00:00:00Z");
+    row.provider_id = "local".into();
+    row.provider_model = Some(LOCAL_MODEL.into());
+    let stages = Some(LocalStages {
+        load_ms: Some(14.),
+        run_ms: 28.,
+    });
+    assert!(storage.append_with_stages(row.clone(), stages).is_err());
+    row.language = None;
+    row.prompt = None;
+    assert!(storage
+        .append_with_stages(
+            row.clone(),
+            Some(LocalStages {
+                load_ms: Some(2.),
+                run_ms: -1.
+            })
+        )
+        .is_err());
+    assert!(storage.get_transcript("local").unwrap().is_none());
+    storage.append_with_stages(row, stages).unwrap();
+    let count = |s: &EchoStorage| {
+        s.lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM transcript_stages", [], |r| {
+                r.get::<_, usize>(0)
+            })
+            .unwrap()
+    };
+    assert_eq!(count(&storage), 2);
+    drop(storage);
+    let reopened = initialized(&path);
+    assert_eq!(count(&reopened), 0);
+    assert!(reopened.get_transcript("hosted").unwrap().is_some());
+}
+
+#[test]
+fn apple_destination_survives_reopen_and_rejects_damaged_evidence() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("settings.sqlite3");
+    let storage = initialized(&path);
+    let patch = |json| serde_json::from_value::<SettingsPatch>(json).unwrap();
+    let local = storage
+        .update_settings(
+            0,
+            patch(serde_json::json!({"transcriptionSource":"local","language":"fr"})),
+        )
+        .unwrap();
+    let raw = |db: &Connection| {
+        db.query_row("SELECT value_json FROM settings", [], |r| {
+            r.get::<_, String>(0)
+        })
+        .unwrap()
+    };
+    assert!(!raw(&storage.lock().unwrap()).contains("localModel"));
+    assert_eq!(initialized(&path).read_settings().unwrap(), local.current);
+    let apple = patch(serde_json::json!({"localModel":"apple-speech","appleSpeechLocale":"en-US"}));
+    assert!(storage.update_settings(0, apple.clone()).is_err());
+    let saved = storage.update_settings(1, apple).unwrap();
+    assert_eq!(
+        saved.changed_fields,
+        [SettingsField::LocalModel, SettingsField::AppleSpeechLocale]
+    );
+    assert_eq!(saved.current.settings.language.as_deref(), Some("fr"));
+    assert_eq!(initialized(&path).read_settings().unwrap(), saved.current);
+    let json = raw(&storage.lock().unwrap());
+    for field in ["localModel", "appleSpeechLocale", "transcriptionSource"] {
+        let mut missing: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let value = missing.as_object_mut().unwrap().remove(field).unwrap();
+        for damaged in [
+            missing.to_string(),
+            format!(r#"{{"{field}":{value},{}"#, &json[1..]),
+        ] {
+            storage
+                .lock()
+                .unwrap()
+                .execute("UPDATE settings SET value_json=?1", [damaged])
+                .unwrap();
+            assert!(storage.read_settings().is_err());
+            assert!(EchoStorage::open(&path).unwrap().initialize().is_err());
+        }
+    }
+    for damaged in [
+        json.replace("en-US", "en-GB"),
+        json.replace("apple-speech", LOCAL_MODEL),
+        json.replace("\"local\"", "\"hosted\""),
+    ] {
+        storage
+            .lock()
+            .unwrap()
+            .execute("UPDATE settings SET value_json=?1", [damaged])
+            .unwrap();
+        assert!(storage.read_settings().is_err());
+    }
+    storage
+        .lock()
+        .unwrap()
+        .execute("UPDATE settings SET value_json=?1", [json])
+        .unwrap();
+    storage
+        .update_settings(2, patch(serde_json::json!({"localModel":LOCAL_MODEL})))
+        .unwrap();
+    storage
+        .update_settings(
+            3,
+            patch(serde_json::json!({"transcriptionSource":"hosted"})),
+        )
+        .unwrap();
+    let saved = initialized(&path).read_settings().unwrap();
+    assert_eq!(
+        serde_json::to_value(saved.settings).unwrap()["appleSpeechLocale"],
+        "en-US"
+    );
+    storage
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE schema_meta SET value='1' WHERE key='transcription_source'",
+            [],
+        )
+        .unwrap();
+    assert!(storage.read_settings().is_err());
+}
+
+#[test]
+fn local_history_requires_exact_provenance_and_reopens_both_parakeets_apple_and_hosted() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("history.sqlite3");
+    let storage = initialized(&path);
+    let hosted = transcript("hosted", "9998-01-01T00:00:00Z");
+    storage.append_transcript(hosted.clone()).unwrap();
+    let mut row = hosted.clone();
+    row.provider_id = "local".into();
+    row.id = "apple".into();
+    row.provider_model = Some(APPLE_MODEL.into());
+    let stages = Some(LocalStages {
+        load_ms: None,
+        run_ms: 1.,
+    });
+    assert!(storage.append_with_stages(row.clone(), stages).is_err());
+    row.prompt = None;
+    for tag in [
+        None,
+        Some(" en-US"),
+        Some("en--US"),
+        Some("en_US"),
+        Some("en-US "),
+    ] {
+        row.language = tag.map(str::to_owned);
+        assert!(storage.append_with_stages(row.clone(), stages).is_err());
+    }
+    row.language = Some("zh-Hant-TW".into());
+    storage.append_with_stages(row.clone(), stages).unwrap();
+    let mut q4 = row.clone();
+    q4.id = "q4".into();
+    q4.provider_model = Some(LOCAL_MODEL.into());
+    q4.language = None;
+    storage.append_with_stages(q4.clone(), stages).unwrap();
+    let mut q8 = q4.clone();
+    q8.id = "q8".into();
+    q8.provider_model = Some("parakeet-v3-q8-0".into());
+    for model in [
+        None,
+        Some("local"),
+        Some("parakeet-v3"),
+        Some("parakeet-v3-q8-0 "),
+    ] {
+        let mut invalid = q8.clone();
+        invalid.provider_model = model.map(str::to_owned);
+        assert!(storage.append_with_stages(invalid, stages).is_err());
+    }
+    for valid in [&q4, &q8] {
+        let mut invalid = valid.clone();
+        invalid.id = "invalid".into();
+        invalid.language = Some("en-US".into());
+        assert!(storage.append_with_stages(invalid.clone(), stages).is_err());
+        invalid.language = None;
+        invalid.prompt = Some("hint".into());
+        assert!(storage.append_with_stages(invalid.clone(), stages).is_err());
+        invalid.prompt = None;
+        invalid.source = "web".into();
+        assert!(storage.append_with_stages(invalid, stages).is_err());
+    }
+    storage.append_with_stages(q8.clone(), stages).unwrap();
+    drop(storage);
+    let page = initialized(&path).list_history(10, None).unwrap();
+    assert_eq!(page.total_count, 4);
+    for expected in [hosted, row, q4, q8] {
+        assert!(page.records.iter().any(|item| item.record == expected));
+    }
+}
+
+#[test]
+fn q8_evidence_survives_restarts_metadata_and_first_apple_choice() {
+    use serde_json::json;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("settings.sqlite3");
+    let storage = initialized(&path);
+    let patch = |value| serde_json::from_value::<SettingsPatch>(value).unwrap();
+    let read = || initialized(&path).read_settings().unwrap();
+    let assert_saved = |source, model, locale: Option<&str>| {
+        let saved = read().settings;
+        assert_eq!(serde_json::to_value(saved.local_model).unwrap(), model);
+        assert_eq!(
+            serde_json::to_value(saved.transcription_source).unwrap(),
+            source
+        );
+        assert_eq!(saved.apple_speech_locale.as_deref(), locale);
+        let marker: String = storage
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT value FROM schema_meta WHERE key='transcription_source'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let expected = if let Some(tag) = locale {
+            json!([2, source, model, tag])
+        } else {
+            json!([3, source, model])
+        };
+        assert_eq!(marker, expected.to_string());
+    };
+    let save = |value| {
+        storage
+            .update_settings(read().revision, patch(value))
+            .unwrap()
+    };
+    save(json!({"transcriptionSource":"local","localModel":LOCAL_MODEL_Q8}));
+    assert_saved("local", LOCAL_MODEL_Q8, None);
+    storage
+        .set_provider_key_saved(crate::providers::ProviderId::GroqWhisperTurbo, true)
+        .unwrap();
+    assert_saved("local", LOCAL_MODEL_Q8, None);
+    save(json!({"transcriptionSource":"hosted"}));
+    assert_saved("hosted", LOCAL_MODEL_Q8, None);
+    save(json!({"transcriptionSource":"local"}));
+    assert_saved("local", LOCAL_MODEL_Q8, None);
+    let before = read();
+    let mut registrations = vec![];
+    let result = storage.update_settings_with_login_item_using(
+        before.revision,
+        patch(json!({"localModel":LOCAL_MODEL,"launchAtLogin":true})),
+        |on| {
+            registrations.push(on);
+            Ok::<_, StorageError>(())
+        },
+        |_| Err(rusqlite::Error::ExecuteReturnedResults),
+    );
+    assert_eq!(result.unwrap_err(), StorageError::Database);
+    assert_eq!(registrations, [true, false]);
+    assert_eq!(read(), before);
+    save(json!({"localModel":LOCAL_MODEL}));
+    assert_saved("local", LOCAL_MODEL, None);
+    save(json!({"localModel":LOCAL_MODEL_Q8}));
+    save(json!({"transcriptionSource":"hosted"}));
+    save(json!({"transcriptionSource":"local","localModel":LOCAL_MODEL}));
+    assert_saved("local", LOCAL_MODEL, None);
+    save(json!({"localModel":"apple-speech","appleSpeechLocale":"fr-CA"}));
+    assert_saved("local", APPLE_MODEL, Some("fr-CA"));
+    for model in [LOCAL_MODEL_Q8, LOCAL_MODEL] {
+        save(json!({"localModel":model}));
+        assert_saved("local", model, Some("fr-CA"));
+        save(json!({"transcriptionSource":"hosted"}));
+        assert_saved("hosted", model, Some("fr-CA"));
+        save(json!({"transcriptionSource":"local"}));
+    }
+}
+
+#[test]
+fn q8_rejects_unknown_models_and_damaged_or_missing_evidence() {
+    use serde_json::json;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("settings.sqlite3");
+    let storage = initialized(&path);
+    for invalid in [
+        json!(null),
+        json!("parakeet-v3-q8"),
+        json!("parakeet-v3-q8-0 "),
+        json!(1),
+        json!({"parakeet-v3-q8-0":null}),
+    ] {
+        assert!(serde_json::from_value::<SettingsPatch>(json!({"localModel":invalid})).is_err());
+        let mut persisted = serde_json::to_value(PersistedSettings::default()).unwrap();
+        persisted["localModel"] = invalid;
+        assert!(serde_json::from_value::<PersistedSettings>(persisted).is_err());
+    }
+    let patch =
+        serde_json::from_value(json!({"transcriptionSource":"local","localModel":LOCAL_MODEL_Q8}))
+            .unwrap();
+    storage.update_settings(0, patch).unwrap();
+    let db = Connection::open(&path).unwrap();
+    let original: String = db
+        .query_row("SELECT value_json FROM settings", [], |r| r.get(0))
+        .unwrap();
+    let reject = |raw: &str| {
+        db.execute("UPDATE settings SET value_json=?1", [raw])
+            .unwrap();
+        assert_eq!(storage.read_settings().unwrap_err(), StorageError::Database);
+        assert_eq!(
+            storage
+                .update_settings(1, SettingsPatch::default())
+                .unwrap_err(),
+            StorageError::Database
+        );
+        assert!(EchoStorage::open(&path).unwrap().initialize().is_err());
+    };
+    for field in ["localModel", "transcriptionSource"] {
+        let mut missing: serde_json::Value = serde_json::from_str(&original).unwrap();
+        let value = missing.as_object_mut().unwrap().remove(field).unwrap();
+        reject(&missing.to_string());
+        missing[field] = json!(null);
+        reject(&missing.to_string());
+        reject(&format!(r#"{{"{field}":{value},{}"#, &original[1..]));
+    }
+    reject(&original.replace(r#""parakeet-v3-q8-0""#, r#"{"parakeet-v3-q8-0":null}"#));
+    reject(&original.replace(r#""local""#, r#"{"local":null}"#));
+    reject(&original.replace(LOCAL_MODEL_Q8, LOCAL_MODEL));
+    reject(&original.replace(r#""local""#, r#""hosted""#));
+    reject(&format!(r#"{{"appleSpeechLocale":null,{}"#, &original[1..]));
+    reject("{broken");
+    db.execute(
+        "UPDATE schema_meta SET value='1' WHERE key='transcription_source'",
+        [],
+    )
+    .unwrap();
+    reject(&original);
+    db.execute(
+        "DELETE FROM schema_meta WHERE key='transcription_source'",
+        [],
+    )
+    .unwrap();
+    reject(&original);
 }

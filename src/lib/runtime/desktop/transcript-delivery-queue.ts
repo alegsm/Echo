@@ -9,7 +9,7 @@ export type TranscriptDeliveryTask = {
 };
 
 type TranscriptDeliveryQueueOptions = {
-  deliver(task: TranscriptDeliveryTask): Promise<void>;
+  deliver(task: TranscriptDeliveryTask, live: () => boolean): Promise<void>;
 };
 
 /** Orders clipboard/paste delivery while allowing native transcription jobs to overlap. */
@@ -18,7 +18,8 @@ export function createTranscriptDeliveryQueue(options: TranscriptDeliveryQueueOp
   let isDisposed = false;
 
   return {
-    enqueue(transcription: Promise<TranscriptDeliveryTask>) {
+    enqueue(transcription: Promise<TranscriptDeliveryTask>, active: () => boolean = () => true) {
+      const live = () => !isDisposed && active();
       const settled = transcription.then(
         (task) => ({ ok: true as const, task }),
         (error: unknown) => ({ error, ok: false as const })
@@ -26,7 +27,7 @@ export function createTranscriptDeliveryQueue(options: TranscriptDeliveryQueueOp
       const delivery = deliveryTail.then(async () => {
         const result = await settled;
         if (!result.ok) throw result.error;
-        if (!isDisposed) await options.deliver(result.task);
+        if (live()) await options.deliver(result.task, live);
       });
       deliveryTail = delivery.catch(() => undefined);
       return delivery;

@@ -84,6 +84,8 @@ fn request(intent_id: &str, session_id: &str, artifact_id: &str) -> JobRequest {
 
 fn settings() -> FrozenJobSettings {
     FrozenJobSettings {
+        activity: Default::default(),
+        local: None,
         provider_id: ProviderId::GroqWhisperTurbo,
         language: Some("en".to_string()),
         prompt: Some("Echo, Sample".to_string()),
@@ -138,4 +140,50 @@ fn segments_repair_slot_leaves_five_permits_and_returns_on_drop() {
         let next_repair = another.await;
         drop((returned, next_repair, chunks));
     });
+}
+
+#[test]
+fn cancellation_and_disposal_fence_history_and_unsaved_delivery() {
+    let jobs = TranscriptionJobs::default();
+    let mut record = crate::storage::test_support::transcript("id", "2026-01-01T00:00:00Z");
+    let job = jobs
+        .admit_initial(request("canceled", "s", "a"), settings())
+        .unwrap();
+    jobs.cancel("dashboard", "s", "canceled").unwrap();
+    assert!(jobs
+        .commit_transcript(&job, &record, true, || panic!("canceled history write"))
+        .is_err());
+    for (intent, dispose) in [("cancel", false), ("dispose", true)] {
+        let job = jobs
+            .admit_initial(request(intent, "s", "a"), settings())
+            .unwrap();
+        record.id = intent.into();
+        let result = jobs
+            .commit_transcript(&job, &record, true, || {
+                Err(crate::storage::StorageError::Database)
+            })
+            .unwrap();
+        assert!(result.is_err());
+        let id = AttemptProof {
+            intent_id: intent.into(),
+            session_id: "s".into(),
+            artifact_id: "a".into(),
+            transcript_id: intent.into(),
+        };
+        let claim = |text, policy| jobs.claim_delivery("dashboard", &id, text, policy);
+        assert!(claim("substitute", (true, true)).is_none());
+        assert!(claim(&record.text, (false, true)).is_none());
+        assert!(jobs
+            .delivery_revision("dashboard", "s", intent, intent)
+            .is_err());
+        let issued = claim(&record.text, (true, true)).unwrap();
+        assert!(issued.live());
+        assert!(claim(&record.text, (true, true)).is_none());
+        if dispose {
+            jobs.cancel_owner("dashboard").unwrap();
+        } else {
+            jobs.cancel("dashboard", "s", intent).unwrap();
+        }
+        assert!(!issued.live());
+    }
 }

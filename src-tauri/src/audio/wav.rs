@@ -32,7 +32,7 @@ const HEADER_BYTES: usize = 44;
 /// The PCM bytes of a WAV in exactly the format `encode_wav` writes: 16 kHz, mono,
 /// signed 16-bit, with a data length that matches the buffer. Anything else is `None`,
 /// so callers never guess at a layout they did not produce.
-pub(super) fn pcm16_mono_data(wav: &[u8]) -> Option<&[u8]> {
+pub(crate) fn pcm16_mono_data(wav: &[u8]) -> Option<&[u8]> {
     let (header, data) = wav.split_at_checked(HEADER_BYTES)?;
     let word = |offset: usize| u32::from_le_bytes(header[offset..offset + 4].try_into().unwrap());
     let half = |offset: usize| u16::from_le_bytes(header[offset..offset + 2].try_into().unwrap());
@@ -42,6 +42,9 @@ pub(super) fn pcm16_mono_data(wav: &[u8]) -> Option<&[u8]> {
         && half(20) == 1
         && half(22) == CHANNEL_COUNT
         && word(24) == SAMPLE_RATE
+        && word(4) as usize == wav.len() - 8
+        && word(28) == SAMPLE_RATE * 2
+        && half(32) == 2
         && half(34) == 16
         && &header[36..40] == b"data"
         && usize::try_from(word(40)) == Ok(data.len());

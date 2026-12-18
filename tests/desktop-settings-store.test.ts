@@ -101,3 +101,82 @@ async function waitFor(predicate) {
   }
   throw new Error('Condition was not met');
 }
+
+test('a late Local commit response cannot return a superseded source to the dashboard', async () => {
+  const late = deferred();
+  const hosted = revision => ({ revision, settings: { ...defaultSettings, transcriptionSource: 'hosted' } });
+  const harness = createHarness({ reads: [hosted(1), hosted(3)], update: () => late.promise });
+  const store = createNativeSettingsStore(harness.client);
+  await store.start();
+  const saving = store.update({ transcriptionSource: 'local' });
+  await store.reload();
+  late.resolve({ current: { revision: 2, settings: { ...defaultSettings, transcriptionSource: 'local' } } });
+  expect((await saving).transcriptionSource).toBe('hosted');
+  store.dispose();
+});
+
+test('only native storage may resolve a legacy source, missing or damaged IPC evidence fails closed', async () => {
+  for (const transcriptionSource of [null, undefined, 'fallback']) {
+    const client = createNativeStorageClient({
+      async invoke() { return { revision: 3, settings: { ...defaultSettings, transcriptionSource } }; }
+    });
+    await expect(client.getSettings()).rejects.toThrow('Transcription source unavailable');
+  }
+});
+
+test('a confirmed destination cannot rebase onto a later settings revision', async () => {
+  const local = revision => ({ revision, settings: { ...defaultSettings, transcriptionSource: 'local' } });
+  const writes = [];
+  const harness = createHarness({ reads: [local(4), local(5), local(5)], update: async (...args) => {
+    writes.push(args);
+    throw new Error('stale consent reached storage');
+  } });
+  const store = createNativeSettingsStore(harness.client);
+  await store.start();
+  const revision = store.getRevision();
+  await store.reload();
+  await expect(store.update({ transcriptionSource: 'hosted' }, {
+    revision, consent: { revision, from: 'local', fromLocalModel: defaultSettings.localModel, to: 'hosted', providerId: defaultSettings.providerId,
+      keySaved: false, discardRetries: true }
+  })).rejects.toThrow('Destination changed');
+  expect(writes).toEqual([]);
+  expect(store.getRevision()).toBe(5);
+  store.dispose();
+});
+
+test('Apple settings preserve the exact locale and refuse damaged model evidence', async () => {
+  const read = fields => createNativeStorageClient({
+    async invoke() { return { revision: 3, settings: { ...defaultSettings, transcriptionSource: 'local', ...fields } }; }
+  }).getSettings();
+  const apple = { localModel: 'apple-speech', appleSpeechLocale: 'en-US', language: 'fr' };
+  expect((await read(apple)).settings).toMatchObject(apple);
+  for (const fields of [{ localModel: 'unknown' }, { localModel: 'apple-speech' },
+    { ...apple, appleSpeechLocale: ' en-US' }, { ...apple, localModel: undefined }]) {
+    await expect(read(fields)).rejects.toThrow();
+  }
+});
+
+test('a failed publication reloads the committed Q8 destination and ignores late replies', async () => {
+  const q8 = 'parakeet-v3-q8-0';
+  let settings = { ...defaultSettings, transcriptionSource: 'local', appleSpeechLocale: null };
+  let revision = 1;
+  const store = createNativeSettingsStore(createNativeStorageClient({
+    async invoke(command, args) {
+      if (command === 'get_persisted_settings') return { revision, settings };
+      expect(command).toBe('update_persisted_settings');
+      settings = { ...settings, ...args.patch };
+      revision++;
+      throw 'publish_failed';
+    },
+    listen: async () => () => {}
+  }));
+  await store.start();
+  const consent = { revision, from: 'local', fromLocalModel: settings.localModel, to: 'local', toLocalModel: q8, discardRetries: true };
+  await expect(store.update({ localModel: q8 }, { revision, consent })).rejects.toBe('publish_failed');
+  expect(store.get()?.localModel).toBe(q8);
+  expect(store.getRevision()).toBe(2);
+  revision = 1;
+  settings = defaultSettings;
+  expect((await store.reload()).localModel).toBe(q8);
+  store.dispose();
+});

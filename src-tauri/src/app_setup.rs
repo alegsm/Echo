@@ -1,6 +1,8 @@
 use crate::audio::{AudioCapturePolicy, DesktopAudioCapture, TrustedCaptureOwner};
 use crate::commands::stt::segments::CaptureDictations;
+use crate::services::apple_speech::AppleSpeech;
 use crate::services::background_mode::{self, CloseAction};
+use crate::services::local_models::LocalModels;
 use crate::services::login_item;
 use crate::services::runtime::EchoRuntime;
 use crate::services::transcription_jobs::TranscriptionJobs;
@@ -99,6 +101,12 @@ fn show_tray_and_dashboard(app: &tauri::App, dashboard_visible: bool) {
 }
 
 pub fn shutdown_application<R: tauri::Runtime>(app: &AppHandle<R>) {
+    if let Some(speech) = app.try_state::<AppleSpeech>() {
+        speech.shutdown();
+    }
+    if let Some(models) = app.try_state::<std::sync::Arc<LocalModels>>() {
+        models.shutdown();
+    }
     if let Some(dictations) = app.try_state::<CaptureDictations>() {
         dictations.cancel_all();
     }
@@ -120,6 +128,29 @@ fn initialize_runtime(
 ) -> Result<DesktopAudioCapture, Box<dyn std::error::Error>> {
     let directory = commands::storage::setup::directory(app)?;
     let persisted = bootstrap(app, &directory)?;
+    let models = std::sync::Arc::new(LocalModels::new(directory));
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        let handle = app.handle().clone();
+        models.engine.observe(move |status| {
+            let _ = handle.emit_to("dashboard", "echo-local-engine-status", status);
+        });
+    }
+    app.manage(AppleSpeech::default());
+    app.manage(models.clone());
+    if let Some(model_id) = persisted.settings.selected_parakeet() {
+        let handle = app.handle().clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let _ = models.reserve(model_id).verify(|| true);
+            if let Ok(status) = models.request(
+                model_id,
+                crate::services::local_models::Action::Read,
+                std::sync::Arc::new(|_| {}),
+            ) {
+                let _ = handle.emit_to("dashboard", "echo-local-model-status", status);
+            }
+        });
+    }
     app.manage(CaptureDictations::with_partial_publisher(
         commands::stt::events::overlay_partial_publisher(app.handle().clone()),
     ));
@@ -196,14 +227,17 @@ fn configure_overlay(app: &tauri::App, audio_capture: &DesktopAudioCapture) {
     let capture = audio_capture.clone();
     let jobs = app.state::<TranscriptionJobs>().inner().clone();
     overlay.on_window_event(move |event| {
-        if matches!(event, WindowEvent::CloseRequested { .. }) {
+        if matches!(
+            event,
+            WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed
+        ) {
             platform::set_fn_hotkey_capture_enabled(false);
             if let Err(error) = app_handle.global_shortcut().unregister_all() {
                 log::warn!("Could not unregister overlay shortcuts: {error}");
             }
-            let _ = capture.cleanup_owner(TrustedCaptureOwner::from_window_label("overlay"));
-            app_handle.state::<CaptureDictations>().cancel_all();
             let _ = jobs.cancel_owner("overlay");
+            app_handle.state::<CaptureDictations>().cancel_all();
+            let _ = capture.cleanup_owner(TrustedCaptureOwner::from_window_label("overlay"));
         }
     });
 }
@@ -213,6 +247,11 @@ fn configure_dashboard<R: tauri::Runtime>(app: &AppHandle<R>, dashboard: &tauri:
     let runtime = app.state::<EchoRuntime>().inner().clone();
     let window = dashboard.clone();
     dashboard.on_window_event(move |event| {
+        if matches!(event, WindowEvent::Destroyed) {
+            if let Some(speech) = app_handle.try_state::<AppleSpeech>() {
+                speech.owner_gone();
+            }
+        }
         let WindowEvent::CloseRequested { api, .. } = event else {
             return;
         };
@@ -231,6 +270,9 @@ fn configure_dashboard<R: tauri::Runtime>(app: &AppHandle<R>, dashboard: &tauri:
                 ),
             );
             return;
+        }
+        if let Some(speech) = app_handle.try_state::<AppleSpeech>() {
+            speech.owner_gone();
         }
         if let Some(capture) = app_handle.try_state::<DesktopAudioCapture>() {
             let _ = capture.cleanup_owner(TrustedCaptureOwner::from_window_label("dashboard"));

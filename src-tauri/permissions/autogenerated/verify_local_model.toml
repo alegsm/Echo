@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-verify-local-model"
+description = "Enables the verify_local_model command without any pre-configured scope."
+commands.allow = ["verify_local_model"]
+
+[[permission]]
+identifier = "deny-verify-local-model"
+description = "Denies the verify_local_model command without any pre-configured scope."
+commands.deny = ["verify_local_model"]

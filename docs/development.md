@@ -24,7 +24,9 @@ The explicit build target is Chrome 111, Edge 111, Firefox 114 and Safari 16.4. 
 Background mode adds two behaviors that reach outside a checkout. Read both before you run `bun run tauri:dev` or a packaged build.
 
 - **Single instance.** Echo allows one running copy per app identifier. After a packaged Echo of this version has started, `bun run tauri:dev` with the same identifier (`app.echostt.desktop`) hands its launch to the packaged Echo through the single-instance plugin and exits, so no development window opens. Quit the packaged Echo first, from the tray's **Quit Echo** or, on macOS, with Cmd+Q while its dashboard is open. With the dashboard hidden, Echo is out of the Dock and Cmd+Tab, so use **Quit Echo**. A running development build does the same to a packaged launch. A development build also writes a real login item for its own executable if you turn on **Start Echo at login**. Turn it off before you quit.
-- **Settings downgrade.** This version stores `runInBackground` and `launchAtLogin` in the settings row, and any settings write adds both. Echo 0.3.2 rejects a row with unknown keys and does not start. Back up `echo.sqlite3` (see [locations](../README.md#locations)) before you run this version against a database you want to keep. To go back to 0.3.2, restore the backup or remove both keys from the row. [Storage](architecture.md#storage) has the details.
+- **Settings downgrade.** Quit Echo and back up [`echo.sqlite3`](../README.md#locations) before using a new build. Restore a backup from the target version before downgrading. Echo 0.3.2 rejects newer keys such as `runInBackground` and `launchAtLogin`. Removing those keys alone cannot undo later Local settings.
+
+Choosing Q8_0 without a saved Apple Speech language writes the marker `[3,source,model]`. With a saved Apple language, Echo uses `[2,source,model,locale]`. Switching back to Hosted or Q4_K_M keeps the explicit model field. Restore a pre-Q8 backup before returning to a build without Q8 support. See [Storage](architecture.md#storage) for the older formats.
 
 ## macOS source build
 
@@ -44,11 +46,23 @@ Build a local app bundle:
 bun run tauri:build --bundles app
 ```
 
-The output is `src-tauri/target/release/bundle/macos/Echo.app`. A local test install can use an ad-hoc signature:
+The output is `src-tauri/target/release/bundle/macos/Echo.app`. For repeated Mac tests, replace the same `/Applications/Echo.app` with bundle ID `app.echostt.desktop`. Use the same Developer ID Application identity for each build. macOS tracks [privacy access by code requirement](https://developer.apple.com/documentation/xcode/creating-distribution-signed-code-for-the-mac/). Switching from an ad-hoc signature can require another permission prompt.
+
+For a local test, set `APP` to the staged bundle and `APPLE_SIGNING_IDENTITY` to the installed identity from `security find-identity -v -p codesigning`. Sign each included helper before the app. From the repository root, run in a shell that stops on error.
 
 ```sh
-codesign --force --deep --sign - --identifier app.echostt.desktop src-tauri/target/release/bundle/macos/Echo.app
-codesign --verify --deep --strict src-tauri/target/release/bundle/macos/Echo.app
+set -eu
+for helper in echo-local-engine echo-apple-speech; do
+  path="${APP:?}/Contents/MacOS/$helper"
+  if [ -f "$path" ]; then
+    codesign --force --options runtime --timestamp=none --sign "${APPLE_SIGNING_IDENTITY:?}" \
+      --identifier "app.echostt.desktop.$helper" "$path"
+  fi
+done
+codesign --force --options runtime --timestamp=none --sign "${APPLE_SIGNING_IDENTITY:?}" \
+  --entitlements src-tauri/Entitlements.plist "${APP:?}"
+codesign --verify --deep --strict "$APP"
+codesign -d -r- "$APP"
 ```
 
 `[profile.release]` in [Cargo.toml](../src-tauri/Cargo.toml) sets `lto = "fat"`, `codegen-units = 1` and `strip = "symbols"` (keeping Cargo's `opt-level = 3` and unwinding panics) to shrink the shipped `echo` binary at the cost of longer release link times. Under `[profile.release.build-override]`, `strip = "none"` leaves build scripts, proc macros and their build-time dependencies unstripped without exempting the shipped `echo` binary from release symbol stripping. Without that override, a release build on macOS 27 fails with `can't find crate` for every proc macro because Rust 1.94.1's strip step leaves each proc-macro library with a misaligned string table that the macOS 27 loader refuses to load. Remove `[profile.release.build-override]` when a pinned Rust toolchain's stripped proc macros load on macOS 27.
@@ -60,6 +74,50 @@ APPLE_SIGNING_IDENTITY='Developer ID Application: YOUR NAME (TEAMID)' bun run ta
 ```
 
 The placeholder must be replaced with your installed identity. Ad-hoc signing is neither a distribution signature nor notarization. These commands do not establish a published or notarized release. Keep signing credentials outside the repository. Record the source commit and whether the checkout was dirty with each acceptance build.
+
+### Optional local engine test bundle
+
+On Apple silicon, start with the dependencies above and an offline Cargo cache.
+Use CMake 3.21 or newer, Git 2.32 or newer, Python 3.8 or newer and a trusted
+local transcribe.cpp Git repository containing commit
+`fcdf11ce393741db1bf7a84c9d3b6d74c6684866` with vendored ggml.
+Set `ECHO_TRANSCRIBE_GIT` to its absolute directory, then run from the Echo root.
+
+```sh
+scripts/build-local-macos.sh
+```
+
+The [script](../scripts/build-local-macos.sh) builds the arm64 helper offline,
+runs [synthetic tests](../local-engine/README.md), then builds an unsigned app
+using [the optional override](../src-tauri/tauri.local-engine.conf.json).
+It checks the bundled helper and notices against their inputs. It skips
+distribution signing, notarization and updater artifacts. Add `--helper-only`
+to stop after staging the tested helper. Ordinary builds need no engine inputs.
+
+The app is `src-tauri/target/local-engine/cargo/aarch64-apple-darwin/release/bundle/macos/Echo.app`.
+Inside it, `Contents/MacOS/echo-local-engine` sits beside Echo and
+`Contents/Resources/local-engine/` contains the two license files.
+The bundle contains no model weights. For local installation, use the signing
+commands above with a staged copy of this app.
+
+Use an isolated test account. Quit Echo and back up [the database](../README.md#locations) before first choosing Q8_0. Restore that backup before downgrading to a build without Q8_0, even after selecting Hosted or Q4_K_M. Keep a pre-Local backup for older builds.
+
+Follow [Local setup](../README.md#on-this-device) without a key. Check independent progress, cancellation, resume and verification for Q4_K_M and Q8_0. Confirm that installing either file leaves the destination unchanged. Select Q4_K_M, then Q8_0, then Q4_K_M. For each selection, restart offline and check short speech, speech over a minute and automatic stop. Check Replacements in the preview and final text, one paste, and Local provenance after reopening History. Try switching during capture, inference and delivery. Each attempt must leave the destination unchanged. Check that Stop frees memory and preserves Local and any pending retries. Confirm switching to Hosted, then switch back and check that the old retry has gone. Check failure, local retry, dismissal, expiry and cancellation before paste. Check the [opt-in capture test](../local-engine/README.md#opt-in-capture-test) separately from physical acceptance.
+
+### Optional Apple Speech test bundle
+
+Echo still targets macOS 13.3. The optional Apple Speech helper targets Apple silicon and macOS 26 or later. Use Swift 6 and an SDK that includes macOS 26 Speech APIs. The native Apple silicon tests use `/usr/bin/python3` for synthetic helper processes. The [Swift build](../local-engine/apple/build.sh) uses `python3` on PATH for its synthetic pipe tests.
+
+```sh
+scripts/build-local-macos.sh --apple-speech --helper-only
+scripts/build-local-macos.sh --apple-speech
+```
+
+The first command tests and stages only the Apple helper. The second also needs the [Parakeet build inputs](#optional-local-engine-test-bundle) and bundles both helpers with [the Apple override](../src-tauri/tauri.apple-speech.conf.json). It writes `src-tauri/target/local-engine/cargo-apple/aarch64-apple-darwin/release/bundle/macos/Echo.app` and checks `Contents/MacOS/echo-apple-speech` against the staged executable. Omitting `--apple-speech` keeps the Parakeet-only build. Signed release packaging needs separate verification.
+
+Quit Echo and back up [the database](../README.md#locations) before the first Apple Speech selection. Restore that backup with the prior build before downgrading, even after switching back to Hosted or Parakeet. A database restore does not remove macOS language files.
+
+Use the [Apple Speech setup steps](../README.md#apple-speech) in an isolated account. For offline acceptance, use an exact installed language. Get separate approval before requesting any real assets. Test missing and unsupported languages, cancellation, restart and switch-back. Repeat the short, long and automatic-stop checks above. Check silence, words across segment boundaries, ordered previews, Replacements, one delivery and the exact tag in History. Compare timing, CPU and observed footprint with Parakeet. Record which macOS-managed resources cannot be measured. Check an older Mac and a build without the helper for unchanged Hosted and Parakeet behavior.
 
 ## Windows source build
 
@@ -242,7 +300,7 @@ bun scripts/update-staging.ts --serve <staging directory> --tamper
 
 ## History timing report
 
-Run `bun scripts/perf-report.ts <database-path>` on an explicit Echo SQLite database. The read-only report groups valid samples by provider and timing name and prints counts, nearest-rank p50, p90 and p95 in milliseconds, and UTC date ranges. Older databases show `stages: unavailable` alongside the original timings. Missing measurements do not count as zero.
+Run `bun scripts/perf-report.ts <database-path>` on an explicit Echo SQLite database. The read-only report groups valid samples by provider and timing name and prints counts, nearest-rank p50, p90 and p95 in milliseconds, and UTC date ranges. For Local, `engineLoadMs` measures OPEN to READY on cold starts only. Each transcript has its own `localTranscribeMs` sum of elapsed RUN times. Older databases show `stages: unavailable` alongside the original timings. Missing measurements do not count as zero.
 
 ## macOS performance log lines
 

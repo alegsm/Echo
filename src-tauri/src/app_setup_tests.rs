@@ -63,7 +63,8 @@ fn credentials_bootstrap_and_authorized_presence_never_access_the_store() {
                 storage
                     .append_transcript(transcript("retained", "9998-01-01T00:00:00Z"))
                     .unwrap();
-                let mut row = serde_json::to_value(PersistedSettings::default()).unwrap();
+                let mut row =
+                    crate::storage::test_support::legacy_settings(&PersistedSettings::default());
                 row["providerCredentialModes"] = serde_json::json!({});
                 row["providerId"] = ProviderId::OpenAiTranscribe.as_str().into();
                 for provider in ProviderId::ALL {

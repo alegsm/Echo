@@ -14,6 +14,8 @@ macro_rules! for_each_echo_command {
             stop_audio_capture => crate::commands::audio_capture::stop_audio_capture,
             cancel_audio_capture => crate::commands::audio_capture::cancel_audio_capture,
             get_desktop_runtime_snapshot => crate::commands::stt::get_desktop_runtime_snapshot,
+            retry_local_dictation => crate::commands::stt::retry_local_dictation,
+            dismiss_local_dictation => crate::commands::stt::dismiss_local_dictation,
             transcribe_audio_artifact => crate::commands::stt::transcribe_audio_artifact,
             probe_provider => crate::commands::stt::probe_provider,
             cancel_transcription_job => crate::commands::stt::cancel_transcription_job,
@@ -23,6 +25,17 @@ macro_rules! for_each_echo_command {
             get_replacement_rules => crate::commands::storage::replacements::get_replacement_rules,
             save_replacement_rules => crate::commands::storage::replacements::save_replacement_rules,
             get_launch_at_login_status => crate::commands::login_item::get_launch_at_login_status,
+            get_apple_speech_status => crate::commands::apple_speech::get_apple_speech_status,
+            install_apple_speech => crate::commands::apple_speech::install_apple_speech,
+            cancel_apple_speech_install => crate::commands::apple_speech::cancel_apple_speech_install,
+            get_local_engine_status => crate::commands::local_models::get_local_engine_status,
+            stop_local_engine => crate::commands::local_models::stop_local_engine,
+            get_local_model_status => crate::commands::local_models::get_local_model_status,
+            download_local_model => crate::commands::local_models::download_local_model,
+            verify_local_model => crate::commands::local_models::verify_local_model,
+            cancel_local_model_download => crate::commands::local_models::cancel_local_model_download,
+            discard_local_model_partial => crate::commands::local_models::discard_local_model_partial,
+            remove_local_model => crate::commands::local_models::remove_local_model,
             get_update_status => crate::commands::update::get_update_status,
             install_update => crate::commands::update::install_update,
             list_persisted_history => crate::commands::storage::history::list_persisted_history,
@@ -322,6 +335,8 @@ mod tests {
                 "allow-cancel-audio-capture",
                 "allow-get-desktop-runtime-snapshot",
                 "allow-transcribe-audio-artifact",
+                "allow-retry-local-dictation",
+                "allow-dismiss-local-dictation",
                 "allow-cancel-transcription-job",
                 "allow-report-transcript-delivery",
                 "allow-get-persisted-settings",
@@ -526,11 +541,17 @@ mod tests {
     }
 
     #[test]
-    fn replacement_commands_are_registered_for_the_dashboard_only() {
+    fn replacement_and_apple_speech_commands_are_registered_for_the_dashboard_only() {
         let names = for_each_echo_command!(collect_command_names);
         let compiled: serde_json::Value =
             serde_json::from_str(include_str!("../gen/schemas/capabilities.json")).unwrap();
-        for command in ["get_replacement_rules", "save_replacement_rules"] {
+        for command in [
+            "get_replacement_rules",
+            "save_replacement_rules",
+            "get_apple_speech_status",
+            "install_apple_speech",
+            "cancel_apple_speech_install",
+        ] {
             assert!(names.contains(&command));
             let grant = format!("allow-{}", command.replace('_', "-"));
             for (label, capability) in compiled.as_object().unwrap() {

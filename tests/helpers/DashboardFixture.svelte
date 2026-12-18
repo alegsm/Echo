@@ -2,6 +2,7 @@
   import { untrack } from 'svelte';
   import DashboardApp, { type DashboardInitialState } from '../../src/lib/ui/dashboard/DashboardApp.svelte';
   import PhrasebookPanel, { type PhrasebookInitialState } from '../../src/lib/ui/dashboard/panels/PhrasebookPanel.svelte';
+  import ProviderPanel from '../../src/lib/ui/dashboard/panels/ProviderPanel.svelte';
   import KeybindsPanel from '../../src/lib/ui/dashboard/panels/KeybindsPanel.svelte';
   import type { EchoSnapshot } from '../../src/lib/core/types';
   import FnKeyPreferenceControl, { type FnKeyInitialState } from '../../src/lib/ui/dashboard/panels/FnKeyPreferenceControl.svelte';
@@ -9,7 +10,7 @@
   import { provideDashboardContext } from '../../src/lib/ui/dashboard/context';
 
   let { component = 'app', initialState = {}, phrasebook, fnKey, snapshot }: {
-    component?: 'app' | 'phrasebook' | 'fn-key' | 'keybinds';
+    component?: 'app' | 'phrasebook' | 'fn-key' | 'keybinds' | 'editor';
     initialState?: DashboardInitialState;
     phrasebook?: PhrasebookInitialState;
     fnKey?: FnKeyInitialState;
@@ -42,6 +43,8 @@
 
 {#if component === 'phrasebook'}
   <PhrasebookPanel initialState={phrasebook} />
+{:else if component === 'editor'}
+  <ProviderPanel target={settings.providerId} />
 {:else if component === 'keybinds'}
   <KeybindsPanel />
 {:else if component === 'fn-key'}

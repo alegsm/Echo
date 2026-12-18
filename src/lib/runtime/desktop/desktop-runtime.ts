@@ -1,3 +1,4 @@
+import type { DestinationChange } from '#lib/core/types.ts';
 import type { EchoSettings, ProviderId } from '#lib/core/settings.ts';
 import type {
   DesktopPermissions,
@@ -67,6 +68,7 @@ class DesktopRuntime implements EchoRuntime {
   private readonly settings;
   private readonly state;
   private readonly transcriptDelivery;
+  private unlistenEpoch?: () => void;
   private unlistenCredentials: (() => void) | undefined;
   private unlistenRecycle: (() => void) | undefined;
   private readonly clock: HotkeyClock;
@@ -105,6 +107,9 @@ class DesktopRuntime implements EchoRuntime {
         onIntent: (id) => this.partialTranscript.begin(id)
       }),
       delivery,
+      clock: this.clock,
+      onActions: options.hotkeyOwner ? actions => this.emit({ type: 'dictation_actions_changed', ...actions }) : undefined,
+      onSettled: (id, phase) => this.partialTranscript.clear(id, phase),
       onPersistenceError: () => this.emitError(
         'history_write_failed',
         'Transcript completed, but history could not be saved.'
@@ -130,6 +135,7 @@ class DesktopRuntime implements EchoRuntime {
       this.emit({ type: 'state_changed', snapshot });
     });
     this.settings.subscribe((settings) => {
+      this.dictation.advanceEpoch(this.settings.destinationEpoch());
       void this.applySettings(settings);
       this.emit({ type: 'settings_changed' });
     });
@@ -148,8 +154,19 @@ class DesktopRuntime implements EchoRuntime {
     return this.settle(() => this.dictation.stop());
   }
 
-  async cancelRecording() {
-    return (await this.cancelCapture()).snapshot;
+  async cancelRecording(pendingJob?: number) {
+    if (pendingJob === undefined) return (await this.cancelCapture()).snapshot;
+    return this.settle(() => this.dictation.cancelJob(pendingJob));
+  }
+
+  async retryLocal(id: number) {
+    if (!this.options.hotkeyOwner || this.isDisposed) return;
+    await this.settle(() => this.dictation.retryLocal(id));
+  }
+
+  async dismissLocal(id: number) {
+    if (!this.options.hotkeyOwner || this.isDisposed) return;
+    await this.dictation.dismissLocal(id);
   }
 
   async copyTranscript(id: string) {
@@ -185,6 +202,10 @@ class DesktopRuntime implements EchoRuntime {
     return { deleteCount: preview.deleteCount, retainCount: preview.retainCount };
   }
 
+  getSettingsRevision() {
+    return this.settings.getRevision();
+  }
+
   async getSettings() {
     await this.ready;
     const current = this.settings.get() ?? await this.settings.reload();
@@ -192,13 +213,13 @@ class DesktopRuntime implements EchoRuntime {
     return current;
   }
 
-  async updateSettings(patch: Partial<EchoSettings>) {
+  async updateSettings(patch: Partial<EchoSettings>, change?: DestinationChange) {
     await this.ready;
     const expectedRevision = this.settings.getRevision();
     try {
-      return await this.settings.update(patch);
+      return await this.settings.update(patch, change);
     } catch (error) {
-      if (Object.keys(patch).length !== 1 || !patch.providerKeyStatuses
+      if (change || Object.keys(patch).length !== 1 || !patch.providerKeyStatuses
         || this.settings.getRevision() <= expectedRevision) throw error;
       // The store reloads before rejecting. Retry status metadata once if settings advanced.
       return this.settings.update(patch);
@@ -216,6 +237,7 @@ class DesktopRuntime implements EchoRuntime {
     const snapshot = this.state.getSnapshot();
     if (snapshot) listener({ type: 'state_changed', snapshot });
     if (this.options.hotkeyOwner) listener({ type: 'hands_free_changed', active: this.hotkeys.isHandsFree() });
+    if (this.options.hotkeyOwner) listener({ type: 'dictation_actions_changed', ...this.dictation.actions() });
     const projection = this.partialTranscript.getProjection();
     if (this.options.hotkeyOwner && projection) listener({ type: 'partial_transcript_changed', projection });
     return () => this.listeners.delete(listener);
@@ -279,6 +301,7 @@ class DesktopRuntime implements EchoRuntime {
     this.isDisposed = true;
     this.recopySlot = undefined;
     this.listeners.clear();
+    this.unlistenEpoch?.();
     this.unlistenCredentials?.();
     this.unlistenCredentials = undefined;
     this.unlistenRecycle?.();
@@ -292,6 +315,12 @@ class DesktopRuntime implements EchoRuntime {
   }
 
   private async initialize() {
+    if (this.options.hotkeyOwner) {
+      const stop = await this.options.boundary.listen<number>('echo-destination-epoch', event =>
+        this.dictation.advanceEpoch(event.payload));
+      if (this.isDisposed) return stop();
+      this.unlistenEpoch = stop;
+    }
     await Promise.all([this.settings.start(), this.state.start(), this.history.start()]);
     if (this.isDisposed) return;
     if (this.options.hotkeyOwner) await this.partialTranscript.start(this.options.boundary, (event) => this.onCapture(event));
@@ -411,7 +440,9 @@ class DesktopRuntime implements EchoRuntime {
       if (dictationId) this.partialTranscript.clear(dictationId);
       const code = runtimeErrorCode(error);
       await this.state.refresh().catch(() => undefined);
-      this.emitError(code, runtimeErrorMessage(error, code));
+      if (!dictationId || dictationId === this.partialTranscript.getProjection()?.dictationId) {
+        this.emitError(code, runtimeErrorMessage(error, code));
+      }
       return { ok: false, snapshot: this.requireSnapshot() };
     }
   }

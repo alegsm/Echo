@@ -419,7 +419,7 @@ fn format_sample(sample_us: u64, sample: [Option<u64>; 3]) -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PositivePid(i32);
 
-fn positive_pid(pid: i32) -> Option<PositivePid> {
+pub(crate) fn positive_pid(pid: i32) -> Option<PositivePid> {
     (pid > 0).then_some(PositivePid(pid))
 }
 

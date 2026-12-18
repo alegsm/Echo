@@ -23,6 +23,7 @@
   import DashboardNav from './nav/DashboardNav.svelte';
   import TitleBar from './TitleBar.svelte';
   import HistoryPanel from './panels/HistoryPanel.svelte';
+  import ProvidersPanel from './panels/ProvidersPanel.svelte';
   import SettingsPanel from './panels/SettingsPanel.svelte';
   import PhrasebookPanel from './panels/PhrasebookPanel.svelte';
   import { initialReplacementsState } from './panels/replacements-controller';
@@ -63,7 +64,7 @@
   <div class="dashboard-main">
     <TitleBar />
     <DashboardNav {motionAllowed} activeTab={viewState.settingsTab} onselect={selectTab} />
-    <main class="dashboard-scroller">
+    <main class="dashboard-scroller" class:providers-open={viewState.settingsTab === 'providers'}>
       <div class="dashboard-column">
         <div aria-live="polite" aria-atomic="true" class="action-error-live">
           {#if alert}
@@ -76,6 +77,8 @@
           <HistoryPanel initialState={initial.historyPanel} />
         {:else if viewState.settingsTab === 'phrasebook'}
           <PhrasebookPanel initialState={initial.phrasebook} {editor} />
+        {:else if viewState.settingsTab === 'providers'}
+          <ProvidersPanel />
         {:else}
           <SettingsPanel />
         {/if}

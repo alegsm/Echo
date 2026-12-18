@@ -1,0 +1,9 @@
+Parakeet TDT 0.6B v3 by NVIDIA, licensed under CC BY 4.0.
+https://creativecommons.org/licenses/by/4.0/
+
+Modifications: handy-computer converted
+https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3 at commit 6d590f7 to GGUF
+for transcribe.cpp (https://github.com/handy-computer/transcribe.cpp).
+Conversion repackages the weights, renaming and re-laying-out tensors; the
+quantized Q4_K_M and Q8_0 files also store them at reduced
+numeric precision. The weights were not retrained or fine-tuned.

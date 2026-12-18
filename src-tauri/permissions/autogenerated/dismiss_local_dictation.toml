@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-dismiss-local-dictation"
+description = "Enables the dismiss_local_dictation command without any pre-configured scope."
+commands.allow = ["dismiss_local_dictation"]
+
+[[permission]]
+identifier = "deny-dismiss-local-dictation"
+description = "Denies the dismiss_local_dictation command without any pre-configured scope."
+commands.deny = ["dismiss_local_dictation"]

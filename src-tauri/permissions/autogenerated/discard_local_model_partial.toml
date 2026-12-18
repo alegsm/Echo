@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-discard-local-model-partial"
+description = "Enables the discard_local_model_partial command without any pre-configured scope."
+commands.allow = ["discard_local_model_partial"]
+
+[[permission]]
+identifier = "deny-discard-local-model-partial"
+description = "Denies the discard_local_model_partial command without any pre-configured scope."
+commands.deny = ["discard_local_model_partial"]

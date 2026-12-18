@@ -5,7 +5,7 @@ import { pathToFileURL } from 'node:url';
 import { providerOptions } from '../src/lib/core/settings';
 
 // Only catalog IDs and known timing names can reach stdout, even for malformed rows.
-const providers = new Set<string>(providerOptions.map(({ id }) => id));
+const providers = new Set<string>(['local', ...providerOptions.map(({ id }) => id)]);
 const legacy = ['recordingMs', 'blobReadyMs', 'uploadMs', 'stopToTranscriptMs',
   'historyWriteMs', 'providerMs', 'backendMs'];
 const stages = new Set(['pressToRecordingMs', 'stopToPasteMs', 'correctionMs', 'engineLoadMs', 'localTranscribeMs']);
@@ -46,6 +46,7 @@ function summarize(db: Database): string[] {
       `SELECT t.provider_id AS provider, date(t.created_at) AS day, s.name, s.ms
        FROM transcript_stages s JOIN transcripts t ON t.id = s.transcript_id`
     );
+    // A warm recording contributes a RUN sample without a corresponding load.
     for (const row of rows.iterate()) {
       if (stages.has(row.name)) add(row, row.name, row.ms);
     }

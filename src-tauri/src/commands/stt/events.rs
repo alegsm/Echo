@@ -45,11 +45,11 @@ pub(super) struct JobEvent<'a> {
     pub error: Option<SttJobErrorCode>,
 }
 
-pub(super) fn emit_state(app: &AppHandle, envelope: &DesktopStateEnvelope) {
+pub(super) fn emit_state(app: &AppHandle<impl tauri::Runtime>, envelope: &DesktopStateEnvelope) {
     let _ = app.emit(DESKTOP_STATE_EVENT, envelope);
 }
 
-pub(super) fn emit_job(app: &AppHandle, event: JobEvent<'_>) {
+pub(super) fn emit_job(app: &AppHandle<impl tauri::Runtime>, event: JobEvent<'_>) {
     let _ = app.emit(
         STT_JOB_EVENT,
         SttJobEvent {
@@ -62,16 +62,24 @@ pub(super) fn emit_job(app: &AppHandle, event: JobEvent<'_>) {
     );
 }
 
-pub(super) fn emit_history_committed(app: &AppHandle, history_revision: u64, record_id: &str) {
+pub(super) fn emit_history_committed(
+    app: &AppHandle<impl tauri::Runtime>,
+    history_revision: u64,
+    record_id: &str,
+) {
     emit_history_mutation(app, history_revision, record_id, "append");
 }
 
-pub(super) fn emit_history_updated(app: &AppHandle, history_revision: u64, record_id: &str) {
+pub(super) fn emit_history_updated(
+    app: &AppHandle<impl tauri::Runtime>,
+    history_revision: u64,
+    record_id: &str,
+) {
     emit_history_mutation(app, history_revision, record_id, "update");
 }
 
 fn emit_history_mutation(
-    app: &AppHandle,
+    app: &AppHandle<impl tauri::Runtime>,
     history_revision: u64,
     record_id: &str,
     action: &'static str,
@@ -103,6 +111,8 @@ mod tests {
                 Err(std::io::Error::other("overlay unavailable").into())
             },
             PartialTranscriptEvent {
+                session_id: "session".into(),
+                job_sequence: 1,
                 changed_words: None,
                 status: None,
                 dictation_id: "intent".into(),
@@ -116,6 +126,8 @@ mod tests {
                 "overlay".to_string(),
                 PARTIAL_TRANSCRIPT_EVENT.to_string(),
                 PartialTranscriptEvent {
+                    session_id: "session".into(),
+                    job_sequence: 1,
                     changed_words: None,
                     status: None,
                     dictation_id: "intent".into(),

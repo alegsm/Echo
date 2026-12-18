@@ -16,12 +16,14 @@ pub(super) struct SuccessfulTranscription {
 }
 
 pub(super) fn persist_success(
-    app: &AppHandle,
+    app: &AppHandle<impl tauri::Runtime>,
     jobs: &TranscriptionJobs,
     job: ActiveJob,
     completion: SuccessfulTranscription,
 ) -> Result<TranscribeArtifactResult, SttJobError> {
-    let provider_status = if completion.provider.credential_rejected {
+    let provider_status = if job.settings.local.is_some() {
+        None
+    } else if completion.provider.credential_rejected {
         Some("invalid")
     } else if completion.provider.has_speech {
         Some("valid")
@@ -33,7 +35,16 @@ pub(super) fn persist_success(
     }
     let has_speech = completion.provider.has_speech;
     let record = build_record(&job, &completion.audio, completion.provider);
-    let persistence = app.state::<EchoStorage>().append_transcript(record.clone());
+    // Do not block cancellation on an unrelated settings or history operation.
+    // After acquiring storage, fence the transaction and delivery grant together.
+    let persistence = {
+        let storage = app.state::<EchoStorage>();
+        let write = storage.transcript_writer(
+            record.clone(),
+            job.settings.local.as_ref().map(|engine| engine.stages()),
+        );
+        jobs.commit_transcript(&job, &record, has_speech, write)?
+    };
     let saved = persistence.is_ok();
     let runtime_completion = RuntimeCompletion {
         record_revision: persistence
@@ -50,12 +61,10 @@ pub(super) fn persist_success(
     let snapshot = complete_runtime(app, &job, &record, runtime_completion)?;
     emit_completion(
         app,
-        jobs,
         CompletionEvent {
             job: &job,
             record: &record,
             persistence: persistence.as_ref().ok(),
-            has_speech,
             snapshot: &snapshot,
         },
     );
@@ -98,7 +107,7 @@ struct RuntimeCompletion {
 }
 
 fn complete_runtime(
-    app: &AppHandle,
+    app: &AppHandle<impl tauri::Runtime>,
     job: &ActiveJob,
     record: &TranscriptRecord,
     completion: RuntimeCompletion,
@@ -125,10 +134,9 @@ struct CompletionEvent<'a> {
     record: &'a TranscriptRecord,
     persistence: Option<&'a crate::storage::HistoryMutation>,
     snapshot: &'a DesktopStateEnvelope,
-    has_speech: bool,
 }
 
-fn emit_completion(app: &AppHandle, jobs: &TranscriptionJobs, event: CompletionEvent<'_>) {
+fn emit_completion(app: &AppHandle<impl tauri::Runtime>, event: CompletionEvent<'_>) {
     emit_state(app, event.snapshot);
     emit_job(
         app,
@@ -142,9 +150,6 @@ fn emit_completion(app: &AppHandle, jobs: &TranscriptionJobs, event: CompletionE
     );
     if let Some(mutation) = event.persistence {
         emit_history_committed(app, mutation.history_revision, &event.record.id);
-        if let Some(stored) = mutation.transcript.as_ref().filter(|_| event.has_speech) {
-            let _ = jobs.authorize_delivery(event.job, &event.record.id, stored.revision);
-        }
     }
 }
 
@@ -159,7 +164,10 @@ pub(super) fn build_record(
         text: provider.transcript,
         created_at: job.request.created_at.clone(),
         duration_ms: audio.duration_ms,
-        provider_id: provider.provider_id.as_str().to_string(),
+        provider_id: provider
+            .provider_id
+            .map_or("local", |id| id.as_str())
+            .to_string(),
         provider_model: Some(provider.provider_model.to_string()),
         language: job.settings.language.clone(),
         prompt: job.settings.prompt.clone(),
@@ -169,8 +177,8 @@ pub(super) fn build_record(
             upload_ms: 0.0,
             stop_to_transcript_ms: completion.stop_to_transcript_ms as f64,
             history_write_ms: None,
-            provider_ms: Some(provider.provider_ms as f64),
-            backend_ms: Some(provider.provider_ms as f64),
+            provider_ms: provider.provider_id.map(|_| provider.provider_ms as f64),
+            backend_ms: provider.provider_id.map(|_| provider.provider_ms as f64),
         },
         audio: TranscriptAudioMetadata {
             mime_type: audio.mime_type.to_string(),

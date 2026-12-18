@@ -23,6 +23,8 @@
     "allow-cancel-audio-capture",
     "allow-get-desktop-runtime-snapshot",
     "allow-transcribe-audio-artifact",
+    "allow-retry-local-dictation",
+    "allow-dismiss-local-dictation",
     "allow-cancel-transcription-job",
     "allow-report-transcript-delivery",
     "allow-get-persisted-settings",

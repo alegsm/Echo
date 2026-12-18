@@ -5,7 +5,7 @@
   import { createUpdateClient } from '#lib/runtime/desktop/update-client.ts';
   import { dashboardGlow, observeDashboardFrame, observeDashboardIntersection } from '../dashboard-motion';
   import EchoMark, { MARK_SHINE_PERIOD_MS } from '#lib/ui/brand/EchoMark.svelte';
-  import { providerOptions } from '#lib/core/settings.ts';
+  import { localLabel, providerOptions } from '#lib/core/settings.ts';
   import { getDashboardContext, type SettingsTab } from '../context.js';
   import { applicablePermissionKinds, desktopPlatform, shortcutLabel } from '../panels/permissions-controller';
   import { createUpdateController, updateAnnouncement, updateBusy, updateDescription, updateLabel, type UpdateView } from './update-controller';
@@ -19,10 +19,12 @@
     return observeDashboardFrame(document, listener);
   }
   const ctx = getDashboardContext();
-  const pages = ['history', 'phrasebook', 'settings'] as const;
-  const labels = ['History', 'Phrasebook', 'Settings'];
-  let page = $derived(activeTab === 'setup' ? undefined : activeTab === 'history' || activeTab === 'phrasebook' ? activeTab : 'settings');
-  let provider = $derived(providerOptions.find((item) => item.id === ctx.settings().providerId));
+  const pages = ['history', 'phrasebook', 'providers', 'settings'] as const;
+  const labels = ['History', 'Phrasebook', 'Providers', 'Settings'];
+  let page = $derived(activeTab === 'setup' ? undefined : activeTab === 'permissions' ? 'settings' : activeTab);
+  let sourceLabel = $derived(ctx.settings().transcriptionSource === 'local'
+    ? localLabel(ctx.settings().localModel, ctx.settings().appleSpeechLocale)
+    : providerOptions.find((item) => item.id === ctx.settings().providerId)?.label);
   let platform = $derived(desktopPlatform(ctx.permissions()));
   let shortcut = $derived(shortcutLabel(ctx.settings().pushToTalkShortcut, platform));
   let missing = $derived(ctx.permissions() ? applicablePermissionKinds(ctx.permissions()).some((kind) => !ctx.permissions()![kind]?.granted) : undefined);
@@ -46,14 +48,15 @@
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           {#if tab === 'history'}<circle cx="12" cy="12" r="8.5" /><path d="M12 7.5V12l3 2" />
           {:else if tab === 'phrasebook'}<path d="M5 4.5h10.5a3 3 0 0 1 3 3v12H8a3 3 0 0 1-3-3zM5 16.5a3 3 0 0 1 3-3h10.5M9 8h6" />
+          {:else if tab === 'providers'}<path d="M3 12h2m2-5v10m5-14v18m5-14v10m2-5h2" />
           {:else}<path d="M4 7h9M17 7h3M4 17h3M11 17h9" /><circle cx="15" cy="7" r="2" /><circle cx="9" cy="17" r="2" />{/if}
         </svg><span class="nav-label">{labels[i]}</span>
       </button>
     {/each}
   </nav>
-  <button class="dashboard-status" type="button" onclick={() => onselect('permissions')} title={`${shortcut} · ${provider?.label} · ${permissionStatus}`} aria-label={`Shortcut ${shortcut}, ${provider?.label}. ${permissionStatus}`}>
+  <button class="dashboard-status" type="button" onclick={() => onselect('permissions')} title={`${shortcut} · ${sourceLabel} · ${permissionStatus}`} aria-label={`Shortcut ${shortcut}, ${sourceLabel}. ${permissionStatus}`}>
     <span class="status-copy"><kbd>{shortcut}</kbd></span>
-    <span aria-hidden="true" class="status-dot" class:needs-attention={ctx.permissionCheckState() === 'unknown' || missing !== false}></span><span class="status-copy provider-label">{provider?.label}</span>
+    <span aria-hidden="true" class="status-dot" class:needs-attention={ctx.permissionCheckState() === 'unknown' || missing !== false}></span><span class="status-copy provider-label">{sourceLabel}</span>
   </button>
   <div class="dashboard-version" class:has-update={updateView.kind !== 'hidden'}>
     <p><span class="sr-only">Version </span><span aria-hidden="true">v</span>{__APP_VERSION__}</p>

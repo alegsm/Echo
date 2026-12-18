@@ -1,0 +1,9 @@
+{
+  "bundle": {
+    "externalBin": ["target/local-engine/echo-local-engine", "target/local-engine/echo-apple-speech"],
+    "resources": {
+      "../local-engine/LICENSE.transcribe-cpp": "local-engine/LICENSE.transcribe-cpp",
+      "../local-engine/THIRD-PARTY-LICENSES.md": "local-engine/THIRD-PARTY-LICENSES.md"
+    }
+  }
+}

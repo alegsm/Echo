@@ -53,7 +53,7 @@ fn quiet_segment_results_preserve_speech_and_ordered_nonempty_partials() {
             assert_eq!(result.provider.transcript, expected, "{name}");
             assert!(provider.pair_calls.lock().unwrap().is_empty());
             assert!(provider.whole_calls.lock().unwrap().is_empty());
-            assert_eq!(result.provider.provider_id, job.settings.provider_id);
+            assert_eq!(result.provider.provider_id, Some(job.settings.provider_id));
             assert_eq!(
                 result.provider.provider_model,
                 job.settings.provider_id.model()
@@ -288,6 +288,8 @@ fn partial_events_publish_contiguous_segment_results_once_and_in_ordinal_order()
             *published.lock().unwrap(),
             vec![
                 PartialTranscriptEvent {
+                    session_id: "session".into(),
+                    job_sequence: 1,
                     changed_words: None,
                     status: None,
                     dictation_id: "intent".into(),
@@ -295,6 +297,8 @@ fn partial_events_publish_contiguous_segment_results_once_and_in_ordinal_order()
                     text: "piece-0".into()
                 },
                 PartialTranscriptEvent {
+                    session_id: "session".into(),
+                    job_sequence: 1,
                     changed_words: None,
                     status: None,
                     dictation_id: "intent".into(),
@@ -302,6 +306,8 @@ fn partial_events_publish_contiguous_segment_results_once_and_in_ordinal_order()
                     text: "piece-1".into()
                 },
                 PartialTranscriptEvent {
+                    session_id: "session".into(),
+                    job_sequence: 1,
                     changed_words: None,
                     status: None,
                     dictation_id: "intent".into(),
@@ -309,6 +315,8 @@ fn partial_events_publish_contiguous_segment_results_once_and_in_ordinal_order()
                     text: "piece-2".into()
                 },
                 PartialTranscriptEvent {
+                    session_id: "session".into(),
+                    job_sequence: 1,
                     changed_words: None,
                     status: None,
                     dictation_id: "intent".into(),
@@ -329,6 +337,8 @@ fn partial_events_publish_contiguous_segment_results_once_and_in_ordinal_order()
             *published.lock().unwrap(),
             vec![
                 PartialTranscriptEvent {
+                    session_id: "session".into(),
+                    job_sequence: 1,
                     changed_words: None,
                     status: None,
                     dictation_id: "intent".into(),
@@ -336,6 +346,8 @@ fn partial_events_publish_contiguous_segment_results_once_and_in_ordinal_order()
                     text: "piece-0".into()
                 },
                 PartialTranscriptEvent {
+                    session_id: "session".into(),
+                    job_sequence: 1,
                     changed_words: None,
                     status: None,
                     dictation_id: "intent".into(),
@@ -687,7 +699,7 @@ impl SegmentProvider for CountingCredentialProvider {
                     }
                     Ok(TranscriptionResult {
                         transcript: format!("piece-{ordinal}"),
-                        provider_id: settings.provider_id,
+                        provider_id: Some(settings.provider_id),
                         provider_model: settings.provider_id.model(),
                         provider_ms: 1,
                         edges: Some(confident_edges()),
@@ -714,7 +726,7 @@ impl SegmentProvider for CountingCredentialProvider {
                     self.pair_attempts.fetch_add(1, Ordering::SeqCst);
                     Ok(TranscriptionResult {
                         transcript: "repaired-pair".into(),
-                        provider_id: settings.provider_id,
+                        provider_id: Some(settings.provider_id),
                         provider_model: settings.provider_id.model(),
                         provider_ms: 1,
                         edges: Some(confident_edges()),
@@ -743,7 +755,7 @@ impl SegmentProvider for CountingCredentialProvider {
                         .push(key.as_str().to_owned());
                     Ok(TranscriptionResult {
                         transcript: "recovered-whole".into(),
-                        provider_id: settings.provider_id,
+                        provider_id: Some(settings.provider_id),
                         provider_model: settings.provider_id.model(),
                         provider_ms: 1,
                         edges: Some(confident_edges()),
@@ -1120,7 +1132,7 @@ fn failed_or_rejected_credential_reads_are_not_cached_and_cancellation_gates_hol
                 *seen.lock().unwrap() = key.as_str().to_owned();
                 Ok(TranscriptionResult {
                     transcript: "ok".into(),
-                    provider_id: ProviderId::GroqWhisperTurbo,
+                    provider_id: Some(ProviderId::GroqWhisperTurbo),
                     provider_model: ProviderId::GroqWhisperTurbo.model(),
                     provider_ms: 1,
                     edges: None,

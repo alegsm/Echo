@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-get-apple-speech-status"
+description = "Enables the get_apple_speech_status command without any pre-configured scope."
+commands.allow = ["get_apple_speech_status"]
+
+[[permission]]
+identifier = "deny-get-apple-speech-status"
+description = "Denies the get_apple_speech_status command without any pre-configured scope."
+commands.deny = ["get_apple_speech_status"]

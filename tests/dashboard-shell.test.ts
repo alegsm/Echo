@@ -34,7 +34,7 @@ beforeAll(async () => {
     historyLoading: fixture.historyLoading, totalCount: fixture.totalCount
   } } });
 }, 60_000);
-async function renderDashboard(records?: { id: string; text: string; createdAt: string }[], retention = { days: 30 as number | undefined }, permissions?: unknown) {
+async function renderDashboard(records?: { id: string; text: string; createdAt: string; providerId?: string; providerModel?: string; language?: string }[], retention = { days: 30 as number | undefined }, permissions?: unknown) {
   fixture.history = records;
   fixture.settings = { historyRetentionDays: retention.days };
   fixture.permissions = permissions;
@@ -69,12 +69,12 @@ test('Latest actions show labels while older rows use named icons', async () => 
   }
 }, 30_000);
 
-test('History opens as home with only three rail navigation destinations and the Echo mark', async () => {
+test('History opens as home with four rail navigation destinations and the Echo mark', async () => {
   const html = await renderDashboard();
   const nav = html.match(/<nav[^>]*aria-label="Echo"[^>]*>([\s\S]*?)<\/nav>/)?.[1] ?? '';
-  expect(nav.match(/<button\b/g)?.length).toBe(3);
+  expect([...nav.matchAll(/aria-label="([^"]+)"/g)].map((match) => match[1])).toEqual(['History', 'Phrasebook', 'Providers', 'Settings']);
   expect(nav).toMatch(/<button[^>]*aria-current="page"[^>]*>[\s\S]*?History<\/span><\/button>/);
-  for (const label of ['History', 'Phrasebook', 'Settings']) expect(nav).toContain(label);
+  for (const label of ['History', 'Phrasebook', 'Providers', 'Settings']) expect(nav).toContain(label);
   const brand = html.match(/<span[^>]*class="dashboard-brand[^"]*"[^>]*>([\s\S]*?)<\/span>/)?.[1] ?? '';
   expect(brand).toContain('<svg');
   expect(html).toMatch(/<h1[^>]*>History<\/h1>/);
@@ -82,12 +82,19 @@ test('History opens as home with only three rail navigation destinations and the
 
 test('History isolates Latest and groups remaining transcripts by day, escaping transcript text', async () => {
   const html = await renderDashboard([
-    { id: 'newest', text: '<script>latest</script>', createdAt: '2026-11-06T15:00:00Z' },
-    { id: 'same-day', text: 'Earlier today', createdAt: '2026-11-06T14:00:00Z' },
-    { id: 'previous', text: 'Previous day', createdAt: '2026-11-05T14:00:00Z' }
+    { id: 'newest', providerId: 'local', providerModel: 'parakeet-v3-q4-k-m', text: '<script>latest</script>', createdAt: '2026-11-06T15:00:00Z' },
+    { id: 'same-day', providerId: 'groq-whisper-turbo', text: 'Earlier today', createdAt: '2026-11-06T14:00:00Z' },
+    { id: 'missing-model', providerId: 'local', text: 'Unknown', createdAt: '2026-11-05T16:00:00Z' },
+    { id: 'q8', providerId: 'local', providerModel: 'parakeet-v3-q8-0', text: 'Q8 transcript', createdAt: '2026-11-05T15:00:00Z' },
+    { id: 'previous', providerId: 'local', providerModel: 'apple-speech', language: 'en-GB', text: 'Previous day', createdAt: '2026-11-05T14:00:00Z' }
   ]);
   const latest = html.match(/<article[^>]*class="history-latest echo-lit"[^>]*>([\s\S]*?)<\/article>/)?.[1] ?? '';
   expect(latest).toContain('Latest');
+  expect(latest).toContain('Local · Parakeet v3 Q4_K_M');
+  expect(html).toContain('Hosted · Groq');
+  expect(html).toContain('Local · Apple Speech · en-GB');
+  expect(html).toContain('Local · Parakeet v3 Q8_0');
+  expect(html).toContain('Local · Unavailable');
   expect(latest).toContain('&lt;script>latest&lt;/script>');
   expect(latest).not.toContain('Earlier today');
   expect(html.match(/data-history-day=/g)?.length).toBe(2);
@@ -98,7 +105,7 @@ test('History isolates Latest and groups remaining transcripts by day, escaping 
 
 test('the floating left rail keeps named destinations before status and content', async () => {
   const html = await renderDashboard();
-  for (const label of ['History', 'Phrasebook', 'Settings']) {
+  for (const label of ['History', 'Phrasebook', 'Providers', 'Settings']) {
     expect(html).toContain(`aria-label="${label}" title="${label}"`);
   }
   expect(html.indexOf('aria-label="History"')).toBeLessThan(html.indexOf('class="dashboard-status'));
@@ -319,7 +326,7 @@ test('Globe configuration does not change the three-permission status', async ()
 test('navigation icons are decorative and the shell adds no landmark around banner and main', async () => {
   const html = await renderDashboard();
   const nav = html.match(/<nav[^]*?<\/nav>/)?.[0] ?? '';
-  expect(nav.match(/<svg/g)?.length).toBe(3);
+  expect(nav.match(/<svg[^>]*aria-hidden="true"/g)).toHaveLength(4);
   expect(html).toMatch(/class="dashboard-brand[^>]*aria-hidden="true"/);
   expect(html).not.toMatch(/class="dashboard-shell"[^>]*role=/);
 });

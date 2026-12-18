@@ -177,10 +177,22 @@
       "description": "Permission identifier",
       "oneOf": [
         {
+          "description": "Enables the cancel_apple_speech_install command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-cancel-apple-speech-install",
+          "markdownDescription": "Enables the cancel_apple_speech_install command without any pre-configured scope."
+        },
+        {
           "description": "Enables the cancel_audio_capture command without any pre-configured scope.",
           "type": "string",
           "const": "allow-cancel-audio-capture",
           "markdownDescription": "Enables the cancel_audio_capture command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the cancel_local_model_download command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-cancel-local-model-download",
+          "markdownDescription": "Enables the cancel_local_model_download command without any pre-configured scope."
         },
         {
           "description": "Enables the cancel_transcription_job command without any pre-configured scope.",
@@ -225,10 +237,34 @@
           "markdownDescription": "Enables the deliver_transcript command without any pre-configured scope."
         },
         {
+          "description": "Enables the discard_local_model_partial command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-discard-local-model-partial",
+          "markdownDescription": "Enables the discard_local_model_partial command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the dismiss_local_dictation command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-dismiss-local-dictation",
+          "markdownDescription": "Enables the dismiss_local_dictation command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the download_local_model command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-download-local-model",
+          "markdownDescription": "Enables the download_local_model command without any pre-configured scope."
+        },
+        {
           "description": "Enables the find_provider_api_key command without any pre-configured scope.",
           "type": "string",
           "const": "allow-find-provider-api-key",
           "markdownDescription": "Enables the find_provider_api_key command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the get_apple_speech_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-get-apple-speech-status",
+          "markdownDescription": "Enables the get_apple_speech_status command without any pre-configured scope."
         },
         {
           "description": "Enables the get_desktop_permissions command without any pre-configured scope.",
@@ -261,6 +297,18 @@
           "markdownDescription": "Enables the get_launch_at_login_status command without any pre-configured scope."
         },
         {
+          "description": "Enables the get_local_engine_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-get-local-engine-status",
+          "markdownDescription": "Enables the get_local_engine_status command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the get_local_model_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-get-local-model-status",
+          "markdownDescription": "Enables the get_local_model_status command without any pre-configured scope."
+        },
+        {
           "description": "Enables the get_persisted_settings command without any pre-configured scope.",
           "type": "string",
           "const": "allow-get-persisted-settings",
@@ -283,6 +331,12 @@
           "type": "string",
           "const": "allow-get-update-status",
           "markdownDescription": "Enables the get_update_status command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the install_apple_speech command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-install-apple-speech",
+          "markdownDescription": "Enables the install_apple_speech command without any pre-configured scope."
         },
         {
           "description": "Enables the install_update command without any pre-configured scope.",
@@ -339,6 +393,12 @@
           "markdownDescription": "Enables the record_diagnostic_event command without any pre-configured scope."
         },
         {
+          "description": "Enables the remove_local_model command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-remove-local-model",
+          "markdownDescription": "Enables the remove_local_model command without any pre-configured scope."
+        },
+        {
           "description": "Enables the report_transcript_delivery command without any pre-configured scope.",
           "type": "string",
           "const": "allow-report-transcript-delivery",
@@ -349,6 +409,12 @@
           "type": "string",
           "const": "allow-request-desktop-permission",
           "markdownDescription": "Enables the request_desktop_permission command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the retry_local_dictation command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-retry-local-dictation",
+          "markdownDescription": "Enables the retry_local_dictation command without any pre-configured scope."
         },
         {
           "description": "Enables the save_replacement_rules command without any pre-configured scope.",
@@ -381,6 +447,12 @@
           "markdownDescription": "Enables the stop_audio_capture command without any pre-configured scope."
         },
         {
+          "description": "Enables the stop_local_engine command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-stop-local-engine",
+          "markdownDescription": "Enables the stop_local_engine command without any pre-configured scope."
+        },
+        {
           "description": "Enables the transcribe_audio_artifact command without any pre-configured scope.",
           "type": "string",
           "const": "allow-transcribe-audio-artifact",
@@ -393,10 +465,28 @@
           "markdownDescription": "Enables the update_persisted_settings command without any pre-configured scope."
         },
         {
+          "description": "Enables the verify_local_model command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-verify-local-model",
+          "markdownDescription": "Enables the verify_local_model command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the cancel_apple_speech_install command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-cancel-apple-speech-install",
+          "markdownDescription": "Denies the cancel_apple_speech_install command without any pre-configured scope."
+        },
+        {
           "description": "Denies the cancel_audio_capture command without any pre-configured scope.",
           "type": "string",
           "const": "deny-cancel-audio-capture",
           "markdownDescription": "Denies the cancel_audio_capture command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the cancel_local_model_download command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-cancel-local-model-download",
+          "markdownDescription": "Denies the cancel_local_model_download command without any pre-configured scope."
         },
         {
           "description": "Denies the cancel_transcription_job command without any pre-configured scope.",
@@ -441,10 +531,34 @@
           "markdownDescription": "Denies the deliver_transcript command without any pre-configured scope."
         },
         {
+          "description": "Denies the discard_local_model_partial command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-discard-local-model-partial",
+          "markdownDescription": "Denies the discard_local_model_partial command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the dismiss_local_dictation command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-dismiss-local-dictation",
+          "markdownDescription": "Denies the dismiss_local_dictation command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the download_local_model command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-download-local-model",
+          "markdownDescription": "Denies the download_local_model command without any pre-configured scope."
+        },
+        {
           "description": "Denies the find_provider_api_key command without any pre-configured scope.",
           "type": "string",
           "const": "deny-find-provider-api-key",
           "markdownDescription": "Denies the find_provider_api_key command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the get_apple_speech_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-get-apple-speech-status",
+          "markdownDescription": "Denies the get_apple_speech_status command without any pre-configured scope."
         },
         {
           "description": "Denies the get_desktop_permissions command without any pre-configured scope.",
@@ -477,6 +591,18 @@
           "markdownDescription": "Denies the get_launch_at_login_status command without any pre-configured scope."
         },
         {
+          "description": "Denies the get_local_engine_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-get-local-engine-status",
+          "markdownDescription": "Denies the get_local_engine_status command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the get_local_model_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-get-local-model-status",
+          "markdownDescription": "Denies the get_local_model_status command without any pre-configured scope."
+        },
+        {
           "description": "Denies the get_persisted_settings command without any pre-configured scope.",
           "type": "string",
           "const": "deny-get-persisted-settings",
@@ -499,6 +625,12 @@
           "type": "string",
           "const": "deny-get-update-status",
           "markdownDescription": "Denies the get_update_status command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the install_apple_speech command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-install-apple-speech",
+          "markdownDescription": "Denies the install_apple_speech command without any pre-configured scope."
         },
         {
           "description": "Denies the install_update command without any pre-configured scope.",
@@ -555,6 +687,12 @@
           "markdownDescription": "Denies the record_diagnostic_event command without any pre-configured scope."
         },
         {
+          "description": "Denies the remove_local_model command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-remove-local-model",
+          "markdownDescription": "Denies the remove_local_model command without any pre-configured scope."
+        },
+        {
           "description": "Denies the report_transcript_delivery command without any pre-configured scope.",
           "type": "string",
           "const": "deny-report-transcript-delivery",
@@ -565,6 +703,12 @@
           "type": "string",
           "const": "deny-request-desktop-permission",
           "markdownDescription": "Denies the request_desktop_permission command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the retry_local_dictation command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-retry-local-dictation",
+          "markdownDescription": "Denies the retry_local_dictation command without any pre-configured scope."
         },
         {
           "description": "Denies the save_replacement_rules command without any pre-configured scope.",
@@ -597,6 +741,12 @@
           "markdownDescription": "Denies the stop_audio_capture command without any pre-configured scope."
         },
         {
+          "description": "Denies the stop_local_engine command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-stop-local-engine",
+          "markdownDescription": "Denies the stop_local_engine command without any pre-configured scope."
+        },
+        {
           "description": "Denies the transcribe_audio_artifact command without any pre-configured scope.",
           "type": "string",
           "const": "deny-transcribe-audio-artifact",
@@ -607,6 +757,12 @@
           "type": "string",
           "const": "deny-update-persisted-settings",
           "markdownDescription": "Denies the update_persisted_settings command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the verify_local_model command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-verify-local-model",
+          "markdownDescription": "Denies the verify_local_model command without any pre-configured scope."
         },
         {
           "description": "No features are enabled by default, as we believe\nthe clipboard can be inherently dangerous and it is \napplication specific if read and/or write access is needed.\n\nClipboard interaction needs to be explicitly enabled.\n",

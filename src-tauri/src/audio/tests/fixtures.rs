@@ -43,7 +43,7 @@ pub(crate) struct FakeBackend {
 }
 
 impl FakeBackend {
-    pub(super) fn with_format(mut self, rate: u32, channels: u16) -> Self {
+    pub(crate) fn with_format(mut self, rate: u32, channels: u16) -> Self {
         self.format = (rate, channels);
         self
     }
@@ -187,6 +187,15 @@ pub(super) fn test_policy() -> AudioCapturePolicy {
     }
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(crate) fn observe_capture(
+    backend: FakeBackend,
+    policy: AudioCapturePolicy,
+    sink: CaptureEventSink,
+) -> DesktopAudioCapture {
+    DesktopAudioCapture::start_with_backend(backend, policy, sink).unwrap()
+}
+
 pub(crate) fn spawn_coordinator(
     backend: FakeBackend,
     policy: AudioCapturePolicy,
@@ -301,7 +310,7 @@ impl FakeInput {
         }
     }
 
-    pub(super) fn feed_samples(&self, coordinator: &DesktopAudioCapture, samples: &[f32]) {
+    pub(crate) fn feed_samples(&self, coordinator: &DesktopAudioCapture, samples: &[f32]) {
         self.0.lock().unwrap().as_ref().unwrap().append(samples);
         coordinator
             .request(crate::audio::actor::ActorCommand::DrainSegments)

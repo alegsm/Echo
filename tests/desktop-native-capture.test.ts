@@ -72,11 +72,11 @@ test('desktop runtime probes providers with only a provider ID', async () => {
 test('storage client uses revision-checked writes and reload-only event payloads', async () => {
   const boundary = createBoundary();
   const client = createNativeStorageClient(boundary);
-  boundary.responses.set('get_persisted_settings', { revision: 4, settings: {} });
+  boundary.responses.set('get_persisted_settings', { revision: 4, settings: { transcriptionSource: 'hosted' } });
   boundary.responses.set('update_persisted_settings', {
     changedFields: ['language'],
-    current: { revision: 5, settings: {} },
-    previous: { revision: 4, settings: {} }
+    current: { revision: 5, settings: { transcriptionSource: 'hosted' } },
+    previous: { revision: 4, settings: { transcriptionSource: 'hosted' } }
   });
   await client.getSettings();
   await client.updateSettings(4, { language: 'en' });
@@ -244,7 +244,8 @@ test('disposal during native settings load removes subscriptions and stops start
   await runtime.dispose();
   settings.resolve({ revision: 0, settings: defaultSettings });
   await pending;
-  expect(boundary.unlistenCalls).toBe(3);
+  expect(boundary.listenedEvents).toContain('echo-destination-epoch');
+  expect(boundary.unlistenCalls).toBe(4);
   expect(boundary.listenedEvents).not.toContain('echo-credentials-updated');
   expect(boundary.listenedEvents).not.toContain('echo-partial-transcript');
 });
@@ -866,4 +867,25 @@ test('partial speech equal to the marker still delivers when completion is manua
   await h.runtime.stopRecording();
   expect(h.commands('deliver_transcript')).toHaveLength(1);
   await h.runtime.dispose();
+});
+
+test('the expanded overlay can cancel while native stop still owns the artifact', async () => {
+  const stopping = deferred();
+  const h = await createHotkeyRuntime({ stopping });
+  let pendingJob;
+  h.runtime.subscribe(event => {
+    if (event.type === 'dictation_actions_changed') pendingJob = event.pendingJob;
+  });
+  try {
+    await h.latch();
+    const release = h.runtime.stopRecording();
+    await waitFor(() => h.commands('stop_audio_capture').length === 1);
+    expect(pendingJob).toBeDefined();
+    await h.runtime.cancelRecording(pendingJob);
+    stopping.resolve();
+    await release;
+    expect(h.commands('transcribe_audio_artifact')).toHaveLength(0);
+    expect(h.commands('cancel_transcription_job')).toHaveLength(1);
+    expect(h.pastes()).toBe(0);
+  } finally { stopping.resolve(); await h.runtime.dispose(); }
 });

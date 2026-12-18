@@ -44,6 +44,12 @@ pub(crate) enum ActorCommand {
         SyncSender<Result<NativeAudioArtifact, CaptureError>>,
     ),
     Release(ArtifactReleaseRequest, SyncSender<Result<(), CaptureError>>),
+    RejectSealed {
+        owner: TrustedCaptureOwner,
+        artifact_id: String,
+        at_capacity: bool,
+    },
+    WasRejected(StopCapture, String, SyncSender<bool>),
     CleanupOwner(TrustedCaptureOwner),
     DiagnosticsChanged,
     #[cfg(test)]
@@ -204,6 +210,20 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
                     now: self.now(),
                 });
                 let _ = reply.send(result);
+            }
+            ActorCommand::RejectSealed {
+                owner,
+                artifact_id,
+                at_capacity,
+            } => self
+                .artifacts
+                .reject_sealed(owner, artifact_id, at_capacity),
+            ActorCommand::WasRejected(request, id, reply) => {
+                let rejected = self
+                    .artifacts
+                    .rejected_session(&request.owner, &request.session_id, &request.intent_id)
+                    .is_some_and(|meta| meta.artifact_id == id);
+                let _ = reply.send(rejected);
             }
             ActorCommand::CleanupOwner(owner) => self.cleanup_owner(owner),
             ActorCommand::DiagnosticsChanged => self.update_diagnostics(),

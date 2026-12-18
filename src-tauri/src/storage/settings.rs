@@ -4,12 +4,51 @@ use super::models::{
     PersistedSettings, SettingsEnvelope, SettingsField, SettingsPatch, SettingsUpdate,
     StorageError, StorageResult, SETTINGS_SCHEMA_VERSION,
 };
-use super::EchoStorage;
+use super::{EchoStorage, LocalModel, TranscriptionSource};
+use rusqlite::OptionalExtension;
+
+fn marker(connection: &Connection) -> StorageResult<Option<String>> {
+    Ok(connection
+        .query_row(
+            "SELECT value FROM schema_meta WHERE key='transcription_source'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+// Explicit model evidence is sticky, even after switching back to Q4 or Hosted.
+// Once a locale exists, the original Apple format binds all three fields.
+fn evidence(source: TranscriptionSource, model: LocalModel, locale: Option<&str>) -> String {
+    match locale {
+        Some(tag) => serde_json::json!([2, source, model, tag]),
+        None => serde_json::json!([3, source, model]),
+    }
+    .to_string()
+}
+
+fn encode(settings: &PersistedSettings, marker: Option<&str>) -> StorageResult<String> {
+    let mut value = serde_json::to_value(settings).map_err(|_| StorageError::Database)?;
+    let fields = value.as_object_mut().ok_or(StorageError::Database)?;
+    if marker.is_none() {
+        fields.remove("transcriptionSource");
+    }
+    if matches!(marker, None | Some("1")) {
+        fields.remove("localModel");
+    }
+    if settings.apple_speech_locale.is_none() {
+        fields.remove("appleSpeechLocale");
+    }
+    Ok(value.to_string())
+}
 
 pub fn ensure_default(connection: &Connection) -> StorageResult<()> {
+    if marker(connection)?.is_some() {
+        return read(connection).map(|_| ());
+    }
     let mut settings = PersistedSettings::default();
     settings.validate()?;
-    let value = serde_json::to_string(&settings).map_err(|_| StorageError::Database)?;
+    let value = encode(&settings, None)?;
     connection.execute(
         "INSERT OR IGNORE INTO settings(id,schema_version,revision,value_json,updated_at)
          VALUES(1,?1,0,?2,strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
@@ -58,6 +97,19 @@ impl EchoStorage {
     pub fn read_settings(&self) -> StorageResult<SettingsEnvelope> {
         let connection = self.lock()?;
         read(&connection)
+    }
+
+    /// Keep the validated revision stable through one short, nonblocking action.
+    /// The action must not re-enter storage.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn with_settings_revision<T>(
+        &self,
+        expected_revision: u64,
+        action: impl FnOnce() -> T,
+    ) -> StorageResult<T> {
+        let connection = self.lock()?;
+        ensure_revision(expected_revision, read(&connection)?.revision)?;
+        Ok(action())
     }
 
     pub fn update_settings(
@@ -175,6 +227,41 @@ pub(super) fn read(connection: &Connection) -> StorageResult<SettingsEnvelope> {
         [],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
+    // A Value alone silently keeps the last duplicate key. Check the raw
+    // source first so conflicting destinations can never become Hosted.
+    #[derive(serde::Deserialize)]
+    struct SourceEvidence {
+        #[serde(
+            default,
+            rename = "transcriptionSource",
+            deserialize_with = "super::models::explicit_value"
+        )]
+        source: Option<TranscriptionSource>,
+        #[serde(
+            default,
+            rename = "localModel",
+            deserialize_with = "super::models::explicit_value"
+        )]
+        model: Option<LocalModel>,
+        #[serde(
+            default,
+            rename = "appleSpeechLocale",
+            deserialize_with = "super::models::explicit_value"
+        )]
+        locale: Option<String>,
+    }
+    let raw: SourceEvidence = serde_json::from_str(&value).map_err(|_| StorageError::Database)?;
+    match (
+        marker(connection)?.as_deref(),
+        raw.source,
+        raw.model,
+        raw.locale,
+    ) {
+        (None, None, None, None) | (Some("1"), Some(_), None, None) => (),
+        (Some(saved), Some(source), Some(model), locale)
+            if saved == evidence(source, model, locale.as_deref()) => {}
+        _ => return Err(StorageError::Database),
+    }
     let mut value: serde_json::Value =
         serde_json::from_str(&value).map_err(|_| StorageError::Database)?;
     if let Some(fields) = value.as_object_mut() {
@@ -213,7 +300,32 @@ pub(super) fn write(
     revision: u64,
     settings: PersistedSettings,
 ) -> StorageResult<SettingsEnvelope> {
-    let value = serde_json::to_string(&settings).map_err(|_| StorageError::Database)?;
+    let previous = marker(connection)?;
+    let next = if settings.apple_speech_locale.is_some()
+        || settings.local_model == LocalModel::ParakeetQ8
+        || !matches!(previous.as_deref(), None | Some("1"))
+    {
+        Some(evidence(
+            settings.transcription_source,
+            settings.local_model,
+            settings.apple_speech_locale.as_deref(),
+        ))
+    } else if previous.is_some() || settings.transcription_source == TranscriptionSource::Local {
+        Some("1".to_owned())
+    } else {
+        None
+    };
+    if let Some(saved) = next
+        .as_deref()
+        .filter(|saved| Some(*saved) != previous.as_deref())
+    {
+        connection.execute(
+            "INSERT INTO schema_meta(key,value) VALUES('transcription_source',?1)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [saved],
+        )?;
+    }
+    let value = encode(&settings, next.as_deref())?;
     connection.execute(
         "UPDATE settings SET schema_version=?1,revision=?2,value_json=?3,
          updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=1",

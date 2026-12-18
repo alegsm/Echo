@@ -356,7 +356,9 @@ pub(crate) mod tests {
                 .unwrap();
             assert_eq!(store.calls(), ["construct", "write", "construct", "read"]);
             // A legacy environment choice cannot hide an explicitly saved OS item.
-            let mut row = serde_json::to_value(storage.read_settings().unwrap().settings).unwrap();
+            let mut row = crate::storage::test_support::legacy_settings(
+                &storage.read_settings().unwrap().settings,
+            );
             row["providerCredentialModes"] = serde_json::json!({provider.as_str(): "env"});
             rusqlite::Connection::open(&path)
                 .unwrap()

@@ -12,18 +12,27 @@ pub(super) fn validate_language(value: Option<String>) -> StorageResult<Option<S
         return Err(StorageError::Validation("language"));
     }
     let value = value.to_string();
+    validate_tag(&value)
+        .then_some(Some(value))
+        .ok_or(StorageError::Validation("language"))
+}
+
+pub(super) fn validate_apple_locale(tag: &str) -> StorageResult<()> {
+    (tag.len() <= 128 && validate_tag(tag))
+        .then_some(())
+        .ok_or(StorageError::Validation("appleSpeechLocale"))
+}
+
+fn validate_tag(value: &str) -> bool {
     let mut parts = value.split('-');
     let first = parts.next().unwrap_or_default();
-    let valid = (2..=8).contains(&first.len())
+    (2..=8).contains(&first.len())
         && first.bytes().all(|byte| byte.is_ascii_alphabetic())
         && parts.all(|part| {
             !part.is_empty()
                 && part.len() <= 8
                 && part.bytes().all(|byte| byte.is_ascii_alphanumeric())
-        });
-    valid
-        .then_some(Some(value))
-        .ok_or(StorageError::Validation("language"))
+        })
 }
 
 pub(super) fn validate_rfc3339(value: &str) -> StorageResult<()> {
