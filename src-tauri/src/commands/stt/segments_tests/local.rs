@@ -1137,6 +1137,35 @@ fn switch_revokes_every_recovery_even_when_publication_fails() {
 }
 
 #[test]
+fn failed_run_releases_the_q4_slot_before_notifying_the_caller() {
+    use crate::services::local_engine::Engine;
+    let _exclusive = HELPER.lock().unwrap();
+    tauri::async_runtime::block_on(async {
+        let root = tempfile::tempdir().unwrap();
+        let helper = root.path().join("fixture");
+        script(&helper, &SUCCESS.replace(r"\002\200\006", r"\004\200\006"));
+        let fixture = Fixture::new(root.path(), helper.clone(), None);
+        let attempt = Engine::start(fixture.models.reserve());
+        let wav = crate::audio::encode_wav(&[0.2; 320], 16000, 1);
+        let error = attempt
+            .run(wav.clone().into(), Arc::new(|| true))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, SttJobErrorCode::LocalFailed);
+        assert_eq!(fixture.models.engine.status().state, "failed");
+
+        script(&helper, SUCCESS);
+        let retry = attempt.restart();
+        assert_eq!(
+            retry.run(wav.into(), Arc::new(|| true)).await.unwrap(),
+            "sample"
+        );
+        retry.finish().await.unwrap();
+        assert_eq!(fixture.models.engine.status().state, "idle");
+    });
+}
+
+#[test]
 fn failed_finish_releases_the_q4_slot_before_notifying_the_caller() {
     use crate::services::local_engine::Engine;
     let _exclusive = HELPER.lock().unwrap();

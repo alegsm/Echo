@@ -71,6 +71,15 @@ struct Attempt {
     requests: Receiver<Request>,
 }
 
+// Dropping a reply or the request queue wakes the caller. On failure keep
+// both alive until the worker has been reaped and its slot is free for retry.
+#[derive(Default)]
+struct Pending {
+    active: Option<Attempt>,
+    run: Option<tokio::sync::oneshot::Sender<String>>,
+    finish: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
 impl State {
     fn update(&mut self, state: &'static str, memory: Option<u64>) -> Status {
         let sequence = self.status.sequence + 1;
@@ -190,15 +199,16 @@ pub(super) fn start(engine: &Engine, reservation: &Reservation, requests: Receiv
         .spawn(move || {
             // Expiry must exclude new captures until the old worker has vacated its slot.
             let mut expiry = None;
-            // A failed FINISH wakes its caller when the sender drops. Keep it alive
-            // until the child is reaped and the slot can accept an immediate retry.
-            let mut finish = None;
-            let result = serve(&owner, attempt, next, &mut expiry, &mut finish);
+            let mut pending = Pending {
+                active: Some(attempt),
+                ..Default::default()
+            };
+            let result = serve(&owner, &mut pending, &next, &mut expiry);
             owner
                 .process
                 .collected(matches!(result, Err(WorkerError::Failed)));
             drop(expiry);
-            drop(finish);
+            drop(pending);
         })
         .is_err()
     {
@@ -210,11 +220,11 @@ const IDLE_LIMIT: Duration = Duration::from_secs(600);
 
 fn serve<'a>(
     supervisor: &'a Supervisor,
-    mut attempt: Attempt,
-    next: Receiver<Attempt>,
+    pending: &mut Pending,
+    next: &Receiver<Attempt>,
     expiry: &mut Option<super::admission::Transition<'a>>,
-    finish: &mut Option<tokio::sync::oneshot::Sender<()>>,
 ) -> WorkerResult<()> {
+    let attempt = pending.active.as_ref().ok_or(WorkerError::Failed)?;
     let slot = &supervisor.process;
     let open = || !slot.closing.load(Ordering::Acquire);
     let live = || open() && !attempt.stopped.load(Ordering::Acquire);
@@ -249,8 +259,8 @@ fn serve<'a>(
         let memory = child.memory();
         let status = slot.state.lock().unwrap().update("running", memory);
         slot.publish(status);
-        child.record(&attempt, open, slot, finish)?;
-        drop(attempt);
+        child.record(pending, open, slot)?;
+        pending.active = None;
         let memory = child.memory();
         let idle = {
             let mut state = slot.state.lock().unwrap();
@@ -261,7 +271,7 @@ fn serve<'a>(
         };
         let deadline = slot.now() + IDLE_LIMIT;
         slot.publish(idle);
-        if let Some(reply) = finish.take() {
+        if let Some(reply) = pending.finish.take() {
             // Losing the caller after RESET does not invalidate the model.
             let _ = reply.send(());
         }
@@ -272,8 +282,7 @@ fn serve<'a>(
             }
             match next.recv_timeout(Duration::from_millis(100)) {
                 Ok(request) => {
-                    child.check()?;
-                    attempt = request;
+                    pending.active = Some(request);
                     break;
                 }
                 Err(RecvTimeoutError::Disconnected) => return Err(WorkerError::Failed),
@@ -329,11 +338,11 @@ impl Child {
 
     fn record(
         &self,
-        attempt: &Attempt,
+        pending: &mut Pending,
         open: impl Fn() -> bool,
         slot: &Slot,
-        finish: &mut Option<tokio::sync::oneshot::Sender<()>>,
     ) -> WorkerResult<()> {
+        let attempt = pending.active.as_ref().ok_or(WorkerError::Failed)?;
         let sampled = std::cell::Cell::new(Instant::now());
         let live = || {
             if !open() || attempt.stopped.load(Ordering::Acquire) {
@@ -351,7 +360,7 @@ impl Child {
             }
             true
         };
-        *finish = loop {
+        pending.finish = loop {
             if !live() {
                 break None;
             }
@@ -364,6 +373,7 @@ impl Child {
             if !(req.live)() || req.reply.is_closed() || !live() {
                 continue;
             }
+            pending.run = Some(req.reply);
             let pcm = pcm(&req.audio)?;
             let start = Instant::now();
             // Never send more audio after cancellation. Once the complete RUN
@@ -378,13 +388,13 @@ impl Child {
             let text = self.exchange(2, pcm, start + DEADLINE, live, receive)?;
             attempt.stages.lock().unwrap().run_ms += start.elapsed().as_secs_f64() * 1000.;
             self.check()?;
-            if live() && (req.live)() {
-                let _ = req.reply.send(text);
+            if let Some(reply) = pending.run.take().filter(|_| live() && (req.live)()) {
+                let _ = reply.send(text);
             }
         };
         // Between RUNs we still own a synchronized stream. Even an abandoned
         // recording must destroy its session and acknowledge RESET before reuse.
-        if finish.is_some() && live() {
+        if pending.finish.is_some() && live() {
             self.exchange(3, &[], Instant::now() + DEADLINE, live, live)?;
         } else {
             self.exchange(
