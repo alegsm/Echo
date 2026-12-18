@@ -1134,6 +1134,9 @@ test('Local recovery survives the feedback timer, opens by keyboard and retires 
     expect(h.window.document.activeElement === button('.collapse-button')).toBe(true);
     await h.send({ type: 'dictation_actions_changed' });
     expect(h.target.querySelector('.idle-grid')?.textContent).toContain('Local · Parakeet');
+    await h.send({ type: 'state_changed', snapshot: { ...initialOverlayState().snapshot, transcriptionSource: 'local',
+      localModel: 'apple-speech', appleSpeechLocale: 'en-GB' } });
+    expect(h.target.querySelector('.idle-grid')?.textContent).toContain('Local · Apple Speech · en-GB');
     expect(actions).toEqual([['retry', 9], ['cancel', 10], ['dismiss', 11]]);
   } finally { await h.cleanup(); }
 });

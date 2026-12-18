@@ -54,20 +54,26 @@ pub(crate) fn failed() -> SttJobError {
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-enum Request {
+pub(super) enum Request {
     Finish(tokio::sync::oneshot::Sender<()>),
     Run(Run),
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-struct Run {
-    audio: Arc<[u8]>,
-    live: DispatchGate,
-    reply: tokio::sync::oneshot::Sender<String>,
+pub(super) struct Run {
+    pub(super) audio: Arc<[u8]>,
+    pub(super) live: DispatchGate,
+    pub(super) reply: tokio::sync::oneshot::Sender<String>,
+}
+
+#[derive(Clone)]
+enum Backend {
+    Parakeet(Reservation),
+    Apple(super::apple_speech::Recognition),
 }
 
 pub(crate) struct Engine {
-    reservation: Reservation,
+    backend: Backend,
     stopped: Arc<AtomicBool>,
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -83,11 +89,26 @@ impl std::fmt::Debug for Engine {
 
 impl Engine {
     pub(crate) fn start(reservation: Reservation) -> Arc<Self> {
+        Self::launch(Backend::Parakeet(reservation))
+    }
+
+    pub(crate) fn apple(recognition: super::apple_speech::Recognition) -> Arc<Self> {
+        Self::launch(Backend::Apple(recognition))
+    }
+
+    pub(crate) fn model(&self) -> &'static str {
+        match self.backend {
+            Backend::Parakeet(_) => crate::storage::LOCAL_MODEL,
+            Backend::Apple(_) => crate::storage::APPLE_MODEL,
+        }
+    }
+
+    fn launch(backend: Backend) -> Arc<Self> {
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         let (requests, rx) =
             std::sync::mpsc::sync_channel(super::transcription_jobs::MAX_ACTIVE_JOBS);
         let engine = Arc::new(Self {
-            reservation,
+            backend,
             stopped: Arc::default(),
 
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -95,12 +116,20 @@ impl Engine {
             stages: Arc::default(),
         });
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        process::start(&engine, rx);
+        match &engine.backend {
+            Backend::Parakeet(reservation) => process::start(&engine, reservation, rx),
+            Backend::Apple(recognition) => {
+                recognition.start(engine.stopped.clone(), engine.stages.clone(), rx)
+            }
+        }
 
         engine
     }
     pub(crate) fn restart(&self) -> Arc<Self> {
-        Self::start(self.reservation.clone())
+        match &self.backend {
+            Backend::Parakeet(model) => Self::start(model.clone()),
+            Backend::Apple(recognition) => Self::apple(recognition.clone()),
+        }
     }
     pub(crate) fn stop(&self) {
         self.stopped.store(true, Ordering::Release);

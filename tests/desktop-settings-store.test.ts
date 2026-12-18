@@ -143,3 +143,15 @@ test('a confirmed destination cannot rebase onto a later settings revision', asy
   expect(store.getRevision()).toBe(5);
   store.dispose();
 });
+
+test('Apple settings preserve the exact locale and refuse damaged model evidence', async () => {
+  const read = fields => createNativeStorageClient({
+    async invoke() { return { revision: 3, settings: { ...defaultSettings, transcriptionSource: 'local', ...fields } }; }
+  }).getSettings();
+  const apple = { localModel: 'apple-speech', appleSpeechLocale: 'en-US', language: 'fr' };
+  expect((await read(apple)).settings).toMatchObject(apple);
+  for (const fields of [{ localModel: 'unknown' }, { localModel: 'apple-speech' },
+    { ...apple, appleSpeechLocale: ' en-US' }, { ...apple, localModel: undefined }]) {
+    await expect(read(fields)).rejects.toThrow();
+  }
+});

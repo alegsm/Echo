@@ -1,6 +1,6 @@
 <script lang="ts">
   import { tick } from 'svelte';
-  import { providerOptions, type TranscriptionSource } from '#lib/core/settings.ts';
+  import { localLabel, providerOptions, type TranscriptionSource } from '#lib/core/settings.ts';
   import { getDashboardContext } from '../context';
   import PageHeader from '../layout/PageHeader.svelte';
   import DashboardCard from '../layout/DashboardCard.svelte';
@@ -17,7 +17,7 @@
   const saved = $derived(providerOptions.filter(({ id }) => keySaved(ctx, id)).length);
   const local = $derived(ctx.settings().transcriptionSource === 'local');
   const needsKey = $derived(!local && !keySaved(ctx, ctx.settings().providerId));
-  const destination = $derived(local ? 'Local · Parakeet' : providerOptions.find(({ id }) => id === ctx.settings().providerId)?.label);
+  const destination = $derived(local ? (ctx.settings().localModel === 'apple-speech' ? localLabel('apple-speech', ctx.settings().appleSpeechLocale) : 'Local · Parakeet') : providerOptions.find(({ id }) => id === ctx.settings().providerId)?.label);
   let current = $state<TranscriptionSource>();
   let page: HTMLDivElement;
   let catalog = $state<HTMLDivElement>();
@@ -56,7 +56,7 @@
               {:else if controller.canSelectLocal()}Parakeet is verified. Choose Use Parakeet to switch from {destination}.
               {:else}Download and verify Parakeet, then choose it for offline dictation.{/if}
             </p>
-            <article class="model-card" class:active={local}>
+            <article class="model-card" class:active={local && ctx.settings().localModel !== 'apple-speech'}>
               <DashboardCard padding="14px 15px">
                 <LocalSettings {view} {controller} noHostedKeys={saved === 0} />
               </DashboardCard>

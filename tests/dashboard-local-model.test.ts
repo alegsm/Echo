@@ -22,7 +22,7 @@ function snapshot(sequence: number, state: ModelStatus['state'], extra: Partial<
 const getStatus = 'get_local_model_status';
 const event = 'echo-local-model-status';
 
-async function mount(initial = snapshot(1, 'missing'), transcriptionSource: 'hosted' | 'local' = 'hosted', savedKey = false) {
+async function mount(initial = snapshot(1, 'missing'), transcriptionSource: 'hosted' | 'local' = 'hosted', savedKey = false, apple = false) {
   const h = await clientHarness(new URL('../src/lib/ui/dashboard/DashboardApp.svelte', import.meta.url));
   const callbacks = new Map<number, (value: unknown) => void>();
   let callbackId = 0, modelListener = 0, stateListener = 0, stateSequence = 1;
@@ -40,6 +40,10 @@ async function mount(initial = snapshot(1, 'missing'), transcriptionSource: 'hos
   let settingsListener = 0;
   let registration: Promise<void> | undefined;
   let settings = { ...defaultSettings, transcriptionSource, language: 'pt-BR', customPrompt: 'Preserve' };
+  if (apple) {
+    settings.localModel = 'apple-speech';
+    settings.appleSpeechLocale = 'en-US';
+  }
   if (savedKey) settings.providerKeySaved = { [settings.providerId]: true };
   const desktop = { mode: 'desktop', state: 'idle', activeProviderId: settings.providerId, activeShortcut: 'Fn' };
   (h.window as any).__TAURI_INTERNALS__ = {
@@ -93,7 +97,10 @@ async function mount(initial = snapshot(1, 'missing'), transcriptionSource: 'hos
           if (settings.transcriptionSource === 'local' && args.patch.transcriptionSource === 'hosted') {
             const providerId: typeof settings.providerId = args.patch.providerId ?? settings.providerId;
             expect(args.consent).toEqual({ revision, from: 'local', to: 'hosted', providerId,
+              ...(settings.localModel === 'apple-speech' && { fromAppleSpeechLocale: 'en-US' }),
               keySaved: !!settings.providerKeySaved?.[providerId], discardRetries: true });
+          } else if (settings.transcriptionSource === 'local' && args.patch.localModel) {
+            expect(args.consent).toEqual({ revision, from: 'local', to: 'local', fromAppleSpeechLocale: 'en-US', discardRetries: true });
           }
           await barrier;
           if (rejectChange) throw new Error('private native detail');
@@ -631,3 +638,26 @@ test('Stop targets the observed idle generation and clears memory without changi
     expect(m.credentials).toEqual([]);
   } finally { await m.h.cleanup(); }
 });
+
+test('saved Apple Speech exposes only existing destinations and requires confirmation to leave', async () => {
+  for (const next of ['hosted', 'local'] as const) {
+    const m = await mount(snapshot(1, 'installed'), 'local', false, true);
+    try {
+      await m.local();
+      expect(m.h.target.querySelector('.destination')?.textContent).toContain('Apple Speech · en-US');
+      expect(m.h.target.querySelector('.active-tag')).toBeNull();
+      expect(m.button('remove')).not.toBeNull();
+      expect(m.credentials).toEqual([]);
+      await m.choose(next);
+      expect(m.h.target.querySelector('dialog[open]')?.textContent).toContain('Apple Speech · en-US');
+      await m.click('dialog[open] button:first-child');
+      expect(m.patches).toEqual([]);
+      await m.choose(next);
+      await m.click('dialog[open] button:last-child');
+      expect(m.read().transcriptionSource).toBe(next);
+      expect(m.read().appleSpeechLocale).toBe('en-US');
+      if (next === 'local') expect(m.read().localModel).toBe('parakeet-v3-q4-k-m');
+      expect(m.patches).toHaveLength(1);
+    } finally { await m.h.cleanup(); }
+  }
+}, 30000);

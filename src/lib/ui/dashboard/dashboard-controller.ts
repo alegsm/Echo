@@ -57,7 +57,7 @@ export const errorLabels: Record<EchoErrorCode, string> = {
   missing_provider_key: 'Provider key missing. Add a key or use Find saved key in Providers > Hosted models.',
   provider_timeout: 'Provider timed out.',
   provider_failed: 'Provider transcription failed.',
-  local_failed: 'Local transcription failed. Check Parakeet in Providers > Local models.',
+  local_failed: 'Local transcription failed. Check Providers > Local models.',
   clipboard_failed: 'Transcript could not be copied.',
   insertion_failed: 'Transcript could not be inserted.',
   history_write_failed: 'Transcript saved locally, but history write failed.',

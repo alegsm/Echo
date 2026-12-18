@@ -4,6 +4,7 @@ use crate::audio::{
     tests::fixtures::{observe_capture, owner, FakeBackend, FakeInput},
     AudioCapturePolicy, DesktopAudioCapture, StopCapture,
 };
+use crate::services::apple_speech::AppleSpeech;
 use crate::services::{
     local_models::LocalModels, runtime::EchoRuntime, transcription_jobs::AttemptProof,
 };
@@ -175,15 +176,23 @@ impl Fixture {
         result: &crate::commands::stt::TranscribeArtifactResult,
         cold: bool,
     ) {
+        self.check_local(req, result, cold, LOCAL_MODEL, None);
+    }
+
+    fn check_local(
+        &self,
+        req: &TranscribeArtifactRequest,
+        result: &crate::commands::stt::TranscribeArtifactResult,
+        cold: bool,
+        model: &str,
+        locale: Option<&str>,
+    ) {
         let record = &result.transcript;
         assert!(result.persistence.saved && !record.text.trim().is_empty());
         assert_eq!(record.provider_id, "local");
-        assert_eq!(record.provider_model.as_deref(), Some(LOCAL_MODEL));
-        assert!(
-            record.language.is_none()
-                && record.prompt.is_none()
-                && record.timings.provider_ms.is_none()
-        );
+        assert_eq!(record.provider_model.as_deref(), Some(model));
+        assert_eq!(record.language.as_deref(), locale);
+        assert!(record.prompt.is_none() && record.timings.provider_ms.is_none());
         let jobs = self.app.state::<TranscriptionJobs>();
         let proof = AttemptProof {
             intent_id: req.intent_id.clone(),
@@ -221,6 +230,21 @@ impl Drop for Fixture {
         self.app.state::<CaptureDictations>().cancel_all();
         self.capture.shutdown();
         self.models.shutdown();
+        if let Some(speech) = self.app.try_state::<AppleSpeech>() {
+            speech.shutdown();
+            if std::thread::panicking() {
+                return;
+            }
+            let hosted = self.app.state::<Arc<FakeProvider>>();
+            assert_eq!(hosted.preflights.load(Ordering::SeqCst), 0);
+            assert!(hosted.pair_calls.lock().unwrap().is_empty());
+            assert!(hosted.whole_calls.lock().unwrap().is_empty());
+            assert!(self
+                .app
+                .state::<crate::services::credentials::tests::CountingStore>()
+                .calls()
+                .is_empty());
+        }
     }
 }
 
@@ -418,22 +442,7 @@ fn installed_q4_public_capture() {
     let _exclusive = HELPER.lock().unwrap();
     let helper = PathBuf::from(std::env::var_os("ECHO_TEST_HELPER").expect("ECHO_TEST_HELPER"));
     let model = PathBuf::from(std::env::var_os("ECHO_TEST_Q4").expect("ECHO_TEST_Q4"));
-    let framed =
-        fs::read(std::env::var_os("ECHO_TEST_PCM").expect("ECHO_TEST_PCM")).expect("public PCM");
-    let mut pieces = vec![];
-    let mut bytes = &framed[..];
-    while bytes.len() >= 4 && pieces.len() < 2 * 7 * 16000 {
-        let n = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
-        let data = &bytes[4..4 + n];
-        if n == 7 * 32000 {
-            pieces.extend(
-                data.chunks_exact(2)
-                    .map(|b| f32::from(i16::from_le_bytes([b[0], b[1]])) / 32768.),
-            );
-        }
-        bytes = &bytes[4 + n..];
-    }
-    assert_eq!(pieces.len(), 2 * 7 * 16000);
+    let pieces = public_pcm();
     tauri::async_runtime::block_on(async {
         let root = tempfile::tempdir().unwrap();
         let fixture = Fixture::new(root.path(), helper, Some(&model));
@@ -1128,6 +1137,29 @@ fn switch_revokes_every_recovery_even_when_publication_fails() {
 }
 
 #[test]
+fn failed_finish_releases_the_q4_slot_before_notifying_the_caller() {
+    use crate::services::local_engine::Engine;
+    let _exclusive = HELPER.lock().unwrap();
+    tauri::async_runtime::block_on(async {
+        let root = tempfile::tempdir().unwrap();
+        let helper = root.path().join("fixture");
+        script(&helper, &SUCCESS.replace(r"\004\200", r"\002\200"));
+        let fixture = Fixture::new(root.path(), helper.clone(), None);
+        let attempt = Engine::start(fixture.models.reserve());
+        assert_eq!(
+            attempt.finish().await.unwrap_err().code,
+            SttJobErrorCode::LocalFailed
+        );
+        assert_eq!(fixture.models.engine.status().state, "failed");
+
+        script(&helper, SUCCESS);
+        let retry = attempt.restart();
+        retry.finish().await.unwrap();
+        assert_eq!(fixture.models.engine.status().state, "idle");
+    });
+}
+
+#[test]
 fn failed_reset_and_stalled_close_never_authorize_stale_results() {
     let _exclusive = HELPER.lock().unwrap();
     tauri::async_runtime::block_on(async {
@@ -1192,3 +1224,26 @@ fn failed_reset_and_stalled_close_never_authorize_stale_results() {
         assert!(engine.admit(None).is_err());
     });
 }
+
+fn public_pcm() -> Vec<f32> {
+    let framed =
+        fs::read(std::env::var_os("ECHO_TEST_PCM").expect("ECHO_TEST_PCM")).expect("public PCM");
+    let mut pieces = vec![];
+    let mut bytes = &framed[..];
+    while bytes.len() >= 4 && pieces.len() < 2 * 7 * 16000 {
+        let n = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+        let data = &bytes[4..4 + n];
+        if n == 7 * 32000 {
+            pieces.extend(
+                data.chunks_exact(2)
+                    .map(|b| f32::from(i16::from_le_bytes([b[0], b[1]])) / 32768.),
+            );
+        }
+        bytes = &bytes[4 + n..];
+    }
+    assert_eq!(pieces.len(), 2 * 7 * 16000);
+    pieces
+}
+
+#[path = "apple.rs"]
+mod apple;

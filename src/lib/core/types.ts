@@ -42,6 +42,8 @@ export type EchoSnapshot = {
   mode: EchoMode;
   state: EchoState;
   transcriptionSource?: TranscriptionSource;
+  localModel?: EchoSettings['localModel'];
+  appleSpeechLocale?: string;
   activeProviderId: string;
   activeShortcut: string;
   lastError?: EchoErrorCode;
@@ -88,11 +90,12 @@ export type EchoRuntimeEvent =
 export type DestinationConsent = {
   revision: number;
   from: 'local';
-  to: 'hosted';
-  providerId: ProviderId;
-  keySaved: boolean;
+  fromAppleSpeechLocale?: string;
   discardRetries: true;
-};
+} & (
+  | { to: 'hosted'; providerId: ProviderId; keySaved: boolean }
+  | { to: 'local'; toAppleSpeechLocale?: string }
+);
 
 export type DestinationChange = { revision: number; consent?: DestinationConsent };
 

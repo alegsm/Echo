@@ -87,7 +87,13 @@ async fn start_capture_with<R: tauri::Runtime>(
     let frozen = tauri::async_runtime::spawn_blocking(move || {
         let storage = app.state::<crate::storage::EchoStorage>();
         let settings = storage.read_settings().ok()?.settings;
-        let mut route = super::stt::settings::freeze_settings(settings, &models).ok()?;
+        let mut route = super::stt::settings::freeze_settings(
+            settings,
+            &models,
+            app.try_state::<crate::services::apple_speech::AppleSpeech>()
+                .as_deref(),
+        )
+        .ok()?;
         route.activity = activity;
         Some((std::sync::Arc::new(route), storage.replacement_matcher()))
     })

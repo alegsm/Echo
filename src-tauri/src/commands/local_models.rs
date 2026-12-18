@@ -19,7 +19,7 @@ async fn request<R: Runtime>(window: WebviewWindow<R>, action: Action) -> Result
                 .ok_or("model_request_refused")?
                 .read_settings()
                 .map_err(|_| "model_request_refused")?;
-            if current.settings.transcription_source == crate::storage::TranscriptionSource::Local {
+            if current.settings.uses_parakeet() {
                 return Err("model_request_refused".into());
             }
             Some(guard)

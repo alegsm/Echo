@@ -1,4 +1,4 @@
-import type { TranscriptionSource } from '#lib/core/settings.ts';
+import { parakeet, type TranscriptionSource } from '#lib/core/settings.ts';
 import { recording, saveDestination, type ProviderOperation } from './provider-selection';
 import type { DashboardContext } from '../context';
 import type { EngineStatus, LocalModelClient, ModelCatalog, ModelEnvelope, ModelStatus } from '#lib/runtime/desktop/local-model-client.ts';
@@ -144,18 +144,19 @@ export function createLocalModelController(
   }
 
   function canRemove() {
-    return !locked() && ctx.settings().transcriptionSource !== 'local'
+    return !locked() && (ctx.settings().transcriptionSource !== 'local' || ctx.settings().localModel === 'apple-speech')
       && modelActions(view).some(([action]) => action === 'remove');
   }
 
   async function select(next: TranscriptionSource) {
-    if (disposed || locked() || view.savingSource || next === ctx.settings().transcriptionSource
+    const changeModel = next === 'local' && ctx.settings().localModel === 'apple-speech';
+    if (disposed || locked() || view.savingSource || (!changeModel && next === ctx.settings().transcriptionSource)
       || (next === 'local' && (!canSelectLocal() || view.pending))) return;
     const origin = actions;
     const ownedFocus = origin?.contains(document.activeElement);
     view.savingSource = true;
     view.sourceError = undefined;
-    const error = await saveDestination(ctx, operation, { transcriptionSource: next });
+    const error = await saveDestination(ctx, operation, { transcriptionSource: next, ...(changeModel && { localModel: parakeet }) });
     if (disposed) return;
     view.savingSource = false;
     if (origin !== actions) return;

@@ -20,6 +20,7 @@ pub(super) fn read_persisted_settings(
 pub(crate) fn freeze_settings(
     settings: PersistedSettings,
     models: &std::sync::Arc<crate::services::local_models::LocalModels>,
+    speech: Option<&crate::services::apple_speech::AppleSpeech>,
 ) -> Result<FrozenJobSettings, SttJobError> {
     let provider_id = ProviderId::try_from(settings.provider_id.as_str()).map_err(|_| {
         SttJobError::new(
@@ -34,9 +35,22 @@ pub(crate) fn freeze_settings(
         frozen.prompt = None;
         frozen.language = None;
         frozen.keyterms.clear();
-        frozen.local = Some(crate::services::local_engine::Engine::start(
-            models.reserve(),
-        ));
+        use crate::services::local_engine::Engine;
+        frozen.local = Some(match settings.local_model {
+            crate::storage::LocalModel::Parakeet => Engine::start(models.reserve()),
+            crate::storage::LocalModel::AppleSpeech => {
+                let locale = settings
+                    .apple_speech_locale
+                    .ok_or_else(settings_unavailable)?;
+                let engine = Engine::apple(
+                    speech
+                        .ok_or_else(settings_unavailable)?
+                        .recognition(&locale),
+                );
+                frozen.language = Some(locale);
+                engine
+            }
+        });
     }
     Ok(frozen)
 }

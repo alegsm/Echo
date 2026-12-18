@@ -37,7 +37,17 @@ type ProviderKeyStatuses = Partial<Record<ProviderId, ProviderKeyStatus>>;
 
 export type TranscriptionSource = 'hosted' | 'local';
 
+export const parakeet = 'parakeet-v3-q4-k-m';
+export type LocalModel = typeof parakeet | 'apple-speech';
+
+export function localLabel(model?: string, locale?: string) {
+  if (model === 'apple-speech') return `Local · Apple Speech · ${locale ?? 'Unavailable'}`;
+  return model === undefined || model === parakeet ? 'Local · Parakeet v3 Q4_K_M' : 'Local · Unavailable';
+}
+
 export type EchoSettings = {
+  localModel: LocalModel;
+  appleSpeechLocale?: string;
   transcriptionSource: TranscriptionSource;
   pushToTalkShortcut: string;
   fallbackShortcut?: string;
@@ -70,6 +80,7 @@ function defaultPushToTalkShortcut() {
 
 export const defaultSettings: EchoSettings = {
   transcriptionSource: 'hosted',
+  localModel: parakeet,
   pushToTalkShortcut: defaultPushToTalkShortcut(),
   fallbackShortcut: 'CommandOrControl+Shift+Space',
   providerId: 'groq-whisper-turbo',

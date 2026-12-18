@@ -15,7 +15,7 @@ export type ProviderOperation = {
   busy: boolean;
   checking: ProviderId | null;
   finding?: ProviderId | null;
-  confirmHosted?: (consent: DestinationConsent) => Promise<boolean>;
+  confirmDestination?: (consent: DestinationConsent) => Promise<boolean>;
 };
 type SelectionContext = Pick<DashboardContext, 'settings' | 'updateSettings' | 'settingsRevision'> & {
   snapshot: () => Pick<EchoSnapshot, 'state'>;
@@ -34,30 +34,37 @@ export function recording(ctx: SelectionContext) {
   return ['requesting_microphone', 'recording', 'stopping', 'transcribing', 'inserting'].includes(ctx.snapshot().state);
 }
 
-type Destination = Pick<EchoSettings, 'providerId'> | Pick<EchoSettings, 'transcriptionSource'>
-  | Pick<EchoSettings, 'providerId' | 'transcriptionSource'>;
+type Destination = Partial<Pick<EchoSettings, 'providerId' | 'transcriptionSource' | 'localModel' | 'appleSpeechLocale'>>;
 
 export async function saveDestination(ctx: SelectionContext, operation: ProviderOperation, patch: Destination) {
   if (operation.busy || recording(ctx)) return;
   const previous = ctx.settings();
-  const matches = (settings: EchoSettings) =>
-    (!('providerId' in patch) || patch.providerId === settings.providerId)
-    && (!('transcriptionSource' in patch) || patch.transcriptionSource === settings.transcriptionSource);
+  const next = { ...previous, ...patch };
+  const matches = (settings: EchoSettings) => settings.transcriptionSource === next.transcriptionSource
+    && settings.providerId === next.providerId && settings.localModel === next.localModel
+    && settings.appleSpeechLocale === next.appleSpeechLocale;
   const unchanged = () => ctx.settings().providerId === previous.providerId
-    && ctx.settings().transcriptionSource === previous.transcriptionSource;
+    && ctx.settings().transcriptionSource === previous.transcriptionSource
+    && ctx.settings().localModel === previous.localModel
+    && ctx.settings().appleSpeechLocale === previous.appleSpeechLocale;
   if (matches(previous)) return;
   operation.busy = true;
   try {
     const revision = ctx.settingsRevision?.();
     let consent: DestinationConsent | undefined;
-    if (previous.transcriptionSource === 'local' && 'transcriptionSource' in patch && patch.transcriptionSource === 'hosted') {
-      if (revision === undefined || !operation.confirmHosted) return 'Open Providers again to confirm the switch.';
-      const providerId = 'providerId' in patch ? patch.providerId : previous.providerId;
-      consent = { revision, from: 'local', to: 'hosted', providerId,
-        keySaved: previous.providerKeySaved?.[providerId] === true, discardRetries: true };
-      if (!await operation.confirmHosted(consent)) return;
+    if (previous.transcriptionSource === 'local' && (next.transcriptionSource === 'hosted'
+      || previous.localModel !== next.localModel
+      || (next.localModel === 'apple-speech' && previous.appleSpeechLocale !== next.appleSpeechLocale))) {
+      if (revision === undefined || !operation.confirmDestination) return 'Open Providers again to confirm the switch.';
+      const common = { revision, from: 'local', discardRetries: true,
+        ...(previous.localModel === 'apple-speech' && { fromAppleSpeechLocale: previous.appleSpeechLocale }) } as const;
+      const providerId = next.providerId;
+      consent = next.transcriptionSource === 'hosted'
+        ? { ...common, to: 'hosted', providerId, keySaved: previous.providerKeySaved?.[providerId] === true }
+        : { ...common, to: 'local', ...(next.localModel === 'apple-speech' && { toAppleSpeechLocale: next.appleSpeechLocale }) };
+      if (!await operation.confirmDestination(consent)) return;
       if (recording(ctx) || !unchanged() || revision !== ctx.settingsRevision?.()
-        || consent.keySaved !== (ctx.settings().providerKeySaved?.[providerId] === true)) {
+        || (consent.to === 'hosted' && consent.keySaved !== (ctx.settings().providerKeySaved?.[providerId] === true))) {
         return 'Settings or dictation changed. Check the destination and try again.';
       }
     }

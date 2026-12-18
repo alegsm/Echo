@@ -4,6 +4,15 @@ use super::*;
 
 static TEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
+// Rows written before Local lack all destination evidence.
+pub fn legacy_settings(settings: &PersistedSettings) -> serde_json::Value {
+    let mut row = serde_json::to_value(settings).unwrap();
+    for key in ["transcriptionSource", "localModel", "appleSpeechLocale"] {
+        row.as_object_mut().unwrap().remove(key);
+    }
+    row
+}
+
 pub fn initialized(path: &std::path::Path) -> EchoStorage {
     let storage = EchoStorage::open(path).unwrap();
     storage.initialize().unwrap();

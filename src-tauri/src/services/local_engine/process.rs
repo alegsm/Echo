@@ -150,8 +150,8 @@ impl Slot {
     }
 }
 
-pub(super) fn start(engine: &Engine, requests: Receiver<Request>) {
-    let supervisor = engine.reservation.supervisor();
+pub(super) fn start(engine: &Engine, reservation: &Reservation, requests: Receiver<Request>) {
+    let supervisor = reservation.supervisor();
     let admission = supervisor.admission.lock().unwrap();
     if admission.closed {
         return;
@@ -159,7 +159,7 @@ pub(super) fn start(engine: &Engine, requests: Receiver<Request>) {
     let slot = &supervisor.process;
     let mut state = slot.state.lock().unwrap();
     let attempt = Attempt {
-        reservation: engine.reservation.clone(),
+        reservation: reservation.clone(),
         stopped: engine.stopped.clone(),
         stages: engine.stages.clone(),
         requests,
@@ -190,11 +190,15 @@ pub(super) fn start(engine: &Engine, requests: Receiver<Request>) {
         .spawn(move || {
             // Expiry must exclude new captures until the old worker has vacated its slot.
             let mut expiry = None;
-            let result = serve(&owner, attempt, next, &mut expiry);
+            // A failed FINISH wakes its caller when the sender drops. Keep it alive
+            // until the child is reaped and the slot can accept an immediate retry.
+            let mut finish = None;
+            let result = serve(&owner, attempt, next, &mut expiry, &mut finish);
             owner
                 .process
                 .collected(matches!(result, Err(WorkerError::Failed)));
             drop(expiry);
+            drop(finish);
         })
         .is_err()
     {
@@ -209,6 +213,7 @@ fn serve<'a>(
     mut attempt: Attempt,
     next: Receiver<Attempt>,
     expiry: &mut Option<super::admission::Transition<'a>>,
+    finish: &mut Option<tokio::sync::oneshot::Sender<()>>,
 ) -> WorkerResult<()> {
     let slot = &supervisor.process;
     let open = || !slot.closing.load(Ordering::Acquire);
@@ -244,7 +249,7 @@ fn serve<'a>(
         let memory = child.memory();
         let status = slot.state.lock().unwrap().update("running", memory);
         slot.publish(status);
-        let reply = child.record(&attempt, open, slot)?;
+        child.record(&attempt, open, slot, finish)?;
         drop(attempt);
         let memory = child.memory();
         let idle = {
@@ -256,7 +261,7 @@ fn serve<'a>(
         };
         let deadline = slot.now() + IDLE_LIMIT;
         slot.publish(idle);
-        if let Some(reply) = reply {
+        if let Some(reply) = finish.take() {
             // Losing the caller after RESET does not invalidate the model.
             let _ = reply.send(());
         }
@@ -327,7 +332,8 @@ impl Child {
         attempt: &Attempt,
         open: impl Fn() -> bool,
         slot: &Slot,
-    ) -> WorkerResult<Option<tokio::sync::oneshot::Sender<()>>> {
+        finish: &mut Option<tokio::sync::oneshot::Sender<()>>,
+    ) -> WorkerResult<()> {
         let sampled = std::cell::Cell::new(Instant::now());
         let live = || {
             if !open() || attempt.stopped.load(Ordering::Acquire) {
@@ -345,7 +351,7 @@ impl Child {
             }
             true
         };
-        let reply = loop {
+        *finish = loop {
             if !live() {
                 break None;
             }
@@ -378,7 +384,7 @@ impl Child {
         };
         // Between RUNs we still own a synchronized stream. Even an abandoned
         // recording must destroy its session and acknowledge RESET before reuse.
-        if reply.is_some() && live() {
+        if finish.is_some() && live() {
             self.exchange(3, &[], Instant::now() + DEADLINE, live, live)?;
         } else {
             self.exchange(
@@ -390,7 +396,7 @@ impl Child {
             )?;
         }
         self.check()?;
-        Ok(reply)
+        Ok(())
     }
 }
 

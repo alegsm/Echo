@@ -18,7 +18,9 @@
   let pending = $state<DestinationConsent>();
   let resolve: ((approved: boolean) => void) | undefined;
   let trigger: HTMLElement | null;
-  const target = $derived(providerOptions.find(option => option.id === pending?.providerId));
+  const target = $derived(providerOptions.find(option => pending?.to === 'hosted' && option.id === pending.providerId));
+  const destination = $derived(pending?.to === 'local' ? (pending.toAppleSpeechLocale
+    ? `Apple Speech · ${pending.toAppleSpeechLocale}` : 'Parakeet') : 'Hosted');
 
   function close(approved = false) {
     if (!resolve) return;
@@ -42,7 +44,7 @@
   }
 
   onMount(() => {
-    operation.confirmHosted = consent => new Promise<boolean>(settle => {
+    operation.confirmDestination = consent => new Promise<boolean>(settle => {
       trigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       resolve = settle;
       pending = consent;
@@ -51,7 +53,7 @@
     });
     return () => {
       close();
-      operation.confirmHosted = undefined;
+      operation.confirmDestination = undefined;
     };
   });
 
@@ -65,17 +67,21 @@
 
 <dialog bind:this={dialog} aria-labelledby="switch-title" aria-describedby="switch-detail" onkeydown={key}
   oncancel={event => { event.preventDefault(); close(); }}>
-  <h3 id="switch-title">Switch to Hosted?</h3>
+  <h3 id="switch-title">Switch to {destination}?</h3>
   <div id="switch-detail">
     {#if target}
       <p>Echo will upload future recordings to {target.label} for {names[target.model]}. {target.label} may charge for transcription.</p>
-      {#if !pending?.keySaved}<p>No API key is saved for {target.label}. Add one before recording.</p>{/if}
+      {#if pending?.to === 'hosted' && !pending.keySaved}<p>No API key is saved for {target.label}. Add one before recording.</p>{/if}
     {/if}
-    <p>Switching unloads Parakeet and discards audio for every pending Local retry. The model stays installed.</p>
+    {#if pending?.fromAppleSpeechLocale}
+      <p>Switching from Apple Speech · {pending.fromAppleSpeechLocale} discards audio for every pending Local retry.</p>
+    {:else}
+      <p>Switching unloads Parakeet and discards audio for every pending Local retry. The model stays installed.</p>
+    {/if}
   </div>
   <div class="actions">
     <button type="button" onclick={() => close()}>Cancel</button>
-    <button type="button" onclick={() => close(true)}>Switch to Hosted</button>
+    <button type="button" onclick={() => close(true)}>Switch to {destination}</button>
   </div>
 </dialog>
 

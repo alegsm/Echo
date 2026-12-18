@@ -6,6 +6,11 @@ use super::models::{
 };
 
 impl PersistedSettings {
+    pub fn uses_parakeet(&self) -> bool {
+        self.transcription_source == super::TranscriptionSource::Local
+            && self.local_model == super::LocalModel::Parakeet
+    }
+
     pub fn apply_patch(&self, patch: SettingsPatch) -> (Self, Vec<SettingsField>) {
         let mut next = self.clone();
         let mut changed = Vec::new();
@@ -21,6 +26,11 @@ impl PersistedSettings {
             bounded_trimmed(&self.push_to_talk_shortcut, 128, "pushToTalkShortcut")?;
         self.fallback_shortcut =
             optional_bounded(self.fallback_shortcut.take(), 128, "fallbackShortcut")?;
+        if let Some(tag) = &self.apple_speech_locale {
+            super::record_validation::validate_apple_locale(tag)?;
+        } else if self.local_model == super::LocalModel::AppleSpeech {
+            return Err(StorageError::Validation("appleSpeechLocale"));
+        }
         validate_provider_id(&self.provider_id)?;
         for provider in ProviderId::ALL {
             self.provider_key_saved
@@ -54,19 +64,22 @@ impl TranscriptRecord {
         }
         super::record_validation::validate_rfc3339(&self.created_at)?;
         if self.provider_id == "local" {
-            if self.provider_model.as_deref() != Some(super::LOCAL_MODEL)
-                || self.language.is_some()
-                || self.prompt.is_some()
-                || self.source != "desktop"
-            {
+            match (self.provider_model.as_deref(), self.language.as_deref()) {
+                (Some(super::LOCAL_MODEL), None) => (),
+                (Some(super::APPLE_MODEL), Some(tag)) => {
+                    super::record_validation::validate_apple_locale(tag)?
+                }
+                _ => return Err(StorageError::Validation("transcript.providerModel")),
+            }
+            if self.prompt.is_some() || self.source != "desktop" {
                 return Err(StorageError::Validation("transcript.providerModel"));
             }
         } else {
             validate_provider_id(&self.provider_id)?;
+            self.language = super::record_validation::validate_language(self.language.take())?;
         }
         self.provider_model =
             optional_bounded(self.provider_model.take(), 128, "transcript.providerModel")?;
-        self.language = super::record_validation::validate_language(self.language.take())?;
         self.prompt = optional_bounded(self.prompt.take(), 8_000, "transcript.prompt")?;
         self.timings.validate()?;
         if self.audio.byte_size > MAX_AUDIO_BYTES {
@@ -157,6 +170,18 @@ fn apply_provider_settings(
         &mut next.transcription_source,
         patch.transcription_source,
         SettingsField::TranscriptionSource,
+        changed,
+    );
+    apply(
+        &mut next.local_model,
+        patch.local_model,
+        SettingsField::LocalModel,
+        changed,
+    );
+    apply(
+        &mut next.apple_speech_locale,
+        patch.apple_speech_locale.clone().map(Some),
+        SettingsField::AppleSpeechLocale,
         changed,
     );
     apply(

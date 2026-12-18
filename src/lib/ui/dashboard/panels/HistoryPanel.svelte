@@ -13,7 +13,7 @@
   import { createHistoryController, initialHistoryState, dayLabel, timeLabel } from './history-controller';
   import './history-panel.css';
   import { getDashboardContext } from '../context.js';
-  import { providerOptions } from '#lib/core/settings.ts';
+  import { localLabel, providerOptions } from '#lib/core/settings.ts';
   import type { TranscriptRecord } from '#lib/core/transcript.ts';
   import AlertBanner from '../AlertBanner.svelte';
   import HistoryConfirmations from './HistoryConfirmations.svelte';
@@ -39,7 +39,7 @@
     retentionInputs: () => [...document.querySelectorAll<HTMLInputElement>('input[name="history-retention"]')]
   });
   function sourceLabel(record: TranscriptRecord) {
-    if (record.providerId === 'local') return 'Local · Parakeet v3 Q4_K_M';
+    if (record.providerId === 'local') return localLabel(record.providerModel, record.language);
     const provider = providerOptions.find(({ id }) => id === record.providerId);
     return provider ? `Hosted · ${provider.label}` : record.providerId;
   }

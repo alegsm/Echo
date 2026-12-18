@@ -1,7 +1,12 @@
-//! EASP v1. Every request owns a fresh sibling and accepts a single terminal
+//! EASP v1. Each operation owns a fresh sibling and accepts its terminal
 //! frame only with EOF, the matching exit code and an unchanged executable.
-use super::{AppleSpeech, Approval, Catalog, EchoStorage, Result, Supervisor};
+use super::{AppleSpeech, Approval, Catalog, EchoStorage, Recognition, Result, Supervisor};
 use crate::services::helper_pipes::{self, identity, Identity};
+use crate::services::local_engine::Request;
+use std::sync::{
+    mpsc::{Receiver, RecvTimeoutError},
+    Arc,
+};
 use std::{
     io::{self, PipeReader, PipeWriter, Read, Write},
     path::{Path, PathBuf},
@@ -13,6 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+const INFERENCE: Duration = Duration::from_secs(45);
 const PROBE: Duration = Duration::from_secs(15);
 const INSTALL: Duration = Duration::from_secs(15 * 60);
 const CANCEL: Duration = Duration::from_secs(2);
@@ -59,10 +65,16 @@ fn sibling(host: &Path) -> Result<PathBuf> {
 }
 
 #[derive(Default)]
+struct Running {
+    assets: usize,
+    attempts: usize,
+}
+
+#[derive(Default)]
 pub(super) struct Helper {
     pinned: OnceLock<Identity>,
     closed: AtomicBool,
-    running: Mutex<bool>,
+    running: Mutex<Running>,
     reaped: Condvar,
     #[cfg(test)]
     pub(super) fixture: Option<(PathBuf, bool)>,
@@ -91,18 +103,40 @@ impl Helper {
     }
 
     fn start(&self, timeout: Duration) -> Result<Child<'_>> {
+        self.launch(timeout, None)
+    }
+
+    fn launch<'a>(
+        &'a self,
+        timeout: Duration,
+        stopped: Option<&'a AtomicBool>,
+    ) -> Result<Child<'a>> {
         let deadline = Instant::now() + timeout;
         let path = self.path()?;
         self.check(&path)?;
         let mut running = self.running.lock().unwrap();
-        if *running || self.closed.load(Ordering::Acquire) {
+        let busy = match stopped {
+            Some(flag) => {
+                flag.load(Ordering::Acquire)
+                    || running.attempts >= crate::services::transcription_jobs::MAX_ACTIVE_JOBS
+            }
+            // One passive catalog read may overlap the admission-guarded
+            // exact-locale probe. Installation remains exclusive in AppleSpeech.
+            None => running.assets >= 2,
+        };
+        if busy || self.closed.load(Ordering::Acquire) {
             return Err(UNAVAILABLE);
         }
         let (pid, input, output, _) = helper_pipes::spawn(&path, None).map_err(|_| UNAVAILABLE)?;
-        *running = true;
+        if stopped.is_some() {
+            running.attempts += 1;
+        } else {
+            running.assets += 1;
+        }
         drop(running);
         let child = Child {
             owner: self,
+            stopped,
             path,
             pid,
             input,
@@ -116,12 +150,19 @@ impl Helper {
     pub(super) fn shutdown(&self) {
         self.closed.store(true, Ordering::Release);
         let running = self.running.lock().unwrap();
-        drop(self.reaped.wait_while(running, |running| *running).unwrap());
+        drop(
+            self.reaped
+                .wait_while(running, |running| {
+                    running.assets > 0 || running.attempts > 0
+                })
+                .unwrap(),
+        );
     }
 }
 
 struct Child<'a> {
     owner: &'a Helper,
+    stopped: Option<&'a AtomicBool>,
     path: PathBuf,
     pid: libc::pid_t,
     input: PipeWriter,
@@ -141,7 +182,12 @@ impl Drop for Child<'_> {
                 }
             }
         }
-        *self.owner.running.lock().unwrap() = false;
+        let mut running = self.owner.running.lock().unwrap();
+        if self.stopped.is_some() {
+            running.attempts -= 1;
+        } else {
+            running.assets -= 1;
+        }
         self.owner.reaped.notify_all();
     }
 }
@@ -156,8 +202,15 @@ fn frame(op: u16, payload: &[u8]) -> Vec<u8> {
 }
 
 impl Child<'_> {
+    fn cancelled(&self) -> bool {
+        self.owner.closed.load(Ordering::Acquire)
+            || self
+                .stopped
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+
     fn live(&self) -> Result<()> {
-        if self.owner.closed.load(Ordering::Acquire) || Instant::now() >= self.deadline {
+        if self.cancelled() || Instant::now() >= self.deadline {
             return Err(FAILED);
         }
         Ok(())
@@ -273,6 +326,31 @@ fn parse(bytes: &[u8]) -> Result<Catalog> {
 }
 
 impl AppleSpeech {
+    pub(crate) fn installed(&self, locale: &str) -> bool {
+        let state = self.state.lock().unwrap();
+        if state.closed || state.current.operation.is_some() {
+            return false;
+        }
+        let owner = state.owner;
+        drop(state);
+        let probe = || -> Result<()> {
+            let mut child = self.helper.start(PROBE)?;
+            child.send(&frame(5, locale.as_bytes()))?;
+            let (code, bytes) = child.receive(|_| {
+                (self.state.lock().unwrap().owner == owner)
+                    .then_some(())
+                    .ok_or(FAILED)
+            })?;
+            if code != 0x8006 || bytes != b"installed" {
+                return Err(UNAVAILABLE);
+            }
+            child.finish(0)
+        };
+        let ready = probe().is_ok();
+        let state = self.state.lock().unwrap();
+        ready && !state.closed && state.owner == owner && state.current.operation.is_none()
+    }
+
     pub(super) fn catalog(&self, owner: Option<u64>) -> Result<Catalog> {
         let mut child = self.helper.start(PROBE)?;
         child.send(&frame(4, &[]))?;
@@ -373,6 +451,87 @@ impl AppleSpeech {
         };
         child.finish(i32::from(code != 0x8007))?;
         Ok(outcome)
+    }
+}
+
+impl Recognition {
+    pub(in crate::services) fn start(
+        &self,
+        stopped: Arc<AtomicBool>,
+        stages: Arc<Mutex<crate::storage::LocalStages>>,
+        requests: Receiver<Request>,
+    ) {
+        let attempt = self.clone();
+        // Failure drops the receiver. The next RUN or FINISH then fails closed.
+        let _ = thread::Builder::new()
+            .name("apple-speech".into())
+            .spawn(move || {
+                let _ = attempt.recognize(&stopped, &stages, requests);
+            });
+    }
+
+    fn recognize(
+        &self,
+        stopped: &AtomicBool,
+        stages: &Mutex<crate::storage::LocalStages>,
+        requests: Receiver<Request>,
+    ) -> Result<()> {
+        let mut child = self.helper.launch(INFERENCE, Some(stopped))?;
+        let start = Instant::now();
+        child.send(&frame(1, self.locale.as_bytes()))?;
+        if child.receive(|_| Ok(()))? != (0x8001, vec![]) {
+            return Err(FAILED);
+        }
+        stages.lock().unwrap().load_ms = Some(start.elapsed().as_secs_f64() * 1000.);
+        loop {
+            if child.cancelled() {
+                return Err(FAILED);
+            }
+            // A recording can outlast the deadline for an individual exchange.
+            let request = match requests.recv_timeout(Duration::from_millis(25)) {
+                Ok(request) => request,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => return Err(FAILED),
+            };
+            let start = Instant::now();
+            child.deadline = start + INFERENCE;
+            child.check()?;
+            match request {
+                Request::Run(run) => {
+                    if !(run.live)() || run.reply.is_closed() {
+                        continue;
+                    }
+                    let pcm = crate::audio::wav::pcm16_mono_data(&run.audio)
+                        .filter(|pcm| (2..=1_952_000).contains(&pcm.len()))
+                        .ok_or(FAILED)?;
+                    child.send(&frame(2, pcm))?;
+                    let text = match child.receive(|_| Ok(()))? {
+                        (0x8002, bytes)
+                            if !bytes.contains(&0)
+                                && bytes.iter().any(|b| !matches!(b, 9..=13 | 32)) =>
+                        {
+                            String::from_utf8(bytes).map_err(|_| FAILED)?
+                        }
+                        (0x8003, bytes) if bytes.is_empty() => String::new(),
+                        _ => return Err(FAILED),
+                    };
+                    stages.lock().unwrap().run_ms += start.elapsed().as_secs_f64() * 1000.;
+                    child.check()?;
+                    if (run.live)() {
+                        let _ = run.reply.send(text);
+                    }
+                }
+                Request::Finish(reply) => {
+                    child.send(&frame(3, &[]))?;
+                    if child.receive(|_| Ok(()))? != (0x8004, vec![]) {
+                        return Err(FAILED);
+                    }
+                    child.finish(0)?;
+                    let _ = reply.send(());
+                    return Ok(());
+                }
+            }
+        }
     }
 }
 

@@ -28,40 +28,72 @@ pub struct DestinationConsent {
     revision: u64,
     from: TranscriptionSource,
     to: TranscriptionSource,
-    provider_id: String,
-    key_saved: bool,
+    provider_id: Option<String>,
+    key_saved: Option<bool>,
     discard_retries: bool,
+    from_apple_speech_locale: Option<String>,
+    to_apple_speech_locale: Option<String>,
 }
 
-fn destination(settings: &PersistedSettings) -> Option<&str> {
-    (settings.transcription_source == TranscriptionSource::Hosted).then_some(&settings.provider_id)
+#[derive(PartialEq)]
+enum Destination<'a> {
+    Hosted(&'a str),
+    Parakeet,
+    Apple(&'a str),
+}
+
+fn destination(settings: &PersistedSettings) -> Destination<'_> {
+    if settings.transcription_source == TranscriptionSource::Hosted {
+        Destination::Hosted(&settings.provider_id)
+    } else if settings.uses_parakeet() {
+        Destination::Parakeet
+    } else {
+        Destination::Apple(
+            settings
+                .apple_speech_locale
+                .as_deref()
+                .expect("validated Apple locale"),
+        )
+    }
 }
 
 fn validate_consent(
     current: &SettingsEnvelope,
-    patch: &SettingsPatch,
+    next: &PersistedSettings,
     consent: Option<&DestinationConsent>,
 ) -> Result<(), String> {
     let settings = &current.settings;
-    let to = patch
-        .transcription_source
-        .unwrap_or(settings.transcription_source);
-    let provider = patch.provider_id.as_ref().unwrap_or(&settings.provider_id);
-    if settings.transcription_source == TranscriptionSource::Local
-        && to == TranscriptionSource::Hosted
-    {
+    let from = destination(settings);
+    let to = destination(next);
+    if settings.transcription_source == TranscriptionSource::Local && from != to {
+        let provider = match to {
+            Destination::Hosted(id) => Some(id),
+            _ => None,
+        };
+        let key_saved = provider.map(|id| {
+            settings
+                .provider_key_saved
+                .get(id)
+                .copied()
+                .unwrap_or(false)
+        });
         if consent.is_some_and(|c| {
             c.revision == current.revision
                 && c.from == settings.transcription_source
-                && c.to == to
-                && c.provider_id == *provider
+                && c.to == next.transcription_source
+                && c.provider_id.as_deref() == provider
+                && c.key_saved == key_saved
                 && c.discard_retries
-                && c.key_saved
-                    == settings
-                        .provider_key_saved
-                        .get(provider)
-                        .copied()
-                        .unwrap_or(false)
+                && c.from_apple_speech_locale.as_deref()
+                    == match from {
+                        Destination::Apple(tag) => Some(tag),
+                        _ => None,
+                    }
+                && c.to_apple_speech_locale.as_deref()
+                    == match to {
+                        Destination::Apple(tag) => Some(tag),
+                        _ => None,
+                    }
         }) {
             return Ok(());
         }
@@ -131,23 +163,13 @@ pub(crate) async fn update_settings_with<R: tauri::Runtime>(
     tauri::async_runtime::spawn_blocking(move || {
         let app = window.app_handle();
         let models = app.state::<std::sync::Arc<crate::services::local_models::LocalModels>>();
-        let transition = (patch.transcription_source.is_some() || patch.provider_id.is_some())
-            .then(|| models.engine.transition())
-            .transpose()?;
-        let verified =
-            if patch.transcription_source == Some(crate::storage::TranscriptionSource::Local) {
-                if !helper_available() {
-                    return Err("local_unavailable".into());
-                }
-                Some(
-                    models
-                        .reserve()
-                        .verify(|| true)
-                        .map_err(|_| "local_unavailable")?,
-                )
-            } else {
-                None
-            };
+        let transition = (patch.transcription_source.is_some()
+            || patch.provider_id.is_some()
+            || patch.local_model.is_some()
+            || patch.apple_speech_locale.is_some())
+        .then(|| models.engine.transition())
+        .transpose()?;
+        let mut verified = None;
         if transition.is_some() || consent.is_some() {
             let current = app
                 .state::<EchoStorage>()
@@ -161,7 +183,33 @@ pub(crate) async fn update_settings_with<R: tauri::Runtime>(
                 }
                 .to_string());
             }
-            validate_consent(&current, &patch, consent.as_ref())?;
+            let (mut next, _) = current.settings.apply_patch(patch.clone());
+            next.validate().map_err(|e| e.to_string())?;
+            validate_consent(&current, &next, consent.as_ref())?;
+            if destination(&current.settings) != destination(&next) {
+                match destination(&next) {
+                    Destination::Hosted(_) => (),
+                    Destination::Parakeet => {
+                        if !helper_available() {
+                            return Err("local_unavailable".into());
+                        }
+                        verified = Some(
+                            models
+                                .reserve()
+                                .verify(|| true)
+                                .map_err(|_| "local_unavailable")?,
+                        );
+                    }
+                    Destination::Apple(locale) => {
+                        if !app
+                            .try_state::<crate::services::apple_speech::AppleSpeech>()
+                            .is_some_and(|speech| speech.installed(locale))
+                        {
+                            return Err("apple_speech_unavailable".into());
+                        }
+                    }
+                }
+            }
         }
         if let Some(model) = verified.as_ref() {
             model.check().map_err(|_| "local_unavailable")?;
@@ -184,7 +232,9 @@ pub(crate) async fn update_settings_with<R: tauri::Runtime>(
                         entries.revoke_recoveries();
                     }
                     let _ = app.emit_to("overlay", "echo-destination-epoch", epoch);
-                    unloaded = models.engine.unload(None).map_err(str::to_owned);
+                    if update.previous.settings.uses_parakeet() {
+                        unloaded = models.engine.unload(None).map_err(str::to_owned);
+                    }
                 }
                 drop(transition);
                 publish(&window, update)?;

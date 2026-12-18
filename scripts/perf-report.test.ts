@@ -39,6 +39,9 @@ test('the report reads legacy and extended History without disclosing arbitrary 
       (1,'privateField',42), (2,'correctionMs',-2), (3,'engineLoadMs','invalid'), (4,'localTranscribeMs',1e999)`);
     extended.run(`INSERT INTO transcripts VALUES (24,'2026-02-01','local','{}'),(25,'2026-02-02','local','{}')`);
     extended.run(`INSERT INTO transcript_stages VALUES (24,'engineLoadMs',12),(24,'localTranscribeMs',23),(25,'localTranscribeMs',37)`);
+    extended.run('ALTER TABLE transcripts ADD COLUMN provider_model TEXT');
+    extended.run("UPDATE transcripts SET provider_model='apple-speech' WHERE id=24");
+    extended.run("UPDATE transcripts SET provider_model='parakeet-v3-q4-k-m' WHERE id=25");
     extended.close();
     const updated = readFileSync(file);
     const result = report(file);

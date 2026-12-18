@@ -138,7 +138,7 @@ fn initialize_runtime(
     }
     app.manage(AppleSpeech::default());
     app.manage(models.clone());
-    if persisted.settings.transcription_source == crate::storage::TranscriptionSource::Local {
+    if persisted.settings.uses_parakeet() {
         let handle = app.handle().clone();
         tauri::async_runtime::spawn_blocking(move || {
             let _ = models.reserve().verify(|| true);

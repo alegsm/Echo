@@ -34,7 +34,7 @@ beforeAll(async () => {
     historyLoading: fixture.historyLoading, totalCount: fixture.totalCount
   } } });
 }, 60_000);
-async function renderDashboard(records?: { id: string; text: string; createdAt: string; providerId?: string; providerModel?: string }[], retention = { days: 30 as number | undefined }, permissions?: unknown) {
+async function renderDashboard(records?: { id: string; text: string; createdAt: string; providerId?: string; providerModel?: string; language?: string }[], retention = { days: 30 as number | undefined }, permissions?: unknown) {
   fixture.history = records;
   fixture.settings = { historyRetentionDays: retention.days };
   fixture.permissions = permissions;
@@ -84,12 +84,13 @@ test('History isolates Latest and groups remaining transcripts by day, escaping 
   const html = await renderDashboard([
     { id: 'newest', providerId: 'local', providerModel: 'parakeet-v3-q4-k-m', text: '<script>latest</script>', createdAt: '2026-11-06T15:00:00Z' },
     { id: 'same-day', providerId: 'groq-whisper-turbo', text: 'Earlier today', createdAt: '2026-11-06T14:00:00Z' },
-    { id: 'previous', text: 'Previous day', createdAt: '2026-11-05T14:00:00Z' }
+    { id: 'previous', providerId: 'local', providerModel: 'apple-speech', language: 'en-GB', text: 'Previous day', createdAt: '2026-11-05T14:00:00Z' }
   ]);
   const latest = html.match(/<article[^>]*class="history-latest echo-lit"[^>]*>([\s\S]*?)<\/article>/)?.[1] ?? '';
   expect(latest).toContain('Latest');
   expect(latest).toContain('Local · Parakeet v3 Q4_K_M');
   expect(html).toContain('Hosted · Groq');
+  expect(html).toContain('Local · Apple Speech · en-GB');
   expect(latest).toContain('&lt;script>latest&lt;/script>');
   expect(latest).not.toContain('Earlier today');
   expect(html.match(/data-history-day=/g)?.length).toBe(2);

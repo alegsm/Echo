@@ -81,7 +81,15 @@ pub(crate) struct AppleSpeech {
     state: Mutex<State>,
     changed: Condvar,
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    helper: process::Helper,
+    helper: std::sync::Arc<process::Helper>,
+}
+
+#[derive(Clone)]
+pub(crate) struct Recognition {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    helper: std::sync::Arc<process::Helper>,
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    locale: String,
 }
 
 fn revision(storage: &EchoStorage) -> Option<u64> {
@@ -89,6 +97,22 @@ fn revision(storage: &EchoStorage) -> Option<u64> {
 }
 
 impl AppleSpeech {
+    pub(crate) fn recognition(&self, locale: &str) -> Recognition {
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        let _ = locale;
+        Recognition {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            helper: self.helper.clone(),
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            locale: locale.to_owned(),
+        }
+    }
+
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    pub(crate) fn installed(&self, _locale: &str) -> bool {
+        false
+    }
+
     #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
     fn catalog(&self, _owner: Option<u64>) -> Result<Catalog> {
         Err("unsupported")
@@ -222,7 +246,7 @@ impl AppleSpeech {
 impl AppleSpeech {
     pub(crate) fn fixture(path: std::path::PathBuf, supported: bool) -> Self {
         let mut speech = Self::default();
-        speech.helper.fixture = Some((path, supported));
+        std::sync::Arc::get_mut(&mut speech.helper).unwrap().fixture = Some((path, supported));
         speech
     }
 }

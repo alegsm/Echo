@@ -151,7 +151,7 @@ async fn local_run(
     Ok(TranscriptionResult {
         transcript,
         provider_id: None,
-        provider_model: crate::storage::LOCAL_MODEL,
+        provider_model: engine.model(),
         provider_ms: 0,
         edges: None,
     })
@@ -1040,8 +1040,8 @@ impl SegmentedDictation {
                             .local
                             .is_none()
                             .then_some(job.settings.provider_id),
-                        provider_model: if job.settings.local.is_some() {
-                            crate::storage::LOCAL_MODEL
+                        provider_model: if let Some(engine) = &job.settings.local {
+                            engine.model()
                         } else {
                             job.settings.provider_id.model()
                         },

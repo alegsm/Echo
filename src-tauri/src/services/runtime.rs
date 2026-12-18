@@ -416,6 +416,8 @@ impl RuntimeInner {
             native_modifier_available: self.native_modifier_available,
             state: self.display_state(),
             transcription_source: self.settings.transcription_source,
+            local_model: self.settings.local_model,
+            apple_speech_locale: self.settings.apple_speech_locale.clone(),
             active_provider_id: self.settings.provider_id.clone(),
             active_shortcut: self.settings.push_to_talk_shortcut.clone(),
             last_error: self.last_error,

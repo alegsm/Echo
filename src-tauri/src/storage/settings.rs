@@ -7,35 +7,37 @@ use super::models::{
 use super::{EchoStorage, TranscriptionSource};
 use rusqlite::OptionalExtension;
 
-fn source_aware(connection: &Connection) -> StorageResult<bool> {
-    match connection
+fn marker(connection: &Connection) -> StorageResult<Option<String>> {
+    Ok(connection
         .query_row(
             "SELECT value FROM schema_meta WHERE key='transcription_source'",
             [],
-            |r| r.get::<_, String>(0),
+            |r| r.get(0),
         )
-        .optional()?
-        .as_deref()
-    {
-        None => Ok(false),
-        Some("1") => Ok(true),
-        _ => Err(StorageError::Database),
-    }
+        .optional()?)
+}
+
+// Legacy markers only prove the source field exists. Once an Apple locale
+// is saved, bind all three fields to the same transaction, even on Hosted.
+fn evidence(source: TranscriptionSource, model: super::LocalModel, locale: &str) -> String {
+    serde_json::json!([2, source, model, locale]).to_string()
 }
 
 fn encode(settings: &PersistedSettings, aware: bool) -> StorageResult<String> {
     let mut value = serde_json::to_value(settings).map_err(|_| StorageError::Database)?;
+    let fields = value.as_object_mut().ok_or(StorageError::Database)?;
     if !aware {
-        value
-            .as_object_mut()
-            .ok_or(StorageError::Database)?
-            .remove("transcriptionSource");
+        fields.remove("transcriptionSource");
+    }
+    if settings.apple_speech_locale.is_none() {
+        fields.remove("localModel");
+        fields.remove("appleSpeechLocale");
     }
     Ok(value.to_string())
 }
 
 pub fn ensure_default(connection: &Connection) -> StorageResult<()> {
-    if source_aware(connection)? {
+    if marker(connection)?.is_some() {
         return read(connection).map(|_| ());
     }
     let mut settings = PersistedSettings::default();
@@ -226,14 +228,33 @@ pub(super) fn read(connection: &Connection) -> StorageResult<SettingsEnvelope> {
         #[serde(
             default,
             rename = "transcriptionSource",
-            deserialize_with = "super::models::explicit_source"
+            deserialize_with = "super::models::explicit_value"
         )]
         source: Option<TranscriptionSource>,
+        #[serde(
+            default,
+            rename = "localModel",
+            deserialize_with = "super::models::explicit_value"
+        )]
+        model: Option<super::LocalModel>,
+        #[serde(
+            default,
+            rename = "appleSpeechLocale",
+            deserialize_with = "super::models::explicit_value"
+        )]
+        locale: Option<String>,
     }
-    let evidence: SourceEvidence =
-        serde_json::from_str(&value).map_err(|_| StorageError::Database)?;
-    if source_aware(connection)? != evidence.source.is_some() {
-        return Err(StorageError::Database);
+    let raw: SourceEvidence = serde_json::from_str(&value).map_err(|_| StorageError::Database)?;
+    match (
+        marker(connection)?.as_deref(),
+        raw.source,
+        raw.model,
+        raw.locale,
+    ) {
+        (None, None, None, None) | (Some("1"), Some(_), None, None) => (),
+        (Some(saved), Some(source), Some(model), Some(locale))
+            if saved == evidence(source, model, &locale) => {}
+        _ => return Err(StorageError::Database),
     }
     let mut value: serde_json::Value =
         serde_json::from_str(&value).map_err(|_| StorageError::Database)?;
@@ -273,13 +294,16 @@ pub(super) fn write(
     revision: u64,
     settings: PersistedSettings,
 ) -> StorageResult<SettingsEnvelope> {
-    if settings.transcription_source == TranscriptionSource::Local {
+    if let Some(locale) = &settings.apple_speech_locale {
+        connection.execute("INSERT INTO schema_meta(key,value) VALUES('transcription_source',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [evidence(settings.transcription_source,settings.local_model,locale)])?;
+    } else if settings.transcription_source == TranscriptionSource::Local {
         connection.execute(
             "INSERT OR IGNORE INTO schema_meta(key,value) VALUES('transcription_source','1')",
             [],
         )?;
     }
-    let value = encode(&settings, source_aware(connection)?)?;
+    let value = encode(&settings, marker(connection)?.is_some())?;
     connection.execute(
         "UPDATE settings SET schema_version=?1,revision=?2,value_json=?3,
          updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=1",

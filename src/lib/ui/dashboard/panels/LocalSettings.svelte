@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { providerOptions } from '#lib/core/settings.ts';
+  import { localLabel, providerOptions } from '#lib/core/settings.ts';
   import { getDashboardContext } from '../context.js';
   import ModelHeading from './ModelHeading.svelte';
   import { modelActions, modelError, phaseLabels, type LocalModelView, type LocalModelController } from './local-model-controller';
@@ -11,8 +11,10 @@
     controller: LocalModelController;
   } = $props();
   const ctx = getDashboardContext();
-  const local = $derived(ctx.settings().transcriptionSource === 'local');
-  const offerHosted = $derived(!setup && local);
+  const localSelected = $derived(ctx.settings().transcriptionSource === 'local');
+  const apple = $derived(localSelected && ctx.settings().localModel === 'apple-speech');
+  const parakeetSelected = $derived(localSelected && !apple);
+  const offerHosted = $derived(!setup && localSelected);
   const engine = $derived(view.engine);
   const engineLabels = { stopped: 'Stopped', loading: 'Loading', running: 'Running', idle: 'Idle', stopping: 'Stopping', failed: 'Failed' };
   const memory = $derived(engine?.footprintBytes == null ? 'Memory unavailable'
@@ -22,10 +24,10 @@
   const catalog = $derived(view.catalog);
   const status = $derived(view.status);
   const eligible = $derived(controller.canSelectLocal());
-  const choices = $derived(modelActions(view).filter(([action]) => action !== 'remove' || !local));
+  const choices = $derived(modelActions(view).filter(([action]) => action !== 'remove' || !parakeetSelected));
   const failure = $derived(view.failure ?? modelError(status));
   $effect(() => {
-    if (locked || local) controller.closeDialog();
+    if (locked || parakeetSelected) controller.closeDialog();
   });
   const bytes = new Intl.NumberFormat('en-US');
 </script>
@@ -34,12 +36,12 @@
   {#if setup}
     <h2>Transcription source</h2>
     <div class="actions sources" role="group" aria-label="Transcription source" aria-busy={view.savingSource}>
-      <button type="button" data-action="hosted" aria-pressed={!local} aria-disabled={locked}
+      <button type="button" data-action="hosted" aria-pressed={!localSelected} aria-disabled={locked}
         onclick={() => controller.select('hosted')}>Hosted · {provider}</button>
-      <button type="button" data-action="local" aria-pressed={local} aria-disabled={locked || view.pending || (!local && !eligible)}
-        disabled={!local && !eligible} aria-describedby="local-help" onclick={() => controller.select('local')}>Local · Parakeet</button>
+      <button type="button" data-action="local" aria-pressed={parakeetSelected} aria-disabled={locked || view.pending || (!parakeetSelected && !eligible)}
+        disabled={!parakeetSelected && !eligible} aria-describedby="local-help" onclick={() => controller.select('local')}>Local · Parakeet</button>
     </div>
-    <p role="status">{view.savingSource ? 'Saving source…' : local
+    <p role="status">{view.savingSource ? 'Saving source…' : apple ? localLabel('apple-speech', ctx.settings().appleSpeechLocale) : parakeetSelected
       ? 'Local selected. New recordings stay on this device.'
       : `Hosted selected. New recordings go to ${provider}.`}</p>
     <h3 class="device">On this device</h3>
@@ -47,7 +49,7 @@
   <div class="model-row">
     <ModelHeading index={0} name="Parakeet" detail="NVIDIA · TDT 0.6B v3 · Q4_K_M" />
     <div class="actions" {@attach controller.attachActions} tabindex="-1" role="group" aria-label="Model controls">
-      {#if !setup && local}<span class="active-tag"><span aria-hidden="true">✓</span> Active</span>{/if}
+      {#if !setup && parakeetSelected}<span class="active-tag"><span aria-hidden="true">✓</span> Active</span>{/if}
       {#each choices as [action, label] (action)}
         <button type="button" data-action={action} aria-disabled={view.pending || locked || (action === 'remove' && !controller.canRemove())}
           class:use-model={action === 'download' || action === 'verify'} onclick={() => controller.choose(action)}>{label}</button>
@@ -62,7 +64,8 @@
       {#if offerHosted}
         <button type="button" data-action="hosted" aria-disabled={locked || view.savingSource} aria-describedby="hosted-help"
           onclick={() => controller.select('hosted')}>Switch to Hosted</button>
-      {:else if !setup && !local && eligible}
+      {/if}
+      {#if !setup && !parakeetSelected && eligible}
         <button type="button" class="use-model" data-action="local" aria-disabled={locked || view.pending}
           onclick={() => controller.select('local')}>Use Parakeet</button>
       {/if}
@@ -90,15 +93,15 @@
   {#if view.sourceError}<p class="error" role="alert">{view.sourceError}</p>{/if}
   <p id="local-help">Local needs no key. Parakeet detects the language, ignores prompt hints and Phrasebook Terms, and supports Replacements.</p>
   {#if view.engineAvailable === false}
-    <p class="error">Local dictation is unavailable. It requires an Apple silicon Mac and a build with the local engine.</p>
-  {:else if local && status?.state === 'present_unverified'}
+    <p class="error">{apple ? 'Parakeet' : 'Local dictation'} is unavailable. It requires an Apple silicon Mac and a build with the local engine.</p>
+  {:else if parakeetSelected && status?.state === 'present_unverified'}
     <p>Echo will verify the file offline at the next recording. You can also verify it now.</p>
-  {:else if local && !eligible && !view.pending}
+  {:else if parakeetSelected && !eligible && !view.pending}
     <p class="error">Local dictation is unavailable until the model is verified.</p>
-  {:else if !local && !eligible}
-    <p>Install and verify Parakeet to select Local.</p>
+  {:else if !parakeetSelected && !eligible}
+    <p>Install and verify Parakeet to use it.</p>
   {/if}
-  {#if local && (status?.state === 'installed' || status?.state === 'invalid' || status?.state === 'present_unverified')}
+  {#if parakeetSelected && (status?.state === 'installed' || status?.state === 'invalid' || status?.state === 'present_unverified')}
     <p>Switch to Hosted before removing Parakeet.</p>
   {/if}
   {#if status?.state === 'partial' || status?.state === 'discard_required'}
