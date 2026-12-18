@@ -46,11 +46,23 @@ Build a local app bundle:
 bun run tauri:build --bundles app
 ```
 
-The output is `src-tauri/target/release/bundle/macos/Echo.app`. A local test install can use an ad-hoc signature:
+The output is `src-tauri/target/release/bundle/macos/Echo.app`. For repeated Mac tests, replace the same `/Applications/Echo.app` with bundle ID `app.echostt.desktop`. Use the same Developer ID Application identity for each build. macOS tracks [privacy access by code requirement](https://developer.apple.com/documentation/xcode/creating-distribution-signed-code-for-the-mac/). Switching from an ad-hoc signature can require another permission prompt.
+
+For a local test, set `APP` to the staged bundle and `APPLE_SIGNING_IDENTITY` to the installed identity from `security find-identity -v -p codesigning`. Sign each included helper before the app. From the repository root, run in a shell that stops on error.
 
 ```sh
-codesign --force --deep --sign - --identifier app.echostt.desktop src-tauri/target/release/bundle/macos/Echo.app
-codesign --verify --deep --strict src-tauri/target/release/bundle/macos/Echo.app
+set -eu
+for helper in echo-local-engine echo-apple-speech; do
+  path="${APP:?}/Contents/MacOS/$helper"
+  if [ -f "$path" ]; then
+    codesign --force --options runtime --timestamp=none --sign "${APPLE_SIGNING_IDENTITY:?}" \
+      --identifier "app.echostt.desktop.$helper" "$path"
+  fi
+done
+codesign --force --options runtime --timestamp=none --sign "${APPLE_SIGNING_IDENTITY:?}" \
+  --entitlements src-tauri/Entitlements.plist "${APP:?}"
+codesign --verify --deep --strict "$APP"
+codesign -d -r- "$APP"
 ```
 
 `[profile.release]` in [Cargo.toml](../src-tauri/Cargo.toml) sets `lto = "fat"`, `codegen-units = 1` and `strip = "symbols"` (keeping Cargo's `opt-level = 3` and unwinding panics) to shrink the shipped `echo` binary at the cost of longer release link times. Under `[profile.release.build-override]`, `strip = "none"` leaves build scripts, proc macros and their build-time dependencies unstripped without exempting the shipped `echo` binary from release symbol stripping. Without that override, a release build on macOS 27 fails with `can't find crate` for every proc macro because Rust 1.94.1's strip step leaves each proc-macro library with a misaligned string table that the macOS 27 loader refuses to load. Remove `[profile.release.build-override]` when a pinned Rust toolchain's stripped proc macros load on macOS 27.
@@ -85,8 +97,8 @@ to stop after staging the tested helper. Ordinary builds need no engine inputs.
 The app is `src-tauri/target/local-engine/cargo/aarch64-apple-darwin/release/bundle/macos/Echo.app`.
 Inside it, `Contents/MacOS/echo-local-engine` sits beside Echo and
 `Contents/Resources/local-engine/` contains the two license files.
-The bundle contains no model weights. For local installation, use the ad-hoc
-signing commands above with this app path.
+The bundle contains no model weights. For local installation, use the signing
+commands above with a staged copy of this app.
 
 Use an isolated test account. Quit Echo and back up [the database](../README.md#locations) before first choosing Q8_0. Restore that backup before downgrading to a build without Q8_0, even after selecting Hosted or Q4_K_M. Keep a pre-Local backup for older builds.
 

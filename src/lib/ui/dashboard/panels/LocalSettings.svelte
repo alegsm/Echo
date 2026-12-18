@@ -1,6 +1,4 @@
 <script lang="ts">
-  import { providerOptions } from '#lib/core/settings.ts';
-  import { getDashboardContext } from '../context.js';
   import DashboardCard from '../layout/DashboardCard.svelte';
   import ModelHeading from './ModelHeading.svelte';
   import { modelActions, modelError, phaseLabels, type LocalModelController } from './local-model-controller';
@@ -10,7 +8,6 @@
     noHostedKeys?: boolean;
     controller: LocalModelController;
   } = $props();
-  const ctx = getDashboardContext();
   const modelId = $derived(controller.modelId);
   const name = $derived('Parakeet ' + controller.variant);
   const view = $derived(controller.view);
@@ -22,7 +19,6 @@
   const engineLabels = { stopped: 'Stopped', loading: 'Loading', running: 'Running', idle: 'Idle', stopping: 'Stopping', failed: 'Failed' };
   const memory = $derived(resident?.footprintBytes == null ? 'Memory unavailable'
     : Math.round(resident.footprintBytes / (1024 * 1024)) + ' MiB');
-  const provider = $derived(providerOptions.find(({ id }) => id === ctx.settings().providerId)?.label);
   const locked = $derived(controller.locked());
   const catalog = $derived(view.catalog);
   const status = $derived(view.status);
@@ -54,7 +50,7 @@
             {/key}
           {/if}
           {#if offerHosted}
-            <button type="button" id="{modelId}-hosted" data-action="hosted" aria-label="Switch to Hosted from {name}" aria-disabled={locked || view.savingSource} aria-describedby="hosted-help-{modelId}"
+            <button type="button" id="{modelId}-hosted" data-action="hosted" aria-label="Switch to Hosted from {name}" aria-disabled={locked || view.savingSource} aria-describedby={noHostedKeys ? `hosted-help-${modelId}` : undefined}
               onclick={() => controller.select('hosted')}>Switch to Hosted</button>
           {/if}
           {#if !setup && !selected && eligible}
@@ -63,8 +59,8 @@
           {/if}
         </div>
       </div>
-      {#if offerHosted}
-        <p class="hosted-help" id="hosted-help-{modelId}">Hosted sends recordings to {provider}{noHostedKeys ? ' and needs an API key to transcribe' : ''}.</p>
+      {#if offerHosted && noHostedKeys}
+        <p class="hosted-help" id="hosted-help-{modelId}">Hosted needs an API key to transcribe.</p>
       {/if}
       <div class="facts">
         {#if catalog}

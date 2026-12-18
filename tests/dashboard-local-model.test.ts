@@ -547,6 +547,7 @@ test('keyless Local can switch to Hosted before separately confirming removal of
     await m.local();
     expect(m.button('hosted')?.textContent).toBe('Switch to Hosted');
     const warning = m.button('hosted').getAttribute('aria-describedby')!;
+    expect(m.text()).not.toContain('Groq');
     expect(m.h.window.document.getElementById(warning)?.textContent).toContain('API key to transcribe');
     await m.state('recording');
     await m.choose('hosted');
@@ -624,6 +625,8 @@ test('Providers browsing is passive and selection commits only a verified, suppo
     expect(m.button('remove')).toBeNull();
     expect(m.button('hosted')?.textContent).toBe('Switch to Hosted');
     expect(m.focus()).toBe('Switch to Hosted');
+    expect(m.button('hosted').hasAttribute('aria-describedby')).toBeFalse();
+    expect(m.text()).not.toContain('Groq');
   } finally { await m.h.cleanup(); }
 });
 
@@ -805,6 +808,8 @@ test('saved Apple Speech exposes only existing destinations and requires confirm
     try {
       await m.local();
       expect(m.h.target.querySelector('.destination')?.textContent).toContain('Apple Speech · en-US');
+      expect(m.card()).not.toContain('Groq');
+      expect(m.card()).toContain('API key to transcribe');
       expect(m.h.target.querySelector('.active-tag')).toBeNull();
       expect(m.button('remove')).not.toBeNull();
       expect(m.credentials).toEqual([]);
@@ -1334,6 +1339,7 @@ test('selected Q8 reports file and helper failures without falling back or block
     expect(health()).toContain('Engine unavailable');
     expect(m.text(q8)).toContain('Engine unavailable');
     expect(m.text(q8)).toContain('Switch to Hosted');
+    expect(m.text(q8)).not.toContain('Groq');
     expect(m.text()).not.toContain('Switch to Hosted');
     expect(!!m.button('remove', q8)).toBeFalse();
     expect(!!m.button('remove')).toBeTrue();

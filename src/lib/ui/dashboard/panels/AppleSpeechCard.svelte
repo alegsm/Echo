@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { providerOptions } from '#lib/core/settings.ts';
   import { getDashboardContext } from '../context';
   import DashboardCard from '../layout/DashboardCard.svelte';
   import ModelHeading from './ModelHeading.svelte';
@@ -15,7 +14,6 @@
   const status = $derived(view.status);
   const active = $derived(apple.active());
   const saved = $derived(apple.savedLocale());
-  const provider = $derived(providerOptions.find(({ id }) => id === ctx.settings().providerId)?.label);
   const locale = $derived(apple.locale());
   const available = $derived(!view.readFailed && status?.availability === 'available');
   const languages = $derived(available && status ? Object.entries(status.locales) : []);
@@ -32,13 +30,13 @@
     <div class="model-row">
       <ModelHeading index={0} name="Apple Speech" detail="macOS · Offline" />
       {#if active && !setup}
-        <button type="button" data-action="hosted" aria-disabled={apple.locked()} aria-describedby="apple-hosted-help"
+        <button type="button" data-action="hosted" aria-disabled={apple.locked()} aria-describedby={noHostedKeys ? 'apple-hosted-help' : undefined}
           onclick={apple.hosted}>Switch to Hosted</button>
       {/if}
     </div>
     {#if active}
       <p class="saved" role="status">Selected · {saved}{#if view.readFailed || (status && (!available || !saved || status.locales[saved] !== 'installed'))} · Unavailable{/if}</p>
-      {#if !setup}<p id="apple-hosted-help">Hosted sends recordings to {provider}{noHostedKeys ? ' and needs an API key to transcribe' : ''}.</p>{/if}
+      {#if !setup && noHostedKeys}<p id="apple-hosted-help">Hosted needs an API key to transcribe.</p>{/if}
     {/if}
     {#if available && languages.length}
       <label for="apple-language">Apple Speech language</label>
