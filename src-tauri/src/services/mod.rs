@@ -1,6 +1,9 @@
+pub(crate) mod apple_speech;
 pub mod background_mode;
 pub mod credentials;
 pub mod dictation;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod helper_pipes;
 pub(crate) mod local_engine;
 pub mod local_models;
 pub mod login_item;

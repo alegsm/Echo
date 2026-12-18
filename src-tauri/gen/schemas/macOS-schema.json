@@ -177,6 +177,12 @@
       "description": "Permission identifier",
       "oneOf": [
         {
+          "description": "Enables the cancel_apple_speech_install command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-cancel-apple-speech-install",
+          "markdownDescription": "Enables the cancel_apple_speech_install command without any pre-configured scope."
+        },
+        {
           "description": "Enables the cancel_audio_capture command without any pre-configured scope.",
           "type": "string",
           "const": "allow-cancel-audio-capture",
@@ -255,6 +261,12 @@
           "markdownDescription": "Enables the find_provider_api_key command without any pre-configured scope."
         },
         {
+          "description": "Enables the get_apple_speech_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-get-apple-speech-status",
+          "markdownDescription": "Enables the get_apple_speech_status command without any pre-configured scope."
+        },
+        {
           "description": "Enables the get_desktop_permissions command without any pre-configured scope.",
           "type": "string",
           "const": "allow-get-desktop-permissions",
@@ -319,6 +331,12 @@
           "type": "string",
           "const": "allow-get-update-status",
           "markdownDescription": "Enables the get_update_status command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the install_apple_speech command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-install-apple-speech",
+          "markdownDescription": "Enables the install_apple_speech command without any pre-configured scope."
         },
         {
           "description": "Enables the install_update command without any pre-configured scope.",
@@ -453,6 +471,12 @@
           "markdownDescription": "Enables the verify_local_model command without any pre-configured scope."
         },
         {
+          "description": "Denies the cancel_apple_speech_install command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-cancel-apple-speech-install",
+          "markdownDescription": "Denies the cancel_apple_speech_install command without any pre-configured scope."
+        },
+        {
           "description": "Denies the cancel_audio_capture command without any pre-configured scope.",
           "type": "string",
           "const": "deny-cancel-audio-capture",
@@ -531,6 +555,12 @@
           "markdownDescription": "Denies the find_provider_api_key command without any pre-configured scope."
         },
         {
+          "description": "Denies the get_apple_speech_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-get-apple-speech-status",
+          "markdownDescription": "Denies the get_apple_speech_status command without any pre-configured scope."
+        },
+        {
           "description": "Denies the get_desktop_permissions command without any pre-configured scope.",
           "type": "string",
           "const": "deny-get-desktop-permissions",
@@ -595,6 +625,12 @@
           "type": "string",
           "const": "deny-get-update-status",
           "markdownDescription": "Denies the get_update_status command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the install_apple_speech command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-install-apple-speech",
+          "markdownDescription": "Denies the install_apple_speech command without any pre-configured scope."
         },
         {
           "description": "Denies the install_update command without any pre-configured scope.",

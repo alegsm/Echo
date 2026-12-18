@@ -91,6 +91,19 @@ impl EchoStorage {
         read(&connection)
     }
 
+    /// Keep the validated revision stable through one short, nonblocking action.
+    /// The action must not re-enter storage.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn with_settings_revision<T>(
+        &self,
+        expected_revision: u64,
+        action: impl FnOnce() -> T,
+    ) -> StorageResult<T> {
+        let connection = self.lock()?;
+        ensure_revision(expected_revision, read(&connection)?.revision)?;
+        Ok(action())
+    }
+
     pub fn update_settings(
         &self,
         expected_revision: u64,

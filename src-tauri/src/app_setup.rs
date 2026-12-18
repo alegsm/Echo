@@ -1,5 +1,6 @@
 use crate::audio::{AudioCapturePolicy, DesktopAudioCapture, TrustedCaptureOwner};
 use crate::commands::stt::segments::CaptureDictations;
+use crate::services::apple_speech::AppleSpeech;
 use crate::services::background_mode::{self, CloseAction};
 use crate::services::local_models::LocalModels;
 use crate::services::login_item;
@@ -100,6 +101,9 @@ fn show_tray_and_dashboard(app: &tauri::App, dashboard_visible: bool) {
 }
 
 pub fn shutdown_application<R: tauri::Runtime>(app: &AppHandle<R>) {
+    if let Some(speech) = app.try_state::<AppleSpeech>() {
+        speech.shutdown();
+    }
     if let Some(models) = app.try_state::<std::sync::Arc<LocalModels>>() {
         models.shutdown();
     }
@@ -132,6 +136,7 @@ fn initialize_runtime(
             let _ = handle.emit_to("dashboard", "echo-local-engine-status", status);
         });
     }
+    app.manage(AppleSpeech::default());
     app.manage(models.clone());
     if persisted.settings.transcription_source == crate::storage::TranscriptionSource::Local {
         let handle = app.handle().clone();
@@ -241,6 +246,11 @@ fn configure_dashboard<R: tauri::Runtime>(app: &AppHandle<R>, dashboard: &tauri:
     let runtime = app.state::<EchoRuntime>().inner().clone();
     let window = dashboard.clone();
     dashboard.on_window_event(move |event| {
+        if matches!(event, WindowEvent::Destroyed) {
+            if let Some(speech) = app_handle.try_state::<AppleSpeech>() {
+                speech.owner_gone();
+            }
+        }
         let WindowEvent::CloseRequested { api, .. } = event else {
             return;
         };
@@ -259,6 +269,9 @@ fn configure_dashboard<R: tauri::Runtime>(app: &AppHandle<R>, dashboard: &tauri:
                 ),
             );
             return;
+        }
+        if let Some(speech) = app_handle.try_state::<AppleSpeech>() {
+            speech.owner_gone();
         }
         if let Some(capture) = app_handle.try_state::<DesktopAudioCapture>() {
             let _ = capture.cleanup_owner(TrustedCaptureOwner::from_window_label("dashboard"));

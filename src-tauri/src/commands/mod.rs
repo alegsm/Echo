@@ -1,3 +1,4 @@
+pub mod apple_speech;
 pub mod audio_capture;
 pub mod clipboard;
 pub mod credentials;

@@ -25,6 +25,9 @@ macro_rules! for_each_echo_command {
             get_replacement_rules => crate::commands::storage::replacements::get_replacement_rules,
             save_replacement_rules => crate::commands::storage::replacements::save_replacement_rules,
             get_launch_at_login_status => crate::commands::login_item::get_launch_at_login_status,
+            get_apple_speech_status => crate::commands::apple_speech::get_apple_speech_status,
+            install_apple_speech => crate::commands::apple_speech::install_apple_speech,
+            cancel_apple_speech_install => crate::commands::apple_speech::cancel_apple_speech_install,
             get_local_engine_status => crate::commands::local_models::get_local_engine_status,
             stop_local_engine => crate::commands::local_models::stop_local_engine,
             get_local_model_status => crate::commands::local_models::get_local_model_status,
@@ -538,11 +541,17 @@ mod tests {
     }
 
     #[test]
-    fn replacement_commands_are_registered_for_the_dashboard_only() {
+    fn replacement_and_apple_speech_commands_are_registered_for_the_dashboard_only() {
         let names = for_each_echo_command!(collect_command_names);
         let compiled: serde_json::Value =
             serde_json::from_str(include_str!("../gen/schemas/capabilities.json")).unwrap();
-        for command in ["get_replacement_rules", "save_replacement_rules"] {
+        for command in [
+            "get_replacement_rules",
+            "save_replacement_rules",
+            "get_apple_speech_status",
+            "install_apple_speech",
+            "cancel_apple_speech_install",
+        ] {
             assert!(names.contains(&command));
             let grant = format!("allow-{}", command.replace('_', "-"));
             for (label, capability) in compiled.as_object().unwrap() {
