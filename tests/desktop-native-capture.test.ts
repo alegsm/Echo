@@ -244,7 +244,8 @@ test('disposal during native settings load removes subscriptions and stops start
   await runtime.dispose();
   settings.resolve({ revision: 0, settings: defaultSettings });
   await pending;
-  expect(boundary.unlistenCalls).toBe(3);
+  expect(boundary.listenedEvents).toContain('echo-destination-epoch');
+  expect(boundary.unlistenCalls).toBe(4);
   expect(boundary.listenedEvents).not.toContain('echo-credentials-updated');
   expect(boundary.listenedEvents).not.toContain('echo-partial-transcript');
 });

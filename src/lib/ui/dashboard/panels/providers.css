@@ -9,4 +9,4 @@
 .providers-page .model-row { display: flex; align-items: center; flex-wrap: wrap; justify-content: space-between; gap: 10px 8px; }
 .providers-page .active-tag { color: var(--tone-success); font: 500 12px/1.4 var(--font); white-space: nowrap; }
 .providers-page .use-model { background: var(--echo-light); color: var(--echo-ink-on-light); }
-.providers-page .use-model:hover { background: var(--tone-record); }
+.providers-page .use-model:enabled:not([aria-disabled=true]):hover { background: var(--tone-record); }

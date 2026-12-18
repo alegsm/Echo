@@ -84,6 +84,7 @@ fn request(intent_id: &str, session_id: &str, artifact_id: &str) -> JobRequest {
 
 fn settings() -> FrozenJobSettings {
     FrozenJobSettings {
+        activity: Default::default(),
         local: None,
         provider_id: ProviderId::GroqWhisperTurbo,
         language: Some("en".to_string()),

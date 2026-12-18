@@ -15,6 +15,7 @@ pub(crate) struct AttemptProof {
 }
 
 pub(crate) struct DeliveryClaim {
+    _activity: crate::services::local_engine::Activity,
     live: Arc<AtomicBool>,
     expires: Instant,
 }
@@ -37,6 +38,7 @@ pub(super) struct DeliveryRegistry {
 }
 
 struct DeliveryProof {
+    activity: Option<crate::services::local_engine::Activity>,
     session_id: String,
     transcript_id: String,
     record_revision: Option<u64>,
@@ -44,7 +46,6 @@ struct DeliveryProof {
     digest: [u8; 32],
     policy: (bool, bool),
     live: Arc<AtomicBool>,
-    claimed: bool,
     expires_at: Instant,
 }
 
@@ -82,8 +83,7 @@ impl DeliveryRegistry {
         let proof = self
             .proofs
             .get_mut(&DeliveryKey::new(owner, &id.intent_id))?;
-        if proof.claimed
-            || proof.session_id != id.session_id
+        if proof.session_id != id.session_id
             || proof.artifact_id != id.artifact_id
             || proof.transcript_id != id.transcript_id
             || proof.policy != policy
@@ -91,8 +91,8 @@ impl DeliveryRegistry {
         {
             return None;
         }
-        proof.claimed = true;
         Some(DeliveryClaim {
+            _activity: proof.activity.take()?,
             live: proof.live.clone(),
             expires: proof.expires_at,
         })
@@ -115,6 +115,7 @@ impl DeliveryRegistry {
                 self.proofs.remove(&oldest);
             }
         }
+        let expires_at = Instant::now() + DELIVERY_PROOF_TTL;
         self.proofs.insert(
             DeliveryKey::new(&job.request.owner, &job.request.intent_id),
             DeliveryProof {
@@ -128,8 +129,8 @@ impl DeliveryRegistry {
                     job.settings.restore_clipboard,
                 ),
                 live: Arc::new(AtomicBool::new(true)),
-                claimed: false,
-                expires_at: Instant::now() + DELIVERY_PROOF_TTL,
+                expires_at,
+                activity: Some(job.settings.activity.delivery(expires_at)),
             },
         );
     }

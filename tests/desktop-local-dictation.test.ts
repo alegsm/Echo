@@ -80,12 +80,13 @@ async function harness() {
     },
     async switchHosted() {
       source = 'hosted';
+      listeners.get('echo-destination-epoch')?.(1);
       listeners.get('echo-settings-committed')!({ revision: ++revision, changedFields: ['transcriptionSource'] });
       await settle();
     },
     async fail(index: number) {
       jobs[index].reject({ code: 'local_failed', stage: 'local', message: 'Local transcription failed.',
-        retryable: false, recovery: { token, expiresInMs: 1590 } });
+        retryable: false, recovery: { token, destinationEpoch: 0, expiresInMs: 1590 } });
       await settle();
     },
     async complete(index: number, providerId = 'local') {
@@ -103,15 +104,13 @@ async function harness() {
   };
 }
 
-test('Local failure survives a switch, keeps secrets private and claims the original proof once', async () => {
+test('Local failure keeps secrets private and claims the original proof once before switching', async () => {
   const h = await harness();
   try {
     await h.record();
     await h.fail(0);
     expect(h.deliveries).toEqual([]);
     expect(h.leaked()).toBeFalse();
-    await h.switchHosted();
-    expect((await h.runtime.getSettings()).transcriptionSource).toBe('hosted');
     const recovery = h.actions()?.recovery;
     expect(recovery?.secondsRemaining).toBe(2);
     const retry = h.runtime.retryLocal(recovery!.id);
@@ -122,6 +121,32 @@ test('Local failure survives a switch, keeps secrets private and claims the orig
     await retry;
     expect(h.deliveries).toEqual([{ ...h.jobs[0].proof, transcriptId: 'result-1' }]);
     expect(h.calls.some(name => /provider|key|update_persisted_settings/.test(name))).toBeFalse();
+    expect(h.leaked()).toBeFalse();
+  } finally { await h.runtime.dispose(); }
+});
+
+test('Retry during engine Stop keeps the original deadline and never restores a revoked retry', async () => {
+  const h = await harness();
+  try {
+    const busy = { code: 'artifact_busy', stage: 'local', message: 'Engine is busy.', retryable: true };
+    await h.record();
+    await h.fail(0);
+    const retry = h.runtime.retryLocal(h.actions()!.recovery!.id);
+    await settle();
+    h.advance(1000);
+    h.jobs[1].reject(busy);
+    await retry;
+    expect(h.actions()?.recovery?.secondsRemaining).toBe(1);
+    expect(h.deliveries).toEqual([]);
+    h.advance(590);
+    expect(h.actions()?.recovery).toBeUndefined();
+    await h.record();
+    await h.fail(2);
+    const late = h.runtime.retryLocal(h.actions()!.recovery!.id);
+    await h.switchHosted();
+    h.jobs[3].reject(busy);
+    await late;
+    expect(h.actions()?.recovery).toBeUndefined();
     expect(h.leaked()).toBeFalse();
   } finally { await h.runtime.dispose(); }
 });
@@ -217,7 +242,6 @@ test('a Local retry can be claimed before expiry while a newer recording owns pr
     await h.record();
     await h.fail(0);
     const id = h.actions()!.recovery!.id;
-    await h.switchHosted();
     await h.runtime.startRecording();
     const projection = h.events.findLast(event => event.type === 'partial_transcript_changed')!.projection;
     h.preview(projection.dictationId, 0, 'Echo');
@@ -231,8 +255,28 @@ test('a Local retry can be claimed before expiry while a newer recording owns pr
     });
     const stop = h.runtime.stopRecording();
     await settle();
-    await h.complete(2, defaultSettings.providerId);
+    await h.complete(2);
     await stop;
     expect(h.deliveries).toEqual([{ ...h.jobs[0].proof, transcriptId: 'result-1' }, { ...h.jobs[2].proof, transcriptId: 'result-2' }]);
+  } finally { await h.runtime.dispose(); }
+});
+
+test('a destination commit clears all actions and rejects a delayed Local failure', async () => {
+  const h = await harness();
+  try {
+    await h.record();
+    await h.record();
+    await h.record();
+    await h.fail(0);
+    await h.fail(1);
+    const recovery = h.actions()!.recovery!;
+    expect(recovery.count).toBe(2);
+    await h.switchHosted();
+    expect(h.actions()?.recovery).toBeUndefined();
+    await h.fail(2);
+    expect(h.actions()?.recovery).toBeUndefined();
+    await h.runtime.retryLocal(recovery.id);
+    expect(h.matches()).toBe(0);
+    expect(h.leaked()).toBeFalse();
   } finally { await h.runtime.dispose(); }
 });

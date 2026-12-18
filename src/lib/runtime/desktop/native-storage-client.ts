@@ -1,8 +1,9 @@
+import type { DestinationConsent } from '#lib/core/types.ts';
 import type { EchoSettings } from '#lib/core/settings.ts';
 import type { TranscriptRecord } from '#lib/core/transcript.ts';
 import type { NativeCaptureBoundary } from '#lib/runtime/desktop/native-capture-client.ts';
 
-export type PersistedSettings = { revision: number; settings: EchoSettings };
+export type PersistedSettings = { revision: number; settings: EchoSettings; destinationEpoch?: number };
 type NativeSettingsPatch = Omit<Partial<EchoSettings>,
   'customPrompt' | 'fallbackShortcut' | 'historyRetentionDays' | 'language'
 > & {
@@ -55,9 +56,10 @@ export function createNativeStorageClient(boundary: NativeCaptureBoundary) {
     async getSettings() {
       return normalizeSettingsEnvelope(await boundary.invoke<PersistedSettings>('get_persisted_settings'));
     },
-    async updateSettings(expectedRevision: number, patch: Partial<EchoSettings>) {
+    async updateSettings(expectedRevision: number, patch: Partial<EchoSettings>, consent?: DestinationConsent) {
       const result = await boundary.invoke<SettingsCommit>('update_persisted_settings', {
         expectedRevision,
+        ...(consent && { consent }),
         patch: encodeSettingsPatch(patch)
       });
       return {

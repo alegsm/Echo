@@ -1,3 +1,4 @@
+import type { DestinationChange } from '#lib/core/types.ts';
 import { defaultSettings, providerOptions, type EchoSettings, type ProviderId } from '#lib/core/settings.ts';
 import type { EchoErrorCode, EchoRuntime, EchoRuntimeEvent, EchoSnapshot, DesktopPermissions } from '#lib/core/types.ts';
 import type { TranscriptRecord } from '#lib/core/transcript.ts';
@@ -69,6 +70,7 @@ export function createDashboardController(state: DashboardState, effects: Dashbo
   let setupEvaluated = false;
   let presenceRequest = 0;
   let settingsRequest = 0;
+  let settingsRevision = 0;
   let historyRequest = 0;
   let snapshotReceived = false;
 
@@ -97,11 +99,14 @@ export function createDashboardController(state: DashboardState, effects: Dashbo
     state.actionError = message;
   }
 
-  async function updateSettings(patch: Partial<EchoSettings>): Promise<EchoSettings> {
+  async function updateSettings(patch: Partial<EchoSettings>, change?: DestinationChange): Promise<EchoSettings> {
     if (!state.runtime) throw new Error('Runtime not ready');
     const request = ++settingsRequest;
-    const committed = await state.runtime.updateSettings(patch);
-    if (request === settingsRequest) state.settings = committed;
+    const committed = await (change ? state.runtime.updateSettings(patch, change) : state.runtime.updateSettings(patch));
+    if (request === settingsRequest) {
+      settingsRevision = state.runtime.getSettingsRevision?.() ?? 0;
+      state.settings = committed;
+    }
     return committed;
   }
 
@@ -198,11 +203,13 @@ export function createDashboardController(state: DashboardState, effects: Dashbo
     if (state.hotkeyDraft === state.settings.pushToTalkShortcut) {
       state.hotkeyDraft = nextSettings.pushToTalkShortcut;
     }
+    settingsRevision = state.runtime?.getSettingsRevision?.() ?? 0;
     state.settings = nextSettings;
     void refreshProviderKeyPresence();
   }
   const context: DashboardContext = {
     runtime: () => state.runtime, snapshot: () => state.snapshot,
+    settingsRevision: () => settingsRevision,
     settings: () => state.settings, history: () => state.history,
     permissions: () => state.permissions, permissionCheckState: () => state.permissionCheckState,
     loadHistory, refreshPermissions, setActionError, updateSettings, setPermissions,

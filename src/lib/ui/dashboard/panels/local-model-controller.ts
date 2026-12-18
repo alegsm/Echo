@@ -1,11 +1,13 @@
 import type { TranscriptionSource } from '#lib/core/settings.ts';
 import { recording, saveDestination, type ProviderOperation } from './provider-selection';
 import type { DashboardContext } from '../context';
-import type { LocalModelClient, ModelCatalog, ModelEnvelope, ModelStatus } from '#lib/runtime/desktop/local-model-client.ts';
+import type { EngineStatus, LocalModelClient, ModelCatalog, ModelEnvelope, ModelStatus } from '#lib/runtime/desktop/local-model-client.ts';
 
 export type LocalModelView = {
   catalog?: ModelCatalog;
   engineAvailable?: boolean;
+  engine?: EngineStatus;
+  engineError?: string;
   savingSource: boolean;
   sourceError?: string;
   status?: ModelStatus;
@@ -94,6 +96,44 @@ export function createLocalModelController(
   let sequence = -1;
   let confirmation: string | undefined;
   let unlisten: (() => void) | undefined;
+  let unlistenEngine: (() => void) | undefined;
+
+  function applyEngine(status: EngineStatus) {
+    if (disposed || status.sequence <= (view.engine?.sequence ?? -1)) return;
+    const focused = actions?.querySelector('[data-action="stop"]') === document.activeElement;
+    view.engine = status;
+    view.engineError = undefined;
+    if (status.state === 'failed') void run('read');
+    if (focused) void restoreFocus();
+  }
+
+  async function readEngine() {
+    try {
+      if (!unlistenEngine) {
+        const stop = await client.listenEngine(applyEngine);
+        if (disposed) return stop();
+        unlistenEngine = stop;
+      }
+      applyEngine(await client.engine());
+    } catch {
+      if (!disposed && !view.engine) view.engineError = 'Engine status unavailable.';
+    }
+  }
+
+  async function stopEngine(generation: number) {
+    if (disposed || locked() || view.pending || view.engine?.idleGeneration !== generation) return;
+    operation.busy = true;
+    view.engineError = undefined;
+    try {
+      applyEngine(await client.stop(generation));
+    } catch {
+      await readEngine();
+      if (!disposed) view.engineError = 'Couldn’t stop Parakeet. Finish dictation and check the engine status.';
+    } finally {
+      operation.busy = false;
+      void restoreFocus();
+    }
+  }
 
   function canSelectLocal() {
     return view.engineAvailable === true && view.status?.state === 'installed';
@@ -193,7 +233,7 @@ export function createLocalModelController(
   }
 
   function choose(action: Action) {
-    if (disposed || view.pending || confirmation || !modelActions(view).some(([next]) => next === action)) return;
+    if (disposed || locked() || view.pending || confirmation || !modelActions(view).some(([next]) => next === action)) return;
     if (action === 'remove' && (!canRemove() || !dialog)) return;
     if (action !== 'remove') return void run(action);
     confirmation = view.status?.generation;
@@ -228,8 +268,9 @@ export function createLocalModelController(
 
   function mount() {
     void run('read');
-    return () => { disposed = true; unlisten?.(); };
+    void readEngine();
+    return () => { disposed = true; unlisten?.(); unlistenEngine?.(); };
   }
 
-  return { mount, attachActions, attachDialog, locked, canRemove, choose, closeDialog, dialogKey, select, canSelectLocal };
+  return { mount, stopEngine, attachActions, attachDialog, locked, canRemove, choose, closeDialog, dialogKey, select, canSelectLocal };
 }

@@ -6,14 +6,15 @@ import subprocess
 import sys
 import threading
 
-OPEN, RUN = 1, 2
+OPEN, RUN, FINISH = 1, 2, 3
+RESET = 0x8004
 READY, TEXT, SILENCE = 0x8001, 0x8002, 0x8003
 OPEN_FAILED, PROTOCOL_ERROR, RUN_FAILED = 0x8101, 0x8102, 0x8103
 PIPE = subprocess.PIPE
 DEADLINE = 10
 
 
-def header(opcode, length, magic=b"EIPC", version=1):
+def header(opcode, length, magic=b"EIPC", version=2):
     return struct.pack("<4sHHI", magic, version, opcode, length)
 
 
@@ -96,6 +97,8 @@ def cases():
         (sample(3), frame(TEXT, "\u00a0".encode())),
         (sample(4), frame(TEXT, b"a" * 65536)),
     ])
+    steps.extend([(frame(FINISH), frame(RESET)), (sample(0), frame(SILENCE)),
+                  (frame(FINISH), frame(RESET)), (sample(-32768), frame(TEXT, b"1"))])
     yield steps, 0, {}
 
     for path in (b"init-failure", b"load-failure", b"other-arch", b"a\0b", b"\x80",
@@ -103,10 +106,12 @@ def cases():
                  b"\xf4\x90\x80\x80", b"\xf5\x80\x80\x80", b"\xe2\x82", b"\xc2x"):
         yield [(frame(OPEN, path), frame(OPEN_FAILED))], 1, {}
 
-    for bad in (header(OPEN, 1, magic=b"XIPC"), header(OPEN, 1, version=257),
+    for bad in (header(OPEN, 1, version=1), header(OPEN, 1, magic=b"XIPC"), header(OPEN, 1, version=257),
                 header(0x101, 1), header(RUN, 2), header(OPEN, 0), header(OPEN, 32769)):
         yield [(bad, frame(PROTOCOL_ERROR))], 1, {}
-    for bad in (header(OPEN, 1), header(RUN, 0), header(RUN, 3), header(RUN, 1952002),
+    yield [opened, (sample(10), frame(TEXT, b"ok")), (frame(FINISH), frame(RUN_FAILED))], 1, {}
+    yield [opened, (frame(FINISH), frame(RESET))], 0, {}
+    for bad in (header(FINISH, 2), header(OPEN, 1), header(RUN, 0), header(RUN, 3), header(RUN, 1952002),
                 header(RUN, 0xFFFFFFFE), header(TEXT, 2)):
         yield [opened, (bad, frame(PROTOCOL_ERROR))], 1, {}
 
@@ -124,6 +129,41 @@ def cases():
         yield [], 1, {"bad_input": True}
 
 
+def parent_death(executable, stage):
+    # Keep stdin connected to distinguish parent loss from a normal EOF.
+    import select
+    read, write = os.pipe()
+    parent = subprocess.Popen([
+        sys.executable, "-c",
+        "import subprocess, sys; sys.exit(subprocess.call([sys.argv[1]], close_fds=False))",
+        executable,
+    ], stdin=PIPE, stdout=PIPE, stderr=PIPE, pass_fds=(write,),
+        env={**os.environ, "ECHO_TEST_BARRIER": str(write)})
+    os.close(write)
+    try:
+        parent.stdin.write(frame(OPEN, b"block-open" if stage == "open" else b"model"))
+        parent.stdin.flush()
+        if stage != "open":
+            check(select.select([parent.stdout], [], [], 3)[0])
+            check(parent.stdout.read(12) == frame(READY))
+        if stage == "run":
+            parent.stdin.write(sample(11))
+            parent.stdin.flush()
+        if stage != "idle":
+            check(select.select([read], [], [], 3)[0] and os.read(read, 1) == b"!")
+        parent.kill()
+        parent.wait(timeout=3)
+        check(select.select([parent.stdout], [], [], 3)[0] and parent.stdout.read(1) == b"")
+    finally:
+        os.close(read)
+        if parent.poll() is None:
+            parent.kill()
+        parent.wait()
+        parent.stdin.close()
+        parent.stdout.close()
+        parent.stderr.close()
+
+
 def main():
     passed = failed = 0
     for steps, status, options in cases():
@@ -132,6 +172,10 @@ def main():
         except (AssertionError, OSError, subprocess.SubprocessError):
             failed += 1
         else:
+            passed += 1
+    if os.name == "posix":
+        for stage in ("open", "run", "idle"):
+            parent_death(sys.argv[1], stage)
             passed += 1
     print(f"passed={passed} failed={failed}")
     return int(failed != 0)

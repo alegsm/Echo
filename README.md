@@ -97,13 +97,15 @@ Setup and Providers > Local models let you install and verify NVIDIA Parakeet TD
 
 After verification, select **Use Parakeet** in Providers or **Local · Parakeet** in setup. Local detects the language and ignores custom prompts and Phrasebook Terms. Replacements still work. After a restart Echo verifies the model offline before use. A missing file or engine leaves Local selected. Changes apply to new recordings. History identifies the source of each transcript.
 
-To switch back, choose **Use model** in Hosted models. If you have no saved keys, choose **Switch to Hosted** in Local models, even if Parakeet is missing or invalid. Echo keeps your previous provider, language and prompt. Open **Hosted models > Add key** to enter a key or choose **Find saved key** before recording.
+The first Local recording starts Parakeet. **Providers > Local models** shows the engine state and memory use in MiB when available. Echo frees that memory after ten idle minutes. Choose **Stop engine** to free it sooner. Parakeet stays installed and selected. Recording again starts the engine.
 
-If Local fails, expand the overlay and choose **Retry locally** or **Dismiss** before the countdown ends. Retry uses the original recording and Replacements on this device even after switching to Hosted. Dismiss discards the retry. You can cancel a pending transcription or paste in the expanded overlay. Cancellation cannot undo a completed paste.
+Finish dictation and delivery before stopping the engine or switching models. Choose **Use model** in Hosted models or **Switch to Hosted** in Local models, even without a saved key. Check the provider and model before confirming. Future recordings upload to that provider and may incur charges. Echo keeps your previous provider, language and prompt. Open **Hosted models > Add key** to enter a key or choose **Find saved key** before recording.
+
+If Local fails, expand the overlay and choose **Retry locally** or **Dismiss** before the countdown ends. Retry uses the original recording and Replacements on this device. Stopping the engine preserves the retry. Dismiss discards that recording. Changing the recording destination discards all pending retries, even if you immediately switch back. You can cancel a pending transcription or paste in the expanded overlay. Cancellation cannot undo a completed paste.
 
 Open **Model details** and expand **Supported languages** for all 25 languages. **Source and license** shows the pinned file, SHA-256, [conversion notice](src-tauri/src/services/local_models/NOTICE) and [CC BY 4.0 license](src-tauri/src/services/local_models/CC-BY-4.0.txt) offline.
 
-Choose **Download** for the 485.4 MB file. You can leave Providers while it downloads. Echo verifies the file before installing it. After an interruption, use **Resume** or **Retry**. **Cancel download** stops the download and clears the partial file. **Discard** clears an idle partial file. After restarting Echo, choose **Verify** to check a complete file locally. To delete an installed or invalid model, switch to Hosted, finish any dictation or dismiss its retry, then choose **Remove** and confirm. Cancel or Escape keeps the file.
+Choose **Download** for the 485.4 MB file. You can leave Providers while it downloads. Echo verifies the file before installing it. After an interruption, use **Resume** or **Retry**. **Cancel download** stops the download and clears the partial file. **Discard** clears an idle partial file. After restarting Echo, choose **Verify** to check a complete file locally. To delete an installed or invalid model, finish dictation, switch to Hosted, then choose **Remove** and confirm. Cancel or Escape keeps the file.
 
 ## Privacy and local data
 

@@ -47,6 +47,7 @@ pub(super) fn freeze_provider_settings(
 ) -> Result<FrozenJobSettings, SttJobError> {
     let prompt = transcription_prompt(provider_id, settings);
     Ok(FrozenJobSettings {
+        activity: Default::default(),
         local: None,
         provider_id,
         language: settings.language.clone(),

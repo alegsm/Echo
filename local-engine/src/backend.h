@@ -4,16 +4,17 @@
 
 namespace echo {
 
-class Session {
+class Model {
 public:
-    virtual ~Session() = default;
+    virtual ~Model() = default;
     virtual const char* architecture() const = 0;
 
     // Borrowed until the next run or destruction. A failure never returns old text.
+    virtual bool finish() = 0;
     virtual const char* run(const float* samples, int count) = 0;
 };
 
 void disable_logging();
-std::unique_ptr<Session> open_session(const char* path);
+std::unique_ptr<Model> open_model(const char* path);
 
 } // namespace echo

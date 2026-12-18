@@ -72,15 +72,23 @@ async fn start_capture_with<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     authorize: impl AsyncFnOnce(&PendingCapture, &DesktopAudioCapture) -> Result<(), CaptureError>,
 ) -> Result<CaptureSessionMetadata, CaptureError> {
+    use tauri::Manager;
+    validate_purpose_owner(&trusted_owner(window), request.purpose)?;
+    let models = app
+        .state::<std::sync::Arc<crate::services::local_models::LocalModels>>()
+        .inner()
+        .clone();
+    let activity = models
+        .engine
+        .admit(None)
+        .map_err(|_| unavailable("destination"))?;
     let mut pending = prepare_capture(request, window, capture)?;
     authorize(&pending, capture).await?;
     let frozen = tauri::async_runtime::spawn_blocking(move || {
-        use tauri::Manager;
-        let models = app.state::<std::sync::Arc<crate::services::local_models::LocalModels>>();
         let storage = app.state::<crate::storage::EchoStorage>();
-        let _guard = models.selection.lock().ok()?;
         let settings = storage.read_settings().ok()?.settings;
-        let route = super::stt::settings::freeze_settings(settings, &models).ok()?;
+        let mut route = super::stt::settings::freeze_settings(settings, &models).ok()?;
+        route.activity = activity;
         Some((std::sync::Arc::new(route), storage.replacement_matcher()))
     })
     .await;
@@ -438,6 +446,20 @@ mod tests {
             assert_eq!(denied.code, CaptureErrorCode::InvalidOwner);
             assert!(!capture.has_reservation());
 
+            let models = app.state::<std::sync::Arc<LocalModels>>();
+            let switching = models.engine.transition().unwrap();
+            let blocked = start_capture_with(
+                &request("blocked"),
+                &overlay,
+                &capture,
+                app.handle().clone(),
+                async |_, _| panic!("transition must win before microphone permission"),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(blocked.stage, "destination");
+            assert!(!capture.has_reservation());
+            drop(switching);
             let failed = start_capture_with(
                 &request("invalid"),
                 &overlay,
@@ -445,6 +467,11 @@ mod tests {
                 app.handle().clone(),
                 async |_, capture| {
                     assert!(capture.has_reservation());
+                    assert!(app
+                        .state::<std::sync::Arc<LocalModels>>()
+                        .engine
+                        .transition()
+                        .is_err());
                     db.execute(
                         "INSERT INTO schema_meta VALUES('transcription_source','1')",
                         [],

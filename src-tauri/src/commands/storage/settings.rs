@@ -1,6 +1,9 @@
 //! Initialized native settings reads and dashboard-only revision-checked updates.
 
-use tauri::{Manager, WebviewWindow};
+use crate::services::local_models::LocalModels;
+use crate::storage::{PersistedSettings, TranscriptionSource};
+use std::sync::Arc;
+use tauri::{Emitter, Manager, WebviewWindow};
 
 use crate::services::login_item;
 use crate::storage::{
@@ -10,12 +13,78 @@ use crate::storage::{
 use super::super::window_authorization::{require_dashboard, require_known_window};
 use super::{events, synchronization};
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsSnapshot {
+    #[serde(flatten)]
+    settings: SettingsEnvelope,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    destination_epoch: Option<u64>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DestinationConsent {
+    revision: u64,
+    from: TranscriptionSource,
+    to: TranscriptionSource,
+    provider_id: String,
+    key_saved: bool,
+    discard_retries: bool,
+}
+
+fn destination(settings: &PersistedSettings) -> Option<&str> {
+    (settings.transcription_source == TranscriptionSource::Hosted).then_some(&settings.provider_id)
+}
+
+fn validate_consent(
+    current: &SettingsEnvelope,
+    patch: &SettingsPatch,
+    consent: Option<&DestinationConsent>,
+) -> Result<(), String> {
+    let settings = &current.settings;
+    let to = patch
+        .transcription_source
+        .unwrap_or(settings.transcription_source);
+    let provider = patch.provider_id.as_ref().unwrap_or(&settings.provider_id);
+    if settings.transcription_source == TranscriptionSource::Local
+        && to == TranscriptionSource::Hosted
+    {
+        if consent.is_some_and(|c| {
+            c.revision == current.revision
+                && c.from == settings.transcription_source
+                && c.to == to
+                && c.provider_id == *provider
+                && c.discard_retries
+                && c.key_saved
+                    == settings
+                        .provider_key_saved
+                        .get(provider)
+                        .copied()
+                        .unwrap_or(false)
+        }) {
+            return Ok(());
+        }
+        return Err("destination_confirmation_required".into());
+    }
+    if consent.is_some() {
+        return Err("destination_changed".into());
+    }
+    Ok(())
+}
+
 #[tauri::command]
-pub fn get_persisted_settings(window: WebviewWindow) -> Result<SettingsEnvelope, String> {
-    read_authorized_settings(
+pub fn get_persisted_settings(window: WebviewWindow) -> Result<SettingsSnapshot, String> {
+    let settings = read_authorized_settings(
         require_known_window(&window),
         &window.state::<crate::storage::EchoStorage>(),
-    )
+    )?;
+    let destination_epoch =
+        (window.label() == "overlay").then(|| window.state::<Arc<LocalModels>>().engine.epoch());
+    Ok(SettingsSnapshot {
+        settings,
+        destination_epoch,
+    })
 }
 
 fn read_authorized_settings(
@@ -30,11 +99,13 @@ fn read_authorized_settings(
 pub async fn update_persisted_settings(
     expected_revision: u64,
     patch: SettingsPatch,
+    consent: Option<DestinationConsent>,
     window: WebviewWindow,
 ) -> Result<SettingsUpdate, String> {
     update_settings_with(
         expected_revision,
         patch,
+        consent,
         window,
         crate::services::local_engine::available,
         |window, update| {
@@ -48,9 +119,10 @@ pub async fn update_persisted_settings(
     .await
 }
 
-async fn update_settings_with<R: tauri::Runtime>(
+pub(crate) async fn update_settings_with<R: tauri::Runtime>(
     expected_revision: u64,
     patch: SettingsPatch,
+    consent: Option<DestinationConsent>,
     window: WebviewWindow<R>,
     helper_available: fn() -> bool,
     publish: impl FnOnce(&WebviewWindow<R>, &SettingsUpdate) -> Result<(), String> + Send + 'static,
@@ -59,6 +131,9 @@ async fn update_settings_with<R: tauri::Runtime>(
     tauri::async_runtime::spawn_blocking(move || {
         let app = window.app_handle();
         let models = app.state::<std::sync::Arc<crate::services::local_models::LocalModels>>();
+        let transition = (patch.transcription_source.is_some() || patch.provider_id.is_some())
+            .then(|| models.engine.transition())
+            .transpose()?;
         let verified =
             if patch.transcription_source == Some(crate::storage::TranscriptionSource::Local) {
                 if !helper_available() {
@@ -73,10 +148,21 @@ async fn update_settings_with<R: tauri::Runtime>(
             } else {
                 None
             };
-        let _selection = patch
-            .transcription_source
-            .map(|_| models.selection.lock().map_err(|_| "source_unavailable"))
-            .transpose()?;
+        if transition.is_some() || consent.is_some() {
+            let current = app
+                .state::<EchoStorage>()
+                .read_settings()
+                .map_err(|e| e.to_string())?;
+            if current.revision != expected_revision {
+                return Err(StorageError::RevisionConflict {
+                    resource: "settings",
+                    expected: expected_revision,
+                    actual: current.revision,
+                }
+                .to_string());
+            }
+            validate_consent(&current, &patch, consent.as_ref())?;
+        }
         if let Some(model) = verified.as_ref() {
             model.check().map_err(|_| "local_unavailable")?;
         }
@@ -85,7 +171,25 @@ async fn update_settings_with<R: tauri::Runtime>(
             expected_revision,
             patch,
             |on| login_item::set_registered(app, on),
-            |update| publish(&window, update),
+            |update| {
+                let mut unloaded = Ok(());
+                if destination(&update.previous.settings) != destination(&update.current.settings) {
+                    let epoch = transition
+                        .as_ref()
+                        .expect("destination transition")
+                        .advance();
+                    if let Some(entries) =
+                        app.try_state::<crate::commands::stt::segments::CaptureDictations>()
+                    {
+                        entries.revoke_recoveries();
+                    }
+                    let _ = app.emit_to("overlay", "echo-destination-epoch", epoch);
+                    unloaded = models.engine.unload(None).map_err(str::to_owned);
+                }
+                drop(transition);
+                publish(&window, update)?;
+                unloaded
+            },
         )
     })
     .await
@@ -197,6 +301,7 @@ mod tests {
                     transcription_source: Some(TranscriptionSource::Local),
                     ..Default::default()
                 },
+                None,
                 window.clone(),
                 available,
                 move |_, update| {

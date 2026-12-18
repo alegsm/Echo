@@ -189,8 +189,7 @@ impl State {
 }
 
 pub(crate) struct LocalModels {
-    // Source changes, removal and capture route snapshots take this lock first.
-    pub(crate) selection: Mutex<()>,
+    pub(crate) engine: Arc<super::local_engine::Supervisor>,
     root: PathBuf,
     model: Model,
     state: Mutex<State>,
@@ -226,7 +225,7 @@ impl LocalModels {
     pub fn new(root: PathBuf) -> Self {
         Self {
             root,
-            selection: Mutex::default(),
+            engine: Arc::default(),
             model: MODEL,
             state: Mutex::default(),
             #[cfg(test)]
@@ -241,6 +240,9 @@ impl LocalModels {
     }
 
     pub fn shutdown(&self) {
+        if self.engine.shutdown().is_err() {
+            log::error!("Local engine shutdown failed");
+        }
         let mut state = self.lock();
         state.shutdown = true;
         if let Some(active) = state
@@ -383,7 +385,7 @@ pub(crate) struct Reservation {
 }
 
 pub(crate) struct VerifiedModel {
-    _reservation: Reservation,
+    _pin: Arc<()>,
     paths: Paths,
     opened: files::Opened,
 }
@@ -398,6 +400,10 @@ impl LocalModels {
 }
 
 impl Reservation {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn supervisor(&self) -> Arc<super::local_engine::Supervisor> {
+        self.models.engine.clone()
+    }
     #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
     pub(crate) fn helper(&self) -> Option<PathBuf> {
         self.models.helper.clone()
@@ -449,7 +455,7 @@ impl Reservation {
             result?;
         }
         let verified = VerifiedModel {
-            _reservation: self.clone(),
+            _pin: self._pin.clone(),
             paths,
             opened,
         };

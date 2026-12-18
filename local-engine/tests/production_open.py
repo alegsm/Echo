@@ -5,7 +5,7 @@ import subprocess
 import sys
 import tempfile
 
-from smoke import OPEN, OPEN_FAILED, check, frame
+from smoke import OPEN, OPEN_FAILED, PROTOCOL_ERROR, check, frame, header
 
 
 def refuse(name, *fds):
@@ -21,6 +21,11 @@ def descriptor(fd):
 
 
 def main():
+    legacy = subprocess.run(
+        [sys.argv[1]], input=header(OPEN, 1, version=1) + b"x", capture_output=True,
+        timeout=3, env={},
+    )
+    check(legacy.returncode == 1 and legacy.stdout == frame(PROTOCOL_ERROR) and not legacy.stderr)
     with tempfile.TemporaryDirectory() as directory:
         # An attempted path open would block waiting for a FIFO writer.
         fifo = os.path.join(directory, "fifo")

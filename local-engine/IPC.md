@@ -1,6 +1,6 @@
-# EIPC v1
+# EIPC v2
 
-One process serves one session on private stdin and stdout pipes. The
+One process serves consecutive recordings on private stdin and stdout pipes. The
 host sends OPEN once, waits for READY, then sends one RUN at a time.
 Wait for the complete reply before sending another frame. The sidecar
 flushes every reply. There are no request IDs, delimiters or retries.
@@ -13,7 +13,7 @@ The payload follows immediately. The byte count excludes the header.
 | Offset | Bytes | Value |
 | --- | --- | --- |
 | 0 | 4 | ASCII `EIPC` |
-| 4 | 2 | Version 1 |
+| 4 | 2 | Version 2 |
 | 6 | 2 | Opcode |
 | 8 | 4 | Payload byte count |
 
@@ -21,9 +21,11 @@ The payload follows immediately. The byte count excludes the header.
 | --- | --- | --- |
 | 0x0001 | OPEN | Inherited descriptor name `/dev/fd/N`, 1 to 32,768 NUL-free UTF-8 bytes |
 | 0x0002 | RUN | 2 to 1,952,000 bytes of mono 16 kHz PCM16LE, even length |
+| 0x0003 | FINISH | Empty |
 | 0x8001 | READY | Empty |
 | 0x8002 | TEXT | 1 to 65,536 UTF-8 bytes |
 | 0x8003 | SILENCE | Empty |
+| 0x8004 | RESET | Empty |
 | 0x8101 | OPEN_FAILED | Empty |
 | 0x8102 | PROTOCOL_ERROR | Empty |
 | 0x8103 | RUN_FAILED | Empty |
@@ -39,6 +41,13 @@ tab, LF, VT, FF or CR yields SILENCE. For other successful results TEXT
 preserves every UTF-8 byte, including surrounding whitespace. Strings
 on the wire have no trailing NUL.
 
+Send FINISH after the last RUN of every recording, including recordings
+with no audible pieces. The first RUN borrows the loaded model for a new
+session. FINISH destroys the session and its results before replying RESET.
+The host must receive RESET before committing a transcript or reusing
+the process. A reset failure yields RUN_FAILED. Never reuse a process
+after an unexpected reply, deadline or identity change.
+
 ## Termination
 
 Clean EOF at a frame boundary, including before OPEN, exits zero without
@@ -50,7 +59,8 @@ than `parakeet` yields OPEN_FAILED. Inference failure, a null result,
 invalid UTF-8 or oversized text yields RUN_FAILED. Allocation failure
 maps to the failing operation. All three errors are terminal and exit
 nonzero. Pipe errors also exit nonzero and may leave no complete reply.
-Discard any partial frame and reap the process.
+Discard any partial frame and reap the process. A POSIX watchdog exits
+on parent death independently of pipe EOF and blocked inference.
 
 ## Host responsibilities
 

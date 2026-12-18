@@ -117,8 +117,6 @@ pub fn shutdown_application<R: tauri::Runtime>(app: &AppHandle<R>) {
     if let Some(capture) = app.try_state::<DesktopAudioCapture>() {
         capture.shutdown();
     }
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    crate::services::local_engine::shutdown();
 }
 
 fn initialize_runtime(
@@ -127,6 +125,13 @@ fn initialize_runtime(
     let directory = commands::storage::setup::directory(app)?;
     let persisted = bootstrap(app, &directory)?;
     let models = std::sync::Arc::new(LocalModels::new(directory));
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        let handle = app.handle().clone();
+        models.engine.observe(move |status| {
+            let _ = handle.emit_to("dashboard", "echo-local-engine-status", status);
+        });
+    }
     app.manage(models.clone());
     if persisted.settings.transcription_source == crate::storage::TranscriptionSource::Local {
         let handle = app.handle().clone();

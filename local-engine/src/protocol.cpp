@@ -15,12 +15,13 @@ using Byte = unsigned char;
 constexpr std::size_t max_path = 32768;
 constexpr std::size_t max_pcm = 61 * 16000 * 2;
 constexpr std::size_t max_text = 65536;
-constexpr std::uint16_t version = 1;
+constexpr std::uint16_t version = 2;
 constexpr std::uint16_t open = 1;
 constexpr std::uint16_t run = 2;
+constexpr std::uint16_t finish = 3;
 
 enum Reply : std::uint16_t {
-    ready = 0x8001, text = 0x8002, silence = 0x8003,
+    ready = 0x8001, text = 0x8002, silence = 0x8003, reset = 0x8004,
     open_failed = 0x8101, protocol_error = 0x8102, run_failed = 0x8103,
 };
 
@@ -108,13 +109,13 @@ bool valid_utf8(std::string_view value) {
     return true;
 }
 
-std::optional<std::string_view> recognize(Session& session, const Byte* pcm, std::size_t size) {
+std::optional<std::string_view> recognize(Model& model, const Byte* pcm, std::size_t size) {
     std::vector<float> samples(size / 2);
     for (std::size_t i = 0; i < samples.size(); ++i) {
         const int bits = little16(pcm + 2 * i);
         samples[i] = (bits >= 32768 ? bits - 65536 : bits) / 32768.0f;
     }
-    const char* result = session.run(samples.data(), static_cast<int>(samples.size()));
+    const char* result = model.run(samples.data(), static_cast<int>(samples.size()));
     if (!result) {
         return std::nullopt;
     }
@@ -138,7 +139,7 @@ std::optional<std::string_view> recognize(Session& session, const Byte* pcm, std
 } // namespace
 
 int serve(std::FILE* input, std::FILE* output) {
-    std::unique_ptr<Session> session;
+    std::unique_ptr<Model> model;
     for (;;) {
         Byte header[12];
         switch (read_exact(input, header, sizeof(header))) {
@@ -149,9 +150,10 @@ int serve(std::FILE* input, std::FILE* output) {
         }
         const auto opcode = little16(header + 6);
         const auto size = little32(header + 8);
-        if (std::memcmp(header, "EIPC", 4) || little16(header + 4) != version ||
-            (session ? opcode != run || size < 2 || size > max_pcm || size % 2
-                     : opcode != open || size == 0 || size > max_path)) {
+        const bool valid = (!model && opcode == open && size && size <= max_path) ||
+                           (model && opcode == run && size >= 2 && size <= max_pcm && !(size % 2)) ||
+                           (model && opcode == finish && size == 0);
+        if (std::memcmp(header, "EIPC", 4) || little16(header + 4) != version || !valid) {
             return fail(output, protocol_error);
         }
 
@@ -169,8 +171,8 @@ int serve(std::FILE* input, std::FILE* output) {
                 if (payload.find('\0') != std::string::npos || !valid_utf8(payload)) {
                     return fail(output, open_failed);
                 }
-                session = open_session(payload.c_str());
-                const auto* arch = session ? session->architecture() : nullptr;
+                model = open_model(payload.c_str());
+                const auto* arch = model ? model->architecture() : nullptr;
                 if (!arch || std::strcmp(arch, "parakeet") != 0) {
                     return fail(output, open_failed);
                 }
@@ -178,7 +180,16 @@ int serve(std::FILE* input, std::FILE* output) {
                     return 1;
                 }
             } else {
-                const auto result = recognize(*session, bytes, size);
+                if (opcode == finish) {
+                    if (!model->finish()) {
+                        return fail(output, run_failed);
+                    }
+                    if (!reply(output, reset)) {
+                        return 1;
+                    }
+                    continue;
+                }
+                const auto result = recognize(*model, bytes, size);
                 if (!result) {
                     return fail(output, run_failed);
                 }

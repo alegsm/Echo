@@ -66,6 +66,7 @@ pub struct SttJobError {
 #[derive(Clone, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalRecovery {
+    pub destination_epoch: u64,
     pub token: String,
     pub expires_in_ms: u64,
 }
@@ -112,6 +113,7 @@ impl std::error::Error for SttJobError {}
 
 #[derive(Clone, Debug)]
 pub struct FrozenJobSettings {
+    pub(crate) activity: super::local_engine::Activity,
     pub(crate) local: Option<Arc<super::local_engine::Engine>>,
     pub provider_id: ProviderId,
     pub language: Option<String>,
@@ -692,7 +694,17 @@ impl SegmentedDictation {
             return Err(SttJobError::invalid());
         }
         self.submit(audio)?;
-        let (job, mut completion) = self.finish().await?;
+        let (job, mut completion) = match self.finish().await {
+            Err(error) if error.code == SttJobErrorCode::InvalidAudio => {
+                // A silent recording can have zero RUNs. Reset its session
+                // even though it has no transcript to persist or deliver.
+                if let Some(engine) = self.job().and_then(|job| job.settings.local) {
+                    engine.finish().await?;
+                }
+                return Err(error);
+            }
+            result => result?,
+        };
         if completion.partial && audio.metadata.duration_ms < REPAIR_DURATION_LIMIT_MS {
             let (whole, provider_elapsed) = self
                 .until_canceled(async {

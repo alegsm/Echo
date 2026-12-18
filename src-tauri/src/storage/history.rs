@@ -116,7 +116,12 @@ impl EchoStorage {
         }
         insert(&transaction, &record)?;
         if let Some(stages) = stages {
-            transaction.execute("INSERT INTO transcript_stages(transcript_id,name,ms) VALUES(?1,'engineLoadMs',?2),(?1,'localTranscribeMs',?3)",params![record.id,stages.load_ms,stages.run_ms])?;
+            let mut stage = transaction
+                .prepare("INSERT INTO transcript_stages(transcript_id,name,ms) VALUES(?1,?2,?3)")?;
+            if let Some(load) = stages.load_ms {
+                stage.execute(params![record.id, "engineLoadMs", load])?;
+            }
+            stage.execute(params![record.id, "localTranscribeMs", stages.run_ms])?;
         }
         let history_revision = increment_history_revision(&transaction)?;
         transaction.commit()?;

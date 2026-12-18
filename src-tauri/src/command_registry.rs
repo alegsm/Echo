@@ -25,6 +25,8 @@ macro_rules! for_each_echo_command {
             get_replacement_rules => crate::commands::storage::replacements::get_replacement_rules,
             save_replacement_rules => crate::commands::storage::replacements::save_replacement_rules,
             get_launch_at_login_status => crate::commands::login_item::get_launch_at_login_status,
+            get_local_engine_status => crate::commands::local_models::get_local_engine_status,
+            stop_local_engine => crate::commands::local_models::stop_local_engine,
             get_local_model_status => crate::commands::local_models::get_local_model_status,
             download_local_model => crate::commands::local_models::download_local_model,
             verify_local_model => crate::commands::local_models::verify_local_model,

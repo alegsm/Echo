@@ -13,9 +13,11 @@ endif()
 option(ECHO_ENGINE_FAKE_ONLY "Build without transcribe.cpp" OFF)
 set(ECHO_TRANSCRIBE_GIT "" CACHE PATH "Local transcribe.cpp Git checkout or bare repository")
 
+find_package(Threads REQUIRED)
 function(add_engine target adapter)
     add_executable(${target} src/main.cpp src/protocol.cpp ${adapter})
     target_include_directories(${target} PRIVATE src)
+    target_link_libraries(${target} PRIVATE Threads::Threads)
     set_target_properties(${target} PROPERTIES
         CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 endfunction()

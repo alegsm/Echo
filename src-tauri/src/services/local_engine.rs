@@ -8,10 +8,30 @@ use std::sync::{
     Arc,
 };
 
+mod admission;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod process;
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub(crate) use process::shutdown;
+pub(crate) use admission::{Activity, Supervisor};
+
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Status {
+    pub sequence: u64,
+    pub state: &'static str,
+    pub idle_generation: Option<u64>,
+    pub footprint_bytes: Option<u64>,
+}
+
+impl Default for Status {
+    fn default() -> Self {
+        Self {
+            sequence: 0,
+            state: "stopped",
+            idle_generation: None,
+            footprint_bytes: None,
+        }
+    }
+}
 
 pub(crate) fn available() -> bool {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -88,6 +108,24 @@ impl Engine {
     pub(crate) fn stages(&self) -> LocalStages {
         *self.stages.lock().expect("local timings")
     }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    async fn request<T>(
+        &self,
+        build: impl FnOnce(tokio::sync::oneshot::Sender<T>) -> Request,
+    ) -> Result<T, SttJobError> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        let result = if !self.stopped.load(Ordering::Acquire)
+            && self.requests.try_send(build(reply)).is_ok()
+        {
+            rx.await.ok()
+        } else {
+            None
+        };
+        if self.stopped.load(Ordering::Acquire) {
+            return Err(super::transcription_jobs::job_canceled());
+        }
+        result.ok_or_else(failed)
+    }
     pub(crate) async fn finish(&self) -> Result<(), SttJobError> {
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         {
@@ -95,11 +133,7 @@ impl Engine {
         }
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
-            let (reply, rx) = tokio::sync::oneshot::channel();
-            self.requests
-                .try_send(Request::Finish(reply))
-                .map_err(|_| failed())?;
-            rx.await.map_err(|_| failed())
+            self.request(Request::Finish).await
         }
     }
     pub(crate) async fn run(
@@ -118,10 +152,8 @@ impl Engine {
         }
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
-            let (reply, rx) = tokio::sync::oneshot::channel();
-            let request = Request::Run(Run { audio, live, reply });
-            self.requests.try_send(request).map_err(|_| failed())?;
-            rx.await.map_err(|_| failed())
+            self.request(|reply| Request::Run(Run { audio, live, reply }))
+                .await
         }
     }
 }

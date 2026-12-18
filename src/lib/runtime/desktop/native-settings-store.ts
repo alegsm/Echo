@@ -1,3 +1,4 @@
+import type { DestinationChange } from '#lib/core/types.ts';
 import type { EchoSettings } from '#lib/core/settings.ts';
 import type {
   NativeStorageClient,
@@ -36,18 +37,25 @@ class NativeSettingsStore {
     return this.current?.settings;
   }
 
-  async update(patch: Partial<EchoSettings>) {
+  async update(patch: Partial<EchoSettings>, change?: DestinationChange) {
     if (!this.current) await this.reload();
     if (!this.current || this.isDisposed) throw new Error('Desktop settings are unavailable.');
-    const expectedRevision = this.current.revision;
+    const expectedRevision = change?.revision ?? this.current.revision;
     try {
-      const result = await this.client.updateSettings(expectedRevision, patch);
+      if (expectedRevision !== this.current.revision) throw new Error('Destination changed.');
+      const result = change?.consent
+        ? await this.client.updateSettings(expectedRevision, patch, change.consent)
+        : await this.client.updateSettings(expectedRevision, patch);
       this.apply(result.current);
       return this.current.settings;
     } catch (error) {
       await this.reload();
       throw error;
     }
+  }
+
+  destinationEpoch() {
+    return this.current?.destinationEpoch;
   }
 
   getRevision() {

@@ -85,7 +85,19 @@ export type EchoRuntimeEvent =
   | { type: 'recycle_requested' }
   | { type: 'error'; code: EchoErrorCode; message: string };
 
+export type DestinationConsent = {
+  revision: number;
+  from: 'local';
+  to: 'hosted';
+  providerId: ProviderId;
+  keySaved: boolean;
+  discardRetries: true;
+};
+
+export type DestinationChange = { revision: number; consent?: DestinationConsent };
+
 export interface EchoRuntime {
+  getSettingsRevision?(): number;
   mode: EchoMode;
   kind: 'tauri';
   startRecording(): Promise<EchoSnapshot>;
@@ -103,7 +115,7 @@ export interface EchoRuntime {
     retainCount: number;
   }>;
   getSettings(): Promise<EchoSettings>;
-  updateSettings(patch: Partial<EchoSettings>): Promise<EchoSettings>;
+  updateSettings(patch: Partial<EchoSettings>, change?: DestinationChange): Promise<EchoSettings>;
   getSnapshot(): Promise<EchoSnapshot>;
   subscribe(listener: (event: EchoRuntimeEvent) => void): () => void;
   getDesktopPermissions(): Promise<DesktopPermissions>;

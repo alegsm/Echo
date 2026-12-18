@@ -123,3 +123,23 @@ test('only native storage may resolve a legacy source, missing or damaged IPC ev
     await expect(client.getSettings()).rejects.toThrow('Transcription source unavailable');
   }
 });
+
+test('a confirmed destination cannot rebase onto a later settings revision', async () => {
+  const local = revision => ({ revision, settings: { ...defaultSettings, transcriptionSource: 'local' } });
+  const writes = [];
+  const harness = createHarness({ reads: [local(4), local(5), local(5)], update: async (...args) => {
+    writes.push(args);
+    throw new Error('stale consent reached storage');
+  } });
+  const store = createNativeSettingsStore(harness.client);
+  await store.start();
+  const revision = store.getRevision();
+  await store.reload();
+  await expect(store.update({ transcriptionSource: 'hosted' }, {
+    revision, consent: { revision, from: 'local', to: 'hosted', providerId: defaultSettings.providerId,
+      keySaved: false, discardRetries: true }
+  })).rejects.toThrow('Destination changed');
+  expect(writes).toEqual([]);
+  expect(store.getRevision()).toBe(5);
+  store.dispose();
+});

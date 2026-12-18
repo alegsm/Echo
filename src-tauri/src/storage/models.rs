@@ -7,7 +7,7 @@ use crate::providers::ProviderId;
 pub const LOCAL_MODEL: &str = "parakeet-v3-q4-k-m";
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct LocalStages {
-    pub load_ms: f64,
+    pub load_ms: Option<f64>,
     pub run_ms: f64,
 }
 

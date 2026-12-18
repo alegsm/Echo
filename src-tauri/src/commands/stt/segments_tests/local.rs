@@ -173,6 +173,7 @@ impl Fixture {
         &self,
         req: &TranscribeArtifactRequest,
         result: &crate::commands::stt::TranscribeArtifactResult,
+        cold: bool,
     ) {
         let record = &result.transcript;
         assert!(result.persistence.saved && !record.text.trim().is_empty());
@@ -209,7 +210,8 @@ impl Fixture {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(count, 2);
+        assert_eq!(count, if cold { 2 } else { 1 });
+        jobs.complete_delivery("overlay", &req.intent_id).unwrap();
         assert_eq!(self.capture.snapshot().unwrap().artifact_count, 0);
     }
 }
@@ -218,6 +220,7 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         self.app.state::<CaptureDictations>().cancel_all();
         self.capture.shutdown();
+        self.models.shutdown();
     }
 }
 
@@ -229,7 +232,7 @@ read_frame() {{
     [ "$#" -eq 3 ] || exit 0
     frame_op=$2
     frame_size=$3
-    /usr/bin/head -c "$3" >/dev/null || exit 1
+    [ "$3" = 0 ] || /usr/bin/head -c "$3" >/dev/null || exit 1
 }}
 read_frame
 {}
@@ -241,9 +244,13 @@ read_frame
 }
 
 const SUCCESS: &str = r#"
-printf 'EIPC\001\000\001\200\000\000\000\000'
+printf 'EIPC\002\000\001\200\000\000\000\000'
 while read_frame; do
-    printf 'EIPC\001\000\002\200\006\000\000\000sample'
+    if [ "$frame_op" = 196610 ]; then
+        printf 'EIPC\002\000\004\200\000\000\000\000'
+        continue
+    fi
+    printf 'EIPC\002\000\002\200\006\000\000\000sample'
 done"#;
 
 #[test]
@@ -283,6 +290,15 @@ fn local_capture_recovers_only_with_original_proof_and_route() {
         assert!(recover(app, &overlay, req.clone(), "foreign", true)
             .await
             .is_err());
+        // Stop holds admission while collecting the helper. It must not consume the retry.
+        let stopping = fixture.models.engine.transition().unwrap();
+        let busy = recover(app, &overlay, req.clone(), &proof.token, false)
+            .await
+            .expect_err("retry must wait for Stop");
+        assert_eq!(busy.code, SttJobErrorCode::ArtifactBusy);
+        assert_eq!(busy.stage, SttJobStage::Local);
+        assert!(busy.retryable);
+        drop(stopping);
         app.state::<EchoStorage>()
             .save_replacement_rules(1, &serde_json::json!([]))
             .unwrap();
@@ -291,7 +307,7 @@ fn local_capture_recovers_only_with_original_proof_and_route() {
             .await
             .unwrap()
             .unwrap();
-        fixture.check(&req, &result);
+        fixture.check(&req, &result, true);
         assert!(result.transcript.text.contains("replaced"));
         assert!(fixture
             .partials
@@ -319,11 +335,11 @@ fn local_capture_recovers_only_with_original_proof_and_route() {
         // A reply followed by a corrupt RUN cannot commit partial text.
         script(
             &helper,
-            r#"printf 'EIPC\001\000\001\200\000\000\000\000'
+            r#"printf 'EIPC\002\000\001\200\000\000\000\000'
 read_frame
-printf 'EIPC\001\000\002\200\006\000\000\000sample'
+printf 'EIPC\002\000\002\200\006\000\000\000sample'
 read_frame
-printf 'EIPC\001\000\002\200\001\000\001\000'"#,
+printf 'EIPC\002\000\002\200\001\000\001\000'"#,
         );
         let req = fixture.record("mid", &samples, false).await;
         let error = execute(app, &overlay, req.clone())
@@ -355,7 +371,7 @@ printf 'EIPC\001\000\002\200\001\000\001\000'"#,
         app.state::<TranscriptionJobs>()
             .cancel_owner("overlay")
             .unwrap();
-        crate::services::local_engine::shutdown();
+        fixture.models.engine.unload(None).ok();
         assert!(execute(app, &overlay, held).await.is_err());
         assert!(recover(app, &overlay, busy, &token, false).await.is_err());
         wait_until(|| fixture.capture.snapshot().unwrap().artifact_count == 0).await;
@@ -421,19 +437,82 @@ fn installed_q4_public_capture() {
     tauri::async_runtime::block_on(async {
         let root = tempfile::tempdir().unwrap();
         let fixture = Fixture::new(root.path(), helper, Some(&model));
-        for (intent, repeats, auto) in [
-            ("short", 1, false),
-            ("long", 5, false),
-            ("automatic", 5, true),
+        let mut first = None;
+        for (intent, samples, auto) in [
+            ("short", pieces.clone(), false),
+            ("silence", vec![0.; 7 * 16000], false),
+            ("different", pieces[7 * 16000..].to_vec(), false),
+            ("long", pieces.repeat(5), false),
+            ("automatic", pieces.repeat(5), true),
         ] {
             fixture.partials.lock().unwrap().clear();
-            let req = fixture.record(intent, &pieces.repeat(repeats), auto).await;
+            if intent == "silence" {
+                // Capture rejects all-zero input before sealing. Exercise the
+                // same warm worker directly to prove silence at the RUN boundary.
+                let engine = crate::services::local_engine::Engine::start(fixture.models.reserve());
+                let audio = crate::audio::encode_wav(&samples, 16000, 1);
+                let text = engine.run(audio.into(), Arc::new(|| true)).await.unwrap();
+                assert!(text.is_empty());
+                engine.finish().await.unwrap();
+                assert!(engine.stages().load_ms.is_none());
+                assert!(fixture.partials.lock().unwrap().is_empty());
+                assert_eq!(fixture.models.engine.status().state, "idle");
+                continue;
+            }
+            let req = fixture.record(intent, &samples, auto).await;
             let result = execute(fixture.app.handle(), &owner("overlay"), req.clone())
                 .await
                 .unwrap();
-            assert_eq!(result.transcript.duration_ms >= 60000, repeats > 1);
-            assert!(!fixture.partials.lock().unwrap().is_empty());
-            fixture.check(&req, &result);
+            assert_eq!(
+                result.transcript.duration_ms >= 60000,
+                samples.len() > 60 * 16000
+            );
+            if intent == "short" {
+                first = Some(result.transcript.text.clone());
+            } else if intent == "different" {
+                assert!(first.as_ref() != Some(&result.transcript.text));
+            }
+            if intent != "different" {
+                assert!(!fixture.partials.lock().unwrap().is_empty());
+            }
+            fixture.check(&req, &result, intent == "short");
+        }
+        let dashboard =
+            tauri::WebviewWindowBuilder::new(&fixture.app, "dashboard", Default::default())
+                .build()
+                .unwrap();
+        let generation = fixture.models.engine.status().idle_generation.unwrap();
+        let start = Instant::now();
+        let status = crate::commands::local_models::stop_local_engine(dashboard, generation)
+            .await
+            .unwrap();
+        assert_eq!(status.state, "stopped");
+        assert!(status.footprint_bytes.is_none());
+        eprintln!("Q4 Stop through collection: {:?}", start.elapsed());
+
+        let supervisor = &fixture.models.engine;
+        for expiry in [true, false] {
+            let engine = crate::services::local_engine::Engine::start(fixture.models.reserve());
+            let audio = crate::audio::encode_wav(&pieces, 16000, 1);
+            assert!(!engine
+                .run(audio.into(), Arc::new(|| true))
+                .await
+                .unwrap()
+                .is_empty());
+            engine.finish().await.unwrap();
+            assert!(engine.stages().load_ms.is_some());
+            drop(engine);
+            let start = Instant::now();
+            if expiry {
+                supervisor.advance_time(Duration::from_secs(600));
+                wait_until(|| supervisor.status().state == "stopped").await;
+                eprintln!("Q4 idle expiry through collection: {:?}", start.elapsed());
+            } else {
+                supervisor.shutdown().unwrap();
+                eprintln!("Q4 shutdown through collection: {:?}", start.elapsed());
+            }
+            assert_eq!(supervisor.status().state, "stopped");
+            assert!(supervisor.status().footprint_bytes.is_none());
         }
     });
 }
@@ -591,10 +670,13 @@ fn overlapping_sources_finish_in_reverse_and_authorize_only_their_own_delivery()
         script(
             &helper,
             r#"
-printf 'EIPC\001\000\001\200\000\000\000\000'
+printf 'EIPC\002\000\001\200\000\000\000\000'
 read_frame
-[ "$frame_op" = 131073 ] && [ "$frame_size" = 32000 ] || exit 1
-printf 'EIPC\001\000\002\200\006\000\000\000sample'
+[ "$frame_op" = 131074 ] && [ "$frame_size" = 32000 ] || exit 1
+printf 'EIPC\002\000\002\200\006\000\000\000sample'
+read_frame
+[ "$frame_op" = 196610 ] || exit 1
+printf 'EIPC\002\000\004\200\000\000\000\000'
 read_frame
 exit 1"#,
         );
@@ -661,5 +743,452 @@ exit 1"#,
             assert!(claim(&proof, restore).unwrap().live());
             assert!(claim(&proof, restore).is_none());
         }
+    });
+}
+
+#[test]
+fn abandoned_recordings_reset_before_reusing_the_same_helper() {
+    use crate::services::local_engine::Engine;
+    let _exclusive = HELPER.lock().unwrap();
+    tauri::async_runtime::block_on(async {
+        let root = tempfile::tempdir().unwrap();
+        let helper = root.path().join("fixture");
+        let frames = root.path().join("frames");
+        let log = format!("echo $$ $frame_op >> '{}'", frames.display());
+        let body = SUCCESS.replace(
+            "while read_frame; do",
+            &format!("while read_frame; do\n{log}"),
+        );
+        script(&helper, &format!("{log}\n{body}"));
+        let fixture = Fixture::new(root.path(), helper, None);
+        let engine = &fixture.models.engine;
+        let first = Engine::start(fixture.models.reserve());
+        wait_until(|| engine.status().state == "running").await;
+        first.stop();
+        wait_until(|| engine.status().state != "running").await;
+        assert_eq!(engine.status().state, "idle");
+        let previous = engine.status().idle_generation.unwrap();
+
+        let second = Engine::start(fixture.models.reserve());
+        let audio = crate::audio::encode_wav(&[0.2; 320], 16000, 1);
+        second.run(audio.into(), Arc::new(|| true)).await.unwrap();
+        drop(second);
+        wait_until(|| engine.status().state != "running").await;
+        assert!(engine.status().idle_generation.unwrap() > previous);
+
+        let req = fixture.record("clean", &[0.2; 16000], false).await;
+        let result = execute(fixture.app.handle(), &owner("overlay"), req.clone())
+            .await
+            .unwrap();
+        fixture.check(&req, &result, false);
+        let frames = fs::read_to_string(frames).unwrap();
+        let pid = frames.split_whitespace().next().unwrap();
+        // OPEN, FINISH, RUN, FINISH, RUN, FINISH, all on the original PID.
+        assert_eq!(
+            frames,
+            format!("{pid} 65538\n{pid} 196610\n{pid} 131074\n{pid} 196610\n{pid} 131074\n{pid} 196610\n")
+        );
+    });
+}
+
+#[test]
+fn cancelled_run_discards_its_reply_and_reuses_the_reset_helper() {
+    use crate::services::local_engine::Engine;
+    let _exclusive = HELPER.lock().unwrap();
+    tauri::async_runtime::block_on(async {
+        let root = tempfile::tempdir().unwrap();
+        let helper = root.path().join("fixture");
+        let ready = root.path().join("running");
+        let release = root.path().join("release");
+        let opens = root.path().join("opens");
+        let body = SUCCESS.replace(
+            r"    printf 'EIPC\002\000\002\200",
+            &format!(
+                r"    if [ ! -f '{}' ]; then
+        : > '{}'
+        while [ ! -f '{}' ]; do /bin/sleep 0.01; done
+        printf 'EIPC\002\000\002\200\003\000\000\000old'
+        continue
+    fi
+    printf 'EIPC\002\000\002\200",
+                ready.display(),
+                ready.display(),
+                release.display()
+            ),
+        );
+        script(
+            &helper,
+            &format!("echo $$ >> '{}'\n{body}", opens.display()),
+        );
+        let fixture = Fixture::new(root.path(), helper, None);
+        let engine = &fixture.models.engine;
+        let attempt = Engine::start(fixture.models.reserve());
+        let client = attempt.clone();
+        let pending = tauri::async_runtime::spawn(async move {
+            let audio = crate::audio::encode_wav(&[0.2; 320], 16000, 1);
+            client.run(audio.into(), Arc::new(|| true)).await
+        });
+        wait_until(|| ready.exists()).await;
+        attempt.stop();
+        fs::write(release, []).unwrap();
+        assert_eq!(
+            pending.await.unwrap().unwrap_err().code,
+            crate::services::transcription_jobs::job_canceled().code
+        );
+        wait_until(|| engine.status().state != "running").await;
+        assert_eq!(engine.status().state, "idle");
+        let next = Engine::start(fixture.models.reserve());
+        let audio = crate::audio::encode_wav(&[0.3; 320], 16000, 1);
+        assert_eq!(
+            next.run(audio.into(), Arc::new(|| true)).await.unwrap(),
+            "sample"
+        );
+        next.finish().await.unwrap();
+        assert_eq!(fs::read_to_string(opens).unwrap().lines().count(), 1);
+    });
+}
+
+#[test]
+fn cancellation_during_blocked_open_or_run_reaps_without_model_failure() {
+    use crate::services::local_engine::Engine;
+    let _exclusive = HELPER.lock().unwrap();
+    tauri::async_runtime::block_on(async {
+        for block_run in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let helper = root.path().join("fixture");
+            let pid = root.path().join("blocked");
+            let ready = if block_run {
+                r"printf 'EIPC\002\000\001\200\000\000\000\000'
+read_frame"
+            } else {
+                ""
+            };
+            script(
+                &helper,
+                &format!("{ready}\necho $$ > '{}'\nexec /bin/sleep 30", pid.display()),
+            );
+            let fixture = Fixture::new(root.path(), helper, None);
+            let engine = &fixture.models.engine;
+            let attempt = Engine::start(fixture.models.reserve());
+            let client = attempt.clone();
+            let pending = tauri::async_runtime::spawn(async move {
+                let audio = crate::audio::encode_wav(&[0.2; 320], 16000, 1);
+                client.run(audio.into(), Arc::new(|| true)).await
+            });
+            wait_until(|| fs::read_to_string(&pid).is_ok_and(|s| !s.is_empty())).await;
+            let child = fs::read_to_string(pid).unwrap().trim().parse().unwrap();
+            attempt.stop();
+            wait_until(|| matches!(engine.status().state, "failed" | "stopped")).await;
+            assert_eq!(engine.status().state, "stopped");
+            assert_eq!(
+                pending.await.unwrap().unwrap_err().code,
+                crate::services::transcription_jobs::job_canceled().code
+            );
+            assert_eq!(
+                // SAFETY: inspect only this test's blocked helper after collection.
+                unsafe { libc::waitpid(child, std::ptr::null_mut(), libc::WNOHANG) },
+                -1
+            );
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::ECHILD)
+            );
+        }
+    });
+}
+
+#[test]
+fn abandoned_recording_rejects_a_bad_reset() {
+    use crate::services::local_engine::Engine;
+    let _exclusive = HELPER.lock().unwrap();
+    tauri::async_runtime::block_on(async {
+        let root = tempfile::tempdir().unwrap();
+        let helper = root.path().join("fixture");
+        let reset = root.path().join("reset");
+        script(
+            &helper,
+            &SUCCESS.replace(
+                r"printf 'EIPC\002\000\004\200",
+                &format!(
+                    r": > '{}'
+        printf 'EIPC\002\000\002\200",
+                    reset.display()
+                ),
+            ),
+        );
+        let fixture = Fixture::new(root.path(), helper, None);
+        let engine = &fixture.models.engine;
+        let attempt = Engine::start(fixture.models.reserve());
+        wait_until(|| engine.status().state == "running").await;
+        drop(attempt);
+        wait_until(|| engine.status().state != "running").await;
+        assert!(reset.exists());
+        assert_eq!(engine.status().state, "failed");
+    });
+}
+
+#[test]
+fn warm_recordings_share_one_open_and_keep_independent_stages() {
+    let _exclusive = HELPER.lock().unwrap();
+    tauri::async_runtime::block_on(async {
+        let root = tempfile::tempdir().unwrap();
+        let helper = root.path().join("fixture");
+        let opens = root.path().join("opens");
+        script(
+            &helper,
+            &format!("echo $$ >> '{}'\n{}", opens.display(), SUCCESS),
+        );
+        let fixture = Fixture::new(root.path(), helper, None);
+        let engine = &fixture.models.engine;
+        let dashboard =
+            tauri::WebviewWindowBuilder::new(&fixture.app, "dashboard", Default::default())
+                .build()
+                .unwrap();
+        let stop = |generation| {
+            crate::commands::local_models::stop_local_engine(dashboard.clone(), generation)
+        };
+        let mut previous = None;
+        for (index, id) in ["first", "second"].into_iter().enumerate() {
+            let req = fixture.record(id, &[0.2; 16000], false).await;
+            assert!(engine.transition().is_err());
+            let result = execute(fixture.app.handle(), &owner("overlay"), req)
+                .await
+                .unwrap();
+            let generation = engine.status().idle_generation.unwrap();
+            assert!(stop(generation).await.is_err());
+            fixture
+                .app
+                .state::<TranscriptionJobs>()
+                .complete_delivery("overlay", id)
+                .unwrap();
+            if let Some(stale) = previous {
+                assert!(stop(stale).await.is_err());
+                engine.advance_time(Duration::from_secs(2));
+                std::thread::sleep(Duration::from_millis(150));
+                assert_eq!(engine.status().idle_generation, Some(generation));
+            } else {
+                engine.advance_time(Duration::from_secs(599));
+            }
+            previous = Some(generation);
+            assert_eq!(fs::read_to_string(&opens).unwrap().lines().count(), 1);
+            let db = rusqlite::Connection::open(&fixture.db).unwrap();
+            let stages: i64 = db
+                .query_row(
+                    "SELECT count(*) FROM transcript_stages WHERE transcript_id=?1 AND ms>0",
+                    [&result.transcript.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(stages, 2 - index as i64);
+        }
+        let pid: i32 = fs::read_to_string(&opens).unwrap().trim().parse().unwrap();
+        let active = engine.admit(None).unwrap();
+        engine.advance_time(Duration::from_secs(600));
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(engine.status().idle_generation, previous);
+        drop(active);
+        wait_until(|| engine.status().state == "stopped").await;
+        assert!(engine.status().footprint_bytes.is_none());
+        assert_eq!(
+            // SAFETY: inspect only the controlled child's exit status.
+            unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) },
+            -1
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+        let req = fixture.record("after-expiry", &[0.2; 16000], false).await;
+        execute(fixture.app.handle(), &owner("overlay"), req)
+            .await
+            .unwrap();
+        fixture
+            .app
+            .state::<TranscriptionJobs>()
+            .complete_delivery("overlay", "after-expiry")
+            .unwrap();
+        let current = engine.status().idle_generation.unwrap();
+        assert_eq!(stop(current).await.unwrap().state, "stopped");
+        assert!(stop(current).await.is_err());
+        assert_eq!(fs::read_to_string(&opens).unwrap().lines().count(), 2);
+        assert!(root.path().join("models/small.gguf").exists());
+    });
+}
+
+#[test]
+fn switch_revokes_every_recovery_even_when_publication_fails() {
+    use crate::commands::storage::settings::update_settings_with;
+    let _exclusive = HELPER.lock().unwrap();
+    tauri::async_runtime::block_on(async {
+        let root = tempfile::tempdir().unwrap();
+        let helper = root.path().join("fixture");
+        script(&helper, "exit 1");
+        let fixture = Fixture::new(root.path(), helper.clone(), None);
+        let app = fixture.app.handle();
+        let dashboard =
+            tauri::WebviewWindowBuilder::new(&fixture.app, "dashboard", Default::default())
+                .build()
+                .unwrap();
+        let storage = app.state::<EchoStorage>();
+        let mut errors = vec![];
+        for id in ["one", "two"] {
+            let req = fixture.record(id, &[0.2; 16000], false).await;
+            let failure = execute(app, &owner("overlay"), req.clone())
+                .await
+                .unwrap_err();
+            let recovery = failure.recovery.unwrap();
+            assert_eq!(recovery.destination_epoch, 0);
+            errors.push((req, recovery.token));
+        }
+        script(&helper, SUCCESS);
+        let next = fixture.record("spare", &[0.2; 16000], false).await;
+        execute(app, &owner("overlay"), next).await.unwrap();
+        app.state::<TranscriptionJobs>()
+            .complete_delivery("overlay", "spare")
+            .unwrap();
+        let generation = fixture.models.engine.status().idle_generation.unwrap();
+        crate::commands::local_models::stop_local_engine(dashboard.clone(), generation)
+            .await
+            .unwrap();
+        assert_eq!(fixture.capture.snapshot().unwrap().artifact_count, 2);
+        fixture.select(TranscriptionSource::Local);
+        let saved = storage.read_settings().unwrap();
+        let revision = saved.revision;
+        let change = |consent| {
+            update_settings_with(
+                revision,
+                SettingsPatch {
+                    transcription_source: Some(TranscriptionSource::Hosted),
+                    ..Default::default()
+                },
+                consent,
+                dashboard.clone(),
+                || true,
+                |_, _| Err("publish_failed".into()),
+            )
+        };
+        let consent = |revision, key, discard| {
+            Some(serde_json::from_value(serde_json::json!({
+            "revision":revision,"from":"local","to":"hosted","providerId":saved.settings.provider_id,
+            "keySaved":key,"discardRetries":discard
+        })).unwrap())
+        };
+        for invalid in [
+            None,
+            consent(revision - 1, false, true),
+            consent(revision, true, true),
+            consent(revision, false, false),
+        ] {
+            assert!(change(invalid).await.is_err());
+            assert_eq!(storage.read_settings().unwrap(), saved);
+            assert_eq!(fixture.capture.snapshot().unwrap().artifact_count, 2);
+        }
+        let engine = &fixture.models.engine;
+        let held = engine.admit(Some(0)).unwrap();
+        assert_eq!(
+            change(consent(revision, false, true)).await.unwrap_err(),
+            "dictation_busy"
+        );
+        drop(held);
+        assert_eq!(
+            change(consent(revision, false, true)).await.unwrap_err(),
+            "publish_failed"
+        );
+        assert_eq!(
+            storage
+                .read_settings()
+                .unwrap()
+                .settings
+                .transcription_source,
+            TranscriptionSource::Hosted
+        );
+        assert_eq!(engine.epoch(), 1);
+        assert_eq!(fixture.capture.snapshot().unwrap().artifact_count, 0);
+        update_settings_with(
+            revision + 1,
+            SettingsPatch {
+                transcription_source: Some(TranscriptionSource::Local),
+                ..Default::default()
+            },
+            None,
+            dashboard,
+            || true,
+            |_, _| Ok(()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(engine.epoch(), 2);
+        for (request, token) in errors {
+            assert!(recover(app, &owner("overlay"), request, &token, false)
+                .await
+                .is_err());
+        }
+        assert_eq!(fixture.capture.snapshot().unwrap().artifact_count, 0);
+    });
+}
+
+#[test]
+fn failed_reset_and_stalled_close_never_authorize_stale_results() {
+    let _exclusive = HELPER.lock().unwrap();
+    tauri::async_runtime::block_on(async {
+        let root = tempfile::tempdir().unwrap();
+        let helper = root.path().join("fixture");
+        let fixture = Fixture::new(root.path(), helper.clone(), None);
+        let app = fixture.app.handle();
+        let engine = &fixture.models.engine;
+        script(&helper, &SUCCESS.replace(r"\004\200", r"\002\200"));
+        let req = fixture.record("reset", &[0.2; 16000], false).await;
+        let error = execute(app, &owner("overlay"), req.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, SttJobErrorCode::LocalFailed);
+        assert_eq!(
+            app.state::<EchoStorage>()
+                .list_history(10, None)
+                .unwrap()
+                .total_count,
+            0
+        );
+        let token = error.recovery.unwrap().token;
+        let pid = root.path().join("pid");
+        let barrier = root.path().join("ready");
+        let release = root.path().join("release");
+        script(&helper, &format!("echo $$ > '{}'\n{}",pid.display(),SUCCESS.replace(
+            "while read_frame; do",
+            &format!("while read_frame; do\n: > '{}'\nwhile [ ! -f '{}' ]; do /bin/sleep 0.02; done",barrier.display(), release.display())
+        )).replace("continue", "exec /bin/sleep 10"));
+        let handle = app.clone();
+        let retry = tauri::async_runtime::spawn(async move {
+            recover(&handle, &owner("overlay"), req, &token, false).await
+        });
+        wait_until(|| barrier.exists()).await;
+        assert!(engine.transition().is_err());
+        fs::write(release, b"").unwrap();
+        let result = retry.await.unwrap().unwrap().unwrap();
+        assert!(result.transcript.text.contains("replaced"));
+        let jobs = app.state::<TranscriptionJobs>();
+        assert!(engine.transition().is_err());
+        jobs.complete_delivery("overlay", "reset").unwrap();
+        let generation = engine.status().idle_generation.unwrap();
+        let transition = engine.transition().unwrap();
+        assert!(engine.unload(Some(generation)).is_err());
+        assert_eq!(engine.status().state, "failed");
+        let child: i32 = fs::read_to_string(pid).unwrap().trim().parse().unwrap();
+        assert_eq!(
+            // SAFETY: the test observes only its controlled helper.
+            unsafe { libc::waitpid(child, std::ptr::null_mut(), libc::WNOHANG) },
+            -1
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+        drop(transition);
+        script(&helper, SUCCESS);
+        let next = fixture.record("clean", &[0.2; 16000], false).await;
+        execute(app, &owner("overlay"), next).await.unwrap();
+        crate::app_setup::shutdown_application(app);
+        assert_eq!(engine.status().state, "stopped");
+        assert!(engine.admit(None).is_err());
     });
 }

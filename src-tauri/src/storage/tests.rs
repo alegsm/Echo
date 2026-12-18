@@ -1416,7 +1416,7 @@ fn local_stages_commit_and_expire_with_only_their_transcript() {
     row.provider_id = "local".into();
     row.provider_model = Some(LOCAL_MODEL.into());
     let stages = Some(LocalStages {
-        load_ms: 14.,
+        load_ms: Some(14.),
         run_ms: 28.,
     });
     assert!(storage.append_with_stages(row.clone(), stages).is_err());
@@ -1426,7 +1426,7 @@ fn local_stages_commit_and_expire_with_only_their_transcript() {
         .append_with_stages(
             row.clone(),
             Some(LocalStages {
-                load_ms: 2.,
+                load_ms: Some(2.),
                 run_ms: -1.
             })
         )

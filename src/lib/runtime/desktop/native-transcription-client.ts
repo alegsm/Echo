@@ -19,7 +19,7 @@ type SttJobError = {
   code: SttJobErrorCode;
   message: string;
   retryable: boolean;
-  recovery?: { token: string; expiresInMs: number };
+  recovery?: { token: string; expiresInMs: number; destinationEpoch: number };
   stage: 'local' | 'settings' | 'credential' | 'artifact' | 'provider' | 'history';
 };
 

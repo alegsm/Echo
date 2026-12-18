@@ -6,6 +6,8 @@
 #include <io.h>
 #else
 #include <csignal>
+#include <chrono>
+#include <thread>
 #include <unistd.h>
 #endif
 
@@ -40,6 +42,18 @@ std::FILE* reserve_output() {
 } // namespace
 
 int main() {
+#ifndef _WIN32
+    // EOF can be a normal half-close while a reply is still pending. Watch
+    // the parent independently, even while the backend blocks in OPEN/RUN.
+    const auto parent = getppid();
+    if (parent <= 1) return 1;
+    std::thread([parent] {
+        for (;;) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            if (getppid() != parent) _exit(1);
+        }
+    }).detach();
+#endif
     auto* output = reserve_output();
     if (!output) {
         return 1;

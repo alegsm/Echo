@@ -46,6 +46,7 @@ function summarize(db: Database): string[] {
       `SELECT t.provider_id AS provider, date(t.created_at) AS day, s.name, s.ms
        FROM transcript_stages s JOIN transcripts t ON t.id = s.transcript_id`
     );
+    // A warm recording contributes a RUN sample without a corresponding load.
     for (const row of rows.iterate()) {
       if (stages.has(row.name)) add(row, row.name, row.ms);
     }

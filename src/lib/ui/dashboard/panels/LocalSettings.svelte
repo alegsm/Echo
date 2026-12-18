@@ -12,7 +12,11 @@
   } = $props();
   const ctx = getDashboardContext();
   const local = $derived(ctx.settings().transcriptionSource === 'local');
-  const offerHosted = $derived(!setup && local && noHostedKeys);
+  const offerHosted = $derived(!setup && local);
+  const engine = $derived(view.engine);
+  const engineLabels = { stopped: 'Stopped', loading: 'Loading', running: 'Running', idle: 'Idle', stopping: 'Stopping', failed: 'Failed' };
+  const memory = $derived(engine?.footprintBytes == null ? 'Memory unavailable'
+    : Math.round(engine.footprintBytes / (1024 * 1024)) + ' MiB');
   const provider = $derived(providerOptions.find(({ id }) => id === ctx.settings().providerId)?.label);
   const locked = $derived(controller.locked());
   const catalog = $derived(view.catalog);
@@ -45,9 +49,16 @@
     <div class="actions" {@attach controller.attachActions} tabindex="-1" role="group" aria-label="Model controls">
       {#if !setup && local}<span class="active-tag"><span aria-hidden="true">✓</span> Active</span>{/if}
       {#each choices as [action, label] (action)}
-        <button type="button" data-action={action} aria-disabled={view.pending || (action === 'remove' && !controller.canRemove())}
+        <button type="button" data-action={action} aria-disabled={view.pending || locked || (action === 'remove' && !controller.canRemove())}
           class:use-model={action === 'download' || action === 'verify'} onclick={() => controller.choose(action)}>{label}</button>
       {/each}
+      {#if engine?.state === 'idle' && engine.idleGeneration != null}
+        {#key engine.idleGeneration}
+          {@const generation = engine.idleGeneration}
+          <button type="button" data-action="stop" aria-disabled={locked || view.pending} aria-describedby="engine-help"
+            onclick={() => controller.stopEngine(generation)}>Stop engine</button>
+        {/key}
+      {/if}
       {#if offerHosted}
         <button type="button" data-action="hosted" aria-disabled={locked || view.savingSource} aria-describedby="hosted-help"
           onclick={() => controller.select('hosted')}>Switch to Hosted</button>
@@ -58,7 +69,7 @@
     </div>
   </div>
   {#if offerHosted}
-    <p id="hosted-help">Hosted sends recordings to {provider} and needs an API key to transcribe.</p>
+    <p id="hosted-help">Hosted sends recordings to {provider}{noHostedKeys ? ' and needs an API key to transcribe' : ''}.</p>
   {/if}
   <div class="facts">
     {#if catalog}
@@ -66,6 +77,16 @@
     {/if}
     <span class="phase" role="status" aria-atomic="true">{view.savingSource ? 'Saving source…' : status ? phaseLabels[status.state] : view.pending ? 'Checking model…' : 'Status unavailable'}</span>
   </div>
+  <div class="facts engine">
+    <span role="status">Engine · {engine ? engineLabels[engine.state] : 'Unavailable'}</span>
+    <span>{memory}</span>
+  </div>
+  {#if engine?.state === 'idle'}
+    <p id="engine-help">Stops after 10 idle minutes. Stopping frees memory and keeps the model, selection and pending retries.</p>
+  {:else if engine?.state === 'failed'}
+    <p class="error" role="alert">Parakeet stopped after an error. Check the model file before retrying.</p>
+  {/if}
+  {#if view.engineError}<p class="error" role="alert">{view.engineError}</p>{/if}
   {#if view.sourceError}<p class="error" role="alert">{view.sourceError}</p>{/if}
   <p id="local-help">Local needs no key. Parakeet detects the language, ignores prompt hints and Phrasebook Terms, and supports Replacements.</p>
   {#if view.engineAvailable === false}
@@ -145,6 +166,7 @@
   .facts { display: flex; gap: 6px 14px; flex-wrap: wrap; margin-bottom: 12px; font: var(--t-meta); color: var(--echo-fg-2); }
   #hosted-help { color: var(--tone-handsfree); margin-bottom: 10px; }
   .phase { margin-left: auto; }
+  .engine { justify-content: space-between; margin-bottom: 4px; font-variant-numeric: tabular-nums; }
   .local-model:not(.in-setup) .model-row { margin-top: 0; }
   details details { padding-left: 12px; }
   .actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }

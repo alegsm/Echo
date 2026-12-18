@@ -285,6 +285,12 @@
           "markdownDescription": "Enables the get_launch_at_login_status command without any pre-configured scope."
         },
         {
+          "description": "Enables the get_local_engine_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-get-local-engine-status",
+          "markdownDescription": "Enables the get_local_engine_status command without any pre-configured scope."
+        },
+        {
           "description": "Enables the get_local_model_status command without any pre-configured scope.",
           "type": "string",
           "const": "allow-get-local-model-status",
@@ -423,6 +429,12 @@
           "markdownDescription": "Enables the stop_audio_capture command without any pre-configured scope."
         },
         {
+          "description": "Enables the stop_local_engine command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-stop-local-engine",
+          "markdownDescription": "Enables the stop_local_engine command without any pre-configured scope."
+        },
+        {
           "description": "Enables the transcribe_audio_artifact command without any pre-configured scope.",
           "type": "string",
           "const": "allow-transcribe-audio-artifact",
@@ -547,6 +559,12 @@
           "type": "string",
           "const": "deny-get-launch-at-login-status",
           "markdownDescription": "Denies the get_launch_at_login_status command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the get_local_engine_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-get-local-engine-status",
+          "markdownDescription": "Denies the get_local_engine_status command without any pre-configured scope."
         },
         {
           "description": "Denies the get_local_model_status command without any pre-configured scope.",
@@ -685,6 +703,12 @@
           "type": "string",
           "const": "deny-stop-audio-capture",
           "markdownDescription": "Denies the stop_audio_capture command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the stop_local_engine command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-stop-local-engine",
+          "markdownDescription": "Denies the stop_local_engine command without any pre-configured scope."
         },
         {
           "description": "Denies the transcribe_audio_artifact command without any pre-configured scope.",

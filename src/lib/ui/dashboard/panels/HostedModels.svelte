@@ -6,16 +6,7 @@
   import ModelHeading from './ModelHeading.svelte';
   import ProviderPanel from './ProviderPanel.svelte';
   import { keySaved } from './provider-controller';
-  import { operationFor, recording, saveDestination, type ProviderOperation } from './provider-selection';
-
-  const names = {
-    'whisper-large-v3-turbo': 'Whisper Large v3 Turbo',
-    'gpt-transcribe': 'GPT Transcribe',
-    'grok-voice-transcribe-2.0': 'Grok Voice 2.0',
-    'scribe_v2': 'Scribe v2',
-    'nova-3': 'Nova 3',
-    'voxtral-mini-transcribe-3-0': 'Voxtral Mini 3'
-  } satisfies Record<typeof providerOptions[number]['model'], string>;
+  import { names, operationFor, recording, saveDestination, type ProviderOperation } from './provider-selection';
 
   const ctx = getDashboardContext();
   const initial = $state<ProviderOperation>({ busy: false, checking: null });
@@ -68,7 +59,8 @@
             </svg>{action}
           </button>
           {#if saved && !active}
-            <button type="button" class="use-model" aria-label="Use model {names[option.model]}" disabled={locked}
+            <!-- Keep the trigger focusable when the dialog closes. activate guards the lock. -->
+            <button type="button" class="use-model" aria-label="Use model {names[option.model]}" aria-disabled={locked}
               onclick={(event) => activate(id, event.currentTarget)}>Use model</button>
           {/if}
         </div>
@@ -87,8 +79,8 @@
 <style>
   .actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
   button { display: inline-flex; gap: 6px; align-items: center; border: 0; border-radius: var(--r-bar); background: var(--echo-fill-1); box-shadow: inset 0 0 0 1px var(--echo-fill-3); padding: 7px 13px; min-height: 34px; color: var(--echo-fg); font: 500 13px/1.3 var(--font); cursor: pointer; }
-  button:hover, button[aria-expanded=true] { background: var(--echo-fill-3); }
-  button:disabled { opacity: .55; cursor: default; }
+  .manage:enabled:hover, button[aria-expanded=true] { background: var(--echo-fill-3); }
+  button:disabled, button[aria-disabled=true] { opacity: .55; cursor: default; }
   .warning, [role=alert] { font: var(--t-meta); color: var(--tone-handsfree); margin: 0; }
   [role=alert] { color: var(--tone-error-text); }
 </style>

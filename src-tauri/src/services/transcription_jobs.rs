@@ -213,14 +213,25 @@ impl TranscriptionJobs {
         let mut registry = self.lock()?;
         let key = JobKey::from_request(&job.request);
         let entry = registry
+            .active
+            .get(&key)
+            .filter(|e| e.active.job_sequence == job.job_sequence)
+            .ok_or_else(job_canceled)?;
+        if entry.canceled {
+            registry.active.remove(&key);
+            registry.add_tombstone(key);
+            return Err(job_canceled());
+        }
+        // Storage has already been acquired. The write is now committed to
+        // run, but cancellation during I/O can still prevent delivery.
+        drop(registry);
+        let result = write();
+        let mut registry = self.lock()?;
+        let entry = registry
             .remove_matching(&key, job)
             .ok_or_else(job_canceled)?;
         registry.add_tombstone(key);
-        if entry.canceled {
-            return Err(job_canceled());
-        }
-        let result = write();
-        if has_speech {
+        if has_speech && !entry.canceled {
             let revision = result
                 .as_ref()
                 .ok()

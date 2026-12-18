@@ -43,6 +43,8 @@ impl Default for CaptureDictations {
 }
 
 struct Recovery {
+    epoch: u64,
+    claim: OnceLock<crate::services::local_engine::Activity>,
     token: String,
     expires: Instant,
     original: Weak<FrozenJobSettings>,
@@ -322,7 +324,15 @@ impl CaptureDictations {
         if entries.len() >= MAX_ACTIVE_JOBS {
             return Err(too_many_jobs());
         }
+        drop(entries);
         let entry = create(request);
+        let mut entries = self.entries.lock().map_err(|_| SttJobError::invalid())?;
+        if entries.contains_key(&entry.request.intent_id) {
+            return Err(SttJobError::invalid());
+        }
+        if entries.len() >= MAX_ACTIVE_JOBS {
+            return Err(too_many_jobs());
+        }
         entries.insert(entry.request.intent_id.clone(), entry.clone());
         Ok(entry)
     }
@@ -521,9 +531,30 @@ impl CaptureDictations {
     }
 
     pub(crate) fn cancel_all(&self) {
-        if let Ok(mut entries) = self.entries.lock() {
-            for (_, entry) in entries.drain() {
-                entry.cancel();
+        let removed = self
+            .entries
+            .lock()
+            .map(|mut entries| std::mem::take(&mut *entries))
+            .unwrap_or_default();
+        for entry in removed.into_values() {
+            entry.cancel();
+        }
+    }
+
+    // Called by the blocking settings worker while new claims are excluded.
+    pub(crate) fn revoke_recoveries(&self) {
+        let removed: Vec<_> = self
+            .entries
+            .lock()
+            .unwrap()
+            .extract_if(|_, entry| {
+                entry.recovery.is_some() && !entry.released.load(Ordering::Acquire)
+            })
+            .map(|(_, entry)| entry)
+            .collect();
+        for entry in removed {
+            if !entry.release() {
+                entry.discard_now();
             }
         }
     }
@@ -601,26 +632,29 @@ impl Recovery {
     }
 }
 impl CaptureDictation {
-    fn discard(&self) {
+    fn discard(self: &Arc<Self>) {
+        let entry = self.clone();
+        tauri::async_runtime::spawn_blocking(move || entry.discard_now());
+    }
+
+    fn discard_now(&self) {
         let Some(capture) = self.capture.clone() else {
             return;
         };
         let request = &self.request;
         let id = request.artifact_id.clone();
         let owner = TrustedCaptureOwner::from_window_label(&request.owner);
-        tauri::async_runtime::spawn_blocking(move || {
-            if let Ok(lease) = capture.lease_artifact(owner.clone(), id.clone()) {
-                let _ = capture.release_artifact(ArtifactReleaseRequest {
-                    owner,
-                    artifact_id: id,
-                    lease_id: lease.lease_id,
-                    disposition: ArtifactReleaseDisposition::Discard,
-                });
-            }
-        });
+        if let Ok(lease) = capture.lease_artifact(owner.clone(), id.clone()) {
+            let _ = capture.release_artifact(ArtifactReleaseRequest {
+                owner,
+                artifact_id: id,
+                lease_id: lease.lease_id,
+                disposition: ArtifactReleaseDisposition::Discard,
+            });
+        }
     }
 
-    fn cancel(&self) {
+    fn cancel(self: &Arc<Self>) {
         if !self.release() && self.sealed.load(Ordering::Acquire) {
             self.discard();
         }
@@ -634,7 +668,8 @@ impl CaptureDictation {
         if let Some(original) = &bundle.route {
             self.route.get_or_init(|| {
                 let mut route = (**original).clone();
-                if self.recovery.is_some() {
+                if let Some(recovery) = &self.recovery {
+                    route.activity = recovery.claim.get().expect("claimed recovery").clone();
                     route.local = route.local.map(|engine| engine.restart());
                 }
                 route
@@ -739,14 +774,21 @@ pub(super) async fn recover(
 ) -> Result<Option<TranscribeArtifactResult>, SttJobError> {
     let dictations = app.state::<CaptureDictations>();
     let entry = dictations.lookup(owner, &request, Some(token))?;
+    let recovery = entry.recovery.as_ref().ok_or_else(SttJobError::invalid)?;
     if dismiss {
-        if entry.release() {
+        if !recovery.live() || entry.release() {
             return Err(SttJobError::invalid());
         }
         dictations.retire(&entry);
         entry.discard();
         Ok(None)
     } else {
+        let models = app.state::<Arc<crate::services::local_models::LocalModels>>();
+        let claim = models.engine.admit(Some(recovery.epoch))?;
+        recovery
+            .claim
+            .set(claim)
+            .map_err(|_| SttJobError::invalid())?;
         execute_entry(app, owner, entry).await.map(Some)
     }
 }
@@ -786,6 +828,7 @@ async fn execute_entry(
         .get(&entry.request.intent_id)
         .is_some_and(|e| Arc::ptr_eq(e, &entry))
     {
+        drop(entries);
         if pending.is_some() {
             entry.discard();
         }
@@ -796,6 +839,7 @@ async fn execute_entry(
         if let Some(recovery) = pending {
             if error.code == SttJobErrorCode::LocalFailed && recovery.live() {
                 error.recovery = Some(LocalRecovery {
+                    destination_epoch: recovery.epoch,
                     token: recovery.token.clone(),
                     expires_in_ms: recovery
                         .expires
@@ -810,7 +854,11 @@ async fn execute_entry(
                     Duration::from_secs(60),
                     Arc::new(|_| {}),
                 );
+                if let Some(route) = entry.route.get() {
+                    route.activity.retire();
+                }
             } else {
+                drop(entries);
                 entry.discard();
             }
         }
@@ -886,6 +934,8 @@ async fn execute_released(
             .is_ok()
             {
                 *pending = Some(Recovery {
+                    epoch: job.settings.activity.epoch,
+                    claim: OnceLock::new(),
                     original,
                     token: uuid::Uuid::new_v4().to_string(),
                     expires: Instant::now() + Duration::from_secs(60),

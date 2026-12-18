@@ -11,8 +11,8 @@ async fn request<R: Runtime>(window: WebviewWindow<R>, action: Action) -> Result
     tauri::async_runtime::spawn_blocking(move || {
         let _selection = if matches!(action, Action::Remove(_)) {
             let guard = models
-                .selection
-                .lock()
+                .engine
+                .transition()
                 .map_err(|_| "model_request_refused")?;
             let current = app
                 .try_state::<crate::storage::EchoStorage>()
@@ -37,6 +37,30 @@ async fn request<R: Runtime>(window: WebviewWindow<R>, action: Action) -> Result
     })
     .await
     .map_err(|_| "model_worker_failed".to_string())?
+}
+
+#[tauri::command]
+pub fn get_local_engine_status<R: Runtime>(
+    window: WebviewWindow<R>,
+) -> Result<crate::services::local_engine::Status, String> {
+    require_dashboard(&window)?;
+    Ok(window.state::<Arc<LocalModels>>().engine.status())
+}
+
+#[tauri::command]
+pub async fn stop_local_engine<R: Runtime>(
+    window: WebviewWindow<R>,
+    idle_generation: u64,
+) -> Result<crate::services::local_engine::Status, String> {
+    require_dashboard(&window)?;
+    let models = window.state::<Arc<LocalModels>>().inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = models.engine.transition()?;
+        models.engine.unload(Some(idle_generation))?;
+        Ok(models.engine.status())
+    })
+    .await
+    .map_err(|_| "engine_worker_failed")?
 }
 
 #[tauri::command]
@@ -115,7 +139,7 @@ mod tests {
                 .parse()
                 .unwrap(),
                 body: InvokeBody::Json(
-                    serde_json::json!({"operationId":"stale","generation":"stale"}),
+                    serde_json::json!({"operationId":"stale","generation":"stale","idleGeneration":1}),
                 ),
                 headers: Default::default(),
                 invoke_key: INVOKE_KEY.to_string(),
@@ -158,7 +182,7 @@ mod tests {
             .as_str()
             .unwrap()
             .to_owned();
-        let guard = models.selection.lock().unwrap();
+        let guard = models.engine.transition().unwrap();
         let removal =
             tauri::async_runtime::spawn(remove_local_model(window.clone(), generation.clone()));
         select(0, TranscriptionSource::Local);
@@ -188,6 +212,8 @@ mod tests {
         let app = mock_builder()
             .manage(Arc::new(LocalModels::new(root.path().into())))
             .invoke_handler(tauri::generate_handler![
+                get_local_engine_status,
+                stop_local_engine,
                 get_local_model_status,
                 download_local_model,
                 verify_local_model,
@@ -198,6 +224,8 @@ mod tests {
             .build(tauri::generate_context!(test = true))
             .unwrap();
         for command in [
+            "get_local_engine_status",
+            "stop_local_engine",
             "get_local_model_status",
             "download_local_model",
             "verify_local_model",
@@ -208,7 +236,11 @@ mod tests {
             let denied = invoke(&app, "overlay", command).unwrap_err();
             assert!(denied.contains("not allowed"), "{command}: {denied}");
             let reply = invoke(&app, "dashboard", command);
-            if command == "get_local_model_status" {
+            if command == "get_local_engine_status" {
+                assert_eq!(reply.unwrap()["state"], "stopped");
+            } else if command == "stop_local_engine" {
+                assert!(reply.is_err());
+            } else if command == "get_local_model_status" {
                 let value = reply.unwrap();
                 assert_eq!(value["status"]["state"], "unavailable");
                 assert_eq!(value["catalog"]["languages"].as_array().unwrap().len(), 25);
@@ -236,6 +268,14 @@ mod tests {
             .build()
             .unwrap();
         tauri::async_runtime::block_on(async {
+            assert_eq!(
+                get_local_engine_status(window.clone()).unwrap_err(),
+                "window_not_authorized"
+            );
+            assert_eq!(
+                stop_local_engine(window.clone(), 1).await.unwrap_err(),
+                "window_not_authorized"
+            );
             assert_eq!(
                 get_local_model_status(window.clone()).await.unwrap_err(),
                 "window_not_authorized"

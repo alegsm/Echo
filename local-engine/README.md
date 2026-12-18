@@ -1,6 +1,6 @@
 # Echo local engine
 
-This C++17 helper serves one Parakeet session over [EIPC v1](IPC.md).
+This C++17 helper loads one Parakeet model and creates a fresh session per recording over [EIPC v2](IPC.md).
 The [Mac build](../docs/development.md#optional-local-engine-test-bundle)
 packages the production executable with the [transcribe.cpp license](LICENSE.transcribe-cpp)
 and [third-party notices](THIRD-PARTY-LICENSES.md). It includes no weights.
@@ -19,7 +19,7 @@ ctest --test-dir src-tauri/target/local-engine/fake -C Release --output-on-failu
 
 [smoke.py](tests/smoke.py) drives [the fake](tests/fake.cpp) over binary
 pipes. It checks framing, sample conversion, text and silence replies,
-size limits, terminal errors and pipe closure. It prints counts only.
+size limits, recording reset, terminal errors, pipe closure and POSIX parent death during OPEN, RUN and idle. It prints counts only.
 
 ## Production on Apple silicon
 
@@ -44,7 +44,7 @@ streams, trailing bytes and size mismatches. [CTest](tests/metal_sources.m)
 compares all 37 linked kernels with their original bytes and tests corrupt inputs.
 
 Darwin shares the file offset across duplicates of the inherited descriptor.
-The helper checks and rewinds it before the initial format probe.
+The helper checks and rewinds it before calling `transcribe_model_load_file`.
 [CMake](CMakeLists.txt) routes the two GGUF metadata reads through
 [gguf_darwin.cpp](src/gguf_darwin.cpp) to rewind again before reading
 the architecture and the tensor catalog. The host must leave the offset
@@ -54,5 +54,5 @@ The Mac build also runs [the offset regression](tests/gguf_offset.cpp) with
 a synthetic GGUF and [production OPEN tests](tests/production_open.py)
 with invalid descriptors and corrupt data. For real acceptance, send the
 bundled helper a verified Q4_K_M descriptor, repeated public speech samples
-and silence. Require READY, nonempty TEXT for speech, SILENCE and clean
+and silence. Require READY, nonempty TEXT for speech, SILENCE, RESET after each FINISH and clean
 exit on EOF. Keep audio, paths and transcript text out of logs.

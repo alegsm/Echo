@@ -29,6 +29,8 @@ async function mount(initial = snapshot(1, 'missing'), transcriptionSource: 'hos
   const calls: [string, unknown][] = [];
   const patches: unknown[] = [];
   let current = initial;
+  let engineListener = 0;
+  const stops: unknown[] = [];
   let handle: (command: string) => Promise<ModelEnvelope> = async () => current;
   const credentials: string[] = [];
   let rejectChange = false;
@@ -46,6 +48,7 @@ async function mount(initial = snapshot(1, 'missing'), transcriptionSource: 'hos
     unregisterCallback(id: number) { callbacks.delete(id); },
     async invoke(command: string, args: any) {
       if (command.startsWith('plugin:event|')) {
+        if (args.event === 'echo-local-engine-status') engineListener = args.handler;
         if (args.event === 'echo-settings-committed') settingsListener = args.handler;
         if (args.event === 'echo-desktop-state') stateListener = args.handler;
         if (args.event === event) {
@@ -66,6 +69,10 @@ async function mount(initial = snapshot(1, 'missing'), transcriptionSource: 'hos
       switch (command) {
         case 'plugin:window|is_maximized': return false;
         case 'get_desktop_runtime_snapshot': return { sequence: 1, snapshot: desktop };
+        case 'get_local_engine_status': return { sequence: 1, state: 'stopped', idleGeneration: null, footprintBytes: null };
+        case 'stop_local_engine':
+          stops.push(args);
+          return { sequence: 4, state: 'stopped', idleGeneration: null, footprintBytes: null };
         case 'get_persisted_settings': return { revision, settings };
         case 'get_desktop_permissions': return undefined;
         case 'get_launch_at_login_status': return { registered: false };
@@ -83,6 +90,11 @@ async function mount(initial = snapshot(1, 'missing'), transcriptionSource: 'hos
         case 'list_persisted_history': return { records: [], totalCount: 0, revision: 1, cleanupStatus: 'complete' };
         case 'update_persisted_settings':
           expect(args.expectedRevision).toBe(revision);
+          if (settings.transcriptionSource === 'local' && args.patch.transcriptionSource === 'hosted') {
+            const providerId: typeof settings.providerId = args.patch.providerId ?? settings.providerId;
+            expect(args.consent).toEqual({ revision, from: 'local', to: 'hosted', providerId,
+              keySaved: !!settings.providerKeySaved?.[providerId], discardRetries: true });
+          }
           await barrier;
           if (rejectChange) throw new Error('private native detail');
           const previous = { revision, settings };
@@ -108,7 +120,8 @@ async function mount(initial = snapshot(1, 'missing'), transcriptionSource: 'hos
     await settle();
   }
   return { h, calls, patches, credentials, reject: (reject: boolean) => { rejectChange = reject; }, button, click, settle,
-    keyTargets, read: () => settings,
+    keyTargets, read: () => settings, stops,
+    engine: async (payload: unknown) => { callbacks.get(engineListener)!({ payload }); await settle(); },
     hold() { let release!: () => void; barrier = new Promise<void>((resolve) => { release = resolve; }); return release; },
     state: async (state: string) => { callbacks.get(stateListener)!({ payload: { sequence: ++stateSequence, snapshot: { ...desktop, state } } }); await settle(); },
     holdRegistration() {
@@ -364,6 +377,7 @@ test('Setup only commits verified Local by explicit choice, preserving Hosted se
     await m.click('.setup-entry');
     await m.click('.first-launch .primary');
     await m.choose('hosted');
+    await m.click('dialog[open] button:last-child');
     expect(m.h.target.querySelector('#provider-groq-whisper-turbo')?.getAttribute('aria-pressed')).toBe('true');
     await m.settings();
     expect(m.h.target.querySelector('textarea')?.value).toBe('Preserve');
@@ -387,6 +401,7 @@ test('Local restart stays keyless with missing files or helper until the user sw
     await m.click('.setup-entry');
     await m.click('.first-launch .primary');
     await m.choose('hosted');
+    await m.click('dialog[open] button:last-child');
     expect(m.patches).toEqual([{ transcriptionSource: 'hosted' }]);
   } finally { await m.h.cleanup(); }
 });
@@ -404,6 +419,7 @@ test('keyless Local can switch to Hosted before separately confirming removal of
     await m.state('idle');
     m.reject(true);
     await m.choose('hosted');
+    await m.click('dialog[open] button:last-child');
     expect(m.read().transcriptionSource).toBe('local');
     expect(m.button('remove')).toBeNull();
     expect(m.text()).toContain('couldn’t');
@@ -412,6 +428,7 @@ test('keyless Local can switch to Hosted before separately confirming removal of
     m.reject(false);
     const release = m.hold();
     await m.choose('hosted');
+    await m.click('dialog[open] button:last-child');
     await m.choose('hosted');
     expect(m.button('remove')).toBeNull();
     expect(m.credentials).toEqual([]);
@@ -470,8 +487,8 @@ test('Providers browsing is passive and selection commits only a verified, suppo
     expect(m.patches).toEqual([{ transcriptionSource: 'local' }]);
     expect(m.read()).toMatchObject({ language: 'pt-BR', customPrompt: 'Preserve', providerId: defaultSettings.providerId });
     expect(m.button('remove')).toBeNull();
-    expect(m.button('hosted')).toBeNull();
-    expect(m.focus()).toBe('Model details');
+    expect(m.button('hosted')?.textContent).toBe('Switch to Hosted');
+    expect(m.focus()).toBe('Switch to Hosted');
   } finally { await m.h.cleanup(); }
 });
 
@@ -514,13 +531,19 @@ test('Local can adopt, check, replace and remove another model’s key before ex
     await m.click(use);
     expect(m.read().transcriptionSource).toBe('local');
     await m.state('idle');
+    await m.click(use);
+    await m.click('dialog[open] button:first-child');
+    expect(m.h.window.document.activeElement?.matches(use)).toBeTrue();
+    expect(m.read().transcriptionSource).toBe('local');
     m.reject(true);
     await m.click(use);
+    await m.click('dialog[open] button:last-child');
     expect(m.h.target.textContent).not.toContain('private native detail');
     expect(m.h.target.querySelector('.provider-label')?.textContent).toBe('Local');
     m.reject(false);
     const release = m.hold();
     await m.click(use);
+    await m.click('dialog[open] button:last-child');
     await m.click('nav [aria-label="History"]');
     await m.providers();
     await m.click('[data-section="hosted"]');
@@ -553,6 +576,7 @@ test('a later committed destination wins over a rejected activation without stal
     const release = m.hold();
     m.reject(true);
     await m.click('.use-model');
+    await m.click('dialog[open] button:last-child');
     await m.externalSelection();
     release();
     await m.settle();
@@ -561,5 +585,49 @@ test('a later committed destination wins over a rejected activation without stal
     expect(m.h.target.querySelector('.model-card.active')?.textContent).toContain('A key is required');
     expect(m.h.target.querySelector('[role="alert"]')).toBeNull();
     expect(m.patches).toEqual([]);
+  } finally { await m.h.cleanup(); }
+});
+
+test('leaving Local requires consent tied to the observed target and revision', async () => {
+  const m = await mount(snapshot(1, 'installed'), 'local');
+  try {
+    await m.local();
+    await m.choose('hosted');
+    expect(m.patches).toEqual([]);
+    const dialog = m.h.target.querySelector('dialog[open]')!;
+    expect(m.focus()).toBe('Cancel');
+    for (const term of ['Groq', 'Whisper', 'API key', 'charge', 'retry', 'upload']) expect(dialog.textContent).toContain(term);
+    dialog.dispatchEvent(new m.h.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    await m.settle();
+    expect(m.focus()).toBe('Switch to Hosted');
+    expect(m.patches).toEqual([]);
+    await m.choose('hosted');
+    await m.externalSelection();
+    await m.click('dialog[open] button:last-child');
+    expect(m.patches).toEqual([]);
+    expect(m.read().providerId).toBe(providerOptions[2].id);
+  } finally { await m.h.cleanup(); }
+});
+
+test('Stop targets the observed idle generation and clears memory without changing selection or files', async () => {
+  const m = await mount(snapshot(1, 'installed'), 'local', true);
+  try {
+    await m.local();
+    await m.engine({ sequence: 3, state: 'idle', idleGeneration: 2, footprintBytes: 128 * 1024 ** 2 });
+    await m.engine({ sequence: 2, state: 'running', idleGeneration: null, footprintBytes: null });
+    expect(m.text()).toContain('128 MiB');
+    expect(m.text()).toContain('Installed and verified');
+    await m.state('recording');
+    await m.choose('stop');
+    expect(m.stops).toEqual([]);
+    await m.state('idle');
+    await m.choose('stop');
+    expect(m.stops).toEqual([{ idleGeneration: 2 }]);
+    expect(m.text()).not.toContain('128 MiB');
+    expect(m.text()).toContain('Stopped');
+    expect(m.button('stop')).toBeNull();
+    expect(m.patches).toEqual([]);
+    expect(m.read().transcriptionSource).toBe('local');
+    expect(m.credentials).toEqual([]);
   } finally { await m.h.cleanup(); }
 });

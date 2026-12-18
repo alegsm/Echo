@@ -217,6 +217,7 @@ impl SegmentProvider for FakeProvider {
 
 fn settings() -> FrozenJobSettings {
     FrozenJobSettings {
+        activity: Default::default(),
         local: None,
         provider_id: ProviderId::GroqWhisperTurbo,
         language: Some("en".into()),

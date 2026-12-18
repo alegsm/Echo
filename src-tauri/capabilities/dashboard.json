@@ -26,6 +26,8 @@
     "allow-get-replacement-rules",
     "allow-save-replacement-rules",
     "allow-get-launch-at-login-status",
+    "allow-get-local-engine-status",
+    "allow-stop-local-engine",
     "allow-get-local-model-status",
     "allow-download-local-model",
     "allow-verify-local-model",
