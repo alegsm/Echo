@@ -65,7 +65,7 @@ impl TranscriptRecord {
         super::record_validation::validate_rfc3339(&self.created_at)?;
         if self.provider_id == "local" {
             match (self.provider_model.as_deref(), self.language.as_deref()) {
-                (Some(super::LOCAL_MODEL), None) => (),
+                (Some(super::LOCAL_MODEL | super::LOCAL_MODEL_Q8), None) => (),
                 (Some(super::APPLE_MODEL), Some(tag)) => {
                     super::record_validation::validate_apple_locale(tag)?
                 }

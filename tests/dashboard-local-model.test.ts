@@ -54,6 +54,7 @@ async function mount(initial = snapshot(1, 'missing'), transcriptionSource: 'hos
   let speech: (command: string) => Promise<unknown> = async () =>
     inventory(1, { availability: 'unsupported', generation: null, locales: {} });
   const stops: unknown[] = [];
+  let engineRead: Promise<unknown> | undefined;
   let handle: (command: string) => Promise<ModelEnvelope> = async () => current;
   const credentials: string[] = [];
   let rejectChange: boolean | 'apple_speech_unavailable' = false;
@@ -107,10 +108,10 @@ async function mount(initial = snapshot(1, 'missing'), transcriptionSource: 'hos
       switch (command) {
         case 'plugin:window|is_maximized': return false;
         case 'get_desktop_runtime_snapshot': return { sequence: 1, snapshot: desktop };
-        case 'get_local_engine_status': return { sequence: 1, state: 'stopped', idleGeneration: null, footprintBytes: null };
+        case 'get_local_engine_status': return engineRead ?? { sequence: 1, state: 'stopped', modelId: null, idleGeneration: null, footprintBytes: null };
         case 'stop_local_engine':
           stops.push(args);
-          return { sequence: 4, state: 'stopped', idleGeneration: null, footprintBytes: null };
+          return { sequence: 4, state: 'stopped', modelId: null, idleGeneration: null, footprintBytes: null };
         case 'get_persisted_settings': return { revision, settings };
         case 'get_desktop_permissions': return permissions;
         case 'request_desktop_permission':
@@ -179,6 +180,11 @@ async function mount(initial = snapshot(1, 'missing'), transcriptionSource: 'hos
     },
     card: () => h.target.querySelector('#apple-speech')!.textContent!,
     keyTargets, read: () => settings, stops,
+    holdEngineRead() {
+      let release!: (value: unknown) => void;
+      engineRead = new Promise(resolve => { release = resolve; });
+      return release;
+    },
     engine: async (payload: unknown) => { callbacks.get(engineListener)!({ payload }); await settle(); },
     hold() { let release!: () => void; barrier = new Promise<void>((resolve) => { release = resolve; }); return release; },
     state: async (state: string) => { callbacks.get(stateListener)!({ payload: { sequence: ++stateSequence, snapshot: { ...desktop, state } } }); await settle(); },
@@ -716,12 +722,43 @@ test('leaving Local requires consent tied to the observed target and revision', 
   } finally { await m.h.cleanup(); }
 });
 
+test('Q4 controls follow the global engine sequence across owner changes', async () => {
+  const m = await mount(snapshot(1, 'installed'), 'local', true);
+  try {
+    const releaseRead = m.holdEngineRead();
+    await m.local();
+    const idle = (sequence: number, modelId: string) => ({
+      sequence, modelId, state: 'idle', idleGeneration: sequence, footprintBytes: sequence * 1024 ** 2
+    });
+    await m.engine(idle(2, q4));
+    const stale = m.button('stop');
+    expect(m.text()).toContain('2 MiB');
+    await m.engine(idle(5, q8));
+    releaseRead(idle(3, q4));
+    await m.settle();
+    expect(m.button('stop')).toBeNull();
+    expect(m.text()).not.toContain('MiB');
+    await m.engine({ sequence: 6, modelId: null, state: 'failed', idleGeneration: null, footprintBytes: null });
+    expect(m.text()).toContain('Failed');
+    await m.engine(idle(8, q4));
+    await m.engine(idle(7, q8));
+    stale.click();
+    await m.settle();
+    expect(m.stops).toEqual([]);
+    expect(m.text()).toContain('8 MiB');
+    await m.choose('stop');
+    expect(m.stops).toEqual([{ modelId: q4, idleGeneration: 8 }]);
+    // The stale Stop reply cannot clear a newer idle generation.
+    expect(m.text()).toContain('8 MiB');
+  } finally { await m.h.cleanup(); }
+});
+
 test('Stop targets the observed idle generation and clears memory without changing selection or files', async () => {
   const m = await mount(snapshot(1, 'installed'), 'local', true);
   try {
     await m.local();
-    await m.engine({ sequence: 3, state: 'idle', idleGeneration: 2, footprintBytes: 128 * 1024 ** 2 });
-    await m.engine({ sequence: 2, state: 'running', idleGeneration: null, footprintBytes: null });
+    await m.engine({ sequence: 3, modelId: q4, state: 'idle', idleGeneration: 2, footprintBytes: 128 * 1024 ** 2 });
+    await m.engine({ sequence: 2, modelId: q4, state: 'running', idleGeneration: null, footprintBytes: null });
     expect(m.text()).toContain('128 MiB');
     expect(m.text()).toContain('Installed and verified');
     await m.state('recording');
@@ -729,7 +766,7 @@ test('Stop targets the observed idle generation and clears memory without changi
     expect(m.stops).toEqual([]);
     await m.state('idle');
     await m.choose('stop');
-    expect(m.stops).toEqual([{ idleGeneration: 2 }]);
+    expect(m.stops).toEqual([{ modelId: q4, idleGeneration: 2 }]);
     expect(m.text()).not.toContain('128 MiB');
     expect(m.text()).toContain('Stopped');
     expect(m.button('stop')).toBeNull();

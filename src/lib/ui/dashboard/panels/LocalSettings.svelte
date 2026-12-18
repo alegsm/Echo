@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { localLabel, providerOptions } from '#lib/core/settings.ts';
+  import { localLabel, parakeet, providerOptions } from '#lib/core/settings.ts';
   import { getDashboardContext } from '../context.js';
   import type { AppleController } from './apple-speech-controller';
   import ModelHeading from './ModelHeading.svelte';
@@ -17,7 +17,9 @@
   const apple = $derived(localSelected && ctx.settings().localModel === 'apple-speech');
   const parakeetSelected = $derived(localSelected && !apple);
   const offerHosted = $derived(!setup && parakeetSelected);
-  const engine = $derived(view.engine);
+  // Keep the global sequence in the controller even when another model owns the worker.
+  const engine = $derived(view.engine?.modelId === parakeet || view.engine?.state === 'stopped'
+    || view.engine?.state === 'failed' ? view.engine : undefined);
   const engineLabels = { stopped: 'Stopped', loading: 'Loading', running: 'Running', idle: 'Idle', stopping: 'Stopping', failed: 'Failed' };
   const memory = $derived(engine?.footprintBytes == null ? 'Memory unavailable'
     : Math.round(engine.footprintBytes / (1024 * 1024)) + ' MiB');

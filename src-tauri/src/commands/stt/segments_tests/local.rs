@@ -4,6 +4,7 @@ use crate::audio::{
     tests::fixtures::{observe_capture, owner, FakeBackend, FakeInput},
     AudioCapturePolicy, DesktopAudioCapture, StopCapture,
 };
+use crate::commands::local_models::{stop_local_engine, FileArgs, StopProof};
 use crate::services::apple_speech::AppleSpeech;
 use crate::services::{
     local_models::{LocalModels, ModelId},
@@ -23,6 +24,13 @@ use tauri::{
 
 // The process supervisor admits one helper across all runtimes.
 static HELPER: Mutex<()> = Mutex::new(());
+
+fn q4_stop(idle_generation: u64) -> FileArgs<StopProof> {
+    FileArgs(StopProof {
+        model_id: ModelId::Q4,
+        idle_generation,
+    })
+}
 
 struct Fixture {
     app: tauri::App<MockRuntime>,
@@ -130,6 +138,53 @@ impl Fixture {
             TranscriptionSource::Hosted => TranscriptionSource::Local,
             TranscriptionSource::Local => TranscriptionSource::Hosted,
         });
+        self.feed(session, samples, automatic).await
+    }
+
+    // Stage B can freeze a Q8 reservation at the capture boundary without
+    // making it a persisted recording destination.
+    async fn record_q8(
+        &self,
+        id: &str,
+        samples: &[f32],
+        automatic: bool,
+    ) -> TranscribeArtifactRequest {
+        let activity = self.models.engine.admit(None).unwrap();
+        let mut reservation = self
+            .capture
+            .reserve(
+                owner("overlay"),
+                crate::audio::CaptureIntent {
+                    intent_id: id.into(),
+                    purpose: CapturePurpose::PushToTalk,
+                },
+            )
+            .unwrap();
+        reservation.route = Some(Arc::new(FrozenJobSettings {
+            activity,
+            local: Some(crate::services::local_engine::Engine::start(
+                self.models.reserve(ModelId::Q8),
+            )),
+            language: None,
+            prompt: None,
+            ..settings()
+        }));
+        reservation.replacements = self.app.state::<EchoStorage>().replacement_matcher();
+        let capture = self.capture.clone();
+        let session = tauri::async_runtime::spawn_blocking(move || capture.begin(reservation))
+            .await
+            .unwrap()
+            .unwrap();
+        self.feed(session, samples, automatic).await
+    }
+
+    async fn feed(
+        &self,
+        session: crate::audio::CaptureSessionMetadata,
+        samples: &[f32],
+        automatic: bool,
+    ) -> TranscribeArtifactRequest {
+        let id = session.intent_id.as_str();
         let before = self.capture.snapshot().unwrap().callback_count;
         for chunk in samples.chunks(320) {
             self.input.feed_samples(&self.capture, chunk);
@@ -278,6 +333,83 @@ while read_frame; do
     fi
     printf 'EIPC\002\000\002\200\006\000\000\000sample'
 done"#;
+
+#[test]
+fn q8_retry_and_warm_captures_keep_frozen_provenance_through_delivery() {
+    let _exclusive = HELPER.lock().unwrap();
+    tauri::async_runtime::block_on(async {
+        let root = tempfile::tempdir().unwrap();
+        let helper = root.path().join("fixture");
+        script(&helper, "exit 1");
+        let fixture = Fixture::new(root.path(), helper.clone(), None);
+        let app = fixture.app.handle();
+        let overlay = owner("overlay");
+        let short = vec![0.2; 16000];
+        let long = [vec![0.2; 32000], vec![0.; 8000]].concat().repeat(25);
+        let req = fixture.record_q8("short", &short, false).await;
+        let error = execute(app, &overlay, req.clone()).await.unwrap_err();
+        assert_eq!(error.code, SttJobErrorCode::LocalFailed);
+        let token = error.recovery.unwrap().token;
+        let storage = app.state::<EchoStorage>();
+        assert_eq!(storage.list_history(10, None).unwrap().total_count, 0);
+        assert_eq!(fixture.models.engine.status().state, "failed");
+        assert!(fixture.models.engine.status().model_id.is_none());
+        assert!(fixture.partials.lock().unwrap().is_empty());
+        script(&helper, SUCCESS);
+
+        // Stopping a different resident must not release the pending Q8 retry pin.
+        use crate::services::local_models::{Action, Error};
+        let engine = &fixture.models.engine;
+        let spare =
+            crate::services::local_engine::Engine::start(fixture.models.reserve(ModelId::Q4));
+        spare.finish().await.unwrap();
+        drop(spare);
+        let dashboard =
+            tauri::WebviewWindowBuilder::new(&fixture.app, "dashboard", Default::default())
+                .build()
+                .unwrap();
+        stop_local_engine(dashboard, q4_stop(engine.status().idle_generation.unwrap()))
+            .await
+            .unwrap();
+        let request = |action| {
+            fixture
+                .models
+                .request(ModelId::Q8, action, Arc::new(|_| {}))
+        };
+        let status = serde_json::to_value(request(Action::Read).unwrap()).unwrap();
+        let remove = || {
+            request(Action::Remove(
+                status["status"]["generation"].as_str().unwrap().into(),
+            ))
+        };
+        assert_eq!(remove().unwrap_err(), Error::Busy);
+        let result = recover(app, &overlay, req.clone(), &token, false)
+            .await
+            .unwrap()
+            .unwrap();
+        fixture.check_local(&req, &result, true, "parakeet-v3-q8-0", None);
+        assert!(result.transcript.text.contains("replaced"));
+        assert!(recover(app, &overlay, req, &token, false).await.is_err());
+        for (id, automatic) in [("long", false), ("automatic", true)] {
+            fixture.partials.lock().unwrap().clear();
+            let req = fixture.record_q8(id, &long, automatic).await;
+            let result = execute(app, &overlay, req.clone()).await.unwrap();
+            fixture.check_local(&req, &result, false, "parakeet-v3-q8-0", None);
+            assert!(result.transcript.duration_ms > 60000);
+            assert!(result.transcript.text.contains("replaced"));
+            let events = fixture.partials.lock().unwrap();
+            assert!(events.len() >= 2);
+            assert!(events.windows(2).all(|p| p[0].ordinal <= p[1].ordinal));
+            assert!(events.iter().any(|p| p.text.contains("replaced")));
+        }
+        assert_eq!(storage.list_history(10, None).unwrap().total_count, 3);
+        assert_eq!(remove().unwrap_err(), Error::Busy);
+        engine.shutdown().unwrap();
+        assert_eq!(engine.status().state, "stopped");
+        assert!(engine.status().model_id.is_none());
+        remove().unwrap();
+    });
+}
 
 #[test]
 fn local_capture_recovers_only_with_original_proof_and_route() {
@@ -496,7 +628,7 @@ fn installed_q4_public_capture() {
                 .unwrap();
         let generation = fixture.models.engine.status().idle_generation.unwrap();
         let start = Instant::now();
-        let status = crate::commands::local_models::stop_local_engine(dashboard, generation)
+        let status = stop_local_engine(dashboard, q4_stop(generation))
             .await
             .unwrap();
         assert_eq!(status.state, "stopped");
@@ -958,9 +1090,7 @@ fn warm_recordings_share_one_open_and_keep_independent_stages() {
             tauri::WebviewWindowBuilder::new(&fixture.app, "dashboard", Default::default())
                 .build()
                 .unwrap();
-        let stop = |generation| {
-            crate::commands::local_models::stop_local_engine(dashboard.clone(), generation)
-        };
+        let stop = |generation| stop_local_engine(dashboard.clone(), q4_stop(generation));
         let mut previous = None;
         for (index, id) in ["first", "second"].into_iter().enumerate() {
             let req = fixture.record(id, &[0.2; 16000], false).await;
@@ -997,12 +1127,22 @@ fn warm_recordings_share_one_open_and_keep_independent_stages() {
         }
         let pid: i32 = fs::read_to_string(&opens).unwrap().trim().parse().unwrap();
         let active = engine.admit(None).unwrap();
-        engine.advance_time(Duration::from_secs(600));
+        engine.advance_time(Duration::from_secs(597));
+        let crossed =
+            crate::services::local_engine::Engine::start(fixture.models.reserve(ModelId::Q8));
+        assert_eq!(
+            crossed.finish().await.unwrap_err().code,
+            SttJobErrorCode::LocalFailed
+        );
+        assert_eq!(engine.status().idle_generation, previous);
+        assert_eq!(engine.status().model_id, Some(ModelId::Q4));
+        engine.advance_time(Duration::from_secs(1));
         std::thread::sleep(Duration::from_millis(150));
         assert_eq!(engine.status().idle_generation, previous);
         drop(active);
         wait_until(|| engine.status().state == "stopped").await;
         assert!(engine.status().footprint_bytes.is_none());
+        assert!(engine.status().model_id.is_none());
         assert_eq!(
             // SAFETY: inspect only the controlled child's exit status.
             unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) },
@@ -1061,7 +1201,7 @@ fn switch_revokes_every_recovery_even_when_publication_fails() {
             .complete_delivery("overlay", "spare")
             .unwrap();
         let generation = fixture.models.engine.status().idle_generation.unwrap();
-        crate::commands::local_models::stop_local_engine(dashboard.clone(), generation)
+        stop_local_engine(dashboard.clone(), q4_stop(generation))
             .await
             .unwrap();
         assert_eq!(fixture.capture.snapshot().unwrap().artifact_count, 2);
@@ -1138,6 +1278,50 @@ fn switch_revokes_every_recovery_even_when_publication_fails() {
                 .is_err());
         }
         assert_eq!(fixture.capture.snapshot().unwrap().artifact_count, 0);
+    });
+}
+
+#[test]
+fn warm_q8_rechecks_the_helper_and_descriptor_before_run() {
+    use crate::services::local_engine::Engine;
+    let _exclusive = HELPER.lock().unwrap();
+    tauri::async_runtime::block_on(async {
+        for change_helper in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let helper = root.path().join("fixture");
+            let ran = root.path().join("ran");
+            let body = SUCCESS.replace(
+                "    if [",
+                &format!(
+                    r#"    if [ "$frame_op" = 131074 ]; then : > '{}'; fi
+    if ["#,
+                    ran.display()
+                ),
+            );
+            script(&helper, &body);
+            let fixture = Fixture::new(root.path(), helper.clone(), None);
+            let first = Engine::start(fixture.models.reserve(ModelId::Q8));
+            first.finish().await.unwrap();
+            if change_helper {
+                fs::rename(&helper, root.path().join("old")).unwrap();
+                script(&helper, SUCCESS);
+            } else {
+                fs::write(root.path().join("models/small-q8.gguf"), b"bad!").unwrap();
+            }
+            let warm = first.restart();
+            let audio = crate::audio::encode_wav(&[0.2; 320], 16000, 1);
+            assert_eq!(
+                warm.run(audio.into(), Arc::new(|| true))
+                    .await
+                    .unwrap_err()
+                    .code,
+                SttJobErrorCode::LocalFailed
+            );
+            assert!(!ran.exists());
+            let status = fixture.models.engine.status();
+            assert_eq!(status.state, "failed");
+            assert!(status.model_id.is_none() && status.footprint_bytes.is_none());
+        }
     });
 }
 
@@ -1237,7 +1421,7 @@ fn failed_reset_and_stalled_close_never_authorize_stale_results() {
         jobs.complete_delivery("overlay", "reset").unwrap();
         let generation = engine.status().idle_generation.unwrap();
         let transition = engine.transition().unwrap();
-        assert!(engine.unload(Some(generation)).is_err());
+        assert!(engine.unload(Some((ModelId::Q4, generation))).is_err());
         assert_eq!(engine.status().state, "failed");
         let child: i32 = fs::read_to_string(pid).unwrap().trim().parse().unwrap();
         assert_eq!(

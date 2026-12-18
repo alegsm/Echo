@@ -132,11 +132,12 @@ export function createLocalModelController(
   }
 
   async function stopEngine(generation: number) {
-    if (disposed || locked() || view.pending || view.engine?.idleGeneration !== generation) return;
+    if (disposed || locked() || view.pending || view.engine?.modelId !== parakeet
+      || view.engine.state !== 'idle' || view.engine.idleGeneration !== generation) return;
     operation.busy = true;
     view.engineError = undefined;
     try {
-      applyEngine(await client.stop(generation));
+      applyEngine(await client.stop(parakeet, generation));
     } catch {
       await readEngine();
       if (!disposed) view.engineError = 'Couldn’t stop Parakeet. Finish dictation and check the engine status.';

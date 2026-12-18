@@ -84,6 +84,8 @@ test('History isolates Latest and groups remaining transcripts by day, escaping 
   const html = await renderDashboard([
     { id: 'newest', providerId: 'local', providerModel: 'parakeet-v3-q4-k-m', text: '<script>latest</script>', createdAt: '2026-11-06T15:00:00Z' },
     { id: 'same-day', providerId: 'groq-whisper-turbo', text: 'Earlier today', createdAt: '2026-11-06T14:00:00Z' },
+    { id: 'missing-model', providerId: 'local', text: 'Unknown', createdAt: '2026-11-05T16:00:00Z' },
+    { id: 'q8', providerId: 'local', providerModel: 'parakeet-v3-q8-0', text: 'Q8 transcript', createdAt: '2026-11-05T15:00:00Z' },
     { id: 'previous', providerId: 'local', providerModel: 'apple-speech', language: 'en-GB', text: 'Previous day', createdAt: '2026-11-05T14:00:00Z' }
   ]);
   const latest = html.match(/<article[^>]*class="history-latest echo-lit"[^>]*>([\s\S]*?)<\/article>/)?.[1] ?? '';
@@ -91,6 +93,8 @@ test('History isolates Latest and groups remaining transcripts by day, escaping 
   expect(latest).toContain('Local · Parakeet v3 Q4_K_M');
   expect(html).toContain('Hosted · Groq');
   expect(html).toContain('Local · Apple Speech · en-GB');
+  expect(html).toContain('Local · Parakeet v3 Q8_0');
+  expect(html).toContain('Local · Unavailable');
   expect(latest).toContain('&lt;script>latest&lt;/script>');
   expect(latest).not.toContain('Earlier today');
   expect(html.match(/data-history-day=/g)?.length).toBe(2);

@@ -38,10 +38,12 @@ type ProviderKeyStatuses = Partial<Record<ProviderId, ProviderKeyStatus>>;
 export type TranscriptionSource = 'hosted' | 'local';
 
 export const parakeet = 'parakeet-v3-q4-k-m';
+export const parakeetQ8 = 'parakeet-v3-q8-0';
 export type LocalModel = typeof parakeet | 'apple-speech';
 
 export function localLabel(model?: string, locale?: string) {
   if (model === 'apple-speech') return `Local · Apple Speech · ${locale ?? 'Unavailable'}`;
+  if (model === parakeetQ8) return 'Local · Parakeet v3 Q8_0';
   return model === undefined || model === parakeet ? 'Local · Parakeet v3 Q4_K_M' : 'Local · Unavailable';
 }
 

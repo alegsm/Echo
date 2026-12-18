@@ -1,6 +1,6 @@
 use super::{AtomicBool, Engine, Ordering, Request, Reservation, Status, Supervisor};
 use crate::services::helper_pipes::{self, identity, Identity};
-use crate::services::local_models::VerifiedModel;
+use crate::services::local_models::{ModelId, VerifiedModel};
 use std::{
     io::{self, PipeReader, PipeWriter, Read, Write},
     os::{fd::AsRawFd, unix::fs::PermissionsExt},
@@ -55,13 +55,20 @@ pub(super) struct Slot {
     closing: AtomicBool,
     #[cfg(test)]
     elapsed: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    fail_spawn: AtomicBool,
 }
 
 #[derive(Default)]
 struct State {
     status: Status,
-    worker: Option<std::sync::mpsc::SyncSender<Attempt>>,
+    worker: Option<Resident>,
     failed_close: bool,
+}
+
+struct Resident {
+    model_id: ModelId,
+    next: std::sync::mpsc::SyncSender<Attempt>,
 }
 
 struct Attempt {
@@ -85,6 +92,7 @@ impl State {
         let sequence = self.status.sequence + 1;
         self.status = Status {
             sequence,
+            model_id: self.worker.as_ref().map(|worker| worker.model_id),
             state,
             idle_generation: (state == "idle").then_some(sequence),
             footprint_bytes: memory,
@@ -114,6 +122,14 @@ impl Slot {
         Instant::now()
     }
 
+    fn spawn(&self, run: impl FnOnce() + Send + 'static) -> io::Result<thread::JoinHandle<()>> {
+        #[cfg(test)]
+        if self.fail_spawn.load(Ordering::Acquire) {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        thread::Builder::new().name("echo-local".into()).spawn(run)
+    }
+
     fn publish(&self, status: Status) {
         if let Some(observer) = self.observer.get() {
             observer(status);
@@ -124,9 +140,12 @@ impl Slot {
         self.state.lock().unwrap().status
     }
 
-    pub(super) fn unload(&self, generation: Option<u64>) -> std::result::Result<(), &'static str> {
+    pub(super) fn unload(
+        &self,
+        proof: Option<(ModelId, u64)>,
+    ) -> std::result::Result<(), &'static str> {
         let mut state = self.state.lock().unwrap();
-        if generation.is_some() && generation != state.status.idle_generation {
+        if proof.is_some() && proof != state.status.model_id.zip(state.status.idle_generation) {
             return Err("engine_changed");
         }
         if state.worker.is_none() {
@@ -174,10 +193,13 @@ pub(super) fn start(engine: &Engine, reservation: &Reservation, requests: Receiv
         requests,
     };
     if let Some(worker) = &state.worker {
-        if state.status.state != "idle" || slot.closing.load(Ordering::Acquire) {
+        if worker.model_id != reservation.id()
+            || state.status.state != "idle"
+            || slot.closing.load(Ordering::Acquire)
+        {
             return;
         }
-        if worker.try_send(attempt).is_err() {
+        if worker.next.try_send(attempt).is_err() {
             return;
         }
         let status = state.update("running", None);
@@ -187,15 +209,17 @@ pub(super) fn start(engine: &Engine, reservation: &Reservation, requests: Receiv
         return;
     }
     let (worker, next) = std::sync::mpsc::sync_channel(1);
-    state.worker = Some(worker);
+    state.worker = Some(Resident {
+        model_id: reservation.id(),
+        next: worker,
+    });
     slot.closing.store(false, Ordering::Release);
     let status = state.update("loading", None);
     drop(state);
     drop(admission);
     slot.publish(status);
     let owner = supervisor.clone();
-    if thread::Builder::new()
-        .name("echo-local".into())
+    if slot
         .spawn(move || {
             // Expiry must exclude new captures until the old worker has vacated its slot.
             let mut expiry = None;
@@ -343,6 +367,9 @@ impl Child {
         slot: &Slot,
     ) -> WorkerResult<()> {
         let attempt = pending.active.as_ref().ok_or(WorkerError::Failed)?;
+        if self.model.id != attempt.reservation.id() {
+            return Err(WorkerError::Failed);
+        }
         let sampled = std::cell::Cell::new(Instant::now());
         let live = || {
             if !open() || attempt.stopped.load(Ordering::Acquire) {
@@ -555,6 +582,25 @@ impl Child {
 mod tests {
     use super::*;
     use crate::services::local_models::{LocalModels, ModelId};
+
+    #[test]
+    fn thread_creation_failure_clears_the_slot_before_start_returns() {
+        let root = tempfile::tempdir().unwrap();
+        let models = LocalModels::fixture(root.path().into(), None, root.path().join("unused"));
+        let supervisor = &models.engine;
+        supervisor.process.fail_spawn.store(true, Ordering::Release);
+        let (send, events) = std::sync::mpsc::channel();
+        supervisor.observe(move |status| send.send(status).unwrap());
+        for id in [ModelId::Q8, ModelId::Q4] {
+            let attempt = Engine::start(models.reserve(id));
+            let loading = events.try_recv().unwrap();
+            assert_eq!((loading.state, loading.model_id), ("loading", Some(id)));
+            let failed = events.try_recv().unwrap();
+            assert_eq!((failed.state, failed.model_id), ("failed", None));
+            assert_eq!(supervisor.status().sequence, failed.sequence);
+            assert!(tauri::async_runtime::block_on(attempt.finish()).is_err());
+        }
+    }
 
     #[test]
     fn blocked_writes_and_reads_time_out_and_reap() {

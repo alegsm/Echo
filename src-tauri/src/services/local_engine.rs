@@ -1,7 +1,7 @@
 //! One bounded worker owns the descriptor, child and both pipe ends.
 //! Dropping or cancelling a session only signals it. Reaping is off the actor.
 use super::dictation::{DispatchGate, SttJobError, SttJobErrorCode, SttJobStage};
-use super::local_models::Reservation;
+use super::local_models::{ModelId, Reservation};
 use crate::storage::LocalStages;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -17,6 +17,7 @@ pub(crate) use admission::{Activity, Supervisor};
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Status {
     pub sequence: u64,
+    pub model_id: Option<ModelId>,
     pub state: &'static str,
     pub idle_generation: Option<u64>,
     pub footprint_bytes: Option<u64>,
@@ -26,6 +27,7 @@ impl Default for Status {
     fn default() -> Self {
         Self {
             sequence: 0,
+            model_id: None,
             state: "stopped",
             idle_generation: None,
             footprint_bytes: None,
@@ -97,8 +99,11 @@ impl Engine {
     }
 
     pub(crate) fn model(&self) -> &'static str {
-        match self.backend {
-            Backend::Parakeet(_) => crate::storage::LOCAL_MODEL,
+        match &self.backend {
+            Backend::Parakeet(reservation) => match reservation.id() {
+                ModelId::Q4 => crate::storage::LOCAL_MODEL,
+                ModelId::Q8 => crate::storage::LOCAL_MODEL_Q8,
+            },
             Backend::Apple(_) => crate::storage::APPLE_MODEL,
         }
     }

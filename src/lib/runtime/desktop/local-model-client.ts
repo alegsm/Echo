@@ -1,7 +1,7 @@
-import type { parakeet } from '#lib/core/settings.ts';
+import type { parakeet, parakeetQ8 } from '#lib/core/settings.ts';
 import type { NativeCaptureBoundary } from '#lib/runtime/desktop/native-capture-client.ts';
 
-export type ModelId = typeof parakeet | 'parakeet-v3-q8-0';
+export type ModelId = typeof parakeet | typeof parakeetQ8;
 
 export type ModelCatalog = {
   modelId: ModelId;
@@ -27,6 +27,7 @@ export type ModelStatus = {
 };
 
 export type EngineStatus = {
+  modelId: ModelId | null;
   sequence: number;
   state: 'stopped' | 'loading' | 'running' | 'idle' | 'stopping' | 'failed';
   idleGeneration: number | null;
@@ -40,7 +41,7 @@ export function createLocalModelClient(boundary: NativeCaptureBoundary) {
     listenEngine: (receive: (value: EngineStatus) => void) =>
       boundary.listen<EngineStatus>('echo-local-engine-status', event => receive(event.payload)),
     engine: () => boundary.invoke<EngineStatus>('get_local_engine_status'),
-    stop: (idleGeneration: number) => boundary.invoke<EngineStatus>('stop_local_engine', { idleGeneration }),
+    stop: (modelId: ModelId, idleGeneration: number) => boundary.invoke<EngineStatus>('stop_local_engine', { modelId, idleGeneration }),
     listen: (receive: (value: ModelEnvelope) => void) =>
       boundary.listen<ModelEnvelope>('echo-local-model-status', (event) => receive(event.payload)),
     read: (modelId: ModelId) => boundary.invoke<ModelEnvelope & { catalog: ModelCatalog }>('get_local_model_status', { modelId }),

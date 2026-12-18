@@ -229,6 +229,9 @@ impl LocalModels {
         } else {
             q4.model = tests::SMALL;
             std::fs::write(paths.directory.join(q4.model.filename), b"abc").unwrap();
+            let q8 = Arc::get_mut(&mut manager.q8).unwrap();
+            q8.model = tests::SMALL_Q8;
+            std::fs::write(paths.directory.join(q8.model.filename), b"wxyz").unwrap();
         }
         Arc::new(manager)
     }
@@ -439,6 +442,8 @@ pub(crate) struct Reservation {
 }
 
 pub(crate) struct VerifiedModel {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) id: ModelId,
     _pin: Arc<()>,
     paths: Paths,
     opened: files::Opened,
@@ -455,6 +460,10 @@ impl LocalModels {
 }
 
 impl Reservation {
+    pub(crate) fn id(&self) -> ModelId {
+        self.id
+    }
+
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     pub(crate) fn supervisor(&self) -> Arc<super::local_engine::Supervisor> {
         self.models.engine.clone()
@@ -510,6 +519,8 @@ impl Reservation {
             result?;
         }
         let verified = VerifiedModel {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            id: manager.model.model_id,
             _pin: self._pin.clone(),
             paths,
             opened,

@@ -52,16 +52,26 @@ pub fn get_local_engine_status<R: Runtime>(
     Ok(window.state::<Arc<LocalModels>>().engine.status())
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct StopProof {
+    pub model_id: ModelId,
+    pub idle_generation: u64,
+}
+
 #[tauri::command]
 pub async fn stop_local_engine<R: Runtime>(
     window: WebviewWindow<R>,
-    idle_generation: u64,
+    args: FileArgs<StopProof>,
 ) -> Result<crate::services::local_engine::Status, String> {
     require_dashboard(&window)?;
     let models = window.state::<Arc<LocalModels>>().inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = models.engine.transition()?;
-        models.engine.unload(Some(idle_generation))?;
+        let proof = args.0;
+        models
+            .engine
+            .unload(Some((proof.model_id, proof.idle_generation)))?;
         Ok(models.engine.status())
     })
     .await
@@ -260,7 +270,7 @@ mod tests {
         assert!(tauri::async_runtime::block_on(removal).unwrap().is_err());
 
         assert!(remove(q4()).is_err());
-        let q8 = root.path().join("models/parakeet-tdt-0.6b-v3-Q8_0.gguf");
+        let q8 = root.path().join("models/small-q8.gguf");
         std::fs::write(&q8, b"invalid").unwrap();
         let activity = models.engine.admit(None).unwrap();
         assert!(remove(observed(ModelId::Q8)).is_err());
@@ -278,9 +288,12 @@ mod tests {
         );
     }
 
-    fn model_app(root: &std::path::Path, models: LocalModels) -> tauri::App<MockRuntime> {
+    fn model_app(
+        root: &std::path::Path,
+        models: impl Into<Arc<LocalModels>>,
+    ) -> tauri::App<MockRuntime> {
         mock_builder()
-            .manage(Arc::new(models))
+            .manage(models.into())
             .manage(crate::storage::test_support::initialized(
                 &root.join("settings.sqlite3"),
             ))
@@ -296,6 +309,152 @@ mod tests {
             ])
             .build(tauri::generate_context!(test = true))
             .unwrap()
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn resident_owner_rejects_crossed_runs_and_stop_proofs_over_ipc() {
+        use crate::services::{dictation::SttJobErrorCode, local_engine::Engine};
+        use std::{fs, os::unix::fs::PermissionsExt};
+        use tauri::async_runtime::block_on;
+
+        let root = tempfile::tempdir().unwrap();
+        let helper = root.path().join("fixture");
+        let log = root.path().join("frames");
+        fs::write(
+            &helper,
+            format!(
+                r#"#!/bin/sh
+while true; do
+    set -- $(/bin/dd bs=1 count=12 2>/dev/null | /usr/bin/od -An -tu4)
+    [ "$#" -eq 3 ] || exit 0
+    case "$2" in
+        65538) descriptor=$(/usr/bin/head -c "$3")
+               model=$(/bin/cat "$descriptor") || exit 1 ;;
+        131074) /usr/bin/head -c "$3" >/dev/null || exit 1 ;;
+        196610) [ "$3" = 0 ] || exit 1 ;;
+        *) exit 1 ;;
+    esac
+    echo "$$ $model $2" >> '{}'
+    case "$2" in
+        65538) printf 'EIPC\002\000\001\200\000\000\000\000' ;;
+        131074) printf 'EIPC\002\000\002\200\002\000\000\000ok' ;;
+        196610) printf 'EIPC\002\000\004\200\000\000\000\000' ;;
+    esac
+done
+"#,
+                log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+        let models = LocalModels::fixture(root.path().into(), None, helper);
+        let app = model_app(root.path(), models.clone());
+        let read = || invoke(&app, "dashboard", "get_local_engine_status", json!({})).unwrap();
+        let stop = |id, generation| {
+            invoke(
+                &app,
+                "dashboard",
+                "stop_local_engine",
+                json!({"modelId":id,"idleGeneration":generation}),
+            )
+        };
+        let run = |attempt: &Engine| {
+            let wav = crate::audio::encode_wav(&[0.2; 320], 16000, 1);
+            block_on(attempt.run(wav.into(), Arc::new(|| true)))
+        };
+        let (send, events) = std::sync::mpsc::channel();
+        models.engine.observe(move |status| {
+            let _ = send.send(serde_json::to_value(status).unwrap());
+        });
+        let mut old = None;
+        let mut sequence = 0;
+        let mut expected = String::new();
+        for (id, other, bytes) in [
+            (ModelId::Q4, ModelId::Q8, "abc"),
+            (ModelId::Q8, ModelId::Q4, "wxyz"),
+            (ModelId::Q4, ModelId::Q8, "abc"),
+        ] {
+            let first = Engine::start(models.reserve(id));
+            assert_eq!(run(&first).unwrap(), "ok");
+            block_on(first.finish()).unwrap();
+            assert!(first.stages().load_ms.is_some());
+            drop(first);
+            let idle = read();
+            let generation = idle["idleGeneration"].as_u64().unwrap();
+            let rejected = Engine::start(models.reserve(other));
+            assert_eq!(
+                run(&rejected).unwrap_err().code,
+                SttJobErrorCode::LocalFailed
+            );
+            drop(rejected);
+            assert_eq!(idle["modelId"], json!(id));
+            assert_eq!(stop(other, generation).unwrap_err(), "\"engine_changed\"");
+            if let Some(stale) = old {
+                assert!(stop(id, stale).is_err());
+            }
+            assert_eq!(read()["idleGeneration"], generation);
+            assert_eq!(read()["modelId"], json!(id));
+            let warm = Engine::start(models.reserve(id));
+            assert_eq!(run(&warm).unwrap(), "ok");
+            block_on(warm.finish()).unwrap();
+            assert!(warm.stages().load_ms.is_none());
+            drop(warm);
+            let current = read()["idleGeneration"].as_u64().unwrap();
+            assert!(current > generation);
+            assert!(stop(id, generation).is_err());
+            let stopped = stop(id, current).unwrap();
+            assert_eq!(stopped["state"], "stopped");
+            for key in ["modelId", "idleGeneration", "footprintBytes"] {
+                assert_eq!(stopped.get(key), Some(&Value::Null));
+            }
+            old.get_or_insert(current);
+            let frames = fs::read_to_string(&log).unwrap();
+            let pid: i32 = frames
+                .lines()
+                .last()
+                .unwrap()
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap();
+            for op in [65538, 131074, 196610, 131074, 196610] {
+                expected.push_str(&format!("{pid} {bytes} {op}\n"));
+            }
+            assert_eq!(frames, expected);
+            assert_eq!(
+                // SAFETY: only inspect the fixture child after Stop returns.
+                unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) },
+                -1
+            );
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::ECHILD)
+            );
+            // Publication happens outside the slot lock. Compare by global sequence.
+            let end = stopped["sequence"].as_u64().unwrap();
+            let mut batch: Vec<_> = (sequence..end)
+                .map(|_| {
+                    events
+                        .recv_timeout(std::time::Duration::from_secs(3))
+                        .unwrap()
+                })
+                .collect();
+            batch.sort_by_key(|event| event["sequence"].as_u64().unwrap());
+            assert_eq!(batch.last().unwrap(), &stopped);
+            assert_eq!(batch[0]["state"], "loading");
+            assert_eq!(batch[batch.len() - 2]["state"], "stopping");
+            assert!(batch.iter().any(|event| event["state"] == "running"));
+            assert!(batch.iter().any(|event| event["state"] == "idle"));
+            for event in batch {
+                sequence += 1;
+                assert_eq!(event["sequence"], sequence);
+                if sequence != end {
+                    assert_eq!(event["modelId"], json!(id));
+                }
+            }
+        }
     }
 
     #[test]
@@ -400,7 +559,7 @@ mod tests {
                 }
                 _ => json!({}),
             };
-            if command.contains("local_model") {
+            if command.contains("local_model") || command == "stop_local_engine" {
                 assert!(
                     invoke(&app, "dashboard", command, args.clone())
                         .unwrap_err()
@@ -434,7 +593,9 @@ mod tests {
             assert!(denied.contains("not allowed"), "{command}: {denied}");
             let reply = invoke(&app, "dashboard", command, args);
             if command == "get_local_engine_status" {
-                assert_eq!(reply.unwrap()["state"], "stopped");
+                let value = reply.unwrap();
+                assert_eq!(value["state"], "stopped");
+                assert_eq!(value.get("modelId"), Some(&Value::Null));
             } else if command == "stop_local_engine" {
                 assert!(reply.is_err());
             } else if command == "get_local_model_status" {
@@ -494,7 +655,15 @@ mod tests {
                 "window_not_authorized"
             );
             assert_eq!(
-                stop_local_engine(window.clone(), 1).await.unwrap_err(),
+                stop_local_engine(
+                    window.clone(),
+                    FileArgs(StopProof {
+                        model_id: ModelId::Q4,
+                        idle_generation: 1,
+                    })
+                )
+                .await
+                .unwrap_err(),
                 "window_not_authorized"
             );
             for model_id in [ModelId::Q4, ModelId::Q8] {

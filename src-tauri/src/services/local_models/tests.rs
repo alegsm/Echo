@@ -17,7 +17,7 @@ pub(super) const SMALL: Model = Model {
     ..Q4
 };
 
-const SMALL_Q8: Model = Model {
+pub(super) const SMALL_Q8: Model = Model {
     filename: "small-q8.gguf",
     bytes: 4,
     sha256: "17f488f768db8fbe7a408a9469203c61e03b5fe43214b95a00e7c0c52d2fd933",

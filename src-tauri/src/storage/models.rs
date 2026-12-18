@@ -16,6 +16,8 @@ pub enum LocalModel {
 }
 
 pub const LOCAL_MODEL: &str = "parakeet-v3-q4-k-m";
+pub const LOCAL_MODEL_Q8: &str = "parakeet-v3-q8-0";
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct LocalStages {
     pub load_ms: Option<f64>,

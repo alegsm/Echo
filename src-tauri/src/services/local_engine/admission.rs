@@ -116,14 +116,11 @@ impl Supervisor {
         Status::default()
     }
 
-    pub fn unload(&self, generation: Option<u64>) -> Result<(), &'static str> {
+    pub fn unload(&self, proof: Option<(ModelId, u64)>) -> Result<(), &'static str> {
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        return self.process.unload(generation);
+        return self.process.unload(proof);
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-        generation
-            .is_none()
-            .then_some(())
-            .ok_or("engine_unavailable")
+        proof.is_none().then_some(()).ok_or("engine_unavailable")
     }
 }
 

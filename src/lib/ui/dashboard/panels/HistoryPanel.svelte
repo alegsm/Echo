@@ -39,7 +39,7 @@
     retentionInputs: () => [...document.querySelectorAll<HTMLInputElement>('input[name="history-retention"]')]
   });
   function sourceLabel(record: TranscriptRecord) {
-    if (record.providerId === 'local') return localLabel(record.providerModel, record.language);
+    if (record.providerId === 'local') return localLabel(record.providerModel ?? '', record.language);
     const provider = providerOptions.find(({ id }) => id === record.providerId);
     return provider ? `Hosted · ${provider.label}` : record.providerId;
   }

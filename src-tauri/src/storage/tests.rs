@@ -1529,7 +1529,7 @@ fn apple_destination_survives_reopen_and_rejects_damaged_evidence() {
 }
 
 #[test]
-fn apple_history_requires_exact_language_and_reopens_alongside_q4_and_hosted() {
+fn local_history_requires_exact_provenance_and_reopens_both_parakeets_apple_and_hosted() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("history.sqlite3");
     let storage = initialized(&path);
@@ -1562,9 +1562,42 @@ fn apple_history_requires_exact_language_and_reopens_alongside_q4_and_hosted() {
     q4.provider_model = Some(LOCAL_MODEL.into());
     q4.language = None;
     storage.append_with_stages(q4.clone(), stages).unwrap();
+    let mut q8 = q4.clone();
+    q8.id = "q8".into();
+    q8.provider_model = Some("parakeet-v3-q8-0".into());
+    for model in [
+        None,
+        Some("local"),
+        Some("parakeet-v3"),
+        Some("parakeet-v3-q8-0 "),
+    ] {
+        let mut invalid = q8.clone();
+        invalid.provider_model = model.map(str::to_owned);
+        assert!(storage.append_with_stages(invalid, stages).is_err());
+    }
+    for valid in [&q4, &q8] {
+        let mut invalid = valid.clone();
+        invalid.id = "invalid".into();
+        invalid.language = Some("en-US".into());
+        assert!(storage.append_with_stages(invalid.clone(), stages).is_err());
+        invalid.language = None;
+        invalid.prompt = Some("hint".into());
+        assert!(storage.append_with_stages(invalid.clone(), stages).is_err());
+        invalid.prompt = None;
+        invalid.source = "web".into();
+        assert!(storage.append_with_stages(invalid, stages).is_err());
+    }
+    storage.append_with_stages(q8.clone(), stages).unwrap();
+    let destination =
+        serde_json::json!({"transcriptionSource":"local","localModel":"parakeet-v3-q8-0"});
+    assert!(serde_json::from_value::<SettingsPatch>(destination.clone()).is_err());
+    let mut persisted = serde_json::to_value(storage.read_settings().unwrap().settings).unwrap();
+    persisted["localModel"] = destination["localModel"].clone();
+    assert!(serde_json::from_value::<PersistedSettings>(persisted).is_err());
+    drop(storage);
     let page = initialized(&path).list_history(10, None).unwrap();
-    assert_eq!(page.total_count, 3);
-    for expected in [hosted, row, q4] {
+    assert_eq!(page.total_count, 4);
+    for expected in [hosted, row, q4, q8] {
         assert!(page.records.iter().any(|item| item.record == expected));
     }
 }
