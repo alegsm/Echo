@@ -136,7 +136,7 @@ test('a confirmed destination cannot rebase onto a later settings revision', asy
   const revision = store.getRevision();
   await store.reload();
   await expect(store.update({ transcriptionSource: 'hosted' }, {
-    revision, consent: { revision, from: 'local', to: 'hosted', providerId: defaultSettings.providerId,
+    revision, consent: { revision, from: 'local', fromLocalModel: defaultSettings.localModel, to: 'hosted', providerId: defaultSettings.providerId,
       keySaved: false, discardRetries: true }
   })).rejects.toThrow('Destination changed');
   expect(writes).toEqual([]);
@@ -154,4 +154,29 @@ test('Apple settings preserve the exact locale and refuse damaged model evidence
     { ...apple, appleSpeechLocale: ' en-US' }, { ...apple, localModel: undefined }]) {
     await expect(read(fields)).rejects.toThrow();
   }
+});
+
+test('a failed publication reloads the committed Q8 destination and ignores late replies', async () => {
+  const q8 = 'parakeet-v3-q8-0';
+  let settings = { ...defaultSettings, transcriptionSource: 'local', appleSpeechLocale: null };
+  let revision = 1;
+  const store = createNativeSettingsStore(createNativeStorageClient({
+    async invoke(command, args) {
+      if (command === 'get_persisted_settings') return { revision, settings };
+      expect(command).toBe('update_persisted_settings');
+      settings = { ...settings, ...args.patch };
+      revision++;
+      throw 'publish_failed';
+    },
+    listen: async () => () => {}
+  }));
+  await store.start();
+  const consent = { revision, from: 'local', fromLocalModel: settings.localModel, to: 'local', toLocalModel: q8, discardRetries: true };
+  await expect(store.update({ localModel: q8 }, { revision, consent })).rejects.toBe('publish_failed');
+  expect(store.get()?.localModel).toBe(q8);
+  expect(store.getRevision()).toBe(2);
+  revision = 1;
+  settings = defaultSettings;
+  expect((await store.reload()).localModel).toBe(q8);
+  store.dispose();
 });

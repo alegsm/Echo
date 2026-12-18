@@ -90,11 +90,12 @@ export type EchoRuntimeEvent =
 export type DestinationConsent = {
   revision: number;
   from: 'local';
+  fromLocalModel: EchoSettings['localModel'];
   fromAppleSpeechLocale?: string;
   discardRetries: true;
 } & (
   | { to: 'hosted'; providerId: ProviderId; keySaved: boolean }
-  | { to: 'local'; toAppleSpeechLocale?: string }
+  | { to: 'local'; toLocalModel: EchoSettings['localModel']; toAppleSpeechLocale?: string }
 );
 
 export type DestinationChange = { revision: number; consent?: DestinationConsent };

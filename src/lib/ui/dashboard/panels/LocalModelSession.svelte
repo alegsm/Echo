@@ -7,7 +7,7 @@
   import { createLocalModelClient } from '#lib/runtime/desktop/local-model-client.ts';
   import { getDashboardContext } from '../context';
   import { createLocalModelController, type LocalModelView, type LocalModelController } from './local-model-controller';
-  import { providerOptions } from '#lib/core/settings.ts';
+  import { localName, providerOptions } from '#lib/core/settings.ts';
   import type { DestinationConsent } from '#lib/core/types.ts';
   import { names, operationFor, recording, type ProviderOperation } from './provider-selection';
 
@@ -22,8 +22,8 @@
   let resolve: ((approved: boolean) => void) | undefined;
   let trigger: HTMLElement | null;
   const target = $derived(providerOptions.find(option => pending?.to === 'hosted' && option.id === pending.providerId));
-  const destination = $derived(pending?.to === 'local' ? (pending.toAppleSpeechLocale
-    ? `Apple Speech · ${pending.toAppleSpeechLocale}` : 'Parakeet') : 'Hosted');
+  const destination = $derived(pending?.to === 'local'
+    ? localName(pending.toLocalModel, pending.toAppleSpeechLocale) : 'Hosted');
 
   function close(approved = false) {
     if (!resolve) return;
@@ -104,8 +104,8 @@
       {/if}
       {#if pending?.fromAppleSpeechLocale}
         <p>Switching from Apple Speech · {pending.fromAppleSpeechLocale} discards audio for every pending Local retry.</p>
-      {:else}
-        <p>Switching unloads Parakeet and discards audio for every pending Local retry. The model stays installed.</p>
+      {:else if pending}
+        <p>Switching unloads {localName(pending.fromLocalModel)} and discards audio for every pending Local retry. Echo keeps the model file.</p>
       {/if}
     </div>
   {/if}

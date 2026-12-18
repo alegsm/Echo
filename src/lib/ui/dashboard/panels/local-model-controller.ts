@@ -156,12 +156,12 @@ export function createLocalModelController(
   }
 
   function canRemove() {
-    return !locked() && (ctx.settings().transcriptionSource !== 'local' || ctx.settings().localModel === 'apple-speech')
+    return !locked() && (ctx.settings().transcriptionSource !== 'local' || ctx.settings().localModel !== parakeet)
       && modelActions(view).some(([action]) => action === 'remove');
   }
 
   async function select(next: TranscriptionSource) {
-    const changeModel = next === 'local' && ctx.settings().localModel === 'apple-speech';
+    const changeModel = next === 'local' && ctx.settings().localModel !== parakeet;
     if (disposed || locked() || view.savingSource || (!changeModel && next === ctx.settings().transcriptionSource)
       || (next === 'local' && (!canSelectLocal() || view.pending))) return;
     const origin = actions;

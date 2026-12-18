@@ -328,7 +328,7 @@
         {#if model.transcriptionNotice && !recovery}<p class="transcription-notice">{model.transcriptionNotice}</p>{/if}
         {#if recovery && !model.isBusy && !model.isLoading && pendingJob === undefined}
           <p>Local transcription failed</p>
-          <span>{#if model.snapshot.transcriptionSource === 'local' && model.snapshot.localModel === 'apple-speech'}{model.currentModelText}<br />{/if}Audio stays on this device.</span>
+          <span>{#if model.snapshot.transcriptionSource === 'local'}{model.currentModelText}<br />{/if}Audio stays on this device.</span>
         {:else if model.hasVisibleError}
           <p>Error</p>
           <span>{model.actionError || model.errorLabel}</span>

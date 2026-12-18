@@ -1,7 +1,7 @@
 //! Initialized native settings reads and dashboard-only revision-checked updates.
 
 use crate::services::local_models::{LocalModels, ModelId};
-use crate::storage::{PersistedSettings, TranscriptionSource};
+use crate::storage::{LocalModel, PersistedSettings, TranscriptionSource};
 use std::sync::Arc;
 use tauri::{Emitter, Manager, WebviewWindow};
 
@@ -31,6 +31,8 @@ pub struct DestinationConsent {
     provider_id: Option<String>,
     key_saved: Option<bool>,
     discard_retries: bool,
+    from_local_model: LocalModel,
+    to_local_model: Option<LocalModel>,
     from_apple_speech_locale: Option<String>,
     to_apple_speech_locale: Option<String>,
 }
@@ -38,15 +40,15 @@ pub struct DestinationConsent {
 #[derive(PartialEq)]
 enum Destination<'a> {
     Hosted(&'a str),
-    Parakeet,
+    Parakeet(ModelId),
     Apple(&'a str),
 }
 
 fn destination(settings: &PersistedSettings) -> Destination<'_> {
     if settings.transcription_source == TranscriptionSource::Hosted {
         Destination::Hosted(&settings.provider_id)
-    } else if settings.uses_parakeet() {
-        Destination::Parakeet
+    } else if let Some(id) = settings.selected_parakeet() {
+        Destination::Parakeet(id)
     } else {
         Destination::Apple(
             settings
@@ -83,6 +85,10 @@ fn validate_consent(
                 && c.to == next.transcription_source
                 && c.provider_id.as_deref() == provider
                 && c.key_saved == key_saved
+                && c.from_local_model == settings.local_model
+                && c.to_local_model
+                    == (next.transcription_source == TranscriptionSource::Local)
+                        .then_some(next.local_model)
                 && c.discard_retries
                 && c.from_apple_speech_locale.as_deref()
                     == match from {
@@ -189,13 +195,13 @@ pub(crate) async fn update_settings_with<R: tauri::Runtime>(
             if destination(&current.settings) != destination(&next) {
                 match destination(&next) {
                     Destination::Hosted(_) => (),
-                    Destination::Parakeet => {
+                    Destination::Parakeet(id) => {
                         if !helper_available() {
                             return Err("local_unavailable".into());
                         }
                         verified = Some(
                             models
-                                .reserve(ModelId::Q4)
+                                .reserve(id)
                                 .verify(|| true)
                                 .map_err(|_| "local_unavailable")?,
                         );
@@ -232,7 +238,7 @@ pub(crate) async fn update_settings_with<R: tauri::Runtime>(
                         entries.revoke_recoveries();
                     }
                     let _ = app.emit_to("overlay", "echo-destination-epoch", epoch);
-                    if update.previous.settings.uses_parakeet() {
+                    if update.previous.settings.selected_parakeet().is_some() {
                         unloaded = models.engine.unload(None).map_err(str::to_owned);
                     }
                 }
@@ -403,7 +409,39 @@ mod tests {
             );
             assert_eq!(storage.read_settings().unwrap(), saved);
             assert_eq!(marker(), 1);
-            assert_eq!(*published.lock().unwrap(), vec![saved]);
+            assert_eq!(*published.lock().unwrap(), vec![saved.clone()]);
+
+            // The installed Q4 cannot satisfy a Q8 selection, even with a warm digest cache.
+            let patch = SettingsPatch {
+                local_model: Some(LocalModel::ParakeetQ8),
+                ..Default::default()
+            };
+            let consent = serde_json::json!({
+                "revision": 1, "from": "local", "to": "local", "discardRetries": true,
+                "fromLocalModel": ModelId::Q4, "toLocalModel": ModelId::Q8
+            });
+            let mut missing = consent.clone();
+            missing.as_object_mut().unwrap().remove("fromLocalModel");
+            assert!(serde_json::from_value::<DestinationConsent>(missing).is_err());
+            let models = app.state::<Arc<LocalModels>>();
+            let q8 = root.path().join("models/small-q8.gguf");
+            std::fs::rename(&q8, root.path().join("absent-q8")).unwrap();
+            for bytes in [None, Some(b"bad!")] {
+                if let Some(bytes) = bytes {
+                    std::fs::write(&q8, bytes).unwrap();
+                }
+                let result = tauri::async_runtime::block_on(update_settings_with(
+                    1,
+                    patch.clone(),
+                    Some(serde_json::from_value(consent.clone()).unwrap()),
+                    dashboard.clone(),
+                    || true,
+                    |_, _| panic!("published unverified model"),
+                ));
+                assert_eq!(result.unwrap_err(), "local_unavailable");
+                assert_eq!(models.engine.epoch(), 1);
+                assert_eq!(storage.read_settings().unwrap(), saved);
+            }
         }
     }
 

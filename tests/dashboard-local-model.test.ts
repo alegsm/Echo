@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
 import type { HTMLButtonElement, HTMLInputElement } from 'happy-dom';
 import type { ModelCatalog, ModelEnvelope, ModelStatus } from '../src/lib/runtime/desktop/local-model-client';
-import { defaultSettings, providerOptions } from '../src/lib/core/settings';
+import { defaultSettings, providerOptions, type LocalModel } from '../src/lib/core/settings';
 import { clientHarness } from './helpers/mount-svelte';
 
 const q4 = 'parakeet-v3-q4-k-m';
@@ -37,7 +37,7 @@ function installing(sequence: number, operationId: string, phase = 'installing')
   return inventory(sequence, { generation: null, operation: { operationId, locale: 'en-GB', phase } });
 }
 
-async function mount(initial = snapshot(1, 'missing'), transcriptionSource: 'hosted' | 'local' = 'hosted', savedKey = false, apple = false) {
+async function mount(initial = snapshot(1, 'missing'), transcriptionSource: 'hosted' | 'local' = 'hosted', savedKey = false, localModel: LocalModel = q4) {
   const h = await clientHarness(new URL('../src/lib/ui/dashboard/DashboardApp.svelte', import.meta.url));
   const callbacks = new Map<number, (value: unknown) => void>();
   let callbackId = 0, modelListener = 0, stateListener = 0, stateSequence = 1;
@@ -57,17 +57,14 @@ async function mount(initial = snapshot(1, 'missing'), transcriptionSource: 'hos
   let engineRead: Promise<unknown> | undefined;
   let handle: (command: string) => Promise<ModelEnvelope> = async () => current;
   const credentials: string[] = [];
-  let rejectChange: boolean | 'apple_speech_unavailable' = false;
+  let rejectChange: boolean | 'apple_speech_unavailable' | 'engine_shutdown_failed' = false;
   const keyTargets: string[] = [];
   let barrier: Promise<void> | undefined;
   let revision = 1;
   let settingsListener = 0;
   let registration: Promise<void> | undefined;
-  let settings = { ...defaultSettings, transcriptionSource, language: 'pt-BR', customPrompt: 'Preserve' };
-  if (apple) {
-    settings.localModel = 'apple-speech';
-    settings.appleSpeechLocale = 'en-US';
-  }
+  let settings = { ...defaultSettings, transcriptionSource, localModel, language: 'pt-BR', customPrompt: 'Preserve' };
+  if (localModel === 'apple-speech') settings.appleSpeechLocale = 'en-US';
   if (savedKey) settings.providerKeySaved = { [settings.providerId]: true };
   const desktop = { mode: 'desktop', state: 'idle', activeProviderId: settings.providerId, activeShortcut: 'Fn' };
   (h.window as any).__TAURI_INTERNALS__ = {
@@ -135,22 +132,25 @@ async function mount(initial = snapshot(1, 'missing'), transcriptionSource: 'hos
           expect(args.expectedRevision).toBe(revision);
           if (settings.transcriptionSource === 'local' && args.patch.transcriptionSource === 'hosted') {
             const providerId: typeof settings.providerId = args.patch.providerId ?? settings.providerId;
-            expect(args.consent).toEqual({ revision, from: 'local', to: 'hosted', providerId,
+            expect(args.consent).toEqual({ revision, from: 'local', fromLocalModel: settings.localModel, to: 'hosted', providerId,
               ...(settings.localModel === 'apple-speech' && { fromAppleSpeechLocale: settings.appleSpeechLocale }),
               keySaved: !!settings.providerKeySaved?.[providerId], discardRetries: true });
           } else if (settings.transcriptionSource === 'local' && args.patch.localModel) {
-            expect(args.consent).toEqual({ revision, from: 'local', to: 'local',
+            expect(args.consent).toEqual({ revision, from: 'local', fromLocalModel: settings.localModel,
+              to: 'local', toLocalModel: args.patch.localModel,
               ...(settings.localModel === 'apple-speech' && { fromAppleSpeechLocale: settings.appleSpeechLocale }),
               ...(args.patch.localModel === 'apple-speech' && { toAppleSpeechLocale: args.patch.appleSpeechLocale }),
               discardRetries: true });
           }
           await barrier;
           if (rejectChange === 'apple_speech_unavailable') throw rejectChange;
-          if (rejectChange) throw new Error('private native detail');
+          if (rejectChange === true) throw new Error('private native detail');
           const previous = { revision, settings };
           patches.push(args.patch);
           settings = { ...settings, ...args.patch };
-          return { previous, current: { revision: ++revision, settings }, changedFields: Object.keys(args.patch) };
+          revision++;
+          if (rejectChange === 'engine_shutdown_failed') throw rejectChange;
+          return { previous, current: { revision, settings }, changedFields: Object.keys(args.patch) };
         default: throw new Error('Unavailable');
       }
     }
@@ -169,7 +169,7 @@ async function mount(initial = snapshot(1, 'missing'), transcriptionSource: 'hos
     node.focus(); node.click();
     await settle();
   }
-  return { h, calls, patches, credentials, reject: (reject: boolean | 'apple_speech_unavailable') => { rejectChange = reject; }, button, click, settle,
+  return { h, calls, patches, credentials, reject: (reject: boolean | 'apple_speech_unavailable' | 'engine_shutdown_failed') => { rejectChange = reject; }, button, click, settle,
     permissionCalls, speechCalls, writes, speech(next: typeof speech) { speech = next; },
     emit: async (payload: unknown) => { callbacks.get(speechListener)!({ payload }); await settle(); },
     draft: async (locale: string) => {
@@ -224,7 +224,7 @@ test('Local keeps the failed saved-key removal in the status region after the di
     expect(m.h.target.querySelector('.check-result[role="status"]')?.textContent).toBe('Key could not be removed. Try again.');
     expect(m.h.target.textContent).not.toContain('private native detail');
     expect(m.credentials.filter(command => command === 'delete_provider_api_key')).toHaveLength(1);
-    expect(m.h.target.querySelector('.provider-label')?.textContent).toBe('Local');
+    expect(m.h.target.querySelector('.provider-label')?.textContent).toBe('Local · Parakeet v3 Q4_K_M');
     expect(m.patches).toEqual([]);
   } finally { await m.h.cleanup(); }
 });
@@ -484,7 +484,7 @@ test('Setup only commits verified Local by explicit choice, preserving Hosted se
     expect(m.text()).toContain('Replacements');
     await m.click('.first-launch .primary');
     expect(m.h.target.textContent).not.toContain('Finish setup');
-    expect(m.h.target.querySelector('.provider-label')?.textContent).toBe('Local');
+    expect(m.h.target.querySelector('.provider-label')?.textContent).toBe('Local · Parakeet v3 Q4_K_M');
     await m.settings();
     await m.click('.setup-entry');
     await m.click('.first-launch .primary');
@@ -502,7 +502,7 @@ test('Local restart stays keyless with missing files or helper until the user sw
   try {
     expect(m.h.target.querySelector('.history-panel')).not.toBeNull();
     await m.local();
-    expect(m.h.target.querySelector('.provider-label')?.textContent).toBe('Local');
+    expect(m.h.target.querySelector('.provider-label')?.textContent).toBe('Local · Parakeet v3 Q4_K_M');
     expect(m.text()).toContain('unavailable');
     expect(m.button('hosted')?.textContent).toBe('Switch to Hosted');
     expect(m.credentials).toEqual([]);
@@ -651,7 +651,7 @@ test('Local can adopt, check, replace and remove another model’s key before ex
     await m.click(use);
     await m.click('dialog[open] button:last-child');
     expect(m.h.target.textContent).not.toContain('private native detail');
-    expect(m.h.target.querySelector('.provider-label')?.textContent).toBe('Local');
+    expect(m.h.target.querySelector('.provider-label')?.textContent).toBe('Local · Parakeet v3 Q4_K_M');
     m.reject(false);
     const release = m.hold();
     await m.click(use);
@@ -660,7 +660,7 @@ test('Local can adopt, check, replace and remove another model’s key before ex
     await m.providers();
     await m.click('[data-section="hosted"]');
     await m.click(use);
-    expect(m.h.target.querySelector('.provider-label')?.textContent).toBe('Local');
+    expect(m.h.target.querySelector('.provider-label')?.textContent).toBe('Local · Parakeet v3 Q4_K_M');
     release(); await m.settle();
     expect(m.patches.filter((patch: any) => patch.providerId || patch.transcriptionSource))
       .toEqual([{ providerId: id, transcriptionSource: 'hosted' }]);
@@ -778,7 +778,7 @@ test('Stop targets the observed idle generation and clears memory without changi
 
 test('saved Apple Speech exposes only existing destinations and requires confirmation to leave', async () => {
   for (const next of ['hosted', 'local'] as const) {
-    const m = await mount(snapshot(1, 'installed'), 'local', false, true);
+    const m = await mount(snapshot(1, 'installed'), 'local', false, 'apple-speech');
     try {
       await m.local();
       expect(m.h.target.querySelector('.destination')?.textContent).toContain('Apple Speech · en-US');
@@ -975,7 +975,7 @@ test('Apple cancellation survives remount, skips stale events and unlocks on ref
 });
 
 test('Apple read and request denial, reservation limit and activation failure keep saved choices recoverable', async () => {
-  const m = await mount(snapshot(1, 'installed'), 'local', false, true);
+  const m = await mount(snapshot(1, 'installed'), 'local', false, 'apple-speech');
   try {
     m.speech(async () => { throw new Error('private native detail'); });
     await m.local();
@@ -1064,7 +1064,7 @@ test('leaving Setup dismisses installation consent and Providers displays cancel
 });
 
 test('Apple rechecks a lost installation reply and keeps Hosted switch errors with the selected Apple language', async () => {
-  const m = await mount(snapshot(1, 'missing'), 'local', false, true);
+  const m = await mount(snapshot(1, 'missing'), 'local', false, 'apple-speech');
   try {
     const request = Promise.withResolvers<unknown>();
     m.speech(async command => command === appleRead ? inventory(1) : request.promise);
@@ -1089,5 +1089,64 @@ test('Apple rechecks a lost installation reply and keeps Hosted switch errors wi
     expect(m.calls).toEqual([['plugin:event|listen', event], [getStatus, { modelId: q4 }]]);
     expect(m.credentials).toEqual([]);
     expect(m.patches).toEqual([]);
+  } finally { await m.h.cleanup(); }
+});
+
+test('saved Q8 stays distinct from Q4 across Providers, keyless Setup and Hosted', async () => {
+  const m = await mount(snapshot(1, 'installed'), 'local', false, q8);
+  try {
+    await m.local();
+    const label = 'Local · Parakeet v3 Q8_0';
+    expect(m.h.target.querySelector('.provider-label')?.textContent).toBe(label);
+    expect(m.h.target.querySelector('.destination')?.textContent).toContain(label);
+    expect(!!m.h.target.querySelector('.model-card.active, .active-tag')).toBeFalse();
+    expect(!!m.button('remove')).toBeTrue();
+    await m.engine({ sequence: 2, modelId: q8, state: 'idle', idleGeneration: 1, footprintBytes: 1234 });
+    expect(!!m.button('stop')).toBeFalse();
+    await m.choose('remove');
+    expect(m.h.target.querySelector('dialog[open]')?.textContent).toContain('Q4_K_M');
+    await m.click('dialog[open] button:first-child');
+    await m.choose('local');
+    const dialog = m.h.target.querySelector('dialog[open]')!;
+    expect(dialog.textContent).toContain('Q8_0');
+    expect(dialog.textContent).toContain('Q4_K_M');
+    expect(m.focus()).toBe('Cancel');
+    await m.click('dialog[open] button:first-child');
+    expect(m.patches).toEqual([]);
+    await m.choose('hosted');
+    expect(dialog.textContent).toContain('Q8_0');
+    expect(dialog.textContent).toContain('API key');
+    await m.click('dialog[open] button:first-child');
+    expect(m.focus()).toBe('Switch to Hosted');
+    await m.settings();
+    await m.click('.setup-entry');
+    await m.click('.first-launch .primary');
+    expect(m.text()).toContain(label);
+    expect(m.button('local').getAttribute('aria-pressed')).toBe('false');
+    expect(m.button('local').textContent).toContain('Q4_K_M');
+    expect(m.credentials).toEqual([]);
+    await m.choose('hosted');
+    await m.click(confirm);
+    expect(m.read()).toMatchObject({ transcriptionSource: 'hosted', localModel: q8 });
+    await m.choose('local');
+    expect(m.read()).toMatchObject({ transcriptionSource: 'local', localModel: q4 });
+    expect(m.patches).toEqual([{ transcriptionSource: 'hosted' }, { transcriptionSource: 'local', localModel: q4 }]);
+  } finally { await m.h.cleanup(); }
+});
+
+test('saved Q8 switches to Q4 with exact consent and reloads the commit after a close error', async () => {
+  const m = await mount(snapshot(1, 'installed'), 'local', false, q8);
+  try {
+    await m.local();
+    m.reject('engine_shutdown_failed');
+    await m.choose('local');
+    await m.click(confirm);
+    expect(m.read().localModel).toBe(q4);
+    expect(m.h.target.querySelector('.destination')?.textContent).toContain('Q4_K_M');
+    expect(m.text()).not.toContain('couldn’t confirm');
+    expect(m.writes).toEqual([{ expectedRevision: 1, patch: { transcriptionSource: 'local', localModel: q4 },
+      consent: { revision: 1, from: 'local', fromLocalModel: q8, to: 'local', toLocalModel: q4, discardRetries: true } }]);
+    expect(!!m.button('remove')).toBeFalse();
+    expect(m.focus()).toBe('Switch to Hosted');
   } finally { await m.h.cleanup(); }
 });

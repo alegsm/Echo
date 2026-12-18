@@ -23,7 +23,7 @@ async fn request<R: Runtime>(
                 .ok_or("model_request_refused")?
                 .read_settings()
                 .map_err(|_| "model_request_refused")?;
-            if model_id == ModelId::Q4 && current.settings.uses_parakeet() {
+            if current.settings.selected_parakeet() == Some(model_id) {
                 return Err("model_request_refused".into());
             }
             Some(guard)
@@ -282,6 +282,19 @@ mod tests {
         assert!(remove(q4()).is_err());
         pin.check().unwrap();
         drop(pin);
+        std::fs::write(&q8, b"wxyz").unwrap();
+        app.state::<EchoStorage>()
+            .update_settings(
+                2,
+                SettingsPatch {
+                    transcription_source: Some(TranscriptionSource::Local),
+                    local_model: Some(crate::storage::LocalModel::ParakeetQ8),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(remove(observed(ModelId::Q8)).is_err());
+        assert!(q8.exists());
         assert_eq!(
             serde_json::to_value(remove(q4()).unwrap()).unwrap()["status"]["state"],
             "missing"
@@ -526,12 +539,13 @@ done
             call("remove_local_model", json!({"generation":generation}))["state"],
             "missing"
         );
-        assert!(!app
+        assert!(app
             .state::<crate::storage::EchoStorage>()
             .read_settings()
             .unwrap()
             .settings
-            .uses_parakeet());
+            .selected_parakeet()
+            .is_none());
     }
 
     #[test]

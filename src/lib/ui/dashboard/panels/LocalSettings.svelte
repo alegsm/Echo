@@ -14,9 +14,8 @@
   } = $props();
   const ctx = getDashboardContext();
   const localSelected = $derived(ctx.settings().transcriptionSource === 'local');
-  const apple = $derived(localSelected && ctx.settings().localModel === 'apple-speech');
-  const parakeetSelected = $derived(localSelected && !apple);
-  const offerHosted = $derived(!setup && parakeetSelected);
+  const q4Selected = $derived(localSelected && ctx.settings().localModel === parakeet);
+  const offerHosted = $derived(!setup && localSelected && ctx.settings().localModel !== 'apple-speech');
   // Keep the global sequence in the controller even when another model owns the worker.
   const engine = $derived(view.engine?.modelId === parakeet || view.engine?.state === 'stopped'
     || view.engine?.state === 'failed' ? view.engine : undefined);
@@ -28,10 +27,10 @@
   const catalog = $derived(view.catalog);
   const status = $derived(view.status);
   const eligible = $derived(controller.canSelectLocal());
-  const choices = $derived(modelActions(view).filter(([action]) => action !== 'remove' || !parakeetSelected));
+  const choices = $derived(modelActions(view).filter(([action]) => action !== 'remove' || !q4Selected));
   const failure = $derived(view.failure ?? modelError(status));
   $effect(() => {
-    if (locked || parakeetSelected) controller.closeDialog();
+    if (locked || q4Selected) controller.closeDialog();
   });
   const bytes = new Intl.NumberFormat('en-US');
 </script>
@@ -42,21 +41,21 @@
     <div class="actions sources" role="group" aria-label="Transcription source" aria-busy={view.savingSource}>
       <button type="button" data-action="hosted" aria-pressed={!localSelected} aria-disabled={locked}
         onclick={() => controller.select('hosted')}>Hosted · {provider}</button>
-      <button type="button" data-action="local" aria-pressed={parakeetSelected} aria-disabled={locked || view.pending || (!parakeetSelected && !eligible)}
-        disabled={!parakeetSelected && !eligible} aria-describedby="local-help" onclick={() => controller.select('local')}>Local · Parakeet</button>
+      <button type="button" data-action="local" aria-pressed={q4Selected} aria-disabled={locked || view.pending || (!q4Selected && !eligible)}
+        disabled={!q4Selected && !eligible} aria-describedby="local-help" onclick={() => controller.select('local')}>{localLabel(parakeet)}</button>
       {#if speech?.visible()}
         <button type="button" aria-controls="apple-speech" onclick={speech.focusLanguage}>Apple Speech languages ↓</button>
       {/if}
     </div>
-    <p role="status">{view.savingSource ? 'Saving source…' : apple ? localLabel('apple-speech', ctx.settings().appleSpeechLocale) : parakeetSelected
-      ? 'Local selected. New recordings stay on this device.'
+    <p role="status">{view.savingSource ? 'Saving source…' : localSelected
+      ? `${localLabel(ctx.settings().localModel, ctx.settings().appleSpeechLocale)} selected. New recordings stay on this device.`
       : `Hosted selected. New recordings go to ${provider}.`}</p>
     <h3 class="device">On this device</h3>
   {/if}
   <div class="model-row">
     <ModelHeading index={0} name="Parakeet" detail="NVIDIA · TDT 0.6B v3 · Q4_K_M" />
     <div class="actions" {@attach controller.attachActions} tabindex="-1" role="group" aria-label="Model controls">
-      {#if !setup && parakeetSelected}<span class="active-tag"><span aria-hidden="true">✓</span> Active</span>{/if}
+      {#if !setup && q4Selected}<span class="active-tag"><span aria-hidden="true">✓</span> Active</span>{/if}
       {#each choices as [action, label] (action)}
         <button type="button" data-action={action} aria-disabled={view.pending || locked || (action === 'remove' && !controller.canRemove())}
           class:use-model={action === 'download' || action === 'verify'} onclick={() => controller.choose(action)}>{label}</button>
@@ -72,9 +71,9 @@
         <button type="button" data-action="hosted" aria-disabled={locked || view.savingSource} aria-describedby="hosted-help"
           onclick={() => controller.select('hosted')}>Switch to Hosted</button>
       {/if}
-      {#if !setup && !parakeetSelected && eligible}
+      {#if !setup && !q4Selected && eligible}
         <button type="button" class="use-model" data-action="local" aria-disabled={locked || view.pending}
-          onclick={() => controller.select('local')}>Use Parakeet</button>
+          onclick={() => controller.select('local')}>Use Parakeet Q4_K_M</button>
       {/if}
     </div>
   </div>
@@ -101,14 +100,14 @@
   <p id="local-help">Local needs no key. Parakeet detects the language, ignores prompt hints and Phrasebook Terms, and supports Replacements.</p>
   {#if view.engineAvailable === false}
     <p class="error">Parakeet is unavailable. It requires an Apple silicon Mac and a build with the local engine.</p>
-  {:else if parakeetSelected && status?.state === 'present_unverified'}
+  {:else if q4Selected && status?.state === 'present_unverified'}
     <p>Echo will verify the file offline at the next recording. You can also verify it now.</p>
-  {:else if parakeetSelected && !eligible && !view.pending}
+  {:else if q4Selected && !eligible && !view.pending}
     <p class="error">Parakeet is unavailable until the model is verified.</p>
-  {:else if !parakeetSelected && !eligible}
-    <p>Install and verify Parakeet to use it.</p>
+  {:else if !q4Selected && !eligible}
+    <p>Install and verify Parakeet Q4_K_M to use it.</p>
   {/if}
-  {#if parakeetSelected && (status?.state === 'installed' || status?.state === 'invalid' || status?.state === 'present_unverified')}
+  {#if q4Selected && (status?.state === 'installed' || status?.state === 'invalid' || status?.state === 'present_unverified')}
     <p>Switch models before removing Parakeet.</p>
   {/if}
   {#if status?.state === 'partial' || status?.state === 'discard_required'}
@@ -156,7 +155,7 @@
 
 <dialog {@attach controller.attachDialog} aria-labelledby="remove-model-title" aria-describedby="remove-model-detail"
   onkeydown={controller.dialogKey} oncancel={(event) => { event.preventDefault(); controller.closeDialog(); }}>
-  <h3 id="remove-model-title">Remove Parakeet?</h3>
+  <h3 id="remove-model-title">Remove Parakeet Q4_K_M?</h3>
   <p id="remove-model-detail">This deletes the model from this device. You can download it again. Your recording destination stays unchanged.</p>
   <div class="actions">
     <button type="button" onclick={() => controller.closeDialog()}>Cancel</button>

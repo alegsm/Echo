@@ -3,17 +3,7 @@ use super::*;
 impl Fixture {
     fn apple(root: &Path, helper: PathBuf) -> Self {
         let fixture = Self::new(root, root.join("no-parakeet"), None);
-        use crate::services::credentials::{tests::CountingStore, CredentialService};
-        let credentials = CountingStore::default();
-        fixture
-            .app
-            .manage(CredentialService::new(credentials.clone()));
-        fixture.app.manage(credentials);
-        let hosted = Arc::new(FakeProvider::default());
-        fixture
-            .app
-            .manage(hosted.clone() as Arc<dyn SegmentProvider>);
-        fixture.app.manage(hosted);
+        fixture.guard_hosted();
         fixture.app.manage(AppleSpeech::fixture(helper, true));
         let storage = fixture.app.state::<EchoStorage>();
         storage.update_settings(0, serde_json::from_value(serde_json::json!({
@@ -293,7 +283,14 @@ fn apple_changes_require_exact_consent_and_revoke_retries_only_on_commit() {
                 },
             )
         };
-        let consent = |from: Option<&str>, to: Option<&str>| json!({"from":"local","to":"local","revision":revision(),"fromAppleSpeechLocale":from,"toAppleSpeechLocale":to,"discardRetries":true});
+        let consent = |from: Option<&str>, to: Option<&str>| {
+            json!({
+                "from":"local","to":"local","revision":revision(),
+                "fromLocalModel":if from.is_some() { "apple-speech" } else { LOCAL_MODEL },
+                "toLocalModel":if to.is_some() { "apple-speech" } else { LOCAL_MODEL },
+                "fromAppleSpeechLocale":from,"toAppleSpeechLocale":to,"discardRetries":true
+            })
+        };
         change(
             json!({"appleSpeechLocale":"en-US","providerId":"xai-stt"}),
             json!(null),
@@ -363,7 +360,7 @@ fn apple_changes_require_exact_consent_and_revoke_retries_only_on_commit() {
         .await
         .unwrap();
         assert_eq!(engine.epoch(), 3);
-        let hosted = || json!({"from":"local","to":"hosted","revision":revision(),"providerId":"xai-stt","keySaved":false,"discardRetries":true});
+        let hosted = || json!({"from":"local","fromLocalModel":"apple-speech","to":"hosted","revision":revision(),"providerId":"xai-stt","keySaved":false,"discardRetries":true});
         let mut approval = hosted();
         assert!(change(
             json!({"transcriptionSource":"hosted"}),
@@ -402,7 +399,7 @@ fn apple_changes_require_exact_consent_and_revoke_retries_only_on_commit() {
             .unwrap()
             .to_owned();
         remove_local_model(
-            dashboard,
+            dashboard.clone(),
             FileArgs(Confirmation {
                 model_id,
                 generation,
@@ -411,6 +408,25 @@ fn apple_changes_require_exact_consent_and_revoke_retries_only_on_commit() {
         .await
         .unwrap();
         assert_eq!(engine.epoch(), 6);
+        let mut to_q8 = consent(Some("en-US"), None);
+        to_q8["toLocalModel"] = json!(LOCAL_MODEL_Q8);
+        change(json!({"localModel":LOCAL_MODEL_Q8}), to_q8, false)
+            .await
+            .unwrap();
+        assert_eq!(engine.epoch(), 7);
+        let mut to_apple = consent(None, Some("en-US"));
+        assert!(change(
+            json!({"localModel":"apple-speech"}),
+            to_apple.clone(),
+            false
+        )
+        .await
+        .is_err());
+        to_apple["fromLocalModel"] = json!(LOCAL_MODEL_Q8);
+        change(json!({"localModel":"apple-speech"}), to_apple, false)
+            .await
+            .unwrap();
+        assert_eq!(engine.epoch(), 8);
     });
 }
 

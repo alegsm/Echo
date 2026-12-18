@@ -6,17 +6,35 @@ use crate::providers::ProviderId;
 
 pub const APPLE_MODEL: &str = "apple-speech";
 
+// Unit enums also accept externally tagged objects by default. Destination
+// evidence and dashboard consent must carry the exact string IDs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String")]
 pub enum LocalModel {
     #[default]
     #[serde(rename = "parakeet-v3-q4-k-m")]
     Parakeet,
+    #[serde(rename = "parakeet-v3-q8-0")]
+    ParakeetQ8,
     #[serde(rename = "apple-speech")]
     AppleSpeech,
 }
 
 pub const LOCAL_MODEL: &str = "parakeet-v3-q4-k-m";
 pub const LOCAL_MODEL_Q8: &str = "parakeet-v3-q8-0";
+
+impl TryFrom<String> for LocalModel {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        match value.as_str() {
+            LOCAL_MODEL => Ok(Self::Parakeet),
+            LOCAL_MODEL_Q8 => Ok(Self::ParakeetQ8),
+            APPLE_MODEL => Ok(Self::AppleSpeech),
+            _ => Err("invalid local model"),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct LocalStages {
@@ -63,11 +81,23 @@ impl From<std::io::Error> for StorageError {
 pub type StorageResult<T> = Result<T, StorageError>;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "lowercase", try_from = "String")]
 pub enum TranscriptionSource {
     #[default]
     Hosted,
     Local,
+}
+
+impl TryFrom<String> for TranscriptionSource {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        match value.as_str() {
+            "local" => Ok(Self::Local),
+            "hosted" => Ok(Self::Hosted),
+            _ => Err("invalid transcription source"),
+        }
+    }
 }
 
 pub(super) fn explicit_value<'de, T: Deserialize<'de>, D: Deserializer<'de>>(

@@ -4,7 +4,7 @@ use super::models::{
     PersistedSettings, SettingsEnvelope, SettingsField, SettingsPatch, SettingsUpdate,
     StorageError, StorageResult, SETTINGS_SCHEMA_VERSION,
 };
-use super::{EchoStorage, TranscriptionSource};
+use super::{EchoStorage, LocalModel, TranscriptionSource};
 use rusqlite::OptionalExtension;
 
 fn marker(connection: &Connection) -> StorageResult<Option<String>> {
@@ -17,20 +17,26 @@ fn marker(connection: &Connection) -> StorageResult<Option<String>> {
         .optional()?)
 }
 
-// Legacy markers only prove the source field exists. Once an Apple locale
-// is saved, bind all three fields to the same transaction, even on Hosted.
-fn evidence(source: TranscriptionSource, model: super::LocalModel, locale: &str) -> String {
-    serde_json::json!([2, source, model, locale]).to_string()
+// Explicit model evidence is sticky, even after switching back to Q4 or Hosted.
+// Once a locale exists, the original Apple format binds all three fields.
+fn evidence(source: TranscriptionSource, model: LocalModel, locale: Option<&str>) -> String {
+    match locale {
+        Some(tag) => serde_json::json!([2, source, model, tag]),
+        None => serde_json::json!([3, source, model]),
+    }
+    .to_string()
 }
 
-fn encode(settings: &PersistedSettings, aware: bool) -> StorageResult<String> {
+fn encode(settings: &PersistedSettings, marker: Option<&str>) -> StorageResult<String> {
     let mut value = serde_json::to_value(settings).map_err(|_| StorageError::Database)?;
     let fields = value.as_object_mut().ok_or(StorageError::Database)?;
-    if !aware {
+    if marker.is_none() {
         fields.remove("transcriptionSource");
     }
-    if settings.apple_speech_locale.is_none() {
+    if matches!(marker, None | Some("1")) {
         fields.remove("localModel");
+    }
+    if settings.apple_speech_locale.is_none() {
         fields.remove("appleSpeechLocale");
     }
     Ok(value.to_string())
@@ -42,7 +48,7 @@ pub fn ensure_default(connection: &Connection) -> StorageResult<()> {
     }
     let mut settings = PersistedSettings::default();
     settings.validate()?;
-    let value = encode(&settings, false)?;
+    let value = encode(&settings, None)?;
     connection.execute(
         "INSERT OR IGNORE INTO settings(id,schema_version,revision,value_json,updated_at)
          VALUES(1,?1,0,?2,strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
@@ -236,7 +242,7 @@ pub(super) fn read(connection: &Connection) -> StorageResult<SettingsEnvelope> {
             rename = "localModel",
             deserialize_with = "super::models::explicit_value"
         )]
-        model: Option<super::LocalModel>,
+        model: Option<LocalModel>,
         #[serde(
             default,
             rename = "appleSpeechLocale",
@@ -252,8 +258,8 @@ pub(super) fn read(connection: &Connection) -> StorageResult<SettingsEnvelope> {
         raw.locale,
     ) {
         (None, None, None, None) | (Some("1"), Some(_), None, None) => (),
-        (Some(saved), Some(source), Some(model), Some(locale))
-            if saved == evidence(source, model, &locale) => {}
+        (Some(saved), Some(source), Some(model), locale)
+            if saved == evidence(source, model, locale.as_deref()) => {}
         _ => return Err(StorageError::Database),
     }
     let mut value: serde_json::Value =
@@ -294,16 +300,32 @@ pub(super) fn write(
     revision: u64,
     settings: PersistedSettings,
 ) -> StorageResult<SettingsEnvelope> {
-    if let Some(locale) = &settings.apple_speech_locale {
-        connection.execute("INSERT INTO schema_meta(key,value) VALUES('transcription_source',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            [evidence(settings.transcription_source,settings.local_model,locale)])?;
-    } else if settings.transcription_source == TranscriptionSource::Local {
+    let previous = marker(connection)?;
+    let next = if settings.apple_speech_locale.is_some()
+        || settings.local_model == LocalModel::ParakeetQ8
+        || !matches!(previous.as_deref(), None | Some("1"))
+    {
+        Some(evidence(
+            settings.transcription_source,
+            settings.local_model,
+            settings.apple_speech_locale.as_deref(),
+        ))
+    } else if previous.is_some() || settings.transcription_source == TranscriptionSource::Local {
+        Some("1".to_owned())
+    } else {
+        None
+    };
+    if let Some(saved) = next
+        .as_deref()
+        .filter(|saved| Some(*saved) != previous.as_deref())
+    {
         connection.execute(
-            "INSERT OR IGNORE INTO schema_meta(key,value) VALUES('transcription_source','1')",
-            [],
+            "INSERT INTO schema_meta(key,value) VALUES('transcription_source',?1)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [saved],
         )?;
     }
-    let value = encode(&settings, marker(connection)?.is_some())?;
+    let value = encode(&settings, next.as_deref())?;
     connection.execute(
         "UPDATE settings SET schema_version=?1,revision=?2,value_json=?3,
          updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=1",

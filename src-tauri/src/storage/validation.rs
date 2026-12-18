@@ -1,4 +1,5 @@
 use crate::providers::ProviderId;
+use crate::services::local_models::ModelId;
 
 use super::models::{
     PersistedSettings, SettingsField, SettingsPatch, StorageError, StorageResult, TranscriptRecord,
@@ -6,9 +7,15 @@ use super::models::{
 };
 
 impl PersistedSettings {
-    pub fn uses_parakeet(&self) -> bool {
-        self.transcription_source == super::TranscriptionSource::Local
-            && self.local_model == super::LocalModel::Parakeet
+    pub(crate) fn selected_parakeet(&self) -> Option<ModelId> {
+        if self.transcription_source != super::TranscriptionSource::Local {
+            return None;
+        }
+        match self.local_model {
+            super::LocalModel::Parakeet => Some(ModelId::Q4),
+            super::LocalModel::ParakeetQ8 => Some(ModelId::Q8),
+            super::LocalModel::AppleSpeech => None,
+        }
     }
 
     pub fn apply_patch(&self, patch: SettingsPatch) -> (Self, Vec<SettingsField>) {

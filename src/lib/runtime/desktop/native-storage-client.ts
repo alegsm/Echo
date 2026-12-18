@@ -1,5 +1,5 @@
 import type { DestinationConsent } from '#lib/core/types.ts';
-import { parakeet, type EchoSettings } from '#lib/core/settings.ts';
+import { parakeet, parakeetQ8, type EchoSettings } from '#lib/core/settings.ts';
 import type { TranscriptRecord } from '#lib/core/transcript.ts';
 import type { NativeCaptureBoundary } from '#lib/runtime/desktop/native-capture-client.ts';
 
@@ -111,7 +111,7 @@ function normalizeSettingsEnvelope(envelope: PersistedSettings): PersistedSettin
   if (localModel === undefined && appleSpeechLocale === undefined) {
     // A pre-Apple client envelope has neither field.
     settings.localModel = parakeet;
-  } else if ((localModel !== parakeet && localModel !== 'apple-speech')
+  } else if ((localModel !== parakeet && localModel !== parakeetQ8 && localModel !== 'apple-speech')
     || (localModel === 'apple-speech' && appleSpeechLocale == null)
     || (appleSpeechLocale != null && (typeof appleSpeechLocale !== 'string' || appleSpeechLocale.length > 128
       || !/^[a-zA-Z]{2,8}(?:-[a-zA-Z0-9]{1,8})*$/.test(appleSpeechLocale)))) {

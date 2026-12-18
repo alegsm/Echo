@@ -1163,3 +1163,17 @@ test('Apple Speech recovery identifies the failed locale and cancels only the cu
     expect(actions).toEqual([['retry', 13], ['cancel', 14]]);
   } finally { await h.cleanup(); }
 });
+
+test('Q8 recovery names the selected variant', async () => {
+  const h = await overlay();
+  try {
+    h.reduced(true);
+    await h.send({ type: 'state_changed', snapshot: { ...initialOverlayState().snapshot, transcriptionSource: 'local',
+      localModel: 'parakeet-v3-q8-0', state: 'error', lastError: 'local_failed' } });
+    await h.send({ type: 'dictation_actions_changed', recovery: { id: 17, secondsRemaining: 60, count: 1 } });
+    h.target.querySelector<import('happy-dom').HTMLButtonElement>('.matrix-shell')!.click();
+    h.settleEvents();
+    await h.settle();
+    expect(h.target.querySelector('.detail-content')?.textContent).toContain('Local · Parakeet v3 Q8_0');
+  } finally { await h.cleanup(); }
+});

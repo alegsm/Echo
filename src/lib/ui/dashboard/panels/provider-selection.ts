@@ -64,12 +64,12 @@ export async function saveDestination(
       || previous.localModel !== next.localModel
       || (next.localModel === 'apple-speech' && previous.appleSpeechLocale !== next.appleSpeechLocale))) {
       if (revision === undefined || !operation.confirmDestination) return 'Open Providers again to confirm the switch.';
-      const common = { revision, from: 'local', discardRetries: true,
+      const common = { revision, from: 'local', fromLocalModel: previous.localModel, discardRetries: true,
         ...(previous.localModel === 'apple-speech' && { fromAppleSpeechLocale: previous.appleSpeechLocale }) } as const;
       const providerId = next.providerId;
       consent = next.transcriptionSource === 'hosted'
         ? { ...common, to: 'hosted', providerId, keySaved: previous.providerKeySaved?.[providerId] === true }
-        : { ...common, to: 'local', ...(next.localModel === 'apple-speech' && { toAppleSpeechLocale: next.appleSpeechLocale }) };
+        : { ...common, to: 'local', toLocalModel: next.localModel, ...(next.localModel === 'apple-speech' && { toAppleSpeechLocale: next.appleSpeechLocale }) };
       if (!await operation.confirmDestination(consent)) return;
       if (recording(ctx) || !unchanged() || revision !== ctx.settingsRevision?.()
         || (consent.to === 'hosted' && consent.keySaved !== (ctx.settings().providerKeySaved?.[providerId] === true))) {

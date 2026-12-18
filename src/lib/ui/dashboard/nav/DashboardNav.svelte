@@ -23,7 +23,8 @@
   const labels = ['History', 'Phrasebook', 'Providers', 'Settings'];
   let page = $derived(activeTab === 'setup' ? undefined : activeTab === 'permissions' ? 'settings' : activeTab);
   let sourceLabel = $derived(ctx.settings().transcriptionSource === 'local'
-    ? (ctx.settings().localModel === 'apple-speech' ? localLabel('apple-speech', ctx.settings().appleSpeechLocale) : 'Local') : providerOptions.find((item) => item.id === ctx.settings().providerId)?.label);
+    ? localLabel(ctx.settings().localModel, ctx.settings().appleSpeechLocale)
+    : providerOptions.find((item) => item.id === ctx.settings().providerId)?.label);
   let platform = $derived(desktopPlatform(ctx.permissions()));
   let shortcut = $derived(shortcutLabel(ctx.settings().pushToTalkShortcut, platform));
   let missing = $derived(ctx.permissions() ? applicablePermissionKinds(ctx.permissions()).some((kind) => !ctx.permissions()![kind]?.granted) : undefined);
