@@ -14,7 +14,14 @@ pub(super) const SMALL: Model = Model {
     filename: "small.gguf",
     bytes: 3,
     sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
-    ..MODEL
+    ..Q4
+};
+
+const SMALL_Q8: Model = Model {
+    filename: "small-q8.gguf",
+    bytes: 4,
+    sha256: "17f488f768db8fbe7a408a9469203c61e03b5fe43214b95a00e7c0c52d2fd933",
+    ..Q8
 };
 
 #[derive(Default)]
@@ -22,7 +29,7 @@ pub(super) struct Fixture {
     origin: Option<Url>,
     idle: Option<Duration>,
     pub sync_fails: bool,
-    disk_full: bool,
+    available: Option<fn(&std::path::Path) -> Result<u64>>,
     pub hook: Option<Box<dyn Fn(Point) -> Result<()> + Send + Sync>>,
 }
 
@@ -31,14 +38,25 @@ impl Fixture {
         let origin = self.origin.clone().ok_or(Error::Network)?;
         let mut download = transport::Download::new(self.idle.unwrap_or(WAIT))?;
         download.loopback = Some(origin);
-        if self.disk_full {
-            download.available = |_| Ok(0);
+        if let Some(available) = self.available {
+            download.available = available;
         }
         Ok(download)
     }
 }
 
+impl LocalModels {
+    pub(crate) fn stalled_download(root: PathBuf, origin: Url) -> Self {
+        let mut manager = Self::new(root);
+        let files = Arc::get_mut(&mut manager.q8).unwrap();
+        files.model = SMALL_Q8;
+        files.fixture.origin = Some(origin);
+        manager
+    }
+}
+
 struct Client {
+    id: ModelId,
     manager: Arc<LocalModels>,
     events: Receiver<Envelope>,
     publish: Publish,
@@ -46,24 +64,42 @@ struct Client {
 
 impl Client {
     fn new(dir: &TempDir, fixture: Fixture) -> Self {
-        let (send, events) = mpsc::channel();
-        let manager = Arc::new(LocalModels {
-            model: SMALL,
-            fixture,
-            ..LocalModels::new(dir.path().into())
-        });
-        Self {
-            manager,
-            events,
-            publish: Arc::new(move |event| {
-                let _ = send.send(event);
-            }),
+        let [q4, _] = Self::pair(dir, fixture, Fixture::default());
+        q4
+    }
+    fn pair(dir: &TempDir, first: Fixture, second: Fixture) -> [Self; 2] {
+        let mut manager = LocalModels::new(dir.path().into());
+        for (slot, model, fixture) in [
+            (&mut manager.q4, SMALL, first),
+            (&mut manager.q8, SMALL_Q8, second),
+        ] {
+            let files = Arc::get_mut(slot).unwrap();
+            files.model = model;
+            files.fixture = fixture;
         }
+        let manager = Arc::new(manager);
+        [ModelId::Q4, ModelId::Q8].map(|id| {
+            let (send, events) = mpsc::channel();
+            Self {
+                id,
+                manager: manager.clone(),
+                events,
+                publish: Arc::new(move |event| {
+                    let _ = send.send(event);
+                }),
+            }
+        })
     }
     fn request(&self, action: Action) -> Result<Status> {
-        self.manager
-            .request(action, self.publish.clone())
-            .map(|e| e.status)
+        let response = self
+            .manager
+            .request(self.id, action, self.publish.clone())?;
+        assert_eq!(response.model_id, self.id);
+        if let Some(catalog) = response.catalog {
+            assert_eq!(catalog.model_id, self.id);
+            assert_eq!(catalog.bytes, response.status.total_bytes);
+        }
+        Ok(response.status)
     }
     fn read(&self) -> Status {
         self.request(Action::Read).unwrap()
@@ -71,6 +107,7 @@ impl Client {
     fn finish(&self) -> Status {
         loop {
             let event = self.events.recv_timeout(WAIT).unwrap();
+            assert_eq!(event.model_id, self.id);
             if !matches!(
                 event.status.state,
                 Phase::Downloading | Phase::Verifying | Phase::Cancelling
@@ -149,6 +186,35 @@ fn passive_restart_verification_tamper_and_confirmed_removal() {
     assert_eq!(fs::read(models(&dir).join("saved")).unwrap(), b"abc");
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn failed_removal_consumes_confirmation_even_when_inventory_is_unchanged() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = root();
+    let client = Client::new(&dir, Fixture::default());
+    fs::create_dir(models(&dir)).unwrap();
+    fs::write(installed(&dir), b"abc").unwrap();
+    let generation = client.read().generation;
+    let original = fs::metadata(models(&dir)).unwrap().permissions();
+    fs::set_permissions(models(&dir), fs::Permissions::from_mode(0o500)).unwrap();
+    let attempt = client.request(Action::Remove(generation.clone()));
+    fs::set_permissions(models(&dir), original).unwrap();
+    let failed = attempt.unwrap();
+    assert_eq!(failed.error, Some(Error::Filesystem));
+    assert_eq!(
+        client.request(Action::Remove(generation)).unwrap_err(),
+        Error::Conflict
+    );
+    assert_eq!(fs::read(installed(&dir)).unwrap(), b"abc");
+    assert_eq!(
+        client
+            .request(Action::Remove(failed.generation))
+            .unwrap()
+            .state,
+        Phase::Missing
+    );
+}
+
 #[test]
 fn changed_or_oversized_partial_requires_fresh_discard_and_never_deletes_install() {
     let dir = root();
@@ -168,9 +234,12 @@ fn changed_or_oversized_partial_requires_fresh_discard_and_never_deletes_install
         client.request(Action::Download).unwrap_err(),
         Error::Conflict
     );
-    let result = client
-        .request(Action::Discard(client.read().generation))
-        .unwrap();
+    let discard = client.read().generation;
+    assert_eq!(
+        client.request(Action::Remove(discard.clone())).unwrap_err(),
+        Error::Conflict
+    );
+    let result = client.request(Action::Discard(discard)).unwrap();
     assert_eq!(result.state, Phase::PresentUnverified);
     assert_eq!(fs::read(installed(&dir)).unwrap(), b"abc");
     assert!(!part(&dir).exists());
@@ -402,7 +471,7 @@ fn descriptor_pin_rejects_replacement_and_same_size_writes() {
         fs::create_dir(models(&dir)).unwrap();
         fs::write(installed(&dir), b"abc").unwrap();
         let client = Client::new(&dir, Fixture::default());
-        let pin = client.manager.reserve().verify(|| true).unwrap();
+        let pin = client.manager.reserve(ModelId::Q4).verify(|| true).unwrap();
         assert_eq!(client.read().state, Phase::Installed);
         assert_eq!(
             client
@@ -415,7 +484,7 @@ fn descriptor_pin_rejects_replacement_and_same_size_writes() {
         }
         fs::write(installed(&dir), b"xyz").unwrap();
         assert!(pin.check().is_err());
-        assert!(client.manager.reserve().verify(|| true).is_err());
+        assert!(client.manager.reserve(ModelId::Q4).verify(|| true).is_err());
         drop(pin);
         assert_eq!(
             client
@@ -425,4 +494,73 @@ fn descriptor_pin_rejects_replacement_and_same_size_writes() {
             Phase::Missing
         );
     }
+}
+
+#[test]
+fn crossed_confirmations_tamper_and_leases_are_variant_specific() {
+    let dir = root();
+    let [q4, q8] = Client::pair(&dir, Fixture::default(), Fixture::default());
+    seed(&dir, b"a");
+    let other = models(&dir).join(SMALL_Q8.filename);
+    let partial = other.with_extension("gguf.part");
+    fs::write(&partial, b"w").unwrap();
+    let first = q4.read().generation;
+    let second = q8.read().generation;
+    assert_eq!(
+        q8.request(Action::Discard(first.clone())).unwrap_err(),
+        Error::Conflict
+    );
+    assert_eq!(
+        q4.request(Action::Discard(second.clone())).unwrap_err(),
+        Error::Conflict
+    );
+    assert_eq!(
+        q8.request(Action::Discard(second.clone())).unwrap().state,
+        Phase::Missing
+    );
+    assert_eq!(q8.finish().state, Phase::Missing);
+    fs::write(&partial, b"wxyz").unwrap();
+    assert_eq!(
+        q8.request(Action::Discard(second)).unwrap_err(),
+        Error::Conflict
+    );
+    q8.request(Action::Verify).unwrap();
+    assert_eq!(q8.finish().state, Phase::Installed);
+    q4.request(Action::Discard(first)).unwrap();
+    fs::write(installed(&dir), b"abc").unwrap();
+    let q4_generation = q4.read().generation;
+    let q8_generation = q8.read().generation;
+    assert_eq!(
+        q4.request(Action::Remove(q8_generation.clone()))
+            .unwrap_err(),
+        Error::Conflict
+    );
+    assert_eq!(
+        q8.request(Action::Remove(q4_generation.clone()))
+            .unwrap_err(),
+        Error::Conflict
+    );
+    let pin = q8.manager.reserve(ModelId::Q8).verify(|| true).unwrap();
+    assert_eq!(
+        q8.request(Action::Remove(q8_generation.clone()))
+            .unwrap_err(),
+        Error::Busy
+    );
+    assert_eq!(
+        q4.request(Action::Remove(q4_generation)).unwrap().state,
+        Phase::Missing
+    );
+    pin.check().unwrap();
+    fs::rename(&other, models(&dir).join("original")).unwrap();
+    fs::write(&other, b"bad!").unwrap();
+    assert!(pin.check().is_err());
+    drop(pin);
+    assert_eq!(
+        q8.request(Action::Remove(q8_generation)).unwrap_err(),
+        Error::Conflict
+    );
+    q8.request(Action::Verify).unwrap();
+    assert_eq!(q8.finish().error, Some(Error::Checksum));
+    assert_eq!(fs::read(other).unwrap(), b"bad!");
+    assert_eq!(fs::read(models(&dir).join("original")).unwrap(), b"wxyz");
 }

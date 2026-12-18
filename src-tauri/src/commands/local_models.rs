@@ -1,10 +1,14 @@
 //! The dashboard supplies intent and opaque identities only.
 use super::window_authorization::require_dashboard;
-use crate::services::local_models::{Action, Envelope, LocalModels};
+use crate::services::local_models::{Action, Envelope, LocalModels, ModelId};
 use std::sync::Arc;
 use tauri::{Emitter, Manager, Runtime, WebviewWindow};
 
-async fn request<R: Runtime>(window: WebviewWindow<R>, action: Action) -> Result<Envelope, String> {
+async fn request<R: Runtime>(
+    window: WebviewWindow<R>,
+    model_id: ModelId,
+    action: Action,
+) -> Result<Envelope, String> {
     require_dashboard(&window)?;
     let models = window.state::<Arc<LocalModels>>().inner().clone();
     let app = window.app_handle().clone();
@@ -19,7 +23,7 @@ async fn request<R: Runtime>(window: WebviewWindow<R>, action: Action) -> Result
                 .ok_or("model_request_refused")?
                 .read_settings()
                 .map_err(|_| "model_request_refused")?;
-            if current.settings.uses_parakeet() {
+            if model_id == ModelId::Q4 && current.settings.uses_parakeet() {
                 return Err("model_request_refused".into());
             }
             Some(guard)
@@ -28,6 +32,7 @@ async fn request<R: Runtime>(window: WebviewWindow<R>, action: Action) -> Result
         };
         models
             .request(
+                model_id,
                 action,
                 Arc::new(move |event| {
                     let _ = app.emit_to("dashboard", "echo-local-model-status", event);
@@ -63,47 +68,92 @@ pub async fn stop_local_engine<R: Runtime>(
     .map_err(|_| "engine_worker_failed")?
 }
 
+// Tauri normally extracts named arguments and ignores additional fields.
+// Decode the complete flat payload so paths and sources are rejected.
+pub(crate) struct FileArgs<T>(pub T);
+
+impl<'a, R: Runtime, T: serde::de::DeserializeOwned> tauri::ipc::CommandArg<'a, R> for FileArgs<T> {
+    fn from_command(
+        command: tauri::ipc::CommandItem<'a, R>,
+    ) -> Result<Self, tauri::ipc::InvokeError> {
+        let tauri::ipc::InvokeBody::Json(body) = command.message.payload() else {
+            return Err("invalid_model_arguments".into());
+        };
+        if !body["modelId"].is_string() {
+            return Err("invalid_model_arguments".into());
+        }
+        serde::Deserialize::deserialize(body)
+            .map(Self)
+            .map_err(|_| "invalid_model_arguments".into())
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Target {
+    pub model_id: ModelId,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Cancellation {
+    model_id: ModelId,
+    operation_id: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Confirmation {
+    pub model_id: ModelId,
+    pub generation: String,
+}
+
 #[tauri::command]
 pub async fn get_local_model_status<R: Runtime>(
     window: WebviewWindow<R>,
+    args: FileArgs<Target>,
 ) -> Result<Envelope, String> {
-    request(window, Action::Read).await
+    request(window, args.0.model_id, Action::Read).await
 }
 
 #[tauri::command]
 pub async fn download_local_model<R: Runtime>(
     window: WebviewWindow<R>,
+    args: FileArgs<Target>,
 ) -> Result<Envelope, String> {
-    request(window, Action::Download).await
+    request(window, args.0.model_id, Action::Download).await
 }
 
 #[tauri::command]
-pub async fn verify_local_model<R: Runtime>(window: WebviewWindow<R>) -> Result<Envelope, String> {
-    request(window, Action::Verify).await
+pub async fn verify_local_model<R: Runtime>(
+    window: WebviewWindow<R>,
+    args: FileArgs<Target>,
+) -> Result<Envelope, String> {
+    request(window, args.0.model_id, Action::Verify).await
 }
 
 #[tauri::command]
 pub async fn cancel_local_model_download<R: Runtime>(
     window: WebviewWindow<R>,
-    operation_id: String,
+    args: FileArgs<Cancellation>,
 ) -> Result<Envelope, String> {
-    request(window, Action::Cancel(operation_id)).await
+    request(window, args.0.model_id, Action::Cancel(args.0.operation_id)).await
 }
 
 #[tauri::command]
 pub async fn discard_local_model_partial<R: Runtime>(
     window: WebviewWindow<R>,
-    generation: String,
+    args: FileArgs<Confirmation>,
 ) -> Result<Envelope, String> {
-    request(window, Action::Discard(generation)).await
+    request(window, args.0.model_id, Action::Discard(args.0.generation)).await
 }
 
 #[tauri::command]
 pub async fn remove_local_model<R: Runtime>(
     window: WebviewWindow<R>,
-    generation: String,
+    args: FileArgs<Confirmation>,
 ) -> Result<Envelope, String> {
-    request(window, Action::Remove(generation)).await
+    request(window, args.0.model_id, Action::Remove(args.0.generation)).await
 }
 
 #[cfg(test)]
@@ -114,11 +164,16 @@ mod tests {
     use tauri::Manager;
 
     use super::*;
+    use serde_json::{json, Value};
+
+    const Q4_ID: &str = "parakeet-v3-q4-k-m";
+    const Q8_ID: &str = "parakeet-v3-q8-0";
 
     fn invoke(
         app: &tauri::App<MockRuntime>,
         label: &str,
         command: &str,
+        body: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
         let window = app.get_webview_window(label).unwrap_or_else(|| {
             tauri::WebviewWindowBuilder::new(app, label, Default::default())
@@ -138,9 +193,7 @@ mod tests {
                 }
                 .parse()
                 .unwrap(),
-                body: InvokeBody::Json(
-                    serde_json::json!({"operationId":"stale","generation":"stale","idleGeneration":1}),
-                ),
+                body: InvokeBody::Json(body),
                 headers: Default::default(),
                 invoke_key: INVOKE_KEY.to_string(),
             },
@@ -176,41 +229,61 @@ mod tests {
                 )
                 .unwrap();
         };
-        let status =
-            tauri::async_runtime::block_on(get_local_model_status(window.clone())).unwrap();
-        let generation = serde_json::to_value(status).unwrap()["status"]["generation"]
-            .as_str()
-            .unwrap()
-            .to_owned();
+        let observed = |model_id| {
+            let status = tauri::async_runtime::block_on(get_local_model_status(
+                window.clone(),
+                FileArgs(Target { model_id }),
+            ))
+            .unwrap();
+            FileArgs(Confirmation {
+                model_id,
+                generation: serde_json::to_value(status).unwrap()["status"]["generation"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            })
+        };
+        let q4_generation = observed(ModelId::Q4).0.generation;
+        let q4 = || {
+            FileArgs(Confirmation {
+                model_id: ModelId::Q4,
+                generation: q4_generation.clone(),
+            })
+        };
+        let remove = |confirmation| {
+            tauri::async_runtime::block_on(remove_local_model(window.clone(), confirmation))
+        };
         let guard = models.engine.transition().unwrap();
-        let removal =
-            tauri::async_runtime::spawn(remove_local_model(window.clone(), generation.clone()));
+        let removal = tauri::async_runtime::spawn(remove_local_model(window.clone(), q4()));
         select(0, TranscriptionSource::Local);
         drop(guard);
         assert!(tauri::async_runtime::block_on(removal).unwrap().is_err());
 
-        let pin = models.reserve().verify(|| true).unwrap();
+        assert!(remove(q4()).is_err());
+        let q8 = root.path().join("models/parakeet-tdt-0.6b-v3-Q8_0.gguf");
+        std::fs::write(&q8, b"invalid").unwrap();
+        let activity = models.engine.admit(None).unwrap();
+        assert!(remove(observed(ModelId::Q8)).is_err());
+        drop(activity);
+        let pin = models.reserve(ModelId::Q4).verify(|| true).unwrap();
+        remove(observed(ModelId::Q8)).unwrap();
+        assert!(!q8.exists());
         select(1, TranscriptionSource::Hosted);
-        let remove = || {
-            tauri::async_runtime::block_on(remove_local_model(window.clone(), generation.clone()))
-        };
-        assert!(remove().is_err());
+        assert!(remove(q4()).is_err());
         pin.check().unwrap();
         drop(pin);
         assert_eq!(
-            serde_json::to_value(remove().unwrap()).unwrap()["status"]["state"],
+            serde_json::to_value(remove(q4()).unwrap()).unwrap()["status"]["state"],
             "missing"
         );
     }
 
-    #[test]
-    fn compiled_grants_and_handlers_are_dashboard_only() {
-        let root = tempfile::tempdir().unwrap();
-        // A non-directory makes even a mistaken attempt to download offline.
-        let blocked = root.path().join("models");
-        std::fs::write(&blocked, b"untouched").unwrap();
-        let app = mock_builder()
-            .manage(Arc::new(LocalModels::new(root.path().into())))
+    fn model_app(root: &std::path::Path, models: LocalModels) -> tauri::App<MockRuntime> {
+        mock_builder()
+            .manage(Arc::new(models))
+            .manage(crate::storage::test_support::initialized(
+                &root.join("settings.sqlite3"),
+            ))
             .invoke_handler(tauri::generate_handler![
                 get_local_engine_status,
                 stop_local_engine,
@@ -222,7 +295,93 @@ mod tests {
                 remove_local_model
             ])
             .build(tauri::generate_context!(test = true))
+            .unwrap()
+    }
+
+    #[test]
+    fn dashboard_manages_only_the_requested_variant_over_ipc() {
+        use tauri::Listener;
+        let root = tempfile::tempdir().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}/model", listener.local_addr().unwrap());
+        let app = model_app(
+            root.path(),
+            LocalModels::stalled_download(root.path().into(), origin.parse().unwrap()),
+        );
+        let window = tauri::WebviewWindowBuilder::new(&app, "dashboard", Default::default())
+            .build()
             .unwrap();
+        let (send, events) = std::sync::mpsc::channel();
+        window.listen("echo-local-model-status", move |event| {
+            let value: Value = serde_json::from_str(event.payload()).unwrap();
+            send.send(value).unwrap();
+        });
+        let wait = |phase: &str| loop {
+            let value = events
+                .recv_timeout(std::time::Duration::from_secs(8))
+                .unwrap();
+            assert_eq!(value["modelId"], Q8_ID);
+            assert!(value.get("catalog").is_none());
+            if value["status"]["state"] == phase {
+                break;
+            }
+        };
+        let call = |name, mut args: Value| {
+            args["modelId"] = Q8_ID.into();
+            let value = invoke(&app, "dashboard", name, args).unwrap();
+            assert_eq!(value["modelId"], Q8_ID);
+            assert_eq!(value["status"]["totalBytes"], 4);
+            value["status"].clone()
+        };
+        let status = || call("get_local_model_status", json!({}));
+        assert_eq!(status()["state"], "missing");
+        let started = call("download_local_model", json!({}));
+        let cancel = json!({"operationId": started["operationId"]});
+        assert_eq!(
+            call("cancel_local_model_download", cancel)["state"],
+            "cancelling"
+        );
+        wait("missing");
+        let partial = root.path().join("models/small-q8.gguf.part");
+        std::fs::write(&partial, b"w").unwrap();
+        assert_eq!(
+            call(
+                "discard_local_model_partial",
+                json!({"generation": status()["generation"]})
+            )["state"],
+            "missing"
+        );
+        wait("missing");
+        std::fs::write(&partial, b"wxyz").unwrap();
+        assert_eq!(call("verify_local_model", json!({}))["state"], "verifying");
+        wait("installed");
+        let generation = status()["generation"].clone();
+        assert!(invoke(
+            &app,
+            "dashboard",
+            "remove_local_model",
+            json!({"modelId": Q4_ID, "generation":generation})
+        )
+        .is_err());
+        assert_eq!(
+            call("remove_local_model", json!({"generation":generation}))["state"],
+            "missing"
+        );
+        assert!(!app
+            .state::<crate::storage::EchoStorage>()
+            .read_settings()
+            .unwrap()
+            .settings
+            .uses_parakeet());
+    }
+
+    #[test]
+    fn compiled_grants_and_handlers_are_dashboard_only() {
+        let root = tempfile::tempdir().unwrap();
+        // A non-directory makes even a mistaken attempt to download offline.
+        let blocked = root.path().join("models");
+        std::fs::write(&blocked, b"untouched").unwrap();
+        let app = model_app(root.path(), LocalModels::new(root.path().into()));
         for command in [
             "get_local_engine_status",
             "stop_local_engine",
@@ -233,15 +392,55 @@ mod tests {
             "discard_local_model_partial",
             "remove_local_model",
         ] {
-            let denied = invoke(&app, "overlay", command).unwrap_err();
+            let mut args = match command {
+                "stop_local_engine" => json!({"idleGeneration":1}),
+                "cancel_local_model_download" => json!({"operationId":"stale"}),
+                "discard_local_model_partial" | "remove_local_model" => {
+                    json!({"generation":"stale"})
+                }
+                _ => json!({}),
+            };
+            if command.contains("local_model") {
+                assert!(
+                    invoke(&app, "dashboard", command, args.clone())
+                        .unwrap_err()
+                        .contains("invalid_model_arguments"),
+                    "{command} accepted missing modelId"
+                );
+                for invalid in [
+                    json!("unknown"),
+                    Value::Null,
+                    json!({"parakeet-v3-q4-k-m":null}),
+                ] {
+                    args["modelId"] = invalid;
+                    let error = invoke(&app, "dashboard", command, args.clone()).unwrap_err();
+                    assert!(
+                        error.contains("invalid_model_arguments"),
+                        "{command} reached state"
+                    );
+                }
+                args["modelId"] = Q4_ID.into();
+                for key in ["path", "source"] {
+                    let mut injected = args.clone();
+                    injected[key] = "foreign".into();
+                    let error = invoke(&app, "dashboard", command, injected).unwrap_err();
+                    assert!(
+                        error.contains("invalid_model_arguments"),
+                        "{command} reached state"
+                    );
+                }
+            }
+            let denied = invoke(&app, "overlay", command, args.clone()).unwrap_err();
             assert!(denied.contains("not allowed"), "{command}: {denied}");
-            let reply = invoke(&app, "dashboard", command);
+            let reply = invoke(&app, "dashboard", command, args);
             if command == "get_local_engine_status" {
                 assert_eq!(reply.unwrap()["state"], "stopped");
             } else if command == "stop_local_engine" {
                 assert!(reply.is_err());
             } else if command == "get_local_model_status" {
                 let value = reply.unwrap();
+                assert_eq!(value["modelId"], Q4_ID);
+                assert_eq!(value["catalog"]["modelId"], Q4_ID);
                 assert_eq!(value["status"]["state"], "unavailable");
                 assert_eq!(value["catalog"]["languages"].as_array().unwrap().len(), 25);
                 assert_eq!(value["catalog"]["bytes"], 485425504);
@@ -249,6 +448,28 @@ mod tests {
                     .as_str()
                     .unwrap()
                     .contains("NVIDIA"));
+                let other = invoke(&app, "dashboard", command, json!({"modelId":Q8_ID})).unwrap();
+                assert_eq!(other["modelId"], Q8_ID);
+                let catalog = &other["catalog"];
+                assert_eq!(catalog["modelId"], Q8_ID);
+                assert_eq!(catalog["filename"], "parakeet-tdt-0.6b-v3-Q8_0.gguf");
+                assert_eq!(catalog["bytes"], 739508576);
+                assert_eq!(
+                    catalog["sha256"],
+                    "5859f77944efcd8eafa23a6350731960b2b55b2203df51f319665c807d802cc7"
+                );
+                assert_eq!(
+                    catalog["revision"],
+                    "d8d8c32cb2017c57e5307767343e97870f8a7f53"
+                );
+                assert_eq!(
+                    catalog["source"],
+                    "https://huggingface.co/handy-computer/parakeet-tdt-0.6b-v3-gguf"
+                );
+                for key in ["notice", "license", "languages"] {
+                    assert_eq!(catalog[key], value["catalog"][key]);
+                }
+                assert!(catalog["notice"].as_str().unwrap().contains("Q8_0"));
             } else {
                 assert!(
                     reply.unwrap_err().contains("model_request_refused"),
@@ -276,36 +497,29 @@ mod tests {
                 stop_local_engine(window.clone(), 1).await.unwrap_err(),
                 "window_not_authorized"
             );
-            assert_eq!(
-                get_local_model_status(window.clone()).await.unwrap_err(),
-                "window_not_authorized"
-            );
-            assert_eq!(
-                download_local_model(window.clone()).await.unwrap_err(),
-                "window_not_authorized"
-            );
-            assert_eq!(
-                verify_local_model(window.clone()).await.unwrap_err(),
-                "window_not_authorized"
-            );
-            assert_eq!(
-                cancel_local_model_download(window.clone(), String::new())
-                    .await
-                    .unwrap_err(),
-                "window_not_authorized"
-            );
-            assert_eq!(
-                discard_local_model_partial(window.clone(), String::new())
-                    .await
-                    .unwrap_err(),
-                "window_not_authorized"
-            );
-            assert_eq!(
-                remove_local_model(window.clone(), String::new())
-                    .await
-                    .unwrap_err(),
-                "window_not_authorized"
-            );
+            for model_id in [ModelId::Q4, ModelId::Q8] {
+                let target = || FileArgs(Target { model_id });
+                let confirmation = || {
+                    FileArgs(Confirmation {
+                        model_id,
+                        generation: String::new(),
+                    })
+                };
+                let cancel = FileArgs(Cancellation {
+                    model_id,
+                    operation_id: String::new(),
+                });
+                for result in [
+                    get_local_model_status(window.clone(), target()).await,
+                    download_local_model(window.clone(), target()).await,
+                    verify_local_model(window.clone(), target()).await,
+                    cancel_local_model_download(window.clone(), cancel).await,
+                    discard_local_model_partial(window.clone(), confirmation()).await,
+                    remove_local_model(window.clone(), confirmation()).await,
+                ] {
+                    assert_eq!(result.unwrap_err(), "window_not_authorized");
+                }
+            }
         });
     }
 }

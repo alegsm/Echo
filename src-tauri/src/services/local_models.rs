@@ -1,4 +1,4 @@
-//! One manager owns both names. Only an explicit download may contact the network.
+//! Each variant owns its files and writer. Only an explicit download may contact the network.
 mod catalog;
 mod files;
 mod operation;
@@ -6,14 +6,15 @@ mod operation;
 mod tests;
 mod transport;
 
-use catalog::{Model, MODEL};
+pub(crate) use catalog::ModelId;
+use catalog::{Model, Q4, Q8};
 use files::{Inventory, Paths, Stamp};
 use operation::Operation;
 use serde::Serialize;
 use std::{
     io,
     path::PathBuf,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Condvar, Mutex, MutexGuard},
     task::Waker,
     thread,
     time::Instant,
@@ -77,9 +78,10 @@ struct Status {
 }
 
 #[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct Envelope {
+    model_id: ModelId,
     sequence: u64,
-    #[serde(rename = "engineAvailable")]
     engine_available: bool,
     status: Status,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -166,9 +168,11 @@ impl State {
         (phase, file.bytes)
     }
 
-    fn snapshot(&self, total: u64) -> Envelope {
+    fn snapshot(&self, model: Model) -> Envelope {
+        let total = model.bytes;
         let (state, downloaded_bytes) = self.phase(total);
         Envelope {
+            model_id: model.model_id,
             sequence: self.sequence,
             engine_available: super::local_engine::available(),
             status: Status {
@@ -190,13 +194,20 @@ impl State {
 
 pub(crate) struct LocalModels {
     pub(crate) engine: Arc<super::local_engine::Supervisor>,
+    q4: Arc<ModelFiles>,
+    q8: Arc<ModelFiles>,
+    #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+    helper: Option<PathBuf>,
+}
+
+struct ModelFiles {
     root: PathBuf,
     model: Model,
     state: Mutex<State>,
+    idle: Condvar,
+    reserved_bytes: Arc<Mutex<u64>>,
     #[cfg(test)]
     fixture: tests::Fixture,
-    #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
-    helper: Option<PathBuf>,
 }
 
 type Publish = Arc<dyn Fn(Envelope) + Send + Sync>;
@@ -210,28 +221,70 @@ impl LocalModels {
     ) -> Arc<Self> {
         let mut manager = Self::new(root);
         manager.helper = Some(helper);
-        let paths = Paths::new(&manager.root, manager.model);
+        let q4 = Arc::get_mut(&mut manager.q4).unwrap();
+        let paths = Paths::new(&q4.root, q4.model);
         std::fs::create_dir_all(&paths.directory).unwrap();
-        let installed = paths.directory.join(manager.model.filename);
         if let Some(source) = source {
-            assert!(std::fs::copy(source, installed).is_ok());
+            assert!(std::fs::copy(source, paths.directory.join(q4.model.filename)).is_ok());
         } else {
-            manager.model = tests::SMALL;
-            std::fs::write(paths.directory.join(manager.model.filename), b"abc").unwrap();
+            q4.model = tests::SMALL;
+            std::fs::write(paths.directory.join(q4.model.filename), b"abc").unwrap();
         }
         Arc::new(manager)
     }
 
     pub fn new(root: PathBuf) -> Self {
+        let reserved_bytes = Arc::new(Mutex::new(0));
         Self {
-            root,
             engine: Arc::default(),
-            model: MODEL,
-            state: Mutex::default(),
-            #[cfg(test)]
-            fixture: Default::default(),
+            q4: Arc::new(ModelFiles::new(root.clone(), Q4, reserved_bytes.clone())),
+            q8: Arc::new(ModelFiles::new(root, Q8, reserved_bytes)),
             #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
             helper: None,
+        }
+    }
+
+    fn files(&self, id: ModelId) -> &Arc<ModelFiles> {
+        match id {
+            ModelId::Q4 => &self.q4,
+            ModelId::Q8 => &self.q8,
+        }
+    }
+
+    pub fn request(&self, id: ModelId, action: Action, publish: Publish) -> Result<Envelope> {
+        self.files(id).request(action, publish)
+    }
+
+    pub fn shutdown(&self) {
+        for files in [&self.q4, &self.q8] {
+            files.interrupt();
+        }
+        if self.engine.shutdown().is_err() {
+            log::error!("Local engine shutdown failed");
+        }
+        // A sealed writer must finish publishing before another session
+        // can inspect or resume either file.
+        for files in [&self.q4, &self.q8] {
+            drop(
+                files
+                    .idle
+                    .wait_while(files.lock(), |s| s.active.is_some())
+                    .unwrap_or_else(|e| e.into_inner()),
+            );
+        }
+    }
+}
+
+impl ModelFiles {
+    fn new(root: PathBuf, model: Model, reserved_bytes: Arc<Mutex<u64>>) -> Self {
+        Self {
+            root,
+            model,
+            state: Mutex::default(),
+            idle: Condvar::new(),
+            reserved_bytes,
+            #[cfg(test)]
+            fixture: Default::default(),
         }
     }
 
@@ -239,10 +292,7 @@ impl LocalModels {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub fn shutdown(&self) {
-        if self.engine.shutdown().is_err() {
-            log::error!("Local engine shutdown failed");
-        }
+    fn interrupt(&self) {
         let mut state = self.lock();
         state.shutdown = true;
         if let Some(active) = state
@@ -267,7 +317,7 @@ impl LocalModels {
         let mut state = self.lock();
         state.refresh(&paths);
         if matches!(action, Action::Read) {
-            let mut reply = state.snapshot(total);
+            let mut reply = state.snapshot(self.model);
             reply.catalog = Some(self.model);
             return Ok(reply);
         }
@@ -284,7 +334,7 @@ impl LocalModels {
             active.phase = Phase::Cancelling;
             let wake = active.waiting.take();
             state.sequence += 1;
-            let reply = state.snapshot(total);
+            let reply = state.snapshot(self.model);
             drop(state);
             if let Some(waker) = wake {
                 waker.wake();
@@ -301,7 +351,9 @@ impl LocalModels {
             if !partial && Arc::strong_count(&state.leases) > 1 {
                 return Err(Error::Busy);
             }
-            if generation != state.generation.to_string() {
+            // A partial takes precedence, even when both leaves exist.
+            // Its discard confirmation can never authorize removing the install.
+            if partial != files.partial.is_some() || generation != state.generation.to_string() {
                 return Err(Error::Conflict);
             }
             let stamp = if partial {
@@ -311,10 +363,11 @@ impl LocalModels {
             }
             .ok_or(Error::Conflict)?;
             let result = paths.delete(stamp, partial);
+            // Consume the confirmation even if deletion left the file intact.
+            state.observed = None;
             state.refresh(&paths);
             state.error = result.err();
-            state.sequence += 1;
-            let reply = state.snapshot(total);
+            let reply = state.snapshot(self.model);
             drop(state);
             publish(reply.clone());
             return Ok(reply);
@@ -352,7 +405,7 @@ impl LocalModels {
             state.active = None;
             state.error = Some(Error::Worker);
         }
-        let reply = state.snapshot(total);
+        let reply = state.snapshot(self.model);
         drop(state);
         publish(reply.clone());
         Ok(reply)
@@ -369,7 +422,7 @@ enum Point {
 }
 
 #[cfg(test)]
-impl LocalModels {
+impl ModelFiles {
     fn reach(&self, point: Point) -> Result<()> {
         if let Some(hook) = &self.fixture.hook {
             hook(point)?;
@@ -381,6 +434,7 @@ impl LocalModels {
 #[derive(Clone)]
 pub(crate) struct Reservation {
     models: Arc<LocalModels>,
+    id: ModelId,
     _pin: Arc<()>,
 }
 
@@ -391,10 +445,11 @@ pub(crate) struct VerifiedModel {
 }
 
 impl LocalModels {
-    pub(crate) fn reserve(self: &Arc<Self>) -> Reservation {
+    pub(crate) fn reserve(self: &Arc<Self>, id: ModelId) -> Reservation {
         Reservation {
             models: self.clone(),
-            _pin: self.lock().leases.clone(),
+            id,
+            _pin: self.files(id).lock().leases.clone(),
         }
     }
 }
@@ -412,7 +467,7 @@ impl Reservation {
     // Only a blocking worker opens or verifies the descriptor. A cached digest
     // belongs to the complete file stamp, never to the filename alone.
     pub(crate) fn verify(&self, live: impl Fn() -> bool) -> Result<VerifiedModel> {
-        let manager = &self.models;
+        let manager = self.models.files(self.id);
         let paths = Paths::new(&manager.root, manager.model);
         let (stamp, cached) = {
             let mut state = manager.lock();

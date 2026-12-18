@@ -6,7 +6,9 @@ use crate::audio::{
 };
 use crate::services::apple_speech::AppleSpeech;
 use crate::services::{
-    local_models::LocalModels, runtime::EchoRuntime, transcription_jobs::AttemptProof,
+    local_models::{LocalModels, ModelId},
+    runtime::EchoRuntime,
+    transcription_jobs::AttemptProof,
 };
 use crate::storage::{EchoStorage, SettingsPatch, TranscriptionSource, LOCAL_MODEL};
 use std::{
@@ -458,7 +460,9 @@ fn installed_q4_public_capture() {
             if intent == "silence" {
                 // Capture rejects all-zero input before sealing. Exercise the
                 // same warm worker directly to prove silence at the RUN boundary.
-                let engine = crate::services::local_engine::Engine::start(fixture.models.reserve());
+                let engine = crate::services::local_engine::Engine::start(
+                    fixture.models.reserve(ModelId::Q4),
+                );
                 let audio = crate::audio::encode_wav(&samples, 16000, 1);
                 let text = engine.run(audio.into(), Arc::new(|| true)).await.unwrap();
                 assert!(text.is_empty());
@@ -501,7 +505,8 @@ fn installed_q4_public_capture() {
 
         let supervisor = &fixture.models.engine;
         for expiry in [true, false] {
-            let engine = crate::services::local_engine::Engine::start(fixture.models.reserve());
+            let engine =
+                crate::services::local_engine::Engine::start(fixture.models.reserve(ModelId::Q4));
             let audio = crate::audio::encode_wav(&pieces, 16000, 1);
             assert!(!engine
                 .run(audio.into(), Arc::new(|| true))
@@ -771,14 +776,14 @@ fn abandoned_recordings_reset_before_reusing_the_same_helper() {
         script(&helper, &format!("{log}\n{body}"));
         let fixture = Fixture::new(root.path(), helper, None);
         let engine = &fixture.models.engine;
-        let first = Engine::start(fixture.models.reserve());
+        let first = Engine::start(fixture.models.reserve(ModelId::Q4));
         wait_until(|| engine.status().state == "running").await;
         first.stop();
         wait_until(|| engine.status().state != "running").await;
         assert_eq!(engine.status().state, "idle");
         let previous = engine.status().idle_generation.unwrap();
 
-        let second = Engine::start(fixture.models.reserve());
+        let second = Engine::start(fixture.models.reserve(ModelId::Q4));
         let audio = crate::audio::encode_wav(&[0.2; 320], 16000, 1);
         second.run(audio.into(), Arc::new(|| true)).await.unwrap();
         drop(second);
@@ -831,7 +836,7 @@ fn cancelled_run_discards_its_reply_and_reuses_the_reset_helper() {
         );
         let fixture = Fixture::new(root.path(), helper, None);
         let engine = &fixture.models.engine;
-        let attempt = Engine::start(fixture.models.reserve());
+        let attempt = Engine::start(fixture.models.reserve(ModelId::Q4));
         let client = attempt.clone();
         let pending = tauri::async_runtime::spawn(async move {
             let audio = crate::audio::encode_wav(&[0.2; 320], 16000, 1);
@@ -846,7 +851,7 @@ fn cancelled_run_discards_its_reply_and_reuses_the_reset_helper() {
         );
         wait_until(|| engine.status().state != "running").await;
         assert_eq!(engine.status().state, "idle");
-        let next = Engine::start(fixture.models.reserve());
+        let next = Engine::start(fixture.models.reserve(ModelId::Q4));
         let audio = crate::audio::encode_wav(&[0.3; 320], 16000, 1);
         assert_eq!(
             next.run(audio.into(), Arc::new(|| true)).await.unwrap(),
@@ -878,7 +883,7 @@ read_frame"
             );
             let fixture = Fixture::new(root.path(), helper, None);
             let engine = &fixture.models.engine;
-            let attempt = Engine::start(fixture.models.reserve());
+            let attempt = Engine::start(fixture.models.reserve(ModelId::Q4));
             let client = attempt.clone();
             let pending = tauri::async_runtime::spawn(async move {
                 let audio = crate::audio::encode_wav(&[0.2; 320], 16000, 1);
@@ -927,7 +932,7 @@ fn abandoned_recording_rejects_a_bad_reset() {
         );
         let fixture = Fixture::new(root.path(), helper, None);
         let engine = &fixture.models.engine;
-        let attempt = Engine::start(fixture.models.reserve());
+        let attempt = Engine::start(fixture.models.reserve(ModelId::Q4));
         wait_until(|| engine.status().state == "running").await;
         drop(attempt);
         wait_until(|| engine.status().state != "running").await;
@@ -1145,7 +1150,7 @@ fn failed_run_releases_the_q4_slot_before_notifying_the_caller() {
         let helper = root.path().join("fixture");
         script(&helper, &SUCCESS.replace(r"\002\200\006", r"\004\200\006"));
         let fixture = Fixture::new(root.path(), helper.clone(), None);
-        let attempt = Engine::start(fixture.models.reserve());
+        let attempt = Engine::start(fixture.models.reserve(ModelId::Q4));
         let wav = crate::audio::encode_wav(&[0.2; 320], 16000, 1);
         let error = attempt
             .run(wav.clone().into(), Arc::new(|| true))
@@ -1174,7 +1179,7 @@ fn failed_finish_releases_the_q4_slot_before_notifying_the_caller() {
         let helper = root.path().join("fixture");
         script(&helper, &SUCCESS.replace(r"\004\200", r"\002\200"));
         let fixture = Fixture::new(root.path(), helper.clone(), None);
-        let attempt = Engine::start(fixture.models.reserve());
+        let attempt = Engine::start(fixture.models.reserve(ModelId::Q4));
         assert_eq!(
             attempt.finish().await.unwrap_err().code,
             SttJobErrorCode::LocalFailed

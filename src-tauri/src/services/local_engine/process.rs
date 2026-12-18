@@ -554,7 +554,7 @@ impl Child {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::local_models::LocalModels;
+    use crate::services::local_models::{LocalModels, ModelId};
 
     #[test]
     fn blocked_writes_and_reads_time_out_and_reap() {
@@ -564,7 +564,7 @@ mod tests {
             std::fs::write(&program, b"#!/bin/sh\nexec /bin/sleep 20\n").unwrap();
             std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
             let manager = LocalModels::fixture(temp.path().into(), None, program.clone());
-            let pin = manager.reserve().verify(|| true).unwrap();
+            let pin = manager.reserve(ModelId::Q4).verify(|| true).unwrap();
             let child = Child::spawn(&program, pin).unwrap();
             let pid = child.pid;
             let start = Instant::now();

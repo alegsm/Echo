@@ -1,5 +1,6 @@
 use std::{
     io::{Seek, SeekFrom},
+    sync::Mutex,
     time::Duration,
 };
 
@@ -24,6 +25,37 @@ pub(super) struct Download {
     #[cfg(test)]
     pub loopback: Option<Url>,
     pub available: fn(&std::path::Path) -> Result<u64>,
+}
+
+// Both variants share the same volume. Reserve only bytes still to be
+// written and release the balance on every exit, including timeout.
+struct DownloadSpace<'a> {
+    total: &'a Mutex<u64>,
+    remaining: u64,
+}
+
+impl DownloadSpace<'_> {
+    fn reserve(&mut self, required: u64, available: impl FnOnce() -> Result<u64>) -> Result<()> {
+        let mut total = self.total.lock().unwrap_or_else(|e| e.into_inner());
+        let needed = *total - self.remaining + required;
+        if available()? < needed {
+            return Err(Error::Space);
+        }
+        *total = needed;
+        self.remaining = required;
+        Ok(())
+    }
+
+    fn release(&mut self, bytes: u64) {
+        *self.total.lock().unwrap_or_else(|e| e.into_inner()) -= bytes;
+        self.remaining -= bytes;
+    }
+}
+
+impl Drop for DownloadSpace<'_> {
+    fn drop(&mut self) {
+        self.release(self.remaining);
+    }
 }
 
 impl Download {
@@ -150,25 +182,21 @@ impl Download {
         }
     }
 
-    fn space(&self, paths: &Paths, required: u64) -> Result<()> {
-        if (self.available)(&paths.directory)? < required {
-            return Err(Error::Space);
-        }
-        Ok(())
-    }
-
     async fn request(
         &self,
         op: &Operation,
         paths: &Paths,
         opened: &Opened,
+        space: &mut DownloadSpace<'_>,
     ) -> Result<reqwest::Response> {
         let mut url = self.endpoint(op)?;
         let offset = opened.stamp.bytes;
         for hop in 0..=MAX_REDIRECTS {
             self.validate(&url)?;
             paths.check(opened, true)?;
-            self.space(paths, op.model.bytes - offset)?;
+            space.reserve(op.model.bytes - offset, || {
+                (self.available)(&paths.directory)
+            })?;
             let reply = op.wait(self.get(url.clone(), offset)).await?;
             if !matches!(reply.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
                 return Ok(reply);
@@ -189,11 +217,15 @@ impl Download {
     }
 
     async fn receive(&self, op: &Operation, paths: &Paths, opened: &mut Opened) -> Result<()> {
-        let mut reply = self.request(op, paths, opened).await?;
+        let mut space = DownloadSpace {
+            total: &op.manager.reserved_bytes,
+            remaining: 0,
+        };
+        let mut reply = self.request(op, paths, opened, &mut space).await?;
         let size = op.model.bytes;
         let mut count = response_offset(reply.status(), reply.headers(), opened.stamp.bytes, size)?;
         if count != opened.stamp.bytes {
-            self.space(paths, size)?;
+            space.reserve(size, || (self.available)(&paths.directory))?;
             op.check()?;
             paths.restart(opened)?;
         }
@@ -209,6 +241,7 @@ impl Download {
             for bytes in chunk.chunks(CHUNK) {
                 op.check()?;
                 paths.append(opened, bytes)?;
+                space.release(bytes.len() as u64);
                 count += bytes.len() as u64;
                 if count != opened.stamp.bytes {
                     return Err(Error::Conflict);

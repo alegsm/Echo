@@ -1,6 +1,6 @@
 //! Initialized native settings reads and dashboard-only revision-checked updates.
 
-use crate::services::local_models::LocalModels;
+use crate::services::local_models::{LocalModels, ModelId};
 use crate::storage::{PersistedSettings, TranscriptionSource};
 use std::sync::Arc;
 use tauri::{Emitter, Manager, WebviewWindow};
@@ -195,7 +195,7 @@ pub(crate) async fn update_settings_with<R: tauri::Runtime>(
                         }
                         verified = Some(
                             models
-                                .reserve()
+                                .reserve(ModelId::Q4)
                                 .verify(|| true)
                                 .map_err(|_| "local_unavailable")?,
                         );

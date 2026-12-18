@@ -147,7 +147,7 @@ export function createLocalModelController(
   }
 
   function canSelectLocal() {
-    return view.engineAvailable === true && view.status?.state === 'installed';
+    return view.catalog?.modelId === parakeet && view.engineAvailable === true && view.status?.state === 'installed';
   }
 
   function locked() {
@@ -190,7 +190,9 @@ export function createLocalModelController(
   }
 
   function apply(envelope: ModelEnvelope) {
-    if (disposed || envelope.sequence <= sequence) return;
+    if (disposed || envelope.modelId !== parakeet
+      || (envelope.catalog && envelope.catalog.modelId !== parakeet)
+      || envelope.sequence <= sequence) return;
     const ownedFocus = actions?.contains(document.activeElement);
     sequence = envelope.sequence;
     view.status = envelope.status;
@@ -206,8 +208,11 @@ export function createLocalModelController(
       if (disposed) return stop();
       unlisten = stop;
     }
-    const snapshot = await client.read();
+    const snapshot = await client.read(parakeet);
     if (disposed) return;
+    if (snapshot.modelId !== parakeet || snapshot.catalog?.modelId !== parakeet) {
+      throw new Error('Unexpected model status');
+    }
     // A newer event can arrive first. The catalog is immutable.
     view.catalog = snapshot.catalog;
     apply(snapshot);
@@ -224,10 +229,10 @@ export function createLocalModelController(
       const status = view.status;
       if (!status) return;
       switch (action) {
-        case 'download': case 'verify': apply(await client[action]()); break;
-        case 'cancel': if (status.operationId) apply(await client.cancel(status.operationId)); break;
-        case 'discard': apply(await client.discard(status.generation)); break;
-        case 'remove': if (generation === status.generation && canRemove()) apply(await client.remove(generation)); break;
+        case 'download': case 'verify': apply(await client[action](parakeet)); break;
+        case 'cancel': if (status.operationId) apply(await client.cancel(parakeet, status.operationId)); break;
+        case 'discard': apply(await client.discard(parakeet, status.generation)); break;
+        case 'remove': if (generation === status.generation && canRemove()) apply(await client.remove(parakeet, generation)); break;
       }
     } catch {
       if (disposed || (sequence !== initial && view.catalog)) return;

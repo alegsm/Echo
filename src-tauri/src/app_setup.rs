@@ -2,7 +2,7 @@ use crate::audio::{AudioCapturePolicy, DesktopAudioCapture, TrustedCaptureOwner}
 use crate::commands::stt::segments::CaptureDictations;
 use crate::services::apple_speech::AppleSpeech;
 use crate::services::background_mode::{self, CloseAction};
-use crate::services::local_models::LocalModels;
+use crate::services::local_models::{LocalModels, ModelId};
 use crate::services::login_item;
 use crate::services::runtime::EchoRuntime;
 use crate::services::transcription_jobs::TranscriptionJobs;
@@ -141,8 +141,9 @@ fn initialize_runtime(
     if persisted.settings.uses_parakeet() {
         let handle = app.handle().clone();
         tauri::async_runtime::spawn_blocking(move || {
-            let _ = models.reserve().verify(|| true);
+            let _ = models.reserve(ModelId::Q4).verify(|| true);
             if let Ok(status) = models.request(
+                ModelId::Q4,
                 crate::services::local_models::Action::Read,
                 std::sync::Arc::new(|_| {}),
             ) {

@@ -1,7 +1,7 @@
 use super::{
     catalog::Model,
     files::{Inventory, Opened, Paths, Stamp},
-    Active, Error, LocalModels, Phase, Publish, Result, State, CHUNK,
+    Active, Error, ModelFiles, Phase, Publish, Result, State, CHUNK,
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -14,7 +14,7 @@ use std::{
 use uuid::Uuid;
 
 pub(super) struct Operation {
-    pub manager: Arc<LocalModels>,
+    pub manager: Arc<ModelFiles>,
     pub id: Uuid,
     pub paths: Paths,
     pub model: Model,
@@ -34,6 +34,7 @@ impl Operation {
             return;
         }
         state.active = None;
+        self.manager.idle.notify_all();
         // Only an idle observation can authorize removal. Verification can
         // leave the file unchanged, so also expire the busy generation.
         state.observed = None;
@@ -42,7 +43,7 @@ impl Operation {
             Ok(()) | Err(Error::Cancelled | Error::Interrupted) => None,
             Err(error) => Some(error),
         };
-        let reply = state.snapshot(self.model.bytes);
+        let reply = state.snapshot(self.model);
         drop(state);
         (self.publish)(reply);
     }
@@ -82,7 +83,7 @@ impl Operation {
     }
 
     fn emit(&self, state: std::sync::MutexGuard<'_, State>) {
-        let reply = state.snapshot(self.model.bytes);
+        let reply = state.snapshot(self.model);
         drop(state);
         (self.publish)(reply);
     }

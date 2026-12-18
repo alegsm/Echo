@@ -297,7 +297,7 @@ fn insufficient_space_refuses_before_contact_and_preserves_partial() {
         &dir,
         Fixture {
             origin: Some(server.url()),
-            disk_full: true,
+            available: Some(|_| Ok(0)),
             ..Fixture::default()
         },
     );
@@ -307,4 +307,156 @@ fn insufficient_space_refuses_before_contact_and_preserves_partial() {
     assert_eq!(status.error, Some(Error::Space));
     assert_eq!(fs::read(part(&dir)).unwrap(), b"a");
     server.untouched();
+}
+
+#[test]
+fn simultaneous_downloads_share_free_space_and_release_it_on_cancel() {
+    let dir = root();
+    let first = Server::new();
+    let second = Server::new();
+    let fixture = |server: &Server| Fixture {
+        origin: Some(server.url()),
+        available: Some(|_| Ok(6)),
+        idle: Some(Duration::from_secs(2)),
+        ..Fixture::default()
+    };
+    let [q4, q8] = Client::pair(&dir, fixture(&first), fixture(&second));
+    let id = q4.start();
+    let (_held, _) = first.accept();
+    // Three and four bytes fit separately, but not together.
+    q8.start();
+    assert_eq!(q8.finish().error, Some(Error::Space));
+    second.untouched();
+    second.listener.set_nonblocking(false).unwrap();
+    q4.request(Action::Cancel(id)).unwrap();
+    assert_eq!(q4.finish().state, Phase::Missing);
+
+    // The cancelled transfer no longer reserves space. A two-byte
+    // resume fits beside Q8, but a full restart would discard its prefix.
+    q8.start();
+    let (mut socket, _) = second.accept();
+    seed(&dir, b"a");
+    q4.start();
+    let request = first.reply("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc");
+    assert!(request.contains("range: bytes=1-"));
+    assert_eq!(q4.finish().error, Some(Error::Space));
+    assert_eq!(fs::read(part(&dir)).unwrap(), b"a");
+    q4.start();
+    first.reply(
+        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 1-2/3\r\nContent-Length: 2\r\n\r\nbc",
+    );
+    assert_eq!(q4.finish().state, Phase::Installed);
+    socket
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nwxyz")
+        .unwrap();
+    assert_eq!(q8.finish().state, Phase::Installed);
+}
+
+#[test]
+fn overlapping_first_installs_shutdown_and_resume_with_independent_writers() {
+    let dir = root();
+    let first = Server::new();
+    let second = Server::new();
+    let (sent, ready) = mpsc::channel();
+    let fixture = |server: &Server| {
+        let sent = sent.clone();
+        Fixture {
+            origin: Some(server.url()),
+            hook: Some(Box::new(move |stage| {
+                if stage == Point::Written {
+                    sent.send(()).unwrap();
+                }
+                Ok(())
+            })),
+            ..Fixture::default()
+        }
+    };
+    let [q4, q8] = Client::pair(&dir, fixture(&first), fixture(&second));
+    assert_eq!(q4.read().state, Phase::Missing);
+    assert_eq!(q8.read().state, Phase::Missing);
+    assert!(!models(&dir).exists());
+
+    let start = Arc::new(std::sync::Barrier::new(2));
+    let [(q4, old4), (q8, old8)] = [q4, q8]
+        .map(|client| {
+            let start = start.clone();
+            thread::spawn(move || {
+                start.wait();
+                let id = client.start();
+                (client, id)
+            })
+        })
+        .map(|worker| worker.join().unwrap());
+    let (mut socket4, _) = first.accept();
+    let (mut socket8, _) = second.accept();
+    for client in [&q4, &q8] {
+        assert_eq!(client.request(Action::Download).unwrap_err(), Error::Busy);
+    }
+    assert_eq!(
+        q4.request(Action::Cancel(old8.clone())).unwrap_err(),
+        Error::Conflict
+    );
+    assert_eq!(
+        q8.request(Action::Cancel(old4)).unwrap_err(),
+        Error::Conflict
+    );
+    assert_eq!(
+        q8.request(Action::Cancel(q8.read().generation))
+            .unwrap_err(),
+        Error::Conflict
+    );
+    socket4
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\na")
+        .unwrap();
+    ready.recv_timeout(WAIT).unwrap();
+    assert_eq!(q4.read().downloaded_bytes, 1);
+    assert_eq!(q8.read().downloaded_bytes, 0);
+    socket8
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nw")
+        .unwrap();
+    ready.recv_timeout(WAIT).unwrap();
+    q4.manager.shutdown();
+    for client in [&q4, &q8] {
+        assert_eq!(client.read().state, Phase::Partial);
+        assert_eq!(client.finish().downloaded_bytes, 1);
+        assert_eq!(
+            client.request(Action::Download).unwrap_err(),
+            Error::Interrupted
+        );
+    }
+
+    let [q4, q8] = Client::pair(&dir, fixture(&first), fixture(&second));
+    q4.start();
+    let cancel = q8.start();
+    let (_stalled, request) = second.accept();
+    assert!(request.contains("range: bytes=1-"));
+    assert_eq!(
+        q8.request(Action::Cancel(old8)).unwrap_err(),
+        Error::Conflict
+    );
+    q8.request(Action::Cancel(cancel.clone())).unwrap();
+    assert_eq!(q8.finish().state, Phase::Missing);
+    assert_eq!(
+        q8.request(Action::Cancel(cancel)).unwrap_err(),
+        Error::Conflict
+    );
+    assert_eq!(q4.read().state, Phase::Downloading);
+    q8.start();
+    second.reply("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nbad!");
+    assert_eq!(q8.finish().error, Some(Error::Checksum));
+    assert_eq!(q4.read().error, None);
+    let request = first.reply(
+        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 1-2/3\r\nContent-Length: 2\r\n\r\nbc",
+    );
+    assert!(request.contains("range: bytes=1-"));
+    assert_eq!(q4.finish().state, Phase::Installed);
+    assert_eq!(q8.read().error, Some(Error::Checksum));
+    q8.start();
+    second.reply("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nwxyz");
+    assert_eq!(q8.finish().state, Phase::Installed);
+    assert_eq!(fs::read(installed(&dir)).unwrap(), b"abc");
+    assert_eq!(
+        fs::read(models(&dir).join(SMALL_Q8.filename)).unwrap(),
+        b"wxyz"
+    );
 }

@@ -1,6 +1,10 @@
+import type { parakeet } from '#lib/core/settings.ts';
 import type { NativeCaptureBoundary } from '#lib/runtime/desktop/native-capture-client.ts';
 
+export type ModelId = typeof parakeet | 'parakeet-v3-q8-0';
+
 export type ModelCatalog = {
+  modelId: ModelId;
   source: string;
   revision: string;
   filename: string;
@@ -29,7 +33,7 @@ export type EngineStatus = {
   footprintBytes: number | null;
 };
 
-export type ModelEnvelope = { sequence: number; engineAvailable: boolean; status: ModelStatus };
+export type ModelEnvelope = { modelId: ModelId; catalog?: ModelCatalog; sequence: number; engineAvailable: boolean; status: ModelStatus };
 
 export function createLocalModelClient(boundary: NativeCaptureBoundary) {
   return {
@@ -39,12 +43,12 @@ export function createLocalModelClient(boundary: NativeCaptureBoundary) {
     stop: (idleGeneration: number) => boundary.invoke<EngineStatus>('stop_local_engine', { idleGeneration }),
     listen: (receive: (value: ModelEnvelope) => void) =>
       boundary.listen<ModelEnvelope>('echo-local-model-status', (event) => receive(event.payload)),
-    read: () => boundary.invoke<ModelEnvelope & { catalog: ModelCatalog }>('get_local_model_status'),
-    download: () => boundary.invoke<ModelEnvelope>('download_local_model'),
-    verify: () => boundary.invoke<ModelEnvelope>('verify_local_model'),
-    cancel: (operationId: string) => boundary.invoke<ModelEnvelope>('cancel_local_model_download', { operationId }),
-    discard: (generation: string) => boundary.invoke<ModelEnvelope>('discard_local_model_partial', { generation }),
-    remove: (generation: string) => boundary.invoke<ModelEnvelope>('remove_local_model', { generation })
+    read: (modelId: ModelId) => boundary.invoke<ModelEnvelope & { catalog: ModelCatalog }>('get_local_model_status', { modelId }),
+    download: (modelId: ModelId) => boundary.invoke<ModelEnvelope>('download_local_model', { modelId }),
+    verify: (modelId: ModelId) => boundary.invoke<ModelEnvelope>('verify_local_model', { modelId }),
+    cancel: (modelId: ModelId, operationId: string) => boundary.invoke<ModelEnvelope>('cancel_local_model_download', { modelId, operationId }),
+    discard: (modelId: ModelId, generation: string) => boundary.invoke<ModelEnvelope>('discard_local_model_partial', { modelId, generation }),
+    remove: (modelId: ModelId, generation: string) => boundary.invoke<ModelEnvelope>('remove_local_model', { modelId, generation })
   };
 }
 

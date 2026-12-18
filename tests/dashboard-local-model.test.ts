@@ -4,7 +4,10 @@ import type { ModelCatalog, ModelEnvelope, ModelStatus } from '../src/lib/runtim
 import { defaultSettings, providerOptions } from '../src/lib/core/settings';
 import { clientHarness } from './helpers/mount-svelte';
 
+const q4 = 'parakeet-v3-q4-k-m';
+const q8 = 'parakeet-v3-q8-0';
 const catalog: ModelCatalog = {
+  modelId: q4,
   bytes: 485425504, filename: 'parakeet-tdt-0.6b-v3-Q4_K_M.gguf',
   languages: ['Bulgarian', 'Croatian', 'Czech', 'Danish', 'Dutch', 'English', 'Estonian', 'Finnish', 'French', 'German', 'Greek', 'Hungarian', 'Italian', 'Latvian', 'Lithuanian', 'Maltese', 'Polish', 'Portuguese', 'Romanian', 'Russian', 'Slovak', 'Slovenian', 'Spanish', 'Swedish', 'Ukrainian'],
   source: 'https://huggingface.co/handy-computer/parakeet-tdt-0.6b-v3-gguf',
@@ -15,7 +18,7 @@ const catalog: ModelCatalog = {
 };
 
 function snapshot(sequence: number, state: ModelStatus['state'], extra: Partial<ModelStatus> = {}): ModelEnvelope {
-  return { sequence, engineAvailable: true, status: { state, totalBytes: catalog.bytes, downloadedBytes: 0, error: null,
+  return { modelId: q4, sequence, engineAvailable: true, status: { state, totalBytes: catalog.bytes, downloadedBytes: 0, error: null,
     operationId: null, generation: String(sequence), ...extra } };
 }
 
@@ -98,7 +101,7 @@ async function mount(initial = snapshot(1, 'missing'), transcriptionSource: 'hos
       if (command.includes('local_model')) {
         calls.push([command, args]);
         const response = await handle(command);
-        return command === getStatus ? { ...response, catalog } : response;
+        return command === getStatus ? { catalog, ...response } : response;
       }
       if (command.includes('provider') || command.includes('key')) credentials.push(command);
       switch (command) {
@@ -241,12 +244,60 @@ test('keyless Settings loads only metadata and keeps Hosted and Setup available'
     }
     for (const item of [...catalog.languages, catalog.notice, catalog.license, catalog.source, catalog.revision,
       catalog.filename, catalog.sha256, '485.4 MB', 'Not installed', 'ignores prompt hints']) expect(m.text()).toContain(item);
-    expect(m.calls).toEqual([['plugin:event|listen', event], [getStatus, {}]]);
+    expect(m.calls).toEqual([['plugin:event|listen', event], [getStatus, { modelId: q4 }]]);
     expect(m.patches).toEqual([]);
     await m.settings();
     await m.click('.setup-entry');
     expect(m.calls.at(-1)).toEqual(['plugin:event|unlisten', event]);
     expect(m.h.target.querySelector('.local-model')).toBeNull();
+  } finally { await m.h.cleanup(); }
+});
+
+test('Q4 ignores foreign events and replies before applying progress, activation or confirmation', async () => {
+  const m = await mount();
+  const foreign: ModelEnvelope = { ...snapshot(90, 'installed', { totalBytes: 739508576 }), modelId: q8 };
+  try {
+    await m.local();
+    await m.receive(foreign);
+    await m.receive({ ...snapshot(89, 'installed'), catalog: { ...catalog, modelId: q8, bytes: 739508576 } });
+    expect(!!m.button('local')).toBeFalse();
+    expect(!!m.button('remove')).toBeFalse();
+    m.respond(foreign);
+    await m.choose('download');
+    expect(!!m.button('local')).toBeFalse();
+    await m.receive(snapshot(3, 'installed'));
+    await m.choose('remove');
+    await m.receive({ ...foreign, sequence: 91, status: snapshot(91, 'missing').status });
+    await m.receive(snapshot(2, 'missing'));
+    await m.click('dialog[open] [data-action="remove"]');
+    expect(m.calls.at(-1)).toEqual(['remove_local_model', { modelId: q4, generation: '3' }]);
+    m.respond(snapshot(4, 'installed'));
+    await m.receive(snapshot(4, 'installed'));
+    await m.choose('local');
+    expect(m.patches).toEqual([{ transcriptionSource: 'local' }]);
+  } finally { await m.h.cleanup(); }
+});
+
+test('Setup rejects crossed catalogs and waits for a matching read before activation', async () => {
+  const m = await mount();
+  try {
+    const other: ModelCatalog = { ...catalog, modelId: q8, bytes: 739508576, filename: 'foreign.gguf' };
+    m.intercept(async () => ({ ...snapshot(99, 'installed'), catalog: other }));
+    await m.click('.first-launch .primary');
+    expect(m.text()).not.toContain(other.filename);
+    expect(m.button('local').disabled).toBeTrue();
+    await m.receive(snapshot(4, 'installed'));
+    expect(m.button('local').disabled).toBeTrue();
+    m.intercept(async () => ({ ...snapshot(100, 'installed'), modelId: q8 }));
+    await m.choose('read');
+    expect(m.button('local').disabled).toBeTrue();
+    m.respond(snapshot(2, 'missing'));
+    await m.choose('read');
+    expect(m.text()).toContain(catalog.filename);
+    expect(m.button('local').disabled).toBeFalse();
+    await m.receive(snapshot(5, 'missing'));
+    expect(m.button('local').disabled).toBeTrue();
+    expect(m.patches).toEqual([]);
   } finally { await m.h.cleanup(); }
 });
 
@@ -276,11 +327,11 @@ test('a late read or command cannot undo progress and remount resumes observatio
     expect(m.calls.map(([name]) => name)).toEqual(['plugin:event|listen', getStatus, 'plugin:event|unlisten', 'plugin:event|listen', getStatus]);
     await m.receive(snapshot(2, 'missing'));
     await m.choose('cancel');
-    expect(m.calls.at(-1)).toEqual(['cancel_local_model_download', { operationId: 'job' }]);
+    expect(m.calls.at(-1)).toEqual(['cancel_local_model_download', { modelId: q4, operationId: 'job' }]);
     await m.receive(snapshot(4, 'missing'));
     m.intercept(() => new Promise((resolve) => { release = resolve; }));
     await m.choose('download');
-    expect(m.calls.at(-1)).toEqual(['download_local_model', {}]);
+    expect(m.calls.at(-1)).toEqual(['download_local_model', { modelId: q4 }]);
     await m.receive(snapshot(6, 'installed'));
     release(snapshot(5, 'downloading', { operationId: 'old' }));
     await m.settle();
@@ -304,7 +355,7 @@ test('recovery actions use the observed partial and never expose rejected native
     expect(m.text()).toContain('disk space');
     m.respond(snapshot(4, 'missing'));
     await m.choose('discard');
-    expect(m.calls.at(-1)).toEqual(['discard_local_model_partial', { generation: '3' }]);
+    expect(m.calls.at(-1)).toEqual(['discard_local_model_partial', { modelId: q4, generation: '3' }]);
     m.intercept(async () => { throw new Error('private native detail'); });
     await m.choose('download');
     expect(m.text()).not.toContain('private native detail');
@@ -313,7 +364,7 @@ test('recovery actions use the observed partial and never expose rejected native
     await m.receive(snapshot(5, 'present_unverified'));
     m.respond(snapshot(6, 'verifying'));
     await m.choose('verify');
-    expect(m.calls.at(-1)).toEqual(['verify_local_model', {}]);
+    expect(m.calls.at(-1)).toEqual(['verify_local_model', { modelId: q4 }]);
     expect(m.button('remove')).toBeNull();
     await m.receive(snapshot(7, 'invalid', { error: 'checksum' }));
     expect(m.button('remove')).not.toBeNull();
@@ -360,7 +411,7 @@ test('Remove traps focus, cancels on Escape and invalidates a stale confirmation
     await m.choose('remove');
     m.respond(snapshot(4, 'missing'));
     await m.click('dialog[open] [data-action="remove"]');
-    expect(m.calls.at(-1)).toEqual(['remove_local_model', { generation: '2' }]);
+    expect(m.calls.at(-1)).toEqual(['remove_local_model', { modelId: q4, generation: '2' }]);
     expect(m.focus()).toBe('Download');
     expect(m.patches).toEqual([]);
   } finally { await m.h.cleanup(); }
@@ -374,7 +425,7 @@ test('unavailable storage leaves the Hosted language and prompt editable and ret
     expect(m.button('download')).toBeNull();
     m.respond(snapshot(2, 'missing'));
     await m.choose('read');
-    expect(m.calls.slice(1)).toEqual([[getStatus, {}], [getStatus, {}]]);
+    expect(m.calls.slice(1)).toEqual([[getStatus, { modelId: q4 }], [getStatus, { modelId: q4 }]]);
     expect(m.button('download').textContent).toBe('Download');
     await m.settings();
     const language = m.h.target.querySelector('select')!;
@@ -502,7 +553,7 @@ test('keyless Local can switch to Hosted before separately confirming removal of
     await m.choose('remove');
     m.respond(snapshot(2, 'missing'));
     await m.click('dialog[open] [data-action="remove"]');
-    expect(m.calls.at(-1)).toEqual(['remove_local_model', { generation: '1' }]);
+    expect(m.calls.at(-1)).toEqual(['remove_local_model', { modelId: q4, generation: '1' }]);
     expect(m.focus()).toBe('Download');
     await m.click('[data-section="hosted"]');
     await m.click('.model-card.active [aria-label="Add key for Groq"]');
@@ -529,7 +580,7 @@ test('Providers browsing is passive and selection commits only a verified, suppo
     expect(m.button('local')).toBeNull();
     await m.receive({ ...snapshot(2, 'installed'), engineAvailable: false });
     expect(m.button('local')).toBeNull();
-    expect(m.calls).toEqual([['plugin:event|listen', event], [getStatus, {}]]);
+    expect(m.calls).toEqual([['plugin:event|listen', event], [getStatus, { modelId: q4 }]]);
     expect(m.credentials).toEqual([]);
     await m.receive(snapshot(3, 'installed'));
     await m.state('recording');
@@ -762,7 +813,7 @@ test('Apple browsing, drafting and confirmed preparation are passive until exact
     expect(m.read()).toMatchObject({ language: 'pt-BR', customPrompt: 'Preserve' });
     expect(m.h.target.querySelector('.destination')?.textContent).toContain('Apple Speech · en-GB');
     expect(m.h.target.querySelector('#apple-speech')!.contains(m.h.window.document.activeElement)).toBeTrue();
-    expect(m.calls).toEqual([['plugin:event|listen', event], [getStatus, {}]]);
+    expect(m.calls).toEqual([['plugin:event|listen', event], [getStatus, { modelId: q4 }]]);
     expect(m.credentials).toEqual([]);
   } finally { await m.h.cleanup(); }
 });
@@ -998,7 +1049,7 @@ test('Apple rechecks a lost installation reply and keeps Hosted switch errors wi
     expect(m.h.target.querySelector('#apple-speech [role="alert"]')?.textContent).toContain('couldn’t confirm');
     expect(m.focus()).toBe('Switch to Hosted');
     expect(m.h.target.textContent).not.toContain('private native detail');
-    expect(m.calls).toEqual([['plugin:event|listen', event], [getStatus, {}]]);
+    expect(m.calls).toEqual([['plugin:event|listen', event], [getStatus, { modelId: q4 }]]);
     expect(m.credentials).toEqual([]);
     expect(m.patches).toEqual([]);
   } finally { await m.h.cleanup(); }

@@ -389,17 +389,27 @@ fn apple_changes_require_exact_consent_and_revoke_retries_only_on_commit() {
             .await
             .unwrap();
         assert_eq!(engine.epoch(), 6);
+        use crate::commands::local_models::{
+            get_local_model_status, remove_local_model, Confirmation, FileArgs, Target,
+        };
+        let model_id = ModelId::Q4;
         let dashboard_status =
-            crate::commands::local_models::get_local_model_status(dashboard.clone())
+            get_local_model_status(dashboard.clone(), FileArgs(Target { model_id }))
                 .await
                 .unwrap();
         let generation = serde_json::to_value(dashboard_status).unwrap()["status"]["generation"]
             .as_str()
             .unwrap()
             .to_owned();
-        crate::commands::local_models::remove_local_model(dashboard, generation)
-            .await
-            .unwrap();
+        remove_local_model(
+            dashboard,
+            FileArgs(Confirmation {
+                model_id,
+                generation,
+            }),
+        )
+        .await
+        .unwrap();
         assert_eq!(engine.epoch(), 6);
     });
 }

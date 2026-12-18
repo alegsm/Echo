@@ -141,7 +141,17 @@ impl Paths {
             if !directory(&self.root)? {
                 builder.recursive(true).create(&self.root)?;
             }
-            builder.recursive(false).create(&self.directory)?;
+            // Both variants can reach the first install together. Only
+            // accept a competing mkdir after checking both directories.
+            if !directory(&self.root)? {
+                return Err(Error::Conflict);
+            }
+            if let Err(error) = builder.recursive(false).create(&self.directory) {
+                if error.kind() != io::ErrorKind::AlreadyExists {
+                    return Err(error.into());
+                }
+            }
+            self.check_directory()?;
         }
         let inventory = self.inventory()?;
         if inventory.installed.is_some() || inventory.partial != expected {

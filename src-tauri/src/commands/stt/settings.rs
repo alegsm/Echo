@@ -36,8 +36,9 @@ pub(crate) fn freeze_settings(
         frozen.language = None;
         frozen.keyterms.clear();
         use crate::services::local_engine::Engine;
+        use crate::services::local_models::ModelId;
         frozen.local = Some(match settings.local_model {
-            crate::storage::LocalModel::Parakeet => Engine::start(models.reserve()),
+            crate::storage::LocalModel::Parakeet => Engine::start(models.reserve(ModelId::Q4)),
             crate::storage::LocalModel::AppleSpeech => {
                 let locale = settings
                     .apple_speech_locale
