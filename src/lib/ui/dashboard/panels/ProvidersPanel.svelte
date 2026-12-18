@@ -9,6 +9,7 @@
   import { recording } from './provider-selection';
   import ProviderEntry from './ProviderEntry.svelte';
   import LocalModelSession from './LocalModelSession.svelte';
+  import AppleSpeechCard from './AppleSpeechCard.svelte';
   import LocalSettings from './LocalSettings.svelte';
   import HostedModels from './HostedModels.svelte';
   import './providers.css';
@@ -38,9 +39,9 @@
     {/snippet}
   </PageHeader>
   <LocalModelSession>
-    {#snippet children(view, controller)}
+    {#snippet children(view, controller, apple)}
       <div class="sections" class:compact={!!current}>
-        <ProviderEntry section="local" {current} {open} count={1} status={localSummary(view)} />
+        <ProviderEntry section="local" {current} {open} count={apple.visible() ? 2 : 1} status={localSummary(view, apple)} />
         <ProviderEntry section="hosted" {current} {open} count={providerOptions.length} status="{saved} {saved === 1 ? 'key' : 'keys'} saved" />
       </div>
       {#if current}
@@ -53,6 +54,7 @@
           {#if current === 'local'}
             <p class="catalog-note">
               {#if local}New recordings stay on this device.
+              {:else if apple.visible()}Choose a model for offline dictation. Installing a model keeps {destination} selected.
               {:else if controller.canSelectLocal()}Parakeet is verified. Choose Use Parakeet to switch from {destination}.
               {:else}Download and verify Parakeet, then choose it for offline dictation.{/if}
             </p>
@@ -61,6 +63,9 @@
                 <LocalSettings {view} {controller} noHostedKeys={saved === 0} />
               </DashboardCard>
             </article>
+            {#if apple.visible()}
+              <AppleSpeechCard {apple} noHostedKeys={saved === 0} />
+            {/if}
           {:else}
             <HostedModels />
           {/if}

@@ -2,7 +2,7 @@ import { providerOptions, type ProviderId } from '#lib/core/settings.ts';
 import type { EchoRuntime, EchoSnapshot, ProviderKeySearchOutcome } from '#lib/core/types.ts';
 import type { DashboardContext } from '../context';
 import { credentialStoreName, desktopPlatform } from './permissions-controller';
-import { operationFor, recording, saveDestination, type ProviderOperation } from './provider-selection';
+import { operationFor, recording, selectionLocked, saveDestination, type ProviderOperation } from './provider-selection';
 
 export type ProviderState = {
   operation: ProviderOperation;
@@ -40,7 +40,7 @@ export function createProviderController(ctx: ProviderContext, state: ProviderSt
   let active = true;
 
   function providerLocked() {
-    return state.operation.busy || recording(ctx);
+    return selectionLocked(ctx, state.operation);
   }
 
   function configured(id: ProviderId) {

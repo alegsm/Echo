@@ -1,11 +1,13 @@
 <script lang="ts">
   import { localLabel, providerOptions } from '#lib/core/settings.ts';
   import { getDashboardContext } from '../context.js';
+  import type { AppleController } from './apple-speech-controller';
   import ModelHeading from './ModelHeading.svelte';
   import { modelActions, modelError, phaseLabels, type LocalModelView, type LocalModelController } from './local-model-controller';
 
-  let { setup = false, noHostedKeys = false, view, controller }: {
+  let { setup = false, noHostedKeys = false, view, controller, speech }: {
     setup?: boolean;
+    speech?: AppleController;
     noHostedKeys?: boolean;
     view: LocalModelView;
     controller: LocalModelController;
@@ -14,7 +16,7 @@
   const localSelected = $derived(ctx.settings().transcriptionSource === 'local');
   const apple = $derived(localSelected && ctx.settings().localModel === 'apple-speech');
   const parakeetSelected = $derived(localSelected && !apple);
-  const offerHosted = $derived(!setup && localSelected);
+  const offerHosted = $derived(!setup && parakeetSelected);
   const engine = $derived(view.engine);
   const engineLabels = { stopped: 'Stopped', loading: 'Loading', running: 'Running', idle: 'Idle', stopping: 'Stopping', failed: 'Failed' };
   const memory = $derived(engine?.footprintBytes == null ? 'Memory unavailable'
@@ -40,6 +42,9 @@
         onclick={() => controller.select('hosted')}>Hosted · {provider}</button>
       <button type="button" data-action="local" aria-pressed={parakeetSelected} aria-disabled={locked || view.pending || (!parakeetSelected && !eligible)}
         disabled={!parakeetSelected && !eligible} aria-describedby="local-help" onclick={() => controller.select('local')}>Local · Parakeet</button>
+      {#if speech?.visible()}
+        <button type="button" aria-controls="apple-speech" onclick={speech.focusLanguage}>Apple Speech languages ↓</button>
+      {/if}
     </div>
     <p role="status">{view.savingSource ? 'Saving source…' : apple ? localLabel('apple-speech', ctx.settings().appleSpeechLocale) : parakeetSelected
       ? 'Local selected. New recordings stay on this device.'
@@ -81,7 +86,7 @@
     <span class="phase" role="status" aria-atomic="true">{view.savingSource ? 'Saving source…' : status ? phaseLabels[status.state] : view.pending ? 'Checking model…' : 'Status unavailable'}</span>
   </div>
   <div class="facts engine">
-    <span role="status">Engine · {engine ? engineLabels[engine.state] : 'Unavailable'}</span>
+    <span role="status">Parakeet engine · {engine ? engineLabels[engine.state] : 'Unavailable'}</span>
     <span>{memory}</span>
   </div>
   {#if engine?.state === 'idle'}
@@ -93,16 +98,16 @@
   {#if view.sourceError}<p class="error" role="alert">{view.sourceError}</p>{/if}
   <p id="local-help">Local needs no key. Parakeet detects the language, ignores prompt hints and Phrasebook Terms, and supports Replacements.</p>
   {#if view.engineAvailable === false}
-    <p class="error">{apple ? 'Parakeet' : 'Local dictation'} is unavailable. It requires an Apple silicon Mac and a build with the local engine.</p>
+    <p class="error">Parakeet is unavailable. It requires an Apple silicon Mac and a build with the local engine.</p>
   {:else if parakeetSelected && status?.state === 'present_unverified'}
     <p>Echo will verify the file offline at the next recording. You can also verify it now.</p>
   {:else if parakeetSelected && !eligible && !view.pending}
-    <p class="error">Local dictation is unavailable until the model is verified.</p>
+    <p class="error">Parakeet is unavailable until the model is verified.</p>
   {:else if !parakeetSelected && !eligible}
     <p>Install and verify Parakeet to use it.</p>
   {/if}
   {#if parakeetSelected && (status?.state === 'installed' || status?.state === 'invalid' || status?.state === 'present_unverified')}
-    <p>Switch to Hosted before removing Parakeet.</p>
+    <p>Switch models before removing Parakeet.</p>
   {/if}
   {#if status?.state === 'partial' || status?.state === 'discard_required'}
     <p>Discard deletes the downloaded portion. A new download starts from the beginning.</p>
@@ -150,7 +155,7 @@
 <dialog {@attach controller.attachDialog} aria-labelledby="remove-model-title" aria-describedby="remove-model-detail"
   onkeydown={controller.dialogKey} oncancel={(event) => { event.preventDefault(); controller.closeDialog(); }}>
   <h3 id="remove-model-title">Remove Parakeet?</h3>
-  <p id="remove-model-detail">This deletes the model from this device. You can download it again. Hosted dictation stays unchanged.</p>
+  <p id="remove-model-detail">This deletes the model from this device. You can download it again. Your recording destination stays unchanged.</p>
   <div class="actions">
     <button type="button" onclick={() => controller.closeDialog()}>Cancel</button>
     <button type="button" data-action="remove" onclick={() => controller.closeDialog(true)}>Remove model</button>

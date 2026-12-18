@@ -88,6 +88,21 @@ signing commands above with this app path.
 
 Use an isolated test account with a pre-Local database backup. Follow [Local setup](../README.md#on-this-device) without a key. Restart offline and check short speech, speech over a minute and automatic stop. Check Replacements in the preview and final text, one paste, and Local provenance after reopening History. Try switching during capture, inference and delivery. Each attempt must leave the destination unchanged. Check that Stop frees memory and preserves Local and any pending retries. Confirm switching to Hosted, then switch back and check that the old retry has gone. Check failure, local retry, dismissal, expiry and cancellation before paste. Restore the backup before testing a downgrade.
 
+### Optional Apple Speech test bundle
+
+Echo still targets macOS 13.3. The optional Apple Speech helper targets Apple silicon and macOS 26 or later. Use Swift 6 and an SDK that includes macOS 26 Speech APIs. The native Apple silicon tests use `/usr/bin/python3` for synthetic helper processes. The [Swift build](../local-engine/apple/build.sh) uses `python3` on PATH for its synthetic pipe tests.
+
+```sh
+scripts/build-local-macos.sh --apple-speech --helper-only
+scripts/build-local-macos.sh --apple-speech
+```
+
+The first command tests and stages only the Apple helper. The second also needs the [Parakeet build inputs](#optional-local-engine-test-bundle) and bundles both helpers with [the Apple override](../src-tauri/tauri.apple-speech.conf.json). It writes `src-tauri/target/local-engine/cargo-apple/aarch64-apple-darwin/release/bundle/macos/Echo.app` and checks `Contents/MacOS/echo-apple-speech` against the staged executable. Omitting `--apple-speech` keeps the Parakeet-only build. Signed release packaging needs separate verification.
+
+Quit Echo and back up [the database](../README.md#locations) before the first Apple Speech selection. Restore that backup with the prior build before downgrading, even after switching back to Hosted or Parakeet. A database restore does not remove macOS language files.
+
+Use the [Apple Speech setup steps](../README.md#apple-speech) in an isolated account. For offline acceptance, use an exact installed language. Get separate approval before requesting any real assets. Test missing and unsupported languages, cancellation, restart and switch-back. Repeat the short, long and automatic-stop checks above. Check silence, words across segment boundaries, ordered previews, Replacements, one delivery and the exact tag in History. Compare timing, CPU and observed footprint with Parakeet. Record which macOS-managed resources cannot be measured. Check an older Mac and a build without the helper for unchanged Hosted and Parakeet behavior.
+
 ## Windows source build
 
 Run on Windows with the pinned Bun and Rust toolchains, Microsoft C++ build tools, Windows SDK, WebView2 and the `x86_64-pc-windows-msvc` Rust target. Install the C++ desktop development workload and the installer tooling required by the selected NSIS or MSI bundle. Add the Rust target if absent:

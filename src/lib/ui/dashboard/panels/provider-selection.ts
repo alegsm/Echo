@@ -13,6 +13,8 @@ export const names = {
 
 export type ProviderOperation = {
   busy: boolean;
+  appleInstalling?: boolean;
+  appleSequence?: number;
   checking: ProviderId | null;
   finding?: ProviderId | null;
   confirmDestination?: (consent: DestinationConsent) => Promise<boolean>;
@@ -34,10 +36,16 @@ export function recording(ctx: SelectionContext) {
   return ['requesting_microphone', 'recording', 'stopping', 'transcribing', 'inserting'].includes(ctx.snapshot().state);
 }
 
+export function selectionLocked(ctx: SelectionContext, operation: ProviderOperation) {
+  return operation.busy || !!operation.appleInstalling || recording(ctx);
+}
+
 type Destination = Partial<Pick<EchoSettings, 'providerId' | 'transcriptionSource' | 'localModel' | 'appleSpeechLocale'>>;
 
-export async function saveDestination(ctx: SelectionContext, operation: ProviderOperation, patch: Destination) {
-  if (operation.busy || recording(ctx)) return;
+export async function saveDestination(
+  ctx: SelectionContext, operation: ProviderOperation, patch: Destination, stillAvailable?: () => boolean
+) {
+  if (selectionLocked(ctx, operation)) return;
   const previous = ctx.settings();
   const next = { ...previous, ...patch };
   const matches = (settings: EchoSettings) => settings.transcriptionSource === next.transcriptionSource
@@ -68,11 +76,15 @@ export async function saveDestination(ctx: SelectionContext, operation: Provider
         return 'Settings or dictation changed. Check the destination and try again.';
       }
     }
+    if (operation.appleInstalling || (stillAvailable && !stillAvailable())) {
+      return 'Model status changed. Check the destination and try again.';
+    }
     const committed = revision === undefined ? await ctx.updateSettings(patch)
       : await ctx.updateSettings(patch, { revision, consent });
     if (!matches(committed) && unchanged()) return 'Settings changed. Check the selected source.';
-  } catch {
+  } catch (error) {
     if (unchanged()) {
+      if (error === 'apple_speech_unavailable') return 'Apple Speech is unavailable for this language. Check its installation and try again.';
       return 'Echo couldn’t confirm the change. Check the selected source and try again.';
     }
   } finally {

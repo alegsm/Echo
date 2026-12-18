@@ -6,12 +6,12 @@
   import ModelHeading from './ModelHeading.svelte';
   import ProviderPanel from './ProviderPanel.svelte';
   import { keySaved } from './provider-controller';
-  import { names, operationFor, recording, saveDestination, type ProviderOperation } from './provider-selection';
+  import { names, operationFor, selectionLocked, saveDestination, type ProviderOperation } from './provider-selection';
 
   const ctx = getDashboardContext();
   const initial = $state<ProviderOperation>({ busy: false, checking: null });
   const operation = operationFor(ctx, initial);
-  const locked = $derived(operation.busy || recording(ctx));
+  const locked = $derived(selectionLocked(ctx, operation));
   let editor = $state<ProviderId>();
   let error = $state<{ id: ProviderId; message: string }>();
   let mounted = true;

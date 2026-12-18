@@ -12,6 +12,7 @@
   import PermissionsPanel from './PermissionsPanel.svelte';
   import DashboardCard from '../layout/DashboardCard.svelte';
   import LocalModelSession from './LocalModelSession.svelte';
+  import AppleSpeechCard from './AppleSpeechCard.svelte';
   import LocalSettings from './LocalSettings.svelte';
   import ProviderPanel from './ProviderPanel.svelte';
 
@@ -44,13 +45,14 @@
     {#if desktopPlatform(ctx.permissions()) !== 'linux'}<p class="hint">You can continue now and grant permissions later in Settings.</p>{/if}
     <footer><button type="button" onclick={() => ctx.setActiveTab('history')}>Browse Echo</button><button type="button" class="primary" onclick={() => setStep(2)}>Continue</button></footer>
   {:else}
-    <DashboardCard padding="var(--card-pad)">
-      <LocalModelSession>
-        {#snippet children(view, controller)}
-          <LocalSettings {view} {controller} setup />
-        {/snippet}
-      </LocalModelSession>
-    </DashboardCard>
+    <LocalModelSession>
+      {#snippet children(view, controller, apple)}
+        <DashboardCard padding="var(--card-pad)">
+          <LocalSettings {view} {controller} speech={apple} setup />
+        </DashboardCard>
+        {#if apple.visible()}<AppleSpeechCard {apple} setup />{/if}
+      {/snippet}
+    </LocalModelSession>
     {#if ctx.settings().transcriptionSource === 'hosted'}
       <details>
         <summary>Set up Hosted with a provider key</summary>

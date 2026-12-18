@@ -1140,3 +1140,26 @@ test('Local recovery survives the feedback timer, opens by keyboard and retires 
     expect(actions).toEqual([['retry', 9], ['cancel', 10], ['dismiss', 11]]);
   } finally { await h.cleanup(); }
 });
+
+test('Apple Speech recovery identifies the failed locale and cancels only the current retry', async () => {
+  const actions: [string, number][] = [];
+  const h = await overlay({ onAction: (name, id) => actions.push([name, id]) });
+  try {
+    h.reduced(true);
+    const button = (selector: string) => h.target.querySelector<import('happy-dom').HTMLButtonElement>(selector)!;
+    await h.send({ type: 'state_changed', snapshot: { ...initialOverlayState().snapshot, transcriptionSource: 'local',
+      localModel: 'apple-speech', appleSpeechLocale: 'en-GB', state: 'error', lastError: 'local_failed' } });
+    await h.send({ type: 'dictation_actions_changed', recovery: { id: 13, secondsRemaining: 60, count: 1 } });
+    button('.matrix-shell').click();
+    h.settleEvents();
+    await h.settle();
+    expect(h.target.querySelector('.detail-content')?.textContent).toContain('Apple Speech · en-GB');
+    button('.retry-local').click();
+    await h.send({ type: 'dictation_actions_changed', pendingJob: 14 });
+    expect(button('.retry-local')).toBeNull();
+    button('.cancel-job').click();
+    await h.send({ type: 'dictation_actions_changed' });
+    expect(button('.cancel-job')).toBeNull();
+    expect(actions).toEqual([['retry', 13], ['cancel', 14]]);
+  } finally { await h.cleanup(); }
+});

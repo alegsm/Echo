@@ -21,6 +21,18 @@ function snapshot(sequence: number, state: ModelStatus['state'], extra: Partial<
 
 const getStatus = 'get_local_model_status';
 const event = 'echo-local-model-status';
+const appleEvent = 'echo-apple-speech-status';
+const appleRead = 'get_apple_speech_status';
+const install = 'install_apple_speech';
+const cancel = 'cancel_apple_speech_install';
+const languages = { 'en-GB': 'supported', 'en-US': 'installed', 'es-ES': 'downloading', 'fr-CA': 'unsupported' };
+function inventory(sequence: number, extra: Record<string, unknown> = {}) {
+  return { sequence, availability: 'available', generation: 'g' + sequence, revision: 1,
+    locales: languages, operation: null, outcome: null, ...extra };
+}
+function installing(sequence: number, operationId: string, phase = 'installing') {
+  return inventory(sequence, { generation: null, operation: { operationId, locale: 'en-GB', phase } });
+}
 
 async function mount(initial = snapshot(1, 'missing'), transcriptionSource: 'hosted' | 'local' = 'hosted', savedKey = false, apple = false) {
   const h = await clientHarness(new URL('../src/lib/ui/dashboard/DashboardApp.svelte', import.meta.url));
@@ -29,11 +41,19 @@ async function mount(initial = snapshot(1, 'missing'), transcriptionSource: 'hos
   const calls: [string, unknown][] = [];
   const patches: unknown[] = [];
   let current = initial;
-  let engineListener = 0;
+  let engineListener = 0, speechListener = 0;
+  const permissionCalls: [string, unknown][] = [];
+  const granted = { status: 'granted', granted: true };
+  const permissions = { platform: 'macos', microphone: { status: 'denied', granted: false },
+    accessibility: granted, input_monitoring: granted };
+  const speechCalls: [string, unknown][] = [];
+  const writes: unknown[] = [];
+  let speech: (command: string) => Promise<unknown> = async () =>
+    inventory(1, { availability: 'unsupported', generation: null, locales: {} });
   const stops: unknown[] = [];
   let handle: (command: string) => Promise<ModelEnvelope> = async () => current;
   const credentials: string[] = [];
-  let rejectChange = false;
+  let rejectChange: boolean | 'apple_speech_unavailable' = false;
   const keyTargets: string[] = [];
   let barrier: Promise<void> | undefined;
   let revision = 1;
@@ -52,6 +72,13 @@ async function mount(initial = snapshot(1, 'missing'), transcriptionSource: 'hos
     unregisterCallback(id: number) { callbacks.delete(id); },
     async invoke(command: string, args: any) {
       if (command.startsWith('plugin:event|')) {
+        if (args.event === appleEvent) {
+          speechCalls.push([command, args.event]);
+          if (command.endsWith('|listen')) {
+            speechListener = args.handler;
+            await registration;
+          }
+        }
         if (args.event === 'echo-local-engine-status') engineListener = args.handler;
         if (args.event === 'echo-settings-committed') settingsListener = args.handler;
         if (args.event === 'echo-desktop-state') stateListener = args.handler;
@@ -63,6 +90,10 @@ async function mount(initial = snapshot(1, 'missing'), transcriptionSource: 'hos
           }
         }
         return args.handler;
+      }
+      if (command.includes('apple_speech')) {
+        speechCalls.push([command, args]);
+        return speech(command);
       }
       if (command.includes('local_model')) {
         calls.push([command, args]);
@@ -78,7 +109,10 @@ async function mount(initial = snapshot(1, 'missing'), transcriptionSource: 'hos
           stops.push(args);
           return { sequence: 4, state: 'stopped', idleGeneration: null, footprintBytes: null };
         case 'get_persisted_settings': return { revision, settings };
-        case 'get_desktop_permissions': return undefined;
+        case 'get_desktop_permissions': return permissions;
+        case 'request_desktop_permission':
+          permissionCalls.push([command, args]);
+          return { ...permissions, microphone: granted };
         case 'get_launch_at_login_status': return { registered: false };
         case 'get_diagnostic_context': return { logFilePath: 'fixture' };
         case 'provider_api_key_presence': return settings.providerKeySaved;
@@ -93,16 +127,21 @@ async function mount(initial = snapshot(1, 'missing'), transcriptionSource: 'hos
         case 'probe_provider': keyTargets.push(args.request.providerId); return { ok: true };
         case 'list_persisted_history': return { records: [], totalCount: 0, revision: 1, cleanupStatus: 'complete' };
         case 'update_persisted_settings':
+          writes.push(args);
           expect(args.expectedRevision).toBe(revision);
           if (settings.transcriptionSource === 'local' && args.patch.transcriptionSource === 'hosted') {
             const providerId: typeof settings.providerId = args.patch.providerId ?? settings.providerId;
             expect(args.consent).toEqual({ revision, from: 'local', to: 'hosted', providerId,
-              ...(settings.localModel === 'apple-speech' && { fromAppleSpeechLocale: 'en-US' }),
+              ...(settings.localModel === 'apple-speech' && { fromAppleSpeechLocale: settings.appleSpeechLocale }),
               keySaved: !!settings.providerKeySaved?.[providerId], discardRetries: true });
           } else if (settings.transcriptionSource === 'local' && args.patch.localModel) {
-            expect(args.consent).toEqual({ revision, from: 'local', to: 'local', fromAppleSpeechLocale: 'en-US', discardRetries: true });
+            expect(args.consent).toEqual({ revision, from: 'local', to: 'local',
+              ...(settings.localModel === 'apple-speech' && { fromAppleSpeechLocale: settings.appleSpeechLocale }),
+              ...(args.patch.localModel === 'apple-speech' && { toAppleSpeechLocale: args.patch.appleSpeechLocale }),
+              discardRetries: true });
           }
           await barrier;
+          if (rejectChange === 'apple_speech_unavailable') throw rejectChange;
           if (rejectChange) throw new Error('private native detail');
           const previous = { revision, settings };
           patches.push(args.patch);
@@ -126,7 +165,16 @@ async function mount(initial = snapshot(1, 'missing'), transcriptionSource: 'hos
     node.focus(); node.click();
     await settle();
   }
-  return { h, calls, patches, credentials, reject: (reject: boolean) => { rejectChange = reject; }, button, click, settle,
+  return { h, calls, patches, credentials, reject: (reject: boolean | 'apple_speech_unavailable') => { rejectChange = reject; }, button, click, settle,
+    permissionCalls, speechCalls, writes, speech(next: typeof speech) { speech = next; },
+    emit: async (payload: unknown) => { callbacks.get(speechListener)!({ payload }); await settle(); },
+    draft: async (locale: string) => {
+      const field = h.target.querySelector('#apple-language') as unknown as import('happy-dom').HTMLSelectElement;
+      field.value = locale;
+      field.dispatchEvent(new h.window.Event('change', { bubbles: true }));
+      await settle();
+    },
+    card: () => h.target.querySelector('#apple-speech')!.textContent!,
     keyTargets, read: () => settings, stops,
     engine: async (payload: unknown) => { callbacks.get(engineListener)!({ payload }); await settle(); },
     hold() { let release!: () => void; barrier = new Promise<void>((resolve) => { release = resolve; }); return release; },
@@ -572,6 +620,7 @@ test('leaving Providers before the listener resolves releases it without reading
     release();
     await m.settle();
     expect(m.calls).toEqual([['plugin:event|listen', event], ['plugin:event|unlisten', event]]);
+    expect(m.speechCalls).toEqual([['plugin:event|listen', appleEvent], ['plugin:event|unlisten', appleEvent]]);
   } finally { await m.h.cleanup(); }
 });
 
@@ -661,3 +710,296 @@ test('saved Apple Speech exposes only existing destinations and requires confirm
     } finally { await m.h.cleanup(); }
   }
 }, 30000);
+
+const confirm = 'dialog[open] button:last-child';
+const activate = '#apple-speech [data-action="apple"]';
+const prepare = '#apple-speech [data-action="install"]';
+const refresh = '#apple-speech [data-action="refresh"]';
+const cancelInstall = '#apple-speech [data-action="cancel-install"]';
+
+test('Apple browsing, drafting and confirmed preparation are passive until exact activation', async () => {
+  const m = await mount(snapshot(1, 'installed'), 'hosted', true);
+  try {
+    m.credentials.length = 0;
+    m.speech(async command => command === install
+      ? inventory(2, { outcome: 'installed', locales: { ...languages, 'en-GB': 'installed' } }) : inventory(1));
+    await m.providers();
+    expect(m.speechCalls).toEqual([['plugin:event|listen', appleEvent], [appleRead, {}]]);
+    expect(m.h.target.querySelector('[data-section="local"]')?.textContent).toContain('2 models');
+    expect(m.h.target.querySelector('[data-section="local"]')?.textContent).toContain('2 installed');
+    await m.click('[data-section="local"]');
+    expect(m.h.target.querySelectorAll('article')).toHaveLength(2);
+    expect(m.card()).toContain('English (United Kingdom)');
+    expect(m.card()).toContain('en-GB');
+    expect(m.h.target.querySelector(activate)).toBeNull();
+    for (const locale of ['fr-CA', 'es-ES']) {
+      await m.draft(locale);
+      expect(m.h.target.querySelector(activate)).toBeNull();
+      expect(m.h.target.querySelector(prepare)).toBeNull();
+    }
+    await m.draft('en-GB');
+    await m.click(prepare);
+    expect(m.focus()).toBe('Cancel');
+    const dialog = m.h.target.querySelector('dialog[open]')!;
+    expect(dialog.textContent).toContain('en-GB');
+    expect(dialog.textContent).toContain('macOS');
+    dialog.dispatchEvent(new m.h.window.KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true }));
+    expect(m.h.window.document.activeElement).toBe(m.h.target.querySelector(confirm)!);
+    dialog.dispatchEvent(new m.h.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    await m.settle();
+    expect(m.h.window.document.activeElement).toBe(m.h.target.querySelector(prepare)!);
+    expect(m.speechCalls).toHaveLength(2);
+    await m.click(prepare);
+    await m.click(confirm);
+    expect(m.speechCalls.slice(2)).toEqual([[install, { approval: { generation: 'g1', revision: 1, locale: 'en-GB' } }]]);
+    expect(m.writes).toEqual([]);
+    expect(m.h.target.querySelector('.destination')?.textContent).toContain('Groq');
+    expect(m.h.window.document.activeElement).toBe(m.h.target.querySelector(activate)!);
+    await m.click(activate);
+    expect(m.writes).toEqual([{ expectedRevision: 1, patch: {
+      transcriptionSource: 'local', localModel: 'apple-speech', appleSpeechLocale: 'en-GB'
+    } }]);
+    expect(m.read()).toMatchObject({ language: 'pt-BR', customPrompt: 'Preserve' });
+    expect(m.h.target.querySelector('.destination')?.textContent).toContain('Apple Speech · en-GB');
+    expect(m.h.target.querySelector('#apple-speech')!.contains(m.h.window.document.activeElement)).toBeTrue();
+    expect(m.calls).toEqual([['plugin:event|listen', event], [getStatus, {}]]);
+    expect(m.credentials).toEqual([]);
+  } finally { await m.h.cleanup(); }
+});
+
+test('Setup defers inventory until Transcription, activates keylessly and reopens the exact saved choice', async () => {
+  const m = await mount({ ...snapshot(1, 'missing'), engineAvailable: false });
+  try {
+    expect(m.h.target.querySelector('#settings-permissions')?.textContent).toContain('Permissions');
+    await m.click('[aria-label="Grant Microphone"]');
+    expect(m.permissionCalls).toEqual([['request_desktop_permission', { kind: 'microphone' }]]);
+    expect(m.h.target.querySelector('[aria-label="Grant Microphone"]')).toBeNull();
+    expect(m.speechCalls).toEqual([]);
+    m.speech(async () => inventory(1));
+    m.credentials.length = 0;
+    await m.click('.first-launch .primary');
+    await m.click('[aria-controls="apple-speech"]');
+    expect(m.h.window.document.activeElement?.id).toBe('apple-language');
+    expect(m.writes).toEqual([]);
+    await m.draft('en-US');
+    await m.state('requesting_microphone');
+    await m.click(activate);
+    expect(m.writes).toEqual([]);
+    await m.state('idle');
+    await m.click(activate);
+    expect(m.read()).toMatchObject({ transcriptionSource: 'local', localModel: 'apple-speech', appleSpeechLocale: 'en-US' });
+    expect(m.h.target.querySelector('.first-launch')?.textContent).toContain('Apple Speech · en-US');
+    await m.click('.first-launch .primary');
+    expect(m.h.target.querySelector('.history-panel')).not.toBeNull();
+    m.speech(async () => inventory(3, { revision: 2, locales: { 'en-GB': 'installed' } }));
+    await m.local();
+    expect(m.card()).toContain('en-US');
+    expect(m.card().toLowerCase()).toContain('unavailable');
+    expect(m.h.target.querySelector(activate)).toBeNull();
+    expect(m.credentials).toEqual([]);
+    await m.draft('en-GB');
+    expect(m.h.target.querySelector('.destination')?.textContent).toContain('en-US');
+    await m.click(activate);
+    const dialog = m.h.target.querySelector('dialog[open]')!;
+    for (const term of ['en-US', 'en-GB', 'retry']) expect(dialog.textContent).toContain(term);
+    await m.click(confirm);
+    expect(m.read().appleSpeechLocale).toBe('en-GB');
+    expect(m.writes).toHaveLength(2);
+    await m.choose('hosted');
+    expect(m.h.target.querySelector('dialog[open]')?.textContent).toContain('No API key');
+    await m.click(confirm);
+    expect(m.read()).toMatchObject({ transcriptionSource: 'hosted', appleSpeechLocale: 'en-GB' });
+    expect(m.credentials).toEqual(['provider_api_key_presence']);
+  } finally { await m.h.cleanup(); }
+});
+
+test('Apple rejects stale inventory, changed settings and active work during approval without reusing consent', async () => {
+  const m = await mount(snapshot(1, 'installed'), 'local');
+  try {
+    let sequence = 1;
+    m.speech(async () => inventory(++sequence));
+    await m.local();
+    await m.draft('en-GB');
+    await m.click(prepare);
+    await m.emit(inventory(++sequence));
+    if (m.h.target.querySelector(confirm)) await m.click(confirm);
+    await m.click(prepare);
+    await m.draft('en-US');
+    if (m.h.target.querySelector(confirm)) await m.click(confirm);
+    await m.draft('en-GB');
+    await m.click(prepare);
+    await m.state('recording');
+    await m.state('idle');
+    if (m.h.target.querySelector(confirm)) await m.click(confirm);
+    expect(m.speechCalls.some(([command]) => command === install)).toBeFalse();
+    await m.draft('en-US');
+    await m.click(activate);
+    expect(m.h.target.querySelector('dialog[open]')?.textContent).toContain('Parakeet');
+    await m.emit(inventory(++sequence, { locales: { ...languages, 'en-US': 'unsupported' } }));
+    if (m.h.target.querySelector(confirm)) await m.click(confirm);
+    await m.draft('en-GB');
+    await m.click(prepare);
+    expect(m.h.target.querySelector(confirm)).not.toBeNull();
+    await m.externalSelection();
+    if (m.h.target.querySelector(confirm)) await m.click(confirm);
+    expect(m.writes).toEqual([]);
+    expect(m.speechCalls.every(([command]) => command === appleRead || command.endsWith('|listen'))).toBeTrue();
+  } finally { await m.h.cleanup(); }
+});
+
+test('Apple cancellation survives remount, skips stale events and unlocks on refreshed status before late replies', async () => {
+  const m = await mount(snapshot(1, 'installed'), 'hosted', true);
+  try {
+    const read = Promise.withResolvers<unknown>();
+    const request = Promise.withResolvers<unknown>();
+    const stop = Promise.withResolvers<unknown>();
+    m.speech(command => command === appleRead ? read.promise : request.promise);
+    await m.local();
+    await m.emit(inventory(5));
+    read.resolve(inventory(4, { locales: {} }));
+    await m.settle();
+    await m.draft('en-GB');
+    await m.click(prepare);
+    await m.click(confirm);
+    await m.emit(installing(6, 'first'));
+    await m.choose('local');
+    await m.click('[data-section="hosted"]');
+    expect(m.h.target.querySelector<HTMLButtonElement>('.manage')?.disabled).toBeTrue();
+    expect(m.writes).toEqual([]);
+    await m.settings();
+    expect(m.speechCalls.at(-1)).toEqual(['plugin:event|unlisten', appleEvent]);
+    m.speech(command => command === cancel ? stop.promise : Promise.resolve(installing(8, 'second')));
+    await m.local();
+    await m.emit(installing(7, 'first'));
+    await m.click(cancelInstall);
+    expect(m.speechCalls.at(-1)).toEqual([cancel, { operationId: 'second' }]);
+    await m.emit(installing(9, 'second', 'refreshing'));
+    expect(m.h.target.querySelector(cancelInstall)).toBeNull();
+    await m.emit(inventory(10, { outcome: 'cancelled' }));
+    expect(m.card().toLowerCase()).toContain('cancelled');
+    expect(m.button('local').getAttribute('aria-disabled')).toBe('false');
+    stop.resolve(installing(9, 'second', 'cancelling'));
+    request.resolve(inventory(7, { outcome: 'failed' }));
+    await m.settle();
+    expect(m.card().toLowerCase()).toContain('cancelled');
+    expect(m.writes).toEqual([]);
+  } finally { await m.h.cleanup(); }
+});
+
+test('Apple read and request denial, reservation limit and activation failure keep saved choices recoverable', async () => {
+  const m = await mount(snapshot(1, 'installed'), 'local', false, true);
+  try {
+    m.speech(async () => { throw new Error('private native detail'); });
+    await m.local();
+    expect(m.card()).toContain('en-US');
+    expect(m.h.target.querySelector(activate)).toBeNull();
+    m.speech(async command => {
+      if (command === install) throw new Error('private native detail');
+      return inventory(2);
+    });
+    await m.click(refresh);
+    await m.draft('en-GB');
+    await m.click(prepare);
+    await m.click(confirm);
+    expect(m.speechCalls.at(-1)).toEqual([appleRead, {}]);
+    expect(m.card()).not.toContain('private native detail');
+    for (const [index, outcome] of ['full', 'refused', 'failed'].entries()) {
+      await m.emit(inventory(3 + index, { outcome }));
+      expect(m.h.target.querySelector('#apple-speech [role="alert"]')).not.toBeNull();
+      expect(m.h.target.querySelector(activate)).toBeNull();
+    }
+    await m.emit(inventory(6, { locales: { 'en-GB': 'installed' } }));
+    m.reject('apple_speech_unavailable');
+    m.speech(async () => inventory(7, { availability: 'unavailable', locales: {}, generation: null }));
+    await m.click(activate);
+    await m.click(confirm);
+    expect(m.speechCalls.at(-1)).toEqual([appleRead, {}]);
+    expect(m.h.target.querySelector('#apple-speech [role="alert"]')?.textContent).toContain('Apple Speech is unavailable');
+    expect(m.card().toLowerCase()).toContain('unavailable');
+    expect(m.h.target.textContent).not.toContain('private native detail');
+    expect(m.read().appleSpeechLocale).toBe('en-US');
+    expect(m.patches).toEqual([]);
+    expect(m.credentials).toEqual([]);
+    expect(m.button('hosted')).not.toBeNull();
+    expect(m.button('local')).not.toBeNull();
+  } finally { await m.h.cleanup(); }
+});
+
+test('Parakeet to Apple requires a fresh approval after a switch and preserves the previous locale on switch-back', async () => {
+  const m = await mount(snapshot(1, 'installed'), 'local');
+  try {
+    let sequence = 0;
+    m.speech(async () => inventory(++sequence, { revision: m.patches.length + 1 }));
+    await m.local();
+    await m.draft('en-US');
+    await m.click(activate);
+    await m.click('dialog[open] button:first-child');
+    expect(m.h.window.document.activeElement).toBe(m.h.target.querySelector(activate)!);
+    expect(m.writes).toEqual([]);
+    await m.click(activate);
+    await m.click(confirm);
+    expect(m.read().localModel).toBe('apple-speech');
+    expect(m.speechCalls.at(-1)).toEqual([appleRead, {}]);
+    await m.choose('local');
+    await m.click(confirm);
+    expect(m.read()).toMatchObject({ localModel: 'parakeet-v3-q4-k-m', appleSpeechLocale: 'en-US' });
+    expect(m.h.target.querySelector(activate)?.getAttribute('aria-disabled')).toBe('false');
+    await m.click(activate);
+    await m.click(confirm);
+    expect(m.read()).toMatchObject({ localModel: 'apple-speech', appleSpeechLocale: 'en-US' });
+    expect(m.writes).toHaveLength(3);
+    expect(m.credentials).toEqual([]);
+    expect(m.speechCalls.filter(([command]) => command === install)).toEqual([]);
+  } finally { await m.h.cleanup(); }
+});
+
+test('leaving Setup dismisses installation consent and Providers displays cancellation reported by the native service', async () => {
+  const m = await mount();
+  try {
+    m.speech(async () => inventory(1));
+    await m.click('.first-launch .primary');
+    await m.draft('en-GB');
+    await m.click(prepare);
+    expect(m.h.target.querySelector(confirm)).not.toBeNull();
+    await m.settings();
+    expect(m.speechCalls.at(-1)).toEqual(['plugin:event|unlisten', appleEvent]);
+    m.speech(async () => installing(4, 'owner', 'cancelling'));
+    await m.local();
+    expect(m.card()).toContain('Cancelling');
+    expect(m.h.target.querySelector(cancelInstall)).toBeNull();
+    await m.emit(inventory(5, { outcome: 'cancelled' }));
+    expect(m.card()).toContain('cancelled');
+    expect(m.h.target.querySelector(prepare)?.getAttribute('aria-disabled')).toBe('false');
+    expect(m.speechCalls.filter(([command]) => command === install || command === cancel)).toEqual([]);
+    expect(m.writes).toEqual([]);
+  } finally { await m.h.cleanup(); }
+});
+
+test('Apple rechecks a lost installation reply and keeps Hosted switch errors with the selected Apple language', async () => {
+  const m = await mount(snapshot(1, 'missing'), 'local', false, true);
+  try {
+    const request = Promise.withResolvers<unknown>();
+    m.speech(async command => command === appleRead ? inventory(1) : request.promise);
+    await m.local();
+    await m.draft('en-GB');
+    await m.click(prepare);
+    await m.click(confirm);
+    await m.emit(installing(2, 'lost'));
+    m.speech(async () => inventory(4, { locales: { ...languages, 'en-GB': 'installed' } }));
+    request.reject(new Error('private native detail'));
+    await m.settle();
+    expect(m.speechCalls.at(-1)).toEqual([appleRead, {}]);
+    expect(m.h.target.querySelector(cancelInstall)).toBeNull();
+    expect(m.h.target.querySelector(activate)?.getAttribute('aria-disabled')).toBe('false');
+    expect(m.writes).toEqual([]);
+    m.reject(true);
+    await m.choose('hosted');
+    await m.click(confirm);
+    expect(m.h.target.querySelector('#apple-speech [role="alert"]')?.textContent).toContain('couldn’t confirm');
+    expect(m.focus()).toBe('Switch to Hosted');
+    expect(m.h.target.textContent).not.toContain('private native detail');
+    expect(m.calls).toEqual([['plugin:event|listen', event], [getStatus, {}]]);
+    expect(m.credentials).toEqual([]);
+    expect(m.patches).toEqual([]);
+  } finally { await m.h.cleanup(); }
+});

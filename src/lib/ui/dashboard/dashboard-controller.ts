@@ -19,6 +19,7 @@ export type DashboardState = {
   runtime: EchoRuntime | undefined;
   snapshot: EchoSnapshot;
   settings: EchoSettings;
+  settingsRevision: number;
   settingsTab: SettingsTab;
   history: TranscriptRecord[];
   historyLimit: number;
@@ -37,7 +38,7 @@ export function initialDashboardState(initial: DashboardSeed = {}): DashboardSta
   return {
     runtime: undefined,
     snapshot: { mode: 'desktop', state: 'idle', activeProviderId: 'groq-whisper-turbo', activeShortcut: defaultSettings.pushToTalkShortcut },
-    settings: { ...defaultSettings, ...initial.settings }, settingsTab: initial.tab ?? 'history',
+    settingsRevision: 0, settings: { ...defaultSettings, ...initial.settings }, settingsTab: initial.tab ?? 'history',
     history: initial.history ?? [], historyLimit: 100,
     permissions: initial.permissions, permissionCheckState: initial.permissionCheckState ?? 'checking',
     bootError: null, actionError: initial.actionError ?? null,
@@ -70,7 +71,6 @@ export function createDashboardController(state: DashboardState, effects: Dashbo
   let setupEvaluated = false;
   let presenceRequest = 0;
   let settingsRequest = 0;
-  let settingsRevision = 0;
   let historyRequest = 0;
   let snapshotReceived = false;
 
@@ -104,7 +104,7 @@ export function createDashboardController(state: DashboardState, effects: Dashbo
     const request = ++settingsRequest;
     const committed = await (change ? state.runtime.updateSettings(patch, change) : state.runtime.updateSettings(patch));
     if (request === settingsRequest) {
-      settingsRevision = state.runtime.getSettingsRevision?.() ?? 0;
+      state.settingsRevision = state.runtime.getSettingsRevision?.() ?? 0;
       state.settings = committed;
     }
     return committed;
@@ -203,13 +203,13 @@ export function createDashboardController(state: DashboardState, effects: Dashbo
     if (state.hotkeyDraft === state.settings.pushToTalkShortcut) {
       state.hotkeyDraft = nextSettings.pushToTalkShortcut;
     }
-    settingsRevision = state.runtime?.getSettingsRevision?.() ?? 0;
+    state.settingsRevision = state.runtime?.getSettingsRevision?.() ?? 0;
     state.settings = nextSettings;
     void refreshProviderKeyPresence();
   }
   const context: DashboardContext = {
     runtime: () => state.runtime, snapshot: () => state.snapshot,
-    settingsRevision: () => settingsRevision,
+    settingsRevision: () => state.settingsRevision,
     settings: () => state.settings, history: () => state.history,
     permissions: () => state.permissions, permissionCheckState: () => state.permissionCheckState,
     loadHistory, refreshPermissions, setActionError, updateSettings, setPermissions,

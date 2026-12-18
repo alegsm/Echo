@@ -1,5 +1,6 @@
+import { operationLabels, type AppleController } from './apple-speech-controller';
 import { parakeet, type TranscriptionSource } from '#lib/core/settings.ts';
-import { recording, saveDestination, type ProviderOperation } from './provider-selection';
+import { selectionLocked, saveDestination, type ProviderOperation } from './provider-selection';
 import type { DashboardContext } from '../context';
 import type { EngineStatus, LocalModelClient, ModelCatalog, ModelEnvelope, ModelStatus } from '#lib/runtime/desktop/local-model-client.ts';
 
@@ -28,7 +29,17 @@ export const phaseLabels: Record<ModelStatus['state'], string> = {
   unavailable: 'Model storage unavailable'
 };
 
-export function localSummary(view: LocalModelView) {
+export function localSummary(view: LocalModelView, apple: AppleController) {
+  if (apple.visible()) {
+    const { status, readFailed } = apple.view;
+    if (status?.operation) return operationLabels[status.operation.phase] + ' · ' + status.operation.locale;
+    if (readFailed || (status && status.availability !== 'available')) return 'Apple Speech unavailable';
+    if (!status) return 'Checking languages…';
+    if (apple.active() && status.locales[apple.savedLocale() ?? ''] !== 'installed') return 'Language unavailable';
+    const installed = Number(view.status?.state === 'installed' && !!view.engineAvailable)
+      + Number(Object.values(status.locales).includes('installed'));
+    return installed ? installed + ' installed' : 'None installed';
+  }
   const status = view.status;
   if (!status) return view.failure ? 'Status unavailable' : 'Checking model…';
   switch (status.state) {
@@ -140,7 +151,7 @@ export function createLocalModelController(
   }
 
   function locked() {
-    return operation.busy || recording(ctx);
+    return selectionLocked(ctx, operation);
   }
 
   function canRemove() {
@@ -156,7 +167,10 @@ export function createLocalModelController(
     const ownedFocus = origin?.contains(document.activeElement);
     view.savingSource = true;
     view.sourceError = undefined;
-    const error = await saveDestination(ctx, operation, { transcriptionSource: next, ...(changeModel && { localModel: parakeet }) });
+    const generation = view.status?.generation;
+    const error = await saveDestination(ctx, operation,
+      { transcriptionSource: next, ...(changeModel && { localModel: parakeet }) },
+      () => !disposed && (next !== 'local' || (canSelectLocal() && view.status?.generation === generation)));
     if (disposed) return;
     view.savingSource = false;
     if (origin !== actions) return;

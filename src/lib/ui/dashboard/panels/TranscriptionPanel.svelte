@@ -28,7 +28,7 @@
     <h3>Hosted</h3>
     <div class="language-row">
       <div><label for="transcription-language">Language</label><p id="language-help">Auto-detect identifies the spoken language; a fixed language is faster and steadier for short dictations.</p></div>
-      <select id="transcription-language" value={savedLanguage} disabled={viewState.savingLanguage} aria-invalid={!!viewState.languageError} aria-describedby={viewState.languageError ? 'language-help language-error' : 'language-help'} onchange={saveLanguage}>
+      <select id="transcription-language" class="language-picker" value={savedLanguage} disabled={viewState.savingLanguage} aria-invalid={!!viewState.languageError} aria-describedby={viewState.languageError ? 'language-help language-error' : 'language-help'} onchange={saveLanguage}>
         <option value="">Auto-detect</option>
         {#each languages as [code, name]}<option value={code}>{name}</option>{/each}
         {#if unlistedLanguage}<option value={savedLanguage}>{savedLanguage}</option>{/if}
@@ -53,11 +53,8 @@
   .prompt-row { display: grid; gap: 10px; padding-top: 12px; border-top: 1px solid var(--echo-divider); }
   label { font: var(--t-label); color: var(--echo-fg); }
   p { margin: 3px 0 0; font: var(--t-meta); color: var(--echo-fg-3); }
-  select, textarea { box-sizing: border-box; min-width: 0; border: 0; border-radius: var(--r-control); background: var(--echo-well); box-shadow: inset 0 0 0 1px var(--echo-hairline); color: var(--echo-fg); font: var(--t-body); transition: box-shadow var(--fast) ease; }
-  select { height: 38px; max-width: 100%; padding: 0 14px; appearance: none; -webkit-appearance: none; padding-right: 32px; background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' fill='none' stroke='%23ece8e2' stroke-opacity='.7' stroke-width='1.4'%3E%3Cpath d='M1 1l4 4 4-4'/%3E%3C/svg%3E"); background-repeat: no-repeat; background-position: right 13px center; cursor: pointer; }
-  option { background: var(--echo-canvas); }
+  textarea { box-sizing: border-box; min-width: 0; border: 0; border-radius: var(--r-control); background: var(--echo-well); box-shadow: inset 0 0 0 1px var(--echo-hairline); color: var(--echo-fg); font: var(--t-body); transition: box-shadow var(--fast) ease; }
   textarea { width: 100%; padding: 11px 14px; line-height: 1.5; resize: vertical; }
-  select:disabled { opacity: 0.45; }
   .error { color: var(--tone-error-text); overflow-wrap: anywhere; }
   @media (max-width: 520px) { .language-row { grid-template-columns: minmax(0, 1fr); gap: 10px; } }
 </style>

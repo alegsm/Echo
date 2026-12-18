@@ -2,19 +2,22 @@
   import { onMount, tick, type Snippet } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { listen } from '@tauri-apps/api/event';
+  import { createAppleSpeechClient, type AppleApproval } from '#lib/runtime/desktop/apple-speech-client.ts';
+  import { createAppleController, languageName, type AppleController, type AppleView } from './apple-speech-controller';
   import { createLocalModelClient } from '#lib/runtime/desktop/local-model-client.ts';
   import { getDashboardContext } from '../context';
   import { createLocalModelController, type LocalModelView, type LocalModelController } from './local-model-controller';
   import { providerOptions } from '#lib/core/settings.ts';
   import type { DestinationConsent } from '#lib/core/types.ts';
-  import { names, operationFor, type ProviderOperation } from './provider-selection';
+  import { names, operationFor, recording, type ProviderOperation } from './provider-selection';
 
-  let { children }: { children: Snippet<[LocalModelView, LocalModelController]> } = $props();
+  let { children }: { children: Snippet<[LocalModelView, LocalModelController, AppleController]> } = $props();
   const ctx = getDashboardContext();
   const view = $state<LocalModelView>({ pending: false, savingSource: false });
   const initial = $state<ProviderOperation>({ busy: false, checking: null });
   const operation = operationFor(ctx, initial);
   let dialog: HTMLDialogElement;
+  let installation = $state<AppleApproval>();
   let pending = $state<DestinationConsent>();
   let resolve: ((approved: boolean) => void) | undefined;
   let trigger: HTMLElement | null;
@@ -27,9 +30,13 @@
     const settle = resolve;
     resolve = undefined;
     pending = undefined;
+    installation = undefined;
     dialog.close();
     settle(approved);
-    trigger?.focus();
+    if (trigger?.isConnected) trigger.focus();
+    else void tick().then(() => {
+      if (document.activeElement === document.body) apple.focusLanguage();
+    });
   }
 
   function key(event: KeyboardEvent) {
@@ -43,14 +50,22 @@
     }
   }
 
-  onMount(() => {
-    operation.confirmDestination = consent => new Promise<boolean>(settle => {
+  function ask(consent: DestinationConsent | AppleApproval) {
+    return new Promise<boolean>(settle => {
       trigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       resolve = settle;
-      pending = consent;
-      dialog.showModal();
-      dialog.querySelector('button')?.focus();
+      if ('generation' in consent) installation = consent;
+      else pending = consent;
+      void tick().then(() => {
+        if (resolve !== settle) return;
+        dialog.showModal();
+        dialog.querySelector('button')?.focus();
+      });
     });
+  }
+
+  onMount(() => {
+    operation.confirmDestination = ask;
     return () => {
       close();
       operation.confirmDestination = undefined;
@@ -61,27 +76,42 @@
     createLocalModelClient({ invoke, listen }), ctx, view, operation, tick
   );
   onMount(controller.mount);
+  const speech = $state<AppleView>({});
+  const apple = createAppleController(createAppleSpeechClient({ invoke, listen }), ctx, speech, operation, ask, tick);
+  onMount(apple.mount);
+  $effect(apple.syncRevision);
+  $effect(() => {
+    if ((installation || pending) && recording(ctx)) close();
+  });
 </script>
 
-{@render children(view, controller)}
+{@render children(view, controller, apple)}
 
 <dialog bind:this={dialog} aria-labelledby="switch-title" aria-describedby="switch-detail" onkeydown={key}
   oncancel={event => { event.preventDefault(); close(); }}>
-  <h3 id="switch-title">Switch to {destination}?</h3>
-  <div id="switch-detail">
-    {#if target}
-      <p>Echo will upload future recordings to {target.label} for {names[target.model]}. {target.label} may charge for transcription.</p>
-      {#if pending?.to === 'hosted' && !pending.keySaved}<p>No API key is saved for {target.label}. Add one before recording.</p>{/if}
-    {/if}
-    {#if pending?.fromAppleSpeechLocale}
-      <p>Switching from Apple Speech · {pending.fromAppleSpeechLocale} discards audio for every pending Local retry.</p>
-    {:else}
-      <p>Switching unloads Parakeet and discards audio for every pending Local retry. The model stays installed.</p>
-    {/if}
-  </div>
+  {#if installation}
+    <h3 id="switch-title">Install {languageName(installation.locale)}?</h3>
+    <div id="switch-detail">
+      <p>Echo will ask macOS to reserve and download this language for Apple Speech. macOS manages the files and may keep them after cancellation.</p>
+      <p>Your recording destination stays the same. Choose Use Apple Speech separately to switch.</p>
+    </div>
+  {:else}
+    <h3 id="switch-title">Switch to {destination}?</h3>
+    <div id="switch-detail">
+      {#if target}
+        <p>Echo will upload future recordings to {target.label} for {names[target.model]}. {target.label} may charge for transcription.</p>
+        {#if pending?.to === 'hosted' && !pending.keySaved}<p>No API key is saved for {target.label}. Add one before recording.</p>{/if}
+      {/if}
+      {#if pending?.fromAppleSpeechLocale}
+        <p>Switching from Apple Speech · {pending.fromAppleSpeechLocale} discards audio for every pending Local retry.</p>
+      {:else}
+        <p>Switching unloads Parakeet and discards audio for every pending Local retry. The model stays installed.</p>
+      {/if}
+    </div>
+  {/if}
   <div class="actions">
     <button type="button" onclick={() => close()}>Cancel</button>
-    <button type="button" onclick={() => close(true)}>Switch to {destination}</button>
+    <button type="button" onclick={() => close(true)}>{#if installation}Install language{:else}Switch to {destination}{/if}</button>
   </div>
 </dialog>
 
