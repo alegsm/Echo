@@ -6,8 +6,8 @@ const deferred = 'Support is planned after the ONIVO and Qwen trials.';
 const anthropic = deferred + ' Haiku and Sonnet will share one Anthropic key. Each model needs separate consent.';
 export const models = {
   off: { name: 'Off', detail: 'Skip correction' },
-  onivo: { name: 'ONIVO v2', detail: '0.8B · Q4_K_M · 564 MB' },
-  s1: { name: 'S1-mini by Superwhisper', detail: 'English only', later: deferred },
+  onivo: { name: 'ONIVO v2', detail: '0.8B · Q4_K_M' },
+  s1: { name: 'S1-mini by Superwhisper', detail: 'English only' },
   qwen: { name: 'Qwen 3.8 27B', detail: 'Groq · Preview', pricing: { provider: 'Groq', input: 80, output: 400 } },
   gpt: { name: 'GPT-OSS 20B', detail: 'Groq', pricing: { provider: 'Groq', input: 17, output: 36 }, later: deferred },
   haiku: { name: 'Haiku 5.5', detail: 'Anthropic', pricing: { provider: 'Anthropic', input: 10, output: 50 }, later: anthropic },

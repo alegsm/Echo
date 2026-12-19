@@ -189,6 +189,13 @@ mod tests {
                 assert_eq!(first, read());
                 assert_eq!(first["modelBytes"], 529289408);
                 assert_eq!(first["runtimeBytes"], 35006808);
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                assert_eq!(first["archiveBytes"], 17281988);
+                #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+                assert_eq!(first["archiveBytes"], 0);
+                assert_eq!(first["progress"], Value::Null);
+                assert_eq!(first["state"], first["models"]["onivo"]["state"]);
+                assert_eq!(first["errorCode"], first["models"]["onivo"]["errorCode"]);
                 assert_eq!(first["selected"], false);
                 assert_eq!(first["installed"], false);
                 assert_eq!(first["models"]["s1"]["modelBytes"], 484219808);

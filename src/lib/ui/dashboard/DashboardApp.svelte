@@ -65,7 +65,7 @@
   });
   const simulation = untrack(() => polishTestCapabilities);
   const polish = createPolishController(controller.context, polishState, () => viewState.settingsTab === 'polish',
-    simulation ? simulation.onivo : createPolishClient({ invoke, listen }), simulation?.qwen);
+    simulation ? simulation.local : createPolishClient({ invoke, listen }), simulation?.qwen);
   const { selectTab } = controller;
   const alert = $derived(controller.alert());
   provideDashboardContext(controller.context);

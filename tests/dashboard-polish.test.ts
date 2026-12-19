@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
 import type { HTMLButtonElement, HTMLInputElement } from 'happy-dom';
 import { defaultSettings, type EchoSettings } from '../src/lib/core/settings';
-import type { PolishEnvelope } from '../src/lib/runtime/desktop/polish-client';
+import type { LocalModelId, PolishEnvelope, PolishRow } from '../src/lib/runtime/desktop/polish-client';
 import type { PolishTestCapabilities } from '../src/lib/ui/dashboard/panels/polish-controller';
 import { clientHarness } from './helpers/mount-svelte';
 
@@ -9,14 +9,53 @@ const groq = 'groq-whisper-turbo';
 const event = 'echo-polish-status';
 const read = 'get_polish_status';
 const importLocation = '~/Library/Application Support/app.echostt.desktop/polish/import';
-function status(sequence: number, state: PolishEnvelope['state'], extra: Partial<PolishEnvelope> = {}): PolishEnvelope {
+function uuid(sequence: number, prefix = '0') {
+  return `00000000-0000-4000-8000-${prefix}${String(sequence).padStart(11, '0')}`;
+}
+
+type Options = Partial<PolishRow> & {
+  id?: LocalModelId;
+  other?: Partial<PolishRow>;
+  selected?: boolean;
+  operationId?: string;
+  archiveBytes?: number;
+};
+function status(sequence: number, state: PolishRow['state'], options: Options = {}): PolishEnvelope {
+  const { id = 'onivo', other = {}, selected = state === 'active', operationId = null,
+    archiveBytes = state === 'unavailable' ? 0 : 17281988, ...changes } = options;
+  function row(model: LocalModelId): PolishRow {
+    const phase = model === id ? state : other.state ?? (state === 'unavailable' ? state : 'missing');
+    return {
+      generation: uuid(sequence, model === 'onivo' ? '2' : '3'), state: phase,
+      installed: ['installed', 'starting', 'active', 'stopping', 'removing'].includes(phase),
+      downloadedBytes: 0, totalBytes: 0, modelBytes: model === 'onivo' ? 529289408 : 484219808,
+      runtimeBytes: 35006808, errorCode: phase === 'unavailable' ? 'unsupported_platform' : null,
+      ...(model === id ? changes : other)
+    };
+  }
+  const models = { onivo: row('onivo'), s1: row('s1') };
+  const onivo = models.onivo;
+  const activeModelId = onivo.state === 'active' ? 'onivo' : models.s1.state === 'active' ? 's1' : null;
+  const selectedModelId = selected ? id : activeModelId;
+  const phase = onivo.state;
+  const setup = phase === 'verifying' || phase === 'downloading';
   return {
-    sequence, generation: `00000000-0000-4000-8000-${String(sequence).padStart(12, '0')}`,
-    operationId: null, state, selected: state === 'active', installed: ['installed', 'starting', 'active', 'stopping', 'removing'].includes(state),
-    progress: null, modelBytes: 529289408, runtimeBytes: 35006808, importLocation, errorCode: null, ...extra
+    sequence, generation: uuid(sequence), models, selectedModelId, activeModelId, archiveBytes,
+    operationId, operationModelId: operationId ? id : null,
+    state: setup ? 'setting_up' : phase === 'partial' ? 'missing' : phase,
+    selected: selectedModelId === 'onivo', installed: onivo.installed,
+    progress: setup ? Math.floor(100 * onivo.downloadedBytes / onivo.totalBytes) : null,
+    modelBytes: onivo.modelBytes, runtimeBytes: onivo.runtimeBytes,
+    importLocation: state === 'unavailable' ? null : importLocation,
+    errorCode: onivo.errorCode === 'download_invalid' ? 'invalid_files' : onivo.errorCode
   };
 }
-const unsupported = status(0, 'unavailable', { importLocation: null, errorCode: 'unsupported_platform' });
+function transfer(sequence: number, percent: number, operationId: string) {
+  return status(sequence, percent === 100 ? 'verifying' : 'downloading', {
+    operationId, downloadedBytes: percent * 5_000_000, totalBytes: 500_000_000
+  });
+}
+const unsupported = status(0, 'unavailable');
 type Native = {
   tab?: 'history' | 'settings' | 'polish';
   listen?: () => Promise<void>;
@@ -24,10 +63,10 @@ type Native = {
 };
 function doubles(): Required<PolishTestCapabilities> {
   return {
-    onivo: {
+    local: {
       listen: async () => () => {},
       read: async () => status(0, 'missing'),
-      setup: async () => status(1, 'setting_up', { progress: 57, operationId: 'setup' }),
+      download: async () => transfer(1, 57, 'setup'),
       cancel: async () => status(2, 'missing'),
       use: async () => status(7, 'active'),
       stop: async () => status(8, 'installed', { selected: true }),
@@ -141,7 +180,7 @@ test('Polish has its own destination and passive catalog with keyboard access to
     const models = ['Off', 'ONIVO v2', 'S1-mini by Superwhisper', 'Qwen 3.8 27B', 'GPT-OSS 20B', 'Haiku 5.5', 'Sonnet 5.5', 'Ministral 3 3B'];
     const rows = [...m.h.target.querySelectorAll<HTMLButtonElement>('button[aria-controls="polish-details"]')];
     expect(rows).toHaveLength(8);
-    expect(rows.filter(row => row.textContent.includes('Later'))).toHaveLength(5);
+    expect(rows.filter(row => row.textContent.includes('Later'))).toHaveLength(4);
     for (const [index, row] of rows.entries()) {
       expect(row.textContent).toContain(models[index]);
       await m.click('#' + row.id);
@@ -149,10 +188,10 @@ test('Polish has its own destination and passive catalog with keyboard access to
       expect(row.getAttribute('aria-pressed')).toBe('true');
       expect(m.active()).toBe('polish-off');
       expect(m.detail()).toContain(models[index]);
-      if (index === 1 || index === 3) expect(m.detail()).toContain('unavailable');
+      if (index >= 1 && index <= 3) expect(m.detail()).toContain('unavailable');
       if (index < 3) expect(m.detail()).toContain('$0');
       if (row.textContent.includes('Later')) expect(m.detail()).toContain('planned');
-      expect(m.detail()).not.toMatch(/Use ONIVO|Set up ONIVO|Allow Groq|Use Qwen|Revoke consent/);
+      expect(m.detail()).not.toMatch(/Download|Use ONIVO|Set up ONIVO|Allow Groq|Use Qwen|Revoke consent/);
     }
     await m.click('#polish-ministral + button');
     expect(m.focus()?.id).toBe('polish-title');
@@ -253,9 +292,9 @@ test('sample estimates share edits, preserve fractional cents and reject unsafe 
 test('installation, verification, selection, Stop and confirmed removal are independent', async () => {
   const caps = doubles();
   let publish!: (value: PolishEnvelope) => void;
-  caps.onivo.listen = async receive => { publish = receive; return () => {}; };
-  caps.onivo.setup = async () => {
-    const started = status(1, 'setting_up', { progress: 57, operationId: 'setup' });
+  caps.local.listen = async receive => { publish = receive; return () => {}; };
+  caps.local.download = async () => {
+    const started = transfer(1, 57, 'setup');
     publish(started);
     return started;
   };
@@ -265,13 +304,13 @@ test('installation, verification, selection, Stop and confirmed removal are inde
     const before = [...m.commands];
     await m.inspect('onivo');
     expect(m.h.target.textContent).toContain('Simulation');
-    await m.press('Set up');
+    await m.press('Download');
     expect(m.detail()).toContain('57%');
     m.expectStatusFocus();
     await m.press('Cancel');
     m.expectStatusFocus();
-    caps.onivo.setup = async () => { throw new Error('private'); };
-    await m.press('Set up');
+    caps.local.download = async () => { throw new Error('private'); };
+    await m.press('Download');
     expect(m.detail()).toContain('unavailable');
     expect(m.detail()).not.toContain('private');
     await m.inspect('qwen');
@@ -280,16 +319,16 @@ test('installation, verification, selection, Stop and confirmed removal are inde
     await m.press('Use');
     expect(m.active()).toBe('polish-qwen');
     await m.inspect('onivo');
-    caps.onivo.read = async () => status(2, 'missing');
+    caps.local.read = async () => status(2, 'missing');
     await m.press('Retry');
-    caps.onivo.setup = async () => status(3, 'setting_up', { progress: 100, operationId: 'setup2' });
-    await m.press('Set up');
+    caps.local.download = async () => transfer(3, 100, 'setup2');
+    await m.press('Download');
     expect(m.detail()).toContain('Verifying');
     const summary = m.h.target.querySelector('#polish-details [role=status]')!.textContent;
     expect(summary).toContain('Qwen 3.8 27B');
-    expect(summary).toContain('100%');
+    expect(summary).toContain('Verifying');
     expect(m.summary()).toContain('Qwen 3.8 27B');
-    expect(m.summary()).toContain('100%');
+    expect(m.summary()).toContain('Verifying');
     await m.inspect('qwen');
     await m.press('Turn off');
     expect(m.active()).toBe('polish-off');
@@ -299,10 +338,10 @@ test('installation, verification, selection, Stop and confirmed removal are inde
     await m.settle();
     expect(m.detail()).toContain('Verification failed');
     expect(m.action('Use')).toBeUndefined();
-    caps.onivo.read = async () => status(5, 'missing');
+    caps.local.read = async () => status(5, 'missing');
     await m.press('Recheck');
-    caps.onivo.setup = async () => status(6, 'installed');
-    await m.press('Set up');
+    caps.local.download = async () => status(6, 'installed');
+    await m.press('Download');
     expect(m.active()).toBe('polish-off');
     await m.press('Use');
     expect(m.active()).toBe('polish-onivo');
@@ -331,9 +370,9 @@ test('installation, verification, selection, Stop and confirmed removal are inde
     expect(m.action('Confirm removal')).toBeUndefined();
     await m.press('Remove');
     await m.press('Confirm removal');
-    publish(status(3, 'setting_up', { progress: 92 }));
+    publish(transfer(3, 92, 'old'));
     await m.settle();
-    expect(m.action('Set up')).toBeTruthy();
+    expect(m.action('Download')).toBeTruthy();
     expect(m.calls).toEqual([]);
     expect(m.detail()).not.toMatch(/92%|Verified/);
     expect(m.commands).toEqual(afterBack);
@@ -342,12 +381,12 @@ test('installation, verification, selection, Stop and confirmed removal are inde
 
 test('an unavailable local engine and a missing Groq marker block setup even in simulation', async () => {
   const caps = doubles();
-  caps.onivo.read = async () => unsupported;
+  caps.local.read = async () => unsupported;
   const m = await mount(caps, { transcriptionSource: 'local', providerKeySaved: {} });
   try {
     await m.open();
     await m.inspect('onivo');
-    expect(m.action('Set up')).toBeUndefined();
+    expect(m.action('Download')).toBeUndefined();
     expect(m.detail()).toContain('engine is unavailable');
     await m.inspect('qwen');
     expect(m.detail()).toContain('No Groq key');
@@ -460,14 +499,14 @@ test('dictation locks every phase and stale results stay discarded across idle a
   const caps = doubles();
   const late = Promise.withResolvers<PolishEnvelope>();
   let publish!: (value: PolishEnvelope) => void;
-  caps.onivo.listen = async receive => { publish = receive; return () => {}; };
-  caps.onivo.setup = () => late.promise;
+  caps.local.listen = async receive => { publish = receive; return () => {}; };
+  caps.local.download = () => late.promise;
   const m = await mount(caps);
   try {
     await m.open();
     await m.inspect('onivo');
-    await m.press('Set up');
-    publish(status(1, 'setting_up', { operationId: 'setup' }));
+    await m.press('Download');
+    publish(transfer(1, 0, 'setup'));
     for (const phase of ['requesting_microphone', 'recording', 'stopping', 'transcribing', 'inserting']) {
       m.state(phase);
       await m.settle();
@@ -479,7 +518,7 @@ test('dictation locks every phase and stale results stay discarded across idle a
     m.state('idle');
     publish(status(2, 'missing'));
     await m.settle();
-    expect(m.action('Set up')?.disabled).toBe(false);
+    expect(m.action('Download')?.disabled).toBe(false);
     await m.settings();
     await m.open();
     late.reject(new Error('stale failure'));
@@ -520,10 +559,17 @@ test('only Polish subscribes to native Polish before reading, and browsing never
     const before = [...m.commands];
     await m.open();
     await m.inspect('onivo');
-    for (const text of [importLocation + '/', 'ONIVO-Qwen3.5-0.8B-LoRA-Q4_K_M.gguf', 'b13171/', '36 entries',
-      'relative aliases', '529 MB', '35 MB', '564 MB']) expect(m.detail()).toContain(text);
-    expect(m.action('Set up')).toBeTruthy();
-    expect(m.action('Use')).toBeUndefined();
+    for (const [id, transfer, installed] of [['onivo', '546.6 MB', '564 MB'], ['s1', '501.5 MB', '519 MB']]) {
+      await m.inspect(id);
+      expect(m.detail()).not.toMatch(/Finder|import|Set up|gguf|b13171/i);
+      expect(m.action('Download')?.textContent).toContain(transfer);
+      expect(m.action('Use')).toBeUndefined();
+      for (const text of [installed, '1.08 GB', 'engine', 'IP address', 'huggingface.co', 'us.aws.cdn.hf.co',
+        'github.com', 'release-assets.githubusercontent.com']) expect(m.detail()).toContain(text);
+    }
+    expect(m.detail()).toMatch(/English only/i);
+    expect(m.detail()).toMatch(/automatic/i);
+    expect(m.detail()).toMatch(/skip/i);
     expect(m.commands).toEqual(before);
     await m.settings();
     await m.open();
@@ -533,8 +579,8 @@ test('only Polish subscribes to native Polish before reading, and browsing never
 });
 
 const operationId = '00000000-0000-4000-8000-100000000001';
-function proof(sequence: number) {
-  return { generation: status(sequence, 'installed').generation };
+function proof(sequence: number, modelId: LocalModelId = 'onivo') {
+  return { modelId, generation: status(sequence, 'installed').models[modelId].generation };
 }
 
 test('buttons cannot target a new generation before the dashboard repaints', async () => {
@@ -549,6 +595,9 @@ test('buttons cannot target a new generation before the dashboard repaints', asy
     ] as const) {
       const button = m.action(label)!;
       m.emitStatus(next);
+      button.click();
+      await m.settle();
+      // A held control must not be retargeted to a different installation.
       button.click();
       await m.settle();
       expect(m.calls).toEqual(before);
@@ -571,41 +620,42 @@ test('Cancel follows progress but cannot target a replacement operation before r
     await m.inspect('onivo');
     const before = [...m.calls];
     const stale = m.action('Cancel')!;
-    const next = status(1, 'setting_up', { operationId: proof(1).generation, progress: 10 });
+    const next = transfer(1, 10, proof(1).generation);
     m.emitStatus(next);
     stale.click();
     await m.settle();
     expect(m.calls).toEqual(before);
     const current = m.action('Cancel')!;
-    m.emitStatus({ ...next, sequence: 2, progress: 20 });
+    m.emitStatus(transfer(2, 20, next.operationId!));
     current.click();
     await m.settle();
     expect(m.calls).toEqual([...before, ['cancel_polish', { operationId: next.operationId }]]);
   } finally { await m.h.cleanup(); }
 });
 
-test('progress survives navigation and Cancel targets the current operation before setup or startup replies', async () => {
+test('progress survives navigation and Cancel targets the current operation before download or startup replies', async () => {
   const setup = Promise.withResolvers<PolishEnvelope>();
   const start = Promise.withResolvers<PolishEnvelope>();
   const cancel = Promise.withResolvers<PolishEnvelope>();
   let cancellingSetup = true;
   const m = await mount(undefined, {}, { reply: async command => {
-    if (command === 'setup_onivo') return setup.promise;
-    if (command === 'use_onivo') return start.promise;
+    if (command === 'download_polish_model') return setup.promise;
+    if (command === 'use_polish_model') return start.promise;
     if (command === 'cancel_polish') return cancellingSetup ? cancel.promise : status(12, 'stopping', { operationId: proof(11).generation });
     return status(0, 'missing');
   } });
   try {
     await m.open();
     await m.inspect('onivo');
-    await m.press('Set up');
-    expect(m.action('Set up')?.disabled).toBeTrue();
+    await m.press('Download');
+    expect(m.action('Download')?.disabled).toBeTrue();
     m.expectStatusFocus();
-    await m.publish(status(1, 'setting_up', { operationId, progress: 12 }));
+    await m.publish(transfer(1, 12, operationId));
     m.expectStatusFocus();
-    expect(m.summary()).toContain('12%');
+    expect(m.summary()).toContain('Downloading ONIVO');
+    expect(m.detail()).toContain('12%');
     await m.settings();
-    await m.publish(status(2, 'setting_up', { operationId, progress: 60, ...proof(1) }));
+    await m.publish(transfer(2, 60, operationId));
     expect(m.focus() === m.button('nav [aria-label="Settings"]')).toBeTrue();
     await m.click('nav [aria-label="History"]');
     await m.click('nav [aria-label="Settings"]');
@@ -615,14 +665,20 @@ test('progress survives navigation and Cancel targets the current operation befo
     await m.publish(status(1, 'missing'));
     expect(m.detail()).toContain('60%');
     m.action('Cancel')!.focus();
-    await m.publish(status(3, 'setting_up', { operationId, progress: 100, ...proof(1) }));
+    await m.publish(transfer(3, 100, operationId));
     expect(m.focus() === m.action('Cancel')).toBeTrue();
     expect(m.detail()).toContain('Verifying');
     expect(m.action('Use')).toBeUndefined();
-    await m.press('Cancel');
+    const cancelling = m.action('Cancel')!;
+    cancelling.click();
+    cancelling.click();
+    await m.settle();
     m.expectStatusFocus();
     setup.reject(new Error('stale error'));
     await m.settle();
+    expect(m.action('Cancel')?.disabled).toBeTrue();
+    await m.publish(transfer(4, 100, operationId));
+    m.action('Cancel')!.click();
     expect(m.action('Cancel')?.disabled).toBeTrue();
     m.button('#polish-onivo').focus();
     cancel.resolve(status(8, 'stopping', { operationId, installed: false }));
@@ -632,7 +688,7 @@ test('progress survives navigation and Cancel targets the current operation befo
     expect(m.detail()).toContain('Stopping');
     await m.publish(status(9, 'missing'));
     expect(m.focus()?.id).toBe('polish-onivo');
-    expect(m.action('Set up')?.disabled).toBeFalse();
+    expect(m.action('Download')?.disabled).toBeFalse();
     await m.publish(status(10, 'installed'));
     expect(m.active()).toBe('polish-off');
     m.state('recording');
@@ -659,17 +715,17 @@ test('progress survives navigation and Cancel targets the current operation befo
     await m.settle();
     expect(m.action('Use')?.disabled).toBeFalse();
     expect(m.calls).toEqual([
-      ['plugin:event|listen', event], [read, {}], ['setup_onivo', proof(0)], [read, {}],
-      ['cancel_polish', { operationId }], ['use_onivo', proof(10)], [read, {}],
+      ['plugin:event|listen', event], [read, {}], ['download_polish_model', proof(0)], [read, {}],
+      ['cancel_polish', { operationId }], ['use_polish_model', proof(10)], [read, {}],
       ['cancel_polish', { operationId: startup.operationId }]
     ]);
     expect(m.commands.filter(c => /provider|settings|permission|download|install/.test(c)
-      && !c.startsWith('get_') && c !== 'provider_api_key_presence')).toEqual([]);
+      && c !== 'download_polish_model' && !c.startsWith('get_') && c !== 'provider_api_key_presence')).toEqual([]);
   } finally { await m.h.cleanup(); }
 });
 
-test('finishing setup preserves the keyboard return position while the dashboard is unfocused', async () => {
-  const setup = status(1, 'setting_up', { operationId, progress: 60 });
+test('finishing verification preserves the keyboard return position while the dashboard is unfocused', async () => {
+  const setup = transfer(1, 60, operationId);
   const m = await mount(undefined, {}, { reply: async () => setup });
   const elements = m.h.window.Element.prototype;
   const query = elements.querySelector;
@@ -686,7 +742,7 @@ test('finishing setup preserves the keyboard return position while the dashboard
         return Reflect.apply(target, node, args);
       }
     });
-    await m.publish({ ...setup, sequence: 2, progress: 100 });
+    await m.publish(transfer(2, 100, operationId));
     expect(m.focus() === cancel).toBeTrue();
     await m.publish(status(3, 'installed'));
     expect(m.h.window.document.hasFocus()).toBeFalse();
@@ -759,7 +815,7 @@ test('native active, Stop, explicit restart, Off and removal follow the current 
         if (change === 'permissions') await m.click('.dashboard-status');
         else await m.settings();
         await m.open();
-      } else if (change === 'sequence') await m.publish(status(27, 'installed', proof(26)));
+      } else if (change === 'sequence') await m.publish(status(27, 'installed', { generation: proof(26).generation }));
       else await m.publish(status(28, 'installed'));
       expect(m.action('Confirm removal')).toBeUndefined();
       if (change === 'sequence' || change === 'generation' || change === 'record') m.expectStatusFocus();
@@ -772,11 +828,11 @@ test('native active, Stop, explicit restart, Off and removal follow the current 
     expect(m.action('Use') ?? m.action('Cancel')).toBeUndefined();
     await m.publish(status(30, 'missing'));
     m.expectStatusFocus();
-    expect(m.action('Set up')).toBeTruthy();
+    expect(m.action('Download')).toBeTruthy();
     expect(m.calls).toEqual([
-      ['plugin:event|listen', event], [read, {}], ['stop_onivo', proof(20)], ['plugin:event|unlisten', event],
+      ['plugin:event|listen', event], [read, {}], ['stop_polish_model', proof(20)], ['plugin:event|unlisten', event],
       ['plugin:event|listen', event], [read, {}], [read, {}],
-      ['use_onivo', proof(22)], ['turn_off_polish', proof(24)], [read, {}], [read, {}], ['remove_onivo', proof(28)]
+      ['use_polish_model', proof(22)], ['turn_off_polish', { generation: uuid(24) }], [read, {}], [read, {}], ['remove_polish_model', proof(28)]
     ]);
   } finally { await m.h.cleanup(); }
 });
@@ -788,15 +844,15 @@ test('native failures give safe recovery, never replay refused commands and neve
     await m.open();
     await m.inspect('onivo');
     native.reply = async () => status(2, 'failed', { errorCode: 'import_missing' });
-    await m.press('Set up');
-    expect(m.detail()).toContain('Import files are missing');
+    await m.press('Download');
+    expect(m.detail()).toContain('files are missing');
     native.reply = async () => status(4, 'failed', { errorCode: 'invalid_files' });
-    await m.press('Set up');
+    await m.press('Download');
     expect(m.detail()).toContain('Verification failed');
     expect(m.detail()).toContain('quit Echo');
     expect(m.detail()).toContain('safekeeping');
     await m.press('Recheck');
-    expect(m.h.target.querySelector('#polish-details [role=alert]')?.textContent).toContain('Import files and storage');
+    expect(m.h.target.querySelector('#polish-details [role=alert]')?.textContent).toContain('Recheck');
     expect(m.action('Use') ?? m.action('Remove')).toBeUndefined();
     native.reply = async () => status(5, 'installed');
     await m.press('Recheck');
@@ -812,10 +868,10 @@ test('native failures give safe recovery, never replay refused commands and neve
     await m.press('Recheck');
     expect(m.detail()).toContain('installation changed');
     await m.press('Recheck');
-    expect(m.h.target.querySelector('#polish-details [role=alert]')?.textContent).toContain('Import files and storage');
+    expect(m.h.target.querySelector('#polish-details [role=alert]')?.textContent).toContain('Recheck');
     expect(m.action('Use') ?? m.action('Remove')).toBeUndefined();
-    expect(m.calls.filter(([command]) => command === 'use_onivo')).toEqual([
-      ['use_onivo', proof(5)], ['use_onivo', proof(5)]
+    expect(m.calls.filter(([command]) => command === 'use_polish_model')).toEqual([
+      ['use_polish_model', proof(5)], ['use_polish_model', proof(5)]
     ]);
     await m.publish(status(7, 'installed'));
     native.reply = async () => status(8, 'failed', { installed: true, errorCode: 'start_failed' });
@@ -888,11 +944,11 @@ test('a registration that resolves after disposal is released without reading', 
 test('Qwen stays selected and named through ONIVO startup cancellation and removal', async () => {
   const caps = doubles();
   let publish!: (value: PolishEnvelope) => void;
-  caps.onivo.listen = async receive => { publish = receive; return () => {}; };
-  caps.onivo.read = async () => status(0, 'installed');
-  caps.onivo.use = async () => status(1, 'starting', { operationId });
-  caps.onivo.cancel = async () => status(2, 'stopping', { operationId });
-  caps.onivo.remove = async () => status(4, 'removing', { operationId });
+  caps.local.listen = async receive => { publish = receive; return () => {}; };
+  caps.local.read = async () => status(0, 'installed');
+  caps.local.use = async () => status(1, 'starting', { operationId });
+  caps.local.cancel = async () => status(2, 'stopping', { operationId });
+  caps.local.remove = async () => status(4, 'removing', { operationId });
   const m = await mount(caps);
   try {
     await m.open();
@@ -958,5 +1014,186 @@ test('reselecting Polish keeps pending checks, leaving aborts them and saved con
     expect(m.action('Revoke') ?? m.action('Use')).toBeUndefined();
     await m.press('Check');
     expect(m.action('Allow')).toBeTruthy();
+  } finally { await m.h.cleanup(); }
+});
+
+for (const first of ['onivo', 's1'] as const) {
+  const second = first === 's1' ? 'onivo' : 's1';
+  test(`installing ${first} first reuses its engine, keeps the session and permits independent removal`, async () => {
+    let current = status(0, 'missing', { archiveBytes: 10_000_000 });
+    const m = await mount(undefined, { transcriptionSource: 'local' }, { reply: async () => current });
+    const firstName = first === 's1' ? 'S1-mini' : 'ONIVO';
+    const secondName = second === 's1' ? 'S1-mini' : 'ONIVO';
+    const running = { state: 'active' } as const;
+    try {
+      await m.open();
+      await m.inspect(first);
+      expect(m.action('Download')?.textContent).toContain(first === 's1' ? '494.2 MB' : '539.3 MB');
+      current = status(1, 'installed', { id: first });
+      await m.press('Download');
+      expect(m.active()).toBe('polish-off');
+      current = status(2, 'active', { id: first });
+      await m.press('Use');
+      await m.inspect(second);
+      expect(m.action('Download')?.textContent).toContain(second === 's1' ? '484.2 MB' : '529.3 MB');
+      current = status(3, 'downloading', { id: second, other: running, operationId,
+        downloadedBytes: 300_000_000, totalBytes: 500_000_000 });
+      await m.press('Download');
+      expect(m.summary()).toContain('On · ' + firstName);
+      expect(m.summary()).toContain('Downloading ' + secondName);
+      expect(m.detail()).toContain('300.0 / 500.0 MB · 60%');
+      const progress = () => m.h.target.querySelector('progress')!;
+      expect(progress().getAttribute('aria-label')).toContain(secondName);
+      await m.inspect(first);
+      expect(m.action('Stop') ?? m.action('Cancel') ?? m.action('Turn off')).toBeUndefined();
+      await m.inspect(second);
+      await m.publish(status(4, 'downloading', { id: second, other: running, operationId,
+        downloadedBytes: 0, totalBytes: 517_000_000 }));
+      expect(m.detail()).toContain('0.0 / 517.0 MB · 0%');
+      expect(progress().getAttribute('max')).toBe('517000000');
+      await m.publish(status(5, 'verifying', { id: second, other: running, operationId,
+        downloadedBytes: 517_000_000, totalBytes: 517_000_000 }));
+      expect(progress().getAttribute('aria-label')).toContain('Verifying ' + secondName);
+      expect(progress().hasAttribute('value')).toBeFalse();
+      current = status(6, 'installed', { id: second, other: running });
+      await m.publish(current);
+      expect(m.action('Use')).toBeUndefined();
+      expect(m.detail()).toContain('Stop ' + firstName);
+      await m.press('Remove');
+      expect(m.detail()).toContain('Remove ' + secondName);
+      expect(m.focus()?.id).toBe('keep-' + second);
+      current = status(7, 'missing', { id: second, other: running });
+      const confirm = m.action('Confirm removal')!;
+      confirm.click();
+      confirm.click();
+      await m.settle();
+      expect(m.active()).toBe('polish-' + first);
+      current = status(8, 'installed', { id: second, other: running });
+      await m.press('Download');
+      await m.inspect(first);
+      current = status(9, 'installed', { id: first, selected: true, other: { state: 'installed' } });
+      await m.press('Stop');
+      expect(m.active()).toBe('polish-' + first);
+      await m.inspect(second);
+      current = status(10, 'starting', { id: second, operationId, other: { state: 'installed' } });
+      current.selectedModelId = first;
+      await m.press('Use');
+      expect(m.active()).toBe('polish-' + first);
+      expect(m.summary()).toContain('Starting ' + secondName);
+      await m.publish(status(11, 'active', { id: second, other: { state: 'installed' } }));
+      expect(m.active()).toBe('polish-' + second);
+      current = status(12, 'installed', { id: second, other: { state: 'installed' } });
+      await m.press('Turn off');
+      expect(m.active()).toBe('polish-off');
+      expect(m.calls.slice(2)).toEqual([
+        ['download_polish_model', proof(0, first)], ['use_polish_model', proof(1, first)],
+        ['download_polish_model', proof(2, second)], ['remove_polish_model', proof(6, second)],
+        ['download_polish_model', proof(7, second)], ['stop_polish_model', proof(8, first)],
+        ['use_polish_model', proof(9, second)], ['turn_off_polish', { generation: uuid(11) }]
+      ]);
+      expect(m.commands.filter(c => /update_persisted_settings|local_model|probe|setup_onivo/.test(c))).toEqual([]);
+    } finally { await m.h.cleanup(); }
+  });
+}
+
+test('retained totals override reuse, including zero and complete partials and retryable failures', async () => {
+  const partial = { id: 's1', other: { state: 'installed' }, totalBytes: 501501796 } as const;
+  let current = status(0, 'partial', partial);
+  const m = await mount(undefined, {}, { reply: async () => current });
+  try {
+    await m.open();
+    await m.inspect('s1');
+    expect(m.action('Resume')?.textContent).toContain('501.5 MB');
+    current = status(1, 'failed', { ...partial, downloadedBytes: 300000000, errorCode: 'network_failed' });
+    await m.press('Resume');
+    expect(m.detail()).toMatch(/connection/i);
+    expect(m.action('Resume')?.textContent).toContain('201.5 MB');
+    current = status(2, 'failed', { ...partial, errorCode: 'insufficient_space' });
+    await m.press('Resume');
+    expect(m.detail()).toMatch(/free space/i);
+    expect(m.action('Resume')?.textContent).toContain('501.5 MB');
+    current = status(3, 'failed', { id: 's1', errorCode: 'download_invalid' });
+    await m.press('Resume');
+    expect(m.detail()).toMatch(/verification failed/i);
+    expect(m.action('Use') ?? m.action('Remove')).toBeUndefined();
+    current = status(4, 'partial', { ...partial, downloadedBytes: partial.totalBytes });
+    await m.press('Download');
+    await m.settings();
+    await m.open();
+    expect(m.detail()).toMatch(/verify/i);
+    expect(m.action('Resume')).toBeTruthy();
+    current = status(5, 'verifying', { ...partial, downloadedBytes: partial.totalBytes, operationId });
+    await m.press('Resume');
+    current = status(6, 'stopping', { ...partial, operationId, installed: false });
+    await m.press('Cancel');
+    expect(m.detail()).toContain('Stopping S1-mini');
+    await m.publish(status(7, 'partial', { ...partial, downloadedBytes: partial.totalBytes }));
+    await m.press('Remove');
+    expect(m.detail()).toMatch(/partial download/i);
+    current = status(8, 'missing', { id: 's1', other: partial.other });
+    await m.press('Confirm removal');
+    expect(m.action('Download')?.textContent).toContain('484.2 MB');
+    expect(m.calls.slice(2)).toEqual([
+      ...[0, 1, 2, 3].map<[string, unknown]>(sequence => ['download_polish_model', proof(sequence, 's1')]),
+      [read, {}], ['download_polish_model', proof(4, 's1')], ['cancel_polish', { operationId }],
+      ['remove_polish_model', proof(7, 's1')]
+    ]);
+  } finally { await m.h.cleanup(); }
+});
+
+test('rendered model, operation and confirmation cannot follow a new inspection, event or navigation', async () => {
+  const m = await mount(undefined, {}, { reply: async () => status(0, 'missing') });
+  try {
+    await m.open();
+    await m.inspect('s1');
+    const before = [...m.calls];
+    const stale = m.action('Download')!;
+    m.button('#polish-onivo').click();
+    stale.click();
+    await m.settle();
+    const download = m.action('Download')!;
+    m.emitStatus(status(1, 'missing'));
+    download.click();
+    await m.settle();
+    await m.publish(transfer(2, 50, operationId));
+    const cancel = m.action('Cancel')!;
+    m.emitStatus(status(3, 'starting', { id: 's1', operationId: uuid(3) }));
+    cancel.click();
+    await m.settle();
+    await m.inspect('s1');
+    await m.publish(status(4, 'installed', { id: 's1' }));
+    await m.press('Remove');
+    const confirm = m.action('Confirm removal')!;
+    m.emitStatus(status(5, 'installed', { id: 's1', generation: proof(4, 's1').generation }));
+    confirm.click();
+    await m.settle();
+    m.expectStatusFocus();
+    m.action('Remove')!.click();
+    const settings = m.button('nav [aria-label="Settings"]');
+    settings.focus();
+    settings.click();
+    await m.settle();
+    expect(m.focus() === settings).toBeTrue();
+    expect(m.calls).toEqual(before);
+  } finally { await m.h.cleanup(); }
+});
+
+test('a rejected model command stays scoped to its row and newer observations supersede it', async () => {
+  const denied = Promise.withResolvers<PolishEnvelope>();
+  const m = await mount(undefined, {}, { reply: command => command === read
+    ? Promise.resolve(status(0, 'missing')) : denied.promise });
+  try {
+    await m.open();
+    await m.inspect('s1');
+    await m.press('Download');
+    await m.inspect('onivo');
+    denied.reject('network_failed');
+    await m.settle();
+    expect(m.h.target.querySelector('#polish-details [role=alert]')).toBeNull();
+    await m.inspect('s1');
+    expect(m.h.target.querySelector('#polish-details [role=alert]')?.textContent).toMatch(/connection/i);
+    await m.publish(status(1, 'installed', { id: 's1' }));
+    expect(m.h.target.querySelector('#polish-details [role=alert]')).toBeNull();
+    expect(m.action('Use')).toBeTruthy();
   } finally { await m.h.cleanup(); }
 });

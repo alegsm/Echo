@@ -1,13 +1,33 @@
 import type { NativeCaptureBoundary } from './native-capture-client';
 
+export type LocalModelId = 'onivo' | 's1';
 export type PolishError = 'unsupported_platform' | 'import_missing' | 'invalid_files' | 'installation_changed'
-  | 'io_failed' | 'start_failed' | 'engine_lost' | 'busy' | 'stale_generation' | 'invalid_request';
+  | 'io_failed' | 'start_failed' | 'engine_lost' | 'busy' | 'stale_generation' | 'invalid_request'
+  | 'network_failed' | 'insufficient_space' | 'download_invalid';
+
+export type PolishRow = {
+  generation: string;
+  state: 'unavailable' | 'missing' | 'setting_up' | 'installed' | 'starting' | 'active' | 'stopping'
+    | 'removing' | 'failed' | 'downloading' | 'verifying' | 'partial';
+  installed: boolean;
+  downloadedBytes: number;
+  totalBytes: number;
+  modelBytes: number;
+  runtimeBytes: number;
+  errorCode: PolishError | null;
+};
 
 export type PolishEnvelope = {
   sequence: number;
   generation: string;
   operationId: string | null;
-  state: 'unavailable' | 'missing' | 'setting_up' | 'installed' | 'starting' | 'active' | 'stopping' | 'removing' | 'failed';
+  operationModelId: LocalModelId | null;
+  selectedModelId: LocalModelId | null;
+  activeModelId: LocalModelId | null;
+  models: Record<LocalModelId, PolishRow>;
+  archiveBytes: number;
+  // Legacy ONIVO projection. It cannot describe S1 or concurrent operations.
+  state: Exclude<PolishRow['state'], 'partial' | 'downloading' | 'verifying'>;
   selected: boolean;
   installed: boolean;
   progress: number | null;
@@ -18,15 +38,17 @@ export type PolishEnvelope = {
 };
 
 export function createPolishClient(boundary: NativeCaptureBoundary) {
+  const scoped = (command: string) => (modelId: LocalModelId, generation: string) =>
+    boundary.invoke<PolishEnvelope>(command, { modelId, generation });
   return {
     listen: (receive: (value: PolishEnvelope) => void) =>
       boundary.listen<PolishEnvelope>('echo-polish-status', event => receive(event.payload)),
     read: () => boundary.invoke<PolishEnvelope>('get_polish_status', {}),
-    setup: (generation: string) => boundary.invoke<PolishEnvelope>('setup_onivo', { generation }),
-    use: (generation: string) => boundary.invoke<PolishEnvelope>('use_onivo', { generation }),
-    stop: (generation: string) => boundary.invoke<PolishEnvelope>('stop_onivo', { generation }),
+    download: scoped('download_polish_model'),
+    use: scoped('use_polish_model'),
+    stop: scoped('stop_polish_model'),
     off: (generation: string) => boundary.invoke<PolishEnvelope>('turn_off_polish', { generation }),
-    remove: (generation: string) => boundary.invoke<PolishEnvelope>('remove_onivo', { generation }),
+    remove: scoped('remove_polish_model'),
     cancel: (operationId: string) => boundary.invoke<PolishEnvelope>('cancel_polish', { operationId })
   };
 }

@@ -39,9 +39,11 @@ In the final minute before the ten-minute recording limit, the overlay shows a c
 
 Open **Polish** to choose how Echo corrects the final text after Replacements and before History and paste. Polish starts **Off** on each launch. Browsing models leaves both Polish and **Next recording** unchanged.
 
-On Apple silicon Macs the native installer supports [ONIVO v2 by minomonchan](https://huggingface.co/minomonchan/ONIVO-speech-correction-v2-GGUF) and [S1-mini by Superwhisper](https://huggingface.co/superwhisper/s1-mini-GGUF). S1-mini runs only when dictation has an explicit English language hint. Other languages and automatic language selection leave the text unchanged. Both models use [llama.cpp](https://github.com/ggml-org/llama.cpp/releases/tag/b13171).
+On Apple silicon Macs, choose [ONIVO v2 by minomonchan](https://huggingface.co/minomonchan/ONIVO-speech-correction-v2-GGUF) or [S1-mini by Superwhisper](https://huggingface.co/superwhisper/s1-mini-GGUF). S1-mini runs only when dictation has an explicit English language hint. Other languages and automatic language selection leave the text unchanged. Both models use [llama.cpp](https://github.com/ggml-org/llama.cpp/releases/tag/b13171).
 
-Download verifies the files automatically. Cancel keeps verified progress for Resume. **Use** starts one model for this session. **Stop** keeps it selected and lets you switch. **Turn off Polish** clears the selection. The current dashboard still offers [Set up ONIVO from existing files](docs/architecture.md#local-polish). The two-model download controls need the dashboard update.
+Choose **Download** to install a model with its engine. The first download is about 547 MB for ONIVO or 502 MB for S1-mini. Echo reuses the other model’s verified engine when possible. **Cancel** keeps saved progress. **Resume** downloads the remaining bytes or verifies complete files offline. If Echo already verified an installation, go straight to **Use**.
+
+**Use** starts one model for this session. **Stop** keeps it selected and lets you switch. **Turn off Polish** clears the selection. You can download or remove the other model while one runs. Finish dictation before changing Polish.
 
 See the [ONIVO model card and license](https://huggingface.co/minomonchan/ONIVO-speech-correction-v2-GGUF), the S1-mini [LICENSE](https://huggingface.co/superwhisper/s1-mini-GGUF/blob/main/LICENSE) and [NOTICE](https://huggingface.co/superwhisper/s1-mini-GGUF/blob/main/NOTICE), and the [llama.cpp license](https://github.com/ggml-org/llama.cpp/blob/b13171/LICENSE).
 
@@ -159,7 +161,7 @@ If Local fails, expand the overlay and choose **Retry locally** or **Dismiss** b
 
 Parakeet files live in the `models` folder beside `echo.sqlite3`. Installed files are `parakeet-tdt-0.6b-v3-Q4_K_M.gguf` and `parakeet-tdt-0.6b-v3-Q8_0.gguf`. Each partial download has the corresponding name with `.part` appended.
 
-On Apple silicon Macs, `polish/` beside `echo.sqlite3` holds ONIVO in `installed/` and S1-mini in `installed-s1/`. Each has its own runtime. They need about 564 MB and 519 MB respectively. Allow space for a second copy during installation and while running. Resumable files live in `partial-onivo/` and `partial-s1/`.
+On Apple silicon Macs, `polish/` beside `echo.sqlite3` holds ONIVO in `installed/` and S1-mini in `installed-s1/`. Each has its own runtime. They need about 564 MB and 519 MB respectively, or 1.08 GB together. Allow space for the remaining download plus the installation. Running a model needs another private copy of that installation. Resumable files live in `partial-onivo/` and `partial-s1/`.
 
 The log directory contains `Echo.log`, `Echo.1.log` and `Echo.2.log`. Each is bounded to 1 MiB by [the native log writer](src-tauri/src/bounded_log.rs).
 

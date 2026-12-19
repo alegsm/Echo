@@ -64,6 +64,7 @@ pub(crate) struct Envelope {
     selected_model_id: Option<ModelId>,
     active_model_id: Option<ModelId>,
     models: Models<Row>,
+    archive_bytes: u64,
     pub state: &'static str,
     pub selected: bool,
     pub installed: bool,
@@ -100,6 +101,10 @@ impl Default for Envelope {
             operation_id: None,
             operation_model_id: None,
             selected_model_id: None,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            archive_bytes: super::manifest::ARCHIVE.1,
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+            archive_bytes: 0,
             active_model_id: None,
             models: Models {
                 onivo: row(MODEL.1),

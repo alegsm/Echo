@@ -122,11 +122,19 @@ async function mount(initial = snapshot(1, 'missing'), transcriptionSource: 'hos
       switch (command) {
         case 'plugin:window|is_maximized': return false;
         case 'get_desktop_runtime_snapshot': return { sequence: 1, snapshot: desktop };
-        case 'get_polish_status': return {
-          sequence: 0, generation: '00000000-0000-4000-8000-000000000000', operationId: null,
-          state: 'unavailable', selected: false, installed: false, progress: null, modelBytes: 529289408,
-          runtimeBytes: 35006808, importLocation: null, errorCode: 'unsupported_platform'
-        };
+        case 'get_polish_status': {
+          const unavailable = { state: 'unavailable', installed: false, runtimeBytes: 35006808,
+            downloadedBytes: 0, totalBytes: 0, errorCode: 'unsupported_platform' };
+          return {
+            ...unavailable, sequence: 0, generation: '00000000-0000-4000-8000-000000000000',
+            operationId: null, operationModelId: null, activeModelId: null, selectedModelId: null, archiveBytes: 0,
+            models: {
+              onivo: { ...unavailable, modelBytes: 529289408, generation: '00000000-0000-4000-8000-000000000001' },
+              s1: { ...unavailable, modelBytes: 484219808, generation: '00000000-0000-4000-8000-000000000002' }
+            },
+            selected: false, progress: null, modelBytes: 529289408, importLocation: null
+          };
+        }
         case 'get_local_engine_status': return engineRead ?? { sequence: 1, state: 'stopped', modelId: null, idleGeneration: null, footprintBytes: null };
         case 'stop_local_engine':
           stops.push(args);

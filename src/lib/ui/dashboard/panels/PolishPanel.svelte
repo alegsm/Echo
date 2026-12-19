@@ -4,7 +4,7 @@
   import DashboardCard from '../layout/DashboardCard.svelte';
   import PageHeader from '../layout/PageHeader.svelte';
   import { choice, estimate, groups, sampleFields } from './polish-catalog';
-  import type { LocalAction, PolishController } from './polish-controller';
+  import { megabytes, type LocalAction, type PolishController } from './polish-controller';
 
   let { polish }: { polish: PolishController } = $props();
   onMount(() => { void polish.refresh(); });
@@ -16,8 +16,13 @@
   const summary = $derived(polish.summary());
   const selected = $derived(polish.selection());
   const status = $derived(view.status);
+  const localId = $derived(polish.inspectedLocal());
+  const row = $derived(localId ? status?.models[localId] : null);
+  const storage = $derived(polish.storage());
+  const error = $derived(polish.error());
+  const damaged = $derived(error === 'invalid_files' || error === 'installation_changed');
   const canCancel = $derived(polish.eligible('cancel'));
-  const actionTarget = $derived(canCancel ? status?.operationId : status?.generation);
+  const activeName = $derived(status?.activeModelId ? choice(status.activeModelId).name : null);
   const key = $derived(polish.keyStatus());
   const keyLabels = {
     unknown: 'Checking Groq key status…', failed: 'Groq key status unavailable.',
@@ -33,16 +38,20 @@
 
   // Move focus before the browser disables or removes the focused control.
   $effect.pre(() => {
-    const target = actionTarget;
+    const inspected = view.inspected;
     const disabled = polish.localBusy();
     const confirming = view.confirming;
+    const sequence = status?.sequence;
+    const failure = error;
     // WebKit retains the active element without matching :focus in a non-key window.
     const button = document.activeElement;
     if (!(button instanceof window.HTMLButtonElement) || !page?.isConnected || !page.contains(button)) return;
-    const proof = button.dataset.proof;
-    if (proof !== undefined && (disabled || proof !== target || (!confirming && button.closest('.confirmation')))) {
-      statusLine?.focus();
-    }
+    const data = button.dataset;
+    const action = data.action as LocalAction | undefined;
+    if (action && (disabled || data.inspected !== inspected || data.proof !== polish.proof(action)
+      || !polish.eligible(action) || (action === 'remove' && data.sequence !== String(sequence))
+      || (!confirming && button.closest('.confirmation')))) statusLine?.focus();
+    if (data.retry && (!failure || disabled)) statusLine?.focus();
   });
 
   async function focusSection(details: boolean) {
@@ -55,14 +64,19 @@
   }
 
   async function confirmRemoval(button: HTMLButtonElement, confirm: boolean) {
+    const id = localId;
+    if (!id || button.dataset.inspected !== id) return;
     if (confirm) {
-      polish.requestRemoval(button.dataset.proof);
-      if (!view.confirming) return;
-    } else view.confirming = null;
+      if (!polish.requestRemoval(button.dataset)) return;
+    } else {
+      if (view.confirming?.id !== id || view.confirming.generation !== button.dataset.proof) return;
+      view.confirming = null;
+    }
     statusLine?.focus();
     await tick();
-    if (document.activeElement !== statusLine) return;
-    page?.querySelector<HTMLButtonElement>(confirm ? '#keep-onivo' : '#remove-onivo')?.focus();
+    if (!page?.isConnected || id !== localId || document.activeElement !== statusLine
+      || !!view.confirming !== confirm || polish.localBusy()) return;
+    page.querySelector<HTMLButtonElement>(confirm ? '#keep-' + id : '#remove-' + id)?.focus();
   }
 </script>
 
@@ -92,7 +106,7 @@
               }}>
               <span class="radio" class:active aria-hidden="true"></span>
               <span class="name">{item.name}<span class="detail">{item.detail}</span></span>
-              {#if active}<span class="active-label">{id === 'onivo' && status?.state !== 'active' ? 'Selected' : 'Active'}</span>
+              {#if active}<span class="active-label">{(id === 'onivo' || id === 's1') && status?.activeModelId !== id ? 'Selected' : 'Active'}</span>
               {:else if item.later}<span class="later">Later</span>{/if}
             </button>
             {#if inspected}
@@ -111,27 +125,25 @@
             <p>{model.detail}{view.inspected === selected && selected === 'qwen' ? ' · Active' : ''}</p>
           </div>
           <button class="link stacked" type="button" onclick={() => focusSection(false)}>↑ Back to model list</button>
-          {#if view.inspected === 'off' || view.inspected === 'onivo'}
+          {#if view.inspected === 'off' || localId}
             <p role="status" aria-live="off" class="note" tabindex="-1" bind:this={statusLine}>Polish · {summary}</p>
           {/if}
           {#if view.inspected === 'off'}
             <p>Off stops correction and clears your selection. Echo starts with Polish off on each launch.</p>
-            {#if view.localError}
+            {#if error}
               <p class="error" role="alert">{polish.message()}</p>
               {@render retry()}
             {/if}
             {#if polish.eligible('off')}
-              {#key actionTarget}{@render localButton('off', 'Turn off Polish')}{/key}
+              {#key status?.generation}{@render localButton('off', 'Turn off Polish')}{/key}
             {/if}
           {:else if model.pricing}
             <p>{model.pricing.provider} would receive the final text and instructions for correction and may charge for tokens. Polish sends no audio.</p>
-          {:else if view.inspected !== 'onivo'}
-            <p>Correction would run on this device. Polish sends no text or audio to a provider.</p>
           {/if}
 
           {#if model.later}
             <p class="note">Later · {model.later}</p>
-          {:else if view.inspected === 'onivo'}
+          {:else if localId}
             {@render localSetup()}
           {:else if view.inspected === 'qwen'}
             {@render hostedSetup()}
@@ -174,58 +186,72 @@
 </div>
 
 {#snippet retry()}
-  <button type="button" disabled={view.reading || !!view.localPending} onclick={e => {
+  <button type="button" data-retry="true" disabled={view.reading || !!view.localPending} onclick={e => {
     if (e.currentTarget === document.activeElement) statusLine?.focus();
     void polish.refresh();
   }}>
-    {view.reading ? 'Checking…' : view.localError === 'unreachable' ? 'Retry connection' : 'Recheck installation'}
+    {view.reading ? 'Checking…' : error === 'unreachable' ? 'Retry connection' : 'Recheck installation'}
   </button>
 {/snippet}
 
 {#snippet localButton(action: LocalAction, label: string)}
-  <button type="button" class:primary={action === 'setup' || action === 'use'} class:error={action === 'remove'}
+  <button type="button" class:primary={action === 'download' || action === 'use'} class:error={action === 'remove'}
     aria-describedby={action === 'remove' ? 'remove-question' : undefined}
-    disabled={polish.localBusy()} data-proof={actionTarget}
-    onclick={e => polish.localAction(action, e.currentTarget.dataset.proof)}>{label}</button>
+    disabled={polish.localBusy()} data-action={action} data-inspected={view.inspected}
+    data-proof={polish.proof(action)} data-sequence={status?.sequence}
+    onclick={e => polish.localAction(action, e.currentTarget.dataset)}>{label}</button>
 {/snippet}
 
 {#snippet localSetup()}
-  {#if view.localError === 'unreachable'}
+  {#if localId === 's1'}
+    <p>Echo corrects text only when the recording starts with an explicit English language hint. Automatic or other language settings skip correction.</p>
+  {/if}
+  {#if error === 'unreachable'}
     <p class="error" role="alert">{polish.message()}</p>
     {@render retry()}
-  {:else if status?.state === 'unavailable'}
+  {:else if row?.state === 'unavailable' || error === 'unsupported_platform'}
     <p class="note">{polish.message()}</p>
-  {:else if status}
-    {#if status.state === 'setting_up'}
-      <progress aria-label="Setting up ONIVO" max="100" value={status.progress ?? 0}></progress>
-    {/if}
-    {#if polish.message()}
+  {:else if row && storage}
+    {#if error}
       <p class="error" role="alert">{polish.message()}</p>
     {/if}
     {#if view.confirming}
-      <p id="remove-question" role="alert">Remove Echo’s 564 MB installation? Your imports stay in place.</p>
-    {:else if status.state === 'active'}
-      <p>Stop keeps ONIVO selected. Only Use ONIVO restarts it. Off clears the selection.</p>
-    {:else if status.state === 'installed'}
-      <p>Verified. {status.selected ? 'Use ONIVO restarts it. Off clears the selection.' : 'Use ONIVO starts correction on this Mac.'} Running ONIVO needs another 564 MB temporarily.</p>
-    {:else if status.state === 'missing'}
-      <p>Set up copies and verifies your local files. Echo downloads nothing. Choose Use ONIVO separately to start it.</p>
+      <p id="remove-question" role="alert">Remove {model.name} {row.installed ? '(' + storage.installed + ')' : 'partial download'}? Your original imports stay in place.</p>
+    {:else if damaged}
+      <p>If verification keeps failing, quit Echo and move the affected files aside for safekeeping before downloading again.</p>
+    {:else if row.state === 'active'}
+      <p>Stop keeps this model selected. Use restarts it. Turn off Polish to clear the selection.</p>
+    {:else if row.state === 'verifying' || row.state === 'setting_up'}
+      <progress aria-label="Verifying {model.name}"></progress>
+    {:else if row.state === 'downloading' || (storage.resume && !status?.operationId)}
+      <div class="progress">
+        <progress aria-label="{model.name} download" value={row.downloadedBytes} max={row.totalBytes}></progress>
+        <p>{(row.downloadedBytes / 1_000_000).toFixed(1)} / {megabytes(row.totalBytes)} · {Math.floor(100 * row.downloadedBytes / row.totalBytes)}%</p>
+      </div>
+      {#if row.state === 'downloading'}
+        <p>Cancel keeps saved progress for Resume.</p>
+      {:else if !storage.remaining}
+        <p>Resume to verify the complete files offline.</p>
+      {/if}
+    {:else if row.state === 'installed' || (row.state === 'failed' && row.installed)}
+      <p role="status">Verified · {storage.installed} on this Mac.
+        {#if activeName}Stop {activeName} before switching.{:else}Choose Use to start correction.{/if}
+      </p>
+    {:else if row.state === 'missing' || row.state === 'failed'}
+      <p>Echo includes the engine and verifies the files automatically. Choose Use separately to start offline correction.</p>
     {/if}
-    {#key actionTarget}
+    {#if status?.operationModelId && status.operationModelId !== localId}
+      <p>Wait for the current operation to finish before changing this model.</p>
+    {/if}
+    {#key canCancel ? status?.operationId : row.generation}
       {@render localActions()}
     {/key}
     <details>
-      <summary>Import files and storage</summary>
-      <p>On a Mac with Apple silicon, open this folder in Finder. Create any missing folders.</p>
-      <code>{status.importLocation}/</code>
-      <p>Put exactly two items here.</p>
-      <ol>
-        <li><code>ONIVO-Qwen3.5-0.8B-LoRA-Q4_K_M.gguf</code> (529 MB weights)</li>
-        <li>The intact <code>b13171/</code> runtime folder (35 MB, 36 entries including relative aliases)</li>
-      </ol>
-      <p>Set up verifies both items and installs a separate 564 MB copy. Keep the imports. ONIVO needs another 564 MB temporarily while running.</p>
-      <p>If verification fails, correct the imports, recheck and choose Set up again.</p>
-      <p>If the installation still fails inspection, quit Echo. In Finder, move <code>installed</code> outside the <code>polish</code> folder for safekeeping. Leave <code>import</code> in place. Reopen Echo and choose Set up when the installation is missing.</p>
+      <summary>Storage and download sources</summary>
+      <p>{model.name} takes about {storage.installed} installed, including its engine. Both models take about {storage.combined} together.</p>
+      <p>Allow space for the remaining download plus a separate installation. Running the model temporarily needs another {storage.installed} for a private copy.</p>
+      <p>Model files come from huggingface.co or us.aws.cdn.hf.co. Echo reuses a verified engine when possible. Otherwise it downloads the engine from github.com or release-assets.githubusercontent.com.</p>
+      <p>Download hosts see your IP address and requested files. Audio and text stay on this device during correction.</p>
     </details>
   {/if}
 {/snippet}
@@ -233,24 +259,29 @@
 {#snippet localActions()}
   <div class="actions" class:confirmation={!!view.confirming}>
     {#if view.confirming}
-      <button type="button" id="keep-onivo" data-proof={actionTarget} onclick={e => confirmRemoval(e.currentTarget, false)}>Cancel</button>
+      <button type="button" id="keep-{localId}" data-action="remove" data-inspected={localId}
+        data-proof={view.confirming.generation} data-sequence={view.confirming.sequence}
+        onclick={e => confirmRemoval(e.currentTarget, false)}>Cancel</button>
       {@render localButton('remove', 'Confirm removal')}
     {:else if canCancel}
       {@render localButton('cancel', 'Cancel')}
     {:else}
-      {#if polish.eligible('setup')}
-        {@render localButton('setup', 'Set up ONIVO')}
+      {#if polish.eligible('download') && storage}
+        {@render localButton('download', storage.label)}
       {:else if polish.eligible('use')}
-        {@render localButton('use', 'Use ONIVO')}
+        {@render localButton('use', 'Use ' + model.name)}
       {:else if polish.eligible('stop')}
         {@render localButton('stop', 'Stop')}
       {/if}
       {#if polish.eligible('off')}{@render localButton('off', 'Turn off Polish')}{/if}
       {#if polish.eligible('remove')}
-        <button type="button" id="remove-onivo" disabled={polish.localBusy()} data-proof={actionTarget}
+        <button type="button" id="remove-{localId}" disabled={polish.localBusy()} data-action="remove"
+          data-inspected={localId} data-proof={row?.generation} data-sequence={status?.sequence}
           onclick={e => confirmRemoval(e.currentTarget, true)}>Remove</button>
       {/if}
-      {#if polish.message()}{@render retry()}{/if}
+      {#if damaged || error === 'stale_generation' || error === 'invalid_request' || error === 'io_failed'}
+        {@render retry()}
+      {/if}
     {/if}
   </div>
 {/snippet}
@@ -276,7 +307,7 @@
     {/if}
     {#if view.qwenConsent !== null}
       <div class="actions">
-        {#if view.ready !== null && selected !== 'qwen' && selected !== 'onivo'}
+        {#if view.ready !== null && selected !== 'qwen' && !status?.selectedModelId}
           <button type="button" class="primary" disabled={busy} onclick={() => polish.hostedAction('useQwen')}>
             {view.pending === 'useQwen' ? 'Selecting…' : 'Use Qwen'}
           </button>
@@ -303,28 +334,27 @@
   .primary:enabled:hover { background: var(--tone-record); }
   .link { padding: 4px; color: var(--tone-record); background: transparent; box-shadow: none; border-radius: var(--r-control); }
   .stacked { display: none; }
-  .row { display: grid; grid-template-columns: 14px minmax(0, 1fr) auto; align-items: center; gap: 10px; width: 100%; padding: 10px 12px; background: transparent; border-radius: var(--r-control); box-shadow: none; text-align: left; font: var(--t-label); }
+  .row { display: grid; grid-template-columns: 14px minmax(0, 1fr) auto; align-items: center; gap: 10px; width: 100%; padding: 7px 10px; background: transparent; border-radius: var(--r-control); box-shadow: none; text-align: left; font: var(--t-label); }
   .row[aria-pressed="true"], .row[aria-pressed="true"]:hover { background: rgba(var(--lit-tone), .09); box-shadow: inset 0 0 0 1px rgba(var(--lit-tone), .26); }
   .radio { width: 14px; height: 14px; border-radius: 50%; border: 1px solid var(--echo-fg-3); }
   .radio.active { border-color: var(--tone-record); background: var(--tone-record); background-clip: content-box; padding: 2px; }
   .active-label { color: var(--tone-record); }
   .detail { display: block; margin-top: 1px; }
   .later { border-radius: var(--r-bar); padding: 3px 8px; font: 500 11.5px/1.4 var(--font); color: var(--echo-fg-2); background: var(--echo-fill-2); }
-  .group { border-top: 1px solid var(--echo-divider); margin: 5px 10px 0; padding: 12px 2px 5px; font: var(--t-caps); letter-spacing: .08em; text-transform: uppercase; color: var(--echo-fg-2); }
+  .group { border-top: 1px solid var(--echo-divider); margin: 5px 10px 0; padding: 9px 2px 4px; font: var(--t-caps); letter-spacing: .08em; text-transform: uppercase; color: var(--echo-fg-2); }
   .details, .cost { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
   #polish-title { font: 600 19px/1.3 var(--font); letter-spacing: -.025em; margin-bottom: 4px; scroll-margin-top: 24px; }
   #polish-title:focus-visible, .note:focus-visible { outline: 2px solid var(--tone-record); outline-offset: 2px; }
   details { color: var(--echo-fg-2); font: var(--t-meta); }
   summary { cursor: pointer; color: var(--tone-record); padding: 7px 0; }
-  details p, ol { margin: 8px 0; }
-  ol { padding-left: 19px; }
-  code { color: var(--echo-fg); user-select: text; -webkit-user-select: text; overflow-wrap: anywhere; }
+  details p { margin: 8px 0; }
+  .progress { font-variant-numeric: tabular-nums; }
   .note { color: var(--echo-fg); }
   .error { color: var(--tone-error-text); }
   .actions, .total, .key { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
   .actions:empty { display: none; }
   .total, .key { justify-content: space-between; }
-  progress { width: 100%; height: 8px; accent-color: var(--tone-record); }
+  progress { display: block; margin: 6px 0; width: 100%; height: 8px; accent-color: var(--tone-record); }
   .cost { border-top: 1px solid var(--echo-divider); padding-top: 14px; gap: 9px; }
   h3 { font: var(--t-label); }
   output { font: 600 19px/1.3 var(--font); color: var(--tone-record); font-variant-numeric: tabular-nums; }
