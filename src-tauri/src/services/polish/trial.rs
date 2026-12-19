@@ -37,54 +37,13 @@ mod local {
     use crate::services::polish::{
         cases::CASES,
         correct,
-        selection::{Access, Route, Selection},
+        selection::{
+            experiment::{Access, Selection},
+            Route,
+        },
         wire, Cancellation,
     };
     use std::{os::unix::fs::FileTypeExt, path::PathBuf, time::Instant};
-
-    struct Onivo(reqwest::Client);
-
-    impl Onivo {
-        fn new(path: PathBuf) -> Self {
-            assert!(
-                path.is_absolute()
-                    && path
-                        .symlink_metadata()
-                        .is_ok_and(|m| m.file_type().is_socket())
-            );
-            Self(
-                reqwest::Client::builder()
-                    .unix_socket(path)
-                    .no_proxy()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .retry(reqwest::retry::never())
-                    .no_gzip()
-                    .no_brotli()
-                    .no_deflate()
-                    .no_zstd()
-                    .build()
-                    .expect("local client"),
-            )
-        }
-
-        async fn send(&self, route: Route, body: Vec<u8>) -> Result<Vec<u8>, ()> {
-            if route != Route::Onivo {
-                return Err(());
-            }
-            let mut response = self
-                .0
-                .post("http://localhost/v1/chat/completions")
-                .header(reqwest::header::CONTENT_TYPE, "application/json")
-                .body(body)
-                .send()
-                .await
-                .map_err(|_| ())?;
-            if response.status() != reqwest::StatusCode::OK {
-                return Err(());
-            }
-            wire::bounded(async || response.chunk().await.map_err(|_| ())).await
-        }
-    }
 
     // Startup and artifact verification belong to the isolated runner.
     #[test]
@@ -92,7 +51,14 @@ mod local {
     fn trial_onivo() {
         let path = std::env::var_os("ECHO_POLISH_SOCKET").expect("set ECHO_POLISH_SOCKET");
         tauri::async_runtime::block_on(async {
-            let client = Onivo::new(path.into());
+            let path = PathBuf::from(path);
+            assert!(
+                path.is_absolute()
+                    && path
+                        .symlink_metadata()
+                        .is_ok_and(|m| m.file_type().is_socket())
+            );
+            let client = wire::client(&path).expect("local client");
             let selection = Selection(Some(Route::Onivo.id().into()));
             let mut access = Access::default();
             access.local_ready = true;
@@ -101,20 +67,24 @@ mod local {
                 let input = case.input();
                 let start = Instant::now();
                 let result = correct(&input, &selection, &access, &cancel, async |route, body| {
-                    client.send(route, body).await
+                    assert_eq!(route, Route::Onivo);
+                    wire::send(client.clone(), body).await
                 })
                 .await;
                 let elapsed = start.elapsed();
                 (grade(case, &input.text, &result), elapsed)
             };
-            let (grade, time) = run(&CASES[0]).await;
-            println!("warmup {grade:?} {time:?}");
+            let start = Instant::now();
+            tokio::time::timeout(std::time::Duration::from_secs(45), wire::warmup(&client))
+                .await
+                .unwrap()
+                .unwrap();
+            println!("warmup {:?}", start.elapsed());
 
             let mut timings = Vec::new();
             let mut grades = Vec::new();
             for case in CASES {
                 let (grade, time) = run(case).await;
-                println!("{} {grade:?} {time:?}", case.id);
                 if grade != Grade::Skipped {
                     timings.push(time);
                 }

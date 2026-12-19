@@ -51,6 +51,10 @@ fn disable_webkit_dmabuf_renderer() {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if services::polish::run_if_owner() {
+        return;
+    }
     #[cfg(target_os = "linux")]
     prefer_xwayland();
     #[cfg(target_os = "linux")]

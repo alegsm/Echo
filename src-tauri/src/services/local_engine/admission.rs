@@ -29,6 +29,7 @@ impl Activity {
 #[derive(Default)]
 pub(super) struct Admission {
     epoch: u64,
+    serial: u64,
     transitioning: bool,
     pub closed: bool,
     work: Vec<Weak<Lease>>,
@@ -60,6 +61,11 @@ impl Drop for Transition<'_> {
 }
 
 impl Transition<'_> {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub fn serial(&self) -> u64 {
+        self.0.admission.lock().unwrap().serial
+    }
+
     pub fn advance(&self) -> u64 {
         let mut gate = self.0.admission.lock().unwrap();
         gate.epoch += 1;
@@ -90,6 +96,7 @@ impl Supervisor {
             epoch: gate.epoch,
             ..Default::default()
         };
+        gate.serial += 1;
         gate.work.push(Arc::downgrade(&activity.lease));
         Ok(activity)
     }
@@ -104,8 +111,12 @@ impl Supervisor {
         Ok(Transition(self))
     }
 
-    pub fn shutdown(&self) -> Result<(), &'static str> {
+    pub fn close_admission(&self) {
         self.admission.lock().unwrap().closed = true;
+    }
+
+    pub fn shutdown(&self) -> Result<(), &'static str> {
+        self.close_admission();
         self.unload(None)
     }
 

@@ -20,8 +20,11 @@ impl Input {
     pub(super) fn eligible(&self) -> bool {
         !self.partial
             && !matches!(self.language, Language::Unsupported)
-            && self.text.len() <= 384
-            && !self.text.chars().any(char::is_control)
+            && self.text.len() <= MAX_BYTES
+            && !self
+                .text
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
             && self
                 .text
                 .split_whitespace()
@@ -127,3 +130,4 @@ impl Input {
                     .is_some_and(|last| last.chars().all(char::is_alphabetic)))
     }
 }
+pub(super) const MAX_BYTES: usize = 384;

@@ -206,9 +206,12 @@ impl TranscriptionJobs {
     pub(crate) fn commit_transcript(
         &self,
         job: &ActiveJob,
-        record: &crate::storage::TranscriptRecord,
+        record: &mut crate::storage::TranscriptRecord,
+        edit: Option<super::polish::Edit>,
         has_speech: bool,
-        write: impl FnOnce() -> crate::storage::StorageResult<crate::storage::HistoryMutation>,
+        write: impl FnOnce(
+            crate::storage::TranscriptRecord,
+        ) -> crate::storage::StorageResult<crate::storage::HistoryMutation>,
     ) -> Result<crate::storage::StorageResult<crate::storage::HistoryMutation>, SttJobError> {
         let mut registry = self.lock()?;
         let key = JobKey::from_request(&job.request);
@@ -222,10 +225,13 @@ impl TranscriptionJobs {
             registry.add_tombstone(key);
             return Err(job_canceled());
         }
+        if let Some(text) = edit.and_then(super::polish::Edit::into_live_text) {
+            record.text = text;
+        }
         // Storage has already been acquired. The write is now committed to
         // run, but cancellation during I/O can still prevent delivery.
         drop(registry);
-        let result = write();
+        let result = write(record.clone());
         let mut registry = self.lock()?;
         let entry = registry
             .remove_matching(&key, job)

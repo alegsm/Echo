@@ -192,6 +192,7 @@ pub(crate) enum PartialTranscriptStatus {
 
 #[derive(Clone, Debug)]
 pub(crate) struct DictationCompletion {
+    pub edit: Option<super::polish::Edit>,
     pub gap_ranges: Vec<std::ops::Range<usize>>,
     pub provider: TranscriptionResult,
     pub partial: bool,
@@ -258,6 +259,7 @@ struct SegmentState {
 
 /// One capture's provider work. Only release may consume its final result.
 pub(crate) struct SegmentedDictation {
+    pub(crate) polish: std::sync::OnceLock<Arc<super::polish::Ready>>,
     replacements: std::sync::OnceLock<Arc<Matcher>>,
     request: JobRequest,
     jobs: TranscriptionJobs,
@@ -289,6 +291,7 @@ impl SegmentedDictation {
     ) -> Arc<Self> {
         let (changed, changes) = tauri::async_runtime::channel(1);
         Arc::new(Self {
+            polish: Default::default(),
             replacements: Default::default(),
             request,
             jobs,
@@ -762,8 +765,22 @@ impl SegmentedDictation {
         if let Some(engine) = &job.settings.local {
             engine.finish().await?;
         }
-        if let Some(matcher) = self.active_matcher() {
-            matcher.apply_final(&mut completion.provider.transcript, &completion.gap_ranges);
+        let protected = match self.active_matcher() {
+            Some(matcher) => {
+                matcher.apply_final(&mut completion.provider.transcript, &completion.gap_ranges)
+            }
+            None => Some(Vec::new()),
+        };
+        if completion.has_speech && !completion.partial && completion.gap_ranges.is_empty() {
+            if let (Some(ready), Some(writes)) = (self.polish.get(), protected) {
+                completion.edit = self
+                    .until_canceled(ready.correct(
+                        &completion.provider.transcript,
+                        writes,
+                        job.settings.language.as_deref(),
+                    ))
+                    .await?;
+            }
         }
         completion.stop_to_transcript_ms = audio
             .stopped_at
@@ -1076,6 +1093,7 @@ impl SegmentedDictation {
                     return Ok((
                         job,
                         DictationCompletion {
+                            edit: None,
                             gap_ranges: text.gaps,
                             provider: result,
                             partial: !state.failures.is_empty(),

@@ -115,6 +115,9 @@ impl Matcher {
                         }
                         let offset = preview.discarded + out.text.len() - write.len();
                         changed_words(&input[start..end], write, offset, &mut preview.ranges);
+                    } else {
+                        out.writes
+                            .push(out.text.len() - write.len()..out.text.len());
                     }
                     copied = end;
                 }
@@ -145,13 +148,20 @@ impl Matcher {
         Ok(out)
     }
 
-    pub(crate) fn apply_final(&self, text: &mut String, gaps: &[Range<usize>]) {
-        if !self.enabled() || text.len() > MAX_TRANSCRIPT_BYTES {
-            return;
+    pub(crate) fn apply_final(
+        &self,
+        text: &mut String,
+        gaps: &[Range<usize>],
+    ) -> Option<Vec<Range<usize>>> {
+        if text.len() > MAX_TRANSCRIPT_BYTES {
+            return None;
         }
-        if let Ok(result) = self.render(text, gaps, Output::default()) {
-            *text = result.text;
+        if !self.enabled() {
+            return Some(Vec::new());
         }
+        let result = self.render(text, gaps, Output::default()).ok()?;
+        *text = result.text;
+        Some(result.writes)
     }
 }
 
@@ -162,6 +172,7 @@ enum OutputError {
 
 #[derive(Default)]
 struct Output {
+    writes: Vec<Range<usize>>,
     text: String,
     preview: Option<Preview>,
 }

@@ -291,12 +291,18 @@ fn failures_and_malformed_replies_fall_back_once() {
 
 #[test]
 fn chunk_limit_stops_reading_on_first_overflow() {
-    let mut chunks = [
+    struct Chunks(std::array::IntoIter<Bytes, 2>);
+    impl wire::Reader for Chunks {
+        async fn chunk(&mut self) -> Result<Option<Bytes>, ()> {
+            Ok(Some(self.0.next().unwrap()))
+        }
+    }
+    let chunks = [
         Bytes::from(vec![0; wire::MAX_REPLY]),
         Bytes::from_static(b"!"),
     ]
     .into_iter();
-    let result = block_on(wire::bounded(async || Ok(Some(chunks.next().unwrap()))));
+    let result = block_on(wire::bounded(Chunks(chunks)));
     assert!(result.is_err());
 }
 
@@ -351,4 +357,53 @@ fn stalled_work_is_dropped_at_deadline_without_retry() {
     assert_eq!(calls.get(), 1);
     assert_eq!(result.text.as_deref(), Some(input.text.as_str()));
     assert!(sender.send(answer(CASES[0].good)).is_err());
+}
+
+#[test]
+fn frozen_hint_and_utf8_writes_protect_only_actual_matches() {
+    use crate::services::dictation::replacements::Matcher;
+    let mut text = "á North  Studio goes to ns and old  town".to_owned();
+    let writes = Matcher::compile([("ns", "North  Studio"), ("old  town", "old  town")])
+        .apply_final(&mut text, &[])
+        .unwrap();
+    assert_eq!(writes, vec![25..38, 43..52]);
+    let input = Input {
+        text,
+        protected: writes,
+        language: Language::Mixed,
+        partial: false,
+    };
+    assert!(input.accepts("á North Studio goes to North  Studio and old  town."));
+    assert!(!input.accepts("á North  Studio goes to North Studio and old  town."));
+    assert!(!input.accepts("á North  Studio goes to North  Studio and old town."));
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = calls.clone();
+    let engine = Ready::new(move |_| {
+        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async { Ok(answer("We fold the green map.")) })
+    });
+    block_on(async {
+        for hint in [None, Some("es-EC"), Some("fr")] {
+            assert!(engine
+                .correct("we fold the green map", vec![], hint)
+                .await
+                .is_none());
+        }
+        for bad in [
+            "we fold\tthe green map",
+            "we fold\nthe green map",
+            "we fold\u{2028}the green map",
+        ] {
+            assert!(engine.correct(bad, vec![], Some("en")).await.is_none());
+        }
+        assert!(engine
+            .correct("we fold the green map", vec![], Some("EN-us"))
+            .await
+            .is_some());
+        assert!(engine
+            .correct("We fold the green map.", vec![], None)
+            .await
+            .is_none());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 4);
+    });
 }

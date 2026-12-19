@@ -447,3 +447,71 @@ fn segments_cancel_at_retry_notice_prevents_second_dispatch() {
         assert!(provider.whole_calls.lock().unwrap().is_empty());
     });
 }
+
+#[test]
+fn polish_runs_once_after_final_writes_and_cancel_drops_the_request() {
+    use crate::services::{dictation::replacements::Matcher, polish::Ready};
+    use serde_json::{json, Value};
+    tauri::async_runtime::block_on(async {
+        for cancel in [false, true] {
+            let jobs = TranscriptionJobs::default();
+            let published = Arc::new(Mutex::new(Vec::new()));
+            let provider = Arc::new(FakeProvider {
+                wav_ordinals: true,
+                delay_ms: Some(1),
+                outcomes: vec![(0, Ok("we visit studio every week".into()))],
+                ..Default::default()
+            });
+            let run = dictation_with_publisher(&jobs, provider, published.clone());
+            run.bind_replacements(Arc::new(Matcher::compile([("studio", "North  Studio")])));
+            let calls = Arc::new(AtomicUsize::new(0));
+            let count = calls.clone();
+            let ready = Ready::new(move |body| {
+                count.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&body).unwrap()["messages"][1]["content"],
+                    r#"{"dictation":"we visit North  Studio every week"}"#
+                );
+                Box::pin(async move {
+                    if cancel {
+                        std::future::pending::<()>().await;
+                    }
+                    Ok(json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":r#"{"dictation":"We visit North  Studio every week."}"#}}]}).to_string().into_bytes())
+                })
+            });
+            assert!(run.polish.set(ready.clone()).is_ok());
+            let mut audio = release_audio(3000, 1);
+            audio.is_complete = false;
+            run.submit(&audio).unwrap();
+            wait_until(|| !published.lock().unwrap().is_empty()).await;
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            audio.is_complete = true;
+            let worker = run.clone();
+            let release = tauri::async_runtime::spawn(async move { worker.release(&audio).await });
+            wait_until(|| calls.load(Ordering::SeqCst) == 1).await;
+            if cancel {
+                assert!(ready
+                    .correct("we should skip busy requests", vec![], None)
+                    .await
+                    .is_none());
+                run.cancel();
+                assert_eq!(
+                    release.await.unwrap().unwrap_err().code,
+                    SttJobErrorCode::JobCanceled
+                );
+                assert!(jobs.is_cancelled(&run.job().unwrap()).unwrap());
+            } else {
+                let (_, result) = release.await.unwrap().unwrap();
+                assert_eq!(
+                    result.provider.transcript,
+                    "we visit North  Studio every week"
+                );
+                assert_eq!(
+                    result.edit.unwrap().into_live_text().unwrap(),
+                    "We visit North  Studio every week."
+                );
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        }
+    })
+}

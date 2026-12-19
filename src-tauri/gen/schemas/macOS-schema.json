@@ -195,6 +195,12 @@
           "markdownDescription": "Enables the cancel_local_model_download command without any pre-configured scope."
         },
         {
+          "description": "Enables the cancel_polish command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-cancel-polish",
+          "markdownDescription": "Enables the cancel_polish command without any pre-configured scope."
+        },
+        {
           "description": "Enables the cancel_transcription_job command without any pre-configured scope.",
           "type": "string",
           "const": "allow-cancel-transcription-job",
@@ -321,6 +327,12 @@
           "markdownDescription": "Enables the get_persisted_transcript command without any pre-configured scope."
         },
         {
+          "description": "Enables the get_polish_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-get-polish-status",
+          "markdownDescription": "Enables the get_polish_status command without any pre-configured scope."
+        },
+        {
           "description": "Enables the get_replacement_rules command without any pre-configured scope.",
           "type": "string",
           "const": "allow-get-replacement-rules",
@@ -399,6 +411,12 @@
           "markdownDescription": "Enables the remove_local_model command without any pre-configured scope."
         },
         {
+          "description": "Enables the remove_onivo command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-remove-onivo",
+          "markdownDescription": "Enables the remove_onivo command without any pre-configured scope."
+        },
+        {
           "description": "Enables the report_transcript_delivery command without any pre-configured scope.",
           "type": "string",
           "const": "allow-report-transcript-delivery",
@@ -435,6 +453,12 @@
           "markdownDescription": "Enables the set_provider_api_key command without any pre-configured scope."
         },
         {
+          "description": "Enables the setup_onivo command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-setup-onivo",
+          "markdownDescription": "Enables the setup_onivo command without any pre-configured scope."
+        },
+        {
           "description": "Enables the start_audio_capture command without any pre-configured scope.",
           "type": "string",
           "const": "allow-start-audio-capture",
@@ -453,16 +477,34 @@
           "markdownDescription": "Enables the stop_local_engine command without any pre-configured scope."
         },
         {
+          "description": "Enables the stop_onivo command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-stop-onivo",
+          "markdownDescription": "Enables the stop_onivo command without any pre-configured scope."
+        },
+        {
           "description": "Enables the transcribe_audio_artifact command without any pre-configured scope.",
           "type": "string",
           "const": "allow-transcribe-audio-artifact",
           "markdownDescription": "Enables the transcribe_audio_artifact command without any pre-configured scope."
         },
         {
+          "description": "Enables the turn_off_polish command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-turn-off-polish",
+          "markdownDescription": "Enables the turn_off_polish command without any pre-configured scope."
+        },
+        {
           "description": "Enables the update_persisted_settings command without any pre-configured scope.",
           "type": "string",
           "const": "allow-update-persisted-settings",
           "markdownDescription": "Enables the update_persisted_settings command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the use_onivo command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-use-onivo",
+          "markdownDescription": "Enables the use_onivo command without any pre-configured scope."
         },
         {
           "description": "Enables the verify_local_model command without any pre-configured scope.",
@@ -487,6 +529,12 @@
           "type": "string",
           "const": "deny-cancel-local-model-download",
           "markdownDescription": "Denies the cancel_local_model_download command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the cancel_polish command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-cancel-polish",
+          "markdownDescription": "Denies the cancel_polish command without any pre-configured scope."
         },
         {
           "description": "Denies the cancel_transcription_job command without any pre-configured scope.",
@@ -615,6 +663,12 @@
           "markdownDescription": "Denies the get_persisted_transcript command without any pre-configured scope."
         },
         {
+          "description": "Denies the get_polish_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-get-polish-status",
+          "markdownDescription": "Denies the get_polish_status command without any pre-configured scope."
+        },
+        {
           "description": "Denies the get_replacement_rules command without any pre-configured scope.",
           "type": "string",
           "const": "deny-get-replacement-rules",
@@ -693,6 +747,12 @@
           "markdownDescription": "Denies the remove_local_model command without any pre-configured scope."
         },
         {
+          "description": "Denies the remove_onivo command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-remove-onivo",
+          "markdownDescription": "Denies the remove_onivo command without any pre-configured scope."
+        },
+        {
           "description": "Denies the report_transcript_delivery command without any pre-configured scope.",
           "type": "string",
           "const": "deny-report-transcript-delivery",
@@ -729,6 +789,12 @@
           "markdownDescription": "Denies the set_provider_api_key command without any pre-configured scope."
         },
         {
+          "description": "Denies the setup_onivo command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-setup-onivo",
+          "markdownDescription": "Denies the setup_onivo command without any pre-configured scope."
+        },
+        {
           "description": "Denies the start_audio_capture command without any pre-configured scope.",
           "type": "string",
           "const": "deny-start-audio-capture",
@@ -747,16 +813,34 @@
           "markdownDescription": "Denies the stop_local_engine command without any pre-configured scope."
         },
         {
+          "description": "Denies the stop_onivo command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-stop-onivo",
+          "markdownDescription": "Denies the stop_onivo command without any pre-configured scope."
+        },
+        {
           "description": "Denies the transcribe_audio_artifact command without any pre-configured scope.",
           "type": "string",
           "const": "deny-transcribe-audio-artifact",
           "markdownDescription": "Denies the transcribe_audio_artifact command without any pre-configured scope."
         },
         {
+          "description": "Denies the turn_off_polish command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-turn-off-polish",
+          "markdownDescription": "Denies the turn_off_polish command without any pre-configured scope."
+        },
+        {
           "description": "Denies the update_persisted_settings command without any pre-configured scope.",
           "type": "string",
           "const": "deny-update-persisted-settings",
           "markdownDescription": "Denies the update_persisted_settings command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the use_onivo command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-use-onivo",
+          "markdownDescription": "Denies the use_onivo command without any pre-configured scope."
         },
         {
           "description": "Denies the verify_local_model command without any pre-configured scope.",

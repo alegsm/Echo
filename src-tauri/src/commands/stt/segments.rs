@@ -43,6 +43,7 @@ impl Default for CaptureDictations {
 }
 
 struct Recovery {
+    polish: Option<Arc<crate::services::polish::Ready>>,
     epoch: u64,
     claim: OnceLock<crate::services::local_engine::Activity>,
     token: String,
@@ -255,6 +256,15 @@ impl CaptureDictations {
                 fake.inner().clone()
             });
         let mut entry = self.entry(request, jobs, provider, start_job, route, recovery);
+        let ready = match &entry.recovery {
+            Some(saved) => saved.polish.clone(),
+            None => app
+                .try_state::<crate::services::polish::Polish>()
+                .and_then(|p| p.ready()),
+        };
+        if let Some(ready) = ready {
+            let _ = entry.run.polish.set(ready);
+        }
         entry.capture = Some(app.state::<DesktopAudioCapture>().inner().clone());
         Arc::new(entry)
     }
@@ -934,6 +944,7 @@ async fn execute_released(
             .is_ok()
             {
                 *pending = Some(Recovery {
+                    polish: entry.run.polish.get().cloned(),
                     epoch: job.settings.activity.epoch,
                     claim: OnceLock::new(),
                     original,

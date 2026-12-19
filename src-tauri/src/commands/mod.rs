@@ -8,6 +8,7 @@ pub mod login_item;
 pub mod modifier;
 pub mod overlay_position;
 pub mod permissions;
+pub mod polish;
 pub mod storage;
 pub mod stt;
 pub mod update;

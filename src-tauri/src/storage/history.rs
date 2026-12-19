@@ -78,17 +78,16 @@ impl EchoStorage {
         record: TranscriptRecord,
         stages: Option<super::LocalStages>,
     ) -> StorageResult<HistoryMutation> {
-        self.transcript_writer(record, stages)()
+        self.transcript_writer(stages)(record)
     }
 
     // Acquire the connection before entering the job registry's commit fence.
     pub(crate) fn transcript_writer(
         &self,
-        record: TranscriptRecord,
         stages: Option<super::LocalStages>,
-    ) -> impl FnOnce() -> StorageResult<HistoryMutation> + '_ {
+    ) -> impl FnOnce(TranscriptRecord) -> StorageResult<HistoryMutation> + '_ {
         let connection = self.lock();
-        move || Self::append_locked(&mut *connection?, record, stages)
+        move |record| Self::append_locked(&mut *connection?, record, stages)
     }
 
     fn append_locked(

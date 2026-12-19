@@ -4,6 +4,7 @@ use crate::services::apple_speech::AppleSpeech;
 use crate::services::background_mode::{self, CloseAction};
 use crate::services::local_models::LocalModels;
 use crate::services::login_item;
+use crate::services::polish::Polish;
 use crate::services::runtime::EchoRuntime;
 use crate::services::transcription_jobs::TranscriptionJobs;
 use crate::services::updater;
@@ -101,11 +102,13 @@ fn show_tray_and_dashboard(app: &tauri::App, dashboard_visible: bool) {
 }
 
 pub fn shutdown_application<R: tauri::Runtime>(app: &AppHandle<R>) {
-    if let Some(speech) = app.try_state::<AppleSpeech>() {
-        speech.shutdown();
+    let models = app.try_state::<std::sync::Arc<LocalModels>>();
+    if let Some(models) = &models {
+        models.engine.close_admission();
     }
-    if let Some(models) = app.try_state::<std::sync::Arc<LocalModels>>() {
-        models.shutdown();
+    let polish = app.try_state::<Polish>();
+    if let Some(polish) = &polish {
+        polish.close();
     }
     if let Some(dictations) = app.try_state::<CaptureDictations>() {
         dictations.cancel_all();
@@ -118,6 +121,15 @@ pub fn shutdown_application<R: tauri::Runtime>(app: &AppHandle<R>) {
             let _ = jobs.cancel_owner(owner);
         }
     }
+    if let Some(polish) = polish {
+        polish.wait();
+    }
+    if let Some(speech) = app.try_state::<AppleSpeech>() {
+        speech.shutdown();
+    }
+    if let Some(models) = models {
+        models.shutdown();
+    }
     if let Some(capture) = app.try_state::<DesktopAudioCapture>() {
         capture.shutdown();
     }
@@ -128,7 +140,15 @@ fn initialize_runtime(
 ) -> Result<DesktopAudioCapture, Box<dyn std::error::Error>> {
     let directory = commands::storage::setup::directory(app)?;
     let persisted = bootstrap(app, &directory)?;
-    let models = std::sync::Arc::new(LocalModels::new(directory));
+    let models = std::sync::Arc::new(LocalModels::new(directory.clone()));
+    let dashboard = app.handle().clone();
+    app.manage(Polish::new(
+        directory,
+        models.engine.clone(),
+        move |event| {
+            let _ = dashboard.emit_to("dashboard", "echo-polish-status", event);
+        },
+    ));
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
         let handle = app.handle().clone();

@@ -26,14 +26,7 @@ impl Case {
 
     pub fn input(&self) -> Input {
         let mut text = self.raw.to_owned();
-        Matcher::compile(RULES).apply_final(&mut text, &[]);
-        let protected = RULES
-            .iter()
-            .flat_map(|(_, literal)| {
-                text.match_indices(literal)
-                    .map(|(start, value)| start..start + value.len())
-            })
-            .collect();
+        let protected = Matcher::compile(RULES).apply_final(&mut text, &[]).unwrap();
         Input {
             text,
             partial: false,

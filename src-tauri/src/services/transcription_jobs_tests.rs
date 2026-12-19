@@ -151,7 +151,9 @@ fn cancellation_and_disposal_fence_history_and_unsaved_delivery() {
         .unwrap();
     jobs.cancel("dashboard", "s", "canceled").unwrap();
     assert!(jobs
-        .commit_transcript(&job, &record, true, || panic!("canceled history write"))
+        .commit_transcript(&job, &mut record, None, true, |_| panic!(
+            "canceled history write"
+        ))
         .is_err());
     for (intent, dispose) in [("cancel", false), ("dispose", true)] {
         let job = jobs
@@ -159,7 +161,7 @@ fn cancellation_and_disposal_fence_history_and_unsaved_delivery() {
             .unwrap();
         record.id = intent.into();
         let result = jobs
-            .commit_transcript(&job, &record, true, || {
+            .commit_transcript(&job, &mut record, None, true, |_| {
                 Err(crate::storage::StorageError::Database)
             })
             .unwrap();
@@ -185,5 +187,92 @@ fn cancellation_and_disposal_fence_history_and_unsaved_delivery() {
             jobs.cancel("dashboard", "s", intent).unwrap();
         }
         assert!(!issued.live());
+    }
+}
+
+#[test]
+fn polish_commit_selects_one_record_after_storage_and_allows_cancel_during_write() {
+    use crate::{
+        services::polish::Ready,
+        storage::test_support::{initialized, transcript},
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let storage = initialized(&temp.path().join("history.sqlite3"));
+    let jobs = TranscriptionJobs::default();
+    let original = "we  walk to the station";
+    let accepted = "We walk to the station.";
+    for phase in ["live", "revoked", "canceled", "writing"] {
+        let job = jobs
+            .admit_initial(request(phase, "s", "a"), settings())
+            .unwrap();
+        let engine = Ready::new(|_| {
+            Box::pin(async {
+                Ok(serde_json::json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":r#"{"dictation":"We walk to the station."}"#}}]}).to_string().into_bytes())
+            })
+        });
+        let edit =
+            tauri::async_runtime::block_on(engine.correct(original, vec![], Some("en"))).unwrap();
+        let mut row = transcript(phase, "2026-01-01T00:00:00Z");
+        row.text = original.into();
+        let cancel = || jobs.cancel("dashboard", "s", phase).unwrap();
+        let (started, attempting) = std::sync::mpsc::sync_channel(0);
+        let result = std::thread::scope(|scope| {
+            // Keep SQLite reserved while the commit thread enters acquisition.
+            let held = storage.transcript_writer(None);
+            let pending = scope.spawn(|| {
+                started.send(()).unwrap();
+                let write = storage.transcript_writer(None);
+                jobs.commit_transcript(&job, &mut row, Some(edit), true, |chosen| {
+                    if phase == "writing" {
+                        cancel();
+                    }
+                    write(chosen)
+                })
+            });
+            attempting.recv().unwrap();
+            if phase == "canceled" {
+                cancel();
+            }
+            if phase == "revoked" {
+                engine.revoke();
+            }
+            drop(held);
+            pending.join().unwrap()
+        });
+        let proof = AttemptProof {
+            intent_id: phase.into(),
+            session_id: "s".into(),
+            artifact_id: "a".into(),
+            transcript_id: phase.into(),
+        };
+        let claim = |text: &str| jobs.claim_delivery("dashboard", &proof, text, (true, true));
+        if phase == "canceled" {
+            assert!(result.is_err());
+            assert!(storage.get_transcript(phase).unwrap().is_none());
+            assert!(claim(accepted).is_none());
+            continue;
+        }
+        let expected = if phase == "revoked" {
+            original
+        } else {
+            accepted
+        };
+        assert_eq!(row.text, expected);
+        assert_eq!(
+            result.unwrap().unwrap().transcript.unwrap().record.text,
+            expected
+        );
+        assert_eq!(
+            storage.get_transcript(phase).unwrap().unwrap().record.text,
+            expected
+        );
+        assert!(claim(if expected == accepted {
+            original
+        } else {
+            accepted
+        })
+        .is_none());
+        assert_eq!(claim(expected).is_some(), phase != "writing");
+        assert!(claim(expected).is_none());
     }
 }
