@@ -13,6 +13,10 @@ pub(super) const MAX_REPLY: usize = 16 * 1024;
 
 pub(super) fn request(route: Route, text: &str) -> Option<Vec<u8>> {
     let (system, mut payload) = match route {
+        Route::S1 => (
+            "Normalize the transcript according to the control line. Output only the cleaned text.",
+            json!({"chat_template_kwargs":{"enable_thinking":false},"temperature":0}),
+        ),
         Route::Onivo => (
             ONIVO,
             json!({
@@ -37,9 +41,14 @@ pub(super) fn request(route: Route, text: &str) -> Option<Vec<u8>> {
         ),
     };
     payload["model"] = json!(route.id());
+    let user = if route == Route::S1 {
+        format!("[Styling: semi-formal] [Structure: prose] [Context: general]\n{text}")
+    } else {
+        json!({"dictation": text}).to_string()
+    };
     payload["messages"] = json!([
         {"role": "system", "content": system},
-        {"role": "user", "content": json!({"dictation": text}).to_string()}
+        {"role": "user", "content": user}
     ]);
     payload["stream"] = json!(false);
     payload["max_tokens"] = json!(MAX_TOKENS);
@@ -71,7 +80,7 @@ pub(super) async fn bounded(mut reader: impl Reader) -> Result<Vec<u8>, ()> {
     Ok(bytes)
 }
 
-pub(super) fn reply(bytes: &[u8]) -> Option<String> {
+pub(super) fn reply(route: Route, bytes: &[u8]) -> Option<String> {
     if bytes.len() > MAX_REPLY {
         return None;
     }
@@ -91,7 +100,19 @@ pub(super) fn reply(bytes: &[u8]) -> Option<String> {
     {
         return None;
     }
-    let Json(inner) = serde_json::from_str(message.get("content")?.as_str()?).ok()?;
+    let content = message.get("content")?.as_str()?;
+    if route == Route::S1 {
+        let content = content
+            .strip_suffix("\r\n")
+            .or_else(|| content.strip_suffix('\n'))
+            .unwrap_or(content);
+        return (!content.trim().is_empty()
+            && !content
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')))
+        .then(|| content.to_owned());
+    }
+    let Json(inner) = serde_json::from_str(content).ok()?;
     let text = inner.get("dictation")?.as_str()?;
     (inner.as_object()?.len() == 1 && !text.trim().is_empty()).then(|| text.to_owned())
 }
@@ -187,9 +208,14 @@ pub(super) async fn send(
 }
 
 #[cfg(any(all(test, unix), all(target_os = "macos", target_arch = "aarch64")))]
-pub(super) async fn warmup(client: &reqwest::Client) -> Result<(), ()> {
-    let body = request(Route::Onivo, "we are checking the local microphone").ok_or(())?;
+pub(super) async fn warmup_route(client: &reqwest::Client, route: Route) -> Result<(), ()> {
+    let body = request(route, "we are checking the local microphone").ok_or(())?;
     let bytes = send(client.clone(), body).await?;
-    reply(&bytes).ok_or(())?;
+    reply(route, &bytes).ok_or(())?;
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+pub(super) async fn warmup(client: &reqwest::Client) -> Result<(), ()> {
+    warmup_route(client, Route::Onivo).await
 }

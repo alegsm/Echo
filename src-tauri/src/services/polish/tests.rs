@@ -407,3 +407,86 @@ fn frozen_hint_and_utf8_writes_protect_only_actual_matches() {
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 4);
     });
 }
+
+#[test]
+fn s1_requires_frozen_english_and_preserves_protected_text_and_revocation() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let calls = Arc::new(AtomicUsize::new(0));
+    let sent = calls.clone();
+    let engine = Ready::with_route(Route::S1, move |body| {
+        sent.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            json!({
+                "model":"s1-mini","stream":false,"temperature":0,"max_tokens":144,
+                "chat_template_kwargs":{"enable_thinking":false},
+                "messages":[
+                    {"role":"system","content":"Normalize the transcript according to the control line. Output only the cleaned text."},
+                    {"role":"user","content":"[Styling: semi-formal] [Structure: prose] [Context: general]\nwe open the green door"}
+                ]
+            })
+        );
+        Box::pin(async {
+            Ok(envelope("We open the green door.\r\n")
+                .to_string()
+                .into_bytes())
+        })
+    });
+    block_on(async {
+        let text = "we open the green door";
+        for hint in [None, Some("es"), Some("fr"), Some("english"), Some("und")] {
+            assert!(engine.correct(text, vec![], hint).await.is_none());
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(engine
+            .correct(text, std::iter::once(0..2).collect(), Some("en"))
+            .await
+            .is_none());
+        let edit = engine.correct(text, vec![], Some("EN-us")).await.unwrap();
+        assert_eq!(edit.text(), "We open the green door.");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        engine.revoke();
+        assert!(edit.into_live_text().is_none());
+    });
+}
+
+#[test]
+fn plain_s1_replies_still_require_one_complete_assistant_message() {
+    let edit = "We open the green door.";
+    let valid = envelope(edit);
+    let parse = |value: Value| wire::reply(Route::S1, value.to_string().as_bytes());
+    assert_eq!(parse(valid.clone()).as_deref(), Some(edit));
+    assert!(parse(envelope(" ")).is_none());
+    for ending in ["\n", "\r\n"] {
+        assert_eq!(
+            parse(envelope(&format!("{edit}{ending}"))).as_deref(),
+            Some(edit)
+        );
+    }
+    for invalid in [
+        "one\ntwo",
+        "\n",
+        " \r\n",
+        "one\r",
+        "one\t\n",
+        "one\n\n",
+        "one\r\n\r\n",
+        "one\u{2028}two",
+        "one\u{2029}two",
+    ] {
+        assert!(parse(envelope(invalid)).is_none(), "{invalid:?}");
+    }
+    assert!(parse(json!({"choices":[valid["choices"][0],valid["choices"][0]]})).is_none());
+    for (field, value) in [
+        ("/finish_reason", json!("length")),
+        ("/message/role", json!("system")),
+        ("/message/content", Value::Null),
+    ] {
+        let mut bad = valid.clone();
+        *bad["choices"][0].pointer_mut(field).unwrap() = value;
+        assert!(parse(bad).is_none());
+    }
+    let mut bad = valid;
+    bad["choices"][0]["message"]["tool_calls"] = json!([]);
+    assert!(parse(bad).is_none());
+}

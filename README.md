@@ -37,7 +37,13 @@ Runtime requirements: macOS 13.3 or later, which ships WebKit 16.4, Windows WebV
 
 In the final minute before the ten-minute recording limit, the overlay shows a countdown above the orb and pulses its light red once per second. Reduced motion keeps the red light steady. The warning also applies while holding the shortcut.
 
-Open **Polish** to choose how Echo corrects the final text after Replacements and before History and paste. Polish starts **Off** on each launch. Browsing models leaves both Polish and **Next recording** unchanged. On a Mac with Apple silicon, [import the ONIVO files](docs/architecture.md#local-polish), choose **Set up ONIVO**, then **Use ONIVO**. **Stop** keeps ONIVO selected. **Turn off Polish** clears the selection.
+Open **Polish** to choose how Echo corrects the final text after Replacements and before History and paste. Polish starts **Off** on each launch. Browsing models leaves both Polish and **Next recording** unchanged.
+
+On Apple silicon Macs the native installer supports [ONIVO v2 by minomonchan](https://huggingface.co/minomonchan/ONIVO-speech-correction-v2-GGUF) and [S1-mini by Superwhisper](https://huggingface.co/superwhisper/s1-mini-GGUF). S1-mini runs only when dictation has an explicit English language hint. Other languages and automatic language selection leave the text unchanged. Both models use [llama.cpp](https://github.com/ggml-org/llama.cpp/releases/tag/b13171).
+
+Download verifies the files automatically. Cancel keeps verified progress for Resume. **Use** starts one model for this session. **Stop** keeps it selected and lets you switch. **Turn off Polish** clears the selection. The current dashboard still offers [Set up ONIVO from existing files](docs/architecture.md#local-polish). The two-model download controls need the dashboard update.
+
+See the [ONIVO model card and license](https://huggingface.co/minomonchan/ONIVO-speech-correction-v2-GGUF), the S1-mini [LICENSE](https://huggingface.co/superwhisper/s1-mini-GGUF/blob/main/LICENSE) and [NOTICE](https://huggingface.co/superwhisper/s1-mini-GGUF/blob/main/NOTICE), and the [llama.cpp license](https://github.com/ggml-org/llama.cpp/blob/b13171/LICENSE).
 
 In Settings > Transcription, set the Hosted language and custom prompt. **Manage models and API keys** opens the Transcription page. Settings also controls automatic paste, clipboard restoration, the double tap that copies the last transcript again, Debug log, keeping Echo running when the dashboard closes and starting Echo at login. Phrasebook lets you add, search and remove spelling terms. Terms suggest spellings to Hosted providers. Custom prompts apply only to Groq and OpenAI.
 
@@ -134,6 +140,7 @@ If Local fails, expand the overlay and choose **Retry locally** or **Dismiss** b
 - **Audio:** Rust captures and holds audio in native memory. Raw capture bytes do not pass through renderer IPC and are not saved to SQLite or diagnostic files. A failed Local attempt can keep audio in native memory for up to 60 seconds for retry. Otherwise Echo discards audio after completion, failure or cancellation as active native work releases it.
 - **Apple Speech:** the helper transcribes audio on this Mac. Only a confirmed installation asks macOS to reserve and download a language. Echo never falls back to a cloud speech service.
 - **Parakeet downloads:** only Download, Resume or Retry for a download can contact `huggingface.co` and `us.aws.cdn.hf.co` over HTTPS. The hosts see your IP address, the requested model and any requested byte range. Echo sends no audio, transcript, API key or settings. Opening Transcription, inspecting languages and verifying a file are offline model operations.
+- Local Polish runs offline. Only explicit Download or Resume can request weights from `huggingface.co` or `us.aws.cdn.hf.co`, and the runtime from `github.com` or `release-assets.githubusercontent.com`. These hosts see your IP address, requested file and byte range. Echo sends no audio, text, settings or credentials to them.
 - **Provider uploads:** in Hosted mode, recorded audio and the selected language, prompt and Phrasebook terms can leave the device for provider processing. Some chunks upload while recording continues. Cancellation suppresses results but cannot recall a request already sent. Provider retention and account policies apply.
 - **Renderer text:** the webviews receive transcript text and metadata. The overlay can show partial text during recording. Final transcripts reach History and clipboard delivery.
 - **Credentials:** keys entered in dashboard drafts pass to native code for OS credential storage. Capture and transcription responses do not return saved keys to the renderer. Keys are not stored in SQLite or logs.
@@ -152,6 +159,8 @@ If Local fails, expand the overlay and choose **Retry locally** or **Dismiss** b
 
 Parakeet files live in the `models` folder beside `echo.sqlite3`. Installed files are `parakeet-tdt-0.6b-v3-Q4_K_M.gguf` and `parakeet-tdt-0.6b-v3-Q8_0.gguf`. Each partial download has the corresponding name with `.part` appended.
 
+On Apple silicon Macs, `polish/` beside `echo.sqlite3` holds ONIVO in `installed/` and S1-mini in `installed-s1/`. Each has its own runtime. They need about 564 MB and 519 MB respectively. Allow space for a second copy during installation and while running. Resumable files live in `partial-onivo/` and `partial-s1/`.
+
 The log directory contains `Echo.log`, `Echo.1.log` and `Echo.2.log`. Each is bounded to 1 MiB by [the native log writer](src-tauri/src/bounded_log.rs).
 
 The login record holds only the path to Echo and the `--launched-at-login` argument, never transcripts, settings or secrets. Turning **Start Echo at login** off removes it. On Windows it also removes the Task Manager startup switch for Echo under `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run`.
@@ -164,7 +173,7 @@ To remove diagnostic files, turn off Debug log, quit Echo, then delete `Echo.log
 
 For a full local reset, remove any Parakeet model or partial download in Transcription > Local models. macOS controls Apple Speech files separately. If Parakeet is active and you have no saved keys, choose **Switch to Hosted** there before removing Parakeet. If model storage was unavailable, check the models folder after quitting Echo. Remove only the model files you recognize.
 
-If you set up ONIVO, open **Polish > ONIVO v2**. Turn off Polish if ONIVO is selected, then choose **Remove** and confirm. Echo keeps your original imports.
+To remove a local Polish model or partial download, turn off Polish if that model is selected. Choose **Remove** for the model and confirm. Echo keeps your original imports. See [recovery](docs/architecture.md#local-polish) for damaged or unrecognized files.
 
 Turn off **Start Echo at login** in Settings > Background, restore any Fn preference changed through Echo on macOS and remove saved provider keys through Transcription > Hosted models > Manage key > Remove key. Confirm each removal. Quit Echo, then delete `echo.sqlite3` and any adjacent `echo.sqlite3-wal` and `echo.sqlite3-shm` files from the data directory above. Remove the three log files separately. Deleting the Echo app on macOS does not remove the login record, so turn the switch off before you delete or uninstall Echo on either OS. This resets local History, settings and replacement rules; removing the database alone does not remove OS credentials. Keys left in Keychain or Credential Manager can be reused through **Find saved key** after the reset, so remove them in Hosted models first if you don't want that.
 

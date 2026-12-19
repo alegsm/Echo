@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-remove-polish-model"
+description = "Enables the remove_polish_model command without any pre-configured scope."
+commands.allow = ["remove_polish_model"]
+
+[[permission]]
+identifier = "deny-remove-polish-model"
+description = "Denies the remove_polish_model command without any pre-configured scope."
+commands.deny = ["remove_polish_model"]

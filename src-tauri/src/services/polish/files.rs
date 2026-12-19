@@ -1,6 +1,10 @@
 //! Only the app-data ancestors are trusted. Every subsequent lookup is one
 //! basename relative to an already opened directory. Never follow import links.
-use super::manifest::{Entry, MODEL, RUNTIME};
+use super::manifest::{Entry, ModelId, ARCHIVE, MODEL, RUNTIME};
+#[path = "archive.rs"]
+mod archive;
+#[path = "download.rs"]
+pub(super) mod download;
 use sha2::{Digest, Sha256};
 use std::{
     ffi::{CStr, CString},
@@ -18,7 +22,6 @@ const INVALID: &str = "invalid_files";
 const CHANGED: &str = "installation_changed";
 const IO: &str = "io_failed";
 const RECEIPT: &str = "echo-install.json";
-const INSTALL: &str = "installed";
 
 fn name(value: &str) -> CString {
     // Callers use only constants and generated UUIDs.
@@ -134,6 +137,11 @@ fn rename(parent: &File, old: &str, new: &str) -> Result<()> {
     (r == 0).then_some(()).ok_or(CHANGED)
 }
 
+fn uid() -> u32 {
+    // SAFETY: geteuid takes no pointers or handles.
+    unsafe { libc::geteuid() }
+}
+
 type Id = (u64, u64);
 fn id(file: &File) -> Result<Id> {
     let m = file.metadata().map_err(|_| IO)?;
@@ -159,7 +167,10 @@ fn stamp(dir: &File, leaf: &str) -> Result<Stamp> {
     }
     // SAFETY: A successful fstatat initialized the entire result.
     let stat = unsafe { stat.assume_init() };
-    if stat.st_nlink != 1 || !matches!(stat.st_mode & libc::S_IFMT, libc::S_IFREG | libc::S_IFLNK) {
+    if stat.st_uid != uid()
+        || stat.st_nlink != 1
+        || !matches!(stat.st_mode & libc::S_IFMT, libc::S_IFREG | libc::S_IFLNK)
+    {
         return Err(INVALID);
     }
     Ok((
@@ -206,7 +217,12 @@ pub(super) struct Identity {
     stamps: Vec<Stamp>,
 }
 
+#[derive(Clone)]
 pub(super) struct Store {
+    pub key: ModelId,
+    pub archive: Entry,
+    #[cfg(test)]
+    pub transport: download::Mock,
     pub root: PathBuf,
     pub scratch: PathBuf,
     pub model: Entry,
@@ -216,22 +232,43 @@ pub(super) struct Store {
 impl Store {
     pub fn new(root: PathBuf) -> Self {
         Self {
+            key: ModelId::Onivo,
+            archive: ARCHIVE,
+            #[cfg(test)]
+            transport: Default::default(),
             root,
             scratch: PathBuf::from("/private/tmp"),
             model: MODEL,
             runtime: RUNTIME,
         }
     }
+    pub fn for_model(&self, key: ModelId) -> Self {
+        let mut next = self.clone();
+        next.key = key;
+        next.model = key.model();
+        #[cfg(test)]
+        if self.model.0 == "test.gguf" {
+            next.model = self.model;
+        }
+        next
+    }
     fn entries(&self) -> impl Iterator<Item = Entry> + '_ {
         std::iter::once(self.model).chain(self.runtime.iter().copied())
     }
     fn parent(&self) -> Result<Option<File>> {
-        optional(&base(&self.root)?, "polish")
+        let parent = optional(&base(&self.root)?, "polish")?;
+        if let Some(folder) = &parent {
+            let meta = folder.metadata().map_err(|_| IO)?;
+            // Legacy imports can live in a non-private but non-writable parent.
+            if meta.uid() != uid() || meta.mode() & 0o022 != 0 {
+                return Err(INVALID);
+            }
+        }
+        Ok(parent)
     }
     fn identify(&self, parent: &File, folder: &File) -> Result<Contents> {
         let meta = folder.metadata().map_err(|_| IO)?;
-        // SAFETY: geteuid takes no pointers or handles.
-        if meta.mode() & 0o077 != 0 || meta.uid() != unsafe { libc::geteuid() } {
+        if meta.mode() & 0o077 != 0 || meta.uid() != uid() {
             return Err(INVALID);
         }
         Ok(Contents {
@@ -269,13 +306,23 @@ impl Store {
     }
 
     pub fn inspect(&self, live: &dyn Fn() -> bool) -> Result<Option<Identity>> {
+        self.cached(None, live)
+    }
+    pub fn cached(
+        &self,
+        cached: Option<&Identity>,
+        live: &dyn Fn() -> bool,
+    ) -> Result<Option<Identity>> {
         let Some(parent) = self.parent()? else {
             return Ok(None);
         };
-        let Some(folder) = optional(&parent, INSTALL)? else {
+        let Some(folder) = optional(&parent, self.key.install())? else {
             return Ok(None);
         };
         let proof = self.proof(&parent, &folder)?;
+        if cached == Some(&proof) {
+            return Ok(Some(proof));
+        }
         for entry in self.entries() {
             transfer(&folder, entry, None, live, &mut |_| {})?;
         }
@@ -285,7 +332,7 @@ impl Store {
 
     pub fn check(&self, expected: &Identity) -> Result<File> {
         let parent = self.parent()?.ok_or(CHANGED)?;
-        let folder = dir(&parent, INSTALL).map_err(|_| CHANGED)?;
+        let folder = dir(&parent, self.key.install()).map_err(|_| CHANGED)?;
         if self.proof(&parent, &folder)? != *expected {
             return Err(CHANGED);
         }
@@ -298,7 +345,7 @@ impl Store {
         mut progress: impl FnMut(u8),
     ) -> Result<(Stage, Identity)> {
         let parent = self.parent()?.ok_or("import_missing")?;
-        if optional(&parent, INSTALL)?.is_some() {
+        if optional(&parent, self.key.install())?.is_some() {
             return Err(CHANGED);
         }
         let import = optional(&parent, "import")?.ok_or("import_missing")?;
@@ -323,12 +370,27 @@ impl Store {
         {
             return Err(CHANGED);
         }
+        self.seal(stage, live)
+    }
+
+    fn seal(&self, mut stage: Stage, live: &dyn Fn() -> bool) -> Result<(Stage, Identity)> {
         stage.check_entries()?;
         let contents = self.identify(&stage.parent, &stage.folder)?;
         let receipt = stage.create(RECEIPT)?;
         serde_json::to_writer(&receipt, &contents).map_err(|_| IO)?;
+        receipt.sync_all().map_err(|_| IO)?;
         let proof = self.proof(&stage.parent, &stage.folder)?;
+        stage.check_entries()?;
+        self.verify_copy(&mut stage, live)?;
         Ok((stage, proof))
+    }
+
+    fn verify_copy(&self, stage: &mut Stage, live: &dyn Fn() -> bool) -> Result<()> {
+        stage.freeze()?;
+        for entry in self.entries() {
+            transfer(&stage.folder, entry, None, live, &mut |_| {})?;
+        }
+        stage.check_entries()
     }
 
     // Execute only private copies. A change to the installation after validation
@@ -339,8 +401,7 @@ impl Store {
         for entry in self.entries() {
             transfer(&source, entry, Some(&mut stage), live, &mut |_| {})?;
         }
-        inventory(&stage.folder, self.entries().map(|e| e.0))?;
-        stage.check_entries()?;
+        self.verify_copy(&mut stage, live)?;
         self.check(proof)?;
         Ok(stage)
     }
@@ -348,17 +409,31 @@ impl Store {
     pub fn isolate(&self, proof: &Identity) -> Result<Stage> {
         let parent = self.parent()?.ok_or(CHANGED)?;
         let folder = self.check(proof)?;
+        self.isolate_verified(parent, folder, self.key.install(), proof)
+    }
+
+    fn isolate_verified(
+        &self,
+        parent: File,
+        folder: File,
+        source: &str,
+        proof: &Identity,
+    ) -> Result<Stage> {
+        if id(&parent)? != proof.contents.root || id(&folder)? != proof.contents.directory {
+            return Err(CHANGED);
+        }
         let leaf = uuid::Uuid::new_v4().to_string();
-        rename(&parent, INSTALL, &leaf)?;
+        rename(&parent, source, &leaf)?;
         let mut stage = Stage {
             parent,
             folder,
             leaf,
+            frozen: Vec::new(),
             owned: Vec::new(),
             keep: true,
         };
         if !stage.bound() || self.proof(&stage.parent, &stage.folder).as_ref() != Ok(proof) {
-            let _ = rename(&stage.parent, &stage.leaf, INSTALL);
+            let _ = rename(&stage.parent, &stage.leaf, source);
             return Err(CHANGED);
         }
         stage.owned = self
@@ -367,6 +442,8 @@ impl Store {
             .zip(proof.contents.entries.iter().copied())
             .collect();
         stage.owned.push((RECEIPT, proof.receipt.0));
+        stage.frozen = proof.stamps.clone();
+        stage.frozen.push(proof.receipt);
         Ok(stage)
     }
 }
@@ -385,18 +462,7 @@ fn transfer(
     if size == 0 {
         alias(source, leaf, pin)?;
         if let Some(dest) = stage {
-            // SAFETY: Both names and the destination descriptor stay live through symlinkat.
-            if unsafe {
-                libc::symlinkat(
-                    name(pin).as_ptr(),
-                    dest.folder.as_raw_fd(),
-                    name(leaf).as_ptr(),
-                )
-            } != 0
-            {
-                return Err(IO);
-            }
-            dest.owned.push((leaf, entry_id(&dest.folder, leaf)?));
+            dest.link(leaf, pin)?;
         }
     } else {
         let mut file = regular(source, leaf)?;
@@ -420,6 +486,9 @@ fn transfer(
             left -= n as u64;
             progress(n as u64);
         }
+        if let Some(target) = out {
+            target.sync_all().map_err(|_| IO)?;
+        }
         if file.metadata().map_err(|_| IO)?.len() != size || format!("{:x}", hash.finalize()) != pin
         {
             return Err(INVALID);
@@ -435,6 +504,7 @@ pub(super) struct Stage {
     parent: File,
     folder: File,
     pub leaf: String,
+    frozen: Vec<Stamp>,
     owned: Vec<(&'static str, Id)>,
     keep: bool,
 }
@@ -450,9 +520,25 @@ impl Stage {
             parent,
             folder,
             leaf,
+            frozen: Vec::new(),
             owned: Vec::new(),
             keep: false,
         })
+    }
+    fn link(&mut self, leaf: &'static str, pin: &str) -> Result<()> {
+        // SAFETY: Both names and the destination descriptor stay live through symlinkat.
+        if unsafe {
+            libc::symlinkat(
+                name(pin).as_ptr(),
+                self.folder.as_raw_fd(),
+                name(leaf).as_ptr(),
+            )
+        } != 0
+        {
+            return Err(IO);
+        }
+        self.owned.push((leaf, entry_id(&self.folder, leaf)?));
+        Ok(())
     }
     fn create(&mut self, leaf: &'static str) -> Result<File> {
         let mode = if leaf == "llama-server" { 0o700 } else { 0o600 };
@@ -470,23 +556,33 @@ impl Stage {
         dir(&self.parent, &self.leaf)
             .is_ok_and(|file| id(&file).is_ok_and(|i| id(&self.folder) == Ok(i)))
     }
-    pub fn publish(&mut self) -> Result<()> {
-        if !self.bound() {
-            return Err(CHANGED);
-        }
-        rename(&self.parent, &self.leaf, INSTALL)?;
-        self.leaf = INSTALL.into();
+    pub fn publish(&mut self, destination: &str) -> Result<()> {
+        self.check_entries()?;
+        rename(&self.parent, &self.leaf, destination)?;
+        self.leaf = destination.into();
         Ok(())
     }
     pub fn retain(&mut self) {
         self.keep = true;
     }
-    fn check_entries(&self) -> Result<()> {
+    fn freeze(&mut self) -> Result<()> {
+        self.frozen = self
+            .owned
+            .iter()
+            .map(|e| stamp(&self.folder, e.0))
+            .collect::<Result<_>>()?;
+        self.check_entries()
+    }
+    pub fn check_entries(&self) -> Result<()> {
         if !self.bound() {
             return Err(CHANGED);
         }
-        for &(leaf, expected) in &self.owned {
-            if entry_id(&self.folder, leaf)? != expected {
+        if !self.frozen.is_empty() {
+            inventory(&self.folder, self.owned.iter().map(|e| e.0))?;
+        }
+        for (index, &(leaf, expected)) in self.owned.iter().enumerate() {
+            let current = stamp(&self.folder, leaf)?;
+            if current.0 != expected || self.frozen.get(index).is_some_and(|s| *s != current) {
                 return Err(CHANGED);
             }
         }
@@ -494,8 +590,15 @@ impl Stage {
     }
     pub fn remove(&mut self) -> Result<()> {
         self.check_entries()?;
+        self.unlink_owned()
+    }
+    fn unlink_owned(&mut self) -> Result<()> {
+        if !self.bound() {
+            return Err(CHANGED);
+        }
         while let Some(&(leaf, expected)) = self.owned.last() {
-            if entry_id(&self.folder, leaf)? != expected {
+            let current = stamp(&self.folder, leaf)?;
+            if current.0 != expected || self.frozen.last().is_some_and(|s| *s != current) {
                 return Err(CHANGED);
             }
             // SAFETY: The descriptor and verified basename are valid for unlinkat.
@@ -503,6 +606,7 @@ impl Stage {
                 return Err(IO);
             }
             self.owned.pop();
+            self.frozen.pop();
         }
         if !self.bound()
             // SAFETY: The parent and bound directory name stay live through unlinkat.
@@ -540,14 +644,15 @@ impl Stage {
 impl Drop for Stage {
     fn drop(&mut self) {
         if !self.keep {
-            if self.leaf == INSTALL {
+            if matches!(self.leaf.as_str(), "installed" | "installed-s1") {
                 let temp = uuid::Uuid::new_v4().to_string();
-                if !self.bound() || rename(&self.parent, INSTALL, &temp).is_err() {
+                if !self.bound() || rename(&self.parent, &self.leaf, &temp).is_err() {
                     return;
                 }
                 self.leaf = temp;
             }
-            let _ = self.remove();
+            // Leave unknown scratch files alone even if they prevent rmdir.
+            let _ = self.unlink_owned();
         }
     }
 }

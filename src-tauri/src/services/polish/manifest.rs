@@ -116,3 +116,58 @@ pub(super) const RUNTIME: &[Entry] = &[
     ),
     ("libggml-rpc.dylib", 0, "libggml-rpc.1.dylib"),
 ];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ModelId {
+    Onivo,
+    S1,
+}
+
+pub(super) const S1: Entry = (
+    "s1-mini-q4_k_m.gguf",
+    484219808,
+    "3b41ebe2502cbd03e811d5d16b022f5ab551eda58d62597d152f89535003c634",
+);
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(super) const ARCHIVE: Entry = (
+    "llama-b13171-bin-macos-arm64.tar.gz",
+    17281988,
+    "2aabc6be47f7287c30c734c6af2118a765b8e1db17bde84af3a34c134561d84b",
+);
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+impl ModelId {
+    pub fn model(self) -> Entry {
+        match self {
+            Self::Onivo => MODEL,
+            Self::S1 => S1,
+        }
+    }
+    pub fn install(self) -> &'static str {
+        match self {
+            Self::Onivo => "installed",
+            Self::S1 => "installed-s1",
+        }
+    }
+    pub fn prepared(self) -> &'static str {
+        match self {
+            Self::Onivo => "prepared-onivo",
+            Self::S1 => "prepared-s1",
+        }
+    }
+    pub fn partial(self) -> &'static str {
+        match self {
+            Self::Onivo => "partial-onivo",
+            Self::S1 => "partial-s1",
+        }
+    }
+    pub fn url(self) -> String {
+        let source = match self {
+            Self::Onivo => "minomonchan/ONIVO-speech-correction-v2-GGUF/resolve/80c6420de10bcccdd8fb3fbe4ca1ec88a0f570f6",
+            Self::S1 => "superwhisper/s1-mini-GGUF/resolve/34add00a48a2e5d24e5a4ee5405a99620a3a240c",
+        };
+        format!("https://huggingface.co/{source}/{}", self.model().0)
+    }
+}

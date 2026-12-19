@@ -38,6 +38,10 @@ unicode-segmentation = "1.13.3"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.189"
 
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+flate2 = "=1.1.10"
+tar = "=0.4.46"
+
 # macOS-only: Apple frameworks used in platform/macos.rs
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-av-foundation = { version = "0.3.2", default-features = false, features = ["AVCaptureDevice", "AVMediaFormat", "block2"] }

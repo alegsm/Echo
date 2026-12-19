@@ -1,5 +1,5 @@
 use super::{
-    manifest::{MODEL, RUNTIME},
+    manifest::{ModelId, MODEL, RUNTIME, S1},
     Ready,
 };
 use crate::services::local_engine::Supervisor;
@@ -9,6 +9,7 @@ use std::{path::PathBuf, sync::Arc};
 pub(crate) enum Action {
     Read,
     Setup,
+    Download,
     Use,
     Stop,
     Off,
@@ -18,10 +19,51 @@ pub(crate) enum Action {
 
 #[derive(Clone, Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
+struct Row {
+    generation: String,
+    state: &'static str,
+    installed: bool,
+    downloaded_bytes: u64,
+    total_bytes: u64,
+    model_bytes: u64,
+    runtime_bytes: u64,
+    error_code: Option<&'static str>,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize)]
+struct Models<T> {
+    onivo: T,
+    s1: T,
+}
+
+impl<T> std::ops::Index<ModelId> for Models<T> {
+    type Output = T;
+    fn index(&self, id: ModelId) -> &T {
+        match id {
+            ModelId::Onivo => &self.onivo,
+            ModelId::S1 => &self.s1,
+        }
+    }
+}
+impl<T> std::ops::IndexMut<ModelId> for Models<T> {
+    fn index_mut(&mut self, id: ModelId) -> &mut T {
+        match id {
+            ModelId::Onivo => &mut self.onivo,
+            ModelId::S1 => &mut self.s1,
+        }
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct Envelope {
     pub sequence: u64,
     pub generation: String,
     pub operation_id: Option<String>,
+    operation_model_id: Option<ModelId>,
+    selected_model_id: Option<ModelId>,
+    active_model_id: Option<ModelId>,
+    models: Models<Row>,
     pub state: &'static str,
     pub selected: bool,
     pub installed: bool,
@@ -31,25 +73,47 @@ pub(crate) struct Envelope {
     import_location: Option<&'static str>,
     pub error_code: Option<&'static str>,
 }
+
 fn uuid() -> String {
     uuid::Uuid::new_v4().to_string()
 }
+
 impl Default for Envelope {
     fn default() -> Self {
         let supported = cfg!(all(target_os = "macos", target_arch = "aarch64"));
+        let state = if supported { "missing" } else { "unavailable" };
+        let error_code = (!supported).then_some("unsupported_platform");
+        let runtime_bytes = RUNTIME.iter().map(|e| e.1).sum();
+        let row = |model_bytes| Row {
+            generation: uuid(),
+            state,
+            installed: false,
+            downloaded_bytes: 0,
+            total_bytes: 0,
+            model_bytes,
+            runtime_bytes,
+            error_code,
+        };
         Self {
             sequence: 0,
             generation: uuid(),
             operation_id: None,
-            state: if supported { "missing" } else { "unavailable" },
+            operation_model_id: None,
+            selected_model_id: None,
+            active_model_id: None,
+            models: Models {
+                onivo: row(MODEL.1),
+                s1: row(S1.1),
+            },
+            state,
             selected: false,
             installed: false,
             progress: None,
             model_bytes: MODEL.1,
-            runtime_bytes: RUNTIME.iter().map(|e| e.1).sum(),
+            runtime_bytes,
             import_location: supported
                 .then_some("~/Library/Application Support/app.echostt.desktop/polish/import"),
-            error_code: (!supported).then_some("unsupported_platform"),
+            error_code,
         }
     }
 }
@@ -73,6 +137,9 @@ impl Polish {
             Err("unsupported_platform")
         }
     }
+    pub fn request_model(&self, _: Action, _: ModelId, _: &str) -> Result<Envelope, &'static str> {
+        Err("unsupported_platform")
+    }
     pub fn ready(&self) -> Option<Arc<Ready>> {
         None
     }
@@ -86,15 +153,24 @@ pub(crate) use supported::Polish;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod supported {
     use super::super::{
-        files::{Identity, Result, Store},
+        files::{download::Partial, Identity, Result, Store},
         process::Engine,
         Cancellation,
     };
     use super::*;
     use std::{
         sync::{Condvar, Mutex},
-        time::Duration,
+        time::{Duration, Instant},
     };
+    use ModelId::{Onivo, S1};
+
+    fn other(id: ModelId) -> ModelId {
+        if id == Onivo {
+            S1
+        } else {
+            Onivo
+        }
+    }
 
     #[derive(Clone)]
     pub(crate) struct Polish(Arc<Manager>);
@@ -105,68 +181,182 @@ mod supported {
         idle: Condvar,
         emit: Box<dyn Fn(Envelope) + Send + Sync>,
     }
+
+    #[derive(Default, Clone, PartialEq, Eq)]
+    struct Inventory {
+        install: Option<Identity>,
+        partial: Option<Partial>,
+    }
+
+    impl Inventory {
+        fn read(store: &Store, cached: &Self, live: &dyn Fn() -> bool) -> Result<Self> {
+            let install = store.cached(cached.install.as_ref(), live)?;
+            let partial = if install.is_none() {
+                store.partial(cached.partial.as_ref(), live)?
+            } else {
+                None
+            };
+            Ok(Self { install, partial })
+        }
+    }
+
+    struct Job {
+        action: Action,
+        id: ModelId,
+        serial: u64,
+        cancel: Arc<Cancellation>,
+        inventory: Inventory,
+        reuse: Option<Identity>,
+    }
+
     #[derive(Default)]
     struct State {
         status: Envelope,
-        proof: Option<Identity>,
-        worker: Option<Arc<Cancellation>>,
+        inventory: Models<Inventory>,
+        worker: Option<(Action, Arc<Cancellation>)>,
+        sealed: bool,
+        runner: Option<Arc<Cancellation>>,
         ready: Option<Arc<Ready>>,
         closed: bool,
         inspecting: bool,
+        last_progress: Option<Instant>,
         #[cfg(test)]
         pid: Option<u32>,
     }
+
     impl State {
         fn changed(&mut self) -> Envelope {
-            self.status.sequence += 1;
-            self.status.clone()
+            let e = &mut self.status;
+            e.sequence += 1;
+            let row = &e.models.onivo;
+            e.installed = row.installed;
+            e.selected = e.selected_model_id == Some(Onivo);
+            e.state = match row.state {
+                "partial" => "missing",
+                "downloading" | "verifying" => "setting_up",
+                state => state,
+            };
+            if matches!(row.state, "downloading" | "verifying") {
+                e.progress = Some((100 * row.downloaded_bytes / row.total_bytes.max(1)) as u8);
+            } else if e.state != "setting_up" {
+                e.progress = None;
+            }
+            e.error_code = match row.error_code {
+                Some("network_failed" | "insufficient_space") => Some("io_failed"),
+                Some("download_invalid") => Some("invalid_files"),
+                code => code,
+            };
+            e.clone()
         }
         fn rotate(&mut self) -> Envelope {
             self.status.generation = uuid();
+            self.status.models.onivo.generation = uuid();
+            self.status.models.s1.generation = uuid();
             self.changed()
         }
         fn revoke(&mut self) {
             if let Some(ready) = self.ready.take() {
-                ready.revoke()
+                ready.revoke();
             }
-            if let Some(worker) = &self.worker {
-                worker.cancel()
+            self.status.active_model_id = None;
+            if let Some(runner) = &self.runner {
+                runner.cancel();
             }
         }
-        fn resting(&self) -> &'static str {
-            if self.proof.is_some() {
+        fn settle(&mut self, id: ModelId, error: Option<&'static str>, store: &Store) {
+            let reuse = self.inventory[other(id)].install.is_some();
+            let inventory = &self.inventory[id];
+            let row = &mut self.status.models[id];
+            row.installed = inventory.install.is_some();
+            row.error_code = error;
+            row.downloaded_bytes = inventory.partial.as_ref().map_or(0, Partial::bytes);
+            row.total_bytes = inventory.partial.as_ref().map_or(0, |p| {
+                store.model.1
+                    + if !reuse || p.needs_archive() {
+                        store.archive.1
+                    } else {
+                        0
+                    }
+            });
+            row.state = if error.is_some() {
+                "failed"
+            } else if row.installed {
                 "installed"
+            } else if inventory.partial.is_some() {
+                "partial"
             } else {
                 "missing"
-            }
+            };
         }
-        fn inventory(&mut self, found: Result<Option<Identity>>) -> Option<Envelope> {
-            let (proof, error) = match found {
-                Ok(None)
-                    if self.proof.is_none()
-                        && matches!(
-                            self.status.error_code,
-                            Some("invalid_files" | "installation_changed")
-                        ) =>
+        fn observed(&mut self, id: ModelId, found: Result<Inventory>, store: &Store) -> bool {
+            let old = &self.inventory[id];
+            let error = self.status.models[id].error_code;
+            let (next, error) = match found {
+                Ok(next)
+                    if *old == next
+                        && !(next == Inventory::default()
+                            && matches!(
+                                error,
+                                Some("invalid_files" | "installation_changed" | "download_invalid")
+                            )) =>
                 {
-                    (None, None)
+                    return false
                 }
-                Ok(proof) if proof == self.proof => return None,
-                Ok(_) if self.proof.is_some() => (None, Some("installation_changed")),
-                Ok(proof) => (proof, None),
-                Err(e) if self.proof.is_none() && self.status.error_code == Some(e) => return None,
-                Err(e) => (None, Some(e)),
+                Ok(_) if old.install.is_some() || old.partial.is_some() => {
+                    (Inventory::default(), Some("installation_changed"))
+                }
+                Ok(next) => (next, None),
+                Err(code) if *old == Inventory::default() && error == Some(code) => return false,
+                Err(code) => (Inventory::default(), Some(code)),
             };
-            self.revoke();
-            self.proof = proof;
-            self.status.installed = self.proof.is_some();
-            self.status.error_code = error;
-            self.status.state = if error.is_some() {
-                "failed"
-            } else {
-                self.resting()
-            };
-            Some(self.rotate())
+            if self.status.active_model_id == Some(id) {
+                self.revoke();
+            }
+            self.inventory[id] = next;
+            self.settle(id, error, store);
+            true
+        }
+        fn begin(&mut self, id: ModelId, phase: &'static str) -> Envelope {
+            self.status.operation_id = Some(uuid());
+            self.status.operation_model_id = Some(id);
+            self.status.models[id].state = phase;
+            self.status.models[id].error_code = None;
+            self.last_progress = None;
+            self.rotate()
+        }
+        fn end(&mut self) {
+            self.status.operation_id = None;
+            self.status.operation_model_id = None;
+            self.worker = None;
+            self.sealed = false;
+        }
+        fn owns(&self, job: &Job) -> bool {
+            self.worker
+                .as_ref()
+                .is_some_and(|(_, cancel)| Arc::ptr_eq(cancel, &job.cancel))
+        }
+    }
+
+    #[test]
+    fn only_shutdown_bounds_a_stalled_reap() {
+        use std::sync::mpsc;
+        for close in [true, false] {
+            let service = Polish::new(PathBuf::new(), Arc::default(), |_| {});
+            service.lock().runner = Some(Arc::default());
+            if close {
+                service.close();
+            }
+            let waiting = service.clone();
+            let (tx, rx) = mpsc::channel();
+            let waiter = std::thread::spawn(move || {
+                waiting.wait();
+                tx.send(()).unwrap();
+            });
+            let returned = rx.recv_timeout(Duration::from_secs(3)).is_ok();
+            service.lock().runner = None;
+            service.0.idle.notify_all();
+            waiter.join().unwrap();
+            assert_eq!(returned, close);
         }
     }
 
@@ -191,241 +381,445 @@ mod supported {
             self.lock().ready.clone()
         }
         pub fn close(&self) {
-            let mut state = self.lock();
-            state.closed = true;
-            state.revoke();
+            let mut s = self.lock();
+            s.closed = true;
+            self.0.idle.notify_all();
+            s.revoke();
+            if let Some((_, worker)) = &s.worker {
+                worker.cancel();
+            }
         }
         pub fn wait(&self) {
-            let _result =
-                self.0
-                    .idle
-                    .wait_timeout_while(self.lock(), Duration::from_secs(4), |s| {
-                        s.worker.is_some()
-                    });
+            // Drain file operations completely. Only shutdown may stop waiting for
+            // the owner (including a cancelled startup) while its thread reaps.
+            let busy = |s: &mut State| s.worker.is_some() || s.runner.is_some() || s.inspecting;
+            let state = self
+                .0
+                .idle
+                .wait_while(self.lock(), |s| {
+                    s.inspecting
+                        || s.worker
+                            .as_ref()
+                            .is_some_and(|(action, _)| *action != Action::Use)
+                        || (!s.closed && busy(s))
+                })
+                .unwrap();
+            if state.closed {
+                drop(
+                    self.0
+                        .idle
+                        .wait_timeout_while(state, Duration::from_secs(2), busy),
+                );
+            }
         }
         fn read(&self) -> Result<Envelope> {
-            let mut state = self.lock();
-            if state.closed {
+            let mut s = self.lock();
+            if s.closed {
                 return Err("busy");
             }
-            if state.inspecting || state.status.operation_id.is_some() {
-                return Ok(state.status.clone());
+            if s.inspecting || s.status.operation_id.is_some() {
+                return Ok(s.status.clone());
             }
-            state.inspecting = true;
-            let sequence = state.status.sequence;
-            drop(state);
-            let found = self.0.store.inspect(&|| !self.lock().closed);
-            let mut state = self.lock();
-            state.inspecting = false;
-            if !state.closed && sequence == state.status.sequence {
-                if let Some(event) = state.inventory(found) {
-                    drop(state);
-                    (self.0.emit)(event.clone());
-                    return Ok(event);
+            s.inspecting = true;
+            let sequence = s.status.sequence;
+            let cache = s.inventory.clone();
+            drop(s);
+            let found = [Onivo, S1].map(|id| {
+                let store = self.0.store.for_model(id);
+                let result = Inventory::read(&store, &cache[id], &|| !self.lock().closed);
+                (id, store, result)
+            });
+            let mut s = self.lock();
+            s.inspecting = false;
+            self.0.idle.notify_all();
+            let mut changed = false;
+            if !s.closed && s.status.sequence == sequence {
+                for (id, store, result) in found {
+                    changed |= s.observed(id, result, &store);
                 }
             }
-            Ok(state.status.clone())
-        }
-
-        pub fn request(&self, action: Action, proof: &str) -> Result<Envelope> {
-            use Action::*;
-            if action == Read {
-                return self.read();
-            }
-            let mut state = self.lock();
-            if state.closed {
-                return Err("busy");
-            }
-            if action == Cancel {
-                if state.status.operation_id.as_deref() != Some(proof) {
-                    return Err("stale_generation");
+            if changed {
+                for id in [Onivo, S1] {
+                    if s.inventory[id].partial.is_some() {
+                        let error = s.status.models[id].error_code;
+                        s.settle(id, error, &self.0.store.for_model(id));
+                    }
                 }
-                if !matches!(state.status.state, "setting_up" | "starting") {
-                    return Err("busy");
-                }
-            } else if state.status.generation != proof {
-                return Err("stale_generation");
-            }
-            if matches!(action, Stop | Off | Cancel) {
-                if matches!(state.status.state, "removing" | "stopping") {
-                    return Err("busy");
-                }
-                if action == Off {
-                    state.status.selected = false;
-                }
-                state.revoke();
-                state.status.progress = None;
-                if state.worker.is_some() {
-                    state.status.state = "stopping";
-                    state.status.operation_id.get_or_insert_with(uuid);
-                } else {
-                    state.status.state = state.resting();
-                    state.status.error_code = None;
-                }
-                let event = state.rotate();
-                drop(state);
+                let event = s.rotate();
+                drop(s);
                 (self.0.emit)(event.clone());
                 return Ok(event);
             }
-            if state.worker.is_some() || state.inspecting {
+            Ok(s.status.clone())
+        }
+
+        pub fn request(&self, action: Action, proof: &str) -> Result<Envelope> {
+            if action == Action::Read {
+                return self.read();
+            }
+            self.dispatch(action, None, proof)
+        }
+
+        pub fn request_model(&self, action: Action, id: ModelId, proof: &str) -> Result<Envelope> {
+            self.dispatch(action, Some(id), proof)
+        }
+
+        fn dispatch(
+            &self,
+            action: Action,
+            target: Option<ModelId>,
+            proof: &str,
+        ) -> Result<Envelope> {
+            use Action::*;
+            let mut s = self.lock();
+            if s.closed {
                 return Err("busy");
             }
-            if action == Setup && state.proof.is_some() {
-                return Err("busy");
+            if action == Cancel {
+                if s.status.operation_id.as_deref() != Some(proof) {
+                    return Err("stale_generation");
+                }
+                let id = s.status.operation_model_id.ok_or("busy")?;
+                if s.sealed
+                    || !matches!(
+                        s.status.models[id].state,
+                        "setting_up" | "starting" | "downloading" | "verifying"
+                    )
+                {
+                    return Err("busy");
+                }
+                s.worker.as_ref().ok_or("busy")?.1.cancel();
+                s.status.models[id].state = "stopping";
+                let event = s.rotate();
+                drop(s);
+                (self.0.emit)(event.clone());
+                return Ok(event);
             }
-            if action != Setup && state.proof.is_none() {
-                return Err(match state.status.error_code {
-                    Some(e @ ("invalid_files" | "installation_changed")) => e,
-                    _ => "import_missing",
-                });
+            let expected =
+                target.map_or(&s.status.generation, |id| &s.status.models[id].generation);
+            if expected != proof {
+                return Err("stale_generation");
             }
-            let serial = self.0.admission.transition().map_err(|_| "busy")?.serial();
-            let cancel = Arc::new(Cancellation::default());
-            state.worker = Some(cancel.clone());
-            state.status.state = match action {
-                Setup => "setting_up",
+            let id = if action == Off {
+                s.status.selected_model_id.unwrap_or(Onivo)
+            } else {
+                target.unwrap_or(Onivo)
+            };
+            let busy = s.status.operation_id.is_some() || s.inspecting;
+            if matches!(action, Stop | Off) {
+                if busy || (action == Stop && s.status.active_model_id != Some(id)) {
+                    return Err("busy");
+                }
+                if action == Off {
+                    s.status.selected_model_id = None;
+                }
+                s.revoke();
+                let event = if s.runner.is_some() {
+                    s.begin(id, "stopping")
+                } else {
+                    s.settle(id, None, &self.0.store.for_model(id));
+                    s.rotate()
+                };
+                drop(s);
+                (self.0.emit)(event.clone());
+                return Ok(event);
+            }
+            let inv = s.inventory[id].clone();
+            let admit = || {
+                if busy
+                    || (action == Use && s.runner.is_some())
+                    || (action == Remove && s.status.selected_model_id == Some(id))
+                {
+                    return Err("busy");
+                }
+                match action {
+                    Setup | Download
+                        if inv.install.is_some() || (action == Setup && inv.partial.is_some()) =>
+                    {
+                        return Err("busy")
+                    }
+                    Use | Remove
+                        if inv.install.is_none()
+                            && !(action == Remove && target.is_some() && inv.partial.is_some()) =>
+                    {
+                        return Err(match s.status.models[id].error_code {
+                            Some(e @ ("invalid_files" | "installation_changed")) => e,
+                            _ => "import_missing",
+                        });
+                    }
+                    _ => {}
+                }
+                Ok(self.0.admission.transition().map_err(|_| "busy")?.serial())
+            };
+            let serial = match admit() {
+                Ok(serial) => serial,
+                Err(e) => {
+                    if action == Remove && target.is_some() {
+                        let event = s.rotate();
+                        drop(s);
+                        (self.0.emit)(event);
+                    }
+                    return Err(e);
+                }
+            };
+            let job = Arc::new(Job {
+                action,
+                id,
+                serial,
+                cancel: Arc::default(),
+                inventory: inv,
+                reuse: s.inventory[other(id)].install.clone(),
+            });
+            s.worker = Some((action, job.cancel.clone()));
+            let phase = match action {
+                Setup => {
+                    s.status.progress = Some(0);
+                    "setting_up"
+                }
+                Download => {
+                    let store = self.0.store.for_model(id);
+                    let archive = job.reuse.is_none()
+                        || job
+                            .inventory
+                            .partial
+                            .as_ref()
+                            .is_some_and(Partial::needs_archive);
+                    s.status.models[id].total_bytes =
+                        store.model.1 + if archive { store.archive.1 } else { 0 };
+                    "downloading"
+                }
                 Use => "starting",
                 Remove => "removing",
                 _ => unreachable!(),
             };
-            state.status.error_code = None;
-            state.status.operation_id = Some(uuid());
-            state.status.progress = (action == Setup).then_some(0);
-            let identity = state.proof.clone();
-            let event = state.rotate();
-            drop(state);
+            let event = s.begin(id, phase);
+            drop(s);
             let owner = self.clone();
+            let task = job.clone();
+            (self.0.emit)(event.clone());
             if std::thread::Builder::new()
                 .name("echo-polish".into())
                 .spawn(move || {
-                    let result = owner.work(action, serial, identity, &cancel);
-                    owner.finish(result);
+                    let result = owner.work(&task);
+                    owner.finish(&task, result);
                 })
                 .is_err()
             {
-                self.finish(Err("io_failed"));
+                self.finish(&job, Err("io_failed"));
                 return Err("io_failed");
             }
-            (self.0.emit)(event.clone());
             Ok(event)
         }
 
-        // Validate on both sides of filesystem publication. The serial catches
-        // even a capture which has already ended while we were outside the gate.
-        fn publish(&self, serial: u64, commit: impl FnOnce(&mut State)) -> Result<()> {
-            let mut state = self.lock();
+        fn fence(&self, job: &Job, commit: impl FnOnce(&mut State)) -> Result<()> {
+            let mut s = self.lock();
             let gate = self.0.admission.transition().map_err(|_| "busy")?;
-            if state.closed || state.worker.as_ref().unwrap().cancelled() || gate.serial() != serial
-            {
+            if s.closed || !s.owns(job) || job.cancel.cancelled() || gate.serial() != job.serial {
                 return Err("busy");
             }
-            commit(&mut state);
+            commit(&mut s);
             Ok(())
         }
-        fn progress(&self, n: u8) {
-            let mut state = self.lock();
-            if state.status.progress.is_some_and(|last| last < n) {
-                state.status.progress = Some(n);
-                let event = state.changed();
-                drop(state);
-                (self.0.emit)(event);
+
+        fn progress(&self, job: &Job, verify: bool, bytes: u64, total: u64) {
+            let mut s = self.lock();
+            if !s.owns(job) || job.cancel.cancelled() || s.closed {
+                return;
+            }
+            let row = &mut s.status.models[job.id];
+            let phase = verify && row.state != "verifying";
+            let reset = job.action != Action::Setup
+                && (bytes < row.downloaded_bytes || total != row.total_bytes);
+            if job.action == Action::Setup {
+                if s.status.progress == Some(bytes as u8) {
+                    return;
+                }
+                s.status.progress = Some(bytes as u8);
+            } else {
+                if !phase && !reset && bytes == row.downloaded_bytes {
+                    return;
+                }
+                row.downloaded_bytes = bytes;
+                row.total_bytes = total;
+                if verify {
+                    row.state = "verifying";
+                }
+            }
+            let event = s.changed();
+            if !phase
+                && !reset
+                && bytes != total
+                && s.last_progress
+                    .is_some_and(|t| t.elapsed() < Duration::from_millis(200))
+            {
+                return;
+            }
+            s.last_progress = Some(Instant::now());
+            drop(s);
+            (self.0.emit)(event);
+        }
+        fn work(&self, job: &Job) -> Result<()> {
+            let store = self.0.store.for_model(job.id);
+            let live = || !job.cancel.cancelled();
+            self.fence(job, |_| {})?;
+            match job.action {
+                Action::Setup | Action::Download => {
+                    let (mut stage, identity, partial) = if job.action == Action::Setup {
+                        let (stage, identity) =
+                            store.stage(&live, |n| self.progress(job, false, n.into(), 100))?;
+                        (stage, identity, None)
+                    } else {
+                        let source = self.0.store.for_model(other(job.id));
+                        let reuse = job.reuse.as_ref().map(|proof| (&source, proof));
+                        let mut retained = job.inventory.partial.clone();
+                        let result = store.download(
+                            &mut retained,
+                            reuse,
+                            &job.cancel,
+                            |verify, n, total| self.progress(job, verify, n, total),
+                        );
+                        if let Some(proof) = retained {
+                            let valid = store.retained(&proof);
+                            let mut s = self.lock();
+                            if s.owns(job) {
+                                s.inventory[job.id].partial = valid.is_ok().then_some(proof);
+                            }
+                            valid?;
+                        }
+                        let (stage, identity, partial) = result?;
+                        (stage, identity, Some(partial))
+                    };
+                    self.fence(job, |s| s.sealed = true)?;
+                    stage.publish(job.id.install())?;
+                    store.check(&identity)?;
+                    self.fence(job, |s| {
+                        stage.retain();
+                        s.inventory[job.id] = Inventory {
+                            install: Some(identity),
+                            partial: None,
+                        };
+                    })?;
+                    if let Some(proof) = partial {
+                        store.isolate_partial(&proof)?.remove()?;
+                    }
+                    Ok(())
+                }
+                Action::Remove => {
+                    let (mut stage, source) = if let Some(expected) = &job.inventory.install {
+                        if store.inspect(&live)?.as_ref() != Some(expected) {
+                            return Err("installation_changed");
+                        }
+                        self.fence(job, |_| {})?;
+                        (store.isolate(expected)?, job.id.install())
+                    } else {
+                        let expected = job.inventory.partial.as_ref().ok_or("invalid_files")?;
+                        if store.partial(None, &live)?.as_ref() != Some(expected) {
+                            return Err("installation_changed");
+                        }
+                        self.fence(job, |_| {})?;
+                        (store.isolate_partial(expected)?, job.id.partial())
+                    };
+                    if let Err(e) = self.fence(job, |s| s.inventory[job.id] = Inventory::default())
+                    {
+                        stage.publish(source)?;
+                        return Err(e);
+                    }
+                    stage.remove()
+                }
+                Action::Use => {
+                    let expected = job.inventory.install.as_ref().ok_or("invalid_files")?;
+                    let (mut engine, ready) = Engine::start(&store, expected, &job.cancel, || {
+                        store.check(expected)?;
+                        self.fence(job, |_| {})
+                    })?;
+                    store.check(expected)?;
+                    let mut event = None;
+                    self.fence(job, |s| {
+                        s.ready = Some(ready.clone());
+                        s.runner = Some(job.cancel.clone());
+                        s.status.active_model_id = Some(job.id);
+                        s.status.selected_model_id = Some(job.id);
+                        s.status.models[job.id].state = "active";
+                        s.end();
+                        #[cfg(test)]
+                        {
+                            s.pid = Some(engine.pid());
+                        }
+                        event = Some(s.rotate());
+                    })?;
+                    (self.0.emit)(event.unwrap());
+                    engine.monitor(&job.cancel);
+                    ready.revoke();
+                    drop(engine);
+                    self.reaped(job);
+                    Ok(())
+                }
+                _ => unreachable!(),
             }
         }
 
-        fn work(
-            &self,
-            action: Action,
-            serial: u64,
-            identity: Option<Identity>,
-            cancel: &Cancellation,
-        ) -> Result<()> {
-            let store = &self.0.store;
-            let live = || !cancel.cancelled();
-            if action == Action::Setup {
-                let (mut stage, proof) = store.stage(&live, |n| self.progress(n))?;
-                self.publish(serial, |_| {})?;
-                stage.publish()?;
-                store.check(&proof)?;
-                self.publish(serial, |s| {
-                    stage.retain();
-                    s.proof = Some(proof);
-                    s.status.progress = None;
-                    s.status.installed = true;
-                    s.status.state = "installed";
-                    s.status.operation_id = None;
-                })?;
-                return Ok(());
+        fn reaped(&self, job: &Job) {
+            let mut s = self.lock();
+            if !s
+                .runner
+                .as_ref()
+                .is_some_and(|c| Arc::ptr_eq(c, &job.cancel))
+            {
+                return;
             }
-            let expected = identity.ok_or("invalid_files")?;
-            if action == Action::Remove {
-                if store.inspect(&live)?.as_ref() != Some(&expected) {
-                    return Err("installation_changed");
-                }
-                self.publish(serial, |_| {})?;
-                let mut isolated = store.isolate(&expected)?;
-                if let Err(e) = self.publish(serial, |s| {
-                    s.proof = None;
-                    s.status.selected = false;
-                }) {
-                    isolated.publish()?;
-                    return Err(e);
-                }
-                return isolated.remove();
-            }
-            let (mut engine, ready) = Engine::start(store, &expected, cancel, || {
-                store.check(&expected)?;
-                self.publish(serial, |_| {})
-            })?;
-            store.check(&expected)?;
-            let mut event = None;
-            self.publish(serial, |s| {
-                s.ready = Some(ready.clone());
-                s.status.state = "active";
-                s.status.selected = true;
-                s.status.operation_id = None;
-                #[cfg(test)]
-                {
-                    s.pid = Some(engine.pid());
-                }
-                event = Some(s.rotate());
-            })?;
-            (self.0.emit)(event.unwrap());
-            engine.monitor(cancel);
-            ready.revoke();
-            if live() {
-                Err("engine_lost")
-            } else {
-                Ok(())
-            }
-        }
-        fn finish(&self, result: Result<()>) {
-            let mut state = self.lock();
-            let stopped = state.worker.take().unwrap().cancelled();
-            state.ready = None;
+            s.runner = None;
+            s.ready = None;
+            s.status.active_model_id = None;
             #[cfg(test)]
             {
-                state.pid = None;
+                s.pid = None;
             }
-            let error = if stopped {
-                state.status.error_code
+            if s.status.operation_model_id == Some(job.id) && s.worker.is_none() {
+                s.end();
+            }
+            let error = if job.cancel.cancelled() {
+                s.status.models[job.id].error_code
+            } else {
+                Some("engine_lost")
+            };
+            s.settle(job.id, error, &self.0.store.for_model(job.id));
+            let event = s.rotate();
+            self.0.idle.notify_all();
+            drop(s);
+            (self.0.emit)(event);
+        }
+
+        fn finish(&self, job: &Job, result: Result<()>) {
+            let store = self.0.store.for_model(job.id);
+            let mut s = self.lock();
+            if !s.owns(job) {
+                return;
+            }
+            let mut error = if job.cancel.cancelled() {
+                None
             } else {
                 result.err()
             };
-            if matches!(error, Some("invalid_files" | "installation_changed")) {
-                state.proof = None;
+            if job.action == Action::Download {
+                if error == Some("busy") && s.inventory[job.id].partial.is_some() {
+                    error = None;
+                }
+            } else if matches!(
+                error,
+                Some("invalid_files" | "installation_changed" | "download_invalid")
+            ) {
+                s.inventory[job.id] = Inventory::default();
             }
-            state.status.installed = state.proof.is_some();
-            state.status.error_code = error;
-            state.status.state = if error.is_some() {
-                "failed"
-            } else {
-                state.resting()
-            };
-            state.status.operation_id = None;
-            state.status.progress = None;
-            let event = state.rotate();
+            s.settle(job.id, error, &store);
+            let second = other(job.id);
+            if s.inventory[second].partial.is_some() {
+                let error = s.status.models[second].error_code;
+                s.settle(second, error, &self.0.store.for_model(second));
+            }
+            s.end();
+            let event = s.rotate();
             self.0.idle.notify_all();
-            drop(state);
+            drop(s);
             (self.0.emit)(event);
         }
 
@@ -439,7 +833,6 @@ mod supported {
         }
     }
 }
-
 #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
 #[path = "lifecycle_tests.rs"]
 mod tests;

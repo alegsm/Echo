@@ -1,6 +1,7 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Route {
     Onivo,
+    S1,
     #[cfg(test)]
     Groq,
 }
@@ -9,8 +10,18 @@ impl Route {
     pub(super) fn id(self) -> &'static str {
         match self {
             Self::Onivo => "cleanup.fast",
+            Self::S1 => "s1-mini",
             #[cfg(test)]
             Self::Groq => "qwen/qwen3.8-27b",
+        }
+    }
+}
+
+impl From<super::manifest::ModelId> for Route {
+    fn from(value: super::manifest::ModelId) -> Self {
+        match value {
+            super::manifest::ModelId::Onivo => Self::Onivo,
+            super::manifest::ModelId::S1 => Self::S1,
         }
     }
 }

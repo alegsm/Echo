@@ -388,6 +388,8 @@ cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D w
 cargo test --manifest-path src-tauri/Cargo.toml --locked
 ```
 
+On Apple silicon, `cargo test --manifest-path src-tauri/Cargo.toml --locked polish` exercises the [native installer](../src-tauri/src/services/polish/download.rs), [synthetic archives](../src-tauri/src/services/polish/archive.rs), [runner lifecycle](../src-tauri/src/services/polish/lifecycle_tests.rs) and dashboard permissions. The tests use temporary directories, mock responses, a synthetic runner and Unix sockets. Leave real fixture trials ignored. These checks do not establish upstream availability, packaged execution, memory use or correction quality.
+
 Provider loopback tests bind a local TCP listener. A sandbox that denies binding cannot prove those paths; report them as `NOT_RUN: sandbox`, include the failing command and run them on a host that permits loopback. Other failures still require investigation. [CONTRIBUTING](../CONTRIBUTING.md#tests-and-evidence) explains test structure and evidence limits.
 
 For framework migrations, compare sorted `build/` manifests and `build/index.html` against the parent build. Check the static fallback shell, client bootstrap and local asset paths, compare stable asset bytes, and explain generated hash or chunk differences. Instrument the production client's timers and fetch before startup, advance a controlled clock beyond two hours, and confirm no scheduled version timer or timer-triggered `version.json` request. Restore the hourly default deliberately and require that proof to fail. Focus and visibility checks remain enabled and are outside this scheduled-polling check.

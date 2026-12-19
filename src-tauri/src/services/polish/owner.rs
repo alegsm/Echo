@@ -51,7 +51,7 @@ fn quiet(channel: &UnixStream, timeout: Duration) -> bool {
 }
 
 pub(super) struct Owner {
-    process: Option<Child>,
+    process: Child,
     channel: UnixStream,
     #[cfg(test)]
     pub pid: u32,
@@ -85,13 +85,13 @@ impl Owner {
             }
         }
         let mut owner = Self {
-            process: Some(cmd.spawn().map_err(|_| START)?),
+            process: cmd.spawn().map_err(|_| START)?,
             channel,
             #[cfg(test)]
             pid: 0,
         };
         drop(cmd);
-        let request = serde_json::to_vec(expected).map_err(|_| START)?;
+        let request = serde_json::to_vec(&(store.key, expected)).map_err(|_| START)?;
         owner.channel.write_all(&request).map_err(|_| START)?;
         let until = Instant::now() + Duration::from_secs(45);
         while quiet(&owner.channel, TICK) {
@@ -125,24 +125,14 @@ impl Owner {
     }
 
     pub fn running(&mut self) -> bool {
-        matches!(self.process.as_mut().unwrap().try_wait(), Ok(None))
+        matches!(self.process.try_wait(), Ok(None))
     }
 }
 
 impl Drop for Owner {
     fn drop(&mut self) {
         let _ = self.channel.shutdown(std::net::Shutdown::Both);
-        let until = Instant::now() + STOP;
-        while self.running() {
-            if Instant::now() >= until {
-                // If the OS delays cleanup, still collect the owner without
-                // blocking Echo or killing the only process that can reap the runner.
-                let mut process = self.process.take().unwrap();
-                std::thread::spawn(move || process.wait());
-                break;
-            }
-            std::thread::sleep(TICK);
-        }
+        let _ = self.process.wait();
     }
 }
 
@@ -189,7 +179,12 @@ fn serve() -> Result<()> {
         return Err(START);
     }
     let root = std::env::current_dir().map_err(|_| START)?;
-    let store = Store::new(root);
+    use serde::Deserialize;
+    let (key, proof) = <(super::manifest::ModelId, Identity)>::deserialize(
+        &mut serde_json::Deserializer::from_reader((&channel).take(8192)),
+    )
+    .map_err(|_| START)?;
+    let store = Store::new(root).for_model(key);
     #[cfg(test)]
     let store = {
         let mut store = store;
@@ -199,11 +194,6 @@ fn serve() -> Result<()> {
         }
         store
     };
-    use serde::Deserialize;
-    let proof = Identity::deserialize(&mut serde_json::Deserializer::from_reader(
-        (&channel).take(8192),
-    ))
-    .map_err(|_| START)?;
     supervise(&store, proof, channel)
 }
 
@@ -226,7 +216,7 @@ fn supervise(store: &Store, proof: Identity, mut channel: UnixStream) -> Result<
     let mut go = [0];
     channel.read_exact(&mut go).map_err(|_| START)?;
     if go != *b"G"
-        || !scratch.bound()
+        || scratch.check_entries().is_err()
         || socket.as_os_str().len() >= 104
         || !quiet(&channel, Duration::ZERO)
     {

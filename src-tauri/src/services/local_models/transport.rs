@@ -102,7 +102,7 @@ impl Download {
     }
 }
 
-pub(super) fn allowed(url: &Url) -> bool {
+pub(in crate::services) fn allowed(url: &Url) -> bool {
     url.scheme() == "https"
         && matches!(url.host_str(), Some("huggingface.co" | "us.aws.cdn.hf.co"))
         && url.port().is_none()
@@ -110,7 +110,7 @@ pub(super) fn allowed(url: &Url) -> bool {
         && url.password().is_none()
 }
 
-fn header(headers: &HeaderMap, name: HeaderName) -> Result<Option<&str>> {
+pub(in crate::services) fn header(headers: &HeaderMap, name: HeaderName) -> Result<Option<&str>> {
     let values = headers.get_all(name);
     let mut values = values.iter();
     let first = values.next();
@@ -122,7 +122,12 @@ fn header(headers: &HeaderMap, name: HeaderName) -> Result<Option<&str>> {
         .transpose()
 }
 
-fn response_offset(status: StatusCode, headers: &HeaderMap, offset: u64, size: u64) -> Result<u64> {
+pub(in crate::services) fn response_offset(
+    status: StatusCode,
+    headers: &HeaderMap,
+    offset: u64,
+    size: u64,
+) -> Result<u64> {
     let range = header(headers, CONTENT_RANGE)?;
     let start = match status {
         StatusCode::OK if range.is_none() => 0,

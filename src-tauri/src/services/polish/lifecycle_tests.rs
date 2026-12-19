@@ -289,6 +289,10 @@ fn setup_publication_rechecks_admission_serial_and_cancellation() {
 }
 
 fn serve(listener: &UnixListener, health: bool) {
+    serve_for(listener, health, ModelId::Onivo, true)
+}
+
+fn serve_for(listener: &UnixListener, health: bool, id: ModelId, valid: bool) {
     listener.set_nonblocking(true).unwrap();
     let until = Instant::now() + Duration::from_secs(5);
     let (mut stream, _) = loop {
@@ -310,8 +314,11 @@ fn serve(listener: &UnixListener, health: bool) {
     } else {
         "POST /v1/chat/completions "
     }));
-    let body = if health {
+    let body = if health || !valid {
         "{}"
+    } else if id == ModelId::S1 {
+        assert!(data.contains("[Styling: semi-formal] [Structure: prose] [Context: general]"));
+        r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"We open the green door."}}]}"#
     } else {
         r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"{\"dictation\":\"We open the green door.\"}"}}]}"#
     };
@@ -597,4 +604,290 @@ fn trial_onivo_setup() {
     assert!(f.path("polish/import").is_dir());
     assert!(grades.iter().any(|g| matches!(g, Useful | Untouched)));
     assert!(!grades.contains(&Harmful));
+}
+
+impl Fixture {
+    fn dispatch(&self, action: Action, id: ModelId, previous: &Envelope) -> Envelope {
+        self.service
+            .request_model(action, id, &previous.models[id].generation)
+            .unwrap()
+    }
+    fn apply(&self, action: Action, id: ModelId, previous: &Envelope) -> Envelope {
+        let event = self.dispatch(action, id, previous);
+        self.settled(event.sequence)
+    }
+    fn activate(&self, id: ModelId, previous: &Envelope, valid: bool) -> Envelope {
+        let start = self.dispatch(Action::Use, id, previous);
+        let listener = self.mock_socket();
+        serve(&listener, true);
+        serve_for(&listener, false, id, valid);
+        self.settled(start.sequence)
+    }
+}
+
+#[test]
+fn independent_installs_reuse_runtime_and_only_successful_use_changes_selection() {
+    use ModelId::*;
+    for (first, second) in [(Onivo, S1), (S1, Onivo)] {
+        let mut f = Fixture::synthetic(|_| {});
+        fs::remove_dir_all(f.path("polish")).unwrap();
+        let store = f.service.fixture();
+        let archive = store.mock_archive();
+        let mock = store.transport.clone();
+        mock.push(200, vec![Some("model".into())], &[]);
+        mock.push(200, vec![Some(archive.clone())], &[]);
+        let initial = f.status();
+        assert_eq!(
+            f.service
+                .request_model(Action::Download, first, &initial.models[second].generation)
+                .unwrap_err(),
+            "stale_generation"
+        );
+        let installing = f.dispatch(Action::Download, first, &initial);
+        assert_eq!(
+            installing.models[first].total_bytes,
+            5 + archive.len() as u64
+        );
+        assert_eq!(installing.operation_model_id, Some(first));
+        let installed = f.settled(installing.sequence);
+        assert!(installed.models[first].installed, "{installed:?}");
+        assert_eq!(installed.models[first].total_bytes, 0);
+        assert!(installed.selected_model_id.is_none() && f.service.ready().is_none());
+        let active = f.activate(first, &installed, true);
+        assert_eq!(active.active_model_id, Some(first), "{active:?}");
+        let ready = f.service.ready().unwrap();
+        if first == S1 {
+            assert_eq!(
+                f.service
+                    .request(Action::Stop, &active.generation)
+                    .unwrap_err(),
+                "busy"
+            );
+        }
+        mock.push(200, vec![Some("model".into())], &[]);
+        let other = f.dispatch(Action::Download, second, &active);
+        assert_eq!(other.models[second].total_bytes, 5);
+        let both = f.settled(other.sequence);
+        assert_eq!(mock.calls.lock().unwrap().len(), 3);
+        assert!(both.models[second].installed, "{both:?}");
+        assert_eq!(both.active_model_id, Some(first));
+        assert!(Arc::ptr_eq(&ready, &f.service.ready().unwrap()));
+        assert_eq!(
+            f.service
+                .request_model(Action::Use, second, &both.models[second].generation)
+                .unwrap_err(),
+            "busy"
+        );
+        let removed = f.apply(Action::Remove, second, &both);
+        assert!(Arc::ptr_eq(&ready, &f.service.ready().unwrap()));
+        assert!(!removed.models[second].installed && removed.models[first].installed);
+        mock.push(200, vec![Some("model".into())], &[]);
+        let both = f.apply(Action::Download, second, &removed);
+        let stopped = f.apply(Action::Stop, first, &both);
+        assert!(ready.cancel.cancelled());
+        assert_eq!(stopped.selected_model_id, Some(first));
+        assert_eq!(
+            f.service
+                .request_model(Action::Remove, first, &stopped.models[first].generation)
+                .unwrap_err(),
+            "busy"
+        );
+        assert_eq!(
+            f.service
+                .request_model(Action::Remove, first, &stopped.models[first].generation)
+                .unwrap_err(),
+            "stale_generation"
+        );
+        fs::remove_file(f.path("started")).unwrap();
+        let failed = f.activate(second, &f.status(), false);
+        assert_eq!(failed.models[second].error_code, Some("start_failed"));
+        assert_eq!(failed.selected_model_id, Some(first));
+        assert!(f.service.ready().is_none());
+        fs::remove_file(f.path("started")).unwrap();
+        let switched = f.activate(second, &failed, true);
+        assert_eq!(switched.active_model_id, Some(second));
+        assert_eq!(switched.selected_model_id, Some(second));
+        let off = f.action(Action::Off, &switched);
+        assert!(off.selected_model_id.is_none() && off.active_model_id.is_none());
+        assert_eq!(f.engine.epoch(), 0);
+    }
+}
+
+#[test]
+fn stalled_transfer_admits_capture_and_preserves_proven_bytes_across_relaunch() {
+    use ModelId::S1;
+    for shutdown in [true, false] {
+        let mut f = Fixture::synthetic(|_| {});
+        let store = f.service.fixture();
+        let archive = store.mock_archive();
+        let config = store.clone();
+        let mock = store.transport.clone();
+        mock.push(200, vec![Some("mo".into()), None], &[]);
+        let start = f.dispatch(Action::Download, S1, &f.status());
+        let until = Instant::now() + Duration::from_secs(3);
+        while f.status().models.s1.downloaded_bytes != 2 {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let busy = f.status();
+        assert_eq!(busy.generation, start.generation);
+        assert_eq!(busy.models.s1.generation, start.models.s1.generation);
+        drop(f.engine.admit(None).unwrap());
+        if shutdown {
+            f.service.close();
+            f.service.wait();
+        } else {
+            assert_eq!(
+                f.service
+                    .request(Action::Cancel, &start.generation)
+                    .unwrap_err(),
+                "stale_generation"
+            );
+            f.service
+                .request(Action::Cancel, start.operation_id.as_deref().unwrap())
+                .unwrap();
+            let partial = f.settled(start.sequence);
+            assert_eq!(partial.models.s1.state, "partial");
+            assert_eq!(partial.models.s1.downloaded_bytes, 2);
+        }
+        let (tx, events) = mpsc::channel();
+        let mut service = Polish::new(f.temp.path().into(), f.engine.clone(), move |e| {
+            let _ = tx.send(e);
+        });
+        *service.fixture() = config;
+        f.service = service;
+        f.events = events;
+        let partial = f.status();
+        assert_eq!(partial.models.s1.state, "partial", "{partial:?}");
+        assert_eq!(partial.models.s1.downloaded_bytes, 2);
+        if shutdown {
+            let removed = f.apply(Action::Remove, S1, &partial);
+            assert_eq!(removed.models.s1.state, "missing");
+            assert!(!f.path("polish/partial-s1").exists());
+        } else {
+            mock.push(
+                206,
+                vec![Some("del".into())],
+                &[("content-range", "bytes 2-4/5")],
+            );
+            mock.push(200, vec![Some(archive)], &[]);
+            let installed = f.apply(Action::Download, S1, &partial);
+            assert!(installed.models.s1.installed, "{installed:?}");
+            assert_eq!(mock.calls.lock().unwrap()[1].1, 2);
+        }
+    }
+}
+
+#[test]
+fn capture_or_cancel_during_verification_defers_publication_until_explicit_offline_resume() {
+    for cancel in [true, false] {
+        let (tx, rx) = mpsc::channel();
+        let wait = Arc::new(std::sync::Barrier::new(2));
+        let barrier = wait.clone();
+        let once = std::sync::atomic::AtomicBool::new(false);
+        let mut f = Fixture::synthetic(move |e| {
+            if e.models.onivo.state == "verifying"
+                && !once.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                tx.send(()).unwrap();
+                barrier.wait();
+            }
+        });
+        let store = f.service.fixture();
+        let archive = store.mock_archive();
+        let mock = store.transport.clone();
+        mock.push(200, vec![Some("model".into())], &[]);
+        mock.push(200, vec![Some(archive)], &[]);
+        let started = f.dispatch(Action::Download, ModelId::Onivo, &f.status());
+        rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        if cancel {
+            f.service
+                .request(Action::Cancel, started.operation_id.as_deref().unwrap())
+                .unwrap();
+        } else {
+            drop(f.engine.admit(None).unwrap());
+        }
+        wait.wait();
+        let interrupted = f.settled(started.sequence);
+        assert_eq!(interrupted.models.onivo.state, "partial");
+        assert_eq!(interrupted.state, "missing");
+        assert!(interrupted.models.onivo.downloaded_bytes > 0);
+        assert!(!interrupted.installed && !f.path("polish/installed").exists());
+        assert_eq!(
+            interrupted.models.onivo.downloaded_bytes,
+            interrupted.models.onivo.total_bytes
+        );
+        let resuming = f.dispatch(Action::Download, ModelId::Onivo, &interrupted);
+        assert_eq!(
+            f.service
+                .request(Action::Cancel, started.operation_id.as_deref().unwrap())
+                .unwrap_err(),
+            "stale_generation"
+        );
+        let installed = f.settled(resuming.sequence);
+        assert!(installed.installed, "{installed:?}");
+        assert_eq!(mock.calls.lock().unwrap().len(), 2);
+    }
+}
+
+#[test]
+fn interrupted_transfer_relaunch_inspects_without_truncating_then_resumes_or_removes() {
+    use super::super::Cancellation;
+    use ModelId::S1;
+    for (checkpoint, remove) in [
+        (0, false),
+        (8 * 1024 * 1024, false),
+        (8 * 1024 * 1024, true),
+    ] {
+        let mut f = Fixture::synthetic(|_| {});
+        let store = f.service.fixture();
+        let archive = store.mock_archive();
+        let bytes = bytes::Bytes::from(vec![7; checkpoint + 3]);
+        use sha2::{Digest, Sha256};
+        store.model = (
+            "test.gguf",
+            bytes.len() as u64,
+            Box::leak(format!("{:x}", Sha256::digest(&bytes)).into_boxed_str()),
+        );
+        let writer = store.for_model(S1);
+        let mock = writer.transport.clone();
+        mock.push(200, vec![Some(bytes.slice(..checkpoint + 1))], &[]);
+        // Unwind at a progress tick so receive never runs its graceful final sync.
+        let interrupted = std::panic::catch_unwind(|| {
+            let _ = writer.download(&mut None, None, &Cancellation::default(), |_, n, _| {
+                if n == checkpoint as u64 + 1 {
+                    panic!("interrupted transfer");
+                }
+            });
+        });
+        assert!(interrupted.is_err());
+        drop(writer);
+        let path = f.path("polish/partial-s1/test.gguf");
+        let partial = f.status();
+        assert_eq!(partial.models.s1.state, "partial", "{partial:?}");
+        assert_eq!(partial.models.s1.downloaded_bytes, checkpoint as u64);
+        assert_eq!(fs::metadata(&path).unwrap().len(), checkpoint as u64 + 1);
+        if remove {
+            assert_eq!(
+                f.apply(Action::Remove, S1, &partial).models.s1.state,
+                "missing"
+            );
+            assert!(!path.exists());
+            assert_eq!(mock.calls.lock().unwrap().len(), 1);
+        } else {
+            if checkpoint == 0 {
+                mock.push(200, vec![Some(bytes)], &[]);
+            } else {
+                mock.push(
+                    206,
+                    vec![Some(bytes.slice(checkpoint..))],
+                    &[("content-range", "bytes 8388608-8388610/8388611")],
+                );
+            }
+            mock.push(200, vec![Some(archive)], &[]);
+            let installed = f.apply(Action::Download, S1, &partial);
+            assert!(installed.models.s1.installed, "{installed:?}");
+            assert_eq!(mock.calls.lock().unwrap()[1].1, checkpoint as u64);
+        }
+    }
 }

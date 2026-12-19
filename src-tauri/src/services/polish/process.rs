@@ -44,7 +44,9 @@ impl Engine {
                     }
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
-                wire::warmup(&client).await.map_err(|_| START)?;
+                wire::warmup_route(&client, store.key.into())
+                    .await
+                    .map_err(|_| START)?;
                 Ok(())
             });
             tokio::time::timeout(
@@ -64,7 +66,9 @@ impl Engine {
         }
         Ok((
             engine,
-            Ready::new(move |body| Box::pin(wire::send(client.clone(), body))),
+            Ready::with_route(store.key.into(), move |body| {
+                Box::pin(wire::send(client.clone(), body))
+            }),
         ))
     }
 

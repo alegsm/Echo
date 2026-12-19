@@ -2,6 +2,7 @@
 mod manager;
 mod manifest;
 pub(crate) use manager::{Action, Envelope, Polish};
+pub(crate) use manifest::ModelId;
 #[cfg(test)]
 mod cases;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -114,7 +115,7 @@ async fn pass<'a>(
     let Some(route) = route else {
         return fallback(Status::Skipped);
     };
-    if !input.eligible() {
+    if (route == Route::S1 && !matches!(input.language, Language::English)) || !input.eligible() {
         return fallback(Status::Skipped);
     }
     let Some(body) = wire::request(route, &input.text) else {
@@ -128,7 +129,7 @@ async fn pass<'a>(
         let mut cancelled = std::pin::pin!(stop.wait_for(|v| *v));
         let mut pending = std::pin::pin!(async {
             let bytes = send(route, body).await.ok()?;
-            let edit = wire::reply(&bytes)?;
+            let edit = wire::reply(route, &bytes)?;
             Some(if input.accepts(&edit) {
                 Outcome {
                     text: Some(Cow::Owned(edit)),
@@ -168,6 +169,7 @@ async fn pass<'a>(
 
 type Reply = Pin<Box<dyn Future<Output = Result<Vec<u8>, ()>> + Send>>;
 pub(crate) struct Ready {
+    route: Route,
     cancel: Cancellation,
     request: tokio::sync::Mutex<Box<dyn Fn(Vec<u8>) -> Reply + Send + Sync>>,
 }
@@ -194,9 +196,18 @@ impl Edit {
 }
 
 impl Ready {
-    #[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+    #[cfg(test)]
     pub(crate) fn new(send: impl Fn(Vec<u8>) -> Reply + Send + Sync + 'static) -> Arc<Self> {
+        Self::with_route(Route::Onivo, send)
+    }
+
+    #[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+    fn with_route(
+        route: Route,
+        send: impl Fn(Vec<u8>) -> Reply + Send + Sync + 'static,
+    ) -> Arc<Self> {
         Arc::new(Self {
+            route,
             cancel: Cancellation::default(),
             request: tokio::sync::Mutex::new(Box::new(send)),
         })
@@ -216,7 +227,7 @@ impl Ready {
         };
         pass(
             input,
-            Some(Route::Onivo),
+            Some(self.route),
             &self.cancel,
             || true,
             async |_, body| request(body).await,

@@ -261,6 +261,12 @@
           "markdownDescription": "Enables the download_local_model command without any pre-configured scope."
         },
         {
+          "description": "Enables the download_polish_model command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-download-polish-model",
+          "markdownDescription": "Enables the download_polish_model command without any pre-configured scope."
+        },
+        {
           "description": "Enables the find_provider_api_key command without any pre-configured scope.",
           "type": "string",
           "const": "allow-find-provider-api-key",
@@ -417,6 +423,12 @@
           "markdownDescription": "Enables the remove_onivo command without any pre-configured scope."
         },
         {
+          "description": "Enables the remove_polish_model command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-remove-polish-model",
+          "markdownDescription": "Enables the remove_polish_model command without any pre-configured scope."
+        },
+        {
           "description": "Enables the report_transcript_delivery command without any pre-configured scope.",
           "type": "string",
           "const": "allow-report-transcript-delivery",
@@ -483,6 +495,12 @@
           "markdownDescription": "Enables the stop_onivo command without any pre-configured scope."
         },
         {
+          "description": "Enables the stop_polish_model command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-stop-polish-model",
+          "markdownDescription": "Enables the stop_polish_model command without any pre-configured scope."
+        },
+        {
           "description": "Enables the transcribe_audio_artifact command without any pre-configured scope.",
           "type": "string",
           "const": "allow-transcribe-audio-artifact",
@@ -505,6 +523,12 @@
           "type": "string",
           "const": "allow-use-onivo",
           "markdownDescription": "Enables the use_onivo command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the use_polish_model command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-use-polish-model",
+          "markdownDescription": "Enables the use_polish_model command without any pre-configured scope."
         },
         {
           "description": "Enables the verify_local_model command without any pre-configured scope.",
@@ -595,6 +619,12 @@
           "type": "string",
           "const": "deny-download-local-model",
           "markdownDescription": "Denies the download_local_model command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the download_polish_model command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-download-polish-model",
+          "markdownDescription": "Denies the download_polish_model command without any pre-configured scope."
         },
         {
           "description": "Denies the find_provider_api_key command without any pre-configured scope.",
@@ -753,6 +783,12 @@
           "markdownDescription": "Denies the remove_onivo command without any pre-configured scope."
         },
         {
+          "description": "Denies the remove_polish_model command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-remove-polish-model",
+          "markdownDescription": "Denies the remove_polish_model command without any pre-configured scope."
+        },
+        {
           "description": "Denies the report_transcript_delivery command without any pre-configured scope.",
           "type": "string",
           "const": "deny-report-transcript-delivery",
@@ -819,6 +855,12 @@
           "markdownDescription": "Denies the stop_onivo command without any pre-configured scope."
         },
         {
+          "description": "Denies the stop_polish_model command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-stop-polish-model",
+          "markdownDescription": "Denies the stop_polish_model command without any pre-configured scope."
+        },
+        {
           "description": "Denies the transcribe_audio_artifact command without any pre-configured scope.",
           "type": "string",
           "const": "deny-transcribe-audio-artifact",
@@ -841,6 +883,12 @@
           "type": "string",
           "const": "deny-use-onivo",
           "markdownDescription": "Denies the use_onivo command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the use_polish_model command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-use-polish-model",
+          "markdownDescription": "Denies the use_polish_model command without any pre-configured scope."
         },
         {
           "description": "Denies the verify_local_model command without any pre-configured scope.",
