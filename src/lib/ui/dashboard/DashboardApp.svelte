@@ -29,8 +29,12 @@
   import { initialReplacementsState } from './panels/replacements-controller';
   import FirstLaunchPanel from './panels/FirstLaunchPanel.svelte';
   import AlertBanner from './AlertBanner.svelte';
+  import { createPolishController, initialPolishState, type PolishTestCapabilities } from './panels/polish-controller';
 
-  let { initialState = {} }: { initialState?: DashboardInitialState } = $props();
+  let { initialState = {}, polishTestCapabilities }: {
+    initialState?: DashboardInitialState;
+    polishTestCapabilities?: PolishTestCapabilities;
+  } = $props();
   let motionAllowed = $state(false);
   onMount(() => observeDashboardMotion({ window, document }, (motion) => { motionAllowed = motion.active; }));
   const initial = untrack(() => initialState);
@@ -38,18 +42,25 @@
   // Component-owned proxies keep controller writes reactive across panel remounts.
   const viewState = $state(initialDashboardState(initial));
   const editor = $state(initialReplacementsState());
+  const polishState = $state(initialPolishState());
   const controller = createDashboardController(viewState, {
+    leaveSettingsView: () => polish.close(),
+    snapshotChanged: () => polish.snapshotChanged(),
+    credentialsChanged: () => polish.credentialsChanged(),
+    reconcileKey: presence => polish.reconcileKey(presence),
     tick, focusPermissions: () => {
       const heading = document.getElementById('settings-permissions');
       heading?.focus({ preventScroll: true });
       heading?.scrollIntoView({ block: 'start' });
     }
   });
+  const polish = createPolishController(controller.context, polishState, untrack(() => polishTestCapabilities));
   const { selectTab } = controller;
   const alert = $derived(controller.alert());
   provideDashboardContext(controller.context);
   onMount(() => controller.mount(() => createEchoRuntime({ hotkeyOwner: false }), html));
   onDestroy(() => {
+    polish.dispose();
     html?.removeAttribute('data-theme');
     html?.removeAttribute('data-accent');
   });
@@ -80,7 +91,7 @@
         {:else if viewState.settingsTab === 'providers'}
           <ProvidersPanel />
         {:else}
-          <SettingsPanel />
+          <SettingsPanel {polish} />
         {/if}
       </div>
     </main>

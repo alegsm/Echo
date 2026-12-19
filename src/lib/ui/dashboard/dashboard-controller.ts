@@ -65,7 +65,14 @@ export const errorLabels: Record<EchoErrorCode, string> = {
   not_implemented: 'This runtime path is not implemented yet.'
 };
 
-type DashboardEffects = { tick: () => Promise<void>; focusPermissions: () => void };
+type DashboardEffects = {
+  tick: () => Promise<void>;
+  focusPermissions: () => void;
+  leaveSettingsView?: () => void;
+  snapshotChanged?: () => void;
+  credentialsChanged?: () => void;
+  reconcileKey?: (presence?: 'known' | 'failed') => void;
+};
 
 export function createDashboardController(state: DashboardState, effects: DashboardEffects) {
   let setupEvaluated = false;
@@ -86,6 +93,7 @@ export function createDashboardController(state: DashboardState, effects: Dashbo
   }
 
   function selectTab(tab: SettingsTab) {
+    effects.leaveSettingsView?.();
     state.settingsTab = tab === 'permissions' ? 'settings' : tab;
     if (tab === 'permissions') void focusPermissions();
   }
@@ -106,6 +114,7 @@ export function createDashboardController(state: DashboardState, effects: Dashbo
     if (request === settingsRequest) {
       state.settingsRevision = state.runtime.getSettingsRevision?.() ?? 0;
       state.settings = committed;
+      effects.reconcileKey?.();
     }
     return committed;
   }
@@ -126,6 +135,7 @@ export function createDashboardController(state: DashboardState, effects: Dashbo
       state.providerKeyPresence = Object.fromEntries(providerOptions.map(({ id }) =>
         [id, state.settings.providerKeySaved?.[id] === true])) as Record<ProviderId, boolean>;
       state.providerPresenceKnown = true;
+      effects.reconcileKey?.('known');
       return;
     }
     try {
@@ -133,13 +143,17 @@ export function createDashboardController(state: DashboardState, effects: Dashbo
       if (presence && request === presenceRequest) {
         state.providerKeyPresence = presence;
         state.providerPresenceKnown = true;
+        effects.reconcileKey?.('known');
         if (!setupEvaluated) {
           setupEvaluated = true;
           if (needsSetup() && state.settingsTab === 'history') state.settingsTab = 'setup';
         }
       }
     } catch {
-      if (request === presenceRequest) state.actionError = 'Provider configuration could not be checked. Try again.';
+      if (request === presenceRequest) {
+        effects.reconcileKey?.('failed');
+        state.actionError = 'Provider configuration could not be checked. Try again.';
+      }
     }
   }
 
@@ -147,6 +161,7 @@ export function createDashboardController(state: DashboardState, effects: Dashbo
     if (event.type === 'state_changed') {
       snapshotReceived = true;
       state.snapshot = event.snapshot;
+      effects.snapshotChanged?.();
     }
 
     if (event.type === 'transcript_completed') {
@@ -158,6 +173,7 @@ export function createDashboardController(state: DashboardState, effects: Dashbo
     }
 
     if (event.type === 'credentials_updated') {
+      effects.credentialsChanged?.();
       void refreshProviderKeyPresence();
     }
 
@@ -205,6 +221,7 @@ export function createDashboardController(state: DashboardState, effects: Dashbo
     }
     state.settingsRevision = state.runtime?.getSettingsRevision?.() ?? 0;
     state.settings = nextSettings;
+    effects.reconcileKey?.();
     void refreshProviderKeyPresence();
   }
   const context: DashboardContext = {
@@ -226,7 +243,11 @@ export function createDashboardController(state: DashboardState, effects: Dashbo
     html?.setAttribute('data-accent', 'chalk');
     state.runtime = createRuntime();
     const unsubscribe = state.runtime.subscribe(handleRuntimeEvent);
-    state.runtime.getSnapshot().then((next) => { if (!snapshotReceived) state.snapshot = next; }).catch((error: unknown) => {
+    state.runtime.getSnapshot().then((next) => {
+      if (snapshotReceived) return;
+      state.snapshot = next;
+      effects.snapshotChanged?.();
+    }).catch((error: unknown) => {
       state.bootError = error instanceof Error ? error.message : 'Runtime failed to boot';
     });
     readSettings(true);

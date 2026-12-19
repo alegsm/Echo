@@ -60,6 +60,7 @@ test('Settings composes the available sections in order without section navigati
   expect(html).toMatch(/<h1[^>]*>Settings<\/h1>/);
   const headings = [...html.matchAll(/<h2[^>]*>([^<]+)<\/h2>/g)].map((match) => match[1]);
   expect(headings).toEqual(['Shortcut', 'Paste', 'Transcription', 'Permissions', 'Background', 'Debug log']);
+  expect(html).toMatch(/<button[^>]*id="settings-polish"[^>]*>[^]*?Polish[^]*?Off[^]*?<\/button>/);
   expect(html).not.toContain('Settings sections');
   expect(html).not.toContain('Check key');
   expect(html).not.toContain('Transcription source');
