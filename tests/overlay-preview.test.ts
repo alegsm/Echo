@@ -314,3 +314,124 @@ test('expanding a settled replacement into several changed words leaves the care
   expect(revised.words.filter(w => w.emphasisUntil).map(w => w.text)).toEqual(['Echo', 'Studio']);
   expect(previewTiming.previewCaretState(revised.words, 1000)).toBeNull();
 });
+
+test('a verified correction holds only visible outgoing words, swaps once and fades after the incoming glow', () => {
+  const first = reduceOverlayPreview(emptyPreview, partial({ text: 'please open git hub now', changedWords: [] }), 0);
+  const seen = new Set(first.words.map(w => w.id));
+  const release = { type: 'state_changed', snapshot: { state: 'stopping' } } as EchoRuntimeEvent;
+  const waiting = reduceOverlayPreview(first, release, 900, seen);
+  expect(waiting.phase).toBe('visible');
+  const corrected = reduceOverlayPreview(waiting, {
+    type: 'transcript_completed', dictationId: 'a', transcript: { text: 'please open GitHub now' } as never,
+    corrections: { baseOrdinal: 0, tailStart: 0, edits: [{ start: 12, end: 18, fromStart: 12, fromEnd: 19 }] }
+  }, 1000, seen);
+  const tick = (state: typeof first, now: number) => reduceOverlayPreview(state, { type: 'preview_tick' }, now, seen);
+  for (const time of [1000, 1099]) {
+    expect(tick(corrected, time).words.filter(w => w.outgoing).map(w => w.text)).toEqual(['git', 'hub']);
+  }
+  const swapped = tick(corrected, 1100);
+  expect(swapped.words.map(w => w.text)).toEqual(['please', 'open', 'GitHub', 'now']);
+  expect(swapped.words[0]).toBe(first.words[0]);
+  expect(swapped.words[3]).toBe(first.words[4]);
+  seen.add(swapped.words[2].id);
+  const glowing = reduceOverlayPreview(swapped, { type: 'preview_measured' }, 1100, seen);
+  expect(glowing.words[2].emphasisUntil).toBe(1420);
+  expect(tick(glowing, 1419).phase).toBe('visible');
+  const fading = tick(glowing, 1420);
+  expect(fading.phase).toBe('fading');
+  expect(tick(fading, 1620).phase).toBe('hidden');
+});
+
+test('release expires once, ignores late projections, and a new capture owns the shell immediately', () => {
+  const first = reduceOverlayPreview(emptyPreview, partial({ text: 'already here', canCorrect: true }), 0);
+  const seen = new Set(first.words.map(w => w.id));
+  const stop = (state: typeof first, now: number) => reduceOverlayPreview(state,
+    { type: 'state_changed', snapshot: { state: 'transcribing' } } as EchoRuntimeEvent, now, seen);
+  const held = stop(first, 500);
+  expect(stop(held, 2499).phase).toBe('visible');
+  expect(reduceOverlayPreview(held, partial({ text: 'late tail', ordinal: 1 }), 900, seen)).toBe(held);
+  const expired = stop(held, 2500);
+  expect(expired.phase).toBe('fading');
+  expect(reduceOverlayPreview(expired, completed('a'), 2501, seen)).toBe(expired);
+  const next = reduceOverlayPreview(held, partial({ dictationId: 'b', text: '', ordinal: -1 }), 700, seen);
+  expect(next.phase).toBe('hidden');
+  expect(reduceOverlayPreview(next, completed('a'), 750, seen)).toBe(next);
+  expect(stop({ ...first, canCorrect: false }, 500).phase).toBe('hidden');
+});
+
+test('duplicate anchors, Unicode, malformed ranges and superseding edits do not transfer red to another word', () => {
+  const initial = reduceOverlayPreview(emptyPreview, partial({ text: '🎧 go go now', changedWords: [] }), 0);
+  const seen = new Set(initial.words.map(w => w.id));
+  const edit = (fromStart: number, fromEnd: number, baseOrdinal = 0) => reduceOverlayPreview(initial, partial({
+    ordinal: 1, text: '🎧 go GO now', changedWords: [],
+    corrections: { tailStart: 0, baseOrdinal, edits: [{ fromStart, fromEnd, start: 6, end: 8 }] }
+  }), 500, seen);
+  const revision = edit(6, 8);
+  expect(revision.words.filter(w => w.outgoing).map(w => w.id)).toEqual([initial.words[2].id]);
+  for (const state of [edit(1, 2), edit(6, 80), edit(6, 8, 1)]) expect(state.words.some(w => w.outgoing)).toBe(false);
+  const newer = reduceOverlayPreview(revision, partial({ ordinal: 2, text: '🎧 go gone now', changedWords: [] }), 530, seen);
+  expect(reduceOverlayPreview(newer, { type: 'preview_tick' }, 700, seen).words[2].text).toBe('gone');
+  const removed = reduceOverlayPreview(initial, partial({ ordinal: 1, text: '🎧 go now', changedWords: [],
+    corrections: { tailStart: 0, baseOrdinal: 0, edits: [{ start: 3, end: 3, fromStart: 3, fromEnd: 5 }] }
+  }), 500, seen);
+  const settled = reduceOverlayPreview(removed, { type: 'preview_tick' }, 600, seen);
+  expect(settled.words[1].id).toBe(initial.words[2].id);
+  expect(settled.words.every(w => !w.emphasisUntil && !w.awaitingGlow)).toBe(true);
+});
+
+test('first-seen and insertion-only edits start blue on visible reveal, with no replay after suppression', () => {
+  const seen = new Set<string>();
+  const initial = reduceOverlayPreview(emptyPreview, partial({
+    text: 'start GitHub', changedWords: [{ start: 6, end: 12 }]
+  }), 0, seen);
+  seen.add(initial.words[0].id);
+  const measured = { type: 'preview_measured' } as const;
+  const queued = reduceOverlayPreview(initial, measured, 20, seen);
+  expect(queued.words[1].emphasisUntil).toBeUndefined();
+  seen.add(queued.words[1].id);
+  const visible = reduceOverlayPreview(queued, measured, 240, seen);
+  expect(visible.words[1].emphasisUntil).toBe(560);
+  const inserted = reduceOverlayPreview(visible, partial({ ordinal: 1, text: 'start with GitHub', changedWords: [],
+    corrections: { baseOrdinal: 0, tailStart: 0, edits: [{ start: 6, end: 10 }] }
+  }), 300, seen);
+  expect(inserted.words[2].id).toBe(initial.words[1].id);
+  expect(inserted.words[2].emphasisUntil).toBe(560);
+  expect(inserted.words.some(w => w.outgoing)).toBe(false);
+  seen.add(inserted.words[1].id);
+  const glowing = reduceOverlayPreview(inserted, measured, 310, seen);
+  expect(glowing.words[1].emphasisUntil).toBe(630);
+  const hidden = reduceOverlayPreview(glowing, { type: 'preview_suppressed' }, 350, seen);
+  const resumed = reduceOverlayPreview(hidden, measured, 370, seen);
+  expect(resumed.words.every(w => !w.emphasisUntil && !w.awaitingGlow)).toBe(true);
+});
+
+test('only clipped-in words glow, frozen speech never advances and cancelling during red seals the intent', () => {
+  const initial = reduceOverlayPreview(emptyPreview, partial({ text: 'one two three four', changedWords: [] }), 0);
+  const seen = new Set([initial.words[1].id]);
+  const held = reduceOverlayPreview(initial, { type: 'state_changed', snapshot: { state: 'stopping' } } as EchoRuntimeEvent, 50, seen);
+  expect(held.words[2].concealed).toBe(true);
+  expect(held.words[3].concealed).toBe(true);
+  const final: EchoRuntimeEvent = {
+    type: 'transcript_completed', dictationId: 'a', transcript: { text: 'One Two three four.' } as never,
+    corrections: { baseOrdinal: 0, tailStart: 0, edits: [
+      { start: 0, end: 7, fromStart: 0, fromEnd: 7 }, { start: 14, end: 19, fromStart: 14, fromEnd: 18 }
+    ] }
+  };
+  const red = reduceOverlayPreview(held, final, 55, seen);
+  expect(red.words.filter(w => w.outgoing).map(w => w.text)).toEqual(['two']);
+  expect(red.words.filter(w => !w.concealed).map(w => w.text)).toEqual(['one', 'two']);
+  const swapped = reduceOverlayPreview(red, { type: 'preview_tick' }, 155, seen);
+  expect(swapped.words.filter(w => !w.concealed).map(w => w.text)).toEqual(['One', 'Two', 'three', 'four.']);
+  const scheduled = previewTiming.previewWordAnimation(initial.words[2], 0);
+  expect(previewTiming.previewWordAnimation(swapped.words[2], 155, false, scheduled).delayMs).toBeNull();
+  const measured = reduceOverlayPreview(swapped, { type: 'preview_measured' }, 160,
+    new Set(swapped.words.slice(1).map(w => w.id)));
+  expect(measured.words.filter(w => w.emphasisUntil).map(w => w.text)).toEqual(['Two', 'four.']);
+  for (const event of [partial({ phase: 'cleared' }), { type: 'preview_suppressed' } as const,
+    { type: 'error', code: 'capture_failed', message: '' } as const]) {
+    const cleared = reduceOverlayPreview(red, event, 120, seen);
+    expect(cleared.phase).toBe('hidden');
+    expect(reduceOverlayPreview(cleared, final, 140, seen)).toBe(cleared);
+    expect(reduceOverlayPreview(cleared, { type: 'preview_tick' }, 300, seen)).toBe(cleared);
+  }
+});

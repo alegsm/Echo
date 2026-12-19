@@ -55,7 +55,16 @@ export type ProviderKeySearchOutcome = 'found' | 'not_found' | 'invalid' | 'unav
 
 export type PartialTranscriptStatus = 'retrying' | 'gap' | 'recovered';
 
+/** Half-open UTF-16 ranges within bounded, complete word tails. */
+export type PreviewCorrections = {
+  baseOrdinal?: number;
+  tailStart: number;
+  edits: { start: number; end: number; fromStart?: number; fromEnd?: number }[];
+};
+
 export type PartialTranscriptProjection = {
+  corrections?: PreviewCorrections;
+  canCorrect?: boolean;
   /** Present on full snapshots, even with no emphasis. Half-open UTF-16 offsets. */
   changedWords?: { start: number; end: number }[];
   status?: PartialTranscriptStatus;
@@ -79,7 +88,7 @@ export type EchoRuntimeEvent =
   | { type: 'hands_free_changed'; active: boolean }
   | { type: 'recording_progress'; intentId: string; sessionId: string; elapsedMs: number; limitMs: number }
   | { type: 'partial_transcript_changed'; projection: PartialTranscriptProjection }
-  | { type: 'transcript_completed'; transcript: TranscriptRecord; dictationId?: string }
+  | { type: 'transcript_completed'; transcript: TranscriptRecord; dictationId?: string; corrections?: PreviewCorrections }
   | { type: 'history_changed'; recordId?: string }
   | { type: 'credentials_updated' }
   | { type: 'settings_changed' }

@@ -29,6 +29,7 @@ test.each([false, true])('desktop wiring smoke (overlay owner: %s)', async (hotk
     timings: { recordingMs: 500, blobReadyMs: 0, uploadMs: 0, stopToTranscriptMs: 20 },
     audio: { mimeType: 'audio/wav', byteSize: 1024 }
   };
+  const corrections = { baseOrdinal: 0, tailStart: 0, edits: [{ start: 0, end: 8 }] };
   const boundary: NativeCaptureBoundary = {
     async invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
       calls.push([command, args]);
@@ -50,7 +51,7 @@ test.each([false, true])('desktop wiring smoke (overlay owner: %s)', async (hotk
           break;
         case 'transcribe_audio_artifact':
           expect(request).toEqual({ intentId, sessionId: 'native-session', artifactId: 'native-artifact' });
-          result = { transcript, delivery: { pasteAfterTranscription: true, restoreClipboard: false }, persistence: { saved: true }, jobSequence: 1, snapshot: publish('done') };
+          result = { transcript, corrections, delivery: { pasteAfterTranscription: true, restoreClipboard: false }, persistence: { saved: true }, jobSequence: 1, snapshot: publish('done') };
           break;
         case 'deliver_transcript': result = 'pasted'; break;
         case 'report_transcript_delivery': result = { historyRevision: 1, transcript: { record: transcript, revision: 1 } }; break;
@@ -88,6 +89,8 @@ test.each([false, true])('desktop wiring smoke (overlay owner: %s)', async (hotk
     expect(calls.some(([name]) => name === 'deliver_transcript')).toBe(false);
     await runtime.stopRecording();
     expect(events.findLast(event => event.type === 'transcript_completed')).toMatchObject({ transcript, dictationId: intentId });
+    const completion = events.findLast(event => event.type === 'transcript_completed');
+    expect(completion?.corrections).toEqual(hotkeyOwner ? corrections : undefined);
     expect(calls.filter(([name]) => name === 'deliver_transcript')).toEqual([
       ['deliver_transcript', { request: { text: transcript.text, pasteAfterTranscription: true, restoreClipboard: false,
         proof: { intentId, sessionId: 'native-session', artifactId: 'native-artifact', transcriptId: transcript.id } } }]

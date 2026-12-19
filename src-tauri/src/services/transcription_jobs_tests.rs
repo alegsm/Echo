@@ -151,17 +151,22 @@ fn cancellation_and_disposal_fence_history_and_unsaved_delivery() {
         .unwrap();
     jobs.cancel("dashboard", "s", "canceled").unwrap();
     assert!(jobs
-        .commit_transcript(&job, &mut record, None, true, |_| panic!(
-            "canceled history write"
-        ))
+        .commit_transcript(
+            &job,
+            &mut record,
+            None,
+            Default::default(),
+            true,
+            |_| panic!("canceled history write")
+        )
         .is_err());
     for (intent, dispose) in [("cancel", false), ("dispose", true)] {
         let job = jobs
             .admit_initial(request(intent, "s", "a"), settings())
             .unwrap();
         record.id = intent.into();
-        let result = jobs
-            .commit_transcript(&job, &mut record, None, true, |_| {
+        let (result, _) = jobs
+            .commit_transcript(&job, &mut record, None, Default::default(), true, |_| {
                 Err(crate::storage::StorageError::Database)
             })
             .unwrap();
@@ -222,12 +227,19 @@ fn polish_commit_selects_one_record_after_storage_and_allows_cancel_during_write
             let pending = scope.spawn(|| {
                 started.send(()).unwrap();
                 let write = storage.transcript_writer(None);
-                jobs.commit_transcript(&job, &mut row, Some(edit), true, |chosen| {
-                    if phase == "writing" {
-                        cancel();
-                    }
-                    write(chosen)
-                })
+                jobs.commit_transcript(
+                    &job,
+                    &mut row,
+                    Some(edit),
+                    Default::default(),
+                    true,
+                    |chosen| {
+                        if phase == "writing" {
+                            cancel();
+                        }
+                        write(chosen)
+                    },
+                )
             });
             attempting.recv().unwrap();
             if phase == "canceled" {
@@ -259,7 +271,7 @@ fn polish_commit_selects_one_record_after_storage_and_allows_cancel_during_write
         };
         assert_eq!(row.text, expected);
         assert_eq!(
-            result.unwrap().unwrap().transcript.unwrap().record.text,
+            result.unwrap().0.unwrap().transcript.unwrap().record.text,
             expected
         );
         assert_eq!(

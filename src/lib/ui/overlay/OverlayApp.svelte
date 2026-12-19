@@ -80,6 +80,7 @@
   const styleCacheAtRest = $derived(overlayAtRest(viewState) && !expanded);
 
   const controller = createOverlayController(viewState, {
+    previewSuppressed: () => expanded || !documentVisible,
     reducedMotion: () => reducedMotion, refreshPreviewWindow, clearTerminalStateTimer, showTerminalStateTemporarily
   });
   const { handleRuntimeEvent } = controller;
@@ -108,7 +109,7 @@
     mounted = true;
     const preference = window.matchMedia('(prefers-reduced-motion: reduce)');
     const syncMotion = () => { reducedMotion = preference.matches; controller.motionChanged(); syncShell(); };
-    const syncVisibility = () => { documentVisible = !document.hidden; };
+    const syncVisibility = () => { documentVisible = !document.hidden; controller.motionChanged(); };
     syncMotion(); syncVisibility();
     preference.addEventListener('change', syncMotion);
     document.addEventListener('visibilitychange', syncVisibility);
@@ -283,8 +284,9 @@
 
   async function toggleDetails(event: MouseEvent, collapse = false) {
     const keyboard = event.detail === 0;
-    if (collapse) await overlayWindow.collapseFrom(event);
-    else await overlayWindow.toggle(event);
+    const resize = collapse ? overlayWindow.collapseFrom(event) : overlayWindow.toggle(event);
+    controller.motionChanged();
+    await resize;
     syncShell();
     if (!keyboard || !mounted) return;
     await tick();
@@ -321,6 +323,7 @@
     isLoading,
     previewText: overlayWindow.previewReady ? viewState.preview.text : '',
     previewWords: viewState.preview.words,
+    previewFrozen: viewState.preview.releaseUntil !== undefined,
     shell: viewState.shell,
     previewFading: viewState.preview.phase === 'fading',
     reducedMotion,
@@ -338,6 +341,7 @@
   onDismiss={(id) => void runtime?.dismissLocal(id)}
   onCancel={(id) => void runtime?.cancelRecording(id)}
   onCopy={copyLastTranscript}
+  onPreviewMeasured={controller.previewMeasured}
   onMorphFinished={finishShell}
   onDragEnd={() => overlayWindow.handleDragEnd()}
   onDragMove={(event) => void overlayWindow.handleDragMove(event)}

@@ -527,7 +527,7 @@ main.expanded .recording-limit {
 }
 
 /* Keep landed pill geometry fixed and centred inside .orb-shell so words wrap once while clipped during expansion. */
-/* Delivery during recording retains its text fade; release removes content immediately. */
+/* The release hold and final fade keep the pill in its landed box. */
 .preview-pill {
   position: absolute;
   left: 50%;
@@ -572,6 +572,22 @@ main[data-morph-phase='outward'] .preview-pill:not(.fading) {
 
 .preview-content.literal {
   white-space: pre-wrap;
+}
+
+.preview-concealed { display: none !important; }
+
+.preview-outgoing {
+  color: #ffaaa8;
+  text-shadow: 0 0 5px rgba(255, 100, 96, 0.8);
+}
+
+.preview-outgoing .preview-reveal::after {
+  text-decoration: line-through 1px;
+}
+
+.preview-outgoing .preview-trail,
+.preview-replaced .preview-trail {
+  display: none;
 }
 
 .preview-replaced {
@@ -726,7 +742,8 @@ main[data-morph-phase='outward'] .preview-pill:not(.fading) {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .preview-replaced { animation: none !important; }
+  .preview-replaced, .preview-outgoing { animation: none !important; color: inherit; text-shadow: inherit; }
+  .preview-outgoing .preview-reveal::after { text-decoration: none; }
 
   .preview-reveal,
   .preview-reveal::after {

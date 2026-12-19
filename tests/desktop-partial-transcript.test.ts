@@ -23,7 +23,8 @@ test('projection notifies on ordered segment eligibility, including text arrivin
   expect(changes).toHaveLength(2);
   capture(3, 'a', 'segment_closed');
   expect(changes.at(-1)).toMatchObject({ text: 'first', eligible: true });
-  state.apply({ dictationId: 'a', ordinal: 2, text: ' second ' });
+  state.apply({ dictationId: 'a', ordinal: 2, text: ' second ', canCorrect: true });
+  expect(changes.at(-1)).toMatchObject({ canCorrect: true });
   expect(changes.at(-1)).toMatchObject({ text: 'first second', eligible: true });
   const accepted = changes.length;
   state.apply({ dictationId: 'a', ordinal: 2, text: 'duplicate' });

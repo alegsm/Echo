@@ -1177,3 +1177,80 @@ test('Q8 recovery names the selected variant', async () => {
     expect(h.target.querySelector('.detail-content')?.textContent).toContain('Local · Parakeet v3 Q8_0');
   } finally { await h.cleanup(); }
 });
+
+test.each(['projection', 'delivery'])('visible release with %s first swaps glyphs once and holds placement through paste', async (order) => {
+  const placements: unknown[] = [];
+  const h = await overlay({ onInvoke(command, args) {
+    if (command === 'position_overlay') placements.push(args);
+  } });
+  const proto = h.window.HTMLElement.prototype;
+  const original = proto.getBoundingClientRect;
+  const resizes = new Set<() => void>();
+  h.install('ResizeObserver', class {
+    constructor(private fn: () => void) {}
+    observe() { resizes.add(this.fn); }
+    disconnect() { resizes.delete(this.fn); }
+  });
+  proto.getBoundingClientRect = function() {
+    return { left: 0, top: 0, width: 40, height: 18, bottom: 18, right: 40, x: 0, y: 0, toJSON() {} } as any;
+  };
+  function fire(delay: number) {
+    const timers = [...h.timers].filter(([, timer]) => timer.delay === delay);
+    expect(timers).toHaveLength(1);
+    for (const [id, timer] of timers) { h.timers.delete(id); timer.fn(); }
+    h.flush();
+  }
+  const words = () => [...h.target.querySelectorAll('[data-preview-word]')];
+  const glowing = (selector: string) => [...h.target.querySelectorAll(selector)].map(el => el.textContent);
+  const projection = { dictationId: 'intent', ordinal: 2, eligible: true, text: 'open git hub now', changedWords: [], canCorrect: true };
+  const settled: EchoRuntimeEvent = { type: 'partial_transcript_changed', projection: { ...projection, phase: 'completed', text: '' } };
+  const done: EchoRuntimeEvent = {
+    type: 'transcript_completed', dictationId: 'intent', transcript: { text: 'open GitHub now' } as never,
+    corrections: { baseOrdinal: 2, tailStart: 0, edits: [{ start: 5, end: 11, fromStart: 5, fromEnd: 12 }] }
+  };
+  try {
+    await h.state('recording');
+    await h.send({ type: 'partial_transcript_changed', projection: { ...projection, phase: 'active' } });
+    fire(232);
+    const clip = h.target.querySelector('[data-preview-clip]')!;
+    Object.defineProperties(clip, { clientHeight: { value: 36 }, clientWidth: { value: 296 } });
+    for (const node of words()) Object.defineProperty(node, 'offsetHeight', { value: 18 });
+    h.frame(500);
+    const first = words()[0], last = words()[3];
+    const before = placements.length;
+    await h.state('stopping');
+    expect(h.target.querySelector('[data-preview-caret]')).toBeNull();
+    await h.state('transcribing');
+    if (order === 'projection') await h.send(settled);
+    await h.send(done);
+    if (order === 'delivery') await h.send(settled);
+    await h.state('inserting');
+    await h.state('done');
+    expect(glowing('.preview-outgoing')).toEqual(['git', 'hub']);
+    h.frame(599);
+    expect(glowing('.preview-outgoing')).toEqual(['git', 'hub']);
+    h.frame(600);
+    fire(100);
+    for (const node of words()) if (!Object.hasOwn(node, 'offsetHeight')) Object.defineProperty(node, 'offsetHeight', { value: 18 });
+    for (const resize of resizes) resize();
+    h.frame(600);
+    expect(glowing('.preview-replaced')).toEqual(['GitHub']);
+    expect(words()[0]).toBe(first);
+    expect(words()[2]).toBe(last);
+    await h.send(done);
+    h.frame(919);
+    expect(h.target.querySelector('.preview-pill.fading')).toBeNull();
+    h.frame(920);
+    fire(320);
+    expect(h.target.querySelector('.preview-pill.fading')).not.toBeNull();
+    expect(glowing('.preview-replaced')).toEqual([]);
+    expect(placements).toHaveLength(before);
+    h.frame(1120);
+    fire(200);
+    expect(words()).toHaveLength(0);
+    expect(h.target.querySelector('main')?.getAttribute('data-morph-phase')).toBe('returning');
+    await h.send(done);
+    expect(words()).toHaveLength(0);
+    expect(h.target.querySelectorAll('h1')).toHaveLength(1);
+  } finally { proto.getBoundingClientRect = original; await h.cleanup(); }
+});

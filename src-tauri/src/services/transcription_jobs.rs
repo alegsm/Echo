@@ -208,11 +208,18 @@ impl TranscriptionJobs {
         job: &ActiveJob,
         record: &mut crate::storage::TranscriptRecord,
         edit: Option<super::polish::Edit>,
+        choices: super::dictation::corrections::Choices,
         has_speech: bool,
         write: impl FnOnce(
             crate::storage::TranscriptRecord,
         ) -> crate::storage::StorageResult<crate::storage::HistoryMutation>,
-    ) -> Result<crate::storage::StorageResult<crate::storage::HistoryMutation>, SttJobError> {
+    ) -> Result<
+        (
+            crate::storage::StorageResult<crate::storage::HistoryMutation>,
+            Option<super::dictation::corrections::Corrections>,
+        ),
+        SttJobError,
+    > {
         let mut registry = self.lock()?;
         let key = JobKey::from_request(&job.request);
         let entry = registry
@@ -225,9 +232,12 @@ impl TranscriptionJobs {
             registry.add_tombstone(key);
             return Err(job_canceled());
         }
-        if let Some(text) = edit.and_then(super::polish::Edit::into_live_text) {
+        let corrections = if let Some(text) = edit.and_then(super::polish::Edit::into_live_text) {
             record.text = text;
-        }
+            choices.polished
+        } else {
+            choices.original
+        };
         // Storage has already been acquired. The write is now committed to
         // run, but cancellation during I/O can still prevent delivery.
         drop(registry);
@@ -247,7 +257,7 @@ impl TranscriptionJobs {
                 .deliveries
                 .authorize(job, &record.id, &record.text, revision);
         }
-        Ok(result)
+        Ok((result, corrections))
     }
 
     #[cfg(test)]

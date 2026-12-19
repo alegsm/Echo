@@ -1,7 +1,7 @@
 import { defaultSettings } from '#lib/core/settings.ts';
 import type { DictationActions, EchoErrorCode, EchoRuntimeEvent, EchoSnapshot } from '#lib/core/types.ts';
 import { emptyShell, reduceShell } from './overlay-shell-phase';
-import { emptyPreview, PREVIEW_FADE_MS, reduceOverlayPreview } from './overlay-preview';
+import { emptyPreview, nextPreviewDeadline, reduceOverlayPreview } from './overlay-preview';
 
 const COPY_NOTICE_MS = 2_000;
 const COPY_NOTICE_TEXT = 'Copied latest message';
@@ -39,6 +39,7 @@ export function initialOverlayState() {
 export type OverlayState = ReturnType<typeof initialOverlayState>;
 type OverlayEffects = {
   reducedMotion: boolean | (() => boolean);
+  previewSuppressed?: () => boolean;
   refreshPreviewWindow: () => void;
   clearTerminalStateTimer: () => void;
   showTerminalStateTemporarily: () => void;
@@ -91,7 +92,8 @@ export function overlayAtRest(state: OverlayState): boolean {
 export function createOverlayController(state: OverlayState, effects: OverlayEffects) {
   const reducedMotion = () => typeof effects.reducedMotion === 'function' ? effects.reducedMotion() : effects.reducedMotion;
   let disposed = false;
-  let finishPreviewFade: (() => void) | undefined;
+  const visible = effects.previewSuppressed ? new Set<string>() : undefined;
+  let timerGeneration = 0;
   let noticeTimer: ReturnType<typeof setTimeout> | undefined;
   let notice: { kind: 'gap' | 'retrying'; ordinal?: number } | undefined;
   function showNotice(kind: 'gap' | 'retrying', ordinal: number | undefined) {
@@ -131,7 +133,39 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
     state.copyStatus = null;
     effects.refreshPreviewWindow();
   }
-  let previewFadeTimer: ReturnType<typeof setTimeout> | undefined;
+  let previewTimer: ReturnType<typeof setTimeout> | undefined;
+  function suppressed() {
+    return reducedMotion() || effects.previewSuppressed?.() || Boolean(state.copyNotice ||
+      state.transcriptionNotice || overlayPresentation(state).recoveryNotice);
+  }
+
+  function updatePreview(event: Parameters<typeof reduceOverlayPreview>[1]) {
+    if (disposed) return;
+    const now = performance.now();
+    const prior = state.preview;
+    let next = reduceOverlayPreview(prior, event, now, visible);
+    if (suppressed()) {
+      visible?.clear();
+      next = reduceOverlayPreview(next, { type: 'preview_suppressed' }, now);
+    }
+    if (next === prior) return;
+    if (next.dictationId !== prior.dictationId || next.phase === 'hidden') visible?.clear();
+    state.preview = next;
+    const generation = ++timerGeneration;
+    clearTimeout(previewTimer);
+    const deadline = nextPreviewDeadline(next);
+    if (Number.isFinite(deadline)) {
+      const wake = () => {
+        if (disposed || generation !== timerGeneration) return;
+        const remaining = deadline - performance.now();
+        if (remaining > 0) previewTimer = setTimeout(wake, Math.ceil(remaining));
+        else updatePreview({ type: 'preview_tick' });
+      };
+      previewTimer = setTimeout(wake, Math.ceil(Math.max(0, deadline - now)));
+    }
+    if (prior.phase !== next.phase || prior.text !== next.text) effects.refreshPreviewWindow();
+  }
+
   function handleRuntimeEvent(event: EchoRuntimeEvent) {
     if (disposed) return;
     const before = overlayPresentation(state);
@@ -188,30 +222,11 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
       }
       state.recordingProgress = null;
       state.warningAnnouncement = '';
-      // The cancelled tap's idle may arrive after the copy notice; the pill stays until the notice ends.
-      if (!state.copyNotice && !before.recoveryNotice) state.shell = reduceShell(state.shell, { type: 'released', reducedMotion: reducedMotion() });
-    }
-    const nextPreview = reduceOverlayPreview(state.preview, event);
-    if (nextPreview !== state.preview) {
-      state.preview = nextPreview;
-      clearTimeout(previewFadeTimer);
-      finishPreviewFade = undefined;
-      if (nextPreview.phase === 'fading' && nextPreview.dictationId) {
-        const dictationId = nextPreview.dictationId;
-        const generation = nextPreview.generation;
-        const finishFade = () => {
-          if (disposed || state.preview.dictationId !== dictationId || state.preview.generation !== generation) return;
-          state.preview = reduceOverlayPreview(state.preview, { type: 'fade_finished', dictationId, generation });
-          finishPreviewFade = undefined;
-          previewFadeTimer = undefined;
-          effects.refreshPreviewWindow();
-        };
-        finishPreviewFade = finishFade;
-        if (reducedMotion()) finishFade();
-        else previewFadeTimer = setTimeout(finishFade, PREVIEW_FADE_MS);
+      if (state.preview.phase === 'hidden' && !state.copyNotice && !before.recoveryNotice && !state.transcriptionNotice) {
+        state.shell = reduceShell(state.shell, { type: 'released', reducedMotion: reducedMotion() });
       }
-      effects.refreshPreviewWindow();
     }
+    updatePreview(event);
     if (event.type === 'state_changed') {
       state.snapshot = event.snapshot;
       if (isRuntimeBusyState(event.snapshot.state)) {
@@ -253,14 +268,19 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
   return {
     handleRuntimeEvent,
     hideCopyNotice,
+    previewMeasured(ids: string[]) {
+      if (disposed || !visible) return;
+      visible.clear();
+      for (const id of ids) visible.add(id);
+      updatePreview({ type: 'preview_measured' });
+    },
     motionChanged() {
-      if (disposed || !reducedMotion()) return;
-      clearTimeout(previewFadeTimer);
-      finishPreviewFade?.();
+      if (!disposed && suppressed()) updatePreview({ type: 'preview_suppressed' });
     },
     dispose() {
-      disposed = true; finishPreviewFade = undefined;
-      clearTimeout(previewFadeTimer); clearTimeout(noticeTimer); clearTimeout(copyNoticeTimer);
+      disposed = true;
+      visible?.clear();
+      clearTimeout(previewTimer); clearTimeout(noticeTimer); clearTimeout(copyNoticeTimer);
     }
   };
 }

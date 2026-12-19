@@ -33,6 +33,8 @@ pub struct TranscribeArtifactRequest {
 pub struct TranscribeArtifactResult {
     pub(super) job_sequence: u64,
     pub(super) transcript: TranscriptRecord,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) corrections: Option<crate::services::dictation::corrections::Corrections>,
     pub(super) snapshot: DesktopStateEnvelope,
     pub(super) delivery: DeliveryPlan,
     pub(super) persistence: PersistenceStatus,

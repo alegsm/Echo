@@ -114,7 +114,10 @@ class DesktopRuntime implements EchoRuntime {
         'history_write_failed',
         'Transcript completed, but history could not be saved.'
       ),
-      onTranscript: (transcript, dictationId) => this.emit({ type: 'transcript_completed', transcript, dictationId }),
+      onTranscript: (transcript, dictationId, corrections) => this.emit({
+        type: 'transcript_completed', transcript, dictationId,
+        ...(options.hotkeyOwner && corrections ? { corrections } : {})
+      }),
       state: this.state,
       transcription
     });

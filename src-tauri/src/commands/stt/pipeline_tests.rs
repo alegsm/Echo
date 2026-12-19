@@ -282,6 +282,7 @@ fn partial_completion_keeps_provider_error_and_reports_capture_cleanup_warning()
         &job,
         &artifact().metadata,
         DictationCompletion {
+            corrections: Default::default(),
             edit: None,
             gap_ranges: Vec::new(),
             provider: TranscriptionResult {

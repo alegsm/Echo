@@ -30,6 +30,7 @@ use tokio::{sync::watch, time::Instant};
 
 use policy::Input;
 use policy::Language;
+pub(crate) const MAX_BYTES: usize = policy::MAX_BYTES;
 #[cfg(test)]
 use selection::experiment::{Access, Selection};
 use selection::Route;
@@ -184,6 +185,9 @@ impl std::fmt::Debug for Edit {
 }
 
 impl Edit {
+    pub(crate) fn text(&self) -> &str {
+        &self.text
+    }
     pub(crate) fn into_live_text(self) -> Option<String> {
         (!self.ready.cancel.cancelled()).then_some(self.text)
     }

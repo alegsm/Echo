@@ -515,3 +515,86 @@ fn polish_runs_once_after_final_writes_and_cancel_drops_the_request() {
         }
     })
 }
+
+#[test]
+fn final_offsets_follow_the_committed_text_even_after_a_release_tail_or_revocation() {
+    use crate::services::{dictation::replacements::Matcher, polish::Ready};
+    use serde_json::json;
+    tauri::async_runtime::block_on(async {
+        for mode in ["accepted", "revoked", "refused"] {
+            let jobs = TranscriptionJobs::default();
+            let published = Arc::new(Mutex::new(Vec::new()));
+            let provider = Arc::new(FakeProvider {
+                wav_ordinals: true,
+                delay_ms: Some(1),
+                outcomes: vec![
+                    (0, Ok("we visit git".into())),
+                    (1, Ok("hub every week".into())),
+                ],
+                ..Default::default()
+            });
+            let run = dictation_with_publisher(&jobs, provider, published.clone());
+            run.bind_replacements(Arc::new(Matcher::compile([
+                ("git hub", "GitHub"),
+                ("visit", "visit"),
+            ])));
+            let calls = Arc::new(AtomicUsize::new(0));
+            let count = calls.clone();
+            let ready = Ready::new(move |_| {
+                count.fetch_add(1, Ordering::SeqCst);
+                let text = if mode == "refused" {
+                    "We delete GitHub every week."
+                } else {
+                    "We visit GitHub every week."
+                };
+                Box::pin(async move {
+                    Ok(json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":json!({"dictation":text}).to_string()}}]}).to_string().into_bytes())
+                })
+            });
+            assert!(run.polish.set(ready.clone()).is_ok());
+            let bundle = release_audio(60000, 2);
+            let mut first = bundle.clone();
+            first.is_complete = false;
+            first.segments = bundle.segments[..1].to_vec().into();
+            run.submit(&first).unwrap();
+            wait_until(|| published.lock().unwrap().len() == 1).await;
+            let (job, result) = run.release(&bundle).await.unwrap();
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert_eq!(result.edit.is_some(), mode != "refused");
+            let mut row = crate::storage::test_support::transcript("id", "2026-01-01T00:00:00Z");
+            row.text = result.provider.transcript;
+            if mode == "revoked" {
+                ready.revoke();
+            }
+            let mut stored = None;
+            let (_, offsets) = jobs
+                .commit_transcript(
+                    &job,
+                    &mut row,
+                    result.edit,
+                    result.corrections,
+                    true,
+                    |record| {
+                        stored = Some(serde_json::to_value(record).unwrap());
+                        Err(crate::storage::StorageError::Database)
+                    },
+                )
+                .unwrap();
+            let record = stored.unwrap();
+            assert!(record.get("corrections").is_none());
+            assert_eq!(record["text"], row.text);
+            let replacement = json!({"start":9,"end":15,"fromStart":9,"fromEnd":12});
+            let edits = if mode == "accepted" {
+                assert_eq!(row.text, "We visit GitHub every week.");
+                json!([{"start":0,"end":2,"fromStart":0,"fromEnd":2},replacement,{"start":22,"end":27}])
+            } else {
+                assert_eq!(row.text, "we visit GitHub every week");
+                json!([replacement])
+            };
+            assert_eq!(
+                serde_json::to_value(offsets).unwrap(),
+                json!({"baseOrdinal":0,"tailStart":0,"edits":edits})
+            );
+        }
+    })
+}

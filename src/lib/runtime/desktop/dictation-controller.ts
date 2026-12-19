@@ -1,4 +1,4 @@
-import type { DictationActions, EchoSnapshot } from '#lib/core/types.ts';
+import type { DictationActions, EchoSnapshot, PreviewCorrections } from '#lib/core/types.ts';
 import type { TranscriptRecord } from '#lib/core/transcript.ts';
 import type { createCaptureIntentController } from '#lib/runtime/desktop/capture-intent-controller.ts';
 import type { HotkeyClock } from './hotkey-controller';
@@ -18,7 +18,7 @@ type DictationControllerOptions = {
   onActions?(actions: DictationActions): void;
   onSettled?(intentId: string, phase: 'completed' | 'cleared'): void;
   onPersistenceError(): void;
-  onTranscript(transcript: TranscriptRecord, dictationId: string): void;
+  onTranscript(transcript: TranscriptRecord, dictationId: string, corrections?: PreviewCorrections): void;
   state: ReturnType<typeof createNativeRuntimeState>;
   transcription: NativeTranscriptionClient;
 };
@@ -213,7 +213,7 @@ class DictationController {
       if (!live()) return this.options.state.getSnapshot();
       this.options.onSettled?.(proof.intentId, 'completed');
       this.options.state.apply(completed.snapshot);
-      this.options.onTranscript(completed.transcript, proof.intentId);
+      this.options.onTranscript(completed.transcript, proof.intentId, completed.corrections);
       if (!completed.persistence.saved && ordinal === this.latest) this.options.onPersistenceError();
       const deliveryResult = await deliveryOutcome;
       if (!deliveryResult.ok) throw deliveryResult.error;

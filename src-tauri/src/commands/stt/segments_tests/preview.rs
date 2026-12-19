@@ -484,7 +484,8 @@ fn replacements_use_raw_seams_and_independent_final_selection() {
                 serde_json::to_value(&events[1]).unwrap(),
                 serde_json::json!({
                     "sessionId":"session", "jobSequence":1,
-                    "dictationId":"intent", "ordinal":1, "text":"🎧 Echo studio", "changedWords":[{"start":3,"end":7}]
+                    "dictationId":"intent", "ordinal":1, "text":"🎧 Echo studio", "changedWords":[{"start":3,"end":7}], "canCorrect":true,
+                    "corrections":{"baseOrdinal":0,"tailStart":0,"edits":[{"start":3,"end":7,"fromStart":3,"fromEnd":8}]}
                 })
             );
             assert_eq!(
