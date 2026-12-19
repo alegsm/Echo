@@ -122,6 +122,11 @@ async function mount(initial = snapshot(1, 'missing'), transcriptionSource: 'hos
       switch (command) {
         case 'plugin:window|is_maximized': return false;
         case 'get_desktop_runtime_snapshot': return { sequence: 1, snapshot: desktop };
+        case 'get_polish_status': return {
+          sequence: 0, generation: '00000000-0000-4000-8000-000000000000', operationId: null,
+          state: 'unavailable', selected: false, installed: false, progress: null, modelBytes: 529289408,
+          runtimeBytes: 35006808, importLocation: null, errorCode: 'unsupported_platform'
+        };
         case 'get_local_engine_status': return engineRead ?? { sequence: 1, state: 'stopped', modelId: null, idleGeneration: null, footprintBytes: null };
         case 'stop_local_engine':
           stops.push(args);

@@ -1,24 +1,48 @@
 import { expect, test } from 'bun:test';
 import type { HTMLButtonElement, HTMLInputElement } from 'happy-dom';
 import { defaultSettings, type EchoSettings } from '../src/lib/core/settings';
+import type { PolishEnvelope } from '../src/lib/runtime/desktop/polish-client';
 import type { PolishTestCapabilities } from '../src/lib/ui/dashboard/panels/polish-controller';
 import { clientHarness } from './helpers/mount-svelte';
 
 const groq = 'groq-whisper-turbo';
+const event = 'echo-polish-status';
+const read = 'get_polish_status';
+const importLocation = '~/Library/Application Support/app.echostt.desktop/polish/import';
+function status(sequence: number, state: PolishEnvelope['state'], extra: Partial<PolishEnvelope> = {}): PolishEnvelope {
+  return {
+    sequence, generation: `00000000-0000-4000-8000-${String(sequence).padStart(12, '0')}`,
+    operationId: null, state, selected: state === 'active', installed: ['installed', 'starting', 'active', 'stopping', 'removing'].includes(state),
+    progress: null, modelBytes: 529289408, runtimeBytes: 35006808, importLocation, errorCode: null, ...extra
+  };
+}
+const unsupported = status(0, 'unavailable', { importLocation: null, errorCode: 'unsupported_platform' });
+type Native = {
+  tab?: 'history' | 'settings';
+  listen?: () => Promise<void>;
+  reply?: (command: string) => Promise<PolishEnvelope>;
+};
 function doubles(): Required<PolishTestCapabilities> {
   return {
     onivo: {
-      engineAvailable: true, async install(report) { report(100); }, async verify() { return true; },
-      async use() { return 'resident'; }, async stop() {}, async remove() {}
+      listen: async () => () => {},
+      read: async () => status(0, 'missing'),
+      setup: async () => status(1, 'setting_up', { progress: 57, operationId: 'setup' }),
+      cancel: async () => status(2, 'missing'),
+      use: async () => status(7, 'active'),
+      stop: async () => status(8, 'installed', { selected: true }),
+      off: async () => status(9, 'installed'),
+      remove: async () => status(10, 'missing')
     },
     qwen: { async check() { return true; }, async use() {} }
   };
 }
 
-async function mount(polishTestCapabilities?: PolishTestCapabilities, initial: Partial<EchoSettings> = {}) {
+async function mount(polishTestCapabilities?: PolishTestCapabilities, initial: Partial<EchoSettings> = {}, native: Native = {}) {
   const h = await clientHarness(new URL('../src/lib/ui/dashboard/DashboardApp.svelte', import.meta.url));
   const callbacks = new Map<number, (value: unknown) => void>();
   const listeners = new Map<string, number>();
+  const calls: [string, unknown][] = [];
   const commands: string[] = [];
   let sequence = 1, revision = 1, callbackId = 0;
   let settings: EchoSettings = { ...defaultSettings, language: 'es', providerKeySaved: { [groq]: true }, ...initial };
@@ -33,10 +57,18 @@ async function mount(polishTestCapabilities?: PolishTestCapabilities, initial: P
       unregisterCallback(id: number) { callbacks.delete(id); },
       async invoke(command: string, args: { event: string; handler: number }) {
         if (command.startsWith('plugin:event|')) {
+          if (args.event === event) {
+            calls.push([command, event]);
+            if (command.endsWith('|listen')) await native.listen?.();
+          }
           if (command.endsWith('|listen')) listeners.set(args.event, args.handler);
           return args.handler;
         }
         commands.push(command);
+        if (/polish|onivo/.test(command)) {
+          calls.push([command, args]);
+          return native.reply ? native.reply(command) : unsupported;
+        }
         switch (command) {
           case 'plugin:window|is_maximized': return false;
           case 'get_desktop_runtime_snapshot': return { sequence, snapshot };
@@ -69,16 +101,21 @@ async function mount(polishTestCapabilities?: PolishTestCapabilities, initial: P
     node.click();
     await settle();
   }
-  h.mount({ initialState: { tab: 'settings' }, polishTestCapabilities });
+  h.mount({ initialState: { tab: native.tab ?? 'settings' }, polishTestCapabilities });
   await settle();
   return {
-    h, commands, settle, click, button, action,
+    h, commands, calls, settle, click, button, action,
+    emitStatus: (value: PolishEnvelope) => emit(event, value),
+    async publish(value: PolishEnvelope) { emit(event, value); await settle(); },
     open: () => click('#settings-polish'),
     inspect: (id: string) => click('#polish-' + id),
     press: (text: string) => click('!' + text),
     detail: () => h.target.querySelector('#polish-details')!.textContent,
     active: () => h.target.querySelector('button:has(.active-label)')?.id,
     focus: () => h.window.document.activeElement,
+    expectStatusFocus() {
+      expect(h.window.document.activeElement?.matches('#polish-details [role=status]')).toBeTrue();
+    },
     state(state: string) { emit('echo-desktop-state', { sequence: ++sequence, snapshot: { ...snapshot, state } }); },
     credentials(next?: typeof presence) { presence = next; emit('echo-credentials-updated', {}); },
     async commit(patch: Partial<EchoSettings>) {
@@ -110,7 +147,7 @@ test('Polish opens within Settings, inspects every candidate without native work
       if (index === 1 || index === 3) expect(m.detail()).toContain('unavailable');
       if (index < 3) expect(m.detail()).toContain('$0');
       if (row.textContent.includes('Later')) expect(m.detail()).toContain('planned');
-      expect(m.detail()).not.toMatch(/Use ONIVO|Install 529 MB|Allow Groq|Use Qwen|Revoke consent/);
+      expect(m.detail()).not.toMatch(/Use ONIVO|Set up ONIVO|Allow Groq|Use Qwen|Revoke consent/);
     }
     await m.click('#polish-ministral + button');
     expect(m.focus()?.id).toBe('polish-title');
@@ -196,23 +233,27 @@ test('sample estimates share edits, preserve fractional cents and reject unsafe 
 
 test('installation, verification, selection, Stop and confirmed removal are independent', async () => {
   const caps = doubles();
-  const late = Promise.withResolvers<void>();
-  let progress!: (value: number) => void;
-  caps.onivo.install = report => { progress = report; return late.promise; };
+  let publish!: (value: PolishEnvelope) => void;
+  caps.onivo.listen = async receive => { publish = receive; return () => {}; };
+  caps.onivo.setup = async () => {
+    const started = status(1, 'setting_up', { progress: 57, operationId: 'setup' });
+    publish(started);
+    return started;
+  };
   const m = await mount(caps);
   try {
     await m.open();
     const before = [...m.commands];
     await m.inspect('onivo');
     expect(m.h.target.textContent).toContain('Simulation');
-    await m.press('Install');
-    progress(57);
-    await m.settle();
+    await m.press('Set up');
     expect(m.detail()).toContain('57%');
+    m.expectStatusFocus();
     await m.press('Cancel');
-    caps.onivo.install = async () => { throw new Error('private'); };
-    await m.press('Install');
-    expect(m.detail()).toContain('Installation failed');
+    m.expectStatusFocus();
+    caps.onivo.setup = async () => { throw new Error('private'); };
+    await m.press('Set up');
+    expect(m.detail()).toContain('unavailable');
     expect(m.detail()).not.toContain('private');
     await m.inspect('qwen');
     await m.press('Check');
@@ -220,22 +261,27 @@ test('installation, verification, selection, Stop and confirmed removal are inde
     await m.press('Use');
     expect(m.active()).toBe('polish-qwen');
     await m.inspect('onivo');
-    const installing = Promise.withResolvers<void>();
-    caps.onivo.install = () => installing.promise;
-    await m.press('Install');
+    caps.onivo.read = async () => status(2, 'missing');
+    await m.press('Retry');
+    caps.onivo.setup = async () => status(3, 'setting_up', { progress: 100, operationId: 'setup2' });
+    await m.press('Set up');
+    expect(m.detail()).toContain('Verifying');
+    const summary = m.h.target.querySelector('#polish-details [role=status]')!.textContent;
+    expect(summary).toContain('Qwen 3.8 27B');
+    expect(summary).toContain('100%');
     await m.inspect('qwen');
     await m.press('Turn off');
     expect(m.active()).toBe('polish-off');
-    installing.resolve();
-    await m.settle();
     await m.inspect('onivo');
-    expect(m.action('Verify')).toBeTruthy();
-    caps.onivo.verify = async () => false;
-    await m.press('Verify');
+    expect(m.action('Cancel')).toBeTruthy();
+    publish(status(4, 'failed', { errorCode: 'invalid_files' }));
+    await m.settle();
     expect(m.detail()).toContain('Verification failed');
     expect(m.action('Use')).toBeUndefined();
-    caps.onivo.verify = async () => true;
-    await m.press('Verify');
+    caps.onivo.read = async () => status(5, 'missing');
+    await m.press('Recheck');
+    caps.onivo.setup = async () => status(6, 'installed');
+    await m.press('Set up');
     expect(m.active()).toBe('polish-off');
     await m.press('Use');
     expect(m.active()).toBe('polish-onivo');
@@ -264,10 +310,10 @@ test('installation, verification, selection, Stop and confirmed removal are inde
     expect(m.action('Confirm removal')).toBeUndefined();
     await m.press('Remove');
     await m.press('Confirm removal');
-    progress(92);
-    late.resolve();
+    publish(status(3, 'setting_up', { progress: 92 }));
     await m.settle();
-    expect(m.action('Install')).toBeTruthy();
+    expect(m.action('Set up')).toBeTruthy();
+    expect(m.calls).toEqual([]);
     expect(m.detail()).not.toMatch(/92%|Verified/);
     expect(m.commands).toEqual(afterBack);
   } finally { await m.h.cleanup(); }
@@ -275,12 +321,12 @@ test('installation, verification, selection, Stop and confirmed removal are inde
 
 test('an unavailable local engine and a missing Groq marker block setup even in simulation', async () => {
   const caps = doubles();
-  caps.onivo.engineAvailable = false;
+  caps.onivo.read = async () => unsupported;
   const m = await mount(caps, { transcriptionSource: 'local', providerKeySaved: {} });
   try {
     await m.open();
     await m.inspect('onivo');
-    expect(m.action('Install')).toBeUndefined();
+    expect(m.action('Set up')).toBeUndefined();
     expect(m.detail()).toContain('engine is unavailable');
     await m.inspect('qwen');
     expect(m.detail()).toContain('No Groq key');
@@ -379,24 +425,28 @@ test('saved-to-saved rotation, revocation and navigation discard pending Qwen ac
 
 test('dictation locks every phase and stale results stay discarded across idle and remount', async () => {
   const caps = doubles();
-  const late = Promise.withResolvers<void>();
-  caps.onivo.install = () => late.promise;
+  const late = Promise.withResolvers<PolishEnvelope>();
+  let publish!: (value: PolishEnvelope) => void;
+  caps.onivo.listen = async receive => { publish = receive; return () => {}; };
+  caps.onivo.setup = () => late.promise;
   const m = await mount(caps);
   try {
     await m.open();
     await m.inspect('onivo');
-    await m.press('Install');
+    await m.press('Set up');
+    publish(status(1, 'setting_up', { operationId: 'setup' }));
     for (const phase of ['requesting_microphone', 'recording', 'stopping', 'transcribing', 'inserting']) {
       m.state(phase);
       await m.settle();
-      expect(m.action('Install')?.disabled).toBe(true);
+      expect(m.action('Cancel')?.disabled).toBe(true);
       await m.inspect('qwen');
       expect(m.action('Check')?.disabled).toBe(true);
       await m.inspect('onivo');
     }
     m.state('idle');
+    publish(status(2, 'missing'));
     await m.settle();
-    expect(m.action('Install')?.disabled).toBe(false);
+    expect(m.action('Set up')?.disabled).toBe(false);
     await m.click('.page-header button');
     await m.open();
     late.reject(new Error('stale failure'));
@@ -423,5 +473,376 @@ test('dictation locks every phase and stale results stay discarded across idle a
     activation.resolve();
     await m.settle();
     expect(m.active()).toBe('polish-off');
+  } finally { await m.h.cleanup(); }
+});
+
+test('only Settings subscribes to native Polish before reading, and browsing never mutates it', async () => {
+  const m = await mount(undefined, {}, { tab: 'history', reply: async () => status(0, 'missing') });
+  try {
+    expect(m.calls).toEqual([]);
+    await m.click('nav [aria-label="Settings"]');
+    expect(m.calls).toEqual([['plugin:event|listen', event], [read, {}]]);
+    const before = [...m.commands];
+    await m.open();
+    await m.inspect('onivo');
+    for (const text of [importLocation + '/', 'ONIVO-Qwen3.5-0.8B-LoRA-Q4_K_M.gguf', 'b13171/', '36 entries',
+      'relative aliases', '529 MB', '35 MB', '564 MB']) expect(m.detail()).toContain(text);
+    expect(m.action('Set up')).toBeTruthy();
+    expect(m.action('Use')).toBeUndefined();
+    expect(m.commands).toEqual(before);
+    await m.h.unmount();
+    expect(m.calls.at(-1)).toEqual(['plugin:event|unlisten', event]);
+  } finally { await m.h.cleanup(); }
+});
+
+const operationId = '00000000-0000-4000-8000-100000000001';
+function proof(sequence: number) {
+  return { generation: status(sequence, 'installed').generation };
+}
+
+test('buttons cannot target a new generation before the dashboard repaints', async () => {
+  const m = await mount(undefined, {}, { reply: async () => status(0, 'installed') });
+  try {
+    await m.open();
+    await m.inspect('onivo');
+    const before = [...m.calls];
+    for (const [label, next] of [
+      ['Use', status(1, 'installed')],
+      ['Remove', status(2, 'installed')]
+    ] as const) {
+      const button = m.action(label)!;
+      m.emitStatus(next);
+      button.click();
+      await m.settle();
+      expect(m.calls).toEqual(before);
+      expect(m.action('Confirm removal')).toBeUndefined();
+    }
+    await m.publish(status(3, 'active'));
+    await m.inspect('off');
+    const off = m.action('Turn off')!;
+    m.emitStatus(status(4, 'active'));
+    off.click();
+    await m.settle();
+    expect(m.calls).toEqual(before);
+  } finally { await m.h.cleanup(); }
+});
+
+test('Cancel follows progress but cannot target a replacement operation before repaint', async () => {
+  const m = await mount(undefined, {}, { reply: async () => status(0, 'starting', { operationId }) });
+  try {
+    await m.open();
+    await m.inspect('onivo');
+    const before = [...m.calls];
+    const stale = m.action('Cancel')!;
+    const next = status(1, 'setting_up', { operationId: proof(1).generation, progress: 10 });
+    m.emitStatus(next);
+    stale.click();
+    await m.settle();
+    expect(m.calls).toEqual(before);
+    const current = m.action('Cancel')!;
+    m.emitStatus({ ...next, sequence: 2, progress: 20 });
+    current.click();
+    await m.settle();
+    expect(m.calls).toEqual([...before, ['cancel_polish', { operationId: next.operationId }]]);
+  } finally { await m.h.cleanup(); }
+});
+
+test('progress survives navigation and Cancel targets the current operation before setup or startup replies', async () => {
+  const setup = Promise.withResolvers<PolishEnvelope>();
+  const start = Promise.withResolvers<PolishEnvelope>();
+  const cancel = Promise.withResolvers<PolishEnvelope>();
+  let cancellingSetup = true;
+  const m = await mount(undefined, {}, { reply: async command => {
+    if (command === 'setup_onivo') return setup.promise;
+    if (command === 'use_onivo') return start.promise;
+    if (command === 'cancel_polish') return cancellingSetup ? cancel.promise : status(12, 'stopping', { operationId: proof(11).generation });
+    return status(0, 'missing');
+  } });
+  try {
+    await m.open();
+    await m.inspect('onivo');
+    await m.press('Set up');
+    expect(m.action('Set up')?.disabled).toBeTrue();
+    m.expectStatusFocus();
+    await m.publish(status(1, 'setting_up', { operationId, progress: 12 }));
+    m.expectStatusFocus();
+    await m.click('.page-header button');
+    expect(m.button('#settings-polish').textContent).toContain('12%');
+    await m.publish(status(2, 'setting_up', { operationId, progress: 60, ...proof(1) }));
+    expect(m.focus()?.id).toBe('settings-polish');
+    await m.click('nav [aria-label="History"]');
+    await m.click('nav [aria-label="Settings"]');
+    await m.open();
+    expect(m.detail()).toContain('60%');
+    await m.publish(status(2, 'installed'));
+    await m.publish(status(1, 'missing'));
+    expect(m.detail()).toContain('60%');
+    m.action('Cancel')!.focus();
+    await m.publish(status(3, 'setting_up', { operationId, progress: 100, ...proof(1) }));
+    expect(m.focus() === m.action('Cancel')).toBeTrue();
+    expect(m.detail()).toContain('Verifying');
+    expect(m.action('Use')).toBeUndefined();
+    await m.press('Cancel');
+    m.expectStatusFocus();
+    setup.reject(new Error('stale error'));
+    await m.settle();
+    expect(m.action('Cancel')?.disabled).toBeTrue();
+    m.button('#polish-onivo').focus();
+    cancel.resolve(status(8, 'stopping', { operationId, installed: false }));
+    cancellingSetup = false;
+    await m.settle();
+    expect(m.action('Cancel')).toBeUndefined();
+    expect(m.detail()).toContain('Stopping');
+    await m.publish(status(9, 'missing'));
+    expect(m.focus()?.id).toBe('polish-onivo');
+    expect(m.action('Set up')?.disabled).toBeFalse();
+    await m.publish(status(10, 'installed'));
+    expect(m.active()).toBe('polish-off');
+    m.state('recording');
+    m.action('Use')!.click();
+    await m.settle();
+    expect(m.action('Use')?.disabled).toBeTrue();
+    expect(m.action('Remove')?.disabled).toBeTrue();
+    m.state('idle');
+    await m.settle();
+    await m.press('Use');
+    const startup = status(11, 'starting', { operationId: proof(11).generation });
+    await m.publish(startup);
+    m.expectStatusFocus();
+    await m.click('.page-header button');
+    expect(m.button('#settings-polish').textContent).toContain('Starting');
+    await m.click('nav [aria-label="History"]');
+    await m.click('nav [aria-label="Settings"]');
+    await m.open();
+    expect(m.active()).toBe('polish-off');
+    await m.press('Cancel');
+    expect(m.detail()).toContain('Stopping');
+    await m.publish(status(13, 'installed'));
+    start.resolve(startup);
+    await m.settle();
+    expect(m.action('Use')?.disabled).toBeFalse();
+    expect(m.calls).toEqual([
+      ['plugin:event|listen', event], [read, {}], ['setup_onivo', proof(0)], [read, {}],
+      ['cancel_polish', { operationId }], ['use_onivo', proof(10)], [read, {}],
+      ['cancel_polish', { operationId: startup.operationId }]
+    ]);
+    expect(m.commands.filter(c => /provider|settings|permission|download|install/.test(c)
+      && !c.startsWith('get_') && c !== 'provider_api_key_presence')).toEqual([]);
+  } finally { await m.h.cleanup(); }
+});
+
+test('finishing setup preserves the keyboard return position while the dashboard is unfocused', async () => {
+  const setup = status(1, 'setting_up', { operationId, progress: 60 });
+  const m = await mount(undefined, {}, { reply: async () => setup });
+  const elements = m.h.window.Element.prototype;
+  const query = elements.querySelector;
+  try {
+    await m.open();
+    await m.inspect('onivo');
+    const cancel = m.action('Cancel')!;
+    cancel.focus();
+    m.h.focus(false);
+    // WebKit drops :focus in a non-key window. Happy DOM still matches the active element.
+    elements.querySelector = new Proxy(query, {
+      apply(target, node, args) {
+        if (!m.h.window.document.hasFocus() && args[0].includes(':focus')) return null;
+        return Reflect.apply(target, node, args);
+      }
+    });
+    await m.publish({ ...setup, sequence: 2, progress: 100 });
+    expect(m.focus() === cancel).toBeTrue();
+    await m.publish(status(3, 'installed'));
+    expect(m.h.window.document.hasFocus()).toBeFalse();
+    m.h.focus(true);
+    m.expectStatusFocus();
+  } finally {
+    elements.querySelector = query;
+    await m.h.cleanup();
+  }
+});
+
+test('native active, Stop, explicit restart, Off and removal follow the current generation', async () => {
+  let current = status(20, 'active');
+  const m = await mount(undefined, {}, { reply: async () => current });
+  try {
+    expect(m.button('#settings-polish').textContent).toContain('ONIVO running');
+    await m.open();
+    await m.inspect('onivo');
+    expect(m.action('Remove')).toBeUndefined();
+    current = status(21, 'stopping', { selected: true, operationId });
+    await m.press('Stop');
+    m.expectStatusFocus();
+    await m.h.unmount();
+    m.h.mount({ initialState: { tab: 'settings' } });
+    await m.settle();
+    expect(m.button('#settings-polish').textContent).toContain('Stopping');
+    await m.open();
+    await m.inspect('onivo');
+    expect(m.action('Cancel') ?? m.action('Use') ?? m.action('Turn off')).toBeUndefined();
+    await m.publish(status(22, 'installed', { selected: true }));
+    expect(m.detail()).toContain('ONIVO stopped');
+    expect(m.active()).toBe('polish-onivo');
+    expect(m.action('Remove')).toBeUndefined();
+    await m.click('.page-header button');
+    expect(m.button('#settings-polish').textContent).toContain('ONIVO stopped');
+    expect(m.h.target.querySelector('select')?.value).toBe('es');
+    await m.open();
+    current = status(23, 'starting', { selected: true, operationId });
+    await m.press('Use');
+    expect(m.detail()).toContain('Starting');
+    m.expectStatusFocus();
+    m.action('Cancel')!.focus();
+    await m.publish(status(24, 'active'));
+    m.expectStatusFocus();
+    expect(m.detail()).toContain('ONIVO running');
+    await m.inspect('off');
+    current = status(25, 'stopping', { operationId });
+    await m.press('Turn off');
+    await m.publish(status(26, 'installed'));
+    m.expectStatusFocus();
+    await m.inspect('onivo');
+    expect(m.active()).toBe('polish-off');
+    await m.press('Remove');
+    expect(m.focus()?.id).toBe('keep-onivo');
+    expect(m.detail()).toContain('imports stay');
+    await m.press('Cancel');
+    expect(m.focus()?.id).toBe('remove-onivo');
+    for (const change of ['record', 'inspect', 'back', 'sequence', 'generation']) {
+      await m.press('Remove');
+      expect(m.action('Confirm removal')).toBeTruthy();
+      if (change === 'record') {
+        m.state('recording');
+        m.state('idle');
+        m.action('Confirm removal')?.click();
+        await m.settle();
+      } else if (change === 'inspect') {
+        await m.inspect('gpt');
+        await m.inspect('onivo');
+      } else if (change === 'back') {
+        await m.click('.page-header button');
+        await m.open();
+      } else if (change === 'sequence') await m.publish(status(27, 'installed', proof(26)));
+      else await m.publish(status(28, 'installed'));
+      expect(m.action('Confirm removal')).toBeUndefined();
+      if (change === 'sequence' || change === 'generation' || change === 'record') m.expectStatusFocus();
+    }
+    await m.press('Remove');
+    current = status(29, 'removing', { operationId });
+    await m.press('Confirm removal');
+    m.expectStatusFocus();
+    expect(m.detail()).toContain('Removing');
+    expect(m.action('Use') ?? m.action('Cancel')).toBeUndefined();
+    await m.publish(status(30, 'missing'));
+    m.expectStatusFocus();
+    expect(m.action('Set up')).toBeTruthy();
+    expect(m.calls).toEqual([
+      ['plugin:event|listen', event], [read, {}], ['stop_onivo', proof(20)], ['plugin:event|unlisten', event],
+      ['plugin:event|listen', event], [read, {}],
+      ['use_onivo', proof(22)], ['turn_off_polish', proof(24)], ['remove_onivo', proof(28)]
+    ]);
+  } finally { await m.h.cleanup(); }
+});
+
+test('native failures give safe recovery, never replay refused commands and never expose raw errors', async () => {
+  const native: Native = { reply: async () => status(0, 'missing') };
+  const m = await mount(undefined, {}, native);
+  try {
+    await m.open();
+    await m.inspect('onivo');
+    native.reply = async () => status(2, 'failed', { errorCode: 'import_missing' });
+    await m.press('Set up');
+    expect(m.detail()).toContain('Import files are missing');
+    native.reply = async () => status(4, 'failed', { errorCode: 'invalid_files' });
+    await m.press('Set up');
+    expect(m.detail()).toContain('Verification failed');
+    expect(m.detail()).toContain('quit Echo');
+    expect(m.detail()).toContain('safekeeping');
+    await m.press('Recheck');
+    expect(m.h.target.querySelector('#polish-details [role=alert]')?.textContent).toContain('Import files and storage');
+    expect(m.action('Use') ?? m.action('Remove')).toBeUndefined();
+    native.reply = async () => status(5, 'installed');
+    await m.press('Recheck');
+    m.expectStatusFocus();
+    expect(m.h.target.querySelector('#polish-details [role=alert]')).toBeNull();
+    native.reply = async () => { throw 'busy'; };
+    await m.press('Use');
+    expect(m.detail()).toContain('busy');
+    native.reply = async () => { throw 'stale_generation'; };
+    await m.press('Use');
+    expect(m.action('Use') ?? m.action('Remove')).toBeUndefined();
+    native.reply = async () => status(6, 'failed', { errorCode: 'installation_changed' });
+    await m.press('Recheck');
+    expect(m.detail()).toContain('installation changed');
+    await m.press('Recheck');
+    expect(m.h.target.querySelector('#polish-details [role=alert]')?.textContent).toContain('Import files and storage');
+    expect(m.action('Use') ?? m.action('Remove')).toBeUndefined();
+    expect(m.calls.filter(([command]) => command === 'use_onivo')).toEqual([
+      ['use_onivo', proof(5)], ['use_onivo', proof(5)]
+    ]);
+    await m.publish(status(7, 'installed'));
+    native.reply = async () => status(8, 'failed', { installed: true, errorCode: 'start_failed' });
+    await m.press('Use');
+    expect(m.detail()).toContain('couldn’t start');
+    expect(m.active()).toBe('polish-off');
+    native.reply = async () => status(9, 'active');
+    await m.press('Use');
+    expect(m.detail()).not.toContain('couldn’t start');
+    await m.publish(status(10, 'failed', { installed: true, selected: true, errorCode: 'engine_lost' }));
+    expect(m.detail()).toContain('stopped unexpectedly');
+    expect(m.action('Remove')).toBeUndefined();
+    native.reply = async () => status(11, 'active');
+    await m.press('Use');
+    native.reply = async () => { throw new Error('private failure'); };
+    await m.press('Stop');
+    expect(m.detail()).not.toContain('private failure');
+    expect(m.action('Stop')).toBeUndefined();
+    native.reply = async () => status(11, 'missing');
+    await m.press('Retry');
+    m.expectStatusFocus();
+    expect(m.detail()).toContain('ONIVO running');
+    expect(m.action('Stop')).toBeTruthy();
+    expect(m.h.target.querySelector('#polish-details [role=alert]')).toBeNull();
+  } finally { await m.h.cleanup(); }
+});
+
+test('subscription retries precede reads, remount coalesces pending reads and newer events win', async () => {
+  const native: Native = {
+    listen: async () => { throw new Error('private'); },
+    reply: async () => { throw new Error('private'); }
+  };
+  const m = await mount(undefined, {}, native);
+  try {
+    expect(m.button('#settings-polish').textContent).toContain('Unavailable');
+    await m.open();
+    await m.inspect('onivo');
+    expect(m.detail()).not.toContain('private');
+    expect(m.calls).toEqual([['plugin:event|listen', event]]);
+    native.listen = async () => {};
+    await m.press('Retry');
+    expect(m.action('Retry')).toBeTruthy();
+    const pending = Promise.withResolvers<PolishEnvelope>();
+    native.reply = () => pending.promise;
+    await m.press('Retry');
+    await m.click('nav [aria-label="History"]');
+    await m.click('nav [aria-label="Settings"]');
+    await m.open();
+    await m.publish(status(3, 'active'));
+    pending.reject(new Error('private'));
+    await m.settle();
+    expect(m.detail()).toContain('ONIVO running');
+    expect(m.action('Retry')).toBeUndefined();
+    expect(m.calls).toEqual([['plugin:event|listen', event], ['plugin:event|listen', event], [read, {}], [read, {}]]);
+  } finally { await m.h.cleanup(); }
+});
+
+test('a registration that resolves after disposal is released without reading', async () => {
+  const registration = Promise.withResolvers<void>();
+  const m = await mount(undefined, {}, { listen: () => registration.promise });
+  try {
+    expect(m.button('#settings-polish').textContent).toContain('Checking');
+    await m.h.unmount();
+    registration.resolve();
+    await m.settle();
+    expect(m.calls).toEqual([['plugin:event|listen', event], ['plugin:event|unlisten', event]]);
   } finally { await m.h.cleanup(); }
 });

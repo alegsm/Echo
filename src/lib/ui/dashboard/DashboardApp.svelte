@@ -13,6 +13,9 @@
 
 <script lang="ts">
   import { onMount, onDestroy, tick, untrack } from 'svelte';
+  import { invoke } from '@tauri-apps/api/core';
+  import { listen } from '@tauri-apps/api/event';
+  import { createPolishClient } from '#lib/runtime/desktop/polish-client.ts';
   import './dashboard-app.css';
   import './dashboard-tokens.css';
   import { observeDashboardMotion } from './dashboard-motion';
@@ -54,7 +57,9 @@
       heading?.scrollIntoView({ block: 'start' });
     }
   });
-  const polish = createPolishController(controller.context, polishState, untrack(() => polishTestCapabilities));
+  const simulation = untrack(() => polishTestCapabilities);
+  const polish = createPolishController(controller.context, polishState,
+    simulation ? simulation.onivo : createPolishClient({ invoke, listen }), simulation?.qwen);
   const { selectTab } = controller;
   const alert = $derived(controller.alert());
   provideDashboardContext(controller.context);

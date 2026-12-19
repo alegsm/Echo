@@ -1,6 +1,5 @@
 <script lang="ts">
-  import { tick } from 'svelte';
-  import { models } from './polish-catalog';
+  import { onMount, tick } from 'svelte';
   import type { PolishController } from './polish-controller';
   import PolishPanel from './PolishPanel.svelte';
   import PageHeader from '../layout/PageHeader.svelte';
@@ -13,6 +12,7 @@
   let { polish }: { polish: PolishController } = $props();
   const ctx = getDashboardContext();
   let page: HTMLDivElement;
+  onMount(() => { void polish.refresh(); });
 
   async function showPolish(open: boolean) {
     if (open) polish.state.open = true;
@@ -33,7 +33,7 @@
     <button type="button" class="setup-entry" onclick={() => ctx.setActiveTab('setup')}>{ctx.setupRequired() ? 'Finish setup to start transcribing' : 'Run setup again'}</button>
     <div class="settings-grid">
       <KeybindsPanel />
-      <TranscriptionPanel activePolish={models[polish.state.active].name} openPolish={() => showPolish(true)} />
+      <TranscriptionPanel activePolish={polish.summary()} openPolish={() => showPolish(true)} />
       <PermissionsPanel />
       <BackgroundPanel />
       <DebugLogRow />

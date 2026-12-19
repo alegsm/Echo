@@ -1,68 +1,167 @@
+import type { PolishClient, PolishEnvelope, PolishError } from '#lib/runtime/desktop/polish-client.ts';
 import type { DashboardContext } from '../context';
+import { models, type ModelId } from './polish-catalog';
 import { keySaved } from './provider-controller';
 import { recording } from './provider-selection';
-import type { ModelId } from './polish-catalog';
 
-// Mount-time test doubles only. Neither model has a production adapter.
 export type PolishTestCapabilities = {
-  onivo?: {
-    engineAvailable: boolean;
-    install(progress: (percent: number) => void, signal: AbortSignal): Promise<void>;
-    verify(signal: AbortSignal): Promise<boolean>;
-    use(signal: AbortSignal): Promise<'resident' | 'stopped'>;
-    stop(signal: AbortSignal): Promise<void>;
-    remove(signal: AbortSignal): Promise<void>;
-  };
+  onivo: PolishClient;
   qwen?: {
     check(generation: number, signal: AbortSignal): Promise<boolean>;
     use(generation: number, signal: AbortSignal): Promise<void>;
   };
 };
 
-type Active = 'off' | 'onivo' | 'qwen';
-type Operation = 'install' | 'verify' | 'useLocal' | 'stop' | 'remove' | 'check' | 'useQwen';
+type HostedAction = 'check' | 'useQwen';
+export type LocalAction = Exclude<keyof PolishClient, 'read' | 'listen'>;
 type PolishState = {
   open: boolean;
   inspected: ModelId;
-  active: Active;
   sample: { count: string; input: string; output: string };
-  pending: Operation | null;
-  failure: Operation | null;
-  progress: number;
-  file: 'missing' | 'unverified' | 'verified';
-  resident: boolean;
-  confirming: boolean;
+  status: PolishEnvelope | null;
+  reading: boolean;
+  localPending: LocalAction | null;
+  localError: PolishError | 'unreachable' | null;
+  confirming: Pick<PolishEnvelope, 'generation' | 'sequence'> | null;
+  pending: HostedAction | null;
+  failure: HostedAction | null;
   presence: 'unknown' | 'known' | 'failed';
   generation: number;
   ready: number | null;
   qwenConsent: number | null;
+  qwenSelected: boolean;
 };
 
 export function initialPolishState(): PolishState {
   return {
-    open: false, inspected: 'off', active: 'off',
-    sample: { count: '1000', input: '300', output: '100' },
-    pending: null, failure: null, progress: 0, file: 'missing', resident: false, confirming: false,
-    presence: 'unknown', generation: 0, ready: null, qwenConsent: null
+    open: false, inspected: 'off', sample: { count: '1000', input: '300', output: '100' },
+    status: null, reading: false, localPending: null, localError: null, confirming: null,
+    pending: null, failure: null, presence: 'unknown', generation: 0, ready: null,
+    qwenConsent: null, qwenSelected: false
   };
 }
 
-const groq = 'groq-whisper-turbo';
-export function createPolishController(ctx: DashboardContext, state: PolishState, simulation?: PolishTestCapabilities) {
-  const local = simulation?.onivo;
-  const qwen = simulation?.qwen;
-  let operation: AbortController | undefined;
-  let disposed = false;
-  const locked = () => disposed || !state.open || recording(ctx);
-  const busy = () => locked() || !!operation || state.confirming;
-  const activating = () => state.pending === 'useQwen' || state.pending === 'useLocal';
+const messages = {
+  unsupported_platform: 'The ONIVO engine is unavailable here. It requires a Mac with Apple silicon.',
+  import_missing: 'Import files are missing. Add both items, then choose Set up.',
+  invalid_files: 'Verification failed. Check your imports and recheck the installation. If it still fails, see Import files and storage.',
+  installation_changed: 'The installation changed. Recheck it. If it still fails, see Import files and storage.',
+  io_failed: 'Echo couldn’t access the files. Check free space and permissions, then recheck.',
+  start_failed: 'ONIVO couldn’t start. Choose Use ONIVO to retry.',
+  engine_lost: 'ONIVO stopped unexpectedly. Choose Use ONIVO to restart.',
+  busy: 'Echo is busy. Wait for dictation or other work to finish, then try again.',
+  stale_generation: 'ONIVO status changed. Recheck before trying again.',
+  invalid_request: 'Echo couldn’t complete the request. Recheck and try again.',
+  unreachable: 'ONIVO status is unavailable. Retry the connection.'
+} satisfies Record<PolishError | 'unreachable', string>;
 
-  function invalidate() {
-    const previous = operation;
-    operation = undefined;
-    state.pending = null;
-    state.confirming = false;
-    previous?.abort();
+const groq = 'groq-whisper-turbo';
+export function createPolishController(ctx: DashboardContext, state: PolishState,
+  local: PolishClient, qwen?: PolishTestCapabilities['qwen']) {
+  let disposed = false;
+  let unlisten: (() => void) | undefined;
+  let operation: AbortController | undefined;
+  let mutation = 0;
+  const locked = () => disposed || !state.open || recording(ctx);
+  const error = () => state.localError ?? state.status?.errorCode;
+
+  function selection() {
+    if (state.qwenSelected) return 'qwen';
+    if (state.localError === 'unreachable' || (!state.status && state.reading)) return null;
+    return state.status?.selected ? 'onivo' : 'off';
+  }
+
+  function summary() {
+    const selected = selection();
+    if (!selected) return state.reading ? 'Checking…' : 'Unavailable';
+    const status = state.status;
+    switch (status?.state) {
+      case 'starting': return 'Starting ONIVO…';
+      case 'stopping': return 'Stopping ONIVO…';
+      case 'removing': return 'Removing ONIVO…';
+      case 'setting_up': {
+        const progress = status.progress === 100 ? 'Verifying ONIVO · 100%' : `Setting up ONIVO · ${status.progress ?? 0}%`;
+        return selected === 'qwen' ? `${models.qwen.name} · ${progress}` : progress;
+      }
+      case 'active': return 'ONIVO running';
+      default: return selected === 'onivo' ? 'ONIVO stopped' : models[selected].name;
+    }
+  }
+
+  function accept(next: PolishEnvelope) {
+    if (disposed || (state.status && next.sequence <= state.status.sequence)) return;
+    // A start event unlocks Cancel before the command reply. Progress must not unlock a second Cancel.
+    if (state.localPending !== 'cancel' || next.operationId !== state.status?.operationId
+      || next.state === 'stopping') state.localPending = null;
+    state.status = next;
+    state.confirming = null;
+    state.localError = null;
+    if (next.selected) state.qwenSelected = false;
+  }
+
+  async function refresh() {
+    if (disposed || state.reading) return;
+    state.reading = true;
+    state.confirming = null;
+    const sequence = state.status?.sequence;
+    const request = mutation;
+    const current = () => !disposed && request === mutation && sequence === state.status?.sequence;
+    try {
+      if (!unlisten) {
+        const release = await local.listen(accept);
+        if (disposed) return release();
+        unlisten = release;
+      }
+      const next = await local.read();
+      if (current() && sequence === next.sequence) state.localError = null;
+      accept(next);
+    } catch {
+      if (current()) state.localError = 'unreachable';
+    } finally {
+      if (!disposed) state.reading = false;
+    }
+  }
+
+  function eligible(action: LocalAction) {
+    const status = state.status;
+    if (!status || status.state === 'unavailable' || state.localError === 'unreachable'
+      || error() === 'stale_generation' || error() === 'unsupported_platform') return false;
+    if (action === 'cancel') return !!status.operationId && (status.state === 'setting_up' || status.state === 'starting');
+    if (status.operationId || status.state === 'stopping' || status.state === 'removing'
+      || status.state === 'starting' || status.state === 'setting_up') return false;
+    if (action === 'off') return status.selected;
+    if (action === 'stop') return status.state === 'active';
+    if (status.state === 'active' || error() === 'installation_changed' || error() === 'invalid_files') return false;
+    if (action === 'setup') return !status.installed;
+    return status.installed && (action === 'use' || !status.selected);
+  }
+
+  function localBusy() {
+    return locked() || !!state.localPending || (state.reading && !eligible('cancel'));
+  }
+
+  async function localAction(action: LocalAction, proof: string | undefined) {
+    const status = state.status;
+    if (!status || proof !== (action === 'cancel' ? status.operationId : status.generation)
+      || localBusy() || !eligible(action)) return;
+    if (state.inspected !== 'onivo' && !(action === 'off' && state.inspected === 'off')) return;
+    if (action === 'remove') {
+      if (state.confirming?.generation !== status.generation || state.confirming.sequence !== status.sequence) return;
+    } else if (state.confirming) return;
+    state.confirming = null;
+    const request = ++mutation;
+    state.localPending = action;
+    state.localError = null;
+    try {
+      accept(await local[action](proof));
+    } catch (reason) {
+      if (!disposed && state.status?.sequence === status.sequence) {
+        state.localError = typeof reason === 'string' && Object.hasOwn(messages, reason)
+          ? reason as PolishError : 'unreachable';
+      }
+    } finally {
+      if (!disposed && request === mutation) state.localPending = null;
+    }
   }
 
   function keyStatus() {
@@ -71,101 +170,47 @@ export function createPolishController(ctx: DashboardContext, state: PolishState
     return ctx.settings().providerKeyStatuses?.[groq] === 'invalid' ? 'invalid' : 'saved';
   }
 
+  function invalidateHosted() {
+    const previous = operation;
+    operation = undefined;
+    state.pending = null;
+    previous?.abort();
+  }
+
   function forgetQwen() {
-    if (state.pending === 'check' || state.pending === 'useQwen') invalidate();
-    if (state.active === 'qwen') state.active = 'off';
+    invalidateHosted();
+    state.qwenSelected = false;
     state.generation++;
     state.ready = state.qwenConsent = null;
-    if (state.failure === 'check' || state.failure === 'useQwen') state.failure = null;
-  }
-
-  function credentialsChanged() {
-    state.presence = 'unknown';
-    forgetQwen();
-  }
-
-  function reconcileKey(presence?: 'known' | 'failed') {
-    if (presence) state.presence = presence;
-    if (keyStatus() !== 'saved') forgetQwen();
+    state.failure = null;
   }
 
   function close() {
     state.open = false;
-    invalidate();
-    if (state.active !== 'qwen') forgetQwen();
+    state.confirming = null;
+    if (!state.qwenSelected) forgetQwen();
   }
 
-  function inspect(id: ModelId) {
-    if (!state.open || id === state.inspected) return;
-    if (activating() || state.confirming) invalidate();
-    state.inspected = id;
-  }
-
-  function eligible(action: Operation) {
-    switch (action) {
-      case 'install': return local?.engineAvailable && state.file === 'missing';
-      case 'verify': return local?.engineAvailable && state.file === 'unverified';
-      case 'useLocal': return local?.engineAvailable && state.file === 'verified' && state.active !== 'onivo';
-      case 'stop': return local && state.resident;
-      case 'remove': return local && state.file !== 'missing' && state.active !== 'onivo' && !state.resident;
-      case 'check': return qwen && keyStatus() === 'saved' && state.ready === null;
-      case 'useQwen': return qwen && keyStatus() === 'saved' && state.ready === state.generation
-        && state.qwenConsent === state.generation && state.active !== 'qwen';
-    }
-  }
-
-  async function run(action: Operation) {
-    if (busy() || !eligible(action)) return;
-    const owner = operation = new AbortController();
+  async function hostedAction(action: HostedAction) {
+    if (!qwen || locked() || operation || state.inspected !== 'qwen' || keyStatus() !== 'saved') return;
     const generation = state.generation;
-    const current = () => operation === owner && !locked() && eligible(action)
-      && ((action !== 'check' && action !== 'useQwen') || generation === state.generation);
+    if (action === 'check' && state.ready !== null) return;
+    if (action === 'useQwen' && (state.ready !== generation || state.qwenConsent !== generation
+      || state.qwenSelected || state.status?.selected)) return;
+    const owner = operation = new AbortController();
+    const current = () => operation === owner && !locked() && generation === state.generation && keyStatus() === 'saved';
     state.pending = action;
     state.failure = null;
     try {
-      switch (action) {
-        case 'install':
-          state.progress = 0;
-          await local!.install(percent => {
-            if (current() && percent >= state.progress && percent <= 100) state.progress = Math.floor(percent);
-          }, owner.signal);
-          if (current()) state.file = 'unverified';
-          break;
-        case 'verify': {
-          const valid = await local!.verify(owner.signal);
-          if (current()) {
-            if (valid) state.file = 'verified';
-            else state.failure = action;
-          }
-          break;
+      if (action === 'check') {
+        const ready = await qwen.check(generation, owner.signal);
+        if (current()) {
+          if (ready) state.ready = generation;
+          else state.failure = action;
         }
-        case 'useLocal': {
-          const engine = await local!.use(owner.signal);
-          if (current()) {
-            state.active = 'onivo';
-            state.resident = engine === 'resident';
-          }
-          break;
-        }
-        case 'stop':
-          await local!.stop(owner.signal);
-          if (current()) state.resident = false;
-          break;
-        case 'remove':
-          await local!.remove(owner.signal);
-          if (current()) state.file = 'missing';
-          break;
-        case 'check': {
-          const ready = await qwen!.check(generation, owner.signal);
-          if (current()) {
-            if (ready) state.ready = generation;
-            else state.failure = action;
-          }
-          break;
-        }
-        case 'useQwen':
-          await qwen!.use(generation, owner.signal);
-          if (current()) state.active = 'qwen';
+      } else {
+        await qwen.use(generation, owner.signal);
+        if (current() && !state.status?.selected) state.qwenSelected = true;
       }
     } catch {
       if (current()) state.failure = action;
@@ -178,37 +223,52 @@ export function createPolishController(ctx: DashboardContext, state: PolishState
   }
 
   return {
-    state, simulated: !!simulation, localAvailable: !!local?.engineAvailable, hostedAvailable: !!qwen,
-    locked, keyStatus, close, inspect, credentialsChanged, reconcileKey,
-    snapshotChanged() { if (recording(ctx)) invalidate(); },
-    dispose() { disposed = true; close(); },
-    localAction(action: 'install' | 'verify' | 'stop' | 'useLocal') {
-      if (state.inspected === 'onivo') return run(action);
+    state, hostedAvailable: !!qwen, locked, keyStatus, close, selection, summary, refresh,
+    eligible, localBusy, localAction, hostedAction,
+    message() {
+      const code = error();
+      return code ? messages[code] : null;
     },
-    cancel() {
-      if (!locked() && (state.pending === 'install' || state.pending === 'verify' || state.confirming)) invalidate();
+    inspect(id: ModelId) {
+      if (!state.open || id === state.inspected) return;
+      if (state.pending === 'useQwen') invalidateHosted();
+      state.confirming = null;
+      state.inspected = id;
     },
-    remove() {
-      if (locked() || operation || state.inspected !== 'onivo' || !eligible('remove')) return;
-      if (!state.confirming) { state.confirming = true; return; }
-      state.confirming = false;
-      return run('remove');
+    credentialsChanged() {
+      state.presence = 'unknown';
+      forgetQwen();
     },
-    hostedAction(action: 'check' | 'useQwen') {
-      if (state.inspected === 'qwen') return run(action);
+    reconcileKey(presence?: 'known' | 'failed') {
+      if (presence) state.presence = presence;
+      if (keyStatus() !== 'saved') forgetQwen();
+    },
+    snapshotChanged() {
+      if (recording(ctx)) {
+        state.confirming = null;
+        invalidateHosted();
+      }
+    },
+    dispose() {
+      disposed = true;
+      close();
+      unlisten?.();
+    },
+    requestRemoval(generation: string | undefined) {
+      if (state.inspected !== 'onivo' || localBusy() || !eligible('remove')
+        || !state.status || generation !== state.status.generation) return;
+      state.confirming = { generation, sequence: state.status.sequence };
     },
     consent() {
-      if (!busy() && state.inspected === 'qwen' && keyStatus() === 'saved' && state.ready === state.generation) {
+      if (!locked() && !operation && state.inspected === 'qwen' && keyStatus() === 'saved' && state.ready === state.generation) {
         state.qwenConsent = state.generation;
       }
     },
     revoke() {
       if (!locked() && state.inspected === 'qwen' && state.qwenConsent !== null) forgetQwen();
     },
-    turnOff() {
-      if (locked()) return;
-      if (activating()) invalidate();
-      state.active = 'off';
+    turnOffQwen() {
+      if (!locked() && (state.inspected === 'off' || state.inspected === 'qwen')) state.qwenSelected = false;
     }
   };
 }
