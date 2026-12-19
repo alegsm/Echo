@@ -19,8 +19,13 @@
     return observeDashboardFrame(document, listener);
   }
   const ctx = getDashboardContext();
-  const pages = ['history', 'phrasebook', 'providers', 'settings'] as const;
-  const labels = ['History', 'Phrasebook', 'Providers', 'Settings'];
+  const pages = [
+    ['history', 'History'],
+    ['phrasebook', 'Phrasebook'],
+    ['providers', 'Transcription'],
+    ['polish', 'Polish'],
+    ['settings', 'Settings']
+  ] as const;
   let page = $derived(activeTab === 'setup' ? undefined : activeTab === 'permissions' ? 'settings' : activeTab);
   let sourceLabel = $derived(ctx.settings().transcriptionSource === 'local'
     ? localLabel(ctx.settings().localModel, ctx.settings().appleSpeechLocale)
@@ -43,14 +48,15 @@
 <header class="dashboard-nav">
   <span {@attach observeMark} class="dashboard-brand" aria-hidden="true"><EchoMark motionAllowed={motionAllowed && markVisible} shinePeriodMs={MARK_SHINE_PERIOD_MS} observeFrame={observeMarkFrame} /></span>
   <nav class="dashboard-destinations" aria-label="Echo">
-    {#each pages as tab, i}
-      <button {@attach dashboardGlow} type="button" class:echo-lit={page === tab} aria-label={labels[i]} title={labels[i]} aria-current={page === tab ? 'page' : undefined} onclick={() => onselect(tab)}>
+    {#each pages as [tab, label]}
+      <button {@attach dashboardGlow} type="button" class:echo-lit={page === tab} aria-label={label} title={label} aria-current={page === tab ? 'page' : undefined} onclick={() => onselect(tab)}>
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           {#if tab === 'history'}<circle cx="12" cy="12" r="8.5" /><path d="M12 7.5V12l3 2" />
           {:else if tab === 'phrasebook'}<path d="M5 4.5h10.5a3 3 0 0 1 3 3v12H8a3 3 0 0 1-3-3zM5 16.5a3 3 0 0 1 3-3h10.5M9 8h6" />
           {:else if tab === 'providers'}<path d="M3 12h2m2-5v10m5-14v18m5-14v10m2-5h2" />
+          {:else if tab === 'polish'}<path d="M10 4c1 6 2 8 8 9-6 1-7 3-8 9-1-6-2-8-8-9 6-1 7-3 8-9ZM19 2v6m-3-3h6" />
           {:else}<path d="M4 7h9M17 7h3M4 17h3M11 17h9" /><circle cx="15" cy="7" r="2" /><circle cx="9" cy="17" r="2" />{/if}
-        </svg><span class="nav-label">{labels[i]}</span>
+        </svg><span class="nav-label">{label}</span>
       </button>
     {/each}
   </nav>
@@ -146,6 +152,12 @@
   .ring-arc.spinning { animation: update-ring-spin 1.2s linear infinite; }
   @keyframes update-ring-spin { to { transform: rotate(270deg); } }
   .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  @media (max-height: 620px) {
+    .dashboard-nav { gap: 14px; padding-block: 12px; }
+    .dashboard-destinations { gap: 6px; }
+    .dashboard-status { padding-block: 6px; }
+    .dashboard-version { margin-top: -8px; }
+  }
   @media (max-width: 719px) {
     .dashboard-nav { margin-left: 8px; padding: 16px 4px; gap: 20px; }
     .dashboard-destinations { padding: 4px; }

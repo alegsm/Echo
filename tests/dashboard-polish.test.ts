@@ -18,7 +18,7 @@ function status(sequence: number, state: PolishEnvelope['state'], extra: Partial
 }
 const unsupported = status(0, 'unavailable', { importLocation: null, errorCode: 'unsupported_platform' });
 type Native = {
-  tab?: 'history' | 'settings';
+  tab?: 'history' | 'settings' | 'polish';
   listen?: () => Promise<void>;
   reply?: (command: string) => Promise<PolishEnvelope>;
 };
@@ -107,7 +107,9 @@ async function mount(polishTestCapabilities?: PolishTestCapabilities, initial: P
     h, commands, calls, settle, click, button, action,
     emitStatus: (value: PolishEnvelope) => emit(event, value),
     async publish(value: PolishEnvelope) { emit(event, value); await settle(); },
-    open: () => click('#settings-polish'),
+    open: () => click('nav [aria-label="Polish"]'),
+    settings: () => click('nav [aria-label="Settings"]'),
+    summary: () => h.target.querySelector('.page-header [role=status]')!.textContent,
     inspect: (id: string) => click('#polish-' + id),
     press: (text: string) => click('!' + text),
     detail: () => h.target.querySelector('#polish-details')!.textContent,
@@ -126,13 +128,16 @@ async function mount(polishTestCapabilities?: PolishTestCapabilities, initial: P
   };
 }
 
-test('Polish opens within Settings, inspects every candidate without native work and restores focus', async () => {
+test('Polish has its own destination and passive catalog with keyboard access to details and Transcription', async () => {
   const m = await mount();
   try {
-    const before = [...m.commands];
+    expect(m.calls).toEqual([]);
     await m.open();
-    expect(m.focus()?.textContent).toBe('Polish');
-    expect(m.button('nav [aria-current="page"]').getAttribute('aria-label')).toBe('Settings');
+    const before = [...m.commands];
+    expect(m.focus() === m.button('nav [aria-label="Polish"]')).toBeTrue();
+    expect(m.button('nav [aria-current="page"]').getAttribute('aria-label')).toBe('Polish');
+    expect(m.h.target.querySelector('main h1')?.textContent).toBe('Polish');
+    expect(m.h.target.querySelector('main')?.textContent).not.toContain('Back to Settings');
     const models = ['Off', 'ONIVO v2', 'S1-mini by Superwhisper', 'Qwen 3.8 27B', 'GPT-OSS 20B', 'Haiku 5.5', 'Sonnet 5.5', 'Ministral 3 3B'];
     const rows = [...m.h.target.querySelectorAll<HTMLButtonElement>('button[aria-controls="polish-details"]')];
     expect(rows).toHaveLength(8);
@@ -154,24 +159,33 @@ test('Polish opens within Settings, inspects every candidate without native work
     await m.press('↑ Back');
     expect(m.focus()?.id).toBe('polish-ministral');
     expect(m.commands).toEqual(before);
-    await m.click('.page-header button');
-    expect(m.focus()?.id).toBe('settings-polish');
-    expect(m.button('#settings-polish').textContent).toContain('Off');
+    expect(m.summary()).toContain('Off');
+    await m.settings();
+    expect(m.focus() === m.button('nav [aria-label="Settings"]')).toBeTrue();
     expect(m.h.target.querySelector('select')?.value).toBe('es');
     await m.open();
     await m.click('.dashboard-status');
     expect(m.focus()?.id).toBe('settings-permissions');
+    const main = m.h.target.querySelector('main')!;
+    main.scrollTop = 200;
     await m.open();
+    expect(main.scrollTop).toBe(0);
     await m.inspect('qwen');
     expect(m.detail()).toContain('Groq key saved');
-    await m.press('Open Providers');
-    expect(m.focus()?.textContent).toBe('Providers');
+    await m.press('Open Transcription');
+    expect(m.focus()?.textContent).toBe('Transcription');
+    expect(m.button('nav [aria-current="page"]').getAttribute('aria-label')).toBe('Transcription');
+    await m.click('.dashboard-status');
+    expect(m.focus()?.id).toBe('settings-permissions');
     for (const label of ['History', 'Phrasebook', 'Settings']) {
       await m.click('nav [aria-label="' + label + '"]');
       expect(m.h.target.querySelector('main h1')?.textContent).toBe(label);
+      expect(m.h.target.querySelectorAll('nav [aria-current]')).toHaveLength(1);
+      expect(m.button('nav [aria-current="page"]').getAttribute('aria-label')).toBe(label);
     }
     await m.click('.setup-entry');
-    expect(m.h.target.querySelector('#settings-polish')).toBeNull();
+    expect(m.h.target.querySelector('nav [aria-current]')).toBeNull();
+    expect(m.focus()?.textContent).toBe('Welcome to Echo');
     expect(m.commands.filter(command => /update_persisted_settings|probe_provider|download|install_|set_provider/.test(command))).toEqual([]);
   } finally { await m.h.cleanup(); }
 });
@@ -228,6 +242,11 @@ test('sample estimates share edits, preserve fractional cents and reject unsafe 
     expect(m.h.target.querySelector('#sample-error')).toBeNull();
     expect(amount()).toBe('$0.00');
     expect(m.commands).toEqual(before);
+    await m.settings();
+    await m.open();
+    expect(m.button('#polish-gpt').getAttribute('aria-pressed')).toBe('true');
+    expect(fields()[0].value).toBe('0');
+    expect(amount()).toBe('$0.00');
   } finally { await m.h.cleanup(); }
 });
 
@@ -269,6 +288,8 @@ test('installation, verification, selection, Stop and confirmed removal are inde
     const summary = m.h.target.querySelector('#polish-details [role=status]')!.textContent;
     expect(summary).toContain('Qwen 3.8 27B');
     expect(summary).toContain('100%');
+    expect(m.summary()).toContain('Qwen 3.8 27B');
+    expect(m.summary()).toContain('100%');
     await m.inspect('qwen');
     await m.press('Turn off');
     expect(m.active()).toBe('polish-off');
@@ -290,8 +311,8 @@ test('installation, verification, selection, Stop and confirmed removal are inde
     expect(m.detail()).toContain('Verified');
     expect(m.action('Remove')).toBeUndefined();
     expect(m.commands).toEqual(before);
-    await m.click('.page-header button');
-    expect(m.button('#settings-polish').textContent).toContain('ONIVO');
+    expect(m.summary()).toContain('ONIVO stopped');
+    await m.settings();
     const afterBack = [...m.commands];
     // Settings may repeat its initial reads on remount.
     for (const command of afterBack.slice(before.length)) {
@@ -372,11 +393,16 @@ test('Qwen requires readiness, separate consent and Use, and loses authority on 
     await m.press('Check');
     await m.press('Allow');
     await m.press('Use');
-    await m.click('.page-header button');
-    expect(m.button('#settings-polish').textContent).toContain('Qwen');
+    await m.settings();
+    await m.open();
+    expect(m.summary()).toContain('Qwen');
+    expect(m.action('Revoke')).toBeTruthy();
+    await m.settings();
     m.credentials(Promise.resolve({ [groq]: false }));
     await m.settle();
-    expect(m.button('#settings-polish').textContent).toContain('Off');
+    await m.open();
+    expect(m.summary()).toContain('Off');
+    await m.settings();
     m.credentials(Promise.resolve({ [groq]: true }));
     await m.settle();
     await m.open();
@@ -398,7 +424,8 @@ test('saved-to-saved rotation, revocation and navigation discard pending Qwen ac
     await m.inspect('qwen');
     for (const reason of ['rotation', 'revoke', 'navigate']) {
       const late = Promise.withResolvers<void>();
-      caps.qwen.use = () => late.promise;
+      let signal!: AbortSignal;
+      caps.qwen.use = (_, next) => { signal = next; return late.promise; };
       await m.press('Check');
       await m.press('Allow');
       await m.press('Use');
@@ -414,11 +441,17 @@ test('saved-to-saved rotation, revocation and navigation discard pending Qwen ac
         await m.click('nav [aria-label="Settings"]');
         await m.open();
       }
+      expect(signal.aborted).toBeTrue();
       late.resolve();
       await m.settle();
       expect(m.active()).toBe('polish-off');
       expect(m.action('Use')).toBeUndefined();
       expect(m.action('Check')).toBeTruthy();
+      if (reason === 'navigate') {
+        await m.press('Check');
+        expect(m.action('Use')).toBeTruthy();
+        expect(m.action('Revoke')).toBeTruthy();
+      }
     }
   } finally { await m.h.cleanup(); }
 });
@@ -447,7 +480,7 @@ test('dictation locks every phase and stale results stay discarded across idle a
     publish(status(2, 'missing'));
     await m.settle();
     expect(m.action('Set up')?.disabled).toBe(false);
-    await m.click('.page-header button');
+    await m.settings();
     await m.open();
     late.reject(new Error('stale failure'));
     await m.settle();
@@ -476,11 +509,13 @@ test('dictation locks every phase and stale results stay discarded across idle a
   } finally { await m.h.cleanup(); }
 });
 
-test('only Settings subscribes to native Polish before reading, and browsing never mutates it', async () => {
+test('only Polish subscribes to native Polish before reading, and browsing never mutates it', async () => {
   const m = await mount(undefined, {}, { tab: 'history', reply: async () => status(0, 'missing') });
   try {
     expect(m.calls).toEqual([]);
-    await m.click('nav [aria-label="Settings"]');
+    await m.settings();
+    expect(m.calls).toEqual([]);
+    await m.open();
     expect(m.calls).toEqual([['plugin:event|listen', event], [read, {}]]);
     const before = [...m.commands];
     await m.open();
@@ -490,8 +525,10 @@ test('only Settings subscribes to native Polish before reading, and browsing nev
     expect(m.action('Set up')).toBeTruthy();
     expect(m.action('Use')).toBeUndefined();
     expect(m.commands).toEqual(before);
+    await m.settings();
+    await m.open();
     await m.h.unmount();
-    expect(m.calls.at(-1)).toEqual(['plugin:event|unlisten', event]);
+    expect(m.calls).toEqual([['plugin:event|listen', event], [read, {}], [read, {}], ['plugin:event|unlisten', event]]);
   } finally { await m.h.cleanup(); }
 });
 
@@ -566,10 +603,10 @@ test('progress survives navigation and Cancel targets the current operation befo
     m.expectStatusFocus();
     await m.publish(status(1, 'setting_up', { operationId, progress: 12 }));
     m.expectStatusFocus();
-    await m.click('.page-header button');
-    expect(m.button('#settings-polish').textContent).toContain('12%');
+    expect(m.summary()).toContain('12%');
+    await m.settings();
     await m.publish(status(2, 'setting_up', { operationId, progress: 60, ...proof(1) }));
-    expect(m.focus()?.id).toBe('settings-polish');
+    expect(m.focus() === m.button('nav [aria-label="Settings"]')).toBeTrue();
     await m.click('nav [aria-label="History"]');
     await m.click('nav [aria-label="Settings"]');
     await m.open();
@@ -609,11 +646,11 @@ test('progress survives navigation and Cancel targets the current operation befo
     const startup = status(11, 'starting', { operationId: proof(11).generation });
     await m.publish(startup);
     m.expectStatusFocus();
-    await m.click('.page-header button');
-    expect(m.button('#settings-polish').textContent).toContain('Starting');
+    expect(m.summary()).toContain('Starting');
     await m.click('nav [aria-label="History"]');
     await m.click('nav [aria-label="Settings"]');
     await m.open();
+    expect(m.summary()).toContain('Starting');
     expect(m.active()).toBe('polish-off');
     await m.press('Cancel');
     expect(m.detail()).toContain('Stopping');
@@ -665,17 +702,17 @@ test('native active, Stop, explicit restart, Off and removal follow the current 
   let current = status(20, 'active');
   const m = await mount(undefined, {}, { reply: async () => current });
   try {
-    expect(m.button('#settings-polish').textContent).toContain('ONIVO running');
     await m.open();
+    expect(m.summary()).toContain('On · ONIVO');
     await m.inspect('onivo');
     expect(m.action('Remove')).toBeUndefined();
     current = status(21, 'stopping', { selected: true, operationId });
     await m.press('Stop');
     m.expectStatusFocus();
     await m.h.unmount();
-    m.h.mount({ initialState: { tab: 'settings' } });
+    m.h.mount({ initialState: { tab: 'polish' } });
     await m.settle();
-    expect(m.button('#settings-polish').textContent).toContain('Stopping');
+    expect(m.summary()).toContain('Stopping');
     await m.open();
     await m.inspect('onivo');
     expect(m.action('Cancel') ?? m.action('Use') ?? m.action('Turn off')).toBeUndefined();
@@ -683,8 +720,8 @@ test('native active, Stop, explicit restart, Off and removal follow the current 
     expect(m.detail()).toContain('ONIVO stopped');
     expect(m.active()).toBe('polish-onivo');
     expect(m.action('Remove')).toBeUndefined();
-    await m.click('.page-header button');
-    expect(m.button('#settings-polish').textContent).toContain('ONIVO stopped');
+    expect(m.summary()).toContain('ONIVO stopped');
+    await m.settings();
     expect(m.h.target.querySelector('select')?.value).toBe('es');
     await m.open();
     current = status(23, 'starting', { selected: true, operationId });
@@ -694,7 +731,7 @@ test('native active, Stop, explicit restart, Off and removal follow the current 
     m.action('Cancel')!.focus();
     await m.publish(status(24, 'active'));
     m.expectStatusFocus();
-    expect(m.detail()).toContain('ONIVO running');
+    expect(m.detail()).toContain('On · ONIVO v2');
     await m.inspect('off');
     current = status(25, 'stopping', { operationId });
     await m.press('Turn off');
@@ -707,7 +744,7 @@ test('native active, Stop, explicit restart, Off and removal follow the current 
     expect(m.detail()).toContain('imports stay');
     await m.press('Cancel');
     expect(m.focus()?.id).toBe('remove-onivo');
-    for (const change of ['record', 'inspect', 'back', 'sequence', 'generation']) {
+    for (const change of ['record', 'inspect', 'settings', 'permissions', 'sequence', 'generation']) {
       await m.press('Remove');
       expect(m.action('Confirm removal')).toBeTruthy();
       if (change === 'record') {
@@ -718,8 +755,9 @@ test('native active, Stop, explicit restart, Off and removal follow the current 
       } else if (change === 'inspect') {
         await m.inspect('gpt');
         await m.inspect('onivo');
-      } else if (change === 'back') {
-        await m.click('.page-header button');
+      } else if (change === 'settings' || change === 'permissions') {
+        if (change === 'permissions') await m.click('.dashboard-status');
+        else await m.settings();
         await m.open();
       } else if (change === 'sequence') await m.publish(status(27, 'installed', proof(26)));
       else await m.publish(status(28, 'installed'));
@@ -737,8 +775,8 @@ test('native active, Stop, explicit restart, Off and removal follow the current 
     expect(m.action('Set up')).toBeTruthy();
     expect(m.calls).toEqual([
       ['plugin:event|listen', event], [read, {}], ['stop_onivo', proof(20)], ['plugin:event|unlisten', event],
-      ['plugin:event|listen', event], [read, {}],
-      ['use_onivo', proof(22)], ['turn_off_polish', proof(24)], ['remove_onivo', proof(28)]
+      ['plugin:event|listen', event], [read, {}], [read, {}],
+      ['use_onivo', proof(22)], ['turn_off_polish', proof(24)], [read, {}], [read, {}], ['remove_onivo', proof(28)]
     ]);
   } finally { await m.h.cleanup(); }
 });
@@ -799,7 +837,7 @@ test('native failures give safe recovery, never replay refused commands and neve
     native.reply = async () => status(11, 'missing');
     await m.press('Retry');
     m.expectStatusFocus();
-    expect(m.detail()).toContain('ONIVO running');
+    expect(m.detail()).toContain('On · ONIVO v2');
     expect(m.action('Stop')).toBeTruthy();
     expect(m.h.target.querySelector('#polish-details [role=alert]')).toBeNull();
   } finally { await m.h.cleanup(); }
@@ -812,8 +850,8 @@ test('subscription retries precede reads, remount coalesces pending reads and ne
   };
   const m = await mount(undefined, {}, native);
   try {
-    expect(m.button('#settings-polish').textContent).toContain('Unavailable');
     await m.open();
+    expect(m.summary()).toContain('Unavailable');
     await m.inspect('onivo');
     expect(m.detail()).not.toContain('private');
     expect(m.calls).toEqual([['plugin:event|listen', event]]);
@@ -829,7 +867,7 @@ test('subscription retries precede reads, remount coalesces pending reads and ne
     await m.publish(status(3, 'active'));
     pending.reject(new Error('private'));
     await m.settle();
-    expect(m.detail()).toContain('ONIVO running');
+    expect(m.detail()).toContain('On · ONIVO v2');
     expect(m.action('Retry')).toBeUndefined();
     expect(m.calls).toEqual([['plugin:event|listen', event], ['plugin:event|listen', event], [read, {}], [read, {}]]);
   } finally { await m.h.cleanup(); }
@@ -837,12 +875,88 @@ test('subscription retries precede reads, remount coalesces pending reads and ne
 
 test('a registration that resolves after disposal is released without reading', async () => {
   const registration = Promise.withResolvers<void>();
-  const m = await mount(undefined, {}, { listen: () => registration.promise });
+  const m = await mount(undefined, {}, { tab: 'polish', listen: () => registration.promise });
   try {
-    expect(m.button('#settings-polish').textContent).toContain('Checking');
+    expect(m.summary()).toContain('Checking');
     await m.h.unmount();
     registration.resolve();
     await m.settle();
     expect(m.calls).toEqual([['plugin:event|listen', event], ['plugin:event|unlisten', event]]);
+  } finally { await m.h.cleanup(); }
+});
+
+test('Qwen stays selected and named through ONIVO startup cancellation and removal', async () => {
+  const caps = doubles();
+  let publish!: (value: PolishEnvelope) => void;
+  caps.onivo.listen = async receive => { publish = receive; return () => {}; };
+  caps.onivo.read = async () => status(0, 'installed');
+  caps.onivo.use = async () => status(1, 'starting', { operationId });
+  caps.onivo.cancel = async () => status(2, 'stopping', { operationId });
+  caps.onivo.remove = async () => status(4, 'removing', { operationId });
+  const m = await mount(caps);
+  try {
+    await m.open();
+    await m.inspect('qwen');
+    await m.press('Check');
+    await m.press('Allow');
+    await m.press('Use');
+    await m.inspect('onivo');
+    await m.press('Use');
+    expect(m.summary()).toContain('Starting ONIVO');
+    expect(m.summary()).toContain('Qwen 3.8 27B');
+    await m.press('Cancel');
+    expect(m.summary()).toContain('Stopping ONIVO');
+    expect(m.summary()).toContain('Qwen 3.8 27B');
+    publish(status(3, 'installed'));
+    await m.settle();
+    await m.press('Remove');
+    await m.open();
+    await m.press('Confirm removal');
+    expect(m.active()).toBe('polish-qwen');
+    expect(m.detail()).toContain('Removing ONIVO');
+    expect(m.detail()).toContain('Qwen 3.8 27B');
+    await m.inspect('haiku');
+    expect(m.summary()).toContain('On · Qwen 3.8 27B');
+    expect(m.summary()).toContain('Removing ONIVO');
+  } finally { await m.h.cleanup(); }
+});
+
+test('reselecting Polish keeps pending checks, leaving aborts them and saved consent follows the credential', async () => {
+  const caps = doubles();
+  const check = Promise.withResolvers<boolean>();
+  let signal!: AbortSignal;
+  caps.qwen.check = (_, next) => { signal = next; return check.promise; };
+  const m = await mount(caps);
+  try {
+    await m.open();
+    await m.inspect('qwen');
+    await m.press('Check');
+    await m.open();
+    expect(signal.aborted).toBeFalse();
+    await m.click('.dashboard-status');
+    expect(signal.aborted).toBeTrue();
+    await m.open();
+    check.resolve(true);
+    await m.settle();
+    expect(m.action('Allow')).toBeUndefined();
+    await m.press('Check');
+    expect(m.action('Allow')).toBeTruthy();
+    await m.settings();
+    await m.open();
+    expect(m.action('Allow')).toBeUndefined();
+    await m.press('Check');
+    await m.press('Allow');
+    await m.settings();
+    await m.open();
+    expect(m.action('Revoke')).toBeTruthy();
+    await m.press('Use');
+    await m.settings();
+    m.credentials(Promise.resolve({ [groq]: true }));
+    await m.settle();
+    await m.open();
+    expect(m.active()).toBe('polish-off');
+    expect(m.action('Revoke') ?? m.action('Use')).toBeUndefined();
+    await m.press('Check');
+    expect(m.action('Allow')).toBeTruthy();
   } finally { await m.h.cleanup(); }
 });

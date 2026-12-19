@@ -15,7 +15,6 @@ export type PolishTestCapabilities = {
 type HostedAction = 'check' | 'useQwen';
 export type LocalAction = Exclude<keyof PolishClient, 'read' | 'listen'>;
 type PolishState = {
-  open: boolean;
   inspected: ModelId;
   sample: { count: string; input: string; output: string };
   status: PolishEnvelope | null;
@@ -34,7 +33,7 @@ type PolishState = {
 
 export function initialPolishState(): PolishState {
   return {
-    open: false, inspected: 'off', sample: { count: '1000', input: '300', output: '100' },
+    inspected: 'off', sample: { count: '1000', input: '300', output: '100' },
     status: null, reading: false, localPending: null, localError: null, confirming: null,
     pending: null, failure: null, presence: 'unknown', generation: 0, ready: null,
     qwenConsent: null, qwenSelected: false
@@ -57,34 +56,35 @@ const messages = {
 
 const groq = 'groq-whisper-turbo';
 export function createPolishController(ctx: DashboardContext, state: PolishState,
-  local: PolishClient, qwen?: PolishTestCapabilities['qwen']) {
+  visible: () => boolean, local: PolishClient, qwen?: PolishTestCapabilities['qwen']) {
   let disposed = false;
   let unlisten: (() => void) | undefined;
   let operation: AbortController | undefined;
   let mutation = 0;
-  const locked = () => disposed || !state.open || recording(ctx);
+  const locked = () => disposed || !visible() || recording(ctx);
   const error = () => state.localError ?? state.status?.errorCode;
 
   function selection() {
     if (state.qwenSelected) return 'qwen';
-    if (state.localError === 'unreachable' || (!state.status && state.reading)) return null;
-    return state.status?.selected ? 'onivo' : 'off';
+    if (state.localError === 'unreachable' || !state.status) return null;
+    return state.status.selected ? 'onivo' : 'off';
   }
 
   function summary() {
     const selected = selection();
-    if (!selected) return state.reading ? 'Checking…' : 'Unavailable';
+    if (!selected) return state.localError === 'unreachable' && !state.reading ? 'Unavailable' : 'Checking…';
     const status = state.status;
+    const session = selected === 'qwen' ? `On · ${models.qwen.name}` : 'Off';
+    const progress = (message: string) => selected === 'onivo' ? message : `${session} · ${message}`;
     switch (status?.state) {
-      case 'starting': return 'Starting ONIVO…';
-      case 'stopping': return 'Stopping ONIVO…';
-      case 'removing': return 'Removing ONIVO…';
-      case 'setting_up': {
-        const progress = status.progress === 100 ? 'Verifying ONIVO · 100%' : `Setting up ONIVO · ${status.progress ?? 0}%`;
-        return selected === 'qwen' ? `${models.qwen.name} · ${progress}` : progress;
-      }
-      case 'active': return 'ONIVO running';
-      default: return selected === 'onivo' ? 'ONIVO stopped' : models[selected].name;
+      case 'starting': return progress('Starting ONIVO…');
+      case 'stopping': return progress('Stopping ONIVO…');
+      case 'removing': return progress('Removing ONIVO…');
+      case 'setting_up': return progress(status.progress === 100
+        ? 'Verifying ONIVO · 100%' : `Setting up ONIVO · ${status.progress ?? 0}%`);
+      case 'active': return `On · ${models.onivo.name}`;
+      case 'unavailable': return `${session} · ONIVO unavailable`;
+      default: return selected === 'onivo' ? 'ONIVO stopped · Selected' : session;
     }
   }
 
@@ -171,6 +171,7 @@ export function createPolishController(ctx: DashboardContext, state: PolishState
   }
 
   function invalidateHosted() {
+    if (state.pending === 'useQwen') state.ready = null;
     const previous = operation;
     operation = undefined;
     state.pending = null;
@@ -185,10 +186,11 @@ export function createPolishController(ctx: DashboardContext, state: PolishState
     state.failure = null;
   }
 
-  function close() {
-    state.open = false;
+  function leave() {
     state.confirming = null;
-    if (!state.qwenSelected) forgetQwen();
+    invalidateHosted();
+    if (state.qwenConsent === null) state.ready = null;
+    state.failure = null;
   }
 
   async function hostedAction(action: HostedAction) {
@@ -223,14 +225,14 @@ export function createPolishController(ctx: DashboardContext, state: PolishState
   }
 
   return {
-    state, hostedAvailable: !!qwen, locked, keyStatus, close, selection, summary, refresh,
+    state, hostedAvailable: !!qwen, locked, keyStatus, leave, selection, summary, refresh,
     eligible, localBusy, localAction, hostedAction,
     message() {
       const code = error();
       return code ? messages[code] : null;
     },
     inspect(id: ModelId) {
-      if (!state.open || id === state.inspected) return;
+      if (!visible() || id === state.inspected) return;
       if (state.pending === 'useQwen') invalidateHosted();
       state.confirming = null;
       state.inspected = id;
@@ -251,7 +253,7 @@ export function createPolishController(ctx: DashboardContext, state: PolishState
     },
     dispose() {
       disposed = true;
-      close();
+      leave();
       unlisten?.();
     },
     requestRemoval(generation: string | undefined) {

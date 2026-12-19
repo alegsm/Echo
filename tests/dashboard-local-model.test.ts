@@ -226,8 +226,8 @@ async function mount(initial = snapshot(1, 'missing'), transcriptionSource: 'hos
       callbacks.get(settingsListener)!({ payload: { revision: ++revision, changedFields: ['providerId', 'transcriptionSource'] } });
       await settle();
     },
-    providers: () => click('nav [aria-label="Providers"]'),
-    local: async () => { await click('nav [aria-label="Providers"]'); await click('[data-section="local"]'); },
+    providers: () => click('nav [aria-label="Transcription"]'),
+    local: async () => { await click('nav [aria-label="Transcription"]'); await click('[data-section="local"]'); },
     settings: () => click('nav [aria-label="Settings"]'),
     choose: (action: string, id?: string) => click(control(action, id)),
     receive: async (value: ModelEnvelope) => { callbacks.get(modelListener)!({ payload: value }); await settle(); },
@@ -268,7 +268,7 @@ test('keyless Settings loads only metadata and keeps Hosted and Setup available'
     expect(m.h.target.querySelector('select#transcription-language')?.textContent).toContain('pt-BR');
     expect(m.h.target.querySelector('textarea')?.value).toBe('Preserve');
     await m.click('.providers-entry');
-    expect(m.focus()).toBe('Providers');
+    expect(m.focus()).toBe('Transcription');
     await m.click('[data-section="local"]');
     expect(m.button('download').textContent).toBe('Download');
     for (const summary of m.h.target.querySelectorAll('.local-model summary')) {
@@ -597,7 +597,7 @@ test('keyless Local can switch to Hosted before separately confirming removal of
   } finally { await m.h.cleanup(); }
 });
 
-test('Providers browsing is passive and selection commits only a verified, supported model', async () => {
+test('Transcription browsing is passive and selection commits only a verified, supported model', async () => {
   const m = await mount(snapshot(1, 'present_unverified'), 'hosted', true);
   try {
     m.credentials.length = 0;
@@ -609,7 +609,7 @@ test('Providers browsing is passive and selection commits only a verified, suppo
     for (const option of providerOptions) expect(m.h.target.textContent).toContain(option.label);
     expect(m.h.target.querySelectorAll('article')).toHaveLength(6);
     await m.click('.overview');
-    expect(m.focus()).toBe('Providers');
+    expect(m.focus()).toBe('Transcription');
     await m.click('[data-section="local"]');
     expect(m.focus()).toBe('Local models');
     expect(m.button('local')).toBeNull();
@@ -699,7 +699,7 @@ test('Local can adopt, check, replace and remove another model’s key before ex
   } finally { await m.h.cleanup(); }
 });
 
-test('leaving Providers before the listener resolves releases it without reading model status', async () => {
+test('leaving Transcription before the listener resolves releases it without reading model status', async () => {
   const m = await mount();
   try {
     const release = m.holdRegistration();
@@ -1074,7 +1074,7 @@ test('Parakeet to Apple requires a fresh approval after a switch and preserves t
   } finally { await m.h.cleanup(); }
 });
 
-test('leaving Setup dismisses installation consent and Providers displays cancellation reported by the native service', async () => {
+test('leaving Setup dismisses installation consent and Transcription displays cancellation reported by the native service', async () => {
   const m = await mount();
   try {
     m.speech(async () => inventory(1));
@@ -1125,7 +1125,7 @@ test('Apple rechecks a lost installation reply and keeps Hosted switch errors wi
   } finally { await m.h.cleanup(); }
 });
 
-test('saved Q8 stays distinct from Q4 across Providers, keyless Setup and Hosted', async () => {
+test('saved Q8 stays distinct from Q4 across Transcription, keyless Setup and Hosted', async () => {
   const m = await mount(snapshot(1, 'installed'), 'local', false, q8);
   try {
     await m.local();
@@ -1282,7 +1282,7 @@ test('both downloads advance independently across remount with one subscription 
   } finally { await m.h.cleanup(); }
 });
 
-test('Setup selects Q8 explicitly and Providers fences activation and Stop by variant and generation', async () => {
+test('Setup selects Q8 explicitly and Transcription fences activation and Stop by variant and generation', async () => {
   const m = await mount(snapshot(1, 'installed'));
   try {
     expect(m.credentials).toEqual(['provider_api_key_presence']);

@@ -1,7 +1,4 @@
 <script lang="ts">
-  import { onMount, tick } from 'svelte';
-  import type { PolishController } from './polish-controller';
-  import PolishPanel from './PolishPanel.svelte';
   import PageHeader from '../layout/PageHeader.svelte';
   import KeybindsPanel from './KeybindsPanel.svelte';
   import TranscriptionPanel from './TranscriptionPanel.svelte';
@@ -9,36 +6,19 @@
   import BackgroundPanel from './BackgroundPanel.svelte';
   import DebugLogRow from './DebugLogRow.svelte';
   import { getDashboardContext } from '../context.js';
-  let { polish }: { polish: PolishController } = $props();
   const ctx = getDashboardContext();
-  let page: HTMLDivElement;
-  onMount(() => { void polish.refresh(); });
-
-  async function showPolish(open: boolean) {
-    if (open) polish.state.open = true;
-    else polish.close();
-    await tick();
-    if (!page?.isConnected || polish.state.open !== open) return;
-    const target = page.querySelector<HTMLElement>(open ? 'h1' : '#settings-polish');
-    target?.focus({ preventScroll: true });
-    target?.scrollIntoView({ block: open ? 'start' : 'nearest' });
-  }
 </script>
 
-<div class="settings-page" bind:this={page}>
-  {#if polish.state.open}
-    <PolishPanel {polish} back={() => showPolish(false)} />
-  {:else}
-    <PageHeader title="Settings" />
-    <button type="button" class="setup-entry" onclick={() => ctx.setActiveTab('setup')}>{ctx.setupRequired() ? 'Finish setup to start transcribing' : 'Run setup again'}</button>
-    <div class="settings-grid">
-      <KeybindsPanel />
-      <TranscriptionPanel activePolish={polish.summary()} openPolish={() => showPolish(true)} />
-      <PermissionsPanel />
-      <BackgroundPanel />
-      <DebugLogRow />
-    </div>
-  {/if}
+<div class="settings-page">
+  <PageHeader title="Settings" />
+  <button type="button" class="setup-entry" onclick={() => ctx.setActiveTab('setup')}>{ctx.setupRequired() ? 'Finish setup to start transcribing' : 'Run setup again'}</button>
+  <div class="settings-grid">
+    <KeybindsPanel />
+    <TranscriptionPanel />
+    <PermissionsPanel />
+    <BackgroundPanel />
+    <DebugLogRow />
+  </div>
 </div>
 
 <style>

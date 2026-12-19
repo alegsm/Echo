@@ -44,7 +44,7 @@ for (const platform of ['macos', 'windows'] as const) {
     });
   }
 
-  test(`${platform} names the credential store throughout Providers and setup`, () => {
+  test(`${platform} names the credential store throughout Transcription and setup`, () => {
     for (const tab of ['providers', 'setup'] as const) {
       const html = render({ component: tab === 'providers' ? 'editor' : 'app', initialState: { tab, permissions: permissions(platform), permissionCheckState: 'ready',
         setup: { step: 2 } } });

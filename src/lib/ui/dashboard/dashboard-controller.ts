@@ -55,10 +55,10 @@ export const errorLabels: Record<EchoErrorCode, string> = {
   microphone_unavailable: 'No microphone is available.',
   capture_failed: 'Recording failed.',
   empty_audio: 'No speech was captured.',
-  missing_provider_key: 'Provider key missing. Add a key or use Find saved key in Providers > Hosted models.',
+  missing_provider_key: 'Provider key missing. Add a key or use Find saved key in Transcription > Hosted models.',
   provider_timeout: 'Provider timed out.',
   provider_failed: 'Provider transcription failed.',
-  local_failed: 'Local transcription failed. Check Providers > Local models.',
+  local_failed: 'Local transcription failed. Check Transcription > Local models.',
   clipboard_failed: 'Transcript could not be copied.',
   insertion_failed: 'Transcript could not be inserted.',
   history_write_failed: 'Transcript saved locally, but history write failed.',
@@ -68,13 +68,16 @@ export const errorLabels: Record<EchoErrorCode, string> = {
 type DashboardEffects = {
   tick: () => Promise<void>;
   focusPermissions: () => void;
-  leaveSettingsView?: () => void;
+  focusHeading?: () => void;
+  resetScroll?: () => void;
+  leavePolish?: () => void;
   snapshotChanged?: () => void;
   credentialsChanged?: () => void;
   reconcileKey?: (presence?: 'known' | 'failed') => void;
 };
 
 export function createDashboardController(state: DashboardState, effects: DashboardEffects) {
+  let navigation = 0;
   let setupEvaluated = false;
   let presenceRequest = 0;
   let settingsRequest = 0;
@@ -92,15 +95,18 @@ export function createDashboardController(state: DashboardState, effects: Dashbo
     return { label, message: errorLabels[code] };
   }
 
-  function selectTab(tab: SettingsTab) {
-    effects.leaveSettingsView?.();
-    state.settingsTab = tab === 'permissions' ? 'settings' : tab;
-    if (tab === 'permissions') void focusPermissions();
-  }
-
-  async function focusPermissions() {
-    await effects.tick();
-    effects.focusPermissions();
+  function selectTab(tab: SettingsTab, focusHeading = false) {
+    const request = ++navigation;
+    const destination = tab === 'permissions' ? 'settings' : tab;
+    if (state.settingsTab !== destination) {
+      if (state.settingsTab === 'polish') effects.leavePolish?.();
+      state.settingsTab = destination;
+      effects.resetScroll?.();
+    }
+    const focus = tab === 'permissions' ? effects.focusPermissions : focusHeading && effects.focusHeading;
+    if (focus) void effects.tick().then(() => {
+      if (request === navigation && state.settingsTab === destination) focus();
+    });
   }
 
   function setActionError(message: string | null) {
@@ -235,7 +241,7 @@ export function createDashboardController(state: DashboardState, effects: Dashbo
     setApiKeyDraft: (provider, value) => { state.apiKeyDrafts = { ...state.apiKeyDrafts, [provider]: value }; },
     hotkeyDraft: () => state.hotkeyDraft, setHotkeyDraft: (value) => { state.hotkeyDraft = value; },
     phrasebookInput: () => state.phrasebookInput, setPhrasebookInput: (value) => { state.phrasebookInput = value; },
-    setActiveTab: selectTab
+    setActiveTab: tab => selectTab(tab, true)
   };
 
   function mount(createRuntime: () => EchoRuntime, html?: Pick<HTMLElement, 'setAttribute'> | null) {
@@ -252,7 +258,7 @@ export function createDashboardController(state: DashboardState, effects: Dashbo
     });
     readSettings(true);
     void refreshPermissions();
-    return () => { settingsRequest++; historyRequest++; presenceRequest++; unsubscribe(); void state.runtime?.dispose(); };
+    return () => { navigation++; settingsRequest++; historyRequest++; presenceRequest++; unsubscribe(); void state.runtime?.dispose(); };
   }
 
   return { context, selectTab, handleRuntimeEvent, mount, alert };

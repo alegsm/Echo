@@ -60,7 +60,7 @@ test('Settings composes the available sections in order without section navigati
   expect(html).toMatch(/<h1[^>]*>Settings<\/h1>/);
   const headings = [...html.matchAll(/<h2[^>]*>([^<]+)<\/h2>/g)].map((match) => match[1]);
   expect(headings).toEqual(['Shortcut', 'Paste', 'Transcription', 'Permissions', 'Background', 'Debug log']);
-  expect(html).toMatch(/<button[^>]*id="settings-polish"[^>]*>[^]*?Polish[^]*?Off[^]*?<\/button>/);
+  expect(html.split('<main')[1]).not.toContain('Polish');
   expect(html).not.toContain('Settings sections');
   expect(html).not.toContain('Check key');
   expect(html).not.toContain('Transcription source');
@@ -223,15 +223,16 @@ test('page navigation preserves focus; the rail permission action opens and focu
       calls.push('focus:settings-permissions', 'scroll:settings-permissions');
     }
   });
-  for (const tab of ['history', 'phrasebook', 'providers', 'settings'] as const) selectTab(tab);
+  for (const tab of ['history', 'phrasebook', 'providers', 'polish', 'settings'] as const) selectTab(tab);
   await Promise.resolve();
   expect(calls).toEqual([]);
-  for (const [tab, section] of [['permissions', 'permissions']] as const) {
-    calls.length = 0;
-    selectTab(tab);
-    await Promise.resolve();
-    expect(calls).toEqual([`focus:settings-${section}`, `scroll:settings-${section}`]);
-  }
+  selectTab('permissions');
+  selectTab('polish');
+  await Promise.resolve();
+  expect(calls).toEqual([]);
+  selectTab('permissions');
+  await Promise.resolve();
+  expect(calls).toEqual(['focus:settings-permissions', 'scroll:settings-permissions']);
 });
 
 // Keep: the intact Paste card. Each switch commits its own flip and keeps unrelated settings; the

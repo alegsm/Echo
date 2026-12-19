@@ -1,17 +1,19 @@
 <script lang="ts">
-  import { tick } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { getDashboardContext } from '../context';
   import DashboardCard from '../layout/DashboardCard.svelte';
   import PageHeader from '../layout/PageHeader.svelte';
   import { choice, estimate, groups, sampleFields } from './polish-catalog';
   import type { LocalAction, PolishController } from './polish-controller';
 
-  let { polish, back }: { polish: PolishController; back: () => void } = $props();
+  let { polish }: { polish: PolishController } = $props();
+  onMount(() => { void polish.refresh(); });
   const ctx = getDashboardContext();
   const view = $derived(polish.state);
   const model = $derived(choice(view.inspected));
   const locked = $derived(polish.locked());
   const busy = $derived(locked || !!view.pending);
+  const summary = $derived(polish.summary());
   const selected = $derived(polish.selection());
   const status = $derived(view.status);
   const canCancel = $derived(polish.eligible('cancel'));
@@ -26,6 +28,7 @@
     useQwen: 'Couldn’t select Qwen. Try again.'
   };
   let page: HTMLDivElement;
+  let detailPane: HTMLElement;
   let statusLine = $state<HTMLParagraphElement>();
 
   // Move focus before the browser disables or removes the focused control.
@@ -61,19 +64,12 @@
     if (document.activeElement !== statusLine) return;
     page?.querySelector<HTMLButtonElement>(confirm ? '#keep-onivo' : '#remove-onivo')?.focus();
   }
-
-  async function openProviders() {
-    ctx.setActiveTab('providers');
-    await tick();
-    const heading = document.querySelector<HTMLElement>('.providers-page h1');
-    if (heading?.isConnected) heading.focus();
-  }
 </script>
 
 <div class="polish-page" bind:this={page}>
   <PageHeader title="Polish">
     {#snippet actions()}
-      <button type="button" class="link" onclick={back}><span aria-hidden="true">‹</span> Back to Settings</button>
+      <span class="session" role="status" aria-label="Polish session">{summary}</span>
     {/snippet}
   </PageHeader>
   <p class="intro">Polish can correct the final text once, after Replacements and before History and paste.</p>
@@ -90,7 +86,10 @@
             {@const inspected = id === view.inspected}
             {@const active = id === selected}
             <button class="row" type="button" id="polish-{id}" aria-pressed={inspected} aria-controls="polish-details"
-              onclick={() => polish.inspect(id)}>
+              onclick={() => {
+                if (!inspected) detailPane.scrollTop = 0;
+                polish.inspect(id);
+              }}>
               <span class="radio" class:active aria-hidden="true"></span>
               <span class="name">{item.name}<span class="detail">{item.detail}</span></span>
               {#if active}<span class="active-label">{id === 'onivo' && status?.state !== 'active' ? 'Selected' : 'Active'}</span>
@@ -104,7 +103,7 @@
       </DashboardCard>
     </section>
 
-    <section id="polish-details" aria-labelledby="polish-title">
+    <section bind:this={detailPane} id="polish-details" aria-labelledby="polish-title">
       <DashboardCard padding="var(--card-pad)">
         <div class="details">
           <div aria-live="polite" aria-atomic="true">
@@ -113,7 +112,7 @@
           </div>
           <button class="link stacked" type="button" onclick={() => focusSection(false)}>↑ Back to model list</button>
           {#if view.inspected === 'off' || view.inspected === 'onivo'}
-            <p role="status" class="note" tabindex="-1" bind:this={statusLine}>Polish · {polish.summary()}</p>
+            <p role="status" aria-live="off" class="note" tabindex="-1" bind:this={statusLine}>Polish · {summary}</p>
           {/if}
           {#if view.inspected === 'off'}
             <p>Off stops correction and clears your selection. Echo starts with Polish off on each launch.</p>
@@ -259,7 +258,7 @@
 {#snippet hostedSetup()}
   <div class="key">
     <p role="status">{keyLabels[key]}</p>
-    <button type="button" class="link" onclick={openProviders}>Open Providers →</button>
+    <button type="button" class="link" onclick={() => ctx.setActiveTab('providers')}>Open Transcription <span aria-hidden="true">→</span></button>
   </div>
   {#if !polish.hostedAvailable}
     <p class="note">The Groq preview is unavailable for Polish in this build. A saved key alone won’t enable Qwen.</p>
@@ -274,9 +273,10 @@
     {:else if view.qwenConsent === null}
       <p role="status">Qwen is ready. Allow text processing before selecting it.</p>
       <button type="button" disabled={busy} onclick={polish.consent}>Allow Groq to process text with Qwen 3.8 27B</button>
-    {:else}
+    {/if}
+    {#if view.qwenConsent !== null}
       <div class="actions">
-        {#if selected !== 'qwen' && selected !== 'onivo'}
+        {#if view.ready !== null && selected !== 'qwen' && selected !== 'onivo'}
           <button type="button" class="primary" disabled={busy} onclick={() => polish.hostedAction('useQwen')}>
             {view.pending === 'useQwen' ? 'Selecting…' : 'Use Qwen'}
           </button>
@@ -288,7 +288,8 @@
 {/snippet}
 
 <style>
-  .polish-page { container-type: inline-size; min-width: 0; overflow-wrap: anywhere; }
+  .session { padding-bottom: 3px; color: var(--tone-record); font: var(--t-label); font-variant-numeric: tabular-nums; }
+  .polish-page { display: flex; flex-direction: column; flex: 1; min-height: 0; container-type: inline-size; min-width: 0; overflow-wrap: anywhere; }
   .split { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--card-gap); margin-top: var(--card-gap); }
   section { min-width: 0; }
   h2, h3, p { margin: 0; }
@@ -329,6 +330,10 @@
   output { font: 600 19px/1.3 var(--font); color: var(--tone-record); font-variant-numeric: tabular-nums; }
   .fields { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; align-items: end; }
   input { display: block; width: 100%; min-width: 0; margin-top: 4px; padding: 8px 10px; border: 0; border-radius: var(--r-control); background: var(--echo-well); box-shadow: inset 0 0 0 1px var(--echo-hairline); font: var(--t-label); color: var(--echo-fg); font-variant-numeric: tabular-nums; }
+  @container (min-width: 640px) {
+    .split { min-height: 150px; grid-template-rows: minmax(0, 1fr); }
+    section { overflow-y: auto; scrollbar-width: thin; scroll-padding: 6px; }
+  }
   @container (max-width: 639px) {
     .split { grid-template-columns: minmax(0, 1fr); }
     .stacked { display: block; }

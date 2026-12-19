@@ -34,7 +34,7 @@
 </script>
 
 <div class="providers-page" bind:this={page}>
-  <PageHeader title="Providers">
+  <PageHeader title="Transcription">
     {#snippet actions()}
       <span class="destination" role="status">Next recording · <strong>{destination}</strong>{#if needsKey} · Key required{/if}</span>
     {/snippet}
