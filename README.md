@@ -43,7 +43,7 @@ On Apple silicon Macs, choose [ONIVO v2 by minomonchan](https://huggingface.co/m
 
 Choose **Download** to install a model with its engine. The first download is about 547 MB for ONIVO or 502 MB for S1-mini. Echo reuses the other model’s verified engine when possible. **Cancel** keeps saved progress. **Resume** downloads the remaining bytes or verifies complete files offline. If Echo already verified an installation, go straight to **Use**.
 
-**Use** starts one model for this session. **Stop** keeps it selected and lets you switch. **Turn off Polish** clears the selection. You can download or remove the other model while one runs. Finish dictation before changing local models.
+**Use** starts one model for this session. A small recording orb appears beside **Starting ONIVO…** or **Starting S1-mini…**. It stays still with reduced motion. Choose **Cancel** to stop startup, or wait for **Active** before dictating. **Stop** keeps it selected and lets you switch. **Turn off Polish** clears the selection. You can download or remove the other model while one runs. Finish dictation before changing local models.
 
 See the [ONIVO model card and license](https://huggingface.co/minomonchan/ONIVO-speech-correction-v2-GGUF), the S1-mini [LICENSE](https://huggingface.co/superwhisper/s1-mini-GGUF/blob/main/LICENSE) and [NOTICE](https://huggingface.co/superwhisper/s1-mini-GGUF/blob/main/NOTICE), and the [llama.cpp license](https://github.com/ggml-org/llama.cpp/blob/b13171/LICENSE).
 
@@ -54,6 +54,10 @@ Polish checks stored keys offline. It can’t confirm API access. Saving a key n
 Stop any running local model first. Choose **Allow** for the model and key, then **Use**. The provider receives final text after Replacements with fixed instructions, even after local transcription. Charges may apply. **Turn off Polish** stops future sends. **Revoke consent** also removes the session grant. Both work during dictation. Each activation needs fresh consent. Echo never falls back to another model.
 
 To change a dedicated key, choose **Manage Polish key** or **Add Polish key** to inspect it. Inspection revokes any matching grant. Confirm replacement or deletion separately. If Echo can’t verify a change, check OS access and inspect again before retrying. Your OS may reject keys shorter than the 4,096-byte limit.
+
+Polish can remove isolated English hesitations (`um`, `uh`, `hmm` and `erm`) if the model proposes the edit. Try “I think, um, we should, uh, move this to Friday” for “I think we should move this to Friday.” With an English language hint, “um, we forgot the folded map” can become “We forgot the folded map.”
+
+Without a hint, ONIVO and Hosted Polish need a clear English pattern such as “we should leave” around the hesitation. Quoted words, standalone replies like “Hmm.” and text written by Replacements stay intact. If the proposal fails validation, times out or loses permission before commit, Echo keeps the text after Replacements.
 
 In Settings > Transcription, set the Hosted language and custom prompt. **Manage models and API keys** opens the Transcription page. Settings also controls automatic paste, clipboard restoration, the double tap that copies the last transcript again, Debug log, keeping Echo running when the dashboard closes and starting Echo at login. Phrasebook lets you add, search and remove spelling terms. Terms suggest spellings to Hosted providers. Custom prompts apply only to Groq and OpenAI.
 

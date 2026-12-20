@@ -640,7 +640,7 @@ mod provenance {
             .final_with_offsets(&mut text, &[], &published, &mut original)
             .unwrap();
         assert_eq!(text, preview);
-        let result = published.compose(&text, "🎧 open GitHub. Thanks.", original.as_ref());
+        let result = published.compose(&text, "🎧 open GitHub. Thanks.", &[], original.as_ref());
         assert_eq!(
             serde_json::to_value(result).unwrap(),
             json!({"baseOrdinal":3,"tailStart":0,"edits":[

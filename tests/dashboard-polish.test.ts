@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import type { HTMLButtonElement, HTMLInputElement } from 'happy-dom';
+import type { Element, HTMLButtonElement, HTMLInputElement } from 'happy-dom';
 import { defaultSettings, type EchoSettings } from '../src/lib/core/settings';
 import type { LocalModelId, PolishEnvelope, PolishRow } from '../src/lib/runtime/desktop/polish-client';
 import type { CredentialSnapshot, CredentialEntry } from '../src/lib/runtime/desktop/polish-credentials-client';
@@ -165,6 +165,7 @@ async function mount(native: Native = {}, initial: Partial<EchoSettings> = {}) {
     open: () => click('nav [aria-label="Polish"]'),
     settings: () => click('nav [aria-label="Settings"]'),
     summary: () => h.target.querySelector('.page-header [role=status]')!.textContent,
+    orbs: () => h.target.querySelectorAll('.page-header [role=status] [aria-hidden=true] canvas:not(.shell-light)').length,
     inspect: (id: string) => click('#polish-' + id),
     press: (text: string) => click('!' + text),
     detail: () => h.target.querySelector('#polish-details')!.textContent,
@@ -543,6 +544,7 @@ test('progress survives navigation and Cancel targets the current operation befo
     await m.publish(transfer(1, 12, operationId));
     m.expectStatusFocus();
     expect(m.summary()).toContain('Downloading ONIVO');
+    expect(m.orbs()).toBe(0);
     expect(m.detail()).toContain('12%');
     await m.settings();
     await m.publish(transfer(2, 60, operationId));
@@ -558,6 +560,7 @@ test('progress survives navigation and Cancel targets the current operation befo
     await m.publish(transfer(3, 100, operationId));
     expect(m.focus() === m.action('Cancel')).toBeTrue();
     expect(m.detail()).toContain('Verifying');
+    expect(m.orbs()).toBe(0);
     expect(m.action('Use')).toBeUndefined();
     const cancelling = m.action('Cancel')!;
     cancelling.click();
@@ -589,20 +592,26 @@ test('progress survives navigation and Cancel targets the current operation befo
     m.state('idle');
     await m.settle();
     await m.press('Use');
+    expect(m.orbs()).toBe(0);
     const startup = status(11, 'starting', { operationId: proof(11).generation });
     await m.publish(startup);
     m.expectStatusFocus();
     expect(m.summary()).toContain('Starting');
+    expect(m.orbs()).toBe(1);
     await m.click('nav [aria-label="History"]');
+    expect(m.orbs()).toBe(0);
     await m.click('nav [aria-label="Settings"]');
     await m.open();
     expect(m.summary()).toContain('Starting');
+    expect(m.orbs()).toBe(1);
     expect(m.active()).toBe('polish-off');
     await m.press('Cancel');
+    expect(m.orbs()).toBe(0);
     expect(m.detail()).toContain('Stopping');
     await m.publish(status(13, 'installed'));
     start.resolve(startup);
     await m.settle();
+    expect(m.orbs()).toBe(0);
     expect(m.action('Use')?.disabled).toBeFalse();
     expect(m.calls).toEqual([
       ['plugin:event|listen', event], [read, {}], ['download_polish_model', proof(0)], [read, {}],
@@ -614,7 +623,104 @@ test('progress survives navigation and Cancel targets the current operation befo
   } finally { await m.h.cleanup(); }
 });
 
-test('finishing verification preserves the keyboard return position while the dashboard is unfocused', async () => {
+test('Use keeps one startup orb beside the visible status when the session header scrolls away', async () => {
+  const m = await mount({ reply: async command => command === 'use_polish_model'
+    ? status(1, 'starting', { operationId }) : status(0, 'installed') });
+  const { window, target } = m.h;
+  const original = window.IntersectionObserver;
+  let headerVisibility: ((visible: boolean) => void) | undefined;
+  Object.assign(window, {
+    IntersectionObserver: class {
+      constructor(private notify: (entries: { isIntersecting: boolean }[]) => void) {}
+      observe(node: Element) {
+        if (node.matches('[aria-label="Polish session"]')) {
+          headerVisibility = visible => this.notify([{ isIntersecting: visible }]);
+        }
+      }
+      disconnect() { headerVisibility = undefined; }
+    }
+  });
+  try {
+    await m.open();
+    await m.inspect('onivo');
+    headerVisibility?.(false);
+    await m.press('Use');
+    const line = m.focus()!;
+    m.expectStatusFocus();
+    const orbs = () => target.querySelectorAll('.polish-page canvas:not(.shell-light)');
+    expect(orbs()).toHaveLength(1);
+    expect(line.contains(orbs()[0])).toBeTrue();
+    expect(line.textContent).toContain('Starting ONIVO');
+    expect(line.getAttribute('aria-live')).toBe('off');
+    headerVisibility?.(true);
+    await m.settle();
+    expect(m.orbs()).toBe(1);
+    expect(orbs()).toHaveLength(1);
+    expect(m.focus() === line).toBeTrue();
+    headerVisibility?.(false);
+    await m.settle();
+    expect(line.contains(orbs()[0])).toBeTrue();
+    await m.publish(status(2, 'active'));
+    expect(orbs()).toHaveLength(0);
+    await m.settings();
+    expect(headerVisibility).toBeUndefined();
+  } finally {
+    Object.assign(window, { IntersectionObserver: original });
+    await m.h.cleanup();
+  }
+});
+
+test('startup motion follows visibility and reduced motion only while Polish is mounted', async () => {
+  const native: Native = { tab: 'polish', reply: async () => status(0, 'installed') };
+  const m = await mount(native);
+  const h = m.h;
+  try {
+    await m.inspect('onivo');
+    expect(m.orbs()).toBe(0);
+    await m.publish(status(1, 'setting_up', { operationId }));
+    expect(m.orbs()).toBe(0);
+    h.frame(0);
+    const listeners = h.listeners.size;
+    const subscriptions = h.subscriptions.size;
+    const startup = status(2, 'starting', { id: 's1', operationId });
+    await m.publish(startup);
+    expect(m.summary()).toContain('Starting S1-mini');
+    expect(m.orbs()).toBe(1);
+    h.frame(250);
+    expect(h.frames.size).toBe(1);
+    h.hidden(true);
+    expect(h.frames.size).toBe(0);
+    h.reduced(true);
+    h.hidden(false);
+    expect(m.orbs()).toBe(1);
+    expect(h.frames.size).toBe(0);
+    h.reduced(false);
+    expect(h.frames.size).toBe(1);
+    await m.inspect('qwen');
+    expect(m.orbs()).toBe(1);
+    await m.publish(status(3, 'failed', { id: 's1', installed: true, errorCode: 'start_failed' }));
+    await m.publish(startup);
+    expect(m.orbs()).toBe(0);
+    await m.inspect('onivo');
+    h.frame(500);
+    expect(h.frames.size).toBe(0);
+    expect(h.listeners.size).toBe(listeners);
+    expect(h.subscriptions.size).toBe(subscriptions);
+    await m.publish(status(4, 'starting', { operationId }));
+    expect(m.orbs()).toBe(1);
+    await m.settings();
+    native.reply = async () => { throw new Error('unreachable'); };
+    await m.open();
+    expect(m.summary()).toContain('Unavailable');
+    expect(m.orbs()).toBe(0);
+    await m.publish(status(5, 'starting', { operationId }));
+    expect(m.orbs()).toBe(1);
+    await h.unmount();
+    expect(h.frames.size + h.listeners.size + h.subscriptions.size).toBe(0);
+  } finally { await h.cleanup(); }
+});
+
+test('finishing verification and startup preserves the keyboard return position while the dashboard is unfocused', async () => {
   const setup = transfer(1, 60, operationId);
   const m = await mount({ reply: async () => setup });
   const elements = m.h.window.Element.prototype;
@@ -638,6 +744,13 @@ test('finishing verification preserves the keyboard return position while the da
     expect(m.h.window.document.hasFocus()).toBeFalse();
     m.h.focus(true);
     m.expectStatusFocus();
+    await m.publish(status(4, 'starting', { operationId }));
+    m.action('Cancel')!.focus();
+    m.h.focus(false);
+    await m.publish(status(5, 'failed', { installed: true, errorCode: 'start_failed' }));
+    m.h.focus(true);
+    m.expectStatusFocus();
+    expect(m.orbs()).toBe(0);
   } finally {
     elements.querySelector = query;
     await m.h.cleanup();
@@ -925,7 +1038,9 @@ for (const first of ['onivo', 's1'] as const) {
       await m.press('Use');
       expect(m.active()).toBe('polish-' + first);
       expect(m.summary()).toContain('Starting ' + secondName);
+      expect(m.orbs()).toBe(1);
       await m.publish(status(11, 'active', { id: second, other: { state: 'installed' } }));
+      expect(m.orbs()).toBe(0);
       expect(m.active()).toBe('polish-' + second);
       current = status(12, 'installed', { id: second, other: { state: 'installed' } });
       await m.press('Turn off');

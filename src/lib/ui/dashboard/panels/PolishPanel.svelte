@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
   import HostedPolish from './HostedPolish.svelte';
+  import PolishStartupOrb from './PolishStartupOrb.svelte';
   import DashboardCard from '../layout/DashboardCard.svelte';
   import PageHeader from '../layout/PageHeader.svelte';
   import { models, choice, estimate, groups, sampleFields, hostedId, hostedProviders, providers } from './polish-catalog';
@@ -20,12 +21,25 @@
   const row = $derived(localId ? status?.models[localId] : null);
   const storage = $derived(polish.storage());
   const error = $derived(polish.error());
+  const starting = $derived(error !== 'unreachable' && status?.operationId && status.operationModelId
+    && status.models[status.operationModelId].state === 'starting');
   const damaged = $derived(error === 'invalid_files' || error === 'installation_changed');
   const canCancel = $derived(polish.eligible('cancel'));
   const activeName = $derived(status?.activeModelId ? choice(status.activeModelId).name : null);
   let page: HTMLDivElement;
   let detailPane: HTMLElement;
   let statusLine = $state<HTMLParagraphElement>();
+  let sessionVisible = $state(true);
+  const detailOrb = $derived(!sessionVisible && !!statusLine);
+
+  function observeSession(session: HTMLElement) {
+    if (!window.IntersectionObserver) return;
+    const observer = new window.IntersectionObserver(entries => {
+      sessionVisible = entries[entries.length - 1].isIntersecting;
+    });
+    observer.observe(session);
+    return () => observer.disconnect();
+  }
 
   // Move focus before the browser disables or removes the focused control.
   $effect.pre(() => {
@@ -79,7 +93,9 @@
 <div class="polish-page" bind:this={page}>
   <PageHeader title="Polish">
     {#snippet actions()}
-      <span class="session" role="status" aria-label="Polish session">{summary}</span>
+      <span class="session" role="status" aria-label="Polish session" {@attach observeSession}>
+        {@render orbSlot(!detailOrb)}{summary}
+      </span>
     {/snippet}
   </PageHeader>
   <p class="intro">Polish can correct the final text once, after Replacements and before History and paste.</p>
@@ -137,7 +153,9 @@
             </div>
           {/if}
           {#if view.inspected === 'off' || localId}
-            <p role="status" aria-live="off" class="note" tabindex="-1" bind:this={statusLine}>Polish · {summary}</p>
+            <p role="status" aria-live="off" class="note session-note" tabindex="-1" bind:this={statusLine}>
+              Polish · {summary}{@render orbSlot(detailOrb)}
+            </p>
           {/if}
           {#if view.inspected === 'off'}
             <p>Off stops correction and clears your selection. Echo starts with Polish off on each launch.</p>
@@ -186,6 +204,12 @@
     </section>
   </div>
 </div>
+
+{#snippet orbSlot(show: boolean)}
+  {#if starting}
+    <span class="orb-slot" aria-hidden="true">{#if show}<PolishStartupOrb />{/if}</span>
+  {/if}
+{/snippet}
 
 {#snippet retry()}
   <button type="button" data-retry="true" disabled={view.reading || !!view.localPending} onclick={e => {
@@ -292,7 +316,11 @@
 {/snippet}
 
 <style>
+  .session, .session-note { display: flex; align-items: center; gap: 8px; }
   .session { padding-bottom: 3px; color: var(--tone-record); font: var(--t-label); font-variant-numeric: tabular-nums; }
+  /* Keep both lines stable as the orb moves. The detail line keeps its text height. */
+  .orb-slot { display: flex; align-items: center; flex: 0 0 22px; height: 22px; }
+  .session-note .orb-slot { height: 0; }
   .polish-page { display: flex; flex-direction: column; flex: 1; min-height: 0; container-type: inline-size; min-width: 0; overflow-wrap: anywhere; }
   .split { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--card-gap); margin-top: var(--card-gap); }
   section { min-width: 0; }

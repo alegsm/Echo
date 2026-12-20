@@ -617,6 +617,116 @@ fn final_offsets_follow_the_committed_text_even_after_a_release_tail_or_revocati
 }
 
 #[test]
+fn hesitation_offsets_keep_the_retained_middle_occurrence_and_rebase_the_release_tail() {
+    use crate::services::{
+        dictation::replacements::Matcher, polish::Ready, transcription_jobs::AttemptProof,
+    };
+    use serde_json::{json, Value};
+    const INPUT: &str = "🎧 Studio we should, um, leave and we should, um, leave and we should, um, leave GitHub now";
+    const OUTPUT: &str =
+        "🎧 Studio we should leave and we should, um, leave and we should leave GitHub now.";
+    tauri::async_runtime::block_on(async {
+        for mode in ["accepted", "refused", "revoked", "cancelled during write"] {
+            let jobs = TranscriptionJobs::default();
+            let published = Arc::new(Mutex::new(Vec::new()));
+            let provider = Arc::new(FakeProvider {
+                wav_ordinals: true,
+                delay_ms: Some(1),
+                outcomes: vec![
+                    (0, Ok("🎧 studio we should, um, leave and we should, um, leave and we should, um, leave git".into())),
+                    (1, Ok("hub now".into())),
+                ],
+                ..Default::default()
+            });
+            let run = dictation_with_publisher(&jobs, provider, published.clone());
+            run.bind_replacements(Arc::new(Matcher::compile([
+                ("studio", "Studio"),
+                ("git hub", "GitHub"),
+            ])));
+            let calls = Arc::new(AtomicUsize::new(0));
+            let count = calls.clone();
+            let ready = Ready::new(move |body| {
+                count.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&body).unwrap()["messages"][1]["content"],
+                    json!({"dictation": INPUT}).to_string()
+                );
+                let text = if mode == "refused" {
+                    OUTPUT.replace("now", "later")
+                } else {
+                    OUTPUT.to_owned()
+                };
+                Box::pin(async move {
+                    Ok(json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":json!({"dictation":text}).to_string()}}]}).to_string().into_bytes())
+                })
+            });
+            assert!(run.polish.set(ready.clone()).is_ok());
+            let bundle = release_audio(60000, 2);
+            let mut first = bundle.clone();
+            first.is_complete = false;
+            first.segments = bundle.segments[..1].to_vec().into();
+            run.submit(&first).unwrap();
+            wait_until(|| published.lock().unwrap().len() == 1).await;
+            let (job, result) = run.release(&bundle).await.unwrap();
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert_eq!(result.edit.is_some(), mode != "refused");
+            let mut row = crate::storage::test_support::transcript("id", "2026-01-01T00:00:00Z");
+            row.text = result.provider.transcript;
+            if mode == "revoked" {
+                ready.revoke();
+            }
+            let mut stored = None;
+            let (_, offsets) = jobs
+                .commit_transcript(
+                    &job,
+                    &mut row,
+                    result.edit,
+                    result.corrections,
+                    true,
+                    |record| {
+                        stored = Some(record.text);
+                        if mode == "cancelled during write" {
+                            jobs.cancel("overlay", "session", "intent").unwrap();
+                        }
+                        Err(crate::storage::StorageError::Database)
+                    },
+                )
+                .unwrap();
+            assert_eq!(stored.as_deref(), Some(row.text.as_str()));
+            let proof = AttemptProof {
+                intent_id: job.request.intent_id.clone(),
+                session_id: job.request.session_id.clone(),
+                artifact_id: job.request.artifact_id.clone(),
+                transcript_id: row.id.clone(),
+            };
+            assert_eq!(
+                jobs.claim_delivery("overlay", &proof, &row.text, (true, true))
+                    .is_some(),
+                mode != "cancelled during write"
+            );
+            let edits = if matches!(mode, "accepted" | "cancelled during write") {
+                assert_eq!(row.text, OUTPUT);
+                json!([
+                    {"start":13,"end":19,"fromStart":13,"fromEnd":20},
+                    {"start":20,"end":20,"fromStart":21,"fromEnd":24},
+                    {"start":58,"end":64,"fromStart":63,"fromEnd":70},
+                    {"start":65,"end":65,"fromStart":71,"fromEnd":74},
+                    {"start":71,"end":77,"fromStart":81,"fromEnd":84},
+                    {"start":78,"end":82}
+                ])
+            } else {
+                assert_eq!(row.text, INPUT);
+                json!([{"start":81,"end":87,"fromStart":81,"fromEnd":84}])
+            };
+            assert_eq!(
+                serde_json::to_value(offsets).unwrap(),
+                json!({"baseOrdinal":0,"tailStart":0,"edits":edits})
+            );
+        }
+    })
+}
+
+#[test]
 fn hosted_polish_cancellation_during_lookup_or_response_never_replays_work() {
     use crate::services::polish::HostedFixture;
     tauri::async_runtime::block_on(async {

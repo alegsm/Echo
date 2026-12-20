@@ -93,7 +93,7 @@ fn block(words: &[Range<usize>], range: Range<usize>, end: usize) -> Range<usize
     words[range.start].start..words[range.end - 1].end
 }
 
-// Both inputs are one bounded literal rule, or the policy-bounded Polish input.
+// Both inputs are one bounded literal rule.
 pub(super) fn changes<T: Eq>(
     before: &[T],
     after: &[T],
@@ -271,67 +271,52 @@ impl Published {
         })
     }
 
-    // The validator preserves protected writes. Transfer them by aligned
-    // token index, even if Polish removed a lead-in or shortened a separator.
+    // Polish never inserts or reorders tokens. Its validated skips identify
+    // the retained occurrence even when adjacent words also changed spelling.
     pub fn compose(
         &self,
         input: &str,
         accepted: &str,
+        skipped: &[usize],
         original: Option<&Corrections>,
     ) -> Option<Corrections> {
-        let before: Vec<_> = input.split_whitespace().collect();
-        let after: Vec<_> = accepted.split_whitespace().collect();
         let old: Vec<_> = tokens(input).map(|s| units(input, s)).collect();
         let new: Vec<_> = tokens(accepted).map(|s| units(accepted, s)).collect();
+        let end = accepted.encode_utf16().count();
         let mut edits = Vec::new();
-        let mut aligned = vec![None; before.len()];
-        let (mut i, mut j) = (0, 0);
-        changes(&before, &after, |from, to| {
-            while i < from.start {
-                aligned[i] = Some(j);
-                i += 1;
-                j += 1;
+        let mut after = accepted.split_whitespace();
+        let mut omissions = skipped.iter().copied().peekable();
+        let mut j = 0;
+        let mut verified = true;
+        for (i, word) in input.split_whitespace().enumerate() {
+            verified &= self
+                .words
+                .get(i)
+                .is_some_and(|w| w.key == self.keys.hash_one(word));
+            let source = verified.then(|| self.words[i].units.clone());
+            if omissions.next_if_eq(&i).is_some() {
+                if source.is_some() {
+                    edits.push(Edit::new(block(&new, j..j, end), source));
+                }
+                continue;
             }
-            // The accepted pass can add punctuation to the last protected
-            // token. Keep that token mapped even though its spelling changed.
-            for (a, b) in from.clone().rev().zip(to.clone().rev()) {
-                aligned[a] = Some(b);
+            if word != after.next()? {
+                edits.push(Edit::new(new[j].clone(), source));
             }
-            i = from.end;
-            j = to.end;
-            let end = from.end.min(self.words.len());
-            let verified = from.start < end
-                && (0..end).all(|k| self.words[k].key == self.keys.hash_one(before[k]));
-            let source =
-                verified.then(|| self.words[from.start].units.start..self.words[end - 1].units.end);
-            if !to.is_empty() || source.is_some() {
-                edits.push(Edit::new(
-                    block(&new, to, accepted.encode_utf16().count()),
-                    source,
-                ));
-            }
-        });
-        while i < before.len() {
-            aligned[i] = Some(j);
-            i += 1;
             j += 1;
         }
+
+        // A protected write cannot contain a skip. Shift both boundaries
+        // by the number of preceding deletions, including for empty writes.
+        let rebase = |i| i - skipped.partition_point(|&k| k < i);
         for edit in original.into_iter().flat_map(|c| &c.edits) {
-            let start = old.partition_point(|span| span.end <= edit.start);
-            let end = old.partition_point(|span| span.start < edit.end);
-            if let Some(at) = aligned
-                .get(start)
-                .copied()
-                .flatten()
-                .or_else(|| (start == old.len()).then_some(new.len()))
-            {
-                if end >= start && at + end - start <= new.len() {
-                    let range = block(&new, at..at + end - start, accepted.encode_utf16().count());
-                    edits.push(Edit::new(
-                        range,
-                        edit.from_start.zip(edit.from_end).map(|(a, b)| a..b),
-                    ));
-                }
+            let start = rebase(old.partition_point(|span| span.end <= edit.start));
+            let stop = rebase(old.partition_point(|span| span.start < edit.end));
+            if start <= stop && stop <= new.len() {
+                edits.push(Edit::new(
+                    block(&new, start..stop, end),
+                    edit.from_start.zip(edit.from_end).map(|(a, b)| a..b),
+                ));
             }
         }
         edits.sort_by_key(|e| (e.start, e.end));
@@ -388,12 +373,31 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn only_a_verified_deletion_can_share_the_start_of_a_changed_neighbour() {
+        let mut published = Published::default();
+        published.append(2, "um, we should");
+        let result = published.compose("um, we should uh leave", "We should leave.", &[0, 3], None);
+        assert_eq!(
+            serde_json::to_value(result).unwrap(),
+            json!({"baseOrdinal":2,"tailStart":0,"edits":[
+                {"start":0,"end":0,"fromStart":0,"fromEnd":3},
+                {"start":0,"end":2,"fromStart":4,"fromEnd":6},
+                {"start":10,"end":16}
+            ]})
+        );
+    }
+
+    #[test]
     fn punctuation_on_a_final_replacement_keeps_one_source_and_one_destination() {
         let mut published = Published::default();
         published.append(7, "we meet at git");
         let original = published.finish(vec![Edit::new(11..17, Some(11..14))], 0);
-        let result =
-            published.compose("we meet at GitHub", "We meet at GitHub.", original.as_ref());
+        let result = published.compose(
+            "we meet at GitHub",
+            "We meet at GitHub.",
+            &[],
+            original.as_ref(),
+        );
         assert_eq!(
             serde_json::to_value(result).unwrap(),
             json!({

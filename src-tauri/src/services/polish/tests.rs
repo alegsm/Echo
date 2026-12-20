@@ -197,6 +197,144 @@ fn both_routes_keep_ordered_words_and_protected_writes() {
 }
 
 #[test]
+fn hesitation_deletions_follow_the_proposal_and_frozen_language() {
+    use Language::{English, Mixed, Spanish};
+    let shared = [
+        ("We should, um, leave now.", "We should leave now."),
+        ("we should uh leave now", "we should leave now."),
+        (
+            "I think, um, we should, uh, move this to Friday",
+            "I think we should move this to Friday.",
+        ),
+        (
+            "I think, um, we should, uh, move this to Friday",
+            "I think, um, we should move this to Friday.",
+        ),
+        (
+            "I think, um, we should, uh, move this to Friday",
+            "I think we should, uh, move this to Friday.",
+        ),
+        ("Uh we should leave now", "we should leave now."),
+        ("Um I think we should leave", "I think we should leave."),
+        ("We should um leave now", "We should leave now."),
+        ("we erm should hmm leave today", "we should leave today."),
+        (
+            "We should um check that it’s ready",
+            "We should check that it’s ready.",
+        ),
+        (
+            "We should uh leave when it's ready",
+            "We should leave when it's ready.",
+        ),
+    ];
+    let english = [
+        ("um, we forgot the folded map", "We forgot the folded map."),
+        ("Hmm, we should, erm, leave today", "We should leave today."),
+        ("Erm please bring the book", "Please bring the book."),
+        ("we should uh leave now", "We should leave now."),
+    ];
+    let unsafe_edits = [
+        ("Huh? We should leave now", "We should leave now."),
+        ("Hmm. We should leave now", "We should leave now."),
+        ("We should like leave now", "We should leave now."),
+        ("We should ‘um’ leave now", "We should leave now."),
+        ("「We should um leave now」", "「We should leave now」"),
+        (
+            "She said “we should um leave now”",
+            "She said “we should leave now”",
+        ),
+        (
+            "She said 'we should um leave now'",
+            "She said 'we should leave now'",
+        ),
+        (
+            "She said \"we should um leave now",
+            "She said \"we should leave now",
+        ),
+        ("We should say um aloud", "We should say aloud."),
+        ("We should um um leave now", "We should um leave now."),
+        ("We should, um, uh, leave now", "We should, uh, leave now."),
+        ("We should um leave leave now", "We should leave now."),
+        ("We should um leave no stay", "We should stay."),
+        (
+            "We should um visit Alice at 5",
+            "We should visit Alicia at 5.",
+        ),
+        (
+            "We should um visit Alice at 5",
+            "We should visit Alice at 6.",
+        ),
+        ("We should um keep user_id", "We should keep userId."),
+        ("We should Um leave now", "We should leave now."),
+        ("We should, um leave now", "We should leave now."),
+        ("We should um, leave now", "We should leave now."),
+        ("We should. um leave now", "We should leave now."),
+        ("We should um leave, now", "We should leave now."),
+        ("quero um café agora", "quero café agora."),
+        ("wir treffen uns um acht", "wir treffen uns acht."),
+        ("We should meet um acht", "We should meet acht."),
+        ("We should um acht gehen", "We should acht gehen."),
+        ("We should um livro agora", "We should livro agora."),
+        ("We should um and ah", "We should and ah."),
+        ("We should um café agora", "We should café agora."),
+    ];
+    for route in [Route::Onivo, Route::Hosted(HostedModel::Qwen), Route::S1] {
+        for language in [English, Mixed, Spanish] {
+            let explicit = matches!(language, English);
+            let check = |(text, proposed): (&str, &str), allowed, protected| {
+                let input = Input {
+                    text: text.to_owned(),
+                    language,
+                    partial: false,
+                    protected,
+                };
+                let mut sent = false;
+                let result = block_on(pass(
+                    &input,
+                    Some(route),
+                    &Cancellation::default(),
+                    || true,
+                    async |_, _, _| {
+                        sent = true;
+                        Ok(if route == Route::S1 {
+                            envelope(proposed).to_string().into_bytes()
+                        } else {
+                            answer(proposed)
+                        })
+                    },
+                ));
+                let dispatch = route != Route::S1 || explicit;
+                assert_eq!(sent, dispatch, "{text}");
+                let expected = if dispatch && allowed { proposed } else { text };
+                assert_eq!(
+                    result.text.as_deref(),
+                    Some(expected),
+                    "{text} -> {proposed}"
+                );
+            };
+            // Keeping the hesitation and adding a period is also safe in Spanish.
+            check(
+                ("We should um leave now", "We should um leave now."),
+                true,
+                vec![],
+            );
+            for pair in shared {
+                check(pair, !matches!(language, Spanish), vec![]);
+            }
+            for pair in english {
+                check(pair, explicit, vec![]);
+            }
+            for pair in unsafe_edits {
+                check(pair, false, vec![]);
+            }
+            for protected in [9..10, 10..11, 11..13, 13..15] {
+                check(shared[0], false, std::iter::once(protected).collect());
+            }
+        }
+    }
+}
+
+#[test]
 fn revoked_consent_cannot_be_restored_for_a_pending_request() {
     for change_key in [false, true] {
         let access = ready();
@@ -373,9 +511,15 @@ fn frozen_hint_and_utf8_writes_protect_only_actual_matches() {
         language: Language::Mixed,
         partial: false,
     };
-    assert!(input.accepts("á North Studio goes to North  Studio and old  town."));
-    assert!(!input.accepts("á North  Studio goes to North Studio and old  town."));
-    assert!(!input.accepts("á North  Studio goes to North  Studio and old town."));
+    assert!(input
+        .validate("á North Studio goes to North  Studio and old  town.")
+        .is_some());
+    assert!(input
+        .validate("á North  Studio goes to North Studio and old  town.")
+        .is_none());
+    assert!(input
+        .validate("á North  Studio goes to North  Studio and old town.")
+        .is_none());
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let count = calls.clone();
     let engine = Ready::new(move |_| {

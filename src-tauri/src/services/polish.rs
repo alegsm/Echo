@@ -72,6 +72,7 @@ enum Status {
 }
 
 struct Outcome<'a> {
+    skipped: Vec<usize>,
     text: Option<Cow<'a, str>>,
     status: Status,
 }
@@ -119,11 +120,13 @@ async fn pass<'a>(
     let fallback = |status| {
         if cancel.cancelled() {
             Outcome {
+                skipped: Vec::new(),
                 text: None,
                 status: Status::Cancelled,
             }
         } else {
             Outcome {
+                skipped: Vec::new(),
                 text: Some(Cow::Borrowed(input.text.as_str())),
                 status,
             }
@@ -150,8 +153,9 @@ async fn pass<'a>(
         let mut pending = std::pin::pin!(async {
             let bytes = send(route, body, deadline).await.ok()?;
             let edit = wire::reply(route, &bytes)?;
-            Some(if input.accepts(&edit) {
+            Some(if let Some(skipped) = input.validate(&edit) {
                 Outcome {
+                    skipped,
                     text: Some(Cow::Owned(edit)),
                     status: Status::Accepted,
                 }
@@ -203,6 +207,7 @@ pub(crate) struct Ready {
 
 #[derive(Clone)]
 pub(crate) struct Edit {
+    skipped: Vec<usize>,
     text: String,
     ready: Arc<Ready>,
 }
@@ -214,6 +219,9 @@ impl std::fmt::Debug for Edit {
 }
 
 impl Edit {
+    pub(crate) fn skipped(&self) -> &[usize] {
+        &self.skipped
+    }
     pub(crate) fn text(&self) -> &str {
         &self.text
     }
@@ -260,6 +268,7 @@ impl Ready {
     async fn run_for<'a>(&self, input: &'a Input, job: &Dispatch<'_>) -> Outcome<'a> {
         let Ok(request) = self.request.try_lock() else {
             return Outcome {
+                skipped: Vec::new(),
                 text: Some(Cow::Borrowed(&input.text)),
                 status: Status::Skipped,
             };
@@ -314,6 +323,7 @@ impl Ready {
         let outcome = self.run_for(&input, &job).await;
         match (outcome.status, outcome.text) {
             (Status::Accepted, Some(Cow::Owned(edit))) if edit != text => Some(Edit {
+                skipped: outcome.skipped,
                 text: edit,
                 ready: self.clone(),
             }),
