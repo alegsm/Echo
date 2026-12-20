@@ -256,6 +256,17 @@ impl CaptureDictations {
                 fake.inner().clone()
             });
         let mut entry = self.entry(request, jobs, provider, start_job, route, recovery);
+        if let Some(runtime) = app.try_state::<crate::services::runtime::EchoRuntime>() {
+            let _ = entry
+                .run
+                .polish_diagnostics
+                .set(crate::services::polish::Diagnostics::new(
+                    runtime.inner().clone(),
+                    #[cfg(test)]
+                    app.try_state::<crate::services::polish::Records>()
+                        .map(|r| r.inner().clone()),
+                ));
+        }
         let ready = match &entry.recovery {
             Some(saved) => saved.polish.clone(),
             None => app

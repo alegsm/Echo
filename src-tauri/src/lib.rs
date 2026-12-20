@@ -63,8 +63,7 @@ pub fn run() {
     let context = tauri::generate_context!();
     let log_directory = bounded_log::platform_log_directory(&context.config().identifier)
         .expect("Echo log directory should be available");
-    let log_dispatch =
-        bounded_log::dispatch(log_directory).expect("Echo log writer should initialize");
+    let (log_dispatch, retention) = bounded_log::deferred(log_directory);
     let builder = tauri::Builder::default()
         // Registered first so a second launch hands off before any other plugin starts.
         // Its arguments and working directory are ignored: it can only show the dashboard.
@@ -89,6 +88,7 @@ pub fn run() {
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .manage(providers::http_client().expect("Provider HTTP client should initialize"))
+        .manage(retention)
         .manage(EchoRuntime::default())
         .manage(TranscriptionJobs::default())
         .manage(background_mode::DeferredDashboard::default())

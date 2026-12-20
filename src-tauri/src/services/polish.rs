@@ -34,8 +34,9 @@ use std::{
 };
 use tokio::{sync::watch, time::Instant};
 
-use policy::Input;
 use policy::Language;
+pub(crate) use policy::Skip;
+use policy::{Input, Rejection};
 pub(crate) const MAX_BYTES: usize = policy::MAX_BYTES;
 use super::credentials::polish::Markers;
 #[cfg(test)]
@@ -62,13 +63,17 @@ const LIMIT: Duration = Duration::from_secs(1);
 
 #[derive(PartialEq, Eq)]
 enum Status {
-    Skipped,
+    Skipped(Skip),
+    Revoked,
+    Malformed,
+    WatchFailed,
     Cancelled,
     Timeout,
     Failed,
     // Only the offline scorer examines a refused proposal. Never deliver it.
-    Refused(#[cfg(test)] String),
+    Refused(Rejection, #[cfg(test)] String),
     Accepted,
+    Unchanged,
 }
 
 struct Outcome<'a> {
@@ -104,7 +109,7 @@ async fn correct<'a>(
         permit.map(|p| p.route),
         cancel,
         || access.permit(selection) == permit,
-        async |route, body, _| send(route, body).await,
+        async |route, body, _| send(route, body).await.map_err(|()| Status::Failed),
     )
     .await
 }
@@ -114,7 +119,7 @@ async fn pass<'a>(
     route: Option<Route>,
     cancel: &Cancellation,
     live: impl Fn() -> bool,
-    send: impl AsyncFnOnce(Route, Vec<u8>, Instant) -> Result<Vec<u8>, ()>,
+    send: impl AsyncFnOnce(Route, Vec<u8>, Instant) -> Result<Vec<u8>, Status>,
 ) -> Outcome<'a> {
     let deadline = Instant::now() + LIMIT;
     let fallback = |status| {
@@ -136,13 +141,16 @@ async fn pass<'a>(
         return fallback(Status::Cancelled);
     }
     let Some(route) = route else {
-        return fallback(Status::Skipped);
+        return fallback(Status::Skipped(Skip::Inactive));
     };
-    if (route == Route::S1 && !matches!(input.language, Language::English)) || !input.eligible() {
-        return fallback(Status::Skipped);
+    if route == Route::S1 && !matches!(input.language, Language::English) {
+        return fallback(Status::Skipped(Skip::UnsupportedLanguage));
+    }
+    if let Err(reason) = input.eligible() {
+        return fallback(Status::Skipped(reason));
     }
     let Some(body) = wire::request(route, &input.text) else {
-        return fallback(Status::Skipped);
+        return fallback(Status::Skipped(Skip::RequestBudget));
     };
 
     // Only credential lookup may outlive the future. Dropping it also
@@ -151,19 +159,24 @@ async fn pass<'a>(
         let mut stop = cancel.0.subscribe();
         let mut cancelled = std::pin::pin!(stop.wait_for(|v| *v));
         let mut pending = std::pin::pin!(async {
-            let bytes = send(route, body, deadline).await.ok()?;
-            let edit = wire::reply(route, &bytes)?;
-            Some(if let Some(skipped) = input.validate(&edit) {
-                Outcome {
+            let bytes = match send(route, body, deadline).await {
+                Ok(bytes) => bytes,
+                Err(status) => return Some(fallback(status)),
+            };
+            let Some(edit) = wire::reply(route, &bytes) else {
+                return Some(fallback(Status::Malformed));
+            };
+            Some(match input.validate(&edit) {
+                Ok(skipped) => Outcome {
                     skipped,
                     text: Some(Cow::Owned(edit)),
                     status: Status::Accepted,
-                }
-            } else {
-                fallback(Status::Refused(
+                },
+                Err(reason) => fallback(Status::Refused(
+                    reason,
                     #[cfg(test)]
                     edit,
-                ))
+                )),
             })
         });
         tokio::time::timeout_at(
@@ -182,7 +195,7 @@ async fn pass<'a>(
     } else if result.is_err() || Instant::now() >= deadline {
         fallback(Status::Timeout)
     } else if !live() {
-        fallback(Status::Skipped)
+        fallback(Status::Revoked)
     } else {
         result
             .ok()
@@ -262,15 +275,21 @@ impl Ready {
 
     #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
     async fn run<'a>(&self, input: &'a Input) -> Outcome<'a> {
-        self.run_for(input, &Dispatch::fixture()).await
+        self.run_for(input, &Dispatch::fixture(), &mut Stage::NotStarted)
+            .await
     }
 
-    async fn run_for<'a>(&self, input: &'a Input, job: &Dispatch<'_>) -> Outcome<'a> {
+    async fn run_for<'a>(
+        &self,
+        input: &'a Input,
+        job: &Dispatch<'_>,
+        stage: &mut Stage,
+    ) -> Outcome<'a> {
         let Ok(request) = self.request.try_lock() else {
             return Outcome {
                 skipped: Vec::new(),
                 text: Some(Cow::Borrowed(&input.text)),
-                status: Status::Skipped,
+                status: Status::Skipped(Skip::Busy),
             };
         };
         pass(
@@ -280,8 +299,11 @@ impl Ready {
             || (job.fence)(&|| true),
             async |_, body, deadline| match &*request {
                 #[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
-                Backend::Local(send) => send(body).await,
-                Backend::Hosted(sender) => sender.send(self, job, deadline, body).await,
+                Backend::Local(send) => {
+                    *stage = Stage::TransportInvoked;
+                    send(body).await.map_err(|()| Status::Failed)
+                }
+                Backend::Hosted(sender) => sender.send(self, job, deadline, body, stage).await,
             },
         )
         .await
@@ -298,6 +320,7 @@ impl Ready {
             .await
     }
 
+    #[cfg(test)]
     pub(crate) async fn correct_for(
         self: &Arc<Self>,
         text: &str,
@@ -305,7 +328,30 @@ impl Ready {
         hint: Option<&str>,
         job: Dispatch<'_>,
     ) -> Option<Edit> {
-        if text.len() > policy::MAX_BYTES || self.cancel.cancelled() {
+        self.evaluate_for(
+            text,
+            protected,
+            hint,
+            job,
+            &mut Evaluation::new(Some(self), None),
+        )
+        .await
+    }
+
+    pub(crate) async fn evaluate_for(
+        self: &Arc<Self>,
+        text: &str,
+        protected: Vec<Range<usize>>,
+        hint: Option<&str>,
+        job: Dispatch<'_>,
+        evaluation: &mut Evaluation<'_>,
+    ) -> Option<Edit> {
+        if self.cancel.cancelled() {
+            evaluation.status = Status::Revoked;
+            return None;
+        }
+        if text.len() > policy::MAX_BYTES {
+            evaluation.skip(Skip::TooLong);
             return None;
         }
         let language = match hint.map(|s| s.split('-').next().unwrap_or_default()) {
@@ -320,14 +366,173 @@ impl Ready {
             partial: false,
             language,
         };
-        let outcome = self.run_for(&input, &job).await;
-        match (outcome.status, outcome.text) {
+        let outcome = self.run_for(&input, &job, &mut evaluation.stage).await;
+        evaluation.status = if self.cancel.cancelled() {
+            Status::Revoked
+        } else if outcome.status == Status::Revoked && !(job.fence)(&|| true) {
+            // The job can lose its fence inside a poll, before the outer
+            // cancellation watcher gets another turn.
+            Status::Cancelled
+        } else {
+            outcome.status
+        };
+        match (&evaluation.status, outcome.text) {
             (Status::Accepted, Some(Cow::Owned(edit))) if edit != text => Some(Edit {
                 skipped: outcome.skipped,
                 text: edit,
                 ready: self.clone(),
             }),
+            (Status::Accepted, _) => {
+                evaluation.status = Status::Unchanged;
+                None
+            }
             _ => None,
         }
+    }
+}
+
+pub(crate) struct Diagnostics {
+    runtime: super::runtime::EchoRuntime,
+    #[cfg(test)]
+    records: Option<Records>,
+}
+
+impl Diagnostics {
+    pub(crate) fn new(
+        runtime: super::runtime::EchoRuntime,
+        #[cfg(test)] records: Option<Records>,
+    ) -> Self {
+        Self {
+            runtime,
+            #[cfg(test)]
+            records,
+        }
+    }
+}
+
+enum Stage {
+    NotStarted,
+    BackendAttempted,
+    TransportInvoked,
+}
+
+/// Owned by final release. A dropped pass leaves the default cancelled outcome.
+/// This guard never receives transcript, request or response bytes in production.
+pub(crate) struct Evaluation<'a> {
+    diagnostics: Option<&'a Diagnostics>,
+    route: Option<Route>,
+    stage: Stage,
+    status: Status,
+    start: std::time::Instant,
+}
+
+impl<'a> Evaluation<'a> {
+    pub(crate) fn new(ready: Option<&Ready>, diagnostics: Option<&'a Diagnostics>) -> Self {
+        Self {
+            diagnostics,
+            route: ready.map(|r| r.route),
+            stage: Stage::NotStarted,
+            status: Status::Cancelled,
+            start: std::time::Instant::now(),
+        }
+    }
+
+    pub(crate) fn skip(&mut self, reason: Skip) {
+        self.status = Status::Skipped(reason);
+    }
+
+    pub(crate) fn watch_failed(&mut self) {
+        self.status = Status::WatchFailed;
+    }
+}
+
+impl Drop for Evaluation<'_> {
+    fn drop(&mut self) {
+        let Some(diagnostics) = self.diagnostics.filter(|d| d.runtime.detailed_logging()) else {
+            return;
+        };
+        let route = match self.route {
+            None => "none",
+            Some(Route::Onivo) => "onivo",
+            Some(Route::S1) => "s1",
+            Some(Route::Hosted(_)) => "hosted",
+        };
+        let stage = match self.stage {
+            Stage::NotStarted => "not_started",
+            Stage::BackendAttempted => "backend_attempted",
+            Stage::TransportInvoked => "transport_invoked",
+        };
+        let (outcome, reason) = match self.status {
+            Status::Accepted => ("accepted", "none"),
+            Status::Unchanged => ("unchanged", "none"),
+            Status::Cancelled => ("cancelled", "none"),
+            Status::Timeout => ("timeout", "none"),
+            Status::Revoked => ("revoked", "none"),
+            Status::Failed => ("failed", "backend"),
+            Status::WatchFailed => ("failed", "watch"),
+            Status::Malformed => ("failed", "malformed_reply"),
+            Status::Skipped(reason) => (
+                "skipped",
+                match reason {
+                    Skip::Inactive => "inactive",
+                    Skip::Busy => "busy",
+                    Skip::MissingSpeech => "missing_speech",
+                    Skip::Partial => "partial",
+                    Skip::Gaps => "gaps",
+                    Skip::ProtectionUnavailable => "protection_unavailable",
+                    Skip::UnsupportedLanguage => "unsupported_language",
+                    Skip::TooLong => "too_long",
+                    Skip::Controls => "controls",
+                    Skip::TooShort => "too_short",
+                    Skip::InvalidRange => "invalid_range",
+                    Skip::RequestBudget => "request_budget",
+                },
+            ),
+            Status::Refused(reason, ..) => (
+                "rejected",
+                match reason {
+                    Rejection::WordOrder => "word_order",
+                    Rejection::ProtectedWrite => "protected_write",
+                    Rejection::HesitationContext => "hesitation_context",
+                    Rejection::Spacing => "spacing",
+                    Rejection::Ending => "ending",
+                },
+            ),
+        };
+        let elapsed_ms = self.start.elapsed().as_millis().min(u32::MAX as u128);
+        let line = format!("polish route={route} stage={stage} outcome={outcome} reason={reason} elapsed_ms={elapsed_ms}");
+        diagnostics.write(line);
+    }
+}
+
+impl Diagnostics {
+    fn write(&self, line: String) {
+        #[cfg(test)]
+        if let Some(records) = &self.records {
+            records.0.lock().unwrap().push(line);
+            return;
+        }
+        log::info!("{line}");
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(crate) struct Records(Arc<std::sync::Mutex<Vec<String>>>);
+
+#[cfg(test)]
+impl Records {
+    pub(crate) fn expect(&self, route: &str, stage: &str, outcome: &str, reason: &str) {
+        let records = self.0.lock().unwrap();
+        assert_eq!(records.len(), 1);
+        let (fields, millis) = records[0].split_once(" elapsed_ms=").unwrap();
+        assert_eq!(
+            fields,
+            format!("polish route={route} stage={stage} outcome={outcome} reason={reason}")
+        );
+        assert!(millis.parse::<u32>().is_ok());
+    }
+    pub(crate) fn expect_empty(&self) {
+        assert!(self.0.lock().unwrap().is_empty());
     }
 }

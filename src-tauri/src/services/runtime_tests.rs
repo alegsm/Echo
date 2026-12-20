@@ -198,13 +198,17 @@ fn stale_settings_revision_cannot_overwrite_runtime_state() {
         initial.snapshot.active_shortcut,
         defaults.push_to_talk_shortcut
     );
+    assert!(!runtime.detailed_logging());
     let first = crate::storage::PersistedSettings {
+        debug_logging_enabled: true,
         provider_id: "openai-gpt-4o-mini-transcribe".to_string(),
         ..Default::default()
     };
     runtime.replace_persisted_settings(0, &first).unwrap();
 
+    assert!(runtime.detailed_logging());
     let mut latest = first.clone();
+    latest.debug_logging_enabled = false;
     latest.provider_id = "xai-stt".to_string();
     latest.push_to_talk_shortcut = "Alt+Space".to_string();
     let committed = runtime.replace_persisted_settings(2, &latest).unwrap();
@@ -218,6 +222,7 @@ fn stale_settings_revision_cannot_overwrite_runtime_state() {
     assert_eq!(stale.snapshot.active_provider_id, "xai-stt");
     assert_eq!(stale.snapshot.active_shortcut, "Alt+Space");
     let duplicate = runtime.replace_persisted_settings(2, &first).unwrap();
+    assert!(!runtime.detailed_logging());
     assert_eq!(duplicate.sequence, stale.sequence);
     assert_eq!(duplicate.snapshot.active_shortcut, "Alt+Space");
     assert_eq!(duplicate.snapshot.active_provider_id, "xai-stt");

@@ -113,10 +113,11 @@ mod tests {
             std::fs::remove_dir_all(&directory).unwrap();
             let records: Vec<&str> = log.lines().collect();
             assert_eq!(records.len(), 1, "{log}");
-            let (location, message) = match records[0].split_once(" message=") {
-                Some((location, message)) => (location, Some(message)),
-                None => (records[0], None),
-            };
+            let (location, message) =
+                match crate::bounded_log::payload(records[0]).split_once(" message=") {
+                    Some((location, message)) => (location, Some(message)),
+                    None => (crate::bounded_log::payload(records[0]), None),
+                };
             assert!(
                 location.starts_with(&format!("panic thread={NAME} location=")),
                 "{log}"

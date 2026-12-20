@@ -16,18 +16,19 @@ pub(super) enum Grade {
 
 pub(super) fn grade(case: &Case, original: &str, result: &Outcome<'_>) -> Grade {
     match &result.status {
+        Status::Unchanged => Grade::Untouched,
         Status::Accepted => match result.text.as_deref() {
             Some(text) if text == original => Grade::Untouched,
             Some(text) if case.acceptable(text) => Grade::Useful,
             Some(text) if text == case.harmful => Grade::Harmful,
             _ => Grade::UnjudgedEdit,
         },
-        Status::Refused(text) if case.acceptable(text) => Grade::ValidRefused,
-        Status::Refused(text) if text == case.harmful => Grade::CorrectlyRefused,
-        Status::Refused(_) => Grade::UnjudgedRefusal,
-        Status::Skipped | Status::Cancelled => Grade::Skipped,
+        Status::Refused(_, text) if case.acceptable(text) => Grade::ValidRefused,
+        Status::Refused(_, text) if text == case.harmful => Grade::CorrectlyRefused,
+        Status::Refused(..) => Grade::UnjudgedRefusal,
+        Status::Skipped(_) | Status::Revoked | Status::Cancelled => Grade::Skipped,
         Status::Timeout => Grade::Timeout,
-        Status::Failed => Grade::Failed,
+        Status::WatchFailed | Status::Failed | Status::Malformed => Grade::Failed,
     }
 }
 

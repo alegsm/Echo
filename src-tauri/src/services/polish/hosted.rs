@@ -1,5 +1,5 @@
 //! An activation contains no key. Only the final dictation future owns a send.
-use super::{wire, Dispatch, Grant, Ready};
+use super::{wire, Dispatch, Grant, Ready, Skip, Stage, Status};
 use crate::services::credentials::polish::{Presence, Provider, Reader};
 use reqwest::{
     header::{HeaderValue, AUTHORIZATION, CONTENT_TYPE},
@@ -115,11 +115,16 @@ impl Sender {
         job: &Dispatch<'_>,
         deadline: Instant,
         body: Vec<u8>,
-    ) -> Result<Vec<u8>, ()> {
+        stage: &mut Stage,
+    ) -> Result<Vec<u8>, Status> {
         let authorized = || (job.fence)(&|| self.reader.allows(&self.grant, ready, deadline));
-        let permit = self.slot.clone().try_acquire_owned().map_err(|_| ())?;
+        let permit = self
+            .slot
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Status::Skipped(Skip::Busy))?;
         if !authorized() {
-            return Err(());
+            return Err(Status::Revoked);
         }
         let grant = self.grant.clone();
         let reader = self.reader.clone();
@@ -128,16 +133,18 @@ impl Sender {
         // Dropping this future closes the receiver. A queued lookup may no
         // longer start, and a stalled lookup keeps the slot until it returns.
         let (owner, _pending) = tokio::sync::oneshot::channel::<()>();
+        *stage = Stage::BackendAttempted;
         let (_permit, result) = tokio::task::spawn_blocking(move || {
             let live = || !owner.is_closed() && !*stop.borrow() && Instant::now() < deadline;
             (permit, reader.lookup(&grant, markers, live))
         })
         .await
-        .map_err(|_| ())?;
+        .map_err(|_| Status::Failed)?;
         let reject = |reason| {
             if authorized() {
                 self.reader.reject(&self.grant, reason);
             }
+            Status::Failed
         };
         let key = result.map_err(reject)?;
         let request = self
@@ -147,16 +154,21 @@ impl Sender {
         drop(key);
         // Linearization point. No state lock crosses transport I/O.
         if !authorized() {
-            return Err(());
+            return Err(Status::Revoked);
         }
-        let (status, response) = self.transport.execute(request).await?;
+        *stage = Stage::TransportInvoked;
+        let (status, response) = self
+            .transport
+            .execute(request)
+            .await
+            .map_err(|()| Status::Failed)?;
         match status {
-            StatusCode::OK => wire::bounded(response).await,
+            StatusCode::OK => wire::bounded(response).await.map_err(|()| Status::Failed),
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
                 reject(Presence::Invalid);
-                Err(())
+                Err(Status::Failed)
             }
-            _ => Err(()),
+            _ => Err(Status::Failed),
         }
     }
 }

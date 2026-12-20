@@ -8,7 +8,7 @@ use crate::services::polish::Polish;
 use crate::services::runtime::EchoRuntime;
 use crate::services::transcription_jobs::TranscriptionJobs;
 use crate::services::updater;
-use crate::{commands, diagnostics, platform};
+use crate::{commands, platform};
 use tauri::{AppHandle, Emitter, LogicalSize, Manager, WindowEvent};
 use tauri_plugin_global_shortcut::GlobalShortcutExt;
 
@@ -19,6 +19,7 @@ struct FnHotkeyEvent {
 }
 
 pub fn setup_application(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+    app.state::<crate::bounded_log::Control>().start();
     let audio_capture = initialize_runtime(app)?;
     updater::manage(app.handle());
     let launched_at_login =
@@ -35,9 +36,6 @@ pub fn setup_application(app: &mut tauri::App) -> Result<(), Box<dyn std::error:
         configure_dashboard(app.handle(), &dashboard);
     }
     start_modifier_monitor(app);
-    if let Err(error) = diagnostics::harden_log_directory_permissions(app.handle()) {
-        log::warn!("Could not harden diagnostic log permissions: {error}");
-    }
     show_tray_and_dashboard(app, dashboard_visible);
     updater::start(app.handle());
     Ok(())
@@ -135,6 +133,9 @@ pub fn shutdown_application<R: tauri::Runtime>(app: &AppHandle<R>) {
     }
     if let Some(capture) = app.try_state::<DesktopAudioCapture>() {
         capture.shutdown();
+    }
+    if let Some(control) = app.try_state::<crate::bounded_log::Control>() {
+        control.stop();
     }
 }
 

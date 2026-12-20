@@ -268,6 +268,7 @@ struct SegmentState {
 
 /// One capture's provider work. Only release may consume its final result.
 pub(crate) struct SegmentedDictation {
+    pub(crate) polish_diagnostics: std::sync::OnceLock<super::polish::Diagnostics>,
     pub(crate) polish_markers: std::sync::OnceLock<super::credentials::polish::Markers>,
     pub(crate) polish: std::sync::OnceLock<Arc<super::polish::Ready>>,
     replacements: std::sync::OnceLock<Arc<Matcher>>,
@@ -301,6 +302,7 @@ impl SegmentedDictation {
     ) -> Arc<Self> {
         let (changed, changes) = tauri::async_runtime::channel(1);
         Arc::new(Self {
+            polish_diagnostics: Default::default(),
             polish_markers: Default::default(),
             polish: Default::default(),
             replacements: Default::default(),
@@ -813,16 +815,36 @@ impl SegmentedDictation {
             ),
             None => Some(Vec::new()),
         };
-        if completion.has_speech && !completion.partial && completion.gap_ranges.is_empty() {
-            if let (Some(ready), Some(writes)) = (self.polish.get(), protected) {
+        {
+            use super::polish::{Evaluation, Skip};
+            let ready = self.polish.get();
+            let mut evaluation = Evaluation::new(
+                ready.map(Arc::as_ref),
+                self.polish_diagnostics
+                    .get()
+                    .filter(|_| job.settings.diagnostics),
+            );
+            if !completion.has_speech {
+                evaluation.skip(Skip::MissingSpeech);
+            } else if completion.partial {
+                evaluation.skip(Skip::Partial);
+            } else if !completion.gap_ranges.is_empty() {
+                evaluation.skip(Skip::Gaps);
+            } else if ready.is_none() {
+                evaluation.skip(Skip::Inactive);
+            } else if let (Some(ready), Some(writes)) = (ready, protected) {
                 let fence = |check: &dyn Fn() -> bool| {
                     let Ok(state) = self.state.lock() else {
                         return false;
                     };
                     Self::accepts_chunk(&state) && self.jobs.polish_if_live(&job, check)
                 };
-                let mut canceled = self.jobs.watch_polish(&job)?;
-                let mut pass = std::pin::pin!(ready.correct_for(
+                let mut canceled = self.jobs.watch_polish(&job).inspect_err(|error| {
+                    if error.code != SttJobErrorCode::JobCanceled {
+                        evaluation.watch_failed();
+                    }
+                })?;
+                let mut pass = std::pin::pin!(ready.evaluate_for(
                     &completion.provider.transcript,
                     writes,
                     job.settings.language.as_deref(),
@@ -830,6 +852,7 @@ impl SegmentedDictation {
                         markers: self.polish_markers.get().cloned(),
                         fence: &fence,
                     },
+                    &mut evaluation,
                 ));
                 completion.edit = self
                     .until_canceled(std::future::poll_fn(|cx| {
@@ -839,6 +862,8 @@ impl SegmentedDictation {
                         pass.as_mut().poll(cx).map(Ok)
                     }))
                     .await??;
+            } else {
+                evaluation.skip(Skip::ProtectionUnavailable);
             }
         }
         if let Some(edit) = &completion.edit {

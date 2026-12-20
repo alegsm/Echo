@@ -16,26 +16,67 @@ pub(super) struct Input {
     pub protected: Vec<Range<usize>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Skip {
+    Inactive,
+    Busy,
+    MissingSpeech,
+    Partial,
+    Gaps,
+    ProtectionUnavailable,
+    UnsupportedLanguage,
+    TooLong,
+    Controls,
+    TooShort,
+    InvalidRange,
+    RequestBudget,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Rejection {
+    WordOrder,
+    ProtectedWrite,
+    HesitationContext,
+    Spacing,
+    Ending,
+}
+
 impl Input {
-    pub(super) fn eligible(&self) -> bool {
-        !self.partial
-            && !matches!(self.language, Language::Unsupported)
-            && self.text.len() <= MAX_BYTES
-            && !self
-                .text
-                .chars()
-                .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
-            && self
-                .text
-                .split_whitespace()
-                .filter(|part| part.chars().any(char::is_alphabetic))
-                .take(4)
-                .count()
-                == 4
-            && self
-                .protected
-                .iter()
-                .all(|range| !range.is_empty() && self.text.get(range.clone()).is_some())
+    pub(super) fn eligible(&self) -> Result<(), Skip> {
+        if self.partial {
+            return Err(Skip::Partial);
+        }
+        if matches!(self.language, Language::Unsupported) {
+            return Err(Skip::UnsupportedLanguage);
+        }
+        if self.text.len() > MAX_BYTES {
+            return Err(Skip::TooLong);
+        }
+        if self
+            .text
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+        {
+            return Err(Skip::Controls);
+        }
+        if self
+            .text
+            .split_whitespace()
+            .filter(|part| part.chars().any(char::is_alphabetic))
+            .take(4)
+            .count()
+            < 4
+        {
+            return Err(Skip::TooShort);
+        }
+        if self
+            .protected
+            .iter()
+            .any(|range| range.is_empty() || self.text.get(range.clone()).is_none())
+        {
+            return Err(Skip::InvalidRange);
+        }
+        Ok(())
     }
 
     fn editable(&self, range: Range<usize>) -> bool {
@@ -71,7 +112,7 @@ impl Input {
     // Return the exact whitespace-token positions removed from the input.
     // Match retained words first. An omission must land on the next word
     // immediately, so repeated occurrences can never exchange places.
-    pub(super) fn validate(&self, edit: &str) -> Option<Vec<usize>> {
+    pub(super) fn validate(&self, edit: &str) -> Result<Vec<usize>, Rejection> {
         let words: Vec<_> = self
             .text
             .unicode_word_indices()
@@ -80,7 +121,7 @@ impl Input {
         let mut skipped = Vec::new();
         let (mut i, mut source, mut target) = (0, 0, 0);
         for (at, next) in edit.unicode_word_indices() {
-            let mut word = *words.get(i)?;
+            let mut word = *words.get(i).ok_or(Rejection::WordOrder)?;
             let space = &edit[target..at];
             if self.matches(word, next, word.start == 0) {
                 let gap = &self.text[source..word.start];
@@ -93,16 +134,31 @@ impl Input {
                         && self.text[..source].ends_with(char::is_alphabetic)
                         && word.text.starts_with(char::is_alphabetic))
                 {
-                    return None;
+                    return Err(if self.editable(source..word.start) {
+                        Rejection::Spacing
+                    } else {
+                        Rejection::ProtectedWrite
+                    });
                 }
             } else {
-                let right = *words.get(i + 1)?;
-                if space != (if i == 0 { "" } else { " " })
-                    || !self.matches(right, next, i == 0)
-                    || !self.editable(source..right.start)
-                    || !self.hesitation(&words, i)
-                {
-                    return None;
+                if !self.editable(word.start..word.end()) {
+                    return Err(Rejection::ProtectedWrite);
+                }
+                let right = *words.get(i + 1).ok_or(Rejection::WordOrder)?;
+                if !self.matches(right, next, i == 0) {
+                    return Err(Rejection::WordOrder);
+                }
+                if space != (if i == 0 { "" } else { " " }) {
+                    return Err(Rejection::Spacing);
+                }
+                if !self.editable(source..right.start) {
+                    return Err(Rejection::ProtectedWrite);
+                }
+                if !word.filler() {
+                    return Err(Rejection::WordOrder);
+                }
+                if !self.hesitation(&words, i) {
+                    return Err(Rejection::HesitationContext);
                 }
                 skipped.push(self.text[..word.start].split_whitespace().count());
                 word = right;
@@ -122,14 +178,19 @@ impl Input {
                     .rsplit(' ')
                     .next()
                     .is_some_and(|last| last.chars().all(char::is_alphabetic)));
-        (i == words.len() && valid_end).then_some(skipped)
+        if i != words.len() {
+            return Err(Rejection::WordOrder);
+        }
+        if !valid_end {
+            return Err(Rejection::Ending);
+        }
+        Ok(skipped)
     }
 
     fn hesitation(&self, words: &[Word<'_>], i: usize) -> bool {
         let word = words[i];
         let right = words[i + 1];
         if !matches!(self.language, Language::English | Language::Mixed)
-            || !word.filler()
             || right.filler()
             || !outside_quotes(&self.text, word.start)
         {

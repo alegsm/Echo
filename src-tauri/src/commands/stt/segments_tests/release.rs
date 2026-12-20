@@ -299,11 +299,20 @@ fn segments_all_failed_short_fallback_retains_marker_only_completion() {
             whole_outcome: Some(Err(fixture_error(SttJobErrorCode::ProviderTimeout))),
             ..Default::default()
         });
-        let run = dictation(&jobs, provider.clone(), Arc::new(Mutex::new(settings())));
+        let run = dictation(
+            &jobs,
+            provider.clone(),
+            Arc::new(Mutex::new(FrozenJobSettings {
+                diagnostics: true,
+                ..settings()
+            })),
+        );
+        let (_, records) = observe_polish(&run, true);
         let (_, result) = run.release(&release_audio(59_999, 1)).await.unwrap();
         assert_eq!(result.provider.transcript, "[Transcription gap]");
         assert!(result.partial);
         assert!(!result.has_speech);
+        records.expect("none", "not_started", "skipped", "missing_speech");
         assert_eq!(provider.calls.lock().unwrap().len(), 2);
         assert_eq!(provider.whole_calls.lock().unwrap().len(), 1);
     });
@@ -739,7 +748,15 @@ fn hosted_polish_cancellation_during_lookup_or_response_never_replays_work() {
                 fail: (mode == "partial").then_some(1),
                 ..Default::default()
             });
-            let run = dictation(&jobs, provider, Arc::new(Mutex::new(settings())));
+            let run = dictation(
+                &jobs,
+                provider,
+                Arc::new(Mutex::new(FrozenJobSettings {
+                    diagnostics: true,
+                    ..settings()
+                })),
+            );
+            let (_, records) = observe_polish(&run, true);
             let f = HostedFixture::qwen();
             assert!(run.polish.set(f.polish.ready().unwrap()).is_ok());
             let calls = Arc::new(AtomicUsize::new(0));
@@ -776,6 +793,7 @@ fn hosted_polish_cancellation_during_lookup_or_response_never_replays_work() {
                 assert!(result.partial && result.edit.is_none());
                 assert!(f.store.calls().is_empty());
                 assert_eq!(calls.load(Ordering::SeqCst), 0);
+                records.expect("hosted", "not_started", "skipped", "partial");
                 continue;
             }
             if mode == "lookup" {
@@ -800,12 +818,136 @@ fn hosted_polish_cancellation_during_lookup_or_response_never_replays_work() {
                     SttJobErrorCode::JobCanceled
                 );
             }
+            records.expect(
+                "hosted",
+                if mode == "lookup" {
+                    "backend_attempted"
+                } else {
+                    "transport_invoked"
+                },
+                if mode == "switch" {
+                    "revoked"
+                } else {
+                    "cancelled"
+                },
+                "none",
+            );
             if mode == "lookup" {
                 release.send(()).unwrap();
             } else {
                 assert!(answer.send(()).is_err());
             }
             assert_eq!(calls.load(Ordering::SeqCst), usize::from(mode != "lookup"));
+        }
+    })
+}
+
+fn observe_polish(
+    run: &SegmentedDictation,
+    initialized: bool,
+) -> (
+    crate::services::runtime::EchoRuntime,
+    crate::services::polish::Records,
+) {
+    let runtime = crate::services::runtime::EchoRuntime::default();
+    if initialized {
+        runtime
+            .replace_persisted_settings(
+                0,
+                &crate::storage::PersistedSettings {
+                    debug_logging_enabled: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+    let records = crate::services::polish::Records::default();
+    assert!(run
+        .polish_diagnostics
+        .set(crate::services::polish::Diagnostics::new(
+            runtime.clone(),
+            Some(records.clone())
+        ))
+        .is_ok());
+    (runtime, records)
+}
+
+#[test]
+fn polish_final_records_explain_fallback_and_require_both_settings() {
+    use crate::services::polish::Ready;
+    use serde_json::json;
+    tauri::async_runtime::block_on(async {
+        for (mode, outcome, reason) in [
+            ("same", "unchanged", "none"),
+            ("unprotected", "skipped", "protection_unavailable"),
+            ("hesitation", "rejected", "hesitation_context"),
+            ("change", "rejected", "word_order"),
+            ("spacing", "rejected", "spacing"),
+            ("ending", "rejected", "ending"),
+            ("malformed", "failed", "malformed_reply"),
+            ("error", "failed", "backend"),
+            ("pending", "timeout", "none"),
+            ("off_at_start", "", ""),
+            ("off_during", "", ""),
+            ("uninitialized", "", ""),
+        ] {
+            let jobs = TranscriptionJobs::default();
+            let text = if mode == "unprotected" {
+                "take um privateSentinel\0 home today"
+            } else {
+                "take um privateSentinel home today"
+            };
+            let provider = Arc::new(FakeProvider {
+                wav_ordinals: true,
+                delay_ms: Some(1),
+                outcomes: vec![(0, Ok(text.into()))],
+                ..Default::default()
+            });
+            let run = dictation(
+                &jobs,
+                provider,
+                Arc::new(Mutex::new(FrozenJobSettings {
+                    diagnostics: mode != "off_at_start",
+                    ..settings()
+                })),
+            );
+            let (runtime, records) = observe_polish(&run, mode != "uninitialized");
+            if mode == "unprotected" {
+                run.bind_replacements(Arc::new(
+                    crate::services::dictation::replacements::Matcher::compile([("home", "Home")]),
+                ));
+            }
+            let ready = Ready::new(move |_| {
+                if mode == "off_during" {
+                    runtime
+                        .replace_persisted_settings(1, &Default::default())
+                        .unwrap();
+                }
+                Box::pin(async move {
+                    let edit = match mode {
+                        "hesitation" => "take privateSentinel home today",
+                        "change" => "take um proposalSentinel home today",
+                        "spacing" => "take um  privateSentinel home today",
+                        "ending" => "take um privateSentinel home today!",
+                        "malformed" => return Ok(b"rawErrorSentinel".to_vec()),
+                        "error" => return Err(()),
+                        "pending" => return std::future::pending().await,
+                        _ => text,
+                    };
+                    Ok(json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":json!({"dictation":edit}).to_string()}}]}).to_string().into_bytes())
+                })
+            });
+            assert!(run.polish.set(ready).is_ok());
+            let (_, result) = run.release(&release_audio(3000, 1)).await.unwrap();
+            assert_eq!(result.provider.transcript, text);
+            assert!(result.edit.is_none());
+            if outcome.is_empty() {
+                records.expect_empty();
+            } else if mode == "unprotected" {
+                records.expect("onivo", "not_started", outcome, reason);
+            } else {
+                records.expect("onivo", "transport_invoked", outcome, reason);
+            }
         }
     })
 }

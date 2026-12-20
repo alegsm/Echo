@@ -105,6 +105,9 @@ test('memory samples handle optional dashboard_bytes and partial fields, and par
     `${PREFIX}perf sample_us=200 host_bytes=45`
   ].join('\n');
 
+  for (const prefix of ['[1797437505000] ', `[1797437505000] ${PREFIX}`]) {
+    expect(parsePerfLine(`${prefix}perf key_us=1`)).toEqual(new Map([['key_us', 1]]));
+  }
   expect(parsePerfLine('perf key_us=1')).toEqual(new Map([['key_us', 1]]));
   expect(parsePerfLine('[INFO] perf key_us=1 extra')).toBeNull();
   expect(parsePerfLine('[INFO] perf unknown=1')).toBeNull();

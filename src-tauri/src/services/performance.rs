@@ -629,7 +629,7 @@ mod tests {
         }
 
         let output = fs::read_to_string(directory.join("logs/Echo.log")).unwrap();
-        let lines: Vec<_> = output.lines().collect();
+        let lines: Vec<_> = output.lines().map(crate::bounded_log::payload).collect();
         assert_eq!(lines.len(), 6, "output:\n{output}");
         for line in &lines {
             assert_perf_line_allowlist(line);

@@ -87,6 +87,12 @@ impl Default for EchoRuntime {
 }
 
 impl EchoRuntime {
+    pub(crate) fn detailed_logging(&self) -> bool {
+        self.lock().is_ok_and(|inner| {
+            inner.settings_revision.is_some() && inner.settings.debug_logging_enabled
+        })
+    }
+
     pub fn desktop_snapshot(&self) -> Result<DesktopStateEnvelope, RuntimeError> {
         let inner = self.lock()?;
         Ok(inner.envelope())

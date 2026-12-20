@@ -1815,19 +1815,35 @@ fn polish_recovery_retains_the_original_handle_through_history_and_delivery() {
     use crate::services::polish::{HostedFixture, Ready};
     let _exclusive = HELPER.lock().unwrap();
     tauri::async_runtime::block_on(async {
-        for mode in ["local", "hosted", "revoked"] {
+        for mode in ["local", "hosted", "revoked", "inactive"] {
             let root = tempfile::tempdir().unwrap();
             let helper = root.path().join("fixture");
             script(&helper, "exit 1");
             let fixture = Fixture::new(root.path(), helper.clone(), None);
             let app = fixture.app.handle();
+            let records = crate::services::polish::Records::default();
+            app.manage(records.clone());
+            let storage = app.state::<EchoStorage>();
+            storage
+                .update_settings(
+                    0,
+                    SettingsPatch {
+                        debug_logging_enabled: Some(true),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            let saved = storage.read_settings().unwrap();
+            app.state::<EchoRuntime>()
+                .replace_persisted_settings(saved.revision, &saved.settings)
+                .unwrap();
             app.state::<EchoStorage>()
                 .save_replacement_rules(
                     1,
                     &json!([{"heardAs":"sample","write":"we heard the sample","enabled":true}]),
                 )
                 .unwrap();
-            let hosted = (mode != "local").then(HostedFixture::qwen);
+            let hosted = matches!(mode, "hosted" | "revoked").then(HostedFixture::qwen);
             let calls = Arc::new(AtomicUsize::new(0));
             if let Some(f) = &hosted {
                 f.reply("we heard the sample", "we heard the sample.", calls.clone());
@@ -1865,13 +1881,19 @@ fn polish_recovery_retains_the_original_handle_through_history_and_delivery() {
                 .unwrap();
             assert_eq!(
                 result.transcript.text,
-                if mode == "revoked" {
+                if matches!(mode, "revoked" | "inactive") {
                     "we heard the sample"
                 } else {
                     "we heard the sample."
                 }
             );
             assert_eq!(calls.load(Ordering::SeqCst), usize::from(mode == "hosted"));
+            match mode {
+                "inactive" => records.expect("none", "not_started", "skipped", "inactive"),
+                "revoked" => records.expect("hosted", "not_started", "revoked", "none"),
+                "local" => records.expect("onivo", "transport_invoked", "accepted", "none"),
+                _ => records.expect("hosted", "transport_invoked", "accepted", "none"),
+            }
             fixture.check(&req, &result, true);
             assert_eq!(
                 app.state::<EchoStorage>()

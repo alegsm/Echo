@@ -60,7 +60,7 @@ test('Settings composes the available sections in order without section navigati
   expect(html).toMatch(/<h1[^>]*>Settings<\/h1>/);
   const headings = [...html.matchAll(/<h2[^>]*>([^<]+)<\/h2>/g)].map((match) => match[1]);
   expect(headings).toEqual(['Shortcut', 'Paste', 'Transcription', 'Permissions', 'Background', 'Debug log']);
-  expect(html.split('<main')[1]).not.toContain('Polish');
+  expect(html.split('<main')[1].replace(/<p[^>]*id="debug-log-help"[^>]*>[^<]*<\/p>/, '')).not.toContain('Polish');
   expect(html).not.toContain('Settings sections');
   expect(html).not.toContain('Check key');
   expect(html).not.toContain('Transcription source');
@@ -1010,4 +1010,68 @@ test('an unavailable Linux chord names the input group, and Windows does not', (
   expect(degraded).toContain('Fallback: Ctrl+Shift+Space.');
   expect(renderKeybinds(true, linux)).not.toContain('input group');
   expect(renderKeybinds(false)).not.toContain('input group');
+});
+
+test('Settings explains Polish diagnostics with either path state, including save and probe failures', async () => {
+  const h = await clientHarness(`<script>
+    import SettingsPanel from '${sourcePath('src/lib/ui/dashboard/panels/SettingsPanel.svelte')}';
+    import { provideDashboardContext } from '${sourcePath('src/lib/ui/dashboard/context.ts')}';
+    import { setNativeDebugLoggingEnabled } from '${sourcePath('src/lib/runtime/debug-logging.ts')}';
+    let { initial, save, native } = $props();
+    let settings = $state(initial);
+    provideDashboardContext({
+      settings: () => settings, snapshot: () => ({}), setupRequired: () => false,
+      permissions: () => native, permissionCheckState: () => 'ready', runtime: () => undefined,
+      hotkeyDraft: () => settings.pushToTalkShortcut, setHotkeyDraft() {}, setActionError() {},
+      async updateSettings(patch) {
+        await save(patch);
+        settings = { ...settings, ...patch };
+        setNativeDebugLoggingEnabled(settings.debugLoggingEnabled);
+        return settings;
+      }
+    });
+  </script><SettingsPanel />`);
+  try {
+    let fail = true;
+    (h.window as any).__TAURI_INTERNALS__ = { async invoke(command: string) {
+      if (command === STATUS) return { registered: false };
+      if (command === 'get_diagnostic_context' && fail) return { logFilePath: '/native/logs/Echo.log' };
+      throw new Error('sensitive failure');
+    } };
+    const props = { initial: defaultSettings, native: windowsPermissions,
+      save(patch: unknown) { if (fail) throw new Error('sensitive failure'); expect(Object.keys(patch as object)).toEqual(['debugLoggingEnabled']); } };
+    const settle = async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); h.settleEvents(); };
+    const card = () => h.target.querySelector('section[aria-labelledby="settings-debug"]')!;
+    const toggle = () => card().querySelector('button[role="switch"]') as unknown as HTMLButtonElement;
+    function checkHelp() {
+      const help = card().querySelector('#' + toggle().getAttribute('aria-describedby'))?.textContent;
+      for (const phrase of ['Turn this on if Polish leaves text unchanged.', '14 days', '3 MiB', 'warnings', 'crashes', 'audio', 'transcripts', 'next launch']) {
+        expect(help).toContain(phrase);
+      }
+      expect(card().textContent).not.toContain('sensitive failure');
+    }
+    h.mount(props);
+    await settle();
+    expect(card().querySelector('code')?.textContent).toBe('/native/logs/Echo.log');
+    checkHelp();
+    toggle().click();
+    await settle();
+    expect(card().querySelector('[role="alert"]')?.textContent).toContain('Could not change');
+    expect(toggle().getAttribute('aria-checked')).toBe('false');
+    fail = false;
+    toggle().click();
+    await settle();
+    expect(toggle().getAttribute('aria-checked')).toBe('true');
+    expect(card().querySelector('[role="alert"]')?.textContent).toContain('Could not verify');
+    checkHelp();
+    toggle().click();
+    await settle();
+    expect(toggle().getAttribute('aria-checked')).toBe('false');
+    expect(card().querySelector('[role="alert"]')).toBeNull();
+    await h.unmount();
+    h.mount(props);
+    await settle();
+    expect(card().textContent).toContain('Log path unavailable');
+    checkHelp();
+  } finally { await h.cleanup(); }
 });

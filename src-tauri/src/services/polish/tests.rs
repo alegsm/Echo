@@ -38,7 +38,7 @@ fn answer(edit: &str) -> Vec<u8> {
         .into_bytes()
 }
 
-fn skipped(input: &Input, selection: &Selection, access: &Access) {
+fn skipped(input: &Input, selection: &Selection, access: &Access, expected: Skip) {
     let result = block_on(correct(
         input,
         selection,
@@ -46,7 +46,7 @@ fn skipped(input: &Input, selection: &Selection, access: &Access) {
         &Cancellation::default(),
         async |_, _| panic!("unexpected dispatch"),
     ));
-    assert!(result.status == Status::Skipped);
+    assert!(result.status == Status::Skipped(expected));
     assert_eq!(result.text.as_deref(), Some(input.text.as_str()));
 }
 
@@ -58,25 +58,25 @@ fn inert_choices_and_missing_authority_never_dispatch() {
     let access = ready();
     let off = Selection::default();
     assert_eq!(serde_json::to_value(&off).unwrap(), Value::Null);
-    skipped(&input, &off, &access);
+    skipped(&input, &off, &access, Skip::Inactive);
     for id in ["", "unknown", "Cleanup.fast", " qwen/qwen3.8-27b"] {
         let selection = round_trip(json!(id));
-        skipped(&input, &selection, &access);
+        skipped(&input, &selection, &access, Skip::Inactive);
     }
     let access = Access::default();
-    skipped(&input, &choice(Route::Onivo), &access);
+    skipped(&input, &choice(Route::Onivo), &access, Skip::Inactive);
     let hosted = choice(Route::Hosted(HostedModel::Qwen));
     access.consent();
-    skipped(&input, &hosted, &access);
+    skipped(&input, &hosted, &access, Skip::Inactive);
     access.key_ready(true);
-    skipped(&input, &hosted, &access);
+    skipped(&input, &hosted, &access, Skip::Inactive);
     access.consent();
     access.key_ready(false);
     access.key_ready(true);
-    skipped(&input, &hosted, &access);
+    skipped(&input, &hosted, &access, Skip::Inactive);
     access.consent();
     access.revoke();
-    skipped(&input, &hosted, &access);
+    skipped(&input, &hosted, &access, Skip::Inactive);
 }
 
 #[test]
@@ -86,25 +86,28 @@ fn eligibility_precedes_dispatch_even_for_escaped_json() {
         let selection = choice(route);
         let mut input = CASES[3].input();
         input.partial = true;
-        skipped(&input, &selection, &access);
+        skipped(&input, &selection, &access, Skip::Partial);
         input.partial = false;
         input.language = Language::Unsupported;
-        skipped(&input, &selection, &access);
+        skipped(&input, &selection, &access, Skip::UnsupportedLanguage);
         input.language = Language::English;
-        for text in [
-            "",
-            "   ",
-            "one two three",
-            "one two three four\u{0}",
-            &"word ".repeat(100),
-            &format!("one two three four {}", "\"".repeat(350)),
+        for (text, reason) in [
+            ("", Skip::TooShort),
+            ("   ", Skip::TooShort),
+            ("one two three", Skip::TooShort),
+            ("one two three four\u{0}", Skip::Controls),
+            (&"word ".repeat(100), Skip::TooLong),
+            (
+                &format!("one two three four {}", "\"".repeat(350)),
+                Skip::RequestBudget,
+            ),
         ] {
             input.text = text.into();
-            skipped(&input, &selection, &access);
+            skipped(&input, &selection, &access, reason);
         }
         input.text = "más de cuatro palabras aquí".into();
         input.protected.push(2..3);
-        skipped(&input, &selection, &access);
+        skipped(&input, &selection, &access, Skip::InvalidRange);
     }
 }
 
@@ -351,7 +354,7 @@ fn revoked_consent_cannot_be_restored_for_a_pending_request() {
             access.consent();
             Ok(answer(CASES[0].good))
         }));
-        assert!(result.status == Status::Skipped);
+        assert!(result.status == Status::Revoked);
         assert_eq!(result.text.as_deref(), Some(input.text.as_str()));
         let fresh = block_on(correct(&input, &hosted, &access, &cancel, async |_, _| {
             Ok(answer(CASES[0].good))
@@ -409,6 +412,11 @@ fn failures_and_malformed_replies_fall_back_once() {
         failures.push(Ok(invalid.to_string().into_bytes()));
     }
     for failure in failures {
+        let expected = if failure.is_err() {
+            Status::Failed
+        } else {
+            Status::Malformed
+        };
         let calls = Cell::new(0);
         let result = block_on(correct(
             &input,
@@ -422,7 +430,7 @@ fn failures_and_malformed_replies_fall_back_once() {
             },
         ));
         assert_eq!(calls.get(), 1);
-        assert!(result.status == Status::Failed);
+        assert!(result.status == expected);
         assert_eq!(result.text.as_deref(), Some(input.text.as_str()));
     }
 }
@@ -513,13 +521,13 @@ fn frozen_hint_and_utf8_writes_protect_only_actual_matches() {
     };
     assert!(input
         .validate("á North Studio goes to North  Studio and old  town.")
-        .is_some());
-    assert!(input
-        .validate("á North  Studio goes to North Studio and old  town.")
-        .is_none());
-    assert!(input
-        .validate("á North  Studio goes to North  Studio and old town.")
-        .is_none());
+        .is_ok());
+    for edit in [
+        "á North  Studio goes to North Studio and old  town.",
+        "á North  Studio goes to North  Studio and old town.",
+    ] {
+        assert_eq!(input.validate(edit), Err(Rejection::ProtectedWrite));
+    }
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let count = calls.clone();
     let engine = Ready::new(move |_| {
@@ -633,6 +641,39 @@ fn plain_s1_replies_still_require_one_complete_assistant_message() {
     let mut bad = valid;
     bad["choices"][0]["message"]["tool_calls"] = json!([]);
     assert!(parse(bad).is_none());
+}
+
+fn diagnostic_sink() -> (Diagnostics, Records) {
+    let runtime = crate::services::runtime::EchoRuntime::default();
+    runtime
+        .replace_persisted_settings(
+            0,
+            &crate::storage::PersistedSettings {
+                debug_logging_enabled: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let records = Records::default();
+    (Diagnostics::new(runtime, Some(records.clone())), records)
+}
+
+#[test]
+fn defensive_gap_and_watch_outcomes_have_distinct_records() {
+    // Final pieces with gaps normally take the partial branch. A non-cancellation
+    // watch error requires a poisoned job registry. Exercise the reporting boundary.
+    for (outcome, reason) in [("skipped", "gaps"), ("failed", "watch")] {
+        let (sink, records) = diagnostic_sink();
+        let ready = Ready::new(|_| panic!("unexpected dispatch"));
+        let mut evaluation = Evaluation::new(Some(&ready), Some(&sink));
+        if reason == "gaps" {
+            evaluation.skip(Skip::Gaps);
+        } else {
+            evaluation.watch_failed();
+        }
+        drop(evaluation);
+        records.expect("onivo", "not_started", outcome, reason);
+    }
 }
 
 pub(super) mod hosted {
@@ -1019,7 +1060,19 @@ pub(super) mod hosted {
             assert!(block_on(pending).unwrap().is_none());
             if mode != "close" {
                 let next = f.activate(Gpt, Dedicated);
-                assert!(block_on(next.correct(TEXT, vec![], Some("en"))).is_none());
+                let (sink, records) = diagnostic_sink();
+                let mut evaluation = Evaluation::new(Some(&next), Some(&sink));
+                assert!(block_on(next.evaluate_for(
+                    TEXT,
+                    vec![],
+                    Some("en"),
+                    Dispatch::fixture(),
+                    &mut evaluation
+                ))
+                .is_none());
+                assert!(evaluation.status == Status::Skipped(Skip::Busy));
+                drop(evaluation);
+                records.expect("hosted", "not_started", "skipped", "busy");
             }
             assert_eq!(f.store.calls(), ["construct", "read"]);
             release.send(()).unwrap();
