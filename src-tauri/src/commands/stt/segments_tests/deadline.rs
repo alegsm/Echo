@@ -423,7 +423,7 @@ fn inactive_owner_and_expiry_release_a_blocked_preview_immediately() {
                     request(),
                     jobs.clone(),
                     Arc::new(FakeProvider {
-                        outcomes: vec![(0, Ok("four test words here".into()))],
+                        outcomes: vec![(0, Ok("the new test has twelve complete words to start a blocked preview.".into()))],
                         delay_ms: Some(1),
                         ..Default::default()
                     }),

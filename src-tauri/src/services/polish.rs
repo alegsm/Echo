@@ -35,7 +35,8 @@ use std::{
 use tokio::{sync::watch, time::Instant};
 
 use policy::Input;
-pub(crate) use policy::{Language, Skip};
+pub(crate) use policy::{unsafe_text, words, Language, Skip, MIN_WORDS};
+pub(crate) const MAX_PREVIOUS_WORDS: usize = 25;
 pub(crate) const MAX_BYTES: usize = policy::MAX_BYTES;
 use super::credentials::polish::Markers;
 #[cfg(test)]
@@ -144,7 +145,12 @@ async fn pass<'a>(
     if let Err(reason) = input.eligible() {
         return fallback(Status::Skipped(reason));
     }
-    let Some(body) = wire::request(route, &input.text, input.language) else {
+    let Some(body) = wire::request(
+        route,
+        &input.text,
+        input.language,
+        input.previous.as_deref(),
+    ) else {
         return fallback(Status::Skipped(Skip::RequestBudget));
     };
 
@@ -165,6 +171,13 @@ async fn pass<'a>(
                 && wire::response_frames(&edit) > wire::response_frames(&input.text)
             {
                 return Some(fallback(Status::ResponseFraming));
+            }
+            if input
+                .previous
+                .as_deref()
+                .is_some_and(|previous| wire::echoed(&input.text, previous, &edit))
+            {
+                return Some(fallback(Status::Malformed));
             }
             Some(Outcome {
                 text: Some(Cow::Owned(edit)),
@@ -244,8 +257,8 @@ impl Local {
         self.0.cancel.0.subscribe()
     }
 
-    pub(crate) fn fits(&self, text: &str, language: Language) -> bool {
-        text.len() <= MAX_BYTES && wire::request(self.0.route, text, language).is_some()
+    pub(crate) fn fits(&self, text: &str, language: Language, previous: Option<&str>) -> bool {
+        text.len() <= MAX_BYTES && wire::request(self.0.route, text, language, previous).is_some()
     }
 
     pub(crate) fn edit(&self, text: String) -> Edit {
@@ -258,6 +271,7 @@ impl Local {
     pub(crate) async fn evaluate(
         &self,
         text: &str,
+        previous: Option<&str>,
         writes: Vec<Range<usize>>,
         language: Language,
         fence: &(dyn Fn(&dyn Fn() -> bool) -> bool + Sync),
@@ -265,8 +279,8 @@ impl Local {
         let mut evaluation = Evaluation::new(Some(&self.0), None);
         let edit = self
             .0
-            .evaluate_for(
-                text,
+            .evaluate_target(
+                (text, previous),
                 writes,
                 language,
                 Dispatch {
@@ -407,16 +421,29 @@ impl Ready {
         job: Dispatch<'_>,
         evaluation: &mut Evaluation<'_>,
     ) -> Option<Edit> {
+        self.evaluate_target((text, None), protected, language, job, evaluation)
+            .await
+    }
+
+    async fn evaluate_target(
+        self: &Arc<Self>,
+        (text, previous): (&str, Option<&str>),
+        protected: Vec<Range<usize>>,
+        language: Language,
+        job: Dispatch<'_>,
+        evaluation: &mut Evaluation<'_>,
+    ) -> Option<Edit> {
         if self.cancel.cancelled() {
             evaluation.status = Status::Revoked;
             return None;
         }
-        if text.len() > policy::MAX_BYTES {
+        if text.len() > MAX_BYTES {
             evaluation.skip(Skip::TooLong);
             return None;
         }
         let input = Input {
             text: text.to_owned(),
+            previous: previous.map(str::to_owned),
             protected,
             partial: false,
             language,

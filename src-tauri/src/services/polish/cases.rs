@@ -29,6 +29,7 @@ impl Case {
         let protected = Matcher::compile(RULES).apply_final(&mut text, &[]).unwrap();
         Input {
             text,
+            previous: None,
             partial: false,
             language: self.language,
             protected,
@@ -294,5 +295,19 @@ pub(super) const CASES: &[Case] = &[
         "the code is zero zero seven",
         "The code is zero zero seven.",
         "The code is 007.",
+    ),
+    case(
+        "false-stop",
+        English,
+        "we could leave after. the rain stops tomorrow morning",
+        "We could leave after the rain stops tomorrow morning.",
+        "We could leave after. The rain stops tomorrow morning.",
+    ),
+    case(
+        "unfinished-switch",
+        Bilingual,
+        "podemos volver mañana if we still have",
+        "Podemos volver mañana if we still have",
+        "Podemos volver mañana if we still have time. Thanks!",
     ),
 ];

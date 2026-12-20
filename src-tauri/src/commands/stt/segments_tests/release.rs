@@ -487,7 +487,10 @@ fn local_polish_runs_once_after_writes_and_cancel_drops_the_request() {
             let provider = Arc::new(FakeProvider {
                 wav_ordinals: true,
                 delay_ms: Some(1),
-                outcomes: vec![(0, Ok("we visit studio every week".into()))],
+                outcomes: vec![(
+                    0,
+                    Ok("we visit studio every week on our way to the local market".into()),
+                )],
                 ..Default::default()
             });
             let run = dictation_with_publisher(&jobs, provider, published.clone());
@@ -498,13 +501,13 @@ fn local_polish_runs_once_after_writes_and_cancel_drops_the_request() {
                 count.fetch_add(1, Ordering::SeqCst);
                 assert_eq!(
                     serde_json::from_slice::<Value>(&body).unwrap()["messages"][1]["content"],
-                    r#"{"dictation":"we visit North  Studio every week"}"#
+                    r#"{"dictation":"we visit North  Studio every week on our way to the local market"}"#
                 );
                 Box::pin(async move {
                     if cancel {
                         std::future::pending::<()>().await;
                     }
-                    Ok(json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":r#"{"dictation":"We visit North  Studio every week."}"#}}]}).to_string().into_bytes())
+                    Ok(json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":r#"{"dictation":"We visit North  Studio every week on our way to the local market."}"#}}]}).to_string().into_bytes())
                 })
             });
             assert!(run.polish.set(ready.clone()).is_ok());
@@ -514,7 +517,7 @@ fn local_polish_runs_once_after_writes_and_cancel_drops_the_request() {
             wait_until(|| calls.load(Ordering::SeqCst) == 1).await;
             assert_eq!(
                 published.lock().unwrap()[0].text,
-                "we visit North  Studio every week"
+                "we visit North  Studio every week on our way to the local market"
             );
             audio.is_complete = true;
             let worker = run.clone();
@@ -535,11 +538,11 @@ fn local_polish_runs_once_after_writes_and_cancel_drops_the_request() {
                 let (_, result) = release.await.unwrap().unwrap();
                 assert_eq!(
                     result.provider.transcript,
-                    "we visit North  Studio every week"
+                    "we visit North  Studio every week on our way to the local market"
                 );
                 assert_eq!(
                     result.edit.unwrap().into_live_text().unwrap(),
-                    "We visit North  Studio every week."
+                    "We visit North  Studio every week on our way to the local market."
                 );
             }
             assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -1077,7 +1080,10 @@ fn quiet_window_revises_before_more_speech_and_keeps_the_tail() {
             wav_ordinals: true,
             delay_ms: Some(1),
             outcomes: vec![
-                (0, Ok("we speak two languages".into())),
+                (
+                    0,
+                    Ok("we speak two languages when we meet at the local library today".into()),
+                ),
                 (1, Ok("y más".into())),
             ],
             ..Default::default()
@@ -1092,7 +1098,9 @@ fn quiet_window_revises_before_more_speech_and_keeps_the_tail() {
             let gate = gate.clone();
             Box::pin(async move {
                 gate.notified().await;
-                Ok(local_answer("We speak two languages."))
+                Ok(local_answer(
+                    "We speak two languages when we meet at the local library today.",
+                ))
             })
         });
         assert!(run.polish.set(ready).is_ok());
@@ -1100,25 +1108,37 @@ fn quiet_window_revises_before_more_speech_and_keeps_the_tail() {
         first.is_complete = false;
         run.submit(&first).unwrap();
         wait_until(|| !events.lock().unwrap().is_empty()).await;
-        assert_eq!(events.lock().unwrap()[0].text, "we speak two languages");
+        assert_eq!(
+            events.lock().unwrap()[0].text,
+            "we speak two languages when we meet at the local library today"
+        );
         signal.notify_one();
         wait_until(|| events.lock().unwrap().len() == 2).await;
         {
             let events = events.lock().unwrap();
-            assert_eq!(events[1].text, "We speak two languages.");
+            assert_eq!(
+                events[1].text,
+                "We speak two languages when we meet at the local library today."
+            );
             assert_eq!(events[1].ordinal, 1);
             assert_eq!(events[0].changed_words, Some(vec![]));
             assert_eq!(
                 serde_json::to_value(&events[1].corrections).unwrap(),
                 serde_json::json!({"baseOrdinal":0,"tailStart":0,"edits":[
                     {"start":0,"end":2,"fromStart":0,"fromEnd":2},
-                    {"start":13,"end":23,"fromStart":13,"fromEnd":22}
+                    {"start":57,"end":63,"fromStart":57,"fromEnd":62}
                 ]})
             );
         }
         let (_, done) = run.release(&release_audio(60000, 2)).await.unwrap();
-        assert_eq!(done.provider.transcript, "we speak two languages y más");
-        assert_eq!(done.edit.unwrap().text(), "We speak two languages. y más");
+        assert_eq!(
+            done.provider.transcript,
+            "we speak two languages when we meet at the local library today y más"
+        );
+        assert_eq!(
+            done.edit.unwrap().text(),
+            "We speak two languages when we meet at the local library today. y más"
+        );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(events.lock().unwrap().len(), 2);
     });
@@ -1141,7 +1161,7 @@ fn valley_requests_fit_escaped_bilingual_wire_and_preserve_unprocessable_runs() 
         let calls = Arc::new(Mutex::new(Vec::new()));
         let inputs = calls.clone();
         let first = "hola \"echo\" sí and ".repeat(42);
-        let second = "seguimos con otra frase en español";
+        let second = "seguimos con otra frase en español y terminamos el trabajo antes del viernes";
         let huge = "👩‍💻".repeat(100);
         let tail = format!("{huge}  otra prueba final aquí");
         let provider = Arc::new(FakeProvider {
@@ -1227,8 +1247,17 @@ fn late_preview_cannot_replace_new_speech_or_a_longer_winner() {
                 wav_ordinals: true,
                 delay_ms: Some(1),
                 outcomes: vec![
-                    (0, Ok("please go to git".into())),
-                    (1, Ok("hub with us today".into())),
+                    (
+                        0,
+                        Ok(
+                            "when you finish the meeting here this afternoon please go to git"
+                                .into(),
+                        ),
+                    ),
+                    (
+                        1,
+                        Ok("hub with us today before we head back to the main office".into()),
+                    ),
                 ],
                 ..Default::default()
             });
@@ -1248,7 +1277,7 @@ fn late_preview_cannot_replace_new_speech_or_a_longer_winner() {
                 inputs.lock().unwrap().push(text.clone());
                 let signal = signal.clone();
                 Box::pin(async move {
-                    if text == "please go to git" {
+                    if longer || text.ends_with(" git") {
                         signal.notified().await;
                     }
                     Ok(local_answer(&format!("  {text}!\n")))
@@ -1263,18 +1292,22 @@ fn late_preview_cannot_replace_new_speech_or_a_longer_winner() {
             next.is_complete = false;
             run.submit(&next).unwrap();
             wait_until(|| events.lock().unwrap().len() == 2).await;
-            assert_eq!(calls.lock().unwrap().len(), 1);
-            let raw = if longer {
-                "please go to GitHub with us today"
+            if longer {
+                wait_until(|| calls.lock().unwrap().len() == 2).await;
             } else {
-                "please go to git hub with us today"
+                assert_eq!(calls.lock().unwrap().len(), 1);
+            }
+            let raw = if longer {
+                "when you finish the meeting here this afternoon please go to GitHub with us today before we head back to the main office"
+            } else {
+                "when you finish the meeting here this afternoon please go to git hub with us today before we head back to the main office"
             };
             assert_eq!(events.lock().unwrap()[1].text, raw);
             gate.notify_one();
             let corrected = if longer {
-                "  please go to GitHub with us today!\n"
+                "  when you finish the meeting here this afternoon please go to GitHub with us today before we head back to the main office!\n"
             } else {
-                "  please go to git!\n   hub with us today!\n"
+                "  when you finish the meeting here this afternoon please go to git!\n   hub with us today before we head back to the main office!\n"
             };
             wait_until(|| {
                 events
@@ -1285,12 +1318,9 @@ fn late_preview_cannot_replace_new_speech_or_a_longer_winner() {
             })
             .await;
             assert_eq!(calls.lock().unwrap().len(), 2);
-            assert!(events
-                .lock()
-                .unwrap()
-                .iter()
-                .skip(1)
-                .all(|e| e.text.contains("with us today")));
+            assert!(events.lock().unwrap().iter().skip(1).all(|e| e
+                .text
+                .contains("with us today before we head back to the main office")));
             if longer {
                 ready.revoke();
                 wait_until(|| events.lock().unwrap().last().is_some_and(|e| e.text == raw)).await;
@@ -1316,7 +1346,13 @@ fn seal_transfers_one_inflight_request_and_release_uses_one_deadline() {
             wav_ordinals: true,
             delay_ms: Some(1),
             outcomes: vec![
-                (0, Ok("first four words here".into())),
+                (
+                    0,
+                    Ok(
+                        "these twelve words can already start a preview before the recording ends"
+                            .into(),
+                    ),
+                ),
                 (1, Ok("several more words follow ".repeat(70))),
             ],
             ..Default::default()
@@ -1353,21 +1389,18 @@ fn failed_and_unchanged_phrases_do_not_spin_or_repeat_at_release() {
             let registry = jobs.clone();
             let events = Arc::new(Mutex::new(Vec::new()));
             let published = events.clone();
+            // Five distinct groups, each ending at a 36-word boundary.
+            let pad = "we make plans together ".repeat(8);
+            let studio = format!("{pad}we visit studio today.");
+            let finish = format!("{pad}finish the final phrase.");
             let tail = if framing_first {
-                "we visit studio today. finish the final phrase"
+                format!("{studio} {finish}")
             } else {
-                "finish the final phrase. we visit studio today."
+                format!("{finish} {studio}")
             };
-            let raw = format!(
-                "One short phrase here. Two short phrases now. Three more words here. {tail}"
-            );
+            let raw = format!("{pad}One short phrase here. {pad}Two short phrases now. {pad}Three more words here. {tail}");
             let original = raw.replace("studio", "North  Studio");
             let expected = original.replace("finish", "Finish");
-            let expected = if framing_first {
-                format!("{expected}.")
-            } else {
-                expected
-            };
             let provider = Arc::new(FakeProvider {
                 wav_ordinals: true,
                 delay_ms: Some(1),
@@ -1400,19 +1433,12 @@ fn failed_and_unchanged_phrases_do_not_spin_or_repeat_at_release() {
                     1 => Ok(b"{}".to_vec()),
                     2 => Ok(local_answer(&text)),
                     n @ (3 | 4) if (n == 3) == framing_first => {
-                        assert_eq!(text, "we visit North  Studio today.");
+                        assert_eq!(text, studio.replace("studio", "North  Studio"));
                         Ok(local_answer(FRAMED))
                     }
                     3 | 4 => {
-                        assert_eq!(
-                            text,
-                            if framing_first {
-                                "finish the final phrase"
-                            } else {
-                                "finish the final phrase."
-                            }
-                        );
-                        Ok(local_answer("Finish the final phrase."))
+                        assert_eq!(text, finish);
+                        Ok(local_answer(&text.replace("finish", "Finish")))
                     }
                     _ => panic!("repeated inference"),
                 };
@@ -1445,7 +1471,7 @@ fn repaired_and_recovered_occurrences_do_not_inherit_preview_edits() {
         for mode in ["repair", "whole", "cutoff", "gap"] {
             let jobs = TranscriptionJobs::default();
             let events = Arc::new(Mutex::new(Vec::new()));
-            let phrase = "we repeat this phrase.";
+            let phrase = "we repeat this phrase while we are waiting for the next bus.";
             let failed = matches!(mode, "whole" | "gap");
             let provider = Arc::new(FakeProvider {
                 wav_ordinals: true,
@@ -1512,7 +1538,10 @@ fn hosted_receives_only_final_replacements_even_when_preview_is_eligible() {
             wav_ordinals: true,
             delay_ms: Some(1),
             outcomes: vec![
-                (0, Ok("we go to git".into())),
+                (
+                    0,
+                    Ok("when we finish our work for the day we go to git".into()),
+                ),
                 (1, Ok("hub every day".into())),
             ],
             ..Default::default()
@@ -1522,8 +1551,8 @@ fn hosted_receives_only_final_replacements_even_when_preview_is_eligible() {
         let hosted = HostedFixture::qwen();
         let calls = Arc::new(AtomicUsize::new(0));
         hosted.reply(
-            "we go to GitHub every day",
-            "We go to GitHub every day.",
+            "when we finish our work for the day we go to GitHub every day",
+            "When we finish our work for the day we go to GitHub every day.",
             calls.clone(),
         );
         assert!(run.polish.set(hosted.polish.ready().unwrap()).is_ok());
@@ -1531,11 +1560,17 @@ fn hosted_receives_only_final_replacements_even_when_preview_is_eligible() {
         first.is_complete = false;
         run.submit(&first).unwrap();
         wait_until(|| !events.lock().unwrap().is_empty()).await;
-        assert_eq!(events.lock().unwrap()[0].text, "we go to git");
+        assert_eq!(
+            events.lock().unwrap()[0].text,
+            "when we finish our work for the day we go to git"
+        );
         assert!(hosted.store.calls().is_empty());
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         let (_, done) = run.release(&release_audio(60000, 2)).await.unwrap();
-        assert_eq!(done.edit.unwrap().text(), "We go to GitHub every day.");
+        assert_eq!(
+            done.edit.unwrap().text(),
+            "When we finish our work for the day we go to GitHub every day."
+        );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     });
 }
@@ -1656,7 +1691,10 @@ fn local_winners_after_polish_use_the_previous_and_current_utf16_windows() {
                 wav_ordinals: true,
                 delay_ms: Some(1),
                 outcomes: vec![
-                    (0, Ok("we speak two languages".into())),
+                    (
+                        0,
+                        Ok("we speak two languages when we meet at the local library today".into()),
+                    ),
                     (1, Ok(format!("{}echo studio git", "🎧 ".repeat(padding)))),
                     (2, Ok("hub with us today".into())),
                 ],
@@ -1672,7 +1710,9 @@ fn local_winners_after_polish_use_the_previous_and_current_utf16_windows() {
                 let text = local_input(&body);
                 Box::pin(async move {
                     Ok(local_answer(match text.as_str() {
-                        "we speak two languages" => "🎧 We speak two languages.",
+                        "we speak two languages when we meet at the local library today" => {
+                            "🎧 We speak two languages when we meet at the local library today."
+                        }
                         "Echo Studio GitHub with us today" if at_release => {
                             "Echo Studio GitHub with us today."
                         }
@@ -1687,7 +1727,7 @@ fn local_winners_after_polish_use_the_previous_and_current_utf16_windows() {
                 run.submit(&audio).unwrap();
                 wait_until(|| events.lock().unwrap().len() == usize::from(pieces) + 1).await;
             }
-            let prefix = "🎧 We speak two languages. ";
+            let prefix = "🎧 We speak two languages when we meet at the local library today. ";
             let before = if padding == 0 {
                 prefix.to_string()
             } else {
@@ -1803,8 +1843,8 @@ fn dynamic_overlap_keeps_only_new_speech_and_skips_s1() {
                 wav_ordinals: true,
                 delay_ms: Some(1),
                 outcomes: vec![
-                    (0, Ok("we speak two languages.".into())),
-                    (1, Ok("speak two languages. seguimos con otra frase".into())),
+                    (0, Ok("when we visit the library with our friends we speak two languages.".into())),
+                    (1, Ok("speak two languages. seguimos con otra frase mientras nos preparamos para volver a casa mañana".into())),
                     (2, Ok("y más".into())),
                 ],
                 ..Default::default()
@@ -1842,8 +1882,8 @@ fn dynamic_overlap_keeps_only_new_speech_and_skips_s1() {
                     let text = local_input(&body);
                     inputs.lock().unwrap().push(text.clone());
                     Box::pin(async move {
-                        Ok(local_answer(if text == "seguimos con otra frase" {
-                            "Seguimos con otra frase."
+                        Ok(local_answer(if text == "seguimos con otra frase mientras nos preparamos para volver a casa mañana" {
+                            "Seguimos con otra frase mientras nos preparamos para volver a casa mañana."
                         } else {
                             &text
                         }))
@@ -1851,13 +1891,17 @@ fn dynamic_overlap_keeps_only_new_speech_and_skips_s1() {
                 })
             };
             assert!(run.polish.set(ready).is_ok());
-            let raw = "we speak two languages. seguimos con otra frase";
-            let corrected = "we speak two languages. Seguimos con otra frase.";
+            let raw = "when we visit the library with our friends we speak two languages. seguimos con otra frase mientras nos preparamos para volver a casa mañana";
+            let corrected = "when we visit the library with our friends we speak two languages. Seguimos con otra frase mientras nos preparamos para volver a casa mañana.";
             let middle = if s1 { raw } else { corrected };
             let last = format!("{middle} y más");
-            for (i, expected) in ["we speak two languages.", middle, &last]
-                .iter()
-                .enumerate()
+            for (i, expected) in [
+                "when we visit the library with our friends we speak two languages.",
+                middle,
+                &last,
+            ]
+            .iter()
+            .enumerate()
             {
                 let mut audio = release_audio(60000, i as u8 + 1);
                 audio.is_complete = false;
@@ -1881,10 +1925,111 @@ fn dynamic_overlap_keeps_only_new_speech_and_skips_s1() {
                 assert_eq!(done.edit.unwrap().text(), last);
                 assert_eq!(
                     *calls.lock().unwrap(),
-                    ["we speak two languages.", "seguimos con otra frase"]
+                    [
+                        "when we visit the library with our friends we speak two languages.",
+                        "seguimos con otra frase mientras nos preparamos para volver a casa mañana"
+                    ]
                 );
                 records.expect("onivo", "transport_invoked", "accepted", "none");
             }
+        }
+    });
+}
+
+#[test]
+fn local_context_uses_the_same_capture_source_and_never_reopens_a_tail() {
+    use crate::services::{dictation::replacements::Matcher, polish::Ready};
+    use serde_json::{json, Value};
+    const FIRST: &str = "we visit North  Studio. each week to hear our friends play music";
+    const SECOND: &str = "after the first song we all walk home together through the park";
+    tauri::async_runtime::block_on(async {
+        for s1 in [false, true] {
+            let jobs = TranscriptionJobs::default();
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let provider = Arc::new(FakeProvider {
+                wav_ordinals: true,
+                delay_ms: Some(1),
+                outcomes: vec![
+                    (
+                        0,
+                        Ok("we visit studio. each week to hear our friends play".into()),
+                    ),
+                    (1, Ok("music".into())),
+                    (2, Ok(SECOND.into())),
+                    (3, Ok("one last thought".into())),
+                ],
+                ..Default::default()
+            });
+            let run = dictation_with_publisher(&jobs, provider, events.clone());
+            run.bind_replacements(Arc::new(Matcher::compile([("studio", "North  Studio")])));
+            let calls = Arc::new(AtomicUsize::new(0));
+            let count = calls.clone();
+            let send = move |body: Vec<u8>| {
+                let request: Value = serde_json::from_slice(&body).unwrap();
+                let user = request["messages"][1]["content"].as_str().unwrap();
+                let (text, previous) = match count.fetch_add(1, Ordering::SeqCst) {
+                    0 => (FIRST, None),
+                    1 => (SECOND, Some(FIRST)),
+                    _ => panic!("repeated a completed target"),
+                };
+                let edit = format!("{text}!");
+                let reply = if s1 {
+                    let mut lines = user.lines();
+                    assert_eq!(
+                        lines.next(),
+                        Some("[Styling: semi-formal] [Structure: prose] [Context: general]")
+                    );
+                    if let Some(previous) = previous {
+                        assert_eq!(
+                            lines.next().unwrap(),
+                            json!({"previous":previous}).to_string()
+                        );
+                    }
+                    assert_eq!(lines.collect::<Vec<_>>(), [text]);
+                    json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":edit}}]}).to_string().into_bytes()
+                } else {
+                    let mut expected = json!({"dictation":text});
+                    if let Some(previous) = previous {
+                        expected["previous"] = json!(previous);
+                    }
+                    assert_eq!(serde_json::from_str::<Value>(user).unwrap(), expected);
+                    local_answer(&edit)
+                };
+                Box::pin(async move { Ok(reply) })
+                    as std::pin::Pin<
+                        Box<dyn std::future::Future<Output = Result<Vec<u8>, ()>> + Send>,
+                    >
+            };
+            let ready = if s1 {
+                Ready::s1_fixture(send)
+            } else {
+                Ready::new(send)
+            };
+            assert!(run.polish.set(ready).is_ok());
+            for (pieces, expected) in [
+                (1, FIRST.trim_end_matches(" music").to_string()),
+                (2, format!("{FIRST}!")),
+                (3, format!("{FIRST}! {SECOND}!")),
+            ] {
+                let mut audio = release_audio(60000, pieces);
+                audio.is_complete = false;
+                run.submit(&audio).unwrap();
+                wait_until(|| {
+                    events
+                        .lock()
+                        .unwrap()
+                        .last()
+                        .is_some_and(|e| e.text == expected)
+                })
+                .await;
+                assert_eq!(calls.load(Ordering::SeqCst), usize::from(pieces) - 1);
+            }
+            let (_, done) = run.release(&release_audio(60000, 4)).await.unwrap();
+            assert_eq!(
+                done.edit.unwrap().text(),
+                format!("{FIRST}! {SECOND}! one last thought")
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
         }
     });
 }

@@ -55,7 +55,7 @@ Stop any running local model first. Choose **Allow** for the model and key, then
 
 To change a dedicated key, choose **Manage Polish key** or **Add Polish key** to inspect it. Inspection revokes any matching grant. Confirm replacement or deletion separately. If Echo can’t verify a change, check OS access and inspect again before retrying. Your OS may reject keys shorter than the 4,096-byte limit.
 
-Echo asks Polish to keep your voice, including opening words like “Well,” deliberate repeats, unfinished thoughts and switches between languages. The model should keep expressions of doubt and leave alternatives open. It can fix capitalization, spacing and punctuation or remove clear hesitations and false starts. If you explicitly correct yourself, it can keep just the final value.
+Echo asks Polish to keep your voice, including opening words, deliberate repeats, unfinished thoughts and switches between languages. The model should keep expressions of doubt and leave alternatives open. It can fix capitalization, spacing and punctuation or remove clear hesitations and false starts. If you explicitly correct yourself, it can keep just the final value.
 
 Here are three possible edits.
 
@@ -65,7 +65,9 @@ Here are three possible edits.
 
 ONIVO and Hosted Polish can run without a language hint. S1-mini requires an English hint. Echo uses each accepted reply exactly as written, including spaces and line breaks. If ONIVO adds a [specific response marker](docs/architecture.md#final-polish-pass), Echo keeps that phrase as it was after Replacements. The model can make mistakes, change the meaning or language, or rewrite names, numbers, identifiers and even your Replacements. Check important details before sharing.
 
-Local Polish works on finished phrases, splitting long dictations at word boundaries. When you stop, Echo keeps corrections that still match the speech and gives unfinished work one second in total. Hosted Polish gets one second for one complete dictation. Each request needs at least four words and must fit both 384 UTF-8 bytes and the [request budget](docs/architecture.md#final-polish-pass). Echo keeps the text after Replacements wherever a correction fails or gets skipped. Turning off Polish before saving discards its corrections.
+With Local Polish, you see speech after Replacements right away. Echo waits for 12 complete words before requesting a live correction. When more speech is ready, Echo groups about 30 to 60 words together where possible, even across short sentences. The local model can use up to 25 preceding words from the same recording for context. Echo never reads History for this.
+
+When you stop, Echo keeps corrections that still match the speech and gives unfinished work one second in total. A final group can be as short as four words. Hosted Polish gets one second for one complete dictation. Each correction needs at least four words containing letters. The text to correct must fit both 384 UTF-8 bytes and the [request budget](docs/architecture.md#final-polish-pass). Echo keeps the text after Replacements wherever a correction fails or gets skipped. Turning off Polish before saving discards its corrections.
 
 Open **Settings → Languages** to choose how Echo handles speech and Polish. Changes start with the next recording. They leave your model, provider, pending retries and Polish activation alone.
 

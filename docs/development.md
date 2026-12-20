@@ -377,6 +377,18 @@ Stop to delivery includes the provider's response time, so a slow network can pu
 
 Change a limit only by editing [perf-budgets.json](../scripts/perf-budgets.json) in a reviewed change. A feature that needs more room raises its limit in the same change.
 
+## Local Polish request capacity
+
+Run the [synthetic capacity test](../src-tauri/src/services/dictation/incremental.rs) from the repository root with cached dependencies. It needs no model, microphone or account.
+
+```sh
+cargo test --offline --manifest-path src-tauri/Cargo.toml --locked --lib local_capacity_benchmark -- --nocapture
+```
+
+The test serializes bilingual and escape-heavy targets of 384, 512, 640 and 768 UTF-8 bytes with and without 20 preceding words. ONIVO uses Dynamic instructions. S1-mini uses its required English hint. Each row reports serialized bytes, remaining space in the 1,392-byte request budget, wire fit and fit under the production target cap. Group counts and word coverage come from the production release planner with optional context.
+
+For a 384-byte bilingual target without context, ONIVO leaves 83 bytes and S1-mini leaves 361. The same target with the full context exceeds ONIVO’s budget by 87 bytes. The planner can shorten or drop context. A 768-byte target exceeds both budgets even without context. These measurements cover request size and grouping only. They cannot establish model quality, response length or inference time.
+
 ## Required checks
 
 Run all six from the repository root before submitting a change:

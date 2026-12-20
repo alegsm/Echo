@@ -66,6 +66,7 @@ impl Language {
 
 pub(super) struct Input {
     pub text: String,
+    pub previous: Option<String>,
     pub partial: bool,
     pub language: Language,
     pub protected: Vec<Range<usize>>,
@@ -98,21 +99,10 @@ impl Input {
         if self.text.len() > MAX_BYTES {
             return Err(Skip::TooLong);
         }
-        if self
-            .text
-            .chars()
-            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
-        {
+        if unsafe_text(&self.text) {
             return Err(Skip::Controls);
         }
-        if self
-            .text
-            .split_whitespace()
-            .filter(|part| part.chars().any(char::is_alphabetic))
-            .take(4)
-            .count()
-            < 4
-        {
+        if words(&self.text) < MIN_WORDS {
             return Err(Skip::TooShort);
         }
         if self
@@ -127,3 +117,16 @@ impl Input {
 }
 
 pub(super) const MAX_BYTES: usize = 384;
+
+pub(crate) const MIN_WORDS: usize = 4;
+
+pub(crate) fn words(text: &str) -> usize {
+    text.split_whitespace()
+        .filter(|part| part.chars().any(char::is_alphabetic))
+        .count()
+}
+
+pub(crate) fn unsafe_text(text: &str) -> bool {
+    text.chars()
+        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+}
