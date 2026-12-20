@@ -1,5 +1,15 @@
 import type { NativeCaptureBoundary } from './native-capture-client';
+import type { KeySource, PolishProvider } from './polish-credentials-client';
 
+export type HostedModelId = 'qwen' | 'gpt' | 'haiku' | 'sonnet' | 'ministral';
+export type HostedGrant = {
+  modelId: HostedModelId;
+  provider: PolishProvider;
+  source: KeySource;
+  credentialGeneration: string;
+  grantId: string;
+  active: boolean;
+};
 export type LocalModelId = 'onivo' | 's1';
 export type PolishError = 'unsupported_platform' | 'import_missing' | 'invalid_files' | 'installation_changed'
   | 'io_failed' | 'start_failed' | 'engine_lost' | 'busy' | 'stale_generation' | 'invalid_request'
@@ -18,6 +28,7 @@ export type PolishRow = {
 };
 
 export type PolishEnvelope = {
+  hosted: HostedGrant | null;
   sequence: number;
   generation: string;
   operationId: string | null;
@@ -44,6 +55,11 @@ export function createPolishClient(boundary: NativeCaptureBoundary) {
     listen: (receive: (value: PolishEnvelope) => void) =>
       boundary.listen<PolishEnvelope>('echo-polish-status', event => receive(event.payload)),
     read: () => boundary.invoke<PolishEnvelope>('get_polish_status', {}),
+    useHosted: (modelId: HostedModelId, provider: PolishProvider, source: KeySource,
+      generation: string, credentialGeneration: string) =>
+      boundary.invoke<PolishEnvelope>('use_hosted_polish', { modelId, provider, source, generation, credentialGeneration, consent: true }),
+    revoke: (generation: string, grantId: string) =>
+      boundary.invoke<PolishEnvelope>('revoke_hosted_polish', { generation, grantId }),
     download: scoped('download_polish_model'),
     use: scoped('use_polish_model'),
     stop: scoped('stop_polish_model'),

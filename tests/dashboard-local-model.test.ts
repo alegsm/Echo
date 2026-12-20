@@ -122,11 +122,12 @@ async function mount(initial = snapshot(1, 'missing'), transcriptionSource: 'hos
       switch (command) {
         case 'plugin:window|is_maximized': return false;
         case 'get_desktop_runtime_snapshot': return { sequence: 1, snapshot: desktop };
+        case 'get_polish_credentials': return { sequence: 0, entries: [], operation: null, errorCode: null };
         case 'get_polish_status': {
           const unavailable = { state: 'unavailable', installed: false, runtimeBytes: 35006808,
             downloadedBytes: 0, totalBytes: 0, errorCode: 'unsupported_platform' };
           return {
-            ...unavailable, sequence: 0, generation: '00000000-0000-4000-8000-000000000000',
+            ...unavailable, sequence: 0, hosted: null, generation: '00000000-0000-4000-8000-000000000000',
             operationId: null, operationModelId: null, activeModelId: null, selectedModelId: null, archiveBytes: 0,
             models: {
               onivo: { ...unavailable, modelBytes: 529289408, generation: '00000000-0000-4000-8000-000000000001' },

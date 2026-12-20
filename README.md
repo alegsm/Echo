@@ -43,9 +43,17 @@ On Apple silicon Macs, choose [ONIVO v2 by minomonchan](https://huggingface.co/m
 
 Choose **Download** to install a model with its engine. The first download is about 547 MB for ONIVO or 502 MB for S1-mini. Echo reuses the other model’s verified engine when possible. **Cancel** keeps saved progress. **Resume** downloads the remaining bytes or verifies complete files offline. If Echo already verified an installation, go straight to **Use**.
 
-**Use** starts one model for this session. **Stop** keeps it selected and lets you switch. **Turn off Polish** clears the selection. You can download or remove the other model while one runs. Finish dictation before changing Polish.
+**Use** starts one model for this session. **Stop** keeps it selected and lets you switch. **Turn off Polish** clears the selection. You can download or remove the other model while one runs. Finish dictation before changing local models.
 
 See the [ONIVO model card and license](https://huggingface.co/minomonchan/ONIVO-speech-correction-v2-GGUF), the S1-mini [LICENSE](https://huggingface.co/superwhisper/s1-mini-GGUF/blob/main/LICENSE) and [NOTICE](https://huggingface.co/superwhisper/s1-mini-GGUF/blob/main/NOTICE), and the [llama.cpp license](https://github.com/ggml-org/llama.cpp/blob/b13171/LICENSE).
+
+For **Hosted** Polish, choose Qwen or GPT-OSS on Groq, Haiku or Sonnet on Anthropic, or Ministral on Mistral. **Add Polish key** looks for an existing key in your OS key store. If none exists, enter one and choose **Save Polish key**. Each provider shares one Polish key across its models. Groq and Mistral also offer **Reuse Transcription key** for a saved key. This gives Polish read-only access. Manage that key in Transcription.
+
+Polish checks stored keys offline. It can’t confirm API access. Saving a key never activates a model. Review the 30-day sample with your own dictation count and tokens per dictation. Include fixed instructions and all billable output. The estimate uses the displayed rates and never reads History.
+
+Stop any running local model first. Choose **Allow** for the model and key, then **Use**. The provider receives final text after Replacements with fixed instructions, even after local transcription. Charges may apply. **Turn off Polish** stops future sends. **Revoke consent** also removes the session grant. Both work during dictation. Each activation needs fresh consent. Echo never falls back to another model.
+
+To change a dedicated key, choose **Manage Polish key** or **Add Polish key** to inspect it. Inspection revokes any matching grant. Confirm replacement or deletion separately. If Echo can’t verify a change, check OS access and inspect again before retrying. Your OS may reject keys shorter than the 4,096-byte limit.
 
 In Settings > Transcription, set the Hosted language and custom prompt. **Manage models and API keys** opens the Transcription page. Settings also controls automatic paste, clipboard restoration, the double tap that copies the last transcript again, Debug log, keeping Echo running when the dashboard closes and starting Echo at login. Phrasebook lets you add, search and remove spelling terms. Terms suggest spellings to Hosted providers. Custom prompts apply only to Groq and OpenAI.
 
@@ -143,7 +151,7 @@ If Local fails, expand the overlay and choose **Retry locally** or **Dismiss** b
 - **Apple Speech:** the helper transcribes audio on this Mac. Only a confirmed installation asks macOS to reserve and download a language. Echo never falls back to a cloud speech service.
 - **Parakeet downloads:** only Download, Resume or Retry for a download can contact `huggingface.co` and `us.aws.cdn.hf.co` over HTTPS. The hosts see your IP address, the requested model and any requested byte range. Echo sends no audio, transcript, API key or settings. Opening Transcription, inspecting languages and verifying a file are offline model operations.
 - Local Polish runs offline. Only explicit Download or Resume can request weights from `huggingface.co` or `us.aws.cdn.hf.co`, and the runtime from `github.com` or `release-assets.githubusercontent.com`. These hosts see your IP address, requested file and byte range. Echo sends no audio, text, settings or credentials to them.
-- Hosted Polish has native support only. The dashboard cannot enable it yet. Each activation requires a model, a key source and consent to send final text and incur possible charges. Groq (Qwen 3.8 27B preview or GPT-OSS 20B), Mistral (Ministral 3 3B) or Anthropic (Haiku 5.5 or Sonnet 5.5) receives the current text after Replacements and fixed instructions. This includes text from local transcription. Polish sends no audio, partial results, speech prompts or previous transcripts. Turning it off cannot recall a request or reverse a charge.
+- Hosted Polish runs only after you choose **Allow** and **Use**. Each activation requires a model, a key source and consent to send final text and incur possible charges. Groq (Qwen 3.8 27B preview or GPT-OSS 20B), Mistral (Ministral 3 3B) or Anthropic (Haiku 5.5 or Sonnet 5.5) receives the current text after Replacements and fixed instructions. This includes text from local transcription. Polish sends no audio, partial results, speech prompts or previous transcripts. Turning it off cannot recall a request or reverse a charge.
 - **Provider uploads:** in Hosted mode, recorded audio and the selected language, prompt and Phrasebook terms can leave the device for provider processing. Some chunks upload while recording continues. Cancellation suppresses results but cannot recall a request already sent. Provider retention and account policies apply.
 - **Renderer text:** the webviews receive transcript text and metadata. The overlay can show partial text during recording. Final transcripts reach History and clipboard delivery.
 - **Credentials:** keys entered in dashboard drafts pass to native code for OS credential storage. Capture and transcription responses do not return saved keys to the renderer. Keys are not stored in SQLite or logs.
@@ -175,6 +183,8 @@ For ordinary history cleanup, use History's Delete, Clear or retention controls.
 To remove diagnostic files, turn off Debug log, quit Echo, then delete `Echo.log`, `Echo.1.log` and `Echo.2.log` from the log directory above. This does not clear History, settings or credentials.
 
 For a full local reset, remove any Parakeet model or partial download in Transcription > Local models. macOS controls Apple Speech files separately. If Parakeet is active and you have no saved keys, choose **Switch to Hosted** there before removing Parakeet. If model storage was unavailable, check the models folder after quitting Echo. Remove only the model files you recognize.
+
+To remove dedicated Polish keys, inspect each provider’s key in **Polish**, choose **Delete** and confirm. This leaves Transcription keys intact.
 
 To remove a local Polish model or partial download, turn off Polish if that model is selected. Choose **Remove** for the model and confirm. Echo keeps your original imports. See [recovery](docs/architecture.md#local-polish) for damaged or unrecognized files.
 

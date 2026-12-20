@@ -1,20 +1,12 @@
 import type { LocalModelId, PolishClient, PolishEnvelope, PolishError, PolishRow } from '#lib/runtime/desktop/polish-client.ts';
 import type { DashboardContext } from '../context';
 import { models, type ModelId } from './polish-catalog';
-import { keySaved } from './provider-controller';
+import type { PolishCredentialsClient } from '#lib/runtime/desktop/polish-credentials-client.ts';
+import { createHostedController, initialHostedState } from './hosted-polish-controller';
 import { recording } from './provider-selection';
 
-export type PolishTestCapabilities = {
-  local: PolishClient;
-  qwen?: {
-    check(generation: number, signal: AbortSignal): Promise<boolean>;
-    use(generation: number, signal: AbortSignal): Promise<void>;
-  };
-};
-
-type HostedAction = 'check' | 'useQwen';
-export type LocalAction = Exclude<keyof PolishClient, 'read' | 'listen'>;
-type PolishState = {
+export type LocalAction = 'download' | 'use' | 'stop' | 'off' | 'remove' | 'cancel';
+export type PolishState = {
   inspected: ModelId;
   sample: { count: string; input: string; output: string };
   status: PolishEnvelope | null;
@@ -22,21 +14,14 @@ type PolishState = {
   localPending: LocalAction | null;
   localError: { target: ModelId; code: PolishError } | 'unreachable' | null;
   confirming: { id: LocalModelId; generation: string; sequence: number } | null;
-  pending: HostedAction | null;
-  failure: HostedAction | null;
-  presence: 'unknown' | 'known' | 'failed';
-  generation: number;
-  ready: number | null;
-  qwenConsent: number | null;
-  qwenSelected: boolean;
+  hosted: ReturnType<typeof initialHostedState>;
 };
 
 export function initialPolishState(): PolishState {
   return {
     inspected: 'off', sample: { count: '1000', input: '300', output: '100' },
     status: null, reading: false, localPending: null, localError: null, confirming: null,
-    pending: null, failure: null, presence: 'unknown', generation: 0, ready: null,
-    qwenConsent: null, qwenSelected: false
+    hosted: initialHostedState()
   };
 }
 
@@ -83,15 +68,15 @@ function storage(status: PolishEnvelope, id: LocalModelId) {
 
 type Rendered = { inspected?: string; proof?: string; sequence?: string };
 
-const groq = 'groq-whisper-turbo';
 export function createPolishController(ctx: DashboardContext, state: PolishState,
-  visible: () => boolean, local: PolishClient, qwen?: PolishTestCapabilities['qwen']) {
+  visible: () => boolean, local: PolishClient, credentials: PolishCredentialsClient) {
   let disposed = false;
   let unlisten: (() => void) | undefined;
-  let operation: AbortController | undefined;
   let mutation = 0;
   const locked = () => disposed || !visible() || recording(ctx);
   const inspectedLocal = () => state.inspected === 'onivo' || state.inspected === 's1' ? state.inspected : null;
+
+  const hosted = createHostedController(ctx, state, credentials, local, locked, visible, accept, refresh);
 
   function error() {
     if (state.localError === 'unreachable') return state.localError;
@@ -101,7 +86,7 @@ export function createPolishController(ctx: DashboardContext, state: PolishState
   }
 
   function selection() {
-    if (state.qwenSelected) return 'qwen';
+    if (state.status?.hosted?.active) return state.status.hosted.modelId;
     if (state.localError === 'unreachable' || !state.status) return null;
     return state.status.selectedModelId ?? 'off';
   }
@@ -111,7 +96,7 @@ export function createPolishController(ctx: DashboardContext, state: PolishState
     if (!selected) return state.localError === 'unreachable' && !state.reading ? 'Unavailable' : 'Checking…';
     const status = state.status;
     const session = selected === 'off' ? 'Off'
-      : selected === 'qwen' || selected === status?.activeModelId ? `On · ${models[selected].name}`
+      : (selected !== 'onivo' && selected !== 's1') || selected === status?.activeModelId ? `On · ${models[selected].name}`
       : `${shortName(selected)} stopped · Selected`;
     const id = status?.operationModelId;
     if (!id || state.localError === 'unreachable') return session;
@@ -129,10 +114,16 @@ export function createPolishController(ctx: DashboardContext, state: PolishState
     state.status = next;
     state.confirming = null;
     state.localError = null;
-    if (next.selectedModelId) state.qwenSelected = false;
+    hosted.statusChanged();
   }
 
-  async function refresh() {
+  function refresh() {
+    if (disposed || !visible()) return;
+    void refreshStatus();
+    void hosted.read();
+  }
+
+  async function refreshStatus() {
     if (disposed || !visible() || state.reading) return;
     state.reading = true;
     state.confirming = null;
@@ -175,7 +166,7 @@ export function createPolishController(ctx: DashboardContext, state: PolishState
   }
 
   function localBusy() {
-    return locked() || !!state.localPending || (state.reading && !eligible('cancel'));
+    return locked() || (hosted.busy() && !eligible('cancel')) || !!state.localPending || (state.reading && !eligible('cancel'));
   }
 
   function proof(action: LocalAction) {
@@ -217,69 +208,14 @@ export function createPolishController(ctx: DashboardContext, state: PolishState
     }
   }
 
-  function keyStatus() {
-    if (state.presence !== 'known') return state.presence;
-    if (!keySaved(ctx, groq) || ctx.settings().providerKeySaved?.[groq] === false) return 'missing';
-    return ctx.settings().providerKeyStatuses?.[groq] === 'invalid' ? 'invalid' : 'saved';
-  }
-
-  function invalidateHosted() {
-    if (state.pending === 'useQwen') state.ready = null;
-    const previous = operation;
-    operation = undefined;
-    state.pending = null;
-    previous?.abort();
-  }
-
-  function forgetQwen() {
-    invalidateHosted();
-    state.qwenSelected = false;
-    state.generation++;
-    state.ready = state.qwenConsent = null;
-    state.failure = null;
-  }
-
   function leave() {
     state.confirming = null;
-    invalidateHosted();
-    if (state.qwenConsent === null) state.ready = null;
-    state.failure = null;
-  }
-
-  async function hostedAction(action: HostedAction) {
-    if (!qwen || locked() || operation || state.inspected !== 'qwen' || keyStatus() !== 'saved') return;
-    const generation = state.generation;
-    if (action === 'check' && state.ready !== null) return;
-    if (action === 'useQwen' && (state.ready !== generation || state.qwenConsent !== generation
-      || state.qwenSelected || state.status?.selectedModelId)) return;
-    const owner = operation = new AbortController();
-    const current = () => operation === owner && !locked() && generation === state.generation && keyStatus() === 'saved';
-    state.pending = action;
-    state.failure = null;
-    try {
-      if (action === 'check') {
-        const ready = await qwen.check(generation, owner.signal);
-        if (current()) {
-          if (ready) state.ready = generation;
-          else state.failure = action;
-        }
-      } else {
-        await qwen.use(generation, owner.signal);
-        if (current() && !state.status?.selectedModelId) state.qwenSelected = true;
-      }
-    } catch {
-      if (current()) state.failure = action;
-    } finally {
-      if (operation === owner) {
-        operation = undefined;
-        state.pending = null;
-      }
-    }
+    hosted.reset();
   }
 
   return {
-    state, hostedAvailable: !!qwen, locked, keyStatus, leave, selection, summary, refresh,
-    eligible, localBusy, localAction, hostedAction, proof, inspectedLocal, error,
+    state, hosted, locked, leave, selection, summary, refresh,
+    eligible, localBusy, localAction, proof, inspectedLocal, error,
     storage() {
       const id = inspectedLocal();
       return id && state.status ? storage(state.status, id) : null;
@@ -290,27 +226,21 @@ export function createPolishController(ctx: DashboardContext, state: PolishState
     },
     inspect(id: ModelId) {
       if (!visible() || id === state.inspected) return;
-      if (state.pending === 'useQwen') invalidateHosted();
+      hosted.reset();
       state.confirming = null;
       state.inspected = id;
     },
     credentialsChanged() {
-      state.presence = 'unknown';
-      forgetQwen();
+      hosted.speechChanged('unknown');
+      if (visible()) refresh();
     },
-    reconcileKey(presence?: 'known' | 'failed') {
-      if (presence) state.presence = presence;
-      if (keyStatus() !== 'saved') forgetQwen();
-    },
+    reconcileKey: hosted.speechChanged,
     snapshotChanged() {
-      if (recording(ctx)) {
-        state.confirming = null;
-        invalidateHosted();
-      }
+      if (recording(ctx)) leave();
     },
     dispose() {
       disposed = true;
-      leave();
+      hosted.dispose();
       unlisten?.();
     },
     requestRemoval(rendered: Rendered) {
@@ -318,17 +248,6 @@ export function createPolishController(ctx: DashboardContext, state: PolishState
       if (!id || !state.status || state.confirming || !currentControl('remove', rendered)) return false;
       state.confirming = { id, generation: state.status.models[id].generation, sequence: state.status.sequence };
       return true;
-    },
-    consent() {
-      if (!locked() && !operation && state.inspected === 'qwen' && keyStatus() === 'saved' && state.ready === state.generation) {
-        state.qwenConsent = state.generation;
-      }
-    },
-    revoke() {
-      if (!locked() && state.inspected === 'qwen' && state.qwenConsent !== null) forgetQwen();
-    },
-    turnOffQwen() {
-      if (!locked() && (state.inspected === 'off' || state.inspected === 'qwen')) state.qwenSelected = false;
     }
   };
 }

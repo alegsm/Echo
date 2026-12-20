@@ -1,21 +1,32 @@
-// USD cents per million input and billable output tokens, Dec 19, 2026.
-type Pricing = { provider: string; input: number; output: number };
-type Choice = { name: string; detail: string; pricing?: Pricing; later?: string };
+import type { HostedModelId } from '#lib/runtime/desktop/polish-client.ts';
+import type { PolishProvider } from '#lib/runtime/desktop/polish-credentials-client.ts';
 
-const deferred = 'Support is planned after the ONIVO and Qwen trials.';
-const anthropic = deferred + ' Haiku and Sonnet will share one Anthropic key. Each model needs separate consent.';
+export const providers = { groq: 'Groq', mistral: 'Mistral', anthropic: 'Anthropic' } as const;
+export const speechKeys = { groq: 'groq-whisper-turbo', mistral: 'mistral-voxtral-3' } as const;
+export const hostedProviders = {
+  qwen: 'groq', gpt: 'groq', ministral: 'mistral', haiku: 'anthropic', sonnet: 'anthropic'
+} as const satisfies Record<HostedModelId, PolishProvider>;
+
+// USD cents per million input and billable output tokens, Dec 19, 2026.
+type Pricing = { input: number; output: number };
+type Choice = { name: string; detail: string; pricing?: Pricing };
+
 export const models = {
   off: { name: 'Off', detail: 'Skip correction' },
   onivo: { name: 'ONIVO v2', detail: '0.8B · Q4_K_M' },
   s1: { name: 'S1-mini by Superwhisper', detail: 'English only' },
-  qwen: { name: 'Qwen 3.8 27B', detail: 'Groq · Preview', pricing: { provider: 'Groq', input: 80, output: 400 } },
-  gpt: { name: 'GPT-OSS 20B', detail: 'Groq', pricing: { provider: 'Groq', input: 17, output: 36 }, later: deferred },
-  haiku: { name: 'Haiku 5.5', detail: 'Anthropic', pricing: { provider: 'Anthropic', input: 10, output: 50 }, later: anthropic },
-  sonnet: { name: 'Sonnet 5.5', detail: 'Anthropic', pricing: { provider: 'Anthropic', input: 200, output: 1000 }, later: anthropic },
-  ministral: { name: 'Ministral 3 3B', detail: 'Mistral', pricing: { provider: 'Mistral', input: 10, output: 10 }, later: deferred }
+  qwen: { name: 'Qwen 3.8 27B', detail: 'Groq · Preview', pricing: { input: 80, output: 400 } },
+  gpt: { name: 'GPT-OSS 20B', detail: 'Groq', pricing: { input: 17, output: 36 } },
+  haiku: { name: 'Haiku 5.5', detail: 'Anthropic', pricing: { input: 10, output: 50 } },
+  sonnet: { name: 'Sonnet 5.5', detail: 'Anthropic', pricing: { input: 200, output: 1000 } },
+  ministral: { name: 'Ministral 3 3B', detail: 'Mistral', pricing: { input: 10, output: 10 } }
 } satisfies Record<string, Choice>;
 
 export type ModelId = keyof typeof models;
+export function hostedId(id: ModelId): HostedModelId | null {
+  return id === 'onivo' || id === 's1' || id === 'off' ? null : id;
+}
+
 export const groups = [
   { label: '', ids: ['off'] },
   { label: 'Local', ids: ['onivo', 's1'] },

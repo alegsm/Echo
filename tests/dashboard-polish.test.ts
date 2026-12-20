@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test';
 import type { HTMLButtonElement, HTMLInputElement } from 'happy-dom';
 import { defaultSettings, type EchoSettings } from '../src/lib/core/settings';
 import type { LocalModelId, PolishEnvelope, PolishRow } from '../src/lib/runtime/desktop/polish-client';
-import type { PolishTestCapabilities } from '../src/lib/ui/dashboard/panels/polish-controller';
+import type { CredentialSnapshot, CredentialEntry } from '../src/lib/runtime/desktop/polish-credentials-client';
 import { clientHarness } from './helpers/mount-svelte';
 
 const groq = 'groq-whisper-turbo';
@@ -40,7 +40,7 @@ function status(sequence: number, state: PolishRow['state'], options: Options = 
   const phase = onivo.state;
   const setup = phase === 'verifying' || phase === 'downloading';
   return {
-    sequence, generation: uuid(sequence), models, selectedModelId, activeModelId, archiveBytes,
+    sequence, hosted: null, generation: uuid(sequence), models, selectedModelId, activeModelId, archiveBytes,
     operationId, operationModelId: operationId ? id : null,
     state: setup ? 'setting_up' : phase === 'partial' ? 'missing' : phase,
     selected: selectedModelId === 'onivo', installed: onivo.installed,
@@ -59,30 +59,31 @@ const unsupported = status(0, 'unavailable');
 type Native = {
   tab?: 'history' | 'settings' | 'polish';
   listen?: () => Promise<void>;
+  listenKeys?: () => Promise<void>;
+  keys?: (command: string, args: Record<string, unknown>) => Promise<CredentialSnapshot>;
   reply?: (command: string) => Promise<PolishEnvelope>;
 };
-function doubles(): Required<PolishTestCapabilities> {
-  return {
-    local: {
-      listen: async () => () => {},
-      read: async () => status(0, 'missing'),
-      download: async () => transfer(1, 57, 'setup'),
-      cancel: async () => status(2, 'missing'),
-      use: async () => status(7, 'active'),
-      stop: async () => status(8, 'installed', { selected: true }),
-      off: async () => status(9, 'installed'),
-      remove: async () => status(10, 'missing')
-    },
-    qwen: { async check() { return true; }, async use() {} }
-  };
+const keyEvent = 'echo-polish-credentials';
+const keyRead = 'get_polish_credentials';
+function keys(sequence = 0, changes: Partial<CredentialEntry> = {}): CredentialSnapshot {
+  const entries = (['groq', 'anthropic', 'mistral'] as const).flatMap(provider =>
+    (['dedicated', 'transcription'] as const).filter(source => provider !== 'anthropic' || source === 'dedicated')
+      .map((source): CredentialEntry => ({ provider, source, presence: 'unknown', generation: uuid(0, String(
+        (provider === 'groq' ? 4 : provider === 'mistral' ? 6 : 8) + Number(source === 'transcription'))) })));
+  const row = entries.find(e => e.provider === (changes.provider ?? 'groq') && e.source === (changes.source ?? 'dedicated'))!;
+  if (sequence) Object.assign(row, changes, { generation: uuid(sequence, '9') });
+  return { sequence, entries, operation: null, errorCode: null };
 }
+const grant = { modelId: 'qwen', provider: 'groq', source: 'dedicated', active: true,
+  credentialGeneration: uuid(1, '9'), grantId: uuid(1, 'a') } as const;
 
-async function mount(polishTestCapabilities?: PolishTestCapabilities, initial: Partial<EchoSettings> = {}, native: Native = {}) {
+async function mount(native: Native = {}, initial: Partial<EchoSettings> = {}) {
   const h = await clientHarness(new URL('../src/lib/ui/dashboard/DashboardApp.svelte', import.meta.url));
   const callbacks = new Map<number, (value: unknown) => void>();
   const listeners = new Map<string, number>();
   const calls: [string, unknown][] = [];
   const commands: string[] = [];
+  const keyCalls: [string, unknown][] = [];
   let sequence = 1, revision = 1, callbackId = 0;
   let settings: EchoSettings = { ...defaultSettings, language: 'es', providerKeySaved: { [groq]: true }, ...initial };
   let presence: Promise<Record<string, boolean>> | undefined;
@@ -96,6 +97,10 @@ async function mount(polishTestCapabilities?: PolishTestCapabilities, initial: P
       unregisterCallback(id: number) { callbacks.delete(id); },
       async invoke(command: string, args: { event: string; handler: number }) {
         if (command.startsWith('plugin:event|')) {
+          if (args.event === keyEvent) {
+            keyCalls.push([command, keyEvent]);
+            if (command.endsWith('|listen')) await native.listenKeys?.();
+          }
           if (args.event === event) {
             calls.push([command, event]);
             if (command.endsWith('|listen')) await native.listen?.();
@@ -104,6 +109,10 @@ async function mount(polishTestCapabilities?: PolishTestCapabilities, initial: P
           return args.handler;
         }
         commands.push(command);
+        if (/polish_(credential|key)/.test(command)) {
+          keyCalls.push([command, 'apiKey' in args ? { ...args, apiKey: '<redacted>' } : args]);
+          return native.keys ? native.keys(command, args) : keys();
+        }
         if (/polish|onivo/.test(command)) {
           calls.push([command, args]);
           return native.reply ? native.reply(command) : unsupported;
@@ -140,10 +149,17 @@ async function mount(polishTestCapabilities?: PolishTestCapabilities, initial: P
     node.click();
     await settle();
   }
-  h.mount({ initialState: { tab: native.tab ?? 'settings' }, polishTestCapabilities });
+  h.mount({ initialState: { tab: native.tab ?? 'settings' } });
   await settle();
   return {
-    h, commands, calls, settle, click, button, action,
+    h, commands, calls, keyCalls, settle, click, button, action,
+    emitKeys: (value: CredentialSnapshot) => emit(keyEvent, value),
+    draft(value: string) {
+      const field = h.target.querySelector<HTMLInputElement>('input[type=password]')!;
+      field.value = value;
+      field.dispatchEvent(new h.window.Event('input', { bubbles: true }));
+      return field;
+    },
     emitStatus: (value: PolishEnvelope) => emit(event, value),
     async publish(value: PolishEnvelope) { emit(event, value); await settle(); },
     open: () => click('nav [aria-label="Polish"]'),
@@ -180,7 +196,7 @@ test('Polish has its own destination and passive catalog with keyboard access to
     const models = ['Off', 'ONIVO v2', 'S1-mini by Superwhisper', 'Qwen 3.8 27B', 'GPT-OSS 20B', 'Haiku 5.5', 'Sonnet 5.5', 'Ministral 3 3B'];
     const rows = [...m.h.target.querySelectorAll<HTMLButtonElement>('button[aria-controls="polish-details"]')];
     expect(rows).toHaveLength(8);
-    expect(rows.filter(row => row.textContent.includes('Later'))).toHaveLength(4);
+    expect(rows.filter(row => row.textContent.includes('Later'))).toHaveLength(0);
     for (const [index, row] of rows.entries()) {
       expect(row.textContent).toContain(models[index]);
       await m.click('#' + row.id);
@@ -188,9 +204,9 @@ test('Polish has its own destination and passive catalog with keyboard access to
       expect(row.getAttribute('aria-pressed')).toBe('true');
       expect(m.active()).toBe('polish-off');
       expect(m.detail()).toContain(models[index]);
-      if (index >= 1 && index <= 3) expect(m.detail()).toContain('unavailable');
+      if (index >= 1 && index <= 2) expect(m.detail()).toContain('unavailable');
       if (index < 3) expect(m.detail()).toContain('$0');
-      if (row.textContent.includes('Later')) expect(m.detail()).toContain('planned');
+      if (index >= 3) expect(m.action('Add Polish key')).toBeTruthy();
       expect(m.detail()).not.toMatch(/Download|Use ONIVO|Set up ONIVO|Allow Groq|Use Qwen|Revoke consent/);
     }
     await m.click('#polish-ministral + button');
@@ -290,38 +306,28 @@ test('sample estimates share edits, preserve fractional cents and reject unsafe 
 });
 
 test('installation, verification, selection, Stop and confirmed removal are independent', async () => {
-  const caps = doubles();
-  let publish!: (value: PolishEnvelope) => void;
-  caps.local.listen = async receive => { publish = receive; return () => {}; };
-  caps.local.download = async () => {
-    const started = transfer(1, 57, 'setup');
-    publish(started);
-    return started;
-  };
-  const m = await mount(caps);
+  const native: Native = { reply: async () => status(0, 'missing') };
+  const m = await mount(native);
+  const publish = m.emitStatus;
   try {
     await m.open();
     const before = [...m.commands];
     await m.inspect('onivo');
-    expect(m.h.target.textContent).toContain('Simulation');
+    native.reply = async () => transfer(1, 57, 'setup');
     await m.press('Download');
     expect(m.detail()).toContain('57%');
     m.expectStatusFocus();
+    native.reply = async () => status(2, 'missing');
     await m.press('Cancel');
     m.expectStatusFocus();
-    caps.local.download = async () => { throw new Error('private'); };
+    native.reply = async () => { throw new Error('private'); };
     await m.press('Download');
     expect(m.detail()).toContain('unavailable');
     expect(m.detail()).not.toContain('private');
-    await m.inspect('qwen');
-    await m.press('Check');
-    await m.press('Allow');
-    await m.press('Use');
-    expect(m.active()).toBe('polish-qwen');
-    await m.inspect('onivo');
-    caps.local.read = async () => status(2, 'missing');
+    native.reply = async () => ({ ...status(3, 'missing'), hosted: grant });
     await m.press('Retry');
-    caps.local.download = async () => transfer(3, 100, 'setup2');
+    expect(m.active()).toBe('polish-qwen');
+    native.reply = async () => ({ ...transfer(4, 100, 'setup2'), hosted: grant });
     await m.press('Download');
     expect(m.detail()).toContain('Verifying');
     const summary = m.h.target.querySelector('#polish-details [role=status]')!.textContent;
@@ -330,37 +336,43 @@ test('installation, verification, selection, Stop and confirmed removal are inde
     expect(m.summary()).toContain('Qwen 3.8 27B');
     expect(m.summary()).toContain('Verifying');
     await m.inspect('qwen');
+    native.reply = async () => ({ ...transfer(5, 100, 'setup2'), hosted: { ...grant, active: false } });
     await m.press('Turn off');
     expect(m.active()).toBe('polish-off');
     await m.inspect('onivo');
     expect(m.action('Cancel')).toBeTruthy();
-    publish(status(4, 'failed', { errorCode: 'invalid_files' }));
+    publish(status(6, 'failed', { errorCode: 'invalid_files' }));
     await m.settle();
     expect(m.detail()).toContain('Verification failed');
     expect(m.action('Use')).toBeUndefined();
-    caps.local.read = async () => status(5, 'missing');
+    native.reply = async () => status(7, 'missing');
     await m.press('Recheck');
-    caps.local.download = async () => status(6, 'installed');
+    native.reply = async () => status(8, 'installed');
     await m.press('Download');
     expect(m.active()).toBe('polish-off');
+    native.reply = async () => status(9, 'active');
     await m.press('Use');
     expect(m.active()).toBe('polish-onivo');
+    native.reply = async () => status(10, 'installed', { selected: true });
     await m.press('Stop');
     expect(m.active()).toBe('polish-onivo');
     expect(m.detail()).toContain('Verified');
     expect(m.action('Remove')).toBeUndefined();
-    expect(m.commands).toEqual(before);
+    expect(m.commands.slice(before.length)).toEqual(['download_polish_model', 'cancel_polish', 'download_polish_model', read, keyRead,
+      'download_polish_model', 'turn_off_polish', read, keyRead, 'download_polish_model', 'use_polish_model', 'stop_polish_model']);
     expect(m.summary()).toContain('ONIVO stopped');
+    const previous = m.commands.length;
     await m.settings();
     const afterBack = [...m.commands];
     // Settings may repeat its initial reads on remount.
-    for (const command of afterBack.slice(before.length)) {
+    for (const command of afterBack.slice(previous)) {
       expect(command).toStartWith('get_');
       expect(before).toContain(command);
     }
     await m.open();
     await m.inspect('off');
     expect(m.active()).toBe('polish-onivo');
+    native.reply = async () => status(11, 'installed');
     await m.press('Turn off');
     await m.inspect('onivo');
     await m.press('Remove');
@@ -369,20 +381,19 @@ test('installation, verification, selection, Stop and confirmed removal are inde
     await m.settle();
     expect(m.action('Confirm removal')).toBeUndefined();
     await m.press('Remove');
+    native.reply = async () => status(12, 'missing');
     await m.press('Confirm removal');
     publish(transfer(3, 92, 'old'));
     await m.settle();
     expect(m.action('Download')).toBeTruthy();
-    expect(m.calls).toEqual([]);
+    expect(m.calls.at(-1)).toEqual(['remove_polish_model', proof(11)]);
     expect(m.detail()).not.toMatch(/92%|Verified/);
-    expect(m.commands).toEqual(afterBack);
+    expect(m.commands.slice(afterBack.length)).toEqual([read, keyRead, 'turn_off_polish', 'remove_polish_model']);
   } finally { await m.h.cleanup(); }
 });
 
-test('an unavailable local engine and a missing Groq marker block setup even in simulation', async () => {
-  const caps = doubles();
-  caps.local.read = async () => unsupported;
-  const m = await mount(caps, { transcriptionSource: 'local', providerKeySaved: {} });
+test('missing speech markers leave dedicated setup available without a local engine', async () => {
+  const m = await mount({}, { transcriptionSource: 'local', providerKeySaved: {} });
   try {
     await m.open();
     await m.inspect('onivo');
@@ -390,118 +401,16 @@ test('an unavailable local engine and a missing Groq marker block setup even in 
     expect(m.detail()).toContain('engine is unavailable');
     await m.inspect('qwen');
     expect(m.detail()).toContain('No Groq key');
-    expect(m.action('Check')).toBeUndefined();
+    expect(m.action('Reuse')).toBeUndefined();
+    expect(m.action('Add Polish key')?.disabled).toBeFalse();
     expect(m.commands).not.toContain('provider_api_key_presence');
   } finally { await m.h.cleanup(); }
 });
 
-test('Qwen requires readiness, separate consent and Use, and loses authority on revoke or marker changes', async () => {
-  const caps = doubles();
-  caps.qwen.check = async () => false;
-  const m = await mount(caps);
-  try {
-    await m.open();
-    await m.inspect('qwen');
-    await m.press('Check');
-    expect(m.detail()).toContain('Qwen unavailable');
-    expect(m.action('Allow')).toBeUndefined();
-    caps.qwen.check = async () => true;
-    await m.press('Check');
-    expect(m.action('Use')).toBeUndefined();
-    await m.press('Allow');
-    await m.inspect('gpt');
-    expect(m.action('Use')).toBeUndefined();
-    await m.inspect('qwen');
-    expect(m.active()).toBe('polish-off');
-    await m.press('Use');
-    expect(m.active()).toBe('polish-qwen');
-    await m.press('Turn off');
-    expect(m.active()).toBe('polish-off');
-    await m.press('Use');
-    await m.press('Revoke');
-    expect(m.active()).toBe('polish-off');
-    expect(m.action('Use')).toBeUndefined();
-    await m.press('Check');
-    await m.press('Allow');
-    await m.press('Use');
-    await m.commit({ providerKeyStatuses: { [groq]: 'invalid' } });
-    expect(m.active()).toBe('polish-off');
-    expect(m.action('Check')).toBeUndefined();
-    await m.commit({ providerKeyStatuses: { [groq]: 'valid' } });
-    expect(m.action('Use')).toBeUndefined();
-    await m.press('Check');
-    await m.press('Allow');
-    await m.press('Use');
-    await m.settings();
-    await m.open();
-    expect(m.summary()).toContain('Qwen');
-    expect(m.action('Revoke')).toBeTruthy();
-    await m.settings();
-    m.credentials(Promise.resolve({ [groq]: false }));
-    await m.settle();
-    await m.open();
-    expect(m.summary()).toContain('Off');
-    await m.settings();
-    m.credentials(Promise.resolve({ [groq]: true }));
-    await m.settle();
-    await m.open();
-    await m.press('Check');
-    await m.press('Allow');
-    await m.press('Use');
-    await m.commit({ providerKeySaved: { [groq]: false } });
-    expect(m.active()).toBe('polish-off');
-    expect(m.action('Use')).toBeUndefined();
-    expect(m.commands.filter(command => /probe|update_persisted_settings/.test(command))).toEqual([]);
-  } finally { await m.h.cleanup(); }
-});
-
-test('saved-to-saved rotation, revocation and navigation discard pending Qwen activation', async () => {
-  const caps = doubles();
-  const m = await mount(caps);
-  try {
-    await m.open();
-    await m.inspect('qwen');
-    for (const reason of ['rotation', 'revoke', 'navigate']) {
-      const late = Promise.withResolvers<void>();
-      let signal!: AbortSignal;
-      caps.qwen.use = (_, next) => { signal = next; return late.promise; };
-      await m.press('Check');
-      await m.press('Allow');
-      await m.press('Use');
-      if (reason === 'rotation') {
-        const pending = Promise.withResolvers<Record<string, boolean>>();
-        m.credentials(pending.promise);
-        await m.settle();
-        expect(m.action('Check')).toBeUndefined();
-        expect(m.action('Revoke')).toBeUndefined();
-        pending.resolve({ [groq]: true });
-      } else if (reason === 'revoke') await m.press('Revoke');
-      else {
-        await m.click('nav [aria-label="Settings"]');
-        await m.open();
-      }
-      expect(signal.aborted).toBeTrue();
-      late.resolve();
-      await m.settle();
-      expect(m.active()).toBe('polish-off');
-      expect(m.action('Use')).toBeUndefined();
-      expect(m.action('Check')).toBeTruthy();
-      if (reason === 'navigate') {
-        await m.press('Check');
-        expect(m.action('Use')).toBeTruthy();
-        expect(m.action('Revoke')).toBeTruthy();
-      }
-    }
-  } finally { await m.h.cleanup(); }
-});
-
 test('dictation locks every phase and stale results stay discarded across idle and remount', async () => {
-  const caps = doubles();
   const late = Promise.withResolvers<PolishEnvelope>();
-  let publish!: (value: PolishEnvelope) => void;
-  caps.local.listen = async receive => { publish = receive; return () => {}; };
-  caps.local.download = () => late.promise;
-  const m = await mount(caps);
+  const m = await mount({ reply: async command => command === read ? status(0, 'missing') : late.promise });
+  const publish = m.emitStatus;
   try {
     await m.open();
     await m.inspect('onivo');
@@ -512,7 +421,7 @@ test('dictation locks every phase and stale results stay discarded across idle a
       await m.settle();
       expect(m.action('Cancel')?.disabled).toBe(true);
       await m.inspect('qwen');
-      expect(m.action('Check')?.disabled).toBe(true);
+      expect(m.action('Add Polish key')?.disabled).toBe(true);
       await m.inspect('onivo');
     }
     m.state('idle');
@@ -525,31 +434,12 @@ test('dictation locks every phase and stale results stay discarded across idle a
     await m.settle();
     expect(m.detail()).not.toContain('failed');
     await m.inspect('qwen');
-    const checking = Promise.withResolvers<boolean>();
-    caps.qwen.check = () => checking.promise;
-    await m.press('Check');
-    m.state('requesting_microphone');
-    m.state('idle');
-    checking.resolve(true);
-    await m.settle();
-    expect(m.action('Allow')).toBeUndefined();
-    expect(m.action('Check')?.disabled).toBe(false);
-    caps.qwen.check = async () => true;
-    await m.press('Check');
-    await m.press('Allow');
-    const activation = Promise.withResolvers<void>();
-    caps.qwen.use = () => activation.promise;
-    await m.press('Use');
-    m.state('recording');
-    m.state('idle');
-    activation.resolve();
-    await m.settle();
-    expect(m.active()).toBe('polish-off');
+    expect(m.action('Add Polish key')?.disabled).toBeFalse();
   } finally { await m.h.cleanup(); }
 });
 
 test('only Polish subscribes to native Polish before reading, and browsing never mutates it', async () => {
-  const m = await mount(undefined, {}, { tab: 'history', reply: async () => status(0, 'missing') });
+  const m = await mount({ tab: 'history', reply: async () => status(0, 'missing') });
   try {
     expect(m.calls).toEqual([]);
     await m.settings();
@@ -584,7 +474,7 @@ function proof(sequence: number, modelId: LocalModelId = 'onivo') {
 }
 
 test('buttons cannot target a new generation before the dashboard repaints', async () => {
-  const m = await mount(undefined, {}, { reply: async () => status(0, 'installed') });
+  const m = await mount({ reply: async () => status(0, 'installed') });
   try {
     await m.open();
     await m.inspect('onivo');
@@ -614,7 +504,7 @@ test('buttons cannot target a new generation before the dashboard repaints', asy
 });
 
 test('Cancel follows progress but cannot target a replacement operation before repaint', async () => {
-  const m = await mount(undefined, {}, { reply: async () => status(0, 'starting', { operationId }) });
+  const m = await mount({ reply: async () => status(0, 'starting', { operationId }) });
   try {
     await m.open();
     await m.inspect('onivo');
@@ -638,7 +528,7 @@ test('progress survives navigation and Cancel targets the current operation befo
   const start = Promise.withResolvers<PolishEnvelope>();
   const cancel = Promise.withResolvers<PolishEnvelope>();
   let cancellingSetup = true;
-  const m = await mount(undefined, {}, { reply: async command => {
+  const m = await mount({ reply: async command => {
     if (command === 'download_polish_model') return setup.promise;
     if (command === 'use_polish_model') return start.promise;
     if (command === 'cancel_polish') return cancellingSetup ? cancel.promise : status(12, 'stopping', { operationId: proof(11).generation });
@@ -726,7 +616,7 @@ test('progress survives navigation and Cancel targets the current operation befo
 
 test('finishing verification preserves the keyboard return position while the dashboard is unfocused', async () => {
   const setup = transfer(1, 60, operationId);
-  const m = await mount(undefined, {}, { reply: async () => setup });
+  const m = await mount({ reply: async () => setup });
   const elements = m.h.window.Element.prototype;
   const query = elements.querySelector;
   try {
@@ -756,7 +646,7 @@ test('finishing verification preserves the keyboard return position while the da
 
 test('native active, Stop, explicit restart, Off and removal follow the current generation', async () => {
   let current = status(20, 'active');
-  const m = await mount(undefined, {}, { reply: async () => current });
+  const m = await mount({ reply: async () => current });
   try {
     await m.open();
     expect(m.summary()).toContain('On · ONIVO');
@@ -797,7 +687,7 @@ test('native active, Stop, explicit restart, Off and removal follow the current 
     expect(m.active()).toBe('polish-off');
     await m.press('Remove');
     expect(m.focus()?.id).toBe('keep-onivo');
-    expect(m.detail()).toContain('imports stay');
+    expect(m.detail()).toContain('Only Echo’s copy will be removed.');
     await m.press('Cancel');
     expect(m.focus()?.id).toBe('remove-onivo');
     for (const change of ['record', 'inspect', 'settings', 'permissions', 'sequence', 'generation']) {
@@ -839,7 +729,7 @@ test('native active, Stop, explicit restart, Off and removal follow the current 
 
 test('native failures give safe recovery, never replay refused commands and never expose raw errors', async () => {
   const native: Native = { reply: async () => status(0, 'missing') };
-  const m = await mount(undefined, {}, native);
+  const m = await mount(native);
   try {
     await m.open();
     await m.inspect('onivo');
@@ -904,7 +794,7 @@ test('subscription retries precede reads, remount coalesces pending reads and ne
     listen: async () => { throw new Error('private'); },
     reply: async () => { throw new Error('private'); }
   };
-  const m = await mount(undefined, {}, native);
+  const m = await mount(native);
   try {
     await m.open();
     expect(m.summary()).toContain('Unavailable');
@@ -931,7 +821,7 @@ test('subscription retries precede reads, remount coalesces pending reads and ne
 
 test('a registration that resolves after disposal is released without reading', async () => {
   const registration = Promise.withResolvers<void>();
-  const m = await mount(undefined, {}, { tab: 'polish', listen: () => registration.promise });
+  const m = await mount({ tab: 'polish', listen: () => registration.promise });
   try {
     expect(m.summary()).toContain('Checking');
     await m.h.unmount();
@@ -941,87 +831,41 @@ test('a registration that resolves after disposal is released without reading', 
   } finally { await m.h.cleanup(); }
 });
 
-test('Qwen stays selected and named through ONIVO startup cancellation and removal', async () => {
-  const caps = doubles();
-  let publish!: (value: PolishEnvelope) => void;
-  caps.local.listen = async receive => { publish = receive; return () => {}; };
-  caps.local.read = async () => status(0, 'installed');
-  caps.local.use = async () => status(1, 'starting', { operationId });
-  caps.local.cancel = async () => status(2, 'stopping', { operationId });
-  caps.local.remove = async () => status(4, 'removing', { operationId });
-  const m = await mount(caps);
-  try {
-    await m.open();
-    await m.inspect('qwen');
-    await m.press('Check');
-    await m.press('Allow');
-    await m.press('Use');
-    await m.inspect('onivo');
-    await m.press('Use');
-    expect(m.summary()).toContain('Starting ONIVO');
-    expect(m.summary()).toContain('Qwen 3.8 27B');
-    await m.press('Cancel');
-    expect(m.summary()).toContain('Stopping ONIVO');
-    expect(m.summary()).toContain('Qwen 3.8 27B');
-    publish(status(3, 'installed'));
-    await m.settle();
-    await m.press('Remove');
-    await m.open();
-    await m.press('Confirm removal');
-    expect(m.active()).toBe('polish-qwen');
-    expect(m.detail()).toContain('Removing ONIVO');
-    expect(m.detail()).toContain('Qwen 3.8 27B');
-    await m.inspect('haiku');
-    expect(m.summary()).toContain('On · Qwen 3.8 27B');
-    expect(m.summary()).toContain('Removing ONIVO');
-  } finally { await m.h.cleanup(); }
-});
-
-test('reselecting Polish keeps pending checks, leaving aborts them and saved consent follows the credential', async () => {
-  const caps = doubles();
-  const check = Promise.withResolvers<boolean>();
-  let signal!: AbortSignal;
-  caps.qwen.check = (_, next) => { signal = next; return check.promise; };
-  const m = await mount(caps);
-  try {
-    await m.open();
-    await m.inspect('qwen');
-    await m.press('Check');
-    await m.open();
-    expect(signal.aborted).toBeFalse();
-    await m.click('.dashboard-status');
-    expect(signal.aborted).toBeTrue();
-    await m.open();
-    check.resolve(true);
-    await m.settle();
-    expect(m.action('Allow')).toBeUndefined();
-    await m.press('Check');
-    expect(m.action('Allow')).toBeTruthy();
-    await m.settings();
-    await m.open();
-    expect(m.action('Allow')).toBeUndefined();
-    await m.press('Check');
-    await m.press('Allow');
-    await m.settings();
-    await m.open();
-    expect(m.action('Revoke')).toBeTruthy();
-    await m.press('Use');
-    await m.settings();
-    m.credentials(Promise.resolve({ [groq]: true }));
-    await m.settle();
-    await m.open();
-    expect(m.active()).toBe('polish-off');
-    expect(m.action('Revoke') ?? m.action('Use')).toBeUndefined();
-    await m.press('Check');
-    expect(m.action('Allow')).toBeTruthy();
-  } finally { await m.h.cleanup(); }
-});
+for (const failed of [true, false]) {
+  test(`local startup disables hosted even after ${failed ? 'failure' : 'cancellation'}`, async () => {
+    const inactive = { ...grant, active: false };
+    const m = await mount({ reply: async command => command === read ? { ...status(0, 'installed'), hosted: grant }
+      : { ...status(1, 'starting', { operationId }), hosted: inactive } });
+    try {
+      await m.open();
+      expect(m.active()).toBe('polish-qwen');
+      await m.inspect('onivo');
+      await m.press('Use');
+      expect(m.summary()).toContain('Starting ONIVO');
+      expect(m.summary()).not.toContain('Qwen');
+      if (!failed) {
+        await m.press('Cancel');
+        await m.publish({ ...status(2, 'stopping', { operationId }), hosted: inactive });
+        expect(m.summary()).toContain('Stopping ONIVO');
+      }
+      await m.publish({ ...status(3, failed ? 'failed' : 'installed',
+        { installed: true, errorCode: failed ? 'start_failed' : null }), hosted: inactive });
+      expect(m.active()).toBe('polish-off');
+      expect(m.action('Revoke')).toBeTruthy();
+      await m.publish({ ...status(4, 'removing', { operationId }), hosted: inactive });
+      expect(m.detail()).toContain('Removing ONIVO');
+      await m.inspect('haiku');
+      expect(m.summary()).toContain('Removing ONIVO');
+      expect(m.summary()).not.toContain('Qwen');
+    } finally { await m.h.cleanup(); }
+  });
+}
 
 for (const first of ['onivo', 's1'] as const) {
   const second = first === 's1' ? 'onivo' : 's1';
   test(`installing ${first} first reuses its engine, keeps the session and permits independent removal`, async () => {
     let current = status(0, 'missing', { archiveBytes: 10_000_000 });
-    const m = await mount(undefined, { transcriptionSource: 'local' }, { reply: async () => current });
+    const m = await mount({ reply: async () => current }, { transcriptionSource: 'local' });
     const firstName = first === 's1' ? 'S1-mini' : 'ONIVO';
     const secondName = second === 's1' ? 'S1-mini' : 'ONIVO';
     const running = { state: 'active' } as const;
@@ -1061,6 +905,7 @@ for (const first of ['onivo', 's1'] as const) {
       expect(m.detail()).toContain('Stop ' + firstName);
       await m.press('Remove');
       expect(m.detail()).toContain('Remove ' + secondName);
+      expect(m.detail()).not.toMatch(/import/i);
       expect(m.focus()?.id).toBe('keep-' + second);
       current = status(7, 'missing', { id: second, other: running });
       const confirm = m.action('Confirm removal')!;
@@ -1096,10 +941,25 @@ for (const first of ['onivo', 's1'] as const) {
   });
 }
 
+test('saved progress stays visible while another local model downloads', async () => {
+  const other = { state: 'partial', downloadedBytes: 100_000_000, totalBytes: 500_000_000 } as const;
+  const current = status(1, 'downloading', { operationId, totalBytes: 546_571_396, other });
+  const m = await mount({ reply: async () => current });
+  try {
+    await m.open();
+    await m.inspect('s1');
+    expect(m.detail()).toContain('100.0 / 500.0 MB · 20%');
+    expect(m.h.target.querySelector('progress')?.getAttribute('aria-label')).toContain('S1-mini');
+    expect(m.action('Resume') ?? m.action('Remove') ?? m.action('Cancel')).toBeUndefined();
+    await m.publish(status(2, 'failed', { id: 's1', downloadedBytes: other.downloadedBytes, totalBytes: other.totalBytes, errorCode: 'network_failed' }));
+    expect(m.action('Resume')?.textContent).toContain('400.0 MB');
+  } finally { await m.h.cleanup(); }
+});
+
 test('retained totals override reuse, including zero and complete partials and retryable failures', async () => {
   const partial = { id: 's1', other: { state: 'installed' }, totalBytes: 501501796 } as const;
   let current = status(0, 'partial', partial);
-  const m = await mount(undefined, {}, { reply: async () => current });
+  const m = await mount({ reply: async () => current });
   try {
     await m.open();
     await m.inspect('s1');
@@ -1142,7 +1002,7 @@ test('retained totals override reuse, including zero and complete partials and r
 });
 
 test('rendered model, operation and confirmation cannot follow a new inspection, event or navigation', async () => {
-  const m = await mount(undefined, {}, { reply: async () => status(0, 'missing') });
+  const m = await mount({ reply: async () => status(0, 'missing') });
   try {
     await m.open();
     await m.inspect('s1');
@@ -1180,7 +1040,7 @@ test('rendered model, operation and confirmation cannot follow a new inspection,
 
 test('a rejected model command stays scoped to its row and newer observations supersede it', async () => {
   const denied = Promise.withResolvers<PolishEnvelope>();
-  const m = await mount(undefined, {}, { reply: command => command === read
+  const m = await mount({ reply: command => command === read
     ? Promise.resolve(status(0, 'missing')) : denied.promise });
   try {
     await m.open();
@@ -1195,5 +1055,508 @@ test('a rejected model command stays scoped to its row and newer observations su
     await m.publish(status(1, 'installed', { id: 's1' }));
     expect(m.h.target.querySelector('#polish-details [role=alert]')).toBeNull();
     expect(m.action('Use')).toBeTruthy();
+  } finally { await m.h.cleanup(); }
+});
+
+for (const [modelId, provider] of [
+  ['qwen', 'groq'], ['gpt', 'groq'], ['haiku', 'anthropic'], ['sonnet', 'anthropic'], ['ministral', 'mistral']
+] as const) {
+  for (const source of ['dedicated', 'transcription'] as const) {
+    if (source === 'transcription' && provider === 'anthropic') continue;
+    test(`${modelId} requires explicit ${provider} ${source} setup, consent and Use`, async () => {
+      const entry = keys().entries.find(e => e.provider === provider && e.source === source)!;
+      const credentialGeneration = uuid(1, '9');
+      const hosted = { ...grant, modelId, provider, source, credentialGeneration };
+      const m = await mount({
+        keys: async command => command === keyRead ? keys() : keys(1, { provider, source, presence: 'saved' }),
+        reply: async command => command === read ? unsupported : { ...status(1, 'unavailable'), hosted }
+      }, { providerKeySaved: { [groq]: true, 'mistral-voxtral-3': true } });
+      try {
+        await m.open();
+        await m.inspect(modelId);
+        expect(m.keyCalls).toEqual([['plugin:event|listen', keyEvent], [keyRead, {}]]);
+        expect(m.action('Allow') ?? m.action('Use')).toBeUndefined();
+        if (provider === 'anthropic') {
+          expect(m.detail()).toMatch(/Haiku.*Sonnet/);
+          expect(m.action('Reuse')).toBeUndefined();
+        }
+        await m.press(source === 'dedicated' ? 'Add Polish key' : 'Reuse Transcription');
+        expect(m.keyCalls.at(-1)).toEqual(['inspect_polish_credential', { provider, source, generation: entry.generation }]);
+        expect(m.action('Use')).toBeUndefined();
+        if (source === 'transcription') expect(m.action('Replace') ?? m.action('Delete')).toBeUndefined();
+        for (const disclosure of [/after Replacements/, /fixed instructions/, /no audio/i, /preview/i, /charge/i, /session/]) {
+          expect(m.detail()).toMatch(disclosure);
+        }
+        await m.press('Allow');
+        expect(m.active()).toBe('polish-off');
+        const use = m.action('Use')!;
+        use.click();
+        use.click();
+        await m.settle();
+        expect(m.calls.slice(2)).toEqual([['use_hosted_polish', {
+          modelId, provider, source, generation: uuid(0), credentialGeneration, consent: true
+        }]]);
+        expect(m.active()).toBe('polish-' + modelId);
+        expect(m.summary()).toContain(m.h.target.querySelector('#polish-title')!.textContent);
+        expect(m.commands.filter(c => /probe|update_persisted_settings|download|set_provider/.test(c))).toEqual([]);
+      } finally { await m.h.cleanup(); }
+    });
+  }
+}
+
+test('dedicated drafts clear on departure and submit, inspection grants one mutation and verified save permits Use', async () => {
+  let seq = 0;
+  let stored = false;
+  let trimmed = false;
+  const native: Native = { keys: async (command, args) => {
+    if (command === 'save_polish_key') {
+      trimmed = args.apiKey === 'é'.repeat(2048);
+      stored = true;
+    }
+    if (command === 'delete_polish_key') stored = false;
+    return command === keyRead ? keys(seq, { presence: stored ? 'saved' : 'missing' })
+      : keys(++seq, { presence: stored ? 'saved' : 'missing' });
+  } };
+  const m = await mount(native);
+  try {
+    await m.open();
+    await m.inspect('qwen');
+    await m.press('Add Polish key');
+    const first = m.draft('fixture');
+    expect(first.autocomplete).toBe('off');
+    m.button('nav [aria-label="Settings"]').click();
+    expect(first.value.length).toBe(0);
+    await m.settle();
+    await m.open();
+    expect(m.h.target.querySelector('input[type=password]')).toBeNull();
+    await m.press('Add Polish key');
+    for (const invalid of ['  ', 'é'.repeat(2049)]) {
+      m.draft(invalid);
+      await m.settle();
+      expect(m.action('Save')?.disabled).toBeTrue();
+    }
+    const field = m.draft('  ' + 'é'.repeat(2048) + ' ');
+    await m.settle();
+    const save = m.action('Save')!;
+    save.click();
+    save.click();
+    expect(field.value.length).toBe(0);
+    await m.settle();
+    expect(trimmed).toBeTrue();
+    expect(m.keyCalls.filter(([name]) => name === 'save_polish_key')).toEqual([
+      ['save_polish_key', { provider: 'groq', generation: uuid(2, '9'), intent: 'create', apiKey: '<redacted>' }]
+    ]);
+    expect(m.action('Delete') ?? m.action('Replace')).toBeUndefined();
+    expect(m.active()).toBe('polish-off');
+    await m.press('Allow');
+    expect(m.action('Use')).toBeTruthy();
+    await m.press('Cancel');
+    await m.press('Manage Polish key');
+    await m.press('Replace');
+    const replacement = m.draft('fixture');
+    await m.settle();
+    await m.press('Cancel');
+    expect(replacement.value.length).toBe(0);
+    expect(m.focus() === m.action('Replace')).toBeTrue();
+    await m.press('Replace');
+    m.draft('fixture');
+    await m.settle();
+    await m.press('Confirm replacement');
+    expect(m.keyCalls.at(-1)).toEqual(['save_polish_key', { provider: 'groq', generation: uuid(4, '9'), intent: 'replace', apiKey: '<redacted>' }]);
+    expect(m.action('Delete')).toBeUndefined();
+    await m.press('Manage Polish key');
+    await m.press('Delete');
+    expect(m.focus() === m.action('Cancel')).toBeTrue();
+    await m.press('Cancel');
+    expect(m.focus() === m.action('Delete')).toBeTrue();
+    await m.press('Delete');
+    await m.press('Confirm deletion');
+    expect(m.keyCalls.at(-1)).toEqual(['delete_polish_key', { provider: 'groq', generation: uuid(6, '9'), intent: 'delete' }]);
+    expect(m.action('Allow') ?? m.action('Delete')).toBeUndefined();
+    expect(m.detail()).toMatch(/deleted/i);
+  } finally { await m.h.cleanup(); }
+});
+
+test('hosted Off and revoke bypass recording, downloads and failed credential reads, and bind the displayed grant', async () => {
+  const active = { ...transfer(1, 5, operationId), hosted: grant };
+  const inactive = { ...transfer(2, 10, operationId), hosted: { ...grant, active: false } };
+  const native: Native = { keys: async () => { throw Error('sensitive'); },
+    reply: async command => command === read ? active : command === 'turn_off_polish' ? inactive : transfer(3, 20, operationId) };
+  const m = await mount(native);
+  try {
+    await m.open();
+    await m.inspect('onivo');
+    m.state('recording');
+    await m.settle();
+    expect(m.summary()).toMatch(/Qwen.*Downloading/);
+    const revoke = m.action('Revoke')!;
+    await m.press('Turn off');
+    expect(m.active()).toBe('polish-off');
+    revoke.click();
+    await m.settle();
+    expect(m.calls.slice(2)).toEqual([['turn_off_polish', { generation: uuid(1) }]]);
+    await m.press('Revoke');
+    expect(m.calls.at(-1)).toEqual(['revoke_hosted_polish', { generation: uuid(2), grantId: grant.grantId }]);
+    expect(m.action('Revoke')).toBeUndefined();
+    await m.publish({ ...status(4, 'unavailable'), hosted: grant });
+    native.reply = async () => status(5, 'unavailable');
+    await m.press('Revoke');
+    expect(m.calls.at(-1)).toEqual(['revoke_hosted_polish', { generation: uuid(4), grantId: grant.grantId }]);
+    expect(m.active()).toBe('polish-off');
+  } finally { await m.h.cleanup(); }
+});
+
+test('a pending Transcription key refresh is distinct from an invalid key', async () => {
+  const pending = Promise.withResolvers<Record<string, boolean>>();
+  const m = await mount({}, { transcriptionSource: 'hosted' });
+  try {
+    await m.open();
+    await m.inspect('qwen');
+    m.credentials(pending.promise);
+    await m.settle();
+    expect(m.detail()).toContain('Checking Groq Transcription key');
+    expect(m.detail()).not.toContain('needs attention');
+    expect(m.action('Reuse')).toBeUndefined();
+    pending.resolve({ [groq]: true });
+    await m.settle();
+    expect(m.action('Reuse')).toBeDefined();
+    await m.commit({ providerKeyStatuses: { [groq]: 'invalid' } });
+    expect(m.detail()).toContain('Groq Transcription key needs attention');
+    expect(m.action('Reuse')).toBeUndefined();
+  } finally { await m.h.cleanup(); }
+});
+
+for (const presence of ['missing', 'saved'] as const) {
+  test(`unrelated updates preserve the focused Polish key draft for a ${presence} item`, async () => {
+    const inspected = keys(1, { presence });
+    const m = await mount({ keys: async command => command === keyRead ? keys() : inspected });
+    try {
+      await m.open();
+      await m.inspect('qwen');
+      await m.press('Add Polish key');
+      if (presence === 'saved') await m.press('Replace');
+      const field = m.draft('fixture');
+      field.focus();
+      await m.settle();
+      const unrelated = structuredClone(inspected);
+      unrelated.sequence++;
+      unrelated.entries.find(e => e.provider === 'mistral')!.generation = uuid(2, '6');
+      m.emitKeys(unrelated);
+      await m.settle();
+      expect(m.focus() === field).toBeTrue();
+      expect(field.value.length).toBe(7);
+      await m.publish(status(1, 'installed'));
+      expect(m.focus() === field).toBeTrue();
+      expect(field.value.length).toBe(7);
+      const submit = m.action(presence === 'saved' ? 'Confirm replacement' : 'Save Polish key')!;
+      expect(submit.disabled).toBeFalse();
+      m.emitKeys(keys(3, { presence: 'unknown' }));
+      submit.click();
+      expect(field.value.length).toBe(0);
+      await m.settle();
+      expect(m.commands).not.toContain('save_polish_key');
+      expect(m.h.target.querySelector('input[type=password]')).toBeNull();
+    } finally { await m.h.cleanup(); }
+  });
+}
+
+test('rotation, recording, model changes and navigation invalidate rendered actions and drafts before repaint', async () => {
+  let sequence = 0;
+  let presence: CredentialEntry['presence'] = 'missing';
+  const native: Native = { keys: async command => {
+    if (command !== keyRead) sequence++;
+    return keys(sequence, { presence });
+  } };
+  const m = await mount(native);
+  try {
+    await m.open();
+    await m.inspect('qwen');
+    await m.press('Add Polish key');
+    const draft = m.draft('fixture');
+    await m.settle();
+    const save = m.action('Save')!;
+    m.state('recording');
+    m.state('idle');
+    save.click();
+    expect(draft.value.length).toBe(0);
+    await m.settle();
+    expect(m.keyCalls.filter(([c]) => c === 'save_polish_key')).toEqual([]);
+    presence = 'saved';
+    await m.press('Add Polish key');
+    await m.press('Delete');
+    const confirm = m.action('Confirm deletion')!;
+    m.emitKeys(keys(++sequence, { presence }));
+    confirm.click();
+    await m.settle();
+    expect(m.action('Delete')).toBeUndefined();
+    expect(m.keyCalls.filter(([c]) => c === 'delete_polish_key')).toEqual([]);
+    for (const reason of ['status', 'key', 'model', 'departure', 'recording']) {
+      await m.press('Manage Polish key');
+      await m.press('Allow');
+      const use = m.action('Use')!;
+      if (reason === 'status') m.emitStatus(status(1, 'unavailable'));
+      if (reason === 'key') m.emitKeys(keys(++sequence, { presence }));
+      if (reason === 'model') m.button('#polish-gpt').click();
+      if (reason === 'departure') m.button('nav [aria-label="Settings"]').click();
+      if (reason === 'recording') { m.state('recording'); m.state('idle'); }
+      use.click();
+      await m.settle();
+      if (reason === 'departure') await m.open();
+      if (reason === 'model') await m.inspect('qwen');
+      expect(m.action('Use')).toBeUndefined();
+      expect(m.active()).toBe('polish-off');
+    }
+    expect(m.commands).not.toContain('use_hosted_polish');
+  } finally { await m.h.cleanup(); }
+});
+
+test('matching grant inspection warns first, and a delayed inspection cannot grant a different page permission', async () => {
+  const pending = Promise.withResolvers<CredentialSnapshot>();
+  const native: Native = {
+    keys: async command => command === keyRead ? keys(1, { presence: 'saved' }) : pending.promise,
+    reply: async () => ({ ...unsupported, hosted: grant })
+  };
+  const m = await mount(native);
+  try {
+    await m.open();
+    await m.inspect('gpt');
+    await m.press('Manage Polish key');
+    expect(m.detail()).toMatch(/revokes consent for Qwen/);
+    expect(m.focus() === m.action('Cancel')).toBeTrue();
+    await m.press('Cancel');
+    expect(m.keyCalls).toHaveLength(2);
+    await m.press('Manage Polish key');
+    await m.press('Inspect key');
+    await m.open();
+    expect(m.keyCalls).toHaveLength(3);
+    await m.settings();
+    await m.publish(status(1, 'unavailable'));
+    await m.open();
+    pending.resolve(keys(2, { presence: 'saved' }));
+    await m.settle();
+    expect(m.active()).toBe('polish-off');
+    expect(m.action('Allow') ?? m.action('Delete')).toBeUndefined();
+    expect(m.action('Manage')).toBeTruthy();
+  } finally { await m.h.cleanup(); }
+});
+
+test('inspection errors, invalid items and uncertain changes never create authority or render an exception', async () => {
+  let sequence = 0;
+  const native: Native = {};
+  const m = await mount(native);
+  try {
+    await m.open();
+    await m.inspect('qwen');
+    for (const presence of ['unavailable', 'unknown', 'invalid'] as const) {
+      native.keys = async () => keys(++sequence, { presence });
+      await m.press('Add Polish key');
+      expect(m.action('Allow')).toBeUndefined();
+      expect(!!m.action('Delete')).toBe(presence === 'invalid');
+    }
+    for (const failure of ['busy', 'unverified', 'wrong item', 'rejected']) {
+      await m.press('Replace');
+      m.draft('fixture');
+      await m.settle();
+      native.keys = async command => {
+        if (command === keyRead) return keys(sequence, { presence: 'invalid' });
+        if (failure === 'rejected') throw new Error('sensitive');
+        return { ...keys(++sequence, { provider: failure === 'wrong item' ? 'mistral' : 'groq',
+          presence: failure === 'unverified' ? 'missing' : 'saved' }), errorCode: failure === 'busy' ? 'busy' : null };
+      };
+      await m.press('Confirm replacement');
+      expect(m.detail()).not.toMatch(/sensitive|fixture/);
+      expect(m.detail()).toMatch(/inspect again/i);
+      expect(m.action('Allow') ?? m.action('Delete') ?? m.action('Replace')).toBeUndefined();
+      native.keys = async () => keys(++sequence, { presence: 'invalid' });
+      await m.press(m.action('Manage') ? 'Manage' : 'Add Polish key');
+    }
+    expect(m.commands.filter(c => c === 'save_polish_key')).toHaveLength(4);
+  } finally { await m.h.cleanup(); }
+});
+
+function operation(sequence: number, phase: NonNullable<CredentialSnapshot['operation']>['phase'], id = operationId): CredentialSnapshot {
+  return { ...keys(sequence), operation: {
+    operationId: id, provider: 'groq', source: 'dedicated', phase, action: phase === 'checking' ? 'inspect' : 'create'
+  } };
+}
+
+test('only a current checking operation can be cancelled and setup waits for native completion', async () => {
+  const pending = Promise.withResolvers<CredentialSnapshot>();
+  const m = await mount({
+    keys: async command => command === keyRead ? keys() : command === 'cancel_polish_credential'
+      ? operation(3, 'cancelling', uuid(2)) : pending.promise, reply: async () => status(0, 'missing')
+  });
+  try {
+    await m.open();
+    await m.inspect('qwen');
+    await m.press('Add Polish key');
+    m.emitKeys(operation(1, 'checking'));
+    await m.settle();
+    const cancel = m.action('Cancel')!;
+    m.emitKeys(operation(2, 'checking', uuid(2)));
+    cancel.click();
+    await m.settle();
+    const current = m.action('Cancel')!;
+    current.click();
+    current.click();
+    await m.settle();
+    expect(m.keyCalls.slice(3)).toEqual([['cancel_polish_credential', { operationId: uuid(2) }]]);
+    expect(m.action('Cancel')).toBeUndefined();
+    await m.inspect('onivo');
+    expect(m.action('Download')?.disabled).toBeTrue();
+    pending.resolve({ ...keys(4), errorCode: 'cancelled' });
+    await m.settle();
+    expect(m.action('Download')?.disabled).toBeFalse();
+    await m.inspect('qwen');
+    for (const [seq, phase] of [[5, 'committing'], [6, 'verifying']] as const) {
+      m.emitKeys(operation(seq, phase));
+      await m.settle();
+      expect(m.action('Cancel') ?? m.action('Add')).toBeUndefined();
+      expect(m.detail()).toMatch(/Wait/);
+    }
+    m.emitKeys(keys(7, { presence: 'saved' }));
+    await m.settle();
+    expect(m.action('Manage')).toBeTruthy();
+    expect(m.action('Delete')).toBeUndefined();
+  } finally { await m.h.cleanup(); }
+});
+
+test('speech marker changes, revocation while away and late activation replies never restore stale reuse', async () => {
+  const pending = Promise.withResolvers<PolishEnvelope>();
+  let seq = 0;
+  const m = await mount({
+    keys: async command => command === keyRead ? keys(seq, { source: 'transcription', presence: 'saved' })
+      : keys(++seq, { source: 'transcription', presence: 'saved' }),
+    reply: async command => command === read ? unsupported : pending.promise
+  });
+  try {
+    await m.open();
+    await m.inspect('qwen');
+    await m.press('Reuse');
+    await m.press('Cancel');
+    expect(m.focus() === m.action('Reuse')).toBeTrue();
+    await m.press('Reuse');
+    await m.press('Allow');
+    await m.commit({ providerKeyStatuses: { [groq]: 'invalid' } });
+    expect(m.action('Use') ?? m.action('Reuse')).toBeUndefined();
+    await m.commit({ providerKeyStatuses: { [groq]: 'valid' } });
+    await m.press('Reuse');
+    await m.press('Allow');
+    m.credentials(Promise.resolve({ [groq]: true }));
+    m.action('Use')!.click();
+    await m.settle();
+    expect(m.commands).not.toContain('use_hosted_polish');
+    await m.press('Reuse');
+    await m.press('Allow');
+    await m.press('Use');
+    const active = { ...status(1, 'unavailable'), hosted: { ...grant, source: 'transcription' as const, credentialGeneration: uuid(seq, '9') } };
+    await m.publish(active);
+    expect(m.active()).toBe('polish-qwen');
+    await m.settings();
+    m.emitKeys(keys(++seq, { source: 'transcription', presence: 'unknown' }));
+    m.credentials(Promise.resolve({ [groq]: false }));
+    await m.publish(status(2, 'unavailable'));
+    await m.open();
+    pending.resolve(active);
+    await m.settle();
+    expect(m.active()).toBe('polish-off');
+    expect(m.action('Use') ?? m.action('Reuse') ?? m.action('Revoke')).toBeUndefined();
+    expect(m.keyCalls.filter(([c]) => c === keyRead)).toHaveLength(3);
+  } finally { await m.h.cleanup(); }
+});
+
+test('credential registration retries and stale reads cannot overwrite an event or outlive disposal', async () => {
+  const pending = Promise.withResolvers<CredentialSnapshot>();
+  const native: Native = { listenKeys: async () => { throw Error('sensitive'); }, keys: () => pending.promise };
+  const m = await mount(native);
+  try {
+    await m.open();
+    await m.inspect('qwen');
+    expect(m.keyCalls).toEqual([['plugin:event|listen', keyEvent]]);
+    expect(m.detail()).not.toContain('sensitive');
+    native.listenKeys = async () => {};
+    await m.press('Retry');
+    await m.settings();
+    await m.open();
+    m.emitKeys(keys(3, { presence: 'saved' }));
+    pending.resolve(keys(1));
+    await m.settle();
+    expect(m.action('Manage')).toBeTruthy();
+    expect(m.keyCalls.slice(1)).toEqual([['plugin:event|listen', keyEvent], [keyRead, {}]]);
+    await m.h.unmount();
+    const registration = Promise.withResolvers<void>();
+    native.listenKeys = () => registration.promise;
+    m.h.mount({ initialState: { tab: 'polish' } });
+    await m.settle();
+    await m.h.unmount();
+    registration.resolve();
+    await m.settle();
+    expect(m.keyCalls.slice(3)).toEqual([['plugin:event|unlisten', keyEvent],
+      ['plugin:event|listen', keyEvent], ['plugin:event|unlisten', keyEvent]]);
+  } finally { await m.h.cleanup(); }
+});
+
+test('interrupted verification requires a new inspection, even when the error arrives after recording', async () => {
+  const pending = Promise.withResolvers<CredentialSnapshot>();
+  const m = await mount({ keys: async command => command === keyRead ? keys()
+    : command === 'inspect_polish_credential' ? keys(1, { presence: 'missing' }) : pending.promise });
+  try {
+    await m.open();
+    await m.inspect('qwen');
+    await m.press('Add Polish key');
+    m.draft('fixture');
+    await m.settle();
+    await m.press('Save');
+    m.emitKeys(operation(2, 'verifying'));
+    await m.settle();
+    expect(m.action('Cancel')).toBeUndefined();
+    m.state('recording');
+    m.state('idle');
+    pending.resolve({ ...keys(3), errorCode: 'busy' });
+    await m.settle();
+    expect(m.detail()).toMatch(/inspect again/i);
+    expect(m.action('Allow') ?? m.action('Save')).toBeUndefined();
+    expect(m.keyCalls.filter(([c]) => c === 'save_polish_key')).toHaveLength(1);
+  } finally { await m.h.cleanup(); }
+});
+
+test('a stopped runner, fresh consent and a current grant are required across activation failure and restart', async () => {
+  const active = { ...status(3, 'installed'), hosted: grant };
+  let seq = 0;
+  const native: Native = {
+    keys: async command => keys(command === keyRead ? seq : ++seq, { presence: 'saved' }),
+    reply: async command => {
+      if (command === 'use_hosted_polish') throw Error('sensitive');
+      return status(0, 'active');
+    }
+  };
+  const m = await mount(native);
+  try {
+    await m.open();
+    await m.inspect('qwen');
+    await m.press('Add Polish key');
+    expect(m.action('Allow')).toBeUndefined();
+    await m.publish(status(1, 'stopping', { operationId }));
+    expect(m.action('Manage')?.disabled).toBeTrue();
+    await m.publish(status(2, 'installed', { selected: true }));
+    await m.press('Manage');
+    await m.press('Allow');
+    await m.press('Use');
+    expect(m.detail()).not.toContain('sensitive');
+    expect(m.detail()).toMatch(/couldn’t activate/i);
+    expect(m.action('Use')).toBeUndefined();
+    await m.press('Manage');
+    await m.press('Allow');
+    native.reply = async () => active;
+    await m.press('Use');
+    expect(m.active()).toBe('polish-qwen');
+    await m.h.unmount();
+    native.reply = async () => unsupported;
+    seq = 0;
+    m.h.mount({ initialState: { tab: 'polish' } });
+    await m.settle();
+    expect(m.active()).toBe('polish-off');
+    await m.inspect('qwen');
+    expect(m.action('Revoke') ?? m.action('Use') ?? m.action('Delete')).toBeUndefined();
   } finally { await m.h.cleanup(); }
 });

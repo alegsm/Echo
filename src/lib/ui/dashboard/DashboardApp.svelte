@@ -16,6 +16,7 @@
   import { invoke } from '@tauri-apps/api/core';
   import { listen } from '@tauri-apps/api/event';
   import { createPolishClient } from '#lib/runtime/desktop/polish-client.ts';
+  import { createPolishCredentialsClient } from '#lib/runtime/desktop/polish-credentials-client.ts';
   import './dashboard-app.css';
   import './dashboard-tokens.css';
   import { observeDashboardMotion } from './dashboard-motion';
@@ -33,11 +34,10 @@
   import { initialReplacementsState } from './panels/replacements-controller';
   import FirstLaunchPanel from './panels/FirstLaunchPanel.svelte';
   import AlertBanner from './AlertBanner.svelte';
-  import { createPolishController, initialPolishState, type PolishTestCapabilities } from './panels/polish-controller';
+  import { createPolishController, initialPolishState } from './panels/polish-controller';
 
-  let { initialState = {}, polishTestCapabilities }: {
+  let { initialState = {} }: {
     initialState?: DashboardInitialState;
-    polishTestCapabilities?: PolishTestCapabilities;
   } = $props();
   let motionAllowed = $state(false);
   onMount(() => observeDashboardMotion({ window, document }, (motion) => { motionAllowed = motion.active; }));
@@ -63,9 +63,8 @@
       heading?.scrollIntoView({ block: 'start' });
     }
   });
-  const simulation = untrack(() => polishTestCapabilities);
   const polish = createPolishController(controller.context, polishState, () => viewState.settingsTab === 'polish',
-    simulation ? simulation.local : createPolishClient({ invoke, listen }), simulation?.qwen);
+    createPolishClient({ invoke, listen }), createPolishCredentialsClient({ invoke, listen }));
   const { selectTab } = controller;
   const alert = $derived(controller.alert());
   provideDashboardContext(controller.context);
