@@ -301,11 +301,9 @@ fn tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
 fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let menu = tray_menu(app)?;
     let tray = TrayIconBuilder::with_id(TRAY_ID)
-        .icon(tray_image(app))
+        .icon_templated(tray_image(app))
         .tooltip("Echo")
         .menu(&menu);
-    #[cfg(target_os = "macos")]
-    let tray = tray.icon_as_template(true);
     #[cfg(target_os = "windows")]
     let tray = tray
         .show_menu_on_left_click(false)
