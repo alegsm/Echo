@@ -61,7 +61,9 @@ Polish can remove English hesitations (`um`, `uh`, `hm`, `hmm` and `erm`), even 
 - “I want to, I want to start tomorrow.” becomes “I want to start tomorrow.”
 - “It should be three, no, actually five.” becomes “It should be five.”
 
-ONIVO and Hosted Polish can recognize clear English without a language hint. S1-mini requires an English hint. Echo checks each proposal against the text after Replacements. It keeps replies like “Hmm.”, quotations, ambiguous numbers and text written by Replacements. If the model leaves the text alone, proposes an unsafe edit, times out or loses permission before commit, Echo keeps the entire text after Replacements.
+ONIVO and Hosted Polish can run without a language hint. S1-mini requires an English hint. Echo uses the model’s exact text, including spaces and line breaks. The model can make mistakes, change the meaning or language, or rewrite names, numbers, identifiers and even your Replacements. Check important details before sharing.
+
+If Polish skips a pass, times out, fails, returns a malformed or blank reply, or loses access before saving, Echo keeps the text after Replacements.
 
 In Settings > Transcription, set the Hosted language and custom prompt. **Manage models and API keys** opens the Transcription page. Settings also controls automatic paste, clipboard restoration, the double tap that copies the last transcript again, Debug log, keeping Echo running when the dashboard closes and starting Echo at login. Phrasebook lets you add, search and remove spelling terms. Terms suggest spellings to Hosted providers. Custom prompts apply only to Groq and OpenAI.
 
@@ -69,7 +71,7 @@ In **Phrasebook → Replacements**, enter the text you expect to hear in **Heard
 
 Echo scans from left to right, ignoring case and matching whole words or phrases. The longest match at each position wins. For example, a rule for “echo studio” takes precedence over one for “echo” as soon as the second word arrives. Punctuation and spaces inside a phrase must match exactly. Echo inserts **Write** once and skips over the inserted text.
 
-Only the changed words briefly light up in the preview. Reduced motion shows them immediately. Echo applies the same rules independently to the final transcript. History, paste and Copy use that result, even if no preview appeared.
+Only the changed words briefly light up in the preview. Reduced motion shows them immediately. Echo applies the same rules independently to the final transcript before Polish runs. History, paste and Copy use the final text, even if no preview appeared.
 
 Save up to 256 rules, including disabled rules. Both fields require text and accept up to 128 UTF-8 bytes each. Echo trims outer whitespace from **Heard as** and ignores case when checking for duplicates. **Write** keeps spaces exactly as entered.
 
@@ -166,7 +168,7 @@ If Local fails, expand the overlay and choose **Retry locally** or **Dismiss** b
 - **SQLite:** the local database stores plaintext transcript text, replacement rules, settings, prompts, language, provider/model, recording metadata, timings and delivery outcomes. It stores no recorded audio or API keys.
 - **Clipboard:** automatic delivery requests exclusion from OS history and clipboard managers. Third-party managers may ignore those markers. Restoration preserves text only, so images and files are not restored. Explicit Copy and the double-tap copy use ordinary clipboard behavior, so clipboard managers can record that text. See [delivery mechanics and limits](docs/architecture.md#transcript-delivery).
 - **Update checks:** packaged Echo asks `https://echostt.app/update/latest.json` and, when that has no answer, `https://github.com/alegsm/Echo/releases/latest/download/latest.json` whether a newer release exists, at launch and once a day. The request carries no account, settings, transcript, key or Echo version, but like any web request it shows your IP address and the time to those hosts and to GitHub's download host. On macOS, an install downloads the release from GitHub. On Windows and Linux, the download button opens `https://github.com/alegsm/Echo/releases/latest` in your browser and Echo makes no further update request.
-- **Diagnostics:** In Settings > Debug log, turn on **Detailed logging** before dictating if Polish leaves text unchanged. It’s off by default. The log shows whether Polish ran, how long it took, and whether it proposed a valid edit, returned the same text, skipped a pass, timed out or failed. It also explains rejected edits, cancellations and revoked access. A valid edit can still be cancelled before delivery. Settings shows the log path.
+- **Diagnostics:** In Settings > Debug log, turn on **Detailed logging** before dictating if Polish leaves text unchanged. It’s off by default. The log shows how long Polish took and whether it returned changed or unchanged text, skipped a pass, timed out or failed. It also records cancellations and revoked access. Echo can still cancel delivery after Polish returns. Settings shows the log path.
 - Detailed logging also records capture events and aggregate signal statistics. Echo records warnings and crash locations even with the switch off. Logs stay local unless you share them. They exclude audio, transcripts, proposed edits, replacement rules, prompts, credentials, clipboard contents, raw provider bodies and device names or IDs.
 
 ### Locations

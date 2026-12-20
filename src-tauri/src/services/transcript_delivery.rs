@@ -229,6 +229,19 @@ mod tests {
     }
 
     #[test]
+    fn paste_publishes_the_exact_multiline_transcript_once() {
+        let text = " \t🎧 Mañana\nSur_42\u{2028}¡Ana!\u{2029} \r\n";
+        let platform = Platform::new("");
+        assert_eq!(
+            deliver(&platform, |_| {}, text, true, false),
+            Ok(DeliveryOutcome::Pasted)
+        );
+        let clipboard = platform.0.borrow();
+        assert_eq!(clipboard.calls, ["protected", "paste"]);
+        assert_eq!(clipboard.text, text);
+    }
+
+    #[test]
     fn revoked_delivery_skips_publication_or_paste_and_restores_if_owned() {
         for before_publication in [true, false] {
             let platform = Platform::new("");

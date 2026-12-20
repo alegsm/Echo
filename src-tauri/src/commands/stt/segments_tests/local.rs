@@ -1813,6 +1813,7 @@ mod apple;
 #[test]
 fn polish_recovery_retains_the_original_handle_through_history_and_delivery() {
     use crate::services::polish::{HostedFixture, Ready};
+    const OUTPUT: &str = " \t🎧 Mañana\nSur_42\u{2028}¡Ana!\u{2029} \r\n";
     let _exclusive = HELPER.lock().unwrap();
     tauri::async_runtime::block_on(async {
         for mode in ["local", "hosted", "revoked", "inactive"] {
@@ -1846,7 +1847,7 @@ fn polish_recovery_retains_the_original_handle_through_history_and_delivery() {
             let hosted = matches!(mode, "hosted" | "revoked").then(HostedFixture::qwen);
             let calls = Arc::new(AtomicUsize::new(0));
             if let Some(f) = &hosted {
-                f.reply("we heard the sample", "we heard the sample.", calls.clone());
+                f.reply("we heard the sample", OUTPUT, calls.clone());
                 app.manage(f.polish.clone());
             }
             let overlay = owner("overlay");
@@ -1854,9 +1855,16 @@ fn polish_recovery_retains_the_original_handle_through_history_and_delivery() {
                 .record("polish-recovery", &vec![0.2; 16000], false)
                 .await;
             if mode == "local" {
-                let ready = Ready::new(|_| {
+                let count = calls.clone();
+                let ready = Ready::new(move |body| {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(
+                        serde_json::from_slice::<serde_json::Value>(&body).unwrap()["messages"][1]
+                            ["content"],
+                        json!({"dictation":"we heard the sample"}).to_string()
+                    );
                     Box::pin(async {
-                        Ok(json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":r#"{"dictation":"we heard the sample."}"#}}]}).to_string().into_bytes())
+                        Ok(json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":json!({"dictation":OUTPUT}).to_string()}}]}).to_string().into_bytes())
                     })
                 });
                 assert!(app
@@ -1884,10 +1892,13 @@ fn polish_recovery_retains_the_original_handle_through_history_and_delivery() {
                 if matches!(mode, "revoked" | "inactive") {
                     "we heard the sample"
                 } else {
-                    "we heard the sample."
+                    OUTPUT
                 }
             );
-            assert_eq!(calls.load(Ordering::SeqCst), usize::from(mode == "hosted"));
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                usize::from(matches!(mode, "local" | "hosted"))
+            );
             match mode {
                 "inactive" => records.expect("none", "not_started", "skipped", "inactive"),
                 "revoked" => records.expect("hosted", "not_started", "revoked", "none"),

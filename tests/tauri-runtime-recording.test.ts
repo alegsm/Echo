@@ -23,13 +23,14 @@ test.each([false, true])('desktop wiring smoke (overlay owner: %s)', async (hotk
     listeners.get('echo-desktop-state')?.({ payload: envelope });
     return envelope;
   };
+  const finalText = ' \t🎧 Mañana\nSur_42\u2028¡Ana!\u2029 \r\n';
   const transcript: TranscriptRecord = {
-    id: 'native-record', text: 'Dictated text', createdAt: '2026-11-08T00:00:00Z', durationMs: 500,
+    id: 'native-record', text: finalText, createdAt: '2026-11-08T00:00:00Z', durationMs: 500,
     providerId: settings.providerId, source: 'desktop', insertionMode: 'manual',
     timings: { recordingMs: 500, blobReadyMs: 0, uploadMs: 0, stopToTranscriptMs: 20 },
     audio: { mimeType: 'audio/wav', byteSize: 1024 }
   };
-  const corrections = { baseOrdinal: 0, tailStart: 0, edits: [{ start: 0, end: 8 }] };
+  const corrections = { baseOrdinal: 0, tailStart: 0, edits: [{ start: 5, end: 11 }] };
   const boundary: NativeCaptureBoundary = {
     async invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
       calls.push([command, args]);
@@ -90,9 +91,10 @@ test.each([false, true])('desktop wiring smoke (overlay owner: %s)', async (hotk
     await runtime.stopRecording();
     expect(events.findLast(event => event.type === 'transcript_completed')).toMatchObject({ transcript, dictationId: intentId });
     const completion = events.findLast(event => event.type === 'transcript_completed');
+    expect(completion?.transcript.text).toBe(finalText);
     expect(completion?.corrections).toEqual(hotkeyOwner ? corrections : undefined);
     expect(calls.filter(([name]) => name === 'deliver_transcript')).toEqual([
-      ['deliver_transcript', { request: { text: transcript.text, pasteAfterTranscription: true, restoreClipboard: false,
+      ['deliver_transcript', { request: { text: finalText, pasteAfterTranscription: true, restoreClipboard: false,
         proof: { intentId, sessionId: 'native-session', artifactId: 'native-artifact', transcriptId: transcript.id } } }]
     ]);
     expect(calls.find(([name]) => name === 'report_transcript_delivery')?.[1]?.request)

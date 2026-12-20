@@ -1045,9 +1045,12 @@ test('Settings explains Polish diagnostics with either path state, including sav
     const toggle = () => card().querySelector('button[role="switch"]') as unknown as HTMLButtonElement;
     function checkHelp() {
       const help = card().querySelector('#' + toggle().getAttribute('aria-describedby'))?.textContent;
-      for (const phrase of ['Turn this on if Polish leaves text unchanged.', '14 days', '3 MiB', 'warnings', 'crashes', 'audio', 'transcripts', 'next launch']) {
+      for (const phrase of ['Turn this on if Polish leaves text unchanged.', 'changed text', 'same text',
+        'skipped', 'timed out', 'failed', 'cancelled', 'revoked', '14 days', '3 MiB', 'warnings', 'crashes',
+        'audio', 'transcripts', 'edits', 'prompts', 'keys', 'clipboard contents', 'next launch']) {
         expect(help).toContain(phrase);
       }
+      expect(help).not.toMatch(/reject|valid edit/i);
       expect(card().textContent).not.toContain('sensitive failure');
     }
     h.mount(props);

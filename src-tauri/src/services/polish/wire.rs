@@ -109,20 +109,18 @@ pub(super) fn reply(route: Route, bytes: &[u8]) -> Option<String> {
         Route::Hosted(HostedModel::Haiku | HostedModel::Sonnet) => anthropic(&outer)?,
         _ => chat(&outer)?,
     };
-    if route == Route::S1 {
-        let content = content
-            .strip_suffix("\r\n")
-            .or_else(|| content.strip_suffix('\n'))
-            .unwrap_or(content);
-        return (!content.trim().is_empty()
-            && !content
-                .chars()
-                .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')))
-        .then(|| content.to_owned());
-    }
-    let Json(inner) = serde_json::from_str(content).ok()?;
-    let text = inner.get("dictation")?.as_str()?;
-    (inner.as_object()?.len() == 1 && !text.trim().is_empty()).then(|| text.to_owned())
+    let inner;
+    let text = if route == Route::S1 {
+        content
+    } else {
+        let Json(value) = serde_json::from_str(content).ok()?;
+        inner = value;
+        if inner.as_object()?.len() != 1 {
+            return None;
+        }
+        inner.get("dictation")?.as_str()?
+    };
+    (!text.trim().is_empty() && !text.contains('\0')).then(|| text.to_owned())
 }
 
 fn anthropic(outer: &Value) -> Option<&str> {

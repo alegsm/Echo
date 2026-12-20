@@ -8,7 +8,7 @@ use super::corrections::{changes, Corrections, Published, Window, Winner};
 use super::TRANSCRIPTION_GAP;
 use crate::storage::MAX_TRANSCRIPT_BYTES;
 
-const PREVIEW_BYTES: usize = 16_384;
+pub(super) const PREVIEW_BYTES: usize = 16_384;
 pub(super) const PREVIEW_WORDS: usize = 768;
 pub(super) const PREVIEW_RANGES: usize = 256;
 
@@ -640,7 +640,7 @@ mod provenance {
             .final_with_offsets(&mut text, &[], &published, &mut original)
             .unwrap();
         assert_eq!(text, preview);
-        let result = published.compose(&text, "🎧 open GitHub. Thanks.", &[], original.as_ref());
+        let result = published.compose(&text, "🎧 open GitHub. Thanks.", original.as_ref());
         assert_eq!(
             serde_json::to_value(result).unwrap(),
             json!({"baseOrdinal":3,"tailStart":0,"edits":[

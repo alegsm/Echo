@@ -1,6 +1,6 @@
 //! Only offsets cross IPC. The previous display is represented by per-capture
 //! fingerprints, with raw positions so repeated words cannot trade places.
-use super::replacements::{PREVIEW_RANGES, PREVIEW_WORDS};
+use super::replacements::{PREVIEW_BYTES, PREVIEW_RANGES, PREVIEW_WORDS};
 use serde::Serialize;
 use std::{
     collections::VecDeque,
@@ -131,6 +131,49 @@ pub(super) fn changes<T: Eq>(
     if a < before.len() || b < after.len() {
         emit(a..before.len(), b..after.len());
     }
+}
+
+// Compare only for preview alignment. An inserted or moved word has no
+// ordered source. Repeats must agree when scanned from either direction.
+fn retained(before: &[&str], after: &[&str]) -> Option<Vec<usize>> {
+    fn matches(left: &str, right: &str) -> bool {
+        let punctuation = ['.', ',', '!', '?'];
+        let stem = left.trim_end_matches(punctuation);
+        left == right
+            || (!stem.is_empty() && stem.eq_ignore_ascii_case(right.trim_end_matches(punctuation)))
+    }
+
+    let mut sources = before.iter().enumerate().rev();
+    let mut latest = Vec::with_capacity(after.len());
+    for word in after.iter().rev() {
+        latest.push(sources.find(|(_, s)| matches(s, word))?.0);
+    }
+    latest.reverse();
+
+    let mut start = 0;
+    for (j, &index) in latest.iter().enumerate() {
+        let first = start + before[start..].iter().position(|s| matches(s, after[j]))?;
+        if first != index {
+            // A comma ends the abandoned copy of a multiword restart.
+            // Require the complete second copy and its continuation.
+            let n = index - first;
+            if n < 2
+                || first != start
+                || (first > 0 && !before[first - 1].ends_with(['.', '?', '!']))
+                || index + n >= before.len()
+                || j + n >= after.len()
+                || before[index..index + n].iter().all(|w| *w == before[index])
+                || before[first..index - 1] != before[index..index + n - 1]
+                || before[index - 1].strip_suffix(',') != Some(before[index + n - 1])
+                || before[index..=index + n] != after[j..=j + n]
+                || latest[j + n] != index + n
+            {
+                return None;
+            }
+        }
+        start = index + 1;
+    }
+    Some(latest)
 }
 
 impl Published {
@@ -271,59 +314,81 @@ impl Published {
         })
     }
 
-    // Polish never inserts or reorders tokens. Its validated skips identify
-    // the retained occurrence even when adjacent words also changed spelling.
+    // Alignment is optional. Never use a failed match to change final text.
     pub fn compose(
         &self,
         input: &str,
         accepted: &str,
-        skipped: &[usize],
         original: Option<&Corrections>,
     ) -> Option<Corrections> {
+        if input.len() > super::super::polish::MAX_BYTES || accepted.len() > PREVIEW_BYTES {
+            return None;
+        }
+        let before: Vec<_> = input.split_whitespace().collect();
+        // Bound allocation and skip insertions before computing offsets.
+        if accepted
+            .split_whitespace()
+            .nth(before.len().min(PREVIEW_WORDS))
+            .is_some()
+        {
+            return None;
+        }
+        let after: Vec<_> = accepted.split_whitespace().collect();
+        let retained = retained(&before, &after)?;
         let old: Vec<_> = tokens(input).map(|s| units(input, s)).collect();
         let new: Vec<_> = tokens(accepted).map(|s| units(accepted, s)).collect();
         let end = accepted.encode_utf16().count();
         let mut edits = Vec::new();
-        let mut after = accepted.split_whitespace();
-        let mut omissions = skipped.iter().copied().peekable();
-        let mut j = 0;
         // A release-tail Replacement can consume a published word and leave
         // an identical, unpublished occurrence at that index. Its source
         // proof takes precedence over matching prefix fingerprints.
         let replaced = original.and_then(|c| c.edits.iter().find_map(|edit| edit.from_start));
         let mut verified = true;
-        for (i, word) in input.split_whitespace().enumerate() {
+        let mut j = 0;
+        for (i, &word) in before.iter().enumerate() {
             verified &= self.words.get(i).is_some_and(|w| {
                 replaced.is_none_or(|start| w.units.end <= start)
                     && w.key == self.keys.hash_one(word)
             });
             let source = verified.then(|| self.words[i].units.clone());
-            if omissions.next_if_eq(&i).is_some() {
+            if retained.get(j) != Some(&i) {
                 if source.is_some() {
                     edits.push(Edit::new(block(&new, j..j, end), source));
                 }
                 continue;
             }
-            if word != after.next()? {
+            if word != after[j] {
                 edits.push(Edit::new(new[j].clone(), source));
             }
             j += 1;
         }
 
-        // A protected write cannot contain a skip. Shift both boundaries
-        // by the number of preceding deletions, including for empty writes.
-        let rebase = |i| i - skipped.partition_point(|&k| k < i);
+        // Carry a Replacement only when its entire destination survived in
+        // order. A final punctuation mark can share its last token.
         for edit in original.into_iter().flat_map(|c| &c.edits) {
-            let start = rebase(old.partition_point(|span| span.end <= edit.start));
-            let stop = rebase(old.partition_point(|span| span.start < edit.end));
-            if start <= stop && stop <= new.len() {
-                edits.push(Edit::new(
-                    block(&new, start..stop, end),
-                    edit.from_start.zip(edit.from_end).map(|(a, b)| a..b),
-                ));
+            let first = old.partition_point(|span| span.end <= edit.start);
+            let stop = old.partition_point(|span| span.start < edit.end);
+            let start = retained.partition_point(|&i| i < first);
+            let limit = retained.partition_point(|&i| i < stop);
+            if (edit.start == edit.end && first != stop)
+                || limit - start != stop - first
+                || (first..stop).enumerate().any(|(k, i)| {
+                    let word = after[start + k];
+                    word != before[i]
+                        && !(i + 1 == stop
+                            && word
+                                .strip_prefix(before[i])
+                                .is_some_and(|s| s.chars().all(|c| c.is_ascii_punctuation())))
+                })
+            {
+                return None;
             }
+            edits.push(Edit::new(
+                block(&new, start..limit, end),
+                edit.from_start.zip(edit.from_end).map(|(a, b)| a..b),
+            ));
         }
-        edits.sort_by_key(|e| (e.start, e.end));
+        edits.sort_by_key(|e| (e.start, e.end, e.from_start));
         edits.dedup_by(|later, earlier| {
             if later.start >= earlier.end {
                 return false;
@@ -335,6 +400,15 @@ impl Published {
             }
             true
         });
+        let mut prior = 0;
+        for edit in &edits {
+            if let Some((start, end)) = edit.from_start.zip(edit.from_end) {
+                if start < prior {
+                    return None;
+                }
+                prior = end;
+            }
+        }
         self.finish(edits, 0)
     }
 }
@@ -380,7 +454,7 @@ mod tests {
     fn only_a_verified_deletion_can_share_the_start_of_a_changed_neighbour() {
         let mut published = Published::default();
         published.append(2, "um, we should");
-        let result = published.compose("um, we should uh leave", "We should leave.", &[0, 3], None);
+        let result = published.compose("um, we should uh leave", "We should leave.", None);
         assert_eq!(
             serde_json::to_value(result).unwrap(),
             json!({"baseOrdinal":2,"tailStart":0,"edits":[
@@ -398,12 +472,7 @@ mod tests {
         // The release-tail rule removed the published "um". A second "um"
         // in the unpublished tail now occupies exactly the same offset.
         let original = published.finish(vec![Edit::new(9..9, Some(10..12))], 0);
-        let result = published.compose(
-            "We should um leave",
-            "We should leave",
-            &[2],
-            original.as_ref(),
-        );
+        let result = published.compose("We should um leave", "We should leave", original.as_ref());
         assert_eq!(
             serde_json::to_value(result).unwrap(),
             json!({"baseOrdinal":2,"tailStart":0,"edits":[
@@ -413,16 +482,54 @@ mod tests {
     }
 
     #[test]
+    fn unverified_occurrences_and_internal_replacement_changes_have_no_offsets() {
+        let mut published = Published::default();
+        published.append(7, "we meet at ns");
+        let original = published.finish(vec![Edit::new(11..23, Some(11..13))], 0);
+        for output in [
+            "We meet today at North Studio",
+            "We meet at Studio North",
+            "We meet at North",
+            "We meet at North Museum",
+            "We meet at North, Studio",
+        ] {
+            assert!(published
+                .compose("we meet at North Studio", output, original.as_ref())
+                .is_none());
+        }
+        let mut repeated = Published::default();
+        repeated.append(1, "we should um um leave");
+        assert!(repeated
+            .compose("we should um um leave", "We should um leave.", None)
+            .is_none());
+    }
+
+    #[test]
+    fn offsets_use_the_actual_separators_and_utf16_widths() {
+        let mut published = Published::default();
+        published.append(2, "🎧 we should uh leave");
+        let result = published.compose(
+            "🎧 we should uh leave",
+            " \t🎧\nWe\u{2028}should\r\nleave.\t",
+            None,
+        );
+        assert_eq!(
+            serde_json::to_value(result).unwrap(),
+            json!({"baseOrdinal":2,"tailStart":0,"edits":[
+                {"start":5,"end":7,"fromStart":3,"fromEnd":5},
+                {"start":16,"end":16,"fromStart":13,"fromEnd":15},
+                {"start":16,"end":22,"fromStart":16,"fromEnd":21}
+            ]})
+        );
+    }
+
+    #[test]
     fn punctuation_on_a_final_replacement_keeps_one_source_and_one_destination() {
         let mut published = Published::default();
         published.append(7, "we meet at git");
         let original = published.finish(vec![Edit::new(11..17, Some(11..14))], 0);
-        let result = published.compose(
-            "we meet at GitHub",
-            "We meet at GitHub.",
-            &[],
-            original.as_ref(),
-        );
+        let result =
+            published.compose("we meet at GitHub", "We meet at GitHub.", original.as_ref());
         assert_eq!(
             serde_json::to_value(result).unwrap(),
             json!({

@@ -870,7 +870,6 @@ impl SegmentedDictation {
             completion.corrections.polished = published.compose(
                 &completion.provider.transcript,
                 edit.text(),
-                edit.skipped(),
                 completion.corrections.original.as_ref(),
             );
         }

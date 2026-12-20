@@ -533,7 +533,9 @@ fn final_offsets_follow_the_committed_text_even_after_a_release_tail_or_revocati
     };
     use serde_json::json;
     tauri::async_runtime::block_on(async {
-        for mode in ["accepted", "revoked", "refused", "hosted", "switched"] {
+        for mode in [
+            "accepted", "revoked", "rewrite", "large", "hosted", "switched",
+        ] {
             let jobs = TranscriptionJobs::default();
             let published = Arc::new(Mutex::new(Vec::new()));
             let provider = Arc::new(FakeProvider {
@@ -563,10 +565,10 @@ fn final_offsets_follow_the_committed_text_even_after_a_release_tail_or_revocati
             } else {
                 Ready::new(move |_| {
                     count.fetch_add(1, Ordering::SeqCst);
-                    let text = if mode == "refused" {
-                        "We delete GitHub every week."
-                    } else {
-                        "We visit GitHub every week."
+                    let text = match mode {
+                        "rewrite" => "We delete GitHub every week.".to_owned(),
+                        "large" => "x ".repeat(8_100),
+                        _ => "We visit GitHub every week.".to_owned(),
                     };
                     Box::pin(async move {
                         Ok(json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":json!({"dictation":text}).to_string()}}]}).to_string().into_bytes())
@@ -583,7 +585,7 @@ fn final_offsets_follow_the_committed_text_even_after_a_release_tail_or_revocati
             assert_eq!(calls.load(Ordering::SeqCst), 0);
             let (job, result) = run.release(&bundle).await.unwrap();
             assert_eq!(calls.load(Ordering::SeqCst), 1);
-            assert_eq!(result.edit.is_some(), mode != "refused");
+            assert!(result.edit.is_some());
             let mut row = crate::storage::test_support::transcript("id", "2026-01-01T00:00:00Z");
             row.text = result.provider.transcript;
             if mode == "revoked" {
@@ -610,6 +612,16 @@ fn final_offsets_follow_the_committed_text_even_after_a_release_tail_or_revocati
             assert!(record.get("corrections").is_none());
             assert_eq!(record["text"], row.text);
             let replacement = json!({"start":9,"end":15,"fromStart":9,"fromEnd":12});
+            if mode == "large" {
+                assert_eq!(row.text, "x ".repeat(8_100));
+                assert!(offsets.is_none());
+                continue;
+            }
+            if mode == "rewrite" {
+                assert_eq!(row.text, "We delete GitHub every week.");
+                assert!(offsets.is_none());
+                continue;
+            }
             let edits = if matches!(mode, "accepted" | "hosted") {
                 assert_eq!(row.text, "We visit GitHub every week.");
                 json!([{"start":0,"end":2,"fromStart":0,"fromEnd":2},replacement,{"start":22,"end":27}])
@@ -637,7 +649,7 @@ fn hesitation_offsets_keep_the_retained_middle_occurrence_and_rebase_the_release
     tauri::async_runtime::block_on(async {
         for mode in [
             "accepted",
-            "refused",
+            "rewrite",
             "revoked",
             "cancelled during write",
             "restart",
@@ -673,7 +685,7 @@ fn hesitation_offsets_keep_the_retained_middle_occurrence_and_rebase_the_release
                     serde_json::from_slice::<Value>(&body).unwrap()["messages"][1]["content"],
                     json!({"dictation": input}).to_string()
                 );
-                let text = if mode == "refused" {
+                let text = if mode == "rewrite" {
                     output.replace("now", "later")
                 } else {
                     output.to_owned()
@@ -699,7 +711,7 @@ fn hesitation_offsets_keep_the_retained_middle_occurrence_and_rebase_the_release
             assert_eq!(calls.load(Ordering::SeqCst), 1);
             assert_eq!(
                 result.edit.is_some(),
-                !matches!(mode, "refused" | "timeout" | "malformed")
+                !matches!(mode, "timeout" | "malformed")
             );
             let mut row = crate::storage::test_support::transcript("id", "2026-01-01T00:00:00Z");
             row.text = result.provider.transcript;
@@ -738,6 +750,11 @@ fn hesitation_offsets_keep_the_retained_middle_occurrence_and_rebase_the_release
             assert!(jobs
                 .claim_delivery("overlay", &proof, &row.text, (true, true))
                 .is_none());
+            if mode == "rewrite" {
+                assert_eq!(row.text, output.replace("now", "later"));
+                assert!(offsets.is_none());
+                continue;
+            }
             let edits = if mode == "restart" {
                 assert_eq!(row.text, output);
                 json!([
@@ -779,7 +796,7 @@ fn hosted_polish_cancellation_during_lookup_or_response_never_replays_work() {
             let provider = Arc::new(FakeProvider {
                 wav_ordinals: true,
                 delay_ms: Some(1),
-                outcomes: vec![(0, Ok("we  visit the station".into()))],
+                outcomes: vec![(0, Ok("we  visit privateSentinel station".into()))],
                 fail: (mode == "partial").then_some(1),
                 ..Default::default()
             });
@@ -839,7 +856,10 @@ fn hosted_polish_cancellation_during_lookup_or_response_never_replays_work() {
             if mode == "switch" {
                 f.switch();
                 let (_, result) = task.await.unwrap().unwrap();
-                assert_eq!(result.provider.transcript, "we  visit the station");
+                assert_eq!(
+                    result.provider.transcript,
+                    "we  visit privateSentinel station"
+                );
                 assert!(result.edit.is_none());
                 assert!(f.polish.ready().is_some());
             } else {
@@ -915,10 +935,10 @@ fn polish_final_records_explain_fallback_and_require_both_settings() {
         for (mode, outcome, reason) in [
             ("same", "unchanged", "none"),
             ("unprotected", "skipped", "protection_unavailable"),
-            ("hesitation", "rejected", "hesitation_context"),
-            ("change", "rejected", "word_order"),
-            ("spacing", "rejected", "spacing"),
-            ("ending", "rejected", "ending"),
+            ("hesitation", "accepted", "none"),
+            ("change", "accepted", "none"),
+            ("spacing", "accepted", "none"),
+            ("ending", "accepted", "none"),
             ("malformed", "failed", "malformed_reply"),
             ("error", "failed", "backend"),
             ("pending", "timeout", "none"),
@@ -975,7 +995,7 @@ fn polish_final_records_explain_fallback_and_require_both_settings() {
             assert!(run.polish.set(ready).is_ok());
             let (_, result) = run.release(&release_audio(3000, 1)).await.unwrap();
             assert_eq!(result.provider.transcript, text);
-            assert!(result.edit.is_none());
+            assert_eq!(result.edit.is_some(), outcome == "accepted");
             if outcome.is_empty() {
                 records.expect_empty();
             } else if mode == "unprotected" {

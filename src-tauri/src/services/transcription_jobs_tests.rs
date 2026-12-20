@@ -205,7 +205,7 @@ fn polish_commit_selects_one_record_after_storage_and_allows_cancel_during_write
     let storage = initialized(&temp.path().join("history.sqlite3"));
     let jobs = TranscriptionJobs::default();
     let original = "we  walk to the station";
-    let accepted = "We walk to the station.";
+    let accepted = " \t🎧 Mañana\nSur_42\u{2028}¡Ana!\u{2029} \r\n";
     for phase in ["live", "revoked", "canceled", "writing", "hosted", "off"] {
         let job = jobs
             .admit_initial(request(phase, "s", "a"), settings())
@@ -216,9 +216,9 @@ fn polish_commit_selects_one_record_after_storage_and_allows_cancel_during_write
             f.reply(original, accepted, Arc::default());
             f.polish.ready().unwrap()
         } else {
-            Ready::new(|_| {
-                Box::pin(async {
-                    Ok(serde_json::json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":r#"{"dictation":"We walk to the station."}"#}}]}).to_string().into_bytes())
+            Ready::new(move |_| {
+                Box::pin(async move {
+                    Ok(serde_json::json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":serde_json::json!({"dictation":accepted}).to_string()}}]}).to_string().into_bytes())
                 })
             })
         };
@@ -297,6 +297,9 @@ fn polish_commit_selects_one_record_after_storage_and_allows_cancel_during_write
             accepted
         })
         .is_none());
+        if expected == accepted {
+            assert!(claim(expected.trim()).is_none());
+        }
         assert_eq!(claim(expected).is_some(), phase != "writing");
         assert!(claim(expected).is_none());
     }

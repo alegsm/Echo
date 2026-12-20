@@ -34,9 +34,8 @@ use std::{
 };
 use tokio::{sync::watch, time::Instant};
 
-use policy::Language;
 pub(crate) use policy::Skip;
-use policy::{Input, Rejection};
+use policy::{Input, Language};
 pub(crate) const MAX_BYTES: usize = policy::MAX_BYTES;
 use super::credentials::polish::Markers;
 #[cfg(test)]
@@ -70,14 +69,11 @@ enum Status {
     Cancelled,
     Timeout,
     Failed,
-    // Only the offline scorer examines a refused proposal. Never deliver it.
-    Refused(Rejection, #[cfg(test)] String),
     Accepted,
     Unchanged,
 }
 
 struct Outcome<'a> {
-    skipped: Vec<usize>,
     text: Option<Cow<'a, str>>,
     status: Status,
 }
@@ -125,13 +121,11 @@ async fn pass<'a>(
     let fallback = |status| {
         if cancel.cancelled() {
             Outcome {
-                skipped: Vec::new(),
                 text: None,
                 status: Status::Cancelled,
             }
         } else {
             Outcome {
-                skipped: Vec::new(),
                 text: Some(Cow::Borrowed(input.text.as_str())),
                 status,
             }
@@ -166,17 +160,9 @@ async fn pass<'a>(
             let Some(edit) = wire::reply(route, &bytes) else {
                 return Some(fallback(Status::Malformed));
             };
-            Some(match input.validate(&edit) {
-                Ok(skipped) => Outcome {
-                    skipped,
-                    text: Some(Cow::Owned(edit)),
-                    status: Status::Accepted,
-                },
-                Err(reason) => fallback(Status::Refused(
-                    reason,
-                    #[cfg(test)]
-                    edit,
-                )),
+            Some(Outcome {
+                text: Some(Cow::Owned(edit)),
+                status: Status::Accepted,
             })
         });
         tokio::time::timeout_at(
@@ -220,7 +206,6 @@ pub(crate) struct Ready {
 
 #[derive(Clone)]
 pub(crate) struct Edit {
-    skipped: Vec<usize>,
     text: String,
     ready: Arc<Ready>,
 }
@@ -232,9 +217,6 @@ impl std::fmt::Debug for Edit {
 }
 
 impl Edit {
-    pub(crate) fn skipped(&self) -> &[usize] {
-        &self.skipped
-    }
     pub(crate) fn text(&self) -> &str {
         &self.text
     }
@@ -287,7 +269,6 @@ impl Ready {
     ) -> Outcome<'a> {
         let Ok(request) = self.request.try_lock() else {
             return Outcome {
-                skipped: Vec::new(),
                 text: Some(Cow::Borrowed(&input.text)),
                 status: Status::Skipped(Skip::Busy),
             };
@@ -378,7 +359,6 @@ impl Ready {
         };
         match (&evaluation.status, outcome.text) {
             (Status::Accepted, Some(Cow::Owned(edit))) if edit != text => Some(Edit {
-                skipped: outcome.skipped,
                 text: edit,
                 ready: self.clone(),
             }),
@@ -486,16 +466,6 @@ impl Drop for Evaluation<'_> {
                     Skip::TooShort => "too_short",
                     Skip::InvalidRange => "invalid_range",
                     Skip::RequestBudget => "request_budget",
-                },
-            ),
-            Status::Refused(reason, ..) => (
-                "rejected",
-                match reason {
-                    Rejection::WordOrder => "word_order",
-                    Rejection::ProtectedWrite => "protected_write",
-                    Rejection::HesitationContext => "hesitation_context",
-                    Rejection::Spacing => "spacing",
-                    Rejection::Ending => "ending",
                 },
             ),
         };

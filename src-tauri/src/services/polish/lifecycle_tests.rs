@@ -318,9 +318,9 @@ fn serve_for(listener: &UnixListener, health: bool, id: ModelId, valid: bool) {
         "{}"
     } else if id == ModelId::S1 {
         assert!(data.contains("[Styling: semi-formal] [Structure: prose] [Context: general]"));
-        r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"We open the green door."}}]}"#
+        r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"We open\nthe green door.\r\n"}}]}"#
     } else {
-        r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"{\"dictation\":\"We open the green door.\"}"}}]}"#
+        r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"{\"dictation\":\"We open\\nthe green door.\\r\\n\"}"}}]}"#
     };
     write!(
         stream,
@@ -584,10 +584,7 @@ fn trial_onivo_setup() {
         Useful,
         Harmful,
         Untouched,
-        CorrectlyRefused,
-        ValidRefused,
         UnjudgedEdit,
-        UnjudgedRefusal,
         Skipped,
         Timeout,
         Failed,

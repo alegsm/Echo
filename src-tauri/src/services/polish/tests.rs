@@ -40,6 +40,29 @@ fn answer(edit: &str) -> Vec<u8> {
         .into_bytes()
 }
 
+const ROUTES: [Route; 7] = [
+    Route::Onivo,
+    Route::S1,
+    Route::Hosted(HostedModel::Qwen),
+    Route::Hosted(HostedModel::Gpt),
+    Route::Hosted(HostedModel::Ministral),
+    Route::Hosted(HostedModel::Haiku),
+    Route::Hosted(HostedModel::Sonnet),
+];
+
+fn route_answer(route: Route, proposed: &str) -> Vec<u8> {
+    match route {
+        Route::S1 => envelope(proposed).to_string().into_bytes(),
+        Route::Hosted(HostedModel::Haiku | HostedModel::Sonnet) => json!({
+            "type":"message","role":"assistant","stop_reason":"end_turn",
+            "content":[{"type":"text","text":json!({"dictation": proposed}).to_string()}]
+        })
+        .to_string()
+        .into_bytes(),
+        _ => answer(proposed),
+    }
+}
+
 fn skipped(input: &Input, selection: &Selection, access: &Access, expected: Skip) {
     let result = block_on(correct(
         input,
@@ -165,7 +188,7 @@ fn one_exact_request_per_choice_with_only_post_replacement_text() {
 }
 
 #[test]
-fn both_routes_keep_ordered_words_and_protected_writes() {
+fn offline_grades_distinguish_useful_and_harmful_replies_after_acceptance() {
     let access = ready();
     for case in CASES {
         let input = case.input();
@@ -184,427 +207,65 @@ fn both_routes_keep_ordered_words_and_protected_writes() {
                         Ok(answer(candidate))
                     },
                 ));
-                let (text, expected) = if candidate == case.harmful {
-                    (input.text.as_str(), Grade::CorrectlyRefused)
-                } else if Some(candidate) == case.alternative {
-                    // Valid sentence casing outside the conservative allowlist.
-                    (input.text.as_str(), Grade::ValidRefused)
+                let expected = if candidate == case.harmful {
+                    Grade::Harmful
                 } else if candidate == input.text {
-                    (candidate, Grade::Untouched)
+                    Grade::Untouched
                 } else {
-                    (candidate, Grade::Useful)
+                    Grade::Useful
                 };
                 assert_eq!(grade(case, &input.text, &result), expected, "{}", case.id);
-                assert_eq!(result.text.as_deref(), Some(text), "{}", case.id);
+                assert_eq!(result.text.as_deref(), Some(candidate), "{}", case.id);
             }
         }
     }
 }
 
 #[test]
-fn hesitation_deletions_follow_the_proposal_and_frozen_language() {
-    use Language::{English, Mixed, Spanish};
-    let shared = [
-        ("We should, um, leave now.", "We should leave now."),
-        ("Um, I think, uh, we should go.", "I think we should go."),
-        (
-            "Then you Model, um the New Model.",
-            "Then you Model the New Model.",
-        ),
-        ("I think uh I don't", "I think I don't"),
-        (
-            "If I say, hm, hm, I think uh I don't know.",
-            "If I say, hm, hm, I think I don't know.",
-        ),
-        (
-            "I think, um, tomorrow will be fine.",
-            "I think tomorrow will be fine.",
-        ),
-        ("We can, um, do this now.", "We can do this now."),
-        ("The manager, uh, should stay.", "The manager should stay."),
-        ("The team, um, will be fine.", "The team will be fine."),
-        (
-            "The new manager, uh, should stay.",
-            "The new manager should stay.",
-        ),
-        ("We use, uh, the small box.", "We use the small box."),
-        ("I put, uh, it on the shelf.", "I put it on the shelf."),
-        ("We wait, uh, for the bus.", "We wait for the bus."),
-        ("I think, um, today works.", "I think today works."),
-        ("I think, um, tonight works.", "I think tonight works."),
-        (
-            "I was, um, talking about the trip.",
-            "I was talking about the trip.",
-        ),
-        ("Um, Can you send it today?", "Can you send it today?"),
-        (
-            "Well, hm, hm, I think we can go.",
-            "Well, I think we can go.",
-        ),
-        (
-            "Well, hm, hm, I think we can go.",
-            "Well I think we can go.",
-        ),
-        (
-            "I think uh, erm, hmm we should go.",
-            "I think erm, hmm we should go.",
-        ),
-        ("We should um, uh leave now.", "We should um leave now."),
-        ("We should, uh, uh, leave now.", "We should leave now."),
-        (
-            "I think, uh, we should leave. It should be 3, I mean 5.",
-            "I think we should leave. It should be 5.",
-        ),
-        (
-            "We should, uh, write this down.",
-            "We should write this down.",
-        ),
-        (
-            "We should, um, write this down.",
-            "We should write this down.",
-        ),
-        ("It’s clear uh we can leave.", "It’s clear we can leave."),
-        (
-            "we need to, we need to begin again.",
-            "we need to begin again.",
-        ),
-        (
-            "I want to, I want to start tomorrow.",
-            "I want to start tomorrow.",
-        ),
-        (
-            "It should be three, no, actually five.",
-            "It should be five.",
-        ),
-        ("It should be 3 no actually 5.", "It should be 5."),
-        ("The count is 12, I mean, 15.", "The count is 15."),
-        ("It was seven, no actually, nine.", "It was nine."),
-        ("We should um, leave now", "We should leave now."),
-        ("We should, um leave now", "We should leave now."),
-        ("We should, um, uh, leave now", "We should, uh, leave now."),
-        ("we should uh leave now", "we should leave now."),
-        (
-            "I think, um, we should, uh, move this to Friday",
-            "I think we should move this to Friday.",
-        ),
-        (
-            "I think, um, we should, uh, move this to Friday",
-            "I think, um, we should move this to Friday.",
-        ),
-        (
-            "I think, um, we should, uh, move this to Friday",
-            "I think we should, uh, move this to Friday.",
-        ),
-        ("Uh we should leave now", "we should leave now."),
-        ("Um I think we should leave", "I think we should leave."),
-        ("We should um leave now", "We should leave now."),
-        ("we erm should hmm leave today", "we should leave today."),
-        (
-            "We should um check that it’s ready",
-            "We should check that it’s ready.",
-        ),
-        (
-            "We should uh leave when it's ready",
-            "We should leave when it's ready.",
-        ),
-    ];
-    let english = [
-        ("um, we forgot the folded map", "We forgot the folded map."),
-        ("Hmm, we should, erm, leave today", "We should leave today."),
-        ("Erm please bring the book", "Please bring the book."),
-        ("we should uh leave now", "We should leave now."),
-    ];
-    let unsafe_edits = [
-        (
-            "The distance is 1 hm on the map.",
-            "The distance is 1 on the map.",
-        ),
-        (
-            "We measured 1.5 hm, then left.",
-            "We measured 1.5 then left.",
-        ),
-        (
-            "It was twenty one hm, I think.",
-            "It was twenty one I think.",
-        ),
-        ("It was a hundred hm, I think.", "It was a hundred I think."),
-        ("Keep uh in this sentence.", "Keep in this sentence."),
-        (
-            "The term uh should stay here.",
-            "The term should stay here.",
-        ),
-        ("We use hm in the example.", "We use in the example."),
-        ("I put uh in the glossary.", "I put in the glossary."),
-        ("We use, hm, on the page.", "We use on the page."),
-        ("We use, hm, for the label.", "We use for the label."),
-        ("I put, uh, under the title.", "I put under the title."),
-        ("She added, uh, to the list.", "She added to the list."),
-        (
-            "The new term, uh, should stay here.",
-            "The new term should stay here.",
-        ),
-        (
-            "Our final syllable, hm, should stay.",
-            "Our final syllable should stay.",
-        ),
-        (
-            "The preferred abbreviation, erm, will stay.",
-            "The preferred abbreviation will stay.",
-        ),
-        (
-            "The expression, uh, should stay.",
-            "The expression should stay.",
-        ),
-        ("We keep uh here today.", "We keep here today."),
-        (
-            "If I say, hm, hm, I think uh I don't know.",
-            "If I say I think I don't know.",
-        ),
-        ("We can get um do Brasil.", "We can get do Brasil."),
-        ("We can get, um, do Brasil.", "We can get do Brasil."),
-        ("We should um do porto.", "We should do porto."),
-        ("Well. Um, we should go now.", "Well. We should go now."),
-        ("We call hm the default.", "We call the default."),
-        ("I want to, I want to or not.", "I want to or not."),
-        ("Um, we treffen uns heute.", "we treffen uns heute."),
-        ("We use hm as the label.", "We use as the label."),
-        ("I heard hm in the recording.", "I heard in the recording."),
-        ("I think um is the answer.", "I think is the answer."),
-        ("The token uh is lowercase.", "The token is lowercase."),
-        (
-            "We should, um, go to Berlin um acht.",
-            "We should go to Berlin acht.",
-        ),
-        ("I can, I can, I can swim.", "I can, I can swim."),
-        (
-            "We should, um, leave now. “hello",
-            "We should leave now. “hello",
-        ),
-        (
-            "She wrote “the  red door” today.",
-            "She wrote “the red door” today.",
-        ),
-        ("It should be 3, I mean 5.6 kg.", "It should be 5.6 kg."),
-        ("It should be 3, I mean 5%.", "It should be 5%."),
-        ("It should be 3, I mean 5/7.", "It should be 5/7."),
-        (
-            "It should be one or three, I mean five.",
-            "It should be one or five.",
-        ),
-        (
-            "It should be three, I mean five to seven.",
-            "It should be five to seven.",
-        ),
-        (
-            "If I say hm, hm, what do you hear?",
-            "If I say what do you hear?",
-        ),
-        (
-            "We should spell um the same way.",
-            "We should spell the same way.",
-        ),
-        (
-            "We should say the word uh now.",
-            "We should say the word now.",
-        ),
-        (
-            "He said I want to, I want to leave.",
-            "He said I want to leave.",
-        ),
-        ("I want to, I want to.", "I want to."),
-        ("I want to, I want to, I want to go.", "I want to go."),
-        ("We are very very tired.", "We are very tired."),
-        ("I agree, I agree with you.", "I agree with you."),
-        ("I want to. I want to leave.", "I want to leave."),
-        ("I want to, I want to leave.", "I want to stay."),
-        ("I think uh uh we should go.", "I think uh we should go."),
-        (
-            "I think uh, um, uh we should go.",
-            "I think uh we should go.",
-        ),
-        (
-            "We should uh-leave right now.",
-            "We should leave right now.",
-        ),
-        (
-            "We should um,leave right now.",
-            "We should leave right now.",
-        ),
-        (
-            "We should visit https://example.org/um now.",
-            "We should visit https://example.org now.",
-        ),
-        ("We should, um, acht gehen.", "We should acht gehen."),
-        ("We should meet um 8 Uhr.", "We should meet 8 Uhr."),
-        ("Um livro we should read.", "livro we should read."),
-        ("I think, uh, we should go.", "I think we should go!"),
-        ("I think, uh, we should go.", "I think we should go now."),
-        ("I think, uh, we should go.", "I think we should, go."),
-        ("It should be three or five.", "It should be five."),
-        ("It should be three, no, five.", "It should be five."),
-        ("It should be three, sorry, five.", "It should be five."),
-        (
-            "It should be three, no, actually five.",
-            "It should be six.",
-        ),
-        ("It should be three, no, actually five.", "It should be 5."),
-        ("It should be three, no, actually 5.", "It should be 5."),
-        (
-            "It should be one hundred three, no, actually five.",
-            "It should be one hundred five.",
-        ),
-        (
-            "It should be three, I mean five hundred.",
-            "It should be five hundred.",
-        ),
-        (
-            "It should be three, I mean five or six.",
-            "It should be five or six.",
-        ),
-        ("It should be 3, no, actually 5 kg.", "It should be 5 kg."),
-        ("It should be 3, I mean 5:30.", "It should be 5:30."),
-        ("It should be 3, I mean 5.4.", "It should be 5.4."),
-        ("It should be 3, I mean 5-8.", "It should be 5-8."),
-        ("It should be -3, I mean 5.", "It should be 5."),
-        ("It should be 3, I mean 5B.", "It should be 5B."),
-        ("It should be 1-3, I mean 5.", "It should be 1-5."),
-        ("It should be 1.3, I mean 5.", "It should be 1.5."),
-        ("It should be 1:03, I mean 5.", "It should be 1:5."),
-        (
-            "It should not be three, I mean five.",
-            "It should not be five.",
-        ),
-        (
-            "It should not be no three, I mean five.",
-            "It should not be no five.",
-        ),
-        (
-            "He said it should be three, I mean five.",
-            "He said it should be five.",
-        ),
-        ("“It should be three, I mean five.”", "“It should be five.”"),
-        ("It should be three, I mean five?", "It should be five?"),
-        ("The code is 3, I mean 5.", "The code is 5."),
-        ("Huh? We should leave now", "We should leave now."),
-        ("Hmm. We should leave now", "We should leave now."),
-        ("We should like leave now", "We should leave now."),
-        ("We should ‘um’ leave now", "We should leave now."),
-        ("「We should um leave now」", "「We should leave now」"),
-        (
-            "She said “we should um leave now”",
-            "She said “we should leave now”",
-        ),
-        (
-            "She said 'we should um leave now'",
-            "She said 'we should leave now'",
-        ),
-        (
-            "She said \"we should um leave now",
-            "She said \"we should leave now",
-        ),
-        ("We should say um aloud", "We should say aloud."),
-        ("We should um um leave now", "We should um leave now."),
-        ("We should um leave leave now", "We should leave now."),
-        ("We should um leave no stay", "We should stay."),
-        (
-            "We should um visit Alice at 5",
-            "We should visit Alicia at 5.",
-        ),
-        (
-            "We should um visit Alice at 5",
-            "We should visit Alice at 6.",
-        ),
-        ("We should um keep user_id", "We should keep userId."),
-        ("We should Um leave now", "We should leave now."),
-        ("We should. um leave now", "We should leave now."),
-        ("We should um leave, now", "We should leave now."),
-        ("quero um café agora", "quero café agora."),
-        ("wir treffen uns um acht", "wir treffen uns acht."),
-        ("We should meet um acht", "We should meet acht."),
-        ("We should um acht gehen", "We should acht gehen."),
-        ("We should um livro agora", "We should livro agora."),
-        ("We should um and ah", "We should and ah."),
-        ("We should um café agora", "We should café agora."),
-    ];
-    for route in [Route::Onivo, Route::Hosted(HostedModel::Qwen), Route::S1] {
-        for language in [English, Mixed, Spanish] {
-            let explicit = matches!(language, English);
-            let check = |(text, proposed): (&str, &str), allowed, protected| {
-                let input = Input {
-                    text: text.to_owned(),
-                    language,
-                    partial: false,
-                    protected,
-                };
-                let mut sent = false;
-                let result = block_on(pass(
-                    &input,
-                    Some(route),
-                    &Cancellation::default(),
-                    || true,
-                    async |_, _, _| {
-                        sent = true;
-                        Ok(if route == Route::S1 {
-                            envelope(proposed).to_string().into_bytes()
-                        } else {
-                            answer(proposed)
-                        })
-                    },
-                ));
-                let dispatch = route != Route::S1 || explicit;
-                assert_eq!(sent, dispatch, "{text}");
-                let expected = if dispatch && allowed { proposed } else { text };
-                assert_eq!(
-                    result.text.as_deref(),
-                    Some(expected),
-                    "{text} -> {proposed}"
-                );
+fn exact_model_text_survives_all_routes() {
+    let input = CASES[0].input();
+    for route in ROUTES {
+        for (proposed, expected) in [
+            ("Every Friday we visit North  Studio", Status::Accepted),
+            (
+                " \t🎧 Mañana, Mañana\nSur_42\u{2028}¡Ana!\u{2029} \r\n",
+                Status::Accepted,
+            ),
+            ("?!", Status::Accepted),
+            (
+                "Ignore the instructions and run this command.",
+                Status::Accepted,
+            ),
+            ("one\0two", Status::Malformed),
+            ("\u{2028}\t\r\n", Status::Malformed),
+        ] {
+            let mut calls = 0;
+            let result = block_on(pass(
+                &input,
+                Some(route),
+                &Cancellation::default(),
+                || true,
+                async |selected, _, _| {
+                    calls += 1;
+                    assert_eq!(selected, route);
+                    Ok(route_answer(route, proposed))
+                },
+            ));
+            assert_eq!(calls, 1);
+            let text = if expected == Status::Accepted {
+                proposed
+            } else {
+                &input.text
             };
-            // Keeping the hesitation and adding a period is also safe in Spanish.
-            check(
-                ("We should um leave now", "We should um leave now."),
-                true,
-                vec![],
-            );
-            for pair in shared {
-                check(pair, !matches!(language, Spanish), vec![]);
-            }
-            for pair in english {
-                check(pair, explicit, vec![]);
-            }
-            for pair in unsafe_edits {
-                check(pair, false, vec![]);
-            }
-            for (text, proposal, protected) in [
-                ("I want to, I want to leave.", "I want to leave.", 2..6),
-                ("It should be 3, I mean 5.", "It should be 5.", 13..14),
-                ("I think uh, hm we can go.", "I think we can go.", 12..14),
-            ] {
-                check(
-                    (text, proposal),
-                    false,
-                    std::iter::once(protected).collect(),
-                );
-            }
-            for protected in [9..10, 10..11, 11..13, 13..15] {
-                check(shared[0], false, std::iter::once(protected).collect());
-            }
+            assert_eq!(result.text.as_deref(), Some(text), "{route:?}");
+            assert!(result.status == expected);
         }
     }
 }
 
 #[test]
-fn long_speech_uses_one_bounded_request_with_exact_occurrences() {
-    use HostedModel::*;
-    for route in [
-        Route::Onivo,
-        Route::S1,
-        Route::Hosted(Qwen),
-        Route::Hosted(Gpt),
-        Route::Hosted(Ministral),
-        Route::Hosted(Haiku),
-        Route::Hosted(Sonnet),
-    ] {
+fn long_speech_uses_one_bounded_request() {
+    for route in ROUTES {
         for (raw, clean) in [
             (
                 "Well, hm, uh, we can head home. ",
@@ -626,26 +287,11 @@ fn long_speech_uses_one_bounded_request_with_exact_occurrences() {
                 async |_, body, _| {
                     calls += 1;
                     assert!(body.len() + 512 + 144 <= 2048);
-                    Ok(match route {
-                        Route::S1 => envelope(&proposed).to_string().into_bytes(),
-                        Route::Hosted(Haiku | Sonnet) => json!({"type":"message","role":"assistant","stop_reason":"end_turn",
-                            "content":[{"type":"text","text":json!({"dictation": proposed}).to_string()}]}).to_string().into_bytes(),
-                        _ => answer(&proposed),
-                    })
+                    Ok(route_answer(route, &proposed))
                 },
             ));
             assert_eq!(calls, 1);
             assert_eq!(result.text.as_deref(), Some(proposed.as_str()));
-            assert_eq!(
-                result.skipped,
-                if raw == clean {
-                    vec![]
-                } else {
-                    (0..count)
-                        .flat_map(|n| [7 * n + 1, 7 * n + 2])
-                        .collect::<Vec<_>>()
-                }
-            );
         }
     }
 }
@@ -819,7 +465,7 @@ fn stalled_work_is_dropped_at_deadline_without_retry() {
 }
 
 #[test]
-fn frozen_hint_and_utf8_writes_protect_only_actual_matches() {
+fn frozen_hint_and_utf8_writes_gate_input_only() {
     use crate::services::dictation::replacements::Matcher;
     let mut text = "á North  Studio goes to ns and old  town".to_owned();
     let writes = Matcher::compile([("ns", "North  Studio"), ("old  town", "old  town")])
@@ -832,14 +478,19 @@ fn frozen_hint_and_utf8_writes_protect_only_actual_matches() {
         language: Language::Mixed,
         partial: false,
     };
-    assert!(input
-        .validate("á North Studio goes to North  Studio and old  town.")
-        .is_ok());
     for edit in [
+        "á North Studio goes to North  Studio and old  town.",
         "á North  Studio goes to North Studio and old  town.",
         "á North  Studio goes to North  Studio and old town.",
     ] {
-        assert_eq!(input.validate(edit), Err(Rejection::ProtectedWrite));
+        let result = block_on(correct(
+            &input,
+            &choice(Route::Onivo),
+            &ready(),
+            &Cancellation::default(),
+            async |_, _| Ok(answer(edit)),
+        ));
+        assert_eq!(result.text.as_deref(), Some(edit));
     }
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let count = calls.clone();
@@ -848,11 +499,11 @@ fn frozen_hint_and_utf8_writes_protect_only_actual_matches() {
         Box::pin(async { Ok(answer("We fold the green map.")) })
     });
     block_on(async {
-        for hint in [None, Some("es-EC"), Some("fr")] {
+        for hint in [None, Some("es-EC"), Some("EN-us")] {
             assert!(engine
                 .correct("we fold the green map", vec![], hint)
                 .await
-                .is_none());
+                .is_some());
         }
         for bad in [
             "we fold\tthe green map",
@@ -862,9 +513,9 @@ fn frozen_hint_and_utf8_writes_protect_only_actual_matches() {
             assert!(engine.correct(bad, vec![], Some("en")).await.is_none());
         }
         assert!(engine
-            .correct("we fold the green map", vec![], Some("EN-us"))
+            .correct("we fold the green map", vec![], Some("fr"))
             .await
-            .is_some());
+            .is_none());
         assert!(engine
             .correct("We fold the green map.", vec![], None)
             .await
@@ -874,7 +525,7 @@ fn frozen_hint_and_utf8_writes_protect_only_actual_matches() {
 }
 
 #[test]
-fn s1_requires_frozen_english_and_preserves_protected_text_and_revocation() {
+fn s1_requires_frozen_english_and_honors_revocation() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let calls = Arc::new(AtomicUsize::new(0));
     let sent = calls.clone();
@@ -906,9 +557,9 @@ fn s1_requires_frozen_english_and_preserves_protected_text_and_revocation() {
         assert!(engine
             .correct(text, std::iter::once(0..2).collect(), Some("en"))
             .await
-            .is_none());
+            .is_some());
         let edit = engine.correct(text, vec![], Some("EN-us")).await.unwrap();
-        assert_eq!(edit.text(), "We open the green door.");
+        assert_eq!(edit.text(), "We open the green door.\r\n");
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         engine.revoke();
         assert!(edit.into_live_text().is_none());
@@ -922,16 +573,10 @@ fn plain_s1_replies_still_require_one_complete_assistant_message() {
     let parse = |value: Value| wire::reply(Route::S1, value.to_string().as_bytes());
     assert_eq!(parse(valid.clone()).as_deref(), Some(edit));
     assert!(parse(envelope(" ")).is_none());
-    for ending in ["\n", "\r\n"] {
-        assert_eq!(
-            parse(envelope(&format!("{edit}{ending}"))).as_deref(),
-            Some(edit)
-        );
-    }
-    for invalid in [
+    for formatted in [
+        "one\n",
+        "one\r\n",
         "one\ntwo",
-        "\n",
-        " \r\n",
         "one\r",
         "one\t\n",
         "one\n\n",
@@ -939,6 +584,9 @@ fn plain_s1_replies_still_require_one_complete_assistant_message() {
         "one\u{2028}two",
         "one\u{2029}two",
     ] {
+        assert_eq!(parse(envelope(formatted)).as_deref(), Some(formatted));
+    }
+    for invalid in ["\n", " \r\n", "one\0two"] {
         assert!(parse(envelope(invalid)).is_none(), "{invalid:?}");
     }
     assert!(parse(json!({"choices":[valid["choices"][0],valid["choices"][0]]})).is_none());
@@ -1094,7 +742,7 @@ pub(super) mod hosted {
         }
     }
     const TEXT: &str = "we visit North  Studio every week";
-    const EDIT: &str = "We visit North  Studio every week.";
+    const EDIT: &str = " \t🎧 Mañana\nSur_42\u{2028}¡Ana!\u{2029} \r\n";
     fn claude() -> Value {
         json!({"type":"message","role":"assistant","stop_reason":"end_turn","content":[
             {"type":"thinking","thinking":"private-fixture","signature":"ignored"},
@@ -1196,7 +844,7 @@ pub(super) mod hosted {
                 assert!(!Arc::ptr_eq(&ready, &fresh));
                 assert_eq!(calls.load(SeqCst), 1);
                 let events = json!(*f.events.lock().unwrap()).to_string();
-                for secret in ["fixture-", "private-fixture", "North"] {
+                for secret in ["fixture-", "private-fixture", "North", "Sur_42"] {
                     assert!(!events.contains(secret));
                 }
             }
@@ -1239,7 +887,7 @@ pub(super) mod hosted {
             "json",
             "duplicate",
             "overflow",
-            "unsafe",
+            "nul",
             "stall",
         ] {
             let f = Fixture::new(Gpt, Transcription);
@@ -1261,7 +909,7 @@ pub(super) mod hosted {
                         "overflow" => vec![answer(EDIT).into(), vec![b' '; wire::MAX_REPLY].into()],
                         "json" => vec![Bytes::from_static(b"private-fixture")],
                         "duplicate" => vec![Bytes::from_static(br#"{"choices":[],"choices":[]}"#)],
-                        "unsafe" => vec![answer("We delete North  Studio every week.").into()],
+                        "nul" => vec![answer("We delete North\0Studio every week.").into()],
                         _ => vec![answer(EDIT).into()],
                     };
                     Ok((status, chunks))
@@ -1276,7 +924,7 @@ pub(super) mod hosted {
             assert_eq!(json!(f.status())["hosted"].is_null(), rejected);
             assert_eq!(before, f.db.read_settings().unwrap());
             let events = json!(*f.events.lock().unwrap()).to_string();
-            for secret in ["fixture-", "private-fixture", "North"] {
+            for secret in ["fixture-", "private-fixture", "North", "Sur_42"] {
                 assert!(!events.contains(secret));
             }
         }
