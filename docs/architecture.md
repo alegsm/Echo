@@ -190,7 +190,7 @@ Echo budgets one token per serialized request byte, 512 for chat markers and 144
 
 The [wire adapters](../src-tauri/src/services/polish/wire.rs) require one completed assistant answer within a 16 KiB reply. S1-mini returns plain text. ONIVO and Hosted Polish return a JSON object containing exactly one string field named `dictation`. Echo rejects blank text. It also rejects NUL characters because [clipboard delivery](../src-tauri/src/commands/clipboard.rs) cannot publish them. Each request’s one-second limit includes decoding.
 
-The instructions ask every model to copy speech by default, preserve informal wording, rhythm, fragments and uncertainty, and leave alternatives open. Models may adjust punctuation, case and spacing and remove clear fillers or false starts. Only an explicit correction calls for keeping just the final spoken value. ONIVO uses zero temperature and zero presence penalty.
+The instructions ask every model to copy speech by default and preserve the speaker’s voice, opening words, repeats, fragments, uncertainty, alternatives and language switches. Models may adjust punctuation, case and spacing and remove clear fillers or false starts. Only an explicit correction calls for keeping just the final spoken value. ONIVO uses zero temperature and zero presence penalty.
 
 After decoding, the [Polish pass](../src-tauri/src/services/polish.rs) counts complete occurrences of `'} --> } {dictation=` in the ONIVO reply and the same span after Replacements. The initial quote can be an ASCII single or double quote. Tokens can touch or have ASCII spaces or tabs between them. If the count increases, Echo keeps that span after Replacements without retrying. Other spans keep their accepted edits.
 

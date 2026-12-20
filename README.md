@@ -55,7 +55,7 @@ Stop any running local model first. Choose **Allow** for the model and key, then
 
 To change a dedicated key, choose **Manage Polish key** or **Add Polish key** to inspect it. Inspection revokes any matching grant. Confirm replacement or deletion separately. If Echo can’t verify a change, check OS access and inspect again before retrying. Your OS may reject keys shorter than the 4,096-byte limit.
 
-Echo asks Polish to keep your wording and rhythm, including slang, deliberate repeats, unfinished thoughts and switches between languages. The model should keep expressions of doubt and leave alternatives open. It can fix capitalization, spacing and punctuation or remove clear hesitations and false starts. If you explicitly correct yourself, it can keep just the final value.
+Echo asks Polish to keep your voice, including opening words like “Well,” deliberate repeats, unfinished thoughts and switches between languages. The model should keep expressions of doubt and leave alternatives open. It can fix capitalization, spacing and punctuation or remove clear hesitations and false starts. If you explicitly correct yourself, it can keep just the final value.
 
 Here are three possible edits.
 
