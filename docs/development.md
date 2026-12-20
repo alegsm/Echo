@@ -308,7 +308,7 @@ Run `bun scripts/perf-report.ts <database-path>` on an explicit Echo SQLite data
 
 On macOS, [services/performance.rs](../src-tauri/src/services/performance.rs) writes deferred native timing and post-dictation memory lines to Echo's existing debug log at `~/Library/Logs/app.echostt.desktop/Echo.log` while **Debug log** (`debug_logging_enabled`) is turned on in Settings. The performance worker and its timer stay off if the setting stays off from process start. Log retention runs independently. Turning the setting off discards buffered lines and parks the worker without periodic wakeups.
 
-All lines travel through the existing `Info` dispatch in [lib.rs](../src-tauri/src/lib.rs) and the bounded writer in [bounded_log.rs](../src-tauri/src/bounded_log.rs): `Echo.log` rotates at `1,048,576` bytes (1 MiB) into two archives (`Echo.1.log` and `Echo.2.log`, at most three 1 MiB files retained), individual writes are capped at `65,536` bytes (suffixed with ` [record-truncated]`), and the log directory and files keep `0700` and `0600` permissions. The [retention worker](architecture.md#local-log-retention) expires entries within 14 days, including warnings and crashes. The writer prefixes each physical line with `[unix_ms] `, included in the byte limit. The [runtime reader](../scripts/perf-runtime.ts) accepts both bare marks and marks following `] perf `, including the new prefix with or without a Tauri header. [Polish diagnostics](architecture.md#polish-diagnostics) use separate fields and never contribute timing samples to this report.
+All lines travel through the existing `Info` dispatch in [lib.rs](../src-tauri/src/lib.rs) and the bounded writer in [bounded_log.rs](../src-tauri/src/bounded_log.rs): `Echo.log` rotates at `1,048,576` bytes (1 MiB) into two archives (`Echo.1.log` and `Echo.2.log`, at most three 1 MiB files retained), individual writes are capped at `65,536` bytes (suffixed with ` [record-truncated]`), and the log directory and files keep `0700` and `0600` permissions. The [retention worker](architecture.md#local-log-retention) expires entries within 14 days, including warnings and crashes. The writer prefixes each physical line with `[unix_ms] `, included in the byte limit. The [runtime reader](../scripts/perf-runtime.ts) accepts both bare marks and marks following `] perf `, including the new prefix with or without a Tauri header. [AI Correction diagnostics](architecture.md#ai-correction-diagnostics) use separate fields and never contribute timing samples to this report.
 
 Marks are buffered in arrival order and written only after two quiet seconds once capture reservations, runtime capture/jobs and transcript deliveries are idle. No line is written while a capture is active. A single line already past its check may still be written when a recording starts or the setting is turned off, and nothing follows it. Every line carries fixed labels and unsigned decimal integers only:
 
@@ -377,7 +377,7 @@ Stop to delivery includes the provider's response time, so a slow network can pu
 
 Change a limit only by editing [perf-budgets.json](../scripts/perf-budgets.json) in a reviewed change. A feature that needs more room raises its limit in the same change.
 
-## Local Polish request capacity
+## Local AI Correction request capacity
 
 Run the [synthetic capacity test](../src-tauri/src/services/dictation/incremental.rs) from the repository root with cached dependencies. It needs no model, microphone or account.
 

@@ -40,7 +40,7 @@
 <section aria-labelledby="settings-languages">
   <DashboardCard padding="var(--card-pad)">
     <header>
-      <h2 id="settings-languages">Languages</h2>
+      <h2 id="settings-languages" tabindex="-1">Languages</h2>
       <span role="status">{view.saving ? 'Saving…' : view.saved ? 'Languages saved' : ''}</span>
     </header>
     <div class="choices">
@@ -101,7 +101,7 @@
     <footer>
       <p id="route-help">{recognitionGuide(settings)} <button type="button" onclick={() => ctx.setActiveTab('providers')}>Open Transcription →</button></p>
       <p id="polish-help">{polishGuide(settings)}
-        {#if settings.languageMode !== 'dynamic'}Dynamic Polish requires just English and Spanish.{/if}
+        {#if settings.languageMode !== 'dynamic'}Dynamic AI Correction requires just English and Spanish.{/if}
       </p>
     </footer>
   </DashboardCard>
@@ -112,6 +112,7 @@
   header, .choices, .favorite-row, ul { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
   header, .favorite-row { justify-content: space-between; }
   header { min-height: 24px; color: var(--echo-fg-2); font: var(--t-meta); margin-bottom: 8px; }
+  h2:focus-visible { outline: 2px solid var(--tone-record); outline-offset: 2px; }
   h2 { margin: 0; font: var(--t-caps); letter-spacing: .08em; text-transform: uppercase; }
   .choices { align-items: flex-end; }
   .choices > div { flex: 1 1 156px; min-width: 0; }

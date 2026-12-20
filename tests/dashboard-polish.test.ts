@@ -58,6 +58,10 @@ function transfer(sequence: number, percent: number, operationId: string) {
 const unsupported = status(0, 'unavailable');
 type Native = {
   tab?: 'history' | 'settings' | 'polish';
+  preferences?: () => Promise<unknown>;
+  save?: (args: Record<string, unknown>) => Promise<unknown>;
+  preview?: (args: Record<string, unknown>) => Promise<unknown>;
+  verify?: () => Promise<PolishEnvelope>;
   listen?: () => Promise<void>;
   listenKeys?: () => Promise<void>;
   keys?: (command: string, args: Record<string, unknown>) => Promise<CredentialSnapshot>;
@@ -77,12 +81,30 @@ function keys(sequence = 0, changes: Partial<CredentialEntry> = {}): CredentialS
 const grant = { modelId: 'qwen', provider: 'groq', source: 'dedicated', active: true,
   credentialGeneration: uuid(1, '9'), grantId: uuid(1, 'a') } as const;
 
+function promptFixture(args: Record<string, unknown>) {
+  const eligible = args.modelId !== 's1' || args.language === 'en';
+  return {
+    low: 'Keep the original words.', medium: 'Honor explicit repairs.', customCapacity: 337,
+    language: args.language === 'en' ? 'english' : 'spanish', eligible,
+    system: eligible ? String(args.custom ?? args.strength) + ' / ' + args.language : null,
+    userTemplate: !eligible ? null : args.modelId === 's1'
+      ? '[Styling: formal] [Structure: prose] [Context: general]\n<dictation>' : '{"dictation":"<dictation>"}'
+  };
+}
+
 async function mount(native: Native = {}, initial: Partial<EchoSettings> = {}) {
   const h = await clientHarness(new URL('../src/lib/ui/dashboard/DashboardApp.svelte', import.meta.url));
   const callbacks = new Map<number, (value: unknown) => void>();
   const listeners = new Map<string, number>();
   const calls: [string, unknown][] = [];
   const commands: string[] = [];
+  const correctionCalls: [string, Record<string, unknown>][] = [];
+  let currentStatus = unsupported;
+  let verifying = false;
+  function observe(next: PolishEnvelope) {
+    if (next.sequence >= currentStatus.sequence) currentStatus = next;
+    return next;
+  }
   const keyCalls: [string, unknown][] = [];
   let sequence = 1, revision = 1, callbackId = 0;
   let settings: EchoSettings = { ...defaultSettings, languageMode: 'fixed', language: 'es', providerKeySaved: { [groq]: true }, ...initial };
@@ -103,10 +125,32 @@ async function mount(native: Native = {}, initial: Partial<EchoSettings> = {}) {
           }
           if (args.event === event) {
             calls.push([command, event]);
-            if (command.endsWith('|listen')) await native.listen?.();
+            if (command.endsWith('|listen')) {
+              currentStatus = unsupported;
+              verifying = false;
+              await native.listen?.();
+            }
           }
           if (command.endsWith('|listen')) listeners.set(args.event, args.handler);
           return args.handler;
+        }
+        // Track the preference read and its closing status snapshot separately
+        // from model setup. Older command replies cannot roll back native status.
+        if (command === 'get_polish_preferences') {
+          correctionCalls.push([command, args]);
+          const preferences = native.preferences ? await native.preferences() : { revision: 0, strength: 'low', custom: null };
+          verifying = true;
+          return preferences;
+        }
+        if (command === read && verifying) {
+          verifying = false;
+          correctionCalls.push([command, args]);
+          return native.verify ? observe(await native.verify()) : currentStatus;
+        }
+        if (command === 'preview_polish_prompt' || command === 'save_polish_preferences') {
+          correctionCalls.push([command, args]);
+          if (command === 'save_polish_preferences') return native.save?.(args);
+          return native.preview ? native.preview(args) : promptFixture(args);
         }
         commands.push(command);
         if (/polish_(credential|key)/.test(command)) {
@@ -115,7 +159,7 @@ async function mount(native: Native = {}, initial: Partial<EchoSettings> = {}) {
         }
         if (/polish|onivo/.test(command)) {
           calls.push([command, args]);
-          return native.reply ? native.reply(command) : unsupported;
+          return observe(native.reply ? await native.reply(command) : unsupported);
         }
         switch (command) {
           case 'plugin:window|is_maximized': return false;
@@ -152,7 +196,7 @@ async function mount(native: Native = {}, initial: Partial<EchoSettings> = {}) {
   h.mount({ initialState: { tab: native.tab ?? 'settings' } });
   await settle();
   return {
-    h, commands, calls, keyCalls, settle, click, button, action,
+    h, commands, calls, keyCalls, correctionCalls, settle, click, button, action,
     emitKeys: (value: CredentialSnapshot) => emit(keyEvent, value),
     draft(value: string) {
       const field = h.target.querySelector<HTMLInputElement>('input[type=password]')!;
@@ -160,9 +204,9 @@ async function mount(native: Native = {}, initial: Partial<EchoSettings> = {}) {
       field.dispatchEvent(new h.window.Event('input', { bubbles: true }));
       return field;
     },
-    emitStatus: (value: PolishEnvelope) => emit(event, value),
-    async publish(value: PolishEnvelope) { emit(event, value); await settle(); },
-    open: () => click('nav [aria-label="Polish"]'),
+    emitStatus: (value: PolishEnvelope) => emit(event, observe(value)),
+    async publish(value: PolishEnvelope) { emit(event, observe(value)); await settle(); },
+    open: () => click('nav [aria-label="AI Correction"]'),
     settings: () => click('nav [aria-label="Settings"]'),
     summary: () => h.target.querySelector('.page-header [role=status]')!.textContent,
     orbs: () => h.target.querySelectorAll('.page-header [role=status] [aria-hidden=true] canvas:not(.shell-light)').length,
@@ -184,21 +228,21 @@ async function mount(native: Native = {}, initial: Partial<EchoSettings> = {}) {
   };
 }
 
-test('Polish has its own destination and passive catalog with keyboard access to details and Transcription', async () => {
+test('AI Correction has its own destination and passive catalog with keyboard access to details and Transcription', async () => {
   const m = await mount();
   try {
     expect(m.calls).toEqual([]);
     await m.open();
     const before = [...m.commands];
-    expect(m.focus() === m.button('nav [aria-label="Polish"]')).toBeTrue();
-    expect(m.button('nav [aria-current="page"]').getAttribute('aria-label')).toBe('Polish');
-    expect(m.h.target.querySelector('main h1')?.textContent).toBe('Polish');
+    expect(m.focus() === m.button('nav [aria-label="AI Correction"]')).toBeTrue();
+    expect(m.button('nav [aria-current="page"]').getAttribute('aria-label')).toBe('AI Correction');
+    expect(m.h.target.querySelector('main h1')?.textContent).toBe('AI Correction');
     expect(m.h.target.querySelector('main')?.textContent).not.toContain('Back to Settings');
     const models = ['Off', 'ONIVO v2', 'S1-mini by Superwhisper', 'Qwen 3.8 27B', 'GPT-OSS 20B', 'Haiku 5.5', 'Sonnet 5.5', 'Ministral 3 3B'];
     const rows = [...m.h.target.querySelectorAll<HTMLButtonElement>('button[aria-controls="polish-details"]')];
     expect(rows).toHaveLength(8);
     expect(rows.filter(row => row.textContent.includes('Later'))).toHaveLength(0);
-    expect(m.h.target.querySelector('.intro')?.textContent).toMatch(/Local.*while you speak.*Hosted.*final/);
+    expect(m.h.target.querySelector('.intro')?.textContent).toMatch(/after Replacements.*local.*live preview.*hosted.*final text/i);
     for (const [index, row] of rows.entries()) {
       expect(row.textContent).toContain(models[index]);
       await m.click('#' + row.id);
@@ -208,7 +252,7 @@ test('Polish has its own destination and passive catalog with keyboard access to
       expect(m.detail()).toContain(models[index]);
       if (index >= 1 && index <= 2) expect(m.detail()).toContain('unavailable');
       if (index < 3) expect(m.detail()).toContain('$0');
-      if (index >= 3) expect(m.action('Add Polish key')).toBeTruthy();
+      if (index >= 3) expect(m.action('Add AI Correction key')).toBeTruthy();
       expect(m.detail()).not.toMatch(/Download|Use ONIVO|Set up ONIVO|Allow Groq|Use Qwen|Revoke consent/);
     }
     await m.click('#polish-ministral + button');
@@ -404,7 +448,7 @@ test('missing speech markers leave dedicated setup available without a local eng
     await m.inspect('qwen');
     expect(m.detail()).toContain('No Groq key');
     expect(m.action('Reuse')).toBeUndefined();
-    expect(m.action('Add Polish key')?.disabled).toBeFalse();
+    expect(m.action('Add AI Correction key')?.disabled).toBeFalse();
     expect(m.commands).not.toContain('provider_api_key_presence');
   } finally { await m.h.cleanup(); }
 });
@@ -423,7 +467,7 @@ test('dictation locks every phase and stale results stay discarded across idle a
       await m.settle();
       expect(m.action('Cancel')?.disabled).toBe(true);
       await m.inspect('qwen');
-      expect(m.action('Add Polish key')?.disabled).toBe(true);
+      expect(m.action('Add AI Correction key')?.disabled).toBe(true);
       await m.inspect('onivo');
     }
     m.state('idle');
@@ -436,11 +480,11 @@ test('dictation locks every phase and stale results stay discarded across idle a
     await m.settle();
     expect(m.detail()).not.toContain('failed');
     await m.inspect('qwen');
-    expect(m.action('Add Polish key')?.disabled).toBeFalse();
+    expect(m.action('Add AI Correction key')?.disabled).toBeFalse();
   } finally { await m.h.cleanup(); }
 });
 
-test('only Polish subscribes to native Polish before reading, and browsing never mutates it', async () => {
+test('only AI Correction subscribes to native AI Correction before reading, and browsing never mutates it', async () => {
   const m = await mount({ tab: 'history', reply: async () => status(0, 'missing') });
   try {
     expect(m.calls).toEqual([]);
@@ -634,7 +678,7 @@ test('Use keeps one startup orb beside the visible status when the session heade
     IntersectionObserver: class {
       constructor(private notify: (entries: { isIntersecting: boolean }[]) => void) {}
       observe(node: Element) {
-        if (node.matches('[aria-label="Polish session"]')) {
+        if (node.matches('[aria-label="AI Correction session"]')) {
           headerVisibility = visible => this.notify([{ isIntersecting: visible }]);
         }
       }
@@ -671,7 +715,7 @@ test('Use keeps one startup orb beside the visible status when the session heade
   }
 });
 
-test('startup motion follows visibility and reduced motion only while Polish is mounted', async () => {
+test('startup motion follows visibility and reduced motion only while AI Correction is mounted', async () => {
   const native: Native = { tab: 'polish', reply: async () => status(0, 'installed') };
   const m = await mount(native);
   const h = m.h;
@@ -1196,11 +1240,11 @@ for (const [modelId, provider] of [
           expect(m.detail()).toMatch(/Haiku.*Sonnet/);
           expect(m.action('Reuse')).toBeUndefined();
         }
-        await m.press(source === 'dedicated' ? 'Add Polish key' : 'Reuse Transcription');
+        await m.press(source === 'dedicated' ? 'Add AI Correction key' : 'Reuse Transcription');
         expect(m.keyCalls.at(-1)).toEqual(['inspect_polish_credential', { provider, source, generation: entry.generation }]);
         expect(m.action('Use')).toBeUndefined();
         if (source === 'transcription') expect(m.action('Replace') ?? m.action('Delete')).toBeUndefined();
-        for (const disclosure of [/after Replacements/, /fixed instructions/, /English and Spanish favorites/, /no audio/i, /preview/i, /charge/i, /session/]) {
+        for (const disclosure of [/after Replacements/, /Low/, /Spanish/, /no audio/i, /preview/i, /charge/i, /session/]) {
           expect(m.detail()).toMatch(disclosure);
         }
         await m.press('Allow');
@@ -1237,7 +1281,7 @@ test('dedicated drafts clear on departure and submit, inspection grants one muta
   try {
     await m.open();
     await m.inspect('qwen');
-    await m.press('Add Polish key');
+    await m.press('Add AI Correction key');
     const first = m.draft('fixture');
     expect(first.autocomplete).toBe('off');
     m.button('nav [aria-label="Settings"]').click();
@@ -1245,7 +1289,7 @@ test('dedicated drafts clear on departure and submit, inspection grants one muta
     await m.settle();
     await m.open();
     expect(m.h.target.querySelector('input[type=password]')).toBeNull();
-    await m.press('Add Polish key');
+    await m.press('Add AI Correction key');
     for (const invalid of ['  ', 'é'.repeat(2049)]) {
       m.draft(invalid);
       await m.settle();
@@ -1267,7 +1311,7 @@ test('dedicated drafts clear on departure and submit, inspection grants one muta
     await m.press('Allow');
     expect(m.action('Use')).toBeTruthy();
     await m.press('Cancel');
-    await m.press('Manage Polish key');
+    await m.press('Manage AI Correction key');
     await m.press('Replace');
     const replacement = m.draft('fixture');
     await m.settle();
@@ -1280,7 +1324,7 @@ test('dedicated drafts clear on departure and submit, inspection grants one muta
     await m.press('Confirm replacement');
     expect(m.keyCalls.at(-1)).toEqual(['save_polish_key', { provider: 'groq', generation: uuid(4, '9'), intent: 'replace', apiKey: '<redacted>' }]);
     expect(m.action('Delete')).toBeUndefined();
-    await m.press('Manage Polish key');
+    await m.press('Manage AI Correction key');
     await m.press('Delete');
     expect(m.focus() === m.action('Cancel')).toBeTrue();
     await m.press('Cancel');
@@ -1343,13 +1387,13 @@ test('a pending Transcription key refresh is distinct from an invalid key', asyn
 });
 
 for (const presence of ['missing', 'saved'] as const) {
-  test(`unrelated updates preserve the focused Polish key draft for a ${presence} item`, async () => {
+  test(`unrelated updates preserve the focused AI Correction key draft for a ${presence} item`, async () => {
     const inspected = keys(1, { presence });
     const m = await mount({ keys: async command => command === keyRead ? keys() : inspected });
     try {
       await m.open();
       await m.inspect('qwen');
-      await m.press('Add Polish key');
+      await m.press('Add AI Correction key');
       if (presence === 'saved') await m.press('Replace');
       const field = m.draft('fixture');
       field.focus();
@@ -1364,7 +1408,7 @@ for (const presence of ['missing', 'saved'] as const) {
       await m.publish(status(1, 'installed'));
       expect(m.focus() === field).toBeTrue();
       expect(field.value.length).toBe(7);
-      const submit = m.action(presence === 'saved' ? 'Confirm replacement' : 'Save Polish key')!;
+      const submit = m.action(presence === 'saved' ? 'Confirm replacement' : 'Save AI Correction key')!;
       expect(submit.disabled).toBeFalse();
       m.emitKeys(keys(3, { presence: 'unknown' }));
       submit.click();
@@ -1387,7 +1431,7 @@ test('rotation, recording, model changes and navigation invalidate rendered acti
   try {
     await m.open();
     await m.inspect('qwen');
-    await m.press('Add Polish key');
+    await m.press('Add AI Correction key');
     const draft = m.draft('fixture');
     await m.settle();
     const save = m.action('Save')!;
@@ -1398,7 +1442,7 @@ test('rotation, recording, model changes and navigation invalidate rendered acti
     await m.settle();
     expect(m.keyCalls.filter(([c]) => c === 'save_polish_key')).toEqual([]);
     presence = 'saved';
-    await m.press('Add Polish key');
+    await m.press('Add AI Correction key');
     await m.press('Delete');
     const confirm = m.action('Confirm deletion')!;
     m.emitKeys(keys(++sequence, { presence }));
@@ -1407,7 +1451,7 @@ test('rotation, recording, model changes and navigation invalidate rendered acti
     expect(m.action('Delete')).toBeUndefined();
     expect(m.keyCalls.filter(([c]) => c === 'delete_polish_key')).toEqual([]);
     for (const reason of ['status', 'key', 'model', 'departure', 'recording']) {
-      await m.press('Manage Polish key');
+      await m.press('Manage AI Correction key');
       await m.press('Allow');
       const use = m.action('Use')!;
       if (reason === 'status') m.emitStatus(status(1, 'unavailable'));
@@ -1436,12 +1480,12 @@ test('matching grant inspection warns first, and a delayed inspection cannot gra
   try {
     await m.open();
     await m.inspect('gpt');
-    await m.press('Manage Polish key');
+    await m.press('Manage AI Correction key');
     expect(m.detail()).toMatch(/revokes consent for Qwen/);
     expect(m.focus() === m.action('Cancel')).toBeTrue();
     await m.press('Cancel');
     expect(m.keyCalls).toHaveLength(2);
-    await m.press('Manage Polish key');
+    await m.press('Manage AI Correction key');
     await m.press('Inspect key');
     await m.open();
     expect(m.keyCalls).toHaveLength(3);
@@ -1465,7 +1509,7 @@ test('inspection errors, invalid items and uncertain changes never create author
     await m.inspect('qwen');
     for (const presence of ['unavailable', 'unknown', 'invalid'] as const) {
       native.keys = async () => keys(++sequence, { presence });
-      await m.press('Add Polish key');
+      await m.press('Add AI Correction key');
       expect(m.action('Allow')).toBeUndefined();
       expect(!!m.action('Delete')).toBe(presence === 'invalid');
     }
@@ -1484,7 +1528,7 @@ test('inspection errors, invalid items and uncertain changes never create author
       expect(m.detail()).toMatch(/inspect again/i);
       expect(m.action('Allow') ?? m.action('Delete') ?? m.action('Replace')).toBeUndefined();
       native.keys = async () => keys(++sequence, { presence: 'invalid' });
-      await m.press(m.action('Manage') ? 'Manage' : 'Add Polish key');
+      await m.press(m.action('Manage') ? 'Manage' : 'Add AI Correction key');
     }
     expect(m.commands.filter(c => c === 'save_polish_key')).toHaveLength(4);
   } finally { await m.h.cleanup(); }
@@ -1505,7 +1549,7 @@ test('only a current checking operation can be cancelled and setup waits for nat
   try {
     await m.open();
     await m.inspect('qwen');
-    await m.press('Add Polish key');
+    await m.press('Add AI Correction key');
     m.emitKeys(operation(1, 'checking'));
     await m.settle();
     const cancel = m.action('Cancel')!;
@@ -1619,7 +1663,7 @@ test('interrupted verification requires a new inspection, even when the error ar
   try {
     await m.open();
     await m.inspect('qwen');
-    await m.press('Add Polish key');
+    await m.press('Add AI Correction key');
     m.draft('fixture');
     await m.settle();
     await m.press('Save');
@@ -1650,7 +1694,7 @@ test('a stopped runner, fresh consent and a current grant are required across ac
   try {
     await m.open();
     await m.inspect('qwen');
-    await m.press('Add Polish key');
+    await m.press('Add AI Correction key');
     expect(m.action('Allow')).toBeUndefined();
     await m.publish(status(1, 'stopping', { operationId }));
     expect(m.action('Manage')?.disabled).toBeTrue();
@@ -1674,5 +1718,268 @@ test('a stopped runner, fresh consent and a current grant are required across ac
     expect(m.active()).toBe('polish-off');
     await m.inspect('qwen');
     expect(m.action('Revoke') ?? m.action('Use') ?? m.action('Delete')).toBeUndefined();
+  } finally { await m.h.cleanup(); }
+});
+
+test('the preview follows the inspected model, language and latest draft without starting a model', async () => {
+  const late = Promise.withResolvers<unknown>();
+  const native: Native = { preview: async args => args.modelId === 'onivo' ? late.promise : promptFixture(args) };
+  const m = await mount(native);
+  const strength = () => m.h.target.querySelector('#correction-strength')!.textContent;
+  try {
+    await m.open();
+    expect(m.correctionCalls).toEqual([['get_polish_preferences', {}], [read, {}]]);
+    await m.inspect('onivo');
+    expect(strength()).toContain('ONIVO may ignore');
+    expect(m.correctionCalls.at(-1)).toEqual(['preview_polish_prompt', {
+      modelId: 'onivo', strength: 'low', custom: null, language: 'es', languageMode: 'fixed', favoriteLanguages: [],
+      localModel: defaultSettings.localModel, transcriptionSource: 'hosted', appleSpeechLocale: null
+    }]);
+    await m.inspect('s1');
+    expect(strength()).toMatch(/more formal.*Medium/);
+    expect(strength()).toContain('Spanish');
+    expect(strength()).toContain('skips');
+    expect(strength()).toMatch(/Preset \(not sent\).*Keep the original words\./s);
+    await m.commit({ language: 'en' });
+    await m.click('#strength-medium');
+    expect(strength()).toContain('[Styling: formal] [Structure: prose] [Context: general]\n<dictation>');
+    expect(strength()).toContain('medium / en');
+    late.resolve(promptFixture({ modelId: 'onivo', language: 'es' }));
+    await m.settle();
+    expect(strength()).not.toContain('low / es');
+    expect(m.active()).toBe('polish-off');
+    await m.click('#correction-languages');
+    expect(m.focus()?.id).toBe('settings-languages');
+    expect(m.h.target.querySelectorAll('#language-mode')).toHaveLength(1);
+  } finally { await m.h.cleanup(); }
+});
+
+test.each(['row', 'body'])('only the current inspection reveals its row after preview settlement with focus on the %s', async focus => {
+  const native: Native = {};
+  const m = await mount(native);
+  try {
+    await m.open();
+    await m.inspect('s1');
+    const details = m.h.target.querySelector<import('happy-dom').HTMLDetailsElement>('#correction-strength details')!;
+    details.open = true;
+    details.dispatchEvent(new m.h.window.Event('toggle'));
+    await m.settle();
+    const reveals: string[] = [];
+    const expectedFocus = (id: string) => focus === 'row' ? m.button('#polish-' + id) : m.h.window.document.body;
+    async function inspectLater(id: string) {
+      const pending = Promise.withResolvers<unknown>();
+      native.preview = () => pending.promise;
+      const row = m.button('#polish-' + id);
+      row.scrollIntoView = () => { reveals.push(row.id); };
+      // WKWebView leaves focus on the body when a pointer activates a button.
+      if (focus === 'row') await m.inspect(id);
+      else {
+        const active = m.focus();
+        if (active instanceof m.h.window.HTMLButtonElement) active.blur();
+        row.click();
+        await m.settle();
+      }
+      expect(m.focus() === expectedFocus(id)).toBeTrue();
+      return pending;
+    }
+    const late = await inspectLater('haiku');
+    const last = await inspectLater('ministral');
+    reveals.length = 0;
+    late.resolve(promptFixture({ language: 'es' }));
+    await m.settle();
+    expect(reveals).toEqual([]);
+    last.resolve(promptFixture({ language: 'es' }));
+    await m.settle();
+    expect(m.h.target.querySelector('#correction-strength details[open]')).toBeTruthy();
+    expect(reveals).toEqual(['polish-ministral']);
+    expect(m.focus() === expectedFocus('ministral')).toBeTrue();
+    const failed = await inspectLater('haiku');
+    reveals.length = 0;
+    failed.reject('io_failed');
+    await m.settle();
+    expect(m.button('#retry-preview')).toBeTruthy();
+    expect(reveals).toEqual(['polish-haiku']);
+    expect(m.focus() === expectedFocus('haiku')).toBeTrue();
+    const away = await inspectLater('ministral');
+    m.button('#correction-languages').focus();
+    reveals.length = 0;
+    away.resolve(promptFixture({ language: 'es' }));
+    await m.settle();
+    expect(m.focus()?.id).toBe('correction-languages');
+    expect(reveals).toEqual([]);
+    const outdated = await inspectLater('haiku');
+    reveals.length = 0;
+    native.preview = async args => promptFixture(args);
+    await m.commit({ language: 'en' });
+    outdated.resolve(promptFixture({ language: 'es' }));
+    await m.settle();
+    expect(m.focus() === expectedFocus('haiku')).toBeTrue();
+    expect(reveals).toEqual([]);
+
+    const departed = await inspectLater('ministral');
+    const languages = m.button('#correction-languages');
+    languages.focus();
+    languages.blur();
+    if (focus === 'row') m.button('#polish-ministral').focus();
+    departed.resolve(promptFixture({ language: 'en' }));
+    await m.settle();
+    expect(reveals).toEqual([]);
+    const interrupted = await inspectLater('haiku');
+    m.h.target.querySelector<import('happy-dom').HTMLElement>('.intro')!.click();
+    interrupted.resolve(promptFixture({ language: 'en' }));
+    await m.settle();
+    expect(reveals).toEqual([]);
+  } finally { await m.h.cleanup(); }
+});
+
+test('Custom seeds, escaped capacity, retry and cancel stay independent of key drafts', async () => {
+  const native: Native = {
+    keys: async command => command === keyRead ? keys() : keys(1, { presence: 'missing' }),
+    save: async () => { throw 'busy'; }
+  };
+  const m = await mount(native);
+  const editor = () => m.h.target.querySelector<import('happy-dom').HTMLTextAreaElement>('#correction-custom')!;
+  async function type(text: string) {
+    editor().value = text;
+    editor().dispatchEvent(new m.h.window.Event('input', { bubbles: true }));
+    await m.settle();
+  }
+  try {
+    await m.open();
+    await m.inspect('qwen');
+    await m.press('Add AI Correction key');
+    const key = m.draft('fixture');
+    await m.click('#strength-custom');
+    await m.click('#seed-low');
+    expect(editor().value).toBe('Keep the original words.');
+    await m.click('#seed-medium');
+    expect(editor().value).toBe('Honor explicit repairs.');
+    const limit = m.h.target.querySelector('#custom-limit')!;
+    expect(editor().getAttribute('aria-describedby')).toContain('custom-limit');
+    expect(!!limit.closest('[aria-live], [role=status], [role=alert]')).toBeFalse();
+    for (const value of ['  ', 'a\u007fb', 'é'.repeat(168) + '"']) {
+      await type(value);
+      expect(m.button('#save-strength').disabled).toBeTrue();
+      expect(editor().value).toBe(value);
+      expect(editor().getAttribute('aria-invalid')).toBe('true');
+    }
+    expect(limit.textContent).toMatch(/337 bytes.*1 byte over/s);
+    expect(m.h.target.querySelector('#correction-strength [role=alert]')?.textContent).toContain('Shorten');
+    const stale = Promise.withResolvers<unknown>();
+    native.preview = () => stale.promise;
+    await type('old');
+    native.preview = async () => { throw Error('private'); };
+    await type('new');
+    stale.resolve(promptFixture({ custom: 'old' }));
+    await m.settle();
+    const panel = m.h.target.querySelector('#correction-strength')!;
+    expect(panel.textContent).not.toMatch(/old \/|private/);
+    native.preview = async args => promptFixture(args);
+    await m.click('#retry-preview');
+    expect(panel.textContent).toContain('new / es');
+    await m.click('#save-strength');
+    expect(panel.textContent).toMatch(/wait/i);
+    expect(editor().value).toBe('new');
+    expect(key.value.length).toBe(7);
+    await m.click('#cancel-strength');
+    expect(m.h.target.querySelector<HTMLInputElement>('#strength-low')?.checked).toBeTrue();
+    expect(key.value.length).toBe(7);
+  } finally { await m.h.cleanup(); }
+});
+
+test('an unreadable preference or stale confirmation cannot grant a Custom transfer', async () => {
+  let active = { ...unsupported, hosted: grant };
+  const native: Native = {
+    reply: async () => active,
+    preferences: async () => { throw 'io_failed'; },
+    save: async () => { throw 'revision_conflict'; }
+  };
+  const m = await mount(native);
+  try {
+    await m.open();
+    expect(m.action('Turn off')?.disabled).toBeFalse();
+    expect(m.action('Revoke')?.disabled).toBeFalse();
+    expect(m.button('#strength-low')).toBeNull();
+    native.preferences = async () => ({ revision: 3, strength: 'medium', custom: 'Keep all names.' });
+    await m.click('#retry-strength');
+    await m.inspect('onivo');
+    await m.click('#strength-custom');
+    expect(m.h.target.querySelector('#correction-strength details')?.textContent).toContain('ONIVO');
+    await m.click('#save-strength');
+    expect(!!m.h.target.querySelector('#correction-strength details')).toBeFalse();
+    expect(m.h.target.querySelector('#confirm-transfer')?.textContent).toContain('Qwen 3.8 27B');
+    await m.click('#confirm-transfer + div button');
+    expect(m.h.target.querySelector('#correction-strength details')?.textContent).toContain('ONIVO');
+    await m.inspect('s1');
+    await m.click('#strength-custom');
+    await m.click('#save-strength');
+    const warning = m.h.target.querySelector('#confirm-transfer')!;
+    expect(warning.textContent).toMatch(/Groq/);
+    expect(warning.textContent).toContain('Qwen 3.8 27B');
+    expect(warning.textContent).toContain('Keep all names.');
+    const confirm = m.button('#confirm-strength');
+    active = { ...status(1, 'unavailable'), hosted: { ...grant, grantId: uuid(2, 'a') } };
+    m.emitStatus(active);
+    confirm.click();
+    await m.settle();
+    expect(m.correctionCalls.some(([command]) => command === 'save_polish_preferences')).toBeFalse();
+    await m.click('#save-strength');
+    await m.click('#confirm-strength');
+    expect(m.correctionCalls.find(([command]) => command === 'save_polish_preferences')?.[1]).toEqual({
+      expectedRevision: 3, generation: uuid(1), strength: 'custom', custom: 'Keep all names.', confirmedGrantId: active.hosted.grantId
+    });
+    expect(m.button('#confirm-strength')).toBeNull();
+    expect(m.h.target.querySelector<import('happy-dom').HTMLTextAreaElement>('#correction-custom')?.value).toBe('Keep all names.');
+  } finally { await m.h.cleanup(); }
+});
+
+test('a changed status between preference reads requires new consent with the saved instructions', async () => {
+  let version = 0;
+  const native: Native = {
+    reply: async () => status(version, 'unavailable'),
+    verify: async () => status(version ||= 1, 'unavailable'),
+    preferences: async () => ({ revision: version, strength: 'custom', custom: version ? 'Current words' : 'Previous words' }),
+    keys: async command => command === keyRead ? keys() : keys(1, { presence: 'saved' })
+  };
+  const m = await mount(native);
+  try {
+    await m.open();
+    await m.inspect('qwen');
+    await m.press('Add AI Correction key');
+    expect(m.detail()).toContain('Current words');
+    expect(m.detail()).not.toContain('Previous words');
+    await m.press('Allow');
+    expect(m.detail()).toContain('Current words');
+    const use = m.action('Use')!;
+    await m.commit({ language: 'en' });
+    use.click();
+    await m.settle();
+    expect(m.commands).not.toContain('use_hosted_polish');
+    expect(m.action('Use')).toBeUndefined();
+  } finally { await m.h.cleanup(); }
+});
+
+test('a saved preset retains Custom without sending the inactive text to the prompt composer', async () => {
+  let revision = 0;
+  const preferences = () => ({ revision, strength: revision ? 'medium' : 'custom', custom: 'Keep proper names.' });
+  const m = await mount({
+    reply: async () => status(revision, 'missing'),
+    preferences: async () => preferences(),
+    save: async () => { revision++; return preferences(); }
+  });
+  try {
+    await m.open();
+    await m.inspect('onivo');
+    await m.click('#strength-medium');
+    await m.click('#save-strength');
+    expect(m.correctionCalls.find(([command]) => command === 'save_polish_preferences')?.[1]).toEqual({
+      expectedRevision: 0, generation: uuid(0), strength: 'medium', custom: null, confirmedGrantId: null
+    });
+    expect(m.correctionCalls.at(-1)?.[1]).toMatchObject({ modelId: 'onivo', custom: null, strength: 'medium' });
+    expect(m.button('#save-strength')).toBeNull();
+    await m.settings();
+    await m.open();
+    await m.click('#strength-custom');
+    expect(m.h.target.querySelector<import('happy-dom').HTMLTextAreaElement>('#correction-custom')?.value).toBe('Keep proper names.');
   } finally { await m.h.cleanup(); }
 });

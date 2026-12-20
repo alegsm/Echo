@@ -68,6 +68,8 @@ export const errorLabels: Record<EchoErrorCode, string> = {
 type DashboardEffects = {
   tick: () => Promise<void>;
   focusPermissions: () => void;
+  focusLanguages?: () => void;
+  settingsChanged?: (status: 'pending' | 'ready' | 'failed') => void;
   focusHeading?: () => void;
   resetScroll?: () => void;
   leavePolish?: () => void;
@@ -97,13 +99,14 @@ export function createDashboardController(state: DashboardState, effects: Dashbo
 
   function selectTab(tab: SettingsTab, focusHeading = false) {
     const request = ++navigation;
-    const destination = tab === 'permissions' ? 'settings' : tab;
+    const destination = tab === 'permissions' || tab === 'languages' ? 'settings' : tab;
     if (state.settingsTab !== destination) {
       if (state.settingsTab === 'polish') effects.leavePolish?.();
       state.settingsTab = destination;
       effects.resetScroll?.();
     }
-    const focus = tab === 'permissions' ? effects.focusPermissions : focusHeading && effects.focusHeading;
+    const focus = tab === 'permissions' ? effects.focusPermissions
+      : tab === 'languages' ? effects.focusLanguages : focusHeading && effects.focusHeading;
     if (focus) void effects.tick().then(() => {
       if (request === navigation && state.settingsTab === destination) focus();
     });
@@ -120,6 +123,7 @@ export function createDashboardController(state: DashboardState, effects: Dashbo
     if (request === settingsRequest) {
       state.settingsRevision = state.runtime.getSettingsRevision?.() ?? 0;
       state.settings = committed;
+      effects.settingsChanged?.('ready');
       effects.reconcileKey?.();
     }
     return committed;
@@ -212,10 +216,12 @@ export function createDashboardController(state: DashboardState, effects: Dashbo
 
   function readSettings(initial = false) {
     const request = ++settingsRequest;
+    effects.settingsChanged?.('pending');
     void state.runtime?.getSettings().then((next) => {
       if (request === settingsRequest) setSettingsFromRuntime(next);
     }).catch((error: unknown) => {
       if (request !== settingsRequest) return;
+      effects.settingsChanged?.('failed');
       if (initial) state.bootError = error instanceof Error ? error.message : 'Settings failed to load';
       else state.actionError = 'Settings could not be refreshed. Try again.';
     });
@@ -227,12 +233,13 @@ export function createDashboardController(state: DashboardState, effects: Dashbo
     }
     state.settingsRevision = state.runtime?.getSettingsRevision?.() ?? 0;
     state.settings = nextSettings;
+    effects.settingsChanged?.('ready');
     effects.reconcileKey?.();
     void refreshProviderKeyPresence();
   }
   const context: DashboardContext = {
     runtime: () => state.runtime, snapshot: () => state.snapshot,
-    settingsRevision: () => state.settingsRevision,
+    settingsRevision: () => state.settingsRevision, refreshSettings: () => readSettings(),
     settings: () => state.settings, history: () => state.history,
     permissions: () => state.permissions, permissionCheckState: () => state.permissionCheckState,
     loadHistory, refreshPermissions, setActionError, updateSettings, setPermissions,

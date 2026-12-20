@@ -42,7 +42,7 @@ export function validDraft(value: string) {
 
 export function createHostedController(ctx: DashboardContext, page: PolishState,
   client: PolishCredentialsClient, models: PolishClient, locked: () => boolean, visible: () => boolean,
-  acceptStatus: (status: PolishEnvelope) => void, refresh: () => void) {
+  acceptStatus: (status: PolishEnvelope) => void, refresh: () => void, canActivate: () => boolean) {
   const state = page.hosted;
   let release: (() => void) | undefined;
   let disposed = false;
@@ -127,7 +127,8 @@ export function createHostedController(ctx: DashboardContext, page: PolishState,
   const blocked = () => locked() || busy() || state.reading || state.unavailable || !page.status
     || page.localError === 'unreachable' || page.reading || !!page.localPending || !!page.status.operationId || !!state.stopping;
   // The DOM carries the proof from render time, even before Svelte flushes a newer snapshot.
-  const proof = () => [page.inspected, state.revision, page.status?.generation, state.snapshot?.sequence].join('/');
+  const proof = () => [page.inspected, state.revision, page.status?.generation, state.snapshot?.sequence,
+    ['manage', 'consent', 'use'].includes(state.step) ? page.editor.version : ''].join('/');
   const current = (token?: string) => token === proof() && !blocked();
 
   function inspect(source: KeySource, token?: string) {
@@ -173,15 +174,15 @@ export function createHostedController(ctx: DashboardContext, page: PolishState,
       if (state.uncertain === row.provider && row.source === 'dedicated') state.uncertain = null;
       if (action === 'delete') {
         reset();
-        state.message = 'Polish key deleted.';
+        state.message = 'AI Correction key deleted.';
       } else if (action !== 'inspect') {
         transition('consent');
-        state.message = 'Polish key saved and verified.';
+        state.message = 'AI Correction key saved and verified.';
       } else if (observed.source === 'transcription') {
         if (observed.presence === 'saved') transition('consent');
         else {
           reset();
-          state.error = 'Transcription key unavailable. Check the key in Transcription or add a separate Polish key.';
+          state.error = 'Transcription key unavailable. Check the key in Transcription or add a separate AI Correction key.';
         }
       } else if (['saved', 'invalid', 'missing'].includes(observed.presence)) {
         state.inspection = observed.generation;
@@ -238,7 +239,7 @@ export function createHostedController(ctx: DashboardContext, page: PolishState,
     const model = hostedId(page.inspected);
     const row = entry();
     const status = page.status;
-    if (!current(token) || !model || !status || status.activeModelId || row?.presence !== 'saved'
+    if (!current(token) || !canActivate() || !model || !status || status.activeModelId || row?.presence !== 'saved'
       || (row.source === 'transcription' && speechHint(row.provider) !== 'saved')) return;
     if (state.step === 'consent' || state.step === 'manage') return transition('use');
     if (state.step !== 'use') return;
@@ -250,7 +251,7 @@ export function createHostedController(ctx: DashboardContext, page: PolishState,
       acceptStatus(next);
     } catch {
       if (!disposed && owner === lifetime && page.status?.generation === status.generation) {
-        state.error = 'Couldn’t activate Polish. Check the key and model status, then allow access again.';
+        state.error = 'Couldn’t activate AI Correction. Check the key and model status, then allow access again.';
         refresh();
       }
     } finally {

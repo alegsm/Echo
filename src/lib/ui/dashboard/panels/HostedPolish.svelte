@@ -1,4 +1,5 @@
 <script lang="ts">
+  import CorrectionDisclosure from './CorrectionDisclosure.svelte';
   import { tick } from 'svelte';
   import type { HostedModelId } from '#lib/runtime/desktop/polish-client.ts';
   import { getDashboardContext } from '../context';
@@ -23,7 +24,7 @@
   const row = $derived(controller.entry());
   const operation = $derived(view.snapshot?.operation);
   const activeLocal = $derived(polish.state.status?.activeModelId);
-  const source = $derived(view.source === 'transcription' ? 'Transcription' : 'Polish');
+  const source = $derived(view.source === 'transcription' ? 'Transcription' : 'AI Correction');
   const phases = { checking: 'Checking', committing: 'Updating', verifying: 'Verifying', cancelling: 'Cancelling' };
   let panel: HTMLDivElement;
   let feedback: HTMLParagraphElement;
@@ -64,16 +65,16 @@
 <div class="setup" bind:this={panel} data-step={step} data-source={view.source} data-proof={token}>
   <p role="status" tabindex="-1" bind:this={feedback}>
     {#if operation}
-      {phases[operation.phase]} {providers[operation.provider]} {operation.source === 'dedicated' ? 'Polish' : 'Transcription'} key…
+      {phases[operation.phase]} {providers[operation.provider]} {operation.source === 'dedicated' ? 'AI Correction' : 'Transcription'} key…
     {:else if view.pending}
-      {view.pending === 'use' ? 'Activating Polish…' : 'Waiting for the OS key store…'}
+      {view.pending === 'use' ? 'Activating AI Correction…' : 'Waiting for the OS key store…'}
     {:else if view.reading || polish.state.reading}
       Checking status…
     {:else if view.message}
       {view.message}
     {:else if step === 'choose'}
-      {provider === 'anthropic' ? 'Haiku and Sonnet share one Anthropic Polish key.' :
-        provider === 'groq' ? 'Qwen and GPT-OSS share one Groq Polish key.' : 'Choose a Mistral key for Polish.'}
+      {provider === 'anthropic' ? 'Haiku and Sonnet share one Anthropic AI Correction key.' :
+        provider === 'groq' ? 'Qwen and GPT-OSS share one Groq AI Correction key.' : 'Choose a Mistral key for AI Correction.'}
     {:else}
       {name} · {source} key{row?.presence === 'saved' ? ' saved' : ''}
     {/if}
@@ -92,19 +93,19 @@
         <p>Wait for the key operation to finish.</p>
       {/if}
     {:else if view.unavailable || polish.state.localError === 'unreachable'}
-      <p role="alert">Polish status unavailable. Retry to check the current model and keys.</p>
+      <p role="alert">AI Correction status unavailable. Retry to check the current model and keys.</p>
       <button type="button" disabled={view.reading || polish.state.reading} onclick={polish.refresh}>Retry connection</button>
     {:else if !view.pending && dedicated}
       {#if step === 'choose'}
         {#if dedicated.presence === 'invalid'}
-          <p role="alert">The {name} Polish key is invalid. Inspect it to replace or delete it.</p>
+          <p role="alert">The {name} AI Correction key is invalid. Inspect it to replace or delete it.</p>
         {:else if dedicated.presence === 'unavailable' && !view.error}
           <p role="alert">Check OS key store access, then inspect the {name} key again.</p>
         {/if}
         <p>Echo checks the OS key store offline. This can’t verify API access.</p>
         <button class="primary" type="button" disabled={blocked} data-token={token}
           onclick={e => controller.inspect('dedicated', e.currentTarget.dataset.token)}>
-          {dedicated.presence === 'saved' || dedicated.presence === 'invalid' ? 'Manage' : 'Add'} Polish key
+          {dedicated.presence === 'saved' || dedicated.presence === 'invalid' ? 'Manage' : 'Add'} AI Correction key
         </button>
         {#if provider !== 'anthropic'}
           <div class="actions">
@@ -130,9 +131,9 @@
         </div>
       {:else if editing}
         {#if step === 'replace'}
-          <p role="alert" id="replace-key">Replace the {name} Polish key for all its models? Echo can’t restore the old key.</p>
+          <p role="alert" id="replace-key">Replace the {name} AI Correction key for all its models? Echo can’t restore the old key.</p>
         {/if}
-        <label>New {name} Polish key
+        <label>New {name} AI Correction key
           <input type="password" autocomplete="off" autocapitalize="off" spellcheck="false" bind:this={field}
             {@attach draft} aria-invalid={typed && !valid} aria-describedby="key-limit"
             oninput={e => { typed = true; valid = validDraft(e.currentTarget.value); }} />
@@ -143,11 +144,11 @@
           <button class="primary" type="button" data-token={token} disabled={!valid || blocked}
             aria-describedby={step === 'replace' ? 'replace-key' : undefined}
             onclick={e => controller.submit(e.currentTarget.dataset.token, field?.value)}>
-            {step === 'create' ? 'Save Polish key' : 'Confirm replacement'}
+            {step === 'create' ? 'Save AI Correction key' : 'Confirm replacement'}
           </button>
         </div>
       {:else if step === 'delete'}
-        <p role="alert" id="delete-key">Delete the {name} Polish key from your OS key store? This affects every {name} Polish model. You can’t undo it.</p>
+        <p role="alert" id="delete-key">Delete the {name} AI Correction key from your OS key store? This affects every {name} AI Correction model. You can’t undo it.</p>
         <div class="actions">
           {@render cancel()}
           <button class="error" type="button" data-token={token} disabled={blocked} aria-describedby="delete-key"
@@ -155,10 +156,14 @@
         </div>
       {:else}
         {#if row?.presence === 'saved'}
-          <p id="disclosure">For this session, {name} receives final text after Replacements and fixed instructions, even after local transcription.
-            In Dynamic mode, instructions identify your English and Spanish favorites. Polish sends no audio or previews. {name} may charge for tokens.</p>
+          {#if polish.strength.canActivate() && polish.state.editor.saved && polish.state.editor.preview}
+            <CorrectionDisclosure id="disclosure" model={id} source={row.source}
+              instructions={polish.state.editor.saved} language={polish.state.editor.preview.language} />
+          {/if}
           {#if activeLocal}
             <p>Stop {models[activeLocal].name} before using a hosted model.</p>
+          {:else if !polish.strength.canActivate()}
+            <p>{polish.strength.dirty() ? 'Save or cancel your Strength changes before allowing access.' : 'Review saved instructions before allowing access.'}</p>
           {:else}
             <button class="primary" type="button" data-token={token} disabled={blocked} aria-describedby="disclosure"
               onclick={e => controller.activate(e.currentTarget.dataset.token)}>
@@ -166,7 +171,7 @@
             </button>
           {/if}
         {:else}
-          <p role="alert">Invalid {name} Polish key. Replace or delete it to continue.</p>
+          <p role="alert">Invalid {name} AI Correction key. Replace or delete it to continue.</p>
         {/if}
         <div class="actions">
           {#if step === 'manage'}
@@ -176,14 +181,14 @@
               onclick={e => controller.edit('delete', e.currentTarget.dataset.token)}>Delete</button>
           {:else if step === 'consent' && view.source === 'dedicated'}
             <button type="button" data-token={token} disabled={blocked}
-              onclick={e => controller.inspect('dedicated', e.currentTarget.dataset.token)}>Manage Polish key</button>
+              onclick={e => controller.inspect('dedicated', e.currentTarget.dataset.token)}>Manage AI Correction key</button>
           {/if}
           {@render cancel()}
         </div>
       {/if}
     {/if}
   {/key}
-  {#if polish.state.status?.operationId}<p>Wait for local setup to finish before changing keys or activating Polish.</p>{/if}
+  {#if polish.state.status?.operationId}<p>Wait for local setup to finish before changing keys or activating AI Correction.</p>{/if}
 </div>
 
 {#snippet cancel()}

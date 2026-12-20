@@ -1,3 +1,4 @@
+import type { EchoSettings } from '#lib/core/settings.ts';
 import type { NativeCaptureBoundary } from './native-capture-client';
 import type { KeySource, PolishProvider } from './polish-credentials-client';
 
@@ -11,6 +12,23 @@ export type HostedGrant = {
   active: boolean;
 };
 export type LocalModelId = 'onivo' | 's1';
+export type Strength = 'low' | 'medium' | 'custom';
+export type PolishPreferences = { revision: number; strength: Strength; custom: string | null };
+type SavePreferences = Omit<PolishPreferences, 'revision'> & {
+  expectedRevision: number;
+  generation: string;
+  confirmedGrantId: string | null;
+};
+export type PromptPreview = {
+  low: string;
+  medium: string;
+  customCapacity: number;
+  language: 'english' | 'spanish' | 'automatic' | 'bilingual' | 'unsupported';
+  eligible: boolean;
+  system: string | null;
+  userTemplate: string | null;
+};
+
 export type PolishError = 'unsupported_platform' | 'import_missing' | 'invalid_files' | 'installation_changed'
   | 'io_failed' | 'start_failed' | 'engine_lost' | 'busy' | 'stale_generation' | 'invalid_request'
   | 'network_failed' | 'insufficient_space' | 'download_invalid';
@@ -55,6 +73,15 @@ export function createPolishClient(boundary: NativeCaptureBoundary) {
     listen: (receive: (value: PolishEnvelope) => void) =>
       boundary.listen<PolishEnvelope>('echo-polish-status', event => receive(event.payload)),
     read: () => boundary.invoke<PolishEnvelope>('get_polish_status', {}),
+    preferences: () => boundary.invoke<PolishPreferences>('get_polish_preferences', {}),
+    savePreferences: (args: SavePreferences) => boundary.invoke<PolishPreferences>('save_polish_preferences', args),
+    preview: (modelId: LocalModelId | HostedModelId, strength: Strength, custom: string | null, settings: EchoSettings) =>
+      boundary.invoke<PromptPreview>('preview_polish_prompt', {
+        modelId, strength, custom: strength === 'custom' ? custom : null,
+        transcriptionSource: settings.transcriptionSource, localModel: settings.localModel,
+        languageMode: settings.languageMode, language: settings.language ?? null,
+        favoriteLanguages: [...settings.favoriteLanguages], appleSpeechLocale: settings.appleSpeechLocale ?? null
+      }),
     useHosted: (modelId: HostedModelId, provider: PolishProvider, source: KeySource,
       generation: string, credentialGeneration: string) =>
       boundary.invoke<PolishEnvelope>('use_hosted_polish', { modelId, provider, source, generation, credentialGeneration, consent: true }),

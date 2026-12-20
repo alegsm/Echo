@@ -57,6 +57,12 @@
     snapshotChanged: () => polish.snapshotChanged(),
     credentialsChanged: () => polish.credentialsChanged(),
     reconcileKey: presence => polish.reconcileKey(presence),
+    settingsChanged: status => polish.strength.settingsChanged(status),
+    focusLanguages: () => {
+      const heading = document.getElementById('settings-languages');
+      heading?.focus({ preventScroll: true });
+      heading?.scrollIntoView({ block: 'start' });
+    },
     tick, focusPermissions: () => {
       const heading = document.getElementById('settings-permissions');
       heading?.focus({ preventScroll: true });

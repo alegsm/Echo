@@ -20,7 +20,7 @@ export function recognitionGuide(settings: EchoSettings) {
     if (settings.localModel === 'apple-speech') {
       return `Apple Speech always uses its installed locale (${settings.appleSpeechLocale}). Change it in Transcription.`;
     }
-    return 'Parakeet always detects speech. Language settings still guide Polish.';
+    return 'Parakeet always detects speech. Language settings still guide AI Correction.';
   }
   const provider = providerOptions.find(p => p.id === settings.providerId)!;
   return acceptsFavorites(provider.id)
@@ -34,16 +34,16 @@ export function polishGuide(settings: EchoSettings) {
   const fixed = settings.language?.split('-')[0].toLowerCase();
   const favorites = settings.favoriteLanguages;
   if (apple && !['en', 'es'].includes(apple)) {
-    return 'Polish skips this Apple Speech locale. Choose an installed English or Spanish locale in Transcription.';
+    return 'AI Correction skips this Apple Speech locale. Choose an installed English or Spanish locale in Transcription.';
   }
-  if (apple && fixed && fixed !== apple) return 'Polish skips this mismatch. Match the Apple Speech language or choose Automatic.';
+  if (apple && fixed && fixed !== apple) return 'AI Correction skips this mismatch. Match the Apple Speech language or choose Automatic.';
   if (settings.languageMode === 'dynamic') {
     return favorites.length === 2 && favorites.includes('es') && favorites.includes('en')
-      ? 'ONIVO and hosted Polish use both languages. S1-mini skips Dynamic.'
-      : 'Polish skips this set. Keep only English and Spanish for Dynamic Polish.';
+      ? 'ONIVO and hosted AI Correction use both languages. S1-mini skips Dynamic.'
+      : 'AI Correction skips this set. Keep only English and Spanish for Dynamic AI Correction.';
   }
-  if (fixed && !['en', 'es'].includes(fixed)) return 'Polish skips this language. Choose English or Spanish.';
-  return 'ONIVO and hosted Polish support Automatic, English or Spanish. S1-mini needs Fixed English or Automatic with English Apple Speech.';
+  if (fixed && !['en', 'es'].includes(fixed)) return 'AI Correction skips this language. Choose English or Spanish.';
+  return 'ONIVO and hosted AI Correction support Automatic, English or Spanish. S1-mini needs Fixed English or Automatic with English Apple Speech.';
 }
 
 export function createLanguagesController(

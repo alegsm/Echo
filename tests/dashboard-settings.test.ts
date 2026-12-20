@@ -61,8 +61,8 @@ test('Settings composes the available sections in order without section navigati
   expect(html).toMatch(/<h1[^>]*>Settings<\/h1>/);
   const headings = [...html.matchAll(/<h2[^>]*>([^<]+)<\/h2>/g)].map((match) => match[1]);
   expect(headings).toEqual(['Shortcut', 'Paste', 'Languages', 'Transcription', 'Permissions', 'Background', 'Debug log']);
-  expect(html).not.toMatch(/<h2[^>]*>Polish<\/h2>/);
-  expect(html).toContain('hosted Polish');
+  expect(html).not.toMatch(/<h2[^>]*>AI Correction<\/h2>/);
+  expect(html).toContain('hosted AI Correction');
   expect(renderSetup()).toContain('favorite languages');
   expect(html).not.toContain('Settings sections');
   expect(html).not.toContain('Check key');
@@ -1021,7 +1021,7 @@ test('an unavailable Linux chord names the input group, and Windows does not', (
   expect(renderKeybinds(false)).not.toContain('input group');
 });
 
-test('Settings explains Polish diagnostics with either path state, including save and probe failures', async () => {
+test('Settings explains AI Correction diagnostics with either path state, including save and probe failures', async () => {
   const h = await clientHarness(`<script>
     import SettingsPanel from '${sourcePath('src/lib/ui/dashboard/panels/SettingsPanel.svelte')}';
     import { provideDashboardContext } from '${sourcePath('src/lib/ui/dashboard/context.ts')}';
@@ -1054,7 +1054,7 @@ test('Settings explains Polish diagnostics with either path state, including sav
     const toggle = () => card().querySelector('button[role="switch"]') as unknown as HTMLButtonElement;
     function checkHelp() {
       const help = card().querySelector('#' + toggle().getAttribute('aria-describedby'))?.textContent;
-      for (const phrase of ['Turn this on if Polish leaves text unchanged.', 'changed text', 'same text',
+      for (const phrase of ['Turn this on if AI Correction leaves text unchanged.', 'changed text', 'same text',
         'skipped', 'timed out', 'failed', 'cancelled', 'revoked', '14 days', '3 MiB', 'warnings', 'crashes',
         'audio', 'transcripts', 'edits', 'prompts', 'keys', 'clipboard contents', 'next launch']) {
         expect(help).toContain(phrase);

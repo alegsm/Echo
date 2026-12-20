@@ -3,10 +3,12 @@ import type { DashboardContext } from '../context';
 import { models, type ModelId } from './polish-catalog';
 import type { PolishCredentialsClient } from '#lib/runtime/desktop/polish-credentials-client.ts';
 import { createHostedController, initialHostedState } from './hosted-polish-controller';
+import { createCorrectionController, initialEditor } from './correction-controller';
 import { recording } from './provider-selection';
 
 export type LocalAction = 'download' | 'use' | 'stop' | 'off' | 'remove' | 'cancel';
 export type PolishState = {
+  editor: ReturnType<typeof initialEditor>;
   inspected: ModelId;
   sample: { count: string; input: string; output: string };
   status: PolishEnvelope | null;
@@ -19,7 +21,7 @@ export type PolishState = {
 
 export function initialPolishState(): PolishState {
   return {
-    inspected: 'off', sample: { count: '1000', input: '300', output: '100' },
+    editor: initialEditor(), inspected: 'off', sample: { count: '1000', input: '300', output: '100' },
     status: null, reading: false, localPending: null, localError: null, confirming: null,
     hosted: initialHostedState()
   };
@@ -39,7 +41,7 @@ const messages = {
   busy: 'Echo is busy. Wait for dictation or other work to finish, then try again.',
   stale_generation: 'Model status changed. Recheck before trying again.',
   invalid_request: 'Echo couldn’t complete the request. Recheck and try again.',
-  unreachable: 'Local Polish status is unavailable. Retry the connection.'
+  unreachable: 'Local AI Correction status is unavailable. Retry the connection.'
 } satisfies Record<PolishError | 'unreachable', string>;
 
 const phases: Partial<Record<PolishRow['state'], string>> = {
@@ -76,7 +78,9 @@ export function createPolishController(ctx: DashboardContext, state: PolishState
   const locked = () => disposed || !visible() || recording(ctx);
   const inspectedLocal = () => state.inspected === 'onivo' || state.inspected === 's1' ? state.inspected : null;
 
-  const hosted = createHostedController(ctx, state, credentials, local, locked, visible, accept, refresh);
+  const strength = createCorrectionController(ctx, state, local, visible, locked, accept, refreshStatus,
+    () => { if (state.hosted.step === 'use') hosted.reset(); });
+  const hosted = createHostedController(ctx, state, credentials, local, locked, visible, accept, refresh, strength.canActivate);
 
   function error() {
     if (state.localError === 'unreachable') return state.localError;
@@ -111,10 +115,12 @@ export function createPolishController(ctx: DashboardContext, state: PolishState
     if (state.localPending !== 'cancel' || next.operationId !== state.status?.operationId
       || next.operationModelId !== state.status?.operationModelId
       || !next.operationModelId || next.models[next.operationModelId].state === 'stopping') state.localPending = null;
+    const changed = next.generation !== state.status?.generation;
     state.status = next;
     state.confirming = null;
     state.localError = null;
     hosted.statusChanged();
+    if (changed && !state.reading) void strength.read();
   }
 
   function refresh() {
@@ -142,7 +148,10 @@ export function createPolishController(ctx: DashboardContext, state: PolishState
     } catch {
       if (current()) state.localError = 'unreachable';
     } finally {
-      if (!disposed) state.reading = false;
+      if (!disposed) {
+        state.reading = false;
+        if (state.localError !== 'unreachable') void strength.read();
+      }
     }
   }
 
@@ -209,12 +218,14 @@ export function createPolishController(ctx: DashboardContext, state: PolishState
   }
 
   function leave() {
+    strength.leave();
     state.confirming = null;
     hosted.reset();
   }
 
   return {
-    state, hosted, locked, leave, selection, summary, refresh,
+    state, hosted, strength, locked, leave, selection, summary, refresh,
+    retryStrength: refreshStatus,
     eligible, localBusy, localAction, proof, inspectedLocal, error,
     storage() {
       const id = inspectedLocal();
@@ -229,6 +240,7 @@ export function createPolishController(ctx: DashboardContext, state: PolishState
       hosted.reset();
       state.confirming = null;
       state.inspected = id;
+      return strength.preview();
     },
     credentialsChanged() {
       hosted.speechChanged('unknown');
@@ -236,10 +248,15 @@ export function createPolishController(ctx: DashboardContext, state: PolishState
     },
     reconcileKey: hosted.speechChanged,
     snapshotChanged() {
-      if (recording(ctx)) leave();
+      if (recording(ctx)) {
+        state.confirming = null;
+        state.editor.confirmation = null;
+        hosted.reset();
+      }
     },
     dispose() {
       disposed = true;
+      strength.dispose();
       hosted.dispose();
       unlisten?.();
     },

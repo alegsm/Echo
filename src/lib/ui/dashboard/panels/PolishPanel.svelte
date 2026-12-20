@@ -1,10 +1,11 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
+  import CorrectionStrength from './CorrectionStrength.svelte';
   import HostedPolish from './HostedPolish.svelte';
   import PolishStartupOrb from './PolishStartupOrb.svelte';
   import DashboardCard from '../layout/DashboardCard.svelte';
   import PageHeader from '../layout/PageHeader.svelte';
-  import { models, choice, estimate, groups, sampleFields, hostedId, hostedProviders, providers } from './polish-catalog';
+  import { models, choice, estimate, groups, sampleFields, hostedId, hostedProviders, providers, type ModelId } from './polish-catalog';
   import { megabytes, type LocalAction, type PolishController } from './polish-controller';
 
   let { polish }: { polish: PolishController } = $props();
@@ -64,6 +65,30 @@
     if (data.retry && (!failure || disabled)) statusLine?.focus();
   });
 
+  let pendingReveal: string | undefined;
+  function cancelReveal() {
+    pendingReveal = undefined;
+  }
+
+  async function inspect(id: ModelId, button: HTMLButtonElement) {
+    const preview = polish.inspect(id);
+    if (!preview) return;
+    detailPane.scrollTop = 0;
+    // A pointer click in WKWebView can leave focus on the document body.
+    const focus = document.activeElement;
+    if (focus && focus !== button && focus !== document.body) return;
+    // An expanded prompt can resize the list again when the preview arrives.
+    const proof = polish.strength.proof();
+    pendingReveal = proof;
+    await preview;
+    await tick();
+    if (pendingReveal !== proof) return;
+    cancelReveal();
+    if (button.isConnected && document.activeElement === focus && polish.strength.proof() === proof) {
+      button.scrollIntoView({ block: 'nearest' });
+    }
+  }
+
   async function focusSection(details: boolean) {
     const id = view.inspected;
     await tick();
@@ -90,19 +115,24 @@
   }
 </script>
 
+<svelte:window onfocuscapture={cancelReveal} onblurcapture={cancelReveal}
+  onpointerdowncapture={cancelReveal} onclickcapture={cancelReveal}
+  onkeydowncapture={cancelReveal} onwheelcapture={cancelReveal} />
+
 <div class="polish-page" bind:this={page}>
-  <PageHeader title="Polish">
+  <PageHeader title="AI Correction">
     {#snippet actions()}
-      <span class="session" role="status" aria-label="Polish session" {@attach observeSession}>
+      <span class="session" role="status" aria-label="AI Correction session" {@attach observeSession}>
         {@render orbSlot(!detailOrb)}{summary}
       </span>
     {/snippet}
   </PageHeader>
-  <p class="intro">Local models correct the preview while you speak. Hosted models receive only the final text. Both run after Replacements.</p>
+  <p class="intro">After Replacements, local models correct live previews. Hosted models correct final text.</p>
   {#if locked}<p class="notice" role="status">Finish dictation before setup. You can still browse models{grant ? ' and revoke consent' : ''}.</p>{/if}
 
+  <CorrectionStrength {polish} />
   <div class="split">
-    <section aria-label="Polish models">
+    <section aria-label="AI Correction models">
       <DashboardCard padding="8px">
         {#each groups as group}
           {#if group.label}<h2 class="group">{group.label} · {group.ids.length}</h2>{/if}
@@ -111,10 +141,7 @@
             {@const inspected = id === view.inspected}
             {@const active = id === selected}
             <button class="row" type="button" id="polish-{id}" aria-pressed={inspected} aria-controls="polish-details"
-              onclick={() => {
-                if (!inspected) detailPane.scrollTop = 0;
-                polish.inspect(id);
-              }}>
+              onclick={e => inspect(id, e.currentTarget)}>
               <span class="radio" class:active aria-hidden="true"></span>
               <span class="name">{item.name}<span class="detail">{item.detail}</span></span>
               {#if active}<span class="active-label">{(id === 'onivo' || id === 's1') && status?.activeModelId !== id ? 'Selected' : 'Active'}</span>{/if}
@@ -137,12 +164,12 @@
           <button class="link stacked" type="button" onclick={() => focusSection(false)}>↑ Back to model list</button>
           {#if grant}
             <div class="grant">
-              <p>{models[grant.modelId].name} · {grant.source === 'dedicated' ? 'Polish' : 'Transcription'} key · {grant.active ? 'Active' : 'Inactive'}</p>
+              <p>{models[grant.modelId].name} · {grant.source === 'dedicated' ? 'AI Correction' : 'Transcription'} key · {grant.active ? 'Active' : 'Inactive'}</p>
               {#key status?.generation}
                 <div class="actions">
                   {#if grant.active}
                     <button type="button" disabled={!!view.hosted.stopping} data-grant={grant.grantId} data-generation={status?.generation}
-                      onclick={e => polish.hosted.stop('off', e.currentTarget.dataset.generation, e.currentTarget.dataset.grant)}>Turn off Polish</button>
+                      onclick={e => polish.hosted.stop('off', e.currentTarget.dataset.generation, e.currentTarget.dataset.grant)}>Turn off AI Correction</button>
                   {/if}
                   <button type="button" disabled={!!view.hosted.stopping} data-grant={grant.grantId} data-generation={status?.generation}
                     onclick={e => polish.hosted.stop('revoke', e.currentTarget.dataset.generation, e.currentTarget.dataset.grant)}>Revoke consent</button>
@@ -154,17 +181,17 @@
           {/if}
           {#if view.inspected === 'off' || localId}
             <p role="status" aria-live="off" class="note session-note" tabindex="-1" bind:this={statusLine}>
-              Polish · {summary}{@render orbSlot(detailOrb)}
+              AI Correction · {summary}{@render orbSlot(detailOrb)}
             </p>
           {/if}
           {#if view.inspected === 'off'}
-            <p>Off stops correction and clears your selection. Echo starts with Polish off on each launch.</p>
+            <p>Off stops correction and clears your selection. Echo starts with AI Correction off on each launch.</p>
             {#if error}
               <p class="error" role="alert">{polish.message()}</p>
               {@render retry()}
             {/if}
             {#if polish.eligible('off')}
-              {#key status?.generation}{@render localButton('off', 'Turn off Polish')}{/key}
+              {#key status?.generation}{@render localButton('off', 'Turn off AI Correction')}{/key}
             {/if}
           {:else if localId}
             {@render localSetup()}
@@ -180,7 +207,7 @@
                 <h3>30-day sample</h3>
                 {#if amount}<output aria-label="Estimated API fees">{amount}</output>{/if}
               </div>
-              <p>Sample only, independent of History. Per dictation, include fixed instructions in input and all billable output.</p>
+              <p>Sample only, independent of History. Per dictation, include the selected instructions in input and all billable output.</p>
               <div class="fields">
                 {#each sampleFields as [field, label]}
                   {@const invalid = invalidFields.includes(field)}
@@ -246,7 +273,7 @@
     {:else if damaged}
       <p>If verification keeps failing, quit Echo and move the affected files aside for safekeeping before downloading again.</p>
     {:else if row.state === 'active'}
-      <p>Stop keeps this model selected. Use restarts it. Turn off Polish to clear the selection.</p>
+      <p>Stop keeps this model selected. Use restarts it. Turn off AI Correction to clear the selection.</p>
     {:else if row.state === 'verifying' || row.state === 'setting_up'}
       <progress aria-label="Verifying {model.name}"></progress>
     {:else if row.state === 'downloading' || (storage.resume && status?.operationModelId !== localId)}
@@ -267,7 +294,7 @@
       <p>Echo includes the engine and verifies the files automatically. Choose Use separately to start offline correction.</p>
     {/if}
     {#if grant?.active && polish.eligible('use')}
-      <p>Starting this model turns off hosted Polish, even if startup fails or you cancel.</p>
+      <p>Starting this model turns off hosted AI Correction, even if startup fails or you cancel.</p>
     {/if}
     {#if status?.operationModelId && status.operationModelId !== localId}
       <p>Wait for the current operation to finish before changing this model.</p>
@@ -302,7 +329,7 @@
       {:else if polish.eligible('stop')}
         {@render localButton('stop', 'Stop')}
       {/if}
-      {#if polish.eligible('off')}{@render localButton('off', 'Turn off Polish')}{/if}
+      {#if polish.eligible('off')}{@render localButton('off', 'Turn off AI Correction')}{/if}
       {#if polish.eligible('remove')}
         <button type="button" id="remove-{localId}" disabled={polish.localBusy()} data-action="remove"
           data-inspected={localId} data-proof={row?.generation} data-sequence={status?.sequence}
@@ -317,11 +344,11 @@
 
 <style>
   .session, .session-note { display: flex; align-items: center; gap: 8px; }
-  .session { padding-bottom: 3px; color: var(--tone-record); font: var(--t-label); font-variant-numeric: tabular-nums; }
+  .session { min-width: 0; padding-bottom: 3px; color: var(--tone-record); font: var(--t-label); font-variant-numeric: tabular-nums; }
   /* Keep both lines stable as the orb moves. The detail line keeps its text height. */
   .orb-slot { display: flex; align-items: center; flex: 0 0 22px; height: 22px; }
   .session-note .orb-slot { height: 0; }
-  .polish-page { display: flex; flex-direction: column; flex: 1; min-height: 0; container-type: inline-size; min-width: 0; overflow-wrap: anywhere; }
+  .polish-page { --correction-surface: #0a0d13; display: flex; flex-direction: column; flex: 1; min-height: 0; container-type: inline-size; min-width: 0; overflow-wrap: anywhere; }
   .split { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--card-gap); margin-top: var(--card-gap); }
   section { min-width: 0; }
   h2, h3, p { margin: 0; }
@@ -363,6 +390,8 @@
   input { display: block; width: 100%; min-width: 0; margin-top: 4px; padding: 8px 10px; border: 0; border-radius: var(--r-control); background: var(--echo-well); box-shadow: inset 0 0 0 1px var(--echo-hairline); font: var(--t-label); color: var(--echo-fg); font-variant-numeric: tabular-nums; }
   @container (min-width: 640px) {
     .split { min-height: 150px; grid-template-rows: minmax(0, 1fr); }
+    .row { padding-block: 5px; }
+    .group { margin-top: 2px; padding-block: 6px 2px; }
     section { overflow-y: auto; scrollbar-width: thin; scroll-padding: 6px; }
   }
   @container (max-width: 639px) {

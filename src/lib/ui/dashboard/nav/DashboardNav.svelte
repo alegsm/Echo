@@ -23,7 +23,7 @@
     ['history', 'History'],
     ['phrasebook', 'Phrasebook'],
     ['providers', 'Transcription'],
-    ['polish', 'Polish'],
+    ['polish', 'AI Correction'],
     ['settings', 'Settings']
   ] as const;
   let page = $derived(activeTab === 'setup' ? undefined : activeTab === 'permissions' ? 'settings' : activeTab);
