@@ -65,6 +65,7 @@ enum Status {
     Skipped(Skip),
     Revoked,
     Malformed,
+    ResponseFraming,
     WatchFailed,
     Cancelled,
     Timeout,
@@ -160,6 +161,11 @@ async fn pass<'a>(
             let Some(edit) = wire::reply(route, &bytes) else {
                 return Some(fallback(Status::Malformed));
             };
+            if route == Route::Onivo
+                && wire::response_frames(&edit) > wire::response_frames(&input.text)
+            {
+                return Some(fallback(Status::ResponseFraming));
+            }
             Some(Outcome {
                 text: Some(Cow::Owned(edit)),
                 status: Status::Accepted,
@@ -472,6 +478,7 @@ pub(crate) struct Evaluation<'a> {
     route: Option<Route>,
     stage: Stage,
     status: Status,
+    response_framing: bool,
     start: std::time::Instant,
 }
 
@@ -482,6 +489,7 @@ impl<'a> Evaluation<'a> {
             route: ready.map(|r| r.route),
             stage: Stage::NotStarted,
             status: Status::Cancelled,
+            response_framing: false,
             start: std::time::Instant::now(),
         }
     }
@@ -491,6 +499,7 @@ impl<'a> Evaluation<'a> {
     }
 
     pub(crate) fn include(&mut self, Report(status, stage): Report) {
+        self.response_framing |= status == Status::ResponseFraming;
         if matches!(stage, Stage::TransportInvoked) {
             self.stage = stage;
         }
@@ -539,6 +548,7 @@ impl Drop for Evaluation<'_> {
             Status::Failed => ("failed", "backend"),
             Status::WatchFailed => ("failed", "watch"),
             Status::Malformed => ("failed", "malformed_reply"),
+            Status::ResponseFraming => ("failed", "response_framing"),
             Status::Skipped(reason) => (
                 "skipped",
                 match reason {
@@ -556,6 +566,13 @@ impl Drop for Evaluation<'_> {
                     Skip::RequestBudget => "request_budget",
                 },
             ),
+        };
+        let reason = if self.response_framing
+            && !matches!(self.status, Status::Cancelled | Status::Revoked)
+        {
+            "response_framing"
+        } else {
+            reason
         };
         let elapsed_ms = self.start.elapsed().as_millis().min(u32::MAX as u128);
         let line = format!("polish route={route} stage={stage} outcome={outcome} reason={reason} elapsed_ms={elapsed_ms}");

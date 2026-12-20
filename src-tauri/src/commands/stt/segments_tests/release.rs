@@ -973,6 +973,8 @@ fn observe_polish(
     (runtime, records)
 }
 
+const FRAMED: &str = "vamos hoy.'} --> } {dictation= Yeah, sure.";
+
 #[test]
 fn polish_final_records_explain_fallback_and_require_both_settings() {
     use crate::services::polish::Ready;
@@ -986,11 +988,15 @@ fn polish_final_records_explain_fallback_and_require_both_settings() {
             ("spacing", "accepted", "none"),
             ("ending", "accepted", "none"),
             ("malformed", "failed", "malformed_reply"),
+            ("framing", "failed", "response_framing"),
             ("error", "failed", "backend"),
             ("pending", "timeout", "none"),
             ("off_at_start", "", ""),
             ("off_during", "", ""),
             ("uninitialized", "", ""),
+            ("framing_off_at_start", "", ""),
+            ("framing_off_during", "", ""),
+            ("framing_uninitialized", "", ""),
         ] {
             let jobs = TranscriptionJobs::default();
             let text = if mode == "unprotected" {
@@ -1008,18 +1014,18 @@ fn polish_final_records_explain_fallback_and_require_both_settings() {
                 &jobs,
                 provider,
                 Arc::new(Mutex::new(FrozenJobSettings {
-                    diagnostics: mode != "off_at_start",
+                    diagnostics: !mode.ends_with("off_at_start"),
                     ..settings()
                 })),
             );
-            let (runtime, records) = observe_polish(&run, mode != "uninitialized");
+            let (runtime, records) = observe_polish(&run, !mode.ends_with("uninitialized"));
             if mode == "unprotected" {
                 run.bind_replacements(Arc::new(
                     crate::services::dictation::replacements::Matcher::compile([("home", "Home")]),
                 ));
             }
             let ready = Ready::new(move |_| {
-                if mode == "off_during" {
+                if mode.ends_with("off_during") {
                     runtime
                         .replace_persisted_settings(1, &Default::default())
                         .unwrap();
@@ -1030,6 +1036,7 @@ fn polish_final_records_explain_fallback_and_require_both_settings() {
                         "change" => "take um proposalSentinel home today",
                         "spacing" => "take um  privateSentinel home today",
                         "ending" => "take um privateSentinel home today!",
+                        _ if mode.starts_with("framing") => FRAMED,
                         "malformed" => return Ok(b"rawErrorSentinel".to_vec()),
                         "error" => return Err(()),
                         "pending" => return std::future::pending().await,
@@ -1339,34 +1346,96 @@ fn seal_transfers_one_inflight_request_and_release_uses_one_deadline() {
 
 #[test]
 fn failed_and_unchanged_phrases_do_not_spin_or_repeat_at_release() {
+    use crate::services::dictation::replacements::Matcher;
     tauri::async_runtime::block_on(async {
-        let jobs = TranscriptionJobs::default();
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let provider=Arc::new(FakeProvider { wav_ordinals:true,delay_ms:Some(1),
-            outcomes:vec![(0,Ok("One short phrase here. Two short phrases now. Three more words here. finish the final phrase".into()))], ..Default::default() });
-        let run = dictation_with_publisher(&jobs, provider, events.clone());
-        let calls = Arc::new(AtomicUsize::new(0));
-        let count = calls.clone();
-        let ready = crate::services::polish::Ready::new(move |body| {
-            let text = local_input(&body);
-            let result = match count.fetch_add(1, Ordering::SeqCst) {
-                0 => Err(()),
-                1 => Ok(b"{}".to_vec()),
-                2 => Ok(local_answer(&text)),
-                3 => Ok(local_answer("Finish the final phrase.")),
-                _ => panic!("repeated inference"),
+        for framing_first in [true, false] {
+            let jobs = TranscriptionJobs::default();
+            let registry = jobs.clone();
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let published = events.clone();
+            let tail = if framing_first {
+                "we visit studio today. finish the final phrase"
+            } else {
+                "finish the final phrase. we visit studio today."
             };
-            Box::pin(async move { result })
-        });
-        assert!(run.polish.set(ready).is_ok());
-        let mut audio = release_audio(60000, 1);
-        audio.is_complete = false;
-        run.submit(&audio).unwrap();
-        wait_until(|| events.lock().unwrap().len() == 2).await;
-        audio.is_complete = true;
-        let (_, done) = run.release(&audio).await.unwrap();
-        assert_eq!(done.edit.unwrap().text(),"One short phrase here. Two short phrases now. Three more words here. Finish the final phrase.");
-        assert_eq!(calls.load(Ordering::SeqCst), 4);
+            let raw = format!(
+                "One short phrase here. Two short phrases now. Three more words here. {tail}"
+            );
+            let original = raw.replace("studio", "North  Studio");
+            let expected = original.replace("finish", "Finish");
+            let expected = if framing_first {
+                format!("{expected}.")
+            } else {
+                expected
+            };
+            let provider = Arc::new(FakeProvider {
+                wav_ordinals: true,
+                delay_ms: Some(1),
+                outcomes: vec![(0, Ok(raw))],
+                ..Default::default()
+            });
+            let run = SegmentedDictation::new_with_publisher(
+                request(),
+                jobs.clone(),
+                provider,
+                Arc::new(move |r| {
+                    registry.admit_initial(
+                        r.clone(),
+                        FrozenJobSettings {
+                            diagnostics: true,
+                            ..settings()
+                        },
+                    )
+                }),
+                Arc::new(move |event| published.lock().unwrap().push(event)),
+            );
+            run.bind_replacements(Arc::new(Matcher::compile([("studio", "North  Studio")])));
+            let (_, records) = observe_polish(&run, true);
+            let calls = Arc::new(AtomicUsize::new(0));
+            let count = calls.clone();
+            let ready = crate::services::polish::Ready::new(move |body| {
+                let text = local_input(&body);
+                let result = match count.fetch_add(1, Ordering::SeqCst) {
+                    0 => Err(()),
+                    1 => Ok(b"{}".to_vec()),
+                    2 => Ok(local_answer(&text)),
+                    n @ (3 | 4) if (n == 3) == framing_first => {
+                        assert_eq!(text, "we visit North  Studio today.");
+                        Ok(local_answer(FRAMED))
+                    }
+                    3 | 4 => {
+                        assert_eq!(
+                            text,
+                            if framing_first {
+                                "finish the final phrase"
+                            } else {
+                                "finish the final phrase."
+                            }
+                        );
+                        Ok(local_answer("Finish the final phrase."))
+                    }
+                    _ => panic!("repeated inference"),
+                };
+                Box::pin(async move { result })
+            });
+            assert!(run.polish.set(ready).is_ok());
+            let mut audio = release_audio(60000, 1);
+            audio.is_complete = false;
+            run.submit(&audio).unwrap();
+            wait_until(|| calls.load(Ordering::SeqCst) == 5 && events.lock().unwrap().len() >= 2)
+                .await;
+            records.expect_empty();
+            audio.is_complete = true;
+            let (_, done) = run.release(&audio).await.unwrap();
+            let events = events.lock().unwrap();
+            assert_eq!(events.len(), 2);
+            assert_eq!(events[0].text, original);
+            assert_eq!(events[1].text, expected);
+            assert_eq!(done.provider.transcript, original);
+            assert_eq!(done.edit.unwrap().text(), expected);
+            assert_eq!(calls.load(Ordering::SeqCst), 5);
+            records.expect("onivo", "transport_invoked", "accepted", "response_framing");
+        }
     });
 }
 

@@ -1816,7 +1816,7 @@ fn polish_recovery_retains_the_original_handle_through_history_and_delivery() {
     const OUTPUT: &str = " \t🎧 Mañana\nSur_42\u{2028}¡Ana!\u{2029} \r\n";
     let _exclusive = HELPER.lock().unwrap();
     tauri::async_runtime::block_on(async {
-        for mode in ["local", "hosted", "revoked", "inactive"] {
+        for mode in ["local", "framing", "hosted", "revoked", "inactive"] {
             let root = tempfile::tempdir().unwrap();
             let helper = root.path().join("fixture");
             script(&helper, "exit 1");
@@ -1856,7 +1856,7 @@ fn polish_recovery_retains_the_original_handle_through_history_and_delivery() {
             let req = fixture
                 .record("polish-recovery", &vec![0.2; 16000], false)
                 .await;
-            if mode == "local" {
+            if matches!(mode, "local" | "framing") {
                 let count = calls.clone();
                 let ready = Ready::new(move |body| {
                     count.fetch_add(1, Ordering::SeqCst);
@@ -1870,8 +1870,13 @@ fn polish_recovery_retains_the_original_handle_through_history_and_delivery() {
                             ["content"],
                         json!({"dictation":"we heard the sample"}).to_string()
                     );
-                    Box::pin(async {
-                        Ok(json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":json!({"dictation":OUTPUT}).to_string()}}]}).to_string().into_bytes())
+                    Box::pin(async move {
+                        let edit = if mode == "framing" {
+                            "vamos hoy.'} --> } {dictation= Yeah, sure."
+                        } else {
+                            OUTPUT
+                        };
+                        Ok(json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":json!({"dictation":edit}).to_string()}}]}).to_string().into_bytes())
                     })
                 });
                 assert!(app
@@ -1907,7 +1912,7 @@ fn polish_recovery_retains_the_original_handle_through_history_and_delivery() {
                 .unwrap();
             assert_eq!(
                 result.transcript.text,
-                if matches!(mode, "revoked" | "inactive") {
+                if matches!(mode, "revoked" | "inactive" | "framing") {
                     "we heard the sample"
                 } else {
                     OUTPUT
@@ -1915,11 +1920,14 @@ fn polish_recovery_retains_the_original_handle_through_history_and_delivery() {
             );
             assert_eq!(
                 calls.load(Ordering::SeqCst),
-                usize::from(matches!(mode, "local" | "hosted"))
+                usize::from(matches!(mode, "local" | "hosted" | "framing"))
             );
             match mode {
                 "inactive" => records.expect("none", "not_started", "skipped", "inactive"),
                 "revoked" => records.expect("hosted", "not_started", "revoked", "none"),
+                "framing" => {
+                    records.expect("onivo", "transport_invoked", "failed", "response_framing")
+                }
                 "local" => records.expect("onivo", "transport_invoked", "accepted", "none"),
                 _ => records.expect("hosted", "transport_invoked", "accepted", "none"),
             }
