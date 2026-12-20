@@ -151,7 +151,14 @@ pub(super) fn persist_provider_status(
         return;
     }
     let storage = app.state::<EchoStorage>();
-    match save_provider_status(&storage, settings, status) {
+    let service = app.try_state::<credentials::CredentialService>();
+    let change = service
+        .as_ref()
+        .filter(|_| status == "invalid")
+        .and_then(|service| service.polish.speech_change(settings.provider_id));
+    let result = save_provider_status(&storage, settings, status);
+    drop(change);
+    match result {
         Ok(Some(update)) => {
             crate::commands::storage::events::emit_settings(app, &update);
         }
@@ -242,6 +249,94 @@ mod tests {
                 drop(storage);
                 cleanup(&path);
             }
+        }
+    }
+
+    #[test]
+    fn both_status_writers_revoke_only_the_rejected_transcription_reference() {
+        use crate::services::local_models::LocalModels;
+        use credentials::{
+            polish::{Action, Provider, Source},
+            tests::CountingStore,
+            CredentialService,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let models = std::sync::Arc::new(LocalModels::new(dir.path().into()));
+        let app = tauri::test::mock_builder()
+            .manage(models.clone())
+            .manage(CredentialService::new(CountingStore::default()))
+            .manage(initialized(&dir.path().join("db")))
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let dashboard = tauri::WebviewWindowBuilder::new(&app, "dashboard", Default::default())
+            .build()
+            .unwrap();
+        let db = app.state::<EchoStorage>();
+        let service = app.state::<CredentialService>();
+        let entries = || {
+            serde_json::to_value(service.polish.snapshot().unwrap()).unwrap()["entries"]
+                .as_array()
+                .unwrap()
+                .clone()
+        };
+        for (provider, id, name) in [
+            (Provider::Groq, ProviderId::GroqWhisperTurbo, "groq"),
+            (Provider::Mistral, ProviderId::MistralVoxtral3, "mistral"),
+        ] {
+            service.save(&db, id, "synthetic", |_| {}).unwrap();
+            let index = entries()
+                .iter()
+                .position(|e| e["provider"] == name && e["source"] == "transcription")
+                .unwrap();
+            let job = service
+                .polish
+                .begin(
+                    &models.engine,
+                    provider,
+                    Source::Transcription,
+                    entries()[index]["generation"].as_str().unwrap(),
+                    Action::Inspect,
+                )
+                .unwrap();
+            service.run_polish(&db, &models.engine, job).unwrap();
+            let before = entries();
+            assert_eq!(before[index]["presence"], "saved");
+            let current = db.read_settings().unwrap();
+            if id == ProviderId::GroqWhisperTurbo {
+                let frozen = freeze_provider_settings(&current.settings, id).unwrap();
+                persist_provider_status(app.handle(), &frozen, "invalid");
+            } else {
+                tauri::async_runtime::block_on(
+                    crate::commands::storage::settings::update_settings_with(
+                        current.revision,
+                        crate::storage::SettingsPatch {
+                            provider_key_statuses: Some(
+                                [(id.as_str().into(), "invalid".into())]
+                                    .into_iter()
+                                    .collect(),
+                            ),
+                            ..Default::default()
+                        },
+                        None,
+                        dashboard.clone(),
+                        || false,
+                        |_, _| Ok(()),
+                    ),
+                )
+                .unwrap();
+            }
+            for (i, entry) in entries().iter().enumerate() {
+                if i == index {
+                    assert_eq!(entry["presence"], "unknown");
+                    assert_ne!(entry["generation"], before[i]["generation"]);
+                } else {
+                    assert_eq!(*entry, before[i])
+                }
+            }
+            assert_eq!(
+                db.read_settings().unwrap().settings.provider_key_statuses[id.as_str()],
+                "invalid"
+            );
         }
     }
 

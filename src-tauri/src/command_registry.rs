@@ -25,6 +25,11 @@ macro_rules! for_each_echo_command {
             get_replacement_rules => crate::commands::storage::replacements::get_replacement_rules,
             save_replacement_rules => crate::commands::storage::replacements::save_replacement_rules,
             get_launch_at_login_status => crate::commands::login_item::get_launch_at_login_status,
+            get_polish_credentials => crate::commands::polish_credentials::get_polish_credentials,
+            inspect_polish_credential => crate::commands::polish_credentials::inspect_polish_credential,
+            save_polish_key => crate::commands::polish_credentials::save_polish_key,
+            delete_polish_key => crate::commands::polish_credentials::delete_polish_key,
+            cancel_polish_credential => crate::commands::polish_credentials::cancel_polish_credential,
             get_polish_status => crate::commands::polish::get_polish_status,
             setup_onivo => crate::commands::polish::setup_onivo,
             use_onivo => crate::commands::polish::use_onivo,
@@ -557,6 +562,11 @@ mod tests {
         let compiled: serde_json::Value =
             serde_json::from_str(include_str!("../gen/schemas/capabilities.json")).unwrap();
         for command in [
+            "get_polish_credentials",
+            "inspect_polish_credential",
+            "save_polish_key",
+            "delete_polish_key",
+            "cancel_polish_credential",
             "get_polish_status",
             "setup_onivo",
             "use_onivo",

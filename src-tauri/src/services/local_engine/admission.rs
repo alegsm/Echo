@@ -31,6 +31,7 @@ pub(super) struct Admission {
     epoch: u64,
     serial: u64,
     transitioning: bool,
+    polish_setup: Weak<()>,
     pub closed: bool,
     work: Vec<Weak<Lease>>,
 }
@@ -61,7 +62,6 @@ impl Drop for Transition<'_> {
 }
 
 impl Transition<'_> {
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     pub fn serial(&self) -> u64 {
         self.0.admission.lock().unwrap().serial
     }
@@ -74,6 +74,18 @@ impl Transition<'_> {
 }
 
 impl Supervisor {
+    // The owner keeps only the lease while doing I/O. Reads and active inference
+    // need no setup slot. Capture can still invalidate setup via the serial.
+    pub fn reserve_polish_setup(&self) -> Result<Arc<()>, &'static str> {
+        let mut gate = self.admission.lock().map_err(|_| "busy")?;
+        if gate.closed || gate.polish_setup.upgrade().is_some() {
+            return Err("busy");
+        }
+        let lease = Arc::new(());
+        gate.polish_setup = Arc::downgrade(&lease);
+        Ok(lease)
+    }
+
     pub fn epoch(&self) -> u64 {
         self.admission.lock().unwrap().epoch
     }

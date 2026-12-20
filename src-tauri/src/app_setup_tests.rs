@@ -130,6 +130,17 @@ fn credentials_bootstrap_and_authorized_presence_never_access_the_store() {
                     Err("window_not_authorized".into())
                 );
                 for _ in 0..2 {
+                    let cached = serde_json::to_value(
+                        app.state::<CredentialService>().polish.snapshot().unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(cached["entries"].as_array().unwrap().len(), 5);
+                    assert!(cached["entries"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .all(|row| row["presence"] == "unknown"));
+                    assert!(cached["operation"].is_null());
                     let presence = tauri::async_runtime::block_on(
                         commands::credentials::provider_api_key_presence(dashboard.clone()),
                     )

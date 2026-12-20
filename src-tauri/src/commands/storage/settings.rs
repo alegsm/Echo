@@ -220,6 +220,17 @@ pub(crate) async fn update_settings_with<R: tauri::Runtime>(
         if let Some(model) = verified.as_ref() {
             model.check().map_err(|_| "local_unavailable")?;
         }
+        let credentials = app.try_state::<crate::services::credentials::CredentialService>();
+        let _changes: Vec<_> = patch
+            .provider_key_statuses
+            .iter()
+            .flatten()
+            .filter(|(_, status)| *status == "invalid")
+            .filter_map(|(id, _)| {
+                let provider = crate::providers::ProviderId::try_from(id.as_str()).ok()?;
+                credentials.as_ref()?.polish.speech_change(provider)
+            })
+            .collect();
         commit_settings(
             &window.state::<EchoStorage>(),
             expected_revision,

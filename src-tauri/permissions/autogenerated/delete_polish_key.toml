@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-delete-polish-key"
+description = "Enables the delete_polish_key command without any pre-configured scope."
+commands.allow = ["delete_polish_key"]
+
+[[permission]]
+identifier = "deny-delete-polish-key"
+description = "Denies the delete_polish_key command without any pre-configured scope."
+commands.deny = ["delete_polish_key"]

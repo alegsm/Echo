@@ -219,6 +219,7 @@ mod supported {
         status: Envelope,
         inventory: Models<Inventory>,
         worker: Option<(Action, Arc<Cancellation>)>,
+        setup: Option<Arc<()>>,
         sealed: bool,
         runner: Option<Arc<Cancellation>>,
         ready: Option<Arc<Ready>>,
@@ -333,12 +334,41 @@ mod supported {
             self.status.operation_id = None;
             self.status.operation_model_id = None;
             self.worker = None;
+            self.setup = None;
             self.sealed = false;
         }
         fn owns(&self, job: &Job) -> bool {
             self.worker
                 .as_ref()
                 .is_some_and(|(_, cancel)| Arc::ptr_eq(cancel, &job.cancel))
+        }
+    }
+
+    #[test]
+    fn credential_setup_excludes_local_setup_but_not_inventory() {
+        let root = tempfile::tempdir().unwrap();
+        let gate = Arc::new(Supervisor::default());
+        let service = Polish::new(root.path().to_owned(), gate.clone(), |event| {
+            assert!(
+                event.operation_id.is_none(),
+                "setup admitted before worker launch"
+            );
+        });
+        let _lease = gate.reserve_polish_setup().unwrap();
+        let status = service.request(Action::Read, "").unwrap();
+        assert_eq!(
+            service
+                .request(Action::Setup, &status.generation)
+                .unwrap_err(),
+            "busy"
+        );
+        for id in [Onivo, S1] {
+            assert_eq!(
+                service
+                    .request_model(Action::Download, id, &status.models[id].generation)
+                    .unwrap_err(),
+                "busy"
+            );
         }
     }
 
@@ -554,9 +584,11 @@ mod supported {
                     }
                     _ => {}
                 }
-                Ok(self.0.admission.transition().map_err(|_| "busy")?.serial())
+                let setup = self.0.admission.reserve_polish_setup()?;
+                let serial = self.0.admission.transition().map_err(|_| "busy")?.serial();
+                Ok((serial, setup))
             };
-            let serial = match admit() {
+            let (serial, setup) = match admit() {
                 Ok(serial) => serial,
                 Err(e) => {
                     if action == Remove && target.is_some() {
@@ -575,6 +607,7 @@ mod supported {
                 inventory: inv,
                 reuse: s.inventory[other(id)].install.clone(),
             });
+            s.setup = Some(setup);
             s.worker = Some((action, job.cancel.clone()));
             let phase = match action {
                 Setup => {

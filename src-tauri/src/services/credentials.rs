@@ -2,6 +2,8 @@ use std::collections::{BTreeMap, HashMap};
 
 use crate::providers::ProviderId;
 
+pub(crate) mod polish;
+
 const MAX_API_KEY_BYTES: usize = 4 * 1024;
 
 fn service_name() -> &'static str {
@@ -28,17 +30,31 @@ pub enum FindOutcome {
     SaveFailed,
 }
 
-pub(crate) trait CredentialStore {
-    fn read(&self, service: &str, provider: ProviderId) -> Result<Option<String>, String>;
-    fn write(&self, service: &str, provider: ProviderId, key: &str) -> Result<(), String>;
-    fn delete(&self, service: &str, provider: ProviderId) -> Result<(), String>;
+pub(crate) trait AccountStore {
+    fn read_item(&self, service: &str, account: &str) -> Result<Option<String>, String>;
+    fn write_item(&self, service: &str, account: &str, key: &str) -> Result<(), String>;
+    fn delete_item(&self, service: &str, account: &str) -> Result<(), String>;
 }
+
+pub(crate) trait CredentialStore: AccountStore {
+    fn read(&self, service: &str, provider: ProviderId) -> Result<Option<String>, String> {
+        self.read_item(service, provider.as_str())
+    }
+    fn write(&self, service: &str, provider: ProviderId, key: &str) -> Result<(), String> {
+        self.write_item(service, provider.as_str(), key)
+    }
+    fn delete(&self, service: &str, provider: ProviderId) -> Result<(), String> {
+        self.delete_item(service, provider.as_str())
+    }
+}
+
+impl<T: AccountStore> CredentialStore for T {}
 
 struct NativeCredentialStore;
 
-impl CredentialStore for NativeCredentialStore {
-    fn read(&self, service: &str, provider: ProviderId) -> Result<Option<String>, String> {
-        let entry = keychain_entry(service, provider)?;
+impl AccountStore for NativeCredentialStore {
+    fn read_item(&self, service: &str, account: &str) -> Result<Option<String>, String> {
+        let entry = keychain_entry(service, account)?;
         match entry.get_password() {
             Ok(key) => Ok(Some(key)),
             Err(keyring::Error::NoEntry) => Ok(None),
@@ -46,13 +62,13 @@ impl CredentialStore for NativeCredentialStore {
         }
     }
 
-    fn write(&self, service: &str, provider: ProviderId, key: &str) -> Result<(), String> {
-        keychain_entry(service, provider)?
+    fn write_item(&self, service: &str, account: &str, key: &str) -> Result<(), String> {
+        keychain_entry(service, account)?
             .set_password(key)
             .map_err(|_| "Keychain write failed.".to_string())
     }
-    fn delete(&self, service: &str, provider: ProviderId) -> Result<(), String> {
-        match keychain_entry(service, provider)?.delete_credential() {
+    fn delete_item(&self, service: &str, account: &str) -> Result<(), String> {
+        match keychain_entry(service, account)?.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(_) => Err("Keychain delete failed.".into()),
         }
@@ -79,6 +95,7 @@ fn write_verified(
 
 /// The backend stays dormant until an explicit save, removal, saved-key search or saved-key use.
 pub struct CredentialService {
+    pub(crate) polish: polish::Authority,
     store: Box<dyn CredentialStore + Send + Sync>,
     operations: BTreeMap<&'static str, std::sync::Mutex<()>>,
 }
@@ -92,6 +109,7 @@ impl Default for CredentialService {
 impl CredentialService {
     pub(crate) fn new(store: impl CredentialStore + Send + Sync + 'static) -> Self {
         Self {
+            polish: Default::default(),
             store: Box::new(store),
             operations: ProviderId::ALL
                 .into_iter()
@@ -104,6 +122,8 @@ impl CredentialService {
         list_presence(settings)
     }
 
+    // Declare the Polish fence first so its event is sent after releasing the
+    // provider lock, including when the OS call or marker commit fails.
     pub fn save(
         &self,
         storage: &crate::storage::EchoStorage,
@@ -111,9 +131,11 @@ impl CredentialService {
         key: &str,
         publish: impl FnOnce(&crate::storage::SettingsUpdate),
     ) -> Result<(), String> {
+        let _change;
         let _operation = self.operations[provider.as_str()]
             .lock()
             .map_err(|_| "Credential operation unavailable. Try again.".to_string())?;
+        _change = self.polish.speech_change(provider);
         write_verified(self.store.as_ref(), provider, key)?;
         self.commit_marker(storage, provider, true, publish)
     }
@@ -124,9 +146,11 @@ impl CredentialService {
         provider: ProviderId,
         publish: impl FnOnce(&crate::storage::SettingsUpdate),
     ) -> Result<(), String> {
+        let _change;
         let _operation = self.operations[provider.as_str()]
             .lock()
             .map_err(|_| "Credential operation unavailable. Try again.".to_string())?;
+        _change = self.polish.speech_change(provider);
         self.store
             .delete(service_name(), provider)
             .map_err(|_| "Credential removal failed. Try again.".to_string())?;
@@ -139,6 +163,7 @@ impl CredentialService {
         provider: ProviderId,
         publish: impl FnOnce(&crate::storage::SettingsUpdate),
     ) -> Result<String, String> {
+        let _change;
         let _operation = self.operations[provider.as_str()]
             .lock()
             .map_err(|_| "Credential operation unavailable. Try again.".to_string())?;
@@ -149,11 +174,12 @@ impl CredentialService {
         if settings.provider_key_saved.get(provider.as_str()) != Some(&true) {
             return Err(missing_key());
         }
-        match self
-            .store
-            .read(service_name(), provider)
-            .map_err(|_| "Keychain read failed.".to_string())?
-        {
+        let item = self.store.read(service_name(), provider);
+        _change = match &item {
+            Ok(Some(key)) => self.polish.observe_speech(provider, key),
+            _ => self.polish.speech_change(provider),
+        };
+        match item.map_err(|_| "Keychain read failed.".to_string())? {
             Some(key) => validate_api_key(&key).map(ToOwned::to_owned),
             None => {
                 self.commit_marker(storage, provider, false, publish)?;
@@ -169,6 +195,7 @@ impl CredentialService {
         provider: ProviderId,
         publish: impl FnOnce(&crate::storage::SettingsUpdate),
     ) -> Result<FindOutcome, String> {
+        let _change;
         let _operation = self.operations[provider.as_str()]
             .lock()
             .map_err(|_| "Credential operation unavailable. Try again.".to_string())?;
@@ -191,6 +218,7 @@ impl CredentialService {
         if !valid {
             return Ok(FindOutcome::Invalid);
         }
+        _change = self.polish.speech_change(provider);
         // A valid key was read, so a failed commit is an outcome rather than a search failure.
         if self
             .commit_marker(storage, provider, true, publish)
@@ -240,12 +268,11 @@ fn list_presence(settings: &crate::storage::PersistedSettings) -> HashMap<String
         .collect()
 }
 
-fn keychain_entry(service: &str, provider: ProviderId) -> Result<keyring::Entry, String> {
-    keyring::Entry::new(service, provider.as_str())
-        .map_err(|_| "Keychain is unavailable.".to_string())
+fn keychain_entry(service: &str, account: &str) -> Result<keyring::Entry, String> {
+    keyring::Entry::new(service, account).map_err(|_| "Keychain is unavailable.".to_string())
 }
 
-fn validate_api_key(api_key: &str) -> Result<&str, String> {
+pub(crate) fn validate_api_key(api_key: &str) -> Result<&str, String> {
     let api_key = api_key.trim();
     if api_key.is_empty() {
         return Err("API key must not be empty.".to_string());
@@ -267,16 +294,18 @@ pub(crate) mod tests {
     use crate::test_support::clear_child_environment;
 
     #[derive(Clone, Default)]
-    pub(crate) struct CountingStore(std::sync::Arc<std::sync::Mutex<CountingState>>);
+    pub(crate) struct CountingStore(pub(super) std::sync::Arc<std::sync::Mutex<CountingState>>);
 
     #[derive(Default)]
-    struct CountingState {
-        values: BTreeMap<(String, String), String>,
+    pub(super) struct CountingState {
+        pub(super) values: BTreeMap<(String, String), String>,
         calls: Vec<&'static str>,
         denied: bool,
-        fail_write: bool,
-        lose_write: bool,
-        fail_delete: bool,
+        pub(super) after_read: Option<Box<dyn FnOnce() + Send>>,
+        pub(super) before_write: Option<Box<dyn FnOnce() + Send>>,
+        pub(super) fail_write: bool,
+        pub(super) lose_write: bool,
+        pub(super) fail_delete: bool,
     }
 
     impl CountingStore {
@@ -291,40 +320,46 @@ pub(crate) mod tests {
         }
     }
 
-    impl CredentialStore for CountingStore {
-        fn read(&self, service: &str, provider: ProviderId) -> Result<Option<String>, String> {
+    impl AccountStore for CountingStore {
+        fn read_item(&self, service: &str, account: &str) -> Result<Option<String>, String> {
             let mut state = self.0.lock().unwrap();
             state.calls.extend(["construct", "read"]);
             if state.denied {
                 return Err("private OS detail".into());
             }
-            Ok(state
-                .values
-                .get(&(service.into(), provider.as_str().into()))
-                .cloned())
+            let value = state.values.get(&(service.into(), account.into())).cloned();
+            let hook = state.after_read.take();
+            drop(state);
+            if let Some(hook) = hook {
+                hook()
+            }
+            Ok(value)
         }
-        fn write(&self, service: &str, provider: ProviderId, key: &str) -> Result<(), String> {
+        fn write_item(&self, service: &str, account: &str, key: &str) -> Result<(), String> {
             let mut state = self.0.lock().unwrap();
             state.calls.extend(["construct", "write"]);
+            if let Some(hook) = state.before_write.take() {
+                drop(state);
+                hook();
+                state = self.0.lock().unwrap();
+            }
             if state.fail_write {
                 return Err("private OS detail".into());
             }
             if !state.lose_write {
                 state
                     .values
-                    .insert((service.into(), provider.as_str().into()), key.into());
+                    .insert((service.into(), account.into()), key.into());
             }
             Ok(())
         }
-        fn delete(&self, service: &str, provider: ProviderId) -> Result<(), String> {
+        fn delete_item(&self, service: &str, account: &str) -> Result<(), String> {
             let mut state = self.0.lock().unwrap();
             state.calls.extend(["construct", "delete"]);
             if state.fail_delete {
                 return Err("private OS detail".into());
             }
-            state
-                .values
-                .remove(&(service.into(), provider.as_str().into()));
+            state.values.remove(&(service.into(), account.into()));
             Ok(())
         }
     }

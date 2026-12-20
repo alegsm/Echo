@@ -102,6 +102,9 @@ fn show_tray_and_dashboard(app: &tauri::App, dashboard_visible: bool) {
 }
 
 pub fn shutdown_application<R: tauri::Runtime>(app: &AppHandle<R>) {
+    if let Some(service) = app.try_state::<crate::services::credentials::CredentialService>() {
+        service.polish.close();
+    }
     let models = app.try_state::<std::sync::Arc<LocalModels>>();
     if let Some(models) = &models {
         models.engine.close_admission();
@@ -220,6 +223,12 @@ fn bootstrap<R: tauri::Runtime>(
 ) -> std::io::Result<crate::storage::SettingsEnvelope> {
     // Tauri keeps the first managed value, so an injected test service stays in place.
     app.manage(crate::services::credentials::CredentialService::default());
+    let dashboard = app.app_handle().clone();
+    app.state::<crate::services::credentials::CredentialService>()
+        .polish
+        .observe(move |event| {
+            let _ = dashboard.emit_to("dashboard", "echo-polish-credentials", event);
+        });
     let persisted = commands::storage::setup::initialize(app, directory)?;
     app.state::<EchoRuntime>()
         .replace_persisted_settings(persisted.revision, &persisted.settings)

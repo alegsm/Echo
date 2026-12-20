@@ -9,6 +9,7 @@ pub mod modifier;
 pub mod overlay_position;
 pub mod permissions;
 pub mod polish;
+pub mod polish_credentials;
 pub mod storage;
 pub mod stt;
 pub mod update;
