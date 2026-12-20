@@ -287,12 +287,16 @@ impl Published {
         let mut after = accepted.split_whitespace();
         let mut omissions = skipped.iter().copied().peekable();
         let mut j = 0;
+        // A release-tail Replacement can consume a published word and leave
+        // an identical, unpublished occurrence at that index. Its source
+        // proof takes precedence over matching prefix fingerprints.
+        let replaced = original.and_then(|c| c.edits.iter().find_map(|edit| edit.from_start));
         let mut verified = true;
         for (i, word) in input.split_whitespace().enumerate() {
-            verified &= self
-                .words
-                .get(i)
-                .is_some_and(|w| w.key == self.keys.hash_one(word));
+            verified &= self.words.get(i).is_some_and(|w| {
+                replaced.is_none_or(|start| w.units.end <= start)
+                    && w.key == self.keys.hash_one(word)
+            });
             let source = verified.then(|| self.words[i].units.clone());
             if omissions.next_if_eq(&i).is_some() {
                 if source.is_some() {
@@ -383,6 +387,27 @@ mod tests {
                 {"start":0,"end":0,"fromStart":0,"fromEnd":3},
                 {"start":0,"end":2,"fromStart":4,"fromEnd":6},
                 {"start":10,"end":16}
+            ]})
+        );
+    }
+
+    #[test]
+    fn a_replacement_deletion_cannot_also_identify_a_later_matching_pause() {
+        let mut published = Published::default();
+        published.append(2, "We should um");
+        // The release-tail rule removed the published "um". A second "um"
+        // in the unpublished tail now occupies exactly the same offset.
+        let original = published.finish(vec![Edit::new(9..9, Some(10..12))], 0);
+        let result = published.compose(
+            "We should um leave",
+            "We should leave",
+            &[2],
+            original.as_ref(),
+        );
+        assert_eq!(
+            serde_json::to_value(result).unwrap(),
+            json!({"baseOrdinal":2,"tailStart":0,"edits":[
+                {"start":10,"end":10,"fromStart":10,"fromEnd":12}
             ]})
         );
     }

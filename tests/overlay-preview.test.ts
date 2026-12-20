@@ -435,3 +435,21 @@ test('only clipped-in words glow, frozen speech never advances and cancelling du
     expect(reduceOverlayPreview(cleared, { type: 'preview_tick' }, 300, seen)).toBe(cleared);
   }
 });
+
+test('a restart strikes the first copy and keeps the second copy’s word IDs', () => {
+  const first = reduceOverlayPreview(emptyPreview, partial({
+    text: '🎧 GitHub. I want to, I want to start tomorrow.', changedWords: []
+  }), 0);
+  const seen = new Set(first.words.map(w => w.id));
+  const held = reduceOverlayPreview(first, {
+    type: 'transcript_completed', dictationId: 'a', transcript: { text: '🎧 GitHub. I want to start tomorrow.' } as never,
+    corrections: { baseOrdinal: 0, tailStart: 0, edits: [
+      { start: 11, end: 11, fromStart: 11, fromEnd: 12 },
+      { start: 11, end: 11, fromStart: 13, fromEnd: 17 },
+      { start: 11, end: 11, fromStart: 18, fromEnd: 21 }
+    ] }
+  }, 1000, seen);
+  expect(held.words.filter(w => w.outgoing).map(w => w.id)).toEqual(first.words.slice(2, 5).map(w => w.id));
+  const swapped = reduceOverlayPreview(held, { type: 'preview_tick' }, 1100, seen);
+  expect(swapped.words.slice(2).map(w => w.id)).toEqual(first.words.slice(5).map(w => w.id));
+});

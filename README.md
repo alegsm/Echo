@@ -55,9 +55,13 @@ Stop any running local model first. Choose **Allow** for the model and key, then
 
 To change a dedicated key, choose **Manage Polish key** or **Add Polish key** to inspect it. Inspection revokes any matching grant. Confirm replacement or deletion separately. If Echo can’t verify a change, check OS access and inspect again before retrying. Your OS may reject keys shorter than the 4,096-byte limit.
 
-Polish can remove isolated English hesitations (`um`, `uh`, `hmm` and `erm`) if the model proposes the edit. Try “I think, um, we should, uh, move this to Friday” for “I think we should move this to Friday.” With an English language hint, “um, we forgot the folded map” can become “We forgot the folded map.”
+Polish can remove English hesitations (`um`, `uh`, `hm`, `hmm` and `erm`), even several in a row. It can also drop a repeated false start or keep the final number in a clear self-correction.
 
-Without a hint, ONIVO and Hosted Polish need a clear English pattern such as “we should leave” around the hesitation. Quoted words, standalone replies like “Hmm.” and text written by Replacements stay intact. If the proposal fails validation, times out or loses permission before commit, Echo keeps the text after Replacements.
+- “Um, I think, uh, we should go.” becomes “I think we should go.”
+- “I want to, I want to start tomorrow.” becomes “I want to start tomorrow.”
+- “It should be three, no, actually five.” becomes “It should be five.”
+
+ONIVO and Hosted Polish can recognize clear English without a language hint. S1-mini requires an English hint. Echo checks each proposal against the text after Replacements. It keeps replies like “Hmm.”, quotations, ambiguous numbers and text written by Replacements. If the model leaves the text alone, proposes an unsafe edit, times out or loses permission before commit, Echo keeps the entire text after Replacements.
 
 In Settings > Transcription, set the Hosted language and custom prompt. **Manage models and API keys** opens the Transcription page. Settings also controls automatic paste, clipboard restoration, the double tap that copies the last transcript again, Debug log, keeping Echo running when the dashboard closes and starting Echo at login. Phrasebook lets you add, search and remove spelling terms. Terms suggest spellings to Hosted providers. Custom prompts apply only to Groq and OpenAI.
 

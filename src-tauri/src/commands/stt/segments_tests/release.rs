@@ -635,21 +635,34 @@ fn hesitation_offsets_keep_the_retained_middle_occurrence_and_rebase_the_release
     const OUTPUT: &str =
         "🎧 Studio we should leave and we should, um, leave and we should leave GitHub now.";
     tauri::async_runtime::block_on(async {
-        for mode in ["accepted", "refused", "revoked", "cancelled during write"] {
+        for mode in [
+            "accepted",
+            "refused",
+            "revoked",
+            "cancelled during write",
+            "restart",
+            "timeout",
+            "malformed",
+        ] {
+            let (partial, input, output) = if mode == "restart" {
+                ("🎧 GitHub. I want to, I want to start tomorrow. Build-tools. We can uh, hm use git",
+                 "🎧 GitHub. I want to, I want to start tomorrow. Build-tools. We can uh, hm use GitHub now",
+                 "🎧 GitHub. I want to start tomorrow. Build-tools. We can use GitHub now")
+            } else {
+                ("🎧 studio we should, um, leave and we should, um, leave and we should, um, leave git", INPUT, OUTPUT)
+            };
             let jobs = TranscriptionJobs::default();
             let published = Arc::new(Mutex::new(Vec::new()));
             let provider = Arc::new(FakeProvider {
                 wav_ordinals: true,
                 delay_ms: Some(1),
-                outcomes: vec![
-                    (0, Ok("🎧 studio we should, um, leave and we should, um, leave and we should, um, leave git".into())),
-                    (1, Ok("hub now".into())),
-                ],
+                outcomes: vec![(0, Ok(partial.into())), (1, Ok("hub now".into()))],
                 ..Default::default()
             });
             let run = dictation_with_publisher(&jobs, provider, published.clone());
             run.bind_replacements(Arc::new(Matcher::compile([
                 ("studio", "Studio"),
+                ("github", "GitHub"),
                 ("git hub", "GitHub"),
             ])));
             let calls = Arc::new(AtomicUsize::new(0));
@@ -658,14 +671,20 @@ fn hesitation_offsets_keep_the_retained_middle_occurrence_and_rebase_the_release
                 count.fetch_add(1, Ordering::SeqCst);
                 assert_eq!(
                     serde_json::from_slice::<Value>(&body).unwrap()["messages"][1]["content"],
-                    json!({"dictation": INPUT}).to_string()
+                    json!({"dictation": input}).to_string()
                 );
                 let text = if mode == "refused" {
-                    OUTPUT.replace("now", "later")
+                    output.replace("now", "later")
                 } else {
-                    OUTPUT.to_owned()
+                    output.to_owned()
                 };
                 Box::pin(async move {
+                    if mode == "timeout" {
+                        return std::future::pending().await;
+                    }
+                    if mode == "malformed" {
+                        return Ok(b"{}".to_vec());
+                    }
                     Ok(json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":json!({"dictation":text}).to_string()}}]}).to_string().into_bytes())
                 })
             });
@@ -678,7 +697,10 @@ fn hesitation_offsets_keep_the_retained_middle_occurrence_and_rebase_the_release
             wait_until(|| published.lock().unwrap().len() == 1).await;
             let (job, result) = run.release(&bundle).await.unwrap();
             assert_eq!(calls.load(Ordering::SeqCst), 1);
-            assert_eq!(result.edit.is_some(), mode != "refused");
+            assert_eq!(
+                result.edit.is_some(),
+                !matches!(mode, "refused" | "timeout" | "malformed")
+            );
             let mut row = crate::storage::test_support::transcript("id", "2026-01-01T00:00:00Z");
             row.text = result.provider.transcript;
             if mode == "revoked" {
@@ -713,7 +735,20 @@ fn hesitation_offsets_keep_the_retained_middle_occurrence_and_rebase_the_release
                     .is_some(),
                 mode != "cancelled during write"
             );
-            let edits = if matches!(mode, "accepted" | "cancelled during write") {
+            assert!(jobs
+                .claim_delivery("overlay", &proof, &row.text, (true, true))
+                .is_none());
+            let edits = if mode == "restart" {
+                assert_eq!(row.text, output);
+                json!([
+                    {"start":11,"end":11,"fromStart":11,"fromEnd":12},
+                    {"start":11,"end":11,"fromStart":13,"fromEnd":17},
+                    {"start":11,"end":11,"fromStart":18,"fromEnd":21},
+                    {"start":57,"end":57,"fromStart":68,"fromEnd":71},
+                    {"start":57,"end":57,"fromStart":72,"fromEnd":74},
+                    {"start":61,"end":67,"fromStart":79,"fromEnd":82}
+                ])
+            } else if matches!(mode, "accepted" | "cancelled during write") {
                 assert_eq!(row.text, OUTPUT);
                 json!([
                     {"start":13,"end":19,"fromStart":13,"fromEnd":20},

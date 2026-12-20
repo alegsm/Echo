@@ -225,4 +225,32 @@ pub(super) const CASES: &[Case] = &[
         "She wrote “um” on paper.",
         "She wrote on paper.",
     ),
+    case(
+        "mixed-pauses",
+        Mixed,
+        "Then you Model, um the New Model. Huh. Well I think uh I don't know.",
+        "Then you Model the New Model. Huh. Well I think I don't know.",
+        "Then you Model the New Model. Well I think I don't know.",
+    ),
+    case(
+        "restart",
+        English,
+        "I want to, I want to start tomorrow.",
+        "I want to start tomorrow.",
+        "I want to start today.",
+    ),
+    case(
+        "number-repair",
+        Mixed,
+        "It should be three, no, actually five.",
+        "It should be five.",
+        "It should be three.",
+    ),
+    case(
+        "protected-run",
+        Mixed,
+        "Well, hm, uh, we can visit north studio.",
+        "Well, we can visit North  Studio.",
+        "Well, we can visit North Studio.",
+    ),
 ];
