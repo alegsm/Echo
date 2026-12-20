@@ -32,6 +32,8 @@
     "allow-delete-polish-key",
     "allow-cancel-polish-credential",
     "allow-get-polish-status",
+    "allow-use-hosted-polish",
+    "allow-revoke-hosted-polish",
     "allow-setup-onivo",
     "allow-use-onivo",
     "allow-stop-onivo",

@@ -471,6 +471,12 @@
           "markdownDescription": "Enables the retry_local_dictation command without any pre-configured scope."
         },
         {
+          "description": "Enables the revoke_hosted_polish command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-revoke-hosted-polish",
+          "markdownDescription": "Enables the revoke_hosted_polish command without any pre-configured scope."
+        },
+        {
           "description": "Enables the save_polish_key command without any pre-configured scope.",
           "type": "string",
           "const": "allow-save-polish-key",
@@ -547,6 +553,12 @@
           "type": "string",
           "const": "allow-update-persisted-settings",
           "markdownDescription": "Enables the update_persisted_settings command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the use_hosted_polish command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-use-hosted-polish",
+          "markdownDescription": "Enables the use_hosted_polish command without any pre-configured scope."
         },
         {
           "description": "Enables the use_onivo command without any pre-configured scope.",
@@ -861,6 +873,12 @@
           "markdownDescription": "Denies the retry_local_dictation command without any pre-configured scope."
         },
         {
+          "description": "Denies the revoke_hosted_polish command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-revoke-hosted-polish",
+          "markdownDescription": "Denies the revoke_hosted_polish command without any pre-configured scope."
+        },
+        {
           "description": "Denies the save_polish_key command without any pre-configured scope.",
           "type": "string",
           "const": "deny-save-polish-key",
@@ -937,6 +955,12 @@
           "type": "string",
           "const": "deny-update-persisted-settings",
           "markdownDescription": "Denies the update_persisted_settings command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the use_hosted_polish command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-use-hosted-polish",
+          "markdownDescription": "Denies the use_hosted_polish command without any pre-configured scope."
         },
         {
           "description": "Denies the use_onivo command without any pre-configured scope.",

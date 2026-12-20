@@ -1,8 +1,12 @@
 use super::{
+    hosted,
     manifest::{ModelId, MODEL, RUNTIME, S1},
-    Ready,
+    Grant, HostedModel, Ready,
 };
-use crate::services::local_engine::Supervisor;
+use crate::services::{
+    credentials::{polish::Source, CredentialService},
+    local_engine::Supervisor,
+};
 use std::{path::PathBuf, sync::Arc};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -64,6 +68,7 @@ pub(crate) struct Envelope {
     selected_model_id: Option<ModelId>,
     active_model_id: Option<ModelId>,
     models: Models<Row>,
+    hosted: Option<Grant>,
     archive_bytes: u64,
     pub state: &'static str,
     pub selected: bool,
@@ -106,6 +111,7 @@ impl Default for Envelope {
             #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
             archive_bytes: 0,
             active_model_id: None,
+            hosted: None,
             models: Models {
                 onivo: row(MODEL.1),
                 s1: row(S1.1),
@@ -123,52 +129,28 @@ impl Default for Envelope {
     }
 }
 
-#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-#[derive(Clone)]
-pub(crate) struct Polish(Envelope);
-#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-impl Polish {
-    pub fn new(
-        _: PathBuf,
-        _: Arc<Supervisor>,
-        _: impl Fn(Envelope) + Send + Sync + 'static,
-    ) -> Self {
-        Self(Envelope::default())
-    }
-    pub fn request(&self, action: Action, _: &str) -> Result<Envelope, &'static str> {
-        if action == Action::Read {
-            Ok(self.0.clone())
-        } else {
-            Err("unsupported_platform")
-        }
-    }
-    pub fn request_model(&self, _: Action, _: ModelId, _: &str) -> Result<Envelope, &'static str> {
-        Err("unsupported_platform")
-    }
-    pub fn ready(&self) -> Option<Arc<Ready>> {
-        None
-    }
-    pub fn close(&self) {}
-    pub fn wait(&self) {}
-}
+pub(crate) use shared::{Polish, WeakPolish};
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub(crate) use supported::Polish;
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-mod supported {
+mod shared {
+    use super::super::Cancellation;
+    use std::sync::{Mutex, Weak};
+    type Result<T> = std::result::Result<T, &'static str>;
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     use super::super::{
-        files::{download::Partial, Identity, Result, Store},
+        files::{download::Partial, Identity, Store},
         process::Engine,
-        Cancellation,
     };
     use super::*;
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     use std::{
-        sync::{Condvar, Mutex},
+        sync::Condvar,
         time::{Duration, Instant},
     };
-    use ModelId::{Onivo, S1};
+    use ModelId::Onivo;
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    use ModelId::S1;
 
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     fn other(id: ModelId) -> ModelId {
         if id == Onivo {
             S1
@@ -179,20 +161,36 @@ mod supported {
 
     #[derive(Clone)]
     pub(crate) struct Polish(Arc<Manager>);
+    type Emitter = Arc<dyn Fn(Envelope) + Send + Sync>;
+    pub(crate) struct WeakPolish(Weak<Manager>);
+
+    impl WeakPolish {
+        pub fn upgrade(&self) -> Option<Polish> {
+            self.0.upgrade().map(Polish)
+        }
+    }
+
     struct Manager {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         store: Store,
         admission: Arc<Supervisor>,
         state: Mutex<State>,
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         idle: Condvar,
-        emit: Box<dyn Fn(Envelope) + Send + Sync>,
+        emit: Mutex<Option<Emitter>>,
+        slot: Arc<tokio::sync::Semaphore>,
+        #[cfg(test)]
+        transport: hosted::Mock,
     }
 
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[derive(Default, Clone, PartialEq, Eq)]
     struct Inventory {
         install: Option<Identity>,
         partial: Option<Partial>,
     }
 
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     impl Inventory {
         fn read(store: &Store, cached: &Self, live: &dyn Fn() -> bool) -> Result<Self> {
             let install = store.cached(cached.install.as_ref(), live)?;
@@ -205,6 +203,7 @@ mod supported {
         }
     }
 
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     struct Job {
         action: Action,
         id: ModelId,
@@ -217,15 +216,20 @@ mod supported {
     #[derive(Default)]
     struct State {
         status: Envelope,
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         inventory: Models<Inventory>,
         worker: Option<(Action, Arc<Cancellation>)>,
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         setup: Option<Arc<()>>,
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         sealed: bool,
         runner: Option<Arc<Cancellation>>,
         ready: Option<Arc<Ready>>,
         closed: bool,
         inspecting: bool,
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         last_progress: Option<Instant>,
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         #[cfg(test)]
         pid: Option<u32>,
     }
@@ -264,11 +268,15 @@ mod supported {
             if let Some(ready) = self.ready.take() {
                 ready.revoke();
             }
+            if let Some(grant) = &mut self.status.hosted {
+                grant.active = false;
+            }
             self.status.active_model_id = None;
             if let Some(runner) = &self.runner {
                 runner.cancel();
             }
         }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         fn settle(&mut self, id: ModelId, error: Option<&'static str>, store: &Store) {
             let reuse = self.inventory[other(id)].install.is_some();
             let inventory = &self.inventory[id];
@@ -294,6 +302,7 @@ mod supported {
                 "missing"
             };
         }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         fn observed(&mut self, id: ModelId, found: Result<Inventory>, store: &Store) -> bool {
             let old = &self.inventory[id];
             let error = self.status.models[id].error_code;
@@ -322,6 +331,7 @@ mod supported {
             self.settle(id, error, store);
             true
         }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         fn begin(&mut self, id: ModelId, phase: &'static str) -> Envelope {
             self.status.operation_id = Some(uuid());
             self.status.operation_model_id = Some(id);
@@ -330,6 +340,7 @@ mod supported {
             self.last_progress = None;
             self.rotate()
         }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         fn end(&mut self) {
             self.status.operation_id = None;
             self.status.operation_model_id = None;
@@ -337,6 +348,7 @@ mod supported {
             self.setup = None;
             self.sealed = false;
         }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         fn owns(&self, job: &Job) -> bool {
             self.worker
                 .as_ref()
@@ -344,6 +356,7 @@ mod supported {
         }
     }
 
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
     fn credential_setup_excludes_local_setup_but_not_inventory() {
         let root = tempfile::tempdir().unwrap();
@@ -372,6 +385,7 @@ mod supported {
         }
     }
 
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
     fn only_shutdown_bounds_a_stalled_reap() {
         use std::sync::mpsc;
@@ -401,14 +415,155 @@ mod supported {
             admission: Arc<Supervisor>,
             emit: impl Fn(Envelope) + Send + Sync + 'static,
         ) -> Self {
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+            let _ = root;
             Self(Arc::new(Manager {
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
                 store: Store::new(root),
                 admission,
                 state: Mutex::default(),
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
                 idle: Condvar::new(),
-                emit: Box::new(emit),
+                emit: Mutex::new(Some(Arc::new(emit))),
+                slot: Arc::new(tokio::sync::Semaphore::new(1)),
+                #[cfg(test)]
+                transport: Default::default(),
             }))
         }
+        fn emit(&self, event: Envelope) {
+            let emit = self.0.emit.lock().unwrap().clone();
+            if let Some(emit) = emit {
+                emit(event);
+            }
+        }
+
+        pub fn downgrade(&self) -> WeakPolish {
+            WeakPolish(Arc::downgrade(&self.0))
+        }
+
+        pub fn use_hosted(
+            &self,
+            credentials: &CredentialService,
+            model: HostedModel,
+            source: Source,
+            generation: &str,
+            credential_generation: String,
+        ) -> Result<Envelope> {
+            let setup = self.0.admission.reserve_polish_setup()?;
+            let transition = self.0.admission.transition().map_err(|_| "busy")?;
+            let grant = Grant {
+                model_id: model,
+                provider: model.provider(),
+                source,
+                credential_generation,
+                grant_id: uuid(),
+                active: true,
+            };
+            let transport = hosted::Transport::new(
+                #[cfg(test)]
+                self.0.transport.clone(),
+            )?;
+            let event = credentials.polish.with_saved(&grant, |manager, identity| {
+                let mut s = self.lock();
+                if !Arc::ptr_eq(&manager.0, &self.0)
+                    || s.closed
+                    || s.inspecting
+                    || s.runner.is_some()
+                    || s.status.operation_id.is_some()
+                {
+                    return Err("busy");
+                }
+                if s.status.generation != generation {
+                    return Err("stale_generation");
+                }
+                let sender = hosted::Sender::new(
+                    grant.clone(),
+                    credentials.reader(identity),
+                    self.0.slot.clone(),
+                    transport,
+                );
+                s.revoke();
+                s.status.selected_model_id = None;
+                s.status.hosted = Some(grant.clone());
+                s.ready = Some(Ready::hosted(sender));
+                Ok(s.rotate())
+            })?;
+            drop(transition);
+            drop(setup);
+            self.emit(event.clone());
+            Ok(event)
+        }
+
+        pub fn allows(&self, grant: &Grant, ready: &Ready, deadline: tokio::time::Instant) -> bool {
+            let s = self.lock();
+            !s.closed
+                && s.status.hosted.as_ref() == Some(grant)
+                && s.ready.as_deref().is_some_and(|r| std::ptr::eq(r, ready))
+                && !ready.cancel.cancelled()
+                && tokio::time::Instant::now() < deadline
+        }
+
+        // Credential callers hold the authority. Return publication to the caller
+        // so neither lock is held when the dashboard receives the event.
+        pub fn invalidate(
+            &self,
+            row: &str,
+            failed: Option<&Grant>,
+        ) -> Option<impl FnOnce() + use<>> {
+            let mut s = self.lock();
+            let grant = s.status.hosted.as_ref()?;
+            if grant.credential_generation != row || failed.is_some_and(|g| g != grant) {
+                return None;
+            }
+            if grant.active {
+                s.revoke();
+            }
+            s.status.hosted = None;
+            let event = s.rotate();
+            let this = self.clone();
+            Some(move || this.emit(event))
+        }
+
+        pub fn revoke_hosted(&self, generation: &str, grant_id: &str) -> Result<Envelope> {
+            let mut s = self.lock();
+            if s.closed
+                || s.status.generation != generation
+                || s.status
+                    .hosted
+                    .as_ref()
+                    .is_none_or(|g| g.grant_id != grant_id)
+            {
+                return Err("stale_generation");
+            }
+            if s.status.hosted.take().unwrap().active {
+                s.revoke();
+            }
+            let event = s.rotate();
+            drop(s);
+            self.emit(event.clone());
+            Ok(event)
+        }
+
+        #[cfg(test)]
+        pub fn mock_transport(&self, send: hosted::SendRequest) {
+            assert!(self.0.transport.set(send).is_ok());
+        }
+
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        pub fn wait(&self) {}
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        fn read(&self) -> Result<Envelope> {
+            let s = self.lock();
+            if s.closed {
+                return Err("busy");
+            }
+            Ok(s.status.clone())
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        fn dispatch(&self, _: Action, _: Option<ModelId>, _: &str) -> Result<Envelope> {
+            Err("unsupported_platform")
+        }
+
         fn lock(&self) -> std::sync::MutexGuard<'_, State> {
             self.0.state.lock().unwrap()
         }
@@ -418,12 +573,16 @@ mod supported {
         pub fn close(&self) {
             let mut s = self.lock();
             s.closed = true;
+            s.status.hosted = None;
+            self.0.emit.lock().unwrap().take();
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             self.0.idle.notify_all();
             s.revoke();
             if let Some((_, worker)) = &s.worker {
                 worker.cancel();
             }
         }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         pub fn wait(&self) {
             // Drain file operations completely. Only shutdown may stop waiting for
             // the owner (including a cancelled startup) while its thread reaps.
@@ -447,6 +606,7 @@ mod supported {
                 );
             }
         }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         fn read(&self) -> Result<Envelope> {
             let mut s = self.lock();
             if s.closed {
@@ -482,7 +642,7 @@ mod supported {
                 }
                 let event = s.rotate();
                 drop(s);
-                (self.0.emit)(event.clone());
+                self.emit(event.clone());
                 return Ok(event);
             }
             Ok(s.status.clone())
@@ -492,6 +652,22 @@ mod supported {
             if action == Action::Read {
                 return self.read();
             }
+            if action == Action::Off {
+                let mut s = self.lock();
+                if s.closed {
+                    return Err("busy");
+                }
+                if s.status.generation != proof {
+                    return Err("stale_generation");
+                }
+                if s.status.hosted.as_ref().is_some_and(|g| g.active) {
+                    s.revoke();
+                    let event = s.rotate();
+                    drop(s);
+                    self.emit(event.clone());
+                    return Ok(event);
+                }
+            }
             self.dispatch(action, None, proof)
         }
 
@@ -499,6 +675,7 @@ mod supported {
             self.dispatch(action, Some(id), proof)
         }
 
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         fn dispatch(
             &self,
             action: Action,
@@ -527,7 +704,7 @@ mod supported {
                 s.status.models[id].state = "stopping";
                 let event = s.rotate();
                 drop(s);
-                (self.0.emit)(event.clone());
+                self.emit(event.clone());
                 return Ok(event);
             }
             let expected =
@@ -556,7 +733,7 @@ mod supported {
                     s.rotate()
                 };
                 drop(s);
-                (self.0.emit)(event.clone());
+                self.emit(event.clone());
                 return Ok(event);
             }
             let inv = s.inventory[id].clone();
@@ -594,7 +771,7 @@ mod supported {
                     if action == Remove && target.is_some() {
                         let event = s.rotate();
                         drop(s);
-                        (self.0.emit)(event);
+                        self.emit(event);
                     }
                     return Err(e);
                 }
@@ -626,7 +803,10 @@ mod supported {
                         store.model.1 + if archive { store.archive.1 } else { 0 };
                     "downloading"
                 }
-                Use => "starting",
+                Use => {
+                    s.revoke();
+                    "starting"
+                }
                 Remove => "removing",
                 _ => unreachable!(),
             };
@@ -634,7 +814,7 @@ mod supported {
             drop(s);
             let owner = self.clone();
             let task = job.clone();
-            (self.0.emit)(event.clone());
+            self.emit(event.clone());
             if std::thread::Builder::new()
                 .name("echo-polish".into())
                 .spawn(move || {
@@ -649,6 +829,7 @@ mod supported {
             Ok(event)
         }
 
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         fn fence(&self, job: &Job, commit: impl FnOnce(&mut State)) -> Result<()> {
             let mut s = self.lock();
             let gate = self.0.admission.transition().map_err(|_| "busy")?;
@@ -659,6 +840,7 @@ mod supported {
             Ok(())
         }
 
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         fn progress(&self, job: &Job, verify: bool, bytes: u64, total: u64) {
             let mut s = self.lock();
             if !s.owns(job) || job.cancel.cancelled() || s.closed {
@@ -694,8 +876,9 @@ mod supported {
             }
             s.last_progress = Some(Instant::now());
             drop(s);
-            (self.0.emit)(event);
+            self.emit(event);
         }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         fn work(&self, job: &Job) -> Result<()> {
             let store = self.0.store.for_model(job.id);
             let live = || !job.cancel.cancelled();
@@ -785,7 +968,7 @@ mod supported {
                         }
                         event = Some(s.rotate());
                     })?;
-                    (self.0.emit)(event.unwrap());
+                    self.emit(event.unwrap());
                     engine.monitor(&job.cancel);
                     ready.revoke();
                     drop(engine);
@@ -796,6 +979,7 @@ mod supported {
             }
         }
 
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         fn reaped(&self, job: &Job) {
             let mut s = self.lock();
             if !s
@@ -824,9 +1008,10 @@ mod supported {
             let event = s.rotate();
             self.0.idle.notify_all();
             drop(s);
-            (self.0.emit)(event);
+            self.emit(event);
         }
 
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         fn finish(&self, job: &Job, result: Result<()>) {
             let store = self.0.store.for_model(job.id);
             let mut s = self.lock();
@@ -858,13 +1043,15 @@ mod supported {
             let event = s.rotate();
             self.0.idle.notify_all();
             drop(s);
-            (self.0.emit)(event);
+            self.emit(event);
         }
 
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         #[cfg(test)]
         pub(super) fn fixture(&mut self) -> &mut Store {
             &mut Arc::get_mut(&mut self.0).unwrap().store
         }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         #[cfg(test)]
         pub(super) fn pid(&self) -> Option<u32> {
             self.lock().pid

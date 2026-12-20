@@ -1,7 +1,8 @@
 //! The engine is frozen per dictation and may be revoked up to the commit fence.
+mod hosted;
 mod manager;
 mod manifest;
-pub(crate) use manager::{Action, Envelope, Polish};
+pub(crate) use manager::{Action, Envelope, Polish, WeakPolish};
 pub(crate) use manifest::ModelId;
 #[cfg(test)]
 mod cases;
@@ -18,12 +19,16 @@ mod selection;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+pub(crate) use tests::hosted::Fixture as HostedFixture;
+#[cfg(test)]
 mod trial;
 mod wire;
 
 use std::{
     borrow::Cow,
     future::{poll_fn, Future},
+    ops::Range,
+    sync::Arc,
     task::Poll,
     time::Duration,
 };
@@ -32,10 +37,26 @@ use tokio::{sync::watch, time::Instant};
 use policy::Input;
 use policy::Language;
 pub(crate) const MAX_BYTES: usize = policy::MAX_BYTES;
+use super::credentials::polish::Markers;
 #[cfg(test)]
 use selection::experiment::{Access, Selection};
 use selection::Route;
-use std::{ops::Range, pin::Pin, sync::Arc};
+pub(crate) use selection::{Grant, HostedModel};
+
+pub(crate) struct Dispatch<'a> {
+    pub markers: Option<Markers>,
+    pub fence: &'a (dyn Fn(&dyn Fn() -> bool) -> bool + Sync),
+}
+
+#[cfg(test)]
+impl Dispatch<'_> {
+    pub fn fixture() -> Self {
+        Self {
+            markers: None,
+            fence: &|check| check(),
+        }
+    }
+}
 
 const LIMIT: Duration = Duration::from_secs(1);
 
@@ -59,7 +80,6 @@ struct Outcome<'a> {
 struct Cancellation(watch::Sender<bool>);
 
 impl Cancellation {
-    #[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
     fn cancel(&self) {
         self.0.send_replace(true);
     }
@@ -83,7 +103,7 @@ async fn correct<'a>(
         permit.map(|p| p.route),
         cancel,
         || access.permit(selection) == permit,
-        send,
+        async |route, body, _| send(route, body).await,
     )
     .await
 }
@@ -93,7 +113,7 @@ async fn pass<'a>(
     route: Option<Route>,
     cancel: &Cancellation,
     live: impl Fn() -> bool,
-    send: impl AsyncFnOnce(Route, Vec<u8>) -> Result<Vec<u8>, ()>,
+    send: impl AsyncFnOnce(Route, Vec<u8>, Instant) -> Result<Vec<u8>, ()>,
 ) -> Outcome<'a> {
     let deadline = Instant::now() + LIMIT;
     let fallback = |status| {
@@ -122,13 +142,13 @@ async fn pass<'a>(
         return fallback(Status::Skipped);
     };
 
-    // No spawned task or background publication. Dropping the future also
+    // Only credential lookup may outlive the future. Dropping it also
     // drops any outstanding send or response read.
     let result = {
         let mut stop = cancel.0.subscribe();
         let mut cancelled = std::pin::pin!(stop.wait_for(|v| *v));
         let mut pending = std::pin::pin!(async {
-            let bytes = send(route, body).await.ok()?;
+            let bytes = send(route, body, deadline).await.ok()?;
             let edit = wire::reply(route, &bytes)?;
             Some(if input.accepts(&edit) {
                 Outcome {
@@ -167,11 +187,18 @@ async fn pass<'a>(
     }
 }
 
-type Reply = Pin<Box<dyn Future<Output = Result<Vec<u8>, ()>> + Send>>;
+#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+type Reply = std::pin::Pin<Box<dyn Future<Output = Result<Vec<u8>, ()>> + Send>>;
+enum Backend {
+    #[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+    Local(Box<dyn Fn(Vec<u8>) -> Reply + Send + Sync>),
+    Hosted(hosted::Sender),
+}
+
 pub(crate) struct Ready {
     route: Route,
     cancel: Cancellation,
-    request: tokio::sync::Mutex<Box<dyn Fn(Vec<u8>) -> Reply + Send + Sync>>,
+    request: tokio::sync::Mutex<Backend>,
 }
 
 #[derive(Clone)]
@@ -209,16 +236,28 @@ impl Ready {
         Arc::new(Self {
             route,
             cancel: Cancellation::default(),
-            request: tokio::sync::Mutex::new(Box::new(send)),
+            request: tokio::sync::Mutex::new(Backend::Local(Box::new(send))),
         })
     }
 
-    #[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+    fn hosted(sender: hosted::Sender) -> Arc<Self> {
+        Arc::new(Self {
+            route: Route::Hosted(sender.grant.model_id),
+            cancel: Cancellation::default(),
+            request: tokio::sync::Mutex::new(Backend::Hosted(sender)),
+        })
+    }
+
     pub(crate) fn revoke(&self) {
         self.cancel.cancel();
     }
 
+    #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
     async fn run<'a>(&self, input: &'a Input) -> Outcome<'a> {
+        self.run_for(input, &Dispatch::fixture()).await
+    }
+
+    async fn run_for<'a>(&self, input: &'a Input, job: &Dispatch<'_>) -> Outcome<'a> {
         let Ok(request) = self.request.try_lock() else {
             return Outcome {
                 text: Some(Cow::Borrowed(&input.text)),
@@ -229,17 +268,33 @@ impl Ready {
             input,
             Some(self.route),
             &self.cancel,
-            || true,
-            async |_, body| request(body).await,
+            || (job.fence)(&|| true),
+            async |_, body, deadline| match &*request {
+                #[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+                Backend::Local(send) => send(body).await,
+                Backend::Hosted(sender) => sender.send(self, job, deadline, body).await,
+            },
         )
         .await
     }
 
+    #[cfg(test)]
     pub(crate) async fn correct(
         self: &Arc<Self>,
         text: &str,
         protected: Vec<Range<usize>>,
         hint: Option<&str>,
+    ) -> Option<Edit> {
+        self.correct_for(text, protected, hint, Dispatch::fixture())
+            .await
+    }
+
+    pub(crate) async fn correct_for(
+        self: &Arc<Self>,
+        text: &str,
+        protected: Vec<Range<usize>>,
+        hint: Option<&str>,
+        job: Dispatch<'_>,
     ) -> Option<Edit> {
         if text.len() > policy::MAX_BYTES || self.cancel.cancelled() {
             return None;
@@ -256,7 +311,7 @@ impl Ready {
             partial: false,
             language,
         };
-        let outcome = self.run(&input).await;
+        let outcome = self.run_for(&input, &job).await;
         match (outcome.status, outcome.text) {
             (Status::Accepted, Some(Cow::Owned(edit))) if edit != text => Some(Edit {
                 text: edit,

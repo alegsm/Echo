@@ -1,5 +1,6 @@
 //! In-memory observations only. No Polish setup operation grants permission to send text.
-use super::{service_name, validate_api_key, CredentialService, ProviderId};
+use super::{service_name, validate_api_key, CredentialService, CredentialStore, ProviderId};
+use crate::services::polish::{Grant, Polish, WeakPolish};
 use crate::{services::local_engine::Supervisor, storage::EchoStorage};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -8,7 +9,7 @@ use uuid::Uuid;
 
 type Result<T> = std::result::Result<T, &'static str>;
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Provider {
     Groq,
@@ -40,7 +41,7 @@ impl Provider {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Source {
     Dedicated,
@@ -49,7 +50,7 @@ pub(crate) enum Source {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
-enum Presence {
+pub(crate) enum Presence {
     Unknown,
     Missing,
     Saved,
@@ -220,14 +221,19 @@ pub(crate) struct Job {
     action: Action,
 }
 
+type Emitter = Arc<dyn Fn(Snapshot) + Send + Sync>;
+type Publication = Box<dyn FnOnce() + Send>;
+
 #[derive(Default)]
 pub(crate) struct Authority {
     state: Mutex<State>,
-    emit: OnceLock<Box<dyn Fn(Snapshot) + Send + Sync>>,
+    emit: Mutex<Option<Emitter>>,
+    manager: OnceLock<WeakPolish>,
 }
 
 pub(crate) struct SpeechChange<'a> {
     authority: &'a Authority,
+    notify: Option<Publication>,
     index: usize,
 }
 impl Drop for SpeechChange<'_> {
@@ -239,16 +245,77 @@ impl Drop for SpeechChange<'_> {
             let event = state.changed();
             drop(state);
             self.authority.publish(event);
+        } else {
+            drop(state);
+        }
+        if let Some(notify) = self.notify.take() {
+            notify();
         }
     }
 }
 
 impl Authority {
+    pub fn bind(&self, manager: &Polish) {
+        let _ = self.manager.set(manager.downgrade());
+    }
+
+    fn manager(&self) -> Option<Polish> {
+        self.manager.get()?.upgrade()
+    }
+
+    fn invalidate(&self, row: &Record) -> Option<Publication> {
+        let publish = self.manager()?.invalidate(&row.entry.generation, None)?;
+        Some(Box::new(publish))
+    }
+
+    pub fn with_saved<T>(
+        &self,
+        grant: &Grant,
+        check: impl FnOnce(Polish, [u8; 32]) -> Result<T>,
+    ) -> Result<T> {
+        let state = self.state.lock().unwrap();
+        let row = &state.records[state.index(grant.provider, grant.source)?];
+        if state.closed
+            || row.writers != 0
+            || row.entry.generation != grant.credential_generation
+            || row.entry.presence != Presence::Saved
+        {
+            return Err("stale_generation");
+        }
+        check(
+            self.manager().ok_or("closed")?,
+            row.identity.ok_or("stale_generation")?,
+        )
+    }
+
+    fn reject(&self, grant: &Grant, reason: Presence) {
+        let mut state = self.state.lock().unwrap();
+        let Ok(index) = state.index(grant.provider, grant.source) else {
+            return;
+        };
+        let row = &mut state.records[index];
+        if row.entry.generation != grant.credential_generation {
+            return;
+        }
+        let Some(notify) = self
+            .manager()
+            .and_then(|m| m.invalidate(&grant.credential_generation, Some(grant)))
+        else {
+            return;
+        };
+        row.set(Observation::absent(reason), false);
+        let event = state.changed();
+        drop(state);
+        notify();
+        self.publish(event)
+    }
+
     pub fn observe(&self, emit: impl Fn(Snapshot) + Send + Sync + 'static) {
-        let _ = self.emit.set(Box::new(emit));
+        *self.emit.lock().unwrap() = Some(Arc::new(emit));
     }
     fn publish(&self, event: Snapshot) {
-        if let Some(emit) = self.emit.get() {
+        let sink = self.emit.lock().unwrap().clone();
+        if let Some(emit) = sink {
             emit(event)
         }
     }
@@ -262,8 +329,10 @@ impl Authority {
     pub fn close(&self) {
         let mut state = self.state.lock().unwrap();
         state.closed = true;
+        self.emit.lock().unwrap().take();
         state.operation = None;
         for row in &mut state.records {
+            drop(self.invalidate(row));
             row.revoke()
         }
     }
@@ -276,13 +345,18 @@ impl Authority {
     }
     fn begin_change(&self, state: &mut State, index: usize) -> SpeechChange<'_> {
         let row = &mut state.records[index];
-        if row.writers == 0 {
+        let notify = if row.writers == 0 {
+            let notify = self.invalidate(row);
             row.revoke();
             state.sequence += 1;
-        }
+            notify
+        } else {
+            None
+        };
         state.records[index].writers += 1;
         SpeechChange {
             authority: self,
+            notify,
             index,
         }
     }
@@ -347,6 +421,7 @@ impl Authority {
             _ => return Err("stale_generation"),
         };
         let expected = row.identity;
+        let notify = self.invalidate(row);
         row.revoke();
         let job = Job {
             _setup: setup,
@@ -370,6 +445,9 @@ impl Authority {
         let event = state.changed();
         drop(state);
         drop(transition);
+        if let Some(notify) = notify {
+            notify();
+        }
         self.publish(event);
         Ok(job)
     }
@@ -409,7 +487,96 @@ fn fingerprint(key: &str) -> [u8; 32] {
         .into()
 }
 
+pub(crate) type Markers =
+    Arc<dyn Fn(ProviderId) -> std::result::Result<(), Presence> + Send + Sync>;
+
+pub(crate) fn check_markers(db: &EchoStorage, id: ProviderId) -> std::result::Result<(), Presence> {
+    let settings = db
+        .read_settings()
+        .map_err(|_| Presence::Unavailable)?
+        .settings;
+    if settings.provider_key_saved.get(id.as_str()) != Some(&true) {
+        return Err(Presence::Missing);
+    }
+    if settings
+        .provider_key_statuses
+        .get(id.as_str())
+        .is_some_and(|v| v == "invalid")
+    {
+        return Err(Presence::Invalid);
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+pub(crate) struct Reader {
+    authority: Arc<Authority>,
+    store: Arc<dyn CredentialStore + Send + Sync>,
+    identity: [u8; 32],
+}
+
+impl Reader {
+    pub fn allows(
+        &self,
+        grant: &Grant,
+        ready: &crate::services::polish::Ready,
+        deadline: tokio::time::Instant,
+    ) -> bool {
+        self.authority
+            .with_saved(grant, |manager, identity| {
+                Ok(identity == self.identity && manager.allows(grant, ready, deadline))
+            })
+            .unwrap_or(false)
+    }
+
+    pub fn reject(&self, grant: &Grant, reason: Presence) {
+        self.authority.reject(grant, reason)
+    }
+
+    pub fn lookup(
+        &self,
+        grant: &Grant,
+        markers: Option<Markers>,
+        live: impl Fn() -> bool,
+    ) -> std::result::Result<String, Presence> {
+        if !live() {
+            return Err(Presence::Unknown);
+        }
+        let (service, account) = match grant.source {
+            Source::Dedicated => (dedicated_service(), grant.provider.account()),
+            Source::Transcription => {
+                let id = grant.provider.speech().ok_or(Presence::Invalid)?;
+                markers.as_ref().ok_or(Presence::Unavailable)?(id)?;
+                (service_name(), id.as_str())
+            }
+        };
+        // Release the job's storage accessor before a potentially stalled OS prompt.
+        drop(markers);
+        if !live() {
+            return Err(Presence::Unknown);
+        }
+        let key = self
+            .store
+            .read_item(service, account)
+            .map_err(|_| Presence::Unavailable)?
+            .ok_or(Presence::Missing)?;
+        if fingerprint(&key) != self.identity {
+            return Err(Presence::Unknown);
+        }
+        validate_api_key(&key)
+            .map(str::to_owned)
+            .map_err(|_| Presence::Invalid)
+    }
+}
+
 impl CredentialService {
+    pub fn reader(&self, identity: [u8; 32]) -> Reader {
+        Reader {
+            authority: self.polish.clone(),
+            store: self.store.clone(),
+            identity,
+        }
+    }
     fn sample(&self, db: &EchoStorage, job: &Job) -> Result<Observation> {
         let item = match job.source {
             Source::Dedicated => self
@@ -417,16 +584,10 @@ impl CredentialService {
                 .read_item(dedicated_service(), job.provider.account()),
             Source::Transcription => {
                 let id = job.provider.speech().ok_or("invalid_request")?;
-                let settings = db.read_settings().map_err(|_| "io_failed")?.settings;
-                if settings.provider_key_saved.get(id.as_str()) != Some(&true) {
-                    return Ok(Observation::absent(Presence::Missing));
-                }
-                if settings
-                    .provider_key_statuses
-                    .get(id.as_str())
-                    .is_some_and(|v| v == "invalid")
-                {
-                    return Ok(Observation::absent(Presence::Invalid));
+                match check_markers(db, id) {
+                    Ok(()) => (),
+                    Err(Presence::Unavailable) => return Err("io_failed"),
+                    Err(presence) => return Ok(Observation::absent(presence)),
                 }
                 self.store.read(service_name(), id)
             }
@@ -526,6 +687,44 @@ impl CredentialService {
         Ok(event)
     }
 }
+#[cfg(test)]
+pub(crate) fn fixture_saved(
+    service: &CredentialService,
+    db: &EchoStorage,
+    gate: &Supervisor,
+    provider: Provider,
+    source: Source,
+) -> String {
+    let generation = || {
+        service
+            .polish
+            .snapshot()
+            .unwrap()
+            .entries
+            .into_iter()
+            .find(|e| e.provider == provider && e.source == source)
+            .unwrap()
+            .generation
+    };
+    if source == Source::Transcription {
+        service
+            .save(db, provider.speech().unwrap(), "fixture-speech", |_| {})
+            .unwrap();
+    }
+    let run = |action| {
+        let job = service
+            .polish
+            .begin(gate, provider, source, &generation(), action)
+            .unwrap();
+        assert_eq!(service.run_polish(db, gate, job).unwrap().error_code, None);
+    };
+    run(Action::Inspect);
+    if source == Source::Dedicated {
+        run(Action::Create("fixture-dedicated".into()));
+    }
+    generation()
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{tests::CountingStore, CredentialService, CredentialStore};
@@ -672,6 +871,85 @@ mod tests {
             assert_eq!(f.entry(provider, Dedicated).presence, Presence::Saved);
         }
     }
+    #[test]
+    fn speech_resolution_revokes_reuse_on_missing_or_unreadable_items() {
+        for denied in [false, true] {
+            let f = Fixture::new();
+            let id = ProviderId::GroqWhisperTurbo;
+            f.service.save(&f.db, id, "synthetic", |_| {}).unwrap();
+            let saved = f.inspect(Groq, Transcription);
+            assert_eq!(saved.presence, Presence::Saved);
+            if denied {
+                f.store.deny_reads(true);
+            } else {
+                f.store.delete(service_name(), id).unwrap();
+            }
+            assert!(f.service.resolve(&f.db, id, |_| {}).is_err());
+            let revoked = f.entry(Groq, Transcription);
+            assert_ne!(revoked.generation, saved.generation);
+            assert_eq!(revoked.presence, Presence::Unknown);
+        }
+    }
+
+    #[test]
+    fn stale_authentication_failure_cannot_revoke_a_new_grant_on_the_same_row() {
+        use crate::services::polish::{Action as Intent, HostedModel};
+        let f = Fixture::new();
+        let manager = Polish::new(f._dir.path().into(), Arc::default(), |_| {});
+        f.service.polish.bind(&manager);
+        let observed = f.inspect(Groq, Dedicated);
+        f.run(f.begin(&observed, Create("synthetic".into())).unwrap());
+        let saved = f.entry(Groq, Dedicated);
+        let status = || manager.request(Intent::Read, "").unwrap();
+        let activate = || {
+            manager
+                .use_hosted(
+                    &f.service,
+                    HostedModel::Qwen,
+                    Dedicated,
+                    &status().generation,
+                    saved.generation.clone(),
+                )
+                .unwrap()
+        };
+        let first = serde_json::json!(activate());
+        let old = Grant {
+            model_id: HostedModel::Qwen,
+            provider: Groq,
+            source: Dedicated,
+            credential_generation: saved.generation.clone(),
+            grant_id: first["hosted"]["grantId"].as_str().unwrap().into(),
+            active: true,
+        };
+        let next = serde_json::json!(activate());
+        assert_ne!(first["hosted"]["grantId"], next["hosted"]["grantId"]);
+        f.service.polish.reject(&old, Presence::Invalid);
+        assert_eq!(serde_json::json!(status()), next);
+        assert_eq!(f.entry(Groq, Dedicated).generation, saved.generation);
+        let unrelated = f.service.polish.speech_change(ProviderId::GroqWhisperTurbo);
+        assert!(manager.ready().is_some());
+        drop(unrelated);
+        let job = f.begin(&saved, Inspect).unwrap();
+        assert!(manager.ready().is_none());
+        assert!(serde_json::json!(status())["hosted"].is_null());
+        f.run(job);
+        let inspected = f.entry(Groq, Dedicated);
+        manager
+            .use_hosted(
+                &f.service,
+                HostedModel::Gpt,
+                Dedicated,
+                &status().generation,
+                inspected.generation.clone(),
+            )
+            .unwrap();
+        let replacement = f.begin(&inspected, Replace("synthetic".into())).unwrap();
+        assert!(manager.ready().is_none());
+        f.run(replacement);
+        assert!(manager.ready().is_none());
+        assert_ne!(f.entry(Groq, Dedicated).generation, inspected.generation);
+    }
+
     #[test]
     fn invalid_external_and_unverified_items_never_authorize_a_blind_write() {
         let f = Fixture::new();

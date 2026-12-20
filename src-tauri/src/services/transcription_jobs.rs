@@ -78,6 +78,7 @@ struct JobKey {
 struct JobEntry {
     active: ActiveJob,
     canceled: bool,
+    polish: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 impl TranscriptionJobs {
@@ -132,6 +133,7 @@ impl TranscriptionJobs {
                 return Err(SttJobError::invalid());
             }
             job.canceled = true;
+            job.polish.take();
             return Ok(Some(job.active.job_sequence));
         }
         registry.add_tombstone(key);
@@ -144,6 +146,37 @@ impl TranscriptionJobs {
             .active
             .get(&JobKey::from_request(&job.request))
             .is_none_or(|entry| entry.canceled || entry.active.job_sequence != job.job_sequence))
+    }
+
+    // Owner cancellation can arrive without a segment notification. Dropping
+    // this sender wakes the release future even during a blocked OS read.
+    pub(crate) fn watch_polish(
+        &self,
+        job: &ActiveJob,
+    ) -> Result<tokio::sync::oneshot::Receiver<()>, SttJobError> {
+        let mut registry = self.lock()?;
+        let entry = registry
+            .active
+            .get_mut(&JobKey::from_request(&job.request))
+            .filter(|entry| !entry.canceled && entry.active.job_sequence == job.job_sequence)
+            .ok_or_else(job_canceled)?;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        entry.polish = Some(tx);
+        Ok(rx)
+    }
+
+    // Called with the segment lock held. Only the in-memory credential
+    // and selection checks may run inside this dispatch fence.
+    pub(crate) fn polish_if_live(&self, job: &ActiveJob, check: &dyn Fn() -> bool) -> bool {
+        let Ok(registry) = self.lock() else {
+            return false;
+        };
+        registry
+            .active
+            .get(&JobKey::from_request(&job.request))
+            .is_some_and(|entry| {
+                !entry.canceled && entry.active.job_sequence == job.job_sequence && check()
+            })
     }
 
     pub(crate) fn publish_if_live(&self, job: &ActiveJob, publish: impl FnOnce()) {
@@ -184,6 +217,7 @@ impl TranscriptionJobs {
         for (key, entry) in &mut registry.active {
             if key.owner == owner && !entry.canceled {
                 entry.canceled = true;
+                entry.polish.take();
                 canceled += 1;
             }
         }
@@ -341,6 +375,7 @@ impl JobRegistry {
             JobEntry {
                 active: active.clone(),
                 canceled: false,
+                polish: None,
             },
         );
         Ok(active)

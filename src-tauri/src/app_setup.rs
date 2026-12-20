@@ -138,20 +138,28 @@ pub fn shutdown_application<R: tauri::Runtime>(app: &AppHandle<R>) {
     }
 }
 
+fn initialize_polish<R: tauri::Runtime>(
+    app: &impl Manager<R>,
+    directory: std::path::PathBuf,
+    models: &LocalModels,
+) {
+    let dashboard = app.app_handle().clone();
+    let polish = Polish::new(directory, models.engine.clone(), move |event| {
+        let _ = dashboard.emit_to("dashboard", "echo-polish-status", event);
+    });
+    app.state::<crate::services::credentials::CredentialService>()
+        .polish
+        .bind(&polish);
+    app.manage(polish);
+}
+
 fn initialize_runtime(
     app: &mut tauri::App,
 ) -> Result<DesktopAudioCapture, Box<dyn std::error::Error>> {
     let directory = commands::storage::setup::directory(app)?;
     let persisted = bootstrap(app, &directory)?;
     let models = std::sync::Arc::new(LocalModels::new(directory.clone()));
-    let dashboard = app.handle().clone();
-    app.manage(Polish::new(
-        directory,
-        models.engine.clone(),
-        move |event| {
-            let _ = dashboard.emit_to("dashboard", "echo-polish-status", event);
-        },
-    ));
+    initialize_polish(app, directory, &models);
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
         let handle = app.handle().clone();

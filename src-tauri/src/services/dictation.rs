@@ -268,6 +268,7 @@ struct SegmentState {
 
 /// One capture's provider work. Only release may consume its final result.
 pub(crate) struct SegmentedDictation {
+    pub(crate) polish_markers: std::sync::OnceLock<super::credentials::polish::Markers>,
     pub(crate) polish: std::sync::OnceLock<Arc<super::polish::Ready>>,
     replacements: std::sync::OnceLock<Arc<Matcher>>,
     request: JobRequest,
@@ -300,6 +301,7 @@ impl SegmentedDictation {
     ) -> Arc<Self> {
         let (changed, changes) = tauri::async_runtime::channel(1);
         Arc::new(Self {
+            polish_markers: Default::default(),
             polish: Default::default(),
             replacements: Default::default(),
             request,
@@ -813,13 +815,30 @@ impl SegmentedDictation {
         };
         if completion.has_speech && !completion.partial && completion.gap_ranges.is_empty() {
             if let (Some(ready), Some(writes)) = (self.polish.get(), protected) {
+                let fence = |check: &dyn Fn() -> bool| {
+                    let Ok(state) = self.state.lock() else {
+                        return false;
+                    };
+                    Self::accepts_chunk(&state) && self.jobs.polish_if_live(&job, check)
+                };
+                let mut canceled = self.jobs.watch_polish(&job)?;
+                let mut pass = std::pin::pin!(ready.correct_for(
+                    &completion.provider.transcript,
+                    writes,
+                    job.settings.language.as_deref(),
+                    super::polish::Dispatch {
+                        markers: self.polish_markers.get().cloned(),
+                        fence: &fence,
+                    },
+                ));
                 completion.edit = self
-                    .until_canceled(ready.correct(
-                        &completion.provider.transcript,
-                        writes,
-                        job.settings.language.as_deref(),
-                    ))
-                    .await?;
+                    .until_canceled(std::future::poll_fn(|cx| {
+                        if std::pin::Pin::new(&mut canceled).poll(cx).is_ready() {
+                            return std::task::Poll::Ready(Err(job_canceled()));
+                        }
+                        pass.as_mut().poll(cx).map(Ok)
+                    }))
+                    .await??;
             }
         }
         if let Some(edit) = &completion.edit {

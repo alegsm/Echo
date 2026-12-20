@@ -1,10 +1,88 @@
 //! Flat dashboard intent only. Do not let serde reflect hostile payloads.
 use super::window_authorization::require_dashboard;
-use crate::services::polish::{Action, Envelope, ModelId, Polish};
+use crate::services::{
+    credentials::{
+        polish::{Provider, Source},
+        CredentialService,
+    },
+    polish::{Action, Envelope, HostedModel, ModelId, Polish},
+};
 use tauri::{
     ipc::{InvokeBody, Request},
     Manager, Runtime, WebviewWindow,
 };
+
+fn uuid(value: &serde_json::Value, key: &str) -> Result<String, &'static str> {
+    let id = value
+        .get(key)
+        .and_then(|v| v.as_str())
+        .filter(|s| {
+            s.len() == 36
+                && uuid::Uuid::parse_str(s).is_ok_and(|u| {
+                    u.get_variant() == uuid::Variant::RFC4122
+                        && u.get_version_num() == 4
+                        && u.to_string() == *s
+                })
+        })
+        .ok_or("invalid_request")?;
+    Ok(id.to_owned())
+}
+
+#[tauri::command]
+pub async fn use_hosted_polish<R: Runtime>(
+    window: WebviewWindow<R>,
+    payload: Request<'_>,
+) -> Result<Envelope, String> {
+    require_dashboard(&window)?;
+    let InvokeBody::Json(data) = payload.body() else {
+        return Err("invalid_request".into());
+    };
+    if data.as_object().is_none_or(|fields| fields.len() != 6) || data["consent"] != true {
+        return Err("invalid_request".into());
+    }
+    let field = |key: &str| data[key].as_str().ok_or("invalid_request");
+    let model: HostedModel =
+        serde_json::from_value(field("modelId")?.into()).map_err(|_| "invalid_request")?;
+    let provider: Provider =
+        serde_json::from_value(field("provider")?.into()).map_err(|_| "invalid_request")?;
+    let source: Source =
+        serde_json::from_value(field("source")?.into()).map_err(|_| "invalid_request")?;
+    if model.provider() != provider {
+        return Err("invalid_request".into());
+    }
+    let generation = uuid(data, "generation")?;
+    let credential = uuid(data, "credentialGeneration")?;
+    window
+        .state::<Polish>()
+        .use_hosted(
+            &window.state::<CredentialService>(),
+            model,
+            source,
+            &generation,
+            credential,
+        )
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn revoke_hosted_polish<R: Runtime>(
+    window: WebviewWindow<R>,
+    payload: Request<'_>,
+) -> Result<Envelope, String> {
+    require_dashboard(&window)?;
+    let InvokeBody::Json(data) = payload.body() else {
+        return Err("invalid_request".into());
+    };
+    if data.as_object().is_none_or(|fields| fields.len() != 2) {
+        return Err("invalid_request".into());
+    }
+    let generation = uuid(data, "generation")?;
+    let grant = uuid(data, "grantId")?;
+    window
+        .state::<Polish>()
+        .revoke_hosted(&generation, &grant)
+        .map_err(Into::into)
+}
 
 fn decode<R: Runtime>(
     window: &WebviewWindow<R>,
@@ -28,18 +106,7 @@ fn decode<R: Runtime>(
     } else {
         "generation"
     };
-    let id = data
-        .get(key)
-        .and_then(|v| v.as_str())
-        .filter(|s| {
-            s.len() == 36
-                && uuid::Uuid::parse_str(s).is_ok_and(|u| {
-                    u.get_variant() == uuid::Variant::RFC4122
-                        && u.get_version_num() == 4
-                        && u.to_string() == *s
-                })
-        })
-        .ok_or("invalid_request")?;
+    let id = uuid(value, key)?;
     let model = if scoped {
         Some(match data.get("modelId").and_then(|v| v.as_str()) {
             Some("onivo") => ModelId::Onivo,
@@ -49,7 +116,7 @@ fn decode<R: Runtime>(
     } else {
         None
     };
-    Ok((model, id.into()))
+    Ok((model, id))
 }
 
 macro_rules! polish_commands {
@@ -103,14 +170,26 @@ mod tests {
     #[test]
     fn polish_acl_rejects_overlay_and_untrusted_arguments_before_access() {
         let temp = tempfile::tempdir().unwrap();
+        use crate::services::credentials::{polish::fixture_saved, tests::CountingStore};
+        let store = CountingStore::default();
+        let service = CredentialService::new(store.clone());
+        let db = crate::storage::test_support::initialized(&temp.path().join("db"));
+        let gate = Arc::default();
+        let polish = Polish::new(
+            temp.path().canonicalize().unwrap(),
+            Arc::clone(&gate),
+            |_| {},
+        );
+        service.polish.bind(&polish);
+        let credential = fixture_saved(&service, &db, &gate, Provider::Groq, Source::Dedicated);
+        store.reset_calls();
         let app = mock_builder()
-            .manage(Polish::new(
-                temp.path().canonicalize().unwrap(),
-                Arc::default(),
-                |_| {},
-            ))
+            .manage(polish)
+            .manage(service)
             .invoke_handler(tauri::generate_handler![
                 get_polish_status,
+                use_hosted_polish,
+                revoke_hosted_polish,
                 setup_onivo,
                 use_onivo,
                 stop_onivo,
@@ -151,6 +230,8 @@ mod tests {
             };
             for cmd in [
                 "get_polish_status",
+                "use_hosted_polish",
+                "revoke_hosted_polish",
                 "setup_onivo",
                 "use_onivo",
                 "stop_onivo",
@@ -187,6 +268,7 @@ mod tests {
                 let read = || invoke("get_polish_status", InvokeBody::Json(json!({}))).unwrap();
                 let first = read();
                 assert_eq!(first, read());
+                assert_eq!(first.get("hosted"), Some(&Value::Null));
                 assert_eq!(first["modelBytes"], 529289408);
                 assert_eq!(first["runtimeBytes"], 35006808);
                 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -253,6 +335,83 @@ mod tests {
                         );
                     }
                 }
+                let use_hosted = |body| invoke("use_hosted_polish", InvokeBody::Json(body));
+                let intent = json!({"generation":first["generation"], "credentialGeneration":credential,
+                    "provider":"groq", "modelId":"qwen", "source":"dedicated", "consent":true});
+                for (key, value) in [
+                    ("consent", json!(false)),
+                    ("consent", json!("true")),
+                    ("source", json!("fallback")),
+                    ("provider", json!("mistral")),
+                    ("modelId", json!("qwen/qwen3.8-27b")),
+                    (
+                        "credentialGeneration",
+                        json!("00000000-0000-4000-8000-00000000000A"),
+                    ),
+                    ("generation", json!("00000000-0000-0000-0000-000000000000")),
+                    ("endpoint", json!("foreign")),
+                    ("prompt", json!("foreign")),
+                    ("apiKey", json!("foreign")),
+                ] {
+                    let mut bad = intent.clone();
+                    bad[key] = value;
+                    assert_eq!(use_hosted(bad), Err(json!("invalid_request")));
+                }
+                let mut bad = intent.clone();
+                bad.as_object_mut().unwrap().remove("consent");
+                assert_eq!(use_hosted(bad), Err(json!("invalid_request")));
+                let mut wrong = intent.clone();
+                wrong["source"] = json!("transcription");
+                assert_eq!(use_hosted(wrong.clone()), Err(json!("stale_generation")));
+                wrong["modelId"] = json!("haiku");
+                wrong["provider"] = json!("anthropic");
+                assert_eq!(use_hosted(wrong), Err(json!("invalid_request")));
+                let busy = gate.reserve_polish_setup().unwrap();
+                assert_eq!(use_hosted(intent.clone()), Err(json!("busy")));
+                drop(busy);
+                let active = use_hosted(intent.clone()).unwrap();
+                assert_eq!(use_hosted(intent), Err(json!("stale_generation")));
+                assert_eq!(active, read());
+                assert!(active["selectedModelId"].is_null() && active["activeModelId"].is_null());
+                assert_ne!(
+                    active["models"]["onivo"]["generation"],
+                    first["models"]["onivo"]["generation"]
+                );
+                let grant = &active["hosted"]["grantId"];
+                assert_eq!(
+                    active["hosted"],
+                    json!({"modelId":"qwen", "provider":"groq","source":"dedicated",
+                    "credentialGeneration":credential,"active":true,"grantId":grant})
+                );
+                let capture = gate.admit(None).unwrap();
+                let off = invoke(
+                    "turn_off_polish",
+                    InvokeBody::Json(json!({"generation":active["generation"]})),
+                )
+                .unwrap();
+                assert_eq!(off["hosted"]["active"], false);
+                assert_eq!(off["hosted"]["grantId"], *grant);
+                assert!(app.state::<Polish>().ready().is_none());
+                let revoke = |generation: &Value, id: &Value| {
+                    invoke(
+                        "revoke_hosted_polish",
+                        InvokeBody::Json(json!({"generation":generation,"grantId":id})),
+                    )
+                };
+                assert_eq!(
+                    revoke(&active["generation"], grant),
+                    Err(json!("stale_generation"))
+                );
+                assert_eq!(
+                    revoke(&off["generation"], &first["generation"]),
+                    Err(json!("stale_generation"))
+                );
+                assert_eq!(
+                    revoke(&off["generation"], grant).unwrap()["hosted"],
+                    Value::Null
+                );
+                assert!(store.calls().is_empty());
+                drop(capture);
                 let proof = json!({"generation":uuid::Uuid::new_v4().to_string()});
                 assert_eq!(
                     invoke("use_onivo", InvokeBody::Json(proof)),

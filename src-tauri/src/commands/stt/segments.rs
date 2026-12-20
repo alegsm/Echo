@@ -263,6 +263,13 @@ impl CaptureDictations {
                 .and_then(|p| p.ready()),
         };
         if let Some(ready) = ready {
+            let handle = app.clone();
+            let _ = entry.run.polish_markers.set(Arc::new(move |id| {
+                crate::services::credentials::polish::check_markers(
+                    &handle.state::<EchoStorage>(),
+                    id,
+                )
+            }));
             let _ = entry.run.polish.set(ready);
         }
         entry.capture = Some(app.state::<DesktopAudioCapture>().inner().clone());

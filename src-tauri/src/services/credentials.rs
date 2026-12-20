@@ -95,8 +95,8 @@ fn write_verified(
 
 /// The backend stays dormant until an explicit save, removal, saved-key search or saved-key use.
 pub struct CredentialService {
-    pub(crate) polish: polish::Authority,
-    store: Box<dyn CredentialStore + Send + Sync>,
+    pub(crate) polish: std::sync::Arc<polish::Authority>,
+    store: std::sync::Arc<dyn CredentialStore + Send + Sync>,
     operations: BTreeMap<&'static str, std::sync::Mutex<()>>,
 }
 
@@ -110,7 +110,7 @@ impl CredentialService {
     pub(crate) fn new(store: impl CredentialStore + Send + Sync + 'static) -> Self {
         Self {
             polish: Default::default(),
-            store: Box::new(store),
+            store: std::sync::Arc::new(store),
             operations: ProviderId::ALL
                 .into_iter()
                 .map(|id| (id.as_str(), std::sync::Mutex::new(())))
@@ -314,6 +314,9 @@ pub(crate) mod tests {
         }
         pub(crate) fn deny_reads(&self, denied: bool) {
             self.0.lock().unwrap().denied = denied;
+        }
+        pub(crate) fn pause_after_read(&self, hook: impl FnOnce() + Send + 'static) {
+            self.0.lock().unwrap().after_read = Some(Box::new(hook));
         }
         pub(crate) fn reset_calls(&self) {
             self.0.lock().unwrap().calls.clear();

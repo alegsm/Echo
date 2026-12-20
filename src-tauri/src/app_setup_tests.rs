@@ -177,6 +177,102 @@ fn credentials_bootstrap_and_authorized_presence_never_access_the_store() {
     }
 }
 
+#[test]
+fn polish_credential_events_target_dashboard_and_shutdown_closes_observation() {
+    use tauri::Listener;
+
+    let directory = tempfile::tempdir().unwrap();
+    let store = CountingStore::default();
+    let app = app(store.clone());
+    bootstrap(&app, directory.path()).unwrap();
+    let (sender, events) = std::sync::mpsc::channel();
+    let windows = ["dashboard", "overlay"].map(|label| {
+        let window = tauri::WebviewWindowBuilder::new(&app, label, Default::default())
+            .build()
+            .unwrap();
+        let sender = sender.clone();
+        window.listen("echo-polish-credentials", move |_| {
+            sender.send(label).unwrap();
+        });
+        window
+    });
+    let credentials = app.state::<CredentialService>();
+    drop(
+        credentials
+            .polish
+            .speech_change(ProviderId::GroqWhisperTurbo),
+    );
+    assert_eq!(events.try_iter().collect::<Vec<_>>(), ["dashboard"]);
+    shutdown_application(app.handle());
+    assert!(matches!(credentials.polish.snapshot(), Err("closed")));
+    assert!(store.calls().is_empty());
+    drop(windows);
+}
+
+#[test]
+fn hosted_polish_status_is_dashboard_only_and_shutdown_revokes_frozen_authority() {
+    use crate::services::{
+        credentials::polish::{fixture_saved, Provider, Source},
+        polish::{Action, HostedModel},
+    };
+    use tauri::Listener;
+    let dir = tempfile::tempdir().unwrap();
+    let store = CountingStore::default();
+    let app = app(store.clone());
+    bootstrap(&app, dir.path()).unwrap();
+    let models = LocalModels::new(dir.path().into());
+    initialize_polish(&app, dir.path().into(), &models);
+    let polish = app.state::<Polish>();
+    let initial = polish.request(Action::Read, "").unwrap();
+    assert!(polish.ready().is_none() && store.calls().is_empty());
+    let (tx, events) = std::sync::mpsc::channel();
+    let windows = ["dashboard", "overlay"].map(|label| {
+        let window = tauri::WebviewWindowBuilder::new(&app, label, Default::default())
+            .build()
+            .unwrap();
+        let tx = tx.clone();
+        window.listen("echo-polish-status", move |event| {
+            tx.send((label, event.payload().to_owned())).unwrap()
+        });
+        window
+    });
+    let credentials = app.state::<CredentialService>();
+    let generation = fixture_saved(
+        &credentials,
+        &app.state::<EchoStorage>(),
+        &models.engine,
+        Provider::Groq,
+        Source::Dedicated,
+    );
+    assert!(polish.ready().is_none());
+    store.reset_calls();
+    let active = polish
+        .use_hosted(
+            &credentials,
+            HostedModel::Qwen,
+            Source::Dedicated,
+            &initial.generation,
+            generation,
+        )
+        .unwrap();
+    let (label, payload) = events.try_recv().unwrap();
+    assert_eq!(label, "dashboard");
+    assert!(!payload.contains("fixture"));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&payload).unwrap(),
+        serde_json::json!(active)
+    );
+    assert!(events.try_recv().is_err());
+    let frozen = polish.ready().unwrap();
+    shutdown_application(app.handle());
+    assert!(polish.ready().is_none());
+    assert!(
+        tauri::async_runtime::block_on(frozen.correct("we visit a friend", vec![], None)).is_none()
+    );
+    assert!(store.calls().is_empty());
+    drop(windows);
+}
+
 // Keep: unrelated source databases never restore absent current data.
 #[test]
 fn bootstrap_opens_only_current_storage_without_restoring_other_directories() {

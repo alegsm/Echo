@@ -1,9 +1,41 @@
+use crate::services::credentials::polish::{Provider, Source};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum HostedModel {
+    Qwen,
+    Gpt,
+    Ministral,
+    Haiku,
+    Sonnet,
+}
+
+impl HostedModel {
+    pub fn provider(self) -> Provider {
+        match self {
+            Self::Qwen | Self::Gpt => Provider::Groq,
+            Self::Ministral => Provider::Mistral,
+            Self::Haiku | Self::Sonnet => Provider::Anthropic,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Grant {
+    pub model_id: HostedModel,
+    pub provider: Provider,
+    pub source: Source,
+    pub credential_generation: String,
+    pub grant_id: String,
+    pub active: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Route {
     Onivo,
     S1,
-    #[cfg(test)]
-    Groq,
+    Hosted(HostedModel),
 }
 
 impl Route {
@@ -11,8 +43,11 @@ impl Route {
         match self {
             Self::Onivo => "cleanup.fast",
             Self::S1 => "s1-mini",
-            #[cfg(test)]
-            Self::Groq => "qwen/qwen3.8-27b",
+            Self::Hosted(HostedModel::Qwen) => "qwen/qwen3.8-27b",
+            Self::Hosted(HostedModel::Gpt) => "openai/gpt-oss-20b",
+            Self::Hosted(HostedModel::Ministral) => "ministral-3b-2512",
+            Self::Hosted(HostedModel::Haiku) => "claude-haiku-5-5",
+            Self::Hosted(HostedModel::Sonnet) => "claude-sonnet-5-5",
         }
     }
 }
@@ -72,9 +107,12 @@ pub(super) mod experiment {
                     route: Route::Onivo,
                     generation: 0,
                 })
-            } else if id == Route::Groq.id() && self.key_ready.get() && self.consent.get() {
+            } else if id == Route::Hosted(super::HostedModel::Qwen).id()
+                && self.key_ready.get()
+                && self.consent.get()
+            {
                 Some(Permit {
-                    route: Route::Groq,
+                    route: Route::Hosted(super::HostedModel::Qwen),
                     generation: self.generation.get(),
                 })
             } else {

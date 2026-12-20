@@ -891,3 +891,57 @@ fn interrupted_transfer_relaunch_inspects_without_truncating_then_resumes_or_rem
         }
     }
 }
+
+#[test]
+fn hosted_use_requires_a_reaped_runner_and_never_resumes_after_local_use() {
+    use crate::services::credentials::{
+        polish::{fixture_saved, Provider},
+        tests::CountingStore,
+    };
+    for valid in [false, true] {
+        let f = Fixture::synthetic(|_| {});
+        let db = crate::storage::test_support::initialized(&f.path("db"));
+        let store = CountingStore::default();
+        let credentials = CredentialService::new(store.clone());
+        credentials.polish.bind(&f.service);
+        let proof = fixture_saved(
+            &credentials,
+            &db,
+            &f.engine,
+            Provider::Groq,
+            Source::Dedicated,
+        );
+        store.reset_calls();
+        let hosted = |status: &Envelope| {
+            f.service.use_hosted(
+                &credentials,
+                HostedModel::Qwen,
+                Source::Dedicated,
+                &status.generation,
+                proof.clone(),
+            )
+        };
+        let installed = f.setup();
+        let active = f.activate(ModelId::Onivo, &installed, true);
+        assert_eq!(hosted(&active).unwrap_err(), "busy");
+        let stopped = f.action(Action::Stop, &active);
+        assert!(stopped.selected);
+        let selected = hosted(&stopped).unwrap();
+        assert!(selected.active_model_id.is_none() && selected.selected_model_id.is_none());
+        let frozen = f.service.ready().unwrap();
+        fs::remove_file(f.path("started")).unwrap();
+        let local = f.activate(ModelId::Onivo, &selected, valid);
+        assert!(frozen.cancel.cancelled());
+        assert_eq!(local.selected, valid);
+        let old = local.hosted.unwrap();
+        assert!(!old.active);
+        let revoked = f
+            .service
+            .revoke_hosted(&local.generation, &old.grant_id)
+            .unwrap();
+        assert!(revoked.hosted.is_none());
+        assert_eq!(revoked.selected, valid);
+        assert_eq!(f.service.ready().is_some(), valid);
+        assert!(store.calls().is_empty());
+    }
+}

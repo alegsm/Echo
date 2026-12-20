@@ -206,15 +206,22 @@ fn polish_commit_selects_one_record_after_storage_and_allows_cancel_during_write
     let jobs = TranscriptionJobs::default();
     let original = "we  walk to the station";
     let accepted = "We walk to the station.";
-    for phase in ["live", "revoked", "canceled", "writing"] {
+    for phase in ["live", "revoked", "canceled", "writing", "hosted", "off"] {
         let job = jobs
             .admit_initial(request(phase, "s", "a"), settings())
             .unwrap();
-        let engine = Ready::new(|_| {
-            Box::pin(async {
-                Ok(serde_json::json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":r#"{"dictation":"We walk to the station."}"#}}]}).to_string().into_bytes())
+        let hosted =
+            matches!(phase, "hosted" | "off").then(super::super::polish::HostedFixture::qwen);
+        let engine = if let Some(f) = &hosted {
+            f.reply(original, accepted, Arc::default());
+            f.polish.ready().unwrap()
+        } else {
+            Ready::new(|_| {
+                Box::pin(async {
+                    Ok(serde_json::json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":r#"{"dictation":"We walk to the station."}"#}}]}).to_string().into_bytes())
+                })
             })
-        });
+        };
         let edit =
             tauri::async_runtime::block_on(engine.correct(original, vec![], Some("en"))).unwrap();
         let mut row = transcript(phase, "2026-01-01T00:00:00Z");
@@ -248,6 +255,12 @@ fn polish_commit_selects_one_record_after_storage_and_allows_cancel_during_write
             if phase == "revoked" {
                 engine.revoke();
             }
+            if phase == "off" {
+                use crate::services::polish::Action;
+                let polish = &hosted.as_ref().unwrap().polish;
+                let status = polish.request(Action::Read, "").unwrap();
+                polish.request(Action::Off, &status.generation).unwrap();
+            }
             drop(held);
             pending.join().unwrap()
         });
@@ -264,7 +277,7 @@ fn polish_commit_selects_one_record_after_storage_and_allows_cancel_during_write
             assert!(claim(accepted).is_none());
             continue;
         }
-        let expected = if phase == "revoked" {
+        let expected = if matches!(phase, "revoked" | "off") {
             original
         } else {
             accepted

@@ -1812,52 +1812,74 @@ mod apple;
 
 #[test]
 fn polish_recovery_retains_the_original_handle_through_history_and_delivery() {
-    use crate::services::polish::Ready;
+    use crate::services::polish::{HostedFixture, Ready};
     let _exclusive = HELPER.lock().unwrap();
     tauri::async_runtime::block_on(async {
-        let root = tempfile::tempdir().unwrap();
-        let helper = root.path().join("fixture");
-        script(&helper, "exit 1");
-        let fixture = Fixture::new(root.path(), helper.clone(), None);
-        let app = fixture.app.handle();
-        app.state::<EchoStorage>()
-            .save_replacement_rules(
-                1,
-                &json!([{"heardAs":"sample","write":"we heard the sample","enabled":true}]),
-            )
-            .unwrap();
-        let overlay = owner("overlay");
-        let req = fixture
-            .record("polish-recovery", &vec![0.2; 16000], false)
-            .await;
-        let ready = Ready::new(|_| {
-            Box::pin(async {
-                Ok(json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":r#"{"dictation":"we heard the sample."}"#}}]}).to_string().into_bytes())
-            })
-        });
-        assert!(app
-            .state::<CaptureDictations>()
-            .lookup(&overlay, &req, None)
-            .unwrap()
-            .run
-            .polish
-            .set(ready)
-            .is_ok());
-        let error = execute(app, &overlay, req.clone()).await.unwrap_err();
-        let token = error.recovery.unwrap().token;
-        script(&helper, SUCCESS);
-        let result = recover(app, &overlay, req.clone(), &token, false)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(result.transcript.text, "we heard the sample.");
-        fixture.check(&req, &result, true);
-        assert_eq!(
+        for mode in ["local", "hosted", "revoked"] {
+            let root = tempfile::tempdir().unwrap();
+            let helper = root.path().join("fixture");
+            script(&helper, "exit 1");
+            let fixture = Fixture::new(root.path(), helper.clone(), None);
+            let app = fixture.app.handle();
             app.state::<EchoStorage>()
-                .list_history(10, None)
+                .save_replacement_rules(
+                    1,
+                    &json!([{"heardAs":"sample","write":"we heard the sample","enabled":true}]),
+                )
+                .unwrap();
+            let hosted = (mode != "local").then(HostedFixture::qwen);
+            let calls = Arc::new(AtomicUsize::new(0));
+            if let Some(f) = &hosted {
+                f.reply("we heard the sample", "we heard the sample.", calls.clone());
+                app.manage(f.polish.clone());
+            }
+            let overlay = owner("overlay");
+            let req = fixture
+                .record("polish-recovery", &vec![0.2; 16000], false)
+                .await;
+            if mode == "local" {
+                let ready = Ready::new(|_| {
+                    Box::pin(async {
+                        Ok(json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":r#"{"dictation":"we heard the sample."}"#}}]}).to_string().into_bytes())
+                    })
+                });
+                assert!(app
+                    .state::<CaptureDictations>()
+                    .lookup(&overlay, &req, None)
+                    .unwrap()
+                    .run
+                    .polish
+                    .set(ready)
+                    .is_ok());
+            }
+            let error = execute(app, &overlay, req.clone()).await.unwrap_err();
+            let token = error.recovery.unwrap().token;
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            if mode == "revoked" {
+                hosted.as_ref().unwrap().switch();
+            }
+            script(&helper, SUCCESS);
+            let result = recover(app, &overlay, req.clone(), &token, false)
+                .await
                 .unwrap()
-                .total_count,
-            1
-        );
+                .unwrap();
+            assert_eq!(
+                result.transcript.text,
+                if mode == "revoked" {
+                    "we heard the sample"
+                } else {
+                    "we heard the sample."
+                }
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), usize::from(mode == "hosted"));
+            fixture.check(&req, &result, true);
+            assert_eq!(
+                app.state::<EchoStorage>()
+                    .list_history(10, None)
+                    .unwrap()
+                    .total_count,
+                1
+            );
+        }
     })
 }

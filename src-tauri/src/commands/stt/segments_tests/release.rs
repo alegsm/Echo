@@ -518,10 +518,13 @@ fn polish_runs_once_after_final_writes_and_cancel_drops_the_request() {
 
 #[test]
 fn final_offsets_follow_the_committed_text_even_after_a_release_tail_or_revocation() {
-    use crate::services::{dictation::replacements::Matcher, polish::Ready};
+    use crate::services::{
+        dictation::replacements::Matcher,
+        polish::{HostedFixture, Ready},
+    };
     use serde_json::json;
     tauri::async_runtime::block_on(async {
-        for mode in ["accepted", "revoked", "refused"] {
+        for mode in ["accepted", "revoked", "refused", "hosted", "switched"] {
             let jobs = TranscriptionJobs::default();
             let published = Arc::new(Mutex::new(Vec::new()));
             let provider = Arc::new(FakeProvider {
@@ -540,17 +543,27 @@ fn final_offsets_follow_the_committed_text_even_after_a_release_tail_or_revocati
             ])));
             let calls = Arc::new(AtomicUsize::new(0));
             let count = calls.clone();
-            let ready = Ready::new(move |_| {
-                count.fetch_add(1, Ordering::SeqCst);
-                let text = if mode == "refused" {
-                    "We delete GitHub every week."
-                } else {
-                    "We visit GitHub every week."
-                };
-                Box::pin(async move {
-                    Ok(json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":json!({"dictation":text}).to_string()}}]}).to_string().into_bytes())
+            let hosted = matches!(mode, "hosted" | "switched").then(HostedFixture::qwen);
+            let ready = if let Some(f) = &hosted {
+                f.reply(
+                    "we visit GitHub every week",
+                    "We visit GitHub every week.",
+                    count,
+                );
+                f.polish.ready().unwrap()
+            } else {
+                Ready::new(move |_| {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    let text = if mode == "refused" {
+                        "We delete GitHub every week."
+                    } else {
+                        "We visit GitHub every week."
+                    };
+                    Box::pin(async move {
+                        Ok(json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":json!({"dictation":text}).to_string()}}]}).to_string().into_bytes())
+                    })
                 })
-            });
+            };
             assert!(run.polish.set(ready.clone()).is_ok());
             let bundle = release_audio(60000, 2);
             let mut first = bundle.clone();
@@ -558,6 +571,7 @@ fn final_offsets_follow_the_committed_text_even_after_a_release_tail_or_revocati
             first.segments = bundle.segments[..1].to_vec().into();
             run.submit(&first).unwrap();
             wait_until(|| published.lock().unwrap().len() == 1).await;
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
             let (job, result) = run.release(&bundle).await.unwrap();
             assert_eq!(calls.load(Ordering::SeqCst), 1);
             assert_eq!(result.edit.is_some(), mode != "refused");
@@ -565,6 +579,9 @@ fn final_offsets_follow_the_committed_text_even_after_a_release_tail_or_revocati
             row.text = result.provider.transcript;
             if mode == "revoked" {
                 ready.revoke();
+            }
+            if mode == "switched" {
+                hosted.as_ref().unwrap().switch();
             }
             let mut stored = None;
             let (_, offsets) = jobs
@@ -584,7 +601,7 @@ fn final_offsets_follow_the_committed_text_even_after_a_release_tail_or_revocati
             assert!(record.get("corrections").is_none());
             assert_eq!(record["text"], row.text);
             let replacement = json!({"start":9,"end":15,"fromStart":9,"fromEnd":12});
-            let edits = if mode == "accepted" {
+            let edits = if matches!(mode, "accepted" | "hosted") {
                 assert_eq!(row.text, "We visit GitHub every week.");
                 json!([{"start":0,"end":2,"fromStart":0,"fromEnd":2},replacement,{"start":22,"end":27}])
             } else {
@@ -595,6 +612,90 @@ fn final_offsets_follow_the_committed_text_even_after_a_release_tail_or_revocati
                 serde_json::to_value(offsets).unwrap(),
                 json!({"baseOrdinal":0,"tailStart":0,"edits":edits})
             );
+        }
+    })
+}
+
+#[test]
+fn hosted_polish_cancellation_during_lookup_or_response_never_replays_work() {
+    use crate::services::polish::HostedFixture;
+    tauri::async_runtime::block_on(async {
+        for mode in ["lookup", "owner", "response", "switch", "partial"] {
+            let jobs = TranscriptionJobs::default();
+            let provider = Arc::new(FakeProvider {
+                wav_ordinals: true,
+                delay_ms: Some(1),
+                outcomes: vec![(0, Ok("we  visit the station".into()))],
+                fail: (mode == "partial").then_some(1),
+                ..Default::default()
+            });
+            let run = dictation(&jobs, provider, Arc::new(Mutex::new(settings())));
+            let f = HostedFixture::qwen();
+            assert!(run.polish.set(f.polish.ready().unwrap()).is_ok());
+            let calls = Arc::new(AtomicUsize::new(0));
+            let count = calls.clone();
+            let (started, wait) = std::sync::mpsc::channel();
+            let (release, paused) = std::sync::mpsc::channel();
+            if mode == "lookup" {
+                f.store.pause_after_read(move || {
+                    started.send(()).unwrap();
+                    paused.recv_timeout(Duration::from_secs(5)).unwrap();
+                });
+            }
+            let (answer, pending) = tokio::sync::oneshot::channel::<()>();
+            let pending = Mutex::new(Some(pending));
+            f.polish.mock_transport(Arc::new(move |_| {
+                let pending = pending.lock().unwrap().take().unwrap();
+                count.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    let _ = pending.await;
+                    Ok((reqwest::StatusCode::UNAUTHORIZED, vec![]))
+                })
+            }));
+            let worker = run.clone();
+            let task = tauri::async_runtime::spawn(async move {
+                worker
+                    .release(&release_audio(
+                        60_000,
+                        if mode == "partial" { 2 } else { 1 },
+                    ))
+                    .await
+            });
+            if mode == "partial" {
+                let (_, result) = task.await.unwrap().unwrap();
+                assert!(result.partial && result.edit.is_none());
+                assert!(f.store.calls().is_empty());
+                assert_eq!(calls.load(Ordering::SeqCst), 0);
+                continue;
+            }
+            if mode == "lookup" {
+                wait.recv_timeout(Duration::from_secs(3)).unwrap();
+            } else {
+                wait_until(|| calls.load(Ordering::SeqCst) > 0).await;
+            }
+            if mode == "switch" {
+                f.switch();
+                let (_, result) = task.await.unwrap().unwrap();
+                assert_eq!(result.provider.transcript, "we  visit the station");
+                assert!(result.edit.is_none());
+                assert!(f.polish.ready().is_some());
+            } else {
+                if mode == "owner" {
+                    assert_eq!(jobs.cancel_owner("overlay").unwrap(), 1);
+                } else {
+                    run.cancel();
+                }
+                assert_eq!(
+                    task.await.unwrap().unwrap_err().code,
+                    SttJobErrorCode::JobCanceled
+                );
+            }
+            if mode == "lookup" {
+                release.send(()).unwrap();
+            } else {
+                assert!(answer.send(()).is_err());
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), usize::from(mode != "lookup"));
         }
     })
 }
