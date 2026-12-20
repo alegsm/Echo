@@ -351,6 +351,12 @@
           "markdownDescription": "Enables the get_polish_credentials command without any pre-configured scope."
         },
         {
+          "description": "Enables the get_polish_preferences command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-get-polish-preferences",
+          "markdownDescription": "Enables the get_polish_preferences command without any pre-configured scope."
+        },
+        {
           "description": "Enables the get_polish_status command without any pre-configured scope.",
           "type": "string",
           "const": "allow-get-polish-status",
@@ -409,6 +415,12 @@
           "type": "string",
           "const": "allow-preview-history-retention",
           "markdownDescription": "Enables the preview_history_retention command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the preview_polish_prompt command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-preview-polish-prompt",
+          "markdownDescription": "Enables the preview_polish_prompt command without any pre-configured scope."
         },
         {
           "description": "Enables the probe_diagnostic_log command without any pre-configured scope.",
@@ -481,6 +493,12 @@
           "type": "string",
           "const": "allow-save-polish-key",
           "markdownDescription": "Enables the save_polish_key command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the save_polish_preferences command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-save-polish-preferences",
+          "markdownDescription": "Enables the save_polish_preferences command without any pre-configured scope."
         },
         {
           "description": "Enables the save_replacement_rules command without any pre-configured scope.",
@@ -753,6 +771,12 @@
           "markdownDescription": "Denies the get_polish_credentials command without any pre-configured scope."
         },
         {
+          "description": "Denies the get_polish_preferences command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-get-polish-preferences",
+          "markdownDescription": "Denies the get_polish_preferences command without any pre-configured scope."
+        },
+        {
           "description": "Denies the get_polish_status command without any pre-configured scope.",
           "type": "string",
           "const": "deny-get-polish-status",
@@ -811,6 +835,12 @@
           "type": "string",
           "const": "deny-preview-history-retention",
           "markdownDescription": "Denies the preview_history_retention command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the preview_polish_prompt command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-preview-polish-prompt",
+          "markdownDescription": "Denies the preview_polish_prompt command without any pre-configured scope."
         },
         {
           "description": "Denies the probe_diagnostic_log command without any pre-configured scope.",
@@ -883,6 +913,12 @@
           "type": "string",
           "const": "deny-save-polish-key",
           "markdownDescription": "Denies the save_polish_key command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the save_polish_preferences command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-save-polish-preferences",
+          "markdownDescription": "Denies the save_polish_preferences command without any pre-configured scope."
         },
         {
           "description": "Denies the save_replacement_rules command without any pre-configured scope.",

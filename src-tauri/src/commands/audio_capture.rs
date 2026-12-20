@@ -94,6 +94,10 @@ async fn start_capture_with<R: tauri::Runtime>(
                 .as_deref(),
         )
         .ok()?;
+        route.correction = storage
+            .polish_preferences()
+            .ok()
+            .and_then(crate::services::polish::Instructions::selected);
         route.activity = activity;
         Some((std::sync::Arc::new(route), storage.replacement_matcher()))
     })

@@ -57,20 +57,27 @@ pub(crate) fn freeze_settings(
     Ok(frozen)
 }
 
-pub(super) fn freeze_provider_settings(
+pub(crate) fn language_context(
     settings: &PersistedSettings,
-    provider_id: ProviderId,
-) -> Result<FrozenJobSettings, SttJobError> {
-    let language_context = match (settings.language_mode, &settings.language) {
+) -> Result<LanguageContext, SttJobError> {
+    Ok(match (settings.language_mode, &settings.language) {
         (LanguageMode::Automatic, None) => LanguageContext::Automatic,
         (LanguageMode::Dynamic, None) => {
             LanguageContext::Dynamic(settings.favorite_languages.clone())
         }
         (LanguageMode::Fixed, Some(tag)) => LanguageContext::Fixed(tag.clone()),
         _ => return Err(settings_unavailable()),
-    };
+    })
+}
+
+pub(super) fn freeze_provider_settings(
+    settings: &PersistedSettings,
+    provider_id: ProviderId,
+) -> Result<FrozenJobSettings, SttJobError> {
+    let language_context = language_context(settings)?;
     let prompt = transcription_prompt(provider_id, settings);
     Ok(FrozenJobSettings {
+        correction: None,
         activity: Default::default(),
         local: None,
         provider_id,

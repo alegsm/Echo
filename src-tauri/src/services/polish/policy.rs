@@ -30,7 +30,7 @@ impl Language {
         )
     }
 
-    pub(super) fn resolve(context: &LanguageContext, apple: Option<&str>) -> Self {
+    pub(crate) fn resolve(context: &LanguageContext, apple: Option<&str>) -> Self {
         let locale = Self::from_hint(apple);
         match context {
             LanguageContext::Automatic => locale,
@@ -66,7 +66,7 @@ impl Language {
 
 pub(super) struct Input {
     pub text: String,
-    pub previous: Option<String>,
+    pub instructions: super::Instructions,
     pub partial: bool,
     pub language: Language,
     pub protected: Vec<Range<usize>>,
@@ -92,9 +92,6 @@ impl Input {
     pub(super) fn eligible(&self) -> Result<(), Skip> {
         if self.partial {
             return Err(Skip::Partial);
-        }
-        if matches!(self.language, Language::Unsupported) {
-            return Err(Skip::UnsupportedLanguage);
         }
         if self.text.len() > MAX_BYTES {
             return Err(Skip::TooLong);
@@ -126,7 +123,7 @@ pub(crate) fn words(text: &str) -> usize {
         .count()
 }
 
-pub(crate) fn unsafe_text(text: &str) -> bool {
+fn unsafe_text(text: &str) -> bool {
     text.chars()
         .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
 }

@@ -29,7 +29,7 @@ impl Case {
         let protected = Matcher::compile(RULES).apply_final(&mut text, &[]).unwrap();
         Input {
             text,
-            previous: None,
+            instructions: Default::default(),
             partial: false,
             language: self.language,
             protected,

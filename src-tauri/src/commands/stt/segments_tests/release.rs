@@ -1175,6 +1175,9 @@ fn valley_requests_fit_escaped_bilingual_wire_and_preserve_unprocessable_runs() 
             ..Default::default()
         });
         let current = Arc::new(Mutex::new(FrozenJobSettings {
+            correction: Some(crate::services::polish::Instructions::Custom(
+                "private-sentinel".into(),
+            )),
             language_context: LanguageContext::Dynamic(vec!["es".into(), "en".into()]),
             language: None,
             diagnostics: true,
@@ -1184,6 +1187,9 @@ fn valley_requests_fit_escaped_bilingual_wire_and_preserve_unprocessable_runs() 
         let (_, records) = observe_polish(&run, true);
         let ready = crate::services::polish::Ready::new(move |body| {
             assert!(body.len() + 512 + 144 <= 2048);
+            assert!(std::str::from_utf8(&body)
+                .unwrap()
+                .contains("private-sentinel"));
             assert!(
                 serde_json::from_slice::<serde_json::Value>(&body).unwrap()["messages"][0]
                     ["content"]
@@ -1213,6 +1219,7 @@ fn valley_requests_fit_escaped_bilingual_wire_and_preserve_unprocessable_runs() 
         run.submit(&bundle(1, false)).unwrap();
         wait_until(|| calls.lock().unwrap().len() >= 2).await;
         current.lock().unwrap().language_context = LanguageContext::Automatic;
+        current.lock().unwrap().correction = None;
         run.submit(&bundle(2, false)).unwrap();
         wait_until(|| calls.lock().unwrap().iter().any(|t| t.contains("seguimos"))).await;
         records.expect_empty();
@@ -1937,7 +1944,7 @@ fn dynamic_overlap_keeps_only_new_speech_and_skips_s1() {
 }
 
 #[test]
-fn local_context_uses_the_same_capture_source_and_never_reopens_a_tail() {
+fn consecutive_local_groups_send_only_the_current_target_and_never_reopen_a_tail() {
     use crate::services::{dictation::replacements::Matcher, polish::Ready};
     use serde_json::{json, Value};
     const FIRST: &str = "we visit North  Studio. each week to hear our friends play music";
@@ -1967,11 +1974,15 @@ fn local_context_uses_the_same_capture_source_and_never_reopens_a_tail() {
             let send = move |body: Vec<u8>| {
                 let request: Value = serde_json::from_slice(&body).unwrap();
                 let user = request["messages"][1]["content"].as_str().unwrap();
-                let (text, previous) = match count.fetch_add(1, Ordering::SeqCst) {
-                    0 => (FIRST, None),
-                    1 => (SECOND, Some(FIRST)),
+                let text = match count.fetch_add(1, Ordering::SeqCst) {
+                    0 => FIRST,
+                    1 => SECOND,
                     _ => panic!("repeated a completed target"),
                 };
+                assert!(!request.to_string().contains("previous"));
+                if text == SECOND {
+                    assert!(!request.to_string().contains("North"));
+                }
                 let edit = format!("{text}!");
                 let reply = if s1 {
                     let mut lines = user.lines();
@@ -1979,19 +1990,10 @@ fn local_context_uses_the_same_capture_source_and_never_reopens_a_tail() {
                         lines.next(),
                         Some("[Styling: semi-formal] [Structure: prose] [Context: general]")
                     );
-                    if let Some(previous) = previous {
-                        assert_eq!(
-                            lines.next().unwrap(),
-                            json!({"previous":previous}).to_string()
-                        );
-                    }
                     assert_eq!(lines.collect::<Vec<_>>(), [text]);
                     json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":edit}}]}).to_string().into_bytes()
                 } else {
-                    let mut expected = json!({"dictation":text});
-                    if let Some(previous) = previous {
-                        expected["previous"] = json!(previous);
-                    }
+                    let expected = json!({"dictation":text});
                     assert_eq!(serde_json::from_str::<Value>(user).unwrap(), expected);
                     local_answer(&edit)
                 };

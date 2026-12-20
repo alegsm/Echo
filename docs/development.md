@@ -385,9 +385,9 @@ Run the [synthetic capacity test](../src-tauri/src/services/dictation/incrementa
 cargo test --offline --manifest-path src-tauri/Cargo.toml --locked --lib local_capacity_benchmark -- --nocapture
 ```
 
-The test serializes bilingual and escape-heavy targets of 384, 512, 640 and 768 UTF-8 bytes with and without 20 preceding words. ONIVO uses Dynamic instructions. S1-mini uses its required English hint. Each row reports serialized bytes, remaining space in the 1,392-byte request budget, wire fit and fit under the production target cap. Group counts and word coverage come from the production release planner with optional context.
+The test serializes bilingual and escape-heavy targets of 384, 512, 640 and 768 UTF-8 bytes using Low and only the current target. ONIVO uses Dynamic instructions. S1-mini uses its required English hint. Each row reports serialized bytes, remaining space in the 1,392-byte request budget, wire fit and fit under the production target cap. Group counts and word coverage come from the production release planner.
 
-For a 384-byte bilingual target without context, ONIVO leaves 83 bytes and S1-mini leaves 361. The same target with the full context exceeds ONIVO’s budget by 87 bytes. The planner can shorten or drop context. A 768-byte target exceeds both budgets even without context. These measurements cover request size and grouping only. They cannot establish model quality, response length or inference time.
+The [prompt tests](../src-tauri/src/services/polish/tests.rs) also check that both presets fit Custom and that the longest allowed instructions leave room for 384 ordinary transcript bytes on every eligible route. Escaping can push a shorter target over budget. These measurements cover request size and grouping only. They cannot establish model quality, response length or inference time.
 
 ## Required checks
 

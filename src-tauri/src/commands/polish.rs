@@ -5,8 +5,15 @@ use crate::services::{
         polish::{Provider, Source},
         CredentialService,
     },
-    polish::{Action, Envelope, HostedModel, ModelId, Polish},
+    polish::{
+        self, Action, Envelope, HostedModel, Instructions, Language, ModelId, Polish, PromptPreview,
+    },
 };
+use crate::storage::{
+    EchoStorage, LocalModel, PersistedSettings, PolishPreferences, Strength, TranscriptionSource,
+    MAX_REVISION,
+};
+use serde_json::Value;
 use tauri::{
     ipc::{InvokeBody, Request},
     Manager, Runtime, WebviewWindow,
@@ -28,6 +35,164 @@ fn uuid(value: &serde_json::Value, key: &str) -> Result<String, &'static str> {
     Ok(id.to_owned())
 }
 
+fn fields<'a>(body: &'a InvokeBody, keys: &[&str]) -> Result<&'a Value, &'static str> {
+    let InvokeBody::Json(data) = body else {
+        return Err("invalid_request");
+    };
+    if data
+        .as_object()
+        .is_none_or(|map| map.len() != keys.len() || keys.iter().any(|k| !map.contains_key(*k)))
+    {
+        return Err("invalid_request");
+    }
+    Ok(data)
+}
+
+fn string(value: &Value, max: usize) -> Result<&str, &'static str> {
+    value
+        .as_str()
+        .filter(|s| s.len() <= max)
+        .ok_or("invalid_request")
+}
+
+fn optional(value: &Value, max: usize) -> Result<Option<String>, &'static str> {
+    if value.is_null() {
+        Ok(None)
+    } else {
+        Ok(Some(string(value, max)?.to_owned()))
+    }
+}
+
+fn preferences(data: &Value, revision: u64) -> Result<PolishPreferences, &'static str> {
+    let prefs = PolishPreferences {
+        revision,
+        strength: Strength::parse(string(&data["strength"], 6)?).ok_or("invalid_request")?,
+        custom: optional(&data["custom"], polish::custom_capacity())?,
+    };
+    prefs.validate().map_err(|_| "invalid_request")?;
+    Ok(prefs)
+}
+
+#[tauri::command]
+pub async fn get_polish_preferences<R: Runtime>(
+    window: WebviewWindow<R>,
+    payload: Request<'_>,
+) -> Result<PolishPreferences, String> {
+    require_dashboard(&window)?;
+    fields(payload.body(), &[])?;
+    tauri::async_runtime::spawn_blocking(move || window.state::<EchoStorage>().polish_preferences())
+        .await
+        .map_err(|_| "io_failed")?
+        .map_err(|_| "io_failed".into())
+}
+
+#[tauri::command]
+pub async fn save_polish_preferences<R: Runtime>(
+    window: WebviewWindow<R>,
+    payload: Request<'_>,
+) -> Result<PolishPreferences, String> {
+    require_dashboard(&window)?;
+    let data = fields(
+        payload.body(),
+        &[
+            "expectedRevision",
+            "generation",
+            "strength",
+            "custom",
+            "confirmedGrantId",
+        ],
+    )?;
+    let revision = data["expectedRevision"]
+        .as_u64()
+        .filter(|r| *r < MAX_REVISION)
+        .ok_or("invalid_request")?;
+    let next = preferences(data, revision)?;
+    let generation = uuid(data, "generation")?;
+    let grant = (!data["confirmedGrantId"].is_null())
+        .then(|| uuid(data, "confirmedGrantId"))
+        .transpose()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        window.state::<Polish>().save_preferences(
+            &window.state::<EchoStorage>(),
+            next,
+            &generation,
+            grant.as_deref(),
+        )
+    })
+    .await
+    .map_err(|_| "io_failed")?
+    .map_err(Into::into)
+}
+
+fn preview(body: &InvokeBody) -> Result<PromptPreview, &'static str> {
+    let data = fields(
+        body,
+        &[
+            "modelId",
+            "strength",
+            "custom",
+            "transcriptionSource",
+            "localModel",
+            "languageMode",
+            "language",
+            "favoriteLanguages",
+            "appleSpeechLocale",
+        ],
+    )?;
+    let favorites = data["favoriteLanguages"]
+        .as_array()
+        .filter(|ids| ids.len() <= 10)
+        .ok_or("invalid_request")?;
+    let mut settings = PersistedSettings {
+        transcription_source: string(&data["transcriptionSource"], 6)?
+            .to_owned()
+            .try_into()
+            .map_err(|_| "invalid_request")?,
+        local_model: string(&data["localModel"], 32)?
+            .to_owned()
+            .try_into()
+            .map_err(|_| "invalid_request")?,
+        language_mode: string(&data["languageMode"], 9)?
+            .to_owned()
+            .try_into()
+            .map_err(|_| "invalid_request")?,
+        language: optional(&data["language"], 35)?,
+        favorite_languages: favorites
+            .iter()
+            .map(|v| string(v, 2).map(str::to_owned))
+            .collect::<Result<_, _>>()?,
+        apple_speech_locale: optional(&data["appleSpeechLocale"], 128)?,
+        ..Default::default()
+    };
+    settings.validate().map_err(|_| "invalid_request")?;
+    if settings.language.as_deref() != data["language"].as_str() {
+        return Err("invalid_request");
+    }
+    let apple = settings.transcription_source == TranscriptionSource::Local
+        && settings.local_model == LocalModel::AppleSpeech;
+    let context =
+        super::stt::settings::language_context(&settings).map_err(|_| "invalid_request")?;
+    let language = Language::resolve(
+        &context,
+        if apple {
+            settings.apple_speech_locale.as_deref()
+        } else {
+            None
+        },
+    );
+    let instructions = Instructions::selected(preferences(data, 0)?).ok_or("invalid_request")?;
+    polish::preview(string(&data["modelId"], 16)?, language, instructions).ok_or("invalid_request")
+}
+
+#[tauri::command]
+pub fn preview_polish_prompt<R: Runtime>(
+    window: WebviewWindow<R>,
+    payload: Request<'_>,
+) -> Result<PromptPreview, String> {
+    require_dashboard(&window)?;
+    preview(payload.body()).map_err(Into::into)
+}
+
 #[tauri::command]
 pub async fn use_hosted_polish<R: Runtime>(
     window: WebviewWindow<R>,
@@ -40,7 +205,7 @@ pub async fn use_hosted_polish<R: Runtime>(
     if data.as_object().is_none_or(|fields| fields.len() != 6) || data["consent"] != true {
         return Err("invalid_request".into());
     }
-    let field = |key: &str| data[key].as_str().ok_or("invalid_request");
+    let field = |key: &str| string(&data[key], 16);
     let model: HostedModel =
         serde_json::from_value(field("modelId")?.into()).map_err(|_| "invalid_request")?;
     let provider: Provider =
@@ -167,6 +332,40 @@ mod tests {
         webview::InvokeRequest,
     };
 
+    fn projection() -> Value {
+        json!({"modelId":"onivo","strength":"low","custom":null,
+            "transcriptionSource":"local","localModel":"parakeet-v3-q8-0",
+            "languageMode":"fixed","language":"es","favoriteLanguages":["en","es"],
+            "appleSpeechLocale":"en-US"})
+    }
+
+    #[test]
+    fn projected_language_and_eligibility_need_no_managed_services() {
+        let mut data = projection();
+        let show = |data: &Value| json!(preview(&InvokeBody::Json(data.clone())).unwrap());
+        let spanish = show(&data);
+        assert_eq!(spanish["language"], "spanish");
+        assert!(spanish["system"].as_str().unwrap().contains("Spanish."));
+        data["modelId"] = json!("s1");
+        assert_eq!(show(&data)["eligible"], false);
+        data["localModel"] = json!("apple-speech");
+        assert_eq!(show(&data)["language"], "unsupported");
+        data["language"] = Value::Null;
+        data["languageMode"] = json!("automatic");
+        let english = show(&data);
+        assert_eq!(english["language"], "english");
+        assert_eq!(english["eligible"], true);
+        data["transcriptionSource"] = json!("hosted");
+        assert_eq!(show(&data)["language"], "automatic");
+        assert_eq!(show(&data)["eligible"], false);
+        data["languageMode"] = json!("dynamic");
+        assert_eq!(show(&data)["eligible"], false);
+        data["modelId"] = json!("sonnet");
+        assert_eq!(show(&data)["language"], "bilingual");
+        data["favoriteLanguages"] = json!(["fr", "en"]);
+        assert_eq!(show(&data)["eligible"], false);
+    }
+
     #[test]
     fn polish_acl_rejects_overlay_and_untrusted_arguments_before_access() {
         let temp = tempfile::tempdir().unwrap();
@@ -174,19 +373,30 @@ mod tests {
         let store = CountingStore::default();
         let service = CredentialService::new(store.clone());
         let db = crate::storage::test_support::initialized(&temp.path().join("db"));
-        let gate = Arc::default();
+        let gate = Arc::<crate::services::local_engine::Supervisor>::default();
+        let observer = gate.clone();
+        let (publication, events) = std::sync::mpsc::channel();
         let polish = Polish::new(
             temp.path().canonicalize().unwrap(),
             Arc::clone(&gate),
-            |_| {},
+            move |status| {
+                // Attempt a competing setup at the point the renderer sees the generation.
+                publication
+                    .send((json!(status), observer.reserve_polish_setup().is_err()))
+                    .unwrap();
+            },
         );
         service.polish.bind(&polish);
         let credential = fixture_saved(&service, &db, &gate, Provider::Groq, Source::Dedicated);
         store.reset_calls();
         let app = mock_builder()
+            .manage(db)
             .manage(polish)
             .manage(service)
             .invoke_handler(tauri::generate_handler![
+                get_polish_preferences,
+                save_polish_preferences,
+                preview_polish_prompt,
                 get_polish_status,
                 use_hosted_polish,
                 revoke_hosted_polish,
@@ -229,6 +439,9 @@ mod tests {
                 .map(|b| b.deserialize::<Value>().unwrap())
             };
             for cmd in [
+                "get_polish_preferences",
+                "save_polish_preferences",
+                "preview_polish_prompt",
                 "get_polish_status",
                 "use_hosted_polish",
                 "revoke_hosted_polish",
@@ -266,6 +479,27 @@ mod tests {
             }
             if label == "dashboard" {
                 let read = || invoke("get_polish_status", InvokeBody::Json(json!({}))).unwrap();
+                let show = |v| invoke("preview_polish_prompt", InvokeBody::Json(v));
+                let shown = show(projection()).unwrap();
+                assert_eq!(shown["userTemplate"], r#"{"dictation":"<dictation>"}"#);
+                for (field, bad) in [
+                    ("custom", json!("x".repeat(1024))),
+                    ("modelId", json!("off")),
+                    ("strength", json!("LOW")),
+                    ("language", json!(" es ")),
+                    ("languageMode", json!("automatic")),
+                    ("appleSpeechLocale", json!("en_XX")),
+                    ("localModel", json!("other")),
+                    ("transcriptionSource", json!("remote")),
+                    ("favoriteLanguages", json!(vec!["en"; 11])),
+                    ("favoriteLanguages", json!(["en", "en"])),
+                    ("favoriteLanguages", json!([{"en":null}])),
+                    ("previous", json!("private-sentinel")),
+                ] {
+                    let mut data = projection();
+                    data[field] = bad;
+                    assert_eq!(show(data), Err(json!("invalid_request")));
+                }
                 let first = read();
                 assert_eq!(first, read());
                 assert_eq!(first.get("hosted"), Some(&Value::Null));
@@ -366,11 +600,57 @@ mod tests {
                 wrong["modelId"] = json!("haiku");
                 wrong["provider"] = json!("anthropic");
                 assert_eq!(use_hosted(wrong), Err(json!("invalid_request")));
+                let get = || invoke("get_polish_preferences", InvokeBody::Json(json!({}))).unwrap();
+                let save = |body| invoke("save_polish_preferences", InvokeBody::Json(body));
+                let defaults = json!({"revision":0,"strength":"low","custom":null});
+                assert_eq!(get(), defaults);
+                let mut change = json!({"expectedRevision":0,"generation":first["generation"],
+                    "strength":"custom","custom":"private-sentinel","confirmedGrantId":null});
+                for (key, value) in [
+                    ("expectedRevision", json!(-1)),
+                    ("expectedRevision", json!(1.5)),
+                    ("confirmedGrantId", json!("invalid")),
+                    ("strength", json!({"low":null})),
+                    ("custom", Value::Null),
+                    ("custom", json!("   ")),
+                    ("custom", json!("x".repeat(8000))),
+                    ("custom", json!("\\".repeat(polish::custom_capacity()))),
+                    ("unknown", Value::Null),
+                ] {
+                    let mut bad = change.clone();
+                    bad[key] = value;
+                    assert_eq!(save(bad), Err(json!("invalid_request")));
+                }
                 let busy = gate.reserve_polish_setup().unwrap();
                 assert_eq!(use_hosted(intent.clone()), Err(json!("busy")));
+                assert_eq!(save(change.clone()), Err(json!("busy")));
                 drop(busy);
+                assert_eq!(get(), defaults);
+                // Save wins. The earlier Allow proof cannot activate these instructions.
+                let saved = save(change.clone()).unwrap();
+                assert_eq!(
+                    saved,
+                    json!({"revision":1,"strength":"custom","custom":"private-sentinel"})
+                );
+                assert_eq!(use_hosted(intent.clone()), Err(json!("stale_generation")));
+                let after = read();
+                assert_eq!(events.try_iter().last(), Some((after.clone(), true)));
+                assert!(!after.to_string().contains("private-sentinel"));
+                change["generation"] = after["generation"].clone();
+                assert_eq!(save(change.clone()), Err(json!("revision_conflict")));
+                change["expectedRevision"] = json!(1);
+                change["custom"] = json!("second-sentinel");
+                let mut intent = intent;
+                intent["generation"] = after["generation"].clone();
+                // Activation wins. Old, missing and mismatched confirmations all fail.
                 let active = use_hosted(intent.clone()).unwrap();
                 assert_eq!(use_hosted(intent), Err(json!("stale_generation")));
+                assert_eq!(save(change.clone()), Err(json!("stale_generation")));
+                change["generation"] = active["generation"].clone();
+                assert_eq!(save(change.clone()), Err(json!("stale_generation")));
+                change["confirmedGrantId"] = first["generation"].clone();
+                assert_eq!(save(change.clone()), Err(json!("stale_generation")));
+                assert_eq!(get(), saved);
                 assert_eq!(active, read());
                 assert!(active["selectedModelId"].is_null() && active["activeModelId"].is_null());
                 assert_ne!(
@@ -383,6 +663,18 @@ mod tests {
                     json!({"modelId":"qwen", "provider":"groq","source":"dedicated",
                     "credentialGeneration":credential,"active":true,"grantId":grant})
                 );
+                change["confirmedGrantId"] = grant.clone();
+                let confirmed = save(change.clone()).unwrap();
+                assert_eq!(
+                    confirmed,
+                    json!({"revision":2,"strength":"custom","custom":"second-sentinel"})
+                );
+                assert_eq!(save(change), Err(json!("stale_generation")));
+                let active = read();
+                assert_eq!(active["hosted"]["grantId"], *grant);
+                assert_eq!(events.try_iter().last(), Some((active.clone(), true)));
+                assert!(!active.to_string().contains("sentinel"));
+                assert_eq!(get(), confirmed);
                 let capture = gate.admit(None).unwrap();
                 let off = invoke(
                     "turn_off_polish",

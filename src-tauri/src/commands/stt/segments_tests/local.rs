@@ -1816,7 +1816,9 @@ fn polish_recovery_retains_the_original_handle_through_history_and_delivery() {
     const OUTPUT: &str = " \t🎧 Mañana\nSur_42\u{2028}¡Ana!\u{2029} \r\n";
     let _exclusive = HELPER.lock().unwrap();
     tauri::async_runtime::block_on(async {
-        for mode in ["local", "framing", "hosted", "revoked", "inactive"] {
+        for mode in [
+            "local", "framing", "hosted", "revoked", "inactive", "invalid",
+        ] {
             let root = tempfile::tempdir().unwrap();
             let helper = root.path().join("fixture");
             script(&helper, "exit 1");
@@ -1846,11 +1848,30 @@ fn polish_recovery_retains_the_original_handle_through_history_and_delivery() {
                     &json!([{"heardAs":"sample","write":"we heard the sample","enabled":true}]),
                 )
                 .unwrap();
-            let hosted = matches!(mode, "hosted" | "revoked").then(HostedFixture::qwen);
+            let hosted = matches!(mode, "hosted" | "revoked" | "invalid").then(HostedFixture::qwen);
             let calls = Arc::new(AtomicUsize::new(0));
             if let Some(f) = &hosted {
                 f.reply("we heard the sample", OUTPUT, calls.clone());
                 app.manage(f.polish.clone());
+            }
+            if mode == "local" {
+                storage
+                    .save_polish_preferences(crate::storage::PolishPreferences {
+                        revision: 0,
+                        strength: crate::storage::Strength::Custom,
+                        custom: Some("private-sentinel".into()),
+                    })
+                    .unwrap();
+            }
+            if mode == "invalid" {
+                storage
+                    .lock()
+                    .unwrap()
+                    .execute(
+                        "UPDATE polish_preferences SET strength='custom',custom=NULL",
+                        [],
+                    )
+                    .unwrap();
             }
             let overlay = owner("overlay");
             let req = fixture
@@ -1860,6 +1881,12 @@ fn polish_recovery_retains_the_original_handle_through_history_and_delivery() {
                 let count = calls.clone();
                 let ready = Ready::new(move |body| {
                     count.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(
+                        std::str::from_utf8(&body)
+                            .unwrap()
+                            .contains("private-sentinel"),
+                        mode == "local"
+                    );
                     assert!(serde_json::from_slice::<serde_json::Value>(&body).unwrap()
                         ["messages"][0]["content"]
                         .as_str()
@@ -1890,6 +1917,15 @@ fn polish_recovery_retains_the_original_handle_through_history_and_delivery() {
             }
             let error = execute(app, &overlay, req.clone()).await.unwrap_err();
             let token = error.recovery.unwrap().token;
+            if mode == "local" {
+                storage
+                    .save_polish_preferences(crate::storage::PolishPreferences {
+                        revision: 1,
+                        strength: crate::storage::Strength::Medium,
+                        custom: None,
+                    })
+                    .unwrap();
+            }
             assert_eq!(calls.load(Ordering::SeqCst), 0);
             if mode == "revoked" {
                 hosted.as_ref().unwrap().switch();
@@ -1912,7 +1948,7 @@ fn polish_recovery_retains_the_original_handle_through_history_and_delivery() {
                 .unwrap();
             assert_eq!(
                 result.transcript.text,
-                if matches!(mode, "revoked" | "inactive" | "framing") {
+                if matches!(mode, "revoked" | "inactive" | "framing" | "invalid") {
                     "we heard the sample"
                 } else {
                     OUTPUT
@@ -1923,7 +1959,9 @@ fn polish_recovery_retains_the_original_handle_through_history_and_delivery() {
                 usize::from(matches!(mode, "local" | "hosted" | "framing"))
             );
             match mode {
-                "inactive" => records.expect("none", "not_started", "skipped", "inactive"),
+                "inactive" | "invalid" => {
+                    records.expect("none", "not_started", "skipped", "inactive")
+                }
                 "revoked" => records.expect("hosted", "not_started", "revoked", "none"),
                 "framing" => {
                     records.expect("onivo", "transport_invoked", "failed", "response_framing")
@@ -1931,6 +1969,9 @@ fn polish_recovery_retains_the_original_handle_through_history_and_delivery() {
                 "local" => records.expect("onivo", "transport_invoked", "accepted", "none"),
                 _ => records.expect("hosted", "transport_invoked", "accepted", "none"),
             }
+            assert!(!json!(result.transcript)
+                .to_string()
+                .contains("private-sentinel"));
             fixture.check(&req, &result, true);
             assert_eq!(
                 app.state::<EchoStorage>()

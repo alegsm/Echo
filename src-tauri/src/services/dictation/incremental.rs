@@ -6,8 +6,7 @@ use super::{
     stitching, *,
 };
 use crate::services::polish::{
-    unsafe_text, words, Evaluation, Language, Local, Report, Skip, MAX_BYTES, MAX_PREVIOUS_WORDS,
-    MIN_WORDS,
+    words, Evaluation, Language, Local, Report, Skip, MAX_BYTES, MIN_WORDS,
 };
 use crate::storage::MAX_TRANSCRIPT_BYTES;
 use std::{collections::VecDeque, ops::Range, sync::Weak, task::Poll, time::Duration};
@@ -32,11 +31,6 @@ struct Anchor {
     raw: String,
     input: String,
     winners: Vec<Winner>,
-}
-
-struct Request {
-    target: Anchor,
-    previous: Option<Anchor>,
 }
 
 const LIVE_WORDS: usize = 12;
@@ -171,75 +165,6 @@ impl Source {
             })
     }
 
-    fn request(&self, range: Range<usize>, local: &Local, language: Language) -> Option<Request> {
-        let target = self.anchor(range.clone())?;
-        let previous = self.previous(range.start, &target.input, local, language);
-        Some(Request { target, previous })
-    }
-
-    fn previous(
-        &self,
-        at: usize,
-        target: &str,
-        local: &Local,
-        language: Language,
-    ) -> Option<Anchor> {
-        if !self.protected || !self.gaps.is_empty() {
-            return None;
-        }
-        // Bound the scan even for a single huge token or whitespace run.
-        let floor = self.text.ceil_char_boundary(at.saturating_sub(MAX_BYTES));
-        let prefix = self.text[floor..at].trim_end();
-        let end = floor + prefix.len();
-        if end == at || !self.safe(end) {
-            return None;
-        }
-        let mut starts = Vec::new();
-        let mut count = 0;
-        let mut right = at;
-        for word in prefix.split_whitespace().rev() {
-            let start = word.as_ptr() as usize - self.text.as_ptr() as usize;
-            if unsafe_text(&self.text[start..right]) {
-                break;
-            }
-            right = start;
-            count += words(word);
-            if count > MAX_PREVIOUS_WORDS {
-                break;
-            }
-            if count >= MIN_WORDS
-                && self.safe(start)
-                && (start == 0 || self.text[..start].ends_with(char::is_whitespace))
-            {
-                starts.push(start);
-                if count >= 20 {
-                    break;
-                }
-            }
-        }
-        // A longer suffix only adds bytes. Never shrink the target to fit.
-        let n = starts
-            .partition_point(|&start| local.fits(target, language, Some(&self.text[start..end])));
-        let start = *starts[..n].last()?;
-        self.anchor(start..end)
-    }
-
-    fn locate_request(&self, request: &Request) -> Option<Range<usize>> {
-        let range = self.locate(&request.target)?;
-        if let Some(previous) = &request.previous {
-            let context = self.locate(previous)?;
-            let between = self.text.get(context.end..range.start)?;
-            if between.is_empty()
-                || !between.trim().is_empty()
-                || unsafe_text(between)
-                || !self.gaps.is_empty()
-            {
-                return None;
-            }
-        }
-        Some(range)
-    }
-
     fn plan(
         &self,
         local: &Local,
@@ -328,7 +253,7 @@ impl Source {
             let available = rest
                 .partition_point(|u| u.range.end - start <= MAX_BYTES && u.total - before <= limit)
                 .max(1);
-            let fits = |u: &Unit| local.fits(&self.text[start..u.range.end], language, None);
+            let fits = |u: &Unit| local.fits(&self.text[start..u.range.end], language);
             let n = if fits(&rest[available - 1]) {
                 available
             } else {
@@ -346,11 +271,7 @@ impl Source {
                 let split = rest[..n].partition_point(|u| end.total - u.total >= MIN_WORDS);
                 if split > 0
                     && rest[split - 1].total - before >= MIN_WORDS
-                    && local.fits(
-                        &self.text[rest[split].range.start..end.range.end],
-                        language,
-                        None,
-                    )
+                    && local.fits(&self.text[rest[split].range.start..end.range.end], language)
                 {
                     stop = split;
                 }
@@ -377,14 +298,14 @@ impl Source {
 }
 
 struct Attempt {
-    anchor: Arc<Request>,
+    anchor: Arc<Anchor>,
     range: Range<usize>,
     output: Option<String>,
     report: Report,
 }
 
 struct Pending {
-    anchor: Arc<Request>,
+    anchor: Arc<Anchor>,
     work: Pin<Box<dyn Future<Output = (Option<String>, Report)> + Send>>,
 }
 
@@ -393,7 +314,7 @@ impl Pending {
         owner: &Arc<SegmentedDictation>,
         job: &ActiveJob,
         local: Local,
-        anchor: Request,
+        anchor: Anchor,
         generation: Option<usize>,
     ) -> Self {
         let owner = Arc::downgrade(owner);
@@ -421,16 +342,10 @@ impl Pending {
                 started.store(live, std::sync::atomic::Ordering::Relaxed);
                 live
             };
-            let writes = input
-                .target
-                .winners
-                .iter()
-                .map(|w| w.output.clone())
-                .collect();
+            let writes = input.winners.iter().map(|w| w.output.clone()).collect();
             local
                 .evaluate(
-                    &input.target.input,
-                    input.previous.as_ref().map(|a| a.input.as_str()),
+                    &input.input,
                     writes,
                     Language::for_job(&job.settings),
                     &fence,
@@ -455,13 +370,13 @@ impl Session {
         if self
             .pending
             .as_ref()
-            .is_some_and(|p| source.locate_request(&p.anchor).is_none())
+            .is_some_and(|p| source.locate(&p.anchor).is_none())
         {
             self.pending = None;
         }
         let mut size = source.text.len();
         self.book.retain_mut(|attempt| {
-            let Some(at) = source.locate_request(&attempt.anchor) else {
+            let Some(at) = source.locate(&attempt.anchor) else {
                 return false;
             };
             if let Some(output) = &attempt.output {
@@ -480,7 +395,7 @@ impl Session {
 
     fn record(&mut self, source: &Source, (mut output, report): (Option<String>, Report)) -> bool {
         let pending = self.pending.take().expect("one active pass");
-        let Some(range) = source.locate_request(&pending.anchor) else {
+        let Some(range) = source.locate(&pending.anchor) else {
             return false;
         };
         if report.aborted() {
@@ -1026,10 +941,7 @@ async fn preview(
                 false,
             )
         });
-        if let Some(anchor) = queue
-            .pop_front()
-            .and_then(|r| current.request(r, &local, Language::for_job(&job.settings)))
-        {
+        if let Some(anchor) = queue.pop_front().and_then(|r| current.anchor(r)) {
             session.pending = Some(Pending::new(
                 &run,
                 &job,
@@ -1126,7 +1038,7 @@ impl SegmentedDictation {
                     {
                         break;
                     }
-                    let Some(anchor) = source.request(range, &local, language) else {
+                    let Some(anchor) = source.anchor(range) else {
                         continue;
                     };
                     let active = session.pending.insert(Pending::new(
@@ -1191,7 +1103,7 @@ mod tests {
 
     fn groups(source: &Source, final_pass: bool) -> Vec<&str> {
         let local = Ready::new(|_| panic!("planner dispatched"))
-            .local()
+            .local(&Default::default())
             .unwrap();
         source
             .plan(&local, Language::English, &[], final_pass)
@@ -1232,7 +1144,6 @@ mod tests {
     }
     #[test]
     fn local_capacity_benchmark() {
-        let history = "we have been waiting for the morning train since the sun came up over the hills by the old station";
         for (route, ready, language) in [
             (
                 "onivo",
@@ -1245,7 +1156,7 @@ mod tests {
                 Language::English,
             ),
         ] {
-            let local = ready.local().unwrap();
+            let local = ready.local(&Default::default()).unwrap();
             for (kind, sample) in [
                 ("bilingual", "mañana salimos before the rain starts "),
                 ("escaped", r#"ella dijo "yes" en la ruta C:\work\test "#),
@@ -1258,80 +1169,14 @@ mod tests {
                     let covered: usize = groups.iter().map(|r| words(&text[r.clone()])).sum();
                     assert_eq!(covered, words(&text));
                     for range in &groups {
-                        let req = source.request(range.clone(), &local, language).unwrap();
-                        assert!(local.fits(
-                            &req.target.input,
-                            language,
-                            req.previous.as_ref().map(|p| p.input.as_str())
-                        ));
+                        assert!(local.fits(&text[range.clone()], language));
                     }
-                    for previous in [None, Some(history)] {
-                        let bytes = local.serialized_bytes(&text, language, previous);
-                        let room = 2048 - 512 - 144 - bytes as isize;
-                        let fits = local.fits(&text, language, previous);
-                        assert_eq!(fits, size <= MAX_BYTES && room >= 0);
-                        println!("{route} {kind} target={size} context={} bytes={bytes} headroom={room} wire_fit={} fit={fits} production_groups={} covered={covered}/{}", previous.is_some(), room >= 0, groups.len(), words(&text));
-                    }
+                    let bytes = local.serialized_bytes(&text, language);
+                    let room = 2048 - 512 - 144 - bytes as isize;
+                    let fits = local.fits(&text, language);
+                    assert_eq!(fits, size <= MAX_BYTES && room >= 0);
+                    println!("{route} {kind} target={size} bytes={bytes} headroom={room} wire_fit={} fit={fits} production_groups={} covered={covered}/{}", room >= 0, groups.len(), words(&text));
                 }
-            }
-        }
-    }
-
-    #[test]
-    fn context_is_bounded_by_controls_writes_and_actual_wire_space() {
-        let local = Ready::new(|_| panic!("dispatch")).local().unwrap();
-        let target = "this target stays intact";
-        let suffix = |prefix: &str, text: &str| {
-            let s = source(&format!("{prefix} {text}"), true);
-            let request = s
-                .request(prefix.len() + 1..s.text.len(), &local, Language::English)
-                .unwrap();
-            assert_eq!(request.target.input, text);
-            request.previous.map(|p| p.input)
-        };
-        let short = "a few words here";
-        assert_eq!(suffix(short, target).as_deref(), Some(short));
-        assert_eq!(
-            suffix(&format!("older spoken words\n{short}"), target).as_deref(),
-            Some(short)
-        );
-        assert_eq!(
-            suffix("older spoken words here\njust three left", target),
-            None
-        );
-        assert_eq!(
-            suffix(&format!("{short} {}", "🎧".repeat(10000)), target),
-            None
-        );
-        let long = "two words ".repeat(20);
-        assert_eq!(words(&suffix(&long, target).unwrap()), 20);
-        let full = format!("one two three {}", "x".repeat(MAX_BYTES - 14));
-        assert_eq!(full.len(), MAX_BYTES);
-        assert!(local.fits(&full, Language::English, None));
-        let shortened = suffix(&long, &full[..350]).unwrap();
-        assert!((4..15).contains(&words(&shortened)));
-        assert!(long.trim_end().ends_with(&shortened));
-        let padded = format!("one two three {}", "\"".repeat(110));
-        assert!(local.fits(&padded, Language::English, None));
-        assert_eq!(suffix(&long, &padded), None);
-
-        for count in [23, 26, 100] {
-            let write = "word ".repeat(count);
-            let matcher = Matcher::compile([("marker", write.trim())]);
-            let raw = format!("marker {target}");
-            let s = Source::new(
-                raw.clone(),
-                vec![Span::whole(raw.len())],
-                vec![],
-                Some(&matcher),
-            );
-            let previous = s.previous(write.len(), target, &local, Language::English);
-            assert_eq!(
-                previous.map(|a| a.input),
-                (count == 23).then(|| write.trim().to_owned())
-            );
-            if count == 100 {
-                assert_eq!(groups(&s, true), [target]);
             }
         }
     }
@@ -1346,7 +1191,9 @@ mod tests {
         assert_eq!(planned.join(" "), text);
         let text = "go ".repeat((MAX_SEGMENTS + 2) * GROUP_WORDS);
         let s = source(&text, true);
-        let local = Ready::new(|_| panic!("dispatch")).local().unwrap();
+        let local = Ready::new(|_| panic!("dispatch"))
+            .local(&Default::default())
+            .unwrap();
         for final_pass in [false, true] {
             let queue = s.plan(&local, Language::English, &[], final_pass);
             assert_eq!(queue.len(), MAX_SEGMENTS);
@@ -1358,7 +1205,7 @@ mod tests {
     }
 
     #[test]
-    fn revalidate_only_the_supplied_suffix_on_rebase_and_completion() {
+    fn rebase_depends_only_on_the_target_identity() {
         let target = "the same four words";
         let left = "we said that before";
         let make = |prior: &str, origin, separator: &str, matcher: Option<&Matcher>| {
@@ -1380,23 +1227,17 @@ mod tests {
             Source::new(text, spans, vec![], matcher)
         };
         let local = Ready::s1_fixture(|_| Box::pin(async { Err(()) }))
-            .local()
+            .local(&Default::default())
             .unwrap();
         let original = make(left, Origin::Original(1), " ", None);
         let range = left.len() + 1..original.text.len();
-        let request = Arc::new(
-            original
-                .request(range.clone(), &local, Language::English)
-                .unwrap(),
-        );
-        assert_eq!(request.previous.as_ref().unwrap().input, left);
+        let request = Arc::new(original.anchor(range).unwrap());
         let pending = || Pending {
             anchor: request.clone(),
             work: Box::pin(std::future::pending()),
         };
         let result = tauri::async_runtime::block_on(local.evaluate(
             target,
-            Some(left),
             vec![],
             Language::English,
             &|check| check(),
@@ -1408,27 +1249,20 @@ mod tests {
             make(left, Origin::Original(1), " ", Some(&identity)),
             make(left, Origin::Original(1), " inserted ", None),
         ] {
-            assert!(changed.locate(&request.target).is_some());
+            assert!(changed.locate(&request).is_some());
             let mut session = Session {
                 pending: Some(pending()),
                 ..Session::default()
             };
             session.record(&changed, result.clone());
-            assert!(session.book.is_empty());
-            session.pending = Some(pending());
-            session.record(&original, result.clone());
             assert_eq!(session.book.len(), 1);
             session.pending = Some(pending());
             session.rebase(&changed);
+            assert!(session.pending.is_some() && session.book.len() == 1);
+            let mut different = make(left, Origin::Original(1), " ", None);
+            different.spans[1].origin = Origin::Repair(2);
+            session.rebase(&different);
             assert!(session.pending.is_none() && session.book.is_empty());
         }
-        let mut without_context = make(left, Origin::Original(1), " ", None);
-        without_context.gaps.push(0..left.len());
-        assert!(without_context
-            .request(range, &local, Language::English)
-            .unwrap()
-            .previous
-            .is_none());
-        assert!(without_context.locate_request(&request).is_none());
     }
 }

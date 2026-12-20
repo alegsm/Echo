@@ -1,5 +1,7 @@
 //! The engine is frozen per dictation and may be revoked up to the commit fence.
 mod hosted;
+mod instructions;
+pub(crate) use instructions::{custom_capacity, custom_size, preview, Instructions, PromptPreview};
 mod manager;
 mod manifest;
 pub(crate) use manager::{Action, Envelope, Polish, WeakPolish};
@@ -35,8 +37,7 @@ use std::{
 use tokio::{sync::watch, time::Instant};
 
 use policy::Input;
-pub(crate) use policy::{unsafe_text, words, Language, Skip, MIN_WORDS};
-pub(crate) const MAX_PREVIOUS_WORDS: usize = 25;
+pub(crate) use policy::{words, Language, Skip, MIN_WORDS};
 pub(crate) const MAX_BYTES: usize = policy::MAX_BYTES;
 use super::credentials::polish::Markers;
 #[cfg(test)]
@@ -139,18 +140,13 @@ async fn pass<'a>(
     let Some(route) = route else {
         return fallback(Status::Skipped(Skip::Inactive));
     };
-    if route == Route::S1 && !matches!(input.language, Language::English) {
+    if !instructions::supports(route, input.language) {
         return fallback(Status::Skipped(Skip::UnsupportedLanguage));
     }
     if let Err(reason) = input.eligible() {
         return fallback(Status::Skipped(reason));
     }
-    let Some(body) = wire::request(
-        route,
-        &input.text,
-        input.language,
-        input.previous.as_deref(),
-    ) else {
+    let Some(body) = wire::request(route, &input.text, input.language, &input.instructions) else {
         return fallback(Status::Skipped(Skip::RequestBudget));
     };
 
@@ -171,13 +167,6 @@ async fn pass<'a>(
                 && wire::response_frames(&edit) > wire::response_frames(&input.text)
             {
                 return Some(fallback(Status::ResponseFraming));
-            }
-            if input
-                .previous
-                .as_deref()
-                .is_some_and(|previous| wire::echoed(&input.text, previous, &edit))
-            {
-                return Some(fallback(Status::Malformed));
             }
             Some(Outcome {
                 text: Some(Cow::Owned(edit)),
@@ -246,7 +235,7 @@ impl Edit {
 
 /// A preview can only be planned with a frozen local route.
 #[derive(Clone)]
-pub(crate) struct Local(Arc<Ready>);
+pub(crate) struct Local(Arc<Ready>, Instructions);
 
 impl Local {
     pub(crate) fn revoked(&self) -> bool {
@@ -257,8 +246,11 @@ impl Local {
         self.0.cancel.0.subscribe()
     }
 
-    pub(crate) fn fits(&self, text: &str, language: Language, previous: Option<&str>) -> bool {
-        text.len() <= MAX_BYTES && wire::request(self.0.route, text, language, previous).is_some()
+    pub(crate) fn fits(&self, text: &str, language: Language) -> bool {
+        // Let the pass report unsupported languages without serializing them.
+        text.len() <= MAX_BYTES
+            && (!instructions::supports(self.0.route, language)
+                || wire::request(self.0.route, text, language, &self.1).is_some())
     }
 
     pub(crate) fn edit(&self, text: String) -> Edit {
@@ -271,7 +263,6 @@ impl Local {
     pub(crate) async fn evaluate(
         &self,
         text: &str,
-        previous: Option<&str>,
         writes: Vec<Range<usize>>,
         language: Language,
         fence: &(dyn Fn(&dyn Fn() -> bool) -> bool + Sync),
@@ -279,10 +270,11 @@ impl Local {
         let mut evaluation = Evaluation::new(Some(&self.0), None);
         let edit = self
             .0
-            .evaluate_target(
-                (text, previous),
+            .evaluate_for(
+                text,
                 writes,
                 language,
+                &self.1,
                 Dispatch {
                     markers: None,
                     fence,
@@ -311,8 +303,9 @@ impl Report {
 }
 
 impl Ready {
-    pub(crate) fn local(self: &Arc<Self>) -> Option<Local> {
-        matches!(self.route, Route::Onivo | Route::S1).then(|| Local(self.clone()))
+    pub(crate) fn local(self: &Arc<Self>, instructions: &Instructions) -> Option<Local> {
+        matches!(self.route, Route::Onivo | Route::S1)
+            .then(|| Local(self.clone(), instructions.clone()))
     }
 
     #[cfg(test)]
@@ -407,6 +400,7 @@ impl Ready {
             text,
             protected,
             Language::from_hint(hint),
+            &Instructions::Low,
             job,
             &mut Evaluation::new(Some(self), None),
         )
@@ -418,18 +412,7 @@ impl Ready {
         text: &str,
         protected: Vec<Range<usize>>,
         language: Language,
-        job: Dispatch<'_>,
-        evaluation: &mut Evaluation<'_>,
-    ) -> Option<Edit> {
-        self.evaluate_target((text, None), protected, language, job, evaluation)
-            .await
-    }
-
-    async fn evaluate_target(
-        self: &Arc<Self>,
-        (text, previous): (&str, Option<&str>),
-        protected: Vec<Range<usize>>,
-        language: Language,
+        instructions: &Instructions,
         job: Dispatch<'_>,
         evaluation: &mut Evaluation<'_>,
     ) -> Option<Edit> {
@@ -443,7 +426,7 @@ impl Ready {
         }
         let input = Input {
             text: text.to_owned(),
-            previous: previous.map(str::to_owned),
+            instructions: instructions.clone(),
             protected,
             partial: false,
             language,

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-save-polish-preferences"
+description = "Enables the save_polish_preferences command without any pre-configured scope."
+commands.allow = ["save_polish_preferences"]
+
+[[permission]]
+identifier = "deny-save-polish-preferences"
+description = "Denies the save_polish_preferences command without any pre-configured scope."
+commands.deny = ["save_polish_preferences"]

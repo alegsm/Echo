@@ -65,7 +65,7 @@ Here are three possible edits.
 
 ONIVO and Hosted Polish can run without a language hint. S1-mini requires an English hint. Echo uses each accepted reply exactly as written, including spaces and line breaks. If ONIVO adds a [specific response marker](docs/architecture.md#final-polish-pass), Echo keeps that phrase as it was after Replacements. The model can make mistakes, change the meaning or language, or rewrite names, numbers, identifiers and even your Replacements. Check important details before sharing.
 
-With Local Polish, you see speech after Replacements right away. Echo waits for 12 complete words before requesting a live correction. When more speech is ready, Echo groups about 30 to 60 words together where possible, even across short sentences. The local model can use up to 25 preceding words from the same recording for context. Echo never reads History for this.
+With Local Polish, you see speech after Replacements right away. Echo waits for 12 complete words before requesting a live correction. When more speech is ready, Echo groups about 30 to 60 words together where possible, even across short sentences. The local model receives only the current group. Echo never adds earlier groups or text from History.
 
 When you stop, Echo keeps corrections that still match the speech and gives unfinished work one second in total. A final group can be as short as four words. Hosted Polish gets one second for one complete dictation. Each correction needs at least four words containing letters. The text to correct must fit both 384 UTF-8 bytes and the [request budget](docs/architecture.md#final-polish-pass). Echo keeps the text after Replacements wherever a correction fails or gets skipped. Turning off Polish before saving discards its corrections.
 

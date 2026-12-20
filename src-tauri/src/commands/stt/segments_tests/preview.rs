@@ -20,6 +20,9 @@ fn segments_dispatch_uses_frozen_prompt_without_predecessor_text() {
                 ..Default::default()
             });
             let current = Arc::new(Mutex::new(FrozenJobSettings {
+                correction: Some(crate::services::polish::Instructions::Custom(
+                    "private-sentinel".into(),
+                )),
                 prompt: base_prompt.clone(),
                 ..settings()
             }));
@@ -43,6 +46,12 @@ fn segments_dispatch_uses_frozen_prompt_without_predecessor_text() {
             let (job, _) = run.finish().await.unwrap();
             assert_eq!(job.settings.prompt, base_prompt);
             let calls = provider.calls.lock().unwrap();
+            assert!(job.settings.correction.is_some());
+            assert!(!format!("{:?}", job.settings).contains("private-sentinel"));
+            assert!(calls
+                .iter()
+                .all(|(_, settings)| settings.correction.is_none()));
+            assert!(!format!("{:?}", published.lock().unwrap()).contains("private-sentinel"));
             assert_eq!(calls[0].1.prompt, base_prompt);
             assert_eq!(calls[1].1.prompt, base_prompt);
         }

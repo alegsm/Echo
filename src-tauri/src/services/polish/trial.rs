@@ -118,12 +118,7 @@ mod local {
 
 // Measure candidates beyond the production target cap without enabling them.
 impl super::Local {
-    pub(crate) fn serialized_bytes(
-        &self,
-        text: &str,
-        language: super::Language,
-        previous: Option<&str>,
-    ) -> usize {
-        super::wire::serialize(self.0.route, text, language, previous).len()
+    pub(crate) fn serialized_bytes(&self, text: &str, language: super::Language) -> usize {
+        super::wire::serialize(self.0.route, text, language, &self.1).len()
     }
 }

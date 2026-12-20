@@ -133,6 +133,7 @@ pub(crate) use shared::{Polish, WeakPolish};
 
 mod shared {
     use super::super::Cancellation;
+    use crate::storage::{EchoStorage, PolishPreferences, StorageError, Strength};
     use std::sync::{Mutex, Weak};
     type Result<T> = std::result::Result<T, &'static str>;
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -439,6 +440,42 @@ mod shared {
 
         pub fn downgrade(&self) -> WeakPolish {
             WeakPolish(Arc::downgrade(&self.0))
+        }
+
+        pub fn save_preferences(
+            &self,
+            storage: &EchoStorage,
+            next: PolishPreferences,
+            generation: &str,
+            confirmation: Option<&str>,
+        ) -> Result<PolishPreferences> {
+            // No activation can consume the old generation between commit and publication.
+            let _setup = self.0.admission.reserve_polish_setup()?;
+            // History acquires storage before the job registry. A live job can
+            // hold the registry while checking the manager's grant.
+            let mut db = storage.lock().map_err(|_| "io_failed")?;
+            let mut state = self.lock();
+            if state.closed || state.status.generation != generation {
+                return Err("stale_generation");
+            }
+            let required = state
+                .status
+                .hosted
+                .as_ref()
+                .filter(|g| g.active && next.strength == Strength::Custom)
+                .map(|g| g.grant_id.as_str());
+            if required != confirmation {
+                return Err("stale_generation");
+            }
+            let saved = next.save(&mut db).map_err(|error| match error {
+                StorageError::RevisionConflict { .. } => "revision_conflict",
+                _ => "io_failed",
+            })?;
+            let event = state.rotate();
+            drop(state);
+            drop(db);
+            self.emit(event);
+            Ok(saved)
         }
 
         pub fn use_hosted(
