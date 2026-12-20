@@ -175,6 +175,7 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
             phase: CapturePhase::WaitingForFirstCallback,
             stream: Some(played.opened.stream),
             buffer: played.preparation.buffer,
+            meter: None,
             segmenter: super::super::segmenter::Segmenter::new(
                 played.opened.sample_rate,
                 played.opened.channel_count,
@@ -250,6 +251,12 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
                 .as_mut()
                 .expect("active capture exists while awaiting callback");
             active.phase = CapturePhase::Recording;
+            if active.reservation.owner.as_str() == "overlay" {
+                active.meter = self
+                    .level_sink
+                    .as_ref()
+                    .map(|_| level::Meter::new(active.sample_rate, active.channel_count));
+            }
             self.gate
                 .set_phase(active.reservation.generation, CapturePhase::Recording);
             CaptureSessionMetadata {
@@ -287,6 +294,7 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
         let mut active = self.take_matching_capture(&request)?;
         self.gate
             .set_phase(active.reservation.generation, CapturePhase::Stopping);
+        active.meter = None;
         self.emit_terminal(&active, "stop_requested", None, CapturePhase::Stopping);
         let duration = self.now().duration_since(active.capture_started_at);
         finish_stream(&mut active);
@@ -369,7 +377,11 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
         active: &mut ActiveCapture<Backend::Stream>,
     ) -> Result<(), CaptureError> {
         // take() releases the callback lock before segmentation, resampling or encoding.
-        for block in active.buffer.take()? {
+        let blocks = active.buffer.take()?;
+        if let Some(meter) = &mut active.meter {
+            meter.measure(&blocks, self.now());
+        }
+        for block in blocks {
             let result = active.segmenter.push(&block);
             active.buffer.recycle(block)?;
             result?;

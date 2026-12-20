@@ -12,6 +12,7 @@ use super::types::{
     NativeAudioArtifact, StopCapture, TrustedCaptureOwner,
 };
 
+mod level;
 mod lifecycle;
 mod maintenance;
 mod setup;
@@ -69,6 +70,7 @@ struct ActiveCapture<Stream> {
     phase: CapturePhase,
     stream: Option<Stream>,
     buffer: CaptureBuffer,
+    meter: Option<level::Meter>,
     segmenter: super::segmenter::Segmenter,
     artifact_id: String,
     stored_segment_count: usize,
@@ -93,6 +95,7 @@ pub(crate) struct AudioActor<Backend: CaptureBackend> {
     gate: Arc<CaptureGate>,
     policy: AudioCapturePolicy,
     event_sink: CaptureEventSink,
+    level_sink: Option<super::LevelSink>,
     backend_events: Receiver<BackendEvent>,
     backend_event_sender: SyncSender<BackendEvent>,
     diagnostics: crate::microphone_diagnostic_event::DiagnosticControl,
@@ -108,6 +111,7 @@ pub(crate) struct ActorDependencies {
     pub(crate) gate: Arc<CaptureGate>,
     pub(crate) policy: AudioCapturePolicy,
     pub(crate) event_sink: CaptureEventSink,
+    pub(crate) level_sink: Option<super::LevelSink>,
     pub(crate) backend_events: Receiver<BackendEvent>,
     pub(crate) backend_event_sender: SyncSender<BackendEvent>,
     pub(crate) diagnostics: crate::microphone_diagnostic_event::DiagnosticControl,
@@ -121,6 +125,7 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
             gate: dependencies.gate,
             policy: dependencies.policy,
             event_sink: dependencies.event_sink,
+            level_sink: dependencies.level_sink,
             backend_events: dependencies.backend_events,
             backend_event_sender: dependencies.backend_event_sender,
             diagnostics: dependencies.diagnostics,

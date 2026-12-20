@@ -247,6 +247,31 @@ pub struct CaptureEvent {
     pub artifact_bytes: usize,
 }
 
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AudioLevel {
+    pub intent_id: String,
+    pub session_id: String,
+    pub sequence: u64,
+    pub measured_at_ms: u64,
+    pub level: f64,
+    #[serde(skip)]
+    pub generation: u64,
+}
+
+pub(crate) const LEVEL_LIFETIME: Duration = Duration::from_millis(150);
+pub(crate) const LEVEL_INTERVAL: Duration = Duration::from_millis(40);
+
+pub(crate) fn level_clock_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+/// Return false to retire this session's meter. Must never wait for the renderer.
+pub(crate) type LevelSink = Arc<dyn Fn(AudioLevel) -> bool + Send + Sync>;
+
 pub type CaptureEventSink = Arc<dyn Fn(CaptureEvent) + Send + Sync>;
 
 #[derive(Clone, Debug)]

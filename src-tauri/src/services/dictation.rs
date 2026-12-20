@@ -170,7 +170,7 @@ async fn local_run(
     })
 }
 
-const TRANSCRIPTION_GAP: &str = "[Transcription gap]";
+pub(crate) const TRANSCRIPTION_GAP: &str = "[Transcription gap]";
 const MAX_SEGMENTS: usize = crate::audio::MAXIMUM_SEGMENTS;
 const MAX_SEAM_REPAIRS: usize = 3;
 const REPAIR_DURATION_LIMIT_MS: u64 = 60_000;

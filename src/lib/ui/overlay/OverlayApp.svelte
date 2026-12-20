@@ -79,11 +79,21 @@
   let unsubscribeRuntime: (() => void) | undefined;
   const styleCacheAtRest = $derived(overlayAtRest(viewState) && !expanded);
 
+  let navigating = $state(false);
+  let placements = $state(0);
+  const levelVisible = $derived(documentVisible && !navigating && !expanded && placements === 0
+    && viewState.snapshot.state === 'recording' && !hasVisibleError && !retainedPreview
+    && viewState.shell.phase === 'resting' && !viewState.actionError && !viewState.snapshot.lastError);
+
   const controller = createOverlayController(viewState, {
+    levelVisible: () => levelVisible,
     previewSuppressed: () => expanded || !documentVisible,
     reducedMotion: () => reducedMotion, refreshPreviewWindow, clearTerminalStateTimer, showTerminalStateTemporarily
   });
   const { handleRuntimeEvent } = controller;
+
+  // Own the expiry timer only while this document can display the meter.
+  $effect.pre(() => controller.syncLevelVisibility());
 
   async function recycleOverlay() {
     if (!mounted || !overlayAtRest(viewState) || !overlayWindow.atRest) return;
@@ -109,7 +119,15 @@
     mounted = true;
     const preference = window.matchMedia('(prefers-reduced-motion: reduce)');
     const syncMotion = () => { reducedMotion = preference.matches; controller.motionChanged(); syncShell(); };
-    const syncVisibility = () => { documentVisible = !document.hidden; controller.motionChanged(); };
+    const syncVisibility = () => {
+      documentVisible = !document.hidden;
+      controller.syncLevelVisibility();
+      controller.motionChanged();
+    };
+    const hidePage = () => { navigating = true; controller.syncLevelVisibility(); };
+    const showPage = () => { navigating = false; syncVisibility(); };
+    window.addEventListener('pagehide', hidePage);
+    window.addEventListener('pageshow', showPage);
     syncMotion(); syncVisibility();
     preference.addEventListener('change', syncMotion);
     document.addEventListener('visibilitychange', syncVisibility);
@@ -126,7 +144,8 @@
       if (focused?.matches('.detail-actions button')) void restoreActionFocus(focused);
     });
 
-    void overlayWindow.initialize().then(() => { if (mounted) syncShell(); });
+    placements++;
+    void overlayWindow.initialize().then(placementFinished);
 
     runtime
       .getSnapshot()
@@ -141,6 +160,8 @@
       mounted = false;
       preference.removeEventListener('change', syncMotion);
       document.removeEventListener('visibilitychange', syncVisibility);
+      window.removeEventListener('pagehide', hidePage);
+      window.removeEventListener('pageshow', showPage);
       motionGeneration++;
       if (motionFrame !== undefined) cancelAnimationFrame(motionFrame);
       unsubscribeRuntime?.();
@@ -214,12 +235,18 @@
     });
   }
 
+  function placementFinished() {
+    placements--;
+    if (mounted) syncShell();
+  }
+
   function refreshPreviewWindow() {
+    placements++;
     syncShell();
     void Promise.all([
       overlayWindow.setPreview(retainedPreview),
       overlayWindow.setWarning(Boolean(presentation.warningText))
-    ]).then(syncShell);
+    ]).then(placementFinished);
   }
 
   function finishShell(generation: number) {
@@ -284,10 +311,12 @@
 
   async function toggleDetails(event: MouseEvent, collapse = false) {
     const keyboard = event.detail === 0;
+    placements++;
+    controller.syncLevelVisibility();
     const resize = collapse ? overlayWindow.collapseFrom(event) : overlayWindow.toggle(event);
     controller.motionChanged();
     await resize;
-    syncShell();
+    placementFinished();
     if (!keyboard || !mounted) return;
     await tick();
     if (!mounted) return;
@@ -302,6 +331,7 @@
 </svelte:head>
 
 <OverlaySurface
+  light={levelVisible ? viewState.light : undefined}
   model={{
     actions: viewState.actions,
     recoveryNotice: overlayWindow.previewReady ? presentation.recoveryNotice : '',

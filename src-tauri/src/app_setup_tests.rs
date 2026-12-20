@@ -795,3 +795,346 @@ fn progress_uses_only_the_capture_channel() {
     );
     assert_eq!(broadcasts.load(Ordering::SeqCst), 1);
 }
+
+mod recording_levels {
+    use super::*;
+    use crate::audio::tests::fixtures::{begin, metered_capture, owner};
+    use crate::audio::{CancelCapture, CaptureIntent, CapturePurpose, StopCapture};
+    use crate::services::dictation::{PartialTranscriptEvent, PartialTranscriptStatus};
+    use std::sync::mpsc;
+
+    fn begin_level(capture: &DesktopAudioCapture, intent: &str) -> AudioLevel {
+        let reservation = capture
+            .reserve(
+                owner("overlay"),
+                CaptureIntent {
+                    intent_id: intent.into(),
+                    purpose: CapturePurpose::PushToTalk,
+                },
+            )
+            .unwrap();
+        let generation = reservation.generation;
+        let session = capture.begin(reservation).unwrap();
+        AudioLevel {
+            generation,
+            intent_id: session.intent_id,
+            session_id: session.session_id,
+            measured_at_ms: 1_000,
+            sequence: 1,
+            level: 0.5,
+        }
+    }
+
+    fn scheduled(levels: &Arc<LevelDispatch>) -> (LevelSink, mpsc::Receiver<LevelJob>) {
+        let (tx, jobs) = mpsc::channel();
+        (levels.level_sink(move |job| tx.send(job).unwrap()), jobs)
+    }
+
+    #[test]
+    fn held_completion_bounds_drains_across_restart_and_never_replays() {
+        let levels = Arc::new(LevelDispatch::default());
+        let (sink, jobs) = scheduled(&levels);
+        let (capture, input) = metered_capture(levels.capture_sink(|_| {}), sink.clone());
+        let first = begin_level(&capture, "first");
+        let feed = || {
+            input.feed_samples(&capture, &[0.5; 960]);
+            capture.advance_time(LEVEL_INTERVAL);
+        };
+        let mut now = Instant::now();
+        let mut emitted = Vec::new();
+        let mut dispatch = || {
+            let mut callback = None;
+            jobs.try_recv().unwrap().deliver(
+                &capture,
+                (now, level_clock_ms()),
+                |level| {
+                    emitted.push((level.intent_id, level.sequence));
+                    Ok(())
+                },
+                |done| {
+                    callback = Some(done);
+                    Ok(())
+                },
+            );
+            now += LEVEL_INTERVAL;
+            callback.unwrap()
+        };
+        feed();
+        feed();
+        let first_done = dispatch();
+        for _ in 0..100 {
+            feed();
+        }
+        capture
+            .cancel(CancelCapture {
+                owner: owner("overlay"),
+                intent_id: first.intent_id.clone(),
+                session_id: Some(first.session_id.clone()),
+                reason: "cancelled",
+            })
+            .unwrap();
+        capture.snapshot().unwrap();
+        assert!(!sink(first));
+        begin(&capture, owner("overlay"), "second");
+        feed();
+        assert!(jobs.try_recv().is_err());
+        first_done("0".into());
+        assert!(jobs.try_recv().is_err());
+        feed();
+        let second_done = dispatch();
+        drop(first_done);
+        feed();
+        assert!(jobs.try_recv().is_err());
+        drop(second_done);
+        assert!(jobs.try_recv().is_err());
+        feed();
+        drop(dispatch());
+        assert_eq!(
+            emitted,
+            [
+                ("first".into(), 2),
+                ("second".into(), 2),
+                ("second".into(), 4)
+            ]
+        );
+        capture.shutdown();
+    }
+
+    #[test]
+    fn failed_emit_and_eval_release_only_their_own_attempt() {
+        let levels = Arc::new(LevelDispatch::default());
+        let (sink, jobs) = scheduled(&levels);
+        let (capture, _) = metered_capture(levels.capture_sink(|_| {}), sink.clone());
+        let mut level = begin_level(&capture, "live");
+        let mut emitted = Vec::new();
+        let mut failed = None;
+        let mut held = None;
+        let mut now = Instant::now();
+        for sequence in 1..=4 {
+            level.sequence = sequence;
+            assert!(sink(level.clone()));
+            jobs.try_recv().unwrap().deliver(
+                &capture,
+                (now, 1000),
+                |level| {
+                    if sequence == 1 {
+                        return Err(tauri::Error::WindowNotFound);
+                    }
+                    emitted.push(level.sequence);
+                    Ok(())
+                },
+                |done| match sequence {
+                    1 => panic!("failed emit must skip evaluation"),
+                    2 => {
+                        failed = Some(done);
+                        Err(tauri::Error::WindowNotFound)
+                    }
+                    _ => {
+                        held = Some(done);
+                        Ok(())
+                    }
+                },
+            );
+            if sequence == 3 {
+                failed.take().unwrap()("0".into());
+                assert!(sink(level.clone()));
+                assert!(jobs.try_recv().is_err());
+                held.take().unwrap()("0".into());
+            }
+            now += LEVEL_INTERVAL;
+        }
+        assert_eq!(emitted, [2, 3, 4]);
+        capture.shutdown();
+    }
+
+    #[test]
+    fn dispatch_rechecks_capture_gate_age_and_rate_before_emitting() {
+        let levels = Arc::new(LevelDispatch::default());
+        let (sink, jobs) = scheduled(&levels);
+        let (stopping, stopped) = mpsc::channel();
+        let (resume, wait) = mpsc::channel();
+        let wait = Mutex::new(wait);
+        let events = levels.capture_sink(|_| {});
+        let probe = sink.clone();
+        let (capture, input) = metered_capture(
+            Arc::new(move |event| {
+                if event.phase == CapturePhase::Stopping {
+                    stopping.send(()).unwrap();
+                    let pending = wait
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .unwrap();
+                    events(event);
+                    assert!(!probe(pending), "Stopping must retire before Idle");
+                    return;
+                }
+                events(event);
+            }),
+            sink.clone(),
+        );
+        let mut level = begin_level(&capture, "live");
+        let mut emitted = Vec::new();
+        let now = Instant::now();
+        let mut dispatch = |offset, wall| {
+            jobs.try_recv().unwrap().deliver(
+                &capture,
+                (now + std::time::Duration::from_millis(offset), wall),
+                |level| {
+                    emitted.push(level.sequence);
+                    Ok(())
+                },
+                |_| Ok(()),
+            );
+        };
+        assert!(!sink(AudioLevel {
+            session_id: "other".into(),
+            ..level.clone()
+        }));
+        assert!(sink(AudioLevel {
+            generation: level.generation + 1,
+            ..level.clone()
+        }));
+        dispatch(0, 1000);
+        for (sequence, offset, wall) in
+            [(2, 40, 1151), (3, 80, 999), (4, 120, 1150), (5, 159, 1150)]
+        {
+            level.sequence = sequence;
+            assert!(sink(level.clone()));
+            dispatch(offset, wall);
+        }
+
+        // Pause between the real gate entering Stopping and the sink retiring the slot.
+        input.feed(&capture, 0.5, 500);
+        level.sequence = 6;
+        assert!(sink(level.clone()));
+        std::thread::scope(|scope| {
+            let stop = scope.spawn(|| {
+                capture.stop(StopCapture {
+                    owner: owner("overlay"),
+                    intent_id: level.intent_id.clone(),
+                    session_id: level.session_id.clone(),
+                })
+            });
+            stopped
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            dispatch(200, 1000);
+            resume.send(level.clone()).unwrap();
+            stop.join().unwrap().unwrap();
+        });
+        assert!(!sink(level));
+        assert_eq!(emitted, [4]);
+        capture.shutdown();
+    }
+
+    #[test]
+    fn only_matching_speech_retires_pending_levels_and_all_partials_are_forwarded() {
+        let levels = Arc::new(LevelDispatch::default());
+        let (sink, jobs) = scheduled(&levels);
+        let (capture, _) = metered_capture(levels.capture_sink(|_| {}), sink.clone());
+        let level = begin_level(&capture, "live");
+        let (tx, forwarded) = mpsc::channel();
+        let publish = levels.partial_publisher(Arc::new(move |event| tx.send(event).unwrap()));
+        let speech = PartialTranscriptEvent {
+            dictation_id: level.intent_id.clone(),
+            session_id: level.session_id.clone(),
+            job_sequence: 1,
+            ordinal: 1,
+            text: format!("{TRANSCRIPTION_GAP} speech"),
+            can_correct: None,
+            corrections: None,
+            changed_words: None,
+            status: None,
+        };
+        let mut emitted = Vec::new();
+        let mut now = Instant::now();
+        for event in [
+            PartialTranscriptEvent {
+                status: Some(PartialTranscriptStatus::Retrying),
+                ..speech.clone()
+            },
+            PartialTranscriptEvent {
+                text: format!("  {TRANSCRIPTION_GAP} {TRANSCRIPTION_GAP} "),
+                ..speech.clone()
+            },
+            PartialTranscriptEvent {
+                session_id: "other".into(),
+                ..speech.clone()
+            },
+            PartialTranscriptEvent {
+                dictation_id: "other".into(),
+                ..speech.clone()
+            },
+            speech.clone(),
+        ] {
+            assert!(sink(level.clone()));
+            publish(event.clone());
+            assert_eq!(forwarded.try_recv().unwrap(), event);
+            jobs.try_recv().unwrap().deliver(
+                &capture,
+                (now, 1000),
+                |level| {
+                    emitted.push(level.level);
+                    Ok(())
+                },
+                |_| Ok(()),
+            );
+            now += LEVEL_INTERVAL;
+        }
+        assert_eq!(emitted, [0.5; 4]);
+        assert!(!sink(level));
+        capture.shutdown();
+    }
+}
+
+#[test]
+fn recording_levels_recover_when_the_webview_discards_its_callback() {
+    use crate::audio::tests::fixtures::{begin, metered_capture, owner};
+    use tauri::Listener;
+
+    let app = app(CountingStore::default());
+    let (tx, events) = std::sync::mpsc::channel();
+    let _windows = ["dashboard", "overlay"].map(|label| {
+        let window = tauri::WebviewWindowBuilder::new(&app, label, Default::default())
+            .build()
+            .unwrap();
+        let tx = tx.clone();
+        window.listen("echo-audio-level", move |event| {
+            let payload: serde_json::Value = serde_json::from_str(event.payload()).unwrap();
+            tx.send((label, payload)).unwrap();
+        });
+        window
+    });
+
+    let levels = Arc::new(LevelDispatch::default());
+    let (tx, jobs) = std::sync::mpsc::channel();
+    let (capture, input) = metered_capture(
+        levels.capture_sink(|_| {}),
+        levels.level_sink(move |job| tx.send(job).unwrap()),
+    );
+    app.manage(capture.clone());
+    let session = begin(&capture, owner("overlay"), "live");
+    let mut now = Instant::now();
+    for sequence in 1..=2 {
+        input.feed_samples(&capture, &[0.5; 960]);
+        // MockRuntime accepts the script but drops its callback without invoking it.
+        for job in jobs.try_iter() {
+            job.dispatch(app.handle(), || (now, level_clock_ms()));
+        }
+        let received: Vec<_> = events.try_iter().collect();
+        assert_eq!(
+            received.len(),
+            1,
+            "level {sequence} should reach the overlay"
+        );
+        let (target, payload) = &received[0];
+        assert_eq!(*target, "overlay");
+        assert_eq!(payload["sessionId"], session.session_id);
+        assert_eq!(payload["sequence"], sequence);
+        assert!(payload["level"].as_f64().unwrap() > 0.5);
+        now += LEVEL_INTERVAL;
+        capture.advance_time(LEVEL_INTERVAL);
+    }
+    capture.shutdown();
+}

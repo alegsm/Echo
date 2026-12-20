@@ -1263,3 +1263,59 @@ test.each(['projection', 'delivery', 'silent'])('visible release with %s first s
     expect(h.target.querySelectorAll('h1')).toHaveLength(1);
   } finally { proto.getBoundingClientRect = original; await h.cleanup(); }
 });
+
+test('only fresh recording levels light the resting glass across visibility, details and navigation', async () => {
+  const h = await overlay();
+  const original = Date.now;
+  let now = original() + 100;
+  Date.now = () => now;
+  try {
+    const light = () => h.target.querySelector<import('happy-dom').HTMLElement>('.orb-shell > .recording-level');
+    const send = (level: number | null, measuredAtMs = now) => h.send({ type: 'recording_level',
+      intentId: 'a', sessionId: 's', measuredAtMs, level });
+    await h.send({ type: 'partial_transcript_changed', projection: {
+      dictationId: 'a', ordinal: -1, phase: 'active', eligible: false, text: ''
+    } });
+    await h.state('requesting_microphone');
+    await send(1);
+    expect(light()).toBeNull();
+    await h.state('recording');
+    await send(0);
+    expect(light()?.style.getPropertyValue('--level')).toBe('0');
+    await send(1);
+    expect(light()?.style.getPropertyValue('--level')).toBe('1');
+    now += 150;
+    h.elapse(150);
+    expect(light()?.style.getPropertyValue('--level')).toBe('0');
+    await send(1);
+    h.hidden(true);
+    expect(light()).toBeNull();
+    now += 10;
+    h.hidden(false);
+    await send(1, now - 1);
+    expect(light()).toBeNull();
+    await send(0.5);
+    expect(light()?.style.getPropertyValue('--level')).toBe('0.5');
+    const click = async (selector: string) => {
+      h.target.querySelector<import('happy-dom').HTMLButtonElement>(selector)!.click();
+      await h.settle();
+    };
+    await click('.matrix-shell');
+    await send(1);
+    expect(light()).toBeNull();
+    now += 10;
+    await click('.collapse-button');
+    await send(1, now - 1);
+    expect(light()).toBeNull();
+    await send(1);
+    expect(light()).not.toBeNull();
+    h.window.dispatchEvent(new h.window.Event('pagehide'));
+    await send(1);
+    expect(light()).toBeNull();
+    h.window.dispatchEvent(new h.window.Event('pageshow'));
+    await send(1);
+    expect(light()).not.toBeNull();
+    await send(null);
+    expect(light()).toBeNull();
+  } finally { Date.now = original; await h.cleanup(); }
+});

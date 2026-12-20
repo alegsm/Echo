@@ -1,4 +1,4 @@
-import type { DestinationChange } from '#lib/core/types.ts';
+import { hasPreviewSpeech, type DestinationChange } from '#lib/core/types.ts';
 import type { EchoSettings, ProviderId } from '#lib/core/settings.ts';
 import type {
   DesktopPermissions,
@@ -56,14 +56,18 @@ export function createDesktopRuntime(options: DesktopRuntimeOptions): EchoRuntim
 class DesktopRuntime implements EchoRuntime {
   readonly kind = 'tauri' as const;
   readonly mode = 'desktop' as const;
+  private readonly capture;
   private readonly dictation;
+  private unlistenLevels?: () => void;
   private readonly history;
   private readonly hotkeys;
   private isDisposed = false;
   private readonly listeners = new Set<(event: EchoRuntimeEvent) => void>();
   private readonly ready: Promise<void>;
   private readonly partialTranscript = createPartialTranscriptState((projection) => {
-    if (this.options.hotkeyOwner) this.emit({ type: 'partial_transcript_changed', projection });
+    if (!this.options.hotkeyOwner) return;
+    if (projection.phase !== 'active' || hasPreviewSpeech(projection)) this.retireLevels(projection.dictationId);
+    this.emit({ type: 'partial_transcript_changed', projection });
   });
   private readonly settings;
   private readonly state;
@@ -100,12 +104,13 @@ class DesktopRuntime implements EchoRuntime {
         }
         : undefined
     });
+    this.capture = createCaptureIntentController({
+      client: captureClient,
+      purpose: 'push_to_talk',
+      onIntent: (id) => this.partialTranscript.begin(id)
+    });
     this.dictation = createDictationController({
-      capture: createCaptureIntentController({
-        client: captureClient,
-        purpose: 'push_to_talk',
-        onIntent: (id) => this.partialTranscript.begin(id)
-      }),
+      capture: this.capture,
       delivery,
       clock: this.clock,
       onActions: options.hotkeyOwner ? actions => this.emit({ type: 'dictation_actions_changed', ...actions }) : undefined,
@@ -142,7 +147,7 @@ class DesktopRuntime implements EchoRuntime {
       void this.applySettings(settings);
       this.emit({ type: 'settings_changed' });
     });
-    this.ready = this.initialize();
+    this.ready = this.initialize(captureClient);
   }
 
   async startRecording() {
@@ -151,6 +156,7 @@ class DesktopRuntime implements EchoRuntime {
   }
 
   async stopRecording() {
+    this.retireLevels();
     this.recopySlot = undefined;
     if (this.hotkeys.hasIntent()) this.hotkeys.reset();
     await this.ready;
@@ -300,10 +306,13 @@ class DesktopRuntime implements EchoRuntime {
 
   async dispose() {
     if (this.isDisposed) return;
+    this.retireLevels();
     if (this.hotkeys.hasIntent()) this.hotkeys.reset();
     this.isDisposed = true;
     this.recopySlot = undefined;
     this.listeners.clear();
+    if (this.unlistenLevels) void Promise.resolve().then(this.unlistenLevels).catch(() => undefined);
+    this.unlistenLevels = undefined;
     this.unlistenEpoch?.();
     this.unlistenCredentials?.();
     this.unlistenCredentials = undefined;
@@ -317,7 +326,7 @@ class DesktopRuntime implements EchoRuntime {
     await Promise.all([this.hotkeys.dispose(), this.dictation.dispose()]);
   }
 
-  private async initialize() {
+  private async initialize(captureClient: ReturnType<typeof createNativeCaptureClient>) {
     if (this.options.hotkeyOwner) {
       const stop = await this.options.boundary.listen<number>('echo-destination-epoch', event =>
         this.dictation.advanceEpoch(event.payload));
@@ -333,12 +342,29 @@ class DesktopRuntime implements EchoRuntime {
     if (this.options.hotkeyOwner) {
       await this.listenForRecycleRequests();
       if (this.isDisposed) return;
+      // The optional meter must never hold up shortcut registration or teardown.
+      void captureClient.listenLevels(event => {
+        if (this.isDisposed || this.state.getSnapshot()?.state !== 'recording' || !this.capture.acceptLevel(event)) return;
+        const { intentId, sessionId, measuredAtMs, level } = event;
+        this.emit({ type: 'recording_level', intentId, sessionId, measuredAtMs, level });
+      }).then(stop => {
+        if (this.isDisposed) return stop();
+        this.unlistenLevels = stop;
+      }).catch(() => undefined);
       await this.hotkeys.start();
     }
   }
 
+  private retireLevels(id?: string) {
+    if (!this.options.hotkeyOwner) return;
+    const session = this.capture.retireLevels(id);
+    if (session) this.emit({ type: 'recording_level', intentId: session.intentId,
+      sessionId: session.sessionId, measuredAtMs: Date.now(), level: null });
+  }
+
   private onCapture(event: CaptureEvent) {
     if (!this.dictation.matchesCapture(event)) return;
+    if (event.phase === 'stopping' || event.phase === 'idle') this.retireLevels();
     if (event.phase === 'recording') {
       this.emit({ type: 'recording_progress', intentId: event.intentId!, sessionId: event.sessionId!,
         elapsedMs: event.elapsedMs, limitMs: event.limitMs });
@@ -367,6 +393,7 @@ class DesktopRuntime implements EchoRuntime {
 
   /** Native settles a `recopy_gesture` cancel with no error; every other cancel keeps its reason. */
   private async cancelCapture(reason?: 'recopy_gesture') {
+    this.retireLevels();
     if (this.hotkeys.hasIntent()) this.hotkeys.reset();
     await this.ready;
     this.partialTranscript.clear();

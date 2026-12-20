@@ -1,3 +1,4 @@
+import { hasPreviewSpeech, LEVEL_LIFETIME_MS } from '#lib/core/types.ts';
 import { defaultSettings } from '#lib/core/settings.ts';
 import type { DictationActions, EchoErrorCode, EchoRuntimeEvent, EchoSnapshot } from '#lib/core/types.ts';
 import { emptyShell, reduceShell } from './overlay-shell-phase';
@@ -28,6 +29,7 @@ export function initialOverlayState() {
     actions: {} as DictationActions,
     handsFree: false, actionError: null as string | null, terminalStateVisible: false,
     copyStatus: null as string | null, preview: emptyPreview, shell: emptyShell,
+    light: { level: null as number | null, decaying: false },
     recordingProgress: null as Extract<EchoRuntimeEvent, { type: 'recording_progress' }> | null,
     warningAnnouncement: '',
     captureIntentId: undefined as string | undefined,
@@ -39,6 +41,7 @@ export function initialOverlayState() {
 export type OverlayState = ReturnType<typeof initialOverlayState>;
 type OverlayEffects = {
   reducedMotion: boolean | (() => boolean);
+  levelVisible?: () => boolean;
   previewSuppressed?: () => boolean;
   refreshPreviewWindow: () => void;
   clearTerminalStateTimer: () => void;
@@ -94,6 +97,53 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
   let disposed = false;
   const visible = effects.previewSuppressed ? new Set<string>() : undefined;
   let timerGeneration = 0;
+  let levelTimer: ReturnType<typeof setTimeout> | undefined;
+  let levelGeneration = 0;
+  let visibleSince: number | undefined;
+  let levelSession: string | undefined;
+  let levelRetired = false;
+
+  function clearLevel() {
+    clearTimeout(levelTimer);
+    levelGeneration++;
+    state.light.level = null;
+    state.light.decaying = false;
+    visibleSince = undefined;
+  }
+
+  function syncLevelVisibility() {
+    if (!effects.levelVisible?.() || disposed || levelRetired) {
+      clearLevel();
+    } else {
+      visibleSince ??= Date.now();
+    }
+  }
+
+  function handleLevel(event: Extract<EchoRuntimeEvent, { type: 'recording_level' }>) {
+    if (event.intentId !== state.captureIntentId || levelRetired ||
+      (state.recordingProgress && state.recordingProgress.sessionId !== event.sessionId) ||
+      (levelSession && levelSession !== event.sessionId)) return;
+    if (event.level === null) {
+      levelRetired = true;
+      clearLevel();
+      return;
+    }
+    const age = Date.now() - event.measuredAtMs;
+    if (visibleSince === undefined || event.measuredAtMs < visibleSince || !effects.levelVisible?.()
+      || !Number.isSafeInteger(event.measuredAtMs) || age < 0 || age > LEVEL_LIFETIME_MS
+      || !Number.isFinite(event.level) || event.level < 0 || event.level > 1) return;
+    levelSession = event.sessionId;
+    clearTimeout(levelTimer);
+    const generation = ++levelGeneration;
+    state.light.level = event.level;
+    state.light.decaying = false;
+    levelTimer = setTimeout(() => {
+      if (disposed || generation !== levelGeneration) return;
+      state.light.decaying = true;
+      state.light.level = 0;
+    }, LEVEL_LIFETIME_MS - age);
+  }
+
   let noticeTimer: ReturnType<typeof setTimeout> | undefined;
   let notice: { kind: 'gap' | 'retrying'; ordinal?: number } | undefined;
   function showNotice(kind: 'gap' | 'retrying', ordinal: number | undefined) {
@@ -168,6 +218,7 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
 
   function handleRuntimeEvent(event: EchoRuntimeEvent) {
     if (disposed) return;
+    if (event.type === 'recording_level') return handleLevel(event);
     const before = overlayPresentation(state);
     if (event.type === 'dictation_actions_changed') {
       state.actions = { pendingJob: event.pendingJob, recovery: event.recovery };
@@ -181,12 +232,20 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
       const projection = event.projection;
       if (projection.phase === 'active' && projection.ordinal === -1 &&
           projection.dictationId !== state.captureIntentId) {
+        clearLevel();
+        levelSession = undefined;
+        levelRetired = false;
         state.captureIntentId = projection.dictationId;
+        syncLevelVisibility();
         state.recordingProgress = null;
         state.warningAnnouncement = '';
         clearTimeout(noticeTimer);
         notice = undefined;
         state.transcriptionNotice = '';
+      }
+      if (projection.dictationId === state.captureIntentId && (projection.phase !== 'active' || hasPreviewSpeech(projection))) {
+        levelRetired = true;
+        clearLevel();
       }
       if (projection.dictationId === state.captureIntentId && projection.phase === 'active' && projection.status) {
         // A gap notice always runs its full time; a recovery clears only its own piece's retry notice.
@@ -267,6 +326,7 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
 
   return {
     handleRuntimeEvent,
+    syncLevelVisibility,
     hideCopyNotice,
     previewMeasured(ids: string[]) {
       if (disposed || !visible) return;
@@ -279,6 +339,7 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
     },
     dispose() {
       disposed = true;
+      clearLevel();
       visible?.clear();
       clearTimeout(previewTimer); clearTimeout(noticeTimer); clearTimeout(copyNoticeTimer);
     }

@@ -25,7 +25,9 @@ use actor::{ActorCommand, ActorDependencies, AudioActor};
 use backend::{CaptureBackend, CpalCaptureBackend};
 use gate::CaptureGate;
 pub(crate) use tail_level::{tail_level, TailLevel};
-pub(crate) use types::MAXIMUM_SEGMENTS;
+pub(crate) use types::{
+    level_clock_ms, AudioLevel, LevelSink, LEVEL_INTERVAL, LEVEL_LIFETIME, MAXIMUM_SEGMENTS,
+};
 pub(crate) use wav::encode_wav;
 
 #[cfg(test)]
@@ -55,17 +57,38 @@ struct CoordinatorInner {
 }
 
 impl DesktopAudioCapture {
-    pub fn start(
-        policy: AudioCapturePolicy,
-        event_sink: CaptureEventSink,
-    ) -> Result<Self, CaptureError> {
-        Self::start_with_backend(CpalCaptureBackend, policy, event_sink)
+    pub(crate) fn recording_level_current(&self, level: &AudioLevel) -> bool {
+        let gate = &self.inner.gate;
+        gate.pending().is_some_and(|(phase, _, intent, session)| {
+            phase == CapturePhase::Recording
+                && intent == level.intent_id
+                && session.as_ref() == Some(&level.session_id)
+                && gate.is_current(level.generation)
+        })
     }
 
+    pub(crate) fn start(
+        policy: AudioCapturePolicy,
+        event_sink: CaptureEventSink,
+        level_sink: LevelSink,
+    ) -> Result<Self, CaptureError> {
+        Self::start_metered(CpalCaptureBackend, policy, event_sink, Some(level_sink))
+    }
+
+    #[cfg(test)]
     fn start_with_backend<Backend: CaptureBackend>(
         backend: Backend,
         policy: AudioCapturePolicy,
         event_sink: CaptureEventSink,
+    ) -> Result<Self, CaptureError> {
+        Self::start_metered(backend, policy, event_sink, None)
+    }
+
+    fn start_metered<Backend: CaptureBackend>(
+        backend: Backend,
+        policy: AudioCapturePolicy,
+        event_sink: CaptureEventSink,
+        level_sink: Option<LevelSink>,
     ) -> Result<Self, CaptureError> {
         let gate = Arc::new(CaptureGate::default());
         let (commands, command_receiver) = mpsc::channel();
@@ -85,6 +108,7 @@ impl DesktopAudioCapture {
                         gate: actor_gate,
                         policy,
                         event_sink,
+                        level_sink,
                         backend_events: backend_event_receiver,
                         backend_event_sender: backend_events,
                         diagnostics: actor_diagnostics,

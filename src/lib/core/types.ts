@@ -82,7 +82,14 @@ export type DictationActions = {
   recovery?: { id: number; secondsRemaining: number; count: number };
 };
 
+export const LEVEL_LIFETIME_MS = 150;
+
+export function hasPreviewSpeech(projection: PartialTranscriptProjection) {
+  return !projection.status && projection.text.split('[Transcription gap]').some(part => part.trim().length > 0);
+}
+
 export type EchoRuntimeEvent =
+  | { type: 'recording_level'; intentId: string; sessionId: string; measuredAtMs: number; level: number | null }
   | ({ type: 'dictation_actions_changed' } & DictationActions)
   | { type: 'state_changed'; snapshot: EchoSnapshot }
   | { type: 'hands_free_changed'; active: boolean }

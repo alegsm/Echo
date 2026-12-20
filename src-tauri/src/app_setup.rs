@@ -1,7 +1,11 @@
-use crate::audio::{AudioCapturePolicy, DesktopAudioCapture, TrustedCaptureOwner};
+use crate::audio::{
+    level_clock_ms, AudioCapturePolicy, AudioLevel, CaptureEvent, CaptureEventSink, CapturePhase,
+    DesktopAudioCapture, LevelSink, TrustedCaptureOwner, LEVEL_INTERVAL, LEVEL_LIFETIME,
+};
 use crate::commands::stt::segments::CaptureDictations;
 use crate::services::apple_speech::AppleSpeech;
 use crate::services::background_mode::{self, CloseAction};
+use crate::services::dictation::{SegmentPublisher, TRANSCRIPTION_GAP};
 use crate::services::local_models::LocalModels;
 use crate::services::login_item;
 use crate::services::polish::Polish;
@@ -9,6 +13,8 @@ use crate::services::runtime::EchoRuntime;
 use crate::services::transcription_jobs::TranscriptionJobs;
 use crate::services::updater;
 use crate::{commands, platform};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use tauri::{AppHandle, Emitter, LogicalSize, Manager, WindowEvent};
 use tauri_plugin_global_shortcut::GlobalShortcutExt;
 
@@ -100,6 +106,9 @@ fn show_tray_and_dashboard(app: &tauri::App, dashboard_visible: bool) {
 }
 
 pub fn shutdown_application<R: tauri::Runtime>(app: &AppHandle<R>) {
+    if let Some(levels) = app.try_state::<Arc<LevelDispatch>>() {
+        levels.clear();
+    }
     if let Some(service) = app.try_state::<crate::services::credentials::CredentialService>() {
         service.polish.close();
     }
@@ -183,17 +192,27 @@ fn initialize_runtime(
             }
         });
     }
+    let levels = Arc::new(LevelDispatch::default());
+    app.manage(levels.clone());
+    let partial = commands::stt::events::overlay_partial_publisher(app.handle().clone());
     app.manage(CaptureDictations::with_partial_publisher(
-        commands::stt::events::overlay_partial_publisher(app.handle().clone()),
+        levels.partial_publisher(partial),
     ));
+    let level_handle = app.handle().clone();
     let event_handle = app.handle().clone();
     let runtime = app.state::<EchoRuntime>().inner().clone();
     let audio_capture = DesktopAudioCapture::start(
         AudioCapturePolicy::default(),
-        std::sync::Arc::new(move |event| {
+        levels.capture_sink(move |event| {
             commands::stt::segments::capture_event(&event_handle, &event);
             publish_capture_state(&event_handle, &runtime, &event);
             let _ = event_handle.emit("echo-audio-capture", event);
+        }),
+        levels.level_sink(move |queue| {
+            let app = level_handle.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                queue.dispatch(&app, || (Instant::now(), level_clock_ms()))
+            });
         }),
     )
     .map_err(|error| std::io::Error::other(error.to_string()))?;
@@ -269,6 +288,7 @@ fn configure_overlay(app: &tauri::App, audio_capture: &DesktopAudioCapture) {
             event,
             WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed
         ) {
+            app_handle.state::<Arc<LevelDispatch>>().clear();
             platform::set_fn_hotkey_capture_enabled(false);
             if let Err(error) = app_handle.global_shortcut().unregister_all() {
                 log::warn!("Could not unregister overlay shortcuts: {error}");
@@ -409,5 +429,187 @@ fn publish_modifier_availability(app: &AppHandle, available: bool) {
         .set_native_modifier_available(available)
     {
         let _ = app.emit("echo-desktop-state", envelope);
+    }
+}
+
+#[derive(Default)]
+struct LevelDispatch(Mutex<LevelSlot>);
+
+#[derive(Default)]
+struct LevelSlot {
+    session: Option<(String, String)>,
+    pending: Option<AudioLevel>,
+    busy: bool,
+    last: Option<Instant>,
+}
+
+struct LevelJob(Arc<LevelDispatch>);
+type LevelCallback = Box<dyn Fn(String) + Send + Sync>;
+
+impl LevelSlot {
+    fn matches(&self, intent: &str, session: &str) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|(i, s)| i == intent && s == session)
+    }
+}
+
+impl LevelDispatch {
+    fn capture_sink(
+        self: &Arc<Self>,
+        publish: impl Fn(CaptureEvent) + Send + Sync + 'static,
+    ) -> CaptureEventSink {
+        let levels = self.clone();
+        Arc::new(move |event| {
+            if let (Some(intent), Some(session)) = (&event.intent_id, &event.session_id) {
+                if event.outcome == "first_callback" {
+                    levels.begin(intent, session);
+                } else if matches!(event.phase, CapturePhase::Stopping | CapturePhase::Idle) {
+                    levels.retire(intent, session);
+                }
+            }
+            publish(event);
+        })
+    }
+
+    fn partial_publisher(self: &Arc<Self>, publish: SegmentPublisher) -> SegmentPublisher {
+        let levels = self.clone();
+        Arc::new(move |event| {
+            if event.status.is_none()
+                && event
+                    .text
+                    .split(TRANSCRIPTION_GAP)
+                    .any(|piece| !piece.trim().is_empty())
+            {
+                levels.retire(&event.dictation_id, &event.session_id);
+            }
+            publish(event);
+        })
+    }
+
+    fn level_sink(
+        self: &Arc<Self>,
+        schedule: impl Fn(LevelJob) + Send + Sync + 'static,
+    ) -> LevelSink {
+        let levels = self.clone();
+        Arc::new(move |level| {
+            let Ok(mut slot) = levels.0.try_lock() else {
+                return true;
+            };
+            if !slot.matches(&level.intent_id, &level.session_id) {
+                return false;
+            }
+            slot.pending = Some(level);
+            if !slot.busy {
+                slot.busy = true;
+                drop(slot);
+                schedule(LevelJob(levels.clone()));
+            }
+            true
+        })
+    }
+
+    // Never hold the slot lock over scheduling, gate checks, Tauri or JS.
+    fn begin(&self, intent: &str, session: &str) {
+        if let Ok(mut slot) = self.0.lock() {
+            slot.session = Some((intent.to_owned(), session.to_owned()));
+            slot.pending = None;
+        }
+    }
+
+    fn retire(&self, intent: &str, session: &str) {
+        if let Ok(mut slot) = self.0.lock() {
+            if slot.matches(intent, session) {
+                slot.session = None;
+                slot.pending = None;
+            }
+        }
+    }
+
+    fn clear(&self) {
+        if let Ok(mut slot) = self.0.lock() {
+            slot.session = None;
+            slot.pending = None;
+        }
+    }
+
+    fn take(&self, now: Instant, wall_ms: u64) -> Option<AudioLevel> {
+        let mut slot = self.0.lock().ok()?;
+        let level = slot.pending.take()?;
+        if slot
+            .last
+            .is_some_and(|last| now.duration_since(last) < LEVEL_INTERVAL)
+            || wall_ms.checked_sub(level.measured_at_ms)? > LEVEL_LIFETIME.as_millis() as u64
+        {
+            return None;
+        }
+        slot.last = Some(now);
+        Some(level)
+    }
+}
+
+impl LevelJob {
+    fn dispatch<R: tauri::Runtime>(
+        self,
+        app: &AppHandle<R>,
+        clock: impl FnOnce() -> (Instant, u64),
+    ) {
+        if let (Some(window), Some(capture)) = (
+            app.get_webview_window("overlay"),
+            app.try_state::<DesktopAudioCapture>(),
+        ) {
+            self.deliver(
+                &capture,
+                clock(),
+                |level| window.emit_to("overlay", "echo-audio-level", level),
+                |done| window.eval_with_callback("0", done),
+            );
+        }
+    }
+
+    fn deliver(
+        self,
+        capture: &DesktopAudioCapture,
+        (now, wall_ms): (Instant, u64),
+        emit: impl FnOnce(AudioLevel) -> tauri::Result<()>,
+        evaluate: impl FnOnce(LevelCallback) -> tauri::Result<()>,
+    ) {
+        let queue = &self.0;
+        let Some(level) = queue.take(now, wall_ms) else {
+            return;
+        };
+        if !capture.recording_level_current(&level)
+            || !queue
+                .0
+                .lock()
+                .is_ok_and(|slot| slot.matches(&level.intent_id, &level.session_id))
+            || emit(level).is_err()
+        {
+            return;
+        }
+
+        // emit_to only enqueues. Keep this job until the next evaluation runs or
+        // its callback is discarded. A late callback after an error is inert.
+        let job = Arc::new(Mutex::new(Some(self)));
+        let finish = move || {
+            if let Ok(mut job) = job.lock() {
+                job.take();
+            }
+        };
+        let done = finish.clone();
+        if evaluate(Box::new(move |_| done())).is_err() {
+            finish();
+        }
+    }
+}
+
+impl Drop for LevelJob {
+    fn drop(&mut self) {
+        let queue = &self.0;
+        if let Ok(mut slot) = queue.0.lock() {
+            // A new drain must drive the next dispatch. Never replay a stalled frame.
+            slot.pending = None;
+            slot.busy = false;
+        }
     }
 }

@@ -44,6 +44,7 @@
 
   type Props = {
     model: SurfaceModel;
+    light?: { level: number | null; decaying: boolean };
     onCollapse(event: MouseEvent): void;
     onCopy(event?: MouseEvent): void;
     onDragEnd(): void;
@@ -58,7 +59,7 @@
     onToggle(event: MouseEvent): void;
   };
 
-  let { model, onPreviewMeasured, onCollapse, onCopy, onDragEnd, onDragMove, onDragStart, onMorphFinished, onStop, onToggle, onRetry, onDismiss, onCancel }: Props = $props();
+  let { model, light, onPreviewMeasured, onCollapse, onCopy, onDragEnd, onDragMove, onDragStart, onMorphFinished, onStop, onToggle, onRetry, onDismiss, onCancel }: Props = $props();
 
   const shell = $derived(model.shell);
   const expanded = $derived(model.expanded);
@@ -296,6 +297,10 @@
     <div data-copy-announcement role="status" aria-live="polite" aria-atomic="true" class="sr-only">{model.copyAnnouncement ?? ''}</div>
     <div class="morph-anchor" aria-hidden="true">
       <div data-morph-shell data-morph-phase={model.shell.phase} class="orb-shell" aria-hidden="true" {@attach trackShell}>
+        {#if light && light.level !== null}
+          <span class="recording-level" class:decaying={light.decaying} class:fixed={reducedMotion}
+            aria-hidden="true" style:--level={light.level}></span>
+        {/if}
         <OutlineParticles warning={model.statusTone === 'warning'} />
         {#if (model.previewText || notice) && !model.expanded && (model.shell.phase === 'outward' || model.shell.phase === 'landed')}
           <div data-preview-pill class="preview-pill" class:fading={model.previewFading} aria-hidden="true">

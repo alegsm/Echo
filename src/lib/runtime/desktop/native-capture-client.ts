@@ -1,3 +1,24 @@
+import { LEVEL_LIFETIME_MS } from '#lib/core/types.ts';
+
+export type AudioLevel = {
+  intentId: string;
+  sessionId: string;
+  sequence: number;
+  measuredAtMs: number;
+  level: number;
+};
+
+function validLevel(payload: unknown): payload is AudioLevel {
+  if (!payload || typeof payload !== 'object') return false;
+  const { intentId, sessionId, sequence, measuredAtMs, level } = payload as AudioLevel;
+  if (!Number.isSafeInteger(measuredAtMs)) return false;
+  const age = Date.now() - measuredAtMs;
+  return typeof intentId === 'string' && !!intentId && typeof sessionId === 'string' && !!sessionId
+    && Number.isSafeInteger(sequence) && sequence > 0
+    && age >= 0 && age <= LEVEL_LIFETIME_MS
+    && Number.isFinite(level) && level >= 0 && level <= 1;
+}
+
 export type CapturePurpose = 'push_to_talk';
 type CapturePhase =
   | 'idle'
@@ -94,6 +115,11 @@ export function createNativeCaptureClient(boundary: NativeCaptureBoundary) {
       boundary.invoke<AudioArtifact>('stop_audio_capture', { request: { sessionId, intentId } }),
     cancel: (intentId: string, sessionId: string | undefined, reason: string) =>
       boundary.invoke<void>('cancel_audio_capture', { request: { intentId, sessionId, reason } }),
+    async listenLevels(listener: (event: AudioLevel) => void) {
+      return boundary.listen<unknown>('echo-audio-level', ({ payload }) => {
+        if (validLevel(payload)) listener(payload);
+      });
+    },
     listen: (listener: (event: CaptureEvent) => void) =>
       boundary.listen<CaptureEvent>('echo-audio-capture', (event) => listener(event.payload))
   };

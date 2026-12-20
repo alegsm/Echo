@@ -196,6 +196,17 @@ pub(crate) fn observe_capture(
     DesktopAudioCapture::start_with_backend(backend, policy, sink).unwrap()
 }
 
+pub(crate) fn metered_capture(
+    events: CaptureEventSink,
+    levels: LevelSink,
+) -> (DesktopAudioCapture, FakeInput) {
+    let (backend, input) = FakeBackend::continuous();
+    let capture =
+        DesktopAudioCapture::start_metered(backend, test_policy(), events, Some(levels)).unwrap();
+    capture.freeze_time();
+    (capture, input)
+}
+
 pub(crate) fn spawn_coordinator(
     backend: FakeBackend,
     policy: AudioCapturePolicy,
