@@ -198,6 +198,7 @@ test('Polish has its own destination and passive catalog with keyboard access to
     const rows = [...m.h.target.querySelectorAll<HTMLButtonElement>('button[aria-controls="polish-details"]')];
     expect(rows).toHaveLength(8);
     expect(rows.filter(row => row.textContent.includes('Later'))).toHaveLength(0);
+    expect(m.h.target.querySelector('.intro')?.textContent).toMatch(/Local.*while you speak.*Hosted.*final/);
     for (const [index, row] of rows.entries()) {
       expect(row.textContent).toContain(models[index]);
       await m.click('#' + row.id);

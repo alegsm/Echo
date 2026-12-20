@@ -477,7 +477,7 @@ fn segments_cancel_at_retry_notice_prevents_second_dispatch() {
 }
 
 #[test]
-fn polish_runs_once_after_final_writes_and_cancel_drops_the_request() {
+fn local_polish_runs_once_after_writes_and_cancel_drops_the_request() {
     use crate::services::{dictation::replacements::Matcher, polish::Ready};
     use serde_json::{json, Value};
     tauri::async_runtime::block_on(async {
@@ -511,8 +511,11 @@ fn polish_runs_once_after_final_writes_and_cancel_drops_the_request() {
             let mut audio = release_audio(3000, 1);
             audio.is_complete = false;
             run.submit(&audio).unwrap();
-            wait_until(|| !published.lock().unwrap().is_empty()).await;
-            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            wait_until(|| calls.load(Ordering::SeqCst) == 1).await;
+            assert_eq!(
+                published.lock().unwrap()[0].text,
+                "we visit North  Studio every week"
+            );
             audio.is_complete = true;
             let worker = run.clone();
             let release = tauri::async_runtime::spawn(async move { worker.release(&audio).await });
@@ -633,12 +636,18 @@ fn final_offsets_follow_the_committed_text_even_after_a_release_tail_or_revocati
             let replacement = json!({"start":9,"end":15,"fromStart":9,"fromEnd":12});
             if mode == "large" {
                 assert_eq!(row.text, "x ".repeat(8_100));
-                assert!(offsets.is_none());
+                let metadata = serde_json::to_value(offsets).unwrap();
+                assert_eq!(metadata["edits"], json!([]));
+                assert_eq!(metadata["baseOrdinal"], 0);
+                assert_eq!(metadata["tailStart"], 16_200 - 768 * 2);
                 continue;
             }
             if mode == "rewrite" {
                 assert_eq!(row.text, "We delete GitHub every week.");
-                assert!(offsets.is_none());
+                let metadata = serde_json::to_value(offsets).unwrap();
+                assert_eq!(metadata["edits"], json!([]));
+                assert_eq!(metadata["baseOrdinal"], 0);
+                assert_eq!(metadata["tailStart"], 0);
                 continue;
             }
             let edits = if matches!(mode, "accepted" | "hosted") {
@@ -699,6 +708,11 @@ fn hesitation_offsets_keep_the_retained_middle_occurrence_and_rebase_the_release
             let calls = Arc::new(AtomicUsize::new(0));
             let count = calls.clone();
             let ready = Ready::new(move |body| {
+                if serde_json::from_slice::<Value>(&body).unwrap()["messages"][1]["content"]
+                    == r#"{"dictation":"hold this engine busy"}"#
+                {
+                    return Box::pin(std::future::pending());
+                }
                 count.fetch_add(1, Ordering::SeqCst);
                 assert_eq!(
                     serde_json::from_slice::<Value>(&body).unwrap()["messages"][1]["content"],
@@ -724,8 +738,18 @@ fn hesitation_offsets_keep_the_retained_middle_occurrence_and_rebase_the_release
             let mut first = bundle.clone();
             first.is_complete = false;
             first.segments = bundle.segments[..1].to_vec().into();
+            // Keep preview inference busy to exercise the complete final
+            // composition path, including the previously unpublished write.
+            let mut busy = Box::pin(ready.correct("hold this engine busy", vec![], None));
+            std::future::poll_fn(|cx| {
+                assert!(busy.as_mut().poll(cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
             run.submit(&first).unwrap();
             wait_until(|| published.lock().unwrap().len() == 1).await;
+            run.seal_preview();
+            drop(busy);
             let (job, result) = run.release(&bundle).await.unwrap();
             assert_eq!(calls.load(Ordering::SeqCst), 1);
             assert_eq!(
@@ -771,7 +795,10 @@ fn hesitation_offsets_keep_the_retained_middle_occurrence_and_rebase_the_release
                 .is_none());
             if mode == "rewrite" {
                 assert_eq!(row.text, output.replace("now", "later"));
-                assert!(offsets.is_none());
+                let metadata = serde_json::to_value(offsets).unwrap();
+                assert_eq!(metadata["edits"], json!([]));
+                assert_eq!(metadata["baseOrdinal"], 0);
+                assert_eq!(metadata["tailStart"], 0);
                 continue;
             }
             let edits = if mode == "restart" {
@@ -1024,4 +1051,771 @@ fn polish_final_records_explain_fallback_and_require_both_settings() {
             }
         }
     })
+}
+
+fn local_answer(text: &str) -> Vec<u8> {
+    use serde_json::json;
+    json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant",
+        "content":json!({"dictation":text}).to_string()}}]})
+    .to_string()
+    .into_bytes()
+}
+
+#[test]
+fn quiet_window_revises_before_more_speech_and_keeps_the_tail() {
+    tauri::async_runtime::block_on(async {
+        let jobs = TranscriptionJobs::default();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let provider = Arc::new(FakeProvider {
+            wav_ordinals: true,
+            delay_ms: Some(1),
+            outcomes: vec![
+                (0, Ok("we speak two languages".into())),
+                (1, Ok("y más".into())),
+            ],
+            ..Default::default()
+        });
+        let run = dictation_with_publisher(&jobs, provider, events.clone());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let signal = Arc::new(tokio::sync::Notify::new());
+        let gate = signal.clone();
+        let ready = crate::services::polish::Ready::new(move |_| {
+            count.fetch_add(1, Ordering::SeqCst);
+            let gate = gate.clone();
+            Box::pin(async move {
+                gate.notified().await;
+                Ok(local_answer("We speak two languages."))
+            })
+        });
+        assert!(run.polish.set(ready).is_ok());
+        let mut first = release_audio(60000, 1);
+        first.is_complete = false;
+        run.submit(&first).unwrap();
+        wait_until(|| !events.lock().unwrap().is_empty()).await;
+        assert_eq!(events.lock().unwrap()[0].text, "we speak two languages");
+        signal.notify_one();
+        wait_until(|| events.lock().unwrap().len() == 2).await;
+        {
+            let events = events.lock().unwrap();
+            assert_eq!(events[1].text, "We speak two languages.");
+            assert_eq!(events[1].ordinal, 1);
+            assert_eq!(events[0].changed_words, Some(vec![]));
+            assert_eq!(
+                serde_json::to_value(&events[1].corrections).unwrap(),
+                serde_json::json!({"baseOrdinal":0,"tailStart":0,"edits":[
+                    {"start":0,"end":2,"fromStart":0,"fromEnd":2},
+                    {"start":13,"end":23,"fromStart":13,"fromEnd":22}
+                ]})
+            );
+        }
+        let (_, done) = run.release(&release_audio(60000, 2)).await.unwrap();
+        assert_eq!(done.provider.transcript, "we speak two languages y más");
+        assert_eq!(done.edit.unwrap().text(), "We speak two languages. y más");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(events.lock().unwrap().len(), 2);
+    });
+}
+
+fn local_input(body: &[u8]) -> String {
+    let data: serde_json::Value = serde_json::from_slice(body).unwrap();
+    let user = data["messages"][1]["content"].as_str().unwrap();
+    serde_json::from_str::<serde_json::Value>(user).unwrap()["dictation"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[test]
+fn valley_requests_fit_escaped_bilingual_wire_and_preserve_unprocessable_runs() {
+    use crate::services::dictation::LanguageContext;
+    tauri::async_runtime::block_on(async {
+        let jobs = TranscriptionJobs::default();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let inputs = calls.clone();
+        let first = "hola \"echo\" sí and ".repeat(42);
+        let second = "seguimos con otra frase en español";
+        let huge = "👩‍💻".repeat(100);
+        let tail = format!("{huge}  otra prueba final aquí");
+        let provider = Arc::new(FakeProvider {
+            wav_ordinals: true,
+            delay_ms: Some(1),
+            outcomes: vec![
+                (0, Ok(first.clone())),
+                (1, Ok(second.into())),
+                (2, Ok(tail.clone())),
+            ],
+            ..Default::default()
+        });
+        let current = Arc::new(Mutex::new(FrozenJobSettings {
+            language_context: LanguageContext::Dynamic(vec!["es".into(), "en".into()]),
+            language: None,
+            diagnostics: true,
+            ..settings()
+        }));
+        let run = dictation(&jobs, provider, current.clone());
+        let (_, records) = observe_polish(&run, true);
+        let ready = crate::services::polish::Ready::new(move |body| {
+            assert!(body.len() + 512 + 144 <= 2048);
+            assert!(
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap()["messages"][0]
+                    ["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("mid-sentence")
+            );
+            let text = local_input(&body);
+            assert!(text.len() <= 384 && text.split_whitespace().count() >= 4);
+            assert!(!text.contains('👩'));
+            inputs.lock().unwrap().push(text.clone());
+            Box::pin(async move {
+                Ok(local_answer(
+                    &text.replace("hola", "Hola").replace("prueba", "PRUEBA"),
+                ))
+            })
+        });
+        assert!(run.polish.set(ready).is_ok());
+        let bundle = |count, complete| {
+            let mut audio = release_audio(60000, count);
+            audio.is_complete = complete;
+            for piece in Arc::make_mut(&mut audio.segments) {
+                piece.cut_kind = crate::audio::SegmentCutKind::Valley;
+            }
+            audio
+        };
+        run.submit(&bundle(1, false)).unwrap();
+        wait_until(|| calls.lock().unwrap().len() >= 2).await;
+        current.lock().unwrap().language_context = LanguageContext::Automatic;
+        run.submit(&bundle(2, false)).unwrap();
+        wait_until(|| calls.lock().unwrap().iter().any(|t| t.contains("seguimos"))).await;
+        records.expect_empty();
+        let (_, done) = run.release(&bundle(3, true)).await.unwrap();
+        let expected = format!("{} {second} {tail}", first.trim_end());
+        assert_eq!(done.provider.transcript, expected);
+        assert_eq!(
+            done.edit.unwrap().text(),
+            expected.replace("hola", "Hola").replace("prueba", "PRUEBA")
+        );
+        assert_eq!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|s| s.matches("hola").count())
+                .sum::<usize>(),
+            42
+        );
+        records.expect("onivo", "transport_invoked", "accepted", "none");
+    });
+}
+
+#[test]
+fn late_preview_cannot_replace_new_speech_or_a_longer_winner() {
+    use crate::services::dictation::replacements::Matcher;
+    tauri::async_runtime::block_on(async {
+        for longer in [false, true] {
+            let jobs = TranscriptionJobs::default();
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let provider = Arc::new(FakeProvider {
+                wav_ordinals: true,
+                delay_ms: Some(1),
+                outcomes: vec![
+                    (0, Ok("please go to git".into())),
+                    (1, Ok("hub with us today".into())),
+                ],
+                ..Default::default()
+            });
+            let run = dictation_with_publisher(&jobs, provider, events.clone());
+            if longer {
+                run.bind_replacements(Arc::new(Matcher::compile([
+                    ("git", "git"),
+                    ("git hub", "GitHub"),
+                ])));
+            }
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let inputs = calls.clone();
+            let gate = Arc::new(tokio::sync::Notify::new());
+            let signal = gate.clone();
+            let ready = crate::services::polish::Ready::new(move |body| {
+                let text = local_input(&body);
+                inputs.lock().unwrap().push(text.clone());
+                let signal = signal.clone();
+                Box::pin(async move {
+                    if text == "please go to git" {
+                        signal.notified().await;
+                    }
+                    Ok(local_answer(&format!("  {text}!\n")))
+                })
+            });
+            assert!(run.polish.set(ready.clone()).is_ok());
+            let mut audio = release_audio(60000, 1);
+            audio.is_complete = false;
+            run.submit(&audio).unwrap();
+            wait_until(|| !calls.lock().unwrap().is_empty()).await;
+            let mut next = release_audio(60000, 2);
+            next.is_complete = false;
+            run.submit(&next).unwrap();
+            wait_until(|| events.lock().unwrap().len() == 2).await;
+            assert_eq!(calls.lock().unwrap().len(), 1);
+            let raw = if longer {
+                "please go to GitHub with us today"
+            } else {
+                "please go to git hub with us today"
+            };
+            assert_eq!(events.lock().unwrap()[1].text, raw);
+            gate.notify_one();
+            let corrected = if longer {
+                "  please go to GitHub with us today!\n"
+            } else {
+                "  please go to git!\n   hub with us today!\n"
+            };
+            wait_until(|| {
+                events
+                    .lock()
+                    .unwrap()
+                    .last()
+                    .is_some_and(|e| e.text == corrected)
+            })
+            .await;
+            assert_eq!(calls.lock().unwrap().len(), 2);
+            assert!(events
+                .lock()
+                .unwrap()
+                .iter()
+                .skip(1)
+                .all(|e| e.text.contains("with us today")));
+            if longer {
+                ready.revoke();
+                wait_until(|| events.lock().unwrap().last().is_some_and(|e| e.text == raw)).await;
+            }
+            next.is_complete = true;
+            let (_, done) = run.release(&next).await.unwrap();
+            assert_eq!(done.provider.transcript, raw);
+            assert_eq!(
+                done.edit.as_ref().map(|e| e.text()),
+                (!longer).then_some(corrected)
+            );
+            assert_eq!(calls.lock().unwrap().len(), 2);
+        }
+    });
+}
+
+#[test]
+fn seal_transfers_one_inflight_request_and_release_uses_one_deadline() {
+    tauri::async_runtime::block_on(async {
+        let jobs = TranscriptionJobs::default();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let provider = Arc::new(FakeProvider {
+            wav_ordinals: true,
+            delay_ms: Some(1),
+            outcomes: vec![
+                (0, Ok("first four words here".into())),
+                (1, Ok("several more words follow ".repeat(70))),
+            ],
+            ..Default::default()
+        });
+        let run = dictation_with_publisher(&jobs, provider, events.clone());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let ready = crate::services::polish::Ready::new(move |_| {
+            count.fetch_add(1, Ordering::SeqCst);
+            Box::pin(std::future::pending())
+        });
+        assert!(run.polish.set(ready).is_ok());
+        let mut first = release_audio(60000, 1);
+        first.is_complete = false;
+        run.submit(&first).unwrap();
+        wait_until(|| calls.load(Ordering::SeqCst) == 1).await;
+        run.seal_preview();
+        let start = Instant::now();
+        let (_, done) = run.release(&release_audio(60000, 2)).await.unwrap();
+        assert!(start.elapsed() < Duration::from_millis(1650));
+        assert!(done.edit.is_none());
+        assert!(done.provider.transcript.ends_with("words follow"));
+        assert_eq!(events.lock().unwrap().len(), 1);
+        assert!(calls.load(Ordering::SeqCst) <= 2);
+    });
+}
+
+#[test]
+fn failed_and_unchanged_phrases_do_not_spin_or_repeat_at_release() {
+    tauri::async_runtime::block_on(async {
+        let jobs = TranscriptionJobs::default();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let provider=Arc::new(FakeProvider { wav_ordinals:true,delay_ms:Some(1),
+            outcomes:vec![(0,Ok("One short phrase here. Two short phrases now. Three more words here. finish the final phrase".into()))], ..Default::default() });
+        let run = dictation_with_publisher(&jobs, provider, events.clone());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let ready = crate::services::polish::Ready::new(move |body| {
+            let text = local_input(&body);
+            let result = match count.fetch_add(1, Ordering::SeqCst) {
+                0 => Err(()),
+                1 => Ok(b"{}".to_vec()),
+                2 => Ok(local_answer(&text)),
+                3 => Ok(local_answer("Finish the final phrase.")),
+                _ => panic!("repeated inference"),
+            };
+            Box::pin(async move { result })
+        });
+        assert!(run.polish.set(ready).is_ok());
+        let mut audio = release_audio(60000, 1);
+        audio.is_complete = false;
+        run.submit(&audio).unwrap();
+        wait_until(|| events.lock().unwrap().len() == 2).await;
+        audio.is_complete = true;
+        let (_, done) = run.release(&audio).await.unwrap();
+        assert_eq!(done.edit.unwrap().text(),"One short phrase here. Two short phrases now. Three more words here. Finish the final phrase.");
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+    });
+}
+
+#[test]
+fn repaired_and_recovered_occurrences_do_not_inherit_preview_edits() {
+    tauri::async_runtime::block_on(async {
+        for mode in ["repair", "whole", "cutoff", "gap"] {
+            let jobs = TranscriptionJobs::default();
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let phrase = "we repeat this phrase.";
+            let failed = matches!(mode, "whole" | "gap");
+            let provider = Arc::new(FakeProvider {
+                wav_ordinals: true,
+                delay_ms: Some(1),
+                fail: failed.then_some(1),
+                outcomes: vec![(0, Ok(phrase.into())), (1, Ok("and more".into()))],
+                pair_outcomes: vec![(0, Ok(phrase.into()))],
+                whole_outcome: Some(Ok(phrase.into())),
+                ..Default::default()
+            });
+            let run = dictation_with_publisher(&jobs, provider, events.clone());
+            let calls = Arc::new(AtomicUsize::new(0));
+            let count = calls.clone();
+            let ready = crate::services::polish::Ready::new(move |body| {
+                assert_eq!(local_input(&body), phrase);
+                let output = if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                    "First."
+                } else {
+                    "Fresh."
+                };
+                Box::pin(async move { Ok(local_answer(output)) })
+            });
+            assert!(run.polish.set(ready).is_ok());
+            let mut first = release_audio(10000, 1);
+            first.is_complete = false;
+            Arc::make_mut(&mut first.segments)[0].cut_kind = crate::audio::SegmentCutKind::Valley;
+            run.submit(&first).unwrap();
+            wait_until(|| events.lock().unwrap().len() == 2).await;
+            let mut final_audio = release_audio(
+                if matches!(mode, "cutoff" | "gap") {
+                    60000
+                } else {
+                    59999
+                },
+                2,
+            );
+            Arc::make_mut(&mut final_audio.segments)[0].cut_kind =
+                crate::audio::SegmentCutKind::Valley;
+            let (_, done) = run.release(&final_audio).await.unwrap();
+            match mode {
+                "cutoff" => assert_eq!(done.edit.unwrap().text(), "First. and more"),
+                "gap" => assert!(done.partial && done.edit.is_none()),
+                _ => assert_eq!(done.edit.unwrap().text(), "Fresh."),
+            }
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                if matches!(mode, "cutoff" | "gap") {
+                    1
+                } else {
+                    2
+                }
+            );
+        }
+    });
+}
+
+#[test]
+fn hosted_receives_only_final_replacements_even_when_preview_is_eligible() {
+    use crate::services::{dictation::replacements::Matcher, polish::HostedFixture};
+    tauri::async_runtime::block_on(async {
+        let jobs = TranscriptionJobs::default();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let provider = Arc::new(FakeProvider {
+            wav_ordinals: true,
+            delay_ms: Some(1),
+            outcomes: vec![
+                (0, Ok("we go to git".into())),
+                (1, Ok("hub every day".into())),
+            ],
+            ..Default::default()
+        });
+        let run = dictation_with_publisher(&jobs, provider, events.clone());
+        run.bind_replacements(Arc::new(Matcher::compile([("git hub", "GitHub")])));
+        let hosted = HostedFixture::qwen();
+        let calls = Arc::new(AtomicUsize::new(0));
+        hosted.reply(
+            "we go to GitHub every day",
+            "We go to GitHub every day.",
+            calls.clone(),
+        );
+        assert!(run.polish.set(hosted.polish.ready().unwrap()).is_ok());
+        let mut first = release_audio(60000, 1);
+        first.is_complete = false;
+        run.submit(&first).unwrap();
+        wait_until(|| !events.lock().unwrap().is_empty()).await;
+        assert_eq!(events.lock().unwrap()[0].text, "we go to git");
+        assert!(hosted.store.calls().is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let (_, done) = run.release(&release_audio(60000, 2)).await.unwrap();
+        assert_eq!(done.edit.unwrap().text(), "We go to GitHub every day.");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    });
+}
+
+#[test]
+fn repeated_words_outside_the_rolling_preview_survive_one_aggregate_commit() {
+    use crate::services::dictation::LanguageContext;
+    tauri::async_runtime::block_on(async {
+        let jobs = TranscriptionJobs::default();
+        let registry = jobs.clone();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let published = events.clone();
+        let text = format!(
+            "start with four words. {}finish with four words",
+            "echo ".repeat(810)
+        );
+        let provider = Arc::new(FakeProvider {
+            wav_ordinals: true,
+            delay_ms: Some(1),
+            outcomes: vec![(0, Ok(text.clone()))],
+            ..Default::default()
+        });
+        let run = SegmentedDictation::new_with_publisher(
+            request(),
+            jobs.clone(),
+            provider,
+            Arc::new(move |r| {
+                registry.admit_initial(
+                    r.clone(),
+                    FrozenJobSettings {
+                        language_context: LanguageContext::Automatic,
+                        language: None,
+                        diagnostics: true,
+                        ..settings()
+                    },
+                )
+            }),
+            Arc::new(move |event| published.lock().unwrap().push(event)),
+        );
+        let (_, records) = observe_polish(&run, true);
+        let count = Arc::new(AtomicUsize::new(0));
+        let calls = count.clone();
+        let ready = crate::services::polish::Ready::new(move |body| {
+            let input = local_input(&body);
+            assert!(
+                !serde_json::from_slice::<serde_json::Value>(&body).unwrap()["messages"][0]
+                    ["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("mid-sentence")
+            );
+            calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                Ok(local_answer(
+                    &input.replace("start", "Start").replace("finish", "Finish"),
+                ))
+            })
+        });
+        assert!(run.polish.set(ready).is_ok());
+        let mut audio = release_audio(60000, 1);
+        audio.is_complete = false;
+        run.submit(&audio).unwrap();
+        wait_until(|| {
+            events
+                .lock()
+                .unwrap()
+                .last()
+                .is_some_and(|e| e.text.contains("Finish"))
+        })
+        .await;
+        let before = count.load(Ordering::SeqCst);
+        assert!(before > 3);
+        assert!(events
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|e| e.text.len() <= 16384 && e.text.split_whitespace().count() <= 768));
+        audio.is_complete = true;
+        let (job, done) = run.release(&audio).await.unwrap();
+        let mut record = crate::storage::test_support::transcript("id", "2026-01-01T00:00:00Z");
+        record.text = done.provider.transcript;
+        let expected = text.replace("start", "Start").replace("finish", "Finish");
+        let (_, offsets) = jobs
+            .commit_transcript(
+                &job,
+                &mut record,
+                done.edit,
+                done.corrections,
+                true,
+                |saved| {
+                    assert_eq!(saved.text, expected);
+                    Err(crate::storage::StorageError::Database)
+                },
+            )
+            .unwrap();
+        assert_eq!(record.text, expected);
+        let start = serde_json::to_value(offsets).unwrap()["tailStart"]
+            .as_u64()
+            .unwrap() as usize;
+        assert_eq!(
+            &record.text[start..],
+            events.lock().unwrap().last().unwrap().text
+        );
+        assert_eq!(count.load(Ordering::SeqCst), before);
+        records.expect("onivo", "transport_invoked", "accepted", "none");
+    });
+}
+
+#[test]
+fn local_winners_after_polish_use_the_previous_and_current_utf16_windows() {
+    use crate::services::{dictation::replacements::Matcher, polish::Ready};
+    use serde_json::json;
+    tauri::async_runtime::block_on(async {
+        for (padding, at_release) in [(0, false), (0, true), (790, false), (790, true)] {
+            let jobs = TranscriptionJobs::default();
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let provider = Arc::new(FakeProvider {
+                wav_ordinals: true,
+                delay_ms: Some(1),
+                outcomes: vec![
+                    (0, Ok("we speak two languages".into())),
+                    (1, Ok(format!("{}echo studio git", "🎧 ".repeat(padding)))),
+                    (2, Ok("hub with us today".into())),
+                ],
+                ..Default::default()
+            });
+            let run = dictation_with_publisher(&jobs, provider, events.clone());
+            run.bind_replacements(Arc::new(Matcher::compile([
+                ("echo studio", "Echo Studio"),
+                ("git", "Git"),
+                ("git hub", "GitHub"),
+            ])));
+            let ready = Ready::new(move |body| {
+                let text = local_input(&body);
+                Box::pin(async move {
+                    Ok(local_answer(match text.as_str() {
+                        "we speak two languages" => "🎧 We speak two languages.",
+                        "Echo Studio GitHub with us today" if at_release => {
+                            "Echo Studio GitHub with us today."
+                        }
+                        _ => &text,
+                    }))
+                })
+            });
+            assert!(run.polish.set(ready).is_ok());
+            for pieces in 1..=2 {
+                let mut audio = release_audio(60000, pieces);
+                audio.is_complete = false;
+                run.submit(&audio).unwrap();
+                wait_until(|| events.lock().unwrap().len() == usize::from(pieces) + 1).await;
+            }
+            let prefix = "🎧 We speak two languages. ";
+            let before = if padding == 0 {
+                prefix.to_string()
+            } else {
+                "🎧 ".repeat(765)
+            };
+            let after = if padding == 0 {
+                prefix.to_string()
+            } else {
+                "🎧 ".repeat(762)
+            };
+            let start = before.encode_utf16().count();
+            let from = start + 12;
+            let to = after.encode_utf16().count() + 12;
+            let grown = json!({"start":to,"end":to+6,"fromStart":from,"fromEnd":from+3});
+            if !at_release {
+                let mut audio = release_audio(60000, 3);
+                audio.is_complete = false;
+                run.submit(&audio).unwrap();
+                wait_until(|| events.lock().unwrap().len() == 4).await;
+            }
+            let (_, done) = run.release(&release_audio(60000, 3)).await.unwrap();
+            let events = events.lock().unwrap();
+            let punctuation = if at_release && padding == 0 { "." } else { "" };
+            let tail = format!("{after}Echo Studio GitHub with us today{punctuation}");
+            let full = format!(
+                "{prefix}{}Echo Studio GitHub with us today{punctuation}",
+                "🎧 ".repeat(padding)
+            );
+            assert_eq!(done.edit.unwrap().text(), full);
+            let final_offsets = serde_json::to_value(done.corrections.polished).unwrap();
+            assert_eq!(
+                final_offsets["tailStart"],
+                full.encode_utf16().count() - tail.encode_utf16().count()
+            );
+            if at_release {
+                let mut edits = vec![grown];
+                if padding == 0 {
+                    let end = tail.encode_utf16().count();
+                    edits.push(json!({"start":end-6,"end":end}));
+                }
+                assert_eq!(final_offsets["edits"], json!(edits));
+                assert_eq!(final_offsets["baseOrdinal"], 2);
+            } else {
+                assert_eq!(events[3].text, tail);
+                assert_eq!(
+                    events[3].changed_words,
+                    Some(std::iter::once(to..to + 6).collect())
+                );
+                assert_eq!(
+                    serde_json::to_value(&events[3].corrections).unwrap(),
+                    json!({"baseOrdinal":2,"tailStart":0,"edits":[grown]})
+                );
+                assert_eq!(final_offsets["edits"], json!([]));
+            }
+            assert_eq!(events[2].text, format!("{before}Echo Studio Git"));
+            assert_eq!(
+                events[2].changed_words,
+                Some(vec![start..start + 11, from..from + 3])
+            );
+            assert_eq!(
+                serde_json::to_value(&events[2].corrections).unwrap(),
+                json!({"baseOrdinal":1,"tailStart":0,"edits":[
+                    {"start":start,"end":start+11},{"start":from,"end":from+3}
+                ]})
+            );
+        }
+    });
+}
+
+#[test]
+fn local_winners_past_the_request_limit_keep_only_the_newest_changes() {
+    use crate::services::{dictation::replacements::Matcher, polish::Ready};
+    tauri::async_runtime::block_on(async {
+        let jobs = TranscriptionJobs::default();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let provider = Arc::new(FakeProvider {
+            wav_ordinals: true,
+            delay_ms: Some(1),
+            outcomes: vec![(0, Ok("🎧 ".repeat(100))), (1, Ok("echo ".repeat(300)))],
+            ..Default::default()
+        });
+        let run = dictation_with_publisher(&jobs, provider, events.clone());
+        run.bind_replacements(Arc::new(Matcher::compile([("echo", "Echo")])));
+        assert!(run
+            .polish
+            .set(Ready::new(|body| {
+                Box::pin(async move { Ok(local_answer(&local_input(&body))) })
+            }))
+            .is_ok());
+        for pieces in 1..=2 {
+            let mut audio = release_audio(60000, pieces);
+            audio.is_complete = false;
+            run.submit(&audio).unwrap();
+            wait_until(|| events.lock().unwrap().len() == usize::from(pieces)).await;
+        }
+        let (_, done) = run.release(&release_audio(60000, 2)).await.unwrap();
+        assert!(done.edit.is_none());
+        let expected = (44..300).map(|i| 300 + i * 5..304 + i * 5).collect();
+        assert_eq!(events.lock().unwrap()[1].changed_words, Some(expected));
+    });
+}
+
+#[test]
+fn dynamic_overlap_keeps_only_new_speech_and_skips_s1() {
+    use crate::services::{dictation::LanguageContext, polish::Ready};
+    tauri::async_runtime::block_on(async {
+        for s1 in [false, true] {
+            let jobs = TranscriptionJobs::default();
+            let registry = jobs.clone();
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let published = events.clone();
+            let provider = Arc::new(FakeProvider {
+                wav_ordinals: true,
+                delay_ms: Some(1),
+                outcomes: vec![
+                    (0, Ok("we speak two languages.".into())),
+                    (1, Ok("speak two languages. seguimos con otra frase".into())),
+                    (2, Ok("y más".into())),
+                ],
+                ..Default::default()
+            });
+            let run = SegmentedDictation::new_with_publisher(
+                request(),
+                jobs.clone(),
+                provider,
+                Arc::new(move |r| {
+                    registry.admit_initial(
+                        r.clone(),
+                        FrozenJobSettings {
+                            language_context: LanguageContext::Dynamic(vec![
+                                "en".into(),
+                                "es".into(),
+                            ]),
+                            language: None,
+                            diagnostics: true,
+                            ..settings()
+                        },
+                    )
+                }),
+                Arc::new(move |event| published.lock().unwrap().push(event)),
+            );
+            let (_, records) = observe_polish(&run, true);
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let inputs = calls.clone();
+            let ready = if s1 {
+                Ready::s1_fixture(move |body| {
+                    inputs.lock().unwrap().push(local_input(&body));
+                    Box::pin(async { Err(()) })
+                })
+            } else {
+                Ready::new(move |body| {
+                    let text = local_input(&body);
+                    inputs.lock().unwrap().push(text.clone());
+                    Box::pin(async move {
+                        Ok(local_answer(if text == "seguimos con otra frase" {
+                            "Seguimos con otra frase."
+                        } else {
+                            &text
+                        }))
+                    })
+                })
+            };
+            assert!(run.polish.set(ready).is_ok());
+            let raw = "we speak two languages. seguimos con otra frase";
+            let corrected = "we speak two languages. Seguimos con otra frase.";
+            let middle = if s1 { raw } else { corrected };
+            let last = format!("{middle} y más");
+            for (i, expected) in ["we speak two languages.", middle, &last]
+                .iter()
+                .enumerate()
+            {
+                let mut audio = release_audio(60000, i as u8 + 1);
+                audio.is_complete = false;
+                run.submit(&audio).unwrap();
+                wait_until(|| {
+                    events
+                        .lock()
+                        .unwrap()
+                        .last()
+                        .is_some_and(|e| e.text == *expected)
+                })
+                .await;
+            }
+            let (_, done) = run.release(&release_audio(60000, 3)).await.unwrap();
+            assert_eq!(done.provider.transcript, format!("{raw} y más"));
+            if s1 {
+                assert!(calls.lock().unwrap().is_empty());
+                assert!(done.edit.is_none());
+                records.expect("s1", "not_started", "skipped", "unsupported_language");
+            } else {
+                assert_eq!(done.edit.unwrap().text(), last);
+                assert_eq!(
+                    *calls.lock().unwrap(),
+                    ["we speak two languages.", "seguimos con otra frase"]
+                );
+                records.expect("onivo", "transport_invoked", "accepted", "none");
+            }
+        }
+    });
 }

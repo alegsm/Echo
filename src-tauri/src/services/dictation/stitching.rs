@@ -99,3 +99,64 @@ fn word_spans(text: &str) -> Vec<(usize, &str)> {
         })
         .collect()
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Origin {
+    Original(u32),
+    Repair(u32),
+    Whole,
+}
+
+pub(super) struct Piece {
+    pub origin: Origin,
+    pub result: std::sync::Arc<TranscriptionResult>,
+    pub quiet: bool,
+}
+
+pub(super) struct Span {
+    pub origin: Origin,
+    pub raw: std::ops::Range<usize>,
+    pub offset: usize,
+    pub quiet: bool,
+}
+
+impl Span {
+    pub fn whole(len: usize) -> Self {
+        Self {
+            origin: Origin::Whole,
+            raw: 0..len,
+            offset: 0,
+            quiet: true,
+        }
+    }
+}
+
+/// Seam cleanup removes a prefix/suffix and can lowercase one ASCII
+/// character. Surviving bytes retain their offsets in the original piece.
+pub(super) fn assemble(pieces: Vec<Option<Piece>>) -> (super::Transcript, Vec<Span>) {
+    let mut text = super::Transcript::default();
+    let mut spans = Vec::new();
+    for piece in pieces {
+        let Some(piece) = piece else {
+            text.append(super::TRANSCRIPTION_GAP, true);
+            continue;
+        };
+        let input = &piece.result.transcript;
+        let start = text.gaps.last().map_or(0, |gap| gap.end);
+        let delta = clean_seam(text.text[start..].trim_start(), input);
+        if delta.is_empty() {
+            continue;
+        }
+        let stripped = strip_edge_ellipses(input);
+        let offset =
+            stripped.as_ptr() as usize - input.as_ptr() as usize + stripped.len() - delta.len();
+        text.append(&delta, false);
+        spans.push(Span {
+            origin: piece.origin,
+            raw: text.text.len() - delta.len()..text.text.len(),
+            offset,
+            quiet: piece.quiet,
+        });
+    }
+    (text, spans)
+}

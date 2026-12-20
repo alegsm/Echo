@@ -60,7 +60,7 @@ impl Dispatch<'_> {
 
 const LIMIT: Duration = Duration::from_secs(1);
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Status {
     Skipped(Skip),
     Revoked,
@@ -225,10 +225,84 @@ impl Edit {
     }
 }
 
+/// A preview can only be planned with a frozen local route.
+#[derive(Clone)]
+pub(crate) struct Local(Arc<Ready>);
+
+impl Local {
+    pub(crate) fn revoked(&self) -> bool {
+        self.0.cancel.cancelled()
+    }
+
+    pub(crate) fn subscription(&self) -> watch::Receiver<bool> {
+        self.0.cancel.0.subscribe()
+    }
+
+    pub(crate) fn fits(&self, text: &str, language: Language) -> bool {
+        text.len() <= MAX_BYTES && wire::request(self.0.route, text, language).is_some()
+    }
+
+    pub(crate) fn edit(&self, text: String) -> Edit {
+        Edit {
+            text,
+            ready: self.0.clone(),
+        }
+    }
+
+    pub(crate) async fn evaluate(
+        &self,
+        text: &str,
+        writes: Vec<Range<usize>>,
+        language: Language,
+        fence: &(dyn Fn(&dyn Fn() -> bool) -> bool + Sync),
+    ) -> (Option<String>, Report) {
+        let mut evaluation = Evaluation::new(Some(&self.0), None);
+        let edit = self
+            .0
+            .evaluate_for(
+                text,
+                writes,
+                language,
+                Dispatch {
+                    markers: None,
+                    fence,
+                },
+                &mut evaluation,
+            )
+            .await;
+        (
+            edit.map(|e| e.text),
+            Report(evaluation.status, evaluation.stage),
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Report(Status, Stage);
+
+impl Report {
+    pub(crate) fn aborted(self) -> bool {
+        self.0 == Status::Cancelled
+    }
+
+    pub(crate) fn busy(self) -> bool {
+        self.0 == Status::Skipped(Skip::Busy)
+    }
+}
+
 impl Ready {
+    pub(crate) fn local(self: &Arc<Self>) -> Option<Local> {
+        matches!(self.route, Route::Onivo | Route::S1).then(|| Local(self.clone()))
+    }
+
     #[cfg(test)]
     pub(crate) fn new(send: impl Fn(Vec<u8>) -> Reply + Send + Sync + 'static) -> Arc<Self> {
         Self::with_route(Route::Onivo, send)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn s1_fixture(send: impl Fn(Vec<u8>) -> Reply + Send + Sync + 'static) -> Arc<Self> {
+        Self::with_route(Route::S1, send)
     }
 
     #[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
@@ -384,6 +458,7 @@ impl Diagnostics {
     }
 }
 
+#[derive(Clone, Copy)]
 enum Stage {
     NotStarted,
     BackendAttempted,
@@ -413,6 +488,25 @@ impl<'a> Evaluation<'a> {
 
     pub(crate) fn skip(&mut self, reason: Skip) {
         self.status = Status::Skipped(reason);
+    }
+
+    pub(crate) fn include(&mut self, Report(status, stage): Report) {
+        if matches!(stage, Stage::TransportInvoked) {
+            self.stage = stage;
+        }
+        if !matches!(self.status, Status::Accepted)
+            && (!matches!(status, Status::Skipped(_)) || matches!(self.status, Status::Skipped(_)))
+        {
+            self.status = status;
+        }
+    }
+
+    pub(crate) fn revoked(&mut self) {
+        self.status = Status::Revoked;
+    }
+
+    pub(crate) fn timed_out(&mut self) {
+        self.include(Report(Status::Timeout, Stage::TransportInvoked));
     }
 
     pub(crate) fn watch_failed(&mut self) {

@@ -409,3 +409,62 @@ fn terminal_error_only_cancels_its_own_intent() {
         }
     });
 }
+
+#[test]
+fn inactive_owner_and_expiry_release_a_blocked_preview_immediately() {
+    tauri::async_runtime::block_on(async {
+        for mode in ["expiry", "owner", "drop"] {
+            let registry = CaptureDictations::default();
+            *registry.test_deadlines.lock().unwrap() = Some(TestDeadlines::default());
+            let jobs = TranscriptionJobs::default();
+            let admission = jobs.clone();
+            let entry = registry
+                .get_with(
+                    request(),
+                    jobs.clone(),
+                    Arc::new(FakeProvider {
+                        outcomes: vec![(0, Ok("four test words here".into()))],
+                        delay_ms: Some(1),
+                        ..Default::default()
+                    }),
+                    Arc::new(move |r| admission.admit_initial(r.clone(), settings())),
+                )
+                .unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let ready = crate::services::polish::Ready::new(move |_| {
+                let (active, closed) = tokio::sync::oneshot::channel::<()>();
+                tx.send(active).unwrap();
+                Box::pin(async move {
+                    let _ = closed.await;
+                    Err(())
+                })
+            });
+            assert!(entry.run.polish.set(ready).is_ok());
+            entry.run.submit(&audio(1, false, None)).unwrap();
+            let mut active = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            match mode {
+                "expiry" => {
+                    registry.arm_release_deadline(
+                        "artifact",
+                        Duration::from_millis(1),
+                        Arc::new(|_| {}),
+                    );
+                    registry.advance_deadlines(Duration::from_millis(1)).await;
+                }
+                "owner" => {
+                    jobs.cancel_owner("overlay").unwrap();
+                }
+                _ => {
+                    drop(entry);
+                    drop(registry);
+                }
+            }
+            tokio::time::timeout(Duration::from_millis(500), active.closed())
+                .await
+                .unwrap();
+        }
+    });
+}

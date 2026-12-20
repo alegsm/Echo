@@ -110,8 +110,8 @@ impl Matcher {
                     out.push(write)?;
                     let offset = out.preview.as_ref().map_or(0, |p| p.discarded) + out.text.len()
                         - write.len();
-                    if &input[start..end] != write {
-                        if out.winners.len() == PREVIEW_RANGES {
+                    if out.track_all || &input[start..end] != write {
+                        if !out.track_all && out.winners.len() == PREVIEW_RANGES {
                             out.winners.pop_front();
                         }
                         out.winners.push_back(Winner {
@@ -126,7 +126,7 @@ impl Matcher {
                             preview.raw_start = base + start;
                         }
                         changed_words(&input[start..end], write, offset, &mut preview.ranges);
-                    } else {
+                    } else if !out.track_all {
                         out.writes
                             .push(out.text.len() - write.len()..out.text.len());
                     }
@@ -155,6 +155,24 @@ impl Matcher {
         }
         self.speech(&raw[start..], start, &mut out)?;
         Ok(out)
+    }
+
+    pub(super) fn mapped(
+        &self,
+        raw: &str,
+        gaps: &[Range<usize>],
+    ) -> Option<(String, VecDeque<Winner>, Vec<Range<usize>>)> {
+        let out = self
+            .render(
+                raw,
+                gaps,
+                Output {
+                    track_all: true,
+                    ..Default::default()
+                },
+            )
+            .ok()?;
+        Some((out.text, out.winners, out.gaps))
     }
 
     #[cfg(test)]
@@ -205,6 +223,7 @@ enum OutputError {
 
 #[derive(Default)]
 struct Output {
+    track_all: bool,
     winners: VecDeque<Winner>,
     gaps: Vec<Range<usize>>,
     writes: Vec<Range<usize>>,
@@ -420,7 +439,7 @@ impl Preview {
 
 // Publish complete trailing words. A whitespace character may itself be
 // followed by combining marks, and the two words of a generated gap are atomic.
-fn window_start(text: &str, gaps: &[Range<usize>], discarded: usize) -> usize {
+pub(super) fn window_start(text: &str, gaps: &[Range<usize>], discarded: usize) -> usize {
     if discarded == 0
         && text.len() <= PREVIEW_BYTES
         && text.split_whitespace().nth(PREVIEW_WORDS).is_none()

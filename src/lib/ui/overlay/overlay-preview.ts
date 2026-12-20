@@ -276,6 +276,12 @@ function reconcile(state: OverlayPreview, projection: PartialTranscriptProjectio
   const { text, corrections, changedWords } = projection;
   const plan = editPlan(text, previous, state.ordinal, corrections, changedWords);
   if (final && !plan) return state;
+  // A valid silent refresh still owns the final text. Cancel any pending
+  // strike whose target the final snapshot supersedes.
+  if (plan?.stale || (final && !plan?.ranges.length)) {
+    const words = snapshotWords(previous, projection, now, plan, true, final).map(settle);
+    return { ...state, text, words, pending: undefined };
+  }
   const words = snapshotWords(previous, projection, now, plan, visible !== undefined, final);
   if (final) state = { ...state, text };
   const red = new Set<string>();

@@ -453,3 +453,30 @@ test('a restart strikes the first copy and keeps the second copy’s word IDs', 
   const swapped = reduceOverlayPreview(held, { type: 'preview_tick' }, 1100, seen);
   expect(swapped.words.slice(2).map(w => w.id)).toEqual(first.words.slice(5).map(w => w.id));
 });
+
+test('a missing base refreshes silently and a bounded final tail can replace text without highlights', () => {
+  const first = reduceOverlayPreview(emptyPreview, partial({ text: 'go go now', changedWords: [] }), 0);
+  const seen = new Set(first.words.map(w => w.id));
+  const missing = reduceOverlayPreview(emptyPreview, partial({ ordinal: 3, text: 'go GO now', changedWords: [],
+    corrections: { tailStart: 0, baseOrdinal: 2, edits: [{ start: 3, end: 5, fromStart: 3, fromEnd: 5 }] }
+  }), 500, new Set());
+  expect(missing.words.some(w => w.awaitingGlow || w.outgoing)).toBeFalse();
+  const newer = reduceOverlayPreview(first, partial({ ordinal: 3, text: 'go GO now', changedWords: [],
+    corrections: { tailStart: 0, baseOrdinal: 2, edits: [{ start: 3, end: 5, fromStart: 3, fromEnd: 5 }] }
+  }), 500, seen);
+  expect(newer.words[1].text).toBe('GO');
+  expect(newer.words.some(w => w.awaitingGlow || w.outgoing)).toBeFalse();
+  const finish = (corrections: unknown) => reduceOverlayPreview(newer, {
+    type: 'transcript_completed', dictationId: 'a', transcript: { text: 'hidden go home today' } as never,
+    corrections: corrections as never
+  }, 600, seen);
+  for (const bad of [{ tailStart: 7, edits: null }, { tailStart: 7, baseOrdinal: -1, edits: [] },
+    { tailStart: 1, edits: [] }, { tailStart: 7, edits: [{ start: 1, end: 300 }] }]) {
+    expect(finish(bad).text).toBe('go GO now');
+  }
+  const done = finish({ tailStart: 7, baseOrdinal: 3, edits: [] });
+  expect(done.text).toBe('go home today');
+  expect(done.words[0].id).toBe(first.words[0].id);
+  expect(done.words.some(w => w.awaitingGlow || w.outgoing)).toBeFalse();
+  expect(done.phase).toBe('fading');
+});

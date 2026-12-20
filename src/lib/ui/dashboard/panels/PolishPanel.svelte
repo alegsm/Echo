@@ -98,7 +98,7 @@
       </span>
     {/snippet}
   </PageHeader>
-  <p class="intro">Polish can correct the final text once, after Replacements and before History and paste.</p>
+  <p class="intro">Local models correct the preview while you speak. Hosted models receive only the final text. Both run after Replacements.</p>
   {#if locked}<p class="notice" role="status">Finish dictation before setup. You can still browse models{grant ? ' and revoke consent' : ''}.</p>{/if}
 
   <div class="split">

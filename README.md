@@ -37,7 +37,7 @@ Runtime requirements: macOS 13.3 or later, which ships WebKit 16.4, Windows WebV
 
 In the final minute before the ten-minute recording limit, the overlay shows a countdown above the orb and pulses its light red once per second. Reduced motion keeps the red light steady. The warning also applies while holding the shortcut.
 
-Open **Polish** to choose how Echo corrects the final text after Replacements and before History and paste. Polish starts **Off** on each launch. Browsing models leaves both Polish and **Next recording** unchanged.
+Open **Polish** to choose how Echo corrects text after Replacements. Local models update the preview while you speak. Hosted models receive only the final text. Polish starts **Off** on each launch. Browsing models leaves both Polish and **Next recording** unchanged.
 
 On Apple silicon Macs, choose [ONIVO v2 by minomonchan](https://huggingface.co/minomonchan/ONIVO-speech-correction-v2-GGUF) or [S1-mini by Superwhisper](https://huggingface.co/superwhisper/s1-mini-GGUF). S1-mini runs only when dictation has an explicit English language hint. Choose Fixed English, or Automatic with an English Apple Speech locale. S1-mini skips Dynamic. Both models use [llama.cpp](https://github.com/ggml-org/llama.cpp/releases/tag/b13171).
 
@@ -63,7 +63,7 @@ Polish can remove English hesitations (`um`, `uh`, `hm`, `hmm` and `erm`), even 
 
 ONIVO and Hosted Polish can run without a language hint. S1-mini requires an English hint. Echo uses the model’s exact text, including spaces and line breaks. The model can make mistakes, change the meaning or language, or rewrite names, numbers, identifiers and even your Replacements. Check important details before sharing.
 
-Polish gets one second for a complete dictation of at least four words and at most 384 UTF-8 bytes. Echo skips requests that exceed the [request budget](docs/architecture.md#final-polish-pass). If Polish skips a pass, times out, fails, returns a malformed or blank reply, or loses access before saving, Echo keeps the text after Replacements.
+Local Polish works on finished phrases, splitting long dictations at word boundaries. When you stop, Echo keeps corrections that still match the speech and gives unfinished work one second in total. Hosted Polish gets one second for one complete dictation. Each request needs at least four words and must fit both 384 UTF-8 bytes and the [request budget](docs/architecture.md#final-polish-pass). Echo keeps the text after Replacements wherever a correction fails or gets skipped. Turning off Polish before saving discards its corrections.
 
 Open **Settings → Languages** to choose how Echo handles speech and Polish. Changes start with the next recording. They leave your model, provider, pending retries and Polish activation alone.
 
@@ -81,7 +81,7 @@ In **Phrasebook → Replacements**, enter the text you expect to hear in **Heard
 
 Echo scans from left to right, ignoring case and matching whole words or phrases. The longest match at each position wins. For example, a rule for “echo studio” takes precedence over one for “echo” as soon as the second word arrives. Punctuation and spaces inside a phrase must match exactly. Echo inserts **Write** once and skips over the inserted text.
 
-Only the changed words briefly light up in the preview. Reduced motion shows them immediately. Echo applies the same rules independently to the final transcript before Polish runs. History, paste and Copy use the final text, even if no preview appeared.
+Only the changed words briefly light up in the preview. Reduced motion shows them immediately. Echo applies Replacements before local Polish updates the preview. When you stop, Echo applies the same rules to the final transcript. Hosted Polish runs only then. History, paste and Copy use the final text, even if no preview appeared.
 
 Save up to 256 rules, including disabled rules. Both fields require text and accept up to 128 UTF-8 bytes each. Echo trims outer whitespace from **Heard as** and ignores case when checking for duplicates. **Write** keeps spaces exactly as entered.
 

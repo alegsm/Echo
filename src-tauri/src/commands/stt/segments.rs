@@ -624,6 +624,7 @@ pub(crate) fn capture_event(app: &AppHandle<impl tauri::Runtime>, event: &Captur
     };
     if event.outcome == "artifact_created" {
         if let Some(e) = &entry {
+            e.run.seal_preview();
             e.sealed.store(true, Ordering::Release);
         }
     }

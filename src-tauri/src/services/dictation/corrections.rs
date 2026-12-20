@@ -28,6 +28,37 @@ struct Edit {
     from_end: Option<usize>,
 }
 
+impl Corrections {
+    pub(super) fn silent(base_ordinal: Option<u32>, tail_start: usize) -> Self {
+        Self {
+            base_ordinal,
+            tail_start,
+            edits: Vec::new(),
+        }
+    }
+
+    pub(super) fn targets(&self) -> Vec<Range<usize>> {
+        self.edits
+            .iter()
+            .filter(|e| e.end > e.start)
+            .map(|e| e.start..e.end)
+            .collect()
+    }
+
+    pub(super) fn extend(&mut self, other: Self, from: usize, to: usize) {
+        self.edits.extend(other.edits.into_iter().map(|e| {
+            Edit::new(
+                to + e.start..to + e.end,
+                e.from_start
+                    .zip(e.from_end)
+                    .map(|(a, b)| from + a..from + b),
+            )
+        }));
+        self.edits
+            .drain(..self.edits.len().saturating_sub(PREVIEW_RANGES));
+    }
+}
+
 impl Edit {
     fn new(to: Range<usize>, from: Option<Range<usize>>) -> Self {
         Self {
@@ -45,6 +76,7 @@ pub(crate) struct Choices {
     pub(crate) polished: Option<Corrections>,
 }
 
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct Winner {
     pub raw: Range<usize>,
     pub output: Range<usize>,

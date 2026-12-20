@@ -1178,7 +1178,7 @@ test('Q8 recovery names the selected variant', async () => {
   } finally { await h.cleanup(); }
 });
 
-test.each(['projection', 'delivery'])('visible release with %s first swaps glyphs once and holds placement through paste', async (order) => {
+test.each(['projection', 'delivery', 'silent'])('visible release with %s first swaps glyphs once and holds placement through paste', async (order) => {
   const placements: unknown[] = [];
   const h = await overlay({ onInvoke(command, args) {
     if (command === 'position_overlay') placements.push(args);
@@ -1222,6 +1222,15 @@ test.each(['projection', 'delivery'])('visible release with %s first swaps glyph
     expect(h.target.querySelector('[data-preview-caret]')).toBeNull();
     await h.state('transcribing');
     if (order === 'projection') await h.send(settled);
+    if (order === 'silent') {
+      await h.send({ ...done, corrections: { baseOrdinal: 2, tailStart: 0, edits: [] } });
+      expect(words().map(w => w.textContent)).toEqual(['open', 'GitHub', 'now']);
+      expect(words()[0]).toBe(first);
+      expect(words()[2]).toBe(last);
+      expect(glowing('.preview-replaced, .preview-outgoing')).toEqual([]);
+      expect(h.target.querySelector('.preview-pill.fading')).not.toBeNull();
+      return;
+    }
     await h.send(done);
     if (order === 'delivery') await h.send(settled);
     await h.state('inserting');

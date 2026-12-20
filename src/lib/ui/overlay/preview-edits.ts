@@ -36,8 +36,10 @@ function boundary(text: string, offset: number) {
 export function editPlan(text: string, previous: PreviewWord[], ordinal: number,
   corrections?: PreviewCorrections, legacy?: Span[]) {
   const ranges = corrections === undefined ? legacy : corrections?.edits;
-  if (!Array.isArray(ranges) || !ranges.length || ranges.length > 256) return;
-  if (corrections?.baseOrdinal !== undefined && !index(corrections.baseOrdinal)) return;
+  if (!Array.isArray(ranges) || ranges.length > 256) return;
+  if (corrections?.baseOrdinal !== undefined && (!index(corrections.baseOrdinal) || corrections.baseOrdinal > 0xffff_ffff)) return;
+  const stale = corrections !== undefined && (corrections.baseOrdinal === undefined
+    ? previous.length > 0 : corrections.baseOrdinal !== ordinal);
   const source = wordSpans(previous);
   const outgoing = new Set<number>();
   let cursor = 0, prior = 0;
@@ -52,7 +54,7 @@ export function editPlan(text: string, previous: PreviewWord[], ordinal: number,
       continue;
     }
     if (fromStart === undefined || fromEnd === undefined || !index(fromStart) || !index(fromEnd) ||
-        fromStart < prior || fromEnd <= fromStart || corrections.baseOrdinal === undefined) return;
+        fromStart < prior || fromEnd <= fromStart || fromEnd > 16_384 || corrections.baseOrdinal === undefined) return;
     prior = fromEnd;
     if (ordinal !== corrections.baseOrdinal) continue;
     const first = source.findIndex(s => s.start === fromStart);
@@ -66,5 +68,5 @@ export function editPlan(text: string, previous: PreviewWord[], ordinal: number,
     }
     for (let i = first; i <= last; i++) outgoing.add(i);
   }
-  return { ranges, outgoing };
+  return { ranges: stale ? [] : ranges, outgoing, stale };
 }
