@@ -15,7 +15,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2.7.4", features = [] }
 
 [dependencies]
-tauri = { version = "2.12.5", features = ["macos-private-api", "tray-icon"] }
+tauri = { version = "2.13.1", features = ["macos-private-api", "tray-icon"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 
@@ -78,4 +78,4 @@ strip = "symbols"
 strip = "none"
 
 [dev-dependencies]
-tauri = { version = "2.12.5", features = ["test"] }
+tauri = { version = "2.13.1", features = ["test"] }
