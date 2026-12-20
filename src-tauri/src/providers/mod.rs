@@ -132,6 +132,7 @@ pub struct TranscriptionRequest {
     pub mime_type: String,
     pub file_name: String,
     pub language: Option<String>,
+    pub dynamic_languages: Vec<String>,
     pub prompt: Option<String>,
     pub keyterms: Vec<String>,
     /// Debug log is on: providers may write numeric diagnostics, never transcript text.

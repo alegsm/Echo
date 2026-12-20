@@ -3,6 +3,7 @@ import { defaultSettings, type EchoSettings } from '../src/lib/core/settings';
 import { createDesktopRuntime } from '../src/lib/runtime/desktop/desktop-runtime';
 import type { NativeCaptureBoundary } from '../src/lib/runtime/desktop/native-capture-client';
 import { createDashboardController, initialDashboardState } from '../src/lib/ui/dashboard/dashboard-controller';
+import { createLanguagesController, type LanguagesState } from '../src/lib/ui/dashboard/panels/languages-controller';
 import { createProviderController, type ProviderState } from '../src/lib/ui/dashboard/panels/provider-controller';
 
 const id = defaultSettings.providerId;
@@ -77,7 +78,7 @@ function harness() {
     updateAttempts: () => updateAttempts,
     rejectSettings(error: string) { settingsError = error; },
     holdInitial() { holdInitial = true; }, releaseInitial() { holdInitial = false; initial.resolve(); },
-    externalWrite() { settings.language = 'de'; revision++; },
+    externalWrite() { settings.languageMode = 'fixed'; settings.language = 'de'; revision++; },
     rejectProbe(code: string) { probeError = code; },
     hold(command: string, phase: 'before' | 'after', occurrence = 1) {
       const entered = deferred<void>(), release = deferred<void>();
@@ -252,4 +253,27 @@ test('a status failure with no newer committed revision is returned without retr
       .rejects.toBe('settings storage unavailable');
     expect(h.updateAttempts()).toBe(1);
   } finally { await h.runtime.dispose(); }
+});
+
+
+test('Languages restores a competing Fixed selection without replaying the stale edit', async () => {
+  const h = harness();
+  const unmount = h.dashboard.mount(() => h.runtime);
+  try {
+    await h.runtime.getSettings();
+    await drain();
+    const state: LanguagesState = { saving: false };
+    const languages = createLanguagesController(h.dashboard.context, state);
+    const gate = h.hold('update_persisted_settings', 'before');
+    const saving = languages.add('es');
+    await gate.entered;
+    h.externalWrite();
+    gate.release();
+    await saving;
+    expect(h.updateAttempts()).toBe(1);
+    expect(h.counts().conflicts).toBe(1);
+    expect(h.state.settings).toMatchObject({ languageMode: 'fixed', language: 'de', favoriteLanguages: [] });
+    expect(state.error).toContain('could not be saved');
+    expect(h.state.settingsRevision).toBe(1);
+  } finally { unmount(); await h.runtime.dispose(); }
 });

@@ -53,7 +53,19 @@ fn segments_whole_success_or_failure_retains_partial_at_duration_boundary() {
                         }),
                         ..Default::default()
                     });
-                    let run = dictation(&jobs, provider.clone(), Arc::new(Mutex::new(settings())));
+                    let context = crate::services::dictation::LanguageContext::Dynamic(vec![
+                        "es".into(),
+                        "en".into(),
+                    ]);
+                    let run = dictation(
+                        &jobs,
+                        provider.clone(),
+                        Arc::new(Mutex::new(FrozenJobSettings {
+                            language: None,
+                            language_context: context.clone(),
+                            ..settings()
+                        })),
+                    );
                     run.bind_replacements(Arc::new(
                         crate::services::dictation::replacements::Matcher::compile([
                             ("recovered whole", "Recovered"),
@@ -81,7 +93,14 @@ fn segments_whole_success_or_failure_retains_partial_at_duration_boundary() {
                         provider.whole_calls.lock().unwrap().len(),
                         usize::from(duration < 60_000)
                     );
-                    assert_eq!(provider.calls.lock().unwrap().len(), 3);
+                    let pieces = provider.calls.lock().unwrap();
+                    assert_eq!(pieces.len(), 3);
+                    assert!(pieces
+                        .iter()
+                        .map(|(_, frozen)| frozen)
+                        .chain(provider.whole_calls.lock().unwrap().iter())
+                        .all(|frozen| frozen.language_context == context
+                            && frozen.language.is_none()));
                 }
             }
         }

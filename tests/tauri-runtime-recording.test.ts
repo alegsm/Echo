@@ -102,10 +102,10 @@ test.each([false, true])('desktop wiring smoke (overlay owner: %s)', async (hotk
     listeners.get('echo-credentials-updated')!({ payload: { providerId: settings.providerId, action: 'set' } });
     expect(events.at(-1)?.type).toBe('credentials_updated');
     expect((await runtime.getProviderApiKeyPresence())[settings.providerId]).toBe(true);
-    settings = { ...settings, language: 'es' };
-    listeners.get('echo-settings-committed')!({ payload: { revision: ++revision, changedFields: ['language'] } });
+    settings = { ...settings, languageMode: 'fixed', language: 'es', favoriteLanguages: ['es', 'en'] };
+    listeners.get('echo-settings-committed')!({ payload: { revision: ++revision, changedFields: ['languageMode', 'language', 'favoriteLanguages'] } });
     for (let i = 0; i < 20; i++) await Promise.resolve();
-    expect((await runtime.getSettings()).language).toBe('es');
+    expect(await runtime.getSettings()).toMatchObject({ languageMode: 'fixed', language: 'es', favoriteLanguages: ['es', 'en'] });
     expect(events.some(event => event.type === 'settings_changed')).toBe(true);
     expect(storageReads).toBe(0);
   } finally {

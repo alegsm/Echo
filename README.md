@@ -39,7 +39,7 @@ In the final minute before the ten-minute recording limit, the overlay shows a c
 
 Open **Polish** to choose how Echo corrects the final text after Replacements and before History and paste. Polish starts **Off** on each launch. Browsing models leaves both Polish and **Next recording** unchanged.
 
-On Apple silicon Macs, choose [ONIVO v2 by minomonchan](https://huggingface.co/minomonchan/ONIVO-speech-correction-v2-GGUF) or [S1-mini by Superwhisper](https://huggingface.co/superwhisper/s1-mini-GGUF). S1-mini runs only when dictation has an explicit English language hint. Other languages and automatic language selection leave the text unchanged. Both models use [llama.cpp](https://github.com/ggml-org/llama.cpp/releases/tag/b13171).
+On Apple silicon Macs, choose [ONIVO v2 by minomonchan](https://huggingface.co/minomonchan/ONIVO-speech-correction-v2-GGUF) or [S1-mini by Superwhisper](https://huggingface.co/superwhisper/s1-mini-GGUF). S1-mini runs only when dictation has an explicit English language hint. Choose Fixed English, or Automatic with an English Apple Speech locale. S1-mini skips Dynamic. Both models use [llama.cpp](https://github.com/ggml-org/llama.cpp/releases/tag/b13171).
 
 Choose **Download** to install a model with its engine. The first download is about 547 MB for ONIVO or 502 MB for S1-mini. Echo reuses the other model’s verified engine when possible. **Cancel** keeps saved progress. **Resume** downloads the remaining bytes or verifies complete files offline. If Echo already verified an installation, go straight to **Use**.
 
@@ -63,9 +63,19 @@ Polish can remove English hesitations (`um`, `uh`, `hm`, `hmm` and `erm`), even 
 
 ONIVO and Hosted Polish can run without a language hint. S1-mini requires an English hint. Echo uses the model’s exact text, including spaces and line breaks. The model can make mistakes, change the meaning or language, or rewrite names, numbers, identifiers and even your Replacements. Check important details before sharing.
 
-If Polish skips a pass, times out, fails, returns a malformed or blank reply, or loses access before saving, Echo keeps the text after Replacements.
+Polish gets one second for a complete dictation of at least four words and at most 384 UTF-8 bytes. Echo skips requests that exceed the [request budget](docs/architecture.md#final-polish-pass). If Polish skips a pass, times out, fails, returns a malformed or blank reply, or loses access before saving, Echo keeps the text after Replacements.
 
-In Settings > Transcription, set the Hosted language and custom prompt. **Manage models and API keys** opens the Transcription page. Settings also controls automatic paste, clipboard restoration, the double tap that copies the last transcript again, Debug log, keeping Echo running when the dashboard closes and starting Echo at login. Phrasebook lets you add, search and remove spelling terms. Terms suggest spellings to Hosted providers. Custom prompts apply only to Groq and OpenAI.
+Open **Settings → Languages** to choose how Echo handles speech and Polish. Changes start with the next recording. They leave your model, provider, pending retries and Polish activation alone.
+
+- **Automatic** is the default. Recognition uses detection where available. Echo sends no favorites.
+- **Dynamic** allows switches within a sentence. Add two to ten **Favorite languages** first. OpenAI and Deepgram receive the whole list in order. Groq, xAI, ElevenLabs and Mistral detect speech without hints.
+- **Fixed** sends one language hint where supported. Choose the language to save it. Your previous language tag remains available in this menu. Echo keeps your favorites for later.
+
+Parakeet always detects speech. Apple Speech always uses the exact installed locale selected in Transcription. For Apple Speech, Fixed must agree with that locale’s primary language for Polish to run.
+
+For bilingual Polish, keep just English and Spanish as favorites and choose Dynamic. ONIVO and hosted Polish ask the model to remove clear hesitations in either language and preserve switches without translating. Other Dynamic sets skip Polish. With Apple Speech, the locale must be English or Spanish. Outside Dynamic, ONIVO and hosted Polish support English, Spanish or no hint.
+
+In Settings > Transcription, set the Hosted custom prompt. **Manage models and API keys** opens the Transcription page. Settings also controls automatic paste, clipboard restoration, the double tap that copies the last transcript again, Debug log, keeping Echo running when the dashboard closes and starting Echo at login. Phrasebook lets you add, search and remove spelling terms. Terms suggest spellings to Hosted providers. Custom prompts apply only to Groq and OpenAI.
 
 In **Phrasebook → Replacements**, enter the text you expect to hear in **Heard as** and the exact spelling or wording in **Write**. Choose **Add rule**. Rules start enabled and stay in the order you add them. Use the switch to disable or re-enable a rule, **Edit** to change it or **Delete** to remove it. Changes apply from the next recording. Echo keeps the rules on your device and applies them to both Local and Hosted dictation.
 
@@ -121,7 +131,7 @@ If you already have a key in the OS store, select **Find saved key** under **Add
 
 ### On this device
 
-Local models run offline without a provider key in [optional Apple silicon Mac builds](docs/development.md#optional-local-engine-test-bundle). Open Setup > Transcription or Transcription > Local models. Local ignores Hosted language, custom prompts and Phrasebook Terms. Replacements still work.
+Local models run offline without a provider key in [optional Apple silicon Mac builds](docs/development.md#optional-local-engine-test-bundle). Open Setup > Transcription or Transcription > Local models. Local recognition ignores language hints, custom prompts and Phrasebook Terms. The Languages setting still applies to Polish. Replacements still work.
 
 #### Apple Speech
 
@@ -137,7 +147,7 @@ macOS manages language files and memory. Echo cannot remove those files or unloa
 
 NVIDIA Parakeet TDT 0.6B v3 comes in two versions. Choose **Download** on Q4_K_M (485.4 MB), Q8_0 (739.5 MB) or both. Each file downloads and verifies independently. Your current source stays selected.
 
-After verification, choose **Use Parakeet Q4_K_M** or **Use Parakeet Q8_0** in Transcription. In Setup, choose the matching **Local** button under **Transcription source**. Both versions detect the language automatically. Echo does not correct the detected language or use the Hosted language setting. History and the retry overlay identify the version.
+After verification, choose **Use Parakeet Q4_K_M** or **Use Parakeet Q8_0** in Transcription. In Setup, choose the matching **Local** button under **Transcription source**. Both versions detect the language automatically. Changing Languages does not override detection. History and the retry overlay identify the version.
 
 Echo checks the selected file offline after a restart. A missing or corrupt file or an unavailable engine leaves your choice in place. Echo never tries the other version or uploads the recording automatically.
 
@@ -161,11 +171,11 @@ If Local fails, expand the overlay and choose **Retry locally** or **Dismiss** b
 - **Apple Speech:** the helper transcribes audio on this Mac. Only a confirmed installation asks macOS to reserve and download a language. Echo never falls back to a cloud speech service.
 - **Parakeet downloads:** only Download, Resume or Retry for a download can contact `huggingface.co` and `us.aws.cdn.hf.co` over HTTPS. The hosts see your IP address, the requested model and any requested byte range. Echo sends no audio, transcript, API key or settings. Opening Transcription, inspecting languages and verifying a file are offline model operations.
 - Local Polish runs offline. Only explicit Download or Resume can request weights from `huggingface.co` or `us.aws.cdn.hf.co`, and the runtime from `github.com` or `release-assets.githubusercontent.com`. These hosts see your IP address, requested file and byte range. Echo sends no audio, text, settings or credentials to them.
-- Hosted Polish runs only after you choose **Allow** and **Use**. Each activation requires a model, a key source and consent to send final text and incur possible charges. Groq (Qwen 3.8 27B preview or GPT-OSS 20B), Mistral (Ministral 3 3B) or Anthropic (Haiku 5.5 or Sonnet 5.5) receives the current text after Replacements and fixed instructions. This includes text from local transcription. Polish sends no audio, partial results, speech prompts or previous transcripts. Turning it off cannot recall a request or reverse a charge.
-- **Provider uploads:** in Hosted mode, recorded audio and the selected language, prompt and Phrasebook terms can leave the device for provider processing. Some chunks upload while recording continues. Cancellation suppresses results but cannot recall a request already sent. Provider retention and account policies apply.
+- Hosted Polish runs only after you choose **Allow** and **Use**. Each activation requires a model, a key source and consent to send final text and incur possible charges. Groq (Qwen 3.8 27B preview or GPT-OSS 20B), Mistral (Ministral 3 3B) or Anthropic (Haiku 5.5 or Sonnet 5.5) receives the current text after Replacements and fixed instructions. This includes text from local transcription. In Dynamic mode, instructions identify your English and Spanish favorites. Polish sends no audio, partial results, speech prompts or previous transcripts. Turning it off cannot recall a request or reverse a charge.
+- **Provider uploads:** in Hosted mode, recorded audio and the selected language, prompt and Phrasebook terms can leave the device for provider processing. Only OpenAI and Deepgram receive Dynamic favorites for recognition. Some chunks upload while recording continues. Cancellation suppresses results but cannot recall a request already sent. Provider retention and account policies apply.
 - **Renderer text:** the webviews receive transcript text and metadata. The overlay can show partial text during recording. Final transcripts reach History and clipboard delivery.
 - **Credentials:** keys entered in dashboard drafts pass to native code for OS credential storage. Capture and transcription responses do not return saved keys to the renderer. Keys are not stored in SQLite or logs.
-- **SQLite:** the local database stores plaintext transcript text, replacement rules, settings, prompts, language, provider/model, recording metadata, timings and delivery outcomes. It stores no recorded audio or API keys.
+- **SQLite:** the local database stores plaintext transcript text, replacement rules, settings including favorites, prompts, language, provider/model, recording metadata, timings and delivery outcomes. It stores no recorded audio or API keys.
 - **Clipboard:** automatic delivery requests exclusion from OS history and clipboard managers. Third-party managers may ignore those markers. Restoration preserves text only, so images and files are not restored. Explicit Copy and the double-tap copy use ordinary clipboard behavior, so clipboard managers can record that text. See [delivery mechanics and limits](docs/architecture.md#transcript-delivery).
 - **Update checks:** packaged Echo asks `https://echostt.app/update/latest.json` and, when that has no answer, `https://github.com/alegsm/Echo/releases/latest/download/latest.json` whether a newer release exists, at launch and once a day. The request carries no account, settings, transcript, key or Echo version, but like any web request it shows your IP address and the time to those hosts and to GitHub's download host. On macOS, an install downloads the release from GitHub. On Windows and Linux, the download button opens `https://github.com/alegsm/Echo/releases/latest` in your browser and Echo makes no further update request.
 - **Diagnostics:** In Settings > Debug log, turn on **Detailed logging** before dictating if Polish leaves text unchanged. It’s off by default. The log shows how long Polish took and whether it returned changed or unchanged text, skipped a pass, timed out or failed. It also records cancellations and revoked access. Echo can still cancel delivery after Polish returns. Settings shows the log path.

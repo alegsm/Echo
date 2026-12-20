@@ -1,7 +1,7 @@
 //! Synthetic fixtures only. Expected edits are declared independently of policy.
 use super::policy::{
     Input,
-    Language::{self, English, Mixed, Spanish},
+    Language::{self, Bilingual, English, Mixed, Spanish},
 };
 use crate::services::dictation::replacements::Matcher;
 
@@ -252,5 +252,12 @@ pub(super) const CASES: &[Case] = &[
         "Well, hm, uh, we can visit north studio.",
         "Well, we can visit North  Studio.",
         "Well, we can visit North Studio.",
+    ),
+    case(
+        "dynamic-en-es",
+        Bilingual,
+        "Um, llevamos el pedido, eh, back to the store.",
+        "Llevamos el pedido back to the store.",
+        "We took the order back to the store.",
     ),
 ];

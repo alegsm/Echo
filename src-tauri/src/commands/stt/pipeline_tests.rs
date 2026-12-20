@@ -112,6 +112,7 @@ fn release_builds_one_whole_request_from_short_capture_or_multiple_segments() {
                 &crate::storage::PersistedSettings {
                     custom_prompt: Some("Fixture prompt".into()),
                     phrasebook_terms: vec!["Sample".into()],
+                    language_mode: crate::storage::LanguageMode::Fixed,
                     language: Some("en".into()),
                     ..Default::default()
                 },
@@ -320,4 +321,41 @@ fn partial_completion_keeps_provider_error_and_reports_capture_cleanup_warning()
     DIAGNOSTICS.0.lock().unwrap().clear();
     assert_eq!(completion_warning(true, false, None), None);
     assert!(DIAGNOSTICS.0.lock().unwrap().is_empty());
+}
+
+#[test]
+fn frozen_requests_separate_recognition_history_and_polish_preferences() {
+    use crate::{
+        providers::ProviderId,
+        services::polish::Language,
+        storage::{LanguageMode, PersistedSettings},
+    };
+    let mut prefs = PersistedSettings {
+        favorite_languages: vec!["es".into(), "en".into()],
+        custom_prompt: Some("My context".into()),
+        phrasebook_terms: vec!["Echo".into()],
+        ..Default::default()
+    };
+    for mode in [
+        LanguageMode::Automatic,
+        LanguageMode::Dynamic,
+        LanguageMode::Fixed,
+    ] {
+        prefs.language_mode = mode;
+        prefs.language = (mode == LanguageMode::Fixed).then(|| "en-US".to_owned());
+        let frozen =
+            super::super::settings::freeze_provider_settings(&prefs, ProviderId::OpenAiTranscribe)
+                .unwrap();
+        let request = super::build_wav_request(Arc::from([0u8; 4]), &frozen);
+        assert_eq!(request.language, prefs.language);
+        if mode == LanguageMode::Dynamic {
+            assert_eq!(request.dynamic_languages, ["es", "en"]);
+            assert_eq!(Language::for_job(&frozen), Language::Bilingual);
+        } else {
+            assert!(request.dynamic_languages.is_empty());
+        }
+        if mode != LanguageMode::Fixed {
+            assert_eq!(request.prompt.as_deref(), Some("My context\n\nEcho."));
+        }
+    }
 }

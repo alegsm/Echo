@@ -666,6 +666,7 @@ fn invalid_audio_mime_is_rejected_before_network_use() {
         audio: Arc::from([1_u8, 2, 3]),
         mime_type: "not a mime".to_string(),
         file_name: "capture.wav".to_string(),
+        dynamic_languages: Vec::new(),
         language: None,
         prompt: None,
         keyterms: Vec::new(),
@@ -744,6 +745,7 @@ fn segments_pair_wav_multipart_preserves_selected_pcm_and_frozen_fields() {
             audio: Arc::clone(&wav),
             mime_type: "audio/wav".into(),
             file_name: "echo-dictation.wav".into(),
+            dynamic_languages: Vec::new(),
             language: Some("en".into()),
             prompt: Some(prompt.into()),
             keyterms: Vec::new(),
@@ -847,6 +849,7 @@ fn vocabulary_request(language: Option<&str>) -> TranscriptionRequest {
         audio: Arc::from(*b"ECHO_AUDIO"),
         mime_type: "audio/wav".into(),
         file_name: "capture.wav".into(),
+        dynamic_languages: Vec::new(),
         language: language.map(str::to_owned),
         prompt: Some("Custom instruction".into()),
         keyterms: vec!["Sample".into(), "a<b".into(), "x\ny".into()],
@@ -1374,6 +1377,7 @@ fn adapters_send_each_provider_request_contract() {
                 audio: Arc::from(*b"ECHO_AUDIO"),
                 mime_type: "audio/wav".to_string(),
                 file_name: "capture.wav".to_string(),
+                dynamic_languages: Vec::new(),
                 language: None,
                 prompt: Some("Sample Echo".to_string()),
                 keyterms: Vec::new(),
@@ -1663,4 +1667,38 @@ fn test_http_server_fails_on_a_read_error() {
         }
     }
     read_http_request(&mut WouldBlock);
+}
+
+#[test]
+fn dynamic_languages_keep_all_ordered_hints_only_on_supported_routes() {
+    let ids = ["es", "en", "zh", "pt", "fr", "nl", "de", "it", "ko", "ja"];
+    let mut request = vocabulary_request(None);
+    request.dynamic_languages = ids.map(str::to_owned).to_vec();
+    for provider in ProviderId::ALL {
+        let received = sent_request(provider, &request);
+        let fields = language_values(provider, &received);
+        let text = String::from_utf8_lossy(&received);
+        match provider {
+            ProviderId::OpenAiTranscribe => {
+                assert_eq!(fields, ids);
+                assert_eq!(text.matches("name=\"languages[]\"").count(), ids.len());
+            }
+            ProviderId::DeepgramNova3 => {
+                assert_eq!(fields, ["multi"]);
+                let target = text.split_whitespace().nth(1).unwrap();
+                let url = reqwest::Url::parse(&format!("http://localhost{target}")).unwrap();
+                let hints: Vec<_> = url
+                    .query_pairs()
+                    .filter(|(key, _)| key == "language_hint")
+                    .map(|(_, v)| v)
+                    .collect();
+                assert_eq!(hints, ids);
+            }
+            _ => {
+                assert!(fields.is_empty());
+                assert!(!text.contains("name=\"format\""));
+                assert!(!text.contains("language_hint"));
+            }
+        }
+    }
 }

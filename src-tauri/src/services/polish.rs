@@ -34,8 +34,8 @@ use std::{
 };
 use tokio::{sync::watch, time::Instant};
 
-pub(crate) use policy::Skip;
-use policy::{Input, Language};
+use policy::Input;
+pub(crate) use policy::{Language, Skip};
 pub(crate) const MAX_BYTES: usize = policy::MAX_BYTES;
 use super::credentials::polish::Markers;
 #[cfg(test)]
@@ -143,7 +143,7 @@ async fn pass<'a>(
     if let Err(reason) = input.eligible() {
         return fallback(Status::Skipped(reason));
     }
-    let Some(body) = wire::request(route, &input.text) else {
+    let Some(body) = wire::request(route, &input.text, input.language) else {
         return fallback(Status::Skipped(Skip::RequestBudget));
     };
 
@@ -312,7 +312,7 @@ impl Ready {
         self.evaluate_for(
             text,
             protected,
-            hint,
+            Language::from_hint(hint),
             job,
             &mut Evaluation::new(Some(self), None),
         )
@@ -323,7 +323,7 @@ impl Ready {
         self: &Arc<Self>,
         text: &str,
         protected: Vec<Range<usize>>,
-        hint: Option<&str>,
+        language: Language,
         job: Dispatch<'_>,
         evaluation: &mut Evaluation<'_>,
     ) -> Option<Edit> {
@@ -335,12 +335,6 @@ impl Ready {
             evaluation.skip(Skip::TooLong);
             return None;
         }
-        let language = match hint.map(|s| s.split('-').next().unwrap_or_default()) {
-            None => Language::Mixed,
-            Some(s) if s.eq_ignore_ascii_case("en") => Language::English,
-            Some(s) if s.eq_ignore_ascii_case("es") => Language::Spanish,
-            _ => Language::Unsupported,
-        };
         let input = Input {
             text: text.to_owned(),
             protected,

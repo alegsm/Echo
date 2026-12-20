@@ -2,8 +2,10 @@ use tauri::{AppHandle, Manager};
 
 use crate::providers::ProviderId;
 use crate::services::credentials;
-use crate::services::dictation::{FrozenJobSettings, SttJobError, SttJobErrorCode, SttJobStage};
-use crate::storage::{EchoStorage, PersistedSettings};
+use crate::services::dictation::{
+    FrozenJobSettings, LanguageContext, SttJobError, SttJobErrorCode, SttJobStage,
+};
+use crate::storage::{EchoStorage, LanguageMode, PersistedSettings};
 
 use super::errors::{credential_error, credential_unavailable, settings_unavailable};
 
@@ -59,11 +61,20 @@ pub(super) fn freeze_provider_settings(
     settings: &PersistedSettings,
     provider_id: ProviderId,
 ) -> Result<FrozenJobSettings, SttJobError> {
+    let language_context = match (settings.language_mode, &settings.language) {
+        (LanguageMode::Automatic, None) => LanguageContext::Automatic,
+        (LanguageMode::Dynamic, None) => {
+            LanguageContext::Dynamic(settings.favorite_languages.clone())
+        }
+        (LanguageMode::Fixed, Some(tag)) => LanguageContext::Fixed(tag.clone()),
+        _ => return Err(settings_unavailable()),
+    };
     let prompt = transcription_prompt(provider_id, settings);
     Ok(FrozenJobSettings {
         activity: Default::default(),
         local: None,
         provider_id,
+        language_context,
         language: settings.language.clone(),
         prompt,
         keyterms: settings.phrasebook_terms.clone(),
@@ -383,6 +394,11 @@ mod tests {
         ] {
             for provider in [ProviderId::GroqWhisperTurbo, ProviderId::OpenAiTranscribe] {
                 let settings = PersistedSettings {
+                    language_mode: if language.is_some() {
+                        LanguageMode::Fixed
+                    } else {
+                        LanguageMode::Automatic
+                    },
                     language: language.map(str::to_owned),
                     phrasebook_terms: vec!["Sample".into(), "Echo".into()],
                     ..Default::default()
@@ -418,6 +434,7 @@ mod tests {
                 let settings = PersistedSettings {
                     custom_prompt: Some("Custom instruction".into()),
                     phrasebook_terms: terms.clone(),
+                    language_mode: crate::storage::LanguageMode::Fixed,
                     language: Some("en".into()),
                     ..Default::default()
                 };
@@ -453,5 +470,65 @@ mod tests {
                 .prompt,
             None
         );
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn frozen_local_recognition_evidence_is_independent_of_polish_eligibility() {
+        use crate::services::{local_models::LocalModels, polish::Language};
+        use crate::storage::{LocalModel, TranscriptionSource};
+        let dir = tempfile::tempdir().unwrap();
+        let models = std::sync::Arc::new(LocalModels::new(dir.path().into()));
+        let speech =
+            crate::services::apple_speech::AppleSpeech::fixture(dir.path().join("unused"), true);
+        for (model, mode, tag, expected) in [
+            (
+                LocalModel::Parakeet,
+                LanguageMode::Fixed,
+                Some("en-US"),
+                Language::English,
+            ),
+            (
+                LocalModel::ParakeetQ8,
+                LanguageMode::Dynamic,
+                None,
+                Language::Bilingual,
+            ),
+            (
+                LocalModel::AppleSpeech,
+                LanguageMode::Automatic,
+                None,
+                Language::English,
+            ),
+            (
+                LocalModel::AppleSpeech,
+                LanguageMode::Fixed,
+                Some("es"),
+                Language::Unsupported,
+            ),
+            (
+                LocalModel::AppleSpeech,
+                LanguageMode::Dynamic,
+                None,
+                Language::Bilingual,
+            ),
+        ] {
+            let settings = PersistedSettings {
+                transcription_source: TranscriptionSource::Local,
+                local_model: model,
+                apple_speech_locale: Some("en-GB".into()),
+                language: tag.map(str::to_owned),
+                language_mode: mode,
+                favorite_languages: vec!["en".into(), "es".into()],
+                ..Default::default()
+            };
+            let frozen = freeze_settings(settings, &models, Some(&speech)).unwrap();
+            assert_eq!(
+                frozen.language.as_deref(),
+                (model == LocalModel::AppleSpeech).then_some("en-GB")
+            );
+            assert_eq!(Language::for_job(&frozen), expected);
+            frozen.local.unwrap().stop();
+        }
     }
 }

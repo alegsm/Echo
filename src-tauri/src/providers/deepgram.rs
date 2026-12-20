@@ -30,6 +30,12 @@ pub(super) fn build_request(
             non_empty(request.language.as_deref()).unwrap_or("multi"),
         ),
     ];
+    query.extend(
+        request
+            .dynamic_languages
+            .iter()
+            .map(|id| ("language_hint", id.as_str())),
+    );
     query.extend(vocabulary(&request.keyterms, &VOCABULARY_RULES).map(|term| ("keyterm", term)));
     Ok(client
         .post(format!("{origin}{PATH}"))

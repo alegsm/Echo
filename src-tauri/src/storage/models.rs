@@ -114,6 +114,28 @@ pub enum CleanupStatus {
     Pending,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase", try_from = "String")]
+pub enum LanguageMode {
+    #[default]
+    Automatic,
+    Dynamic,
+    Fixed,
+}
+
+impl TryFrom<String> for LanguageMode {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        match value.as_str() {
+            "automatic" => Ok(Self::Automatic),
+            "dynamic" => Ok(Self::Dynamic),
+            "fixed" => Ok(Self::Fixed),
+            _ => Err("invalid language mode"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PersistedSettings {
@@ -128,6 +150,11 @@ pub struct PersistedSettings {
     pub provider_key_statuses: BTreeMap<String, String>,
     pub provider_key_saved: BTreeMap<String, bool>,
     pub phrasebook_terms: Vec<String>,
+    #[serde(default)]
+    pub language_mode: LanguageMode,
+    #[serde(default)]
+    pub favorite_languages: Vec<String>,
+    pub unlisted_language: Option<String>,
     pub language: Option<String>,
     pub custom_prompt: Option<String>,
     pub paste_after_transcription: bool,
@@ -168,6 +195,9 @@ impl Default for PersistedSettings {
                 .map(|provider| (provider.as_str().into(), false))
                 .collect(),
             phrasebook_terms: Vec::new(),
+            language_mode: LanguageMode::Automatic,
+            favorite_languages: Vec::new(),
+            unlisted_language: None,
             language: None,
             custom_prompt: None,
             paste_after_transcription: true,
@@ -212,6 +242,20 @@ pub struct SettingsPatch {
     pub phrasebook_terms: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "PatchValue::is_missing")]
     pub language: PatchValue<String>,
+    #[serde(
+        default,
+        deserialize_with = "explicit_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub language_mode: Option<LanguageMode>,
+    #[serde(
+        default,
+        deserialize_with = "explicit_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub favorite_languages: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "PatchValue::is_missing")]
+    pub unlisted_language: PatchValue<String>,
     #[serde(default, skip_serializing_if = "PatchValue::is_missing")]
     pub custom_prompt: PatchValue<String>,
     pub paste_after_transcription: Option<bool>,
@@ -278,6 +322,9 @@ pub enum SettingsField {
     ProviderKeySaved,
     PhrasebookTerms,
     Language,
+    LanguageMode,
+    FavoriteLanguages,
+    UnlistedLanguage,
     CustomPrompt,
     PasteAfterTranscription,
     RestoreClipboard,

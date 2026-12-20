@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { hostedLanguageNotice } from './languages-controller';
   import { onDestroy, tick } from 'svelte';
   import { providerOptions, type ProviderId } from '#lib/core/settings.ts';
   import { getDashboardContext } from '../context';
@@ -40,7 +41,7 @@
   }
 </script>
 
-<p class="catalog-note">Hosted recordings go to the provider you choose. Each provider requires an API key and may charge for use.</p>
+<p class="catalog-note" id="hosted-notice">Hosted recordings go to the provider you choose. Each provider requires an API key and may charge for use. {hostedLanguageNotice}</p>
 {#each providerOptions as option, index (option.id)}
   {@const id = option.id}
   {@const saved = keySaved(ctx, id)}
@@ -60,7 +61,7 @@
           </button>
           {#if saved && !active}
             <!-- Keep the trigger focusable when the dialog closes. activate guards the lock. -->
-            <button type="button" class="use-model" aria-label="Use model {names[option.model]}" aria-disabled={locked}
+            <button type="button" class="use-model" aria-describedby="hosted-notice" aria-label="Use model {names[option.model]}" aria-disabled={locked}
               onclick={(event) => activate(id, event.currentTarget)}>Use model</button>
           {/if}
         </div>

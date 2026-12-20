@@ -26,6 +26,9 @@ pub(super) fn build_request(
     if let Some(language) = primary_language(request) {
         form = form.text("languages[]", language.to_owned());
     }
+    for id in &request.dynamic_languages {
+        form = form.text("languages[]", id.clone());
+    }
     for term in vocabulary(&request.keyterms, &VOCABULARY_RULES) {
         form = form.text("keywords[]", term.to_owned());
     }

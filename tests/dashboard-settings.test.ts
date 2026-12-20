@@ -1,5 +1,6 @@
 import { createDashboardController, initialDashboardState } from '../src/lib/ui/dashboard/dashboard-controller';
 import { createKeybindsController } from '../src/lib/ui/dashboard/panels/keybinds-controller';
+import { createLanguagesController, type LanguagesState } from '../src/lib/ui/dashboard/panels/languages-controller';
 import { createTranscriptionController } from '../src/lib/ui/dashboard/panels/transcription-controller';
 import { createPermissionsController } from '../src/lib/ui/dashboard/panels/permissions-controller';
 import { createDebugLogController } from '../src/lib/ui/dashboard/panels/debug-log-controller';
@@ -59,8 +60,10 @@ test('Settings composes the available sections in order without section navigati
   const html = render();
   expect(html).toMatch(/<h1[^>]*>Settings<\/h1>/);
   const headings = [...html.matchAll(/<h2[^>]*>([^<]+)<\/h2>/g)].map((match) => match[1]);
-  expect(headings).toEqual(['Shortcut', 'Paste', 'Transcription', 'Permissions', 'Background', 'Debug log']);
-  expect(html.split('<main')[1].replace(/<p[^>]*id="debug-log-help"[^>]*>[^<]*<\/p>/, '')).not.toContain('Polish');
+  expect(headings).toEqual(['Shortcut', 'Paste', 'Languages', 'Transcription', 'Permissions', 'Background', 'Debug log']);
+  expect(html).not.toMatch(/<h2[^>]*>Polish<\/h2>/);
+  expect(html).toContain('hosted Polish');
+  expect(renderSetup()).toContain('favorite languages');
   expect(html).not.toContain('Settings sections');
   expect(html).not.toContain('Check key');
   expect(html).not.toContain('Transcription source');
@@ -315,13 +318,13 @@ test('a rejected Paste save retains committed settings and reports a fixed error
 
 // Keep: public controls, native patch encoding, rejection recovery and saved-value parity.
 test('Transcription renders named languages, saved tags and a multiline prompt without truncating pastes', () => {
-  const html = render({ language: 'pt-BR', customPrompt: 'Use <plain> words.' });
+  const html = render({ languageMode: 'fixed', language: 'pt-BR', customPrompt: 'Use <plain> words.' });
   expect(html).toMatch(/<select[^>]*id="transcription-language"/);
-  for (const [value, name] of [['', 'Auto-detect'], ['en', 'English'], ['es', 'Spanish'], ['pt', 'Portuguese'], ['fr', 'French'], ['de', 'German'], ['it', 'Italian'], ['nl', 'Dutch'], ['ja', 'Japanese'], ['ko', 'Korean'], ['zh', 'Chinese'], ['pt-BR', 'pt-BR']]) {
+  for (const [value, name] of [['automatic', 'Automatic'], ['dynamic', 'Dynamic'], ['fixed', 'Fixed'], ['en', 'English'], ['es', 'Spanish'], ['pt', 'Portuguese'], ['fr', 'French'], ['de', 'German'], ['it', 'Italian'], ['nl', 'Dutch'], ['ja', 'Japanese'], ['ko', 'Korean'], ['zh', 'Chinese'], ['pt-BR', 'pt-BR']]) {
     expect(html).toMatch(new RegExp(`<option[^>]*value="${value}"[^>]*>${name}</option>`));
   }
   expect(html).toMatch(/<option[^>]*value="pt-BR"[^>]*selected/);
-  expect(render()).toMatch(/<option[^>]*value=""[^>]*selected/);
+  expect(render()).toMatch(/<option[^>]*value="automatic"[^>]*selected/);
   expect(html).toMatch(/<textarea[^>]*id="transcription-prompt"[^>]*rows="3"/);
   expect(html.match(/<textarea[^>]*id="transcription-prompt"[^>]*>/)![0]).not.toContain('maxlength');
   expect(html).toContain('Use &lt;plain> words.');
@@ -346,26 +349,32 @@ async function transcriptionHandlers(initial: Partial<EchoSettings> = {}) {
     settings = (await client.updateSettings(revision, patch)).current.settings;
     return settings;
   } };
-  const state: TranscriptionState = { promptDraft: undefined, savingLanguage: false, savingPrompt: false, languageError: null, promptError: null };
+  const state: TranscriptionState = { promptDraft: undefined, savingPrompt: false, promptError: null };
   const controller = createTranscriptionController(ctx, state);
-  const actions = { input: controller.editPrompt, change: controller.saveLanguage, blur: controller.savePrompt,
-    prompt: controller.currentPrompt, promptError: () => state.promptError, languageError: () => state.languageError };
+  const languageState: LanguagesState = { saving: false };
+  const languages = createLanguagesController({ ...ctx, settingsRevision: () => revision }, languageState);
+  const change = (event: Event) => {
+    const value = (event.currentTarget as HTMLSelectElement).value;
+    return value ? languages.chooseFixed(value) : languages.chooseMode('automatic');
+  };
+  const actions = { input: controller.editPrompt, change, blur: controller.savePrompt,
+    prompt: controller.currentPrompt, promptError: () => state.promptError, languageError: () => languageState.error };
   return { actions, patches, settings: () => settings,
     reject: (error: unknown) => { rejection = error; }, hold: (promise: Promise<void>) => { hold = promise; } };
 }
 const fieldEvent = (value: string) => ({ currentTarget: { value } } as unknown as Event);
 
 test('language selection and prompt blur persist and clear through the native settings client', async () => {
-  const h = await transcriptionHandlers({ language: 'pt-BR', customPrompt: 'Saved context' });
+  const h = await transcriptionHandlers({ languageMode: 'fixed', language: 'pt-BR', customPrompt: 'Saved context' });
   expect(h.actions.prompt()).toBe('Saved context');
   await h.actions.change(fieldEvent('es'));
   h.actions.input(fieldEvent('Use short sentences.\nKeep names.'));
-  expect(h.patches).toEqual([{ language: 'es' }]);
+  expect(h.patches).toEqual([{ languageMode: 'fixed', language: 'es', favoriteLanguages: [], unlistedLanguage: 'pt-BR' }]);
   await h.actions.blur();
   await h.actions.change(fieldEvent(''));
   h.actions.input(fieldEvent(''));
   await h.actions.blur();
-  expect(h.patches).toEqual([{ language: 'es' }, { customPrompt: 'Use short sentences.\nKeep names.' }, { language: null }, { customPrompt: null }]);
+  expect(h.patches).toEqual([{ languageMode: 'fixed', language: 'es', favoriteLanguages: [], unlistedLanguage: 'pt-BR' }, { customPrompt: 'Use short sentences.\nKeep names.' }, { languageMode: 'automatic', language: null, favoriteLanguages: [], unlistedLanguage: 'pt-BR' }, { customPrompt: null }]);
   expect(h.settings().language).toBeUndefined();
   expect(h.settings().customPrompt).toBeUndefined();
   await h.actions.blur();

@@ -2,9 +2,11 @@ use crate::providers::ProviderId;
 use crate::services::local_models::ModelId;
 
 use super::models::{
-    PersistedSettings, SettingsField, SettingsPatch, StorageError, StorageResult, TranscriptRecord,
-    TranscriptTiming, MAX_AUDIO_BYTES,
+    LanguageMode, PersistedSettings, SettingsField, SettingsPatch, StorageError, StorageResult,
+    TranscriptRecord, TranscriptTiming, MAX_AUDIO_BYTES,
 };
+
+const LANGUAGES: [&str; 10] = ["en", "es", "pt", "fr", "de", "it", "nl", "ja", "ko", "zh"];
 
 impl PersistedSettings {
     pub(crate) fn selected_parakeet(&self) -> Option<ModelId> {
@@ -47,6 +49,29 @@ impl PersistedSettings {
         validate_provider_maps(self)?;
         normalize_phrasebook(&mut self.phrasebook_terms)?;
         self.language = super::record_validation::validate_language(self.language.take())?;
+        if (self.language_mode == LanguageMode::Fixed) != self.language.is_some() {
+            return Err(StorageError::Validation("languageMode"));
+        }
+        let favorites = &self.favorite_languages;
+        if favorites.len() > LANGUAGES.len()
+            || (self.language_mode == LanguageMode::Dynamic && favorites.len() < 2)
+            || favorites.iter().enumerate().any(|(index, id)| {
+                !LANGUAGES.contains(&id.as_str()) || favorites[..index].contains(id)
+            })
+        {
+            return Err(StorageError::Validation("favoriteLanguages"));
+        }
+        if let Some(tag) = &self.unlisted_language {
+            if super::record_validation::validate_language(Some(tag.clone()))?.as_ref() != Some(tag)
+                || LANGUAGES.contains(&tag.as_str())
+                || self
+                    .language
+                    .as_deref()
+                    .is_some_and(|active| !LANGUAGES.contains(&active))
+            {
+                return Err(StorageError::Validation("unlistedLanguage"));
+            }
+        }
         self.custom_prompt = optional_bounded(self.custom_prompt.take(), 8_000, "customPrompt")?;
         if self
             .history_retention_days
@@ -154,9 +179,50 @@ fn apply_capture_settings(
         SettingsField::FallbackShortcut,
         changed,
     );
+    let language = patch.language.clone().into_change();
+    let mode = patch.language_mode.or_else(|| {
+        language.as_ref().map(|tag| {
+            if tag.is_some() {
+                LanguageMode::Fixed
+            } else {
+                LanguageMode::Automatic
+            }
+        })
+    });
+    // A legacy client knows only the active tag. Retain a displaced unlisted
+    // choice, and clear its inactive copy when it becomes active again.
+    let inactive = patch.unlisted_language.clone().into_change().or_else(|| {
+        let new = language.as_ref()?.as_deref();
+        if new.is_some_and(|tag| !LANGUAGES.contains(&tag)) {
+            Some(None)
+        } else {
+            next.language
+                .clone()
+                .filter(|tag| !LANGUAGES.contains(&tag.as_str()))
+                .map(Some)
+        }
+    });
+    apply(
+        &mut next.language_mode,
+        mode,
+        SettingsField::LanguageMode,
+        changed,
+    );
+    apply(
+        &mut next.favorite_languages,
+        patch.favorite_languages.clone(),
+        SettingsField::FavoriteLanguages,
+        changed,
+    );
+    apply(
+        &mut next.unlisted_language,
+        inactive,
+        SettingsField::UnlistedLanguage,
+        changed,
+    );
     apply(
         &mut next.language,
-        patch.language.clone().into_change(),
+        language,
         SettingsField::Language,
         changed,
     );

@@ -85,7 +85,7 @@ async function mount(native: Native = {}, initial: Partial<EchoSettings> = {}) {
   const commands: string[] = [];
   const keyCalls: [string, unknown][] = [];
   let sequence = 1, revision = 1, callbackId = 0;
-  let settings: EchoSettings = { ...defaultSettings, language: 'es', providerKeySaved: { [groq]: true }, ...initial };
+  let settings: EchoSettings = { ...defaultSettings, languageMode: 'fixed', language: 'es', providerKeySaved: { [groq]: true }, ...initial };
   let presence: Promise<Record<string, boolean>> | undefined;
   const snapshot = { mode: 'desktop', state: 'idle', activeProviderId: settings.providerId, activeShortcut: 'Fn' };
   const granted = { granted: true, status: 'authorized', message: '' };
@@ -218,7 +218,7 @@ test('Polish has its own destination and passive catalog with keyboard access to
     expect(m.summary()).toContain('Off');
     await m.settings();
     expect(m.focus() === m.button('nav [aria-label="Settings"]')).toBeTrue();
-    expect(m.h.target.querySelector('select')?.value).toBe('es');
+    expect(m.h.target.querySelector<import('happy-dom').HTMLSelectElement>('select#transcription-language')?.value).toBe('es');
     await m.open();
     await m.click('.dashboard-status');
     expect(m.focus()?.id).toBe('settings-permissions');
@@ -781,7 +781,7 @@ test('native active, Stop, explicit restart, Off and removal follow the current 
     expect(m.action('Remove')).toBeUndefined();
     expect(m.summary()).toContain('ONIVO stopped');
     await m.settings();
-    expect(m.h.target.querySelector('select')?.value).toBe('es');
+    expect(m.h.target.querySelector<import('happy-dom').HTMLSelectElement>('select#transcription-language')?.value).toBe('es');
     await m.open();
     current = status(23, 'starting', { selected: true, operationId });
     await m.press('Use');
@@ -1199,7 +1199,7 @@ for (const [modelId, provider] of [
         expect(m.keyCalls.at(-1)).toEqual(['inspect_polish_credential', { provider, source, generation: entry.generation }]);
         expect(m.action('Use')).toBeUndefined();
         if (source === 'transcription') expect(m.action('Replace') ?? m.action('Delete')).toBeUndefined();
-        for (const disclosure of [/after Replacements/, /fixed instructions/, /no audio/i, /preview/i, /charge/i, /session/]) {
+        for (const disclosure of [/after Replacements/, /fixed instructions/, /English and Spanish favorites/, /no audio/i, /preview/i, /charge/i, /session/]) {
           expect(m.detail()).toMatch(disclosure);
         }
         await m.press('Allow');

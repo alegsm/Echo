@@ -4,7 +4,7 @@ use super::models::{
     PersistedSettings, SettingsEnvelope, SettingsField, SettingsPatch, SettingsUpdate,
     StorageError, StorageResult, SETTINGS_SCHEMA_VERSION,
 };
-use super::{EchoStorage, LocalModel, TranscriptionSource};
+use super::{EchoStorage, LanguageMode, LocalModel, TranscriptionSource};
 use rusqlite::OptionalExtension;
 
 fn marker(connection: &Connection) -> StorageResult<Option<String>> {
@@ -30,6 +30,15 @@ fn evidence(source: TranscriptionSource, model: LocalModel, locale: Option<&str>
 fn encode(settings: &PersistedSettings, marker: Option<&str>) -> StorageResult<String> {
     let mut value = serde_json::to_value(settings).map_err(|_| StorageError::Database)?;
     let fields = value.as_object_mut().ok_or(StorageError::Database)?;
+    if settings.language_mode != LanguageMode::Dynamic {
+        fields.remove("languageMode");
+    }
+    if settings.favorite_languages.is_empty() {
+        fields.remove("favoriteLanguages");
+    }
+    if settings.unlisted_language.is_none() {
+        fields.remove("unlistedLanguage");
+    }
     if marker.is_none() {
         fields.remove("transcriptionSource");
     }
@@ -249,6 +258,19 @@ pub(super) fn read(connection: &Connection) -> StorageResult<SettingsEnvelope> {
             deserialize_with = "super::models::explicit_value"
         )]
         locale: Option<String>,
+        #[serde(
+            default,
+            rename = "languageMode",
+            deserialize_with = "super::models::explicit_value"
+        )]
+        mode: Option<LanguageMode>,
+        // Reject duplicate keys before conversion to Value.
+        #[serde(rename = "favoriteLanguages")]
+        _favorites: Option<Vec<String>>,
+        #[serde(rename = "language")]
+        _language: Option<String>,
+        #[serde(rename = "unlistedLanguage")]
+        _unlisted: Option<String>,
     }
     let raw: SourceEvidence = serde_json::from_str(&value).map_err(|_| StorageError::Database)?;
     match (
@@ -291,6 +313,12 @@ pub(super) fn read(connection: &Connection) -> StorageResult<SettingsEnvelope> {
     }
     let mut settings: PersistedSettings =
         serde_json::from_value(value).map_err(|_| StorageError::Database)?;
+    if raw.mode.is_none() {
+        settings.language = super::record_validation::validate_language(settings.language.take())?;
+        if settings.language.is_some() {
+            settings.language_mode = LanguageMode::Fixed;
+        }
+    }
     settings.validate()?;
     Ok(SettingsEnvelope { revision, settings })
 }

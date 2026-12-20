@@ -1,11 +1,67 @@
 use std::ops::Range;
 
-#[derive(Clone, Copy)]
-pub(super) enum Language {
+use crate::services::dictation::{FrozenJobSettings, LanguageContext};
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub(crate) enum Language {
     English,
     Spanish,
     Mixed,
+    Bilingual,
     Unsupported,
+}
+
+impl Language {
+    pub(crate) fn for_job(settings: &FrozenJobSettings) -> Self {
+        let apple = settings
+            .local
+            .as_ref()
+            .is_some_and(|engine| engine.model() == crate::storage::APPLE_MODEL);
+        if apple && settings.language.is_none() {
+            return Self::Unsupported;
+        }
+        Self::resolve(
+            &settings.language_context,
+            if apple {
+                settings.language.as_deref()
+            } else {
+                None
+            },
+        )
+    }
+
+    pub(super) fn resolve(context: &LanguageContext, apple: Option<&str>) -> Self {
+        let locale = Self::from_hint(apple);
+        match context {
+            LanguageContext::Automatic => locale,
+            LanguageContext::Fixed(tag) => {
+                let fixed = Self::from_hint(Some(tag));
+                if apple.is_some() && fixed != locale {
+                    Self::Unsupported
+                } else {
+                    fixed
+                }
+            }
+            LanguageContext::Dynamic(ids)
+                if ids.len() == 2
+                    && ids.iter().any(|id| id == "en")
+                    && ids.iter().any(|id| id == "es")
+                    && locale != Self::Unsupported =>
+            {
+                Self::Bilingual
+            }
+            LanguageContext::Dynamic(_) => Self::Unsupported,
+        }
+    }
+
+    pub(super) fn from_hint(hint: Option<&str>) -> Self {
+        match hint.and_then(|s| s.split('-').next()) {
+            None => Self::Mixed,
+            Some(s) if s.eq_ignore_ascii_case("en") => Self::English,
+            Some(s) if s.eq_ignore_ascii_case("es") => Self::Spanish,
+            _ => Self::Unsupported,
+        }
+    }
 }
 
 pub(super) struct Input {

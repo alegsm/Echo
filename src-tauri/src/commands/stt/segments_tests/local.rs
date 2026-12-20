@@ -1830,6 +1830,8 @@ fn polish_recovery_retains_the_original_handle_through_history_and_delivery() {
                     0,
                     SettingsPatch {
                         debug_logging_enabled: Some(true),
+                        language_mode: Some(crate::storage::LanguageMode::Dynamic),
+                        favorite_languages: Some(vec!["es".into(), "en".into()]),
                         ..Default::default()
                     },
                 )
@@ -1858,6 +1860,11 @@ fn polish_recovery_retains_the_original_handle_through_history_and_delivery() {
                 let count = calls.clone();
                 let ready = Ready::new(move |body| {
                     count.fetch_add(1, Ordering::SeqCst);
+                    assert!(serde_json::from_slice::<serde_json::Value>(&body).unwrap()
+                        ["messages"][0]["content"]
+                        .as_str()
+                        .unwrap()
+                        .contains("mid-sentence"));
                     assert_eq!(
                         serde_json::from_slice::<serde_json::Value>(&body).unwrap()["messages"][1]
                             ["content"],
@@ -1882,6 +1889,17 @@ fn polish_recovery_retains_the_original_handle_through_history_and_delivery() {
             if mode == "revoked" {
                 hosted.as_ref().unwrap().switch();
             }
+            let saved = storage.read_settings().unwrap();
+            update_settings_with(
+                saved.revision,
+                serde_json::from_value(json!({"language":"fr"})).unwrap(),
+                None,
+                fixture.dashboard(),
+                || false,
+                |_, _| Ok(()),
+            )
+            .await
+            .unwrap();
             script(&helper, SUCCESS);
             let result = recover(app, &overlay, req.clone(), &token, false)
                 .await

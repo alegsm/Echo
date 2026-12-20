@@ -148,7 +148,7 @@ test('Apple settings preserve the exact locale and refuse damaged model evidence
   const read = fields => createNativeStorageClient({
     async invoke() { return { revision: 3, settings: { ...defaultSettings, transcriptionSource: 'local', ...fields } }; }
   }).getSettings();
-  const apple = { localModel: 'apple-speech', appleSpeechLocale: 'en-US', language: 'fr' };
+  const apple = { localModel: 'apple-speech', appleSpeechLocale: 'en-US', languageMode: 'fixed', language: 'fr' };
   expect((await read(apple)).settings).toMatchObject(apple);
   for (const fields of [{ localModel: 'unknown' }, { localModel: 'apple-speech' },
     { ...apple, appleSpeechLocale: ' en-US' }, { ...apple, localModel: undefined }]) {

@@ -113,11 +113,20 @@ impl fmt::Display for SttJobError {
 
 impl std::error::Error for SttJobError {}
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LanguageContext {
+    Automatic,
+    Dynamic(Vec<String>),
+    Fixed(String),
+}
+
 #[derive(Clone, Debug)]
 pub struct FrozenJobSettings {
     pub(crate) activity: super::local_engine::Activity,
     pub(crate) local: Option<Arc<super::local_engine::Engine>>,
     pub provider_id: ProviderId,
+    pub language_context: LanguageContext,
+    /// Recognition and History evidence, independent of Polish preferences.
     pub language: Option<String>,
     pub prompt: Option<String>,
     pub keyterms: Vec<String>,
@@ -847,7 +856,7 @@ impl SegmentedDictation {
                 let mut pass = std::pin::pin!(ready.evaluate_for(
                     &completion.provider.transcript,
                     writes,
-                    job.settings.language.as_deref(),
+                    super::polish::Language::for_job(&job.settings),
                     super::polish::Dispatch {
                         markers: self.polish_markers.get().cloned(),
                         fence: &fence,

@@ -230,7 +230,7 @@
 
 {#snippet localSetup()}
   {#if localId === 's1'}
-    <p>Echo corrects text only when the recording starts with an explicit English language hint. Automatic or other language settings skip correction.</p>
+    <p>Echo corrects text only when the recording starts with an explicit English language hint. Choose Fixed English, or Automatic with an English Apple Speech locale. S1-mini skips Dynamic and other languages.</p>
   {/if}
   {#if error === 'unreachable'}
     <p class="error" role="alert">{polish.message()}</p>

@@ -128,6 +128,10 @@ pub(super) fn build_wav_request(
         mime_type: "audio/wav".to_string(),
         file_name: "echo-dictation.wav".to_string(),
         language: settings.language.clone(),
+        dynamic_languages: match &settings.language_context {
+            crate::services::dictation::LanguageContext::Dynamic(ids) => ids.clone(),
+            _ => Vec::new(),
+        },
         prompt: settings.prompt.clone(),
         keyterms: settings.keyterms.clone(),
         diagnostics: settings.diagnostics,

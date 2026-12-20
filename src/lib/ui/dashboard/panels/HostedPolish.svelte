@@ -156,7 +156,7 @@
       {:else}
         {#if row?.presence === 'saved'}
           <p id="disclosure">For this session, {name} receives final text after Replacements and fixed instructions, even after local transcription.
-            Polish sends no audio or previews. {name} may charge for tokens.</p>
+            In Dynamic mode, instructions identify your English and Spanish favorites. Polish sends no audio or previews. {name} may charge for tokens.</p>
           {#if activeLocal}
             <p>Stop {models[activeLocal].name} before using a hosted model.</p>
           {:else}

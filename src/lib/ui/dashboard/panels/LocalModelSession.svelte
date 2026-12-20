@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { acceptsFavorites, hostedLanguageNotice } from './languages-controller';
   import { onMount, tick, type Snippet } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { listen } from '@tauri-apps/api/event';
@@ -107,6 +108,7 @@
     <div id="switch-detail">
       {#if target}
         <p>Echo will upload future recordings to {target.label} for {names[target.model]}. {target.label} may charge for transcription.</p>
+        {#if acceptsFavorites(target.id)}<p>{hostedLanguageNotice}</p>{/if}
         {#if pending?.to === 'hosted' && !pending.keySaved}<p>No API key is saved for {target.label}. Add one before recording.</p>{/if}
       {/if}
       {#if pending?.fromAppleSpeechLocale}
