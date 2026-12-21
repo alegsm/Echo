@@ -139,6 +139,7 @@ impl TryFrom<String> for LanguageMode {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PersistedSettings {
+    pub microphone_input: Option<String>,
     #[serde(default)]
     pub voice_isolation: bool,
     #[serde(default)]
@@ -180,6 +181,7 @@ fn default_recopy_on_double_tap() -> bool {
 impl Default for PersistedSettings {
     fn default() -> Self {
         Self {
+            microphone_input: None,
             voice_isolation: false,
             transcription_source: TranscriptionSource::Hosted,
             local_model: LocalModel::default(),
@@ -217,6 +219,8 @@ impl Default for PersistedSettings {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SettingsPatch {
+    #[serde(default, skip_serializing_if = "PatchValue::is_missing")]
+    pub microphone_input: PatchValue<String>,
     #[serde(
         default,
         deserialize_with = "explicit_value",
@@ -321,6 +325,7 @@ pub struct SettingsEnvelope {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SettingsField {
+    MicrophoneInput,
     VoiceIsolation,
     PushToTalkShortcut,
     FallbackShortcut,

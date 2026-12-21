@@ -2,6 +2,7 @@ use super::*;
 
 fn deadline_event(outcome: &'static str, idle: bool) -> crate::audio::CaptureEvent {
     crate::audio::CaptureEvent {
+        microphone_fallback: false,
         voice_isolation_active: false,
         elapsed_ms: 0,
         limit_ms: 600_000,

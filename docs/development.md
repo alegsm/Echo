@@ -26,6 +26,8 @@ Background mode adds two behaviors that reach outside a checkout. Read both befo
 - **Single instance.** Echo allows one running copy per app identifier. After a packaged Echo of this version has started, `bun run tauri:dev` with the same identifier (`app.echostt.desktop`) hands its launch to the packaged Echo through the single-instance plugin and exits, so no development window opens. Quit the packaged Echo first, from the tray's **Quit Echo** or, on macOS, with Cmd+Q while its dashboard is open. With the dashboard hidden, Echo is out of the Dock and Cmd+Tab, so use **Quit Echo**. A running development build does the same to a packaged launch. A development build also writes a real login item for its own executable if you turn on **Start Echo at login**. Turn it off before you quit.
 - **Settings downgrade.** Quit Echo and back up [`echo.sqlite3`](../README.md#locations) before using a new build. Restore a backup from the target version before downgrading. Echo 0.3.2 rejects newer keys such as `runInBackground` and `launchAtLogin`. Removing those keys alone cannot undo later Local settings.
 
+Before downgrading to a build without input selection, choose **System default** in Settings > Microphone in the newer build. Verify that the settings row omits `microphoneInput`, then quit Echo. Older builds reject that key. Keep the backup and follow the other downgrade steps.
+
 Before downgrading to a build without Voice isolation, turn it off in Settings > Microphone in the newer build. This removes `voiceIsolation` from the saved row. Older builds reject that key. Other downgrade restrictions still apply.
 
 For a downgrade to the immediate predecessor of Languages, first open Settings → Languages in the newer build. Leave Dynamic by choosing Automatic or Fixed. If the Fixed menu includes a saved tag outside the ten standard choices, restore it as Fixed. Remove every favorite. Quit Echo and verify the settings JSON in `echo.sqlite3` has no `languageMode`, `favoriteLanguages` or `unlistedLanguage` keys. This preserves History. Older destination restrictions still apply. Downgrading cannot recall information already sent.
@@ -449,6 +451,10 @@ CI uses `bun audit --audit-level=moderate`: moderate, high and critical npm advi
 Keep bundled font license and source records with their assets.
 
 ## Physical acceptance
+
+In a packaged build on each target OS, open Settings > Microphone before granting access. Confirm that listing and refreshing inputs leave the microphone off and show no consent prompt. Test two identically named inputs, restart, reset, denial, no usable default and switching the saved choice during a recording. Unplug the saved input before recording and check for one system default notice. Reconnect it and confirm the next recording uses it. Verify that unplugging during recording never switches the source. Check key-to-audio latency for both System default and a saved input against the [performance budgets](#performance-acceptance).
+
+On Linux, use two same-model USB microphones with distinct serial numbers. Connect them in reverse order and verify one choice per capture endpoint. Select one, then leave only the other connected. Check for the fallback notice and the normal recording light. With both connected again, verify Echo captures from the saved microphone. Check that a USB microphone without a serial number cannot be saved.
 
 Use a packaged build on each target OS. Follow [the product quick start](../README.md#quick-start), then test ordinary speech, tap and hold, immediate re-press, repeated short and long recordings, recording after idle, cancellation during capture and transcription, provider failure and device disconnect. Confirm that each attempt releases the microphone and that the next attempt can acquire it.
 

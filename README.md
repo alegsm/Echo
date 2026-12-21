@@ -37,6 +37,10 @@ Runtime requirements: macOS 13.3 or later, which ships WebKit 16.4, Windows WebV
 
 In the final minute before the ten-minute recording limit, the overlay shows a countdown above the orb and pulses its light red once per second. Reduced motion keeps the red light steady. The warning also applies while holding the shortcut.
 
+In **Settings > Microphone**, choose an **Input** or select **System default** to follow your system settings. Select **Refresh** after connecting a microphone. Echo remembers your choice and applies changes to the next recording. If the saved microphone is missing, the overlay tells you when Echo uses the system default. Reconnect the microphone to use it again on the next recording. Echo never switches microphones during a recording.
+
+On Linux, Echo can remember USB microphones with distinct hardware serial numbers and supported built-in PCI inputs. Devices without a reliable identity appear unavailable. If the saved microphone is missing and Echo can’t identify another connected input, recording won’t start automatically on the system default. Reconnect the saved microphone and select **Refresh**, or choose **System default** to record. Choosing **System default** clears the saved preference.
+
 On a supported Mac with Apple silicon, open **Settings > Microphone** and turn on **Voice isolation** to reduce background noise before transcription. It starts off. Echo saves your choice across launches and applies changes to the next recording. The panel shows when isolation is active. It works with Hosted, Parakeet and Apple Speech, independently of AI Correction.
 
 Previews can take longer or wait until release. Echo can split soft sounds across pieces, miss speech or still transcribe nearby and overlapping voices. Detecting a voice at the start of a phrase doesn’t guarantee accurate words. If isolation fails, Echo stops that dictation. Retry or turn the switch off to record without filtering.
@@ -186,6 +190,7 @@ If Local fails, expand the overlay and choose **Retry locally** or **Dismiss** b
 ## Privacy and local data
 
 - **Audio:** Rust captures and holds audio in native memory. Raw capture bytes do not pass through renderer IPC and are not saved to SQLite or diagnostic files. A failed Local attempt can keep audio in native memory for up to 60 seconds for retry. Otherwise Echo discards audio after completion, failure or cancellation as active native work releases it.
+- The dashboard checks available inputs without recording or requesting microphone access. Echo saves a hash of the selected device identifier in settings. Device names and identifiers stay on this computer and out of provider requests.
 - Voice isolation runs on your Mac. Apple’s audio filter and the bundled Silero voice activity detector filter noise and non-voice sounds before recognition. Echo doesn’t enroll or identify speakers or blacklist dictated phrases. Hosted transcription still sends filtered speech to your selected provider. If isolation fails, Echo never substitutes unfiltered audio. Earlier requests may already have reached the provider.
 - **Apple Speech:** the helper transcribes audio on this Mac. Only a confirmed installation asks macOS to reserve and download a language. Echo never falls back to a cloud speech service.
 - **Parakeet downloads:** only Download, Resume or Retry for a download can contact `huggingface.co` and `us.aws.cdn.hf.co` over HTTPS. The hosts see your IP address, the requested model and any requested byte range. Echo sends no audio, transcript, API key or settings. Opening Transcription, inspecting languages and verifying a file are offline model operations.

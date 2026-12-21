@@ -733,6 +733,8 @@ test('native progress is typed, identity scoped and uses native elapsed time', a
   const progress = [];
   h.runtime.subscribe(event => { if (event.type === 'recording_progress') progress.push(event); });
   await h.latch();
+  h.emitCapture(h.captureEvent({ elapsedMs: 0, microphoneFallback: true }));
+  expect(progress.at(-1)).toMatchObject({ elapsedMs: 0, microphoneFallback: true });
   const event = h.captureEvent({ elapsedMs: 540_250, limitMs: 600_000 });
   h.emitCapture(event);
   h.emitCapture({ ...event, elapsedMs: 1 });

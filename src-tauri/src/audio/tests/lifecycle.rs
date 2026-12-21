@@ -1337,3 +1337,159 @@ fn recording_level_uses_unfiltered_stereo_windows_without_changing_audio_or_capt
     assert_eq!(plain, run("overlay", true));
     assert_eq!(plain, run("dashboard", true));
 }
+
+fn selected_capture(
+    capture: &DesktopAudioCapture,
+    id: &str,
+) -> Result<CaptureSessionMetadata, CaptureError> {
+    let mut reservation = capture
+        .reserve(owner("overlay"), intent(id, CapturePurpose::PushToTalk))
+        .unwrap();
+    reservation.microphone_input = Some("a".repeat(64));
+    capture.begin(reservation)
+}
+
+#[test]
+fn microphone_input_falls_back_once_then_returns_to_the_saved_device() {
+    let selected = "a".repeat(64);
+    let mut backend = FakeBackend::sequence([
+        PlayBehavior::Samples(vec![0.1; 32]),
+        PlayBehavior::FailedPlay(CaptureErrorCode::DeviceUnavailable, vec![]),
+        PlayBehavior::Samples(vec![0.1; 32]),
+        PlayBehavior::Samples(vec![0.1; 32]),
+    ]);
+    backend.resolutions.extend([
+        Ok(None),
+        Ok(Some(selected.clone())),
+        Ok(None),
+        Ok(Some(selected.clone())),
+    ]);
+    let opened = backend.opened.clone();
+    let drops = backend.drops();
+    let (capture, events) = spawn_with_events(backend, test_policy());
+    for (intent_id, fallback, dropped) in [
+        ("missing", true, 0),
+        ("removed", true, 2),
+        ("back", false, 3),
+    ] {
+        let mut reservation = capture
+            .reserve(
+                owner("overlay"),
+                intent(intent_id, CapturePurpose::PushToTalk),
+            )
+            .unwrap();
+        reservation.microphone_input = Some(selected.clone());
+        let generation = reservation.generation;
+        let session = capture.begin(reservation).unwrap();
+        assert_eq!(session.microphone_fallback, fallback);
+        assert_eq!(drops.load(Ordering::Relaxed), dropped);
+        let event = event_with_outcome(&events, "first_callback");
+        assert_eq!(
+            event.session_id.as_deref(),
+            Some(session.session_id.as_str())
+        );
+        assert_eq!(event.microphone_fallback, fallback);
+        assert!(!serde_json::to_string(&event).unwrap().contains(&selected));
+        capture.inject_backend_event(crate::audio::backend::BackendEvent::StreamError(
+            generation,
+            CaptureErrorCode::BufferUnderrun,
+        ));
+        assert_eq!(capture.snapshot().unwrap().sample_count, 32);
+        capture.snapshot().unwrap();
+        assert_eq!(
+            event_with_outcome(&events, "stream_error").session_id,
+            event.session_id
+        );
+        capture
+            .cancel(CancelCapture {
+                owner: owner("overlay"),
+                intent_id: intent_id.into(),
+                session_id: Some(session.session_id),
+                reason: "user_cancelled",
+            })
+            .unwrap();
+    }
+    assert_eq!(
+        *opened.lock().unwrap(),
+        [None, Some(selected.clone()), None, Some(selected)]
+    );
+}
+
+#[test]
+fn microphone_input_refuses_failed_scans_unconfirmed_loss_denial_and_any_accepted_pcm() {
+    use CaptureErrorCode::*;
+    let present = Ok(Some("a".repeat(64)));
+    let failed = Err(CaptureError::new(
+        MicrophoneUnavailable,
+        "microphone_inventory",
+    ));
+    for (resolutions, code, samples, opens) in [
+        (vec![failed.clone()], MicrophoneUnavailable, vec![], 0),
+        (vec![present.clone(), failed], DeviceUnavailable, vec![], 1),
+        (
+            vec![present.clone(), present.clone()],
+            DeviceUnavailable,
+            vec![],
+            1,
+        ),
+        (vec![present.clone()], MicrophonePermissionDenied, vec![], 1),
+        (vec![present.clone()], StreamPlayFailed, vec![], 1),
+        (vec![present], StreamInvalidated, vec![0.1; 32], 1),
+        (vec![Ok(None)], DeviceUnavailable, vec![], 1),
+    ] {
+        let (mut backend, _) = FakeBackend::immediate(PlayBehavior::FailedPlay(code, samples));
+        backend.resolutions.extend(resolutions);
+        let opened = backend.opened.clone();
+        let capture = spawn_coordinator(backend, test_policy());
+        assert_eq!(
+            selected_capture(&capture, "failure").unwrap_err().code,
+            code
+        );
+        assert_eq!(opened.lock().unwrap().len(), opens);
+        assert!(!capture.has_reservation());
+        assert_eq!(capture.snapshot().unwrap().artifact_count, 0);
+    }
+}
+
+#[test]
+fn microphone_input_rejects_invalid_config_and_cancellation_during_fallback() {
+    for (rate, channels) in [(0, 1), (48_000, 0)] {
+        let (backend, _) = FakeBackend::immediate(PlayBehavior::NoCallback);
+        let mut backend = backend.with_format(rate, channels);
+        backend.resolutions.push_back(Ok(Some("a".repeat(64))));
+        let capture = spawn_coordinator(backend, test_policy());
+        assert_eq!(
+            selected_capture(&capture, "invalid").unwrap_err().code,
+            CaptureErrorCode::DeviceConfigFailed
+        );
+        assert!(!capture.has_reservation());
+    }
+
+    let (mut backend, started, release, drops) = FakeBackend::blocked();
+    backend.resolutions.push_back(Ok(None));
+    let (capture, events) = spawn_with_events(backend, test_policy());
+    let worker = capture.clone();
+    let pending = std::thread::spawn(move || selected_capture(&worker, "cancel"));
+    started.recv_timeout(Duration::from_secs(10)).unwrap();
+    capture
+        .cancel(CancelCapture {
+            owner: owner("overlay"),
+            intent_id: "cancel".into(),
+            session_id: None,
+            reason: "hotkey_released",
+        })
+        .unwrap();
+    release.send(()).unwrap();
+    assert_eq!(
+        pending.join().unwrap().unwrap_err().code,
+        CaptureErrorCode::CaptureCancelled
+    );
+    assert_eq!(drops.load(Ordering::Relaxed), 1);
+    assert!(!capture.has_reservation());
+    assert_eq!(capture.snapshot().unwrap().artifact_count, 0);
+    assert!(events
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|event| !event.microphone_fallback));
+}

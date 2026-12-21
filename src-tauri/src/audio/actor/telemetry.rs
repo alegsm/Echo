@@ -160,6 +160,11 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
     ) {
         self.sequence += 1;
         (self.event_sink)(CaptureEvent {
+            microphone_fallback: snapshot.phase == CapturePhase::Recording
+                && self
+                    .active
+                    .as_ref()
+                    .is_some_and(|active| active.microphone_fallback),
             voice_isolation_active: snapshot.phase == CapturePhase::Recording
                 && self
                     .active

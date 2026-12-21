@@ -40,6 +40,24 @@ struct PendingCapture {
 }
 
 #[tauri::command]
+pub async fn list_microphone_inputs(
+    window: WebviewWindow,
+) -> Result<Vec<crate::audio::inputs::MicrophoneInput>, String> {
+    list_inputs_for(&window).await
+}
+
+async fn list_inputs_for<R: tauri::Runtime>(
+    window: &WebviewWindow<R>,
+) -> Result<Vec<crate::audio::inputs::MicrophoneInput>, String> {
+    super::window_authorization::require_dashboard(window)?;
+    tauri::async_runtime::spawn_blocking(crate::audio::inputs::list)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or_else(|| "microphone_inventory_unavailable".into())
+}
+
+#[tauri::command]
 pub async fn start_audio_capture(
     request: StartAudioCaptureRequest,
     window: WebviewWindow,
@@ -86,7 +104,8 @@ async fn start_capture_with<R: tauri::Runtime>(
     authorize(&pending, capture).await?;
     let frozen = tauri::async_runtime::spawn_blocking(move || {
         let storage = app.state::<crate::storage::EchoStorage>();
-        let settings = storage.read_settings().ok()?.settings;
+        let mut settings = storage.read_settings().ok()?.settings;
+        let microphone_input = settings.microphone_input.take();
         let mut route = super::stt::settings::freeze_settings(
             settings,
             &models,
@@ -99,10 +118,14 @@ async fn start_capture_with<R: tauri::Runtime>(
             .ok()
             .and_then(crate::services::polish::Instructions::selected);
         route.activity = activity;
-        Some((std::sync::Arc::new(route), storage.replacement_matcher()))
+        Some((
+            std::sync::Arc::new(route),
+            storage.replacement_matcher(),
+            microphone_input,
+        ))
     })
     .await;
-    let Ok(Some((route, matcher))) = frozen else {
+    let Ok(Some((route, matcher, microphone_input))) = frozen else {
         cancel_reservation(
             capture,
             &pending.owner,
@@ -111,6 +134,7 @@ async fn start_capture_with<R: tauri::Runtime>(
         );
         return Err(unavailable("settings"));
     };
+    pending.reservation.microphone_input = microphone_input;
     pending.reservation.route = Some(route);
     pending.reservation.replacements = matcher;
     begin_capture(pending, capture).await
@@ -210,14 +234,22 @@ async fn authorize_capture(
     } else {
         initial_permission
     };
-    if !permission_allows_native_capture(&permission) {
+    check_permission(pending, capture, &permission)
+}
+
+fn check_permission(
+    pending: &PendingCapture,
+    capture: &DesktopAudioCapture,
+    permission: &str,
+) -> Result<(), CaptureError> {
+    if !permission_allows_native_capture(permission) {
         cancel_reservation(
             capture,
             &pending.owner,
             &pending.intent_id,
             "permission_unavailable",
         );
-        return Err(permission_error(&permission, cfg!(target_os = "windows")));
+        return Err(permission_error(permission, cfg!(target_os = "windows")));
     }
     Ok(())
 }
@@ -429,7 +461,10 @@ mod tests {
         let dashboard = window("dashboard");
         let overlay = window("overlay");
         let storage = app.state::<EchoStorage>();
-        let (backend, input) = FakeBackend::continuous();
+        let (mut backend, input) = FakeBackend::continuous();
+        let selected = "a".repeat(64);
+        backend.resolutions.push_back(Ok(Some(selected.clone())));
+        let opened = backend.opened.clone();
         let capture = spawn_coordinator(
             backend,
             crate::audio::AudioCapturePolicy {
@@ -444,6 +479,10 @@ mod tests {
         };
         let db = rusqlite::Connection::open(&path).unwrap();
         tauri::async_runtime::block_on(async {
+            assert_eq!(
+                list_inputs_for(&overlay).await.err().as_deref(),
+                Some("window_not_authorized")
+            );
             let denied = start_capture_with(
                 &request("dashboard"),
                 &dashboard,
@@ -455,6 +494,19 @@ mod tests {
             .unwrap_err();
             assert_eq!(denied.code, CaptureErrorCode::InvalidOwner);
             assert!(!capture.has_reservation());
+
+            let refused = start_capture_with(
+                &request("denied"),
+                &overlay,
+                &capture,
+                app.handle().clone(),
+                async |pending, capture| check_permission(pending, capture, "denied"),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(refused.phase, CapturePhase::PermissionPending);
+            assert!(!capture.has_reservation());
+            assert!(opened.lock().unwrap().is_empty());
 
             let models = app.state::<std::sync::Arc<LocalModels>>();
             let switching = models.engine.transition().unwrap();
@@ -507,6 +559,9 @@ mod tests {
                     .update_settings(
                         revision,
                         SettingsPatch {
+                            microphone_input: crate::storage::PatchValue::Value(
+                                (source == TranscriptionSource::Hosted).then(|| selected.clone()),
+                            ),
                             transcription_source: Some(source),
                             ..Default::default()
                         },
@@ -528,6 +583,8 @@ mod tests {
             .await
             .unwrap();
             select(2, TranscriptionSource::Local);
+            assert_eq!(*opened.lock().unwrap(), [Some(selected.clone())]);
+            assert!(!session.microphone_fallback);
             input.feed(&capture, 0.25, 500);
             let owner = trusted_owner(&overlay);
             let meta = capture
@@ -585,6 +642,7 @@ mod tests {
             (CapturePhase::Idle, Some(CaptureErrorCode::CaptureCancelled)),
         ] {
             let event = CaptureEvent {
+                microphone_fallback: false,
                 voice_isolation_active: false,
                 elapsed_ms: 0,
                 limit_ms: 600_000,

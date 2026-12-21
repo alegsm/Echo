@@ -30,10 +30,15 @@ export function runtimeErrorMessage(error: unknown, code: EchoErrorCode) {
   if (code === 'microphone_permission_denied') return 'Microphone permission was denied. Open Settings to allow access.';
   if (code === 'microphone_unavailable') {
     if (isNativeCaptureError(error) && error.stage === 'permission_unconfirmed') return 'Microphone access could not be confirmed. Open Settings to check access.';
-    return 'Microphone is unavailable.';
+    if (isNativeCaptureError(error) && error.stage === 'permission') return 'Check microphone access in Settings > Permissions.';
+    return 'Check your input in Settings > Microphone and try again.';
   }
   if (isNativeCaptureError(error) && error.code === 'microphone_busy') {
     return 'Dictation is using the microphone.';
+  }
+  if (isNativeCaptureError(error) && ['device_config_failed', 'stream_build_failed', 'stream_play_failed',
+    'stream_invalidated', 'first_callback_timeout', 'stream_backend_error'].includes(error.code)) {
+    return 'Could not start the microphone. Check Settings > Microphone and try again.';
   }
   return error instanceof Error ? error.message : 'Desktop runtime operation failed.';
 }

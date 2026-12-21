@@ -10,6 +10,7 @@ macro_rules! for_each_echo_command {
             open_desktop_permission_settings => crate::commands::permissions::open_desktop_permission_settings,
             change_fn_key_preference => crate::commands::permissions::change_fn_key_preference,
             get_fn_key_preference => crate::commands::permissions::get_fn_key_preference,
+            list_microphone_inputs => crate::commands::audio_capture::list_microphone_inputs,
             start_audio_capture => crate::commands::audio_capture::start_audio_capture,
             stop_audio_capture => crate::commands::audio_capture::stop_audio_capture,
             cancel_audio_capture => crate::commands::audio_capture::cancel_audio_capture,
@@ -562,11 +563,12 @@ mod tests {
     }
 
     #[test]
-    fn replacement_polish_and_apple_speech_commands_are_registered_for_the_dashboard_only() {
+    fn dashboard_commands_are_registered_for_the_dashboard_only() {
         let names = for_each_echo_command!(collect_command_names);
         let compiled: serde_json::Value =
             serde_json::from_str(include_str!("../gen/schemas/capabilities.json")).unwrap();
         for command in [
+            "list_microphone_inputs",
             "get_polish_credentials",
             "inspect_polish_credential",
             "save_polish_key",

@@ -359,3 +359,38 @@ test('the center light leaves before warning or speech placement and stays retir
     expect(light()).toBeNull();
   } finally { await h.cleanup(); }
 });
+
+test('a matching fallback announces once, clears and leaves the final minute warning intact', async () => {
+  const h = await recordingOverlay(true);
+  try {
+    await h.begin();
+    const fallback = { type: 'recording_progress', intentId: 'a', sessionId: 'session-a',
+      elapsedMs: 0, limitMs: 600_000, microphoneFallback: true } as const;
+    await h.send({ ...fallback, intentId: 'foreign' });
+    expect(h.warning()).toBeUndefined();
+    await h.send(fallback);
+    expect(h.warning()).toBe('Using the system default microphone');
+    expect(h.announcement()).toBe(h.warning()!);
+    const tone = () => h.target.querySelector('main')?.getAttribute('data-tone');
+    expect(tone()).toBe('active');
+    await h.send({ type: 'hands_free_changed', active: true });
+    await h.send({ ...fallback, elapsedMs: 1_000 });
+    expect(tone()).toBe('handsFree');
+    expect(h.announcement()).toBe('Using the system default microphone');
+    await h.send({ ...fallback, elapsedMs: 5_000 });
+    expect(h.warning()).toBeUndefined();
+    expect(h.announcement()).toBe('');
+    await h.send(fallback);
+    expect(h.warning()).toBeUndefined();
+    await h.send({ ...fallback, elapsedMs: 540_000 });
+    expect(tone()).toBe('warning');
+    expect(h.announcement()).toBe('Recording stops in one minute.');
+    await h.state('idle');
+    await h.begin('b');
+    await h.send(fallback);
+    expect(h.warning()).toBeUndefined();
+    await h.send({ ...fallback, intentId: 'b', sessionId: 'session-b', limitMs: 60_000 });
+    expect(h.warning()).toBe('Recording stops in 0:59');
+    expect(tone()).toBe('warning');
+  } finally { await h.cleanup(); }
+});

@@ -298,6 +298,7 @@ fn transcript_clear_requires_the_current_id() {
 
 fn capture_event(phase: CapturePhase, error: Option<CaptureErrorCode>) -> CaptureEvent {
     CaptureEvent {
+        microphone_fallback: false,
         voice_isolation_active: false,
         elapsed_ms: 0,
         limit_ms: 600_000,

@@ -10,6 +10,7 @@ struct CapturePreparation {
 }
 
 struct PlayedCapture<Stream> {
+    microphone_fallback: bool,
     processing: crate::audio::processing::Processing,
     opened: super::super::backend::OpenedCapture<Stream>,
     preparation: CapturePreparation,
@@ -76,17 +77,24 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
         session_id: &str,
     ) -> CapturePreparation {
         let diagnostics = start_diagnostics(reservation, session_id);
-        let buffer = CaptureBuffer::new(CaptureBufferContext {
-            generation: reservation.generation,
-            gate: Arc::clone(&self.gate),
-            events: self.backend_event_sender.clone(),
-            diagnostics: diagnostics.as_ref().map(|observer| observer.callback()),
-        });
         CapturePreparation {
-            buffer,
+            buffer: self.capture_buffer(reservation, diagnostics.as_ref()),
             diagnostics,
             device_observer: None,
         }
+    }
+
+    fn capture_buffer(
+        &self,
+        reservation: &CaptureReservation,
+        diagnostics: Option<&crate::microphone_diagnostics::MicrophoneDiagnostics>,
+    ) -> CaptureBuffer {
+        CaptureBuffer::new(CaptureBufferContext {
+            generation: reservation.generation,
+            gate: Arc::clone(&self.gate),
+            events: self.backend_event_sender.clone(),
+            diagnostics: diagnostics.map(|observer| observer.callback()),
+        })
     }
 
     fn open_and_play(
@@ -94,24 +102,88 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
         reservation: &CaptureReservation,
         mut preparation: CapturePreparation,
     ) -> Result<PlayedCapture<Backend::Stream>, CaptureError> {
-        let opened = match self.backend.open(preparation.buffer.clone()) {
-            Ok(opened) => opened,
-            Err(error) => {
+        let preferred = reservation.microphone_input.as_deref();
+        let input = match preferred {
+            Some(id) => self.backend.resolve(id).inspect_err(|error| {
                 self.fail_start(reservation, preparation.diagnostics.take(), error.clone());
-                return Err(error);
-            }
+            })?,
+            None => None,
         };
-        if let Err(error) =
-            preparation
-                .buffer
-                .configure(opened.sample_rate, opened.channel_count, &self.policy)
-        {
-            self.fail_start(reservation, preparation.diagnostics.take(), error.clone());
-            return Err(error);
+        let mut fallback = preferred.is_some() && input.is_none();
+        let mut attempt = self.attempt(reservation, &mut preparation, input);
+        if let (Some(id), Err(error)) = (preferred, &attempt) {
+            // A timeout can also be DeviceUnavailable. Only a fresh, successful
+            // enumeration can confirm removal. Never retry after accepting PCM.
+            if !fallback
+                && matches!(
+                    error.code,
+                    CaptureErrorCode::DeviceUnavailable | CaptureErrorCode::StreamInvalidated
+                )
+                && self.gate.is_current(reservation.generation)
+                && preparation.buffer.retire_empty()
+                && matches!(self.backend.resolve(id), Ok(None))
+            {
+                fallback = true;
+                preparation.device_observer.take();
+                // The reservation generation stays the same. Replace the queue
+                // so even a late callback cannot advance or fail the retry.
+                let (sender, receiver) = std::sync::mpsc::sync_channel(32);
+                #[cfg(test)]
+                {
+                    *self.injected_events.lock().unwrap() = sender.clone();
+                }
+                (self.backend_event_sender, self.backend_events) = (sender, receiver);
+                preparation.buffer =
+                    self.capture_buffer(reservation, preparation.diagnostics.as_ref());
+                attempt = self.attempt(reservation, &mut preparation, None);
+            }
         }
+        match attempt {
+            Ok((opened, processing, started_at)) => Ok(PlayedCapture {
+                microphone_fallback: fallback,
+                processing,
+                opened,
+                preparation,
+                started_at,
+            }),
+            Err(error) => {
+                if error.code != CaptureErrorCode::CaptureCancelled {
+                    self.fail_start(reservation, preparation.diagnostics.take(), error.clone());
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn attempt(
+        &mut self,
+        reservation: &CaptureReservation,
+        preparation: &mut CapturePreparation,
+        input: Option<Backend::Input>,
+    ) -> Result<
+        (
+            super::super::backend::OpenedCapture<Backend::Stream>,
+            crate::audio::processing::Processing,
+            Instant,
+        ),
+        CaptureError,
+    > {
+        if !self.gate.is_current(reservation.generation) {
+            return self.drop_late_stream(reservation, preparation, None, "resolve");
+        }
+        let opened = self.backend.open(input, preparation.buffer.clone())?;
+        if opened.sample_rate == 0 || opened.channel_count == 0 {
+            return Err(CaptureError::new(
+                CaptureErrorCode::DeviceConfigFailed,
+                "input_format",
+            ));
+        }
+        preparation
+            .buffer
+            .configure(opened.sample_rate, opened.channel_count, &self.policy)?;
         emit_opened(preparation.diagnostics.as_ref(), &opened);
         if !self.gate.is_current(reservation.generation) {
-            return self.drop_late_stream(reservation, preparation, opened.stream, "open");
+            return self.drop_late_stream(reservation, preparation, Some(opened.stream), "open");
         }
         let enabled = reservation
             .route
@@ -124,11 +196,9 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
             &self.policy,
         );
         if !self.gate.is_current(reservation.generation) {
-            return self.drop_late_stream(reservation, preparation, opened.stream, "prepare");
+            return self.drop_late_stream(reservation, preparation, Some(opened.stream), "prepare");
         }
-        let processing = processing.inspect_err(|error| {
-            self.fail_start(reservation, preparation.diagnostics.take(), error.clone());
-        })?;
+        let processing = processing?;
         preparation.device_observer = start_device_observation(
             reservation,
             preparation.diagnostics.as_ref(),
@@ -138,27 +208,27 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
         if let Some(observer) = preparation.diagnostics.as_ref() {
             observer.mark_play_started();
         }
-        if let Err(error) = self.backend.play(&opened.stream) {
-            self.fail_start(reservation, preparation.diagnostics.take(), error.clone());
-            return Err(error);
+        if !self.gate.is_current(reservation.generation) {
+            return self.drop_late_stream(
+                reservation,
+                preparation,
+                Some(opened.stream),
+                "before_play",
+            );
         }
+        self.backend.play(&opened.stream)?;
         emit_played(preparation.diagnostics.as_ref());
         if !self.gate.is_current(reservation.generation) {
-            return self.drop_late_stream(reservation, preparation, opened.stream, "play");
+            return self.drop_late_stream(reservation, preparation, Some(opened.stream), "play");
         }
-        Ok(PlayedCapture {
-            processing,
-            opened,
-            preparation,
-            started_at,
-        })
+        Ok((opened, processing, started_at))
     }
 
     fn drop_late_stream<T>(
         &mut self,
         reservation: &CaptureReservation,
-        mut preparation: CapturePreparation,
-        stream: Backend::Stream,
+        preparation: &mut CapturePreparation,
+        stream: Option<Backend::Stream>,
         stage: &'static str,
     ) -> Result<T, CaptureError> {
         emit_stream_drop(preparation.diagnostics.as_ref(), "cancelled_during_start");
@@ -188,6 +258,7 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
             CapturePhase::WaitingForFirstCallback,
         );
         self.active = Some(ActiveCapture {
+            microphone_fallback: played.microphone_fallback,
             reservation,
             session_id,
             phase: CapturePhase::WaitingForFirstCallback,
@@ -275,6 +346,7 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
             self.gate
                 .set_phase(active.reservation.generation, CapturePhase::Recording);
             CaptureSessionMetadata {
+                microphone_fallback: active.microphone_fallback,
                 session_id: active.session_id.clone(),
                 intent_id: active.reservation.intent_id.clone(),
                 purpose: active.reservation.purpose,

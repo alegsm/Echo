@@ -59,6 +59,7 @@ export type LanguageId = keyof typeof languageNames;
 export type LanguageMode = 'automatic' | 'dynamic' | 'fixed';
 
 export type EchoSettings = {
+  microphoneInput?: string;
   voiceIsolation: boolean;
   localModel: LocalModel;
   appleSpeechLocale?: string;

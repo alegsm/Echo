@@ -393,6 +393,12 @@
           "markdownDescription": "Enables the install_update command without any pre-configured scope."
         },
         {
+          "description": "Enables the list_microphone_inputs command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-list-microphone-inputs",
+          "markdownDescription": "Enables the list_microphone_inputs command without any pre-configured scope."
+        },
+        {
           "description": "Enables the list_persisted_history command without any pre-configured scope.",
           "type": "string",
           "const": "allow-list-persisted-history",
@@ -811,6 +817,12 @@
           "type": "string",
           "const": "deny-install-update",
           "markdownDescription": "Denies the install_update command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the list_microphone_inputs command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-list-microphone-inputs",
+          "markdownDescription": "Denies the list_microphone_inputs command without any pre-configured scope."
         },
         {
           "description": "Denies the list_persisted_history command without any pre-configured scope.",

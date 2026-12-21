@@ -8,6 +8,7 @@ static TEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 pub fn legacy_settings(settings: &PersistedSettings) -> serde_json::Value {
     let mut row = serde_json::to_value(settings).unwrap();
     for key in [
+        "microphoneInput",
         "transcriptionSource",
         "localModel",
         "appleSpeechLocale",

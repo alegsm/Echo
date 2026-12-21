@@ -4,6 +4,7 @@ import type { DictationActions, EchoErrorCode, EchoRuntimeEvent, EchoSnapshot } 
 import { emptyShell, reduceShell } from './overlay-shell-phase';
 import { emptyPreview, nextPreviewDeadline, reduceOverlayPreview } from './overlay-preview';
 
+const FALLBACK_NOTICE = 'Using the system default microphone';
 const COPY_NOTICE_MS = 2_000;
 const COPY_NOTICE_TEXT = 'Copied latest message';
 
@@ -52,11 +53,15 @@ type OverlayEffects = {
 export function overlayPresentation(state: OverlayState) {
   const { snapshot, handsFree, actionError, terminalStateVisible } = state;
   let warningText = '';
+  let finalMinute = false;
   if (state.recordingProgress) {
     const remainingSeconds = (state.recordingProgress.limitMs - state.recordingProgress.elapsedMs) / 1000;
-    if (remainingSeconds <= 60) {
+    finalMinute = remainingSeconds <= 60;
+    if (finalMinute) {
       const countdown = Math.max(0, Math.ceil(remainingSeconds) - 1);
       warningText = `Recording stops in ${Math.floor(countdown / 60)}:${String(countdown % 60).padStart(2, '0')}`;
+    } else if (state.recordingProgress.microphoneFallback && state.recordingProgress.elapsedMs < 5_000) {
+      warningText = FALLBACK_NOTICE;
     }
   }
   const isBusy = snapshot.state === 'requesting_microphone' || snapshot.state === 'recording';
@@ -71,7 +76,7 @@ export function overlayPresentation(state: OverlayState) {
     : state.copyNotice ? 'copied'
     : hasVisibleSuccess ? 'success'
     : isLoading ? 'loading'
-    : warningText ? 'warning'
+    : finalMinute ? 'warning'
     : isBusy ? recordingTone
     : 'idle';
   const activityText = snapshot.state === 'recording' ? 'Listening'
@@ -263,9 +268,9 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
       const previous = state.recordingProgress;
       if (!previous || (event.sessionId === previous.sessionId && event.elapsedMs >= previous.elapsedMs)) {
         state.recordingProgress = event;
-        if (!state.warningAnnouncement && overlayPresentation(state).warningText) {
-          state.warningAnnouncement = 'Recording stops in one minute.';
-        }
+        const warning = overlayPresentation(state).warningText;
+        state.warningAnnouncement = warning && warning !== FALLBACK_NOTICE
+          ? 'Recording stops in one minute.' : warning;
       }
     }
     // Intent resets before the native stop completes. Keep amber until capture exits.

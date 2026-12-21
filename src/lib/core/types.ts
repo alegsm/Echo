@@ -2,6 +2,8 @@ import type { EchoSettings, TranscriptionSource } from './settings';
 import type { ProviderId } from './settings';
 import type { TranscriptRecord } from './transcript';
 
+export type MicrophoneInput = { id: string | null; label: string; selectable: boolean };
+
 export type PermissionKind = 'microphone' | 'accessibility' | 'input_monitoring';
 export type PermissionItem = {
   status: string;
@@ -100,7 +102,7 @@ export type EchoRuntimeEvent =
   | ({ type: 'dictation_actions_changed' } & DictationActions)
   | { type: 'state_changed'; snapshot: EchoSnapshot }
   | { type: 'hands_free_changed'; active: boolean }
-  | { type: 'recording_progress'; intentId: string; sessionId: string; elapsedMs: number; limitMs: number }
+  | { type: 'recording_progress'; microphoneFallback?: boolean; intentId: string; sessionId: string; elapsedMs: number; limitMs: number }
   | { type: 'partial_transcript_changed'; projection: PartialTranscriptProjection }
   | { type: 'transcript_completed'; transcript: TranscriptRecord; dictationId?: string; corrections?: PreviewCorrections }
   | { type: 'history_changed'; recordId?: string }
@@ -145,6 +147,7 @@ export interface EchoRuntime {
   updateSettings(patch: Partial<EchoSettings>, change?: DestinationChange): Promise<EchoSettings>;
   getSnapshot(): Promise<EchoSnapshot>;
   subscribe(listener: (event: EchoRuntimeEvent) => void): () => void;
+  listMicrophoneInputs(): Promise<MicrophoneInput[]>;
   getDesktopPermissions(): Promise<DesktopPermissions>;
   requestDesktopPermission(kind: PermissionKind): Promise<DesktopPermissions>;
   openDesktopPermissionSettings(kind: PermissionKind): Promise<void>;

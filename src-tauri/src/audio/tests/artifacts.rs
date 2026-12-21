@@ -16,28 +16,6 @@ fn capture_artifact_is_16khz_mono_while_session_keeps_device_format() {
     }
 }
 
-struct DeviceChannels {
-    backend: FakeBackend,
-    channels: u16,
-}
-
-impl crate::audio::backend::CaptureBackend for DeviceChannels {
-    type Stream = super::fixtures::FakeStream;
-
-    fn open(
-        &mut self,
-        buffer: crate::audio::backend::CaptureBuffer,
-    ) -> Result<crate::audio::backend::OpenedCapture<Self::Stream>, CaptureError> {
-        let mut opened = self.backend.open(buffer)?;
-        opened.channel_count = self.channels;
-        Ok(opened)
-    }
-
-    fn play(&mut self, stream: &Self::Stream) -> Result<(), CaptureError> {
-        self.backend.play(stream)
-    }
-}
-
 fn check_normalized_capture(channels: u16) {
     let mut samples = vec![0.25; 480_000 * usize::from(channels)];
     // From 3 s, a complete 250 ms quiet window closes the first piece at 4.75 s.
@@ -48,7 +26,7 @@ fn check_normalized_capture(channels: u16) {
         ..test_policy()
     };
     let coordinator = DesktopAudioCapture::start_with_backend(
-        DeviceChannels { backend, channels },
+        backend.with_format(48_000, channels),
         policy,
         std::sync::Arc::new(|_| {}),
     )

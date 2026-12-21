@@ -30,6 +30,9 @@ fn evidence(source: TranscriptionSource, model: LocalModel, locale: Option<&str>
 fn encode(settings: &PersistedSettings, marker: Option<&str>) -> StorageResult<String> {
     let mut value = serde_json::to_value(settings).map_err(|_| StorageError::Database)?;
     let fields = value.as_object_mut().ok_or(StorageError::Database)?;
+    if settings.microphone_input.is_none() {
+        fields.remove("microphoneInput");
+    }
     if !settings.voice_isolation {
         fields.remove("voiceIsolation");
     }
@@ -243,6 +246,12 @@ pub(super) fn read(connection: &Connection) -> StorageResult<SettingsEnvelope> {
     // source first so conflicting destinations can never become Hosted.
     #[derive(serde::Deserialize)]
     struct SourceEvidence {
+        #[serde(
+            default,
+            rename = "microphoneInput",
+            deserialize_with = "super::models::explicit_value"
+        )]
+        _microphone_input: Option<String>,
         #[serde(default, rename = "voiceIsolation")]
         _voice_isolation: bool,
         #[serde(
@@ -433,6 +442,9 @@ fn voice_isolation_old_rows_default_off_and_ambiguous_rows_fail_closed() {
     let original = encode(&settings, None).unwrap();
     assert!(!original.contains("voiceIsolation"));
     for (extra, valid) in [
+        (r#""microphoneInput":null"#, false),
+        (r#""microphoneInput":"device""#, false),
+        (r#""microphoneInput":"a","microphoneInput":"b""#, false),
         (r#""voiceIsolation":true"#, true),
         (r#""voiceIsolation":null"#, false),
         (r#""voiceIsolation":1"#, false),

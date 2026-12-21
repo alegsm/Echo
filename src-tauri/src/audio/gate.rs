@@ -74,6 +74,7 @@ impl CaptureGate {
         });
         self.current_generation.store(generation, Ordering::Release);
         Ok(CaptureReservation {
+            microphone_input: None,
             route: None,
             replacements: Default::default(),
             owner,

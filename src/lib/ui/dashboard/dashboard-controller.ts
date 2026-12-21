@@ -53,8 +53,8 @@ export function initialDashboardState(initial: DashboardSeed = {}): DashboardSta
 
 export const errorLabels: Record<EchoErrorCode, string> = {
   shortcut_conflict: 'Shortcut is already in use.',
-  microphone_permission_denied: 'Microphone permission was denied.',
-  microphone_unavailable: 'No microphone is available.',
+  microphone_permission_denied: 'Allow microphone access in Settings > Permissions.',
+  microphone_unavailable: 'Check the input in Settings > Microphone and access in Settings > Permissions.',
   voice_isolation_unavailable: voiceIsolationError,
   capture_failed: 'Recording failed.',
   empty_audio: 'No speech was captured.',

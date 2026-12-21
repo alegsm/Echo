@@ -10,6 +10,7 @@ use crate::audio::*;
 pub(super) enum PlayBehavior {
     Samples(Vec<f32>),
     NoCallback,
+    FailedPlay(CaptureErrorCode, Vec<f32>),
     /// Callback deliveries in order, run on the actor thread during play.
     Script(Vec<FakeCallback>),
 }
@@ -33,6 +34,8 @@ impl Drop for FakeStream {
 }
 
 pub(crate) struct FakeBackend {
+    pub(crate) resolutions: VecDeque<Result<Option<String>, CaptureError>>,
+    pub(crate) opened: Arc<Mutex<Vec<Option<String>>>>,
     behaviors: VecDeque<PlayBehavior>,
     drops: Arc<AtomicUsize>,
     open_started: Option<Sender<()>>,
@@ -54,43 +57,24 @@ impl FakeBackend {
     }
 
     pub(super) fn immediate(behavior: PlayBehavior) -> (Self, Arc<AtomicUsize>) {
-        let drops = Arc::new(AtomicUsize::new(0));
-        (
-            Self {
-                behaviors: VecDeque::from([behavior]),
-                drops: Arc::clone(&drops),
-                open_started: None,
-                open_release: None,
-                open_error: None,
-                input: None,
-                format: (48_000, 1),
-            },
-            drops,
-        )
+        let backend = Self::sequence([behavior]);
+        let drops = backend.drops();
+        (backend, drops)
     }
 
     pub(crate) fn blocked() -> (Self, Receiver<()>, Sender<()>, Arc<AtomicUsize>) {
         let (started_sender, started_receiver) = mpsc::channel();
         let (release_sender, release_receiver) = mpsc::channel();
-        let drops = Arc::new(AtomicUsize::new(0));
-        (
-            Self {
-                behaviors: VecDeque::from([PlayBehavior::Samples(vec![0.1; 32])]),
-                drops: Arc::clone(&drops),
-                open_started: Some(started_sender),
-                open_release: Some(release_receiver),
-                open_error: None,
-                input: None,
-                format: (48_000, 1),
-            },
-            started_receiver,
-            release_sender,
-            drops,
-        )
+        let (mut backend, drops) = Self::immediate(PlayBehavior::Samples(vec![0.1; 32]));
+        backend.open_started = Some(started_sender);
+        backend.open_release = Some(release_receiver);
+        (backend, started_receiver, release_sender, drops)
     }
 
     pub(super) fn sequence(behaviors: impl IntoIterator<Item = PlayBehavior>) -> Self {
         Self {
+            resolutions: Default::default(),
+            opened: Default::default(),
             behaviors: behaviors.into_iter().collect(),
             drops: Arc::new(AtomicUsize::new(0)),
             open_started: None,
@@ -103,13 +87,8 @@ impl FakeBackend {
 
     pub(super) fn failing(code: CaptureErrorCode) -> Self {
         Self {
-            behaviors: VecDeque::new(),
-            drops: Arc::new(AtomicUsize::new(0)),
-            open_started: None,
-            open_release: None,
             open_error: Some(code),
-            input: None,
-            format: (48_000, 1),
+            ..Self::sequence([])
         }
     }
 }
@@ -117,7 +96,23 @@ impl FakeBackend {
 impl CaptureBackend for FakeBackend {
     type Stream = FakeStream;
 
-    fn open(&mut self, buffer: CaptureBuffer) -> Result<OpenedCapture<Self::Stream>, CaptureError> {
+    type Input = String;
+
+    fn resolve(&mut self, preferred: &str) -> Result<Option<Self::Input>, CaptureError> {
+        let found = self
+            .resolutions
+            .pop_front()
+            .expect("unexpected enumeration")?;
+        assert!(found.as_deref().is_none_or(|id| id == preferred));
+        Ok(found)
+    }
+
+    fn open(
+        &mut self,
+        input: Option<Self::Input>,
+        buffer: CaptureBuffer,
+    ) -> Result<OpenedCapture<Self::Stream>, CaptureError> {
+        self.opened.lock().unwrap().push(input);
         if let Some(sender) = self.open_started.take() {
             let _ = sender.send(());
         }
@@ -150,6 +145,15 @@ impl CaptureBackend for FakeBackend {
         match &stream.behavior {
             PlayBehavior::Samples(samples) => stream.buffer.append(samples),
             PlayBehavior::NoCallback => {}
+            PlayBehavior::FailedPlay(code, samples) => {
+                if !samples.is_empty() {
+                    stream.buffer.append(samples);
+                }
+                stream.buffer.report_stream_notification(cpal::Error::new(
+                    cpal::ErrorKind::DeviceNotAvailable,
+                ));
+                return Err(CaptureError::new(*code, "stream_play"));
+            }
             PlayBehavior::Script(callbacks) => {
                 for callback in callbacks {
                     match callback {

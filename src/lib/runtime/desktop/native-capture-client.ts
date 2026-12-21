@@ -63,6 +63,7 @@ type NativeCaptureError = {
 };
 
 export type CaptureSession = {
+  microphoneFallback?: boolean;
   channelCount: number;
   intentId: string;
   phase: 'recording';
@@ -84,6 +85,7 @@ export type AudioArtifact = {
 };
 
 export type CaptureEvent = {
+  microphoneFallback?: boolean;
   voiceIsolationActive?: boolean;
   elapsedMs: number;
   limitMs: number;

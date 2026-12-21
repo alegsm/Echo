@@ -67,6 +67,7 @@ pub(crate) enum ActorCommand {
 }
 
 struct ActiveCapture<Stream> {
+    microphone_fallback: bool,
     reservation: CaptureReservation,
     session_id: String,
     phase: CapturePhase,
@@ -101,6 +102,8 @@ pub(crate) struct AudioActor<Backend: CaptureBackend> {
     level_sink: Option<super::LevelSink>,
     backend_events: Receiver<BackendEvent>,
     backend_event_sender: SyncSender<BackendEvent>,
+    #[cfg(test)]
+    injected_events: Arc<std::sync::Mutex<SyncSender<BackendEvent>>>,
     diagnostics: crate::microphone_diagnostic_event::DiagnosticControl,
     active: Option<ActiveCapture<Backend::Stream>>,
     artifacts: ArtifactStore,
@@ -117,6 +120,8 @@ pub(crate) struct ActorDependencies {
     pub(crate) level_sink: Option<super::LevelSink>,
     pub(crate) backend_events: Receiver<BackendEvent>,
     pub(crate) backend_event_sender: SyncSender<BackendEvent>,
+    #[cfg(test)]
+    pub(crate) injected_events: Arc<std::sync::Mutex<SyncSender<BackendEvent>>>,
     pub(crate) diagnostics: crate::microphone_diagnostic_event::DiagnosticControl,
 }
 
@@ -131,6 +136,8 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
             level_sink: dependencies.level_sink,
             backend_events: dependencies.backend_events,
             backend_event_sender: dependencies.backend_event_sender,
+            #[cfg(test)]
+            injected_events: dependencies.injected_events,
             diagnostics: dependencies.diagnostics,
             active: None,
             artifacts,

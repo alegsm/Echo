@@ -9,6 +9,7 @@ mod artifacts;
 mod backend;
 mod device_observation;
 mod gate;
+pub(crate) mod inputs;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod isolation;
 #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
@@ -60,7 +61,7 @@ struct CoordinatorInner {
     operation_timeout: Duration,
     diagnostics: crate::microphone_diagnostic_event::DiagnosticControl,
     #[cfg(test)]
-    backend_events: SyncSender<backend::BackendEvent>,
+    backend_events: Arc<Mutex<SyncSender<backend::BackendEvent>>>,
 }
 
 impl DesktopAudioCapture {
@@ -101,7 +102,9 @@ impl DesktopAudioCapture {
         let (commands, command_receiver) = mpsc::channel();
         let (backend_events, backend_event_receiver) = mpsc::sync_channel(32);
         #[cfg(test)]
-        let test_backend_events = backend_events.clone();
+        let test_backend_events = Arc::new(Mutex::new(backend_events.clone()));
+        #[cfg(test)]
+        let injected_events = test_backend_events.clone();
         let actor_gate = Arc::clone(&gate);
         let diagnostics = crate::microphone_diagnostic_event::DiagnosticControl::default();
         let actor_diagnostics = diagnostics.clone();
@@ -118,6 +121,8 @@ impl DesktopAudioCapture {
                         level_sink,
                         backend_events: backend_event_receiver,
                         backend_event_sender: backend_events,
+                        #[cfg(test)]
+                        injected_events,
                         diagnostics: actor_diagnostics,
                     },
                 )
@@ -318,7 +323,12 @@ impl DesktopAudioCapture {
 
     #[cfg(test)]
     fn inject_backend_event(&self, event: backend::BackendEvent) {
-        self.inner.backend_events.try_send(event).unwrap();
+        self.inner
+            .backend_events
+            .lock()
+            .unwrap()
+            .try_send(event)
+            .unwrap();
     }
 
     #[cfg(test)]

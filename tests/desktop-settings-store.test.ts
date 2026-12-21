@@ -190,3 +190,33 @@ test('a failed publication reloads the committed Q8 destination and ignores late
   expect((await store.reload()).localModel).toBe(q8);
   store.dispose();
 });
+
+test('microphone input uses the displayed revision, round-trips opaque keys and sends null on reset', async () => {
+  const id = 'a'.repeat(64);
+  let current = { revision: 4, settings: defaultSettings };
+  const writes = [];
+  const store = createNativeSettingsStore(createNativeStorageClient({
+    listen: async () => () => {},
+    async invoke(command, args) {
+      if (command === 'get_persisted_settings') return current;
+      writes.push(args);
+      const previous = current;
+      current = { revision: previous.revision + 1, settings: { ...previous.settings, ...args.patch } };
+      return { previous, current, changedFields: ['microphoneInput'] };
+    }
+  }));
+  await store.start();
+  await store.update({ microphoneInput: id }, { revision: 4 });
+  expect((await store.reload()).microphoneInput).toBe(id);
+  await expect(store.update({ microphoneInput: undefined }, { revision: 4 })).rejects.toThrow();
+  await store.update({ microphoneInput: undefined }, { revision: 5 });
+  expect(store.get().microphoneInput).toBeUndefined();
+  expect(writes).toEqual([
+    { expectedRevision: 4, patch: { microphoneInput: id } },
+    { expectedRevision: 5, patch: { microphoneInput: null } }
+  ]);
+  for (const malformed of [id.toUpperCase(), 'label', 1, {}]) {
+    current = { revision: 7, settings: { ...defaultSettings, microphoneInput: malformed } };
+    await expect(store.reload()).rejects.toThrow('Invalid microphone input');
+  }
+});

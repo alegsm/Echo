@@ -2,6 +2,7 @@ import { hasPreviewSpeech, voiceIsolationError, type DestinationChange } from '#
 import type { EchoSettings, ProviderId } from '#lib/core/settings.ts';
 import type {
   DesktopPermissions,
+  MicrophoneInput,
   EchoErrorCode,
   EchoRuntime,
   EchoRuntimeEvent,
@@ -252,6 +253,11 @@ class DesktopRuntime implements EchoRuntime {
     return () => this.listeners.delete(listener);
   }
 
+  async listMicrophoneInputs() {
+    await this.ready;
+    return this.options.boundary.invoke<MicrophoneInput[]>('list_microphone_inputs');
+  }
+
   async getDesktopPermissions() {
     await this.ready;
     return this.options.boundary.invoke<DesktopPermissions>('get_desktop_permissions');
@@ -367,6 +373,7 @@ class DesktopRuntime implements EchoRuntime {
     if (event.phase === 'stopping' || event.phase === 'idle') this.retireLevels();
     if (event.phase === 'recording') {
       this.emit({ type: 'recording_progress', intentId: event.intentId!, sessionId: event.sessionId!,
+        ...(event.microphoneFallback === true && { microphoneFallback: true }),
         elapsedMs: event.elapsedMs, limitMs: event.limitMs });
     }
     if (event.phase !== 'idle') return;
