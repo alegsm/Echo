@@ -43,6 +43,7 @@ struct RuntimeInner {
     recopy_cancel_intent_id: Option<String>,
     newest_capture_intent_id: Option<String>,
     superseded_jobs: BTreeSet<u64>,
+    interrupted: usize,
     active_jobs: BTreeSet<u64>,
     newest_started_job_sequence: u64,
     settled_state: EchoState,
@@ -74,6 +75,7 @@ impl Default for EchoRuntime {
                 recopy_cancel_intent_id: None,
                 newest_capture_intent_id: None,
                 superseded_jobs: BTreeSet::new(),
+                interrupted: 0,
                 active_jobs: BTreeSet::new(),
                 newest_started_job_sequence: 0,
                 settled_state: EchoState::Idle,
@@ -88,7 +90,23 @@ impl Default for EchoRuntime {
     }
 }
 
+pub(crate) struct PendingInterruption(EchoRuntime);
+
+impl Drop for PendingInterruption {
+    fn drop(&mut self) {
+        if let Ok(mut inner) = self.0.lock() {
+            inner.interrupted -= 1;
+            inner.work_ended_at = Some(Instant::now());
+        }
+    }
+}
+
 impl EchoRuntime {
+    pub(crate) fn hold_interruption(&self) -> Result<PendingInterruption, RuntimeError> {
+        self.lock()?.interrupted += 1;
+        Ok(PendingInterruption(self.clone()))
+    }
+
     pub(crate) fn detailed_logging(&self) -> bool {
         self.lock().is_ok_and(|inner| {
             inner.settings_revision.is_some() && inner.settings.debug_logging_enabled
@@ -221,6 +239,23 @@ impl EchoRuntime {
         if inner.owns_settled_outcome(job_sequence) {
             inner.last_error = Some(error);
             inner.settled_state = EchoState::Error;
+        }
+        inner.superseded_jobs.remove(&job_sequence);
+        inner.advance();
+        Ok(inner.envelope())
+    }
+
+    // A History-only result must not replace the last deliverable transcript
+    // used by Copy and the double-tap gesture.
+    pub(crate) fn recovered_to_history(
+        &self,
+        job_sequence: u64,
+    ) -> Result<DesktopStateEnvelope, RuntimeError> {
+        let mut inner = self.lock()?;
+        inner.settle_job(job_sequence);
+        if inner.owns_settled_outcome(job_sequence) {
+            inner.last_error = None;
+            inner.settled_state = EchoState::Idle;
         }
         inner.superseded_jobs.remove(&job_sequence);
         inner.advance();
@@ -364,7 +399,10 @@ impl EchoRuntime {
     #[cfg_attr(not(echo_update_install), allow(dead_code))]
     pub fn activity(&self) -> Result<Activity, RuntimeError> {
         let inner = self.lock()?;
-        if inner.capture_phase != CapturePhase::Idle || !inner.active_jobs.is_empty() {
+        if inner.interrupted != 0
+            || inner.capture_phase != CapturePhase::Idle
+            || !inner.active_jobs.is_empty()
+        {
             return Ok(Activity::Running);
         }
         Ok(Activity::Quiet(inner.work_ended_at))

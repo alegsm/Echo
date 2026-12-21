@@ -34,6 +34,7 @@ impl Drop for FakeStream {
 }
 
 pub(crate) struct FakeBackend {
+    pub(crate) missing: bool,
     pub(crate) resolutions: VecDeque<Result<Option<String>, CaptureError>>,
     pub(crate) opened: Arc<Mutex<Vec<Option<String>>>>,
     behaviors: VecDeque<PlayBehavior>,
@@ -73,6 +74,7 @@ impl FakeBackend {
 
     pub(super) fn sequence(behaviors: impl IntoIterator<Item = PlayBehavior>) -> Self {
         Self {
+            missing: false,
             resolutions: Default::default(),
             opened: Default::default(),
             behaviors: behaviors.into_iter().collect(),
@@ -97,6 +99,10 @@ impl CaptureBackend for FakeBackend {
     type Stream = FakeStream;
 
     type Input = String;
+
+    fn missing(&self, _: Option<&cpal::DeviceId>) -> bool {
+        self.missing
+    }
 
     fn resolve(&mut self, preferred: &str) -> Result<Option<Self::Input>, CaptureError> {
         let found = self
@@ -126,6 +132,7 @@ impl CaptureBackend for FakeBackend {
             *input.lock().unwrap() = Some(buffer.clone());
         }
         Ok(OpenedCapture {
+            endpoint: None,
             stream: FakeStream {
                 buffer,
                 behavior: match self.behaviors.pop_front() {
@@ -282,7 +289,7 @@ impl FakeInput {
 
     /// Delivers CPAL error-callback notifications back to back, then waits until the actor
     /// has handled them.
-    pub(super) fn notify(
+    pub(crate) fn notify(
         &self,
         coordinator: &DesktopAudioCapture,
         kinds: impl IntoIterator<Item = cpal::ErrorKind>,
@@ -315,7 +322,7 @@ impl FakeInput {
     }
 
     /// Delivers CPAL error-callback notifications back to back without waiting for the actor.
-    pub(super) fn report(&self, kinds: impl IntoIterator<Item = cpal::ErrorKind>) {
+    pub(crate) fn report(&self, kinds: impl IntoIterator<Item = cpal::ErrorKind>) {
         let buffer = self.0.lock().unwrap();
         for kind in kinds {
             buffer

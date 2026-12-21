@@ -488,7 +488,9 @@ fn next_reap_at_reports_only_actionable_deadlines_and_advances_past_reap() {
     // leases longer than idle TTL protect audio and set deadline to the latest lease expiry.
     let t2 = t1 + Duration::from_secs(50);
     store.create(bundle("sealed"), t2).unwrap();
-    store.seal(&capture_owner, "sealed", 1_000, t2, t2).unwrap();
+    store
+        .seal(&capture_owner, "sealed", 1_000, t2, false, t2)
+        .unwrap();
     let sealed_deadline = t2 + policy.artifact_ttl;
     assert_eq!(store.next_reap_at(), Some(sealed_deadline));
 
@@ -538,7 +540,7 @@ fn next_reap_at_reports_only_actionable_deadlines_and_advances_past_reap() {
     let t3 = reset_deadline + Duration::from_secs(10);
     store.create(bundle("unavailable"), t3).unwrap();
     store
-        .seal(&capture_owner, "unavailable", 1_000, t3, t3)
+        .seal(&capture_owner, "unavailable", 1_000, t3, false, t3)
         .unwrap();
     let _unavail_lease = store.lease(&capture_owner, "unavailable", t3).unwrap();
     store.discard(&capture_owner, "unavailable").unwrap();
@@ -552,11 +554,13 @@ fn next_reap_at_reports_only_actionable_deadlines_and_advances_past_reap() {
     let t4 = unavail_deadline + Duration::from_secs(10);
     store.create(bundle("rec-2"), t4).unwrap();
     store.create(bundle("early"), t4).unwrap();
-    store.seal(&capture_owner, "early", 1_000, t4, t4).unwrap();
+    store
+        .seal(&capture_owner, "early", 1_000, t4, false, t4)
+        .unwrap();
     let t4_late = t4 + Duration::from_secs(10);
     store.create(bundle("late"), t4_late).unwrap();
     store
-        .seal(&capture_owner, "late", 1_000, t4_late, t4_late)
+        .seal(&capture_owner, "late", 1_000, t4_late, false, t4_late)
         .unwrap();
     assert_eq!(store.next_reap_at(), Some(t4 + policy.artifact_ttl));
     reap_and_check(&mut store, t4 + policy.artifact_ttl);

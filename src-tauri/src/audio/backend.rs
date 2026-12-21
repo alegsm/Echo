@@ -137,6 +137,9 @@ impl CaptureBuffer {
             self.dropped_callback_count.fetch_add(1, Ordering::Relaxed);
             return;
         };
+        if self.terminal_error.get().is_some() {
+            return;
+        }
         let accepted = self.sample_count.load(Ordering::Relaxed);
         let wanted = samples
             .len()
@@ -345,6 +348,7 @@ impl Drop for DrainedPcmBlocks {
 }
 
 pub(crate) struct OpenedCapture<Stream> {
+    pub(crate) endpoint: Option<cpal::DeviceId>,
     pub(crate) stream: Stream,
     pub(crate) sample_rate: u32,
     pub(crate) channel_count: u16,
@@ -355,6 +359,7 @@ pub(crate) trait CaptureBackend: Send + 'static {
     type Stream;
     type Input;
 
+    fn missing(&self, endpoint: Option<&cpal::DeviceId>) -> bool;
     fn resolve(&mut self, preferred: &str) -> Result<Option<Self::Input>, CaptureError>;
     fn open(
         &mut self,
@@ -370,6 +375,20 @@ impl CaptureBackend for CpalCaptureBackend {
     type Stream = cpal::Stream;
 
     type Input = super::inputs::PreferredDevice;
+
+    fn missing(&self, endpoint: Option<&cpal::DeviceId>) -> bool {
+        let Some(endpoint) = endpoint else {
+            return false;
+        };
+        // Only scan when callbacks have stopped. A changed default, an incomplete
+        // inventory or an enumeration failure cannot establish removal.
+        std::panic::catch_unwind(|| {
+            cpal::default_host().devices().is_ok_and(|mut devices| {
+                devices.all(|device| device.id().is_ok_and(|id| &id != endpoint))
+            })
+        })
+        .unwrap_or(false)
+    }
 
     fn resolve(&mut self, preferred: &str) -> Result<Option<Self::Input>, CaptureError> {
         super::inputs::preferred_device(preferred)
@@ -437,6 +456,7 @@ fn open_device(
         )),
     }?;
     Ok(OpenedCapture {
+        endpoint: device.id().ok(),
         stream,
         sample_rate: metadata.0,
         channel_count: metadata.1,

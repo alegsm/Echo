@@ -102,6 +102,11 @@ async fn start_capture_with<R: tauri::Runtime>(
         .map_err(|_| unavailable("destination"))?;
     let mut pending = prepare_capture(request, window, capture)?;
     authorize(&pending, capture).await?;
+    if models.engine.status().model_id.is_some() {
+        if let Some(dictations) = app.try_state::<CaptureDictations>() {
+            dictations.yield_parakeet(capture).await;
+        }
+    }
     let frozen = tauri::async_runtime::spawn_blocking(move || {
         let storage = app.state::<crate::storage::EchoStorage>();
         let mut settings = storage.read_settings().ok()?.settings;
@@ -271,12 +276,21 @@ async fn begin_capture(
     }
 }
 
+#[derive(serde::Serialize)]
+pub struct StopAudioResult {
+    #[serde(flatten)]
+    artifact: AudioArtifactMetadata,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    interruption: Option<super::stt::segments::InterruptionOffer>,
+}
+
 #[tauri::command]
 pub async fn stop_audio_capture(
+    dictations: State<'_, CaptureDictations>,
     request: StopAudioCaptureRequest,
     window: WebviewWindow,
     capture: State<'_, DesktopAudioCapture>,
-) -> Result<AudioArtifactMetadata, CaptureError> {
+) -> Result<StopAudioResult, CaptureError> {
     validate_identifier(&request.intent_id, "intent_id")?;
     validate_identifier(&request.session_id, "session_id")?;
     let coordinator = capture.inner().clone();
@@ -285,9 +299,22 @@ pub async fn stop_audio_capture(
         intent_id: request.intent_id,
         session_id: request.session_id,
     };
-    tauri::async_runtime::spawn_blocking(move || coordinator.stop(stop))
+    let artifact = tauri::async_runtime::spawn_blocking(move || coordinator.stop(stop))
         .await
-        .map_err(|_| unavailable("stop_task"))?
+        .map_err(|_| unavailable("stop_task"))??;
+    let interruption = if artifact.interrupted {
+        super::window_authorization::require_overlay(&window)
+            .map_err(|_| CaptureError::new(CaptureErrorCode::InvalidOwner, "stop"))?;
+        Some(dictations.offer(&artifact).ok_or_else(|| {
+            CaptureError::new(CaptureErrorCode::ArtifactCapacityReached, "interruption")
+        })?)
+    } else {
+        None
+    };
+    Ok(StopAudioResult {
+        artifact,
+        interruption,
+    })
 }
 
 #[tauri::command]
@@ -318,7 +345,11 @@ pub fn cancel_audio_capture(
         })
     })?;
     if window.label() == "overlay" {
-        dictations.cancel_session(&request.intent_id, request.session_id.as_deref());
+        if let Some(job) =
+            dictations.cancel_session(&request.intent_id, request.session_id.as_deref())
+        {
+            let _ = runtime.job_cancelled(job.job_sequence);
+        }
         let _ = jobs.cancel(
             "overlay",
             request.session_id.as_deref().unwrap_or("pending"),
@@ -642,6 +673,8 @@ mod tests {
             (CapturePhase::Idle, Some(CaptureErrorCode::CaptureCancelled)),
         ] {
             let event = CaptureEvent {
+                interrupted: false,
+                sealed_at: None,
                 microphone_fallback: false,
                 voice_isolation_active: false,
                 elapsed_ms: 0,

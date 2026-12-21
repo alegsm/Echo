@@ -32,6 +32,22 @@ main.expanded .detail {
   min-width: 0;
 }
 
+.detail textarea {
+  width: 100%;
+  height: 80px;
+  margin-top: 6px;
+  resize: none;
+  background: transparent;
+  border: 0;
+  color: #f4f4f6;
+  font: inherit;
+  user-select: text;
+}
+
+.detail:has(.local-recovery) textarea {
+  height: 42px;
+}
+
 .detail span {
   color: rgba(255, 255, 255, 0.64);
   display: block;

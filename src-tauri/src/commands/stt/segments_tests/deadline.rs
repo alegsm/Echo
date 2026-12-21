@@ -2,6 +2,8 @@ use super::*;
 
 fn deadline_event(outcome: &'static str, idle: bool) -> crate::audio::CaptureEvent {
     crate::audio::CaptureEvent {
+        interrupted: false,
+        sealed_at: None,
         microphone_fallback: false,
         voice_isolation_active: false,
         elapsed_ms: 0,
@@ -242,6 +244,8 @@ fn expired_unreleased_capture_does_not_hold_registry_capacity() {
                 reads: tauri::async_runtime::Mutex::new(()),
                 released: std::sync::atomic::AtomicBool::new(false),
                 release_timer: Mutex::new(None),
+                interruption: Default::default(),
+                timer_generation: Default::default(),
             }),
         );
         capture.advance_time(Duration::from_millis(30));
@@ -449,6 +453,7 @@ fn inactive_owner_and_expiry_release_a_blocked_preview_immediately() {
                 .unwrap();
             match mode {
                 "expiry" => {
+                    entry.run.interrupt();
                     registry.arm_release_deadline(
                         "artifact",
                         Duration::from_millis(1),

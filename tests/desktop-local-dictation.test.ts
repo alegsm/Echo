@@ -15,7 +15,7 @@ async function harness() {
   const listeners = new Map<string, (payload: unknown) => void>();
   const jobs: { proof: ArtifactProof; resolve(value: NativeTranscriptionResult): void; reject(error: unknown): void }[] = [];
   const token = crypto.randomUUID();
-  let matchingClaims = 0;
+  let matchingClaims = 0, interrupted = false;
   let actions: Extract<EchoRuntimeEvent, { type: 'dictation_actions_changed' }> | undefined;
   const snapshot = (state: EchoSnapshot['state']) => ({
     sequence: ++sequence, snapshot: { mode: 'desktop' as const, state, activeShortcut: 'Fn',
@@ -33,7 +33,19 @@ async function harness() {
           value = { ...request, sessionId: 'session-' + request.intentId };
           listeners.get('echo-desktop-state')?.(snapshot('recording'));
           break;
-        case 'stop_audio_capture': value = { ...request, artifactId: 'artifact-' + request.intentId }; break;
+        case 'stop_audio_capture':
+          value = { ...request, artifactId: 'artifact-' + request.intentId, ...(interrupted && {
+            interrupted: true, interruption: { token, expiresInMs: 60_000 }
+          }) };
+          interrupted = false;
+          break;
+        case 'recover_interrupted_dictation': {
+          const { token: claim, ...proof } = request;
+          if (args?.action === 'recover' && claim === token) {
+            value = new Promise<NativeTranscriptionResult>((resolve, reject) => jobs.push({ proof, resolve, reject }));
+          }
+          break;
+        }
         case 'retry_local_dictation': case 'dismiss_local_dictation': {
           const { token: claim, ...proof } = request;
           if (claim === token && jobs.some(job => JSON.stringify(proof) === JSON.stringify(job.proof))) matchingClaims++;
@@ -69,7 +81,8 @@ async function harness() {
   return { runtime, calls, events, deliveries, jobs, timers,
     actions: () => actions, matches: () => matchingClaims,
     leaked: () => JSON.stringify(events).includes(token),
-    async record() {
+    async record(interrupt = false) {
+      interrupted = interrupt;
       await runtime.startRecording();
       void runtime.stopRecording();
       await settle();
@@ -103,6 +116,28 @@ async function harness() {
     }
   };
 }
+
+test('History recovery and its Local retry bypass the queue while earlier and newer deliveries keep their order', async () => {
+  const h = await harness();
+  try {
+    await h.record();
+    await h.record(true);
+    const offer = h.actions()!.recovery!;
+    const recovery = h.runtime.resolveInterruption(offer.id, 'recover');
+    await h.fail(1);
+    await recovery;
+    const retry = h.runtime.retryLocal(h.actions()!.recovery!.id);
+    await h.record();
+    await h.complete(3);
+    expect(h.deliveries).toEqual([]);
+    await h.complete(2);
+    await retry;
+    expect(h.deliveries).toEqual([]);
+    await h.complete(0);
+    expect(h.deliveries.map(d => d.transcriptId)).toEqual(['result-0', 'result-3']);
+    expect(h.leaked()).toBeFalse();
+  } finally { await h.runtime.dispose(); }
+});
 
 test('Local failure keeps secrets private and claims the original proof once before switching', async () => {
   const h = await harness();

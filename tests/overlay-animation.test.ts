@@ -131,6 +131,7 @@ async function overlay(options: {
   const runtime = {
     getSnapshot: async () => snapshot,
     subscribe(fn: typeof listener) { listener = fn; return () => { listener = () => {}; }; },
+    resolveInterruption(id: number, action: string) { options.onAction?.(action, id); },
     retryLocal(id: number) { options.onAction?.('retry', id); },
     dismissLocal(id: number) { options.onAction?.('dismiss', id); },
     cancelRecording(id: number) { options.onAction?.('cancel', id); },
@@ -1097,6 +1098,106 @@ test('OverlayApp recycles only at rest: cancels pending flush timers, marks resu
   } finally {
     await resumed.cleanup();
   }
+});
+
+test('interrupted speech is actionable during preview work without live countdown chatter', async () => {
+  const actions: [string, number][] = [];
+  const h = await overlay({ onAction: (name, id) => actions.push([name, id]) });
+  try {
+    h.reduced(true);
+    await h.state('transcribing');
+    const button = (selector: string) => h.target.querySelector<import('happy-dom').HTMLButtonElement>(selector)!;
+    const recovery = { id: 7, count: 1, secondsRemaining: 60, interrupted: true };
+    await h.send({ type: 'dictation_actions_changed', recovery });
+    expect(h.target.querySelector('[data-preview-pill]')?.textContent).toContain('60s');
+    expect(h.window.document.activeElement).toBe(h.window.document.body);
+    const announcement = () => [...h.target.querySelectorAll('[role="status"]')].map(el => el.textContent).join('');
+    const first = announcement();
+    expect(first).toContain('Recording interrupted');
+    await h.send({ type: 'dictation_actions_changed', recovery: { ...recovery, secondsRemaining: 59 } });
+    expect(announcement()).toBe(first);
+    button('.matrix-shell').click();
+    h.settleEvents();
+    await h.settle();
+    expect(h.window.document.activeElement === button('.recover-history')).toBeTrue();
+    button('.recover-history').click();
+    await h.send({ type: 'dictation_actions_changed', recovery: { ...recovery, id: 8 } });
+    button('.discard-recording').focus();
+    button('.discard-recording').click();
+    await h.send({ type: 'dictation_actions_changed' });
+    expect(actions).toEqual([['recover', 7], ['discard', 8]]);
+    expect(h.window.document.activeElement === button('.collapse-button')).toBeTrue();
+    expect(announcement()).not.toContain('Recording interrupted');
+  } finally { await h.cleanup(); }
+});
+
+test('unrecoverable speech stays visible through refresh and unsaved recovery stays readable until dismissal', async () => {
+  const h = await overlay();
+  try {
+    h.reduced(true);
+    const message = 'Recording interrupted. Too short to recover.';
+    await h.send({ type: 'error', interrupted: true, code: 'empty_audio', message });
+    await h.state('idle');
+    expect(h.target.querySelector('[data-preview-pill]')?.textContent).toContain(message);
+    expect(h.target.querySelector('[role="alert"]')?.textContent).toBe(message);
+    expect([...h.target.querySelectorAll('[role="status"]')].some(node => node.textContent.includes(message))).toBeFalse();
+    await h.send({ type: 'transcript_completed', recovered: { saved: false },
+      transcript: { id: 'unsaved', text: 'synthetic transcript' } as never });
+    for (const timer of h.timers.values()) if (timer.delay === 4000) timer.fn();
+    await h.settle();
+    expect(h.target.querySelector('[data-preview-pill]')?.textContent).toContain('Not saved');
+    h.target.querySelector<import('happy-dom').HTMLButtonElement>('.matrix-shell')!.click();
+    h.settleEvents();
+    await h.settle();
+    const text = h.target.querySelector<import('happy-dom').HTMLTextAreaElement>('.detail textarea')!;
+    expect(text.value).toBe('synthetic transcript');
+    expect(text.readOnly).toBeTrue();
+    const buttons = h.target.querySelectorAll<import('happy-dom').HTMLButtonElement>('.detail button');
+    expect([...buttons].map(button => button.textContent)).toEqual(['Dismiss']);
+    buttons[0].click();
+    await h.settle();
+    expect(h.target.querySelector('.detail textarea')).toBeNull();
+  } finally { await h.cleanup(); }
+});
+
+test('unsaved recoveries wait behind the next offer and dismiss one transcript at a time', async () => {
+  const h = await overlay();
+  try {
+    h.reduced(true);
+    const unsaved = (id: string, text: string) => h.send({ type: 'transcript_completed',
+      recovered: { saved: false }, transcript: { id, text } as never });
+    const button = (selector: string) => h.target.querySelector<import('happy-dom').HTMLButtonElement>(selector)!;
+    const text = () => h.target.querySelector<import('happy-dom').HTMLTextAreaElement>('.detail textarea')?.value;
+    await unsaved('a', 'First result');
+    button('.matrix-shell').click();
+    h.settleEvents();
+    await h.settle();
+    expect(text()).toBe('First result');
+    await h.state('recording');
+    await h.state('idle');
+    await h.send({ type: 'dictation_actions_changed', recovery: { id: 8, interrupted: true, count: 1, secondsRemaining: 45 } });
+    expect(text()).toBeUndefined();
+    expect(button('.recover-history')).not.toBeNull();
+    await h.send({ type: 'dictation_actions_changed', pendingJob: 9 });
+    await unsaved('b', 'Second result');
+    await unsaved('b', 'Second result');
+    await h.send({ type: 'dictation_actions_changed' });
+    expect(text()).toBe('First result');
+    expect(h.target.querySelector('.detail-content p')?.textContent).toContain('2');
+    expect([...h.target.querySelectorAll('[role="status"]')].some(node => node.textContent.includes('2 unsaved transcripts'))).toBeTrue();
+    const first = button('.detail-actions button');
+    first.focus();
+    first.click();
+    first.click();
+    await h.settle();
+    expect(text()).toBe('Second result');
+    const next = button('.detail-actions button');
+    expect(h.window.document.activeElement === next).toBeTrue();
+    next.click();
+    await h.settle();
+    expect(text()).toBeUndefined();
+    expect(h.window.document.activeElement === button('.collapse-button')).toBeTrue();
+  } finally { await h.cleanup(); }
 });
 
 test('Local recovery survives the feedback timer, opens by keyboard and retires on expiry', async () => {

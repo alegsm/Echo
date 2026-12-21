@@ -138,6 +138,10 @@ impl CaptureGate {
     }
 
     pub(crate) fn release(&self, generation: u64) {
+        self.release_current(generation);
+    }
+
+    pub(crate) fn release_current(&self, generation: u64) -> bool {
         if let Ok(mut state) = self.state.lock() {
             if state
                 .active
@@ -145,9 +149,10 @@ impl CaptureGate {
                 .is_some_and(|intent| intent.generation == generation)
             {
                 state.active = None;
-                self.current_generation.store(0, Ordering::Release);
+                return self.current_generation.swap(0, Ordering::AcqRel) == generation;
             }
         }
+        false
     }
 
     pub(crate) fn invalidate(&self, generation: u64) {

@@ -452,6 +452,11 @@ Keep bundled font license and source records with their assets.
 
 ## Physical acceptance
 
+With synthetic speech and an approved test destination, disconnect the active input during a hold and during hands-free recording. Repeat during stop, after a preview and with Voice isolation enabled. Check that the overlay announces interruption once and the countdown stays quiet. A held shortcut must stay inactive until release. Verify keyboard access to **Recover to History** and **Discard** and focus after each action. Check that changing the system default while callbacks continue leaves recording active.
+
+For Hosted, Parakeet and Apple Speech, verify one recovered History entry after restart, unchanged clipboard and no paste. Check a Local retry, another recording during the countdown and order of previously queued deliveries. Repeat with discard, 60 seconds of inactivity and quit. No new request should start after interruption without recovery. Check that a pending decision delays update installation. Recheck the existing [performance budgets](../scripts/perf-budgets.json) with ordinary dictation.
+
+
 In a packaged build on each target OS, open Settings > Microphone before granting access. Confirm that listing and refreshing inputs leave the microphone off and show no consent prompt. Test two identically named inputs, restart, reset, denial, no usable default and switching the saved choice during a recording. Unplug the saved input before recording and check for one system default notice. Reconnect it and confirm the next recording uses it. Verify that unplugging during recording never switches the source. Check key-to-audio latency for both System default and a saved input against the [performance budgets](#performance-acceptance).
 
 On Linux, use two same-model USB microphones with distinct serial numbers. Connect them in reverse order and verify one choice per capture endpoint. Select one, then leave only the other connected. Check for the fallback notice and the normal recording light. With both connected again, verify Echo captures from the saved microphone. Check that a USB microphone without a serial number cannot be saved.

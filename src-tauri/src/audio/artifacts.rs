@@ -99,6 +99,7 @@ impl ArtifactStore {
         self.reap(now);
         self.make_capacity(1, self.maximum_bundle_bytes)?;
         let metadata = AudioArtifactMetadata {
+            interrupted: false,
             artifact_id: identity.artifact_id.clone(),
             session_id: identity.session_id,
             intent_id: identity.intent_id,
@@ -156,11 +157,13 @@ impl ArtifactStore {
         artifact_id: &str,
         duration_ms: u64,
         stopped_at: Instant,
+        interrupted: bool,
         now: Instant,
     ) -> Result<AudioArtifactMetadata, CaptureError> {
         let ttl = self.artifact_ttl;
         let entry = self.entry_for_owner(owner, artifact_id, "artifact_seal")?;
         entry.state = BundleState::Sealed;
+        entry.metadata.interrupted = interrupted;
         entry.stopped_at = Some(stopped_at);
         entry.metadata.duration_ms = duration_ms;
         entry.expires_at = now + ttl;
@@ -388,7 +391,9 @@ impl ArtifactStore {
                 .entries
                 .iter()
                 .filter(|(_, entry)| {
-                    entry.leases.is_empty() && entry.state != BundleState::Recording
+                    entry.leases.is_empty()
+                        && entry.state != BundleState::Recording
+                        && !entry.metadata.interrupted
                 })
                 .min_by_key(|(_, entry)| entry.expires_at)
                 .map(|(id, _)| id.clone());

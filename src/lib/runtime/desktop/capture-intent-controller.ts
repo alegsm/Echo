@@ -143,7 +143,12 @@ class CaptureIntentController {
     }
     try {
       const session = await this.options.client.start(this.options.purpose, candidate.intentId);
-      if (!this.isCurrent(candidate) || (!candidate.isHeld && candidate.automaticSessionId !== session.sessionId)) {
+      // The terminal event may have already reclaimed this session, even if
+      // a new press now owns the controller. Do not cancel the sealed bundle.
+      if (candidate.automaticSessionId === session.sessionId) {
+        return { status: 'cancelled', intentId: candidate.intentId };
+      }
+      if (!this.isCurrent(candidate) || !candidate.isHeld) {
         await this.options.client.cancel(candidate.intentId, session.sessionId, 'released_during_start');
         return { status: 'cancelled', intentId: candidate.intentId };
       }

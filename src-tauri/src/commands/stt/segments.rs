@@ -51,7 +51,23 @@ struct Recovery {
     original: Weak<FrozenJobSettings>,
 }
 
+struct Interruption {
+    expires: Instant,
+    token: String,
+    _activity: crate::services::runtime::PendingInterruption,
+    reset: OnceLock<Arc<crate::services::local_engine::Engine>>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct InterruptionOffer {
+    token: String,
+    expires_in_ms: u64,
+}
+
 struct CaptureDictation {
+    interruption: OnceLock<Interruption>,
+    timer_generation: std::sync::atomic::AtomicU64,
     capture: Option<DesktopAudioCapture>,
     sealed: AtomicBool,
     route: Arc<OnceLock<FrozenJobSettings>>,
@@ -75,6 +91,7 @@ struct TestDeadline {
     at: std::time::Duration,
     canceled: std::sync::mpsc::Receiver<()>,
     entry: Weak<CaptureDictation>,
+    generation: u64,
     on_retired: Arc<dyn Fn(Vec<ActiveJob>) + Send + Sync>,
 }
 
@@ -312,6 +329,8 @@ impl CaptureDictations {
             reads: tauri::async_runtime::Mutex::new(()),
             released: AtomicBool::new(false),
             release_timer: Mutex::new(None),
+            interruption: Default::default(),
+            timer_generation: Default::default(),
         }
     }
 
@@ -381,7 +400,7 @@ impl CaptureDictations {
                     && e.request.session_id == request.session_id
                     && e.request.artifact_id == request.artifact_id
                     && match (&e.recovery, token) {
-                        (None, None) => true,
+                        (None, None) => e.interruption.get().is_none(),
                         (Some(recovery), Some(token)) => recovery.token == token && recovery.live(),
                         _ => false,
                     }
@@ -390,15 +409,90 @@ impl CaptureDictations {
             .ok_or_else(SttJobError::invalid)
     }
 
-    async fn expire_unreleased(&self, expected: &Weak<CaptureDictation>) -> Vec<ActiveJob> {
+    // Parakeet has one resident helper. Only a subsequent recording needs
+    // its slot while a decision is pending. RESET follows accepted RUNs and
+    // never submits another ordinal. Consent reopens the same frozen model.
+    pub(crate) async fn yield_parakeet(&self, capture: &DesktopAudioCapture) {
+        let pending: Vec<_> = self
+            .entries
+            .lock()
+            .expect("dictation registry")
+            .values()
+            .filter(|e| {
+                e.interruption
+                    .get()
+                    .is_some_and(|i| i.reset.get().is_none())
+            })
+            .cloned()
+            .collect();
+        for entry in pending {
+            let _read = entry.reads.lock().await;
+            if entry.released.load(Ordering::Acquire) {
+                continue;
+            }
+            let owner = TrustedCaptureOwner::from_window_label("overlay");
+            if entry.route.get().is_none() {
+                let Ok(bundle) = pipeline::read_bundle(capture, &owner, &entry.request, true).await
+                else {
+                    continue;
+                };
+                entry.bind(&bundle);
+                let _ =
+                    release_snapshot(capture.clone(), owner, &entry.request, bundle.lease_id).await;
+            }
+            if let Some(engine) = entry.route.get().and_then(|route| route.local.as_ref()) {
+                if engine.model() != crate::storage::APPLE_MODEL && engine.finish().await.is_ok() {
+                    let _ = entry.interruption.get().unwrap().reset.set(engine.clone());
+                }
+            }
+        }
+    }
+
+    pub(crate) fn offer(
+        &self,
+        audio: &crate::audio::AudioArtifactMetadata,
+    ) -> Option<InterruptionOffer> {
+        let entries = self.entries.lock().ok()?;
+        let entry = entries.get(&audio.intent_id)?;
+        if entry.request.artifact_id != audio.artifact_id
+            || entry.request.session_id != audio.session_id
+            || !entry.sealed.load(Ordering::Acquire)
+            || entry.released.load(Ordering::Acquire)
+        {
+            return None;
+        }
+        let pending = entry.interruption.get()?;
+        let expires_in_ms = pending
+            .expires
+            .checked_duration_since(Instant::now())?
+            .as_millis() as u64;
+        (expires_in_ms > 0).then(|| InterruptionOffer {
+            token: pending.token.clone(),
+            expires_in_ms,
+        })
+    }
+
+    fn expire_unreleased(
+        &self,
+        expected: &Weak<CaptureDictation>,
+        generation: u64,
+    ) -> Vec<ActiveJob> {
         let Some(entry) = expected.upgrade() else {
             return Vec::new();
         };
-        let _read = entry.reads.lock().await;
-        if entry.released.load(Ordering::Acquire) {
-            return Vec::new();
+        {
+            let mut entries = self.entries.lock().expect("dictation registry");
+            if !entries
+                .get(&entry.request.intent_id)
+                .is_some_and(|current| Arc::ptr_eq(current, &entry))
+                || entry.timer_generation.load(Ordering::Acquire) != generation
+                || entry.released.load(Ordering::Acquire)
+            {
+                return Vec::new();
+            }
+            entries.remove(&entry.request.intent_id);
         }
-        self.retire(&entry);
+        entry.cancel();
         entry.run.job().into_iter().collect()
     }
 
@@ -408,19 +502,31 @@ impl CaptureDictations {
         timeout: std::time::Duration,
         on_retired: Arc<dyn Fn(Vec<ActiveJob>) + Send + Sync>,
     ) {
-        let entry = self.entries.lock().ok().and_then(|entries| {
-            entries
+        let Some((entry, timer, generation)) = self.entries.lock().ok().and_then(|entries| {
+            let entry = entries
                 .values()
-                .find(|entry| entry.request.artifact_id == artifact_id)
-                .cloned()
-        });
-        let Some(entry) = entry else { return };
-        let timer = entry.release_deadline();
+                .find(|entry| entry.request.artifact_id == artifact_id)?;
+            let timer = entry.release_deadline();
+            Some((
+                entry.clone(),
+                timer,
+                entry.timer_generation.load(Ordering::Acquire),
+            ))
+        }) else {
+            return;
+        };
+        // Renewing a snapshot lease must never extend an unanswered interruption.
+        let now = Instant::now();
+        let expires = entry
+            .interruption
+            .get()
+            .map_or(now + timeout, |i| i.expires);
         #[cfg(test)]
         if let Some(clock) = self.test_deadlines.lock().unwrap().as_mut() {
             clock.pending.push(TestDeadline {
-                at: clock.now + timeout,
+                at: clock.now + expires.saturating_duration_since(now),
                 canceled: timer,
+                generation,
                 entry: Arc::downgrade(&entry),
                 on_retired,
             });
@@ -431,14 +537,14 @@ impl CaptureDictations {
         tauri::async_runtime::spawn(async move {
             let expired = tauri::async_runtime::spawn_blocking(move || {
                 matches!(
-                    timer.recv_timeout(timeout),
+                    timer.recv_timeout(expires.saturating_duration_since(Instant::now())),
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout)
                 )
             })
             .await
             .unwrap_or(false);
             if expired {
-                on_retired(registry.expire_unreleased(&expected).await);
+                on_retired(registry.expire_unreleased(&expected, generation));
             }
         });
     }
@@ -460,7 +566,7 @@ impl CaptureDictations {
                 timer.canceled.try_recv(),
                 Err(std::sync::mpsc::TryRecvError::Empty)
             ) {
-                (timer.on_retired)(self.expire_unreleased(&timer.entry).await);
+                (timer.on_retired)(self.expire_unreleased(&timer.entry, timer.generation));
             }
         }
     }
@@ -492,12 +598,12 @@ impl CaptureDictations {
         if terminal_idle && event.error.is_some() {
             if let Some(intent_id) = &event.intent_id {
                 let job = self.cancel_session(intent_id, event.session_id.as_deref());
-                // A processor failure after preview has no release command to settle
-                // the job. Retire it before publishing the terminal capture state.
-                if event.error == Some(crate::audio::CaptureErrorCode::VoiceIsolationUnavailable) {
-                    if let Some(job) = job {
-                        on_retired(vec![job]);
-                    }
+                if let Some(job) = job.filter(|_| {
+                    event.interrupted
+                        || event.error
+                            == Some(crate::audio::CaptureErrorCode::VoiceIsolationUnavailable)
+                }) {
+                    on_retired(vec![job]);
                 }
             }
             return;
@@ -569,15 +675,19 @@ impl CaptureDictations {
         entry.run.job()
     }
 
-    pub(crate) fn cancel_all(&self) {
+    pub(crate) fn cancel_all(&self) -> Vec<ActiveJob> {
         let removed = self
             .entries
             .lock()
             .map(|mut entries| std::mem::take(&mut *entries))
             .unwrap_or_default();
-        for entry in removed.into_values() {
-            entry.cancel();
-        }
+        removed
+            .into_values()
+            .filter_map(|entry| {
+                entry.cancel();
+                entry.run.job()
+            })
+            .collect()
     }
 
     // Called by the blocking settings worker while new claims are excluded.
@@ -603,6 +713,18 @@ pub(crate) fn capture_event(app: &AppHandle<impl tauri::Runtime>, event: &Captur
     let dictations = app.state::<CaptureDictations>();
     if event.purpose != Some(crate::audio::CapturePurpose::PushToTalk) {
         return;
+    }
+    if event.interrupted && event.phase == CapturePhase::Stopping {
+        let stopping = dictations.entries.lock().ok().and_then(|entries| {
+            let entry = entries
+                .get(event.intent_id.as_ref()?)
+                .filter(|entry| Some(&entry.request.session_id) == event.session_id.as_ref())?;
+            entry.timer_generation.fetch_add(1, Ordering::AcqRel);
+            Some(entry.clone())
+        });
+        if let Some(entry) = stopping {
+            entry.run.interrupt();
+        }
     }
     let entry = if matches!(event.outcome, "segment_closed" | "artifact_created") {
         match (&event.artifact_id, &event.session_id, &event.intent_id) {
@@ -635,7 +757,39 @@ pub(crate) fn capture_event(app: &AppHandle<impl tauri::Runtime>, event: &Captur
     };
     if event.outcome == "artifact_created" {
         if let Some(e) = &entry {
-            e.run.seal_preview();
+            if event.interrupted {
+                e.run.interrupt();
+                let expires =
+                    event.sealed_at.unwrap_or_else(Instant::now) + Duration::from_secs(60);
+                let runtime = app.state::<crate::services::runtime::EchoRuntime>();
+                let jobs = app.state::<TranscriptionJobs>();
+                if let Some(activity) = runtime
+                    .hold_interruption()
+                    .ok()
+                    .filter(|_| expires > Instant::now() && jobs.can_recover(&e.request))
+                {
+                    let _ = e.interruption.set(Interruption {
+                        expires,
+                        token: uuid::Uuid::new_v4().to_string(),
+                        _activity: activity,
+                        reset: Default::default(),
+                    });
+                } else {
+                    if let Some(job) =
+                        dictations.cancel_session(&e.request.intent_id, Some(&e.request.session_id))
+                    {
+                        emit_retired(app, vec![job]);
+                    }
+                    app.state::<DesktopAudioCapture>().reject_sealed(
+                        TrustedCaptureOwner::from_window_label("overlay"),
+                        e.request.artifact_id.clone(),
+                        true,
+                    );
+                    return;
+                }
+            } else {
+                e.run.seal_preview();
+            }
             e.sealed.store(true, Ordering::Release);
         }
     }
@@ -698,8 +852,13 @@ impl CaptureDictation {
         if !self.release() && self.sealed.load(Ordering::Acquire) {
             self.discard();
         }
-        if let Some(engine) = self.route.get().and_then(|s| s.local.as_ref()) {
-            engine.stop();
+        if let Some(route) = self.route.get() {
+            if self.interruption.get().is_some() {
+                route.activity.retire();
+            }
+            if let Some(engine) = &route.local {
+                engine.stop();
+            }
         }
         self.run.cancel();
     }
@@ -722,6 +881,7 @@ impl CaptureDictation {
         let (cancel, timer) = std::sync::mpsc::channel();
         let mut pending = self.release_timer.lock().expect("release timer lock");
         if !self.released.load(Ordering::Acquire) {
+            self.timer_generation.fetch_add(1, Ordering::AcqRel);
             *pending = Some(cancel);
         }
         timer
@@ -738,20 +898,26 @@ impl CaptureDictation {
 
     async fn snapshot(&self, capture: &DesktopAudioCapture) {
         let _read = self.reads.lock().await;
-        if self.released.load(Ordering::Acquire) {
+        if self.sealed.load(Ordering::Acquire) || self.released.load(Ordering::Acquire) {
             return;
         }
         let owner = TrustedCaptureOwner::from_window_label("overlay");
         match pipeline::read_bundle(capture, &owner, &self.request, false).await {
             Ok(bundle) => {
-                self.bind(&bundle);
-                if let Err(error) = self.run.submit(&bundle.audio) {
-                    self.run.fail(error);
+                if !bundle.audio.is_complete
+                    && !self.sealed.load(Ordering::Acquire)
+                    && !self.released.load(Ordering::Acquire)
+                {
+                    self.bind(&bundle);
+                    if let Err(error) = self.run.submit(&bundle.audio) {
+                        self.run.fail(error);
+                    }
                 }
                 let _ =
                     release_snapshot(capture.clone(), owner, &self.request, bundle.lease_id).await;
             }
-            Err(error) => self.run.fail(error),
+            Err(error) if !self.sealed.load(Ordering::Acquire) => self.run.fail(error),
+            Err(_) => {}
         }
     }
 }
@@ -805,6 +971,65 @@ pub(super) async fn execute(
     }
 }
 
+pub(super) async fn interrupted_action(
+    app: &AppHandle<impl tauri::Runtime>,
+    owner: &TrustedCaptureOwner,
+    request: TranscribeArtifactRequest,
+    token: &str,
+    action: super::InterruptionAction,
+) -> Result<Option<TranscribeArtifactResult>, SttJobError> {
+    let dictations = app.state::<CaptureDictations>();
+    let entry = {
+        let mut entries = dictations
+            .entries
+            .lock()
+            .map_err(|_| SttJobError::invalid())?;
+        let entry = entries
+            .get(&request.intent_id)
+            .filter(|e| {
+                e.sealed.load(Ordering::Acquire)
+                    && e.request.owner == owner.as_str()
+                    && e.request.session_id == request.session_id
+                    && e.request.artifact_id == request.artifact_id
+                    && e.interruption
+                        .get()
+                        .is_some_and(|i| i.token == token && i.expires > Instant::now())
+            })
+            .cloned()
+            .ok_or_else(SttJobError::invalid)?;
+        if entry.release() {
+            return Err(SttJobError::invalid());
+        }
+        if matches!(action, super::InterruptionAction::Discard) {
+            entries.remove(&request.intent_id);
+        }
+        entry
+    };
+    if matches!(action, super::InterruptionAction::Discard) {
+        entry.cancel();
+        entry.discard();
+        emit_retired(app, entry.run.job().into_iter().collect());
+        return Ok(None);
+    }
+    {
+        let _read = entry.reads.lock().await;
+        if !dictations
+            .entries
+            .lock()
+            .map_err(|_| SttJobError::invalid())?
+            .get(&entry.request.intent_id)
+            .is_some_and(|current| Arc::ptr_eq(current, &entry))
+        {
+            entry.discard();
+            return Err(job_canceled());
+        }
+        entry
+            .run
+            .resume(entry.interruption.get().and_then(|i| i.reset.get()));
+    }
+    finish_entry(app, owner, entry).await.map(Some)
+}
+
 pub(super) async fn recover(
     app: &AppHandle<impl tauri::Runtime>,
     owner: &TrustedCaptureOwner,
@@ -848,6 +1073,7 @@ async fn execute_entry(
         if !entries
             .get(&entry.request.intent_id)
             .is_some_and(|e| Arc::ptr_eq(e, &entry))
+            || entry.interruption.get().is_some()
             || entry.recovery.as_ref().is_some_and(|r| !r.live())
             || entry.release()
         {
@@ -858,6 +1084,15 @@ async fn execute_entry(
                 .claim_local(&entry.request)?;
         }
     }
+    finish_entry(app, owner, entry).await
+}
+
+async fn finish_entry(
+    app: &AppHandle<impl tauri::Runtime>,
+    owner: &TrustedCaptureOwner,
+    entry: Arc<CaptureDictation>,
+) -> Result<TranscribeArtifactResult, SttJobError> {
+    let dictations = app.state::<CaptureDictations>();
     let mut pending = None;
     let mut outcome = execute_released(app, owner, &entry, &mut pending).await;
     let mut entries = dictations

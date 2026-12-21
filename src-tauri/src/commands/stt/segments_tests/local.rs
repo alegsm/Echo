@@ -302,6 +302,291 @@ impl Fixture {
     }
 }
 
+impl Fixture {
+    async fn interrupt(&self, id: &str, audio: &[f32]) -> (TranscribeArtifactRequest, String) {
+        let session = crate::commands::audio_capture::start_fixture_capture(&self.overlay, id)
+            .await
+            .unwrap();
+        for chunk in audio.chunks(320) {
+            self.input.feed_samples(&self.capture, chunk);
+        }
+        self.input
+            .notify(&self.capture, [cpal::ErrorKind::DeviceNotAvailable]);
+        let meta = self
+            .capture
+            .stop(StopCapture {
+                owner: owner("overlay"),
+                intent_id: id.into(),
+                session_id: session.session_id,
+            })
+            .unwrap();
+        assert!(meta.interrupted);
+        let offer = self.app.state::<CaptureDictations>().offer(&meta).unwrap();
+        assert!((1..=60000).contains(&offer.expires_in_ms));
+        let request = TranscribeArtifactRequest {
+            artifact_id: meta.artifact_id,
+            intent_id: meta.intent_id,
+            session_id: meta.session_id,
+        };
+        (request, offer.token)
+    }
+
+    fn check_history_only(
+        &self,
+        req: &TranscribeArtifactRequest,
+        result: &crate::commands::stt::TranscribeArtifactResult,
+    ) {
+        assert!(result.persistence.saved);
+        assert_eq!(result.transcript.insertion_mode, "manual");
+        let jobs = self.app.state::<TranscriptionJobs>();
+        let proof = AttemptProof {
+            intent_id: req.intent_id.clone(),
+            session_id: req.session_id.clone(),
+            artifact_id: req.artifact_id.clone(),
+            transcript_id: result.transcript.id.clone(),
+        };
+        assert!(jobs
+            .claim_delivery("overlay", &proof, &result.transcript.text, (true, true))
+            .is_none());
+        assert!(jobs
+            .delivery_revision(
+                "overlay",
+                &req.session_id,
+                &req.intent_id,
+                &result.transcript.id
+            )
+            .is_err());
+        let reopened = crate::storage::test_support::initialized(&self.db);
+        assert_eq!(reopened.list_history(10, None).unwrap().total_count, 1);
+        assert!(
+            reopened
+                .get_transcript(&result.transcript.id)
+                .unwrap()
+                .unwrap()
+                .record
+                == result.transcript
+        );
+        assert!(result.snapshot.snapshot.last_transcript.is_none());
+        assert_eq!(self.capture.snapshot().unwrap().artifact_count, 0);
+    }
+}
+
+#[test]
+fn interrupted_hosted_requires_consent_and_retires_unanswered_audio() {
+    use crate::commands::stt::{segments::interrupted_action, InterruptionAction::*};
+    use crate::services::runtime::Activity;
+    tauri::async_runtime::block_on(async {
+        let root = tempfile::tempdir().unwrap();
+        let fixture = Fixture::new(root.path(), root.path().join("unused"), None);
+        let app = fixture.app.handle();
+        let provider = Arc::new(FakeProvider::default());
+        app.manage(provider.clone() as Arc<dyn SegmentProvider>);
+        let dictations = app.state::<CaptureDictations>();
+        *dictations.test_deadlines.lock().unwrap() = Some(TestDeadlines::default());
+        let runtime = app.state::<EchoRuntime>();
+        let overlay = owner("overlay");
+        for mode in ["discard", "expiry", "recover"] {
+            let (req, token) = fixture.interrupt(mode, &[0.2; 16000]).await;
+            assert_eq!(runtime.activity().unwrap(), Activity::Running);
+            assert!(execute(app, &overlay, req.clone()).await.is_err());
+            assert!(
+                interrupted_action(app, &owner("dashboard"), req.clone(), &token, Recover)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                interrupted_action(app, &overlay, req.clone(), "stale", Discard)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(provider.preflights.load(Ordering::SeqCst), 0);
+            if mode == "expiry" {
+                dictations.advance_deadlines(Duration::from_secs(60)).await;
+            } else {
+                let result = interrupted_action(
+                    app,
+                    &overlay,
+                    req.clone(),
+                    &token,
+                    if mode == "discard" { Discard } else { Recover },
+                )
+                .await
+                .unwrap();
+                if mode == "recover" {
+                    fixture.check_history_only(&req, &result.unwrap());
+                    assert_eq!(provider.calls.lock().unwrap().len(), 1);
+                } else {
+                    assert!(result.is_none());
+                }
+            }
+            assert!(interrupted_action(app, &overlay, req, &token, Recover)
+                .await
+                .is_err());
+            wait_until(|| fixture.capture.snapshot().unwrap().artifact_count == 0).await;
+            assert!(matches!(runtime.activity().unwrap(), Activity::Quiet(_)));
+        }
+    });
+}
+
+#[test]
+fn interrupted_isolation_preserves_preview_and_submits_the_filtered_tail_once() {
+    use crate::commands::stt::{segments::interrupted_action, InterruptionAction};
+    let _exclusive = HELPER.lock().unwrap();
+    tauri::async_runtime::block_on(async {
+        let root = tempfile::tempdir().unwrap();
+        let fixture = Fixture::new(root.path(), root.path().join("unused"), None);
+        enable_isolation(&fixture);
+        let app = fixture.app.handle();
+        let provider = Arc::new(FakeProvider::default());
+        app.manage(provider.clone() as Arc<dyn SegmentProvider>);
+        let session = crate::commands::audio_capture::start_fixture_capture(
+            &fixture.overlay,
+            "interrupted-isolation",
+        )
+        .await
+        .unwrap();
+        let speech = (0..16_000).map(crate::audio::vowel).collect::<Vec<_>>();
+        for chunk in speech.chunks(320).chain(vec![0.; 64_000].chunks(320)) {
+            fixture.input.feed_samples(&fixture.capture, chunk);
+        }
+        wait_until(|| !fixture.partials.lock().unwrap().is_empty()).await;
+        let sequence = fixture.partials.lock().unwrap()[0].job_sequence;
+        for chunk in speech.chunks(320) {
+            fixture.input.feed_samples(&fixture.capture, chunk);
+        }
+        fixture
+            .input
+            .notify(&fixture.capture, [cpal::ErrorKind::StreamInvalidated]);
+        let meta = fixture
+            .capture
+            .stop(StopCapture {
+                owner: owner("overlay"),
+                intent_id: session.intent_id,
+                session_id: session.session_id,
+            })
+            .unwrap();
+        let offer = app.state::<CaptureDictations>().offer(&meta).unwrap();
+        let req = TranscribeArtifactRequest {
+            artifact_id: meta.artifact_id,
+            session_id: meta.session_id,
+            intent_id: meta.intent_id,
+        };
+        let bundle = captured_bundle(&fixture, &req, true);
+        assert_eq!(bundle.metadata.duration_ms, 6000);
+        assert_eq!(provider.calls.lock().unwrap().len(), 1);
+        let result = interrupted_action(
+            app,
+            &owner("overlay"),
+            req.clone(),
+            &offer.token,
+            InterruptionAction::Recover,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result.job_sequence, sequence);
+        let sent = provider.protected_audio.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        assert!(sent[1] == *bundle.segments.last().unwrap().bytes.as_ref().unwrap());
+        fixture.check_history_only(&req, &result);
+    });
+}
+
+#[test]
+fn interrupted_parakeet_yields_to_a_new_recording_then_resumes_the_same_run() {
+    use crate::commands::stt::{segments::interrupted_action, InterruptionAction};
+    let _exclusive = HELPER.lock().unwrap();
+    tauri::async_runtime::block_on(async {
+        let root = tempfile::tempdir().unwrap();
+        let helper = root.path().join("fixture");
+        script(&helper, SUCCESS);
+        let fixture = Fixture::new(root.path(), helper, None);
+        fixture.select(TranscriptionSource::Local);
+        let app = fixture.app.handle();
+        let overlay = owner("overlay");
+        let speech = [vec![0.2; 32000], vec![0.; 8000], vec![0.2; 16000]].concat();
+        let (req, token) = fixture.interrupt("lost", &speech).await;
+        let next = fixture.record_selected("next", &[0.2; 16000], false).await;
+        let ordinary = execute(app, &overlay, next.clone()).await.unwrap();
+        let result = interrupted_action(
+            app,
+            &overlay,
+            req.clone(),
+            &token,
+            InterruptionAction::Recover,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(result.persistence.saved);
+        assert!(result.transcript.text.contains("replaced"));
+        assert!(app
+            .state::<TranscriptionJobs>()
+            .delivery_revision(
+                "overlay",
+                &req.session_id,
+                &req.intent_id,
+                &result.transcript.id
+            )
+            .is_err());
+        assert_eq!(
+            result.snapshot.snapshot.last_transcript.unwrap().id,
+            ordinary.transcript.id
+        );
+        assert_eq!(
+            app.state::<EchoStorage>()
+                .list_history(10, None)
+                .unwrap()
+                .total_count,
+            2
+        );
+    });
+}
+
+#[test]
+fn interrupted_local_retry_and_apple_persist_without_delivery() {
+    use crate::commands::stt::{segments::interrupted_action, InterruptionAction};
+    let _exclusive = HELPER.lock().unwrap();
+    tauri::async_runtime::block_on(async {
+        for apple in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let helper = root.path().join("fixture");
+            let fixture = if apple {
+                Fixture::synthetic_apple(root.path(), "ok")
+            } else {
+                script(&helper, "printf 'broken-frame'");
+                let fixture = Fixture::new(root.path(), helper.clone(), None);
+                fixture.select(TranscriptionSource::Local);
+                fixture
+            };
+            let app = fixture.app.handle();
+            let overlay = owner("overlay");
+            let (req, token) = fixture.interrupt("lost", &[0.2; 16000]).await;
+            let outcome = interrupted_action(
+                app,
+                &overlay,
+                req.clone(),
+                &token,
+                InterruptionAction::Recover,
+            )
+            .await;
+            let result = if apple {
+                let result = outcome.unwrap().unwrap();
+                assert_eq!(result.transcript.language.as_deref(), Some("en-US"));
+                result
+            } else {
+                let proof = outcome.unwrap_err().recovery.unwrap();
+                script(&helper, SUCCESS);
+                recover(app, &overlay, req.clone(), &proof.token, false)
+                    .await
+                    .unwrap()
+                    .unwrap()
+            };
+            fixture.check_history_only(&req, &result);
+        }
+    });
+}
+
 impl Drop for Fixture {
     fn drop(&mut self) {
         self.app.state::<CaptureDictations>().cancel_all();

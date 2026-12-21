@@ -536,14 +536,18 @@ async function createHotkeyRuntime(config = {}) {
       } else {
         publish('stopping');
       }
-      return artifact(args.request.sessionId);
+      return { ...artifact(args.request.sessionId), ...(config.interrupted && {
+        interrupted: true, interruption: { token: 'synthetic-offer', expiresInMs: 1500 }
+      }) };
     }
     if (command === 'deliver_transcript') {
       delivered.push(args.request.text);
       if (args.request.pasteAfterTranscription) pasteCount += 1;
       return args.request.pasteAfterTranscription ? 'pasted' : 'copied';
     }
-    if (command === 'transcribe_audio_artifact') {
+    if (command === 'recover_interrupted_dictation' && config.interruptionError) throw config.interruptionError;
+    if (command === 'recover_interrupted_dictation' && args.action === 'discard') return;
+    if (command === 'transcribe_audio_artifact' || command === 'recover_interrupted_dictation') {
       if (config.transcription) await config.transcription.promise;
       return {
         delivery: { pasteAfterTranscription: true, restoreClipboard: false },
@@ -754,6 +758,109 @@ test('automatic completion alone transcribes and delivers retained audio', async
   expect(h.commands('transcribe_audio_artifact')).toHaveLength(1);
   expect(h.delivered).toEqual(['hello']);
   expect(h.commands('cancel_audio_capture')).toHaveLength(0);
+  await h.runtime.dispose();
+});
+
+test('interruption before the start reply suppresses repeats and never authorizes ordinary release', async () => {
+  for (const action of ['recover', 'discard', 'expiry']) {
+    const started = deferred();
+    const h = await createHotkeyRuntime({ interrupted: true, started });
+    const events = [];
+    h.runtime.subscribe(event => events.push(event));
+    h.press();
+    await waitFor(() => h.snapshot().state === 'recording');
+    const terminal = h.captureEvent({ phase: 'idle', outcome: 'artifact_created', interrupted: true, artifactId: 'artifact' });
+    h.emitCapture(terminal);
+    h.press();
+    h.release();
+    await flush();
+    started.resolve();
+    await flush();
+    const current = () => events.filter(e => e.type === 'dictation_actions_changed').at(-1)?.recovery;
+    const offer = current();
+    expect(offer).toMatchObject({ interrupted: true, secondsRemaining: 2 });
+    expect(h.commands('start_audio_capture')).toHaveLength(1);
+    expect(h.commands('cancel_audio_capture')).toHaveLength(0);
+    expect(h.commands('stop_audio_capture')).toHaveLength(1);
+    expect(h.commands('transcribe_audio_artifact')).toHaveLength(0);
+    expect(h.commands('recover_interrupted_dictation')).toHaveLength(0);
+    expect(JSON.stringify(events)).not.toContain('synthetic-offer');
+    if (action === 'expiry') h.clock.advance(1500);
+    await h.runtime.resolveInterruption(offer.id, action === 'discard' ? 'discard' : 'recover');
+    await h.runtime.resolveInterruption(offer.id, 'recover');
+    expect(current()).toBeUndefined();
+    expect(h.commands('recover_interrupted_dictation')).toHaveLength(action === 'expiry' ? 0 : 1);
+    expect(events.filter(e => e.type === 'transcript_completed')).toHaveLength(action === 'recover' ? 1 : 0);
+    expect(h.commands('deliver_transcript')).toHaveLength(0);
+    expect(h.commands('report_transcript_delivery')).toHaveLength(0);
+    await h.runtime.dispose();
+  }
+});
+
+test('only a stale discard refreshes quietly when the native interruption action fails', async () => {
+  const stale = { code: 'invalid_job', stage: 'settings', retryable: false, message: 'Transcription job identifiers are invalid.' };
+  const busy = { code: 'artifact_busy', stage: 'artifact', retryable: true, message: 'Artifact is busy.' };
+  for (const [action, error, quiet] of [['discard', stale, true], ['discard', busy, false], ['recover', stale, false]]) {
+    const h = await createHotkeyRuntime({ interrupted: true, interruptionError: error });
+    try {
+      const events = [];
+      h.runtime.subscribe(event => events.push(event));
+      await h.latch();
+      await h.runtime.stopRecording();
+      const offer = () => events.filter(event => event.type === 'dictation_actions_changed').at(-1)?.recovery;
+      const reads = h.commands('get_desktop_runtime_snapshot').length;
+      await h.runtime.resolveInterruption(offer().id, action);
+      expect(offer()).toBeUndefined();
+      expect(h.commands('get_desktop_runtime_snapshot').length).toBeGreaterThan(reads);
+      expect(events.filter(event => event.type === 'error').map(event => event.message)).toEqual(quiet ? [] : [error.message]);
+      expect(h.commands('recover_interrupted_dictation')).toHaveLength(1);
+      expect(h.commands('deliver_transcript')).toHaveLength(0);
+    } finally { await h.runtime.dispose(); }
+  }
+});
+
+test('automatic and manual interruption failures explain why recovery was refused exactly once', async () => {
+  for (const [error, message, manual] of [
+    ['low_signal', 'No speech to recover', false],
+    ['voice_isolation_unavailable', 'Voice isolation failed', false],
+    ['recording_too_short', 'Too short to recover', true]
+  ]) {
+    const stopping = manual ? deferred() : undefined;
+    const h = await createHotkeyRuntime({ stopping });
+    const events = [];
+    h.runtime.subscribe(event => events.push(event));
+    await h.latch();
+    const pending = manual ? h.runtime.stopRecording() : undefined;
+    if (manual) await waitFor(() => h.commands('stop_audio_capture').length === 1);
+    const event = h.captureEvent({ phase: 'idle', outcome: 'stop_failed', interrupted: true, error });
+    h.emitCapture(event);
+    if (manual) stopping.reject({ ...captureError(error), stage: 'interruption' });
+    await pending;
+    await flush();
+    const failures = events.filter(event => event.type === 'error');
+    expect(failures).toHaveLength(1);
+    expect(failures[0].interrupted).toBeTrue();
+    expect(failures[0].message).toContain(message);
+    expect(events.some(event => event.recovery)).toBeFalse();
+    expect(h.commands('transcribe_audio_artifact')).toHaveLength(0);
+    await h.runtime.dispose();
+  }
+});
+
+test('a manual stop racing an interruption waits for the native disposition once', async () => {
+  const stopping = deferred();
+  const h = await createHotkeyRuntime({ interrupted: true, stopping });
+  let actions;
+  h.runtime.subscribe(event => { if (event.type === 'dictation_actions_changed') actions = event; });
+  await h.latch();
+  const release = h.runtime.stopRecording();
+  await waitFor(() => h.commands('stop_audio_capture').length === 1);
+  h.emitCapture(h.captureEvent({ phase: 'idle', outcome: 'artifact_created', interrupted: true, artifactId: 'artifact' }));
+  stopping.resolve();
+  await release;
+  expect(actions.recovery.interrupted).toBeTrue();
+  expect(h.commands('stop_audio_capture')).toHaveLength(1);
+  expect(h.commands('transcribe_audio_artifact')).toHaveLength(0);
   await h.runtime.dispose();
 });
 

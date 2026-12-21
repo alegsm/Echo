@@ -17,13 +17,14 @@ type DictationControllerOptions = {
   clock: HotkeyClock;
   onActions?(actions: DictationActions): void;
   onSettled?(intentId: string, phase: 'completed' | 'cleared'): void;
+  onOrdinaryStop?(): void;
   onPersistenceError(): void;
-  onTranscript(transcript: TranscriptRecord, dictationId: string, corrections?: PreviewCorrections): void;
+  onTranscript(transcript: TranscriptRecord, dictationId: string, corrections?: PreviewCorrections, recovered?: { saved: boolean }): void;
   state: ReturnType<typeof createNativeRuntimeState>;
   transcription: NativeTranscriptionClient;
 };
 
-type Recovery = { proof: ArtifactProof; token: string; expiresAt: number };
+type Recovery = { interrupted?: boolean; historyOnly?: boolean; proof: ArtifactProof; token: string; expiresAt: number };
 
 /** Coordinates metadata-only PTT capture, native STT jobs and disposal. */
 export function createDictationController(options: DictationControllerOptions) {
@@ -89,7 +90,20 @@ class DictationController {
       return this.options.state.getSnapshot();
     }
     if (!capture) this.latest = ++this.nextOrdinal;
-    return this.runTranscription(proof, capture?.ordinal ?? this.latest);
+    const ordinal = capture?.ordinal ?? this.latest;
+    if (outcome.artifact.interrupted) {
+      this.options.onSettled?.(proof.intentId, 'cleared');
+      const offer = outcome.artifact.interruption;
+      if (offer && typeof offer.token === 'string' && offer.token && Number.isSafeInteger(offer.expiresInMs)
+        && offer.expiresInMs > 0 && offer.expiresInMs <= 60_000) {
+        this.recoveries.set(ordinal, { proof, token: offer.token, interrupted: true, historyOnly: true,
+          expiresAt: this.options.clock.now() + offer.expiresInMs });
+      }
+      this.publishActions();
+      return this.refreshSnapshot();
+    }
+    this.options.onOrdinaryStop?.();
+    return this.runTranscription(proof, ordinal);
   }
 
   async cancel(reason = 'dictation_cancelled') {
@@ -119,12 +133,15 @@ class DictationController {
   // Only renderer ordinals and a countdown leave this controller. Each retry has a fresh ordinal.
   actions(): DictationActions {
     const pendingJob = this.capture?.stopping ? this.capture.ordinal : [...this.jobs.keys()].at(-1);
-    const first = this.recoveries.entries().next().value;
+    const entries = [...this.recoveries.entries()];
+    const first = entries.find(([, entry]) => entry.interrupted) ?? entries[0];
     if (!first) return { pendingJob };
     const [id, entry] = first;
     const secondsRemaining = Math.ceil((entry.expiresAt - this.options.clock.now()) / 1000);
     if (secondsRemaining <= 0) return { pendingJob };
-    return { pendingJob, recovery: { id, secondsRemaining, count: this.recoveries.size } };
+    const count = entries.filter(([, other]) => other.interrupted === entry.interrupted).length;
+    return { pendingJob, recovery: { id, secondsRemaining, count,
+      ...(entry.interrupted && { interrupted: true }), ...(entry.historyOnly && { historyOnly: true }) } };
   }
 
   private publishActions() {
@@ -146,14 +163,33 @@ class DictationController {
     if (epoch === undefined || !Number.isSafeInteger(epoch) || epoch <= this.destinationEpoch) return;
     this.destinationEpoch = epoch;
     if (this.recoveries.size) {
-      this.recoveries.clear();
+      for (const [id, entry] of this.recoveries) if (!entry.interrupted) this.recoveries.delete(id);
       this.publishActions();
     }
   }
 
+  async resolveInterruption(id: number, action: 'recover' | 'discard') {
+    const entry = this.recoveries.get(id);
+    if (!entry?.interrupted || this.isDisposed) return this.options.state.getSnapshot();
+    this.recoveries.delete(id);
+    if (entry.expiresAt <= this.options.clock.now()) {
+      this.publishActions();
+      return this.options.state.getSnapshot();
+    }
+    if (action === 'recover') return this.runTranscription(entry.proof, ++this.nextOrdinal, entry);
+    this.publishActions();
+    try {
+      await this.options.transcription.discardInterrupted(entry.proof, entry.token);
+    } catch (error) {
+      // The native deadline starts at sealing, before the overlay receives its countdown.
+      if (!isSttJobError(error) || error.code !== 'invalid_job' || error.stage !== 'settings' || error.retryable) throw error;
+    }
+    return this.refreshSnapshot();
+  }
+
   async retryLocal(id: number) {
     const entry = this.recoveries.get(id);
-    if (!entry || this.isDisposed) return this.options.state.getSnapshot();
+    if (!entry || entry.interrupted || this.isDisposed) return this.options.state.getSnapshot();
     this.recoveries.delete(id);
     if (entry.expiresAt <= this.options.clock.now()) {
       this.publishActions();
@@ -167,7 +203,7 @@ class DictationController {
 
   async dismissLocal(id: number) {
     const entry = this.recoveries.get(id);
-    if (!entry) return;
+    if (!entry || entry.interrupted) return;
     this.recoveries.delete(id);
     this.publishActions();
     await this.options.transcription.dismissLocal(entry.proof, entry.token).catch(() => undefined);
@@ -181,7 +217,9 @@ class DictationController {
     await Promise.all([
       this.options.capture.dispose(),
       ...[...this.jobs.keys()].map(id => this.cancelJob(id).catch(() => undefined)),
-      ...[...this.recoveries.keys()].map(id => this.dismissLocal(id))
+      ...[...this.recoveries].map(([id, entry]) => entry.interrupted
+        ? this.options.transcription.discardInterrupted(entry.proof, entry.token).catch(() => undefined)
+        : this.dismissLocal(id))
     ]);
   }
 
@@ -193,17 +231,15 @@ class DictationController {
     const live = () => !this.isDisposed && this.jobs.has(ordinal);
     this.jobs.set(ordinal, proof);
     const epoch = this.destinationEpoch;
-    const request = retry
-      ? this.options.transcription.retryLocal(proof, retry.token)
+    const request = retry?.interrupted
+      ? this.options.transcription.recoverInterrupted(proof, retry.token)
+      : retry ? this.options.transcription.retryLocal(proof, retry.token)
       : this.options.transcription.transcribe(proof);
-    const deliveryTask = request.then((value) => ({
-      delivery: value.delivery,
-      persistence: value.persistence,
-      proof,
-      transcript: value.transcript
-    }));
-    const delivered = this.options.delivery.enqueue(deliveryTask, live);
-    const deliveryOutcome = delivered.then(
+    const deliveryOutcome = retry?.historyOnly ? undefined : this.options.delivery.enqueue(
+      request.then(value => ({
+        delivery: value.delivery, persistence: value.persistence, proof, transcript: value.transcript
+      })), live
+    ).then(
       () => ({ ok: true as const }),
       (error: unknown) => ({ error, ok: false as const })
     );
@@ -213,7 +249,9 @@ class DictationController {
       if (!live()) return this.options.state.getSnapshot();
       this.options.onSettled?.(proof.intentId, 'completed');
       this.options.state.apply(completed.snapshot);
-      this.options.onTranscript(completed.transcript, proof.intentId, completed.corrections);
+      this.options.onTranscript(completed.transcript, proof.intentId, completed.corrections,
+        retry?.historyOnly ? { saved: completed.persistence.saved } : undefined);
+      if (!deliveryOutcome) return this.options.state.getSnapshot();
       if (!completed.persistence.saved && ordinal === this.latest) this.options.onPersistenceError();
       const deliveryResult = await deliveryOutcome;
       if (!deliveryResult.ok) throw deliveryResult.error;
@@ -222,7 +260,7 @@ class DictationController {
       if (!live()) return this.options.state.getSnapshot();
       this.options.onSettled?.(proof.intentId, 'cleared');
       // Stop can briefly exclude admission without consuming the native proof.
-      if (retry && isSttJobError(error) && error.stage === 'local' && error.code === 'artifact_busy' && error.retryable) {
+      if (retry && !retry.interrupted && isSttJobError(error) && error.stage === 'local' && error.code === 'artifact_busy' && error.retryable) {
         if (epoch === this.destinationEpoch && retry.expiresAt > this.options.clock.now()) {
           this.recoveries.set(ordinal, retry);
         }
@@ -236,14 +274,14 @@ class DictationController {
           return this.refreshSnapshot();
         }
         this.advanceEpoch(destinationEpoch);
-        this.recoveries.set(ordinal, { proof, token, expiresAt: this.options.clock.now() + expiresInMs });
+        this.recoveries.set(ordinal, { proof, token, historyOnly: retry?.historyOnly, expiresAt: this.options.clock.now() + expiresInMs });
         this.jobs.delete(ordinal);
         this.publishActions();
         return this.refreshSnapshot();
       }
       const snapshot = await this.refreshSnapshot();
-      if (!live() || ordinal !== this.latest) return snapshot;
-      if (retry && isSttJobError(error) && error.stage !== 'history') {
+      if (!live() || (ordinal !== this.latest && !retry?.historyOnly)) return snapshot;
+      if (retry && !retry.interrupted && isSttJobError(error) && error.stage !== 'history') {
         throw { code: 'local_failed', message: 'Local transcription failed.', stage: 'local', retryable: false };
       }
       throw error;

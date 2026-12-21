@@ -88,7 +88,7 @@ export type PartialTranscriptProjection = {
 
 export type DictationActions = {
   pendingJob?: number;
-  recovery?: { id: number; secondsRemaining: number; count: number };
+  recovery?: { id: number; secondsRemaining: number; count: number; interrupted?: boolean; historyOnly?: boolean };
 };
 
 export const LEVEL_LIFETIME_MS = 150;
@@ -104,13 +104,13 @@ export type EchoRuntimeEvent =
   | { type: 'hands_free_changed'; active: boolean }
   | { type: 'recording_progress'; microphoneFallback?: boolean; intentId: string; sessionId: string; elapsedMs: number; limitMs: number }
   | { type: 'partial_transcript_changed'; projection: PartialTranscriptProjection }
-  | { type: 'transcript_completed'; transcript: TranscriptRecord; dictationId?: string; corrections?: PreviewCorrections }
+  | { type: 'transcript_completed'; recovered?: { saved: boolean }; transcript: TranscriptRecord; dictationId?: string; corrections?: PreviewCorrections }
   | { type: 'history_changed'; recordId?: string }
   | { type: 'credentials_updated' }
   | { type: 'settings_changed' }
   | { type: 'transcript_recopied' }
   | { type: 'recycle_requested' }
-  | { type: 'error'; code: EchoErrorCode; message: string };
+  | { type: 'error'; code: EchoErrorCode; message: string; interrupted?: boolean };
 
 export type DestinationConsent = {
   revision: number;
@@ -132,6 +132,7 @@ export interface EchoRuntime {
   startRecording(): Promise<EchoSnapshot>;
   stopRecording(): Promise<EchoSnapshot>;
   cancelRecording(pendingJob?: number): Promise<EchoSnapshot>;
+  resolveInterruption(id: number, action: 'recover' | 'discard'): Promise<void>;
   retryLocal(id: number): Promise<void>;
   dismissLocal(id: number): Promise<void>;
   copyTranscript(id: string): Promise<void>;

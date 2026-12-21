@@ -294,7 +294,11 @@ fn configure_overlay(app: &tauri::App, audio_capture: &DesktopAudioCapture) {
                 log::warn!("Could not unregister overlay shortcuts: {error}");
             }
             let _ = jobs.cancel_owner("overlay");
-            app_handle.state::<CaptureDictations>().cancel_all();
+            for job in app_handle.state::<CaptureDictations>().cancel_all() {
+                let _ = app_handle
+                    .state::<EchoRuntime>()
+                    .job_cancelled(job.job_sequence);
+            }
             let _ = capture.cleanup_owner(TrustedCaptureOwner::from_window_label("overlay"));
         }
     });

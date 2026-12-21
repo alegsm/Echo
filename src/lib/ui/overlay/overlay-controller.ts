@@ -36,6 +36,8 @@ export function initialOverlayState() {
     warningAnnouncement: '',
     captureIntentId: undefined as string | undefined,
     transcriptionNotice: '',
+    interruptionError: false,
+    unsaved: [] as { id: string; text: string }[],
     copyNotice: '',
     copyAnnouncement: ''
   };
@@ -67,7 +69,13 @@ export function overlayPresentation(state: OverlayState) {
   const isBusy = snapshot.state === 'requesting_microphone' || snapshot.state === 'recording';
   const isLoading = snapshot.state === 'stopping' || snapshot.state === 'transcribing' || snapshot.state === 'inserting';
   const recovery = state.actions.recovery;
-  const recoveryNotice = recovery && !isBusy && !isLoading && !state.copyNotice
+  const unsavedCount = state.unsaved.length;
+  const recoveryNotice = recovery?.interrupted && !isBusy
+    ? `Interrupted · Open to recover · ${recovery.secondsRemaining}s`
+    : state.interruptionError && terminalStateVisible && !isBusy && actionError ? actionError
+    : unsavedCount > 1 && !isBusy ? `${unsavedCount} unsaved · Open to read`
+    : unsavedCount && !isBusy ? 'Not saved · Open to read'
+    : recovery && !isBusy && !isLoading && !state.copyNotice
     ? `Local failed · Open to retry · ${recovery.secondsRemaining}s` : '';
   const hasVisibleError = terminalStateVisible && Boolean(actionError || snapshot.lastError || snapshot.state === 'error');
   const hasVisibleSuccess = terminalStateVisible && snapshot.state === 'done';
@@ -90,7 +98,7 @@ export function overlayPresentation(state: OverlayState) {
 
 export function overlayAtRest(state: OverlayState): boolean {
   return overlayPresentation(state).statusTone === 'idle'
-    && !state.actions.recovery && state.actions.pendingJob === undefined
+    && !state.unsaved.length && !state.actions.recovery && state.actions.pendingJob === undefined
     && !state.transcriptionNotice
     && state.preview.phase === 'hidden'
     && state.shell.phase === 'resting'
@@ -157,6 +165,13 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
     state.transcriptionNotice = kind === 'gap' ? 'Transcription gap. Other speech is kept.' : 'Retrying a transcription piece…';
     clearTimeout(noticeTimer);
     noticeTimer = setTimeout(hideNotice, 4_000);
+  }
+  function showResult(message: string) {
+    clearTimeout(noticeTimer);
+    notice = undefined;
+    state.transcriptionNotice = message;
+    noticeTimer = setTimeout(hideNotice, 4_000);
+    effects.refreshPreviewWindow();
   }
   function hideNotice() {
     clearTimeout(noticeTimer);
@@ -228,6 +243,7 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
     const before = overlayPresentation(state);
     if (event.type === 'dictation_actions_changed') {
       state.actions = { pendingJob: event.pendingJob, recovery: event.recovery };
+      if (event.recovery?.interrupted && notice) hideNotice();
     }
     if (event.type === 'transcript_recopied') showCopyNotice();
     if (event.type === 'error' || (event.type === 'state_changed' &&
@@ -280,7 +296,7 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
     if (event.type === 'state_changed' && event.snapshot.state !== 'recording' &&
         event.snapshot.state !== 'requesting_microphone') {
       state.handsFree = false;
-      if (!['stopping', 'transcribing'].includes(event.snapshot.state)) {
+      if (notice && !['stopping', 'transcribing'].includes(event.snapshot.state)) {
         clearTimeout(noticeTimer);
         notice = undefined;
         state.transcriptionNotice = '';
@@ -304,7 +320,12 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
 
     if (event.type === 'transcript_completed') {
       state.copyStatus = null;
-      if (state.snapshot.state === 'done' && state.snapshot.lastTranscript?.id === event.transcript.id) {
+      if (event.recovered) {
+        if (!event.recovered.saved) {
+          const { id, text } = event.transcript;
+          if (!state.unsaved.some(item => item.id === id)) state.unsaved.push({ id, text });
+        } else if (!before.isBusy) showResult('Recovered to History');
+      } else if (state.snapshot.state === 'done' && state.snapshot.lastTranscript?.id === event.transcript.id) {
         state.actionError = null;
         effects.showTerminalStateTemporarily();
       }
@@ -312,6 +333,7 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
 
     if (event.type === 'error') {
       state.actionError = event.message || errorLabels[event.code];
+      state.interruptionError = event.interrupted === true;
       state.copyStatus = null;
       effects.showTerminalStateTemporarily();
     }
@@ -332,6 +354,11 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
 
   return {
     handleRuntimeEvent,
+    dismissUnsaved(id: string) {
+      if (state.unsaved[0]?.id !== id) return;
+      state.unsaved.shift();
+      effects.refreshPreviewWindow();
+    },
     syncLevelVisibility,
     hideCopyNotice,
     previewMeasured(ids: string[]) {

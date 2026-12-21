@@ -1,5 +1,5 @@
 import { voiceIsolationError, type EchoErrorCode } from '#lib/core/types.ts';
-import { isNativeCaptureError } from '#lib/runtime/desktop/native-capture-client.ts';
+import { isNativeCaptureError, type CaptureEvent } from '#lib/runtime/desktop/native-capture-client.ts';
 import { isSttJobError } from '#lib/runtime/desktop/native-transcription-client.ts';
 
 export function runtimeErrorCode(error: unknown): EchoErrorCode {
@@ -22,7 +22,15 @@ export function runtimeErrorCode(error: unknown): EchoErrorCode {
   return 'provider_failed';
 }
 
+export function interruptionMessage(code: CaptureEvent['error']) {
+  if (code === 'recording_too_short') return 'Recording interrupted. Too short to recover.';
+  if (code === 'low_signal') return 'Recording interrupted. No speech to recover.';
+  if (code === 'voice_isolation_unavailable') return 'Recording interrupted. Voice isolation failed.';
+  return 'Recording interrupted. Recovery unavailable.';
+}
+
 export function runtimeErrorMessage(error: unknown, code: EchoErrorCode) {
+  if (isNativeCaptureError(error) && error.stage === 'interruption') return interruptionMessage(error.code);
   if (code === 'voice_isolation_unavailable') return voiceIsolationError;
   if (code === 'local_failed') return 'Local transcription failed. Check Transcription > Local models.';
   if (isSttJobError(error)) return error.message;

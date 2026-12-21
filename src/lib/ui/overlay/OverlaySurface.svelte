@@ -4,12 +4,14 @@
   import { MORPH_OUTWARD_MS, MORPH_RETURN_MS, type ShellPhase } from './overlay-shell-phase';
   import OrbLight from './OrbLight.svelte';
   import type { DictationActions, EchoSnapshot } from '#lib/core/types.ts';
+  import type { OverlayState } from './overlay-controller';
   import type { StatusTone, TonePose } from './state-tone';
   import { EMPHASIS_MS, PREVIEW_CARET_FADE_MS, previewCaretState, previewContentOffset, previewWordAnimation, type PreviewWord } from './overlay-preview';
 
   type SurfaceModel = {
     actions?: DictationActions;
     recoveryNotice?: string;
+    unsaved?: OverlayState['unsaved'];
     actionError: string | null;
     activityText: string;
     animationSpeed: number;
@@ -52,6 +54,8 @@
     onDragStart(event: PointerEvent): void;
     onMorphFinished(generation: number): void;
     onPreviewMeasured?(ids: string[]): void;
+    onInterruption?(id: number, action: 'recover' | 'discard'): void;
+    onCloseUnsaved?(id: string): void;
     onRetry?(id: number): void;
     onDismiss?(id: number): void;
     onCancel?(id: number): void;
@@ -59,7 +63,7 @@
     onToggle(event: MouseEvent): void;
   };
 
-  let { model, light, onPreviewMeasured, onCollapse, onCopy, onDragEnd, onDragMove, onDragStart, onMorphFinished, onStop, onToggle, onRetry, onDismiss, onCancel }: Props = $props();
+  let { model, light, onPreviewMeasured, onCollapse, onCopy, onDragEnd, onDragMove, onDragStart, onMorphFinished, onStop, onToggle, onRetry, onDismiss, onCancel, onInterruption, onCloseUnsaved }: Props = $props();
 
   const shell = $derived(model.shell);
   const expanded = $derived(model.expanded);
@@ -68,6 +72,8 @@
   // A re-copy notice is newer than any transcription notice of the cancelled first tap.
   const recovery = $derived(model.actions?.recovery);
   const pendingJob = $derived(model.actions?.pendingJob);
+  const unsaved = $derived(model.unsaved?.[0]);
+  const unsavedCount = $derived(model.unsaved?.length ?? 0);
   const notice = $derived(model.copyNotice || model.recoveryNotice || model.transcriptionNotice);
   const lightEligible = $derived(!expanded && documentVisible && !reducedMotion);
 
@@ -293,7 +299,12 @@
       <p data-recording-limit class="recording-limit">{model.warningText}</p>
     {/if}
     <div role="status" aria-live="polite" aria-atomic="true" class="sr-only">{model.transcriptionNotice ?? ''}</div>
-    <div class="sr-only" role="status">{recovery ? 'Local transcription failed. Expand Echo to retry locally or dismiss.' : ''}</div>
+    <div class="sr-only" role="status">{recovery?.interrupted
+      ? 'Recording interrupted. Expand Echo to recover to History or discard.'
+      : recovery ? 'Local transcription failed. Expand Echo to retry locally or dismiss.' : ''}</div>
+    <div class="sr-only" role="status">{unsavedCount > 1
+      ? `${unsavedCount} unsaved transcripts. Dismiss the current transcript to read the next.`
+      : unsaved ? 'History could not be saved. Expand Echo to read the transcript.' : ''}</div>
     <div data-copy-announcement role="status" aria-live="polite" aria-atomic="true" class="sr-only">{model.copyAnnouncement ?? ''}</div>
     <div class="morph-anchor" aria-hidden="true">
       <div data-morph-shell data-morph-phase={model.shell.phase} class="orb-shell" aria-hidden="true" {@attach trackShell}>
@@ -335,7 +346,8 @@
       class="matrix-shell"
       type="button"
       class:recovery-target={Boolean(model.recoveryNotice)}
-      aria-label={model.recoveryNotice ? 'Expand Echo overlay to retry locally or dismiss' : 'Expand Echo overlay'}
+      aria-label={recovery?.interrupted ? 'Expand Echo overlay to recover or discard' : unsaved
+        ? 'Expand Echo overlay to read unsaved text' : recovery ? 'Expand Echo overlay to retry locally or dismiss' : 'Expand Echo overlay'}
       aria-hidden={model.expanded}
       onpointerdown={onDragStart}
       onpointermove={(event) => void onDragMove(event)}
@@ -363,10 +375,19 @@
 
     <div class="detail" aria-hidden={!model.expanded}>
       <div class="detail-content">
-        {#if model.transcriptionNotice && !recovery}<p class="transcription-notice">{model.transcriptionNotice}</p>{/if}
-        {#if recovery && !model.isBusy && !model.isLoading && pendingJob === undefined}
+        {#if recovery?.interrupted && !model.isBusy}
+          <p>Recording interrupted</p>
+          <span>Recover the captured speech without copying or pasting.</span>
+        {:else if unsaved && !model.isBusy}
+          <p>{unsavedCount > 1 ? `${unsavedCount} unsaved` : 'History not saved'}</p>
+          {#key unsaved.id}
+            <textarea readonly aria-label="Unsaved transcript" value={unsaved.text}></textarea>
+          {/key}
+        {:else if recovery && !model.isBusy && !model.isLoading && pendingJob === undefined}
           <p>Local transcription failed</p>
-          <span>{#if model.snapshot.transcriptionSource === 'local'}{model.currentModelText}<br />{/if}Audio stays on this device.</span>
+          <span>{#if model.snapshot.transcriptionSource === 'local'}{model.currentModelText}<br />{/if}{recovery.historyOnly ? 'Retry saves to History only.' : 'Audio stays on this device.'}</span>
+        {:else if model.transcriptionNotice}
+          <p class="transcription-notice">{model.transcriptionNotice}</p>
         {:else if model.hasVisibleError}
           <p>Error</p>
           <span>{model.actionError || model.errorLabel}</span>
@@ -396,7 +417,13 @@
             {@const id = pendingJob}
             <button class="cancel-job" type="button" onclick={() => onCancel?.(id)}>{model.isBusy ? 'Cancel pending' : 'Cancel'}</button>
           {/key}
-        {:else if (model.hasVisibleSuccess || model.copyNotice) && model.snapshot.lastTranscript?.id}
+        {:else if unsaved && !model.isBusy && !recovery?.interrupted}
+          {#key unsaved.id}
+            <!-- A second click before Svelte replaces this button still belongs to the first transcript. -->
+            {@const id = untrack(() => unsaved!.id)}
+            <button type="button" aria-label="Dismiss unsaved transcript" onclick={() => onCloseUnsaved?.(id)}>Dismiss</button>
+          {/key}
+        {:else if !recovery?.interrupted && (model.hasVisibleSuccess || model.copyNotice) && model.snapshot.lastTranscript?.id}
           <button type="button" onclick={onCopy}>{model.copyNotice ? 'Copied' : model.copyStatus || 'Copy'}</button>
         {/if}
       </div>
@@ -404,10 +431,15 @@
         {#key recovery.id}
           {@const id = recovery.id}
           <div class="detail-actions local-recovery">
-            <span>{recovery.count > 1 ? `${recovery.count} failed · ` : 'Local · '}{recovery.secondsRemaining}s</span>
-            <button class="retry-local" type="button"
-              onclick={() => onRetry?.(id)}>Retry locally</button>
-            <button class="dismiss-local" type="button" onclick={() => onDismiss?.(id)}>Dismiss</button>
+            {#if recovery.interrupted}
+              <span>{recovery.count > 1 ? `${recovery.count} left · ` : ''}{recovery.secondsRemaining}s</span>
+              <button type="button" class="recover-history" onclick={() => onInterruption?.(id, 'recover')}>Recover to History</button>
+              <button type="button" class="discard-recording" onclick={() => onInterruption?.(id, 'discard')}>Discard</button>
+            {:else}
+              <span>{recovery.count > 1 ? `${recovery.count} failed · ` : 'Local · '}{recovery.secondsRemaining}s</span>
+              <button class="retry-local" type="button" onclick={() => onRetry?.(id)}>Retry locally</button>
+              <button class="dismiss-local" type="button" onclick={() => onDismiss?.(id)}>Dismiss</button>
+            {/if}
           </div>
         {/key}
       {/if}

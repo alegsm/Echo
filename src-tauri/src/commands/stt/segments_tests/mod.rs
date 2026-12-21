@@ -259,6 +259,7 @@ fn audio(count: u8, complete: bool, silent: Option<u8>) -> NativeAudioArtifact {
         stopped_at: Some(Instant::now()),
         is_complete: complete,
         metadata: AudioArtifactMetadata {
+            interrupted: false,
             artifact_id: "artifact".into(),
             session_id: "session".into(),
             intent_id: "intent".into(),

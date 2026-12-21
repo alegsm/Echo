@@ -13,7 +13,7 @@ impl Fixture {
         fixture
     }
 
-    fn synthetic_apple(root: &Path, mode: &str) -> Self {
+    pub(super) fn synthetic_apple(root: &Path, mode: &str) -> Self {
         let helper = root.canonicalize().unwrap().join("echo-apple-speech");
         fs::write(&helper, include_bytes!("apple_fixture.py")).unwrap();
         fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();

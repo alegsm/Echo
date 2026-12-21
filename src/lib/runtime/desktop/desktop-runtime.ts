@@ -11,7 +11,7 @@ import type {
   ProviderKeySearchOutcome
 } from '#lib/core/types.ts';
 import { createCaptureIntentController } from '#lib/runtime/desktop/capture-intent-controller.ts';
-import { runtimeErrorCode, runtimeErrorMessage } from '#lib/runtime/desktop/desktop-error.ts';
+import { interruptionMessage, runtimeErrorCode, runtimeErrorMessage } from '#lib/runtime/desktop/desktop-error.ts';
 import { createDictationController } from '#lib/runtime/desktop/dictation-controller.ts';
 import {
   createHotkeyController,
@@ -22,6 +22,7 @@ import {
 } from '#lib/runtime/desktop/hotkey-controller.ts';
 import {
   createNativeCaptureClient,
+  isNativeCaptureError,
   type CaptureEvent,
   type NativeCaptureBoundary
 } from '#lib/runtime/desktop/native-capture-client.ts';
@@ -116,11 +117,13 @@ class DesktopRuntime implements EchoRuntime {
       clock: this.clock,
       onActions: options.hotkeyOwner ? actions => this.emit({ type: 'dictation_actions_changed', ...actions }) : undefined,
       onSettled: (id, phase) => this.partialTranscript.clear(id, phase),
+      onOrdinaryStop: () => { this.recopySlot = undefined; },
       onPersistenceError: () => this.emitError(
         'history_write_failed',
         'Transcript completed, but history could not be saved.'
       ),
-      onTranscript: (transcript, dictationId, corrections) => this.emit({
+      onTranscript: (transcript, dictationId, corrections, recovered) => this.emit({
+        ...(recovered && { recovered }),
         type: 'transcript_completed', transcript, dictationId,
         ...(options.hotkeyOwner && corrections ? { corrections } : {})
       }),
@@ -158,8 +161,7 @@ class DesktopRuntime implements EchoRuntime {
 
   async stopRecording() {
     this.retireLevels();
-    this.recopySlot = undefined;
-    if (this.hotkeys.hasIntent()) this.hotkeys.reset();
+    if (this.hotkeys.hasIntent()) this.hotkeys.reset(true);
     await this.ready;
     return this.settle(() => this.dictation.stop());
   }
@@ -169,9 +171,14 @@ class DesktopRuntime implements EchoRuntime {
     return this.settle(() => this.dictation.cancelJob(pendingJob));
   }
 
+  async resolveInterruption(id: number, action: 'recover' | 'discard') {
+    if (!this.options.hotkeyOwner || this.isDisposed) return;
+    await this.settleOutcome(() => this.dictation.resolveInterruption(id, action), true);
+  }
+
   async retryLocal(id: number) {
     if (!this.options.hotkeyOwner || this.isDisposed) return;
-    await this.settle(() => this.dictation.retryLocal(id));
+    await this.settleOutcome(() => this.dictation.retryLocal(id), true);
   }
 
   async dismissLocal(id: number) {
@@ -378,14 +385,20 @@ class DesktopRuntime implements EchoRuntime {
     }
     if (event.phase !== 'idle') return;
     if (event.outcome === 'artifact_created' && event.artifactId) {
-      this.recopySlot = undefined;
+      if (event.interrupted) this.partialTranscript.clear(event.intentId!);
       this.hotkeys.reset(true);
       void this.settle(() => this.dictation.stop(event));
     } else if (event.error) {
-      this.hotkeys.reset();
+      this.hotkeys.reset(true);
       this.partialTranscript.clear(event.intentId!);
       // A failure after start has no pending command to reject.
-      if (event.error === 'voice_isolation_unavailable') this.emitError(event.error, voiceIsolationError);
+      if (event.interrupted && event.error !== 'capture_cancelled') {
+        const code = event.error === 'voice_isolation_unavailable' ? event.error
+          : ['recording_too_short', 'low_signal'].includes(event.error) ? 'empty_audio' : 'capture_failed';
+        this.emitError(code, interruptionMessage(event.error), true);
+      } else if (event.error === 'voice_isolation_unavailable') {
+        this.emitError(event.error, voiceIsolationError);
+      }
       void this.settle(() => this.dictation.cancel());
     }
   }
@@ -469,18 +482,18 @@ class DesktopRuntime implements EchoRuntime {
   }
 
   /** Reports a failed action as an error event; `ok` tells callers that must not continue after it. */
-  private async settleOutcome(action: () => Promise<EchoSnapshot | undefined>) {
+  private async settleOutcome(action: () => Promise<EchoSnapshot | undefined>, preserveCapture = false) {
     let dictationId = this.partialTranscript.getProjection()?.dictationId;
     try {
       const pending = action();
       dictationId = this.partialTranscript.getProjection()?.dictationId;
       return { ok: true, snapshot: (await pending) ?? this.requireSnapshot() };
     } catch (error) {
-      if (dictationId) this.partialTranscript.clear(dictationId);
+      if (!preserveCapture && dictationId) this.partialTranscript.clear(dictationId);
       const code = runtimeErrorCode(error);
       await this.state.refresh().catch(() => undefined);
       if (!dictationId || dictationId === this.partialTranscript.getProjection()?.dictationId) {
-        this.emitError(code, runtimeErrorMessage(error, code));
+        this.emitError(code, runtimeErrorMessage(error, code), isNativeCaptureError(error) && error.stage === 'interruption');
       }
       return { ok: false, snapshot: this.requireSnapshot() };
     }
@@ -502,8 +515,8 @@ class DesktopRuntime implements EchoRuntime {
       ? error.message : 'Shortcut is already in use.');
   }
 
-  private emitError(code: EchoErrorCode, message: string) {
-    this.emit({ type: 'error', code, message });
+  private emitError(code: EchoErrorCode, message: string, interrupted = false) {
+    this.emit({ type: 'error', code, message, ...(interrupted && { interrupted }) });
   }
 
 }

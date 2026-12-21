@@ -258,6 +258,10 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
             CapturePhase::WaitingForFirstCallback,
         );
         self.active = Some(ActiveCapture {
+            endpoint: played.opened.endpoint,
+            previous_callbacks: 0,
+            interrupted: false,
+            sealed_at: None,
             microphone_fallback: played.microphone_fallback,
             reservation,
             session_id,
@@ -382,9 +386,22 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
         self.gate
             .set_phase(active.reservation.generation, CapturePhase::Stopping);
         active.meter = None;
+        active.interrupted |= matches!(
+            active.buffer.latched_event(),
+            Some(BackendEvent::StreamError(..))
+        );
         self.emit_terminal(&active, "stop_requested", None, CapturePhase::Stopping);
         let duration = self.now().duration_since(active.capture_started_at);
         finish_stream(&mut active);
+        if !active.interrupted
+            && matches!(
+                active.buffer.latched_event(),
+                Some(BackendEvent::StreamError(..))
+            )
+        {
+            active.interrupted = true;
+            self.emit_terminal(&active, "capture_interrupted", None, CapturePhase::Stopping);
+        }
         let result = self.finish_audio(&mut active, duration, stopped_at);
         let sample_count = active.buffer.stats().1;
         let duration_ms = active.duration_ms();
@@ -401,11 +418,14 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
         );
         // Diagnostics can outlive a cancellation. Check again immediately before
         // releasing the generation and publishing its sealed artifact.
-        let result = result.and_then(|metadata| {
-            self.check_generation(&active)?;
-            Ok(metadata)
-        });
-        self.gate.release(active.reservation.generation);
+        let result = if self.gate.release_current(active.reservation.generation) {
+            result
+        } else {
+            Err(CaptureError::new(
+                CaptureErrorCode::CaptureCancelled,
+                "stop",
+            ))
+        };
         match result {
             Ok(metadata) => {
                 #[cfg(target_os = "macos")]
@@ -413,7 +433,10 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
                 self.emit_terminal(&active, "artifact_created", None, CapturePhase::Idle);
                 Ok(metadata)
             }
-            Err(error) => {
+            Err(mut error) => {
+                if active.interrupted && error.code != CaptureErrorCode::CaptureCancelled {
+                    error.stage = "interruption";
+                }
                 let _ = self
                     .artifacts
                     .discard(&active.reservation.owner, &active.artifact_id);
@@ -458,11 +481,13 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
         {
             return Err(CaptureError::new(CaptureErrorCode::LowSignal, "stop"));
         }
+        active.sealed_at = Some(Instant::now());
         self.artifacts.seal(
             &active.reservation.owner,
             &active.artifact_id,
             active.duration_ms(),
             stopped_at,
+            active.interrupted,
             self.now(),
         )
     }

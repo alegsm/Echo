@@ -33,7 +33,7 @@ pub(super) fn persist_success(
     if let Some(status) = provider_status {
         super::settings::persist_provider_status(app, &job.settings, status);
     }
-    let has_speech = completion.provider.has_speech;
+    let allow_delivery = completion.provider.has_speech && !completion.audio.interrupted;
     let edit = completion.provider.edit.take();
     let choices = std::mem::take(&mut completion.provider.corrections);
     let mut record = build_record(&job, &completion.audio, completion.provider);
@@ -43,7 +43,7 @@ pub(super) fn persist_success(
         let storage = app.state::<EchoStorage>();
         let write =
             storage.transcript_writer(job.settings.local.as_ref().map(|engine| engine.stages()));
-        jobs.commit_transcript(&job, &mut record, edit, choices, has_speech, write)?
+        jobs.commit_transcript(&job, &mut record, edit, choices, allow_delivery, write)?
     };
     let saved = persistence.is_ok();
     let runtime_completion = RuntimeCompletion {
@@ -58,7 +58,13 @@ pub(super) fn persist_success(
             completion.cleanup_warning,
         ),
     };
-    let snapshot = complete_runtime(app, &job, &record, runtime_completion)?;
+    let snapshot = if completion.audio.interrupted {
+        app.state::<EchoRuntime>()
+            .recovered_to_history(job.job_sequence)
+            .map_err(|_| runtime_unavailable())?
+    } else {
+        complete_runtime(app, &job, &record, runtime_completion)?
+    };
     emit_completion(
         app,
         CompletionEvent {

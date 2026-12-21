@@ -65,6 +65,7 @@
   const haloProps = $derived(resolveTonePose(statusTone));
 
   const ariaStatusText = $derived.by(() => {
+    if (viewState.actions.recovery?.interrupted && !isBusy) return '';
     if (viewState.snapshot.state === 'recording') return 'Recording';
     if (viewState.snapshot.state === 'transcribing') return 'Transcribing';
     if (viewState.snapshot.state === 'done' && viewState.terminalStateVisible) return 'Transcript ready';
@@ -264,6 +265,10 @@
       if (!mounted || generation !== terminalGeneration) return;
       terminalStateTimer = undefined;
       viewState.terminalStateVisible = false;
+      if (viewState.interruptionError) {
+        viewState.interruptionError = false;
+        refreshPreviewWindow();
+      }
       viewState.copyStatus = null;
       viewState.actionError = null;
       if (viewState.snapshot.state === 'done' || viewState.snapshot.state === 'error') {
@@ -334,6 +339,7 @@
   light={levelVisible ? viewState.light : undefined}
   model={{
     actions: viewState.actions,
+    unsaved: viewState.unsaved,
     recoveryNotice: overlayWindow.previewReady ? presentation.recoveryNotice : '',
     actionError: viewState.actionError,
     activityText,
@@ -367,6 +373,12 @@
     warningAnnouncement: viewState.warningAnnouncement
   }}
   onCollapse={(event) => void toggleDetails(event, true)}
+  onInterruption={(id, action) => void runtime?.resolveInterruption(id, action)}
+  onCloseUnsaved={(id) => {
+    const focused = document.activeElement;
+    controller.dismissUnsaved(id);
+    if (focused) void restoreActionFocus(focused);
+  }}
   onRetry={(id) => void runtime?.retryLocal(id)}
   onDismiss={(id) => void runtime?.dismissLocal(id)}
   onCancel={(id) => void runtime?.cancelRecording(id)}

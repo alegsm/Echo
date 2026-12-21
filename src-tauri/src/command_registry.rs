@@ -15,6 +15,7 @@ macro_rules! for_each_echo_command {
             stop_audio_capture => crate::commands::audio_capture::stop_audio_capture,
             cancel_audio_capture => crate::commands::audio_capture::cancel_audio_capture,
             get_desktop_runtime_snapshot => crate::commands::stt::get_desktop_runtime_snapshot,
+            recover_interrupted_dictation => crate::commands::stt::recover_interrupted_dictation,
             retry_local_dictation => crate::commands::stt::retry_local_dictation,
             dismiss_local_dictation => crate::commands::stt::dismiss_local_dictation,
             transcribe_audio_artifact => crate::commands::stt::transcribe_audio_artifact,
@@ -357,6 +358,7 @@ mod tests {
                 "allow-cancel-audio-capture",
                 "allow-get-desktop-runtime-snapshot",
                 "allow-transcribe-audio-artifact",
+                "allow-recover-interrupted-dictation",
                 "allow-retry-local-dictation",
                 "allow-dismiss-local-dictation",
                 "allow-cancel-transcription-job",
@@ -421,6 +423,12 @@ mod tests {
             assert!(grants.iter().any(|p| p == "allow-copy-transcript"));
             assert_eq!(
                 grants.iter().any(|p| p == "allow-deliver-transcript"),
+                overlay
+            );
+            assert_eq!(
+                grants
+                    .iter()
+                    .any(|p| p == "allow-recover-interrupted-dictation"),
                 overlay
             );
             for grant in grants {

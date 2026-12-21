@@ -44,6 +44,7 @@ fn artifact() -> NativeAudioArtifact {
         stopped_at: Some(std::time::Instant::now()),
         is_complete: true,
         metadata: AudioArtifactMetadata {
+            interrupted: false,
             artifact_id: "artifact-1".to_string(),
             session_id: "session-1".to_string(),
             intent_id: "capture-intent".to_string(),

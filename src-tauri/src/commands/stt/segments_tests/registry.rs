@@ -49,6 +49,8 @@ fn capture_cancellation_requires_the_registered_session() {
             reads: tauri::async_runtime::Mutex::new(()),
             released: std::sync::atomic::AtomicBool::new(false),
             release_timer: Mutex::new(None),
+            interruption: Default::default(),
+            timer_generation: Default::default(),
         }),
     );
     assert_eq!(

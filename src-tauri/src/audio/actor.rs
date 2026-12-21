@@ -67,6 +67,10 @@ pub(crate) enum ActorCommand {
 }
 
 struct ActiveCapture<Stream> {
+    endpoint: Option<cpal::DeviceId>,
+    previous_callbacks: u64,
+    interrupted: bool,
+    sealed_at: Option<Instant>,
     microphone_fallback: bool,
     reservation: CaptureReservation,
     session_id: String,

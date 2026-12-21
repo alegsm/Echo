@@ -52,6 +52,8 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
             snapshot,
             EventOccurrence::error("start_failed", error.code),
             0,
+            false,
+            None,
         );
         if let Some(observer) = diagnostics {
             observer.emit(
@@ -120,7 +122,7 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
                 .duration_since(active.capture_started_at)
                 .as_millis() as u64
         });
-        self.emit_snapshot(self.snapshot(), occurrence, elapsed);
+        self.emit_snapshot(self.snapshot(), occurrence, elapsed, false, None);
     }
 
     pub(super) fn emit_terminal(
@@ -149,6 +151,8 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
             self.now()
                 .duration_since(active.capture_started_at)
                 .as_millis() as u64,
+            active.interrupted,
+            active.sealed_at,
         );
     }
 
@@ -157,9 +161,13 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
         snapshot: CaptureSnapshot,
         occurrence: EventOccurrence,
         elapsed_ms: u64,
+        interrupted: bool,
+        sealed_at: Option<Instant>,
     ) {
         self.sequence += 1;
         (self.event_sink)(CaptureEvent {
+            interrupted,
+            sealed_at,
             microphone_fallback: snapshot.phase == CapturePhase::Recording
                 && self
                     .active

@@ -74,6 +74,8 @@ export type CaptureSession = {
 };
 
 export type AudioArtifact = {
+  interrupted?: boolean;
+  interruption?: { token: string; expiresInMs: number };
   artifactId: string;
   byteSize: number;
   channelCount: number;
@@ -85,6 +87,7 @@ export type AudioArtifact = {
 };
 
 export type CaptureEvent = {
+  interrupted?: boolean;
   microphoneFallback?: boolean;
   voiceIsolationActive?: boolean;
   elapsedMs: number;

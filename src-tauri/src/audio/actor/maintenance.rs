@@ -122,6 +122,14 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
                 None
             }
             BackendEvent::StreamError(_, code) => {
+                if self
+                    .active
+                    .as_ref()
+                    .is_some_and(|a| a.phase == CapturePhase::Recording)
+                {
+                    self.interrupt();
+                    return None;
+                }
                 self.cancel_active(code, "stream_error");
                 Some(Err(code))
             }
@@ -167,6 +175,19 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
         let _ = self.drain_backend_events();
     }
 
+    fn interrupt(&mut self) {
+        let Some(active) = self.active.as_mut() else {
+            return;
+        };
+        active.interrupted = true;
+        let request = StopCapture {
+            owner: active.reservation.owner.clone(),
+            intent_id: active.reservation.intent_id.clone(),
+            session_id: active.session_id.clone(),
+        };
+        let _ = self.stop(request);
+    }
+
     pub(super) fn enforce_deadlines(&mut self) {
         let Some(active) = self.active.as_ref() else {
             return;
@@ -181,6 +202,21 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
             );
             return;
         }
+        let second = elapsed.as_secs();
+        if active.phase == CapturePhase::Recording && second > active.last_progress_second {
+            let callbacks = active.buffer.stats().0;
+            if callbacks == active.previous_callbacks
+                && self.backend.missing(active.endpoint.as_ref())
+                && callbacks == active.buffer.stats().0
+            {
+                self.interrupt();
+                return;
+            }
+            self.active.as_mut().unwrap().previous_callbacks = callbacks;
+        }
+        let Some(active) = self.active.as_ref() else {
+            return;
+        };
         if elapsed >= self.policy.maximum_capture_duration {
             let request = StopCapture {
                 owner: active.reservation.owner.clone(),
@@ -190,7 +226,6 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
             let _ = self.stop(request);
             return;
         }
-        let second = elapsed.as_secs();
         if let Some(active) = self.active.as_mut() {
             if active.phase == CapturePhase::Recording && second > active.last_progress_second {
                 active.last_progress_second = second;

@@ -1,6 +1,6 @@
 use std::fmt;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -116,6 +116,8 @@ pub struct CaptureSessionMetadata {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AudioArtifactMetadata {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub interrupted: bool,
     pub artifact_id: String,
     pub session_id: String,
     pub intent_id: String,
@@ -233,6 +235,10 @@ fn is_retryable(code: CaptureErrorCode) -> bool {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CaptureEvent {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub interrupted: bool,
+    #[serde(skip)]
+    pub(crate) sealed_at: Option<Instant>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub microphone_fallback: bool,
     pub voice_isolation_active: bool,
