@@ -16,6 +16,7 @@ import type { TranscriptionState } from '../src/lib/ui/dashboard/panels/transcri
 import type { DebugLogState } from '../src/lib/ui/dashboard/panels/debug-log-controller';
 import type { DesktopPermissions } from '../src/lib/core/types';
 import { createNativeStorageClient } from '../src/lib/runtime/desktop/native-storage-client';
+import { runtimeErrorCode } from '../src/lib/runtime/desktop/desktop-error';
 
 // Markup and handler proofs only. Browser interaction and frost use the host harness.
 let render: (settings?: Partial<EchoSettings>, presence?: Record<string, boolean>, permissions?: DesktopPermissions, state?: 'checking' | 'ready' | 'unknown') => string;
@@ -60,7 +61,7 @@ test('Settings composes the available sections in order without section navigati
   const html = render();
   expect(html).toMatch(/<h1[^>]*>Settings<\/h1>/);
   const headings = [...html.matchAll(/<h2[^>]*>([^<]+)<\/h2>/g)].map((match) => match[1]);
-  expect(headings).toEqual(['Shortcut', 'Paste', 'Languages', 'Transcription', 'Permissions', 'Background', 'Debug log']);
+  expect(headings).toEqual(['Shortcut', 'Paste', 'Microphone', 'Languages', 'Transcription', 'Permissions', 'Background', 'Debug log']);
   expect(html).not.toMatch(/<h2[^>]*>AI Correction<\/h2>/);
   expect(html).toContain('hosted AI Correction');
   expect(renderSetup()).toContain('favorite languages');
@@ -567,10 +568,12 @@ test.each(['denied', 'failed', 'partial', 'missing'] as const)('native permissio
   expect(state.permissionCheckState).toBe(['failed', 'missing'].includes(outcome) ? 'unknown' : 'ready');
   expect(state.permissions).toEqual(outcome === 'denied' ? permissions(false) : outcome === 'partial' ? { microphone: permissionState(false) } as DesktopPermissions : undefined);
   if (outcome === 'failed') expect(state.actionError).toBe('Permission check failed. Re-check to try again.');
+  else shell.context.setActionError('Unrelated error');
   recover = true;
   const retry = shell.context.refreshPermissions(); release(); await retry;
   expect(state.permissions).toEqual(permissions(true));
   expect(state.permissionCheckState).toBe('ready');
+  expect(state.actionError).toBe(outcome === 'failed' ? null : 'Unrelated error');
   expect(state.settingsTab).toBe('history');
 });
 
@@ -1085,5 +1088,213 @@ test('Settings explains AI Correction diagnostics with either path state, includ
     await settle();
     expect(card().textContent).toContain('Log path unavailable');
     checkHelp();
+  } finally { await h.cleanup(); }
+});
+
+test('Voice isolation depends on native support independently of microphone consent', () => {
+  const native = { ...permissions(false), voiceIsolationAvailable: true };
+  const control = (html: string) => html.match(/<button[^>]*aria-label="Voice isolation"[^>]*>/)![0];
+  expect(control(render({}, {}, native))).toContain('aria-disabled="false"');
+  expect(control(render({}, {}, native, 'checking'))).toContain('aria-disabled="true"');
+  const incomplete = render({}, {}, permissions(true));
+  expect(incomplete).toContain('Could not check availability');
+  expect(control(incomplete)).toContain('aria-disabled="true"');
+  const unsupported = { ...windowsPermissions, voiceIsolationAvailable: false };
+  const off = control(render({}, {}, unsupported));
+  expect(off).toContain('aria-disabled="true"');
+  expect(off).toContain('aria-checked="false"');
+  const saved = render({ voiceIsolation: true }, {}, unsupported);
+  expect(saved).toContain('Unavailable');
+  expect(control(saved)).toContain('aria-disabled="false"');
+  expect(control(saved)).toContain('aria-checked="true"');
+});
+
+test('Voice isolation keeps the saved switch separate from the current recording', async () => {
+  const h = await clientHarness(`<script>
+    import MicrophonePanel from '${sourcePath('src/lib/ui/dashboard/panels/MicrophonePanel.svelte')}';
+    import { provideDashboardContext } from '${sourcePath('src/lib/ui/dashboard/context.ts')}';
+    let { save } = $props();
+    let settings = $state({ voiceIsolation: false }), revision = $state(7);
+    let available = $state(true), snapshot = $state({ state: 'recording', voiceIsolationActive: false });
+    let shown = $state(true);
+    provideDashboardContext({
+      settings: () => settings, settingsRevision: () => revision, snapshot: () => snapshot, permissionCheckState: () => 'ready',
+      permissions: () => ({ platform: 'macos', voiceIsolationAvailable: available }),
+      async updateSettings(patch, change) { await save(patch, change); revision++; return settings = { ...settings, ...patch }; }
+    });
+    export const view = {
+      recording(active) { snapshot = { state: 'recording', voiceIsolationActive: active }; },
+      end() { snapshot = { state: 'idle', voiceIsolationActive: false }; },
+      unsupported() { available = false; },
+      committed(value) { revision++; settings.voiceIsolation = value; },
+      show(value) { shown = value; }
+    };
+  </script>{#if shown}<MicrophonePanel />{/if}`);
+  try {
+    const patches: unknown[] = [];
+    let pending = Promise.withResolvers<void>();
+    const revisions: unknown[] = [];
+    const { view } = h.mount({ save(patch: unknown, change: unknown) {
+      patches.push(patch);
+      revisions.push(change);
+      return pending.promise;
+    } }) as {
+      view: { recording(active: boolean): void; end(): void; unsupported(): void; committed(value: boolean): void; show(value: boolean): void }
+    };
+    const toggle = () => h.target.querySelector('button[role="switch"]') as import('happy-dom').HTMLButtonElement;
+    const status = () => h.target.querySelector('[role="status"]')!.textContent;
+    const settle = async () => { await Promise.resolve(); await Promise.resolve(); h.settleEvents(); };
+    expect(toggle().getAttribute('aria-label')).toBe('Voice isolation');
+    expect(toggle().getAttribute('aria-checked')).toBe('false');
+    expect(h.target.textContent).toContain('Overlapping voices');
+    expect(status()).toContain('Off');
+    toggle().focus();
+    toggle().click();
+    h.settleEvents();
+    expect(h.window.document.activeElement).toBe(toggle());
+    expect(status()).toContain('Saving');
+    expect(toggle().getAttribute('aria-checked')).toBe('false');
+    view.show(false); h.flush(); view.show(true); h.flush();
+    toggle().click();
+    expect(patches).toEqual([{ voiceIsolation: true }]);
+    pending.reject(new Error('private detail'));
+    await settle();
+    expect(status()).toContain('Could not save');
+    expect(status()).toContain('Try again');
+    expect(status()).not.toContain('private detail');
+    expect(toggle().getAttribute('aria-checked')).toBe('false');
+    view.committed(true); h.flush();
+    expect(status()).not.toContain('Could not save');
+    view.committed(false); h.flush();
+    pending = Promise.withResolvers<void>();
+    pending.resolve();
+    toggle().click(); await settle();
+    expect(toggle().getAttribute('aria-checked')).toBe('true');
+    expect(status()).toContain('next recording');
+    expect(status()).not.toContain('Active');
+    view.recording(true); h.flush();
+    expect(status()).toContain('Active');
+    view.unsupported(); h.flush();
+    expect(status()).toContain('Unavailable');
+    expect(toggle().getAttribute('aria-disabled')).toBe('false');
+    toggle().click(); await settle();
+    expect(toggle().getAttribute('aria-checked')).toBe('false');
+    expect(status()).toContain('Active');
+    view.end(); h.flush();
+    expect(status()).not.toContain('Active');
+    expect(status()).toContain('Unavailable');
+    expect(toggle().getAttribute('aria-disabled')).toBe('true');
+    toggle().click();
+    expect(patches).toEqual([{ voiceIsolation: true }, { voiceIsolation: true }, { voiceIsolation: false }]);
+    expect(revisions).toEqual([{ revision: 7 }, { revision: 9 }, { revision: 10 }]);
+  } finally { await h.cleanup(); }
+});
+
+// Exercise the desktop store's reload and rethrow on refusal, and the real Permissions > Re-check action.
+async function mountIsolation(saved: boolean) {
+  const h = await clientHarness(new URL('../src/lib/ui/dashboard/DashboardApp.svelte', import.meta.url));
+  let current = { revision: 7, settings: { ...defaultSettings, voiceIsolation: saved } };
+  const lastError = saved ? runtimeErrorCode({
+    code: 'voice_isolation_unavailable', phase: 'opening', stage: 'voice_isolation', retryable: true
+  }) : undefined;
+  const writes: unknown[] = [];
+  const reads: PromiseWithResolvers<DesktopPermissions>[] = [];
+  let id = 0;
+  Object.assign(h.window, {
+    __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
+    __TAURI_INTERNALS__: {
+      metadata: { currentWindow: { label: 'dashboard' } },
+      transformCallback() { return ++id; }, unregisterCallback() {},
+      async invoke(command: string, args: { patch: Partial<EchoSettings> }) {
+        switch (command) {
+          case 'plugin:event|listen': return ++id;
+          case 'plugin:event|unlisten': return;
+          case 'plugin:window|is_maximized': return false;
+          case 'get_desktop_runtime_snapshot': return { sequence: 1, snapshot: { mode: 'desktop', state: 'idle', lastError } };
+          case 'get_persisted_settings': return current;
+          case 'list_persisted_history': return { revision: 1, records: [], totalCount: 0 };
+          case 'provider_api_key_presence': return {};
+          case 'get_diagnostic_context': return { logFilePath: 'fixture' };
+          case 'get_launch_at_login_status': return { registered: false };
+          case 'get_fn_key_preference': return { supported: false };
+          case 'get_desktop_permissions': {
+            const read = Promise.withResolvers<DesktopPermissions>();
+            reads.push(read);
+            return read.promise;
+          }
+          case 'update_persisted_settings': {
+            writes.push(args);
+            if (args.patch.voiceIsolation) throw 'voice_isolation_unavailable';
+            const previous = current;
+            current = { revision: previous.revision + 1, settings: { ...previous.settings, ...args.patch } };
+            return { previous, current, changedFields: ['voiceIsolation'], cleanupStatus: 'complete' };
+          }
+          default: throw new Error('Unavailable in fixture');
+        }
+      }
+    }
+  });
+  async function settle() {
+    h.settleEvents();
+    for (let i = 0; i < 60; i++) await Promise.resolve();
+    h.flush();
+  }
+  h.mount({ initialState: { tab: 'settings' } });
+  await settle();
+  const toggle = h.target.querySelector<import('happy-dom').HTMLButtonElement>('[role="switch"][aria-label="Voice isolation"]')!;
+  const recheck = h.target.querySelector<import('happy-dom').HTMLButtonElement>('[aria-labelledby="settings-permissions"] button')!;
+  const status = () => h.target.querySelector('#isolation-status[role="status"]')!.textContent;
+  return { ...h, toggle, recheck, status, settle, writes, reads };
+}
+
+test('Voice isolation reports a failed recording and still allows opt-out if a permission read fails', async () => {
+  const h = await mountIsolation(true);
+  try {
+    expect(h.toggle.getAttribute('aria-describedby')).toContain('isolation-status');
+    expect(h.status()).toContain('Checking availability');
+    h.reads[0].resolve({ ...permissions(true), voiceIsolationAvailable: true });
+    await h.settle();
+    expect(h.status()).toContain('Unavailable for the last recording');
+    expect(h.toggle.getAttribute('aria-checked')).toBe('true');
+    h.recheck.click(); await h.settle();
+    h.reads[1].reject(new Error('private detail'));
+    await h.settle();
+    expect(h.status()).toMatch(/could not check availability.*Re-check.*Permissions/i);
+    expect(h.status()).not.toMatch(/Apple silicon|private detail/);
+    expect(h.toggle.getAttribute('aria-disabled')).toBe('false');
+    h.toggle.click(); await h.settle();
+    expect(h.writes).toEqual([{ expectedRevision: 7, patch: { voiceIsolation: false } }]);
+    expect(h.toggle.getAttribute('aria-checked')).toBe('false');
+    expect(h.toggle.getAttribute('aria-disabled')).toBe('true');
+    expect(h.status()).toMatch(/could not check availability.*Re-check.*Permissions/i);
+    expect(h.status()).not.toContain('Apple silicon');
+    h.recheck.click(); await h.settle();
+    h.reads[2].resolve({ ...permissions(true), voiceIsolationAvailable: true });
+    await h.settle();
+    expect(h.status()).toBe('Off');
+    expect(h.toggle.getAttribute('aria-disabled')).toBe('false');
+    expect(h.target.textContent).not.toContain('Permission check failed');
+  } finally { await h.cleanup(); }
+});
+
+test('Voice isolation refreshes support after a native refusal without suggesting an unavailable retry', async () => {
+  const h = await mountIsolation(false);
+  try {
+    expect(h.toggle.getAttribute('aria-disabled')).toBe('true');
+    h.reads[0].resolve({ ...permissions(true), voiceIsolationAvailable: true });
+    await h.settle();
+    h.toggle.click(); await h.settle();
+    expect(h.reads).toHaveLength(2);
+    expect(h.status()).toContain('Checking availability');
+    expect(h.status()).not.toContain('Try again');
+    expect(h.toggle.getAttribute('aria-disabled')).toBe('true');
+    h.reads[1].resolve({ ...permissions(true), voiceIsolationAvailable: false });
+    await h.settle();
+    expect(h.status()).toContain('Unavailable');
+    expect(h.status()).not.toContain('Try again');
+    expect(h.toggle.getAttribute('aria-checked')).toBe('false');
+    expect(h.toggle.getAttribute('aria-disabled')).toBe('true');
+    h.toggle.click(); await h.settle();
+    expect(h.writes).toEqual([{ expectedRevision: 7, patch: { voiceIsolation: true } }]);
   } finally { await h.cleanup(); }
 });

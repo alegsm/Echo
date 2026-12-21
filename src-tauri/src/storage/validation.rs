@@ -168,6 +168,12 @@ fn apply_capture_settings(
     changed: &mut Vec<SettingsField>,
 ) {
     apply(
+        &mut next.voice_isolation,
+        patch.voice_isolation,
+        SettingsField::VoiceIsolation,
+        changed,
+    );
+    apply(
         &mut next.push_to_talk_shortcut,
         patch.push_to_talk_shortcut.clone(),
         SettingsField::PushToTalkShortcut,

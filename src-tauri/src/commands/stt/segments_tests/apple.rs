@@ -500,14 +500,14 @@ fn voice_isolation_local_retries_reuse_the_original_filtered_audio_and_route() {
             let overlay = owner("overlay");
             let samples = (0..16_000).map(crate::audio::vowel).collect::<Vec<_>>();
             let req = fixture.record("isolated-retry", &samples, false).await;
-            let original = protected_bundle(&fixture, &req).whole_wav();
+            let original = captured_bundle(&fixture, &req, true).whole_wav();
             assert_ne!(&*original, crate::audio::encode_wav(&samples, 16_000, 1));
             let failure = execute(app, &overlay, req.clone()).await.unwrap_err();
             assert_eq!(failure.code, SttJobErrorCode::LocalFailed);
             let proof = failure.recovery.unwrap();
             assert!(Arc::ptr_eq(
                 &original,
-                &protected_bundle(&fixture, &req).whole_wav()
+                &captured_bundle(&fixture, &req, true).whole_wav()
             ));
             if apple {
                 fs::write(root.path().join("mode"), "ok").unwrap();

@@ -108,6 +108,8 @@ function normalizeSettingsEnvelope(envelope: PersistedSettings): PersistedSettin
   for (const field of ['fallbackShortcut', 'language', 'unlistedLanguage', 'customPrompt', 'historyRetentionDays'] as const) {
     if (settings[field] === null) settings[field] = undefined;
   }
+  if (settings.voiceIsolation === undefined) settings.voiceIsolation = false;
+  if (typeof settings.voiceIsolation !== 'boolean') throw new Error('Invalid voice isolation setting.');
   if (settings.languageMode === undefined) settings.languageMode = settings.language ? 'fixed' : 'automatic';
   if (settings.favoriteLanguages === undefined) settings.favoriteLanguages = [];
   const { localModel, appleSpeechLocale } = settings;

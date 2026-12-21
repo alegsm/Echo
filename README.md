@@ -37,6 +37,10 @@ Runtime requirements: macOS 13.3 or later, which ships WebKit 16.4, Windows WebV
 
 In the final minute before the ten-minute recording limit, the overlay shows a countdown above the orb and pulses its light red once per second. Reduced motion keeps the red light steady. The warning also applies while holding the shortcut.
 
+On a supported Mac with Apple silicon, open **Settings > Microphone** and turn on **Voice isolation** to reduce background noise before transcription. It starts off. Echo saves your choice across launches and applies changes to the next recording. The panel shows when isolation is active. It works with Hosted, Parakeet and Apple Speech, independently of AI Correction.
+
+Previews can take longer or wait until release. Echo can split soft sounds across pieces, miss speech or still transcribe nearby and overlapping voices. Detecting a voice at the start of a phrase doesn’t guarantee accurate words. If isolation fails, Echo stops that dictation. Retry or turn the switch off to record without filtering.
+
 Open **AI Correction** to choose how Echo corrects text after Replacements. Local models update the preview while you speak. Hosted models correct the final text. AI Correction starts **Off** on each launch. Browsing models leaves both AI Correction and **Next recording** unchanged.
 
 On Apple silicon Macs, choose [ONIVO v2 by minomonchan](https://huggingface.co/minomonchan/ONIVO-speech-correction-v2-GGUF) or [S1-mini by Superwhisper](https://huggingface.co/superwhisper/s1-mini-GGUF). S1-mini runs only when dictation has an explicit English language hint. Choose Fixed English, or Automatic with an English Apple Speech locale. S1-mini skips Dynamic. Both models use [llama.cpp](https://github.com/ggml-org/llama.cpp/releases/tag/b13171).
@@ -182,6 +186,7 @@ If Local fails, expand the overlay and choose **Retry locally** or **Dismiss** b
 ## Privacy and local data
 
 - **Audio:** Rust captures and holds audio in native memory. Raw capture bytes do not pass through renderer IPC and are not saved to SQLite or diagnostic files. A failed Local attempt can keep audio in native memory for up to 60 seconds for retry. Otherwise Echo discards audio after completion, failure or cancellation as active native work releases it.
+- Voice isolation runs on your Mac. Apple’s audio filter and the bundled Silero voice activity detector filter noise and non-voice sounds before recognition. Echo doesn’t enroll or identify speakers or blacklist dictated phrases. Hosted transcription still sends filtered speech to your selected provider. If isolation fails, Echo never substitutes unfiltered audio. Earlier requests may already have reached the provider.
 - **Apple Speech:** the helper transcribes audio on this Mac. Only a confirmed installation asks macOS to reserve and download a language. Echo never falls back to a cloud speech service.
 - **Parakeet downloads:** only Download, Resume or Retry for a download can contact `huggingface.co` and `us.aws.cdn.hf.co` over HTTPS. The hosts see your IP address, the requested model and any requested byte range. Echo sends no audio, transcript, API key or settings. Opening Transcription, inspecting languages and verifying a file are offline model operations.
 - Local AI Correction runs offline. Only explicit Download or Resume can request weights from `huggingface.co` or `us.aws.cdn.hf.co`, and the runtime from `github.com` or `release-assets.githubusercontent.com`. These hosts see your IP address, requested file and byte range. Echo sends no audio, text, settings or credentials to them.

@@ -40,6 +40,14 @@ pub use windows::window_topmost::raise_to_topmost;
 /// Status label for an undecided OS microphone prompt; only this state needs a request call.
 pub(crate) const MICROPHONE_PERMISSION_NOT_DETERMINED: &str = "not_determined";
 
+/// Component discovery only. Capture still checks that the unit can run.
+pub(crate) fn voice_isolation_available() -> bool {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    return VoiceIsolation::available();
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    false
+}
+
 pub fn microphone_permission_status() -> String {
     selected_platform::microphone_permission_status()
 }

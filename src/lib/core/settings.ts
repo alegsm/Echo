@@ -59,6 +59,7 @@ export type LanguageId = keyof typeof languageNames;
 export type LanguageMode = 'automatic' | 'dynamic' | 'fixed';
 
 export type EchoSettings = {
+  voiceIsolation: boolean;
   localModel: LocalModel;
   appleSpeechLocale?: string;
   transcriptionSource: TranscriptionSource;
@@ -95,6 +96,7 @@ function defaultPushToTalkShortcut() {
 }
 
 export const defaultSettings: EchoSettings = {
+  voiceIsolation: false,
   transcriptionSource: 'hosted',
   languageMode: 'automatic',
   favoriteLanguages: [],

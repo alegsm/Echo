@@ -11,6 +11,8 @@ pub struct DesktopPermissionItem {
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct DesktopPermissionsResponse {
     pub platform: &'static str,
+    #[serde(rename = "voiceIsolationAvailable")]
+    pub voice_isolation_available: bool,
     pub microphone: DesktopPermissionItem,
     pub accessibility: DesktopPermissionItem,
     pub input_monitoring: DesktopPermissionItem,
@@ -99,6 +101,7 @@ fn desktop_permissions_response() -> DesktopPermissionsResponse {
 
     DesktopPermissionsResponse {
         platform: std::env::consts::OS,
+        voice_isolation_available: crate::platform::voice_isolation_available(),
         microphone: permission_item(
             microphone_status,
             "Echo can capture audio.",
@@ -140,6 +143,21 @@ fn permission_item(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn voice_isolation_capability_keeps_existing_permission_names() {
+        let item = permission_item("not_required".into(), "", "");
+        let value = serde_json::to_value(DesktopPermissionsResponse {
+            platform: "macos",
+            voice_isolation_available: true,
+            microphone: item.clone(),
+            accessibility: item.clone(),
+            input_monitoring: item,
+        })
+        .unwrap();
+        assert_eq!(value["voiceIsolationAvailable"], true);
+        assert_eq!(value["input_monitoring"]["granted"], false);
+    }
 
     // Keep: a capability outside the platform's permission model is neither consent nor a blocker.
     #[test]

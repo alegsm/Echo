@@ -787,9 +787,25 @@ test('only a matching native terminal event retires a settled capture', async ()
   await h.runtime.dispose();
 });
 
+test('an isolation failure during recording reports only the matching terminal event and discards audio', async () => {
+  const h = await createHotkeyRuntime();
+  const errors = [];
+  h.runtime.subscribe(event => { if (event.type === 'error') errors.push(event.code); });
+  await h.latch();
+  const failure = { phase: 'idle', outcome: 'stream_error', error: 'voice_isolation_unavailable' };
+  h.emitCapture(h.captureEvent({ ...failure, intentId: 'old' }));
+  expect(errors).toEqual([]);
+  h.publish('error');
+  h.emitCapture(h.captureEvent(failure));
+  await waitFor(() => h.commands('cancel_audio_capture').length === 1);
+  expect(errors).toEqual(['voice_isolation_unavailable']);
+  expect(h.commands('transcribe_audio_artifact')).toHaveLength(0);
+  await h.runtime.dispose();
+});
+
 // Keep: native errors can precede the rejected start command, without cancelling it.
 for (const outcome of ['start_failed', 'first_callback_timeout']) {
-  for (const code of ['artifact_capacity_reached', 'microphone_permission_denied', 'microphone_unavailable']) {
+  for (const code of ['artifact_capacity_reached', 'microphone_permission_denied', 'microphone_unavailable', 'voice_isolation_unavailable']) {
     test(`start rejection surfaces once after ${outcome}: ${code}`, async () => {
       const starting = deferred();
       const h = await createHotkeyRuntime({ starting });

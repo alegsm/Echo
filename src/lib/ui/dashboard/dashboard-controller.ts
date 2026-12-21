@@ -1,8 +1,10 @@
-import type { DestinationChange } from '#lib/core/types.ts';
+import { voiceIsolationError, type DestinationChange } from '#lib/core/types.ts';
 import { defaultSettings, providerOptions, type EchoSettings, type ProviderId } from '#lib/core/settings.ts';
 import type { EchoErrorCode, EchoRuntime, EchoRuntimeEvent, EchoSnapshot, DesktopPermissions } from '#lib/core/types.ts';
 import type { TranscriptRecord } from '#lib/core/transcript.ts';
 import type { DashboardContext, SettingsTab } from './context';
+
+const permissionCheckError = 'Permission check failed. Re-check to try again.';
 
 export type DashboardSeed = {
   tab?: SettingsTab;
@@ -53,6 +55,7 @@ export const errorLabels: Record<EchoErrorCode, string> = {
   shortcut_conflict: 'Shortcut is already in use.',
   microphone_permission_denied: 'Microphone permission was denied.',
   microphone_unavailable: 'No microphone is available.',
+  voice_isolation_unavailable: voiceIsolationError,
   capture_failed: 'Recording failed.',
   empty_audio: 'No speech was captured.',
   missing_provider_key: 'Provider key missing. Add a key or use Find saved key in Transcription > Hosted models.',
@@ -132,6 +135,7 @@ export function createDashboardController(state: DashboardState, effects: Dashbo
   function setPermissions(next: DesktopPermissions) {
     state.permissions = next;
     state.permissionCheckState = 'ready';
+    if (state.actionError === permissionCheckError) state.actionError = null;
   }
 
   function needsSetup() {
@@ -196,13 +200,13 @@ export function createDashboardController(state: DashboardState, effects: Dashbo
   async function refreshPermissions() {
     state.permissionCheckState = 'checking';
     try {
-      state.permissions = await state.runtime?.getDesktopPermissions();
-      state.permissionCheckState = state.permissions ? 'ready' : 'unknown';
+      const permissions = await state.runtime?.getDesktopPermissions();
+      if (permissions) return setPermissions(permissions);
     } catch {
-      state.permissions = undefined;
-      state.permissionCheckState = 'unknown';
-      state.actionError = 'Permission check failed. Re-check to try again.';
+      state.actionError = permissionCheckError;
     }
+    state.permissions = undefined;
+    state.permissionCheckState = 'unknown';
   }
 
   async function loadHistory(limit = state.historyLimit) {

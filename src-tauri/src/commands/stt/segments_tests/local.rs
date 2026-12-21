@@ -1995,13 +1995,17 @@ fn enable_isolation(fixture: &Fixture) {
         .unwrap();
 }
 
-fn protected_bundle(fixture: &Fixture, req: &TranscribeArtifactRequest) -> NativeAudioArtifact {
+fn captured_bundle(
+    fixture: &Fixture,
+    req: &TranscribeArtifactRequest,
+    isolated: bool,
+) -> NativeAudioArtifact {
     let overlay = owner("overlay");
     let lease = fixture
         .capture
         .lease_artifact(overlay.clone(), req.artifact_id.clone())
         .unwrap();
-    assert!(lease.route.as_ref().unwrap().voice_isolation);
+    assert_eq!(lease.route.as_ref().unwrap().voice_isolation, isolated);
     let audio = fixture
         .capture
         .read_artifact(
@@ -2028,7 +2032,30 @@ fn voice_isolation_live_and_automatic_release_share_the_sealed_pieces() {
     tauri::async_runtime::block_on(async {
         let root = tempfile::tempdir().unwrap();
         let fixture = Fixture::new(root.path(), root.path().join("unused"), None);
-        enable_isolation(&fixture);
+        let save = |window, revision, on: bool| {
+            update_settings_with(
+                revision,
+                serde_json::from_value(json!({"voiceIsolation":on})).unwrap(),
+                None,
+                window,
+                || panic!("destination probe"),
+                |window, update| {
+                    window
+                        .state::<EchoRuntime>()
+                        .replace_persisted_settings(
+                            update.current.revision,
+                            &update.current.settings,
+                        )
+                        .unwrap();
+                    Ok(())
+                },
+            )
+        };
+        assert_eq!(
+            save(fixture.overlay.clone(), 0, true).await.unwrap_err(),
+            "window_not_authorized"
+        );
+        save(fixture.dashboard(), 0, true).await.unwrap();
         let provider = Arc::new(FakeProvider {
             delay_ms: Some(1),
             ..Default::default()
@@ -2041,6 +2068,16 @@ fn voice_isolation_live_and_automatic_release_share_the_sealed_pieces() {
             crate::commands::audio_capture::start_fixture_capture(&fixture.overlay, "protected")
                 .await
                 .unwrap();
+        assert!(
+            runtime
+                .desktop_snapshot()
+                .unwrap()
+                .snapshot
+                .voice_isolation_active
+        );
+        let off = save(fixture.dashboard(), 1, false).await.unwrap();
+        assert!(!off.current.settings.voice_isolation);
+        assert_eq!(fixture.models.engine.epoch(), 0);
         assert!(
             runtime
                 .desktop_snapshot()
@@ -2063,7 +2100,7 @@ fn voice_isolation_live_and_automatic_release_share_the_sealed_pieces() {
                 .voice_isolation_active
         );
         let overlay = owner("overlay");
-        let audio = protected_bundle(&fixture, &req);
+        let audio = captured_bundle(&fixture, &req, true);
         assert_eq!(audio.metadata.duration_ms, 6000);
         assert_eq!(audio.segments.len(), 3);
         assert!(audio.segments[1].bytes.is_none());
@@ -2076,10 +2113,20 @@ fn voice_isolation_live_and_automatic_release_share_the_sealed_pieces() {
         let gap = &whole[first.len()..whole.len() - (last.len() - 44)];
         assert!(gap.len() > 2 * 32_000 && gap.iter().all(|&v| v == 0));
         execute(fixture.app.handle(), &overlay, req).await.unwrap();
-        let received = provider.protected_audio.lock().unwrap();
-        assert_eq!(received.len(), 2);
-        assert!(Arc::ptr_eq(&received[0], first));
-        assert!(Arc::ptr_eq(&received[1], last));
+        {
+            let received = provider.protected_audio.lock().unwrap();
+            assert_eq!(received.len(), 2);
+            assert!(Arc::ptr_eq(&received[0], first));
+            assert!(Arc::ptr_eq(&received[1], last));
+        }
+        let next = fixture
+            .record_selected("after-disable", &speech, false)
+            .await;
+        assert_eq!(&*captured_bundle(&fixture, &next, false).whole_wav(), raw);
+        execute(fixture.app.handle(), &overlay, next).await.unwrap();
+        let calls = provider.calls.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        assert!(!calls[2].1.voice_isolation);
     });
 }
 

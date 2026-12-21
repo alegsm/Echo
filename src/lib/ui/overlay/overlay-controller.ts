@@ -11,6 +11,7 @@ export const errorLabels: Record<EchoErrorCode, string> = {
   shortcut_conflict: 'Shortcut unavailable',
   microphone_permission_denied: 'Microphone denied',
   microphone_unavailable: 'Microphone unavailable',
+  voice_isolation_unavailable: 'Voice isolation unavailable',
   capture_failed: 'Capture failed',
   empty_audio: 'No speech detected',
   missing_provider_key: 'Provider key missing',

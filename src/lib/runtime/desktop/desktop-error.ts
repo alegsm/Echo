@@ -1,10 +1,11 @@
-import type { EchoErrorCode } from '#lib/core/types.ts';
+import { voiceIsolationError, type EchoErrorCode } from '#lib/core/types.ts';
 import { isNativeCaptureError } from '#lib/runtime/desktop/native-capture-client.ts';
 import { isSttJobError } from '#lib/runtime/desktop/native-transcription-client.ts';
 
 export function runtimeErrorCode(error: unknown): EchoErrorCode {
   if (hasEchoErrorCode(error)) return error.code;
   if (isNativeCaptureError(error)) {
+    if (error.code === 'voice_isolation_unavailable') return error.code;
     if (error.code === 'microphone_permission_denied') return 'microphone_permission_denied';
     // Matches capture_error in src-tauri/src/services/runtime.rs, which classifies capture events.
     if (error.code === 'microphone_unavailable' || error.code === 'device_unavailable') return 'microphone_unavailable';
@@ -22,6 +23,7 @@ export function runtimeErrorCode(error: unknown): EchoErrorCode {
 }
 
 export function runtimeErrorMessage(error: unknown, code: EchoErrorCode) {
+  if (code === 'voice_isolation_unavailable') return voiceIsolationError;
   if (code === 'local_failed') return 'Local transcription failed. Check Transcription > Local models.';
   if (isSttJobError(error)) return error.message;
   if (code === 'empty_audio') return 'No usable speech was captured.';

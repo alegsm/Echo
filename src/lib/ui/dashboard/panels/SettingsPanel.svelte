@@ -1,6 +1,7 @@
 <script lang="ts">
   import PageHeader from '../layout/PageHeader.svelte';
   import KeybindsPanel from './KeybindsPanel.svelte';
+  import MicrophonePanel from './MicrophonePanel.svelte';
   import LanguagesPanel from './LanguagesPanel.svelte';
   import TranscriptionPanel from './TranscriptionPanel.svelte';
   import PermissionsPanel from './PermissionsPanel.svelte';
@@ -15,6 +16,7 @@
   <button type="button" class="setup-entry" onclick={() => ctx.setActiveTab('setup')}>{ctx.setupRequired() ? 'Finish setup to start transcribing' : 'Run setup again'}</button>
   <div class="settings-grid">
     <KeybindsPanel />
+    <MicrophonePanel />
     <LanguagesPanel />
     <TranscriptionPanel />
     <PermissionsPanel />

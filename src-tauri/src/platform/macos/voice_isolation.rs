@@ -188,9 +188,9 @@ pub(crate) struct VoiceIsolation {
 }
 
 impl VoiceIsolation {
-    pub(crate) fn new() -> Result<Self, ()> {
+    fn component() -> Handle {
         // SAFETY: A null previous handle starts enumeration. The C description lives through the call.
-        let component = unsafe {
+        unsafe {
             AudioComponentFindNext(
                 ptr::null_mut(),
                 &Component {
@@ -201,7 +201,15 @@ impl VoiceIsolation {
                     mask: 0,
                 },
             )
-        };
+        }
+    }
+
+    pub(crate) fn available() -> bool {
+        !Self::component().is_null()
+    }
+
+    pub(crate) fn new() -> Result<Self, ()> {
+        let component = Self::component();
         if component.is_null() {
             return Err(());
         }

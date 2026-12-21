@@ -222,6 +222,12 @@ pub struct SettingsPatch {
         deserialize_with = "explicit_value",
         skip_serializing_if = "Option::is_none"
     )]
+    pub voice_isolation: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "explicit_value",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub transcription_source: Option<TranscriptionSource>,
     #[serde(
         default,
@@ -315,6 +321,7 @@ pub struct SettingsEnvelope {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SettingsField {
+    VoiceIsolation,
     PushToTalkShortcut,
     FallbackShortcut,
     TranscriptionSource,

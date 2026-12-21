@@ -8,7 +8,12 @@ export type PermissionItem = {
   granted: boolean;
   message: string | undefined;
 };
-export type DesktopPermissions = Record<PermissionKind, PermissionItem> & { platform: 'macos' | 'windows' | 'linux' };
+export type DesktopPermissions = Record<PermissionKind, PermissionItem> & {
+  platform: 'macos' | 'windows' | 'linux';
+  voiceIsolationAvailable?: boolean;
+};
+
+export const voiceIsolationError = 'Voice isolation unavailable. Try again or turn it off in Settings > Microphone.';
 
 type EchoMode = 'desktop';
 
@@ -26,6 +31,7 @@ export type EchoErrorCode =
   | 'shortcut_conflict'
   | 'microphone_permission_denied'
   | 'microphone_unavailable'
+  | 'voice_isolation_unavailable'
   | 'capture_failed'
   | 'empty_audio'
   | 'missing_provider_key'
@@ -38,6 +44,7 @@ export type EchoErrorCode =
   | 'not_implemented';
 
 export type EchoSnapshot = {
+  voiceIsolationActive?: boolean;
   nativeModifierAvailable?: boolean | null;
   mode: EchoMode;
   state: EchoState;

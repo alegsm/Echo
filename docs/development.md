@@ -26,6 +26,8 @@ Background mode adds two behaviors that reach outside a checkout. Read both befo
 - **Single instance.** Echo allows one running copy per app identifier. After a packaged Echo of this version has started, `bun run tauri:dev` with the same identifier (`app.echostt.desktop`) hands its launch to the packaged Echo through the single-instance plugin and exits, so no development window opens. Quit the packaged Echo first, from the tray's **Quit Echo** or, on macOS, with Cmd+Q while its dashboard is open. With the dashboard hidden, Echo is out of the Dock and Cmd+Tab, so use **Quit Echo**. A running development build does the same to a packaged launch. A development build also writes a real login item for its own executable if you turn on **Start Echo at login**. Turn it off before you quit.
 - **Settings downgrade.** Quit Echo and back up [`echo.sqlite3`](../README.md#locations) before using a new build. Restore a backup from the target version before downgrading. Echo 0.3.2 rejects newer keys such as `runInBackground` and `launchAtLogin`. Removing those keys alone cannot undo later Local settings.
 
+Before downgrading to a build without Voice isolation, turn it off in Settings > Microphone in the newer build. This removes `voiceIsolation` from the saved row. Older builds reject that key. Other downgrade restrictions still apply.
+
 For a downgrade to the immediate predecessor of Languages, first open Settings → Languages in the newer build. Leave Dynamic by choosing Automatic or Fixed. If the Fixed menu includes a saved tag outside the ten standard choices, restore it as Fixed. Remove every favorite. Quit Echo and verify the settings JSON in `echo.sqlite3` has no `languageMode`, `favoriteLanguages` or `unlistedLanguage` keys. This preserves History. Older destination restrictions still apply. Downgrading cannot recall information already sent.
 
 Choosing Q8_0 without a saved Apple Speech language writes the marker `[3,source,model]`. With a saved Apple language, Echo uses `[2,source,model,locale]`. Switching back to Hosted or Q4_K_M keeps the explicit model field. Restore a pre-Q8 backup before returning to a build without Q8 support. See [Storage](architecture.md#storage) for the older formats.
@@ -77,6 +79,8 @@ APPLE_SIGNING_IDENTITY='Developer ID Application: YOUR NAME (TEAMID)' bun run ta
 
 The placeholder must be replaced with your installed identity. Ad-hoc signing is neither a distribution signature nor notarization. These commands do not establish a published or notarized release. Keep signing credentials outside the repository. Record the source commit and whether the checkout was dirty with each acceptance build.
 
+[The macOS bundle config](../src-tauri/tauri.macos.conf.json) includes [VOICE-ISOLATION-LICENSES.txt](../src-tauri/VOICE-ISOLATION-LICENSES.txt) on both Apple silicon and Intel. Check `Contents/Resources/VOICE-ISOLATION-LICENSES.txt` against that file in ordinary and optional helper builds. Keep the rustvani-vad and Silero notices alongside any local engine notices. Only the Apple silicon target links `rustvani-vad` 0.1.0 with default features disabled. Its embedded Silero weights require no separate model download.
+
 ### Optional local engine test bundle
 
 On Apple silicon, start with the dependencies above and an offline Cargo cache.
@@ -99,7 +103,7 @@ to stop after staging the tested helper. Ordinary builds need no engine inputs.
 The app is `src-tauri/target/local-engine/cargo/aarch64-apple-darwin/release/bundle/macos/Echo.app`.
 Inside it, `Contents/MacOS/echo-local-engine` sits beside Echo and
 `Contents/Resources/local-engine/` contains the two license files.
-The bundle contains no model weights. For local installation, use the signing
+The bundle contains no Parakeet weights. For local installation, use the signing
 commands above with a staged copy of this app.
 
 Use an isolated test account. Quit Echo and back up [the database](../README.md#locations) before first choosing Q8_0. Restore that backup before downgrading to a build without Q8_0, even after selecting Hosted or Q4_K_M. Keep a pre-Local backup for older builds.

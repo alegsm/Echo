@@ -32,6 +32,7 @@ type CaptureErrorCode =
   | 'microphone_busy'
   | 'microphone_permission_denied'
   | 'microphone_unavailable'
+  | 'voice_isolation_unavailable'
   | 'device_config_failed'
   | 'stream_build_failed'
   | 'stream_play_failed'
@@ -83,6 +84,7 @@ export type AudioArtifact = {
 };
 
 export type CaptureEvent = {
+  voiceIsolationActive?: boolean;
   elapsedMs: number;
   limitMs: number;
   artifactBytes: number;

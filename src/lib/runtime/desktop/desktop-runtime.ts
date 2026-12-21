@@ -1,4 +1,4 @@
-import { hasPreviewSpeech, type DestinationChange } from '#lib/core/types.ts';
+import { hasPreviewSpeech, voiceIsolationError, type DestinationChange } from '#lib/core/types.ts';
 import type { EchoSettings, ProviderId } from '#lib/core/settings.ts';
 import type {
   DesktopPermissions,
@@ -377,6 +377,8 @@ class DesktopRuntime implements EchoRuntime {
     } else if (event.error) {
       this.hotkeys.reset();
       this.partialTranscript.clear(event.intentId!);
+      // A failure after start has no pending command to reject.
+      if (event.error === 'voice_isolation_unavailable') this.emitError(event.error, voiceIsolationError);
       void this.settle(() => this.dictation.cancel());
     }
   }
