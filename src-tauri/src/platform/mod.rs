@@ -29,6 +29,8 @@ use windows as selected_platform;
 #[cfg(any(target_os = "windows", test))]
 mod windows_input;
 
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+pub(crate) use macos::voice_isolation::{VoiceIsolation, SLICE as ISOLATION_SLICE};
 pub type NativeModifierMonitor = selected_platform::NativeModifierMonitor;
 #[cfg(target_os = "windows")]
 pub use windows::window_icon::WindowIcons;

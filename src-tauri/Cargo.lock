@@ -1166,6 +1166,7 @@ dependencies = [
  "reqwest 0.12.28",
  "reqwest 0.13.4",
  "rusqlite",
+ "rustvani-vad",
  "serde",
  "serde_json",
  "sha2",
@@ -4068,6 +4069,15 @@ dependencies = [
  "ring",
  "rustls-pki-types",
  "untrusted",
+]
+
+[[package]]
+name = "rustvani-vad"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2cc210439bd4e6a512ea0bdd78e24cdcb69af13dfadc71fe7f07ad96e955303c"
+dependencies = [
+ "log",
 ]
 
 [[package]]
