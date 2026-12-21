@@ -191,6 +191,7 @@ impl Segmenter {
             None
         };
         self.segments.push(AudioSegment {
+            protected_samples: None,
             cut_kind,
             ordinal: self.segments.len() as u32,
             duration_ms,

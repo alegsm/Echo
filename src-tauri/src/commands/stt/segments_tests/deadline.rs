@@ -2,6 +2,7 @@ use super::*;
 
 fn deadline_event(outcome: &'static str, idle: bool) -> crate::audio::CaptureEvent {
     crate::audio::CaptureEvent {
+        voice_isolation_active: false,
         elapsed_ms: 0,
         limit_ms: 600_000,
         sequence: 1,
@@ -466,5 +467,25 @@ fn inactive_owner_and_expiry_release_a_blocked_preview_immediately() {
                 .await
                 .unwrap();
         }
+    });
+}
+
+#[test]
+fn voice_isolation_failure_retires_the_matching_preview_job() {
+    tauri::async_runtime::block_on(async {
+        let fixture = DeadlineFixture::new().await;
+        let mut event = deadline_event("segment_failed", true);
+        event.intent_id = Some("intent".into());
+        event.session_id = Some("session".into());
+        event.error = Some(crate::audio::CaptureErrorCode::VoiceIsolationUnavailable);
+        fixture.event(&event, Duration::from_secs(60));
+        assert!(!fixture.registered());
+        assert_eq!(fixture.retired.lock().unwrap().len(), 1);
+        let state = fixture.runtime.apply_capture_event(&event).unwrap();
+        assert_eq!(
+            state.snapshot.state,
+            crate::services::runtime::EchoState::Error
+        );
+        assert!(fixture.entry.run.submit(&audio(2, true, None)).is_err());
     });
 }

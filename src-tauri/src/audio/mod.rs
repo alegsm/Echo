@@ -9,8 +9,13 @@ mod artifacts;
 mod backend;
 mod device_observation;
 mod gate;
-#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod isolation;
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+pub(crate) use isolation::tests::vowel;
+mod processing;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod protected;
 mod resample;
 mod segmenter;
 mod tail_level;
@@ -293,6 +298,11 @@ impl DesktopAudioCapture {
                 mpsc::RecvTimeoutError::Timeout => unavailable("actor_timeout"),
                 mpsc::RecvTimeoutError::Disconnected => unavailable("actor_response"),
             })
+    }
+
+    #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn lose_processor(&self) {
+        self.request(ActorCommand::LoseProcessor).unwrap();
     }
 
     #[cfg(test)]

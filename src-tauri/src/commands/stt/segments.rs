@@ -491,7 +491,14 @@ impl CaptureDictations {
         });
         if terminal_idle && event.error.is_some() {
             if let Some(intent_id) = &event.intent_id {
-                self.cancel_session(intent_id, event.session_id.as_deref());
+                let job = self.cancel_session(intent_id, event.session_id.as_deref());
+                // A processor failure after preview has no release command to settle
+                // the job. Retire it before publishing the terminal capture state.
+                if event.error == Some(crate::audio::CaptureErrorCode::VoiceIsolationUnavailable) {
+                    if let Some(job) = job {
+                        on_retired(vec![job]);
+                    }
+                }
             }
             return;
         }
@@ -545,7 +552,11 @@ impl CaptureDictations {
         self.cancel_session(intent_id, None);
     }
 
-    pub(crate) fn cancel_session(&self, intent_id: &str, session: Option<&str>) {
+    pub(crate) fn cancel_session(
+        &self,
+        intent_id: &str,
+        session: Option<&str>,
+    ) -> Option<ActiveJob> {
         let removed = self.entries.lock().ok().and_then(|mut entries| {
             let entry = entries.get(intent_id)?;
             if session.is_some_and(|id| entry.request.session_id != id) {
@@ -553,9 +564,9 @@ impl CaptureDictations {
             }
             entries.remove(intent_id)
         });
-        if let Some(entry) = removed {
-            entry.cancel();
-        }
+        let entry = removed?;
+        entry.cancel();
+        entry.run.job()
     }
 
     pub(crate) fn cancel_all(&self) {

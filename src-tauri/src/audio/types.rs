@@ -147,6 +147,7 @@ pub enum CaptureErrorCode {
     MicrophoneBusy,
     MicrophonePermissionDenied,
     MicrophoneUnavailable,
+    VoiceIsolationUnavailable,
     DeviceConfigFailed,
     StreamBuildFailed,
     StreamPlayFailed,
@@ -229,6 +230,7 @@ fn is_retryable(code: CaptureErrorCode) -> bool {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CaptureEvent {
+    pub voice_isolation_active: bool,
     pub elapsed_ms: u64,
     pub limit_ms: u64,
     pub sequence: u64,
@@ -312,6 +314,8 @@ pub enum SegmentCutKind {
 /// One closed piece. A dropped silent piece keeps its ordinal and has no bytes.
 #[derive(Clone, Debug)]
 pub struct AudioSegment {
+    /// Absolute range of the retained PCM16 at 16 kHz. Legacy pieces concatenate directly.
+    pub(crate) protected_samples: Option<std::ops::Range<usize>>,
     pub cut_kind: SegmentCutKind,
     pub ordinal: u32,
     pub duration_ms: u64,

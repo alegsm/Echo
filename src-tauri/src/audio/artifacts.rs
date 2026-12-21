@@ -406,11 +406,7 @@ impl ArtifactStore {
 
 impl NativeAudioArtifact {
     pub(crate) fn whole_wav(&self) -> Arc<[u8]> {
-        assemble_wav(
-            self.segments
-                .iter()
-                .filter_map(|segment| segment.bytes.as_ref()),
-        )
+        assemble_wav(&self.segments)
     }
 
     /// Select exactly two adjacent, encoded pieces, including during capture.
@@ -419,24 +415,44 @@ impl NativeAudioArtifact {
         if pair[0].ordinal != left || pair[1].ordinal != left + 1 {
             return None;
         }
-        let first = pair[0].bytes.as_ref().filter(|bytes| bytes.len() > 44)?;
-        let second = pair[1].bytes.as_ref().filter(|bytes| bytes.len() > 44)?;
-        Some(assemble_wav([first, second].into_iter()))
+        if pair
+            .iter()
+            .any(|piece| piece.bytes.as_ref().is_none_or(|bytes| bytes.len() <= 44))
+        {
+            return None;
+        }
+        Some(assemble_wav(pair))
     }
 }
 
-fn assemble_wav<'a>(mut pieces: impl Iterator<Item = &'a Arc<[u8]>> + Clone) -> Arc<[u8]> {
-    let Some(first) = pieces.next() else {
+fn assemble_wav(segments: &[AudioSegment]) -> Arc<[u8]> {
+    let mut pieces = segments
+        .iter()
+        .filter_map(|piece| Some((piece.bytes.as_ref()?, piece.protected_samples.as_ref())));
+    let Some((first, first_range)) = pieces.next() else {
         return Arc::from([]);
     };
-    let mut pieces = pieces.peekable();
-    if pieces.peek().is_none() {
+    let Some((_, last_range)) = pieces.clone().next_back() else {
         return Arc::clone(first);
-    }
-    let capacity = first.len() + pieces.clone().map(|piece| piece.len() - 44).sum::<usize>();
+    };
+    let capacity = match (first_range, last_range) {
+        (Some(first), Some(last)) => 44 + (last.end - first.start) * 2,
+        _ => {
+            first.len()
+                + pieces
+                    .clone()
+                    .map(|(piece, _)| piece.len() - 44)
+                    .sum::<usize>()
+        }
+    };
     let mut bytes = Vec::with_capacity(capacity);
     bytes.extend_from_slice(first);
-    for piece in pieces {
+    for (piece, range) in pieces {
+        if let (Some(origin), Some(current)) = (first_range, range) {
+            // Restore both trimmed edges and entire silent ordinals, without
+            // synthesizing any audio before the first or after the last word.
+            bytes.resize(44 + (current.start - origin.start) * 2, 0);
+        }
         bytes.extend_from_slice(&piece[44..]);
     }
     let data_length = (bytes.len() - 44) as u32;

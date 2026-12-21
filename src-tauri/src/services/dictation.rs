@@ -124,6 +124,7 @@ pub enum LanguageContext {
 
 #[derive(Clone, Debug)]
 pub struct FrozenJobSettings {
+    pub(crate) voice_isolation: bool,
     pub(crate) correction: Option<super::polish::Instructions>,
     pub(crate) activity: super::local_engine::Activity,
     pub(crate) local: Option<Arc<super::local_engine::Engine>>,

@@ -19,6 +19,7 @@ pub enum EchoState {
 pub enum EchoErrorCode {
     MicrophonePermissionDenied,
     MicrophoneUnavailable,
+    VoiceIsolationUnavailable,
     CaptureFailed,
     EmptyAudio,
     MissingProviderKey,
@@ -31,6 +32,7 @@ pub enum EchoErrorCode {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EchoSnapshot {
+    pub voice_isolation_active: bool,
     pub mode: &'static str,
     pub native_modifier_available: Option<bool>,
     pub state: EchoState,

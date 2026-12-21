@@ -140,6 +140,8 @@ impl TryFrom<String> for LanguageMode {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PersistedSettings {
     #[serde(default)]
+    pub voice_isolation: bool,
+    #[serde(default)]
     pub transcription_source: TranscriptionSource,
     #[serde(default)]
     pub local_model: LocalModel,
@@ -178,6 +180,7 @@ fn default_recopy_on_double_tap() -> bool {
 impl Default for PersistedSettings {
     fn default() -> Self {
         Self {
+            voice_isolation: false,
             transcription_source: TranscriptionSource::Hosted,
             local_model: LocalModel::default(),
             apple_speech_locale: None,

@@ -2035,3 +2035,72 @@ fn consecutive_local_groups_send_only_the_current_target_and_never_reopen_a_tail
         }
     });
 }
+
+#[test]
+fn voice_isolation_preserves_gaps_in_repair_and_whole_recovery_only_below_a_minute() {
+    tauri::async_runtime::block_on(async {
+        for duration in [59_999, 60_000] {
+            let jobs = TranscriptionJobs::default();
+            let provider = Arc::new(FakeProvider {
+                wav_ordinals: true,
+                delay_ms: Some(1),
+                fail: Some(3),
+                whole_outcome: Some(Ok("recovered".into())),
+                ..Default::default()
+            });
+            let run = dictation(
+                &jobs,
+                provider.clone(),
+                Arc::new(Mutex::new(FrozenJobSettings {
+                    voice_isolation: true,
+                    ..settings()
+                })),
+            );
+            let mut bundle = release_audio(duration, 4);
+            let pieces = Arc::make_mut(&mut bundle.segments);
+            pieces[0].cut_kind = crate::audio::SegmentCutKind::Valley;
+            pieces[2].bytes = None;
+            for (piece, start) in pieces.iter_mut().zip([19, 108, 417, 32011]) {
+                piece.protected_samples =
+                    Some(start..start + if piece.bytes.is_some() { 16 } else { 0 });
+            }
+            let mut live = bundle.clone();
+            live.is_complete = false;
+            live.segments = Arc::from(&bundle.segments[..3]);
+            run.submit(&live).unwrap();
+            wait_until(|| provider.completed.load(Ordering::SeqCst) == 2).await;
+            if duration < 60_000 {
+                wait_until(|| provider.pair_completed.load(Ordering::SeqCst) == 1).await;
+            }
+            let (_, result) = run.release(&bundle).await.unwrap();
+            assert_eq!(result.partial, duration == 60_000);
+            assert!(bundle.pair_wav(1).is_none() && bundle.pair_wav(2).is_none());
+            let mut expected = vec![0; (32011 - 19 + 16) * 2];
+            for piece in bundle.segments.iter().filter(|s| s.bytes.is_some()) {
+                let offset = (piece.protected_samples.as_ref().unwrap().start - 19) * 2;
+                expected[offset..offset + 32].copy_from_slice(&piece.bytes.as_ref().unwrap()[44..]);
+            }
+            let mut calls = provider.calls.lock().unwrap().clone();
+            calls.sort_by_key(|(id, _)| *id);
+            assert_eq!(
+                calls.iter().map(|call| call.0).collect::<Vec<_>>(),
+                [0, 1, 3, 3]
+            );
+            assert!(calls.iter().all(|c| c.1.voice_isolation));
+            let wavs = provider.reconstructed.lock().unwrap();
+            if duration < 60_000 {
+                assert_eq!(wavs.len(), 2);
+                assert_eq!(
+                    crate::audio::wav::pcm16_mono_data(&wavs[0]).unwrap(),
+                    &expected[..(108 - 19 + 16) * 2]
+                );
+                assert_eq!(
+                    crate::audio::wav::pcm16_mono_data(&wavs[1]).unwrap(),
+                    expected
+                );
+            } else {
+                assert!(wavs.is_empty());
+            }
+        }
+    });
+}

@@ -10,6 +10,7 @@ struct CapturePreparation {
 }
 
 struct PlayedCapture<Stream> {
+    processing: crate::audio::processing::Processing,
     opened: super::super::backend::OpenedCapture<Stream>,
     preparation: CapturePreparation,
     started_at: Instant,
@@ -112,6 +113,22 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
         if !self.gate.is_current(reservation.generation) {
             return self.drop_late_stream(reservation, preparation, opened.stream, "open");
         }
+        let enabled = reservation
+            .route
+            .as_ref()
+            .is_some_and(|route| route.voice_isolation);
+        let processing = crate::audio::processing::Processing::new(
+            enabled,
+            opened.sample_rate,
+            opened.channel_count,
+            &self.policy,
+        );
+        if !self.gate.is_current(reservation.generation) {
+            return self.drop_late_stream(reservation, preparation, opened.stream, "prepare");
+        }
+        let processing = processing.inspect_err(|error| {
+            self.fail_start(reservation, preparation.diagnostics.take(), error.clone());
+        })?;
         preparation.device_observer = start_device_observation(
             reservation,
             preparation.diagnostics.as_ref(),
@@ -130,6 +147,7 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
             return self.drop_late_stream(reservation, preparation, opened.stream, "play");
         }
         Ok(PlayedCapture {
+            processing,
             opened,
             preparation,
             started_at,
@@ -176,11 +194,8 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
             stream: Some(played.opened.stream),
             buffer: played.preparation.buffer,
             meter: None,
-            segmenter: super::super::segmenter::Segmenter::new(
-                played.opened.sample_rate,
-                played.opened.channel_count,
-                &self.policy,
-            ),
+            pending: None,
+            segmenter: played.processing,
             artifact_id,
             stored_segment_count: 0,
             sample_rate: played.opened.sample_rate,
@@ -312,6 +327,12 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
             active.diagnostics.take(),
             capture_metrics(duration_ms, sample_count, bytes, active.channel_count),
         );
+        // Diagnostics can outlive a cancellation. Check again immediately before
+        // releasing the generation and publishing its sealed artifact.
+        let result = result.and_then(|metadata| {
+            self.check_generation(&active)?;
+            Ok(metadata)
+        });
         self.gate.release(active.reservation.generation);
         match result {
             Ok(metadata) => {
@@ -346,15 +367,17 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
                 "stop",
             ));
         }
-        self.drain_active(active)?;
-        active.segmenter.finish()?;
-        self.store_segments(active)?;
-        if !self.gate.is_current(active.reservation.generation) {
-            return Err(CaptureError::new(
-                CaptureErrorCode::CaptureCancelled,
-                "stop",
-            ));
+        // The actor may still own an earlier batch. Consume it before taking the
+        // callback queue one final time, after the stream has stopped.
+        if active.pending.is_some() {
+            self.drain_active(active)?;
         }
+        self.drain_active(active)?;
+        self.check_generation(active)?;
+        active.segmenter.finish()?;
+        self.check_generation(active)?;
+        self.store_segments(active)?;
+        self.check_generation(active)?;
         if active
             .segmenter
             .segments()
@@ -376,18 +399,63 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
         &mut self,
         active: &mut ActiveCapture<Backend::Stream>,
     ) -> Result<(), CaptureError> {
-        // take() releases the callback lock before segmentation, resampling or encoding.
-        let blocks = active.buffer.take()?;
-        if let Some(meter) = &mut active.meter {
-            meter.measure(&blocks, self.now());
-        }
-        for block in blocks {
-            let result = active.segmenter.push(&block);
+        self.check_generation(active)?;
+        let mut blocks = match active.pending.take() {
+            Some(pending) => pending,
+            None => {
+                let blocks = active.buffer.take()?;
+                if let Some(meter) = &mut active.meter {
+                    meter.measure(&blocks, self.now());
+                }
+                blocks
+            }
+        };
+        // A short live batch leaves room for commands and deadline checks. DrainedPcmBlocks
+        // owns the outstanding pool reservation and recycles leftovers on every exit.
+        let protected = active.segmenter.protected();
+        let rate = active.sample_rate as usize * usize::from(active.channel_count);
+        let mut budget = if protected && active.stream.is_some() {
+            rate.div_ceil(10)
+        } else {
+            usize::MAX
+        };
+        for block in blocks.by_ref() {
+            let chunk_size = if protected {
+                rate.div_ceil(32)
+            } else {
+                block.len()
+            };
+            let result = block.chunks(chunk_size).try_for_each(|samples| {
+                self.check_generation(active)?;
+                active.segmenter.push(samples)
+            });
+            budget = budget.saturating_sub(block.len());
             active.buffer.recycle(block)?;
             result?;
+            self.check_generation(active)?;
             self.store_segments(active)?;
+            if budget == 0 {
+                break;
+            }
+        }
+        if !blocks.is_empty() {
+            active.pending = Some(blocks);
         }
         Ok(())
+    }
+
+    fn check_generation(
+        &self,
+        active: &ActiveCapture<Backend::Stream>,
+    ) -> Result<(), CaptureError> {
+        if self.gate.is_current(active.reservation.generation) {
+            Ok(())
+        } else {
+            Err(CaptureError::new(
+                CaptureErrorCode::CaptureCancelled,
+                "process",
+            ))
+        }
     }
 
     fn store_segments(

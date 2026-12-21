@@ -600,6 +600,7 @@ fn ordinal_bundle(count: u32) -> NativeAudioArtifact {
     let mut bundle = audio(1, false, None);
     bundle.segments = (0..count)
         .map(|ordinal| AudioSegment {
+            protected_samples: None,
             ordinal,
             duration_ms: 2_000,
             cut_kind: crate::audio::SegmentCutKind::QuietWindow,

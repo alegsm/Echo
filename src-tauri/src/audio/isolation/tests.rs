@@ -144,7 +144,7 @@ fn real_isolation_keeps_exact_timeline_and_silence_across_irregular_input() {
 
 // A pitched pulse train with moving formants supplies distinct timing markers
 // without recordings, synthesis services or claims about word recognition.
-fn vowel(i: usize) -> f32 {
+pub(crate) fn vowel(i: usize) -> f32 {
     use std::f32::consts::TAU;
     let time = i as f32 / 16_000.;
     let phase = TAU * (121. * time + 32. * time * time);

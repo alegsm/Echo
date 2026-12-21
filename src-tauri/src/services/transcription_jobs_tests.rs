@@ -84,6 +84,7 @@ fn request(intent_id: &str, session_id: &str, artifact_id: &str) -> JobRequest {
 
 fn settings() -> FrozenJobSettings {
     FrozenJobSettings {
+        voice_isolation: false,
         correction: Some(Default::default()),
         activity: Default::default(),
         local: None,

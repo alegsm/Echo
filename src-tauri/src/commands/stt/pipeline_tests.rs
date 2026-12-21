@@ -55,6 +55,7 @@ fn artifact() -> NativeAudioArtifact {
             channel_count: 1,
         },
         segments: Arc::from([AudioSegment {
+            protected_samples: None,
             cut_kind: crate::audio::SegmentCutKind::ReleaseTail,
             ordinal: 0,
             duration_ms: 800,
@@ -175,6 +176,7 @@ fn segments_pair_wav_rejects_missing_silent_or_nonadjacent_pieces() {
     let mut pieces = Vec::new();
     for ordinal in 0..3 {
         pieces.push(AudioSegment {
+            protected_samples: None,
             ordinal,
             duration_ms: 1,
             bytes: Some(wav.clone()),

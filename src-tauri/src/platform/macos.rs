@@ -14,7 +14,7 @@ use objc2_av_foundation::{AVAuthorizationStatus, AVCaptureDevice, AVMediaType, A
 pub(super) mod clipboard;
 pub mod fn_key;
 mod modifier_monitor;
-#[cfg(all(test, target_arch = "aarch64"))]
+#[cfg(target_arch = "aarch64")]
 pub(crate) mod voice_isolation;
 
 pub use modifier_monitor::{

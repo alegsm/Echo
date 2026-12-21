@@ -57,6 +57,8 @@ pub(crate) enum ActorCommand {
     DiagnosticsActive(SyncSender<bool>),
     #[cfg(test)]
     DrainSegments(SyncSender<Vec<super::types::AudioSegment>>),
+    #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+    LoseProcessor(SyncSender<()>),
     #[cfg(test)]
     FreezeTime(SyncSender<()>),
     #[cfg(test)]
@@ -71,7 +73,8 @@ struct ActiveCapture<Stream> {
     stream: Option<Stream>,
     buffer: CaptureBuffer,
     meter: Option<level::Meter>,
-    segmenter: super::segmenter::Segmenter,
+    pending: Option<super::backend::DrainedPcmBlocks>,
+    segmenter: super::processing::Processing,
     artifact_id: String,
     stored_segment_count: usize,
     sample_rate: u32,
@@ -157,8 +160,15 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
         &self,
         commands: &Receiver<ActorCommand>,
     ) -> Result<ActorCommand, RecvTimeoutError> {
-        if self.active.is_some() {
-            return commands.recv_timeout(ACTIVE_MAINTENANCE_INTERVAL);
+        if let Some(active) = &self.active {
+            // Catch up after a stall without sleeping between batches. Always
+            // yield to queued commands before consuming the next batch.
+            let wait = if active.pending.is_some() {
+                Duration::ZERO
+            } else {
+                ACTIVE_MAINTENANCE_INTERVAL
+            };
+            return commands.recv_timeout(wait);
         }
         let Some(deadline) = self.artifacts.next_reap_at() else {
             return commands.recv().map_err(|_| RecvTimeoutError::Disconnected);
@@ -249,6 +259,15 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
                     .as_ref()
                     .map_or_else(Vec::new, |active| active.segmenter.segments().to_vec());
                 let _ = reply.send(segments);
+            }
+            #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+            ActorCommand::LoseProcessor(reply) => {
+                if let super::processing::Processing::Protected(p) =
+                    &mut self.active.as_mut().unwrap().segmenter
+                {
+                    p.lose_processor();
+                }
+                let _ = reply.send(());
             }
             #[cfg(test)]
             ActorCommand::FreezeTime(reply) => {

@@ -298,6 +298,7 @@ fn transcript_clear_requires_the_current_id() {
 
 fn capture_event(phase: CapturePhase, error: Option<CaptureErrorCode>) -> CaptureEvent {
     CaptureEvent {
+        voice_isolation_active: false,
         elapsed_ms: 0,
         limit_ms: 600_000,
         sequence: 1,
@@ -670,4 +671,28 @@ fn hook_health_snapshot_retains_lifecycle_changes_for_late_readers() {
         assert_eq!(read["snapshot"]["nativeModifierAvailable"], available);
         assert_eq!(event.snapshot.native_modifier_available, Some(available));
     }
+}
+
+#[test]
+fn voice_isolation_is_active_only_for_the_recording_and_reports_failure() {
+    let runtime = EchoRuntime::default();
+    let mut live = capture_event(CapturePhase::Recording, None);
+    live.voice_isolation_active = true;
+    let recording = runtime.apply_capture_event(&live).unwrap();
+    assert_eq!(
+        serde_json::to_value(&recording.snapshot).unwrap()["voiceIsolationActive"],
+        true
+    );
+    let ended = runtime
+        .apply_capture_event(&capture_event(
+            CapturePhase::Idle,
+            Some(CaptureErrorCode::VoiceIsolationUnavailable),
+        ))
+        .unwrap();
+    assert!(ended.sequence > recording.sequence);
+    assert!(!ended.snapshot.voice_isolation_active);
+    assert_eq!(
+        serde_json::to_value(ended.snapshot).unwrap()["lastError"],
+        "voice_isolation_unavailable"
+    );
 }

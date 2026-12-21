@@ -77,6 +77,7 @@ pub(super) fn freeze_provider_settings(
     let language_context = language_context(settings)?;
     let prompt = transcription_prompt(provider_id, settings);
     Ok(FrozenJobSettings {
+        voice_isolation: settings.voice_isolation,
         correction: None,
         activity: Default::default(),
         local: None,

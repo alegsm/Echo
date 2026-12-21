@@ -3,7 +3,7 @@
 //! cancellation or any error. Never replay input after an error.
 mod converter;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 use std::collections::VecDeque;
 

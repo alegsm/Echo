@@ -764,6 +764,7 @@ fn progress_uses_only_the_capture_channel() {
         seen.fetch_add(1, Ordering::SeqCst);
     });
     let mut event = CaptureEvent {
+        voice_isolation_active: false,
         sequence: 1,
         phase: CapturePhase::Recording,
         purpose: Some(CapturePurpose::PushToTalk),

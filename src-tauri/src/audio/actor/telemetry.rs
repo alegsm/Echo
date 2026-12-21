@@ -160,6 +160,11 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
     ) {
         self.sequence += 1;
         (self.event_sink)(CaptureEvent {
+            voice_isolation_active: snapshot.phase == CapturePhase::Recording
+                && self
+                    .active
+                    .as_ref()
+                    .is_some_and(|active| active.segmenter.protected()),
             elapsed_ms,
             limit_ms: self.policy.maximum_capture_duration.as_millis() as u64,
             sequence: self.sequence,
@@ -263,6 +268,7 @@ pub(super) fn capture_error_name(code: CaptureErrorCode) -> &'static str {
         CaptureErrorCode::FirstCallbackTimeout => "first_callback_timeout",
         CaptureErrorCode::PcmMemoryLimit => "pcm_memory_limit",
         CaptureErrorCode::RecordingTooShort => "recording_too_short",
+        CaptureErrorCode::VoiceIsolationUnavailable => "voice_isolation_unavailable",
         CaptureErrorCode::LowSignal => "low_signal",
         _ => "capture_failed",
     }

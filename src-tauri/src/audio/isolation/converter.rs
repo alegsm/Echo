@@ -23,8 +23,8 @@ impl Converter {
         }
         let (cutoff, radius, divisor) = sinc_shape(rate);
         let phases = SAMPLE_RATE / divisor;
-        // Standard rates need at most 320 phases. Avoid a potentially huge
-        // table for unusual rates with few common factors.
+        // Bound the coefficient table. Rates requiring more phases
+        // (including 11,025 Hz with 640) compute kernels on demand.
         let kernels = if rate != SAMPLE_RATE && phases <= 320 {
             (0..phases)
                 .map(|phase| sinc_kernel(f64::from(phase) / f64::from(phases), cutoff, radius))
