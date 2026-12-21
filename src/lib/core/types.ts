@@ -8,7 +8,12 @@ export type PermissionItem = {
   granted: boolean;
   message: string | undefined;
 };
-export type DesktopPermissions = Record<PermissionKind, PermissionItem> & { platform: 'macos' | 'windows' | 'linux' };
+export type DesktopPermissions = Record<PermissionKind, PermissionItem> & {
+  platform: 'macos' | 'windows' | 'linux';
+  voiceIsolationAvailable?: boolean;
+};
+
+export const voiceIsolationError = 'Voice isolation unavailable. Try again or turn it off in Settings > Microphone.';
 
 type EchoMode = 'desktop';
 
@@ -26,6 +31,7 @@ export type EchoErrorCode =
   | 'shortcut_conflict'
   | 'microphone_permission_denied'
   | 'microphone_unavailable'
+  | 'voice_isolation_unavailable'
   | 'capture_failed'
   | 'empty_audio'
   | 'missing_provider_key'
@@ -38,6 +44,7 @@ export type EchoErrorCode =
   | 'not_implemented';
 
 export type EchoSnapshot = {
+  voiceIsolationActive?: boolean;
   nativeModifierAvailable?: boolean | null;
   mode: EchoMode;
   state: EchoState;
@@ -55,7 +62,16 @@ export type ProviderKeySearchOutcome = 'found' | 'not_found' | 'invalid' | 'unav
 
 export type PartialTranscriptStatus = 'retrying' | 'gap' | 'recovered';
 
+/** Half-open UTF-16 ranges within bounded, complete word tails. */
+export type PreviewCorrections = {
+  baseOrdinal?: number;
+  tailStart: number;
+  edits: { start: number; end: number; fromStart?: number; fromEnd?: number }[];
+};
+
 export type PartialTranscriptProjection = {
+  corrections?: PreviewCorrections;
+  canCorrect?: boolean;
   /** Present on full snapshots, even with no emphasis. Half-open UTF-16 offsets. */
   changedWords?: { start: number; end: number }[];
   status?: PartialTranscriptStatus;
@@ -73,13 +89,20 @@ export type DictationActions = {
   recovery?: { id: number; secondsRemaining: number; count: number };
 };
 
+export const LEVEL_LIFETIME_MS = 150;
+
+export function hasPreviewSpeech(projection: PartialTranscriptProjection) {
+  return !projection.status && projection.text.split('[Transcription gap]').some(part => part.trim().length > 0);
+}
+
 export type EchoRuntimeEvent =
+  | { type: 'recording_level'; intentId: string; sessionId: string; measuredAtMs: number; level: number | null }
   | ({ type: 'dictation_actions_changed' } & DictationActions)
   | { type: 'state_changed'; snapshot: EchoSnapshot }
   | { type: 'hands_free_changed'; active: boolean }
   | { type: 'recording_progress'; intentId: string; sessionId: string; elapsedMs: number; limitMs: number }
   | { type: 'partial_transcript_changed'; projection: PartialTranscriptProjection }
-  | { type: 'transcript_completed'; transcript: TranscriptRecord; dictationId?: string }
+  | { type: 'transcript_completed'; transcript: TranscriptRecord; dictationId?: string; corrections?: PreviewCorrections }
   | { type: 'history_changed'; recordId?: string }
   | { type: 'credentials_updated' }
   | { type: 'settings_changed' }

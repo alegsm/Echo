@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { hostedLanguageNotice } from './languages-controller';
   import { dashboardGlow } from '../dashboard-motion';
   import { onDestroy, tick } from 'svelte';
   import { providerOptions, type ProviderId } from '#lib/core/settings.ts';
@@ -81,6 +82,7 @@
   <section aria-labelledby="settings-provider">
     <DashboardCard padding="var(--card-pad)">
       <div class="card-head"><h2 id="settings-provider" tabindex="-1">Provider</h2><span>One model each</span></div>
+      <p class="disclosure">{hostedLanguageNotice}</p>
       <div class="providers" role="group" aria-label="Provider">
         {#each providerOptions as option}
           <button {@attach dashboardGlow} id="provider-{option.id}" type="button" class="provider" class:echo-lit={provider.id === option.id} aria-pressed={provider.id === option.id} disabled={providerLocked() && provider.id !== option.id} onclick={() => void selectProvider(option.id)}>

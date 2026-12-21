@@ -479,3 +479,59 @@ fn apple_recording_ignores_stalled_inventory_and_silence_never_commits() {
         assert_eq!(fixture.capture.snapshot().unwrap().artifact_count, 0);
     });
 }
+
+#[test]
+fn voice_isolation_local_retries_reuse_the_original_filtered_audio_and_route() {
+    let _exclusive = HELPER.lock().unwrap();
+    tauri::async_runtime::block_on(async {
+        for apple in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let helper = root.path().join("fixture");
+            let fixture = if apple {
+                Fixture::synthetic_apple(root.path(), "malformed")
+            } else {
+                script(&helper, "exit 1");
+                let fixture = Fixture::new(root.path(), helper.clone(), None);
+                fixture.guard_hosted();
+                fixture
+            };
+            enable_isolation(&fixture);
+            let app = fixture.app.handle();
+            let overlay = owner("overlay");
+            let samples = (0..16_000).map(crate::audio::vowel).collect::<Vec<_>>();
+            let req = fixture.record("isolated-retry", &samples, false).await;
+            let original = captured_bundle(&fixture, &req, true).whole_wav();
+            assert_ne!(&*original, crate::audio::encode_wav(&samples, 16_000, 1));
+            let failure = execute(app, &overlay, req.clone()).await.unwrap_err();
+            assert_eq!(failure.code, SttJobErrorCode::LocalFailed);
+            let proof = failure.recovery.unwrap();
+            assert!(Arc::ptr_eq(
+                &original,
+                &captured_bundle(&fixture, &req, true).whole_wav()
+            ));
+            if apple {
+                fs::write(root.path().join("mode"), "ok").unwrap();
+            } else {
+                script(&helper, SUCCESS);
+            }
+            let result = recover(app, &overlay, req.clone(), &proof.token, false)
+                .await
+                .unwrap()
+                .unwrap();
+            if apple {
+                fixture.check_local(
+                    &req,
+                    &result,
+                    true,
+                    crate::storage::APPLE_MODEL,
+                    Some("en-US"),
+                );
+            } else {
+                fixture.check(&req, &result, true);
+            }
+            assert!(recover(app, &overlay, req, &proof.token, false)
+                .await
+                .is_err());
+        }
+    });
+}

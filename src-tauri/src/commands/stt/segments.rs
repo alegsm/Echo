@@ -43,6 +43,7 @@ impl Default for CaptureDictations {
 }
 
 struct Recovery {
+    polish: Option<Arc<crate::services::polish::Ready>>,
     epoch: u64,
     claim: OnceLock<crate::services::local_engine::Activity>,
     token: String,
@@ -255,6 +256,33 @@ impl CaptureDictations {
                 fake.inner().clone()
             });
         let mut entry = self.entry(request, jobs, provider, start_job, route, recovery);
+        if let Some(runtime) = app.try_state::<crate::services::runtime::EchoRuntime>() {
+            let _ = entry
+                .run
+                .polish_diagnostics
+                .set(crate::services::polish::Diagnostics::new(
+                    runtime.inner().clone(),
+                    #[cfg(test)]
+                    app.try_state::<crate::services::polish::Records>()
+                        .map(|r| r.inner().clone()),
+                ));
+        }
+        let ready = match &entry.recovery {
+            Some(saved) => saved.polish.clone(),
+            None => app
+                .try_state::<crate::services::polish::Polish>()
+                .and_then(|p| p.ready()),
+        };
+        if let Some(ready) = ready {
+            let handle = app.clone();
+            let _ = entry.run.polish_markers.set(Arc::new(move |id| {
+                crate::services::credentials::polish::check_markers(
+                    &handle.state::<EchoStorage>(),
+                    id,
+                )
+            }));
+            let _ = entry.run.polish.set(ready);
+        }
         entry.capture = Some(app.state::<DesktopAudioCapture>().inner().clone());
         Arc::new(entry)
     }
@@ -463,7 +491,14 @@ impl CaptureDictations {
         });
         if terminal_idle && event.error.is_some() {
             if let Some(intent_id) = &event.intent_id {
-                self.cancel_session(intent_id, event.session_id.as_deref());
+                let job = self.cancel_session(intent_id, event.session_id.as_deref());
+                // A processor failure after preview has no release command to settle
+                // the job. Retire it before publishing the terminal capture state.
+                if event.error == Some(crate::audio::CaptureErrorCode::VoiceIsolationUnavailable) {
+                    if let Some(job) = job {
+                        on_retired(vec![job]);
+                    }
+                }
             }
             return;
         }
@@ -517,7 +552,11 @@ impl CaptureDictations {
         self.cancel_session(intent_id, None);
     }
 
-    pub(crate) fn cancel_session(&self, intent_id: &str, session: Option<&str>) {
+    pub(crate) fn cancel_session(
+        &self,
+        intent_id: &str,
+        session: Option<&str>,
+    ) -> Option<ActiveJob> {
         let removed = self.entries.lock().ok().and_then(|mut entries| {
             let entry = entries.get(intent_id)?;
             if session.is_some_and(|id| entry.request.session_id != id) {
@@ -525,9 +564,9 @@ impl CaptureDictations {
             }
             entries.remove(intent_id)
         });
-        if let Some(entry) = removed {
-            entry.cancel();
-        }
+        let entry = removed?;
+        entry.cancel();
+        entry.run.job()
     }
 
     pub(crate) fn cancel_all(&self) {
@@ -596,6 +635,7 @@ pub(crate) fn capture_event(app: &AppHandle<impl tauri::Runtime>, event: &Captur
     };
     if event.outcome == "artifact_created" {
         if let Some(e) = &entry {
+            e.run.seal_preview();
             e.sealed.store(true, Ordering::Release);
         }
     }
@@ -934,6 +974,7 @@ async fn execute_released(
             .is_ok()
             {
                 *pending = Some(Recovery {
+                    polish: entry.run.polish.get().cloned(),
                     epoch: job.settings.activity.epoch,
                     claim: OnceLock::new(),
                     original,

@@ -1,5 +1,8 @@
 import type { EchoRuntimeEvent, PartialTranscriptProjection } from '#lib/core/types.ts';
+import { correctionTail, editPlan } from './preview-edits';
 
+const RED_MS = 100;
+const RELEASE_MS = 2000;
 export const PREVIEW_FADE_MS = 200;
 export const EMPHASIS_MS = 320;
 const PREVIEW_CHARACTER_MS = 12;
@@ -24,6 +27,9 @@ export type PreviewWord = {
   separator?: string;
   trailing?: string;
   emphasisUntil?: number;
+  awaitingGlow?: boolean;
+  outgoing?: boolean;
+  concealed?: boolean;
   revised?: boolean;
   chunkOrdinal: number;
   arrivedAt: number;
@@ -78,13 +84,18 @@ type OverlayPreview = {
   ordinal: number;
   phase: 'hidden' | 'visible' | 'fading';
   cleared: boolean;
+  canCorrect?: boolean;
+  pending?: { words: PreviewWord[]; swapAt: number };
+  releaseUntil?: number;
+  completed?: boolean;
+  fadeUntil?: number;
 };
 
 export const emptyPreview: OverlayPreview = {
   generation: 0, text: '', words: [], ordinal: -1, phase: 'hidden', cleared: false
 };
 
-type PreviewEvent = EchoRuntimeEvent | {
+type PreviewEvent = EchoRuntimeEvent | { type: 'preview_measured' | 'preview_tick' | 'preview_suppressed' } | {
   type: 'fade_finished';
   dictationId: string;
   generation: number;
@@ -118,15 +129,21 @@ function align(previous: string[], next: string[]): (number | undefined)[] {
   return matches;
 }
 
-function snapshotWords(previous: PreviewWord[], projection: PartialTranscriptProjection, now: number): PreviewWord[] {
-  const { text, changedWords = [], dictationId, ordinal } = projection;
+function snapshotWords(previous: PreviewWord[], projection: PartialTranscriptProjection, now: number,
+  plan: ReturnType<typeof editPlan>, measured: boolean, final: boolean): PreviewWord[] {
+  const { text, dictationId, ordinal } = projection;
+  const changedWords = plan?.ranges ?? [];
   const tokens = [...text.matchAll(/\P{White_Space}+/gu)];
-  const matches = align(previous.map(word => word.text), tokens.map(token => token[0]));
   let range = 0;
   const changed = tokens.map(token => {
-    while (range < changedWords.length && changedWords[range].end <= token.index) range++;
+    while (range < changedWords.length &&
+      (changedWords[range].end <= token.index || changedWords[range].start === changedWords[range].end)) range++;
     return range < changedWords.length && changedWords[range].start < token.index + token[0].length;
   });
+  // A confirmed final replaces queued speech, including unchanged words.
+  // Reusing those nodes would keep their concealment and scheduled reveals.
+  const matches = align(previous.map((word, i) => plan?.outgoing.has(i) || (final && word.concealed) ? '' : word.text),
+    tokens.map((token, i) => projection.corrections && changed[i] ? ' ' : token[0]));
   let appendFrom = 0;
   let consumed = 0;
   // New text inside an edit borrows the old timeline. Only a genuine tail
@@ -156,13 +173,13 @@ function snapshotWords(previous: PreviewWord[], projection: PartialTranscriptPro
       const word = previous[index];
       return word.separator === separator && word.trailing === trailing ? word : { ...word, separator, trailing };
     }
-    const revised = i < appendFrom;
+    const revised = i < appendFrom || final;
     const word = revised ? {
       ...previous[Math.min(old++, previous.length - 1)],
       text: value, id: JSON.stringify([dictationId, ordinal, i]), chunkOrdinal: ordinal, revised
     } : tail[i - appendFrom];
-    const emphasisUntil = changed[i] ? now + (revised ? 0 : word.revealDelayMs) + EMPHASIS_MS : undefined;
-    return { ...word, separator, trailing, emphasisUntil };
+    const emphasisUntil = changed[i] && !measured ? now + (revised ? 0 : word.revealDelayMs) + EMPHASIS_MS : undefined;
+    return { ...word, separator, trailing, emphasisUntil, awaitingGlow: measured && changed[i], concealed: false };
   });
 }
 
@@ -184,50 +201,184 @@ function schedule(previous: PreviewWord[], appended: string[], dictationId: stri
   });
 }
 
-/** Release clears display text immediately; delivery during capture keeps its guarded fade. */
-export function reduceOverlayPreview(state: OverlayPreview, event: PreviewEvent, now = performance.now()): OverlayPreview {
-  if (event.type === 'state_changed' && event.snapshot.state !== 'recording' &&
-      event.snapshot.state !== 'requesting_microphone') {
-    if (!state.dictationId || state.cleared) return state;
-    return { ...state, text: '', words: [], phase: 'hidden', cleared: true, generation: state.generation + 1 };
+function clear(state: OverlayPreview): OverlayPreview {
+  if (!state.dictationId || state.cleared) return state;
+  return { ...emptyPreview, dictationId: state.dictationId, generation: state.generation + 1, cleared: true };
+}
+
+function settle(word: PreviewWord): PreviewWord {
+  return word.emphasisUntil || word.awaitingGlow || word.outgoing
+    ? { ...word, emphasisUntil: undefined, awaitingGlow: false, outgoing: false } : word;
+}
+
+function fade(state: OverlayPreview, now: number): OverlayPreview {
+  if (state.phase === 'fading') return state;
+  return { ...state, phase: 'fading', generation: state.generation + 1, pending: undefined,
+    fadeUntil: now + PREVIEW_FADE_MS, releaseUntil: undefined };
+}
+
+function active(state: OverlayPreview) {
+  return state.pending || state.words.some(word => word.awaitingGlow || word.emphasisUntil);
+}
+
+/** Controller owns a single wakeup. Runtime events cannot extend an existing deadline. */
+export function nextPreviewDeadline(state: OverlayPreview) {
+  if (state.fadeUntil !== undefined) return state.fadeUntil;
+  let next = Math.min(state.releaseUntil ?? Infinity, state.pending?.swapAt ?? Infinity);
+  for (const word of state.words) if (word.emphasisUntil) next = Math.min(next, word.emphasisUntil);
+  return next;
+}
+
+function advance(state: OverlayPreview, now: number, measured?: ReadonlySet<string>): OverlayPreview {
+  if (state.fadeUntil !== undefined) return now >= state.fadeUntil ? clear(state) : state;
+  if (state.releaseUntil !== undefined && now >= state.releaseUntil) {
+    return fade({ ...state, words: (state.pending?.words ?? state.words).map(settle) }, now);
+  }
+  if (state.pending && now >= state.pending.swapAt) {
+    state = { ...state, words: state.pending.words, pending: undefined };
+  }
+  let updated: PreviewWord[] | undefined;
+  for (let i = 0; i < state.words.length; i++) {
+    const word = state.words[i];
+    let next = word;
+    if (word.awaitingGlow && measured) {
+      if (measured.has(word.id)) next = { ...word, awaitingGlow: false, emphasisUntil: now + EMPHASIS_MS };
+      else if (word.revised || now >= word.arrivedAt + word.revealDelayMs + word.revealDurationMs) next = settle(word);
+    } else if (word.emphasisUntil && (now >= word.emphasisUntil || (measured && !measured.has(word.id)))) {
+      next = settle(word);
+    }
+    if (next !== word) (updated ??= state.words.slice())[i] = next;
+  }
+  if (updated) state = { ...state, words: updated };
+  if (!active(state)) {
+    if (state.completed) return fade(state, now);
+    if (state.canCorrect === false && state.releaseUntil !== undefined) return clear(state);
+  }
+  return state;
+}
+
+function release(state: OverlayPreview, now: number, visible?: ReadonlySet<string>): OverlayPreview {
+  if (state.releaseUntil !== undefined || state.phase === 'fading' || state.cleared) return state;
+  if (!state.words.some(w => visible?.has(w.id)) || (state.canCorrect === false && !active(state))) return clear(state);
+  // Keep source indices intact for the final offsets without revealing queued speech.
+  const last = state.words.findLastIndex(w => visible?.has(w.id));
+  const words = last === state.words.length - 1 ? state.words :
+    state.words.map((w, i) => i > last ? { ...settle(w), concealed: true } : w);
+  const pending = state.pending && { ...state.pending, words: state.pending.words.map(word =>
+    !word.revised && !visible?.has(word.id) && word.arrivedAt + word.revealDelayMs >= now
+      ? { ...settle(word), concealed: true } : word) };
+  return { ...state, words, pending, releaseUntil: now + RELEASE_MS };
+}
+
+function reconcile(state: OverlayPreview, projection: PartialTranscriptProjection, now: number,
+  visible?: ReadonlySet<string>, final = false): OverlayPreview {
+  const previous = (state.pending?.words ?? state.words).slice(-768);
+  const { text, corrections, changedWords } = projection;
+  const plan = editPlan(text, previous, state.ordinal, corrections, changedWords);
+  if (final && !plan) return state;
+  // A valid silent refresh still owns the final text. Cancel any pending
+  // strike whose target the final snapshot supersedes.
+  if (plan?.stale || (final && !plan?.ranges.length)) {
+    const words = snapshotWords(previous, projection, now, plan, true, final).map(settle);
+    return { ...state, text, words, pending: undefined };
+  }
+  const words = snapshotWords(previous, projection, now, plan, visible !== undefined, final);
+  if (final) state = { ...state, text };
+  const red = new Set<string>();
+  for (const i of plan?.outgoing ?? []) {
+    const id = previous[i].id;
+    if (visible?.has(id)) red.add(id);
+  }
+  // Appends during red preserve the deadline and the pending corrected nodes.
+  const retain = state.pending && words.some(w => w.awaitingGlow && previous.some(p => p.id === w.id));
+  if (retain) for (const word of state.words) if (word.outgoing) red.add(word.id);
+  if (!red.size) return { ...state, words, pending: undefined };
+  return {
+    ...state,
+    words: state.words.map(w => red.has(w.id) ? { ...settle(w), outgoing: true } : w.outgoing ? settle(w) : w),
+    pending: { words, swapAt: retain ? state.pending!.swapAt : now + RED_MS }
+  };
+}
+
+export function reduceOverlayPreview(state: OverlayPreview, event: PreviewEvent, now = performance.now(),
+  visible?: ReadonlySet<string>): OverlayPreview {
+  if (event.type === 'preview_suppressed') {
+    if (state.releaseUntil !== undefined || state.phase === 'fading') return clear(state);
+    if (!active(state)) return state;
+    return { ...state, words: (state.pending?.words ?? state.words).map(settle), pending: undefined };
+  }
+  // Geometry describes the nodes from the preceding paint. A measurement
+  // must never settle a target whose swap timer hasn't rendered it yet.
+  if (event.type === 'preview_measured') {
+    if (state.phase !== 'visible' || state.pending) return state;
+    return advance(state, now, visible);
+  }
+  if (event.type === 'preview_tick') return advance(state, now);
+  if (event.type === 'error') return clear(state);
+  if (event.type === 'state_changed') {
+    const phase = event.snapshot.state;
+    if (phase === 'idle' || phase === 'error') return clear(state);
+    if (phase === 'recording' || phase === 'requesting_microphone') {
+      return state.releaseUntil !== undefined || state.phase === 'fading' ? clear(state) : state;
+    }
+    return advance(release(state, now, visible), now);
   }
   if (event.type === 'partial_transcript_changed') {
     const projection = event.projection;
-    if (projection.phase === 'active') {
-      const isNew = projection.dictationId !== state.dictationId;
-      // Only a capture-begin projection can replace an existing dictation.
-      if (isNew && state.dictationId && projection.ordinal !== -1) return state;
-      if (!isNew && (state.cleared || state.phase === 'fading')) return state;
-      if (!isNew && projection.ordinal < state.ordinal) return state;
-      const text = projection.eligible ? (projection.changedWords ? projection.text : projection.text.trim()) : '';
-      if (!isNew && text === state.text) {
-        return projection.ordinal === state.ordinal ? state : { ...state, ordinal: projection.ordinal };
-      }
-      const previous = isNew ? [] : state.words;
-      const suffix = text.slice(isNew ? 0 : state.text.length).trim();
-      const words = projection.changedWords
-        ? (text ? snapshotWords(previous, projection, now) : [])
-        : [...previous, ...schedule(previous, suffix ? suffix.split(/\s+/u) : [], projection.dictationId, projection.ordinal, now)];
-      return {
-        dictationId: projection.dictationId,
-        generation: state.generation + (isNew ? 1 : 0),
-        text,
-        words,
-        ordinal: projection.ordinal,
-        phase: text ? 'visible' : 'hidden',
-        cleared: false
-      };
+    const isNew = projection.dictationId !== state.dictationId;
+    if (projection.phase !== 'active') {
+      if (isNew || state.cleared) return state;
+      if (projection.phase === 'cleared') return clear(state);
+      return visible ? release(state, now, visible) : state;
     }
-    if (projection.dictationId !== state.dictationId || projection.phase === 'completed' || state.cleared) return state;
-    return { ...state, text: '', words: [], phase: 'hidden', cleared: true, generation: state.generation + 1 };
+    if (isNew && state.dictationId && projection.ordinal !== -1) return state;
+    if (!isNew && (state.cleared || state.phase === 'fading' || state.releaseUntil !== undefined ||
+      projection.ordinal < state.ordinal || (projection.ordinal === state.ordinal && state.text))) return state;
+    if (isNew) state = { ...emptyPreview, dictationId: projection.dictationId, generation: state.generation + 1 };
+    const snapshot = projection.changedWords !== undefined || projection.corrections !== undefined;
+    const text = projection.eligible ? (snapshot ? projection.text : projection.text.trim()) : '';
+    const canCorrect = projection.canCorrect ?? state.canCorrect;
+    if (text === state.text) {
+      return projection.ordinal === state.ordinal && canCorrect === state.canCorrect
+        ? state : { ...state, ordinal: projection.ordinal, canCorrect };
+    }
+    if (!text) state = { ...state, words: [], pending: undefined };
+    else if (snapshot) {
+      if (correctionTail(text, { tailStart: 0, edits: [] }) === undefined) return state;
+      const valid = projection.corrections === undefined || projection.corrections?.tailStart === 0;
+      state = reconcile(state, valid ? projection : { ...projection, corrections: undefined, changedWords: [] }, now, visible);
+    } else {
+      const suffix = text.slice(state.text.length);
+      const tokens = [...suffix.matchAll(/\P{White_Space}+/gu)];
+      const appended: PreviewWord[] = schedule(state.words, tokens.map(t => t[0]), projection.dictationId, projection.ordinal, now);
+      let end = 0;
+      for (const [i, token] of tokens.entries()) {
+        appended[i].separator = suffix.slice(end, token.index);
+        appended[i].trailing = '';
+        end = token.index + token[0].length;
+      }
+      state = { ...state, words: [...state.words, ...appended] };
+    }
+    return { ...state, text, canCorrect, ordinal: projection.ordinal, phase: text ? 'visible' : 'hidden' };
   }
   if (event.type === 'transcript_completed') {
-    if (!event.dictationId || event.dictationId !== state.dictationId || !state.text || state.phase === 'fading') return state;
-    return { ...state, phase: 'fading', generation: state.generation + 1 };
+    if (!event.dictationId || event.dictationId !== state.dictationId || !state.text || state.completed || state.phase === 'fading') return state;
+    // A legacy completion during capture already owns a mounted pill. Its
+    // ordinary fade is safe even before the first paint (opacity stays zero).
+    if (state.releaseUntil === undefined && !event.corrections && !active(state)) return fade(state, now);
+    if (visible) state = release(state, now, visible);
+    if (state.cleared) return state;
+    if (state.releaseUntil !== undefined && now >= state.releaseUntil) return advance(state, now);
+    if (event.corrections && visible) {
+      const text = correctionTail(event.transcript.text, event.corrections);
+      if (text && text !== state.text) {
+        state = reconcile(state, { dictationId: event.dictationId, text, ordinal: state.ordinal + 1,
+          corrections: event.corrections, phase: 'active', eligible: true }, now, visible, true);
+      }
+    }
+    return advance({ ...state, completed: true }, now);
   }
   if (event.type === 'fade_finished' && event.dictationId === state.dictationId &&
-      event.generation === state.generation && state.phase === 'fading') {
-    return { ...state, text: '', words: [], phase: 'hidden', cleared: true };
-  }
+      event.generation === state.generation && state.phase === 'fading') return clear(state);
   return state;
 }

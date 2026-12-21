@@ -1,0 +1,623 @@
+//! The engine is frozen per dictation and may be revoked up to the commit fence.
+mod hosted;
+mod instructions;
+pub(crate) use instructions::{custom_capacity, custom_size, preview, Instructions, PromptPreview};
+mod manager;
+mod manifest;
+pub(crate) use manager::{Action, Envelope, Polish, WeakPolish};
+pub(crate) use manifest::ModelId;
+#[cfg(test)]
+mod cases;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod files;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod owner;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(crate) use owner::run_if_owner;
+mod policy;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod process;
+mod selection;
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+pub(crate) use tests::hosted::Fixture as HostedFixture;
+#[cfg(test)]
+mod trial;
+mod wire;
+
+use std::{
+    borrow::Cow,
+    future::{poll_fn, Future},
+    ops::Range,
+    sync::Arc,
+    task::Poll,
+    time::Duration,
+};
+use tokio::{sync::watch, time::Instant};
+
+use policy::Input;
+pub(crate) use policy::{words, Language, Skip, MIN_WORDS};
+pub(crate) const MAX_BYTES: usize = policy::MAX_BYTES;
+use super::credentials::polish::Markers;
+#[cfg(test)]
+use selection::experiment::{Access, Selection};
+use selection::Route;
+pub(crate) use selection::{Grant, HostedModel};
+
+pub(crate) struct Dispatch<'a> {
+    pub markers: Option<Markers>,
+    pub fence: &'a (dyn Fn(&dyn Fn() -> bool) -> bool + Sync),
+}
+
+#[cfg(test)]
+impl Dispatch<'_> {
+    pub fn fixture() -> Self {
+        Self {
+            markers: None,
+            fence: &|check| check(),
+        }
+    }
+}
+
+const LIMIT: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Status {
+    Skipped(Skip),
+    Revoked,
+    Malformed,
+    ResponseFraming,
+    WatchFailed,
+    Cancelled,
+    Timeout,
+    Failed,
+    Accepted,
+    Unchanged,
+}
+
+struct Outcome<'a> {
+    text: Option<Cow<'a, str>>,
+    status: Status,
+}
+
+#[derive(Default)]
+struct Cancellation(watch::Sender<bool>);
+
+impl Cancellation {
+    fn cancel(&self) {
+        self.0.send_replace(true);
+    }
+
+    fn cancelled(&self) -> bool {
+        *self.0.borrow()
+    }
+}
+
+#[cfg(test)]
+async fn correct<'a>(
+    input: &'a Input,
+    selection: &Selection,
+    access: &Access,
+    cancel: &Cancellation,
+    send: impl AsyncFnOnce(Route, Vec<u8>) -> Result<Vec<u8>, ()>,
+) -> Outcome<'a> {
+    let permit = access.permit(selection);
+    pass(
+        input,
+        permit.map(|p| p.route),
+        cancel,
+        || access.permit(selection) == permit,
+        async |route, body, _| send(route, body).await.map_err(|()| Status::Failed),
+    )
+    .await
+}
+
+async fn pass<'a>(
+    input: &'a Input,
+    route: Option<Route>,
+    cancel: &Cancellation,
+    live: impl Fn() -> bool,
+    send: impl AsyncFnOnce(Route, Vec<u8>, Instant) -> Result<Vec<u8>, Status>,
+) -> Outcome<'a> {
+    let deadline = Instant::now() + LIMIT;
+    let fallback = |status| {
+        if cancel.cancelled() {
+            Outcome {
+                text: None,
+                status: Status::Cancelled,
+            }
+        } else {
+            Outcome {
+                text: Some(Cow::Borrowed(input.text.as_str())),
+                status,
+            }
+        }
+    };
+    if cancel.cancelled() {
+        return fallback(Status::Cancelled);
+    }
+    let Some(route) = route else {
+        return fallback(Status::Skipped(Skip::Inactive));
+    };
+    if !instructions::supports(route, input.language) {
+        return fallback(Status::Skipped(Skip::UnsupportedLanguage));
+    }
+    if let Err(reason) = input.eligible() {
+        return fallback(Status::Skipped(reason));
+    }
+    let Some(body) = wire::request(route, &input.text, input.language, &input.instructions) else {
+        return fallback(Status::Skipped(Skip::RequestBudget));
+    };
+
+    // Only credential lookup may outlive the future. Dropping it also
+    // drops any outstanding send or response read.
+    let result = {
+        let mut stop = cancel.0.subscribe();
+        let mut cancelled = std::pin::pin!(stop.wait_for(|v| *v));
+        let mut pending = std::pin::pin!(async {
+            let bytes = match send(route, body, deadline).await {
+                Ok(bytes) => bytes,
+                Err(status) => return Some(fallback(status)),
+            };
+            let Some(edit) = wire::reply(route, &bytes) else {
+                return Some(fallback(Status::Malformed));
+            };
+            if route == Route::Onivo
+                && wire::response_frames(&edit) > wire::response_frames(&input.text)
+            {
+                return Some(fallback(Status::ResponseFraming));
+            }
+            Some(Outcome {
+                text: Some(Cow::Owned(edit)),
+                status: Status::Accepted,
+            })
+        });
+        tokio::time::timeout_at(
+            deadline,
+            poll_fn(|cx| {
+                if cancelled.as_mut().poll(cx).is_ready() || Instant::now() >= deadline || !live() {
+                    return Poll::Ready(None);
+                }
+                pending.as_mut().poll(cx)
+            }),
+        )
+        .await
+    };
+    if cancel.cancelled() {
+        fallback(Status::Cancelled)
+    } else if result.is_err() || Instant::now() >= deadline {
+        fallback(Status::Timeout)
+    } else if !live() {
+        fallback(Status::Revoked)
+    } else {
+        result
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| fallback(Status::Failed))
+    }
+}
+
+#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+type Reply = std::pin::Pin<Box<dyn Future<Output = Result<Vec<u8>, ()>> + Send>>;
+enum Backend {
+    #[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+    Local(Box<dyn Fn(Vec<u8>) -> Reply + Send + Sync>),
+    Hosted(hosted::Sender),
+}
+
+pub(crate) struct Ready {
+    route: Route,
+    cancel: Cancellation,
+    request: tokio::sync::Mutex<Backend>,
+}
+
+#[derive(Clone)]
+pub(crate) struct Edit {
+    text: String,
+    ready: Arc<Ready>,
+}
+
+impl std::fmt::Debug for Edit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Edit")
+    }
+}
+
+impl Edit {
+    pub(crate) fn text(&self) -> &str {
+        &self.text
+    }
+    pub(crate) fn into_live_text(self) -> Option<String> {
+        (!self.ready.cancel.cancelled()).then_some(self.text)
+    }
+}
+
+/// A preview can only be planned with a frozen local route.
+#[derive(Clone)]
+pub(crate) struct Local(Arc<Ready>, Instructions);
+
+impl Local {
+    pub(crate) fn revoked(&self) -> bool {
+        self.0.cancel.cancelled()
+    }
+
+    pub(crate) fn subscription(&self) -> watch::Receiver<bool> {
+        self.0.cancel.0.subscribe()
+    }
+
+    pub(crate) fn fits(&self, text: &str, language: Language) -> bool {
+        // Let the pass report unsupported languages without serializing them.
+        text.len() <= MAX_BYTES
+            && (!instructions::supports(self.0.route, language)
+                || wire::request(self.0.route, text, language, &self.1).is_some())
+    }
+
+    pub(crate) fn edit(&self, text: String) -> Edit {
+        Edit {
+            text,
+            ready: self.0.clone(),
+        }
+    }
+
+    pub(crate) async fn evaluate(
+        &self,
+        text: &str,
+        writes: Vec<Range<usize>>,
+        language: Language,
+        fence: &(dyn Fn(&dyn Fn() -> bool) -> bool + Sync),
+    ) -> (Option<String>, Report) {
+        let mut evaluation = Evaluation::new(Some(&self.0), None);
+        let edit = self
+            .0
+            .evaluate_for(
+                text,
+                writes,
+                language,
+                &self.1,
+                Dispatch {
+                    markers: None,
+                    fence,
+                },
+                &mut evaluation,
+            )
+            .await;
+        (
+            edit.map(|e| e.text),
+            Report(evaluation.status, evaluation.stage),
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Report(Status, Stage);
+
+impl Report {
+    pub(crate) fn aborted(self) -> bool {
+        self.0 == Status::Cancelled
+    }
+
+    pub(crate) fn busy(self) -> bool {
+        self.0 == Status::Skipped(Skip::Busy)
+    }
+}
+
+impl Ready {
+    pub(crate) fn local(self: &Arc<Self>, instructions: &Instructions) -> Option<Local> {
+        matches!(self.route, Route::Onivo | Route::S1)
+            .then(|| Local(self.clone(), instructions.clone()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new(send: impl Fn(Vec<u8>) -> Reply + Send + Sync + 'static) -> Arc<Self> {
+        Self::with_route(Route::Onivo, send)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn s1_fixture(send: impl Fn(Vec<u8>) -> Reply + Send + Sync + 'static) -> Arc<Self> {
+        Self::with_route(Route::S1, send)
+    }
+
+    #[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+    fn with_route(
+        route: Route,
+        send: impl Fn(Vec<u8>) -> Reply + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            route,
+            cancel: Cancellation::default(),
+            request: tokio::sync::Mutex::new(Backend::Local(Box::new(send))),
+        })
+    }
+
+    fn hosted(sender: hosted::Sender) -> Arc<Self> {
+        Arc::new(Self {
+            route: Route::Hosted(sender.grant.model_id),
+            cancel: Cancellation::default(),
+            request: tokio::sync::Mutex::new(Backend::Hosted(sender)),
+        })
+    }
+
+    pub(crate) fn revoke(&self) {
+        self.cancel.cancel();
+    }
+
+    #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+    async fn run<'a>(&self, input: &'a Input) -> Outcome<'a> {
+        self.run_for(input, &Dispatch::fixture(), &mut Stage::NotStarted)
+            .await
+    }
+
+    async fn run_for<'a>(
+        &self,
+        input: &'a Input,
+        job: &Dispatch<'_>,
+        stage: &mut Stage,
+    ) -> Outcome<'a> {
+        let Ok(request) = self.request.try_lock() else {
+            return Outcome {
+                text: Some(Cow::Borrowed(&input.text)),
+                status: Status::Skipped(Skip::Busy),
+            };
+        };
+        pass(
+            input,
+            Some(self.route),
+            &self.cancel,
+            || (job.fence)(&|| true),
+            async |_, body, deadline| match &*request {
+                #[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+                Backend::Local(send) => {
+                    *stage = Stage::TransportInvoked;
+                    send(body).await.map_err(|()| Status::Failed)
+                }
+                Backend::Hosted(sender) => sender.send(self, job, deadline, body, stage).await,
+            },
+        )
+        .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn correct(
+        self: &Arc<Self>,
+        text: &str,
+        protected: Vec<Range<usize>>,
+        hint: Option<&str>,
+    ) -> Option<Edit> {
+        self.correct_for(text, protected, hint, Dispatch::fixture())
+            .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn correct_for(
+        self: &Arc<Self>,
+        text: &str,
+        protected: Vec<Range<usize>>,
+        hint: Option<&str>,
+        job: Dispatch<'_>,
+    ) -> Option<Edit> {
+        self.evaluate_for(
+            text,
+            protected,
+            Language::from_hint(hint),
+            &Instructions::Low,
+            job,
+            &mut Evaluation::new(Some(self), None),
+        )
+        .await
+    }
+
+    pub(crate) async fn evaluate_for(
+        self: &Arc<Self>,
+        text: &str,
+        protected: Vec<Range<usize>>,
+        language: Language,
+        instructions: &Instructions,
+        job: Dispatch<'_>,
+        evaluation: &mut Evaluation<'_>,
+    ) -> Option<Edit> {
+        if self.cancel.cancelled() {
+            evaluation.status = Status::Revoked;
+            return None;
+        }
+        if text.len() > MAX_BYTES {
+            evaluation.skip(Skip::TooLong);
+            return None;
+        }
+        let input = Input {
+            text: text.to_owned(),
+            instructions: instructions.clone(),
+            protected,
+            partial: false,
+            language,
+        };
+        let outcome = self.run_for(&input, &job, &mut evaluation.stage).await;
+        evaluation.status = if self.cancel.cancelled() {
+            Status::Revoked
+        } else if outcome.status == Status::Revoked && !(job.fence)(&|| true) {
+            // The job can lose its fence inside a poll, before the outer
+            // cancellation watcher gets another turn.
+            Status::Cancelled
+        } else {
+            outcome.status
+        };
+        match (&evaluation.status, outcome.text) {
+            (Status::Accepted, Some(Cow::Owned(edit))) if edit != text => Some(Edit {
+                text: edit,
+                ready: self.clone(),
+            }),
+            (Status::Accepted, _) => {
+                evaluation.status = Status::Unchanged;
+                None
+            }
+            _ => None,
+        }
+    }
+}
+
+pub(crate) struct Diagnostics {
+    runtime: super::runtime::EchoRuntime,
+    #[cfg(test)]
+    records: Option<Records>,
+}
+
+impl Diagnostics {
+    pub(crate) fn new(
+        runtime: super::runtime::EchoRuntime,
+        #[cfg(test)] records: Option<Records>,
+    ) -> Self {
+        Self {
+            runtime,
+            #[cfg(test)]
+            records,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Stage {
+    NotStarted,
+    BackendAttempted,
+    TransportInvoked,
+}
+
+/// Owned by final release. A dropped pass leaves the default cancelled outcome.
+/// This guard never receives transcript, request or response bytes in production.
+pub(crate) struct Evaluation<'a> {
+    diagnostics: Option<&'a Diagnostics>,
+    route: Option<Route>,
+    stage: Stage,
+    status: Status,
+    response_framing: bool,
+    start: std::time::Instant,
+}
+
+impl<'a> Evaluation<'a> {
+    pub(crate) fn new(ready: Option<&Ready>, diagnostics: Option<&'a Diagnostics>) -> Self {
+        Self {
+            diagnostics,
+            route: ready.map(|r| r.route),
+            stage: Stage::NotStarted,
+            status: Status::Cancelled,
+            response_framing: false,
+            start: std::time::Instant::now(),
+        }
+    }
+
+    pub(crate) fn skip(&mut self, reason: Skip) {
+        self.status = Status::Skipped(reason);
+    }
+
+    pub(crate) fn include(&mut self, Report(status, stage): Report) {
+        self.response_framing |= status == Status::ResponseFraming;
+        if matches!(stage, Stage::TransportInvoked) {
+            self.stage = stage;
+        }
+        if !matches!(self.status, Status::Accepted)
+            && (!matches!(status, Status::Skipped(_)) || matches!(self.status, Status::Skipped(_)))
+        {
+            self.status = status;
+        }
+    }
+
+    pub(crate) fn revoked(&mut self) {
+        self.status = Status::Revoked;
+    }
+
+    pub(crate) fn timed_out(&mut self) {
+        self.include(Report(Status::Timeout, Stage::TransportInvoked));
+    }
+
+    pub(crate) fn watch_failed(&mut self) {
+        self.status = Status::WatchFailed;
+    }
+}
+
+impl Drop for Evaluation<'_> {
+    fn drop(&mut self) {
+        let Some(diagnostics) = self.diagnostics.filter(|d| d.runtime.detailed_logging()) else {
+            return;
+        };
+        let route = match self.route {
+            None => "none",
+            Some(Route::Onivo) => "onivo",
+            Some(Route::S1) => "s1",
+            Some(Route::Hosted(_)) => "hosted",
+        };
+        let stage = match self.stage {
+            Stage::NotStarted => "not_started",
+            Stage::BackendAttempted => "backend_attempted",
+            Stage::TransportInvoked => "transport_invoked",
+        };
+        let (outcome, reason) = match self.status {
+            Status::Accepted => ("accepted", "none"),
+            Status::Unchanged => ("unchanged", "none"),
+            Status::Cancelled => ("cancelled", "none"),
+            Status::Timeout => ("timeout", "none"),
+            Status::Revoked => ("revoked", "none"),
+            Status::Failed => ("failed", "backend"),
+            Status::WatchFailed => ("failed", "watch"),
+            Status::Malformed => ("failed", "malformed_reply"),
+            Status::ResponseFraming => ("failed", "response_framing"),
+            Status::Skipped(reason) => (
+                "skipped",
+                match reason {
+                    Skip::Inactive => "inactive",
+                    Skip::Busy => "busy",
+                    Skip::MissingSpeech => "missing_speech",
+                    Skip::Partial => "partial",
+                    Skip::Gaps => "gaps",
+                    Skip::ProtectionUnavailable => "protection_unavailable",
+                    Skip::UnsupportedLanguage => "unsupported_language",
+                    Skip::TooLong => "too_long",
+                    Skip::Controls => "controls",
+                    Skip::TooShort => "too_short",
+                    Skip::InvalidRange => "invalid_range",
+                    Skip::RequestBudget => "request_budget",
+                },
+            ),
+        };
+        let reason = if self.response_framing
+            && !matches!(self.status, Status::Cancelled | Status::Revoked)
+        {
+            "response_framing"
+        } else {
+            reason
+        };
+        let elapsed_ms = self.start.elapsed().as_millis().min(u32::MAX as u128);
+        let line = format!("polish route={route} stage={stage} outcome={outcome} reason={reason} elapsed_ms={elapsed_ms}");
+        diagnostics.write(line);
+    }
+}
+
+impl Diagnostics {
+    fn write(&self, line: String) {
+        #[cfg(test)]
+        if let Some(records) = &self.records {
+            records.0.lock().unwrap().push(line);
+            return;
+        }
+        log::info!("{line}");
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(crate) struct Records(Arc<std::sync::Mutex<Vec<String>>>);
+
+#[cfg(test)]
+impl Records {
+    pub(crate) fn expect(&self, route: &str, stage: &str, outcome: &str, reason: &str) {
+        let records = self.0.lock().unwrap();
+        assert_eq!(records.len(), 1);
+        let (fields, millis) = records[0].split_once(" elapsed_ms=").unwrap();
+        assert_eq!(
+            fields,
+            format!("polish route={route} stage={stage} outcome={outcome} reason={reason}")
+        );
+        assert!(millis.parse::<u32>().is_ok());
+    }
+    pub(crate) fn expect_empty(&self) {
+        assert!(self.0.lock().unwrap().is_empty());
+    }
+}

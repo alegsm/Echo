@@ -29,7 +29,7 @@ Runtime requirements: macOS 13.3 or later, which ships WebKit 16.4, Windows WebV
 
 1. Open Echo's dashboard. It opens on History. When Hosted has no saved key, setup offers Permissions, then Transcription. You can keep browsing and reopen setup from Settings.
 2. Grant the permissions listed in setup or Settings > Permissions. macOS needs Microphone for capture, Input Monitoring for Fn and Accessibility for automatic paste. Windows lists Microphone; use Windows Settings if access is denied or unknown. Re-check after changing OS settings. On macOS, the separate Globe tap action control can change the system Fn action and restore its previous value.
-3. You can finish setup without a key. In setup, choose [an offline model](#on-this-device) or expand **Set up Hosted with a provider key** and select a provider. To choose later, open **Providers** between Phrasebook and Settings. **Next recording** shows the current destination.
+3. You can finish setup without a key. In setup, choose [an offline model](#on-this-device) or expand **Set up Hosted with a provider key** and select a provider. To choose later, open **Transcription** in the sidebar. **Next recording** shows the current destination.
    - In **Local models**, choose **Use Parakeet Q4_K_M** or **Use Parakeet Q8_0** after verification. For **Use Apple Speech**, choose an installed language on a compatible Mac.
    - In **Hosted models**, select **Add key** on a model and [set up its key](#transcription-providers). Choose **Use model** to switch. An active model with no saved key needs a key before you can record.
 4. Focus a text field in the app where you want the transcript. Hold the shortcut, speak and release, or tap once, speak and tap again. Echo finishes transcription and inserts the result when automatic paste is enabled. If the paste landed in the wrong place, double-tap the shortcut within 10 seconds to copy the transcript again; the overlay shows "Copied latest message". The double tap opens the microphone for a moment and sends no audio. Stop in the overlay also finishes a recording. Cancellation discards that dictation's pending result.
@@ -37,13 +37,69 @@ Runtime requirements: macOS 13.3 or later, which ships WebKit 16.4, Windows WebV
 
 In the final minute before the ten-minute recording limit, the overlay shows a countdown above the orb and pulses its light red once per second. Reduced motion keeps the red light steady. The warning also applies while holding the shortcut.
 
-Settings > Transcription links to Providers and keeps Hosted language and custom prompts. Settings also controls automatic paste, clipboard restoration, the double tap that copies the last transcript again, Debug log, keeping Echo running when the dashboard closes and starting Echo at login. Phrasebook lets you add, search and remove spelling terms. Terms suggest spellings to Hosted providers. Custom prompts apply only to Groq and OpenAI.
+On a supported Mac with Apple silicon, open **Settings > Microphone** and turn on **Voice isolation** to reduce background noise before transcription. It starts off. Echo saves your choice across launches and applies changes to the next recording. The panel shows when isolation is active. It works with Hosted, Parakeet and Apple Speech, independently of AI Correction.
+
+Previews can take longer or wait until release. Echo can split soft sounds across pieces, miss speech or still transcribe nearby and overlapping voices. Detecting a voice at the start of a phrase doesn’t guarantee accurate words. If isolation fails, Echo stops that dictation. Retry or turn the switch off to record without filtering.
+
+Open **AI Correction** to choose how Echo corrects text after Replacements. Local models update the preview while you speak. Hosted models correct the final text. AI Correction starts **Off** on each launch. Browsing models leaves both AI Correction and **Next recording** unchanged.
+
+On Apple silicon Macs, choose [ONIVO v2 by minomonchan](https://huggingface.co/minomonchan/ONIVO-speech-correction-v2-GGUF) or [S1-mini by Superwhisper](https://huggingface.co/superwhisper/s1-mini-GGUF). S1-mini runs only when dictation has an explicit English language hint. Choose Fixed English, or Automatic with an English Apple Speech locale. S1-mini skips Dynamic. Both models use [llama.cpp](https://github.com/ggml-org/llama.cpp/releases/tag/b13171).
+
+Choose **Download** to install a model with its engine. The first download is about 547 MB for ONIVO or 502 MB for S1-mini. Echo reuses the other model’s verified engine when possible. **Cancel** keeps saved progress. **Resume** downloads the remaining bytes or verifies complete files offline. If Echo already verified an installation, go straight to **Use**.
+
+**Use** starts one model for this session. A small recording orb appears beside **Starting ONIVO…** or **Starting S1-mini…**. It stays still with reduced motion. Choose **Cancel** to stop startup, or wait for **Active** before dictating. **Stop** keeps it selected and lets you switch. **Turn off AI Correction** clears the selection. You can download or remove the other model while one runs. Finish dictation before changing local models.
+
+See the [ONIVO model card and license](https://huggingface.co/minomonchan/ONIVO-speech-correction-v2-GGUF), the S1-mini [LICENSE](https://huggingface.co/superwhisper/s1-mini-GGUF/blob/main/LICENSE) and [NOTICE](https://huggingface.co/superwhisper/s1-mini-GGUF/blob/main/NOTICE), and the [llama.cpp license](https://github.com/ggml-org/llama.cpp/blob/b13171/LICENSE).
+
+For **Hosted** AI Correction, choose Qwen or GPT-OSS on Groq, Haiku or Sonnet on Anthropic, or Ministral on Mistral. **Add AI Correction key** looks for an existing key in your OS key store. If none exists, enter one and choose **Save AI Correction key**. Each provider shares one AI Correction key across its models. Groq and Mistral also offer **Reuse Transcription key** for a saved key. This gives AI Correction read-only access. Manage that key in Transcription.
+
+AI Correction checks stored keys offline. It can’t confirm API access. Saving a key never activates a model. Review the 30-day sample with your own dictation count and tokens per dictation. Include the selected instructions and all billable output. The estimate uses the displayed rates and never reads History.
+
+Stop any running local model first. Choose **Allow** for the model and key, then **Use**. The provider receives final text after Replacements with the effective language and selected instructions, including Custom text when active. This applies even after local transcription. Charges may apply. **Turn off AI Correction** stops future sends. **Revoke consent** also removes the session grant. Both work during dictation. Each activation needs fresh consent. Echo never falls back to another model.
+
+To change a dedicated key, choose **Manage AI Correction key** or **Add AI Correction key** to inspect it. Inspection revokes any matching grant. Confirm replacement or deletion separately. If Echo can’t verify a change, check OS access and inspect again before retrying. Your OS may reject keys shorter than the 4,096-byte limit.
+
+**Strength** applies to all seven models. New and upgraded installations start on **Low**. Choose a model and expand **Exact instructions** to see the prompt, language and input format without running it.
+
+- **Low** asks the model to preserve wording, genuine fragments and deliberate repeats. It can join false breaks, fix punctuation and remove clear hesitations and false starts.
+- **Medium** also asks for grammar fixes, removal of accidental repeats and explicit self-corrections. Low does not ask the model to apply those self-corrections.
+- **Custom** lets you write instructions or start from either preset. Echo keeps the language, data and output rules. The counter includes escaping for quotes, backslashes and line breaks.
+
+**Save** applies to future recordings. **Cancel** restores your saved settings. Echo remembers Strength and your saved Custom instructions across launches, even if you switch to a preset. When a hosted model is active, review the provider, model, key and Custom text before confirming the change. Keep secrets out of instructions.
+
+Models can ignore these requests. ONIVO may give the same answer at every strength, even with Custom instructions. S1-mini uses a more formal style on Medium and may ignore Custom instructions.
+
+If setup or a download is busy, wait for it to finish and save again. If Echo can’t read the saved instructions, you can still dictate. **Retry reading** checks again. A damaged entry blocks correction and saves until the data is repaired.
+
+Here are three possible edits.
+
+- “Um, I think, uh, we should go.” becomes “I think we should go.”
+- “I want to, I want to start tomorrow.” becomes “I want to start tomorrow.”
+- On Medium, “It should be three, no, actually five.” can become “It should be five.”
+
+ONIVO and Hosted AI Correction can run without a language hint. S1-mini requires an English hint. Echo uses each accepted reply exactly as written, including spaces and line breaks. If ONIVO adds a [specific response marker](docs/architecture.md#final-ai-correction-pass), Echo keeps that phrase as it was after Replacements. The model can make mistakes, change the meaning or language, or rewrite names, numbers, identifiers and even your Replacements. Check important details before sharing.
+
+With Local AI Correction, you see speech after Replacements right away. Echo waits for 12 complete words before requesting a live correction. When more speech is ready, Echo groups about 30 to 60 words together where possible, even across short sentences. The local model receives only the current group. Echo never adds earlier groups or text from History.
+
+When you stop, Echo keeps corrections that still match the speech and gives unfinished work one second in total. A final group can be as short as four words. Hosted AI Correction gets one second for one complete dictation. Each correction needs at least four words containing letters. The text to correct must fit both 384 UTF-8 bytes and the [request budget](docs/architecture.md#final-ai-correction-pass). Echo keeps the text after Replacements wherever a correction fails or gets skipped. Turning off AI Correction before saving discards its corrections.
+
+Open **Settings → Languages** to choose how Echo handles speech and AI Correction. Changes start with the next recording. They leave your model, provider, pending retries and AI Correction activation alone.
+
+- **Automatic** is the default. Recognition uses detection where available. Echo sends no favorites.
+- **Dynamic** allows switches within a sentence. Add two to ten **Favorite languages** first. OpenAI and Deepgram receive the whole list in order. Groq, xAI, ElevenLabs and Mistral detect speech without hints.
+- **Fixed** sends one language hint where supported. AI Correction explicitly names English or Spanish in its instructions. Choose the language to save it. Your previous language tag remains available in this menu. Echo keeps your favorites for later.
+
+Parakeet always detects speech. Apple Speech always uses the exact installed locale selected in Transcription. For Apple Speech, Fixed must agree with that locale’s primary language for AI Correction to run.
+
+For bilingual AI Correction, keep just English and Spanish as favorites and choose Dynamic. ONIVO and hosted AI Correction ask the model to preserve switches without translating. Other Dynamic sets skip AI Correction. With Apple Speech, the locale must be English or Spanish. Outside Dynamic, ONIVO and hosted AI Correction support English, Spanish or no hint.
+
+In Settings > Transcription, set the Hosted custom prompt. **Manage models and API keys** opens the Transcription page. Settings also controls automatic paste, clipboard restoration, the double tap that copies the last transcript again, Debug log, keeping Echo running when the dashboard closes and starting Echo at login. Phrasebook lets you add, search and remove spelling terms. Terms suggest spellings to Hosted providers. Custom prompts apply only to Groq and OpenAI.
 
 In **Phrasebook → Replacements**, enter the text you expect to hear in **Heard as** and the exact spelling or wording in **Write**. Choose **Add rule**. Rules start enabled and stay in the order you add them. Use the switch to disable or re-enable a rule, **Edit** to change it or **Delete** to remove it. Changes apply from the next recording. Echo keeps the rules on your device and applies them to both Local and Hosted dictation.
 
 Echo scans from left to right, ignoring case and matching whole words or phrases. The longest match at each position wins. For example, a rule for “echo studio” takes precedence over one for “echo” as soon as the second word arrives. Punctuation and spaces inside a phrase must match exactly. Echo inserts **Write** once and skips over the inserted text.
 
-Only the changed words briefly light up in the preview. Reduced motion shows them immediately. Echo applies the same rules independently to the final transcript. History, paste and Copy use that result, even if no preview appeared.
+Only the changed words briefly light up in the preview. Reduced motion shows them immediately. Echo applies Replacements before local AI Correction updates the preview. When you stop, Echo applies the same rules to the final transcript. Hosted AI Correction runs only then. History, paste and Copy use the final text, even if no preview appeared.
 
 Save up to 256 rules, including disabled rules. Both fields require text and accept up to 128 UTF-8 bytes each. Echo trims outer whitespace from **Heard as** and ignores case when checking for duplicates. **Write** keeps spaces exactly as entered.
 
@@ -85,7 +141,7 @@ Echo offers one code-defined model per provider. These model names come from [th
 | Deepgram | `nova-3` |
 | Mistral | `voxtral-mini-transcribe-3-0` |
 
-In **Providers > Hosted models**, choose **Add key** or **Manage key** on the model you want. You can manage any provider’s key while Local or another provider stays active. Browsing, checking a key and removing a key leave the recording destination unchanged.
+In **Transcription > Hosted models**, choose **Add key** or **Manage key** on the model you want. You can manage any provider’s key while Local or another provider stays active. Browsing, checking a key and removing a key leave the recording destination unchanged.
 
 Paste a key in the password field and select **Check key**. Echo asks before saving each new or replacement key in macOS Keychain, Windows Credential Manager or the Linux system keyring. Cancel or Escape keeps the draft without saving or checking it. Confirming saves the key and sends a short silent audio clip to that provider. Checking an existing key sends the same clip. The microphone stays off. Provider charges may apply.
 
@@ -93,14 +149,14 @@ If you already have a key in the OS store, select **Find saved key** under **Add
 
 ### On this device
 
-Local models run offline without a provider key in [optional Apple silicon Mac builds](docs/development.md#optional-local-engine-test-bundle). Open Setup > Transcription or Providers > Local models. Local ignores Hosted language, custom prompts and Phrasebook Terms. Replacements still work.
+Local models run offline without a provider key in [optional Apple silicon Mac builds](docs/development.md#optional-local-engine-test-bundle). Open Setup > Transcription or Transcription > Local models. Local recognition ignores language hints, custom prompts and Phrasebook Terms. The Languages setting still applies to AI Correction. Replacements still work.
 
 #### Apple Speech
 
 Apple Speech needs macOS 26 or later and a build with the Apple Speech helper. Choose a language and region from **Apple Speech language**. Check the exact tag and installation status. Echo treats `en-GB` and `en-US` as different choices.
 
 1. If the language says **Not installed**, choose **Install language** and confirm the tag. macOS may download files. If macOS reaches its reservation limit, choose an installed language. Use **Cancel installation** to stop a pending request or **Refresh** to check progress.
-2. When the language says **Installed**, choose **Use Apple Speech**. Browsing and installation leave the recording destination unchanged. Check **Next recording** in Providers.
+2. When the language says **Installed**, choose **Use Apple Speech**. Browsing and installation leave the recording destination unchanged. Check **Next recording** in Transcription.
 3. Echo keeps your selection across restarts. If that exact language becomes unavailable, refresh its status, reinstall it if offered or choose another destination. Echo never switches automatically. History shows Apple Speech and the exact tag.
 
 macOS manages language files and memory. Echo cannot remove those files or unload system memory. macOS may keep files after cancellation, switching models or deleting Echo.
@@ -109,36 +165,40 @@ macOS manages language files and memory. Echo cannot remove those files or unloa
 
 NVIDIA Parakeet TDT 0.6B v3 comes in two versions. Choose **Download** on Q4_K_M (485.4 MB), Q8_0 (739.5 MB) or both. Each file downloads and verifies independently. Your current source stays selected.
 
-After verification, choose **Use Parakeet Q4_K_M** or **Use Parakeet Q8_0** in Providers. In Setup, choose the matching **Local** button under **Transcription source**. Both versions detect the language automatically. Echo does not correct the detected language or use the Hosted language setting. History and the retry overlay identify the version.
+After verification, choose **Use Parakeet Q4_K_M** or **Use Parakeet Q8_0** in Transcription. In Setup, choose the matching **Local** button under **Transcription source**. Both versions detect the language automatically. Changing Languages does not override detection. History and the retry overlay identify the version.
 
 Echo checks the selected file offline after a restart. A missing or corrupt file or an unavailable engine leaves your choice in place. Echo never tries the other version or uploads the recording automatically.
 
-The first recording loads the selected version. Only one version runs at a time. **Providers > Local models** shows memory use in MiB on the loaded model when available. Echo frees that memory after ten idle minutes. Choose **Stop engine** to free it sooner. Stopping keeps the file, selection and pending retries. Recording again loads the model.
+The first recording loads the selected version. Only one version runs at a time. **Transcription > Local models** shows memory use in MiB on the loaded model when available. Echo frees that memory after ten idle minutes. Choose **Stop engine** to free it sooner. Stopping keeps the file, selection and pending retries. Recording again loads the model.
 
 Open **Model details** and expand **Supported languages** for all 25 languages. **Source and license** shows the pinned file, SHA-256, [conversion notice](src-tauri/src/services/local_models/NOTICE) and [CC BY 4.0 license](src-tauri/src/services/local_models/CC-BY-4.0.txt) offline.
 
-You can leave Providers while either file downloads. After an interruption, use **Resume** or **Retry**. **Cancel download** stops the download and clears the partial file. **Discard** clears an idle partial file. After restarting Echo, choose **Verify** to check a complete file locally. To remove an installed or invalid file, finish dictation and switch away from that version if selected. Choose **Remove** on its card and confirm the version. Cancel or Escape keeps the file. To repair a corrupt file, download it again and select it after verification.
+You can leave Transcription while either file downloads. After an interruption, use **Resume** or **Retry**. **Cancel download** stops the download and clears the partial file. **Discard** clears an idle partial file. After restarting Echo, choose **Verify** to check a complete file locally. To remove an installed or invalid file, finish dictation and switch away from that version if selected. Choose **Remove** on its card and confirm the version. Cancel or Escape keeps the file. To repair a corrupt file, download it again and select it after verification.
 
 Before first choosing Q8_0, quit Echo and back up [the database](#locations). Restore that backup before downgrading to a build without Q8_0, even after switching to Hosted or Q4_K_M.
 
 #### Switching and recovery
 
-Finish dictation and delivery before stopping the engine or switching models. Choose **Use model** in Hosted models or **Switch to Hosted** in Local models, even without a saved key. Check the provider and model before confirming. Future recordings upload to that provider and may incur charges. Echo keeps your previous provider, language and prompt. Open **Hosted models > Add key** to enter a key or choose **Find saved key** before recording.
+Finish dictation and delivery before stopping the engine or switching models. Choose **Use model** in Hosted models or **Switch to Hosted** in Local models, even without a saved key. Check the provider and model before confirming. Future recordings upload to that provider and may incur charges. Echo keeps your previous provider, language and prompt. Open **Transcription > Hosted models > Add key** to enter a key or choose **Find saved key** before recording.
 
-If Local fails, expand the overlay and choose **Retry locally** or **Dismiss** before the countdown ends. You can retry once within 60 seconds with the original recording, model, language and Replacements on this device. Stopping the engine preserves the retry. Dismiss discards that recording. Changing the recording destination, including the Apple Speech language, discards all pending retries, even if you immediately switch back. You can cancel a pending transcription or paste in the expanded overlay. Cancellation cannot undo a completed paste.
+If Local fails, expand the overlay and choose **Retry locally** or **Dismiss** before the countdown ends. You can retry once within 60 seconds with the original recording, model, language, Replacements and AI Correction instructions on this device. Stopping the engine preserves the retry. Dismiss discards that recording. Changing the recording destination, including the Apple Speech language, discards all pending retries, even if you immediately switch back. You can cancel a pending transcription or paste in the expanded overlay. Cancellation cannot undo a completed paste.
 
 ## Privacy and local data
 
 - **Audio:** Rust captures and holds audio in native memory. Raw capture bytes do not pass through renderer IPC and are not saved to SQLite or diagnostic files. A failed Local attempt can keep audio in native memory for up to 60 seconds for retry. Otherwise Echo discards audio after completion, failure or cancellation as active native work releases it.
+- Voice isolation runs on your Mac. Apple’s audio filter and the bundled Silero voice activity detector filter noise and non-voice sounds before recognition. Echo doesn’t enroll or identify speakers or blacklist dictated phrases. Hosted transcription still sends filtered speech to your selected provider. If isolation fails, Echo never substitutes unfiltered audio. Earlier requests may already have reached the provider.
 - **Apple Speech:** the helper transcribes audio on this Mac. Only a confirmed installation asks macOS to reserve and download a language. Echo never falls back to a cloud speech service.
-- **Parakeet downloads:** only Download, Resume or Retry for a download can contact `huggingface.co` and `us.aws.cdn.hf.co` over HTTPS. The hosts see your IP address, the requested model and any requested byte range. Echo sends no audio, transcript, API key or settings. Opening Providers, inspecting languages and verifying a file are offline model operations.
-- **Provider uploads:** in Hosted mode, recorded audio and the selected language, prompt and Phrasebook terms can leave the device for provider processing. Some chunks upload while recording continues. Cancellation suppresses results but cannot recall a request already sent. Provider retention and account policies apply.
+- **Parakeet downloads:** only Download, Resume or Retry for a download can contact `huggingface.co` and `us.aws.cdn.hf.co` over HTTPS. The hosts see your IP address, the requested model and any requested byte range. Echo sends no audio, transcript, API key or settings. Opening Transcription, inspecting languages and verifying a file are offline model operations.
+- Local AI Correction runs offline. Only explicit Download or Resume can request weights from `huggingface.co` or `us.aws.cdn.hf.co`, and the runtime from `github.com` or `release-assets.githubusercontent.com`. These hosts see your IP address, requested file and byte range. Echo sends no audio, text, settings or credentials to them.
+- Hosted AI Correction runs only after you choose **Allow** and **Use**. Each activation requires a model, a key source and consent to send final text and incur possible charges. Groq (Qwen 3.8 27B preview or GPT-OSS 20B), Mistral (Ministral 3 3B) or Anthropic (Haiku 5.5 or Sonnet 5.5) receives the current text after Replacements with the effective language and selected instructions, including active Custom text. This includes text from local transcription. In Dynamic mode, instructions identify your English and Spanish favorites. AI Correction sends no audio, partial results, speech prompts or previous transcripts. Turning it off cannot recall a request or reverse a charge.
+- **Provider uploads:** in Hosted mode, recorded audio and the selected language, prompt and Phrasebook terms can leave the device for provider processing. Only OpenAI and Deepgram receive Dynamic favorites for recognition. Some chunks upload while recording continues. Cancellation suppresses results but cannot recall a request already sent. Provider retention and account policies apply.
 - **Renderer text:** the webviews receive transcript text and metadata. The overlay can show partial text during recording. Final transcripts reach History and clipboard delivery.
 - **Credentials:** keys entered in dashboard drafts pass to native code for OS credential storage. Capture and transcription responses do not return saved keys to the renderer. Keys are not stored in SQLite or logs.
-- **SQLite:** the local database stores plaintext transcript text, replacement rules, settings, prompts, language, provider/model, recording metadata, timings and delivery outcomes. It stores no recorded audio or API keys.
+- **SQLite:** the local database stores plaintext transcript text, replacement rules, settings including favorites, prompts, AI Correction strength and Custom instructions, language, provider/model, recording metadata, timings and delivery outcomes. It stores no recorded audio or API keys.
 - **Clipboard:** automatic delivery requests exclusion from OS history and clipboard managers. Third-party managers may ignore those markers. Restoration preserves text only, so images and files are not restored. Explicit Copy and the double-tap copy use ordinary clipboard behavior, so clipboard managers can record that text. See [delivery mechanics and limits](docs/architecture.md#transcript-delivery).
 - **Update checks:** packaged Echo asks `https://echostt.app/update/latest.json` and, when that has no answer, `https://github.com/alegsm/Echo/releases/latest/download/latest.json` whether a newer release exists, at launch and once a day. The request carries no account, settings, transcript, key or Echo version, but like any web request it shows your IP address and the time to those hosts and to GitHub's download host. On macOS, an install downloads the release from GitHub. On Windows and Linux, the download button opens `https://github.com/alegsm/Echo/releases/latest` in your browser and Echo makes no further update request.
-- **Diagnostics:** Debug log is off by default. It records bounded lifecycle events and aggregate signal statistics, excluding audio, transcripts, replacement rules, prompts, credentials, clipboard contents, raw provider bodies and device names or IDs. Settings > Debug log displays the actual log file path. If Echo crashes, it writes where in its code the crash happened to the same log, whether or not Debug log is on, with the same exclusions. Logs stay local unless you share them.
+- **Diagnostics:** In Settings > Debug log, turn on **Detailed logging** before dictating if AI Correction leaves text unchanged. It’s off by default. The log shows how long AI Correction took and whether it returned changed or unchanged text, skipped a pass, timed out or failed. It also records cancellations and revoked access. Echo can still cancel delivery after AI Correction returns. Settings shows the log path.
+- Detailed logging also records capture events and aggregate signal statistics. Echo records warnings and crash locations even with the switch off. Logs stay local unless you share them. They exclude audio, transcripts, proposed edits, replacement rules, prompts, credentials, clipboard contents, raw provider bodies and device names or IDs.
 
 ### Locations
 
@@ -150,7 +210,9 @@ If Local fails, expand the overlay and choose **Retry locally** or **Dismiss** b
 
 Parakeet files live in the `models` folder beside `echo.sqlite3`. Installed files are `parakeet-tdt-0.6b-v3-Q4_K_M.gguf` and `parakeet-tdt-0.6b-v3-Q8_0.gguf`. Each partial download has the corresponding name with `.part` appended.
 
-The log directory contains `Echo.log`, `Echo.1.log` and `Echo.2.log`. Each is bounded to 1 MiB by [the native log writer](src-tauri/src/bounded_log.rs).
+On Apple silicon Macs, `polish/` beside `echo.sqlite3` holds ONIVO in `installed/` and S1-mini in `installed-s1/`. Each has its own runtime. They need about 564 MB and 519 MB respectively, or 1.08 GB together. Allow space for the remaining download plus the installation. Running a model needs another private copy of that installation. Resumable files live in `partial-onivo/` and `partial-s1/`.
+
+The log directory contains `Echo.log`, `Echo.1.log` and `Echo.2.log`. [Echo](src-tauri/src/bounded_log.rs) keeps up to 1 MiB in each file, 3 MiB total. Entries expire within 14 days. Echo may remove entries up to a minute early when several expire together, or sooner if space runs out. Echo cleans up while running, including when idle. If you quit Echo, it removes expired entries at the next launch. Entries without a readable timestamp are discarded.
 
 The login record holds only the path to Echo and the `--launched-at-login` argument, never transcripts, settings or secrets. Turning **Start Echo at login** off removes it. On Windows it also removes the Task Manager startup switch for Echo under `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run`.
 
@@ -160,9 +222,15 @@ For ordinary history cleanup, use History's Delete, Clear or retention controls.
 
 To remove diagnostic files, turn off Debug log, quit Echo, then delete `Echo.log`, `Echo.1.log` and `Echo.2.log` from the log directory above. This does not clear History, settings or credentials.
 
-For a full local reset, remove any Parakeet model or partial download in Providers > Local models. macOS controls Apple Speech files separately. If Parakeet is active and you have no saved keys, choose **Switch to Hosted** there before removing Parakeet. If model storage was unavailable, check the models folder after quitting Echo. Remove only the model files you recognize.
+For a full local reset, remove any Parakeet model or partial download in Transcription > Local models. macOS controls Apple Speech files separately. If Parakeet is active and you have no saved keys, choose **Switch to Hosted** there before removing Parakeet. If model storage was unavailable, check the models folder after quitting Echo. Remove only the model files you recognize.
 
-Turn off **Start Echo at login** in Settings > Background, restore any Fn preference changed through Echo on macOS and remove saved provider keys through Providers > Hosted models > Manage key > Remove key. Confirm each removal. Quit Echo, then delete `echo.sqlite3` and any adjacent `echo.sqlite3-wal` and `echo.sqlite3-shm` files from the data directory above. Remove the three log files separately. Deleting the Echo app on macOS does not remove the login record, so turn the switch off before you delete or uninstall Echo on either OS. This resets local History, settings and replacement rules; removing the database alone does not remove OS credentials. Keys left in Keychain or Credential Manager can be reused through **Find saved key** after the reset, so remove them in Hosted models first if you don't want that.
+Older builds ignore saved AI Correction preferences. Downgrading leaves Custom instructions on disk and cannot recall text already sent to a provider.
+
+To remove dedicated AI Correction keys, inspect each provider’s key in **AI Correction**, choose **Delete** and confirm. This leaves Transcription keys intact.
+
+To remove a local AI Correction model or partial download, turn off AI Correction if that model is selected. Choose **Remove** for the model and confirm. Echo keeps your original imports. See [recovery](docs/architecture.md#local-ai-correction) for damaged or unrecognized files.
+
+Turn off **Start Echo at login** in Settings > Background, restore any Fn preference changed through Echo on macOS and remove saved provider keys through Transcription > Hosted models > Manage key > Remove key. Confirm each removal. Quit Echo, then delete `echo.sqlite3` and any adjacent `echo.sqlite3-wal` and `echo.sqlite3-shm` files from the data directory above. Remove the three log files separately. Deleting the Echo app on macOS does not remove the login record, so turn the switch off before you delete or uninstall Echo on either OS. This resets local History, settings and replacement rules; removing the database alone does not remove OS credentials. Keys left in Keychain or Credential Manager can be reused through **Find saved key** after the reset, so remove them in Hosted models first if you don't want that.
 
 Deletion does not retroactively compact free pages left by older versions, erase backups, or erase data already sent to providers or copied by other apps. [Storage mechanics](docs/architecture.md#storage) explain these limits.
 

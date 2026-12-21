@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-stop-onivo"
+description = "Enables the stop_onivo command without any pre-configured scope."
+commands.allow = ["stop_onivo"]
+
+[[permission]]
+identifier = "deny-stop-onivo"
+description = "Denies the stop_onivo command without any pre-configured scope."
+commands.deny = ["stop_onivo"]

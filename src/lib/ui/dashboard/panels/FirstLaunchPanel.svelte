@@ -3,6 +3,7 @@
 </script>
 
 <script lang="ts">
+  import { hostedLanguageNotice } from './languages-controller';
   import { dashboardGlow } from '../dashboard-motion';
   import { tick, untrack } from 'svelte';
   import { localLabel, providerOptions } from '#lib/core/settings.ts';
@@ -54,8 +55,9 @@
         {@const selected = models.find(model => model.selected())}
         <DashboardCard padding="var(--card-pad)">
           <h2>Transcription source</h2>
+          <p class="hint" id="setup-language">Hosted transcription may incur charges. {hostedLanguageNotice}</p>
           <div class="sources" role="group" aria-label="Transcription source" aria-busy={saving}>
-            <button type="button" id="setup-hosted" data-action="hosted" aria-pressed={!local} aria-disabled={apple.locked()}
+            <button type="button" id="setup-hosted" aria-describedby="setup-language" data-action="hosted" aria-pressed={!local} aria-disabled={apple.locked()}
               onclick={() => apple.active() ? apple.hosted() : selected?.select('hosted')}>Hosted · {provider}</button>
             {#each models as model (model.modelId)}
               {@const disabled = !model.selected() && !model.canSelectLocal()}

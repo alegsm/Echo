@@ -26,6 +26,10 @@ Background mode adds two behaviors that reach outside a checkout. Read both befo
 - **Single instance.** Echo allows one running copy per app identifier. After a packaged Echo of this version has started, `bun run tauri:dev` with the same identifier (`app.echostt.desktop`) hands its launch to the packaged Echo through the single-instance plugin and exits, so no development window opens. Quit the packaged Echo first, from the tray's **Quit Echo** or, on macOS, with Cmd+Q while its dashboard is open. With the dashboard hidden, Echo is out of the Dock and Cmd+Tab, so use **Quit Echo**. A running development build does the same to a packaged launch. A development build also writes a real login item for its own executable if you turn on **Start Echo at login**. Turn it off before you quit.
 - **Settings downgrade.** Quit Echo and back up [`echo.sqlite3`](../README.md#locations) before using a new build. Restore a backup from the target version before downgrading. Echo 0.3.2 rejects newer keys such as `runInBackground` and `launchAtLogin`. Removing those keys alone cannot undo later Local settings.
 
+Before downgrading to a build without Voice isolation, turn it off in Settings > Microphone in the newer build. This removes `voiceIsolation` from the saved row. Older builds reject that key. Other downgrade restrictions still apply.
+
+For a downgrade to the immediate predecessor of Languages, first open Settings → Languages in the newer build. Leave Dynamic by choosing Automatic or Fixed. If the Fixed menu includes a saved tag outside the ten standard choices, restore it as Fixed. Remove every favorite. Quit Echo and verify the settings JSON in `echo.sqlite3` has no `languageMode`, `favoriteLanguages` or `unlistedLanguage` keys. This preserves History. Older destination restrictions still apply. Downgrading cannot recall information already sent.
+
 Choosing Q8_0 without a saved Apple Speech language writes the marker `[3,source,model]`. With a saved Apple language, Echo uses `[2,source,model,locale]`. Switching back to Hosted or Q4_K_M keeps the explicit model field. Restore a pre-Q8 backup before returning to a build without Q8 support. See [Storage](architecture.md#storage) for the older formats.
 
 ## macOS source build
@@ -75,6 +79,8 @@ APPLE_SIGNING_IDENTITY='Developer ID Application: YOUR NAME (TEAMID)' bun run ta
 
 The placeholder must be replaced with your installed identity. Ad-hoc signing is neither a distribution signature nor notarization. These commands do not establish a published or notarized release. Keep signing credentials outside the repository. Record the source commit and whether the checkout was dirty with each acceptance build.
 
+[The macOS bundle config](../src-tauri/tauri.macos.conf.json) includes [VOICE-ISOLATION-LICENSES.txt](../src-tauri/VOICE-ISOLATION-LICENSES.txt) on both Apple silicon and Intel. Check `Contents/Resources/VOICE-ISOLATION-LICENSES.txt` against that file in ordinary and optional helper builds. Keep the rustvani-vad and Silero notices alongside any local engine notices. Only the Apple silicon target links `rustvani-vad` 0.1.0 with default features disabled. Its embedded Silero weights require no separate model download.
+
 ### Optional local engine test bundle
 
 On Apple silicon, start with the dependencies above and an offline Cargo cache.
@@ -97,7 +103,7 @@ to stop after staging the tested helper. Ordinary builds need no engine inputs.
 The app is `src-tauri/target/local-engine/cargo/aarch64-apple-darwin/release/bundle/macos/Echo.app`.
 Inside it, `Contents/MacOS/echo-local-engine` sits beside Echo and
 `Contents/Resources/local-engine/` contains the two license files.
-The bundle contains no model weights. For local installation, use the signing
+The bundle contains no Parakeet weights. For local installation, use the signing
 commands above with a staged copy of this app.
 
 Use an isolated test account. Quit Echo and back up [the database](../README.md#locations) before first choosing Q8_0. Restore that backup before downgrading to a build without Q8_0, even after selecting Hosted or Q4_K_M. Keep a pre-Local backup for older builds.
@@ -304,9 +310,9 @@ Run `bun scripts/perf-report.ts <database-path>` on an explicit Echo SQLite data
 
 ## macOS performance log lines
 
-On macOS, [services/performance.rs](../src-tauri/src/services/performance.rs) writes deferred native timing and post-dictation memory lines to Echo's existing debug log at `~/Library/Logs/app.echostt.desktop/Echo.log` while **Debug log** (`debug_logging_enabled`) is turned on in Settings. Nothing is emitted, and no worker thread or timer runs, while the setting stays off from process start. Turning the setting off discards buffered lines and parks the worker without periodic wakeups.
+On macOS, [services/performance.rs](../src-tauri/src/services/performance.rs) writes deferred native timing and post-dictation memory lines to Echo's existing debug log at `~/Library/Logs/app.echostt.desktop/Echo.log` while **Debug log** (`debug_logging_enabled`) is turned on in Settings. The performance worker and its timer stay off if the setting stays off from process start. Log retention runs independently. Turning the setting off discards buffered lines and parks the worker without periodic wakeups.
 
-All lines travel through the existing `Info` dispatch in [lib.rs](../src-tauri/src/lib.rs) and the bounded writer in [bounded_log.rs](../src-tauri/src/bounded_log.rs): `Echo.log` rotates at `1,048,576` bytes (1 MiB) into two archives (`Echo.1.log` and `Echo.2.log`, at most three 1 MiB files retained), individual writes are capped at `65,536` bytes (suffixed with ` [record-truncated]`), and the log directory and files keep `0700` and `0600` permissions. Rotation and retention are unchanged.
+All lines travel through the existing `Info` dispatch in [lib.rs](../src-tauri/src/lib.rs) and the bounded writer in [bounded_log.rs](../src-tauri/src/bounded_log.rs): `Echo.log` rotates at `1,048,576` bytes (1 MiB) into two archives (`Echo.1.log` and `Echo.2.log`, at most three 1 MiB files retained), individual writes are capped at `65,536` bytes (suffixed with ` [record-truncated]`), and the log directory and files keep `0700` and `0600` permissions. The [retention worker](architecture.md#local-log-retention) expires entries within 14 days, including warnings and crashes. The writer prefixes each physical line with `[unix_ms] `, included in the byte limit. The [runtime reader](../scripts/perf-runtime.ts) accepts both bare marks and marks following `] perf `, including the new prefix with or without a Tauri header. [AI Correction diagnostics](architecture.md#ai-correction-diagnostics) use separate fields and never contribute timing samples to this report.
 
 Marks are buffered in arrival order and written only after two quiet seconds once capture reservations, runtime capture/jobs and transcript deliveries are idle. No line is written while a capture is active. A single line already past its check may still be written when a recording starts or the setting is turned off, and nothing follows it. Every line carries fixed labels and unsigned decimal integers only:
 
@@ -375,6 +381,18 @@ Stop to delivery includes the provider's response time, so a slow network can pu
 
 Change a limit only by editing [perf-budgets.json](../scripts/perf-budgets.json) in a reviewed change. A feature that needs more room raises its limit in the same change.
 
+## Local AI Correction request capacity
+
+Run the [synthetic capacity test](../src-tauri/src/services/dictation/incremental.rs) from the repository root with cached dependencies. It needs no model, microphone or account.
+
+```sh
+cargo test --offline --manifest-path src-tauri/Cargo.toml --locked --lib local_capacity_benchmark -- --nocapture
+```
+
+The test serializes bilingual and escape-heavy targets of 384, 512, 640 and 768 UTF-8 bytes using Low and only the current target. ONIVO uses Dynamic instructions. S1-mini uses its required English hint. Each row reports serialized bytes, remaining space in the 1,392-byte request budget, wire fit and fit under the production target cap. Group counts and word coverage come from the production release planner.
+
+The [prompt tests](../src-tauri/src/services/polish/tests.rs) also check that both presets fit Custom and that the longest allowed instructions leave room for 384 ordinary transcript bytes on every eligible route. Escaping can push a shorter target over budget. These measurements cover request size and grouping only. They cannot establish model quality, response length or inference time.
+
 ## Required checks
 
 Run all six from the repository root before submitting a change:
@@ -387,6 +405,8 @@ cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
 cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings
 cargo test --manifest-path src-tauri/Cargo.toml --locked
 ```
+
+On Apple silicon, `cargo test --manifest-path src-tauri/Cargo.toml --locked polish` exercises the [native installer](../src-tauri/src/services/polish/download.rs), [synthetic archives](../src-tauri/src/services/polish/archive.rs), [runner lifecycle](../src-tauri/src/services/polish/lifecycle_tests.rs) and dashboard permissions. The tests use temporary directories, mock responses, a synthetic runner and Unix sockets. Leave real fixture trials ignored. These checks do not establish upstream availability, packaged execution, memory use or correction quality.
 
 Provider loopback tests bind a local TCP listener. A sandbox that denies binding cannot prove those paths; report them as `NOT_RUN: sandbox`, include the failing command and run them on a host that permits loopback. Other failures still require investigation. [CONTRIBUTING](../CONTRIBUTING.md#tests-and-evidence) explains test structure and evidence limits.
 

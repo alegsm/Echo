@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-stop-polish-model"
+description = "Enables the stop_polish_model command without any pre-configured scope."
+commands.allow = ["stop_polish_model"]
+
+[[permission]]
+identifier = "deny-stop-polish-model"
+description = "Denies the stop_polish_model command without any pre-configured scope."
+commands.deny = ["stop_polish_model"]

@@ -502,6 +502,7 @@ fn settings_patch_distinguishes_missing_null_and_empty_optional_values() {
     }))
     .unwrap();
     let initial = PersistedSettings {
+        language_mode: LanguageMode::Fixed,
         language: Some("en".into()),
         custom_prompt: Some("prompt".into()),
         fallback_shortcut: Some("shortcut".into()),
@@ -577,6 +578,7 @@ fn retired_settings_rows_load_save_and_reopen_without_resetting_live_values() {
             provider_id: "xai-stt".into(),
             push_to_talk_shortcut: "Alt+Space".into(),
             phrasebook_terms: vec!["Echo".into()],
+            language_mode: LanguageMode::Fixed,
             language: Some("es".into()),
             custom_prompt: Some("Saved instruction".into()),
             restore_clipboard: false,
@@ -1738,4 +1740,78 @@ fn q8_rejects_unknown_models_and_damaged_or_missing_evidence() {
     )
     .unwrap();
     reject(&original);
+}
+
+#[test]
+fn language_preferences_reopen_and_reject_inconsistent_updates_atomically() {
+    use serde_json::json;
+    for tag in ["pt-BR", "zh-Hant-TW", "EN-us"] {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("db");
+        let db = initialized(&path);
+        let settings =
+            |db: &EchoStorage| serde_json::to_value(db.read_settings().unwrap().settings).unwrap();
+        assert_eq!(settings(&db)["languageMode"], "automatic");
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        let row = || -> serde_json::Value {
+            let raw: String = connection
+                .query_row("SELECT value_json FROM settings", [], |r| r.get(0))
+                .unwrap();
+            serde_json::from_str(&raw).unwrap()
+        };
+        let mut legacy = row();
+        for key in ["languageMode", "favoriteLanguages", "unlistedLanguage"] {
+            assert!(legacy.get(key).is_none());
+        }
+        legacy["language"] = json!(tag);
+        connection
+            .execute("UPDATE settings SET value_json=?1", [legacy.to_string()])
+            .unwrap();
+        assert_eq!(settings(&db)["languageMode"], "fixed");
+        let dynamic =
+            json!({"languageMode":"dynamic","language":null,"favoriteLanguages":["es","en"]});
+        let saved = db
+            .update_settings(0, serde_json::from_value(dynamic).unwrap())
+            .unwrap();
+        assert_eq!(saved.changed_fields.len(), 4);
+        drop(db);
+        let db = initialized(&path);
+        let current = settings(&db);
+        assert_eq!(current["languageMode"], "dynamic");
+        assert_eq!(current["favoriteLanguages"], json!(["es", "en"]));
+        assert_eq!(current["unlistedLanguage"], tag);
+        assert!(current["language"].is_null());
+        for bad in [
+            json!({"languageMode":null}),
+            json!({"favoriteLanguages":null}),
+            json!({"languageMode":"fixed"}),
+            json!({"language":"invalid_tag"}),
+            json!({"languageMode":"automatic","language":"en"}),
+            json!({"favoriteLanguages":["en"]}),
+            json!({"favoriteLanguages":["es","es"]}),
+            json!({"favoriteLanguages":["en","XX"]}),
+            json!({"favoriteLanguages":["en","es","pt","fr","de","it","nl","ja","ko","zh","fr"]}),
+            json!({"unlistedLanguage":"en"}),
+            json!({"unlistedLanguage":" "}),
+        ] {
+            if let Ok(patch) = serde_json::from_value(bad.clone()) {
+                assert!(db.update_settings(1, patch).is_err(), "{bad}");
+            }
+            assert_eq!(db.read_settings().unwrap(), saved.current);
+        }
+        let patch = |value| serde_json::from_value(value).unwrap();
+        assert!(db
+            .update_settings(0, patch(json!({"language":tag})))
+            .is_err());
+        db.update_settings(1, patch(json!({"language":"en"})))
+            .unwrap();
+        assert_eq!(settings(&db)["unlistedLanguage"], tag);
+        db.update_settings(2, patch(json!({"language":tag,"favoriteLanguages":[]})))
+            .unwrap();
+        assert_eq!(row(), legacy);
+        db.update_settings(3, patch(json!({"language":null})))
+            .unwrap();
+        assert_eq!(settings(&db)["languageMode"], "automatic");
+        assert_eq!(settings(&db)["unlistedLanguage"], tag);
+    }
 }

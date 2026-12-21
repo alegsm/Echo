@@ -29,6 +29,8 @@ use crate::services::transcription_jobs::TranscriptionJobs;
 
 #[derive(Default)]
 struct FakeProvider {
+    protected_audio: Mutex<Vec<Arc<[u8]>>>,
+    reconstructed: Mutex<Vec<Arc<[u8]>>>,
     pair_calls: Mutex<Vec<(u8, FrozenJobSettings)>>,
     pair_completed: AtomicUsize,
     pair_missing_evidence: bool,
@@ -81,6 +83,9 @@ impl SegmentProvider for FakeProvider {
                     false,
                     "Fixture canceled.",
                 ));
+            }
+            if settings.voice_isolation {
+                self.protected_audio.lock().unwrap().push(audio.clone());
             }
             let ordinal = if self.wav_ordinals {
                 audio[44]
@@ -156,6 +161,9 @@ impl SegmentProvider for FakeProvider {
     ) -> Pin<Box<dyn Future<Output = Result<TranscriptionResult, SttJobError>> + Send + '_>> {
         Box::pin(async move {
             assert!(can_dispatch());
+            if settings.voice_isolation {
+                self.reconstructed.lock().unwrap().push(audio.clone());
+            }
             let ordinal = audio[44];
             self.pair_calls
                 .lock()
@@ -188,6 +196,9 @@ impl SegmentProvider for FakeProvider {
     ) -> Pin<Box<dyn Future<Output = Result<TranscriptionResult, SttJobError>> + Send + '_>> {
         Box::pin(async move {
             assert!(can_dispatch());
+            if settings.voice_isolation {
+                self.reconstructed.lock().unwrap().push(audio.whole_wav());
+            }
             self.whole_calls.lock().unwrap().push(settings.clone());
             if let Some(release) = self.whole_release.clone() {
                 tauri::async_runtime::spawn_blocking(move || {
@@ -217,9 +228,12 @@ impl SegmentProvider for FakeProvider {
 
 fn settings() -> FrozenJobSettings {
     FrozenJobSettings {
+        voice_isolation: false,
+        correction: Some(Default::default()),
         activity: Default::default(),
         local: None,
         provider_id: ProviderId::GroqWhisperTurbo,
+        language_context: crate::services::dictation::LanguageContext::Fixed("en".into()),
         language: Some("en".into()),
         prompt: Some("original".into()),
         keyterms: Vec::new(),
@@ -257,6 +271,7 @@ fn audio(count: u8, complete: bool, silent: Option<u8>) -> NativeAudioArtifact {
         },
         segments: (0..count)
             .map(|ordinal| AudioSegment {
+                protected_samples: None,
                 ordinal: u32::from(ordinal),
                 cut_kind: crate::audio::SegmentCutKind::QuietWindow,
                 duration_ms: 1000,
@@ -313,6 +328,7 @@ fn release_audio(duration_ms: u64, pieces: u8) -> NativeAudioArtifact {
     bundle.metadata.duration_ms = duration_ms;
     bundle.segments = (0..pieces)
         .map(|ordinal| AudioSegment {
+            protected_samples: None,
             ordinal: ordinal.into(),
             cut_kind: crate::audio::SegmentCutKind::QuietWindow,
             duration_ms: duration_ms / u64::from(pieces),

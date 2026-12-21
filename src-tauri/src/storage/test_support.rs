@@ -7,7 +7,14 @@ static TEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 // Rows written before Local lack all destination evidence.
 pub fn legacy_settings(settings: &PersistedSettings) -> serde_json::Value {
     let mut row = serde_json::to_value(settings).unwrap();
-    for key in ["transcriptionSource", "localModel", "appleSpeechLocale"] {
+    for key in [
+        "transcriptionSource",
+        "localModel",
+        "appleSpeechLocale",
+        "languageMode",
+        "favoriteLanguages",
+        "unlistedLanguage",
+    ] {
         row.as_object_mut().unwrap().remove(key);
     }
     row

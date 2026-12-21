@@ -204,7 +204,10 @@ fn segments_repairs_cap_overlap_failure_and_long_discard_matrix() {
                     wait_until(|| provider.pair_completed.load(Ordering::SeqCst) == count - 1)
                         .await;
                 }
-                current.lock().unwrap().prompt = Some("changed".into());
+                let mut next = current.lock().unwrap();
+                next.prompt = Some("changed".into());
+                next.language_context = crate::services::dictation::LanguageContext::Automatic;
+                next.language = None;
             }
             bundle.is_complete = true;
             bundle.metadata.duration_ms = duration;
@@ -219,6 +222,7 @@ fn segments_repairs_cap_overlap_failure_and_long_discard_matrix() {
                 .iter()
                 .all(|(_, frozen)| frozen.prompt == settings().prompt
                     && frozen.language.as_deref() == Some("en")
+                    && frozen.language_context == settings().language_context
                     && frozen.provider_id == settings().provider_id));
             assert!(provider.whole_calls.lock().unwrap().is_empty());
         }

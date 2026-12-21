@@ -78,6 +78,7 @@ struct JobKey {
 struct JobEntry {
     active: ActiveJob,
     canceled: bool,
+    polish: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 impl TranscriptionJobs {
@@ -132,6 +133,7 @@ impl TranscriptionJobs {
                 return Err(SttJobError::invalid());
             }
             job.canceled = true;
+            job.polish.take();
             return Ok(Some(job.active.job_sequence));
         }
         registry.add_tombstone(key);
@@ -144,6 +146,37 @@ impl TranscriptionJobs {
             .active
             .get(&JobKey::from_request(&job.request))
             .is_none_or(|entry| entry.canceled || entry.active.job_sequence != job.job_sequence))
+    }
+
+    // Owner cancellation can arrive without a segment notification. Dropping
+    // this sender wakes the release future even during a blocked OS read.
+    pub(crate) fn watch_polish(
+        &self,
+        job: &ActiveJob,
+    ) -> Result<tokio::sync::oneshot::Receiver<()>, SttJobError> {
+        let mut registry = self.lock()?;
+        let entry = registry
+            .active
+            .get_mut(&JobKey::from_request(&job.request))
+            .filter(|entry| !entry.canceled && entry.active.job_sequence == job.job_sequence)
+            .ok_or_else(job_canceled)?;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        entry.polish = Some(tx);
+        Ok(rx)
+    }
+
+    // Called with the segment lock held. Only the in-memory credential
+    // and selection checks may run inside this dispatch fence.
+    pub(crate) fn polish_if_live(&self, job: &ActiveJob, check: &dyn Fn() -> bool) -> bool {
+        let Ok(registry) = self.lock() else {
+            return false;
+        };
+        registry
+            .active
+            .get(&JobKey::from_request(&job.request))
+            .is_some_and(|entry| {
+                !entry.canceled && entry.active.job_sequence == job.job_sequence && check()
+            })
     }
 
     pub(crate) fn publish_if_live(&self, job: &ActiveJob, publish: impl FnOnce()) {
@@ -184,6 +217,7 @@ impl TranscriptionJobs {
         for (key, entry) in &mut registry.active {
             if key.owner == owner && !entry.canceled {
                 entry.canceled = true;
+                entry.polish.take();
                 canceled += 1;
             }
         }
@@ -206,10 +240,20 @@ impl TranscriptionJobs {
     pub(crate) fn commit_transcript(
         &self,
         job: &ActiveJob,
-        record: &crate::storage::TranscriptRecord,
+        record: &mut crate::storage::TranscriptRecord,
+        edit: Option<super::polish::Edit>,
+        choices: super::dictation::corrections::Choices,
         has_speech: bool,
-        write: impl FnOnce() -> crate::storage::StorageResult<crate::storage::HistoryMutation>,
-    ) -> Result<crate::storage::StorageResult<crate::storage::HistoryMutation>, SttJobError> {
+        write: impl FnOnce(
+            crate::storage::TranscriptRecord,
+        ) -> crate::storage::StorageResult<crate::storage::HistoryMutation>,
+    ) -> Result<
+        (
+            crate::storage::StorageResult<crate::storage::HistoryMutation>,
+            Option<super::dictation::corrections::Corrections>,
+        ),
+        SttJobError,
+    > {
         let mut registry = self.lock()?;
         let key = JobKey::from_request(&job.request);
         let entry = registry
@@ -222,10 +266,16 @@ impl TranscriptionJobs {
             registry.add_tombstone(key);
             return Err(job_canceled());
         }
+        let corrections = if let Some(text) = edit.and_then(super::polish::Edit::into_live_text) {
+            record.text = text;
+            choices.polished
+        } else {
+            choices.original
+        };
         // Storage has already been acquired. The write is now committed to
         // run, but cancellation during I/O can still prevent delivery.
         drop(registry);
-        let result = write();
+        let result = write(record.clone());
         let mut registry = self.lock()?;
         let entry = registry
             .remove_matching(&key, job)
@@ -241,7 +291,7 @@ impl TranscriptionJobs {
                 .deliveries
                 .authorize(job, &record.id, &record.text, revision);
         }
-        Ok(result)
+        Ok((result, corrections))
     }
 
     #[cfg(test)]
@@ -325,6 +375,7 @@ impl JobRegistry {
             JobEntry {
                 active: active.clone(),
                 canceled: false,
+                polish: None,
             },
         );
         Ok(active)

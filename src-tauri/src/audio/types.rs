@@ -147,6 +147,7 @@ pub enum CaptureErrorCode {
     MicrophoneBusy,
     MicrophonePermissionDenied,
     MicrophoneUnavailable,
+    VoiceIsolationUnavailable,
     DeviceConfigFailed,
     StreamBuildFailed,
     StreamPlayFailed,
@@ -229,6 +230,7 @@ fn is_retryable(code: CaptureErrorCode) -> bool {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CaptureEvent {
+    pub voice_isolation_active: bool,
     pub elapsed_ms: u64,
     pub limit_ms: u64,
     pub sequence: u64,
@@ -246,6 +248,31 @@ pub struct CaptureEvent {
     pub artifact_count: usize,
     pub artifact_bytes: usize,
 }
+
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AudioLevel {
+    pub intent_id: String,
+    pub session_id: String,
+    pub sequence: u64,
+    pub measured_at_ms: u64,
+    pub level: f64,
+    #[serde(skip)]
+    pub generation: u64,
+}
+
+pub(crate) const LEVEL_LIFETIME: Duration = Duration::from_millis(150);
+pub(crate) const LEVEL_INTERVAL: Duration = Duration::from_millis(40);
+
+pub(crate) fn level_clock_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+/// Return false to retire this session's meter. Must never wait for the renderer.
+pub(crate) type LevelSink = Arc<dyn Fn(AudioLevel) -> bool + Send + Sync>;
 
 pub type CaptureEventSink = Arc<dyn Fn(CaptureEvent) + Send + Sync>;
 
@@ -287,6 +314,8 @@ pub enum SegmentCutKind {
 /// One closed piece. A dropped silent piece keeps its ordinal and has no bytes.
 #[derive(Clone, Debug)]
 pub struct AudioSegment {
+    /// Absolute range of the retained PCM16 at 16 kHz. Legacy pieces concatenate directly.
+    pub(crate) protected_samples: Option<std::ops::Range<usize>>,
     pub cut_kind: SegmentCutKind,
     pub ordinal: u32,
     pub duration_ms: u64,

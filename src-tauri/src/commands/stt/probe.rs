@@ -51,6 +51,7 @@ pub async fn probe_provider(
             audio: Arc::from(probe),
             mime_type: "audio/wav".to_string(),
             file_name: "echo-provider-probe.wav".to_string(),
+            dynamic_languages: Vec::new(),
             language: Some("en".to_string()),
             prompt: None,
             keyterms: Vec::new(),

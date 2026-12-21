@@ -1,7 +1,7 @@
 import type { CaptureEvent, NativeCaptureBoundary } from '#lib/runtime/desktop/native-capture-client.ts';
 import type { PartialTranscriptProjection } from '#lib/core/types.ts';
 
-type PartialTranscript = Pick<PartialTranscriptProjection, 'dictationId' | 'ordinal' | 'text' | 'status' | 'changedWords'>;
+type PartialTranscript = Pick<PartialTranscriptProjection, 'dictationId' | 'ordinal' | 'text' | 'status' | 'changedWords' | 'corrections' | 'canCorrect'>;
 
 /** Retains overlay preview text; final transcript delivery uses a separate path. */
 export function createPartialTranscriptState(onChanged: (projection: PartialTranscriptProjection) => void = () => undefined) {
@@ -15,7 +15,7 @@ export function createPartialTranscriptState(onChanged: (projection: PartialTran
   function clear(dictationId: string | undefined = projection?.dictationId, phase: 'completed' | 'cleared' = 'cleared') {
     if (isDisposed || !projection || projection.dictationId !== dictationId || projection.phase === 'cleared' || projection.phase === phase) return;
     current = undefined;
-    publish({ ...projection, text: '', changedWords: undefined, phase });
+    publish({ ...projection, text: '', changedWords: undefined, corrections: undefined, canCorrect: undefined, phase });
   }
 
   function publish(next: PartialTranscriptProjection) {
@@ -31,6 +31,8 @@ export function createPartialTranscriptState(onChanged: (projection: PartialTran
     }
     if (event.ordinal <= current.ordinal) return;
     current = event.changedWords ? event : {
+      canCorrect: event.canCorrect,
+      corrections: event.corrections,
       dictationId: event.dictationId,
       ordinal: event.ordinal,
       text: [current.text, event.text.trim()].filter(Boolean).join(' ')

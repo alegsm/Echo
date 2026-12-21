@@ -491,9 +491,10 @@ async function createHotkeyRuntime(config = {}) {
     listeners.get('echo-desktop-state')?.({ payload: current });
     return current;
   };
-  boundary.listen = async (event, listener) => {
+  boundary.listen = (event, listener) => {
+    if (event === 'echo-audio-level' && config.registerLevel) return config.registerLevel(listener);
     listeners.set(event, listener);
-    return () => listeners.delete(event);
+    return Promise.resolve(() => listeners.delete(event));
   };
   boundary.invoke = async (command, args) => {
     boundary.calls.push([command, args]);
@@ -570,6 +571,7 @@ async function createHotkeyRuntime(config = {}) {
   const release = () => fnListener({ state: 'released' });
   return {
     runtime, clock, commands, delivered, modes, publish, press, release, shortcuts,
+    emitLevel(payload) { listeners.get('echo-audio-level')?.({ payload }); },
     emitCapture(event) { listeners.get('echo-audio-capture')?.({ payload: event }); },
     emitPartial(event) { listeners.get('echo-partial-transcript')?.({ payload: event }); },
     captureEvent(patch = {}) { return { sequence: ++captureSequence, phase: 'recording', outcome: 'recording_progress',
@@ -785,9 +787,25 @@ test('only a matching native terminal event retires a settled capture', async ()
   await h.runtime.dispose();
 });
 
+test('an isolation failure during recording reports only the matching terminal event and discards audio', async () => {
+  const h = await createHotkeyRuntime();
+  const errors = [];
+  h.runtime.subscribe(event => { if (event.type === 'error') errors.push(event.code); });
+  await h.latch();
+  const failure = { phase: 'idle', outcome: 'stream_error', error: 'voice_isolation_unavailable' };
+  h.emitCapture(h.captureEvent({ ...failure, intentId: 'old' }));
+  expect(errors).toEqual([]);
+  h.publish('error');
+  h.emitCapture(h.captureEvent(failure));
+  await waitFor(() => h.commands('cancel_audio_capture').length === 1);
+  expect(errors).toEqual(['voice_isolation_unavailable']);
+  expect(h.commands('transcribe_audio_artifact')).toHaveLength(0);
+  await h.runtime.dispose();
+});
+
 // Keep: native errors can precede the rejected start command, without cancelling it.
 for (const outcome of ['start_failed', 'first_callback_timeout']) {
-  for (const code of ['artifact_capacity_reached', 'microphone_permission_denied', 'microphone_unavailable']) {
+  for (const code of ['artifact_capacity_reached', 'microphone_permission_denied', 'microphone_unavailable', 'voice_isolation_unavailable']) {
     test(`start rejection surfaces once after ${outcome}: ${code}`, async () => {
       const starting = deferred();
       const h = await createHotkeyRuntime({ starting });
@@ -888,4 +906,63 @@ test('the expanded overlay can cancel while native stop still owns the artifact'
     expect(h.commands('cancel_transcription_job')).toHaveLength(1);
     expect(h.pastes()).toBe(0);
   } finally { stopping.resolve(); await h.runtime.dispose(); }
+});
+
+test('recording levels require a confirmed held session and stop before native settlement', async () => {
+  const started = deferred(), stopping = deferred();
+  const h = await createHotkeyRuntime({ started, stopping });
+  const levels = [];
+  h.runtime.subscribe(event => { if (event.type === 'recording_level') levels.push(event.level); });
+  try {
+    h.press();
+    await waitFor(() => h.snapshot().state === 'recording');
+    const { intentId, sessionId } = h.captureEvent();
+    const send = (sequence, patch = {}) => h.emitLevel({
+      intentId, sessionId, sequence, measuredAtMs: Date.now(), level: 0.6, ...patch
+    });
+    send(1);
+    expect(levels).toEqual([]);
+    started.resolve();
+    await flush();
+    h.emitLevel(null);
+    for (const bad of [{ intentId: 'foreign' }, { sessionId: 'old' }, { level: NaN }, { level: -1 },
+      { level: 1.01 }, { level: '1' }, { sequence: 2.5 }, { sequence: 2 ** 53 }, { sequence: -1 },
+      { measuredAtMs: Date.now() - 151 }, { measuredAtMs: Date.now() + 500 }, { measuredAtMs: NaN }]) send(4, bad);
+    send(2); send(2); send(1);
+    expect(levels).toEqual([0.6]);
+    h.clock.advance(400);
+    h.release();
+    h.clock.advance(80);
+    send(3);
+    expect(levels).toEqual([0.6, null]);
+    stopping.resolve();
+    await flush();
+    await h.latch();
+    send(4);
+    const next = h.captureEvent();
+    const live = { intentId: next.intentId, sessionId: next.sessionId, sequence: 1, measuredAtMs: Date.now(), level: 1 };
+    h.emitLevel(live);
+    expect(levels).toEqual([0.6, null, 1]);
+    const cancel = h.runtime.cancelRecording();
+    h.emitLevel({ ...live, sequence: 2 });
+    expect(levels).toEqual([0.6, null, 1, null]);
+    await cancel;
+  } finally { started.resolve(); stopping.resolve(); await h.runtime.dispose(); }
+});
+
+test('optional level registration never blocks hotkeys and unlistens after late completion', async () => {
+  const pending = deferred();
+  let removed = 0;
+  for (const registerLevel of [
+    () => { throw Error(); }, () => Promise.reject(Error()), () => pending.promise,
+    async () => () => { throw Error(); }, async () => async () => { throw Error(); }
+  ]) {
+    const h = await createHotkeyRuntime({ registerLevel });
+    await h.latch();
+    expect(h.snapshot().state).toBe('recording');
+    await h.runtime.dispose();
+  }
+  pending.resolve(() => removed++);
+  await flush();
+  expect(removed).toBe(1);
 });

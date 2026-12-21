@@ -51,7 +51,15 @@ export function localLabel(model?: string, locale?: string) {
   return `Local · ${localName(model, locale)}`;
 }
 
+export const languageNames = {
+  en: 'English', es: 'Spanish', pt: 'Portuguese', fr: 'French', de: 'German',
+  it: 'Italian', nl: 'Dutch', ja: 'Japanese', ko: 'Korean', zh: 'Chinese'
+} as const;
+export type LanguageId = keyof typeof languageNames;
+export type LanguageMode = 'automatic' | 'dynamic' | 'fixed';
+
 export type EchoSettings = {
+  voiceIsolation: boolean;
   localModel: LocalModel;
   appleSpeechLocale?: string;
   transcriptionSource: TranscriptionSource;
@@ -61,6 +69,9 @@ export type EchoSettings = {
   providerKeyStatuses?: ProviderKeyStatuses;
   providerKeySaved?: Partial<Record<ProviderId, boolean>>;
   phrasebookTerms?: string[];
+  languageMode: LanguageMode;
+  favoriteLanguages: LanguageId[];
+  unlistedLanguage?: string;
   language?: string;
   customPrompt?: string;
   pasteAfterTranscription: boolean;
@@ -85,7 +96,10 @@ function defaultPushToTalkShortcut() {
 }
 
 export const defaultSettings: EchoSettings = {
+  voiceIsolation: false,
   transcriptionSource: 'hosted',
+  languageMode: 'automatic',
+  favoriteLanguages: [],
   localModel: parakeet,
   pushToTalkShortcut: defaultPushToTalkShortcut(),
   fallbackShortcut: 'CommandOrControl+Shift+Space',

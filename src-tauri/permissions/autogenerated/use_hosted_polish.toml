@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-use-hosted-polish"
+description = "Enables the use_hosted_polish command without any pre-configured scope."
+commands.allow = ["use_hosted_polish"]
+
+[[permission]]
+identifier = "deny-use-hosted-polish"
+description = "Denies the use_hosted_polish command without any pre-configured scope."
+commands.deny = ["use_hosted_polish"]

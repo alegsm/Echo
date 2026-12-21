@@ -30,6 +30,7 @@
     previewText?: string;
     previewWords: PreviewWord[];
     previewFading?: boolean;
+    previewFrozen?: boolean;
     reducedMotion?: boolean;
     ringColors: string[];
     snapshot: EchoSnapshot;
@@ -43,12 +44,14 @@
 
   type Props = {
     model: SurfaceModel;
+    light?: { level: number | null; decaying: boolean };
     onCollapse(event: MouseEvent): void;
     onCopy(event?: MouseEvent): void;
     onDragEnd(): void;
     onDragMove(event: PointerEvent): void;
     onDragStart(event: PointerEvent): void;
     onMorphFinished(generation: number): void;
+    onPreviewMeasured?(ids: string[]): void;
     onRetry?(id: number): void;
     onDismiss?(id: number): void;
     onCancel?(id: number): void;
@@ -56,7 +59,7 @@
     onToggle(event: MouseEvent): void;
   };
 
-  let { model, onCollapse, onCopy, onDragEnd, onDragMove, onDragStart, onMorphFinished, onStop, onToggle, onRetry, onDismiss, onCancel }: Props = $props();
+  let { model, light, onPreviewMeasured, onCollapse, onCopy, onDragEnd, onDragMove, onDragStart, onMorphFinished, onStop, onToggle, onRetry, onDismiss, onCancel }: Props = $props();
 
   const shell = $derived(model.shell);
   const expanded = $derived(model.expanded);
@@ -114,6 +117,7 @@
 
   function revealWord(node: HTMLElement, word: PreviewWord) {
     const now = performance.now();
+    if (!word.emphasisUntil) node.classList.remove('preview-replaced');
     if (!documentVisible || reducedMotion || notice) {
       node.classList.remove('preview-replaced');
       emphasized.add(word.id);
@@ -144,6 +148,9 @@
 
   function measurePreview(clip: HTMLElement) {
     const content = clip.firstElementChild as HTMLElement;
+    const pill = clip.parentElement!;
+    const frozen = model.previewFrozen;
+    const report = onPreviewMeasured;
     const reduce = reducedMotion;
     const suppressed = expanded || !documentVisible || Boolean(notice);
     let frame: number | undefined;
@@ -151,11 +158,13 @@
     let dirty = true;
     let fullMeasure = true;
     let clipHeight = 0;
+    let clipWidth = 0;
     let lineHeight = 0;
     let words = untrack(() => model.previewWords);
     let caret: HTMLElement | null = null;
     let caretEnd = 0;
     let lastOffset = NaN;
+    let nextReveal = 0;
     const caretOutput = { wordIndex: 0, progress: 0, opacity: 0 };
     const rows: { left: number; top: number; width: number; bottom: number; revealAt: number }[] = [];
 
@@ -163,6 +172,7 @@
       const previous = words;
       words = untrack(() => model.previewWords);
       clipHeight = clip.clientHeight;
+      clipWidth = clip.clientWidth;
       lineHeight = parseFloat(getComputedStyle(content).lineHeight);
       const contentRect = content.getBoundingClientRect();
       const nodes = content.querySelectorAll<HTMLElement>('[data-preview-word]');
@@ -183,7 +193,7 @@
         row.top = rect.top - contentRect.top;
         row.width = rect.width;
         row.bottom = node.offsetTop + node.offsetHeight;
-        row.revealAt = settled.has(words[i].id) || words[i].revised ? 0 : Number(node.dataset.revealAtMs);
+        row.revealAt = words[i].concealed ? Infinity : settled.has(words[i].id) || words[i].revised ? 0 : Number(node.dataset.revealAtMs);
       }
       caret = content.querySelector<HTMLElement>('[data-preview-caret]');
       const last = words.at(-1);
@@ -195,9 +205,30 @@
     function advance(now: number) {
       frame = undefined;
       if (!active || suppressed) return;
+      const measured = dirty;
       if (dirty) measure();
-      // All layout reads above precede every DOM write in this pass.
       const offset = previewContentOffset(rows, clipHeight, now, reduce);
+      const entering = report && model.shell.phase === 'outward';
+      // During entry the pill is initially transparent, then clipped by the
+      // travelling shell. Once landed only cached word geometry is needed.
+      if (report && !reduce && (measured || entering || now >= nextReveal || offset !== lastOffset) &&
+          (!entering || Number(getComputedStyle(pill).opacity) > 0)) {
+        nextReveal = Infinity;
+        const width = entering ? Math.min(clipWidth, pill.parentElement!.clientWidth) : clipWidth;
+        const left = (clipWidth - width) / 2;
+        const visible: string[] = [];
+        for (let i = 0; i < rows.length; i++) {
+          const row = rows[i];
+          if (row.revealAt >= now && !words[i].revised) {
+            nextReveal = Math.min(nextReveal, row.revealAt);
+            continue;
+          }
+          if (!words[i].concealed && row.width > 0 && row.bottom + offset > 0 && row.top + offset < clipHeight &&
+            row.left + row.width > left && row.left < left + width) visible.push(words[i].id);
+        }
+        report(visible);
+      }
+      // All layout reads above precede every DOM write in this pass.
       if (offset !== lastOffset) {
         lastOffset = offset;
         content.style.transform = `translateY(${offset}px)`;
@@ -211,7 +242,7 @@
           caret.style.transform = `translate(${row.left + row.width * state.progress}px, ${row.top}px)`;
         }
       }
-      if (!reduce && now < caretEnd) frame = requestAnimationFrame(advance);
+      if (!reduce && (entering || (!frozen && now < caretEnd))) frame = requestAnimationFrame(advance);
     }
 
     function invalidate(all = false) {
@@ -253,6 +284,7 @@
   class:expanded={model.expanded}
   class:has-preview={(Boolean(model.warningText) || Boolean(notice) || Boolean(model.previewText) || model.shell.phase !== 'resting') && !model.expanded}
 >
+  <h1 class="sr-only">Echo overlay</h1>
   <section class="overlay" aria-label="Echo overlay">
     <div role="status" aria-live="polite" aria-atomic="true" class="sr-only">{model.ariaStatusText}</div>
     <div role="alert" aria-live="assertive" aria-atomic="true" class="sr-only">{model.ariaAlertText}</div>
@@ -265,6 +297,10 @@
     <div data-copy-announcement role="status" aria-live="polite" aria-atomic="true" class="sr-only">{model.copyAnnouncement ?? ''}</div>
     <div class="morph-anchor" aria-hidden="true">
       <div data-morph-shell data-morph-phase={model.shell.phase} class="orb-shell" aria-hidden="true" {@attach trackShell}>
+        {#if light && light.level !== null}
+          <span class="recording-level" class:decaying={light.decaying} class:fixed={reducedMotion}
+            aria-hidden="true" style:--level={light.level}></span>
+        {/if}
         <OutlineParticles warning={model.statusTone === 'warning'} />
         {#if (model.previewText || notice) && !model.expanded && (model.shell.phase === 'outward' || model.shell.phase === 'landed')}
           <div data-preview-pill class="preview-pill" class:fading={model.previewFading} aria-hidden="true">
@@ -282,9 +318,11 @@
                     data-reveal-at-ms={word.arrivedAt + word.revealDelayMs}
                     data-reveal-duration-ms={word.revealDurationMs}
                     class="preview-word"
+                    class:preview-outgoing={word.outgoing}
+                    class:preview-concealed={word.concealed}
                     {@attach (node) => revealWord(node, word)}
                   >{word.text}<span class="preview-reveal" data-text={word.text} aria-hidden="true"></span><span class="preview-trail" data-text={word.text} aria-hidden="true"></span></span>{word.trailing ?? ''}
-                {/each}{#if !model.reducedMotion && !model.previewFading}
+                {/each}{#if !model.reducedMotion && !model.previewFading && !model.previewFrozen}
                   <span data-preview-caret class="preview-caret"></span>
                 {/if}
               </div>

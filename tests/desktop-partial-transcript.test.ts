@@ -23,7 +23,8 @@ test('projection notifies on ordered segment eligibility, including text arrivin
   expect(changes).toHaveLength(2);
   capture(3, 'a', 'segment_closed');
   expect(changes.at(-1)).toMatchObject({ text: 'first', eligible: true });
-  state.apply({ dictationId: 'a', ordinal: 2, text: ' second ' });
+  state.apply({ dictationId: 'a', ordinal: 2, text: ' second ', canCorrect: true });
+  expect(changes.at(-1)).toMatchObject({ canCorrect: true });
   expect(changes.at(-1)).toMatchObject({ text: 'first second', eligible: true });
   const accepted = changes.length;
   state.apply({ dictationId: 'a', ordinal: 2, text: 'duplicate' });
@@ -163,4 +164,19 @@ test('snapshot replaces the full preview, including whitespace and withdrawn mat
   expect(state.getProjection()).toMatchObject({ text: ' Echo  studio\n', ordinal: 1, eligible: true });
   state.apply({ dictationId: 'a', ordinal: 2, text: 'echo stage', changedWords: [] });
   expect(state.getProjection()).toMatchObject({ text: 'echo stage', ordinal: 2, changedWords: [] });
+});
+
+test('full local snapshots supersede lost revisions independently of audio status ordinals', () => {
+  const state = createPartialTranscriptState();
+  state.begin('a');
+  const send = (ordinal: number, text: string) => state.apply({ dictationId: 'a', ordinal, text, changedWords: [] });
+  send(0, 'first');
+  send(3, 'First.  Más');
+  state.apply({ dictationId: 'a', ordinal: 5, status: 'retrying', text: '' });
+  send(2, 'late');
+  send(3, 'duplicate');
+  expect(state.getProjection()).toMatchObject({ ordinal: 3, text: 'First.  Más', statusOrdinal: 5 });
+  send(4, 'First.  Más.');
+  expect(state.get()?.text).toBe('First.  Más.');
+  state.dispose();
 });

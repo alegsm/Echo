@@ -198,13 +198,17 @@ fn stale_settings_revision_cannot_overwrite_runtime_state() {
         initial.snapshot.active_shortcut,
         defaults.push_to_talk_shortcut
     );
+    assert!(!runtime.detailed_logging());
     let first = crate::storage::PersistedSettings {
+        debug_logging_enabled: true,
         provider_id: "openai-gpt-4o-mini-transcribe".to_string(),
         ..Default::default()
     };
     runtime.replace_persisted_settings(0, &first).unwrap();
 
+    assert!(runtime.detailed_logging());
     let mut latest = first.clone();
+    latest.debug_logging_enabled = false;
     latest.provider_id = "xai-stt".to_string();
     latest.push_to_talk_shortcut = "Alt+Space".to_string();
     let committed = runtime.replace_persisted_settings(2, &latest).unwrap();
@@ -218,6 +222,7 @@ fn stale_settings_revision_cannot_overwrite_runtime_state() {
     assert_eq!(stale.snapshot.active_provider_id, "xai-stt");
     assert_eq!(stale.snapshot.active_shortcut, "Alt+Space");
     let duplicate = runtime.replace_persisted_settings(2, &first).unwrap();
+    assert!(!runtime.detailed_logging());
     assert_eq!(duplicate.sequence, stale.sequence);
     assert_eq!(duplicate.snapshot.active_shortcut, "Alt+Space");
     assert_eq!(duplicate.snapshot.active_provider_id, "xai-stt");
@@ -293,6 +298,7 @@ fn transcript_clear_requires_the_current_id() {
 
 fn capture_event(phase: CapturePhase, error: Option<CaptureErrorCode>) -> CaptureEvent {
     CaptureEvent {
+        voice_isolation_active: false,
         elapsed_ms: 0,
         limit_ms: 600_000,
         sequence: 1,
@@ -665,4 +671,28 @@ fn hook_health_snapshot_retains_lifecycle_changes_for_late_readers() {
         assert_eq!(read["snapshot"]["nativeModifierAvailable"], available);
         assert_eq!(event.snapshot.native_modifier_available, Some(available));
     }
+}
+
+#[test]
+fn voice_isolation_is_active_only_for_the_recording_and_reports_failure() {
+    let runtime = EchoRuntime::default();
+    let mut live = capture_event(CapturePhase::Recording, None);
+    live.voice_isolation_active = true;
+    let recording = runtime.apply_capture_event(&live).unwrap();
+    assert_eq!(
+        serde_json::to_value(&recording.snapshot).unwrap()["voiceIsolationActive"],
+        true
+    );
+    let ended = runtime
+        .apply_capture_event(&capture_event(
+            CapturePhase::Idle,
+            Some(CaptureErrorCode::VoiceIsolationUnavailable),
+        ))
+        .unwrap();
+    assert!(ended.sequence > recording.sequence);
+    assert!(!ended.snapshot.voice_isolation_active);
+    assert_eq!(
+        serde_json::to_value(ended.snapshot).unwrap()["lastError"],
+        "voice_isolation_unavailable"
+    );
 }

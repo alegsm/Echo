@@ -19,7 +19,7 @@ pub(super) fn persist_success(
     app: &AppHandle<impl tauri::Runtime>,
     jobs: &TranscriptionJobs,
     job: ActiveJob,
-    completion: SuccessfulTranscription,
+    mut completion: SuccessfulTranscription,
 ) -> Result<TranscribeArtifactResult, SttJobError> {
     let provider_status = if job.settings.local.is_some() {
         None
@@ -34,16 +34,16 @@ pub(super) fn persist_success(
         super::settings::persist_provider_status(app, &job.settings, status);
     }
     let has_speech = completion.provider.has_speech;
-    let record = build_record(&job, &completion.audio, completion.provider);
+    let edit = completion.provider.edit.take();
+    let choices = std::mem::take(&mut completion.provider.corrections);
+    let mut record = build_record(&job, &completion.audio, completion.provider);
     // Do not block cancellation on an unrelated settings or history operation.
     // After acquiring storage, fence the transaction and delivery grant together.
-    let persistence = {
+    let (persistence, corrections) = {
         let storage = app.state::<EchoStorage>();
-        let write = storage.transcript_writer(
-            record.clone(),
-            job.settings.local.as_ref().map(|engine| engine.stages()),
-        );
-        jobs.commit_transcript(&job, &record, has_speech, write)?
+        let write =
+            storage.transcript_writer(job.settings.local.as_ref().map(|engine| engine.stages()));
+        jobs.commit_transcript(&job, &mut record, edit, choices, has_speech, write)?
     };
     let saved = persistence.is_ok();
     let runtime_completion = RuntimeCompletion {
@@ -71,6 +71,7 @@ pub(super) fn persist_success(
     Ok(TranscribeArtifactResult {
         job_sequence: job.job_sequence,
         transcript: record,
+        corrections,
         snapshot,
         delivery: DeliveryPlan {
             paste_after_transcription: job.settings.paste_after_transcription,

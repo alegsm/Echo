@@ -2,9 +2,7 @@ import type { DashboardContext } from '../context';
 
 export type TranscriptionState = {
   promptDraft: string | undefined;
-  savingLanguage: boolean;
   savingPrompt: boolean;
-  languageError: string | null;
   promptError: string | null;
 };
 
@@ -15,22 +13,6 @@ export function createTranscriptionController(ctx: Pick<DashboardContext, 'setti
 
   function validationError(error: unknown, field: string) {
     return (error instanceof Error ? error.message : error) === `invalid storage field: ${field}`;
-  }
-
-  async function saveLanguage(event: Event) {
-    const select = event.currentTarget as HTMLSelectElement;
-    state.languageError = null;
-    state.savingLanguage = true;
-    try {
-      await ctx.updateSettings({ language: select.value || undefined });
-    } catch (error) {
-      state.languageError = validationError(error, 'language')
-        ? 'Language must be a valid language tag, such as en or pt-BR.'
-        : 'Language could not be saved. Try again.';
-    } finally {
-      select.value = ctx.settings().language ?? '';
-      state.savingLanguage = false;
-    }
   }
 
   function editPrompt(event: Event) {
@@ -55,5 +37,5 @@ export function createTranscriptionController(ctx: Pick<DashboardContext, 'setti
     }
   }
 
-  return { currentPrompt, saveLanguage, editPrompt, savePrompt };
+  return { currentPrompt, editPrompt, savePrompt };
 }

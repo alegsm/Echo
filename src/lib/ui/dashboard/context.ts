@@ -5,7 +5,7 @@ import type { EchoRuntime, EchoSnapshot, DesktopPermissions } from '#lib/core/ty
 import type { EchoSettings, ProviderId } from '#lib/core/settings.ts';
 export type { PermissionKind, PermissionItem, DesktopPermissions } from '#lib/core/types.ts';
 
-export type SettingsTab = 'history' | 'phrasebook' | 'providers' | 'settings' | 'setup' | 'permissions';
+export type SettingsTab = 'history' | 'phrasebook' | 'providers' | 'polish' | 'settings' | 'setup' | 'permissions' | 'languages';
 
 const KEY = Symbol('echo:dashboard');
 
@@ -23,12 +23,13 @@ export type DashboardContext = {
   // Settings round-trip — panels call this instead of runtime.updateSettings
   // directly so the shell's reactive $state is always updated.
   settingsRevision?: () => number;
+  refreshSettings?: () => void;
   updateSettings: (patch: Partial<EchoSettings>, change?: DestinationChange) => Promise<EchoSettings>;
 
   // Permissions immediate update — avoids the 1.5 s stale window after invoke.
   setPermissions: (next: DesktopPermissions) => void;
 
-  // The rail permission status opens Settings and focuses Permissions.
+  // In-content navigation focuses the destination heading.
   setActiveTab: (tab: SettingsTab) => void;
 
   // Native presence reports saved-key markers without reading the credential store.

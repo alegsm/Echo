@@ -432,3 +432,27 @@ test.each(['size', 'position', 'show'])('%s failure between preview and warning 
   expect(h.requests.slice(-3)).toEqual(shapeRequests(380, 80,
     step === 'show' ? { x: 150, y: 0 } : { x: 150, y: 64 }));
 });
+
+test('correction hold keeps the preview cell when a countdown ends and reverses return without resizing', async () => {
+  const h = harness();
+  await h.initialize();
+  await h.shapes.setPreview(true);
+  await h.shapes.setWarning(true);
+  const start = h.requests.length;
+  const initial = reduceOverlayPreview(emptyPreview, { type: 'partial_transcript_changed', projection: {
+    dictationId: 'a', ordinal: 0, phase: 'active', text: 'git', eligible: true, canCorrect: true
+  } }, 0);
+  const seen = new Set([initial.words[0].id]);
+  const held = reduceOverlayPreview(initial, { type: 'state_changed', snapshot: { state: 'stopping' } } as EchoRuntimeEvent, 500, seen);
+  await h.shapes.setPreview(Boolean(held.text));
+  await h.shapes.setWarning(false);
+  expect(h.requests.slice(start)).toEqual(shapeRequests(380, 80, { x: 150, y: 64 }));
+  const expiring = reduceOverlayPreview(held, { type: 'preview_tick' }, 2500, seen);
+  expect(expiring.phase).toBe('fading');
+  const next = reduceOverlayPreview(expiring, { type: 'partial_transcript_changed', projection: {
+    dictationId: 'b', ordinal: -1, phase: 'active', text: 'next recording', eligible: true
+  } }, 2600, seen);
+  await h.shapes.setPreview(Boolean(next.text));
+  expect(h.requests).toHaveLength(start + 3);
+  expect(h.shapes.previewReady).toBe(true);
+});

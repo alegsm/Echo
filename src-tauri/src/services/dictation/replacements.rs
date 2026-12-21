@@ -4,12 +4,13 @@ use std::ops::Range;
 
 use unicode_segmentation::{GraphemeCursor, GraphemeIndices, UnicodeSegmentation};
 
+use super::corrections::{changes, Corrections, Published, Window, Winner};
 use super::TRANSCRIPTION_GAP;
 use crate::storage::MAX_TRANSCRIPT_BYTES;
 
-const PREVIEW_BYTES: usize = 16_384;
-const PREVIEW_WORDS: usize = 768;
-const PREVIEW_RANGES: usize = 256;
+pub(super) const PREVIEW_BYTES: usize = 16_384;
+pub(super) const PREVIEW_WORDS: usize = 768;
+pub(super) const PREVIEW_RANGES: usize = 256;
 
 pub(crate) fn source_key(text: &str) -> String {
     text.trim().to_lowercase()
@@ -107,14 +108,27 @@ impl Matcher {
                 if let Some((end, write)) = self.longest(input, start, chars.clone()) {
                     out.push(&input[copied..start])?;
                     out.push(write)?;
+                    let offset = out.preview.as_ref().map_or(0, |p| p.discarded) + out.text.len()
+                        - write.len();
+                    if out.track_all || &input[start..end] != write {
+                        if !out.track_all && out.winners.len() == PREVIEW_RANGES {
+                            out.winners.pop_front();
+                        }
+                        out.winners.push_back(Winner {
+                            raw: base + start..base + end,
+                            output: offset..offset + write.len(),
+                        });
+                    }
                     if let Some(preview) = &mut out.preview {
                         // Retain the winning source when the raw window would
                         // otherwise start inside it and change the next match.
                         if base + start < preview.raw_start && base + end > preview.raw_start {
                             preview.raw_start = base + start;
                         }
-                        let offset = preview.discarded + out.text.len() - write.len();
                         changed_words(&input[start..end], write, offset, &mut preview.ranges);
+                    } else if !out.track_all {
+                        out.writes
+                            .push(out.text.len() - write.len()..out.text.len());
                     }
                     copied = end;
                 }
@@ -135,23 +149,70 @@ impl Matcher {
         for gap in gaps {
             self.speech(&raw[start..gap.start], start, &mut out)?;
             out.push(&raw[gap.clone()])?;
-            if let Some(preview) = &mut out.preview {
-                let end = preview.discarded + out.text.len();
-                preview.gaps.push(end - gap.len()..end);
-            }
+            let end = out.preview.as_ref().map_or(0, |p| p.discarded) + out.text.len();
+            out.gaps.push(end - gap.len()..end);
             start = gap.end;
         }
         self.speech(&raw[start..], start, &mut out)?;
         Ok(out)
     }
 
-    pub(crate) fn apply_final(&self, text: &mut String, gaps: &[Range<usize>]) {
-        if !self.enabled() || text.len() > MAX_TRANSCRIPT_BYTES {
-            return;
+    pub(super) fn mapped(
+        &self,
+        raw: &str,
+        gaps: &[Range<usize>],
+    ) -> Option<(String, VecDeque<Winner>, Vec<Range<usize>>)> {
+        let out = self
+            .render(
+                raw,
+                gaps,
+                Output {
+                    track_all: true,
+                    ..Default::default()
+                },
+            )
+            .ok()?;
+        Some((out.text, out.winners, out.gaps))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply_final(
+        &self,
+        text: &mut String,
+        gaps: &[Range<usize>],
+    ) -> Option<Vec<Range<usize>>> {
+        self.final_with_offsets(text, gaps, &Published::default(), &mut None)
+    }
+
+    pub(super) fn final_with_offsets(
+        &self,
+        text: &mut String,
+        gaps: &[Range<usize>],
+        published: &Published,
+        corrections: &mut Option<Corrections>,
+    ) -> Option<Vec<Range<usize>>> {
+        if text.len() > MAX_TRANSCRIPT_BYTES {
+            return None;
         }
-        if let Ok(result) = self.render(text, gaps, Output::default()) {
-            *text = result.text;
+        if !self.enabled() {
+            return Some(Vec::new());
         }
+        let result = self.render(text, gaps, Output::default()).ok()?;
+        if !result.winners.is_empty() {
+            let cut = window_start(&result.text, &result.gaps, 0);
+            *corrections = published.replacements(
+                &Window {
+                    raw: text,
+                    text: &result.text[cut..],
+                    winners: &result.winners,
+                    cut,
+                    base: 0,
+                },
+                result.text[..cut].encode_utf16().count(),
+            );
+        }
+        *text = result.text;
+        Some(result.writes)
     }
 }
 
@@ -162,6 +223,10 @@ enum OutputError {
 
 #[derive(Default)]
 struct Output {
+    track_all: bool,
+    winners: VecDeque<Winner>,
+    gaps: Vec<Range<usize>>,
+    writes: Vec<Range<usize>>,
     text: String,
     preview: Option<Preview>,
 }
@@ -172,7 +237,6 @@ struct Preview {
     first_piece: bool,
     discarded: usize,
     ranges: VecDeque<Range<usize>>,
-    gaps: Vec<Range<usize>>,
 }
 
 impl Output {
@@ -209,40 +273,20 @@ fn changed_words(source: &str, write: &str, offset: usize, ranges: &mut VecDeque
     }
     let before: Vec<_> = source.split_whitespace().collect();
     let after: Vec<_> = write.split_whitespace().collect();
-    let stride = after.len() + 1;
-    let mut lengths = vec![0u16; (before.len() + 1) * stride];
-    for i in (0..before.len()).rev() {
-        for j in (0..after.len()).rev() {
-            let k = i * stride + j;
-            lengths[k] = if before[i] == after[j] {
-                1 + lengths[k + stride + 1]
-            } else {
-                lengths[k + stride].max(lengths[k + 1])
-            };
-        }
-    }
-    let mut i = 0;
-    for (j, token) in after.iter().enumerate() {
-        while i < before.len()
-            && before[i] != *token
-            && lengths[i * stride + j] == lengths[(i + 1) * stride + j]
-        {
-            i += 1;
-        }
-        if before.get(i) == Some(token) {
-            i += 1;
-        } else {
+    changes(&before, &after, |_, dest| {
+        for token in &after[dest] {
             let start = offset + (token.as_ptr() as usize - write.as_ptr() as usize);
             if ranges.len() == PREVIEW_RANGES {
                 ranges.pop_front();
             }
             ranges.push_back(start..start + token.len());
         }
-    }
+    });
 }
 
 #[derive(Default)]
 pub(super) struct Transcript {
+    base: usize,
     pub text: String,
     pub gaps: Vec<Range<usize>>,
 }
@@ -262,10 +306,22 @@ impl Transcript {
         }
     }
 
+    #[cfg(test)]
     pub fn preview(
         &mut self,
         matcher: &Matcher,
         chunk: Option<&str>,
+    ) -> Option<(String, Vec<Range<usize>>)> {
+        self.publish(matcher, chunk, 0, &mut Published::default(), &mut None)
+    }
+
+    pub fn publish(
+        &mut self,
+        matcher: &Matcher,
+        chunk: Option<&str>,
+        ordinal: u32,
+        published: &mut Published,
+        corrections: &mut Option<Corrections>,
     ) -> Option<(String, Vec<Range<usize>>)> {
         let gap = chunk.is_none();
         let chunk = chunk.unwrap_or(TRANSCRIPTION_GAP);
@@ -274,7 +330,10 @@ impl Transcript {
             || chunk.contains('\0')
         {
             // A skipped piece must never join the speech on either side.
-            *self = Self::default();
+            *self = Self {
+                base: crate::storage::MAX_TRANSCRIPT_BYTES + 1,
+                ..Default::default()
+            };
             return None;
         }
         let start = self.gaps.last().map_or(0, |gap| gap.end);
@@ -301,10 +360,13 @@ impl Transcript {
                 ..Default::default()
             },
         );
-        let (text, preview) = match out {
-            Ok(output) => (output.text, output.preview?),
+        let output = match out {
+            Ok(output) => output,
             Err(OutputError::TooLong) => {
-                *self = Self::default();
+                *self = Self {
+                    base: crate::storage::MAX_TRANSCRIPT_BYTES + 1,
+                    ..Default::default()
+                };
                 return None;
             }
             Err(OutputError::Nul) => {
@@ -312,14 +374,31 @@ impl Transcript {
                 return Some((self.text.clone(), Vec::new()));
             }
         };
-        self.discard_prefix(preview.raw_start);
-        preview.snapshot(text)
+        let preview = output.preview?;
+        let cut = window_start(&output.text, &output.gaps, preview.discarded);
+        let start = preview.raw_start;
+        let offset = preview.discarded + cut;
+        let snapshot = preview.snapshot(output.text, cut);
+        if let Some((text, _)) = &snapshot {
+            let window = Window {
+                raw: &self.text,
+                text,
+                winners: &output.winners,
+                cut: offset,
+                base: self.base,
+            };
+            *corrections = published.replacements(&window, 0);
+            published.snapshot(ordinal, &window);
+        }
+        self.discard_prefix(start);
+        snapshot
     }
 
     fn discard_prefix(&mut self, start: usize) {
         if start == 0 {
             return;
         }
+        self.base += start;
         self.text.drain(..start);
         self.gaps.retain_mut(|gap| {
             if gap.end <= start {
@@ -333,8 +412,7 @@ impl Transcript {
 }
 
 impl Preview {
-    fn snapshot(self, mut text: String) -> Option<(String, Vec<Range<usize>>)> {
-        let cut = window_start(&text, &self.gaps, self.discarded);
+    fn snapshot(self, mut text: String, cut: usize) -> Option<(String, Vec<Range<usize>>)> {
         if cut == text.len() || (self.first_piece && cut > 0) {
             return None;
         }
@@ -361,7 +439,7 @@ impl Preview {
 
 // Publish complete trailing words. A whitespace character may itself be
 // followed by combining marks, and the two words of a generated gap are atomic.
-fn window_start(text: &str, gaps: &[Range<usize>], discarded: usize) -> usize {
+pub(super) fn window_start(text: &str, gaps: &[Range<usize>], discarded: usize) -> usize {
     if discarded == 0
         && text.len() <= PREVIEW_BYTES
         && text.split_whitespace().nth(PREVIEW_WORDS).is_none()
@@ -559,5 +637,69 @@ mod tests {
         samples.sort_unstable();
         preview.sort_unstable();
         println!("rules={} bytes={} words={} preparation={preparation:?} warmup=100 iterations=1000 final median={:?} p95={:?} preview median={:?} p95={:?}", rules.len(), input.len(), input.split_whitespace().count(), samples[500], samples[949], preview[500], preview[949]);
+    }
+}
+
+#[cfg(test)]
+mod provenance {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn attached_punctuation_preserves_later_polish_offsets_without_guessing_a_raw_source() {
+        let matcher = Matcher::compile([("git hub", "GitHub")]);
+        let mut published = Published::default();
+        let mut text = "🎧 open git hub. thanks".to_owned();
+        let (preview, _) = Transcript::default()
+            .publish(&matcher, Some(&text), 3, &mut published, &mut None)
+            .unwrap();
+        assert_eq!(preview, "🎧 open GitHub. thanks");
+        let mut original = None;
+        matcher
+            .final_with_offsets(&mut text, &[], &published, &mut original)
+            .unwrap();
+        assert_eq!(text, preview);
+        let result = published.compose(&text, "🎧 open GitHub. Thanks.", original.as_ref());
+        assert_eq!(
+            serde_json::to_value(result).unwrap(),
+            json!({"baseOrdinal":3,"tailStart":0,"edits":[
+                {"start":8,"end":15},
+                {"start":16,"end":23,"fromStart":16,"fromEnd":22}
+            ]})
+        );
+    }
+
+    #[test]
+    fn offsets_anchor_the_last_occurrence_and_exclude_cut_words_and_protected_literals() {
+        let matcher = Matcher::compile([("git hub", "GitHub"), ("keep", "keep")]);
+        let mut published = Published::default();
+        let mut rolling = Transcript::default();
+        let mut edits = None;
+        rolling
+            .publish(
+                &matcher,
+                Some("🎧 keep git git"),
+                4,
+                &mut published,
+                &mut edits,
+            )
+            .unwrap();
+        assert!(edits.is_none());
+        rolling
+            .publish(&matcher, Some("hub"), 5, &mut published, &mut edits)
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(&edits).unwrap(),
+            json!({"baseOrdinal":4,"tailStart":0,"edits":[{"start":12,"end":18,"fromStart":12,"fromEnd":15}]})
+        );
+
+        let mut text = format!("{}git hub", "🎧 ".repeat(800));
+        matcher
+            .final_with_offsets(&mut text, &[], &published, &mut edits)
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(&edits).unwrap(),
+            json!({"baseOrdinal":5,"tailStart":99,"edits":[{"start":2301,"end":2307}]})
+        );
     }
 }

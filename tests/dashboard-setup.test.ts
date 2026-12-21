@@ -60,7 +60,7 @@ test('no native credential opens setup once; browsing and finish remain availabl
   h.mount(); await settle();
   expect(h.actions.tab()).toBe('setup');
   expect(h.ctx.setupRequired()).toBe(true);
-  for (const page of ['history', 'phrasebook', 'providers', 'settings'] as const) {
+  for (const page of ['history', 'phrasebook', 'providers', 'polish', 'settings'] as const) {
     h.ctx.setActiveTab(page);
     await h.ctx.refreshProviderKeyPresence();
     expect(h.actions.tab()).toBe(page);
@@ -173,5 +173,5 @@ test('a missing provider key alert names Find saved key under the Provider setup
   const controller = createDashboardController(state, { tick: async () => {}, focusPermissions() {} });
   state.snapshot = { ...state.snapshot, state: 'error', lastError: 'missing_provider_key' };
   expect(controller.alert()).toEqual({ label: 'Provider setup',
-    message: 'Provider key missing. Add a key or use Find saved key in Providers > Hosted models.' });
+    message: 'Provider key missing. Add a key or use Find saved key in Transcription > Hosted models.' });
 });

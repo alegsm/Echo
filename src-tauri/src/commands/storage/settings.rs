@@ -220,10 +220,22 @@ pub(crate) async fn update_settings_with<R: tauri::Runtime>(
         if let Some(model) = verified.as_ref() {
             model.check().map_err(|_| "local_unavailable")?;
         }
+        let credentials = app.try_state::<crate::services::credentials::CredentialService>();
+        let _changes: Vec<_> = patch
+            .provider_key_statuses
+            .iter()
+            .flatten()
+            .filter(|(_, status)| *status == "invalid")
+            .filter_map(|(id, _)| {
+                let provider = crate::providers::ProviderId::try_from(id.as_str()).ok()?;
+                credentials.as_ref()?.polish.speech_change(provider)
+            })
+            .collect();
         commit_settings(
             &window.state::<EchoStorage>(),
             expected_revision,
             patch,
+            crate::platform::voice_isolation_available,
             |on| login_item::set_registered(app, on),
             |update| {
                 let mut unloaded = Ok(());
@@ -263,9 +275,13 @@ fn commit_settings(
     storage: &EchoStorage,
     expected_revision: u64,
     patch: SettingsPatch,
+    isolation_available: fn() -> bool,
     mut set_login_item: impl FnMut(bool) -> Result<(), String>,
     publish: impl FnOnce(&SettingsUpdate) -> Result<(), String>,
 ) -> Result<SettingsUpdate, String> {
+    if patch.voice_isolation == Some(true) && !isolation_available() {
+        return Err("voice_isolation_unavailable".into());
+    }
     let update = storage
         .update_settings_with_login_item(expected_revision, patch, |on| {
             set_login_item(on)
@@ -310,6 +326,58 @@ fn emit_retention_change(window: &WebviewWindow, update: &SettingsUpdate) -> Res
 mod tests {
     use super::*;
     use crate::storage::PersistedSettings;
+
+    #[test]
+    fn voice_isolation_writes_survive_restart_and_allow_disabling_without_support() {
+        for invalid in [
+            r#"{"voiceIsolation":null}"#,
+            r#"{"voiceIsolation":"true"}"#,
+            r#"{"voiceIsolation":false,"voiceIsolation":true}"#,
+        ] {
+            assert!(serde_json::from_str::<SettingsPatch>(invalid).is_err());
+        }
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.sqlite3");
+        let storage = crate::storage::test_support::initialized(&path);
+        let original = storage.read_settings().unwrap();
+        let save = |storage: &EchoStorage, revision, enabled: bool, available: fn() -> bool| {
+            let patch =
+                serde_json::from_value(serde_json::json!({"voiceIsolation":enabled})).unwrap();
+            commit_settings(
+                storage,
+                revision,
+                patch,
+                available,
+                |_| panic!("login change"),
+                |_| Ok(()),
+            )
+        };
+        assert_eq!(
+            save(&storage, 0, true, || false).unwrap_err(),
+            "voice_isolation_unavailable"
+        );
+        assert_eq!(storage.read_settings().unwrap(), original);
+        let update = save(&storage, 0, true, || true).unwrap();
+        assert_eq!(
+            serde_json::to_value(&update).unwrap()["changedFields"],
+            serde_json::json!(["voiceIsolation"])
+        );
+        assert!(update.current.settings.voice_isolation);
+        assert_eq!(update.current.revision, 1);
+        assert!(save(&storage, 0, false, || false)
+            .unwrap_err()
+            .contains("revision conflict"));
+        drop(storage);
+        let storage = crate::storage::test_support::initialized(&path);
+        assert_eq!(storage.read_settings().unwrap(), update.current);
+        let disabled = save(&storage, 1, false, || panic!("disable must not probe")).unwrap();
+        assert_eq!(disabled.current.settings, original.settings);
+        let json: String = rusqlite::Connection::open(path)
+            .unwrap()
+            .query_row("SELECT value_json FROM settings", [], |row| row.get(0))
+            .unwrap();
+        assert!(!json.contains("voiceIsolation"));
+    }
 
     #[test]
     fn local_selection_requires_dashboard_helper_verified_file_and_current_revision() {
@@ -483,7 +551,15 @@ mod tests {
             let path = crate::storage::test_support::test_database("login-item-seam");
             let storage = crate::storage::test_support::initialized(&path);
             if start_on {
-                commit_settings(&storage, 0, launch(true), |_| Ok(()), |_| Ok(())).unwrap();
+                commit_settings(
+                    &storage,
+                    0,
+                    launch(true),
+                    || panic!("unrelated probe"),
+                    |_| Ok(()),
+                    |_| Ok(()),
+                )
+                .unwrap();
             }
             let before = storage.read_settings().unwrap();
             let mut calls = Vec::new();
@@ -492,6 +568,7 @@ mod tests {
                 &storage,
                 before.revision,
                 patch,
+                || panic!("unrelated probe"),
                 |on| {
                     calls.push(on);
                     registration.map_err(str::to_owned)

@@ -341,3 +341,145 @@ fn capture_accepts_callbacks_while_a_closed_native_segment_waits_for_its_provide
         assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
     });
 }
+
+fn protected_reservation(
+    capture: &crate::audio::DesktopAudioCapture,
+    id: &str,
+) -> crate::audio::CaptureReservation {
+    let mut reservation = capture
+        .reserve(
+            crate::audio::tests::fixtures::owner("overlay"),
+            crate::audio::CaptureIntent {
+                intent_id: id.into(),
+                purpose: CapturePurpose::PushToTalk,
+            },
+        )
+        .unwrap();
+    reservation.route = Some(Arc::new(FrozenJobSettings {
+        voice_isolation: true,
+        ..settings()
+    }));
+    reservation
+}
+
+#[test]
+fn voice_isolation_setup_failure_releases_the_stream_without_playing() {
+    use crate::audio::tests::fixtures::{owner, spawn_coordinator, FakeBackend};
+    use crate::audio::{AudioCapturePolicy, CaptureErrorCode};
+    let (backend, _) = FakeBackend::continuous();
+    let capture = spawn_coordinator(backend.with_format(4000, 1), AudioCapturePolicy::default());
+    let reservation = protected_reservation(&capture, "invalid-rate");
+    assert_eq!(
+        capture.begin(reservation).unwrap_err().code,
+        CaptureErrorCode::VoiceIsolationUnavailable
+    );
+    assert!(!capture.has_reservation());
+    assert_eq!(capture.snapshot().unwrap().artifact_count, 0);
+    crate::audio::tests::fixtures::begin(&capture, owner("overlay"), "plain");
+    capture.cleanup_owner(owner("overlay")).unwrap();
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn voice_isolation_cancel_during_setup_or_stop_discards_pending_audio() {
+    use crate::audio::tests::fixtures::{observe_capture, owner, spawn_coordinator, FakeBackend};
+    use crate::audio::{
+        AudioCapturePolicy, CancelCapture, CaptureErrorCode, DesktopAudioCapture, StopCapture,
+    };
+    let cancel = |capture: &DesktopAudioCapture| {
+        capture
+            .cancel(CancelCapture {
+                owner: owner("overlay"),
+                intent_id: "cancel".into(),
+                session_id: None,
+                reason: "user_cancelled",
+            })
+            .unwrap()
+    };
+    let (backend, opening, resume, drops) = FakeBackend::blocked();
+    let capture = spawn_coordinator(backend, AudioCapturePolicy::default());
+    let reservation = protected_reservation(&capture, "cancel");
+    let actor = capture.clone();
+    let begin = std::thread::spawn(move || actor.begin(reservation));
+    opening.recv_timeout(Duration::from_secs(3)).unwrap();
+    cancel(&capture);
+    resume.send(()).unwrap();
+    assert_eq!(
+        begin.join().unwrap().unwrap_err().code,
+        CaptureErrorCode::CaptureCancelled
+    );
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    assert_eq!(capture.snapshot().unwrap().artifact_count, 0);
+
+    let (entered, stopping) = std::sync::mpsc::channel();
+    let (resume, wait) = std::sync::mpsc::channel();
+    let wait = Mutex::new(wait);
+    let (backend, input) = FakeBackend::continuous();
+    let capture = observe_capture(
+        backend.with_format(16_000, 1),
+        AudioCapturePolicy {
+            minimum_capture_duration: Duration::ZERO,
+            ..Default::default()
+        },
+        Arc::new(move |event| {
+            assert_ne!(event.outcome, "artifact_created");
+            if event.outcome == "stop_requested" {
+                entered.send(()).unwrap();
+                wait.lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(3))
+                    .unwrap();
+            }
+        }),
+    );
+    let session = capture
+        .begin(protected_reservation(&capture, "cancel"))
+        .unwrap();
+    input.feed_samples(
+        &capture,
+        &(0..16000).map(crate::audio::vowel).collect::<Vec<_>>(),
+    );
+    let actor = capture.clone();
+    let stop = std::thread::spawn(move || {
+        actor.stop(StopCapture {
+            owner: owner("overlay"),
+            intent_id: "cancel".into(),
+            session_id: session.session_id,
+        })
+    });
+    stopping.recv_timeout(Duration::from_secs(3)).unwrap();
+    cancel(&capture);
+    resume.send(()).unwrap();
+    assert_eq!(
+        stop.join().unwrap().unwrap_err().code,
+        CaptureErrorCode::CaptureCancelled
+    );
+    assert_eq!(capture.snapshot().unwrap().artifact_count, 0);
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn voice_isolation_meter_sees_device_noise_but_release_rejects_it() {
+    use crate::audio::tests::fixtures::{metered_capture, owner};
+    use crate::audio::{CaptureErrorCode, StopCapture};
+    let (report, levels) = std::sync::mpsc::channel();
+    let (capture, input) = metered_capture(
+        Arc::new(|_| {}),
+        Arc::new(move |level| report.send(level.level).is_ok()),
+    );
+    let session = capture
+        .begin(protected_reservation(&capture, "meter"))
+        .unwrap();
+    // Alternating device samples are loud before the 48 kHz to 16 kHz low-pass.
+    input.feed_samples(&capture, &[0.5, -0.5].repeat(48_000));
+    assert!(levels.try_recv().unwrap() > 0.9);
+    let error = capture
+        .stop(StopCapture {
+            owner: owner("overlay"),
+            intent_id: session.intent_id,
+            session_id: session.session_id,
+        })
+        .unwrap_err();
+    assert_eq!(error.code, CaptureErrorCode::LowSignal);
+    assert_eq!(capture.snapshot().unwrap().artifact_count, 0);
+}

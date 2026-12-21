@@ -20,6 +20,9 @@ fn segments_dispatch_uses_frozen_prompt_without_predecessor_text() {
                 ..Default::default()
             });
             let current = Arc::new(Mutex::new(FrozenJobSettings {
+                correction: Some(crate::services::polish::Instructions::Custom(
+                    "private-sentinel".into(),
+                )),
                 prompt: base_prompt.clone(),
                 ..settings()
             }));
@@ -43,6 +46,12 @@ fn segments_dispatch_uses_frozen_prompt_without_predecessor_text() {
             let (job, _) = run.finish().await.unwrap();
             assert_eq!(job.settings.prompt, base_prompt);
             let calls = provider.calls.lock().unwrap();
+            assert!(job.settings.correction.is_some());
+            assert!(!format!("{:?}", job.settings).contains("private-sentinel"));
+            assert!(calls
+                .iter()
+                .all(|(_, settings)| settings.correction.is_none()));
+            assert!(!format!("{:?}", published.lock().unwrap()).contains("private-sentinel"));
             assert_eq!(calls[0].1.prompt, base_prompt);
             assert_eq!(calls[1].1.prompt, base_prompt);
         }
@@ -484,7 +493,8 @@ fn replacements_use_raw_seams_and_independent_final_selection() {
                 serde_json::to_value(&events[1]).unwrap(),
                 serde_json::json!({
                     "sessionId":"session", "jobSequence":1,
-                    "dictationId":"intent", "ordinal":1, "text":"🎧 Echo studio", "changedWords":[{"start":3,"end":7}]
+                    "dictationId":"intent", "ordinal":1, "text":"🎧 Echo studio", "changedWords":[{"start":3,"end":7}], "canCorrect":true,
+                    "corrections":{"baseOrdinal":0,"tailStart":0,"edits":[{"start":3,"end":7,"fromStart":3,"fromEnd":8}]}
                 })
             );
             assert_eq!(

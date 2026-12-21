@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-preview-polish-prompt"
+description = "Enables the preview_polish_prompt command without any pre-configured scope."
+commands.allow = ["preview_polish_prompt"]
+
+[[permission]]
+identifier = "deny-preview-polish-prompt"
+description = "Denies the preview_polish_prompt command without any pre-configured scope."
+commands.deny = ["preview_polish_prompt"]

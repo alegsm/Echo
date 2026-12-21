@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test';
+import { clientHarness } from './helpers/mount-svelte';
 import { defaultSettings } from '../src/lib/core/settings';
 import type { EchoRuntimeEvent, EchoSnapshot } from '../src/lib/core/types';
 import type { TranscriptRecord } from '../src/lib/core/transcript';
@@ -23,12 +24,14 @@ test.each([false, true])('desktop wiring smoke (overlay owner: %s)', async (hotk
     listeners.get('echo-desktop-state')?.({ payload: envelope });
     return envelope;
   };
+  const finalText = ' \t🎧 Mañana\nSur_42\u2028¡Ana!\u2029 \r\n';
   const transcript: TranscriptRecord = {
-    id: 'native-record', text: 'Dictated text', createdAt: '2026-11-08T00:00:00Z', durationMs: 500,
+    id: 'native-record', text: finalText, createdAt: '2026-11-08T00:00:00Z', durationMs: 500,
     providerId: settings.providerId, source: 'desktop', insertionMode: 'manual',
     timings: { recordingMs: 500, blobReadyMs: 0, uploadMs: 0, stopToTranscriptMs: 20 },
     audio: { mimeType: 'audio/wav', byteSize: 1024 }
   };
+  const corrections = { baseOrdinal: 0, tailStart: 0, edits: [{ start: 5, end: 11 }] };
   const boundary: NativeCaptureBoundary = {
     async invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
       calls.push([command, args]);
@@ -50,7 +53,7 @@ test.each([false, true])('desktop wiring smoke (overlay owner: %s)', async (hotk
           break;
         case 'transcribe_audio_artifact':
           expect(request).toEqual({ intentId, sessionId: 'native-session', artifactId: 'native-artifact' });
-          result = { transcript, delivery: { pasteAfterTranscription: true, restoreClipboard: false }, persistence: { saved: true }, jobSequence: 1, snapshot: publish('done') };
+          result = { transcript, corrections, delivery: { pasteAfterTranscription: true, restoreClipboard: false }, persistence: { saved: true }, jobSequence: 1, snapshot: publish('done') };
           break;
         case 'deliver_transcript': result = 'pasted'; break;
         case 'report_transcript_delivery': result = { historyRevision: 1, transcript: { record: transcript, revision: 1 } }; break;
@@ -82,14 +85,18 @@ test.each([false, true])('desktop wiring smoke (overlay owner: %s)', async (hotk
     expect((await runtime.getSettings()).providerId).toBe(settings.providerId);
     expect(diagnostics).toContain(false);
     expect(listeners.has('echo-partial-transcript')).toBe(hotkeyOwner);
+    expect(listeners.has('echo-audio-level')).toBe(hotkeyOwner);
     expect((await runtime.startRecording()).state).toBe('recording');
     listeners.get('echo-partial-transcript')?.({ payload: { dictationId: intentId, ordinal: 0, text: 'partial' } });
     expect(events.some(event => event.type === 'partial_transcript_changed' && event.projection.text === 'partial')).toBe(hotkeyOwner);
     expect(calls.some(([name]) => name === 'deliver_transcript')).toBe(false);
     await runtime.stopRecording();
     expect(events.findLast(event => event.type === 'transcript_completed')).toMatchObject({ transcript, dictationId: intentId });
+    const completion = events.findLast(event => event.type === 'transcript_completed');
+    expect(completion?.transcript.text).toBe(finalText);
+    expect(completion?.corrections).toEqual(hotkeyOwner ? corrections : undefined);
     expect(calls.filter(([name]) => name === 'deliver_transcript')).toEqual([
-      ['deliver_transcript', { request: { text: transcript.text, pasteAfterTranscription: true, restoreClipboard: false,
+      ['deliver_transcript', { request: { text: finalText, pasteAfterTranscription: true, restoreClipboard: false,
         proof: { intentId, sessionId: 'native-session', artifactId: 'native-artifact', transcriptId: transcript.id } } }]
     ]);
     expect(calls.find(([name]) => name === 'report_transcript_delivery')?.[1]?.request)
@@ -97,10 +104,10 @@ test.each([false, true])('desktop wiring smoke (overlay owner: %s)', async (hotk
     listeners.get('echo-credentials-updated')!({ payload: { providerId: settings.providerId, action: 'set' } });
     expect(events.at(-1)?.type).toBe('credentials_updated');
     expect((await runtime.getProviderApiKeyPresence())[settings.providerId]).toBe(true);
-    settings = { ...settings, language: 'es' };
-    listeners.get('echo-settings-committed')!({ payload: { revision: ++revision, changedFields: ['language'] } });
+    settings = { ...settings, languageMode: 'fixed', language: 'es', favoriteLanguages: ['es', 'en'] };
+    listeners.get('echo-settings-committed')!({ payload: { revision: ++revision, changedFields: ['languageMode', 'language', 'favoriteLanguages'] } });
     for (let i = 0; i < 20; i++) await Promise.resolve();
-    expect((await runtime.getSettings()).language).toBe('es');
+    expect(await runtime.getSettings()).toMatchObject({ languageMode: 'fixed', language: 'es', favoriteLanguages: ['es', 'en'] });
     expect(events.some(event => event.type === 'settings_changed')).toBe(true);
     expect(storageReads).toBe(0);
   } finally {
@@ -248,6 +255,9 @@ async function recopyHarness(options: RecopyOptions = {}) {
   }
   return {
     runtime, events, log, calls, advance, edge, publish, record,
+    nativeEvent(name: string, payload: unknown) {
+      listeners.get(name)?.({ payload: JSON.parse(JSON.stringify(payload)) });
+    },
     count: (command: string) => calls.filter(([name]) => name === command).length,
     cancelReasons: () => calls.filter(([name]) => name === 'cancel_audio_capture')
       .map(([, args]) => (args?.request as { reason: string }).reason),
@@ -660,4 +670,63 @@ test('the dashboard runtime never listens for the shortcut, so it has no gesture
     expect(h.count('deliver_transcript')).toBe(1);
     expect(h.count('copy_transcript')).toBe(0);
   } finally { await h.dispose(); }
+});
+
+test('serialized levels reach the intact recording orb until speech, automatic stop or disposal', async () => {
+  const ui = await clientHarness(new URL('../src/lib/ui/overlay/OverlayApp.svelte', import.meta.url));
+  ui.reduced(true);
+  const h = await recopyHarness();
+  ui.mount({ createRuntime: () => h.runtime });
+  const light = () => ui.target.querySelector<import('happy-dom').HTMLElement>('.recording-level');
+  async function press() {
+    await h.edge('pressed');
+    ui.flush();
+    const start = h.calls.findLast(([name]) => name === 'start_audio_capture')!;
+    const { intentId } = start[1]!.request as { intentId: string };
+    const sessionId = 'session-' + intentId;
+    let sequence = 0;
+    return {
+      publish(level: number) {
+        h.nativeEvent('echo-audio-level', { intentId, sessionId, sequence: ++sequence, measuredAtMs: Date.now(), level });
+        ui.flush();
+      },
+      partial(ordinal: number, text: string) {
+        h.nativeEvent('echo-partial-transcript', { dictationId: intentId, sessionId, ordinal, text, changedWords: [] });
+        ui.flush();
+      }
+    };
+  }
+  try {
+    const first = await press();
+    first.publish(0);
+    expect(light()?.classList.contains('fixed')).toBe(true);
+    await h.edge('released');
+    await h.advance(80);
+    first.partial(0, '  [Transcription gap]  ');
+    first.publish(0.55067);
+    expect(light()?.style.getPropertyValue('--level')).toBe('0.55067');
+    first.partial(1, '[Transcription gap] speech');
+    first.partial(2, '');
+    first.publish(1);
+    expect(light()).toBeNull();
+    await h.captureEndsNatively();
+    const second = await press();
+    first.publish(1);
+    expect(light()).toBeNull();
+    second.publish(0.5);
+    expect(light()?.style.getPropertyValue('--level')).toBe('0.5');
+    h.holdTranscriptions();
+    await h.captureEndsNatively();
+    second.publish(1);
+    await h.edge('released');
+    expect(light()).toBeNull();
+    await h.finishTranscriptions();
+    const third = await press();
+    third.publish(1);
+    expect(light()).not.toBeNull();
+    const disposed = h.dispose();
+    third.publish(1);
+    expect(light()).toBeNull();
+    await disposed;
+  } finally { await h.finishTranscriptions(); await ui.cleanup(); }
 });

@@ -1228,3 +1228,112 @@ fn capture_first_piece_cut_marks_once_per_capture_and_never_when_disabled() {
     assert!(parse_us(perf_events[3]) <= parse_us(perf_events[4]));
     assert!(parse_us(perf_events[4]) <= parse_us(perf_events[5]));
 }
+
+#[test]
+fn recording_level_uses_unfiltered_stereo_windows_without_changing_audio_or_capture_events() {
+    let run = |label: &str, metered: bool| {
+        let (backend, input) = FakeBackend::continuous();
+        let (send, levels) = std::sync::mpsc::channel();
+        let (events, outcomes) = std::sync::mpsc::channel();
+        let sink: LevelSink = Arc::new(move |level| {
+            send.send(level).unwrap();
+            true
+        });
+        let capture = DesktopAudioCapture::start_metered(
+            backend.with_format(48_000, 2),
+            test_policy(),
+            Arc::new(move |event| {
+                events
+                    .send((
+                        event.sequence,
+                        event.outcome,
+                        event.phase,
+                        event.sample_count,
+                    ))
+                    .unwrap()
+            }),
+            metered.then_some(sink),
+        )
+        .unwrap();
+        capture.freeze_time();
+        let session = begin(&capture, owner(label), "live");
+        let silent = vec![0.; 1920];
+        input.feed_samples(&capture, &silent);
+        let burst: Vec<_> = (0..960)
+            .flat_map(|frame| {
+                let sine = (frame as f32 * std::f32::consts::TAU / 48.).sin();
+                [sine, 0.]
+            })
+            .collect();
+        capture.advance_time(Duration::from_millis(20));
+        input.feed_samples(&capture, &burst[..301]);
+        input.feed_samples(&capture, &burst[301..]);
+        input.feed_samples(&capture, &silent);
+        capture.advance_time(Duration::from_millis(20));
+        for _ in 0..30 {
+            input.feed_samples(&capture, &silent);
+            capture.advance_time(Duration::from_millis(20));
+        }
+        input.feed_samples(&capture, &[f32::NAN; 1920]);
+        input.feed_samples(&capture, &[f32::INFINITY; 1920]);
+        input.feed_samples(&capture, &[2.; 1920]);
+        capture.advance_time(Duration::from_millis(40));
+        // Step to -33 dBFS RMS, halfway up the meter.
+        let mid: Vec<_> = burst
+            .iter()
+            .map(|v| v * 2. * 10_f32.powf(-33. / 20.))
+            .collect();
+        for _ in 0..16 {
+            input.feed_samples(&capture, &mid);
+            capture.advance_time(Duration::from_millis(20));
+        }
+        // The segmenter needs 120 ms of speech above the recent clip's
+        // relative quiet threshold before it will seal an artifact.
+        for _ in 0..10 {
+            input.feed_samples(&capture, &burst);
+            capture.advance_time(Duration::from_millis(20));
+        }
+        let artifact = capture
+            .stop(StopCapture {
+                owner: owner(label),
+                intent_id: "live".into(),
+                session_id: session.session_id.clone(),
+            })
+            .unwrap();
+        let lease = capture
+            .lease_artifact(owner(label), artifact.artifact_id.clone())
+            .unwrap();
+        let audio = capture
+            .read_artifact(owner(label), artifact.artifact_id, lease.lease_id)
+            .unwrap();
+        let readings: Vec<_> = levels.try_iter().collect();
+        if metered && label == "overlay" {
+            assert_eq!(readings.len(), 31);
+            for (index, event) in readings.iter().enumerate() {
+                assert_eq!(event.sequence, index as u64 + 1);
+                assert_eq!(event.intent_id, "live");
+                assert_eq!(event.session_id, session.session_id);
+                assert!((0.0..=1.0).contains(&event.level));
+            }
+            assert_eq!(readings[0].level, 0.);
+            assert!((readings[1].level - 0.55067).abs() < 0.001);
+            assert!((readings[2].level - 0.55067 * (-40_f64 / 140.).exp()).abs() < 0.001);
+            assert!(readings[16].level < 0.01);
+            assert!((0.55..0.56).contains(&readings[17].level));
+            assert!((0.50..0.51).contains(&readings[25].level));
+            assert!(readings[30].level > 0.999);
+            let wire = serde_json::to_value(&readings[1]).unwrap();
+            assert_eq!(wire.as_object().unwrap().len(), 5);
+            assert!(wire["measuredAtMs"].as_u64().unwrap() > 0);
+        } else {
+            assert!(readings.is_empty());
+        }
+        (
+            audio.segments[0].bytes.clone().unwrap(),
+            outcomes.try_iter().collect::<Vec<_>>(),
+        )
+    };
+    let plain = run("overlay", false);
+    assert_eq!(plain, run("overlay", true));
+    assert_eq!(plain, run("dashboard", true));
+}

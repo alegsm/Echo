@@ -12,8 +12,20 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
         };
         let before = active.stored_segment_count;
         let result = self.drain_active(&mut active);
+        if result.is_ok() && self.gate.is_current(active.reservation.generation) {
+            if let (Some(meter), Some(sink)) = (&mut active.meter, &self.level_sink) {
+                if let Some(level) =
+                    meter.publish(self.now(), &active.reservation, &active.session_id)
+                {
+                    if !sink(level) {
+                        active.meter = None;
+                    }
+                }
+            }
+        }
         let artifact_id = active.artifact_id.clone();
-        let closed = active.stored_segment_count > before;
+        let closed = active.stored_segment_count > before
+            && self.gate.is_current(active.reservation.generation);
         self.active = Some(active);
         match result {
             Err(error) => self.cancel_active(error.code, "segment_failed"),

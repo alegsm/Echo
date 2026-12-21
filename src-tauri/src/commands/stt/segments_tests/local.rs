@@ -1809,3 +1809,416 @@ fn installed_q4_q8_public_capture() {
 
 #[path = "apple.rs"]
 mod apple;
+
+#[test]
+fn polish_recovery_retains_the_original_handle_through_history_and_delivery() {
+    use crate::services::polish::{HostedFixture, Ready};
+    const OUTPUT: &str = " \t🎧 Mañana\nSur_42\u{2028}¡Ana!\u{2029} \r\n";
+    let _exclusive = HELPER.lock().unwrap();
+    tauri::async_runtime::block_on(async {
+        for mode in [
+            "local", "framing", "hosted", "revoked", "inactive", "invalid",
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let helper = root.path().join("fixture");
+            script(&helper, "exit 1");
+            let fixture = Fixture::new(root.path(), helper.clone(), None);
+            let app = fixture.app.handle();
+            let records = crate::services::polish::Records::default();
+            app.manage(records.clone());
+            let storage = app.state::<EchoStorage>();
+            storage
+                .update_settings(
+                    0,
+                    SettingsPatch {
+                        debug_logging_enabled: Some(true),
+                        language_mode: Some(crate::storage::LanguageMode::Dynamic),
+                        favorite_languages: Some(vec!["es".into(), "en".into()]),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            let saved = storage.read_settings().unwrap();
+            app.state::<EchoRuntime>()
+                .replace_persisted_settings(saved.revision, &saved.settings)
+                .unwrap();
+            app.state::<EchoStorage>()
+                .save_replacement_rules(
+                    1,
+                    &json!([{"heardAs":"sample","write":"we heard the sample","enabled":true}]),
+                )
+                .unwrap();
+            let hosted = matches!(mode, "hosted" | "revoked" | "invalid").then(HostedFixture::qwen);
+            let calls = Arc::new(AtomicUsize::new(0));
+            if let Some(f) = &hosted {
+                f.reply("we heard the sample", OUTPUT, calls.clone());
+                app.manage(f.polish.clone());
+            }
+            if mode == "local" {
+                storage
+                    .save_polish_preferences(crate::storage::PolishPreferences {
+                        revision: 0,
+                        strength: crate::storage::Strength::Custom,
+                        custom: Some("private-sentinel".into()),
+                    })
+                    .unwrap();
+            }
+            if mode == "invalid" {
+                storage
+                    .lock()
+                    .unwrap()
+                    .execute(
+                        "UPDATE polish_preferences SET strength='custom',custom=NULL",
+                        [],
+                    )
+                    .unwrap();
+            }
+            let overlay = owner("overlay");
+            let req = fixture
+                .record("polish-recovery", &vec![0.2; 16000], false)
+                .await;
+            if matches!(mode, "local" | "framing") {
+                let count = calls.clone();
+                let ready = Ready::new(move |body| {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(
+                        std::str::from_utf8(&body)
+                            .unwrap()
+                            .contains("private-sentinel"),
+                        mode == "local"
+                    );
+                    assert!(serde_json::from_slice::<serde_json::Value>(&body).unwrap()
+                        ["messages"][0]["content"]
+                        .as_str()
+                        .unwrap()
+                        .contains("mid-sentence"));
+                    assert_eq!(
+                        serde_json::from_slice::<serde_json::Value>(&body).unwrap()["messages"][1]
+                            ["content"],
+                        json!({"dictation":"we heard the sample"}).to_string()
+                    );
+                    Box::pin(async move {
+                        let edit = if mode == "framing" {
+                            "vamos hoy.'} --> } {dictation= Yeah, sure."
+                        } else {
+                            OUTPUT
+                        };
+                        Ok(json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":json!({"dictation":edit}).to_string()}}]}).to_string().into_bytes())
+                    })
+                });
+                assert!(app
+                    .state::<CaptureDictations>()
+                    .lookup(&overlay, &req, None)
+                    .unwrap()
+                    .run
+                    .polish
+                    .set(ready)
+                    .is_ok());
+            }
+            let error = execute(app, &overlay, req.clone()).await.unwrap_err();
+            let token = error.recovery.unwrap().token;
+            if mode == "local" {
+                storage
+                    .save_polish_preferences(crate::storage::PolishPreferences {
+                        revision: 1,
+                        strength: crate::storage::Strength::Medium,
+                        custom: None,
+                    })
+                    .unwrap();
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            if mode == "revoked" {
+                hosted.as_ref().unwrap().switch();
+            }
+            let saved = storage.read_settings().unwrap();
+            update_settings_with(
+                saved.revision,
+                serde_json::from_value(json!({"language":"fr"})).unwrap(),
+                None,
+                fixture.dashboard(),
+                || false,
+                |_, _| Ok(()),
+            )
+            .await
+            .unwrap();
+            script(&helper, SUCCESS);
+            let result = recover(app, &overlay, req.clone(), &token, false)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                result.transcript.text,
+                if matches!(mode, "revoked" | "inactive" | "framing" | "invalid") {
+                    "we heard the sample"
+                } else {
+                    OUTPUT
+                }
+            );
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                usize::from(matches!(mode, "local" | "hosted" | "framing"))
+            );
+            match mode {
+                "inactive" | "invalid" => {
+                    records.expect("none", "not_started", "skipped", "inactive")
+                }
+                "revoked" => records.expect("hosted", "not_started", "revoked", "none"),
+                "framing" => {
+                    records.expect("onivo", "transport_invoked", "failed", "response_framing")
+                }
+                "local" => records.expect("onivo", "transport_invoked", "accepted", "none"),
+                _ => records.expect("hosted", "transport_invoked", "accepted", "none"),
+            }
+            assert!(!json!(result.transcript)
+                .to_string()
+                .contains("private-sentinel"));
+            fixture.check(&req, &result, true);
+            assert_eq!(
+                app.state::<EchoStorage>()
+                    .list_history(10, None)
+                    .unwrap()
+                    .total_count,
+                1
+            );
+        }
+    })
+}
+
+// Seed a pre-existing opt-in without opening a second settings writer.
+fn enable_isolation(fixture: &Fixture) {
+    rusqlite::Connection::open(&fixture.db)
+        .unwrap()
+        .execute(
+            "UPDATE settings SET value_json=json_set(value_json,'$.voiceIsolation',json('true'))",
+            [],
+        )
+        .unwrap();
+}
+
+fn captured_bundle(
+    fixture: &Fixture,
+    req: &TranscribeArtifactRequest,
+    isolated: bool,
+) -> NativeAudioArtifact {
+    let overlay = owner("overlay");
+    let lease = fixture
+        .capture
+        .lease_artifact(overlay.clone(), req.artifact_id.clone())
+        .unwrap();
+    assert_eq!(lease.route.as_ref().unwrap().voice_isolation, isolated);
+    let audio = fixture
+        .capture
+        .read_artifact(
+            overlay.clone(),
+            req.artifact_id.clone(),
+            lease.lease_id.clone(),
+        )
+        .unwrap();
+    fixture
+        .capture
+        .release_artifact(crate::audio::ArtifactReleaseRequest {
+            owner: overlay,
+            artifact_id: req.artifact_id.clone(),
+            lease_id: lease.lease_id,
+            disposition: crate::audio::ArtifactReleaseDisposition::RetainUntilIdleExpiry,
+        })
+        .unwrap();
+    audio
+}
+
+#[test]
+fn voice_isolation_live_and_automatic_release_share_the_sealed_pieces() {
+    let _exclusive = HELPER.lock().unwrap();
+    tauri::async_runtime::block_on(async {
+        let root = tempfile::tempdir().unwrap();
+        let fixture = Fixture::new(root.path(), root.path().join("unused"), None);
+        let save = |window, revision, on: bool| {
+            update_settings_with(
+                revision,
+                serde_json::from_value(json!({"voiceIsolation":on})).unwrap(),
+                None,
+                window,
+                || panic!("destination probe"),
+                |window, update| {
+                    window
+                        .state::<EchoRuntime>()
+                        .replace_persisted_settings(
+                            update.current.revision,
+                            &update.current.settings,
+                        )
+                        .unwrap();
+                    Ok(())
+                },
+            )
+        };
+        assert_eq!(
+            save(fixture.overlay.clone(), 0, true).await.unwrap_err(),
+            "window_not_authorized"
+        );
+        save(fixture.dashboard(), 0, true).await.unwrap();
+        let provider = Arc::new(FakeProvider {
+            delay_ms: Some(1),
+            ..Default::default()
+        });
+        fixture
+            .app
+            .manage(provider.clone() as Arc<dyn SegmentProvider>);
+        let runtime = fixture.app.state::<EchoRuntime>();
+        let session =
+            crate::commands::audio_capture::start_fixture_capture(&fixture.overlay, "protected")
+                .await
+                .unwrap();
+        assert!(
+            runtime
+                .desktop_snapshot()
+                .unwrap()
+                .snapshot
+                .voice_isolation_active
+        );
+        let off = save(fixture.dashboard(), 1, false).await.unwrap();
+        assert!(!off.current.settings.voice_isolation);
+        assert_eq!(fixture.models.engine.epoch(), 0);
+        assert!(
+            runtime
+                .desktop_snapshot()
+                .unwrap()
+                .snapshot
+                .voice_isolation_active
+        );
+        let speech = (0..16_000).map(crate::audio::vowel).collect::<Vec<_>>();
+        for chunk in speech.chunks(320).chain(vec![0.; 64_000].chunks(320)) {
+            fixture.input.feed_samples(&fixture.capture, chunk);
+        }
+        wait_until(|| !fixture.partials.lock().unwrap().is_empty()).await;
+        assert_eq!(provider.calls.lock().unwrap().len(), 1);
+        let req = fixture.feed(session, &speech, true).await;
+        assert!(
+            !runtime
+                .desktop_snapshot()
+                .unwrap()
+                .snapshot
+                .voice_isolation_active
+        );
+        let overlay = owner("overlay");
+        let audio = captured_bundle(&fixture, &req, true);
+        assert_eq!(audio.metadata.duration_ms, 6000);
+        assert_eq!(audio.segments.len(), 3);
+        assert!(audio.segments[1].bytes.is_none());
+        assert!(audio.pair_wav(0).is_none() && audio.pair_wav(1).is_none());
+        let first = audio.segments[0].bytes.as_ref().unwrap();
+        let last = audio.segments[2].bytes.as_ref().unwrap();
+        let raw = crate::audio::encode_wav(&speech, 16_000, 1);
+        assert_ne!(&first[44..1068], &raw[44..1068]);
+        let whole = audio.whole_wav();
+        let gap = &whole[first.len()..whole.len() - (last.len() - 44)];
+        assert!(gap.len() > 2 * 32_000 && gap.iter().all(|&v| v == 0));
+        execute(fixture.app.handle(), &overlay, req).await.unwrap();
+        {
+            let received = provider.protected_audio.lock().unwrap();
+            assert_eq!(received.len(), 2);
+            assert!(Arc::ptr_eq(&received[0], first));
+            assert!(Arc::ptr_eq(&received[1], last));
+        }
+        let next = fixture
+            .record_selected("after-disable", &speech, false)
+            .await;
+        assert_eq!(&*captured_bundle(&fixture, &next, false).whole_wav(), raw);
+        execute(fixture.app.handle(), &overlay, next).await.unwrap();
+        let calls = provider.calls.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        assert!(!calls[2].1.voice_isolation);
+    });
+}
+
+#[test]
+fn voice_isolation_fails_closed_before_preview_during_dispatch_and_at_drain() {
+    let _exclusive = HELPER.lock().unwrap();
+    tauri::async_runtime::block_on(async {
+        use crate::audio::CaptureErrorCode::{LowSignal, VoiceIsolationUnavailable};
+        let root = tempfile::tempdir().unwrap();
+        let fixture = Fixture::new(root.path(), root.path().join("unused"), None);
+        enable_isolation(&fixture);
+        let (release, wait) = std::sync::mpsc::channel();
+        let provider = Arc::new(FakeProvider {
+            release: Some(Arc::new(Mutex::new(wait))),
+            delay_ms: Some(0),
+            ..Default::default()
+        });
+        fixture
+            .app
+            .manage(provider.clone() as Arc<dyn SegmentProvider>);
+        for id in ["early", "drain", "inflight", "silence"] {
+            let session =
+                crate::commands::audio_capture::start_fixture_capture(&fixture.overlay, id)
+                    .await
+                    .unwrap();
+            let stop = StopCapture {
+                owner: owner("overlay"),
+                intent_id: id.into(),
+                session_id: session.session_id,
+            };
+            if id == "early" {
+                fixture.capture.lose_processor();
+            }
+            let samples = if matches!(id, "inflight" | "drain") {
+                (0..16000).map(crate::audio::vowel).collect()
+            } else {
+                vec![0.; 16000]
+            };
+            for chunk in samples
+                .chunks(320)
+                .chain(vec![0.; if id == "drain" { 0 } else { 24000 }].chunks(320))
+            {
+                fixture.input.feed_samples(&fixture.capture, chunk);
+                if id == "early" {
+                    break;
+                }
+            }
+            if id == "inflight" {
+                wait_until(|| provider.active.load(Ordering::SeqCst) == 1).await;
+                fixture.capture.lose_processor();
+                fixture.input.feed_samples(&fixture.capture, &[0.2; 320]);
+                release.send(()).unwrap();
+                wait_until(|| provider.completed.load(Ordering::SeqCst) == 1).await;
+                assert_eq!(provider.background_accepted.load(Ordering::SeqCst), 0);
+            } else if id == "drain" {
+                fixture.capture.lose_processor();
+                assert_eq!(
+                    fixture.capture.stop(stop).unwrap_err().code,
+                    VoiceIsolationUnavailable
+                );
+            } else if id == "silence" {
+                assert_eq!(fixture.capture.stop(stop).unwrap_err().code, LowSignal);
+            }
+            let snapshot = fixture.capture.snapshot().unwrap();
+            assert_eq!(snapshot.phase, crate::audio::CapturePhase::Idle);
+            assert_eq!(snapshot.artifact_count, 0);
+            assert_eq!(
+                snapshot.last_error,
+                Some(if id == "silence" {
+                    LowSignal
+                } else {
+                    VoiceIsolationUnavailable
+                })
+            );
+            assert!(fixture
+                .app
+                .state::<CaptureDictations>()
+                .entries
+                .lock()
+                .unwrap()
+                .is_empty());
+            let state = fixture
+                .app
+                .state::<EchoRuntime>()
+                .desktop_snapshot()
+                .unwrap();
+            assert_eq!(
+                state.snapshot.state,
+                crate::services::runtime::EchoState::Error
+            );
+            assert!(fixture.partials.lock().unwrap().is_empty());
+        }
+        assert_eq!(provider.calls.lock().unwrap().len(), 1);
+    });
+}

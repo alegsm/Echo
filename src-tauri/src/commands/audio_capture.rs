@@ -94,6 +94,10 @@ async fn start_capture_with<R: tauri::Runtime>(
                 .as_deref(),
         )
         .ok()?;
+        route.correction = storage
+            .polish_preferences()
+            .ok()
+            .and_then(crate::services::polish::Instructions::selected);
         route.activity = activity;
         Some((std::sync::Arc::new(route), storage.replacement_matcher()))
     })
@@ -581,6 +585,7 @@ mod tests {
             (CapturePhase::Idle, Some(CaptureErrorCode::CaptureCancelled)),
         ] {
             let event = CaptureEvent {
+                voice_isolation_active: false,
                 elapsed_ms: 0,
                 limit_ms: 600_000,
                 sequence: 1,

@@ -1,6 +1,7 @@
 import {
   isNativeCaptureError,
   type AudioArtifact,
+  type AudioLevel,
   type CapturePurpose,
   type CaptureEvent,
   type CaptureSession,
@@ -12,6 +13,9 @@ type CaptureAttempt = {
   finalization?: Promise<CaptureStopOutcome>;
   intentId: string;
   isHeld: boolean;
+  levelsRetired?: boolean;
+  levelSequence?: number;
+  measuredAtMs?: number;
   session?: CaptureSession;
   start: Promise<CaptureStartOutcome>;
 };
@@ -65,6 +69,25 @@ class CaptureIntentController {
     candidate.start = this.captureBarrier.then(() => this.begin(candidate));
     this.setBarrier(candidate.start);
     return candidate.start;
+  }
+
+  acceptLevel(event: AudioLevel) {
+    const attempt = this.attempt;
+    const session = attempt?.session;
+    if (this.isDisposed || !attempt?.isHeld || attempt.levelsRetired || session?.phase !== 'recording'
+      || event.intentId !== attempt.intentId || event.intentId !== session.intentId
+      || event.sessionId !== session.sessionId || event.sequence <= (attempt.levelSequence ?? 0)
+      || event.measuredAtMs < (attempt.measuredAtMs ?? 0)) return false;
+    attempt.levelSequence = event.sequence;
+    attempt.measuredAtMs = event.measuredAtMs;
+    return true;
+  }
+
+  retireLevels(intentId?: string) {
+    const attempt = this.attempt;
+    if (!attempt || attempt.levelsRetired || (intentId !== undefined && intentId !== attempt.intentId)) return;
+    attempt.levelsRetired = true;
+    return attempt.session;
   }
 
   matches(event: CaptureEvent) {

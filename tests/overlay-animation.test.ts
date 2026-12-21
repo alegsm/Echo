@@ -1177,3 +1177,145 @@ test('Q8 recovery names the selected variant', async () => {
     expect(h.target.querySelector('.detail-content')?.textContent).toContain('Local · Parakeet v3 Q8_0');
   } finally { await h.cleanup(); }
 });
+
+test.each(['projection', 'delivery', 'silent'])('visible release with %s first swaps glyphs once and holds placement through paste', async (order) => {
+  const placements: unknown[] = [];
+  const h = await overlay({ onInvoke(command, args) {
+    if (command === 'position_overlay') placements.push(args);
+  } });
+  const proto = h.window.HTMLElement.prototype;
+  const original = proto.getBoundingClientRect;
+  const resizes = new Set<() => void>();
+  h.install('ResizeObserver', class {
+    constructor(private fn: () => void) {}
+    observe() { resizes.add(this.fn); }
+    disconnect() { resizes.delete(this.fn); }
+  });
+  proto.getBoundingClientRect = function() {
+    return { left: 0, top: 0, width: 40, height: 18, bottom: 18, right: 40, x: 0, y: 0, toJSON() {} } as any;
+  };
+  function fire(delay: number) {
+    const timers = [...h.timers].filter(([, timer]) => timer.delay === delay);
+    expect(timers).toHaveLength(1);
+    for (const [id, timer] of timers) { h.timers.delete(id); timer.fn(); }
+    h.flush();
+  }
+  const words = () => [...h.target.querySelectorAll('[data-preview-word]')];
+  const glowing = (selector: string) => [...h.target.querySelectorAll(selector)].map(el => el.textContent);
+  const projection = { dictationId: 'intent', ordinal: 2, eligible: true, text: 'open git hub now', changedWords: [], canCorrect: true };
+  const settled: EchoRuntimeEvent = { type: 'partial_transcript_changed', projection: { ...projection, phase: 'completed', text: '' } };
+  const done: EchoRuntimeEvent = {
+    type: 'transcript_completed', dictationId: 'intent', transcript: { text: 'open GitHub now' } as never,
+    corrections: { baseOrdinal: 2, tailStart: 0, edits: [{ start: 5, end: 11, fromStart: 5, fromEnd: 12 }] }
+  };
+  try {
+    await h.state('recording');
+    await h.send({ type: 'partial_transcript_changed', projection: { ...projection, phase: 'active' } });
+    fire(232);
+    const clip = h.target.querySelector('[data-preview-clip]')!;
+    Object.defineProperties(clip, { clientHeight: { value: 36 }, clientWidth: { value: 296 } });
+    for (const node of words()) Object.defineProperty(node, 'offsetHeight', { value: 18 });
+    h.frame(500);
+    const first = words()[0], last = words()[3];
+    const before = placements.length;
+    await h.state('stopping');
+    expect(h.target.querySelector('[data-preview-caret]')).toBeNull();
+    await h.state('transcribing');
+    if (order === 'projection') await h.send(settled);
+    if (order === 'silent') {
+      await h.send({ ...done, corrections: { baseOrdinal: 2, tailStart: 0, edits: [] } });
+      expect(words().map(w => w.textContent)).toEqual(['open', 'GitHub', 'now']);
+      expect(words()[0]).toBe(first);
+      expect(words()[2]).toBe(last);
+      expect(glowing('.preview-replaced, .preview-outgoing')).toEqual([]);
+      expect(h.target.querySelector('.preview-pill.fading')).not.toBeNull();
+      return;
+    }
+    await h.send(done);
+    if (order === 'delivery') await h.send(settled);
+    await h.state('inserting');
+    await h.state('done');
+    expect(glowing('.preview-outgoing')).toEqual(['git', 'hub']);
+    h.frame(599);
+    expect(glowing('.preview-outgoing')).toEqual(['git', 'hub']);
+    h.frame(600);
+    fire(100);
+    for (const node of words()) if (!Object.hasOwn(node, 'offsetHeight')) Object.defineProperty(node, 'offsetHeight', { value: 18 });
+    for (const resize of resizes) resize();
+    h.frame(600);
+    expect(glowing('.preview-replaced')).toEqual(['GitHub']);
+    expect(words()[0]).toBe(first);
+    expect(words()[2]).toBe(last);
+    await h.send(done);
+    h.frame(919);
+    expect(h.target.querySelector('.preview-pill.fading')).toBeNull();
+    h.frame(920);
+    fire(320);
+    expect(h.target.querySelector('.preview-pill.fading')).not.toBeNull();
+    expect(glowing('.preview-replaced')).toEqual([]);
+    expect(placements).toHaveLength(before);
+    h.frame(1120);
+    fire(200);
+    expect(words()).toHaveLength(0);
+    expect(h.target.querySelector('main')?.getAttribute('data-morph-phase')).toBe('returning');
+    await h.send(done);
+    expect(words()).toHaveLength(0);
+    expect(h.target.querySelectorAll('h1')).toHaveLength(1);
+  } finally { proto.getBoundingClientRect = original; await h.cleanup(); }
+});
+
+test('only fresh recording levels light the resting glass across visibility, details and navigation', async () => {
+  const h = await overlay();
+  const original = Date.now;
+  let now = original() + 100;
+  Date.now = () => now;
+  try {
+    const light = () => h.target.querySelector<import('happy-dom').HTMLElement>('.orb-shell > .recording-level');
+    const send = (level: number | null, measuredAtMs = now) => h.send({ type: 'recording_level',
+      intentId: 'a', sessionId: 's', measuredAtMs, level });
+    await h.send({ type: 'partial_transcript_changed', projection: {
+      dictationId: 'a', ordinal: -1, phase: 'active', eligible: false, text: ''
+    } });
+    await h.state('requesting_microphone');
+    await send(1);
+    expect(light()).toBeNull();
+    await h.state('recording');
+    await send(0);
+    expect(light()?.style.getPropertyValue('--level')).toBe('0');
+    await send(1);
+    expect(light()?.style.getPropertyValue('--level')).toBe('1');
+    now += 150;
+    h.elapse(150);
+    expect(light()?.style.getPropertyValue('--level')).toBe('0');
+    await send(1);
+    h.hidden(true);
+    expect(light()).toBeNull();
+    now += 10;
+    h.hidden(false);
+    await send(1, now - 1);
+    expect(light()).toBeNull();
+    await send(0.5);
+    expect(light()?.style.getPropertyValue('--level')).toBe('0.5');
+    const click = async (selector: string) => {
+      h.target.querySelector<import('happy-dom').HTMLButtonElement>(selector)!.click();
+      await h.settle();
+    };
+    await click('.matrix-shell');
+    await send(1);
+    expect(light()).toBeNull();
+    now += 10;
+    await click('.collapse-button');
+    await send(1, now - 1);
+    expect(light()).toBeNull();
+    await send(1);
+    expect(light()).not.toBeNull();
+    h.window.dispatchEvent(new h.window.Event('pagehide'));
+    await send(1);
+    expect(light()).toBeNull();
+    h.window.dispatchEvent(new h.window.Event('pageshow'));
+    await send(1);
+    expect(light()).not.toBeNull();
+    await send(null);
+    expect(light()).toBeNull();
+  } finally { Date.now = original; await h.cleanup(); }
+});

@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import type { HTMLButtonElement, HTMLInputElement } from 'happy-dom';
+import type { HTMLButtonElement, HTMLInputElement, HTMLSelectElement } from 'happy-dom';
 import type { ModelCatalog, ModelEnvelope, ModelStatus } from '../src/lib/runtime/desktop/local-model-client';
 import { defaultSettings, providerOptions, type LocalModel } from '../src/lib/core/settings';
 import { clientHarness } from './helpers/mount-svelte';
@@ -78,7 +78,7 @@ async function mount(initial = snapshot(1, 'missing'), transcriptionSource: 'hos
   let revision = 1;
   let settingsListener = 0;
   let registration: Promise<void> | undefined;
-  let settings = { ...defaultSettings, transcriptionSource, localModel, language: 'pt-BR', customPrompt: 'Preserve' };
+  let settings = { ...defaultSettings, transcriptionSource, localModel, languageMode: 'fixed' as const, language: 'pt-BR', customPrompt: 'Preserve' };
   if (localModel === 'apple-speech') settings.appleSpeechLocale = 'en-US';
   if (savedKey) settings.providerKeySaved = { [settings.providerId]: true };
   const desktop = { mode: 'desktop', state: 'idle', activeProviderId: settings.providerId, activeShortcut: 'Fn' };
@@ -122,6 +122,20 @@ async function mount(initial = snapshot(1, 'missing'), transcriptionSource: 'hos
       switch (command) {
         case 'plugin:window|is_maximized': return false;
         case 'get_desktop_runtime_snapshot': return { sequence: 1, snapshot: desktop };
+        case 'get_polish_credentials': return { sequence: 0, entries: [], operation: null, errorCode: null };
+        case 'get_polish_status': {
+          const unavailable = { state: 'unavailable', installed: false, runtimeBytes: 35006808,
+            downloadedBytes: 0, totalBytes: 0, errorCode: 'unsupported_platform' };
+          return {
+            ...unavailable, sequence: 0, hosted: null, generation: '00000000-0000-4000-8000-000000000000',
+            operationId: null, operationModelId: null, activeModelId: null, selectedModelId: null, archiveBytes: 0,
+            models: {
+              onivo: { ...unavailable, modelBytes: 529289408, generation: '00000000-0000-4000-8000-000000000001' },
+              s1: { ...unavailable, modelBytes: 484219808, generation: '00000000-0000-4000-8000-000000000002' }
+            },
+            selected: false, progress: null, modelBytes: 529289408, importLocation: null
+          };
+        }
         case 'get_local_engine_status': return engineRead ?? { sequence: 1, state: 'stopped', modelId: null, idleGeneration: null, footprintBytes: null };
         case 'stop_local_engine':
           stops.push(args);
@@ -221,8 +235,8 @@ async function mount(initial = snapshot(1, 'missing'), transcriptionSource: 'hos
       callbacks.get(settingsListener)!({ payload: { revision: ++revision, changedFields: ['providerId', 'transcriptionSource'] } });
       await settle();
     },
-    providers: () => click('nav [aria-label="Providers"]'),
-    local: async () => { await click('nav [aria-label="Providers"]'); await click('[data-section="local"]'); },
+    providers: () => click('nav [aria-label="Transcription"]'),
+    local: async () => { await click('nav [aria-label="Transcription"]'); await click('[data-section="local"]'); },
     settings: () => click('nav [aria-label="Settings"]'),
     choose: (action: string, id?: string) => click(control(action, id)),
     receive: async (value: ModelEnvelope) => { callbacks.get(modelListener)!({ payload: value }); await settle(); },
@@ -260,10 +274,10 @@ test('keyless Settings loads only metadata and keeps Hosted and Setup available'
     expect(m.h.target.textContent).toContain('Finish setup to start transcribing');
     expect(m.h.target.textContent).toContain('Hosted');
     expect(m.calls).toEqual([]);
-    expect(m.h.target.querySelector('select#transcription-language')?.textContent).toContain('pt-BR');
+    expect(m.h.target.querySelector<HTMLSelectElement>('select#transcription-language')?.textContent).toContain('pt-BR');
     expect(m.h.target.querySelector('textarea')?.value).toBe('Preserve');
     await m.click('.providers-entry');
-    expect(m.focus()).toBe('Providers');
+    expect(m.focus()).toBe('Transcription');
     await m.click('[data-section="local"]');
     expect(m.button('download').textContent).toBe('Download');
     for (const summary of m.h.target.querySelectorAll('.local-model summary')) {
@@ -457,7 +471,7 @@ test('unavailable storage leaves the Hosted language and prompt editable and ret
     expect(m.calls).toEqual([...initialReads, [getStatus, { modelId: q4 }]]);
     expect(m.button('download').textContent).toBe('Download');
     await m.settings();
-    const language = m.h.target.querySelector('select')!;
+    const language = m.h.target.querySelector<HTMLSelectElement>('select#transcription-language')!;
     language.value = 'es';
     language.dispatchEvent(new m.h.window.Event('change', { bubbles: true }));
     await m.settle();
@@ -467,10 +481,10 @@ test('unavailable storage leaves the Hosted language and prompt editable and ret
     prompt.dispatchEvent(new m.h.window.Event('input', { bubbles: true }));
     prompt.blur();
     await m.settle();
-    expect(m.patches).toEqual([{ language: 'es' }, { customPrompt: 'Edited' }]);
+    expect(m.patches).toEqual([{ languageMode: 'fixed', language: 'es', favoriteLanguages: [], unlistedLanguage: 'pt-BR' }, { customPrompt: 'Edited' }]);
     await m.local();
     await m.settings();
-    expect(m.h.target.querySelector('select')?.value).toBe('es');
+    expect(m.h.target.querySelector<HTMLSelectElement>('select#transcription-language')?.value).toBe('es');
     expect(m.h.target.querySelector('textarea')?.value).toBe('Edited');
   } finally { await m.h.cleanup(); }
 });
@@ -592,7 +606,7 @@ test('keyless Local can switch to Hosted before separately confirming removal of
   } finally { await m.h.cleanup(); }
 });
 
-test('Providers browsing is passive and selection commits only a verified, supported model', async () => {
+test('Transcription browsing is passive and selection commits only a verified, supported model', async () => {
   const m = await mount(snapshot(1, 'present_unverified'), 'hosted', true);
   try {
     m.credentials.length = 0;
@@ -604,7 +618,7 @@ test('Providers browsing is passive and selection commits only a verified, suppo
     for (const option of providerOptions) expect(m.h.target.textContent).toContain(option.label);
     expect(m.h.target.querySelectorAll('article')).toHaveLength(6);
     await m.click('.overview');
-    expect(m.focus()).toBe('Providers');
+    expect(m.focus()).toBe('Transcription');
     await m.click('[data-section="local"]');
     expect(m.focus()).toBe('Local models');
     expect(m.button('local')).toBeNull();
@@ -636,6 +650,7 @@ test('Local can adopt, check, replace and remove another model’s key before ex
     const { id } = providerOptions[1];
     await m.providers();
     await m.click('[data-section="hosted"]');
+    expect(m.h.target.querySelector('.catalog-note')?.textContent).toContain('favorite languages');
     await m.click('[aria-label="Add key for OpenAI"]');
     expect(m.credentials).toEqual([]);
     await m.click('.find-key');
@@ -670,6 +685,7 @@ test('Local can adopt, check, replace and remove another model’s key before ex
     expect(m.read().transcriptionSource).toBe('local');
     await m.state('idle');
     await m.click(use);
+    expect(m.h.target.querySelector('dialog[open]')?.textContent).toContain('favorite languages');
     await m.click('dialog[open] button:first-child');
     expect(m.h.window.document.activeElement?.matches(use)).toBeTrue();
     expect(m.read().transcriptionSource).toBe('local');
@@ -694,7 +710,7 @@ test('Local can adopt, check, replace and remove another model’s key before ex
   } finally { await m.h.cleanup(); }
 });
 
-test('leaving Providers before the listener resolves releases it without reading model status', async () => {
+test('leaving Transcription before the listener resolves releases it without reading model status', async () => {
   const m = await mount();
   try {
     const release = m.holdRegistration();
@@ -1069,7 +1085,7 @@ test('Parakeet to Apple requires a fresh approval after a switch and preserves t
   } finally { await m.h.cleanup(); }
 });
 
-test('leaving Setup dismisses installation consent and Providers displays cancellation reported by the native service', async () => {
+test('leaving Setup dismisses installation consent and Transcription displays cancellation reported by the native service', async () => {
   const m = await mount();
   try {
     m.speech(async () => inventory(1));
@@ -1120,7 +1136,7 @@ test('Apple rechecks a lost installation reply and keeps Hosted switch errors wi
   } finally { await m.h.cleanup(); }
 });
 
-test('saved Q8 stays distinct from Q4 across Providers, keyless Setup and Hosted', async () => {
+test('saved Q8 stays distinct from Q4 across Transcription, keyless Setup and Hosted', async () => {
   const m = await mount(snapshot(1, 'installed'), 'local', false, q8);
   try {
     await m.local();
@@ -1277,7 +1293,7 @@ test('both downloads advance independently across remount with one subscription 
   } finally { await m.h.cleanup(); }
 });
 
-test('Setup selects Q8 explicitly and Providers fences activation and Stop by variant and generation', async () => {
+test('Setup selects Q8 explicitly and Transcription fences activation and Stop by variant and generation', async () => {
   const m = await mount(snapshot(1, 'installed'));
   try {
     expect(m.credentials).toEqual(['provider_api_key_presence']);
@@ -1381,5 +1397,60 @@ test('Setup isolates a crossed Q8 snapshot and keeps both live downloads separat
     expect(m.speechCalls).toEqual([['plugin:event|listen', appleEvent], [appleRead, {}]]);
     expect(m.credentials).toEqual(['provider_api_key_presence']);
     expect(m.writes).toEqual([]);
+  } finally { await m.h.cleanup(); }
+});
+
+test('shared Languages keeps the legacy tag and ordered favorites through failed saves, lost replies and remount', async () => {
+  const m = await mount();
+  try {
+    await m.settings();
+    const field = (id: string) => m.h.target.querySelector<HTMLSelectElement>('#' + id)!;
+    const change = async (id: string, value: string) => {
+      const select = field(id);
+      select.focus();
+      select.value = value;
+      select.dispatchEvent(new m.h.window.Event('change', { bubbles: true }));
+      await m.settle();
+    };
+    expect(field('language-mode').value).toBe('fixed');
+    expect(field('language-mode').querySelector('option[value=dynamic]')?.hasAttribute('disabled')).toBe(true);
+    await change('favorite-language', 'es');
+    await change('favorite-language', 'en');
+    m.reject(true);
+    await change('language-mode', 'dynamic');
+    expect(field('language-mode').value).toBe('fixed');
+    expect(m.h.target.querySelector('#language-error')?.textContent).toContain('could not be saved');
+    expect(m.h.target.textContent).not.toContain('private native detail');
+    m.reject('engine_shutdown_failed');
+    await change('language-mode', 'dynamic');
+    expect(field('language-mode').value).toBe('dynamic');
+    expect(m.h.target.querySelector('#language-error')).toBeNull();
+    expect(m.read()).toMatchObject({ languageMode: 'dynamic', favoriteLanguages: ['es','en'], unlistedLanguage: 'pt-BR', language: null });
+    expect(m.h.target.querySelector('button[aria-label="Remove English"]')?.hasAttribute('disabled')).toBe(true);
+    m.reject(false);
+    await m.providers();
+    await m.settings();
+    await change('language-mode', 'fixed');
+    expect(m.patches).toHaveLength(3);
+    expect(field('transcription-language').value).toBe('');
+    expect(m.h.window.document.activeElement?.id).toBe('transcription-language');
+    await m.click('#cancel-fixed');
+    expect(field('language-mode').value).toBe('dynamic');
+    await change('language-mode', 'fixed');
+    await change('transcription-language', 'pt-BR');
+    expect(m.read()).toMatchObject({ languageMode: 'fixed', language: 'pt-BR', unlistedLanguage: null, favoriteLanguages: ['es','en'] });
+    expect(m.patches).toHaveLength(4);
+    await m.click('button[aria-label="Remove English"]');
+    expect(m.read().favoriteLanguages).toEqual(['es']);
+    const release = m.hold();
+    m.reject(true);
+    await change('language-mode', 'automatic');
+    await m.providers();
+    await m.settings();
+    release();
+    await m.settle();
+    expect(m.h.target.querySelector('#language-error')).toBeNull();
+    expect(field('language-mode').value).toBe('fixed');
+    expect(m.patches).toHaveLength(5);
   } finally { await m.h.cleanup(); }
 });

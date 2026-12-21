@@ -5,6 +5,8 @@ mod operation;
 #[cfg(test)]
 mod tests;
 mod transport;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(super) use transport::{allowed, header, response_offset};
 
 pub(crate) use catalog::ModelId;
 use catalog::{Model, Q4, Q8};

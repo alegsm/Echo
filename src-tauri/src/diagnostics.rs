@@ -1,7 +1,6 @@
-use std::fs::{self, File, OpenOptions};
-use std::io::Write;
-use std::path::Path;
-use std::path::PathBuf;
+use crate::bounded_log::{Control, Location};
+#[cfg(test)]
+use std::fs;
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
@@ -135,95 +134,28 @@ pub struct DiagnosticContext {
 
 #[tauri::command]
 pub fn get_diagnostic_context(app: AppHandle) -> Result<DiagnosticContext, String> {
-    let log_file_path = diagnostic_log_path(&app)?;
+    let control = app.state::<Control>();
+    let directory = control.directory();
+    let log_file_path = directory
+        .path()
+        .map_err(|_| "diagnostic_log_directory_unavailable")?
+        .join(LOG_FILE_NAME);
     Ok(DiagnosticContext {
         version: env!("CARGO_PKG_VERSION"),
         git_commit: option_env!("ECHO_GIT_COMMIT").unwrap_or("unavailable"),
-        log_file_exists: log_file_path.is_file(),
+        log_file_exists: crate::bounded_log::exists(directory),
         log_file_path: log_file_path.to_string_lossy().into_owned(),
     })
 }
 
 #[tauri::command]
 pub fn probe_diagnostic_log(app: AppHandle) -> Result<(), String> {
-    let log_file_path = diagnostic_log_path(&app)?;
-    let log_directory = log_file_path
-        .parent()
-        .ok_or_else(|| "diagnostic_log_directory_unavailable".to_string())?;
-    probe_log_directory(log_directory)
+    probe_log_directory(app.state::<Control>().directory())
 }
 
-fn diagnostic_log_path(app: &AppHandle) -> Result<PathBuf, String> {
-    app.path()
-        .app_log_dir()
-        .map(|directory| directory.join(LOG_FILE_NAME))
-        .map_err(|error| error.to_string())
-}
-
-pub fn harden_log_directory_permissions(app: &AppHandle) -> Result<(), String> {
-    let log_file_path = diagnostic_log_path(app)?;
-    let directory = log_file_path
-        .parent()
-        .ok_or_else(|| "diagnostic_log_directory_unavailable".to_string())?;
-    fs::create_dir_all(directory).map_err(|_| "diagnostic_log_directory_unwritable".to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(directory, fs::Permissions::from_mode(0o700))
-            .map_err(|_| "diagnostic_log_permission_update_failed".to_string())?;
-        for entry in fs::read_dir(directory)
-            .map_err(|_| "diagnostic_log_directory_unreadable".to_string())?
-        {
-            let path = entry
-                .map_err(|_| "diagnostic_log_entry_unreadable".to_string())?
-                .path();
-            if path.is_file()
-                && path
-                    .file_name()
-                    .is_some_and(|name| name.to_string_lossy().starts_with("Echo"))
-            {
-                fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-                    .map_err(|_| "diagnostic_log_permission_update_failed".to_string())?;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn probe_log_directory(log_directory: &Path) -> Result<(), String> {
-    fs::create_dir_all(log_directory)
-        .map_err(|_| "diagnostic_log_directory_unwritable".to_string())?;
-    let probe_path = log_directory.join(format!("{PROBE_FILE_PREFIX}-{}", uuid::Uuid::new_v4()));
-    write_flush_and_remove_probe(&probe_path)
-}
-
-fn write_flush_and_remove_probe(probe_path: &Path) -> Result<(), String> {
-    let mut probe = create_private_probe(probe_path)?;
-    let write_result = probe
-        .write_all(b"echo-diagnostic-probe")
-        .map_err(|_| "diagnostic_log_probe_write_failed".to_string())
-        .and_then(|()| {
-            probe
-                .sync_all()
-                .map_err(|_| "diagnostic_log_probe_flush_failed".to_string())
-        });
-    drop(probe);
-    let cleanup_result =
-        fs::remove_file(probe_path).map_err(|_| "diagnostic_log_probe_cleanup_failed".to_string());
-    write_result.and(cleanup_result)
-}
-
-fn create_private_probe(probe_path: &Path) -> Result<File, String> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    options
-        .open(probe_path)
-        .map_err(|_| "diagnostic_log_probe_create_failed".to_string())
+fn probe_log_directory(log_directory: &Location) -> Result<(), String> {
+    crate::bounded_log::probe(log_directory, PROBE_FILE_PREFIX)
+        .map_err(|_| "diagnostic_log_directory_unwritable".to_owned())
 }
 
 #[cfg(test)]
@@ -270,8 +202,12 @@ mod tests {
         let lines: Vec<_> = output.lines().collect();
         assert_eq!(lines.len(), 1);
         assert!(!output.contains("privateAlphanumericText"));
-        let record: serde_json::Value =
-            serde_json::from_str(lines[0].strip_prefix("[echo-diagnostic] ").unwrap()).unwrap();
+        let record: serde_json::Value = serde_json::from_str(
+            crate::bounded_log::payload(lines[0])
+                .strip_prefix("[echo-diagnostic] ")
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(record["event"], "enabled");
         assert_eq!(record["surface"], "dashboard");
         assert_eq!(record["fields"], serde_json::json!({}));
@@ -420,7 +356,7 @@ mod tests {
     #[test]
     fn probe_flushes_and_removes_its_private_file() {
         let directory = temporary_test_path("success");
-        probe_log_directory(&directory).expect("probe should succeed");
+        probe_log_directory(&Location::new(directory.clone())).expect("probe should succeed");
         assert!(!has_probe_file(&directory));
         std::fs::remove_dir(directory).expect("test directory should be removable");
     }
@@ -430,7 +366,7 @@ mod tests {
         let path = temporary_test_path("failure");
         std::fs::write(&path, b"file").expect("test file should be created");
         assert_eq!(
-            probe_log_directory(&path),
+            probe_log_directory(&Location::new(path.clone())),
             Err("diagnostic_log_directory_unwritable".to_string())
         );
         std::fs::remove_file(path).expect("test file should be removable");
@@ -442,7 +378,7 @@ mod tests {
         let probes: Vec<_> = (0..4)
             .map(|_| {
                 let directory = directory.clone();
-                std::thread::spawn(move || probe_log_directory(&directory))
+                std::thread::spawn(move || probe_log_directory(&Location::new(directory.clone())))
             })
             .collect();
         for probe in probes {

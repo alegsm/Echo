@@ -69,12 +69,12 @@ test('Latest actions show labels while older rows use named icons', async () => 
   }
 }, 30_000);
 
-test('History opens as home with four rail navigation destinations and the Echo mark', async () => {
+test('History opens as home with five rail navigation destinations and the Echo mark', async () => {
   const html = await renderDashboard();
   const nav = html.match(/<nav[^>]*aria-label="Echo"[^>]*>([\s\S]*?)<\/nav>/)?.[1] ?? '';
-  expect([...nav.matchAll(/aria-label="([^"]+)"/g)].map((match) => match[1])).toEqual(['History', 'Phrasebook', 'Providers', 'Settings']);
+  expect([...nav.matchAll(/aria-label="([^"]+)"/g)].map((match) => match[1])).toEqual(['History', 'Phrasebook', 'Transcription', 'AI Correction', 'Settings']);
   expect(nav).toMatch(/<button[^>]*aria-current="page"[^>]*>[\s\S]*?History<\/span><\/button>/);
-  for (const label of ['History', 'Phrasebook', 'Providers', 'Settings']) expect(nav).toContain(label);
+  for (const label of ['History', 'Phrasebook', 'Transcription', 'AI Correction', 'Settings']) expect(nav).toContain(label);
   const brand = html.match(/<span[^>]*class="dashboard-brand[^"]*"[^>]*>([\s\S]*?)<\/span>/)?.[1] ?? '';
   expect(brand).toContain('<svg');
   expect(html).toMatch(/<h1[^>]*>History<\/h1>/);
@@ -105,7 +105,7 @@ test('History isolates Latest and groups remaining transcripts by day, escaping 
 
 test('the floating left rail keeps named destinations before status and content', async () => {
   const html = await renderDashboard();
-  for (const label of ['History', 'Phrasebook', 'Providers', 'Settings']) {
+  for (const label of ['History', 'Phrasebook', 'Transcription', 'AI Correction', 'Settings']) {
     expect(html).toContain(`aria-label="${label}" title="${label}"`);
   }
   expect(html.indexOf('aria-label="History"')).toBeLessThan(html.indexOf('class="dashboard-status'));
@@ -326,7 +326,7 @@ test('Globe configuration does not change the three-permission status', async ()
 test('navigation icons are decorative and the shell adds no landmark around banner and main', async () => {
   const html = await renderDashboard();
   const nav = html.match(/<nav[^]*?<\/nav>/)?.[0] ?? '';
-  expect(nav.match(/<svg[^>]*aria-hidden="true"/g)).toHaveLength(4);
+  expect(nav.match(/<svg[^>]*aria-hidden="true"/g)).toHaveLength(5);
   expect(html).toMatch(/class="dashboard-brand[^>]*aria-hidden="true"/);
   expect(html).not.toMatch(/class="dashboard-shell"[^>]*role=/);
 });

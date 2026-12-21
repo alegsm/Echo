@@ -22,8 +22,9 @@
     <h2 id="settings-debug" tabindex="-1">Debug log</h2>
     <div class="debug-row">
       <div class="log-copy"><span id="debug-log-label">Detailed logging</span><div aria-live="polite">{#if viewState.logPathState === 'ready'}<code>{viewState.logPath}</code>{:else}<span class="path-message">{viewState.logPathState === 'loading' ? 'Loading log path…' : 'Log path unavailable'}</span>{/if}</div></div>
-      <button type="button" class="echo-switch" role="switch" aria-checked={ctx.settings().debugLoggingEnabled} aria-labelledby="debug-log-label" disabled={viewState.isSaving} onclick={() => saveDiagnosticsSettings({ debugLoggingEnabled: !ctx.settings().debugLoggingEnabled })}></button>
+      <button type="button" class="echo-switch" role="switch" aria-checked={ctx.settings().debugLoggingEnabled} aria-labelledby="debug-log-label" aria-describedby="debug-log-help" disabled={viewState.isSaving} onclick={() => saveDiagnosticsSettings({ debugLoggingEnabled: !ctx.settings().debugLoggingEnabled })}></button>
     </div>
+    <p id="debug-log-help">Turn this on if AI Correction leaves text unchanged. The local log shows whether AI Correction returned changed text or the same text, skipped a pass, timed out or failed. It also shows when a pass was cancelled or access was revoked. It excludes audio, transcripts, edits, prompts, keys and clipboard contents. Echo always logs warnings and crashes. Logs expire after 14 days or sooner at 3 MiB total. If Echo is closed, cleanup runs at the next launch.</p>
     {#if viewState.actionMessage}<p role="alert">{viewState.actionMessage}</p>{/if}
     {#if ctx.settings().debugLoggingEnabled && viewState.diagnosticStatus.state === 'error'}<p role="alert">{viewState.diagnosticStatus.message}</p>{/if}
   </DashboardCard>
@@ -37,5 +38,6 @@
   .log-copy > span { font: var(--t-label); color: var(--echo-fg); }
   .path-message { font: var(--t-body); color: var(--echo-fg-3); }
   code { font: 400 11.5px/1.45 var(--mono); color: var(--echo-fg-3); overflow-wrap: anywhere; }
+  #debug-log-help { color: var(--echo-fg-2); }
   p { margin: 10px 0 0; font: var(--t-meta); color: var(--tone-error-text); }
 </style>

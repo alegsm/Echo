@@ -2,6 +2,7 @@ use super::*;
 
 fn deadline_event(outcome: &'static str, idle: bool) -> crate::audio::CaptureEvent {
     crate::audio::CaptureEvent {
+        voice_isolation_active: false,
         elapsed_ms: 0,
         limit_ms: 600_000,
         sequence: 1,
@@ -407,5 +408,84 @@ fn terminal_error_only_cancels_its_own_intent() {
             );
             fixture.registry.cancel("intent");
         }
+    });
+}
+
+#[test]
+fn inactive_owner_and_expiry_release_a_blocked_preview_immediately() {
+    tauri::async_runtime::block_on(async {
+        for mode in ["expiry", "owner", "drop"] {
+            let registry = CaptureDictations::default();
+            *registry.test_deadlines.lock().unwrap() = Some(TestDeadlines::default());
+            let jobs = TranscriptionJobs::default();
+            let admission = jobs.clone();
+            let entry = registry
+                .get_with(
+                    request(),
+                    jobs.clone(),
+                    Arc::new(FakeProvider {
+                        outcomes: vec![(0, Ok("the new test has twelve complete words to start a blocked preview.".into()))],
+                        delay_ms: Some(1),
+                        ..Default::default()
+                    }),
+                    Arc::new(move |r| admission.admit_initial(r.clone(), settings())),
+                )
+                .unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let ready = crate::services::polish::Ready::new(move |_| {
+                let (active, closed) = tokio::sync::oneshot::channel::<()>();
+                tx.send(active).unwrap();
+                Box::pin(async move {
+                    let _ = closed.await;
+                    Err(())
+                })
+            });
+            assert!(entry.run.polish.set(ready).is_ok());
+            entry.run.submit(&audio(1, false, None)).unwrap();
+            let mut active = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            match mode {
+                "expiry" => {
+                    registry.arm_release_deadline(
+                        "artifact",
+                        Duration::from_millis(1),
+                        Arc::new(|_| {}),
+                    );
+                    registry.advance_deadlines(Duration::from_millis(1)).await;
+                }
+                "owner" => {
+                    jobs.cancel_owner("overlay").unwrap();
+                }
+                _ => {
+                    drop(entry);
+                    drop(registry);
+                }
+            }
+            tokio::time::timeout(Duration::from_millis(500), active.closed())
+                .await
+                .unwrap();
+        }
+    });
+}
+
+#[test]
+fn voice_isolation_failure_retires_the_matching_preview_job() {
+    tauri::async_runtime::block_on(async {
+        let fixture = DeadlineFixture::new().await;
+        let mut event = deadline_event("segment_failed", true);
+        event.intent_id = Some("intent".into());
+        event.session_id = Some("session".into());
+        event.error = Some(crate::audio::CaptureErrorCode::VoiceIsolationUnavailable);
+        fixture.event(&event, Duration::from_secs(60));
+        assert!(!fixture.registered());
+        assert_eq!(fixture.retired.lock().unwrap().len(), 1);
+        let state = fixture.runtime.apply_capture_event(&event).unwrap();
+        assert_eq!(
+            state.snapshot.state,
+            crate::services::runtime::EchoState::Error
+        );
+        assert!(fixture.entry.run.submit(&audio(2, true, None)).is_err());
     });
 }

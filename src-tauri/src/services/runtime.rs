@@ -37,6 +37,7 @@ struct RuntimeInner {
     settings_revision: Option<u64>,
     settings: PersistedSettings,
     capture_phase: CapturePhase,
+    voice_isolation_active: bool,
     capture_intent_id: Option<String>,
     capture_overlaps_older_job: bool,
     recopy_cancel_intent_id: Option<String>,
@@ -67,6 +68,7 @@ impl Default for EchoRuntime {
                 settings_revision: None,
                 settings: PersistedSettings::default(),
                 capture_phase: CapturePhase::Idle,
+                voice_isolation_active: false,
                 capture_intent_id: None,
                 capture_overlaps_older_job: false,
                 recopy_cancel_intent_id: None,
@@ -87,6 +89,12 @@ impl Default for EchoRuntime {
 }
 
 impl EchoRuntime {
+    pub(crate) fn detailed_logging(&self) -> bool {
+        self.lock().is_ok_and(|inner| {
+            inner.settings_revision.is_some() && inner.settings.debug_logging_enabled
+        })
+    }
+
     pub fn desktop_snapshot(&self) -> Result<DesktopStateEnvelope, RuntimeError> {
         let inner = self.lock()?;
         Ok(inner.envelope())
@@ -134,6 +142,7 @@ impl EchoRuntime {
             inner.work_ended_at = Some(Instant::now());
         }
         inner.capture_phase = event.phase;
+        inner.voice_isolation_active = event.voice_isolation_active;
         if event.phase == CapturePhase::Idle && event.outcome != "stop_requested" {
             if is_marked_capture {
                 inner.recopy_cancel_intent_id = None;
@@ -412,6 +421,7 @@ impl RuntimeInner {
 
     fn snapshot(&self) -> EchoSnapshot {
         EchoSnapshot {
+            voice_isolation_active: self.voice_isolation_active,
             mode: "desktop",
             native_modifier_available: self.native_modifier_available,
             state: self.display_state(),
@@ -440,6 +450,7 @@ impl RuntimeInner {
 
 fn capture_error(error: CaptureErrorCode) -> EchoErrorCode {
     match error {
+        CaptureErrorCode::VoiceIsolationUnavailable => EchoErrorCode::VoiceIsolationUnavailable,
         CaptureErrorCode::MicrophonePermissionDenied => EchoErrorCode::MicrophonePermissionDenied,
         CaptureErrorCode::MicrophoneUnavailable | CaptureErrorCode::DeviceUnavailable => {
             EchoErrorCode::MicrophoneUnavailable

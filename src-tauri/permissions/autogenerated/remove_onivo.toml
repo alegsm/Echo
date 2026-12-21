@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-remove-onivo"
+description = "Enables the remove_onivo command without any pre-configured scope."
+commands.allow = ["remove_onivo"]
+
+[[permission]]
+identifier = "deny-remove-onivo"
+description = "Denies the remove_onivo command without any pre-configured scope."
+commands.deny = ["remove_onivo"]

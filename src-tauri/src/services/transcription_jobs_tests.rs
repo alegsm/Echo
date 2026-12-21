@@ -84,9 +84,12 @@ fn request(intent_id: &str, session_id: &str, artifact_id: &str) -> JobRequest {
 
 fn settings() -> FrozenJobSettings {
     FrozenJobSettings {
+        voice_isolation: false,
+        correction: Some(Default::default()),
         activity: Default::default(),
         local: None,
         provider_id: ProviderId::GroqWhisperTurbo,
+        language_context: crate::services::dictation::LanguageContext::Fixed("en".into()),
         language: Some("en".to_string()),
         prompt: Some("Echo, Sample".to_string()),
         keyterms: Vec::new(),
@@ -151,15 +154,22 @@ fn cancellation_and_disposal_fence_history_and_unsaved_delivery() {
         .unwrap();
     jobs.cancel("dashboard", "s", "canceled").unwrap();
     assert!(jobs
-        .commit_transcript(&job, &record, true, || panic!("canceled history write"))
+        .commit_transcript(
+            &job,
+            &mut record,
+            None,
+            Default::default(),
+            true,
+            |_| panic!("canceled history write")
+        )
         .is_err());
     for (intent, dispose) in [("cancel", false), ("dispose", true)] {
         let job = jobs
             .admit_initial(request(intent, "s", "a"), settings())
             .unwrap();
         record.id = intent.into();
-        let result = jobs
-            .commit_transcript(&job, &record, true, || {
+        let (result, _) = jobs
+            .commit_transcript(&job, &mut record, None, Default::default(), true, |_| {
                 Err(crate::storage::StorageError::Database)
             })
             .unwrap();
@@ -185,5 +195,115 @@ fn cancellation_and_disposal_fence_history_and_unsaved_delivery() {
             jobs.cancel("dashboard", "s", intent).unwrap();
         }
         assert!(!issued.live());
+    }
+}
+
+#[test]
+fn polish_commit_selects_one_record_after_storage_and_allows_cancel_during_write() {
+    use crate::{
+        services::polish::Ready,
+        storage::test_support::{initialized, transcript},
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let storage = initialized(&temp.path().join("history.sqlite3"));
+    let jobs = TranscriptionJobs::default();
+    let original = "we  walk to the station";
+    let accepted = " \t🎧 Mañana\nSur_42\u{2028}¡Ana!\u{2029} \r\n";
+    for phase in ["live", "revoked", "canceled", "writing", "hosted", "off"] {
+        let job = jobs
+            .admit_initial(request(phase, "s", "a"), settings())
+            .unwrap();
+        let hosted =
+            matches!(phase, "hosted" | "off").then(super::super::polish::HostedFixture::qwen);
+        let engine = if let Some(f) = &hosted {
+            f.reply(original, accepted, Arc::default());
+            f.polish.ready().unwrap()
+        } else {
+            Ready::new(move |_| {
+                Box::pin(async move {
+                    Ok(serde_json::json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":serde_json::json!({"dictation":accepted}).to_string()}}]}).to_string().into_bytes())
+                })
+            })
+        };
+        let edit =
+            tauri::async_runtime::block_on(engine.correct(original, vec![], Some("en"))).unwrap();
+        let mut row = transcript(phase, "2026-01-01T00:00:00Z");
+        row.text = original.into();
+        let cancel = || jobs.cancel("dashboard", "s", phase).unwrap();
+        let (started, attempting) = std::sync::mpsc::sync_channel(0);
+        let result = std::thread::scope(|scope| {
+            // Keep SQLite reserved while the commit thread enters acquisition.
+            let held = storage.transcript_writer(None);
+            let pending = scope.spawn(|| {
+                started.send(()).unwrap();
+                let write = storage.transcript_writer(None);
+                jobs.commit_transcript(
+                    &job,
+                    &mut row,
+                    Some(edit),
+                    Default::default(),
+                    true,
+                    |chosen| {
+                        if phase == "writing" {
+                            cancel();
+                        }
+                        write(chosen)
+                    },
+                )
+            });
+            attempting.recv().unwrap();
+            if phase == "canceled" {
+                cancel();
+            }
+            if phase == "revoked" {
+                engine.revoke();
+            }
+            if phase == "off" {
+                use crate::services::polish::Action;
+                let polish = &hosted.as_ref().unwrap().polish;
+                let status = polish.request(Action::Read, "").unwrap();
+                polish.request(Action::Off, &status.generation).unwrap();
+            }
+            drop(held);
+            pending.join().unwrap()
+        });
+        let proof = AttemptProof {
+            intent_id: phase.into(),
+            session_id: "s".into(),
+            artifact_id: "a".into(),
+            transcript_id: phase.into(),
+        };
+        let claim = |text: &str| jobs.claim_delivery("dashboard", &proof, text, (true, true));
+        if phase == "canceled" {
+            assert!(result.is_err());
+            assert!(storage.get_transcript(phase).unwrap().is_none());
+            assert!(claim(accepted).is_none());
+            continue;
+        }
+        let expected = if matches!(phase, "revoked" | "off") {
+            original
+        } else {
+            accepted
+        };
+        assert_eq!(row.text, expected);
+        assert_eq!(
+            result.unwrap().0.unwrap().transcript.unwrap().record.text,
+            expected
+        );
+        assert_eq!(
+            storage.get_transcript(phase).unwrap().unwrap().record.text,
+            expected
+        );
+        assert!(claim(if expected == accepted {
+            original
+        } else {
+            accepted
+        })
+        .is_none());
+        if expected == accepted {
+            assert!(claim(expected.trim()).is_none());
+        }
+        assert_eq!(claim(expected).is_some(), phase != "writing");
+        assert!(claim(expected).is_none());
     }
 }

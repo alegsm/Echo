@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-get-polish-status"
+description = "Enables the get_polish_status command without any pre-configured scope."
+commands.allow = ["get_polish_status"]
+
+[[permission]]
+identifier = "deny-get-polish-status"
+description = "Denies the get_polish_status command without any pre-configured scope."
+commands.deny = ["get_polish_status"]

@@ -11,6 +11,7 @@ pub mod login_item;
 pub mod overlay_recycle;
 #[cfg(target_os = "macos")]
 pub mod performance;
+pub(crate) mod polish;
 pub mod runtime;
 pub mod transcript_delivery;
 pub mod transcription_jobs;

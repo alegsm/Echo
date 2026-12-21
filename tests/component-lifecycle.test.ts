@@ -196,7 +196,7 @@ test('dashboard snapshot alerts distinguish provider errors from local failures'
       stateListener({ payload: { sequence: ++sequence, snapshot: { ...snapshot, lastError } } }); dashboard.flush();
       const alert = dashboard.target.querySelector('[role="alert"]')!;
       expect(alert.textContent).toContain(label);
-      if (lastError === 'local_failed') expect(alert.textContent).toContain('Providers > Local models');
+      if (lastError === 'local_failed') expect(alert.textContent).toContain('Transcription > Local models');
       if (label === 'Action failed') expect(alert.textContent).not.toContain('Network Failure');
     }
     stateListener({ payload: { sequence: ++sequence, snapshot } }); dashboard.flush();

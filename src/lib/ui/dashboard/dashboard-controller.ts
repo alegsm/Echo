@@ -1,8 +1,10 @@
-import type { DestinationChange } from '#lib/core/types.ts';
+import { voiceIsolationError, type DestinationChange } from '#lib/core/types.ts';
 import { defaultSettings, providerOptions, type EchoSettings, type ProviderId } from '#lib/core/settings.ts';
 import type { EchoErrorCode, EchoRuntime, EchoRuntimeEvent, EchoSnapshot, DesktopPermissions } from '#lib/core/types.ts';
 import type { TranscriptRecord } from '#lib/core/transcript.ts';
 import type { DashboardContext, SettingsTab } from './context';
+
+const permissionCheckError = 'Permission check failed. Re-check to try again.';
 
 export type DashboardSeed = {
   tab?: SettingsTab;
@@ -53,21 +55,34 @@ export const errorLabels: Record<EchoErrorCode, string> = {
   shortcut_conflict: 'Shortcut is already in use.',
   microphone_permission_denied: 'Microphone permission was denied.',
   microphone_unavailable: 'No microphone is available.',
+  voice_isolation_unavailable: voiceIsolationError,
   capture_failed: 'Recording failed.',
   empty_audio: 'No speech was captured.',
-  missing_provider_key: 'Provider key missing. Add a key or use Find saved key in Providers > Hosted models.',
+  missing_provider_key: 'Provider key missing. Add a key or use Find saved key in Transcription > Hosted models.',
   provider_timeout: 'Provider timed out.',
   provider_failed: 'Provider transcription failed.',
-  local_failed: 'Local transcription failed. Check Providers > Local models.',
+  local_failed: 'Local transcription failed. Check Transcription > Local models.',
   clipboard_failed: 'Transcript could not be copied.',
   insertion_failed: 'Transcript could not be inserted.',
   history_write_failed: 'Transcript saved locally, but history write failed.',
   not_implemented: 'This runtime path is not implemented yet.'
 };
 
-type DashboardEffects = { tick: () => Promise<void>; focusPermissions: () => void };
+type DashboardEffects = {
+  tick: () => Promise<void>;
+  focusPermissions: () => void;
+  focusLanguages?: () => void;
+  settingsChanged?: (status: 'pending' | 'ready' | 'failed') => void;
+  focusHeading?: () => void;
+  resetScroll?: () => void;
+  leavePolish?: () => void;
+  snapshotChanged?: () => void;
+  credentialsChanged?: () => void;
+  reconcileKey?: (presence?: 'known' | 'failed') => void;
+};
 
 export function createDashboardController(state: DashboardState, effects: DashboardEffects) {
+  let navigation = 0;
   let setupEvaluated = false;
   let presenceRequest = 0;
   let settingsRequest = 0;
@@ -85,14 +100,19 @@ export function createDashboardController(state: DashboardState, effects: Dashbo
     return { label, message: errorLabels[code] };
   }
 
-  function selectTab(tab: SettingsTab) {
-    state.settingsTab = tab === 'permissions' ? 'settings' : tab;
-    if (tab === 'permissions') void focusPermissions();
-  }
-
-  async function focusPermissions() {
-    await effects.tick();
-    effects.focusPermissions();
+  function selectTab(tab: SettingsTab, focusHeading = false) {
+    const request = ++navigation;
+    const destination = tab === 'permissions' || tab === 'languages' ? 'settings' : tab;
+    if (state.settingsTab !== destination) {
+      if (state.settingsTab === 'polish') effects.leavePolish?.();
+      state.settingsTab = destination;
+      effects.resetScroll?.();
+    }
+    const focus = tab === 'permissions' ? effects.focusPermissions
+      : tab === 'languages' ? effects.focusLanguages : focusHeading && effects.focusHeading;
+    if (focus) void effects.tick().then(() => {
+      if (request === navigation && state.settingsTab === destination) focus();
+    });
   }
 
   function setActionError(message: string | null) {
@@ -106,6 +126,8 @@ export function createDashboardController(state: DashboardState, effects: Dashbo
     if (request === settingsRequest) {
       state.settingsRevision = state.runtime.getSettingsRevision?.() ?? 0;
       state.settings = committed;
+      effects.settingsChanged?.('ready');
+      effects.reconcileKey?.();
     }
     return committed;
   }
@@ -113,6 +135,7 @@ export function createDashboardController(state: DashboardState, effects: Dashbo
   function setPermissions(next: DesktopPermissions) {
     state.permissions = next;
     state.permissionCheckState = 'ready';
+    if (state.actionError === permissionCheckError) state.actionError = null;
   }
 
   function needsSetup() {
@@ -126,6 +149,7 @@ export function createDashboardController(state: DashboardState, effects: Dashbo
       state.providerKeyPresence = Object.fromEntries(providerOptions.map(({ id }) =>
         [id, state.settings.providerKeySaved?.[id] === true])) as Record<ProviderId, boolean>;
       state.providerPresenceKnown = true;
+      effects.reconcileKey?.('known');
       return;
     }
     try {
@@ -133,13 +157,17 @@ export function createDashboardController(state: DashboardState, effects: Dashbo
       if (presence && request === presenceRequest) {
         state.providerKeyPresence = presence;
         state.providerPresenceKnown = true;
+        effects.reconcileKey?.('known');
         if (!setupEvaluated) {
           setupEvaluated = true;
           if (needsSetup() && state.settingsTab === 'history') state.settingsTab = 'setup';
         }
       }
     } catch {
-      if (request === presenceRequest) state.actionError = 'Provider configuration could not be checked. Try again.';
+      if (request === presenceRequest) {
+        effects.reconcileKey?.('failed');
+        state.actionError = 'Provider configuration could not be checked. Try again.';
+      }
     }
   }
 
@@ -147,6 +175,7 @@ export function createDashboardController(state: DashboardState, effects: Dashbo
     if (event.type === 'state_changed') {
       snapshotReceived = true;
       state.snapshot = event.snapshot;
+      effects.snapshotChanged?.();
     }
 
     if (event.type === 'transcript_completed') {
@@ -158,6 +187,7 @@ export function createDashboardController(state: DashboardState, effects: Dashbo
     }
 
     if (event.type === 'credentials_updated') {
+      effects.credentialsChanged?.();
       void refreshProviderKeyPresence();
     }
 
@@ -170,13 +200,13 @@ export function createDashboardController(state: DashboardState, effects: Dashbo
   async function refreshPermissions() {
     state.permissionCheckState = 'checking';
     try {
-      state.permissions = await state.runtime?.getDesktopPermissions();
-      state.permissionCheckState = state.permissions ? 'ready' : 'unknown';
+      const permissions = await state.runtime?.getDesktopPermissions();
+      if (permissions) return setPermissions(permissions);
     } catch {
-      state.permissions = undefined;
-      state.permissionCheckState = 'unknown';
-      state.actionError = 'Permission check failed. Re-check to try again.';
+      state.actionError = permissionCheckError;
     }
+    state.permissions = undefined;
+    state.permissionCheckState = 'unknown';
   }
 
   async function loadHistory(limit = state.historyLimit) {
@@ -190,10 +220,12 @@ export function createDashboardController(state: DashboardState, effects: Dashbo
 
   function readSettings(initial = false) {
     const request = ++settingsRequest;
+    effects.settingsChanged?.('pending');
     void state.runtime?.getSettings().then((next) => {
       if (request === settingsRequest) setSettingsFromRuntime(next);
     }).catch((error: unknown) => {
       if (request !== settingsRequest) return;
+      effects.settingsChanged?.('failed');
       if (initial) state.bootError = error instanceof Error ? error.message : 'Settings failed to load';
       else state.actionError = 'Settings could not be refreshed. Try again.';
     });
@@ -205,11 +237,13 @@ export function createDashboardController(state: DashboardState, effects: Dashbo
     }
     state.settingsRevision = state.runtime?.getSettingsRevision?.() ?? 0;
     state.settings = nextSettings;
+    effects.settingsChanged?.('ready');
+    effects.reconcileKey?.();
     void refreshProviderKeyPresence();
   }
   const context: DashboardContext = {
     runtime: () => state.runtime, snapshot: () => state.snapshot,
-    settingsRevision: () => state.settingsRevision,
+    settingsRevision: () => state.settingsRevision, refreshSettings: () => readSettings(),
     settings: () => state.settings, history: () => state.history,
     permissions: () => state.permissions, permissionCheckState: () => state.permissionCheckState,
     loadHistory, refreshPermissions, setActionError, updateSettings, setPermissions,
@@ -218,7 +252,7 @@ export function createDashboardController(state: DashboardState, effects: Dashbo
     setApiKeyDraft: (provider, value) => { state.apiKeyDrafts = { ...state.apiKeyDrafts, [provider]: value }; },
     hotkeyDraft: () => state.hotkeyDraft, setHotkeyDraft: (value) => { state.hotkeyDraft = value; },
     phrasebookInput: () => state.phrasebookInput, setPhrasebookInput: (value) => { state.phrasebookInput = value; },
-    setActiveTab: selectTab
+    setActiveTab: tab => selectTab(tab, true)
   };
 
   function mount(createRuntime: () => EchoRuntime, html?: Pick<HTMLElement, 'setAttribute'> | null) {
@@ -226,12 +260,16 @@ export function createDashboardController(state: DashboardState, effects: Dashbo
     html?.setAttribute('data-accent', 'chalk');
     state.runtime = createRuntime();
     const unsubscribe = state.runtime.subscribe(handleRuntimeEvent);
-    state.runtime.getSnapshot().then((next) => { if (!snapshotReceived) state.snapshot = next; }).catch((error: unknown) => {
+    state.runtime.getSnapshot().then((next) => {
+      if (snapshotReceived) return;
+      state.snapshot = next;
+      effects.snapshotChanged?.();
+    }).catch((error: unknown) => {
       state.bootError = error instanceof Error ? error.message : 'Runtime failed to boot';
     });
     readSettings(true);
     void refreshPermissions();
-    return () => { settingsRequest++; historyRequest++; presenceRequest++; unsubscribe(); void state.runtime?.dispose(); };
+    return () => { navigation++; settingsRequest++; historyRequest++; presenceRequest++; unsubscribe(); void state.runtime?.dispose(); };
   }
 
   return { context, selectTab, handleRuntimeEvent, mount, alert };

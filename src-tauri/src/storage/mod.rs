@@ -10,6 +10,7 @@
 mod database;
 mod history;
 mod models;
+mod polish_preferences;
 mod record_validation;
 mod replacements;
 mod retention;
@@ -26,6 +27,7 @@ use rusqlite::Connection;
 
 use crate::services::dictation::replacements::Matcher;
 pub use models::*;
+pub(crate) use polish_preferences::{PolishPreferences, Strength, MAX_REVISION};
 pub use replacements::ReplacementSnapshot;
 pub(crate) use validation::MAX_TRANSCRIPT_BYTES;
 

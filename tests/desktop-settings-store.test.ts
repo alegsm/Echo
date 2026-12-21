@@ -35,8 +35,18 @@ test('revision conflict reloads committed settings before returning the error', 
   expect(store.get()?.language).toBe('fr');
 });
 
-// Keep: the re-copy switch reaches native storage as a plain boolean and reads back from the committed row.
-test('recopyOnDoubleTap round-trips through the native settings client', async () => {
+test('missing voice isolation defaults off, and malformed IPC values cannot enable it', async () => {
+  const read = voiceIsolation => createNativeStorageClient({
+    async invoke() { return { revision: 7, settings: { ...defaultSettings, voiceIsolation } }; }
+  }).getSettings();
+  expect((await read(undefined)).settings.voiceIsolation).toBe(false);
+  for (const malformed of [null, 'false', 1]) {
+    await expect(read(malformed)).rejects.toThrow('Invalid voice isolation setting');
+  }
+});
+
+// Keep: switches reach native storage as plain booleans and read back from the committed row.
+test.each([['recopyOnDoubleTap', true], ['voiceIsolation', false]])('%s round-trips through the native settings client', async (key, initial) => {
   let revision = 1;
   let settings = { ...defaultSettings };
   const patches = [];
@@ -48,16 +58,16 @@ test('recopyOnDoubleTap round-trips through the native settings client', async (
       const previous = { revision, settings };
       settings = { ...settings, ...args.patch };
       revision += 1;
-      return { cleanupStatus: 'not_required', previous, current: { revision, settings }, changedFields: ['recopyOnDoubleTap'] };
+      return { cleanupStatus: 'not_required', previous, current: { revision, settings }, changedFields: [key] };
     },
     listen: async () => () => {}
   }));
   await store.start();
-  expect(store.get().recopyOnDoubleTap).toBe(true);
-  await store.update({ recopyOnDoubleTap: false });
-  expect(patches).toEqual([{ recopyOnDoubleTap: false }]);
-  expect(store.get().recopyOnDoubleTap).toBe(false);
-  expect(await store.reload()).toMatchObject({ recopyOnDoubleTap: false });
+  expect(store.get()[key]).toBe(initial);
+  await store.update({ [key]: !initial });
+  expect(patches).toEqual([{ [key]: !initial }]);
+  expect(store.get()[key]).toBe(!initial);
+  expect(await store.reload()).toMatchObject({ [key]: !initial });
 });
 
 function createHarness(options) {
@@ -148,7 +158,7 @@ test('Apple settings preserve the exact locale and refuse damaged model evidence
   const read = fields => createNativeStorageClient({
     async invoke() { return { revision: 3, settings: { ...defaultSettings, transcriptionSource: 'local', ...fields } }; }
   }).getSettings();
-  const apple = { localModel: 'apple-speech', appleSpeechLocale: 'en-US', language: 'fr' };
+  const apple = { localModel: 'apple-speech', appleSpeechLocale: 'en-US', languageMode: 'fixed', language: 'fr' };
   expect((await read(apple)).settings).toMatchObject(apple);
   for (const fields of [{ localModel: 'unknown' }, { localModel: 'apple-speech' },
     { ...apple, appleSpeechLocale: ' en-US' }, { ...apple, localModel: undefined }]) {

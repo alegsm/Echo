@@ -63,7 +63,7 @@ export async function saveDestination(
     if (previous.transcriptionSource === 'local' && (next.transcriptionSource === 'hosted'
       || previous.localModel !== next.localModel
       || (next.localModel === 'apple-speech' && previous.appleSpeechLocale !== next.appleSpeechLocale))) {
-      if (revision === undefined || !operation.confirmDestination) return 'Open Providers again to confirm the switch.';
+      if (revision === undefined || !operation.confirmDestination) return 'Open Transcription again to confirm the switch.';
       const common = { revision, from: 'local', fromLocalModel: previous.localModel, discardRetries: true,
         ...(previous.localModel === 'apple-speech' && { fromAppleSpeechLocale: previous.appleSpeechLocale }) } as const;
       const providerId = next.providerId;

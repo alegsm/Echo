@@ -4,7 +4,7 @@ use super::models::{
     PersistedSettings, SettingsEnvelope, SettingsField, SettingsPatch, SettingsUpdate,
     StorageError, StorageResult, SETTINGS_SCHEMA_VERSION,
 };
-use super::{EchoStorage, LocalModel, TranscriptionSource};
+use super::{EchoStorage, LanguageMode, LocalModel, TranscriptionSource};
 use rusqlite::OptionalExtension;
 
 fn marker(connection: &Connection) -> StorageResult<Option<String>> {
@@ -30,6 +30,18 @@ fn evidence(source: TranscriptionSource, model: LocalModel, locale: Option<&str>
 fn encode(settings: &PersistedSettings, marker: Option<&str>) -> StorageResult<String> {
     let mut value = serde_json::to_value(settings).map_err(|_| StorageError::Database)?;
     let fields = value.as_object_mut().ok_or(StorageError::Database)?;
+    if !settings.voice_isolation {
+        fields.remove("voiceIsolation");
+    }
+    if settings.language_mode != LanguageMode::Dynamic {
+        fields.remove("languageMode");
+    }
+    if settings.favorite_languages.is_empty() {
+        fields.remove("favoriteLanguages");
+    }
+    if settings.unlisted_language.is_none() {
+        fields.remove("unlistedLanguage");
+    }
     if marker.is_none() {
         fields.remove("transcriptionSource");
     }
@@ -231,6 +243,8 @@ pub(super) fn read(connection: &Connection) -> StorageResult<SettingsEnvelope> {
     // source first so conflicting destinations can never become Hosted.
     #[derive(serde::Deserialize)]
     struct SourceEvidence {
+        #[serde(default, rename = "voiceIsolation")]
+        _voice_isolation: bool,
         #[serde(
             default,
             rename = "transcriptionSource",
@@ -249,6 +263,19 @@ pub(super) fn read(connection: &Connection) -> StorageResult<SettingsEnvelope> {
             deserialize_with = "super::models::explicit_value"
         )]
         locale: Option<String>,
+        #[serde(
+            default,
+            rename = "languageMode",
+            deserialize_with = "super::models::explicit_value"
+        )]
+        mode: Option<LanguageMode>,
+        // Reject duplicate keys before conversion to Value.
+        #[serde(rename = "favoriteLanguages")]
+        _favorites: Option<Vec<String>>,
+        #[serde(rename = "language")]
+        _language: Option<String>,
+        #[serde(rename = "unlistedLanguage")]
+        _unlisted: Option<String>,
     }
     let raw: SourceEvidence = serde_json::from_str(&value).map_err(|_| StorageError::Database)?;
     match (
@@ -291,6 +318,12 @@ pub(super) fn read(connection: &Connection) -> StorageResult<SettingsEnvelope> {
     }
     let mut settings: PersistedSettings =
         serde_json::from_value(value).map_err(|_| StorageError::Database)?;
+    if raw.mode.is_none() {
+        settings.language = super::record_validation::validate_language(settings.language.take())?;
+        if settings.language.is_some() {
+            settings.language_mode = LanguageMode::Fixed;
+        }
+    }
     settings.validate()?;
     Ok(SettingsEnvelope { revision, settings })
 }
@@ -382,5 +415,45 @@ mod credential_tests {
         assert_eq!(reopened.read_settings().unwrap(), update.current);
         drop(reopened);
         super::super::test_support::cleanup(&path);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn voice_isolation_old_rows_default_off_and_ambiguous_rows_fail_closed() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("synthetic.sqlite3");
+    let storage = super::test_support::initialized(&path);
+    let settings = storage.read_settings().unwrap().settings;
+    assert_eq!(
+        serde_json::to_value(&settings).unwrap()["voiceIsolation"],
+        false
+    );
+    let connection = storage.lock().unwrap();
+    let original = encode(&settings, None).unwrap();
+    assert!(!original.contains("voiceIsolation"));
+    for (extra, valid) in [
+        (r#""voiceIsolation":true"#, true),
+        (r#""voiceIsolation":null"#, false),
+        (r#""voiceIsolation":1"#, false),
+        (r#""voiceIsolation":true,"voiceIsolation":false"#, false),
+    ] {
+        let row = format!("{{{},{}", extra, &original[1..]);
+        connection
+            .execute("UPDATE settings SET value_json=?1", [row])
+            .unwrap();
+        let result = read(&connection);
+        if valid {
+            let enabled = result.unwrap().settings;
+            assert_eq!(
+                serde_json::to_value(&enabled).unwrap()["voiceIsolation"],
+                true
+            );
+            assert!(encode(&enabled, None)
+                .unwrap()
+                .contains(r#""voiceIsolation":true"#));
+        } else {
+            assert!(result.is_err());
+        }
     }
 }

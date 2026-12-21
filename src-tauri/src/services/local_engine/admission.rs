@@ -29,7 +29,9 @@ impl Activity {
 #[derive(Default)]
 pub(super) struct Admission {
     epoch: u64,
+    serial: u64,
     transitioning: bool,
+    polish_setup: Weak<()>,
     pub closed: bool,
     work: Vec<Weak<Lease>>,
 }
@@ -60,6 +62,10 @@ impl Drop for Transition<'_> {
 }
 
 impl Transition<'_> {
+    pub fn serial(&self) -> u64 {
+        self.0.admission.lock().unwrap().serial
+    }
+
     pub fn advance(&self) -> u64 {
         let mut gate = self.0.admission.lock().unwrap();
         gate.epoch += 1;
@@ -68,6 +74,18 @@ impl Transition<'_> {
 }
 
 impl Supervisor {
+    // The owner keeps only the lease while doing I/O. Reads and active inference
+    // need no setup slot. Capture can still invalidate setup via the serial.
+    pub fn reserve_polish_setup(&self) -> Result<Arc<()>, &'static str> {
+        let mut gate = self.admission.lock().map_err(|_| "busy")?;
+        if gate.closed || gate.polish_setup.upgrade().is_some() {
+            return Err("busy");
+        }
+        let lease = Arc::new(());
+        gate.polish_setup = Arc::downgrade(&lease);
+        Ok(lease)
+    }
+
     pub fn epoch(&self) -> u64 {
         self.admission.lock().unwrap().epoch
     }
@@ -90,6 +108,7 @@ impl Supervisor {
             epoch: gate.epoch,
             ..Default::default()
         };
+        gate.serial += 1;
         gate.work.push(Arc::downgrade(&activity.lease));
         Ok(activity)
     }
@@ -104,8 +123,12 @@ impl Supervisor {
         Ok(Transition(self))
     }
 
-    pub fn shutdown(&self) -> Result<(), &'static str> {
+    pub fn close_admission(&self) {
         self.admission.lock().unwrap().closed = true;
+    }
+
+    pub fn shutdown(&self) -> Result<(), &'static str> {
+        self.close_admission();
         self.unload(None)
     }
 
