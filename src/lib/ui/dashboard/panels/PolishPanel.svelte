@@ -127,7 +127,7 @@
       </span>
     {/snippet}
   </PageHeader>
-  <p class="intro">After Replacements, local models correct live previews. Hosted models correct final text.</p>
+  <p class="intro"><span class="alpha">Alpha</span> After Replacements, local models correct live previews. Hosted models correct final text.</p>
   {#if locked}<p class="notice" role="status">Finish dictation before setup. You can still browse models{grant ? ' and revoke consent' : ''}.</p>{/if}
 
   <CorrectionStrength {polish} />
@@ -354,6 +354,16 @@
   h2, h3, p { margin: 0; }
   p, label, .detail, .active-label { color: var(--echo-fg-2); font: var(--t-meta); }
   .intro, .notice { padding: 0 4px; text-shadow: var(--echo-field-halo); }
+  .alpha {
+    display: inline-block;
+    margin-right: 4px;
+    padding: 2px 7px;
+    border-radius: var(--r-bar);
+    color: var(--tone-handsfree);
+    background: color-mix(in srgb, currentColor 12%, transparent);
+    font: var(--t-meta);
+    font-weight: 500;
+  }
   .notice { color: var(--tone-handsfree); margin-top: 6px; }
   :where(.polish-page) :global(button) { min-height: 34px; padding: 6px 14px; border: 0; border-radius: var(--r-bar); background: var(--echo-fill-1); box-shadow: inset 0 0 0 1px var(--echo-hairline); color: var(--echo-fg); font: 500 13px/1.35 var(--font); cursor: pointer; overflow-wrap: anywhere; }
   :where(.polish-page) :global(button:enabled:hover) { background: var(--echo-fill-2); }
