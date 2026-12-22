@@ -1,5 +1,4 @@
 import { expect, test } from 'bun:test';
-import { clientHarness } from './helpers/mount-svelte';
 import { defaultSettings } from '../src/lib/core/settings';
 import type { EchoRuntimeEvent, EchoSnapshot, RepeatOutcome } from '../src/lib/core/types';
 import type { TranscriptRecord } from '../src/lib/core/transcript';
@@ -581,61 +580,68 @@ test('the dashboard runtime never listens for the shortcut, so it has no gesture
   } finally { await h.dispose(); }
 });
 
-test('serialized levels reach the intact recording orb until speech, automatic stop or disposal', async () => {
-  const ui = await clientHarness(new URL('../src/lib/ui/overlay/OverlayApp.svelte', import.meta.url));
-  ui.reduced(true);
+test('serialized levels reach the overlay light through live speech until stop or disposal', async () => {
   const h = await repeatHarness();
-  ui.mount({ createRuntime: () => h.runtime });
-  const light = () => ui.target.querySelector<import('happy-dom').HTMLElement>('.recording-level');
+  // The overlay light reads this level each frame; the overlay suites cover how it paints.
+  const overlay = initialOverlayState();
+  const controller = createOverlayController(overlay, {
+    reducedMotion: false, levelVisible: () => true, refreshPreviewWindow() {}, clearTerminalStateTimer() {},
+    showTerminalStateTemporarily() {}
+  });
+  const unsubscribe = h.runtime.subscribe(event => controller.handleRuntimeEvent(event));
+  const level = () => overlay.light.level;
   async function press() {
     await h.edge('pressed');
-    ui.flush();
     const start = h.calls.findLast(([name]) => name === 'start_audio_capture')!;
     const { intentId } = start[1]!.request as { intentId: string };
     const sessionId = 'session-' + intentId;
     let sequence = 0;
     return {
-      publish(level: number) {
-        h.nativeEvent('echo-audio-level', { intentId, sessionId, sequence: ++sequence, measuredAtMs: Date.now(), level });
-        ui.flush();
+      publish(value: number, session = sessionId) {
+        h.nativeEvent('echo-audio-level', { intentId, sessionId: session, sequence: ++sequence, measuredAtMs: Date.now(), level: value });
       },
-      partial(ordinal: number, text: string) {
-        h.nativeEvent('echo-partial-transcript', { dictationId: intentId, sessionId, ordinal, text, changedWords: [] });
-        ui.flush();
+      partial(ordinal: number, text: string, changedWords: number[] = []) {
+        h.nativeEvent('echo-partial-transcript', { dictationId: intentId, sessionId, ordinal, text, changedWords });
       }
     };
   }
   try {
     const first = await press();
     first.publish(0);
-    expect(light()?.classList.contains('fixed')).toBe(true);
+    expect(level()).toBe(0);
     await h.edge('released');
     await h.advance(80);
     first.partial(0, '  [Transcription gap]  ');
     first.publish(0.55067);
-    expect(light()?.style.getPropertyValue('--level')).toBe('0.55067');
+    expect(level()).toBe(0.55067);
+    // The preview shows speech and a correction while the light keeps following the voice.
     first.partial(1, '[Transcription gap] speech');
-    first.partial(2, '');
     first.publish(1);
-    expect(light()).toBeNull();
+    expect(level()).toBe(1);
+    first.partial(2, 'speech corrected', [1]);
+    first.publish(0.4);
+    expect(level()).toBe(0.4);
+    first.publish(0.9, 'other-session');
+    expect(level()).toBe(0.4);
     await h.captureEndsNatively();
+    expect(level()).toBeNull();
     const second = await press();
     first.publish(1);
-    expect(light()).toBeNull();
+    expect(level()).toBeNull();
     second.publish(0.5);
-    expect(light()?.style.getPropertyValue('--level')).toBe('0.5');
+    expect(level()).toBe(0.5);
     h.holdTranscriptions();
     await h.captureEndsNatively();
     second.publish(1);
     await h.edge('released');
-    expect(light()).toBeNull();
+    expect(level()).toBeNull();
     await h.finishTranscriptions();
     const third = await press();
     third.publish(1);
-    expect(light()).not.toBeNull();
+    expect(level()).toBe(1);
     const disposed = h.dispose();
     third.publish(1);
-    expect(light()).toBeNull();
+    expect(level()).toBeNull();
     await disposed;
-  } finally { await h.finishTranscriptions(); await ui.cleanup(); }
+  } finally { unsubscribe(); controller.dispose(); await h.finishTranscriptions(); }
 });

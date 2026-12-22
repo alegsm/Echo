@@ -5,7 +5,6 @@ use crate::audio::{
 use crate::commands::stt::segments::CaptureDictations;
 use crate::services::apple_speech::AppleSpeech;
 use crate::services::background_mode::{self, CloseAction};
-use crate::services::dictation::{SegmentPublisher, TRANSCRIPTION_GAP};
 use crate::services::local_models::LocalModels;
 use crate::services::login_item;
 use crate::services::polish::Polish;
@@ -199,9 +198,7 @@ fn initialize_runtime(
     let levels = Arc::new(LevelDispatch::default());
     app.manage(levels.clone());
     let partial = commands::stt::events::overlay_partial_publisher(app.handle().clone());
-    app.manage(CaptureDictations::with_partial_publisher(
-        levels.partial_publisher(partial),
-    ));
+    app.manage(CaptureDictations::with_partial_publisher(partial));
     let level_handle = app.handle().clone();
     let event_handle = app.handle().clone();
     let runtime = app.state::<EchoRuntime>().inner().clone();
@@ -476,21 +473,6 @@ impl LevelDispatch {
                 } else if matches!(event.phase, CapturePhase::Stopping | CapturePhase::Idle) {
                     levels.retire(intent, session);
                 }
-            }
-            publish(event);
-        })
-    }
-
-    fn partial_publisher(self: &Arc<Self>, publish: SegmentPublisher) -> SegmentPublisher {
-        let levels = self.clone();
-        Arc::new(move |event| {
-            if event.status.is_none()
-                && event
-                    .text
-                    .split(TRANSCRIPTION_GAP)
-                    .any(|piece| !piece.trim().is_empty())
-            {
-                levels.retire(&event.dictation_id, &event.session_id);
             }
             publish(event);
         })

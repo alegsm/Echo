@@ -81,10 +81,11 @@
   const styleCacheAtRest = $derived(overlayAtRest(viewState) && !expanded);
 
   let navigating = $state(false);
-  let placements = $state(0);
-  const levelVisible = $derived(documentVisible && !navigating && !expanded && placements === 0
-    && viewState.snapshot.state === 'recording' && !hasVisibleError && !retainedPreview
-    && viewState.shell.phase === 'resting' && !viewState.actionError && !viewState.snapshot.lastError);
+  // The live preview and its morphs keep the voice pulse; notices, warnings and errors do not.
+  const levelVisible = $derived(documentVisible && !navigating && !expanded
+    && viewState.snapshot.state === 'recording' && !hasVisibleError && !presentation.recoveryNotice
+    && !presentation.warningText && !viewState.transcriptionNotice && !viewState.copyNotice
+    && !viewState.actionError && !viewState.snapshot.lastError);
 
   const controller = createOverlayController(viewState, {
     levelVisible: () => levelVisible,
@@ -93,7 +94,7 @@
   });
   const { handleRuntimeEvent } = controller;
 
-  // Own the expiry timer only while this document can display the meter.
+  // Own the expiry timer only while this document can display the voice pulse.
   $effect.pre(() => controller.syncLevelVisibility());
 
   async function recycleOverlay() {
@@ -145,7 +146,6 @@
       if (focused?.matches('.detail-actions button')) void restoreActionFocus(focused);
     });
 
-    placements++;
     void overlayWindow.initialize().then(placementFinished);
 
     runtime
@@ -237,12 +237,10 @@
   }
 
   function placementFinished() {
-    placements--;
     if (mounted) syncShell();
   }
 
   function refreshPreviewWindow() {
-    placements++;
     syncShell();
     void Promise.all([
       overlayWindow.setPreview(retainedPreview),
@@ -316,8 +314,6 @@
 
   async function toggleDetails(event: MouseEvent, collapse = false) {
     const keyboard = event.detail === 0;
-    placements++;
-    controller.syncLevelVisibility();
     const resize = collapse ? overlayWindow.collapseFrom(event) : overlayWindow.toggle(event);
     controller.motionChanged();
     await resize;

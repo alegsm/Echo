@@ -804,7 +804,6 @@ mod recording_levels {
     use super::*;
     use crate::audio::tests::fixtures::{begin, metered_capture, owner};
     use crate::audio::{CancelCapture, CaptureIntent, CapturePurpose, StopCapture};
-    use crate::services::dictation::{PartialTranscriptEvent, PartialTranscriptStatus};
     use std::sync::mpsc;
 
     fn begin_level(capture: &DesktopAudioCapture, intent: &str) -> AudioLevel {
@@ -1029,65 +1028,6 @@ mod recording_levels {
         });
         assert!(!sink(level));
         assert_eq!(emitted, [4]);
-        capture.shutdown();
-    }
-
-    #[test]
-    fn only_matching_speech_retires_pending_levels_and_all_partials_are_forwarded() {
-        let levels = Arc::new(LevelDispatch::default());
-        let (sink, jobs) = scheduled(&levels);
-        let (capture, _) = metered_capture(levels.capture_sink(|_| {}), sink.clone());
-        let level = begin_level(&capture, "live");
-        let (tx, forwarded) = mpsc::channel();
-        let publish = levels.partial_publisher(Arc::new(move |event| tx.send(event).unwrap()));
-        let speech = PartialTranscriptEvent {
-            dictation_id: level.intent_id.clone(),
-            session_id: level.session_id.clone(),
-            job_sequence: 1,
-            ordinal: 1,
-            text: format!("{TRANSCRIPTION_GAP} speech"),
-            can_correct: None,
-            corrections: None,
-            changed_words: None,
-            status: None,
-        };
-        let mut emitted = Vec::new();
-        let mut now = Instant::now();
-        for event in [
-            PartialTranscriptEvent {
-                status: Some(PartialTranscriptStatus::Retrying),
-                ..speech.clone()
-            },
-            PartialTranscriptEvent {
-                text: format!("  {TRANSCRIPTION_GAP} {TRANSCRIPTION_GAP} "),
-                ..speech.clone()
-            },
-            PartialTranscriptEvent {
-                session_id: "other".into(),
-                ..speech.clone()
-            },
-            PartialTranscriptEvent {
-                dictation_id: "other".into(),
-                ..speech.clone()
-            },
-            speech.clone(),
-        ] {
-            assert!(sink(level.clone()));
-            publish(event.clone());
-            assert_eq!(forwarded.try_recv().unwrap(), event);
-            jobs.try_recv().unwrap().deliver(
-                &capture,
-                (now, 1000),
-                |level| {
-                    emitted.push(level.level);
-                    Ok(())
-                },
-                |_| Ok(()),
-            );
-            now += LEVEL_INTERVAL;
-        }
-        assert_eq!(emitted, [0.5; 4]);
-        assert!(!sink(level));
         capture.shutdown();
     }
 }

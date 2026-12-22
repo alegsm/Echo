@@ -1,4 +1,4 @@
-import { hasPreviewSpeech, LEVEL_LIFETIME_MS } from '#lib/core/types.ts';
+import { LEVEL_LIFETIME_MS } from '#lib/core/types.ts';
 import { defaultSettings } from '#lib/core/settings.ts';
 import type { DictationActions, EchoErrorCode, EchoRuntimeEvent, EchoSnapshot, RepeatOutcome } from '#lib/core/types.ts';
 import { emptyShell, reduceShell } from './overlay-shell-phase';
@@ -41,7 +41,7 @@ export function initialOverlayState() {
     actions: {} as DictationActions,
     handsFree: false, actionError: null as string | null, terminalStateVisible: false,
     copyStatus: null as string | null, preview: emptyPreview, shell: emptyShell,
-    light: { level: null as number | null, decaying: false },
+    light: { level: null as number | null },
     recordingProgress: null as Extract<EchoRuntimeEvent, { type: 'recording_progress' }> | null,
     warningAnnouncement: '',
     captureIntentId: undefined as string | undefined,
@@ -131,7 +131,6 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
     clearTimeout(levelTimer);
     levelGeneration++;
     state.light.level = null;
-    state.light.decaying = false;
     visibleSince = undefined;
   }
 
@@ -160,10 +159,8 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
     clearTimeout(levelTimer);
     const generation = ++levelGeneration;
     state.light.level = event.level;
-    state.light.decaying = false;
     levelTimer = setTimeout(() => {
       if (disposed || generation !== levelGeneration) return;
-      state.light.decaying = true;
       state.light.level = 0;
     }, LEVEL_LIFETIME_MS - age);
   }
@@ -273,7 +270,8 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
         notice = undefined;
         state.transcriptionNotice = '';
       }
-      if (projection.dictationId === state.captureIntentId && (projection.phase !== 'active' || hasPreviewSpeech(projection))) {
+      // The live preview keeps the voice pulse; a finished or cleared dictation retires it.
+      if (projection.dictationId === state.captureIntentId && projection.phase !== 'active') {
         levelRetired = true;
         clearLevel();
       }

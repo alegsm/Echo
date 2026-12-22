@@ -1,4 +1,4 @@
-import { hasPreviewSpeech, voiceIsolationError, type DestinationChange } from '#lib/core/types.ts';
+import { voiceIsolationError, type DestinationChange } from '#lib/core/types.ts';
 import type { EchoSettings, ProviderId } from '#lib/core/settings.ts';
 import type {
   DesktopPermissions,
@@ -66,7 +66,7 @@ class DesktopRuntime implements EchoRuntime {
   private readonly ready: Promise<void>;
   private readonly partialTranscript = createPartialTranscriptState((projection) => {
     if (!this.options.hotkeyOwner) return;
-    if (projection.phase !== 'active' || hasPreviewSpeech(projection)) this.retireLevels(projection.dictationId);
+    if (projection.phase !== 'active') this.retireLevels(projection.dictationId);
     this.emit({ type: 'partial_transcript_changed', projection });
   });
   private readonly settings;

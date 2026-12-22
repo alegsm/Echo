@@ -1,3 +1,4 @@
+import { untrack } from 'svelte';
 import {
   CYCLE_ENTRY_S,
   ORB_BINS,
@@ -47,6 +48,11 @@ import { restartsOrbCycle, type StatusTone, type TonePose } from './state-tone';
 const TAU = Math.PI * 2;
 /** The pill's light keeps one tempo in every tone, idle included, as it did on its own page clock. */
 const PILL_TONE_SPEED = 3;
+/** Full voice raises the moving light's alpha by this share; colour and geometry stay. */
+const VOICE_GAIN = 0.8;
+/** Frame smoothing between native level updates: quick rise, softer return to the unboosted light. */
+const VOICE_ATTACK_MS = 20;
+const VOICE_RELEASE_MS = 85;
 const BIN_ANGLE_STEP = TAU / ORB_BINS;
 const ORB_HALF_TAN = Math.tan(BIN_ANGLE_STEP / 2);
 // Tangent chord at radius + 1 px (0.1 px wider than at r = 21) closes rotated slice joins without double-brightening glow.
@@ -85,6 +91,8 @@ export type OrbPainterUpdate = {
   transitionMs: number;
   readColor: () => string;
   readSpeed: () => number;
+  /** The current recording level, or null when no voice may show. */
+  readLevel: () => number | null;
 };
 
 export type OrbLightPainter = {
@@ -176,6 +184,8 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
   let transitionMs = 300;
   let readColor: () => string = () => REST_LINE_COLOR;
   let readSpeed: () => number = () => 1;
+  let readLevel: () => number | null = () => null;
+  let voice = 0;
 
   let fromHalo = 1;
   let fromRing = 0;
@@ -205,6 +215,7 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
   const resizeObserver = new ResizeObserver(() => {
     if (disposed || !lightCanvas) return;
     if (syncSize() && (eligible || reducedMotion)) {
+      dropRetiredVoice();
       const now = performance.now();
       paint(now, !eligible || reducedMotion, timelineNow(doc));
     }
@@ -431,6 +442,25 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
     }
   }
 
+  function followVoice(dt: number): void {
+    const level = readLevel();
+    if (level === null) {
+      voice = 0;
+      return;
+    }
+    voice += (level - voice) * (1 - Math.exp(-dt / (level > voice ? VOICE_ATTACK_MS : VOICE_RELEASE_MS)));
+    if (voice < 1e-3) voice = 0;
+  }
+
+  /** Paints between frames drop a held pulse the level no longer allows; the untracked read keeps callers' effects off the level. */
+  function dropRetiredVoice(): void {
+    if (untrack(readLevel) === null) voice = 0;
+  }
+
+  function voiceGain(): number {
+    return eligible && !reducedMotion ? 1 + VOICE_GAIN * voice : 1;
+  }
+
   function fillBuffer(buf: Float32Array, bins: number, shape: LightShape, perimeter?: number): void {
     buf.fill(0);
     if (reducedMotion) {
@@ -498,7 +528,7 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
       );
     } else {
       fillBuffer(lightBuffer, ORB_BINS, 'orb');
-      fillLightTexture(lightBuffer, profile, ORB_BINS, texRows, texImageData.data);
+      fillLightTexture(lightBuffer, profile, ORB_BINS, texRows, texImageData.data, voiceGain());
       texCtx.putImageData(texImageData, 0, 0);
       texHasRest = false;
 
@@ -600,7 +630,7 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
     const sigma = straight >= PILL_STRAIGHT_PX ? 1 : straight / PILL_STRAIGHT_PX;
 
     fillBuffer(shellLightBuffer, PILL_BINS, sigma, perimeter);
-    fillLightTexture(shellLightBuffer, profile, PILL_BINS, texRows, shellTexImageData.data);
+    fillLightTexture(shellLightBuffer, profile, PILL_BINS, texRows, shellTexImageData.data, voiceGain());
     shellTexCtx.putImageData(shellTexImageData, 0, 0);
 
     if (lift < 1) {
@@ -816,6 +846,7 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
       frame = undefined;
     }
     lastFrameTime = undefined;
+    voice = 0;
   }
 
   function startLoop(): void {
@@ -827,9 +858,9 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
         lastFrameTime = undefined;
         return;
       }
-      if (lastFrameTime !== undefined && now > lastFrameTime) {
-        orbClock += ((now - lastFrameTime) / 1000) * ((shellPhase === 'resting' ? readSpeed() : PILL_TONE_SPEED) / 3);
-      }
+      const dt = lastFrameTime !== undefined && now > lastFrameTime ? now - lastFrameTime : 0;
+      orbClock += (dt / 1000) * ((shellPhase === 'resting' ? readSpeed() : PILL_TONE_SPEED) / 3);
+      followVoice(dt);
       lastFrameTime = now;
       paint(now, false, now);
       if (targetPose !== 'rest' || isTransitioning()) {
@@ -915,7 +946,9 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
     transitionMs = next.transitionMs;
     readColor = next.readColor;
     readSpeed = next.readSpeed;
+    readLevel = next.readLevel;
     shellPhase = nextShellPhase;
+    dropRetiredVoice();
 
     if (!initialized) {
       targetPose = effectivePose;

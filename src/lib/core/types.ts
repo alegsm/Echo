@@ -93,10 +93,6 @@ export type DictationActions = {
 
 export const LEVEL_LIFETIME_MS = 150;
 
-export function hasPreviewSpeech(projection: PartialTranscriptProjection) {
-  return !projection.status && projection.text.split('[Transcription gap]').some(part => part.trim().length > 0);
-}
-
 export type RepeatOutcome = 'pasted' | 'copied' | 'empty' | 'history_unavailable' | 'busy'
   | 'target_unavailable' | 'cancelled' | 'clipboard_failed' | 'insertion_failed';
 
