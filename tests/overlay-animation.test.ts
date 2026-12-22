@@ -21,7 +21,7 @@ import {
 } from '../src/lib/ui/overlay/border-light';
 import { MORPH_OUTWARD_MS, MORPH_RETURN_MS } from '../src/lib/ui/overlay/overlay-shell-phase';
 import { emptyPreview, reduceOverlayPreview } from '../src/lib/ui/overlay/overlay-preview';
-import { createShellSizeModel } from '../src/lib/ui/overlay/shell-motion';
+import { createShellSizeModel, ease } from '../src/lib/ui/overlay/shell-motion';
 import { clientHarness } from './helpers/mount-svelte';
 import { sourcePath } from './helpers/render-svelte';
 
@@ -37,6 +37,9 @@ function installCanvas2D(win: Window) {
   let lastTexture: Uint8ClampedArray | null = null;
   let lastShellTexture: Uint8ClampedArray | null = null;
   let putImageCount = 0;
+  let glow: Uint8ClampedArray | null = null;
+  let glowUploads = 0;
+  const glowImages = new Set<Uint8ClampedArray>();
   const proto = win.HTMLCanvasElement.prototype as unknown as { getContext: (kind: string) => unknown };
   const originalGetContext = proto.getContext;
   proto.getContext = function (
@@ -57,6 +60,7 @@ function installCanvas2D(win: Window) {
         globalCompositeOperation: 'source-over', strokeStyle: '#000', fillStyle: '#000',
         setTransform() {},
         clearRect: () => {
+          if (this.classList.contains('voice-glow')) glow = null;
           clearCounts.set(this, (clearCounts.get(this) ?? 0) + 1);
           drawCalls.set(this, []);
         },
@@ -64,6 +68,11 @@ function installCanvas2D(win: Window) {
         createImageData(w: number, h: number) { return { width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }; },
         putImageData: (image: { width: number; data: Uint8ClampedArray }) => {
           putImageCount++;
+          if (this.classList.contains('voice-glow')) {
+            glowUploads++;
+            glowImages.add(image.data);
+            glow = image.data;
+          }
           if (image.width === ORB_BINS) lastTexture = image.data.slice();
           else if (image.width === PILL_BINS) lastShellTexture = image.data.slice();
         },
@@ -105,6 +114,9 @@ function installCanvas2D(win: Window) {
     lastTexture: () => lastTexture,
     lastShellTexture: () => lastShellTexture,
     putImageCount: () => putImageCount,
+    glow: () => glow,
+    glowUploads: () => glowUploads,
+    glowImages,
     restore() { proto.getContext = originalGetContext; },
     draws(target: Element) {
       const canvas = target.querySelector<HTMLCanvasElement>('.shell-light');
@@ -138,9 +150,12 @@ async function overlay(options: {
     dispose() { return options.onDispose?.(); }
   } as unknown as EchoRuntime;
   async function settle() { for (let i = 0; i < 20; i++) { await Promise.resolve(); h.flush(); } }
-  async function send(event: EchoRuntimeEvent) {
-    if (event.type === 'state_changed') snapshot = event.snapshot;
-    listener(event); h.flush(); await settle();
+  async function send(...events: EchoRuntimeEvent[]) {
+    for (const event of events) {
+      if (event.type === 'state_changed') snapshot = event.snapshot;
+      listener(event);
+    }
+    h.flush(); await settle();
   }
   async function state(state: typeof snapshot.state) { await send({ type: 'state_changed', snapshot: { ...snapshot, state } }); }
   function hidden(value: boolean) {
@@ -412,8 +427,8 @@ test('one light loop tracks outward->landed->returning->resting, clears orb, rel
   } finally { await h.cleanup(); }
 });
 
-// The unboosted active cycle at an exact clock, as the orb or landed pill paints it.
-function cycleTexture(shape: 'orb' | 'pill', clockSeconds: number, dpr: number) {
+// The active cycle at an exact clock and core boost, as the orb or landed pill paints it.
+function cycleTexture(shape: 'orb' | 'pill', clockSeconds: number, dpr: number, boost = 0) {
   const bins = shape === 'orb' ? ORB_BINS : PILL_BINS;
   const profile = buildProfile(dpr);
   const light = new Float32Array(bins * 3);
@@ -421,7 +436,7 @@ function cycleTexture(shape: 'orb' | 'pill', clockSeconds: number, dpr: number) 
   evalCyclePhase(clockSeconds, phase);
   addHighlights(light, bins, phase, pair('#bdeeff', [[0, 0, 0], [0, 0, 0]]), shape);
   const out = new Uint8ClampedArray(bins * profile.length * 4);
-  fillLightTexture(light, profile, bins, profile.length, out);
+  fillLightTexture(light, profile, bins, profile.length, out, 1 + boost);
   return out;
 }
 
@@ -474,33 +489,44 @@ test('voice brightens the moving light in proportion, keeps colour and phase in 
     // Louder input brightens more; the core stays saturated and the cycle keeps its clock.
     light.level = 0.5;
     through(32);
+    const target = 0.65 * Math.sqrt(0.5);
+    expect(orb()).toEqual(cycleTexture('orb', clock, dpr, target * (1 - Math.exp(-16 / 20))));
     const rising = voiceBoost(orb(), cycleTexture('orb', clock, dpr));
     through(160);
     const half = voiceBoost(orb(), cycleTexture('orb', clock, dpr));
     light.level = 1;
     through(320);
+    const held = 0.65 + (target * (1 - Math.exp(-144 / 20)) - 0.65) * Math.exp(-160 / 20);
+    expect(orb()).toEqual(cycleTexture('orb', clock, dpr, held));
     const full = voiceBoost(orb(), cycleTexture('orb', clock, dpr));
     expect(rising.violations + half.violations + full.violations).toBe(0);
     expect(rising.ratio).toBeGreaterThan(1);
     expect(rising.ratio).toBeLessThan(half.ratio);
     expect(full.saturated).toBeGreaterThan(0);
     expect(half.ratio).toBeGreaterThan(1.15);
-    expect(full.ratio).toBeGreaterThan(half.ratio + 0.1);
+    expect(full.ratio).toBeGreaterThan(half.ratio);
 
     // Quiet returns smoothly, then exactly to the unboosted cycle.
     light.level = 0;
     through(336);
+    expect(orb()).toEqual(cycleTexture('orb', clock, dpr, held * Math.exp(-16 / 30)));
     const falling = voiceBoost(orb(), cycleTexture('orb', clock, dpr));
     expect(falling.violations).toBe(0);
     expect(falling.ratio).toBeGreaterThan(1.1);
     expect(falling.ratio).toBeLessThan(full.ratio);
     through(1000);
     expect(orb()).toEqual(cycleTexture('orb', clock, dpr));
+    const glow = h.target.querySelector<HTMLCanvasElement>('.voice-glow')!;
+    expect(h.canvas2d.clearCounts.get(glow)).toBe(1);
+    const silent = h.canvas2d.glowUploads();
+    through(1040);
+    expect(h.canvas2d.glowUploads()).toBe(silent);
+    expect(h.canvas2d.clearCounts.get(glow)).toBe(1);
 
     // A cleared level drops the boost on the next frame.
     light.level = 1;
     through(1100);
-    expect(voiceBoost(orb(), cycleTexture('orb', clock, dpr)).ratio).toBeGreaterThan(1.3);
+    expect(orb()).toEqual(cycleTexture('orb', clock, dpr, 0.65 * (1 - Math.exp(-64 / 20))));
     light.level = null;
     through(1116);
     expect(orb()).toEqual(cycleTexture('orb', clock, dpr));
@@ -514,10 +540,13 @@ test('voice brightens the moving light in proportion, keeps colour and phase in 
     const landed = voiceBoost(shell(), cycleTexture('pill', clock, dpr));
     expect(landed.violations).toBe(0);
     expect(landed.saturated).toBeGreaterThan(0);
-    expect(landed.ratio).toBeGreaterThan(1.38);
+    expect(shell()).toEqual(cycleTexture('pill', clock, dpr, 0.65 * (1 - Math.exp(-224 / 20))));
     light.level = 0;
     through(2000);
     expect(shell()).toEqual(cycleTexture('pill', clock, dpr));
+    expect(h.canvas2d.glow()).toBeNull();
+    expect(h.canvas2d.glowImages.size).toBe(1);
+    expect(h.frames.size).toBe(1);
   } finally { await h.cleanup(); }
 });
 
@@ -542,7 +571,10 @@ test('preview batches geometry reads, moves the caret by transform, then sleeps 
     ] });
     const main = h.target.querySelector('main')!;
     const pillDuringOutward = h.target.querySelector('[data-preview-pill]');
-    expect(pillDuringOutward).not.toBeNull();
+    const clipLayer = pillDuringOutward!.parentElement!;
+    expect(clipLayer.parentElement!.matches('[data-morph-shell]')).toBeTrue();
+    expect(clipLayer.querySelector('.outline-particles')).not.toBeNull();
+    expect(clipLayer.previousElementSibling!.matches('canvas.voice-glow[aria-hidden="true"]')).toBeTrue();
     const clip = h.target.querySelector('[data-preview-clip]') as any;
     const content = h.target.querySelector('[data-preview-content]') as any;
     contentStyleObserver.observe(content, { attributes: true, attributeFilter: ['style'] });
@@ -823,11 +855,23 @@ test('idle to active lifts the rest arc and hidden terminal feedback expires wit
     expect(h.canvas2d.lastTexture()).toEqual(expectedRestArcTexture());
     h.frame(32);
     expect(h.canvas2d.lastTexture()).toEqual(expectedRestArcTexture());
+    await h.send({ type: 'partial_transcript_changed', projection: {
+      dictationId: 'rise', eligible: false, phase: 'active', ordinal: -1, text: '', changedWords: []
+    } });
+    await h.send({ type: 'recording_level', intentId: 'rise', sessionId: 's', measuredAtMs: Date.now(), level: 1 });
+    h.frame(64);
+    const image = h.canvas2d.glow()!;
+    const alpha = (row: number) => image[(row * 570 + 285) * 4 + 3];
+    const peakRow = Math.floor((40 - 21 * ease(64 / ORB_RISE_MS)) * 1.5);
+    expect(alpha(peakRow)).toBeGreaterThan(180);
+    expect(alpha(peakRow)).toBeGreaterThan(alpha(28)); // The strip has yet to reach the top.
+    expect(alpha(91)).toBe(0);
     // Run >1 s of animated frames (past the 420 ms rise+split) so a missed restart on hidden error lands far from CYCLE_ENTRY_S.
-    h.framesThrough(48, 1808);
+    h.framesThrough(80, 1808);
     const stale = [...h.frames.values()];
     h.hidden(true); expect(h.frames.size).toBe(0);
     stale.forEach(fn => fn(1824)); h.flush(); expect(h.frames.size).toBe(0);
+    expect(h.canvas2d.glow()).toBeNull();
     await h.send({ type: 'error', code: 'capture_failed', message: 'Failed' });
     expect(h.target.querySelector('main')?.getAttribute('data-tone')).toBe('error');
     expect(h.frames.size).toBe(0);
@@ -1527,12 +1571,13 @@ test('the voice pulse follows fresh levels of the live recording through its pre
     const h = await overlay({ beforeMount: (win) => Object.defineProperty(win.document, 'timeline', {
       configurable: true, value: { get currentTime() { return performance.now(); } }
     }) });
-    const shots: { where: 'orb' | 'pill'; texture: Uint8ClampedArray }[] = [];
+    const shots: { where: 'orb' | 'pill'; texture: Uint8ClampedArray; glowing: boolean }[] = [];
     let t = 0;
     const tick = (ms = 160) => { const end = t + ms; while (t < end) { t += 16; h.frame(t); } };
     const shot = () => {
       const pill = h.target.querySelector('main')?.getAttribute('data-morph-phase') !== 'resting';
-      shots.push({ where: pill ? 'pill' : 'orb', texture: (pill ? h.canvas2d.lastShellTexture() : h.canvas2d.lastTexture())! });
+      const glowing = h.canvas2d.glow()?.some((byte, i) => i % 4 === 3 && byte > 0) ?? false;
+      shots.push({ where: pill ? 'pill' : 'orb', glowing, texture: (pill ? h.canvas2d.lastShellTexture() : h.canvas2d.lastTexture())! });
     };
     const level = async (value: number | null, intentId = 'a', measuredAtMs = now, sessionId = 's-' + intentId) => {
       if (withLevels) await h.send({ type: 'recording_level', intentId, sessionId, measuredAtMs, level: value });
@@ -1552,10 +1597,25 @@ test('the voice pulse follows fresh levels of the live recording through its pre
       await h.state('requesting_microphone');
       await level(1); // 0: not recording yet
       await h.state('recording');
+      now += 200;
       await level(0.5); // 1
       await level(1); // 2
+      const expiry = [...h.timers.values()].find(timer => timer.delay === 150);
+      if (withLevels) {
+        expect(expiry).toBeDefined();
+        for (const [sessionId, value, stamp] of [
+          ['s-a', 1, now - 151], ['s-a', 1, now + 1], ['s-a', 1, now - 0.5],
+          ['s-a', -0.1, now], ['s-a', Infinity, now], ['other', 1, now]
+        ] as const) {
+          await h.send({ type: 'recording_level', intentId: 'a', sessionId, measuredAtMs: stamp, level: value });
+        }
+        expect([...h.timers.values()]).toContain(expiry!);
+      }
       h.elapse(t);
-      tick(600);
+      tick(16);
+      if (withLevels) expect(h.canvas2d.glow()).not.toBeNull();
+      tick(208);
+      expect(h.canvas2d.glow()).toBeNull();
       if (withLevels) {
         for (const [sessionId, value] of [['s-a', NaN], ['s-a', 1.1], ['other', 1]] as const) {
           await h.send({ type: 'recording_level', intentId: 'a', sessionId, measuredAtMs: now, level: value });
@@ -1569,6 +1629,7 @@ test('the voice pulse follows fresh levels of the live recording through its pre
       await level(1, 'a', now - 1); // 4: measured while hidden
       await level(1); // 5
       await click('.matrix-shell');
+      expect(h.canvas2d.glow()).toBeNull();
       if (withLevels) await h.send({ type: 'recording_level', intentId: 'a', sessionId: 's-a', measuredAtMs: now, level: 1 });
       expect(h.frames.size).toBe(0);
       now += 10;
@@ -1587,10 +1648,13 @@ test('the voice pulse follows fresh levels of the live recording through its pre
       await partial({ ordinal: 0, text: 'hello there', status: 'retrying', statusOrdinal: 1 });
       await level(1); // 12: transcription notice
       await partial({ ordinal: 0, text: 'hello there', status: 'recovered', statusOrdinal: 1 });
-      await partial({ ordinal: 1, text: 'hello there friend' });
+      await partial({ ordinal: 1, text: 'hello friends', corrections: {
+        baseOrdinal: 0, tailStart: 0, edits: [{ start: 6, end: 13, fromStart: 6, fromEnd: 11 }]
+      } });
       await level(1); // 13: preview again, through corrections
       // The light never subscribes to the level: under reduced motion, accepted levels repaint nothing.
       h.reduced(true);
+      expect(h.canvas2d.glow()).toBeNull();
       const stillDraws = h.canvas2d.draws(h.target);
       for (const value of [0.5, 1]) {
         if (withLevels) await h.send({ type: 'recording_level', intentId: 'a', sessionId: 's-a', measuredAtMs: now, level: value });
@@ -1611,6 +1675,29 @@ test('the voice pulse follows fresh levels of the live recording through its pre
       await level(1, 'b'); // 18: next intent, while the last preview returns
       await level(null, 'b'); // 19: retired
       await level(1, 'b'); // 20: stays retired
+      await partial({ dictationId: 'c', eligible: false });
+      await level(1, 'c'); // 21
+      const begin: EchoRuntimeEvent = { type: 'partial_transcript_changed', projection: {
+        dictationId: 'd', eligible: false, phase: 'active', ordinal: -1, text: '', changedWords: []
+      } };
+      if (withLevels) await h.send(begin, {
+        type: 'recording_level', intentId: 'd', sessionId: 's-d', measuredAtMs: now, level: 0
+      });
+      else await h.send(begin);
+      expect(h.canvas2d.glow()).toBeNull();
+      tick(16);
+      shot(); // 22: a new input arrived after clear but before a painter tick
+      await level(1, 'd'); // 23
+      await h.send({ type: 'recording_progress', intentId: 'd', sessionId: 's-d', elapsedMs: 500, limitMs: 600_000, microphoneFallback: true });
+      shot(); // 24: fallback hides both boosts immediately
+      await level(1, 'd'); // 25
+      await h.send({ type: 'recording_progress', intentId: 'd', sessionId: 's-d', elapsedMs: 5000, limitMs: 600_000 });
+      await level(1, 'd'); // 26
+      await h.send({ type: 'error', code: 'capture_failed', message: '' });
+      expect(h.canvas2d.glow()).toBeNull();
+      tick(16); // Compare the first error frame on its restarted cycle in both runs.
+      shot(); // 27
+      await level(1, 'd'); // 28
       return shots;
     } finally { Date.now = original; await h.cleanup(); }
   }
@@ -1618,6 +1705,8 @@ test('the voice pulse follows fresh levels of the live recording through its pre
   const quiet = await run(false);
   const pulsed = voiced.map((shot, index) => {
     expect(shot.where).toBe(quiet[index].where);
+    expect(quiet[index].glowing).toBeFalse();
+    expect(shot.glowing, `shot ${index}`).toBe(!shot.texture.every((value, i) => value === quiet[index].texture[i]));
     const boost = voiceBoost(shot.texture, quiet[index].texture);
     expect(boost.violations).toBe(0);
     if (boost.ratio === 1) expect(shot.texture).toEqual(quiet[index].texture);
@@ -1625,6 +1714,7 @@ test('the voice pulse follows fresh levels of the live recording through its pre
   });
   expect(pulsed).toEqual([
     '', 'orb', 'orb', '', '', 'orb', '', '', 'orb', 'pill', 'pill',
-    'pill', '', 'pill', 'pill', '', '', '', 'pill', '', ''
+    'pill', '', 'pill', 'pill', '', '', '', 'pill', '', '',
+    'pill', '', 'pill', '', '', 'pill', '', ''
   ]);
 });

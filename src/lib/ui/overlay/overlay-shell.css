@@ -320,10 +320,27 @@ main.expanded .matrix-shell {
   left: 50%;
   top: 29.5px;
   translate: -50% 0;
-  overflow: hidden;
   pointer-events: none;
   width: 21px;
   z-index: 1;
+}
+
+/* Only the glow escapes the glass. Keep the preview's measuring box flush with the shell. */
+.shell-clip {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  overflow: hidden;
+}
+
+.voice-glow {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: 380px;
+  height: 80px;
+  pointer-events: none;
 }
 
 /* The sphere hugs the particles without adding a rim. */

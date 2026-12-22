@@ -14,6 +14,7 @@
     motion?: { colors: string[]; speed: number };
     /** Recording level for the voice pulse; read per frame, never subscribed. */
     light?: { level: number | null };
+    glowCanvas?: HTMLCanvasElement;
     colors: string[];
     tone: StatusTone;
     pose: TonePose;
@@ -33,6 +34,7 @@
     warning = false,
     shell = emptyShell,
     motion,
+    glowCanvas,
     light
   }: Props = $props();
 
@@ -80,6 +82,14 @@
   });
 
   $effect(() => {
+    const canvas = glowCanvas;
+    if (!canvas) return;
+    const active = ensurePainter(canvas.ownerDocument);
+    active.setGlowCanvas(canvas);
+    return () => active.clearGlowCanvas(canvas);
+  });
+
+  $effect(() => {
     tone;
     pose;
     shell;
@@ -100,6 +110,7 @@
       transitionMs,
       readColor,
       readSpeed,
+      capture: light,
       readLevel
     });
   });

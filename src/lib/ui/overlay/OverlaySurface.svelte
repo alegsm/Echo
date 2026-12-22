@@ -65,6 +65,7 @@
 
   let { model, light, onPreviewMeasured, onCollapse, onCopy, onDragEnd, onDragMove, onDragStart, onMorphFinished, onStop, onToggle, onRetry, onDismiss, onCancel, onInterruption, onCloseUnsaved }: Props = $props();
 
+  let glowCanvas = $state<HTMLCanvasElement>();
   const shell = $derived(model.shell);
   const expanded = $derived(model.expanded);
   const documentVisible = $derived(model.documentVisible !== false);
@@ -309,34 +310,37 @@
     <div data-copy-announcement role="status" aria-live="polite" aria-atomic="true" class="sr-only">{model.copyAnnouncement ?? ''}</div>
     <div class="morph-anchor" aria-hidden="true">
       <div data-morph-shell data-morph-phase={model.shell.phase} class="orb-shell" aria-hidden="true" {@attach trackShell}>
-        <OutlineParticles warning={model.statusTone === 'warning'} />
-        {#if (model.previewText || notice) && !model.expanded && (model.shell.phase === 'outward' || model.shell.phase === 'landed')}
-          <div data-preview-pill class="preview-pill" class:fading={model.previewFading} aria-hidden="true">
-            {#if notice}
-              <p data-transcription-notice class="transcription-notice">{notice}</p>
-            {/if}
-            <div data-preview-clip hidden={Boolean(notice)} class="preview-clip" {@attach measurePreview}>
-              <div data-preview-content class="preview-content" class:literal={model.previewWords[0]?.separator !== undefined}>
-                {#each model.previewWords as word, index (word.id)}
-                  {word.separator ?? (index ? ' ' : '')}<span
-                    data-preview-word
-                    data-word-id={word.id}
-                    data-chunk-ordinal={word.chunkOrdinal}
-                    data-reveal-delay-ms={word.revealDelayMs}
-                    data-reveal-at-ms={word.concealed ? Infinity : revealStart(word)}
-                    data-reveal-duration-ms={word.revealDurationMs}
-                    class="preview-word"
-                    class:preview-outgoing={word.outgoing}
-                    class:preview-concealed={word.concealed}
-                    {@attach (node) => revealWord(node, word)}
-                  >{word.text}<span class="preview-reveal" data-text={word.text} aria-hidden="true"></span><span class="preview-trail" data-text={word.text} aria-hidden="true"></span></span>{word.trailing ?? ''}
-                {/each}{#if !model.reducedMotion && !model.previewFading && !model.previewFrozen}
-                  <span data-preview-caret class="preview-caret"></span>
-                {/if}
+        <canvas class="voice-glow" aria-hidden="true" bind:this={glowCanvas}></canvas>
+        <div class="shell-clip">
+          <OutlineParticles warning={model.statusTone === 'warning'} />
+          {#if (model.previewText || notice) && !model.expanded && (model.shell.phase === 'outward' || model.shell.phase === 'landed')}
+            <div data-preview-pill class="preview-pill" class:fading={model.previewFading} aria-hidden="true">
+              {#if notice}
+                <p data-transcription-notice class="transcription-notice">{notice}</p>
+              {/if}
+              <div data-preview-clip hidden={Boolean(notice)} class="preview-clip" {@attach measurePreview}>
+                <div data-preview-content class="preview-content" class:literal={model.previewWords[0]?.separator !== undefined}>
+                  {#each model.previewWords as word, index (word.id)}
+                    {word.separator ?? (index ? ' ' : '')}<span
+                      data-preview-word
+                      data-word-id={word.id}
+                      data-chunk-ordinal={word.chunkOrdinal}
+                      data-reveal-delay-ms={word.revealDelayMs}
+                      data-reveal-at-ms={word.concealed ? Infinity : revealStart(word)}
+                      data-reveal-duration-ms={word.revealDurationMs}
+                      class="preview-word"
+                      class:preview-outgoing={word.outgoing}
+                      class:preview-concealed={word.concealed}
+                      {@attach (node) => revealWord(node, word)}
+                    >{word.text}<span class="preview-reveal" data-text={word.text} aria-hidden="true"></span><span class="preview-trail" data-text={word.text} aria-hidden="true"></span></span>{word.trailing ?? ''}
+                  {/each}{#if !model.reducedMotion && !model.previewFading && !model.previewFrozen}
+                    <span data-preview-caret class="preview-caret"></span>
+                  {/if}
+                </div>
               </div>
             </div>
-          </div>
-        {/if}
+          {/if}
+        </div>
       </div>
     </div>
     <button
@@ -362,6 +366,7 @@
           shell={shell}
           motion={model.motion}
           {light}
+          {glowCanvas}
           colors={model.ringColors}
           tone={model.statusTone}
           pose={model.haloPose}

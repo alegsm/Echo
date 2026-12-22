@@ -208,7 +208,7 @@ test('dashboard snapshot alerts distinguish provider errors from local failures'
 test('OverlayApp unmount disposes its controller, fade timer, border-light painters and runtime listeners', async () => {
   const overlay = await clientHarness(new URL('../src/lib/ui/overlay/OverlayApp.svelte', import.meta.url));
   const canvases: any[] = [];
-  let composites = 0;
+  let composites = 0, uploads = 0;
   const contexts = new Map<unknown, Record<string, unknown>>();
   const canvasProto = overlay.window.HTMLCanvasElement.prototype as unknown as { getContext: (kind: string) => unknown };
   const originalGetContext = canvasProto.getContext;
@@ -225,7 +225,7 @@ test('OverlayApp unmount disposes its controller, fade timer, border-light paint
         globalCompositeOperation: 'source-over', strokeStyle: '#000', fillStyle: '#000',
         setTransform() {}, clearRect() {}, beginPath() {}, moveTo() {}, lineTo() {}, arc() {}, closePath() {}, setLineDash() {}, stroke() {},
         createImageData(w: number, h: number) { return { width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }; },
-        putImageData() {}, fillRect() {},
+        putImageData() { uploads++; }, fillRect() {},
         drawImage() { composites++; }
       };
       contexts.set(this, ctx);
@@ -250,8 +250,12 @@ test('OverlayApp unmount disposes its controller, fade timer, border-light paint
     const emit = (event: unknown) => { listeners.forEach(listener => listener(event)); overlay.flush(); };
     emit({ type: 'partial_transcript_changed', projection: { dictationId: 'capture', phase: 'active', eligible: true, text: 'hello', ordinal: -1 } });
     await settle();
-    // Orb main canvas + orb texture canvas + shell main canvas + shell texture canvas hold active backing stores before teardown.
-    expect(canvases).toHaveLength(4);
+    emit({ type: 'recording_level', intentId: 'capture', sessionId: 's', measuredAtMs: Date.now(), level: 1 });
+    overlay.frame(0);
+    overlay.frame(64);
+    // Both rims, both textures and one shared voice glow.
+    expect(canvases).toHaveLength(5);
+    expect(canvases).toContain(overlay.target.querySelector('.voice-glow'));
     expect(canvases.every((c) => c.width > 0 && c.height > 0)).toBe(true);
     const staleFrames = [...overlay.frames.values()];
     emit({ type: 'transcript_completed', dictationId: 'capture', transcript: { id: 'result', text: 'hello' } });
@@ -261,11 +265,11 @@ test('OverlayApp unmount disposes its controller, fade timer, border-light paint
     expect(disposed).toBe(true); expect(listeners.size).toBe(0);
     expect(overlay.timers.size).toBe(0);
     expect(canvases.every((c) => c.width === 0 && c.height === 0)).toBe(true);
-    const compositesAfterUnmount = composites;
+    const after = [composites, uploads];
     staleFrames.forEach((fn) => fn(900));
     // Svelte owns one shared tween frame, which drains after the final subscriber leaves.
     overlay.frame(1000); expect(overlay.frames.size).toBe(0);
-    expect(composites).toBe(compositesAfterUnmount);
+    expect([composites, uploads]).toEqual(after);
     expect(overlay.listeners.size).toBe(0);
   } finally { canvasProto.getContext = originalGetContext; await overlay.cleanup(); }
 });

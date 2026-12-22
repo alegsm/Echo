@@ -130,7 +130,8 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
   function clearLevel() {
     clearTimeout(levelTimer);
     levelGeneration++;
-    state.light.level = null;
+    // A replacement lets the painter see a clear even if a new sample arrives before its next frame.
+    state.light = { level: null };
     visibleSince = undefined;
   }
 

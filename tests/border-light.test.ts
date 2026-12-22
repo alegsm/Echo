@@ -1181,7 +1181,15 @@ test('OrbLight sizes backing and texture stores at DPR 1 and 2, crossfades poses
     expect(orbShellRule).toContain(`height ${MORPH_OUTWARD_MS}ms ease-out`);
     expect(orbShellRule).toContain(`top ${MORPH_OUTWARD_MS}ms ease-out`);
     expect(orbShellRule).toContain(`border-radius ${MORPH_OUTWARD_MS}ms ease-out`);
-    expect(orbShellRule).toContain('overflow: hidden;');
+    expect(orbShellRule).not.toContain('overflow: hidden;');
+    const clipRule = css.match(/\.shell-clip\s*\{([^}]*)\}/)?.[1];
+    for (const rule of ['position: absolute', 'inset: 0', 'overflow: hidden', 'border-radius: inherit']) {
+      expect(clipRule).toContain(rule);
+    }
+    const glowRule = css.match(/\.voice-glow\s*\{([^}]*)\}/)?.[1];
+    for (const rule of ['pointer-events: none', 'width: 380px', 'height: 80px', 'transform: translate(-50%, -50%)']) {
+      expect(glowRule).toContain(rule);
+    }
     const outwardRule = css.match(/main\[data-morph-phase='outward'\]\s+\.orb-shell,\s*main\[data-morph-phase='landed'\]\s+\.orb-shell\s*\{([^}]*)\}/)?.[1] ?? '';
     expect(outwardRule).toContain(`width: ${PILL_VIEW_WIDTH_PX}px;`);
     expect(outwardRule).toContain(`height: ${PILL_VIEW_HEIGHT_PX}px;`);
@@ -1352,4 +1360,150 @@ test('restartsOrbCycle covers all 8x8 tone pairs and terminal tones run at activ
     }
   }
   expect([TONE_SPEED.idle, TONE_SPEED.success, TONE_SPEED.error, TONE_SPEED.copied]).toEqual([1, 3, 3, 3]);
+});
+
+// Independent probe of the lab's continuous ramp, including both sides of the cyclic top seam.
+function labPixel(
+  light: Float32Array, x: number, y: number, r: number, half: number, energy: number, warm: boolean
+) {
+  const n = light.length / 3;
+  const a = Math.max(0, Math.abs(x) - half);
+  const span = half === 142 ? 51 : n * half / (4 * half + 2 * Math.PI * r);
+  const pos = a > 0 ? span + (n / 2 - 2 * span) * Math.atan2(a, -y) / Math.PI
+    : y < 0 ? Math.abs(x) * span / half : n / 2 - Math.abs(x) * span / half;
+  const k = n + Math.sign(x) * pos - 0.5;
+  const mix = k - Math.floor(k);
+  const accent = warm ? [255, 139, 35] : [8, 185, 255];
+  function bin(index: number) {
+    const j = (index % n) * 3;
+    const rgb = light.slice(j, j + 3);
+    const peak = Math.max(...rgb);
+    const color = [...rgb].map((c, i) => c * 255 / Math.max(peak, 0.01) * 0.69 + 0.31 * accent[i]);
+    return [...color, 255 * Math.pow(Math.min(1, peak / 300), 0.85)];
+  }
+  const first = bin(Math.floor(k)), next = bin(Math.floor(k) + 1);
+  const rgba = first.map((v, i) => v * (1 - mix) + next[i] * mix);
+  const d = Math.round(Math.abs(Math.hypot(a, y) - r) * 24) / 24;
+  const v = 0.65 * Math.sqrt(energy);
+  const radius = 12 * (0.32 + 0.68 * v);
+  const falloff = 0.91 * Math.exp(-Math.pow(d / (0.68 + 1.55 * v), 2)) + 0.74 * Math.exp(-1.68 * (d / radius) ** 2);
+  rgba[3] *= Math.min(1, v * falloff) * Math.max(0, Math.min(1, (24 - d) / 5));
+  return new Uint8ClampedArray(rgba);
+}
+
+test.each(['active', 'handsFree'] as const)('voice glow matches the lab through attack, travel, reversal and decay in %s', async tone => {
+  const h = await clientHarness(`<script>
+    import OrbLight from '${sourcePath('src/lib/ui/overlay/OrbLight.svelte')}';
+    let { tone, colors, light } = $props();
+    let glowCanvas = $state();
+    let shell = $state({phase:'resting',generation:0});
+    export function move(phase) { shell = { phase, generation: shell.generation + 1 }; }
+  </script><canvas bind:this={glowCanvas}></canvas>
+    <OrbLight {tone} {colors} {light} {shell} {glowCanvas} pose="halo" animationSpeed={3} transitionMs={0} />`);
+  const ctx = installDetailedCanvas2D(h.window);
+  Object.defineProperty(h.window.document, 'timeline', { configurable: true, value: {
+    get currentTime() { return performance.now(); }
+  } });
+  let resize!: () => void;
+  h.install('ResizeObserver', class {
+    constructor(fn: () => void) { resize = fn; }
+    observe() {}
+    disconnect() {}
+  });
+  const original = h.window.HTMLElement.prototype.getBoundingClientRect;
+  let reads = 0, level: number | null = 0.25;
+  const light = { get level() { reads++; return level; } };
+  try {
+    const comp = h.mount({ tone, colors: [TONE_COLOR[tone]], light }) as { move(phase: string): void };
+    const glow = h.target.querySelector<HTMLCanvasElement>('canvas')!;
+    expect([glow.width, glow.height]).toEqual([570, 120]);
+    let resizes = 0, layouts = 0;
+    for (const key of ['width', 'height'] as const) {
+      const dim = glow[key];
+      Object.defineProperty(glow, key, { configurable: true, get: () => dim, set: () => resizes++ });
+    }
+    h.window.HTMLElement.prototype.getBoundingClientRect = function() { layouts++; return original.call(this); };
+    const size = createShellSizeModel('resting', tone);
+    let now = 0, clock = 0, energy = 0, core = 0, orb = true;
+    const move = (phase: 'outward' | 'landed' | 'returning' | 'resting') => {
+      comp.move(phase);
+      h.flush();
+      size.update(phase, tone, now, false);
+      orb = phase === 'resting';
+    };
+    const probe = () => {
+      const { width, height } = size.sample(now, { width: 0, height: 0 });
+      const half = (width - height) / 2;
+      const bins = orb ? 64 : 256;
+      const buf = new Float32Array(3 * bins);
+      const phase = { white: 0, color: 0, gap: 0, stretch: 0 };
+      evalCyclePhase(clock, phase);
+      addHighlights(buf, bins, phase, pair(TONE_COLOR[tone], [[0, 0, 0], [0, 0, 0]]), half / 142);
+      const profile = buildProfile(h.window.devicePixelRatio || 1);
+      const texture = new Uint8ClampedArray(4 * bins * profile.length);
+      fillLightTexture(buf, profile, bins, profile.length, texture, 1 + core);
+      const source = ctx.created.find(c => ctx.textureSizes.get(c)?.width === bins)!;
+      expect(ctx.lastImageData.get(source)).toEqual(texture);
+      if (level === null) return;
+      const pixels = ctx.lastImageData.get(glow)!;
+      let lit = 0, error = 0;
+      for (const col of [0, 39, 70, 71, 72, 190, 249, 253, 267, 284, 285, 290, 302, 316, 320, 433, 497, 498, 499, 530, 569]) {
+        for (let row = 0; row < 120; row += 2) {
+          const x = (col + 0.5) / 1.5 - 190, y = (row + 0.5) / 1.5 - 40;
+          const expected = labPixel(buf, x, y, height / 2 - 1, half, energy, tone === 'handsFree');
+          if (expected[3]) lit++;
+          for (let c = expected[3] ? 0 : 3; c < 4; c++) {
+            error = Math.max(error, Math.abs(expected[c] - pixels[4 * (row * 570 + col) + c]));
+          }
+        }
+      }
+      expect(lit).toBeGreaterThan(0);
+      expect(error).toBeLessThanOrEqual(1);
+    };
+    const step = (dt: number, value: number) => {
+      level = value;
+      const start = reads;
+      now += dt;
+      clock += dt / 1000;
+      h.frame(now);
+      expect(reads - start).toBe(1);
+      expect(h.frames.size).toBe(1);
+      energy = level + (energy - level) * Math.exp(-dt / (level > energy ? 20 : 30));
+      const target = 0.65 * Math.sqrt(value);
+      core = target + (core - target) * Math.exp(-dt / (target > core ? 20 : 30));
+      probe();
+    };
+    h.frame(0);
+    step(20, 0.25);
+    step(710, 0.25);
+    move('outward');
+    probe();
+    step(75, 0.65);
+    move('returning');
+    step(64, 0.65);
+    move('outward');
+    step(200, 1);
+    move('landed');
+    step(100, 1);
+    step(30, 0);
+    move('returning');
+    step(160, 1);
+    step(160, 1);
+    move('resting');
+    probe();
+    level = null;
+    Object.defineProperty(h.window, 'devicePixelRatio', { configurable: true, value: 2 });
+    resize();
+    core = 0;
+    probe();
+    expect([resizes, layouts]).toEqual([0, 0]);
+    await h.unmount();
+    const afterDetach = resizes;
+    resize();
+    expect(resizes).toBe(afterDetach);
+    expect(h.frames.size).toBe(0);
+  } finally {
+    h.window.HTMLElement.prototype.getBoundingClientRect = original;
+    ctx.restore(); await h.cleanup();
+  }
 });
