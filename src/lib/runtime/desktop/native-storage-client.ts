@@ -113,6 +113,12 @@ function normalizeSettingsEnvelope(envelope: PersistedSettings): PersistedSettin
     (typeof settings.microphoneInput !== 'string' || !/^[0-9a-f]{64}$/.test(settings.microphoneInput))) {
     throw new Error('Invalid microphone input.');
   }
+  if (settings.recordingSounds === undefined) settings.recordingSounds = false;
+  if (settings.recordingSoundVolume === undefined) settings.recordingSoundVolume = 50;
+  if (typeof settings.recordingSounds !== 'boolean' || !Number.isInteger(settings.recordingSoundVolume)
+    || settings.recordingSoundVolume < 0 || settings.recordingSoundVolume > 100) {
+    throw new Error('Invalid recording sound settings.');
+  }
   if (settings.voiceIsolation === undefined) settings.voiceIsolation = false;
   if (typeof settings.voiceIsolation !== 'boolean') throw new Error('Invalid voice isolation setting.');
   if (settings.languageMode === undefined) settings.languageMode = settings.language ? 'fixed' : 'automatic';

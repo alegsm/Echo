@@ -203,6 +203,7 @@ impl CaptureBuffer {
         }
         let code = match stream_notification(&error) {
             StreamNotification::Fatal(code) => {
+                self.gate.sounds.revoke_start(self.generation);
                 // The first terminal error ends the session; later ones change nothing.
                 if self.terminal_error.set(code).is_err() {
                     return;
@@ -211,6 +212,7 @@ impl CaptureBuffer {
             }
             StreamNotification::Underrun => CaptureErrorCode::BufferUnderrun,
             StreamNotification::RouteChanged => {
+                self.gate.sounds.revoke_start(self.generation);
                 let _ = self.events.try_send(BackendEvent::DefaultInputChanged(
                     self.generation,
                     "audio_route_changed",

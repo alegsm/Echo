@@ -1394,3 +1394,100 @@ test('reopening Settings ignores an older microphone list that resolves last', a
     expect(select.textContent).not.toContain('Old input');
   } finally { await h.cleanup(); }
 });
+
+test('recording sounds work with no inventory or isolation and save only committed volume changes', async () => {
+  const h = await mountMicrophone(false, async () => { throw new Error(); });
+  try {
+    h.reads[0].resolve({ ...permissions(false), voiceIsolationAvailable: false });
+    await h.settle();
+    const toggle = h.target.querySelector<import('happy-dom').HTMLButtonElement>('[aria-label="Recording sounds"]')!;
+    const slider = h.target.querySelector<import('happy-dom').HTMLInputElement>('#recording-volume')!;
+    expect(toggle.getAttribute('aria-checked')).toBe('false');
+    expect(slider.disabled).toBe(true);
+    expect(slider.getAttribute('aria-valuetext')).toBe('50%');
+    toggle.click();
+    await h.settle();
+    expect(slider.disabled).toBe(false);
+    slider.focus();
+    slider.value = '0';
+    slider.dispatchEvent(new h.window.Event('input', { bubbles: true }));
+    await h.settle();
+    expect(slider.getAttribute('aria-valuetext')).toBe('0%');
+    expect(h.writes).toHaveLength(1);
+    slider.dispatchEvent(new h.window.Event('change', { bubbles: true }));
+    await h.settle();
+    expect(h.window.document.activeElement).toBe(slider);
+    toggle.click();
+    await h.settle();
+    expect(slider.disabled).toBe(true);
+    expect(slider.value).toBe('0');
+    expect(h.writes).toEqual([
+      { expectedRevision: 7, patch: { recordingSounds: true } },
+      { expectedRevision: 8, patch: { recordingSoundVolume: 0 } },
+      { expectedRevision: 9, patch: { recordingSounds: false } }
+    ]);
+  } finally { await h.cleanup(); }
+});
+
+test('recording volume coalesces commits across remounts and discards stale changes on conflict', async () => {
+  const h = await clientHarness(`<script>
+    import MicrophonePanel from '${sourcePath('src/lib/ui/dashboard/panels/MicrophonePanel.svelte')}';
+    import { provideDashboardContext } from '${sourcePath('src/lib/ui/dashboard/context.ts')}';
+    let { save } = $props();
+    let settings = $state({ voiceIsolation: false, recordingSounds: true, recordingSoundVolume: 50 });
+    let revision = $state(1), shown = $state(true);
+    provideDashboardContext({
+      runtime: () => undefined, settings: () => settings, settingsRevision: () => revision,
+      snapshot: () => ({ state: 'idle' }), permissionCheckState: () => 'unknown',
+      async updateSettings(patch, change) {
+        const reply = await save(patch, change);
+        revision++;
+        settings.recordingSoundVolume = reply.value;
+        if (reply.failed) throw new Error('lost reply');
+        return settings;
+      }
+    });
+    export const show = value => shown = value;
+  </script>{#if shown}<MicrophonePanel />{/if}`);
+  try {
+    const writes: unknown[] = [];
+    const replies: PromiseWithResolvers<{ value: number; failed?: boolean }>[] = [];
+    const { show } = h.mount({ save(patch: unknown, change: unknown) {
+      writes.push([patch, change]);
+      const reply = Promise.withResolvers<{ value: number; failed?: boolean }>();
+      replies.push(reply);
+      return reply.promise;
+    } }) as { show: (value: boolean) => void };
+    const slider = () => h.target.querySelector<import('happy-dom').HTMLInputElement>('#recording-volume')!;
+    const remount = () => { show(false); h.flush(); show(true); h.flush(); };
+    const commit = (value: string) => {
+      expect(slider().disabled).toBe(false);
+      slider().value = value;
+      for (const type of ['input', 'change']) slider().dispatchEvent(new h.window.Event(type, { bubbles: true }));
+      h.settleEvents();
+    };
+    const settle = async () => { await Promise.resolve(); await Promise.resolve(); h.settleEvents(); };
+    slider().value = '75';
+    slider().dispatchEvent(new h.window.Event('input', { bubbles: true }));
+    h.settleEvents();
+    remount();
+    expect(slider().value).toBe('50');
+    commit('51'); commit('52'); remount(); commit('53');
+    expect(writes).toHaveLength(1);
+    replies[0].resolve({ value: 51 }); await settle();
+    expect(writes).toEqual([
+      [{ recordingSoundVolume: 51 }, { revision: 1 }],
+      [{ recordingSoundVolume: 53 }, { revision: 2 }]
+    ]);
+    commit('54');
+    replies[1].resolve({ value: 10, failed: true }); await settle();
+    remount();
+    expect(writes).toHaveLength(2);
+    expect(slider().value).toBe('10');
+    expect(h.target.querySelector('#sound-status')?.textContent).toContain('Could not save');
+    commit('100');
+    replies[2].resolve({ value: 100, failed: true }); await settle();
+    expect(slider().value).toBe('100');
+    expect(h.target.querySelector('#sound-status')?.textContent).toBe('');
+  } finally { await h.cleanup(); }
+});

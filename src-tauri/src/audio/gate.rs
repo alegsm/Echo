@@ -20,6 +20,7 @@ struct ActiveIntent {
 #[derive(Default)]
 pub(crate) struct CaptureGate {
     state: Mutex<GateState>,
+    pub(super) sounds: super::sounds::Sounds,
     next_generation: AtomicU64,
     current_generation: AtomicU64,
 }
@@ -27,6 +28,7 @@ pub(crate) struct CaptureGate {
 #[derive(Default)]
 struct GateState {
     active: Option<ActiveIntent>,
+    completion: Option<ActiveIntent>,
     cancelled: Vec<CancelledIntent>,
 }
 
@@ -64,6 +66,8 @@ impl CaptureGate {
             return Err(CaptureError::busy(intent.phase, intent.purpose));
         }
         let generation = self.next_generation.fetch_add(1, Ordering::Relaxed) + 1;
+        state.completion = None;
+        self.sounds.reserve(generation);
         state.active = Some(ActiveIntent {
             owner: owner.clone(),
             intent_id: intent.intent_id.clone(),
@@ -75,6 +79,7 @@ impl CaptureGate {
         self.current_generation.store(generation, Ordering::Release);
         Ok(CaptureReservation {
             microphone_input: None,
+            sound_volume: 0,
             route: None,
             replacements: Default::default(),
             owner,
@@ -106,6 +111,9 @@ impl CaptureGate {
                 .as_mut()
                 .filter(|intent| intent.generation == generation)
             {
+                if phase == super::types::CapturePhase::Stopping {
+                    self.sounds.revoke_start(generation);
+                }
                 intent.phase = phase;
             }
         }
@@ -114,6 +122,17 @@ impl CaptureGate {
     pub(crate) fn cancel(&self, request: &CancelCapture) -> Result<bool, CaptureError> {
         let mut state = self.lock_state()?;
         let Some(intent) = state.active.as_ref() else {
+            if state.completion.as_ref().is_some_and(|intent| {
+                intent.owner == request.owner
+                    && intent.intent_id == request.intent_id
+                    && request
+                        .session_id
+                        .as_ref()
+                        .is_none_or(|id| intent.session_id.as_ref() == Some(id))
+            }) {
+                self.sounds.revoke();
+                state.completion = None;
+            }
             add_tombstone(&mut state, request);
             return Ok(false);
         };
@@ -133,35 +152,55 @@ impl CaptureGate {
         }
         add_tombstone(&mut state, request);
         state.active = None;
+        self.sounds.revoke();
         self.current_generation.store(0, Ordering::Release);
         Ok(true)
     }
 
     pub(crate) fn release(&self, generation: u64) {
-        self.release_current(generation);
+        self.release_current(generation, false);
     }
 
-    pub(crate) fn release_current(&self, generation: u64) -> bool {
+    pub(crate) fn release_current(&self, generation: u64, completion: bool) -> bool {
         if let Ok(mut state) = self.state.lock() {
             if state
                 .active
                 .as_ref()
                 .is_some_and(|intent| intent.generation == generation)
             {
-                state.active = None;
-                return self.current_generation.swap(0, Ordering::AcqRel) == generation;
+                let current = self.current_generation.swap(0, Ordering::AcqRel) == generation;
+                let active = state.active.take();
+                if current && completion {
+                    self.sounds.allow_stop(generation);
+                    state.completion = active;
+                } else {
+                    self.sounds.revoke();
+                }
+                return current;
             }
         }
         false
     }
 
     pub(crate) fn invalidate(&self, generation: u64) {
-        if self.current_generation.load(Ordering::Acquire) == generation {
-            self.current_generation.store(0, Ordering::Release);
+        if let Ok(state) = self.state.lock() {
+            if self
+                .current_generation
+                .compare_exchange(generation, 0, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+                || state
+                    .completion
+                    .as_ref()
+                    .is_some_and(|intent| intent.generation == generation)
+            {
+                self.sounds.revoke();
+            }
         }
     }
 
     pub(crate) fn invalidate_current(&self) {
+        let _state = self.state.lock();
+        self.sounds.revoke();
         self.current_generation.store(0, Ordering::Release);
     }
 
@@ -173,7 +212,16 @@ impl CaptureGate {
                 .is_some_and(|intent| intent.owner == *owner)
             {
                 state.active = None;
+                self.sounds.revoke();
                 self.current_generation.store(0, Ordering::Release);
+            }
+            if state
+                .completion
+                .as_ref()
+                .is_some_and(|intent| intent.owner == *owner)
+            {
+                self.sounds.revoke();
+                state.completion = None;
             }
             state.cancelled.retain(|intent| intent.owner != *owner);
         }

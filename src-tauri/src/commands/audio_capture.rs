@@ -111,6 +111,11 @@ async fn start_capture_with<R: tauri::Runtime>(
         let storage = app.state::<crate::storage::EchoStorage>();
         let mut settings = storage.read_settings().ok()?.settings;
         let microphone_input = settings.microphone_input.take();
+        let sound_volume = if settings.recording_sounds {
+            settings.recording_sound_volume
+        } else {
+            0
+        };
         let mut route = super::stt::settings::freeze_settings(
             settings,
             &models,
@@ -127,10 +132,11 @@ async fn start_capture_with<R: tauri::Runtime>(
             std::sync::Arc::new(route),
             storage.replacement_matcher(),
             microphone_input,
+            sound_volume,
         ))
     })
     .await;
-    let Ok(Some((route, matcher, microphone_input))) = frozen else {
+    let Ok(Some((route, matcher, microphone_input, sound_volume))) = frozen else {
         cancel_reservation(
             capture,
             &pending.owner,
@@ -139,6 +145,7 @@ async fn start_capture_with<R: tauri::Runtime>(
         );
         return Err(unavailable("settings"));
     };
+    pending.reservation.sound_volume = sound_volume;
     pending.reservation.microphone_input = microphone_input;
     pending.reservation.route = Some(route);
     pending.reservation.replacements = matcher;
@@ -504,6 +511,7 @@ mod tests {
                 ..Default::default()
             },
         );
+        let sounds = crate::audio::tests::fixtures::observe_sounds(&capture);
         let request = |id: &str| StartAudioCaptureRequest {
             intent_id: id.into(),
             purpose: CapturePurpose::PushToTalk,
@@ -593,6 +601,14 @@ mod tests {
                             microphone_input: crate::storage::PatchValue::Value(
                                 (source == TranscriptionSource::Hosted).then(|| selected.clone()),
                             ),
+                            recording_sounds: Some(source == TranscriptionSource::Hosted),
+                            recording_sound_volume: Some(
+                                if source == TranscriptionSource::Hosted {
+                                    37
+                                } else {
+                                    0
+                                },
+                            ),
                             transcription_source: Some(source),
                             ..Default::default()
                         },
@@ -629,6 +645,12 @@ mod tests {
                 .lease_artifact(owner.clone(), meta.artifact_id.clone())
                 .unwrap();
             assert!(lease.route.unwrap().local.is_none());
+            assert_eq!(
+                sounds
+                    .recv_timeout(std::time::Duration::from_secs(1))
+                    .unwrap(),
+                (false, 37)
+            );
             capture
                 .release_artifact(crate::audio::ArtifactReleaseRequest {
                     owner,

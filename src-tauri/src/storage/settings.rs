@@ -33,6 +33,12 @@ fn encode(settings: &PersistedSettings, marker: Option<&str>) -> StorageResult<S
     if settings.microphone_input.is_none() {
         fields.remove("microphoneInput");
     }
+    if !settings.recording_sounds {
+        fields.remove("recordingSounds");
+    }
+    if settings.recording_sound_volume == super::models::default_sound_volume() {
+        fields.remove("recordingSoundVolume");
+    }
     if !settings.voice_isolation {
         fields.remove("voiceIsolation");
     }
@@ -254,6 +260,10 @@ pub(super) fn read(connection: &Connection) -> StorageResult<SettingsEnvelope> {
         _microphone_input: Option<String>,
         #[serde(default, rename = "voiceIsolation")]
         _voice_isolation: bool,
+        #[serde(default, rename = "recordingSounds")]
+        _recording_sounds: bool,
+        #[serde(default, rename = "recordingSoundVolume")]
+        _recording_sound_volume: u8,
         #[serde(
             default,
             rename = "transcriptionSource",
@@ -445,6 +455,14 @@ fn voice_isolation_old_rows_default_off_and_ambiguous_rows_fail_closed() {
         (r#""microphoneInput":null"#, false),
         (r#""microphoneInput":"device""#, false),
         (r#""microphoneInput":"a","microphoneInput":"b""#, false),
+        (r#""recordingSounds":false,"recordingSounds":true"#, false),
+        (
+            r#""recordingSoundVolume":20,"recordingSoundVolume":30"#,
+            false,
+        ),
+        (r#""recordingSounds":null"#, false),
+        (r#""recordingSoundVolume":null"#, false),
+        (r#""recordingSoundVolume":101"#, false),
         (r#""voiceIsolation":true"#, true),
         (r#""voiceIsolation":null"#, false),
         (r#""voiceIsolation":1"#, false),

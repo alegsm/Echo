@@ -3,8 +3,13 @@ import type { DashboardContext } from '../context';
 
 type MicrophoneContext = Pick<DashboardContext,
   'runtime' | 'settings' | 'settingsRevision' | 'snapshot' | 'permissions' | 'permissionCheckState' | 'updateSettings' | 'refreshPermissions'>;
+type SoundChange = { recordingSounds: boolean } | { recordingSoundVolume: number };
 export type MicrophoneState = {
   saving: boolean;
+  savingSound?: 'switch' | 'volume';
+  soundFailure?: SoundChange;
+  volumeDraft?: { value: number; revision: number };
+  queuedVolume?: number;
   failedAt?: number;
   savingInput?: boolean;
   inputFailedAt?: number;
@@ -19,6 +24,8 @@ const pending = new WeakMap<MicrophoneContext, MicrophoneState>();
 export function createMicrophoneController(ctx: MicrophoneContext, initial: MicrophoneState) {
   const state = pending.get(ctx) ?? initial;
   pending.set(ctx, state);
+  // An input preview without a change event belongs only to its mounted slider.
+  if (!state.savingSound) state.volumeDraft = undefined;
 
   const revision = () => ctx.settingsRevision?.() ?? 0;
   const failed = () => state.failedAt === revision();
@@ -70,7 +77,7 @@ export function createMicrophoneController(ctx: MicrophoneContext, initial: Micr
     const saved = ctx.settings().microphoneInput;
     // Keep displaying the committed choice while the write is outstanding.
     select.value = saved ?? '';
-    if (state.savingInput || state.saving || saved === microphoneInput) return;
+    if (busy() || saved === microphoneInput) return;
     if (microphoneInput && (state.loading || !state.inputs?.some(input => input.selectable && input.id === microphoneInput))) return;
     state.savingInput = true;
     state.inputFailedAt = undefined;
@@ -107,7 +114,7 @@ export function createMicrophoneController(ctx: MicrophoneContext, initial: Micr
   }
 
   function disabled() {
-    return Boolean(state.savingInput) || state.saving || (!ctx.settings().voiceIsolation && availability() !== 'available');
+    return busy() || (!ctx.settings().voiceIsolation && availability() !== 'available');
   }
 
   async function toggle() {
@@ -124,6 +131,82 @@ export function createMicrophoneController(ctx: MicrophoneContext, initial: Micr
       if (error === 'voice_isolation_unavailable') void ctx.refreshPermissions();
     } finally {
       state.saving = false;
+    }
+  }
+
+  function busy() {
+    return Boolean(state.savingInput || state.saving || state.savingSound);
+  }
+
+  function volumeDisabled() {
+    return !ctx.settings().recordingSounds || (busy() && state.savingSound !== 'volume');
+  }
+
+  function volume() {
+    const draft = state.volumeDraft;
+    if (draft && (draft.revision === revision() || state.savingSound === 'volume')) return draft.value;
+    return ctx.settings().recordingSoundVolume;
+  }
+
+  function previewVolume(value: number) {
+    if (volumeDisabled()) return;
+    const draft = { value, revision: state.volumeDraft?.revision ?? revision() };
+    state.volumeDraft = draft;
+    return draft;
+  }
+
+  function commitVolume(value: number) {
+    const draft = previewVolume(value);
+    if (!draft) return;
+    if (state.savingSound === 'volume') {
+      state.queuedVolume = value;
+      return;
+    }
+    void saveSound({ recordingSoundVolume: value }, draft.revision);
+  }
+
+  function toggleSounds() {
+    if (busy()) return;
+    state.volumeDraft = undefined;
+    void saveSound({ recordingSounds: !ctx.settings().recordingSounds }, revision());
+  }
+
+  function matches(change: SoundChange) {
+    return 'recordingSounds' in change
+      ? ctx.settings().recordingSounds === change.recordingSounds
+      : ctx.settings().recordingSoundVolume === change.recordingSoundVolume;
+  }
+
+  function soundFailed() {
+    return state.soundFailure !== undefined && !matches(state.soundFailure);
+  }
+
+  // A reply may arrive after another writer's event. Only advance the draft
+  // through a successful, single-revision commit of this exact change.
+  async function saveSound(change: SoundChange, expected: number) {
+    state.savingSound = 'recordingSounds' in change ? 'switch' : 'volume';
+    state.soundFailure = undefined;
+    try {
+      while (!matches(change)) {
+        await ctx.updateSettings(change, { revision: expected });
+        if (!matches(change) || revision() !== expected + 1) throw new Error('Settings changed');
+        expected++;
+        if (state.volumeDraft) state.volumeDraft.revision = expected;
+        if (state.queuedVolume === undefined) break;
+        change = { recordingSoundVolume: state.queuedVolume };
+        state.queuedVolume = undefined;
+      }
+      if ('recordingSoundVolume' in change && state.volumeDraft?.value === change.recordingSoundVolume) {
+        state.volumeDraft = undefined;
+      }
+    } catch {
+      // The desktop store reloads before rejecting, even on a lost reply.
+      const target = state.queuedVolume === undefined ? change : { recordingSoundVolume: state.queuedVolume };
+      if (!matches(target)) state.soundFailure = target;
+      state.volumeDraft = undefined;
+      state.queuedVolume = undefined;
+    } finally {
+      state.savingSound = undefined;
     }
   }
 
@@ -146,5 +229,6 @@ export function createMicrophoneController(ctx: MicrophoneContext, initial: Micr
     return active ? prefix.trim() : prefix + 'On for the next recording.';
   }
 
-  return { failed, disabled, toggle, status, state, watch, refresh, choose, missing, inputStatus };
+  return { busy, toggleSounds, volume, volumeDisabled, previewVolume, commitVolume, soundFailed,
+    failed, disabled, toggle, status, state, watch, refresh, choose, missing, inputStatus };
 }

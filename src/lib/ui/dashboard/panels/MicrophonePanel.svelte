@@ -6,7 +6,8 @@
 
   const ctx = getDashboardContext();
   const initial = $state<MicrophoneState>({ saving: false });
-  const { failed, disabled, toggle, status, state: view, watch, refresh, choose, missing, inputStatus } = createMicrophoneController(ctx, initial);
+  const { busy, toggleSounds, volume, volumeDisabled, previewVolume, commitVolume, soundFailed,
+    failed, disabled, toggle, status, state: view, watch, refresh, choose, missing, inputStatus } = createMicrophoneController(ctx, initial);
   $effect(() => {
     const runtime = ctx.runtime();
     if (runtime) return untrack(() => watch(runtime));
@@ -22,7 +23,7 @@
       <label for="microphone-input">Input</label>
       <div class="microphone-row">
         <select id="microphone-input" class="language-picker" aria-describedby="microphone-status"
-          value={ctx.settings().microphoneInput ?? ''} aria-disabled={view.savingInput || view.saving}
+          value={ctx.settings().microphoneInput ?? ''} aria-disabled={busy()}
           onchange={event => void choose(event.currentTarget)}>
           <option value="">System default</option>
           {#if missing()}
@@ -49,6 +50,26 @@
         aria-describedby="isolation-help isolation-status" aria-checked={ctx.settings().voiceIsolation}
         aria-disabled={disabled()} onclick={() => void toggle()}></button>
     </div>
+    <div class="sounds">
+      <div class="microphone-row">
+        <div>
+          <span>Recording sounds</span>
+          <p id="sound-help">Start plays only when Echo detects headphones. Stop plays after recording ends.</p>
+        </div>
+        <button type="button" class="echo-switch" role="switch" aria-label="Recording sounds"
+          aria-describedby="sound-help sound-status" aria-checked={ctx.settings().recordingSounds}
+          aria-disabled={busy()} onclick={toggleSounds}></button>
+      </div>
+      <div class="microphone-row volume">
+        <label for="recording-volume">Volume</label>
+        <input type="range" id="recording-volume" min="0" max="100" step="1"
+          value={volume()} aria-valuetext={volume() + '%'} aria-describedby="sound-status" disabled={volumeDisabled()}
+          oninput={event => previewVolume(event.currentTarget.valueAsNumber)}
+          onchange={event => commitVolume(event.currentTarget.valueAsNumber)} />
+        <span aria-hidden="true">{volume()}%</span>
+      </div>
+      <p id="sound-status" role="status" class:failed={soundFailed()}>{view.savingSound ? 'Saving…' : soundFailed() ? 'Could not save recording sounds. Try again.' : ''}</p>
+    </div>
   </DashboardCard>
 </section>
 
@@ -58,6 +79,10 @@
   .microphone-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
   .input { padding-bottom: 16px; margin-bottom: 16px; border-bottom: 1px solid var(--echo-hairline); }
   .input .microphone-row { margin-top: 8px; gap: 10px; }
+  .sounds { border-top: 1px solid var(--echo-hairline); padding-top: 16px; margin-top: 16px; overflow-wrap: anywhere; }
+  .volume { margin-top: 10px; gap: 10px; }
+  .volume input { flex: 1; margin: 0; min-width: 0; height: 32px; accent-color: var(--tone-record); }
+  .volume span { width: 5ch; text-align: right; font-variant-numeric: tabular-nums; }
   select { flex: 1; min-width: 0; }
   .input button { min-height: 38px; padding: 6px 14px; border: 0; border-radius: var(--r-bar); background: var(--echo-fill-1); box-shadow: inset 0 0 0 1px var(--echo-hairline); color: var(--echo-fg); font: var(--t-label); cursor: pointer; }
   .input button[aria-disabled="false"]:hover { background: var(--echo-fill-2); }

@@ -19,6 +19,7 @@ mod processing;
 mod protected;
 mod resample;
 mod segmenter;
+mod sounds;
 mod tail_level;
 mod types;
 pub(crate) mod wav;

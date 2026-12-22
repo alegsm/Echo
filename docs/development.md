@@ -26,6 +26,8 @@ Background mode adds two behaviors that reach outside a checkout. Read both befo
 - **Single instance.** Echo allows one running copy per app identifier. After a packaged Echo of this version has started, `bun run tauri:dev` with the same identifier (`app.echostt.desktop`) hands its launch to the packaged Echo through the single-instance plugin and exits, so no development window opens. Quit the packaged Echo first, from the tray's **Quit Echo** or, on macOS, with Cmd+Q while its dashboard is open. With the dashboard hidden, Echo is out of the Dock and Cmd+Tab, so use **Quit Echo**. A running development build does the same to a packaged launch. A development build also writes a real login item for its own executable if you turn on **Start Echo at login**. Turn it off before you quit.
 - **Settings downgrade.** Quit Echo and back up [`echo.sqlite3`](../README.md#locations) before using a new build. Restore a backup from the target version before downgrading. Echo 0.3.2 rejects newer keys such as `runInBackground` and `launchAtLogin`. Removing those keys alone cannot undo later Local settings.
 
+Before downgrading to a build without Recording sounds, enable sounds in Settings > Microphone, set Volume to 50%, then switch sounds off. Wait for each save before quitting. Verify that the settings row omits both `recordingSounds` and `recordingSoundVolume` and retains unrelated settings. See the [tone replacement guide](../src-tauri/assets/sounds/README.md) for file requirements and the offline check.
+
 Before downgrading to a build without input selection, choose **System default** in Settings > Microphone in the newer build. Verify that the settings row omits `microphoneInput`, then quit Echo. Older builds reject that key. Keep the backup and follow the other downgrade steps.
 
 Before downgrading to a build without Voice isolation, turn it off in Settings > Microphone in the newer build. This removes `voiceIsolation` from the saved row. Older builds reject that key. Other downgrade restrictions still apply.
@@ -451,6 +453,10 @@ CI uses `bun audit --audit-level=moderate`: moderate, high and critical npm advi
 Keep bundled font license and source records with their assets.
 
 ## Physical acceptance
+
+Test Recording sounds in a packaged build on each OS. Check the default, volume retention after restart, zero volume and both recording gestures. Compare first and last words and key-to-audio latency with sounds on and off (150 ms p50, 300 ms p95). Check for leakage with headphones, speakers, shared devices and Bluetooth profile changes. Repeat with Voice isolation where available.
+
+Switch routes during playback, unplug headphones and restart immediately after stop. Listen for queued audio in the next capture and check the transcript. Verify start suppression for unverified routes and stop after stream closure for normal, short, silent and automatic stops. Check cancellation, interruption and re-copy. Synthetic tests cannot establish acoustic isolation, hardware buffering or driver behavior.
 
 With synthetic speech and an approved test destination, disconnect the active input during a hold and during hands-free recording. Repeat during stop, after a preview and with Voice isolation enabled. Check that the overlay announces interruption once and the countdown stays quiet. A held shortcut must stay inactive until release. Verify keyboard access to **Recover to History** and **Discard** and focus after each action. Check that changing the system default while callbacks continue leaves recording active.
 

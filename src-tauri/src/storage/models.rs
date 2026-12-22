@@ -143,6 +143,10 @@ pub struct PersistedSettings {
     #[serde(default)]
     pub voice_isolation: bool,
     #[serde(default)]
+    pub recording_sounds: bool,
+    #[serde(default = "default_sound_volume")]
+    pub recording_sound_volume: u8,
+    #[serde(default)]
     pub transcription_source: TranscriptionSource,
     #[serde(default)]
     pub local_model: LocalModel,
@@ -174,6 +178,10 @@ pub struct PersistedSettings {
     pub launch_at_login: bool,
 }
 
+pub(super) fn default_sound_volume() -> u8 {
+    50
+}
+
 fn default_recopy_on_double_tap() -> bool {
     true
 }
@@ -183,6 +191,8 @@ impl Default for PersistedSettings {
         Self {
             microphone_input: None,
             voice_isolation: false,
+            recording_sounds: false,
+            recording_sound_volume: default_sound_volume(),
             transcription_source: TranscriptionSource::Hosted,
             local_model: LocalModel::default(),
             apple_speech_locale: None,
@@ -227,6 +237,18 @@ pub struct SettingsPatch {
         skip_serializing_if = "Option::is_none"
     )]
     pub voice_isolation: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "explicit_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub recording_sounds: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "explicit_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub recording_sound_volume: Option<u8>,
     #[serde(
         default,
         deserialize_with = "explicit_value",
@@ -327,6 +349,8 @@ pub struct SettingsEnvelope {
 pub enum SettingsField {
     MicrophoneInput,
     VoiceIsolation,
+    RecordingSounds,
+    RecordingSoundVolume,
     PushToTalkShortcut,
     FallbackShortcut,
     TranscriptionSource,

@@ -1604,3 +1604,268 @@ fn microphone_input_rejects_invalid_config_and_cancellation_during_fallback() {
         .iter()
         .all(|event| !event.microphone_fallback));
 }
+
+fn sound_reservation(capture: &DesktopAudioCapture, id: &str) -> CaptureReservation {
+    let mut reservation = capture
+        .reserve(owner("overlay"), intent(id, CapturePurpose::PushToTalk))
+        .unwrap();
+    reservation.sound_volume = 35;
+    reservation
+}
+
+#[test]
+fn recording_sounds_use_accepted_pcm_and_closed_stream_once_without_changing_speech() {
+    use std::sync::{mpsc, Arc};
+    let samples = vec![0.2; 14_400];
+    for (automatic, fallback) in [(false, false), (true, false), (false, true)] {
+        let mut backend = FakeBackend::sequence([PlayBehavior::Samples(samples.clone())]);
+        backend.endpoint = Some(cpal::DeviceId::new(cpal::ALL_HOSTS[0], "fixture"));
+        backend
+            .resolutions
+            .push_back(Ok((!fallback).then(|| "selected".into())));
+        let drops = backend.drops();
+        let capture = spawn_coordinator(backend, test_policy());
+        capture.freeze_time();
+        let (tx, rx) = mpsc::channel();
+        assert!(capture
+            .inner
+            .gate
+            .sounds
+            .output
+            .set(Arc::new(move |cue| {
+                tx.send((cue.start(), drops.load(Ordering::Relaxed), cue))
+                    .unwrap();
+            }))
+            .is_ok());
+        let mut reservation = sound_reservation(&capture, "speech");
+        reservation.microphone_input = Some("selected".into());
+        let session = capture.begin(reservation).unwrap();
+        assert_eq!(session.microphone_fallback, fallback);
+        let opening = if cfg!(windows) && fallback {
+            assert!(!capture.inner.gate.sounds.started());
+            None
+        } else {
+            let (start, drops, cue) = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            assert!(start);
+            assert_eq!(drops, 0);
+            assert_eq!(cue.input.as_ref().unwrap().id(), "fixture");
+            Some(cue)
+        };
+        if automatic {
+            capture.advance_time(Duration::from_secs(600));
+        }
+        let request = StopCapture {
+            owner: owner("overlay"),
+            intent_id: session.intent_id,
+            session_id: session.session_id,
+        };
+        let metadata = capture.stop(request.clone()).unwrap();
+        assert!(capture
+            .inner
+            .gate
+            .sounds
+            .stop_requested
+            .load(Ordering::Relaxed));
+        assert!(opening.is_none_or(|cue| !cue.valid()));
+        let (start, drops, completion) = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(!start);
+        assert_eq!(drops, 1);
+        assert_eq!(
+            capture.stop(request).unwrap().artifact_id,
+            metadata.artifact_id
+        );
+        let lease = capture
+            .lease_artifact(owner("overlay"), metadata.artifact_id.clone())
+            .unwrap();
+        let audio = capture
+            .read_artifact(owner("overlay"), metadata.artifact_id, lease.lease_id)
+            .unwrap();
+        assert_eq!(&*audio.whole_wav(), encode_wav(&samples, 48000, 1));
+        let _muted = capture
+            .reserve(
+                owner("overlay"),
+                intent("restart", CapturePurpose::PushToTalk),
+            )
+            .unwrap();
+        assert!(!completion.valid());
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[test]
+fn recording_sounds_complete_silence_and_short_recordings_but_skip_empty_start() {
+    for short in [false, true] {
+        let mut policy = test_policy();
+        policy.minimum_sample_count = 10;
+        policy.minimum_signal_rms = 0.003;
+        policy.minimum_signal_peak = 0.02;
+        let mut backend =
+            FakeBackend::sequence([PlayBehavior::Samples(vec![
+                0.;
+                if short { 0 } else { 14400 }
+            ])]);
+        if short {
+            backend.endpoint = Some(cpal::DeviceId::new(cpal::ALL_HOSTS[0], "empty"));
+        }
+        let capture = spawn_coordinator(backend, policy);
+        let sounds = observe_sounds(&capture);
+        let session = capture.begin(sound_reservation(&capture, "quiet")).unwrap();
+        if short {
+            assert!(!capture.inner.gate.sounds.started());
+        }
+        let error = capture
+            .stop(StopCapture {
+                owner: owner("overlay"),
+                intent_id: session.intent_id,
+                session_id: session.session_id,
+            })
+            .unwrap_err();
+        assert_eq!(
+            error.code,
+            if short {
+                CaptureErrorCode::RecordingTooShort
+            } else {
+                CaptureErrorCode::LowSignal
+            }
+        );
+        assert_eq!(
+            sounds.recv_timeout(Duration::from_secs(1)).unwrap(),
+            (false, 35)
+        );
+    }
+}
+
+#[test]
+fn recording_sounds_stay_idle_on_mute_interruption_and_failed_play() {
+    let mut backend = FakeBackend::sequence([
+        PlayBehavior::FailedPlay(CaptureErrorCode::StreamPlayFailed, vec![0.2; 14400]),
+        PlayBehavior::Samples(vec![0.2; 14400]),
+        PlayBehavior::Script(vec![
+            FakeCallback::Pcm(vec![0.2; 14400]),
+            FakeCallback::Notify(cpal::ErrorKind::DeviceNotAvailable),
+        ]),
+    ]);
+    backend.endpoint = Some(cpal::DeviceId::new(cpal::ALL_HOSTS[0], "fixture"));
+    let capture = spawn_coordinator(backend, test_policy());
+    assert!(capture
+        .begin(sound_reservation(&capture, "failed"))
+        .is_err());
+    let muted = begin(&capture, owner("overlay"), "muted");
+    capture
+        .stop(StopCapture {
+            owner: owner("overlay"),
+            intent_id: muted.intent_id,
+            session_id: muted.session_id,
+        })
+        .unwrap();
+    let interrupted = capture
+        .begin(sound_reservation(&capture, "interrupted"))
+        .unwrap();
+    assert!(
+        capture
+            .stop(StopCapture {
+                owner: owner("overlay"),
+                intent_id: interrupted.intent_id,
+                session_id: interrupted.session_id
+            })
+            .unwrap()
+            .interrupted
+    );
+    assert!(!capture.inner.gate.sounds.started());
+}
+
+fn recording_with_start() -> (
+    DesktopAudioCapture,
+    FakeInput,
+    CaptureSessionMetadata,
+    sounds::Cue,
+) {
+    use std::sync::{mpsc, Arc};
+    let (mut backend, input) =
+        FakeBackend::continuous_with(PlayBehavior::Samples(vec![0.2; 14400]));
+    backend.endpoint = Some(cpal::DeviceId::new(cpal::ALL_HOSTS[0], "fixture"));
+    backend.resolutions.push_back(Ok(Some("selected".into())));
+    let capture = spawn_coordinator(backend, test_policy());
+    let (tx, rx) = mpsc::channel();
+    assert!(capture
+        .inner
+        .gate
+        .sounds
+        .output
+        .set(Arc::new(move |cue| {
+            let _ = tx.send(cue);
+        }))
+        .is_ok());
+    let mut reservation = sound_reservation(&capture, "speech");
+    reservation.microphone_input = Some("selected".into());
+    let session = capture.begin(reservation).unwrap();
+    assert!(!session.microphone_fallback);
+    let cue = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert!(cue.start());
+    assert_eq!(cue.input.as_ref().unwrap().id(), "fixture");
+    assert!(cue.permit_current());
+    (capture, input, session, cue)
+}
+
+#[test]
+fn recording_sound_recopy_revokes_the_submitted_start_without_requesting_stop() {
+    let (capture, _input, session, cue) = recording_with_start();
+    capture
+        .cancel(CancelCapture {
+            owner: owner("overlay"),
+            intent_id: session.intent_id,
+            session_id: Some(session.session_id),
+            reason: "recopy",
+        })
+        .unwrap();
+    assert!(!cue.permit_current());
+    assert_eq!(capture.snapshot().unwrap().phase, CapturePhase::Idle);
+    assert!(!capture
+        .inner
+        .gate
+        .sounds
+        .stop_requested
+        .load(Ordering::Relaxed));
+}
+
+#[test]
+fn recording_sound_device_changed_revokes_the_submitted_start_during_capture() {
+    let (capture, input, _session, cue) = recording_with_start();
+    input.report([cpal::ErrorKind::DeviceChanged]);
+    assert!(!cue.permit_current());
+    assert_eq!(capture.snapshot().unwrap().phase, CapturePhase::Recording);
+}
+
+#[test]
+fn recording_sound_cancellation_wins_before_and_after_release() {
+    for before in [false, true] {
+        let gate = CaptureGate::default();
+        let reservation = gate
+            .reserve(
+                owner("overlay"),
+                intent("end", CapturePurpose::PushToTalk),
+                None,
+            )
+            .unwrap();
+        gate.attach_session(&reservation, "id").unwrap();
+        gate.set_phase(reservation.generation, CapturePhase::Stopping);
+        let cancel = || {
+            gate.cancel(&CancelCapture {
+                owner: owner("overlay"),
+                intent_id: "end".into(),
+                session_id: Some("id".into()),
+                reason: "cancel",
+            })
+            .unwrap()
+        };
+        if before {
+            assert!(cancel());
+        }
+        assert_eq!(gate.release_current(reservation.generation, true), !before);
+        if !before {
+            assert!(!cancel());
+        }
+        gate.sounds.submit(reservation.generation, 50, None);
+        assert!(!gate.sounds.started());
+    }
+}

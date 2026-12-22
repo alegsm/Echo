@@ -429,6 +429,77 @@ mod tests {
     }
 
     #[test]
+    fn recording_sounds_persist_only_nondefaults_and_reject_invalid_changes() {
+        for invalid in [
+            r#"{"recordingSounds":null}"#,
+            r#"{"recordingSounds":1}"#,
+            r#"{"recordingSounds":true,"recordingSounds":false}"#,
+            r#"{"recordingSoundVolume":null}"#,
+            r#"{"recordingSoundVolume":"20"}"#,
+            r#"{"recordingSoundVolume":0.5}"#,
+            r#"{"recordingSoundVolume":-1}"#,
+            r#"{"recordingSoundVolume":0,"recordingSoundVolume":50}"#,
+        ] {
+            assert!(serde_json::from_str::<SettingsPatch>(invalid).is_err());
+        }
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.sqlite3");
+        let storage = crate::storage::test_support::initialized(&path);
+        let original = storage.read_settings().unwrap();
+        let wire = serde_json::to_value(&original.settings).unwrap();
+        assert_eq!(wire["recordingSounds"], false);
+        assert_eq!(wire["recordingSoundVolume"], 50);
+        let row = || {
+            rusqlite::Connection::open(&path)
+                .unwrap()
+                .query_row("SELECT value_json FROM settings WHERE id=1", [], |r| {
+                    r.get::<_, String>(0)
+                })
+                .unwrap()
+        };
+        let legacy = row();
+        assert!(!legacy.contains("recordingSound"));
+        let save = |storage: &EchoStorage, revision, patch| {
+            commit_settings(
+                storage,
+                revision,
+                serde_json::from_value(patch).unwrap(),
+                || panic!("isolation probe"),
+                |_| panic!("input probe"),
+                |_| panic!("login change"),
+                |_| Ok(()),
+            )
+        };
+        assert!(save(
+            &storage,
+            0,
+            serde_json::json!({"recordingSounds":true, "recordingSoundVolume":101})
+        )
+        .is_err());
+        assert_eq!(storage.read_settings().unwrap(), original);
+        let update = save(
+            &storage,
+            0,
+            serde_json::json!({"recordingSounds":true, "recordingSoundVolume":100}),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&update).unwrap()["changedFields"],
+            serde_json::json!(["recordingSounds", "recordingSoundVolume"])
+        );
+        drop(storage);
+        let storage = crate::storage::test_support::initialized(&path);
+        assert_eq!(storage.read_settings().unwrap(), update.current);
+        assert!(save(&storage, 0, serde_json::json!({"recordingSoundVolume":0})).is_err());
+        let disabled = save(&storage, 1, serde_json::json!({"recordingSounds":false})).unwrap();
+        assert_eq!(disabled.current.settings.recording_sound_volume, 100);
+        assert!(!row().contains("recordingSounds"));
+        let reset = save(&storage, 2, serde_json::json!({"recordingSoundVolume":50})).unwrap();
+        assert_eq!(reset.current.settings, original.settings);
+        assert_eq!(row(), legacy);
+    }
+
+    #[test]
     fn voice_isolation_writes_survive_restart_and_allow_disabling_without_support() {
         for invalid in [
             r#"{"voiceIsolation":null}"#,
@@ -542,6 +613,21 @@ mod tests {
             assert_eq!(marker(), 0);
             assert!(published.lock().unwrap().is_empty());
         };
+        refused(
+            tauri::async_runtime::block_on(update_settings_with(
+                0,
+                SettingsPatch {
+                    recording_sounds: Some(true),
+                    recording_sound_volume: Some(0),
+                    ..Default::default()
+                },
+                None,
+                overlay.clone(),
+                || panic!("helper probe"),
+                |_, _| panic!("unauthorized publish"),
+            )),
+            "window_not_authorized",
+        );
         refused(
             select(&overlay, 0, || panic!("unauthorized helper probe")),
             "window_not_authorized",

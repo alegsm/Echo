@@ -39,6 +39,10 @@ In the final minute before the ten-minute recording limit, the overlay shows a c
 
 In **Settings > Microphone**, choose an **Input** or select **System default** to follow your system settings. Select **Refresh** after connecting a microphone. Echo remembers your choice and applies changes to the next recording. If the saved microphone is missing, the overlay tells you when Echo uses the system default. Reconnect the microphone to use it again on the next recording. Echo never switches microphones during a recording.
 
+Turn on **Recording sounds** in **Settings > Microphone** for short start and stop tones. Sounds start off, with **Volume** at 50%. Zero mutes both tones. Echo remembers the volume when you switch sounds off. Changes apply to the next recording.
+
+Speak as soon as you start recording. The start tone requires a verified microphone and headphones. On Windows it also requires a selected input. Linux skips the start tone. The stop tone can play through speakers after recording ends, even if the recording was silent or too short. It doesn’t indicate transcription success. A device change or a quick restart can cut a tone short or silence it.
+
 If the microphone disconnects during recording, open the overlay within 60 seconds. Choose **Recover to History** to finish the captured speech with the original transcription and AI Correction settings. Echo saves the result without copying or pasting it. If saving fails, open the overlay to read and select the text. **Discard**, timeout and quitting Echo end recovery. If there’s too little usable speech or Voice isolation fails, record again.
 
 On Linux, Echo can remember USB microphones with distinct hardware serial numbers and supported built-in PCI inputs. Devices without a reliable identity appear unavailable. If the saved microphone is missing and Echo can’t identify another connected input, recording won’t start automatically on the system default. Reconnect the saved microphone and select **Refresh**, or choose **System default** to record. Choosing **System default** clears the saved preference.

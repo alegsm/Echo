@@ -342,6 +342,28 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
                 .expect("active capture exists while awaiting callback");
             active.phase = CapturePhase::Recording;
             if active.reservation.owner.as_str() == "overlay" {
+                let reservation = &active.reservation;
+                // A WASAPI default input follows route changes. Only a successfully
+                // opened, explicitly selected endpoint is pinned on Windows.
+                let pinned = !cfg!(windows)
+                    || (reservation.microphone_input.is_some() && !active.microphone_fallback);
+                if reservation.sound_volume != 0
+                    && pinned
+                    && self.gate.is_current(reservation.generation)
+                    && active.buffer.stats().1 > 0
+                    && !matches!(
+                        active.buffer.latched_event(),
+                        Some(BackendEvent::StreamError(..))
+                    )
+                {
+                    if let Some(input) = active.endpoint.as_ref() {
+                        self.gate.sounds.submit(
+                            reservation.generation,
+                            reservation.sound_volume,
+                            Some(input.clone()),
+                        );
+                    }
+                }
                 active.meter = self
                     .level_sink
                     .as_ref()
@@ -418,7 +440,26 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
         );
         // Diagnostics can outlive a cancellation. Check again immediately before
         // releasing the generation and publishing its sealed artifact.
-        let result = if self.gate.release_current(active.reservation.generation) {
+        let reservation = &active.reservation;
+        let completion = reservation.sound_volume != 0
+            && reservation.owner.as_str() == "overlay"
+            && active.phase == CapturePhase::Recording
+            && !active.interrupted
+            && result.as_ref().err().is_none_or(|error| {
+                matches!(
+                    error.code,
+                    CaptureErrorCode::LowSignal | CaptureErrorCode::RecordingTooShort
+                )
+            });
+        let result = if self
+            .gate
+            .release_current(reservation.generation, completion)
+        {
+            if completion {
+                self.gate
+                    .sounds
+                    .submit(reservation.generation, reservation.sound_volume, None);
+            }
             result
         } else {
             Err(CaptureError::new(

@@ -35,6 +35,7 @@ impl Drop for FakeStream {
 
 pub(crate) struct FakeBackend {
     pub(crate) missing: bool,
+    pub(super) endpoint: Option<cpal::DeviceId>,
     pub(crate) resolutions: VecDeque<Result<Option<String>, CaptureError>>,
     pub(crate) opened: Arc<Mutex<Vec<Option<String>>>>,
     behaviors: VecDeque<PlayBehavior>,
@@ -75,6 +76,7 @@ impl FakeBackend {
     pub(super) fn sequence(behaviors: impl IntoIterator<Item = PlayBehavior>) -> Self {
         Self {
             missing: false,
+            endpoint: None,
             resolutions: Default::default(),
             opened: Default::default(),
             behaviors: behaviors.into_iter().collect(),
@@ -132,7 +134,7 @@ impl CaptureBackend for FakeBackend {
             *input.lock().unwrap() = Some(buffer.clone());
         }
         Ok(OpenedCapture {
-            endpoint: None,
+            endpoint: self.endpoint.clone(),
             stream: FakeStream {
                 buffer,
                 behavior: match self.behaviors.pop_front() {
@@ -405,4 +407,18 @@ pub(super) fn device_config(session_id: &str) -> serde_json::Value {
         .find(|record| record["sessionId"] == session_id)
         .expect("capture must report its device configuration")
         .clone()
+}
+
+pub(crate) fn observe_sounds(capture: &DesktopAudioCapture) -> Receiver<(bool, u8)> {
+    let (sender, receiver) = mpsc::channel();
+    assert!(capture
+        .inner
+        .gate
+        .sounds
+        .output
+        .set(Arc::new(move |cue| {
+            let _ = sender.send((cue.start(), cue.volume));
+        }))
+        .is_ok());
+    receiver
 }

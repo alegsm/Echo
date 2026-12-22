@@ -376,7 +376,10 @@ test('settings retain an identical shortcut and cancel hands-free when the short
   const h = await createHotkeyRuntime();
   await h.latch();
   await h.runtime.updateSettings({ language: 'en' });
+  await h.runtime.updateSettings({ recordingSounds: true, recordingSoundVolume: 25 });
   await flush();
+  expect(h.commands('start_audio_capture')).toHaveLength(1);
+  expect(h.commands('stop_audio_capture')).toHaveLength(0);
   expect(h.modes).toEqual([false, true]);
   expect(h.commands('cancel_audio_capture')).toHaveLength(0);
   await h.runtime.updateSettings({ pushToTalkShortcut: 'Replacement' });

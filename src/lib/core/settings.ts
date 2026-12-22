@@ -61,6 +61,8 @@ export type LanguageMode = 'automatic' | 'dynamic' | 'fixed';
 export type EchoSettings = {
   microphoneInput?: string;
   voiceIsolation: boolean;
+  recordingSounds: boolean;
+  recordingSoundVolume: number;
   localModel: LocalModel;
   appleSpeechLocale?: string;
   transcriptionSource: TranscriptionSource;
@@ -98,6 +100,8 @@ function defaultPushToTalkShortcut() {
 
 export const defaultSettings: EchoSettings = {
   voiceIsolation: false,
+  recordingSounds: false,
+  recordingSoundVolume: 50,
   transcriptionSource: 'hosted',
   languageMode: 'automatic',
   favoriteLanguages: [],

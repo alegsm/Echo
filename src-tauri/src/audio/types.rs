@@ -65,6 +65,7 @@ impl TrustedCaptureOwner {
 
 #[derive(Clone, Debug)]
 pub struct CaptureReservation {
+    pub(crate) sound_volume: u8,
     pub(crate) microphone_input: Option<String>,
     pub(crate) route: Option<Arc<crate::services::dictation::FrozenJobSettings>>,
     pub(crate) replacements: Arc<Matcher>,
