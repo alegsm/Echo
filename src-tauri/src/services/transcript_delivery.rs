@@ -1,5 +1,4 @@
 //! Native clipboard delivery. Clipboard contents never leave this service's platform boundary.
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -7,45 +6,73 @@ use crate::services::runtime::Activity;
 
 static DELIVERY_LOCK: Mutex<()> = Mutex::new(());
 
+#[cfg(test)]
+pub(super) static ADMISSION_FIXTURE: Mutex<()> = Mutex::new(());
+
 // Six completed native jobs plus two explicit copies can wait for clipboard ownership.
 const MAX_PENDING_DELIVERIES: usize = 8;
-static PENDING_DELIVERIES: AtomicUsize = AtomicUsize::new(0);
-static LAST_SETTLED: Mutex<Option<Instant>> = Mutex::new(None);
+struct Admissions {
+    count: usize,
+    epoch: u64,
+    settled: Option<Instant>,
+}
+static ADMISSIONS: Mutex<Admissions> = Mutex::new(Admissions {
+    count: 0,
+    epoch: 0,
+    settled: None,
+});
 
 /// Reserve before spawning a worker so renderer invocations cannot grow an unbounded native queue.
-pub struct DeliveryPermit(());
+pub struct DeliveryPermit(u64);
 
 pub fn admit() -> Result<DeliveryPermit, DeliveryError> {
-    PENDING_DELIVERIES
-        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |pending| {
-            (pending < MAX_PENDING_DELIVERIES).then_some(pending + 1)
-        })
+    reserve(None)
+}
+
+pub(crate) fn idle_epoch() -> Option<u64> {
+    let state = ADMISSIONS.try_lock().ok()?;
+    (state.count == 0).then_some(state.epoch)
+}
+
+pub(crate) fn reserve(expected: Option<u64>) -> Result<DeliveryPermit, DeliveryError> {
+    let mut state = ADMISSIONS
+        .lock()
         .map_err(|_| DeliveryError::ClipboardFailed)?;
-    Ok(DeliveryPermit(()))
+    if state.count >= MAX_PENDING_DELIVERIES
+        || expected.is_some_and(|epoch| state.count != 0 || state.epoch != epoch)
+    {
+        return Err(DeliveryError::ClipboardFailed);
+    }
+    state.count += 1;
+    state.epoch = state.epoch.wrapping_add(1);
+    Ok(DeliveryPermit(state.epoch))
+}
+
+impl DeliveryPermit {
+    pub(crate) fn uncontested(&self) -> bool {
+        ADMISSIONS
+            .try_lock()
+            .is_ok_and(|state| state.count == 1 && state.epoch == self.0)
+    }
 }
 
 impl Drop for DeliveryPermit {
     fn drop(&mut self) {
-        // Recorded before the count falls, so a reader that sees no pending delivery
-        // also sees when the last one settled.
-        *LAST_SETTLED
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Instant::now());
-        PENDING_DELIVERIES.fetch_sub(1, Ordering::SeqCst);
+        let mut state = ADMISSIONS.lock().unwrap_or_else(|p| p.into_inner());
+        state.settled = Some(Instant::now());
+        state.count -= 1;
     }
 }
 
 /// Running while any delivery or explicit Copy holds a permit.
 #[cfg_attr(not(echo_update_install), allow(dead_code))]
 pub fn activity() -> Activity {
-    if PENDING_DELIVERIES.load(Ordering::SeqCst) > 0 {
-        return Activity::Running;
+    let state = ADMISSIONS.lock().unwrap_or_else(|p| p.into_inner());
+    if state.count > 0 {
+        Activity::Running
+    } else {
+        Activity::Quiet(state.settled)
     }
-    Activity::Quiet(
-        *LAST_SETTLED
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()),
-    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
@@ -305,6 +332,15 @@ mod tests {
     // since the last one dropped.
     #[test]
     fn transcript_delivery_bounds_pending_native_work() {
+        let _admissions = ADMISSION_FIXTURE.lock().unwrap();
+        let epoch = idle_epoch().unwrap();
+        let permit = reserve(Some(epoch)).unwrap();
+        assert!(permit.uncontested());
+        assert!(idle_epoch().is_none());
+        drop(admit().unwrap());
+        assert!(!permit.uncontested());
+        drop(permit);
+        assert!(reserve(Some(epoch)).is_err());
         let mut permits: Vec<_> = (0..MAX_PENDING_DELIVERIES)
             .map(|_| admit().unwrap())
             .collect();

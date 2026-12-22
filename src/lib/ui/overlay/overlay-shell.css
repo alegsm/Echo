@@ -143,7 +143,7 @@ main[data-tone='loading'] {
   --echo-glow: rgba(184, 168, 255, 0.58);
 }
 
-/* The re-copy notice: a saturated violet, distinct from the lavender transcribing tone. */
+/* The repeat success notice: a saturated violet, distinct from the lavender transcribing tone. */
 main[data-tone='copied'] {
   --outline-core: #b26bff;
   --echo-fg: rgba(206, 170, 255, 0.95);

@@ -326,7 +326,7 @@ Marks are buffered in arrival order and written only after two quiet seconds onc
 - `perf piece_us=N` — first piece cut (`segment_closed`) of a capture in [audio/actor/maintenance.rs](../src-tauri/src/audio/actor/maintenance.rs). Later piece cuts of the same capture emit no duplicate; captures that stop before cutting a piece emit no `piece_us`.
 - `perf partial_us=N` — first nonempty partial transcript published to the overlay for a dictation in [commands/stt/segments.rs](../src-tauri/src/commands/stt/segments.rs). Empty status updates and later partial transcripts of the same dictation emit no duplicate.
 - `perf stop_us=N recording_ms=N` — original stop entry time and sample-derived duration on successful sealing in [audio/actor/lifecycle.rs](../src-tauri/src/audio/actor/lifecycle.rs). Automatic recording limits emit once; repeated stop calls emit no duplicate.
-- `perf copy_us=N` — successful protected clipboard publication for copy-only delivery in [services/transcript_delivery.rs](../src-tauri/src/services/transcript_delivery.rs). Explicit Copy and double-tap re-copy emit neither `copy_us` nor `paste_us`.
+- `perf copy_us=N` — successful protected clipboard publication for copy-only delivery in [services/transcript_delivery.rs](../src-tauri/src/services/transcript_delivery.rs). Explicit Copy and double-tap repeat emit neither `copy_us` nor `paste_us`.
 - `perf paste_us=N` — successful paste dispatch before clipboard restoration in [services/transcript_delivery.rs](../src-tauri/src/services/transcript_delivery.rs).
 - `perf sample_us=N [host_bytes=N] [overlay_bytes=N] [dashboard_bytes=N]` — post-dictation `ri_phys_footprint` (`proc_pid_rusage` V4) for the host and existing webview processes, written after the buffered marks.
 - `perf recycle_before_bytes=N [recycle_after_bytes=N]` — overlay `ri_phys_footprint` before and 10 seconds after an idle recycle request in [services/overlay_recycle.rs](../src-tauri/src/services/overlay_recycle.rs). Unlike the marks above, this line is written whether **Debug log** is on or off.
@@ -456,7 +456,7 @@ Keep bundled font license and source records with their assets.
 
 Test Recording sounds in a packaged build on each OS. Check the default, volume retention after restart, zero volume and both recording gestures. Compare first and last words and key-to-audio latency with sounds on and off (150 ms p50, 300 ms p95). Check for leakage with headphones, speakers, shared devices and Bluetooth profile changes. Repeat with Voice isolation where available.
 
-Switch routes during playback, unplug headphones and restart immediately after stop. Listen for queued audio in the next capture and check the transcript. Verify start suppression for unverified routes and stop after stream closure for normal, short, silent and automatic stops. Check cancellation, interruption and re-copy. Synthetic tests cannot establish acoustic isolation, hardware buffering or driver behavior.
+Switch routes during playback, unplug headphones and restart immediately after stop. Listen for queued audio in the next capture and check the transcript. Verify start suppression for unverified routes and stop after stream closure for normal, short, silent and automatic stops. Check cancellation, interruption and double-tap repeat. Synthetic tests cannot establish acoustic isolation, hardware buffering or driver behavior.
 
 With synthetic speech and an approved test destination, disconnect the active input during a hold and during hands-free recording. Repeat during stop, after a preview and with Voice isolation enabled. Check that the overlay announces interruption once and the countdown stays quiet. A held shortcut must stay inactive until release. Verify keyboard access to **Recover to History** and **Discard** and focus after each action. Check that changing the system default while callbacks continue leaves recording active.
 
@@ -504,17 +504,15 @@ Run these on a packaged build on each OS, started from `/Applications` or a simi
 8. Windows: uninstall Echo with the NSIS installer while **Start Echo at login** is on. Startup apps no longer lists Echo and the `Echo` value is gone from `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`. Record the installer type, because an MSI uninstall is not covered by this check.
 9. Turn both settings off. The icon disappears at once, the OS no longer lists Echo, and on macOS `Echo.plist` is gone. On Windows the `Echo` values under `Run` and `Explorer\StartupApproved\Run` are gone.
 
-### Double tap to copy again
+### Double tap to repeat
 
-Run these with the shortcut on each OS (Fn on macOS) and **Restore clipboard after paste** on. Record what you saw for each step.
+Use synthetic transcripts, a disposable clipboard and scratch text fields in a packaged build. Test Fn, the native chord, a configured shortcut and the fallback where available.
 
-1. Copy the word `before`, dictate a sentence into a text field, then double-tap the shortcut within 10 seconds. The pill shows "Copied latest message" with a violet running light for about 2 seconds. Pasting gives the sentence, not `before`.
-2. History shows one new entry, not two. No `[Transcription gap]` or empty entry appears. With the dashboard open, no "Action failed" alert appears for the cancelled tap.
-3. Wait 11 seconds after a dictation and double-tap: a short recording is sent as before (or "No speech detected").
-4. Inside the 10 seconds, hold the shortcut and dictate: the first word is not clipped.
-5. Inside the 10 seconds, tap once, keep talking for 3 seconds, then tap: the hands-free dictation is delivered.
-6. Turn **Double tap to copy again** off in Settings > Paste, dictate and double-tap: no notice, and the gesture leaves the clipboard unchanged.
-7. Expand the overlay, dictate and double-tap: the Copy button reads "Copied".
+1. Wait more than ten seconds and restart Echo. Turn off automatic paste. Double-tap within 500 ms. Verify a single paste at the current cursor on macOS and Windows, or protected copy only on Linux. Check the compact and expanded two-second notices and polite announcements.
+2. Confirm microphone teardown, no new transcription, History entry or Return, and no repeats from holding the second press. Check ordinary hold, hands-free, recording limits and the saved off switch. Measure the first audio against the 150/300 ms p50/p95 budgets.
+3. Check delivery failures, failed transcriptions with partial speech, deletion, expiry, empty History and pending work. A fresh gesture uses the latest remaining eligible text. A change during a gesture must cancel repeat.
+4. On macOS and Windows try a password field, denied access, switching fields in the same window, switching away and back, and changing focus during the paste wait. Check for refusal without fallback copy or injection into the new field.
+5. Check clipboard markers, restoration on and off and a competing identical copy during each wait. Verify that the newer copy survives. Linux must leave the deliberate copy available. Confirm the manual Copy button still works separately.
 
 ### Updates
 

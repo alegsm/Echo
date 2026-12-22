@@ -97,6 +97,9 @@ export function hasPreviewSpeech(projection: PartialTranscriptProjection) {
   return !projection.status && projection.text.split('[Transcription gap]').some(part => part.trim().length > 0);
 }
 
+export type RepeatOutcome = 'pasted' | 'copied' | 'empty' | 'history_unavailable' | 'busy'
+  | 'target_unavailable' | 'cancelled' | 'clipboard_failed' | 'insertion_failed';
+
 export type EchoRuntimeEvent =
   | { type: 'recording_level'; intentId: string; sessionId: string; measuredAtMs: number; level: number | null }
   | ({ type: 'dictation_actions_changed' } & DictationActions)
@@ -108,7 +111,7 @@ export type EchoRuntimeEvent =
   | { type: 'history_changed'; recordId?: string }
   | { type: 'credentials_updated' }
   | { type: 'settings_changed' }
-  | { type: 'transcript_recopied' }
+  | { type: 'repeat_result'; outcome: RepeatOutcome }
   | { type: 'recycle_requested' }
   | { type: 'error'; code: EchoErrorCode; message: string; interrupted?: boolean };
 

@@ -65,7 +65,6 @@ test('disposal suppresses late feedback and queued delivery across overlapping s
   const queue = createReportedTranscriptDelivery({
     delivery: { deliver(record) { events.push(record.providerId); started.resolve(); return completed.promise; } },
     client: { async reportDelivery() { events.push('reported'); } },
-    onDelivered() { events.push('delivered'); }
   });
   const enqueue = (providerId: string) => queue.enqueue(Promise.resolve({
     delivery: { pasteAfterTranscription: true, restoreClipboard: true },

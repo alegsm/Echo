@@ -1046,7 +1046,7 @@ test('OverlayApp recycles only at rest: cancels pending flush timers, marks resu
     await clickButton('button.collapse-button');
 
     // Refused while copy notice is visible.
-    await h.send({ type: 'transcript_recopied' });
+    await h.send({ type: 'repeat_result', outcome: 'copied' });
     await h.send({ type: 'recycle_requested' });
     expect(trace).toEqual([]);
     fireDelay(2000);

@@ -49,6 +49,18 @@ pub fn snapshot() -> Result<String, ()> {
     autoreleasepool(|_| read(&*pasteboard()?))
 }
 
+fn clear(board: &AnyObject) -> u64 {
+    // SAFETY: the live NSPasteboard returns its new change count as an NSInteger.
+    let count: isize = unsafe { msg_send![board, clearContents] };
+    count as u64
+}
+
+fn write_items(board: &AnyObject, items: &NSArray<AnyObject>) -> Result<(), ()> {
+    // SAFETY: the array retains a prepared NSPasteboardItem for this call.
+    let ok: Bool = unsafe { msg_send![board, writeObjects: items] };
+    ok.as_bool().then_some(()).ok_or(())
+}
+
 pub fn publish_protected(text: &str) -> Result<u64, ()> {
     autoreleasepool(|_| {
         let item = protected_item(text)?;
@@ -59,26 +71,60 @@ pub fn publish_protected(text: &str) -> Result<u64, ()> {
             board.clone(),
             previous.as_deref(),
             |board| {
-                // SAFETY: all item representations exist before writeObjects: publishes them.
-                let ok: Bool = unsafe {
-                    let _: isize = msg_send![&**board, clearContents];
-                    msg_send![&**board, writeObjects: &*items]
-                };
-                if ok.as_bool() {
-                    Ok(())
-                } else {
-                    Err(())
-                }
+                clear(board);
+                write_items(board, &items)
             },
             |board, previous| {
-                // SAFETY: board retains a live NSPasteboard implementing clearContents.
-                unsafe {
-                    let _: isize = msg_send![&**board, clearContents];
-                }
+                clear(board);
                 set_string(board, previous, "public.utf8-plain-text")
             },
             || generation(&board),
         )
+    })
+}
+
+pub fn same_generation(expected: u64) -> bool {
+    autoreleasepool(|_| pasteboard().is_ok_and(|board| generation(&board) == expected))
+}
+
+pub fn owned(text: &str, expected: u64) -> bool {
+    autoreleasepool(|_| {
+        pasteboard().is_ok_and(|board| {
+            generation(&board) == expected
+                && read(&board).is_ok_and(|s| {
+                    super::super::clipboard_is_owned(expected, generation(&board), text, &s)
+                })
+        })
+    })
+}
+
+pub fn publish_checked(text: &str, live: impl Fn() -> bool) -> Result<(u64, Option<String>), ()> {
+    autoreleasepool(|_| {
+        let item = protected_item(text)?;
+        let board = pasteboard()?;
+        let items = NSArray::from_slice(&[&*item]);
+        let before = generation(&board);
+        let previous = read(&board).ok();
+        if generation(&board) != before || !live() {
+            return Err(());
+        }
+        // clearContents returns this ownership change's exact counter. Never
+        // adopt a later writer's counter, even for an identical string.
+        let expected = clear(&board);
+        if expected == 0 || generation(&board) != expected {
+            return Err(());
+        }
+        let publication = write_items(&board, &items);
+        if generation(&board) != expected {
+            return Err(());
+        }
+        if publication.is_err() {
+            if let Some(previous) = &previous {
+                let _ = set_string(&board, previous, "public.utf8-plain-text");
+            }
+            return Err(());
+        }
+        Ok((expected, previous))
     })
 }
 
@@ -90,10 +136,7 @@ pub fn restore_if_owned(previous: &str, text: &str, expected: u64) -> Result<(),
             return Ok(());
         }
         // NSPasteboard has no compare-and-swap. A foreign write between this check and clear can race.
-        // SAFETY: board retains the NSPasteboard through this synchronous clearContents call.
-        unsafe {
-            let _: isize = msg_send![&*board, clearContents];
-        }
+        clear(&board);
         set_string(&board, previous, "public.utf8-plain-text")
     })
 }

@@ -69,7 +69,7 @@
   const expanded = $derived(model.expanded);
   const documentVisible = $derived(model.documentVisible !== false);
   const reducedMotion = $derived(Boolean(model.reducedMotion));
-  // A re-copy notice is newer than any transcription notice of the cancelled first tap.
+  // A repeat notice is newer than any transcription notice of the cancelled first tap.
   const recovery = $derived(model.actions?.recovery);
   const pendingJob = $derived(model.actions?.pendingJob);
   const unsaved = $derived(model.unsaved?.[0]);
@@ -375,7 +375,9 @@
 
     <div class="detail" aria-hidden={!model.expanded}>
       <div class="detail-content">
-        {#if recovery?.interrupted && !model.isBusy}
+        {#if model.copyNotice}
+          <p class="transcription-notice">{model.copyNotice}</p>
+        {:else if recovery?.interrupted && !model.isBusy}
           <p>Recording interrupted</p>
           <span>Recover the captured speech without copying or pasting.</span>
         {:else if unsaved && !model.isBusy}
@@ -408,7 +410,6 @@
         {/if}
       </div>
       <div class="detail-actions">
-        <!-- A re-copy ends visible success with its first tap, so the notice keeps the button on screen. It reads "Copied" while the notice shows. -->
         {#if model.snapshot.state === 'recording'}
           <button type="button" onclick={onStop}>Stop</button>
         {/if}
@@ -423,8 +424,8 @@
             {@const id = untrack(() => unsaved!.id)}
             <button type="button" aria-label="Dismiss unsaved transcript" onclick={() => onCloseUnsaved?.(id)}>Dismiss</button>
           {/key}
-        {:else if !recovery?.interrupted && (model.hasVisibleSuccess || model.copyNotice) && model.snapshot.lastTranscript?.id}
-          <button type="button" onclick={onCopy}>{model.copyNotice ? 'Copied' : model.copyStatus || 'Copy'}</button>
+        {:else if !recovery?.interrupted && model.hasVisibleSuccess && model.snapshot.lastTranscript?.id}
+          <button type="button" onclick={onCopy}>{model.copyStatus || 'Copy'}</button>
         {/if}
       </div>
       {#if recovery}

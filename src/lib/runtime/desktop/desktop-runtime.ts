@@ -8,6 +8,7 @@ import type {
   EchoRuntimeEvent,
   EchoSnapshot,
   PermissionKind,
+  RepeatOutcome,
   ProviderKeySearchOutcome
 } from '#lib/core/types.ts';
 import { createCaptureIntentController } from '#lib/runtime/desktop/capture-intent-controller.ts';
@@ -37,13 +38,7 @@ import { createDesktopTranscriptDelivery } from '#lib/runtime/desktop/transcript
 import { createReportedTranscriptDelivery } from '#lib/runtime/desktop/reported-transcript-delivery.ts';
 import { setNativeDebugLoggingEnabled } from '#lib/runtime/debug-logging.ts';
 
-/** How long after a delivery settles a double tap of the shortcut copies that transcript again. */
-const RECOPY_WINDOW_MS = 10_000;
-
-/** One settled delivery's re-copy window. Each delivery creates a new object, so identity tells slots apart. */
-type RecopySlot = { readonly transcriptId: string; readonly armedAt: number };
-
-type RecopyGesture = { slot: RecopySlot; intentId: string; claimed: boolean };
+type RepeatGesture = { intentId: string; ordinal?: number; claimed: boolean; outcome: RepeatOutcome };
 
 type DesktopRuntimeOptions = {
   boundary: NativeCaptureBoundary;
@@ -82,9 +77,6 @@ class DesktopRuntime implements EchoRuntime {
   private unlistenRecycle: (() => void) | undefined;
   private readonly clock: HotkeyClock;
   private recopyOnDoubleTap = false;
-  /** The delivered transcript a double tap may copy again; the text stays in native state. */
-  private recopySlot: RecopySlot | undefined;
-
   constructor(private readonly options: DesktopRuntimeOptions) {
     this.clock = options.hotkeyClock ?? monotonicClock;
     const captureClient = createNativeCaptureClient(options.boundary);
@@ -101,13 +93,7 @@ class DesktopRuntime implements EchoRuntime {
     const transcription = createNativeTranscriptionClient(options.boundary);
     const delivery = createReportedTranscriptDelivery({
       client: transcription,
-      delivery: this.transcriptDelivery,
-      onDelivered: options.hotkeyOwner
-        ? (transcript) => {
-          if (this.isDisposed) return;
-          this.recopySlot = { transcriptId: transcript.id, armedAt: this.clock.now() };
-        }
-        : undefined
+      delivery: this.transcriptDelivery
     });
     this.capture = createCaptureIntentController({
       client: captureClient,
@@ -120,7 +106,6 @@ class DesktopRuntime implements EchoRuntime {
       clock: this.clock,
       onActions: options.hotkeyOwner ? actions => this.emit({ type: 'dictation_actions_changed', ...actions }) : undefined,
       onSettled: (id, phase) => this.partialTranscript.clear(id, phase),
-      onOrdinaryStop: () => { this.recopySlot = undefined; },
       onPersistenceError: () => this.emitError(
         'history_write_failed',
         'Transcript completed, but history could not be saved.'
@@ -133,13 +118,18 @@ class DesktopRuntime implements EchoRuntime {
       state: this.state,
       transcription
     });
-    this.hotkeys = createHotkeyController({
+    this.hotkeys = createHotkeyController<RepeatGesture>({
       boundary: options.hotkeyBoundary,
-      bindRecopy: (pressedAt) => this.bindRecopy(pressedAt),
+      bindRepeat: () => this.recopyOnDoubleTap ? {
+        intentId: crypto.randomUUID(), ordinal: this.dictation.repeatOrdinal(), claimed: false, outcome: 'cancelled'
+      } : undefined,
+      onRevoke: ({ intentId }) => {
+        void captureClient.cancel(intentId, undefined, 'repeat_revoked').catch(() => undefined);
+      },
       onError: (error) => this.emitShortcutError(error),
       clock: this.clock,
-      onCancel: async (cause, gesture) => cause === 'recopy'
-        ? !!gesture && this.cancelRecopy(gesture)
+      onCancel: async (gesture) => gesture
+        ? this.repeat(gesture)
         : (await this.cancelCapture()).ok,
       onHandsFreeChanged: (active) => {
         if (options.hotkeyOwner) this.emit({ type: 'hands_free_changed', active });
@@ -147,9 +137,9 @@ class DesktopRuntime implements EchoRuntime {
       onPress: async (gesture) => {
         await this.ready;
         if (gesture?.claimed || this.isDisposed) return false;
-        return (await this.settle(() => this.dictation.start(gesture?.intentId))).state === 'recording';
+        return (await this.settle(() => this.dictation.start(gesture?.intentId, gesture?.ordinal))).state === 'recording';
       },
-      onRecopy: (gesture) => this.recopyLatestTranscript(gesture.slot),
+      onRepeatSettled: ({ outcome }) => this.emit({ type: 'repeat_result', outcome }),
       onRelease: async () => { await this.stopRecording(); }
     });
     this.state.subscribe((snapshot) => {
@@ -164,11 +154,13 @@ class DesktopRuntime implements EchoRuntime {
   }
 
   async startRecording() {
+    this.hotkeys.revokeRepeat();
     await this.ready;
     return this.settle(() => this.dictation.start());
   }
 
   async stopRecording() {
+    this.hotkeys.revokeRepeat();
     this.retireLevels();
     if (this.hotkeys.hasIntent()) this.hotkeys.reset(true);
     await this.ready;
@@ -182,11 +174,13 @@ class DesktopRuntime implements EchoRuntime {
 
   async resolveInterruption(id: number, action: 'recover' | 'discard') {
     if (!this.options.hotkeyOwner || this.isDisposed) return;
+    if (action === 'recover') this.hotkeys.revokeRepeat();
     await this.settleOutcome(() => this.dictation.resolveInterruption(id, action), true);
   }
 
   async retryLocal(id: number) {
     if (!this.options.hotkeyOwner || this.isDisposed) return;
+    this.hotkeys.revokeRepeat();
     await this.settleOutcome(() => this.dictation.retryLocal(id), true);
   }
 
@@ -331,7 +325,6 @@ class DesktopRuntime implements EchoRuntime {
     this.retireLevels();
     if (this.hotkeys.hasIntent()) this.hotkeys.reset();
     this.isDisposed = true;
-    this.recopySlot = undefined;
     this.listeners.clear();
     if (this.unlistenLevels) void Promise.resolve().then(this.unlistenLevels).catch(() => undefined);
     this.unlistenLevels = undefined;
@@ -425,74 +418,27 @@ class DesktopRuntime implements EchoRuntime {
       .catch((error: unknown) => this.emitShortcutError(error));
   }
 
-  private async cancelRecopy(gesture: RecopyGesture) {
+  private async repeat(gesture: RepeatGesture) {
     gesture.claimed = true;
-    const { intentId } = gesture;
-    const claim = this.dictation.claimRecopy(intentId);
-    this.clearLevels(claim?.session);
-    this.partialTranscript.clear(intentId);
-    if (!claim?.cancellation) {
-      this.emitError('capture_failed', 'Could not confirm recording cancellation.');
-      return false;
+    const claim = this.dictation.claimRepeat(gesture.intentId, this.recopyOnDoubleTap ? gesture.ordinal : undefined);
+    if (!claim) return;
+    this.clearLevels(claim.session);
+    this.partialTranscript.clear(gesture.intentId);
+    if (!claim.cancellation) {
+      gesture.outcome = 'busy';
+      return;
     }
-    try {
-      await claim.cancellation;
-      await this.state.refresh();
-      return true;
-    } catch (error) {
-      await this.state.refresh().catch(() => undefined);
-      if (this.partialTranscript.getProjection()?.dictationId === intentId) {
-        this.emitError('capture_failed', error instanceof Error ? error.message : 'Could not confirm recording cancellation.');
-      }
-      return false;
-    }
+    gesture.outcome = await claim.cancellation.catch(() => 'cancelled' as const);
+    await this.state.refresh().catch(() => undefined);
   }
 
   private async cancelCapture() {
+    this.hotkeys.revokeRepeat();
     this.retireLevels();
     if (this.hotkeys.hasIntent()) this.hotkeys.reset();
     await this.ready;
     this.partialTranscript.clear();
     return this.settleOutcome(() => this.dictation.cancel());
-  }
-
-  /**
-   * The first press of a possible double tap reads the setting, the slot and its press time once here.
-   * The gesture binds its new capture intent and the slot together.
-   */
-  private bindRecopy(pressedAt: number): RecopyGesture | undefined {
-    const slot = this.recopySlot;
-    if (!this.recopyOnDoubleTap || !slot || pressedAt - slot.armedAt > RECOPY_WINDOW_MS) return undefined;
-    return { slot, intentId: crypto.randomUUID(), claimed: false };
-  }
-
-  /**
-   * Runs after the first tap's capture is cancelled, bound to the slot its first press read. After every
-   * await the gesture ends silently once the runtime is disposed or that slot was cleared or replaced.
-   * Native state decides whether the bound transcript still exists: it must be the snapshot's latest
-   * transcript before the copy and still be there once the copy settles. Native drops a deleted record
-   * from the snapshot without clearing the slot, so the slot check alone cannot see a deletion.
-   * A check that fails before the copy is sent stops the copy; one that fails after it only withholds
-   * the notice or the error, because a clipboard write the native side already has cannot be withdrawn.
-   * The window running out or the setting turning off after the first press does not end it.
-   */
-  private async recopyLatestTranscript(slot: RecopySlot) {
-    const isBound = () => !this.isDisposed && this.recopySlot === slot;
-    const holdsBoundTranscript = () => this.state.getSnapshot()?.lastTranscript?.id === slot.transcriptId;
-    if (!isBound()) return;
-    try {
-      await this.state.refresh();
-    } catch (error) {
-      if (isBound()) this.emitError('clipboard_failed', runtimeErrorMessage(error, 'clipboard_failed'));
-      return;
-    }
-    const transcript = this.state.getSnapshot()?.lastTranscript;
-    if (!isBound() || transcript?.id !== slot.transcriptId || !transcript.text) return;
-    const copy = await this.transcriptDelivery.copy(transcript)
-      .then(() => ({ ok: true as const }), (error: unknown) => ({ ok: false as const, error }));
-    if (!isBound() || !holdsBoundTranscript()) return;
-    if (copy.ok) this.emit({ type: 'transcript_recopied' });
-    else this.emitError('clipboard_failed', runtimeErrorMessage(copy.error, 'clipboard_failed'));
   }
 
   private async listenForCredentialChanges() {

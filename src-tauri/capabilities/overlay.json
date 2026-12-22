@@ -15,6 +15,7 @@
     "global-shortcut:allow-unregister",
     "allow-record-diagnostic-event",
     "allow-copy-transcript",
+    "allow-repeat-paste",
     "allow-deliver-transcript",
     "allow-position-overlay",
     "allow-set-fn-hotkey-capture-enabled",

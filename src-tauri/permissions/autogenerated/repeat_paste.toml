@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-repeat-paste"
+description = "Enables the repeat_paste command without any pre-configured scope."
+commands.allow = ["repeat_paste"]
+
+[[permission]]
+identifier = "deny-repeat-paste"
+description = "Denies the repeat_paste command without any pre-configured scope."
+commands.deny = ["repeat_paste"]

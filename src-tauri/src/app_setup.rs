@@ -10,8 +10,8 @@ use crate::services::local_models::LocalModels;
 use crate::services::login_item;
 use crate::services::polish::Polish;
 use crate::services::runtime::EchoRuntime;
-use crate::services::transcription_jobs::TranscriptionJobs;
 use crate::services::updater;
+use crate::services::{repeat_paste::RepeatPaste, transcription_jobs::TranscriptionJobs};
 use crate::{commands, platform};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -106,6 +106,9 @@ fn show_tray_and_dashboard(app: &tauri::App, dashboard_visible: bool) {
 }
 
 pub fn shutdown_application<R: tauri::Runtime>(app: &AppHandle<R>) {
+    if let Some(repeat) = app.try_state::<RepeatPaste>() {
+        repeat.revoke(None);
+    }
     if let Some(levels) = app.try_state::<Arc<LevelDispatch>>() {
         levels.clear();
     }
@@ -192,6 +195,7 @@ fn initialize_runtime(
             }
         });
     }
+    app.manage(RepeatPaste::default());
     let levels = Arc::new(LevelDispatch::default());
     app.manage(levels.clone());
     let partial = commands::stt::events::overlay_partial_publisher(app.handle().clone());
@@ -288,6 +292,7 @@ fn configure_overlay(app: &tauri::App, audio_capture: &DesktopAudioCapture) {
             event,
             WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed
         ) {
+            app_handle.state::<RepeatPaste>().revoke(None);
             app_handle.state::<Arc<LevelDispatch>>().clear();
             platform::set_fn_hotkey_capture_enabled(false);
             if let Err(error) = app_handle.global_shortcut().unregister_all() {

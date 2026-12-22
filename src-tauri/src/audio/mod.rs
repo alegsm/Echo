@@ -197,6 +197,10 @@ impl DesktopAudioCapture {
         self.inner.gate.hold_permission(reservation, activity)
     }
 
+    pub(crate) fn last_generation(&self) -> u64 {
+        self.inner.gate.last_generation()
+    }
+
     pub(crate) fn is_current(&self, reservation: &CaptureReservation) -> bool {
         self.inner.gate.is_current(reservation.generation)
     }

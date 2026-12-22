@@ -28,6 +28,7 @@ use super::{TranscribeArtifactRequest, TranscribeArtifactResult};
 
 #[derive(Clone)]
 pub(crate) struct CaptureDictations {
+    work_epoch: Arc<std::sync::atomic::AtomicU64>,
     entries: Arc<Mutex<HashMap<String, Arc<CaptureDictation>>>>,
     capturing: Arc<Mutex<Option<String>>>,
     partial_publisher: SegmentPublisher,
@@ -210,6 +211,7 @@ impl CaptureDictations {
     pub(crate) fn with_partial_publisher(partial_publisher: SegmentPublisher) -> Self {
         Self {
             entries: Arc::default(),
+            work_epoch: Arc::default(),
             capturing: Arc::default(),
             partial_publisher,
             #[cfg(test)]
@@ -380,6 +382,7 @@ impl CaptureDictations {
         if entries.len() >= MAX_ACTIVE_JOBS {
             return Err(too_many_jobs());
         }
+        self.work_epoch.fetch_add(1, Ordering::Release);
         entries.insert(entry.request.intent_id.clone(), entry.clone());
         Ok(entry)
     }
@@ -633,6 +636,35 @@ impl CaptureDictations {
         if let Some(artifact_id) = artifact_id {
             self.arm_release_deadline(&artifact_id, timeout, on_retired);
         }
+    }
+
+    // A sealed artifact awaiting renderer release counts even before a job exists.
+    // Suspended interruptions can still own a job, but no longer dispatch work.
+    pub(crate) fn idle_epoch(&self, jobs: &TranscriptionJobs) -> Option<(u64, u64)> {
+        let entries = self.entries.try_lock().ok()?;
+        let mut dormant = Vec::new();
+        for entry in entries.values() {
+            if entry.released.load(Ordering::Acquire)
+                || entry
+                    .recovery
+                    .as_ref()
+                    .is_some_and(|r| r.claim.get().is_some())
+            {
+                return None;
+            }
+            if entry.interruption.get().is_some() {
+                dormant.push((
+                    entry.request.intent_id.as_str(),
+                    entry.request.session_id.as_str(),
+                ));
+            } else if entry.recovery.is_none() {
+                return None;
+            }
+        }
+        Some((
+            self.work_epoch.load(Ordering::Acquire),
+            jobs.idle_sequence(&dormant)?,
+        ))
     }
 
     pub(crate) fn validate_session(
@@ -1011,6 +1043,8 @@ pub(super) async fn interrupted_action(
         }
         if matches!(action, super::InterruptionAction::Discard) {
             entries.remove(&request.intent_id);
+        } else {
+            dictations.work_epoch.fetch_add(1, Ordering::Release);
         }
         entry
     };
@@ -1058,6 +1092,7 @@ pub(super) async fn recover(
         Ok(None)
     } else {
         let models = app.state::<Arc<crate::services::local_models::LocalModels>>();
+        dictations.work_epoch.fetch_add(1, Ordering::Release);
         let claim = models.engine.admit(Some(recovery.epoch))?;
         recovery
             .claim

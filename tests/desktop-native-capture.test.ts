@@ -184,11 +184,11 @@ test('a queued tap cannot claim a previous stop, issue a late start or bypass th
   });
   await controller.press('previous');
   const releasing = controller.release();
-  expect(controller.claimRecopy('previous')).toBeUndefined();
+  expect(controller.claimRepeat('previous', true)).toBeUndefined();
   const queued = controller.press('tap');
-  expect(controller.claimRecopy('other')).toBeUndefined();
-  expect(controller.claimRecopy('tap').cancellation).toBeUndefined();
-  expect(controller.claimRecopy('tap')).toBeUndefined();
+  expect(controller.claimRepeat('other', true)).toBeUndefined();
+  expect(controller.claimRepeat('tap', true).cancellation).toBeUndefined();
+  expect(controller.claimRepeat('tap', true)).toBeUndefined();
   expect((await controller.release()).status).toBe('duplicate');
   const next = controller.press('next');
   await flush();
@@ -298,6 +298,7 @@ test('runtime retains a tap during startup, emits its mode and replays it to a l
     if (event.type === 'hands_free_changed') replay.push(event.active);
   });
   expect(replay).toEqual([true]);
+  h.clock.advance(321);
   h.press();
   h.clock.advance(600);
   h.release();
@@ -372,6 +373,7 @@ for (const exit of ['idle', 'error']) {
 test('cancelRecording resets hands-free without a send and stale release timers leave the next capture alone', async () => {
   const h = await createHotkeyRuntime();
   await h.latch();
+  h.clock.advance(501);
   h.press();
   h.release();
   const staleTimer = h.clock.callbacks.at(-1);
@@ -424,6 +426,7 @@ test('settings retain an identical shortcut and cancel hands-free when the short
 test('disposal resets hands-free, cancels capture and prevents a late release from sending', async () => {
   const h = await createHotkeyRuntime();
   await h.latch();
+  h.clock.advance(501);
   h.press();
   h.release();
   const staleTimer = h.clock.callbacks.at(-1);

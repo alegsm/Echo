@@ -82,6 +82,19 @@ struct JobEntry {
 }
 
 impl TranscriptionJobs {
+    pub(crate) fn idle_sequence(&self, dormant: &[(&str, &str)]) -> Option<u64> {
+        let registry = self.inner.try_lock().ok()?;
+        if registry.deliveries.pending()
+            || registry.active.values().any(|entry| {
+                let request = &entry.active.request;
+                !dormant.contains(&(request.intent_id.as_str(), request.session_id.as_str()))
+            })
+        {
+            return None;
+        }
+        Some(registry.next_sequence)
+    }
+
     /// Acquire before a provider permit so queued repairs consume no request capacity.
     pub(crate) async fn repair_slot(&self) -> ProviderPermit {
         self.repair_capacity.available.lock().await.recv().await;

@@ -10,6 +10,7 @@ use crate::audio::*;
 pub(super) enum PlayBehavior {
     Samples(Vec<f32>),
     NoCallback,
+    LatchedFailure(Sender<()>, Receiver<()>),
     FailedPlay(CaptureErrorCode, Vec<f32>),
     /// Callback deliveries in order, run on the actor thread during play.
     Script(Vec<FakeCallback>),
@@ -169,6 +170,13 @@ impl CaptureBackend for FakeBackend {
         match &stream.behavior {
             PlayBehavior::Samples(samples) => stream.buffer.append(samples),
             PlayBehavior::NoCallback => {}
+            PlayBehavior::LatchedFailure(started, resume) => {
+                stream.buffer.report_stream_notification(cpal::Error::new(
+                    cpal::ErrorKind::DeviceNotAvailable,
+                ));
+                started.send(()).unwrap();
+                resume.recv().unwrap();
+            }
             PlayBehavior::FailedPlay(code, samples) => {
                 if !samples.is_empty() {
                     stream.buffer.append(samples);

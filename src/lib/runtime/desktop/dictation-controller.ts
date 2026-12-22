@@ -17,7 +17,6 @@ type DictationControllerOptions = {
   clock: HotkeyClock;
   onActions?(actions: DictationActions): void;
   onSettled?(intentId: string, phase: 'completed' | 'cleared'): void;
-  onOrdinaryStop?(): void;
   onPersistenceError(): void;
   onTranscript(transcript: TranscriptRecord, dictationId: string, corrections?: PreviewCorrections, recovered?: { saved: boolean }): void;
   state: ReturnType<typeof createNativeRuntimeState>;
@@ -39,10 +38,17 @@ class DictationController {
   private cancelTimer?: () => void;
   private destinationEpoch = 0;
   private nextOrdinal = 0;
+  private stopping = 0;
+  private deliveries = 0;
   private latest = 0;
   constructor(private readonly options: DictationControllerOptions) {}
 
-  async start(intentId?: string) {
+  repeatOrdinal() {
+    if (this.capture || this.stopping || this.jobs.size || this.deliveries) return;
+    return this.nextOrdinal + 1;
+  }
+
+  async start(intentId?: string, repeatOrdinal?: number) {
     if (this.options.capture.isHeld()) {
       await this.options.capture.press();
       return this.refreshSnapshot();
@@ -52,7 +58,7 @@ class DictationController {
     this.capture = capture;
     this.publishActions();
     try {
-      const outcome = await this.options.capture.press(intentId);
+      const outcome = await this.options.capture.press(intentId, repeatOrdinal === capture.ordinal);
       if (capture.cancelled) return this.options.state.getSnapshot();
       if (outcome.status !== 'recording' && this.capture === capture) this.capture = undefined;
     } catch (error) {
@@ -73,12 +79,13 @@ class DictationController {
       capture.stopping = true;
       this.publishActions();
     }
+    this.stopping++;
     const outcome = await releasing.catch(error => {
       if (this.capture === capture) this.capture = undefined;
       this.publishActions();
       if (capture?.cancelled || this.isDisposed) return { status: 'cancelled' as const };
       throw error;
-    });
+    }).finally(() => { this.stopping--; });
     if (outcome.status === 'duplicate') return this.refreshSnapshot();
     if (this.capture === capture) this.capture = undefined;
     if (outcome.status !== 'captured') {
@@ -103,12 +110,12 @@ class DictationController {
       this.publishActions();
       return this.refreshSnapshot();
     }
-    this.options.onOrdinaryStop?.();
     return this.runTranscription(proof, ordinal);
   }
 
-  claimRecopy(intentId: string) {
-    const claim = this.options.capture.claimRecopy(intentId);
+  claimRepeat(intentId: string, ordinal?: number) {
+    const allowed = ordinal === this.nextOrdinal && !this.stopping && !this.jobs.size && !this.deliveries;
+    const claim = this.options.capture.claimRepeat(intentId, allowed);
     if (!claim) return;
     if (this.capture) this.capture.cancelled = true;
     this.capture = undefined;
@@ -245,6 +252,7 @@ class DictationController {
       ? this.options.transcription.recoverInterrupted(proof, retry.token)
       : retry ? this.options.transcription.retryLocal(proof, retry.token)
       : this.options.transcription.transcribe(proof);
+    if (!retry?.historyOnly) this.deliveries++;
     const deliveryOutcome = retry?.historyOnly ? undefined : this.options.delivery.enqueue(
       request.then(value => ({
         delivery: value.delivery, persistence: value.persistence, proof, transcript: value.transcript
@@ -252,7 +260,7 @@ class DictationController {
     ).then(
       () => ({ ok: true as const }),
       (error: unknown) => ({ error, ok: false as const })
-    );
+    ).finally(() => { this.deliveries--; });
     this.publishActions();
     try {
       const completed = await request;

@@ -56,7 +56,21 @@ fn delivery_proof_is_bound_and_consumed_once() {
     let active = jobs
         .admit_initial(request("intent-1", "session-1", "artifact-1"), settings())
         .unwrap();
+    assert!(jobs.idle_sequence(&[]).is_none());
     jobs.authorize_delivery(&active, "transcript-1", 7).unwrap();
+    jobs.complete_success(&active).unwrap();
+    assert!(jobs.idle_sequence(&[]).is_none());
+    let proof = AttemptProof {
+        intent_id: "intent-1".into(),
+        session_id: "session-1".into(),
+        artifact_id: "artifact-1".into(),
+        transcript_id: "transcript-1".into(),
+    };
+    let claim = jobs
+        .claim_delivery("dashboard", &proof, "", (true, true))
+        .unwrap();
+    drop(claim);
+    assert!(jobs.idle_sequence(&[]).is_none());
 
     let invalid = jobs.delivery_revision("dashboard", "session-other", "intent-1", "transcript-1");
     assert_eq!(invalid.unwrap_err().code, SttJobErrorCode::InvalidJob);
@@ -66,6 +80,7 @@ fn delivery_proof_is_bound_and_consumed_once() {
         7
     );
     jobs.complete_delivery("dashboard", "intent-1").unwrap();
+    assert_eq!(jobs.idle_sequence(&[]), Some(active.job_sequence));
     assert!(jobs
         .delivery_revision("dashboard", "session-1", "intent-1", "transcript-1")
         .is_err());
@@ -186,7 +201,9 @@ fn cancellation_and_disposal_fence_history_and_unsaved_delivery() {
         assert!(jobs
             .delivery_revision("dashboard", "s", intent, intent)
             .is_err());
+        assert!(jobs.idle_sequence(&[]).is_none());
         let issued = claim(&record.text, (true, true)).unwrap();
+        assert!(jobs.idle_sequence(&[]).is_some());
         assert!(issued.live());
         assert!(claim(&record.text, (true, true)).is_none());
         if dispose {

@@ -1,12 +1,22 @@
 import { hasPreviewSpeech, LEVEL_LIFETIME_MS } from '#lib/core/types.ts';
 import { defaultSettings } from '#lib/core/settings.ts';
-import type { DictationActions, EchoErrorCode, EchoRuntimeEvent, EchoSnapshot } from '#lib/core/types.ts';
+import type { DictationActions, EchoErrorCode, EchoRuntimeEvent, EchoSnapshot, RepeatOutcome } from '#lib/core/types.ts';
 import { emptyShell, reduceShell } from './overlay-shell-phase';
 import { emptyPreview, nextPreviewDeadline, reduceOverlayPreview } from './overlay-preview';
 
 const FALLBACK_NOTICE = 'Using the system default microphone';
 const COPY_NOTICE_MS = 2_000;
-const COPY_NOTICE_TEXT = 'Copied latest message';
+const repeatNotices: Record<RepeatOutcome, string> = {
+  pasted: 'Paste shortcut sent',
+  copied: 'Copied',
+  empty: 'No transcript to repeat',
+  history_unavailable: 'History unavailable or changed',
+  busy: 'Repeat unavailable',
+  target_unavailable: 'Can’t verify this text field',
+  cancelled: 'Couldn’t confirm cancellation',
+  clipboard_failed: 'Clipboard unavailable or changed',
+  insertion_failed: 'Paste failed'
+};
 
 export const errorLabels: Record<EchoErrorCode, string> = {
   shortcut_conflict: 'Shortcut unavailable',
@@ -38,7 +48,7 @@ export function initialOverlayState() {
     transcriptionNotice: '',
     interruptionError: false,
     unsaved: [] as { id: string; text: string }[],
-    copyNotice: '',
+    copyNotice: '', repeatFailed: false,
     copyAnnouncement: ''
   };
 }
@@ -80,7 +90,7 @@ export function overlayPresentation(state: OverlayState) {
   const hasVisibleError = terminalStateVisible && Boolean(actionError || snapshot.lastError || snapshot.state === 'error');
   const hasVisibleSuccess = terminalStateVisible && snapshot.state === 'done';
   const recordingTone = snapshot.state === 'recording' && handsFree ? 'handsFree' : 'active';
-  const statusTone = hasVisibleError || recoveryNotice ? 'error'
+  const statusTone = hasVisibleError || recoveryNotice || state.repeatFailed ? 'error'
     : state.copyNotice ? 'copied'
     : hasVisibleSuccess ? 'success'
     : isLoading ? 'loading'
@@ -180,17 +190,14 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
     state.transcriptionNotice = '';
     effects.refreshPreviewWindow();
   }
-  // The copy notice has its own field and timer: the cancelled first tap's idle snapshot,
-  // which clears transcription notices, must not clear it. While it shows, the expanded Copy
-  // button reads "Copied" from copyNotice itself. Hiding it also drops copyStatus, which a Copy
-  // click during the notice sets, so "Copied" never outlives the notice.
-  // copyAnnouncement feeds the polite live region. A re-copy while the notice shows is a new notice,
-  // but a screen reader may skip a region set to the text it already holds, so repeats alternate a
-  // trailing no-break space, which is not read aloud. copyNotice, and so the pill, keeps one text.
+  // Idle can arrive on either side of the result. Give each notice its own
+  // two seconds and alternate a silent suffix for repeated announcements.
   let copyNoticeTimer: ReturnType<typeof setTimeout> | undefined;
-  function showCopyNotice() {
-    state.copyNotice = COPY_NOTICE_TEXT;
-    state.copyAnnouncement = state.copyAnnouncement === COPY_NOTICE_TEXT ? `${COPY_NOTICE_TEXT}\u00a0` : COPY_NOTICE_TEXT;
+  function showCopyNotice(outcome: RepeatOutcome) {
+    const text = repeatNotices[outcome] ?? repeatNotices.busy;
+    state.repeatFailed = outcome !== 'pasted' && outcome !== 'copied';
+    state.copyNotice = text;
+    state.copyAnnouncement = state.copyAnnouncement === text ? `${text}\u00a0` : text;
     clearTimeout(copyNoticeTimer);
     copyNoticeTimer = setTimeout(hideCopyNotice, COPY_NOTICE_MS);
     effects.refreshPreviewWindow();
@@ -200,6 +207,7 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
     copyNoticeTimer = undefined;
     if (!state.copyNotice) return;
     state.copyNotice = '';
+    state.repeatFailed = false;
     state.copyAnnouncement = '';
     state.copyStatus = null;
     effects.refreshPreviewWindow();
@@ -245,7 +253,7 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
       state.actions = { pendingJob: event.pendingJob, recovery: event.recovery };
       if (event.recovery?.interrupted && notice) hideNotice();
     }
-    if (event.type === 'transcript_recopied') showCopyNotice();
+    if (event.type === 'repeat_result') showCopyNotice(event.outcome);
     if (event.type === 'error' || (event.type === 'state_changed' &&
         (event.snapshot.state === 'recording' || event.snapshot.state === 'requesting_microphone'))) {
       hideCopyNotice();

@@ -15,6 +15,8 @@ impl EchoStorage {
         purge(&transaction, retention_days, now)?;
         let revision = super::history::history_revision(&transaction)?;
         transaction.commit()?;
+        self.history_revision
+            .store(revision, std::sync::atomic::Ordering::Release);
         self.cleanup_deleted_pages(&connection);
         Ok(revision)
     }

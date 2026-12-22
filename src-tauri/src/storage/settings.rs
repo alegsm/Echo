@@ -203,6 +203,25 @@ impl EchoStorage {
     }
 
     fn finish(&self, connection: &Connection, staged: StagedUpdate) -> SettingsUpdate {
+        use std::sync::atomic::Ordering;
+        if staged.changed_fields.iter().any(|field| {
+            matches!(
+                field,
+                SettingsField::HistoryRetentionDays
+                    | SettingsField::RecopyOnDoubleTap
+                    | SettingsField::RestoreClipboard
+                    | SettingsField::PushToTalkShortcut
+                    | SettingsField::FallbackShortcut
+            )
+        }) {
+            self.repeat_policy.fetch_add(1, Ordering::AcqRel);
+            self.history_revision
+                .store(staged.history_revision, Ordering::Release);
+            self.repeat_enabled.store(
+                staged.current.settings.recopy_on_double_tap,
+                Ordering::Release,
+            );
+        }
         SettingsUpdate {
             cleanup_status: self.cleanup_deleted_pages(connection),
             previous: staged.previous,
@@ -214,6 +233,7 @@ impl EchoStorage {
 
 /// A settings write made inside an open transaction, not yet committed.
 struct StagedUpdate {
+    history_revision: u64,
     previous: SettingsEnvelope,
     current: SettingsEnvelope,
     changed_fields: Vec<SettingsField>,
@@ -236,6 +256,7 @@ fn stage(
         )?;
     }
     Ok(StagedUpdate {
+        history_revision: super::history::history_revision(transaction)?,
         previous,
         current,
         changed_fields,

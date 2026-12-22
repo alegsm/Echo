@@ -292,7 +292,7 @@
       await runtime.copyTranscript(transcript.id);
       viewState.copyStatus = 'Copied';
     } catch (error: unknown) {
-      // A failed copy ends a re-copy notice, as a runtime error does, so the button cannot read "Copied".
+      // A failed manual Copy replaces any repeat notice with its own error.
       controller.hideCopyNotice();
       viewState.actionError = error instanceof Error ? error.message : errorLabels.clipboard_failed;
       viewState.terminalStateVisible = true;

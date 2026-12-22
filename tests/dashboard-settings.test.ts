@@ -86,7 +86,6 @@ test('Shortcut shows the current key and Change; Paste exposes both named switch
   expect(html).toContain('hands-free');
   expect(html).toMatch(/Hold [^<]*release to transcribe\./);
   expect(html).toMatch(/Tap once [^<]*tap again to transcribe\./);
-  // The tap and hold instructions name no timing; the re-copy sentence after them names its 10-second window.
   const instructions = html.match(/>\s*(Hold [^<]*Tap once [^<]*?tap again to transcribe\.)/)?.[1];
   expect(instructions).toBeDefined();
   expect(instructions!).not.toMatch(/\d|\bms\b/);
@@ -259,7 +258,7 @@ test('every Paste switch persists through settings updates and preserves unrelat
   const save = async (patch: unknown) => { patches.push(patch); await hold; };
   const { view } = harness.mount({ save, initial: { ...defaultSettings, language: 'es' }, native: permissions(true) }) as { view: { settings(): EchoSettings } };
   const settle = async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); harness.flush(); };
-  const labels = ['Paste after transcription', 'Restore clipboard after paste', 'Double tap to copy again'];
+  const labels = ['Paste after transcription', 'Restore clipboard after paste', 'Double tap to paste'];
   const toggle = (label: string) => harness.target.querySelector(`[role="switch"][aria-label="${label}"]`) as unknown as HTMLButtonElement;
   const press = async (label: string) => { toggle(label).click(); harness.settleEvents(); await settle(); };
   try {
@@ -283,19 +282,25 @@ test('every Paste switch persists through settings updates and preserves unrelat
 });
 
 // Keep: the third Paste switch shows the saved value, and the Shortcut help names the gesture only while it is on.
-test('Double tap to copy again sits below Restore clipboard and its help follows the saved value', () => {
+test('Double tap to paste sits below Restore clipboard and its help follows the saved value', () => {
   for (const on of [true, false]) {
     const html = render({ recopyOnDoubleTap: on });
     const switches = [...html.matchAll(/<button[^>]*role="switch"[^>]*aria-label="([^"]+)"/g)].map((match) => match[1]);
-    expect(switches.slice(0, 3)).toEqual(['Paste after transcription', 'Restore clipboard after paste', 'Double tap to copy again']);
-    expect(html).toMatch(new RegExp(`<button[^>]*role="switch"[^>]*aria-checked="${on}"[^>]*aria-label="Double tap to copy again"`));
-    expect(html).toContain('Within 10 seconds of a dictation, double-tap the shortcut to copy it again.');
-    expect(html.includes('Double-tap within 10 seconds of a dictation to copy it again.')).toBe(on);
+    expect(switches.slice(0, 3)).toEqual(['Paste after transcription', 'Restore clipboard after paste', 'Double tap to paste']);
+    expect(html).toMatch(new RegExp(`<button[^>]*role="switch"[^>]*aria-checked="${on}"[^>]*aria-label="Double tap to paste"`));
+    expect(html).toContain('Pastes the latest successful transcript in History at your cursor, even with automatic paste off.');
+    expect(html.includes('Double-tap to paste the latest successful transcript in History, even with automatic paste off.')).toBe(on);
+  }
+  for (const available of [true, false]) {
+    const linux = renderKeybinds(available, { ...windowsPermissions, platform: 'linux' });
+    expect(linux).toContain('Double-tap to copy the latest successful transcript in History.');
+    expect(linux).toContain('aria-label="Double tap to copy"');
+    expect(linux).not.toContain('Double-tap to paste');
   }
   // The degraded fallback branch carries the same sentence.
   const degraded = renderKeybinds(false);
   expect(degraded).toContain('Native shortcut unavailable.');
-  expect(degraded).toContain('Double-tap within 10 seconds of a dictation to copy it again.');
+  expect(degraded).toContain('Double-tap to paste the latest successful transcript in History, even with automatic paste off.');
 });
 
 test('Change captures a shortcut targeting its button; Escape on Cancel cancels without saving', async () => {

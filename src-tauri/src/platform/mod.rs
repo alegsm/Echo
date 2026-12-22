@@ -2,6 +2,8 @@
 
 #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 mod fallback;
+mod repeat_focus;
+pub(crate) use repeat_focus::RepeatFocus;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
@@ -254,6 +256,39 @@ pub(super) fn publish_clipboard<C>(
 }
 
 pub struct TranscriptDeliveryPlatform;
+
+impl crate::services::repeat_paste::RepeatPlatform for TranscriptDeliveryPlatform {
+    fn publish(&self, text: &str, live: impl Fn() -> bool) -> Result<(u64, Option<String>), ()> {
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        return selected_platform::clipboard::publish_checked(text, live);
+        #[cfg(target_os = "linux")]
+        return selected_platform::clipboard::publish_checked(text, live)
+            .map(|generation| (generation, None));
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        {
+            let _ = (text, live);
+            Err(())
+        }
+    }
+    fn same_generation(&self, generation: u64) -> bool {
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        return selected_platform::clipboard::same_generation(generation);
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            let _ = generation;
+            false
+        }
+    }
+    fn owned(&self, text: &str, generation: u64) -> bool {
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        return selected_platform::clipboard::owned(text, generation);
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            let _ = (text, generation);
+            false
+        }
+    }
+}
 
 impl crate::services::transcript_delivery::DeliveryPlatform for TranscriptDeliveryPlatform {
     fn snapshot(&self) -> Result<String, ()> {

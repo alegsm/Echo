@@ -67,7 +67,7 @@ impl CaptureGate {
         if let Some(intent) = state.active.as_ref() {
             return Err(CaptureError::busy(intent.phase, intent.purpose));
         }
-        let generation = self.next_generation.fetch_add(1, Ordering::Relaxed) + 1;
+        let generation = self.next_generation.fetch_add(1, Ordering::Release) + 1;
         state.completion = None;
         state.recopy_generation = None;
         self.sounds.reserve(generation);
@@ -309,6 +309,10 @@ impl CaptureGate {
             }
             state.cancelled.retain(|intent| intent.owner != *owner);
         }
+    }
+
+    pub(super) fn last_generation(&self) -> u64 {
+        self.next_generation.load(Ordering::Acquire)
     }
 
     pub(crate) fn is_current(&self, generation: u64) -> bool {

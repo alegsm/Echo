@@ -19,13 +19,14 @@ mod validation;
 
 use std::path::Path;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, Mutex, MutexGuard,
 };
 
 use rusqlite::Connection;
 
 use crate::services::dictation::replacements::Matcher;
+pub(crate) use history::{RepeatCandidate, RepeatRevision};
 pub use models::*;
 pub(crate) use polish_preferences::{PolishPreferences, Strength, MAX_REVISION};
 pub use replacements::ReplacementSnapshot;
@@ -33,6 +34,10 @@ pub(crate) use validation::MAX_TRANSCRIPT_BYTES;
 
 pub struct EchoStorage {
     pub(super) connection: Mutex<Connection>,
+    repeat_enabled: AtomicBool,
+    repeat_policy: AtomicU64,
+    history_revision: AtomicU64,
+    path: std::path::PathBuf,
     cleanup_pending: AtomicBool,
     matcher: Mutex<Arc<Matcher>>,
 }
@@ -41,8 +46,16 @@ impl EchoStorage {
     pub fn open(path: impl AsRef<Path>) -> StorageResult<Self> {
         let connection = database::open(path.as_ref())?;
         Ok(Self {
-            connection: Mutex::new(connection),
             matcher: Mutex::default(),
+            // SQLite NOFOLLOW also rejects system aliases such as macOS /var.
+            // Use the path SQLite resolved for the already hardened writer.
+            path: connection
+                .path()
+                .map_or_else(|| path.as_ref().to_owned(), Into::into),
+            connection: Mutex::new(connection),
+            repeat_enabled: AtomicBool::new(false),
+            history_revision: AtomicU64::new(0),
+            repeat_policy: AtomicU64::new(0),
             cleanup_pending: AtomicBool::new(false),
         })
     }
@@ -52,11 +65,13 @@ impl EchoStorage {
         database::initialize(&connection)?;
         let transaction = connection.transaction()?;
         settings::ensure_default(&transaction)?;
-        let retention = settings::read(&transaction)?
-            .settings
-            .history_retention_days;
-        retention::purge_with_current_time(&transaction, retention)?;
+        let settings = settings::read(&transaction)?.settings;
+        retention::purge_with_current_time(&transaction, settings.history_retention_days)?;
+        let revision = history::history_revision(&transaction)?;
         transaction.commit()?;
+        self.history_revision.store(revision, Ordering::Release);
+        self.repeat_enabled
+            .store(settings.recopy_on_double_tap, Ordering::Release);
         self.initialize_replacements(&connection);
         Ok(self.cleanup_deleted_pages(&connection))
     }

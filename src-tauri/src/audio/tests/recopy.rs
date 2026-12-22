@@ -215,3 +215,46 @@ fn recopy_refuses_stopping_interrupted_and_sealed_audio_without_discarding_it() 
         assert_eq!(capture.snapshot().unwrap().artifact_count, 1);
     }
 }
+
+#[test]
+fn revoked_play_with_latched_failure_still_cancels_but_cannot_prove_repeat() {
+    for repeat in [true, false] {
+        let (playing, started) = mpsc::channel();
+        let (resume, release) = mpsc::channel();
+        let (backend, drops) =
+            FakeBackend::immediate(PlayBehavior::LatchedFailure(playing, release));
+        let (capture, events) = spawn_with_events(backend, test_policy());
+        let tap = capture
+            .reserve(owner("overlay"), intent("tap", CapturePurpose::PushToTalk))
+            .unwrap();
+        let worker = capture.clone();
+        let start = std::thread::spawn(move || worker.begin(tap));
+        started.recv_timeout(WAIT).unwrap();
+        let worker = capture.clone();
+        let (marked, claimed) = mpsc::channel();
+        let cancel = std::thread::spawn(move || {
+            let mut tap = request("tap", None);
+            if repeat {
+                worker.cancel_recopy(tap, || marked.send(()).unwrap())
+            } else {
+                tap.reason = "user_cancelled";
+                let result = worker.cancel(tap);
+                marked.send(()).unwrap();
+                result
+            }
+        });
+        claimed.recv_timeout(WAIT).unwrap();
+        resume.send(()).unwrap();
+        assert_eq!(
+            start.join().unwrap().unwrap_err().code,
+            CaptureErrorCode::CaptureCancelled
+        );
+        assert_eq!(cancel.join().unwrap().is_err(), repeat);
+        assert_eq!(
+            event_with_outcome(&events, "cancelled_during_start").error,
+            Some(CaptureErrorCode::CaptureCancelled)
+        );
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+        assert_eq!(capture.snapshot().unwrap().artifact_count, 0);
+    }
+}

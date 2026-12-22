@@ -62,6 +62,13 @@ impl Drop for DeliveryProof {
 }
 
 impl DeliveryRegistry {
+    pub(super) fn pending(&self) -> bool {
+        let now = Instant::now();
+        self.proofs.values().any(|proof| {
+            proof.expires_at > now && (proof.activity.is_some() || proof.record_revision.is_some())
+        })
+    }
+
     pub(super) fn revoke(&mut self, owner: &str, intent: &str, session: &str) {
         let key = DeliveryKey::new(owner, intent);
         if self

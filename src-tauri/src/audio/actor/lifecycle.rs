@@ -42,7 +42,7 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
         let preparation = self.prepare_capture(&reservation, &session_id);
         let played = match self.open_and_play(&reservation, preparation) {
             Ok(played) => played,
-            Err(error) => {
+            Err((error, stream_failed)) => {
                 let discarded = self
                     .artifacts
                     .discard(&reservation.owner, &artifact_id)
@@ -53,7 +53,7 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
                         Some(session_id),
                         "cancelled_during_start",
                     );
-                    if discarded {
+                    if discarded && !stream_failed {
                         self.cancelled_generation = Some(reservation.generation);
                     }
                 }
@@ -113,12 +113,16 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
         &mut self,
         reservation: &CaptureReservation,
         mut preparation: CapturePreparation,
-    ) -> Result<PlayedCapture<Backend::Stream>, CaptureError> {
+    ) -> Result<PlayedCapture<Backend::Stream>, (CaptureError, bool)> {
         let preferred = reservation.microphone_input.as_deref();
         let input = match preferred {
-            Some(id) => self.backend.resolve(id).inspect_err(|error| {
-                self.fail_start(reservation, preparation.diagnostics.take(), error.clone());
-            })?,
+            Some(id) => self
+                .backend
+                .resolve(id)
+                .inspect_err(|error| {
+                    self.fail_start(reservation, preparation.diagnostics.take(), error.clone());
+                })
+                .map_err(|error| (error, false))?,
             None => None,
         };
         let mut fallback = preferred.is_some() && input.is_none();
@@ -162,7 +166,13 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
                 if error.code != CaptureErrorCode::CaptureCancelled {
                     self.fail_start(reservation, preparation.diagnostics.take(), error.clone());
                 }
-                Err(error)
+                // A revoked startup still reports cancellation. A latched fault denies
+                // the stronger proof required for repeat, even after stream drop.
+                let failed = matches!(
+                    preparation.buffer.latched_event(),
+                    Some(BackendEvent::StreamError(..))
+                );
+                Err((error, failed))
             }
         }
     }
@@ -250,9 +260,6 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
             observer.shutdown();
         }
         self.gate.release(reservation.generation);
-        if let Some(BackendEvent::StreamError(_, code)) = preparation.buffer.latched_event() {
-            return Err(CaptureError::new(code, stage));
-        }
         Err(CaptureError::new(CaptureErrorCode::CaptureCancelled, stage))
     }
 

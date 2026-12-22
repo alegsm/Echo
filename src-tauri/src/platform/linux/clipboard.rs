@@ -49,8 +49,15 @@ pub fn snapshot() -> Result<String, ()> {
 }
 
 pub fn publish_protected(text: &str) -> Result<u64, ()> {
+    publish_checked(text, || true)
+}
+
+pub fn publish_checked(text: &str, live: impl Fn() -> bool) -> Result<u64, ()> {
     let mut guard = clipboard()?;
     let previous = guard.as_mut().and_then(|board| read(board).ok());
+    if !live() {
+        return Err(());
+    }
     super::super::publish_clipboard(
         RefCell::new(guard),
         previous.as_deref(),
