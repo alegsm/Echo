@@ -731,6 +731,7 @@ test('replacement motion keeps stable nodes and caret, and stops on notices or r
   } finally { await h.cleanup(); }
 });
 
+// Keep: warning-only layers mirror the orb canvas shape; host renders and traces verify colour and compositing.
 test('warning layers share geometry and mount only during warnings', async () => {
   const h = await surface();
   try {
