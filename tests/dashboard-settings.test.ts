@@ -86,7 +86,6 @@ test('Shortcut shows the current key and Change; Paste exposes both named switch
   expect(html).toContain('hands-free');
   expect(html).toMatch(/Hold [^<]*release to transcribe\./);
   expect(html).toMatch(/Tap once [^<]*tap again to transcribe\./);
-  // The tap and hold instructions name no timing; the re-copy sentence after them names its 10-second window.
   const instructions = html.match(/>\s*(Hold [^<]*Tap once [^<]*?tap again to transcribe\.)/)?.[1];
   expect(instructions).toBeDefined();
   expect(instructions!).not.toMatch(/\d|\bms\b/);
@@ -259,7 +258,7 @@ test('every Paste switch persists through settings updates and preserves unrelat
   const save = async (patch: unknown) => { patches.push(patch); await hold; };
   const { view } = harness.mount({ save, initial: { ...defaultSettings, language: 'es' }, native: permissions(true) }) as { view: { settings(): EchoSettings } };
   const settle = async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); harness.flush(); };
-  const labels = ['Paste after transcription', 'Restore clipboard after paste', 'Double tap to copy again'];
+  const labels = ['Paste after transcription', 'Restore clipboard after paste', 'Double tap to paste'];
   const toggle = (label: string) => harness.target.querySelector(`[role="switch"][aria-label="${label}"]`) as unknown as HTMLButtonElement;
   const press = async (label: string) => { toggle(label).click(); harness.settleEvents(); await settle(); };
   try {
@@ -283,19 +282,25 @@ test('every Paste switch persists through settings updates and preserves unrelat
 });
 
 // Keep: the third Paste switch shows the saved value, and the Shortcut help names the gesture only while it is on.
-test('Double tap to copy again sits below Restore clipboard and its help follows the saved value', () => {
+test('Double tap to paste sits below Restore clipboard and its help follows the saved value', () => {
   for (const on of [true, false]) {
     const html = render({ recopyOnDoubleTap: on });
     const switches = [...html.matchAll(/<button[^>]*role="switch"[^>]*aria-label="([^"]+)"/g)].map((match) => match[1]);
-    expect(switches.slice(0, 3)).toEqual(['Paste after transcription', 'Restore clipboard after paste', 'Double tap to copy again']);
-    expect(html).toMatch(new RegExp(`<button[^>]*role="switch"[^>]*aria-checked="${on}"[^>]*aria-label="Double tap to copy again"`));
-    expect(html).toContain('Within 10 seconds of a dictation, double-tap the shortcut to copy it again.');
-    expect(html.includes('Double-tap within 10 seconds of a dictation to copy it again.')).toBe(on);
+    expect(switches.slice(0, 3)).toEqual(['Paste after transcription', 'Restore clipboard after paste', 'Double tap to paste']);
+    expect(html).toMatch(new RegExp(`<button[^>]*role="switch"[^>]*aria-checked="${on}"[^>]*aria-label="Double tap to paste"`));
+    expect(html).toContain('Pastes the latest successful transcript in History at your cursor, even with automatic paste off.');
+    expect(html.includes('Double-tap to paste the latest successful transcript in History, even with automatic paste off.')).toBe(on);
+  }
+  for (const available of [true, false]) {
+    const linux = renderKeybinds(available, { ...windowsPermissions, platform: 'linux' });
+    expect(linux).toContain('Double-tap to copy the latest successful transcript in History.');
+    expect(linux).toContain('aria-label="Double tap to copy"');
+    expect(linux).not.toContain('Double-tap to paste');
   }
   // The degraded fallback branch carries the same sentence.
   const degraded = renderKeybinds(false);
   expect(degraded).toContain('Native shortcut unavailable.');
-  expect(degraded).toContain('Double-tap within 10 seconds of a dictation to copy it again.');
+  expect(degraded).toContain('Double-tap to paste the latest successful transcript in History, even with automatic paste off.');
 });
 
 test('Change captures a shortcut targeting its button; Escape on Cancel cancels without saving', async () => {
@@ -1118,7 +1123,7 @@ test('Voice isolation keeps the saved switch separate from the current recording
     let available = $state(true), snapshot = $state({ state: 'recording', voiceIsolationActive: false });
     let shown = $state(true);
     provideDashboardContext({
-      settings: () => settings, settingsRevision: () => revision, snapshot: () => snapshot, permissionCheckState: () => 'ready',
+      runtime: () => undefined, settings: () => settings, settingsRevision: () => revision, snapshot: () => snapshot, permissionCheckState: () => 'ready',
       permissions: () => ({ platform: 'macos', voiceIsolationAvailable: available }),
       async updateSettings(patch, change) { await save(patch, change); revision++; return settings = { ...settings, ...patch }; }
     });
@@ -1142,7 +1147,7 @@ test('Voice isolation keeps the saved switch separate from the current recording
       view: { recording(active: boolean): void; end(): void; unsupported(): void; committed(value: boolean): void; show(value: boolean): void }
     };
     const toggle = () => h.target.querySelector('button[role="switch"]') as import('happy-dom').HTMLButtonElement;
-    const status = () => h.target.querySelector('[role="status"]')!.textContent;
+    const status = () => h.target.querySelector('#isolation-status[role="status"]')!.textContent;
     const settle = async () => { await Promise.resolve(); await Promise.resolve(); h.settleEvents(); };
     expect(toggle().getAttribute('aria-label')).toBe('Voice isolation');
     expect(toggle().getAttribute('aria-checked')).toBe('false');
@@ -1191,7 +1196,7 @@ test('Voice isolation keeps the saved switch separate from the current recording
 });
 
 // Exercise the desktop store's reload and rethrow on refusal, and the real Permissions > Re-check action.
-async function mountIsolation(saved: boolean) {
+async function mountMicrophone(saved: boolean, listInputs: () => Promise<unknown[]> = async () => []) {
   const h = await clientHarness(new URL('../src/lib/ui/dashboard/DashboardApp.svelte', import.meta.url));
   let current = { revision: 7, settings: { ...defaultSettings, voiceIsolation: saved } };
   const lastError = saved ? runtimeErrorCode({
@@ -1217,6 +1222,7 @@ async function mountIsolation(saved: boolean) {
           case 'get_diagnostic_context': return { logFilePath: 'fixture' };
           case 'get_launch_at_login_status': return { registered: false };
           case 'get_fn_key_preference': return { supported: false };
+          case 'list_microphone_inputs': return listInputs();
           case 'get_desktop_permissions': {
             const read = Promise.withResolvers<DesktopPermissions>();
             reads.push(read);
@@ -1227,7 +1233,7 @@ async function mountIsolation(saved: boolean) {
             if (args.patch.voiceIsolation) throw 'voice_isolation_unavailable';
             const previous = current;
             current = { revision: previous.revision + 1, settings: { ...previous.settings, ...args.patch } };
-            return { previous, current, changedFields: ['voiceIsolation'], cleanupStatus: 'complete' };
+            return { previous, current, changedFields: Object.keys(args.patch), cleanupStatus: 'complete' };
           }
           default: throw new Error('Unavailable in fixture');
         }
@@ -1248,7 +1254,7 @@ async function mountIsolation(saved: boolean) {
 }
 
 test('Voice isolation reports a failed recording and still allows opt-out if a permission read fails', async () => {
-  const h = await mountIsolation(true);
+  const h = await mountMicrophone(true);
   try {
     expect(h.toggle.getAttribute('aria-describedby')).toContain('isolation-status');
     expect(h.status()).toContain('Checking availability');
@@ -1278,7 +1284,7 @@ test('Voice isolation reports a failed recording and still allows opt-out if a p
 });
 
 test('Voice isolation refreshes support after a native refusal without suggesting an unavailable retry', async () => {
-  const h = await mountIsolation(false);
+  const h = await mountMicrophone(false);
   try {
     expect(h.toggle.getAttribute('aria-disabled')).toBe('true');
     h.reads[0].resolve({ ...permissions(true), voiceIsolationAvailable: true });
@@ -1296,5 +1302,197 @@ test('Voice isolation refreshes support after a native refusal without suggestin
     expect(h.toggle.getAttribute('aria-disabled')).toBe('true');
     h.toggle.click(); await h.settle();
     expect(h.writes).toEqual([{ expectedRevision: 7, patch: { voiceIsolation: true } }]);
+  } finally { await h.cleanup(); }
+});
+
+test('the intact microphone picker coalesces reads, keeps the missing choice and resets on a failed scan', async () => {
+  const reads: PromiseWithResolvers<unknown[]>[] = [];
+  const h = await mountMicrophone(false, () => {
+    const read = Promise.withResolvers<unknown[]>();
+    reads.push(read);
+    return read.promise;
+  });
+  try {
+    const select = h.target.querySelector<import('happy-dom').HTMLSelectElement>('#microphone-input')!;
+    const refresh = h.target.querySelector<import('happy-dom').HTMLButtonElement>('[aria-label="Refresh microphones"]')!;
+    const status = () => h.target.querySelector('#microphone-status')!.textContent;
+    const choose = async (value: string) => {
+      select.value = value;
+      select.dispatchEvent(new h.window.Event('change', { bubbles: true }));
+      await h.settle();
+    };
+    expect(h.target.querySelector('label[for="microphone-input"]')?.textContent).toBe('Input');
+    expect(status()).toContain('Checking');
+    refresh.click();
+    h.window.dispatchEvent(new h.window.Event('focus'));
+    expect(reads).toHaveLength(1);
+    const id = 'a'.repeat(64);
+    const inputs = [{ id, label: 'Desk', selectable: true }, { id: null, label: 'Desk (2)', selectable: false }];
+    reads[0].resolve(inputs);
+    await h.settle();
+    expect(select.options[0].textContent).toContain('System default');
+    expect(select.options[2].disabled).toBe(true);
+    select.focus();
+    await choose(id);
+    expect(h.window.document.activeElement).toBe(select);
+    expect(select.value).toBe(id);
+    expect(h.writes).toEqual([{ expectedRevision: 7, patch: { microphoneInput: id } }]);
+    const beforeFocus = status();
+    h.window.dispatchEvent(new h.window.Event('focus'));
+    await h.settle();
+    expect(status()).toBe(beforeFocus);
+    expect(select.options[1].disabled).toBe(false);
+    reads[1].resolve([]);
+    await h.settle();
+    expect(status()).toContain('system default');
+    expect(select.value).toBe(id);
+    refresh.click();
+    await h.settle();
+    expect(status()).toContain('Checking');
+    reads[2].resolve(inputs);
+    await h.settle();
+    expect(select.value).toBe(id);
+    expect(status()).toContain('next recording');
+    refresh.click();
+    await h.settle();
+    reads[3].reject(new Error('private detail'));
+    await h.settle();
+    expect(status()).toContain('Refresh');
+    expect(status()).not.toContain('private detail');
+    const failure = status();
+    h.window.dispatchEvent(new h.window.Event('focus'));
+    await h.settle();
+    expect(status()).toBe(failure);
+    refresh.click();
+    await h.settle();
+    expect(status()).toContain('Checking');
+    expect(reads).toHaveLength(5);
+    reads[4].reject(new Error());
+    await h.settle();
+    expect(status()).toBe(failure);
+    await choose('');
+    expect(h.writes[1]).toEqual({ expectedRevision: 8, patch: { microphoneInput: null } });
+    refresh.click();
+    await h.settle();
+    reads[5].resolve([]);
+    await h.settle();
+    expect(status()).toContain('No microphones');
+    expect(h.writes).toHaveLength(2);
+  } finally { await h.cleanup(); }
+});
+
+test('reopening Settings ignores an older microphone list that resolves last', async () => {
+  const stale = Promise.withResolvers<unknown[]>();
+  let reads = 0;
+  const h = await mountMicrophone(false, () => ++reads === 1 ? stale.promise :
+    Promise.resolve([{ label: 'Current input', id: 'c'.repeat(64), selectable: true }]));
+  try {
+    for (const tab of ['History', 'Settings']) {
+      h.target.querySelector<import('happy-dom').HTMLButtonElement>(`nav button[aria-label="${tab}"]`)!.click();
+      await h.settle();
+    }
+    expect(reads).toBe(2);
+    stale.resolve([{ label: 'Old input', id: 'b'.repeat(64), selectable: true }]);
+    await h.settle();
+    const select = h.target.querySelector('#microphone-input')!;
+    expect(select.textContent).toContain('Current input');
+    expect(select.textContent).not.toContain('Old input');
+  } finally { await h.cleanup(); }
+});
+
+test('recording sounds work with no inventory or isolation and save only committed volume changes', async () => {
+  const h = await mountMicrophone(false, async () => { throw new Error(); });
+  try {
+    h.reads[0].resolve({ ...permissions(false), voiceIsolationAvailable: false });
+    await h.settle();
+    const toggle = h.target.querySelector<import('happy-dom').HTMLButtonElement>('[aria-label="Recording sounds"]')!;
+    const slider = h.target.querySelector<import('happy-dom').HTMLInputElement>('#recording-volume')!;
+    expect(toggle.getAttribute('aria-checked')).toBe('false');
+    expect(slider.disabled).toBe(true);
+    expect(slider.getAttribute('aria-valuetext')).toBe('50%');
+    toggle.click();
+    await h.settle();
+    expect(slider.disabled).toBe(false);
+    slider.focus();
+    slider.value = '0';
+    slider.dispatchEvent(new h.window.Event('input', { bubbles: true }));
+    await h.settle();
+    expect(slider.getAttribute('aria-valuetext')).toBe('0%');
+    expect(h.writes).toHaveLength(1);
+    slider.dispatchEvent(new h.window.Event('change', { bubbles: true }));
+    await h.settle();
+    expect(h.window.document.activeElement).toBe(slider);
+    toggle.click();
+    await h.settle();
+    expect(slider.disabled).toBe(true);
+    expect(slider.value).toBe('0');
+    expect(h.writes).toEqual([
+      { expectedRevision: 7, patch: { recordingSounds: true } },
+      { expectedRevision: 8, patch: { recordingSoundVolume: 0 } },
+      { expectedRevision: 9, patch: { recordingSounds: false } }
+    ]);
+  } finally { await h.cleanup(); }
+});
+
+test('recording volume coalesces commits across remounts and discards stale changes on conflict', async () => {
+  const h = await clientHarness(`<script>
+    import MicrophonePanel from '${sourcePath('src/lib/ui/dashboard/panels/MicrophonePanel.svelte')}';
+    import { provideDashboardContext } from '${sourcePath('src/lib/ui/dashboard/context.ts')}';
+    let { save } = $props();
+    let settings = $state({ voiceIsolation: false, recordingSounds: true, recordingSoundVolume: 50 });
+    let revision = $state(1), shown = $state(true);
+    provideDashboardContext({
+      runtime: () => undefined, settings: () => settings, settingsRevision: () => revision,
+      snapshot: () => ({ state: 'idle' }), permissionCheckState: () => 'unknown',
+      async updateSettings(patch, change) {
+        const reply = await save(patch, change);
+        revision++;
+        settings.recordingSoundVolume = reply.value;
+        if (reply.failed) throw new Error('lost reply');
+        return settings;
+      }
+    });
+    export const show = value => shown = value;
+  </script>{#if shown}<MicrophonePanel />{/if}`);
+  try {
+    const writes: unknown[] = [];
+    const replies: PromiseWithResolvers<{ value: number; failed?: boolean }>[] = [];
+    const { show } = h.mount({ save(patch: unknown, change: unknown) {
+      writes.push([patch, change]);
+      const reply = Promise.withResolvers<{ value: number; failed?: boolean }>();
+      replies.push(reply);
+      return reply.promise;
+    } }) as { show: (value: boolean) => void };
+    const slider = () => h.target.querySelector<import('happy-dom').HTMLInputElement>('#recording-volume')!;
+    const remount = () => { show(false); h.flush(); show(true); h.flush(); };
+    const commit = (value: string) => {
+      expect(slider().disabled).toBe(false);
+      slider().value = value;
+      for (const type of ['input', 'change']) slider().dispatchEvent(new h.window.Event(type, { bubbles: true }));
+      h.settleEvents();
+    };
+    const settle = async () => { await Promise.resolve(); await Promise.resolve(); h.settleEvents(); };
+    slider().value = '75';
+    slider().dispatchEvent(new h.window.Event('input', { bubbles: true }));
+    h.settleEvents();
+    remount();
+    expect(slider().value).toBe('50');
+    commit('51'); commit('52'); remount(); commit('53');
+    expect(writes).toHaveLength(1);
+    replies[0].resolve({ value: 51 }); await settle();
+    expect(writes).toEqual([
+      [{ recordingSoundVolume: 51 }, { revision: 1 }],
+      [{ recordingSoundVolume: 53 }, { revision: 2 }]
+    ]);
+    commit('54');
+    replies[1].resolve({ value: 10, failed: true }); await settle();
+    remount();
+    expect(writes).toHaveLength(2);
+    expect(slider().value).toBe('10');
+    expect(h.target.querySelector('#sound-status')?.textContent).toContain('Could not save');
+    commit('100');
+    replies[2].resolve({ value: 100, failed: true }); await settle();
+    expect(slider().value).toBe('100');
+    expect(h.target.querySelector('#sound-status')?.textContent).toBe('');
   } finally { await h.cleanup(); }
 });

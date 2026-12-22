@@ -2,6 +2,9 @@ use super::*;
 
 fn deadline_event(outcome: &'static str, idle: bool) -> crate::audio::CaptureEvent {
     crate::audio::CaptureEvent {
+        interrupted: false,
+        sealed_at: None,
+        microphone_fallback: false,
         voice_isolation_active: false,
         elapsed_ms: 0,
         limit_ms: 600_000,
@@ -241,6 +244,8 @@ fn expired_unreleased_capture_does_not_hold_registry_capacity() {
                 reads: tauri::async_runtime::Mutex::new(()),
                 released: std::sync::atomic::AtomicBool::new(false),
                 release_timer: Mutex::new(None),
+                interruption: Default::default(),
+                timer_generation: Default::default(),
             }),
         );
         capture.advance_time(Duration::from_millis(30));
@@ -448,6 +453,7 @@ fn inactive_owner_and_expiry_release_a_blocked_preview_immediately() {
                 .unwrap();
             match mode {
                 "expiry" => {
+                    entry.run.interrupt();
                     registry.arm_release_deadline(
                         "artifact",
                         Duration::from_millis(1),
@@ -485,6 +491,32 @@ fn voice_isolation_failure_retires_the_matching_preview_job() {
         assert_eq!(
             state.snapshot.state,
             crate::services::runtime::EchoState::Error
+        );
+        assert!(fixture.entry.run.submit(&audio(2, true, None)).is_err());
+    });
+}
+
+#[test]
+fn recopy_retires_only_the_attached_preview_job_once() {
+    tauri::async_runtime::block_on(async {
+        let fixture = DeadlineFixture::new().await;
+        let mut event = deadline_event("recopy_gesture", true);
+        event.error = Some(crate::audio::CaptureErrorCode::CaptureCancelled);
+        event.intent_id = Some("intent".into());
+        for session in [None, Some("foreign")] {
+            event.session_id = session.map(str::to_owned);
+            fixture.event(&event, Duration::from_secs(60));
+            assert!(fixture.registered());
+            assert!(fixture.retired.lock().unwrap().is_empty());
+        }
+        let job = fixture.entry.run.job().unwrap();
+        event.session_id = Some(job.request.session_id.clone());
+        fixture.event(&event, Duration::from_secs(60));
+        fixture.event(&event, Duration::from_secs(60));
+        assert!(!fixture.registered());
+        assert_eq!(
+            fixture.retired.lock().unwrap().as_slice(),
+            &[job.job_sequence]
         );
         assert!(fixture.entry.run.submit(&audio(2, true, None)).is_err());
     });

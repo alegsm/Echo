@@ -137,6 +137,9 @@ impl CaptureBuffer {
             self.dropped_callback_count.fetch_add(1, Ordering::Relaxed);
             return;
         };
+        if self.terminal_error.get().is_some() {
+            return;
+        }
         let accepted = self.sample_count.load(Ordering::Relaxed);
         let wanted = samples
             .len()
@@ -200,6 +203,7 @@ impl CaptureBuffer {
         }
         let code = match stream_notification(&error) {
             StreamNotification::Fatal(code) => {
+                self.gate.sounds.revoke_start(self.generation);
                 // The first terminal error ends the session; later ones change nothing.
                 if self.terminal_error.set(code).is_err() {
                     return;
@@ -208,6 +212,7 @@ impl CaptureBuffer {
             }
             StreamNotification::Underrun => CaptureErrorCode::BufferUnderrun,
             StreamNotification::RouteChanged => {
+                self.gate.sounds.revoke_start(self.generation);
                 let _ = self.events.try_send(BackendEvent::DefaultInputChanged(
                     self.generation,
                     "audio_route_changed",
@@ -258,6 +263,26 @@ impl CaptureBuffer {
         block.clear();
         blocks.free.push(block);
         Ok(())
+    }
+
+    // After dropping a failed stream, synchronize with any in-flight callback.
+    // Retire the pool before another attempt can allocate its own.
+    pub(crate) fn retire_empty(&self) -> bool {
+        let Ok(mut blocks) = self.inner.lock() else {
+            return false;
+        };
+        if self.sample_count.load(Ordering::Relaxed) != 0
+            || self.terminal_error.get().is_some_and(|code| {
+                !matches!(
+                    code,
+                    CaptureErrorCode::DeviceUnavailable | CaptureErrorCode::StreamInvalidated
+                )
+            })
+        {
+            return false;
+        }
+        *blocks = PcmBlocks::default();
+        true
     }
 
     pub(crate) fn stats(&self) -> (u64, usize, u64) {
@@ -325,6 +350,7 @@ impl Drop for DrainedPcmBlocks {
 }
 
 pub(crate) struct OpenedCapture<Stream> {
+    pub(crate) endpoint: Option<cpal::DeviceId>,
     pub(crate) stream: Stream,
     pub(crate) sample_rate: u32,
     pub(crate) channel_count: u16,
@@ -333,8 +359,15 @@ pub(crate) struct OpenedCapture<Stream> {
 
 pub(crate) trait CaptureBackend: Send + 'static {
     type Stream;
+    type Input;
 
-    fn open(&mut self, buffer: CaptureBuffer) -> Result<OpenedCapture<Self::Stream>, CaptureError>;
+    fn missing(&self, endpoint: Option<&cpal::DeviceId>) -> bool;
+    fn resolve(&mut self, preferred: &str) -> Result<Option<Self::Input>, CaptureError>;
+    fn open(
+        &mut self,
+        input: Option<Self::Input>,
+        buffer: CaptureBuffer,
+    ) -> Result<OpenedCapture<Self::Stream>, CaptureError>;
     fn play(&mut self, stream: &Self::Stream) -> Result<(), CaptureError>;
 }
 
@@ -343,46 +376,41 @@ pub(crate) struct CpalCaptureBackend;
 impl CaptureBackend for CpalCaptureBackend {
     type Stream = cpal::Stream;
 
-    fn open(&mut self, buffer: CaptureBuffer) -> Result<OpenedCapture<Self::Stream>, CaptureError> {
+    type Input = super::inputs::PreferredDevice;
+
+    fn missing(&self, endpoint: Option<&cpal::DeviceId>) -> bool {
+        let Some(endpoint) = endpoint else {
+            return false;
+        };
+        // Only scan when callbacks have stopped. A changed default, an incomplete
+        // inventory or an enumeration failure cannot establish removal.
+        std::panic::catch_unwind(|| {
+            cpal::default_host().devices().is_ok_and(|mut devices| {
+                devices.all(|device| device.id().is_ok_and(|id| &id != endpoint))
+            })
+        })
+        .unwrap_or(false)
+    }
+
+    fn resolve(&mut self, preferred: &str) -> Result<Option<Self::Input>, CaptureError> {
+        super::inputs::preferred_device(preferred)
+    }
+
+    fn open(
+        &mut self,
+        input: Option<Self::Input>,
+        buffer: CaptureBuffer,
+    ) -> Result<OpenedCapture<Self::Stream>, CaptureError> {
+        if let Some(input) = input {
+            #[cfg(target_os = "linux")]
+            return input.open(|device| open_device(device, buffer));
+            #[cfg(not(target_os = "linux"))]
+            return open_device(input, buffer);
+        }
         let device = cpal::default_host().default_input_device().ok_or_else(|| {
             CaptureError::new(CaptureErrorCode::MicrophoneUnavailable, "default_device")
         })?;
-        let config = device.default_input_config().map_err(|error| {
-            CaptureError::new(
-                capture_error_code(&error, CaptureErrorCode::DeviceConfigFailed),
-                "default_config",
-            )
-        })?;
-        let metadata = (
-            config.sample_rate(),
-            config.channels(),
-            format_name(config.sample_format()),
-        );
-        let stream_config = config.config();
-        let stream = match config.sample_format() {
-            cpal::SampleFormat::I8 => build_stream::<i8>(&device, stream_config, buffer),
-            cpal::SampleFormat::I16 => build_stream::<i16>(&device, stream_config, buffer),
-            cpal::SampleFormat::I24 => build_stream::<cpal::I24>(&device, stream_config, buffer),
-            cpal::SampleFormat::I32 => build_stream::<i32>(&device, stream_config, buffer),
-            cpal::SampleFormat::I64 => build_stream::<i64>(&device, stream_config, buffer),
-            cpal::SampleFormat::U8 => build_stream::<u8>(&device, stream_config, buffer),
-            cpal::SampleFormat::U16 => build_stream::<u16>(&device, stream_config, buffer),
-            cpal::SampleFormat::U24 => build_stream::<cpal::U24>(&device, stream_config, buffer),
-            cpal::SampleFormat::U32 => build_stream::<u32>(&device, stream_config, buffer),
-            cpal::SampleFormat::U64 => build_stream::<u64>(&device, stream_config, buffer),
-            cpal::SampleFormat::F32 => build_stream::<f32>(&device, stream_config, buffer),
-            cpal::SampleFormat::F64 => build_stream::<f64>(&device, stream_config, buffer),
-            _ => Err(CaptureError::new(
-                CaptureErrorCode::StreamBuildFailed,
-                "unsupported_sample_format",
-            )),
-        }?;
-        Ok(OpenedCapture {
-            stream,
-            sample_rate: metadata.0,
-            channel_count: metadata.1,
-            sample_format: metadata.2,
-        })
+        open_device(device, buffer)
     }
 
     fn play(&mut self, stream: &Self::Stream) -> Result<(), CaptureError> {
@@ -393,6 +421,49 @@ impl CaptureBackend for CpalCaptureBackend {
             )
         })
     }
+}
+
+fn open_device(
+    device: cpal::Device,
+    buffer: CaptureBuffer,
+) -> Result<OpenedCapture<cpal::Stream>, CaptureError> {
+    let config = device.default_input_config().map_err(|error| {
+        CaptureError::new(
+            capture_error_code(&error, CaptureErrorCode::DeviceConfigFailed),
+            "default_config",
+        )
+    })?;
+    let metadata = (
+        config.sample_rate(),
+        config.channels(),
+        format_name(config.sample_format()),
+    );
+    let stream_config = config.config();
+    let stream = match config.sample_format() {
+        cpal::SampleFormat::I8 => build_stream::<i8>(&device, stream_config, buffer),
+        cpal::SampleFormat::I16 => build_stream::<i16>(&device, stream_config, buffer),
+        cpal::SampleFormat::I24 => build_stream::<cpal::I24>(&device, stream_config, buffer),
+        cpal::SampleFormat::I32 => build_stream::<i32>(&device, stream_config, buffer),
+        cpal::SampleFormat::I64 => build_stream::<i64>(&device, stream_config, buffer),
+        cpal::SampleFormat::U8 => build_stream::<u8>(&device, stream_config, buffer),
+        cpal::SampleFormat::U16 => build_stream::<u16>(&device, stream_config, buffer),
+        cpal::SampleFormat::U24 => build_stream::<cpal::U24>(&device, stream_config, buffer),
+        cpal::SampleFormat::U32 => build_stream::<u32>(&device, stream_config, buffer),
+        cpal::SampleFormat::U64 => build_stream::<u64>(&device, stream_config, buffer),
+        cpal::SampleFormat::F32 => build_stream::<f32>(&device, stream_config, buffer),
+        cpal::SampleFormat::F64 => build_stream::<f64>(&device, stream_config, buffer),
+        _ => Err(CaptureError::new(
+            CaptureErrorCode::StreamBuildFailed,
+            "unsupported_sample_format",
+        )),
+    }?;
+    Ok(OpenedCapture {
+        endpoint: device.id().ok(),
+        stream,
+        sample_rate: metadata.0,
+        channel_count: metadata.1,
+        sample_format: metadata.2,
+    })
 }
 
 fn build_stream<T>(

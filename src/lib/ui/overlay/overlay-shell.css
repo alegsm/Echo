@@ -143,7 +143,7 @@ main[data-tone='loading'] {
   --echo-glow: rgba(184, 168, 255, 0.58);
 }
 
-/* The re-copy notice: a saturated violet, distinct from the lavender transcribing tone. */
+/* The repeat success notice: a saturated violet, distinct from the lavender transcribing tone. */
 main[data-tone='copied'] {
   --outline-core: #b26bff;
   --echo-fg: rgba(206, 170, 255, 0.95);
@@ -320,52 +320,27 @@ main.expanded .matrix-shell {
   left: 50%;
   top: 29.5px;
   translate: -50% 0;
-  overflow: hidden;
   pointer-events: none;
   width: 21px;
   z-index: 1;
 }
 
-/* Keep the center fixed while only the light changes size and intensity. */
-.recording-level,
-.recording-level::before,
-.recording-level::after {
+/* Only the glow escapes the glass. Keep the preview's measuring box flush with the shell. */
+.shell-clip {
   position: absolute;
-  top: 50%;
+  inset: 0;
+  border-radius: inherit;
+  overflow: hidden;
+}
+
+.voice-glow {
+  position: absolute;
   left: 50%;
-  translate: -50% -50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: 380px;
+  height: 80px;
   pointer-events: none;
-  border-radius: 50%;
-}
-
-.recording-level {
-  width: 30px;
-  height: 30px;
-  opacity: calc(0.55 + 0.45 * var(--level));
-}
-
-.recording-level::before {
-  content: '';
-  width: 30px;
-  height: 30px;
-  background: radial-gradient(circle closest-side, #bdeeff 0%, #bdeeff66 38%, #bdeeff00 100%);
-  transform: scale(calc((14 + 16 * var(--level)) / 30));
-}
-
-.recording-level::after {
-  content: '';
-  width: 11px;
-  height: 11px;
-  background: radial-gradient(circle closest-side, white 24%, #ebfaff 100%);
-  transform: scale(calc((4 + 7 * var(--level)) / 11));
-}
-
-.recording-level.fixed::before { transform: scale(calc(22 / 30)); }
-.recording-level.fixed::after { transform: scale(calc(7 / 11)); }
-.recording-level.decaying { transition: opacity 250ms ease-out !important; }
-.recording-level.decaying:not(.fixed)::before,
-.recording-level.decaying:not(.fixed)::after {
-  transition: transform 250ms ease-out;
 }
 
 /* The sphere hugs the particles without adding a rim. */

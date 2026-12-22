@@ -13,6 +13,7 @@ use objc2_av_foundation::{AVAuthorizationStatus, AVCaptureDevice, AVMediaType, A
 
 pub(super) mod clipboard;
 pub mod fn_key;
+pub(super) mod focus;
 mod modifier_monitor;
 #[cfg(target_arch = "aarch64")]
 pub(crate) mod voice_isolation;

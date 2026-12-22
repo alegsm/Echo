@@ -4,12 +4,14 @@
   import { MORPH_OUTWARD_MS, MORPH_RETURN_MS, type ShellPhase } from './overlay-shell-phase';
   import OrbLight from './OrbLight.svelte';
   import type { DictationActions, EchoSnapshot } from '#lib/core/types.ts';
+  import type { OverlayState } from './overlay-controller';
   import type { StatusTone, TonePose } from './state-tone';
-  import { EMPHASIS_MS, PREVIEW_CARET_FADE_MS, previewCaretState, previewContentOffset, previewWordAnimation, type PreviewWord } from './overlay-preview';
+  import { EMPHASIS_MS, PREVIEW_CARET_FADE_MS, previewCaretState, previewContentOffset, previewWordAnimation, revealEnd, revealStart, type PreviewWord } from './overlay-preview';
 
   type SurfaceModel = {
     actions?: DictationActions;
     recoveryNotice?: string;
+    unsaved?: OverlayState['unsaved'];
     actionError: string | null;
     activityText: string;
     animationSpeed: number;
@@ -44,7 +46,7 @@
 
   type Props = {
     model: SurfaceModel;
-    light?: { level: number | null; decaying: boolean };
+    light?: { level: number | null };
     onCollapse(event: MouseEvent): void;
     onCopy(event?: MouseEvent): void;
     onDragEnd(): void;
@@ -52,6 +54,8 @@
     onDragStart(event: PointerEvent): void;
     onMorphFinished(generation: number): void;
     onPreviewMeasured?(ids: string[]): void;
+    onInterruption?(id: number, action: 'recover' | 'discard'): void;
+    onCloseUnsaved?(id: string): void;
     onRetry?(id: number): void;
     onDismiss?(id: number): void;
     onCancel?(id: number): void;
@@ -59,15 +63,18 @@
     onToggle(event: MouseEvent): void;
   };
 
-  let { model, light, onPreviewMeasured, onCollapse, onCopy, onDragEnd, onDragMove, onDragStart, onMorphFinished, onStop, onToggle, onRetry, onDismiss, onCancel }: Props = $props();
+  let { model, light, onPreviewMeasured, onCollapse, onCopy, onDragEnd, onDragMove, onDragStart, onMorphFinished, onStop, onToggle, onRetry, onDismiss, onCancel, onInterruption, onCloseUnsaved }: Props = $props();
 
+  let glowCanvas = $state<HTMLCanvasElement>();
   const shell = $derived(model.shell);
   const expanded = $derived(model.expanded);
   const documentVisible = $derived(model.documentVisible !== false);
   const reducedMotion = $derived(Boolean(model.reducedMotion));
-  // A re-copy notice is newer than any transcription notice of the cancelled first tap.
+  // A repeat notice is newer than any transcription notice of the cancelled first tap.
   const recovery = $derived(model.actions?.recovery);
   const pendingJob = $derived(model.actions?.pendingJob);
+  const unsaved = $derived(model.unsaved?.[0]);
+  const unsavedCount = $derived(model.unsaved?.length ?? 0);
   const notice = $derived(model.copyNotice || model.recoveryNotice || model.transcriptionNotice);
   const lightEligible = $derived(!expanded && documentVisible && !reducedMotion);
 
@@ -180,6 +187,7 @@
       let first = 0;
       if (!fullMeasure && rows.length) {
         while (first < previous.length && previous[first].id === words[first]?.id &&
+          previous[first].concealed === words[first].concealed &&
           previous[first].separator === words[first].separator && previous[first].trailing === words[first].trailing) first++;
         first = Math.max(0, first - 1);
         while (first > 0 && rows[first - 1].top === rows[first].top) first--;
@@ -193,11 +201,11 @@
         row.top = rect.top - contentRect.top;
         row.width = rect.width;
         row.bottom = node.offsetTop + node.offsetHeight;
-        row.revealAt = words[i].concealed ? Infinity : settled.has(words[i].id) || words[i].revised ? 0 : Number(node.dataset.revealAtMs);
+        row.revealAt = !words[i].concealed && settled.has(words[i].id) ? 0 : Number(node.dataset.revealAtMs);
       }
       caret = content.querySelector<HTMLElement>('[data-preview-caret]');
       const last = words.at(-1);
-      caretEnd = last && !settled.has(last.id) ? last.arrivedAt + last.revealDelayMs + last.revealDurationMs + PREVIEW_CARET_FADE_MS : 0;
+      caretEnd = last && !settled.has(last.id) ? revealEnd(last) + PREVIEW_CARET_FADE_MS : 0;
       dirty = false;
       fullMeasure = false;
     }
@@ -219,7 +227,7 @@
         const visible: string[] = [];
         for (let i = 0; i < rows.length; i++) {
           const row = rows[i];
-          if (row.revealAt >= now && !words[i].revised) {
+          if (row.revealAt > now) {
             nextReveal = Math.min(nextReveal, row.revealAt);
             continue;
           }
@@ -255,7 +263,7 @@
     observer.observe(clip);
     // Literal whitespace edits can update a text node without changing any keys.
     const wordsObserver = new MutationObserver(() => invalidate());
-    wordsObserver.observe(content, { childList: true, subtree: true, characterData: true });
+    wordsObserver.observe(content, { childList: true, subtree: true, characterData: true, attributeFilter: ['data-reveal-at-ms'] });
     const fonts = document.fonts;
     const fontChanged = () => invalidate(true);
     fonts?.addEventListener('loadingdone', fontChanged);
@@ -293,49 +301,54 @@
       <p data-recording-limit class="recording-limit">{model.warningText}</p>
     {/if}
     <div role="status" aria-live="polite" aria-atomic="true" class="sr-only">{model.transcriptionNotice ?? ''}</div>
-    <div class="sr-only" role="status">{recovery ? 'Local transcription failed. Expand Echo to retry locally or dismiss.' : ''}</div>
+    <div class="sr-only" role="status">{recovery?.interrupted
+      ? 'Recording interrupted. Expand Echo to recover to History or discard.'
+      : recovery ? 'Local transcription failed. Expand Echo to retry locally or dismiss.' : ''}</div>
+    <div class="sr-only" role="status">{unsavedCount > 1
+      ? `${unsavedCount} unsaved transcripts. Dismiss the current transcript to read the next.`
+      : unsaved ? 'History could not be saved. Expand Echo to read the transcript.' : ''}</div>
     <div data-copy-announcement role="status" aria-live="polite" aria-atomic="true" class="sr-only">{model.copyAnnouncement ?? ''}</div>
     <div class="morph-anchor" aria-hidden="true">
       <div data-morph-shell data-morph-phase={model.shell.phase} class="orb-shell" aria-hidden="true" {@attach trackShell}>
-        {#if light && light.level !== null}
-          <span class="recording-level" class:decaying={light.decaying} class:fixed={reducedMotion}
-            aria-hidden="true" style:--level={light.level}></span>
-        {/if}
-        <OutlineParticles warning={model.statusTone === 'warning'} />
-        {#if (model.previewText || notice) && !model.expanded && (model.shell.phase === 'outward' || model.shell.phase === 'landed')}
-          <div data-preview-pill class="preview-pill" class:fading={model.previewFading} aria-hidden="true">
-            {#if notice}
-              <p data-transcription-notice class="transcription-notice">{notice}</p>
-            {/if}
-            <div data-preview-clip hidden={Boolean(notice)} class="preview-clip" {@attach measurePreview}>
-              <div data-preview-content class="preview-content" class:literal={model.previewWords[0]?.separator !== undefined}>
-                {#each model.previewWords as word, index (word.id)}
-                  {word.separator ?? (index ? ' ' : '')}<span
-                    data-preview-word
-                    data-word-id={word.id}
-                    data-chunk-ordinal={word.chunkOrdinal}
-                    data-reveal-delay-ms={word.revealDelayMs}
-                    data-reveal-at-ms={word.arrivedAt + word.revealDelayMs}
-                    data-reveal-duration-ms={word.revealDurationMs}
-                    class="preview-word"
-                    class:preview-outgoing={word.outgoing}
-                    class:preview-concealed={word.concealed}
-                    {@attach (node) => revealWord(node, word)}
-                  >{word.text}<span class="preview-reveal" data-text={word.text} aria-hidden="true"></span><span class="preview-trail" data-text={word.text} aria-hidden="true"></span></span>{word.trailing ?? ''}
-                {/each}{#if !model.reducedMotion && !model.previewFading && !model.previewFrozen}
-                  <span data-preview-caret class="preview-caret"></span>
-                {/if}
+        <canvas class="voice-glow" aria-hidden="true" bind:this={glowCanvas}></canvas>
+        <div class="shell-clip">
+          <OutlineParticles warning={model.statusTone === 'warning'} />
+          {#if (model.previewText || notice) && !model.expanded && (model.shell.phase === 'outward' || model.shell.phase === 'landed')}
+            <div data-preview-pill class="preview-pill" class:fading={model.previewFading} aria-hidden="true">
+              {#if notice}
+                <p data-transcription-notice class="transcription-notice">{notice}</p>
+              {/if}
+              <div data-preview-clip hidden={Boolean(notice)} class="preview-clip" {@attach measurePreview}>
+                <div data-preview-content class="preview-content" class:literal={model.previewWords[0]?.separator !== undefined}>
+                  {#each model.previewWords as word, index (word.id)}
+                    {word.separator ?? (index ? ' ' : '')}<span
+                      data-preview-word
+                      data-word-id={word.id}
+                      data-chunk-ordinal={word.chunkOrdinal}
+                      data-reveal-delay-ms={word.revealDelayMs}
+                      data-reveal-at-ms={word.concealed ? Infinity : revealStart(word)}
+                      data-reveal-duration-ms={word.revealDurationMs}
+                      class="preview-word"
+                      class:preview-outgoing={word.outgoing}
+                      class:preview-concealed={word.concealed}
+                      {@attach (node) => revealWord(node, word)}
+                    >{word.text}<span class="preview-reveal" data-text={word.text} aria-hidden="true"></span><span class="preview-trail" data-text={word.text} aria-hidden="true"></span></span>{word.trailing ?? ''}
+                  {/each}{#if !model.reducedMotion && !model.previewFading && !model.previewFrozen}
+                    <span data-preview-caret class="preview-caret"></span>
+                  {/if}
+                </div>
               </div>
             </div>
-          </div>
-        {/if}
+          {/if}
+        </div>
       </div>
     </div>
     <button
       class="matrix-shell"
       type="button"
       class:recovery-target={Boolean(model.recoveryNotice)}
-      aria-label={model.recoveryNotice ? 'Expand Echo overlay to retry locally or dismiss' : 'Expand Echo overlay'}
+      aria-label={recovery?.interrupted ? 'Expand Echo overlay to recover or discard' : unsaved
+        ? 'Expand Echo overlay to read unsaved text' : recovery ? 'Expand Echo overlay to retry locally or dismiss' : 'Expand Echo overlay'}
       aria-hidden={model.expanded}
       onpointerdown={onDragStart}
       onpointermove={(event) => void onDragMove(event)}
@@ -352,6 +365,8 @@
           reducedMotion={Boolean(model.reducedMotion)}
           shell={shell}
           motion={model.motion}
+          {light}
+          {glowCanvas}
           colors={model.ringColors}
           tone={model.statusTone}
           pose={model.haloPose}
@@ -363,10 +378,21 @@
 
     <div class="detail" aria-hidden={!model.expanded}>
       <div class="detail-content">
-        {#if model.transcriptionNotice && !recovery}<p class="transcription-notice">{model.transcriptionNotice}</p>{/if}
-        {#if recovery && !model.isBusy && !model.isLoading && pendingJob === undefined}
+        {#if model.copyNotice}
+          <p class="transcription-notice">{model.copyNotice}</p>
+        {:else if recovery?.interrupted && !model.isBusy}
+          <p>Recording interrupted</p>
+          <span>Recover the captured speech without copying or pasting.</span>
+        {:else if unsaved && !model.isBusy}
+          <p>{unsavedCount > 1 ? `${unsavedCount} unsaved` : 'History not saved'}</p>
+          {#key unsaved.id}
+            <textarea readonly aria-label="Unsaved transcript" value={unsaved.text}></textarea>
+          {/key}
+        {:else if recovery && !model.isBusy && !model.isLoading && pendingJob === undefined}
           <p>Local transcription failed</p>
-          <span>{#if model.snapshot.transcriptionSource === 'local'}{model.currentModelText}<br />{/if}Audio stays on this device.</span>
+          <span>{#if model.snapshot.transcriptionSource === 'local'}{model.currentModelText}<br />{/if}{recovery.historyOnly ? 'Retry saves to History only.' : 'Audio stays on this device.'}</span>
+        {:else if model.transcriptionNotice}
+          <p class="transcription-notice">{model.transcriptionNotice}</p>
         {:else if model.hasVisibleError}
           <p>Error</p>
           <span>{model.actionError || model.errorLabel}</span>
@@ -387,7 +413,6 @@
         {/if}
       </div>
       <div class="detail-actions">
-        <!-- A re-copy ends visible success with its first tap, so the notice keeps the button on screen. It reads "Copied" while the notice shows. -->
         {#if model.snapshot.state === 'recording'}
           <button type="button" onclick={onStop}>Stop</button>
         {/if}
@@ -396,18 +421,29 @@
             {@const id = pendingJob}
             <button class="cancel-job" type="button" onclick={() => onCancel?.(id)}>{model.isBusy ? 'Cancel pending' : 'Cancel'}</button>
           {/key}
-        {:else if (model.hasVisibleSuccess || model.copyNotice) && model.snapshot.lastTranscript?.id}
-          <button type="button" onclick={onCopy}>{model.copyNotice ? 'Copied' : model.copyStatus || 'Copy'}</button>
+        {:else if unsaved && !model.isBusy && !recovery?.interrupted}
+          {#key unsaved.id}
+            <!-- A second click before Svelte replaces this button still belongs to the first transcript. -->
+            {@const id = untrack(() => unsaved!.id)}
+            <button type="button" aria-label="Dismiss unsaved transcript" onclick={() => onCloseUnsaved?.(id)}>Dismiss</button>
+          {/key}
+        {:else if !recovery?.interrupted && model.hasVisibleSuccess && model.snapshot.lastTranscript?.id}
+          <button type="button" onclick={onCopy}>{model.copyStatus || 'Copy'}</button>
         {/if}
       </div>
       {#if recovery}
         {#key recovery.id}
           {@const id = recovery.id}
           <div class="detail-actions local-recovery">
-            <span>{recovery.count > 1 ? `${recovery.count} failed · ` : 'Local · '}{recovery.secondsRemaining}s</span>
-            <button class="retry-local" type="button"
-              onclick={() => onRetry?.(id)}>Retry locally</button>
-            <button class="dismiss-local" type="button" onclick={() => onDismiss?.(id)}>Dismiss</button>
+            {#if recovery.interrupted}
+              <span>{recovery.count > 1 ? `${recovery.count} left · ` : ''}{recovery.secondsRemaining}s</span>
+              <button type="button" class="recover-history" onclick={() => onInterruption?.(id, 'recover')}>Recover to History</button>
+              <button type="button" class="discard-recording" onclick={() => onInterruption?.(id, 'discard')}>Discard</button>
+            {:else}
+              <span>{recovery.count > 1 ? `${recovery.count} failed · ` : 'Local · '}{recovery.secondsRemaining}s</span>
+              <button class="retry-local" type="button" onclick={() => onRetry?.(id)}>Retry locally</button>
+              <button class="dismiss-local" type="button" onclick={() => onDismiss?.(id)}>Dismiss</button>
+            {/if}
           </div>
         {/key}
       {/if}

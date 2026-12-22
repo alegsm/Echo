@@ -1,3 +1,4 @@
+import { untrack } from 'svelte';
 import {
   CYCLE_ENTRY_S,
   ORB_BINS,
@@ -8,7 +9,6 @@ import {
   ORB_RISE_MS,
   ORB_SPLIT_MS,
   PILL_BINS,
-  PILL_BOTTOM_STRAIGHT_BINS,
   PILL_END_BINS,
   PILL_HALF_STRAIGHT_BINS,
   PILL_STRAIGHT_PX,
@@ -40,6 +40,7 @@ import {
   type LightShape,
   type TonePair
 } from './border-light';
+import { createVoiceGlow, VOICE_BRIGHTNESS } from './voice-glow';
 import type { ShellPhase } from './overlay-shell-phase';
 import { IDLE_ORB_DIAMETER_PX, createShellSizeModel, ease, type ShellSize } from './shell-motion';
 import { restartsOrbCycle, type StatusTone, type TonePose } from './state-tone';
@@ -47,6 +48,16 @@ import { restartsOrbCycle, type StatusTone, type TonePose } from './state-tone';
 const TAU = Math.PI * 2;
 /** The pill's light keeps one tempo in every tone, idle included, as it did on its own page clock. */
 const PILL_TONE_SPEED = 3;
+/** Frame smoothing between native level updates: quick rise, softer return to the unboosted light. */
+const VOICE_ATTACK_MS = 20;
+const VOICE_RELEASE_MS = 30;
+
+function smooth(current: number, target: number, dt: number): number {
+  const tau = target > current ? VOICE_ATTACK_MS : VOICE_RELEASE_MS;
+  const next = current + (target - current) * (1 - Math.exp(-dt / tau));
+  return next < 0.001 ? 0 : next;
+}
+
 const BIN_ANGLE_STEP = TAU / ORB_BINS;
 const ORB_HALF_TAN = Math.tan(BIN_ANGLE_STEP / 2);
 // Tangent chord at radius + 1 px (0.1 px wider than at r = 21) closes rotated slice joins without double-brightening glow.
@@ -85,6 +96,10 @@ export type OrbPainterUpdate = {
   transitionMs: number;
   readColor: () => string;
   readSpeed: () => number;
+  /** Stable across samples and live shape changes, replaced when the controller clears the level. */
+  capture?: object;
+  /** The current recording level, or null when no voice may show. */
+  readLevel: () => number | null;
 };
 
 export type OrbLightPainter = {
@@ -92,6 +107,8 @@ export type OrbLightPainter = {
   clearLightCanvas(canvas: HTMLCanvasElement): void;
   setShellCanvas(canvas: HTMLCanvasElement): void;
   clearShellCanvas(canvas: HTMLCanvasElement): void;
+  setGlowCanvas(canvas: HTMLCanvasElement): void;
+  clearGlowCanvas(canvas: HTMLCanvasElement): void;
   setBaseCanvas(canvas: HTMLCanvasElement): void;
   clearBaseCanvas(canvas: HTMLCanvasElement): void;
   update(options: OrbPainterUpdate): void;
@@ -176,6 +193,11 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
   let transitionMs = 300;
   let readColor: () => string = () => REST_LINE_COLOR;
   let readSpeed: () => number = () => 1;
+  let readLevel: () => number | null = () => null;
+  let capture: object | undefined;
+  let core = 0;
+  let envelope = 0;
+  let glow: ReturnType<typeof createVoiceGlow>;
 
   let fromHalo = 1;
   let fromRing = 0;
@@ -205,6 +227,7 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
   const resizeObserver = new ResizeObserver(() => {
     if (disposed || !lightCanvas) return;
     if (syncSize() && (eligible || reducedMotion)) {
+      followVoice(0);
       const now = performance.now();
       paint(now, !eligible || reducedMotion, timelineNow(doc));
     }
@@ -431,6 +454,25 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
     }
   }
 
+  function resetVoice(): void {
+    core = envelope = 0;
+    glow?.clear();
+  }
+
+  // Between ticks, only discard a pulse. Motion and shape changes keep both envelopes.
+  function followVoice(dt: number): void {
+    const level = untrack(readLevel);
+    if (!level && !core && !envelope) return;
+    if (!eligible || reducedMotion || warning || level === null || !Number.isFinite(level)) {
+      resetVoice();
+    } else if (dt > 0) {
+      const x = Math.min(1, Math.max(0, level));
+      core = smooth(core, VOICE_BRIGHTNESS * Math.sqrt(x), dt);
+      envelope = smooth(envelope, x, dt);
+      if (!envelope) glow?.clear();
+    }
+  }
+
   function fillBuffer(buf: Float32Array, bins: number, shape: LightShape, perimeter?: number): void {
     buf.fill(0);
     if (reducedMotion) {
@@ -498,13 +540,14 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
       );
     } else {
       fillBuffer(lightBuffer, ORB_BINS, 'orb');
-      fillLightTexture(lightBuffer, profile, ORB_BINS, texRows, texImageData.data);
+      const r = lift < 1 ? ORB_RADIUS_PX : glassSize.height / 2 - 1;
+      if (envelope) glow?.paint(lightBuffer, envelope, lastTone === 'handsFree', lift, r, 0, 0);
+      fillLightTexture(lightBuffer, profile, ORB_BINS, texRows, texImageData.data, 1 + core);
       texCtx.putImageData(texImageData, 0, 0);
       texHasRest = false;
 
       lightCtx.globalAlpha = 1;
       if (lift >= 1) {
-        const r = glassSize.height / 2 - 1;
         const sliceW = 2 * (r + 1) * ORB_HALF_TAN;
         const sliceHalfW = sliceW / 2;
         const cx = ORB_CENTER_PX * dpr;
@@ -599,8 +642,12 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
     const perimeter = 2 * (straight + endArc);
     const sigma = straight >= PILL_STRAIGHT_PX ? 1 : straight / PILL_STRAIGHT_PX;
 
+    const isLanded = Math.abs(w - PILL_VIEW_WIDTH_PX) < 1e-6 && Math.abs(h - PILL_VIEW_HEIGHT_PX) < 1e-6;
+    const halfBins = isLanded ? PILL_HALF_STRAIGHT_BINS : PILL_BINS * halfStraight / perimeter;
+
     fillBuffer(shellLightBuffer, PILL_BINS, sigma, perimeter);
-    fillLightTexture(shellLightBuffer, profile, PILL_BINS, texRows, shellTexImageData.data);
+    if (envelope) glow?.paint(shellLightBuffer, envelope, lastTone === 'handsFree', lift, r, halfStraight, halfBins);
+    fillLightTexture(shellLightBuffer, profile, PILL_BINS, texRows, shellTexImageData.data, 1 + core);
     shellTexCtx.putImageData(shellTexImageData, 0, 0);
 
     if (lift < 1) {
@@ -654,24 +701,8 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
       return;
     }
 
-    const isLanded =
-      Math.abs(w - PILL_VIEW_WIDTH_PX) < 1e-6 && Math.abs(h - PILL_VIEW_HEIGHT_PX) < 1e-6;
-    let halfBins: number;
-    let endBins: number;
-    let bottomBins: number;
-    if (straight <= 0) {
-      halfBins = 0;
-      endBins = PILL_BINS / 2;
-      bottomBins = 0;
-    } else if (isLanded) {
-      halfBins = PILL_HALF_STRAIGHT_BINS;
-      endBins = PILL_END_BINS;
-      bottomBins = PILL_BOTTOM_STRAIGHT_BINS;
-    } else {
-      halfBins = (PILL_BINS * halfStraight) / perimeter;
-      endBins = PILL_BINS / 2 - 2 * halfBins;
-      bottomBins = 2 * halfBins;
-    }
+    const endBins = PILL_BINS / 2 - 2 * halfBins;
+    const bottomBins = 2 * halfBins;
     const rightEndStart = halfBins;
     const bottomStart = halfBins + endBins;
     const leftEndStart = bottomStart + bottomBins;
@@ -816,6 +847,7 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
       frame = undefined;
     }
     lastFrameTime = undefined;
+    resetVoice();
   }
 
   function startLoop(): void {
@@ -827,9 +859,9 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
         lastFrameTime = undefined;
         return;
       }
-      if (lastFrameTime !== undefined && now > lastFrameTime) {
-        orbClock += ((now - lastFrameTime) / 1000) * ((shellPhase === 'resting' ? readSpeed() : PILL_TONE_SPEED) / 3);
-      }
+      const dt = lastFrameTime !== undefined && now > lastFrameTime ? now - lastFrameTime : 0;
+      orbClock += (dt / 1000) * ((shellPhase === 'resting' ? readSpeed() : PILL_TONE_SPEED) / 3);
+      followVoice(dt);
       lastFrameTime = now;
       paint(now, false, now);
       if (targetPose !== 'rest' || isTransitioning()) {
@@ -878,6 +910,18 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
     }
   }
 
+  function setGlowCanvas(canvas: HTMLCanvasElement): void {
+    if (disposed) return;
+    glow?.dispose();
+    glow = createVoiceGlow(canvas);
+  }
+
+  function clearGlowCanvas(canvas: HTMLCanvasElement): void {
+    if (glow?.canvas !== canvas) return;
+    glow.dispose();
+    glow = undefined;
+  }
+
   function setBaseCanvas(canvas: HTMLCanvasElement): void {
     if (disposed) return;
     baseCanvas = canvas;
@@ -906,7 +950,8 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
     const nextShellPhase: ShellPhase['phase'] = next.shell?.phase ?? 'resting';
     const wasResting = shellPhase === 'resting';
     const isResting = nextShellPhase === 'resting';
-    const effectivePose: TonePose = isResting ? next.pose : 'halo';
+    // Shells keep the loading spin so release shows motion at once; other poses travel the halo cycle.
+    const effectivePose: TonePose = isResting || next.pose === 'ring' ? next.pose : 'halo';
 
     eligible = next.eligible;
     reducedMotion = next.reducedMotion;
@@ -914,7 +959,13 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
     transitionMs = next.transitionMs;
     readColor = next.readColor;
     readSpeed = next.readSpeed;
+    readLevel = next.readLevel;
     shellPhase = nextShellPhase;
+    const hadVoice = core > 0 || envelope > 0;
+    if (capture !== next.capture) resetVoice();
+    capture = next.capture;
+    followVoice(0);
+    const retired = hadVoice && !core && !envelope;
 
     if (!initialized) {
       targetPose = effectivePose;
@@ -1017,9 +1068,8 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
       }
     }
 
-    if (reducedMotion) {
+    if (reducedMotion || (eligible && targetPose === 'rest' && !isTransitioning())) {
       stopLoop();
-      snapToTarget();
       syncSize();
       paint(now, true, sizeNow);
       return;
@@ -1028,17 +1078,10 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
     if (!eligible) {
       stopLoop();
       snapToTarget();
-      if (wasMoving || wasResting !== isResting) {
+      if (retired || wasMoving || wasResting !== isResting) {
         syncSize();
         paint(now, true, sizeNow);
       }
-      return;
-    }
-
-    if (targetPose === 'rest' && !isTransitioning()) {
-      stopLoop();
-      syncSize();
-      paint(now, true, sizeNow);
       return;
     }
 
@@ -1046,7 +1089,7 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
       syncSize();
       paint(now, false, sizeNow);
       startLoop();
-    } else if (prevWarning !== warning || wasResting !== isResting) {
+    } else if (retired || prevWarning !== warning || wasResting !== isResting) {
       syncSize();
       paint(now, false, sizeNow);
     }
@@ -1056,6 +1099,7 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
     if (disposed) return;
     disposed = true;
     stopLoop();
+    if (glow) clearGlowCanvas(glow.canvas);
     resizeObserver.disconnect();
     if (lightCanvas) {
       lightCanvas.width = 0;
@@ -1090,6 +1134,8 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
     clearLightCanvas,
     setShellCanvas,
     clearShellCanvas,
+    setGlowCanvas,
+    clearGlowCanvas,
     setBaseCanvas,
     clearBaseCanvas,
     update,

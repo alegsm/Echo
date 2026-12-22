@@ -122,6 +122,14 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
                 None
             }
             BackendEvent::StreamError(_, code) => {
+                if self
+                    .active
+                    .as_ref()
+                    .is_some_and(|a| a.phase == CapturePhase::Recording)
+                {
+                    self.interrupt();
+                    return None;
+                }
                 self.cancel_active(code, "stream_error");
                 Some(Err(code))
             }
@@ -167,6 +175,19 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
         let _ = self.drain_backend_events();
     }
 
+    fn interrupt(&mut self) {
+        let Some(active) = self.active.as_mut() else {
+            return;
+        };
+        active.interrupted = true;
+        let request = StopCapture {
+            owner: active.reservation.owner.clone(),
+            intent_id: active.reservation.intent_id.clone(),
+            session_id: active.session_id.clone(),
+        };
+        let _ = self.stop(request);
+    }
+
     pub(super) fn enforce_deadlines(&mut self) {
         let Some(active) = self.active.as_ref() else {
             return;
@@ -181,6 +202,21 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
             );
             return;
         }
+        let second = elapsed.as_secs();
+        if active.phase == CapturePhase::Recording && second > active.last_progress_second {
+            let callbacks = active.buffer.stats().0;
+            if callbacks == active.previous_callbacks
+                && self.backend.missing(active.endpoint.as_ref())
+                && callbacks == active.buffer.stats().0
+            {
+                self.interrupt();
+                return;
+            }
+            self.active.as_mut().unwrap().previous_callbacks = callbacks;
+        }
+        let Some(active) = self.active.as_ref() else {
+            return;
+        };
         if elapsed >= self.policy.maximum_capture_duration {
             let request = StopCapture {
                 owner: active.reservation.owner.clone(),
@@ -190,13 +226,37 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
             let _ = self.stop(request);
             return;
         }
-        let second = elapsed.as_secs();
         if let Some(active) = self.active.as_mut() {
             if active.phase == CapturePhase::Recording && second > active.last_progress_second {
                 active.last_progress_second = second;
                 self.emit_active("recording_progress", None, None);
             }
         }
+    }
+
+    pub(super) fn confirm_recopy(
+        &mut self,
+        generation: u64,
+        intent_id: &str,
+        session_id: Option<&str>,
+    ) -> bool {
+        let Some(session_id) = session_id else {
+            // The gate revoked this exact reservation before attach_session could win.
+            self.emit_cancelled_start(intent_id, None, "recopy_gesture");
+            return true;
+        };
+        if self.active.as_ref().is_some_and(|active| {
+            active.reservation.generation == generation
+                && active.reservation.intent_id == intent_id
+                && active.session_id == session_id
+        }) {
+            self.cancel_active(CaptureErrorCode::CaptureCancelled, "recopy_gesture");
+        }
+        // Begin or a live drain can observe revocation first. Only successful
+        // teardown of this generation counts, never the absence of a stream.
+        self.cancelled_generation
+            .take_if(|value| *value == generation)
+            .is_some()
     }
 
     pub(super) fn cancel_request(&mut self, request: CancelCapture) {
@@ -229,9 +289,10 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
         let Some(mut active) = self.active.take() else {
             return;
         };
-        let _ = self
+        let discarded = self
             .artifacts
-            .discard(&active.reservation.owner, &active.artifact_id);
+            .discard(&active.reservation.owner, &active.artifact_id)
+            .is_ok();
         self.gate.release(active.reservation.generation);
         self.last_error = Some(code);
         self.emit_terminal(&active, outcome, Some(code), CapturePhase::Idle);
@@ -241,6 +302,16 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
         emit_stream_drop(active.diagnostics.as_ref(), outcome);
         drop(active.stream.take());
         emit_stream_dropped(active.diagnostics.as_ref());
+        if code == CaptureErrorCode::CaptureCancelled
+            && discarded
+            && !active.interrupted
+            && !matches!(
+                active.buffer.latched_event(),
+                Some(BackendEvent::StreamError(..))
+            )
+        {
+            self.cancelled_generation = Some(active.reservation.generation);
+        }
         if let Some(observer) = active.diagnostics {
             observer.shutdown();
         }

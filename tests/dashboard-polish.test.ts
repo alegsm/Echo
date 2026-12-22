@@ -165,6 +165,7 @@ async function mount(native: Native = {}, initial: Partial<EchoSettings> = {}) {
           case 'plugin:window|is_maximized': return false;
           case 'get_desktop_runtime_snapshot': return { sequence, snapshot };
           case 'get_persisted_settings': return { revision, settings };
+          case 'list_microphone_inputs': return [];
           case 'get_desktop_permissions': return { platform: 'macos', microphone: granted, accessibility: granted, input_monitoring: granted };
           case 'get_launch_at_login_status': return { registered: false };
           case 'get_diagnostic_context': return { logFilePath: 'fixture' };
@@ -411,8 +412,10 @@ test('installation, verification, selection, Stop and confirmed removal are inde
     await m.settings();
     const afterBack = [...m.commands];
     // Settings may repeat its initial reads on remount.
-    for (const command of afterBack.slice(previous)) {
-      expect(command).toStartWith('get_');
+    const remountReads = afterBack.slice(previous);
+    expect(remountReads).toContain('list_microphone_inputs');
+    for (const command of remountReads) {
+      if (command !== 'list_microphone_inputs') expect(command).toStartWith('get_');
       expect(before).toContain(command);
     }
     await m.open();

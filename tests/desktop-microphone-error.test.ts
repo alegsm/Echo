@@ -8,9 +8,9 @@ test.each([
   ['voice_isolation_unavailable', 'voice_isolation', 'voice_isolation_unavailable', 'Voice isolation unavailable. Try again or turn it off in Settings > Microphone.'],
   ['microphone_permission_denied', 'stream_build', 'microphone_permission_denied', 'Microphone permission was denied. Open Settings to allow access.'],
   ['microphone_unavailable', 'permission_unconfirmed', 'microphone_unavailable', 'Microphone access could not be confirmed. Open Settings to check access.'],
-  ['microphone_unavailable', 'permission', 'microphone_unavailable', 'Microphone is unavailable.'],
-  ['device_unavailable', 'default_config', 'microphone_unavailable', 'Microphone is unavailable.'],
-  ['device_unavailable', 'first_callback', 'microphone_unavailable', 'Microphone is unavailable.']
+  ['microphone_unavailable', 'permission', 'microphone_unavailable', 'Check microphone access in Settings > Permissions.'],
+  ['device_unavailable', 'default_config', 'microphone_unavailable', 'Check your input in Settings > Microphone and try again.'],
+  ['device_unavailable', 'first_callback', 'microphone_unavailable', 'Check your input in Settings > Microphone and try again.']
 ] as const)('%s at %s becomes %s with its recovery message', (nativeCode, stage, code, message) => {
   const error = { code: nativeCode, phase: stage.startsWith('permission') ? 'permission_pending' : 'opening', retryable: true, stage };
   expect(runtimeErrorCode(error)).toBe(code);

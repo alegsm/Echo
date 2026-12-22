@@ -1,6 +1,7 @@
 macro_rules! for_each_echo_command {
     ($consumer:ident) => {
         $consumer! {
+            repeat_paste => crate::commands::audio_capture::repeat_paste,
             deliver_transcript => crate::commands::clipboard::deliver_transcript,
             copy_transcript => crate::commands::clipboard::copy_transcript,
             position_overlay => crate::commands::overlay_position::position_overlay,
@@ -10,10 +11,12 @@ macro_rules! for_each_echo_command {
             open_desktop_permission_settings => crate::commands::permissions::open_desktop_permission_settings,
             change_fn_key_preference => crate::commands::permissions::change_fn_key_preference,
             get_fn_key_preference => crate::commands::permissions::get_fn_key_preference,
+            list_microphone_inputs => crate::commands::audio_capture::list_microphone_inputs,
             start_audio_capture => crate::commands::audio_capture::start_audio_capture,
             stop_audio_capture => crate::commands::audio_capture::stop_audio_capture,
             cancel_audio_capture => crate::commands::audio_capture::cancel_audio_capture,
             get_desktop_runtime_snapshot => crate::commands::stt::get_desktop_runtime_snapshot,
+            recover_interrupted_dictation => crate::commands::stt::recover_interrupted_dictation,
             retry_local_dictation => crate::commands::stt::retry_local_dictation,
             dismiss_local_dictation => crate::commands::stt::dismiss_local_dictation,
             transcribe_audio_artifact => crate::commands::stt::transcribe_audio_artifact,
@@ -329,7 +332,7 @@ mod tests {
         }
     }
 
-    // Keep: the updater adds nothing to the overlay; its grants stay exactly as in 0.4.1.
+    // Keep: the overlay grant list permits repeat but no update commands.
     #[test]
     fn overlay_capability_is_unchanged_by_the_updater() {
         let overlay: serde_json::Value =
@@ -348,6 +351,7 @@ mod tests {
                 "global-shortcut:allow-unregister",
                 "allow-record-diagnostic-event",
                 "allow-copy-transcript",
+                "allow-repeat-paste",
                 "allow-deliver-transcript",
                 "allow-position-overlay",
                 "allow-set-fn-hotkey-capture-enabled",
@@ -356,6 +360,7 @@ mod tests {
                 "allow-cancel-audio-capture",
                 "allow-get-desktop-runtime-snapshot",
                 "allow-transcribe-audio-artifact",
+                "allow-recover-interrupted-dictation",
                 "allow-retry-local-dictation",
                 "allow-dismiss-local-dictation",
                 "allow-cancel-transcription-job",
@@ -408,6 +413,7 @@ mod tests {
     #[test]
     fn clipboard_commands_and_capabilities_are_least_privilege() {
         let names = for_each_echo_command!(collect_command_names);
+        assert!(names.contains(&"repeat_paste"));
         assert!(names.contains(&"deliver_transcript"));
         assert!(names.contains(&"copy_transcript"));
         assert!(!names.contains(&"paste_clipboard"));
@@ -417,9 +423,16 @@ mod tests {
         ] {
             let capability: serde_json::Value = serde_json::from_str(source).unwrap();
             let grants = capability["permissions"].as_array().unwrap();
+            assert_eq!(grants.iter().any(|p| p == "allow-repeat-paste"), overlay);
             assert!(grants.iter().any(|p| p == "allow-copy-transcript"));
             assert_eq!(
                 grants.iter().any(|p| p == "allow-deliver-transcript"),
+                overlay
+            );
+            assert_eq!(
+                grants
+                    .iter()
+                    .any(|p| p == "allow-recover-interrupted-dictation"),
                 overlay
             );
             for grant in grants {
@@ -454,25 +467,58 @@ mod tests {
     #[test]
     fn clipboard_windows_publication_requires_markers_before_text() {
         let source = include_str!("platform/windows/clipboard.rs");
-        let publication = source
-            .split("pub fn publish_protected(")
-            .nth(1)
-            .unwrap()
-            .split("pub fn restore_if_owned(")
-            .next()
-            .unwrap();
+        let block = |start: &str| {
+            let (_, body) = source.split_once(start).unwrap();
+            let (body, _) = body.split_once("\n}").unwrap();
+            body.lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .flat_map(str::split_whitespace)
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let helper = block("impl ProtectedText {");
+        let (prepare, publish) = helper.split_once("fn publish(self)").unwrap();
+        let (_, formats) = prepare.split_once("let formats = [").unwrap();
+        let (formats, _) = formats.split_once("];").unwrap();
         for marker in [
             "ExcludeClipboardContentFromMonitorProcessing",
             "CanIncludeInClipboardHistory",
             "CanUploadToCloudClipboard",
         ] {
-            assert!(publication.contains(marker), "missing {marker}");
+            assert!(
+                formats.contains(&format!("w!(\"{marker}\")")),
+                "missing {marker}"
+            );
         }
-        assert!(publication.contains("Memory::new(&0u32.to_le_bytes())?"));
-        assert!(
-            publication.find("memory.publish(format)?").unwrap()
-                < publication.find("text.publish(CF_UNICODETEXT)?").unwrap()
-        );
+        assert!(prepare.contains(
+            "for name in formats { let format = unsafe { RegisterClipboardFormatW(name) }; \
+             if format == 0 { return Err(()); } \
+             markers.push((format, Memory::new(&0u32.to_le_bytes())?)); }"
+        ));
+        assert!(publish.ends_with(
+            "{ for (format, memory) in self.markers { memory.publish(format)?; } \
+             self.text.publish(CF_UNICODETEXT) }"
+        ));
+
+        let ordinary = block("pub fn publish_protected(");
+        let repeat = block("pub fn publish_checked(");
+        for path in [&ordinary, &repeat] {
+            let prepared = path
+                .find("let publication = ProtectedText::prepare(text)?;")
+                .unwrap();
+            assert!(prepared < path.find("publication.publish()").unwrap());
+            // Only rollback may publish bare text.
+            assert_eq!(path.matches("CF_UNICODETEXT").count(), 1);
+        }
+        assert!(ordinary.contains(
+            "publish_clipboard( clipboard, previous.as_deref(), \
+             |clipboard| { clipboard.empty()?; publication.publish() }, \
+             |clipboard, _| { clipboard.empty()?; saved.ok_or(())?.publish(CF_UNICODETEXT) }"
+        ));
+        assert!(repeat.contains(
+            "if publication.publish().is_err() { if let Some(saved) = saved { \
+             clipboard.empty()?; saved.publish(CF_UNICODETEXT)?; } return Err(()); }"
+        ));
     }
 
     #[test]
@@ -562,11 +608,12 @@ mod tests {
     }
 
     #[test]
-    fn replacement_polish_and_apple_speech_commands_are_registered_for_the_dashboard_only() {
+    fn dashboard_commands_are_registered_for_the_dashboard_only() {
         let names = for_each_echo_command!(collect_command_names);
         let compiled: serde_json::Value =
             serde_json::from_str(include_str!("../gen/schemas/capabilities.json")).unwrap();
         for command in [
+            "list_microphone_inputs",
             "get_polish_credentials",
             "inspect_polish_credential",
             "save_polish_key",

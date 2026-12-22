@@ -308,6 +308,47 @@ test('cycle and spin laws satisfy lap timing, gap schedule, wrap continuity and 
   expect(easeInOut(0.25) + easeInOut(0.75)).toBeCloseTo(1, 5);
 });
 
+test.each(['orb', 'pill'] as const)('speech brightens and widens the same coloured %s highlights at 2×', shape => {
+  const bins = shape === 'orb' ? ORB_BINS : PILL_BINS;
+  const light = new Float32Array(bins * 3);
+  const profile = buildProfile(2);
+  const phase = evalCyclePhase(0.8, { ...STILL_PHASE });
+  addHighlights(light, bins, phase, pair(TONE_COLOR.active, [[0, 0, 0], [0, 0, 0]]), shape);
+  const render = (gain?: number) => {
+    const out = new Uint8ClampedArray(bins * profile.length * 4);
+    fillLightTexture(light, profile, bins, profile.length, out, gain);
+    return out;
+  };
+  const quiet = render();
+  expect(render(1)).toEqual(quiet);
+  // Composite over black. Select once so a wider halo cannot dilute the bright sample.
+  const peaks: number[] = [];
+  for (let k = 0; k < quiet.length; k += 4) {
+    const alpha = quiet[k + 3] / 255;
+    if ((quiet[k + 2] - quiet[k]) * alpha >= 50 && Math.max(quiet[k + 1], quiet[k + 2]) * alpha >= 165) peaks.push(k);
+  }
+  expect(peaks.length).toBeGreaterThan(0);
+  const columns = new Set(peaks.map(k => k / 4 % bins));
+  const samples = [quiet, render(1.35), render(1.75), render(2)].map(texture => {
+    let luma = 0, coverage = 0;
+    for (const k of peaks) {
+      luma += (0.2126 * texture[k] + 0.7152 * texture[k + 1] + 0.0722 * texture[k + 2]) * texture[k + 3] / 255;
+      const hue = (t: Uint8ClampedArray) => rgbToHsl([t[k], t[k + 1], t[k + 2]]).h;
+      expect(Math.abs(signedHueDelta(hue(texture), hue(quiet)))).toBeLessThan(2);
+    }
+    for (const bin of columns) for (let row = 0; row < profile.length; row++) {
+      if (texture[(row * bins + bin) * 4 + 3] >= 128) coverage++;
+    }
+    return { luma: luma / peaks.length, coverage };
+  });
+  for (let i = 1; i < samples.length; i++) {
+    expect(samples[i].luma).toBeGreaterThan(samples[i - 1].luma);
+    expect(samples[i].coverage).toBeGreaterThanOrEqual(samples[i - 1].coverage);
+  }
+  expect(samples[2].luma - samples[1].luma).toBeGreaterThanOrEqual(12);
+  expect(samples[2].coverage - samples[1].coverage).toBeGreaterThanOrEqual(columns.size);
+});
+
 test('still pose is deterministic, places white at top and bottom centre flanked by tones, and encodes unpremultiplied texture', () => {
   const tonePair = pair(TONE_COLOR.active, [
     [0, 0, 0],
@@ -1071,7 +1112,7 @@ test('OrbLight sizes backing and texture stores at DPR 1 and 2, crossfades poses
     const shellCanvas = h.target.querySelector<HTMLCanvasElement>('.shell-light')!;
     expect([shellCanvas.width, shellCanvas.height]).toEqual([0, 0]);
 
-    // Loading spin crossfades into the pill cycle during an outward morph (effective pose becomes 'halo').
+    // Loading keeps spinning through an outward morph (the shell keeps the 'ring' pose).
     comp.update({
       tone: 'loading',
       pose: 'ring',
@@ -1140,7 +1181,15 @@ test('OrbLight sizes backing and texture stores at DPR 1 and 2, crossfades poses
     expect(orbShellRule).toContain(`height ${MORPH_OUTWARD_MS}ms ease-out`);
     expect(orbShellRule).toContain(`top ${MORPH_OUTWARD_MS}ms ease-out`);
     expect(orbShellRule).toContain(`border-radius ${MORPH_OUTWARD_MS}ms ease-out`);
-    expect(orbShellRule).toContain('overflow: hidden;');
+    expect(orbShellRule).not.toContain('overflow: hidden;');
+    const clipRule = css.match(/\.shell-clip\s*\{([^}]*)\}/)?.[1];
+    for (const rule of ['position: absolute', 'inset: 0', 'overflow: hidden', 'border-radius: inherit']) {
+      expect(clipRule).toContain(rule);
+    }
+    const glowRule = css.match(/\.voice-glow\s*\{([^}]*)\}/)?.[1];
+    for (const rule of ['pointer-events: none', 'width: 380px', 'height: 80px', 'transform: translate(-50%, -50%)']) {
+      expect(glowRule).toContain(rule);
+    }
     const outwardRule = css.match(/main\[data-morph-phase='outward'\]\s+\.orb-shell,\s*main\[data-morph-phase='landed'\]\s+\.orb-shell\s*\{([^}]*)\}/)?.[1] ?? '';
     expect(outwardRule).toContain(`width: ${PILL_VIEW_WIDTH_PX}px;`);
     expect(outwardRule).toContain(`height: ${PILL_VIEW_HEIGHT_PX}px;`);
@@ -1173,6 +1222,128 @@ test('OrbLight sizes backing and texture stores at DPR 1 and 2, crossfades poses
   }
 });
 
+test('release mid-rest with a landed preview spins loading from the first frames and keeps the spin into the orb', async () => {
+  // Light stays in the loading colour throughout, so a texture change is a change of where light sits.
+  const mountLight = async (initial: object) => {
+    const h = await clientHarness(`<script>
+      import OrbLight from '${sourcePath('src/lib/ui/overlay/OrbLight.svelte')}';
+      let { initial } = $props();
+      let props = $state(initial);
+      export function update(patch) { Object.assign(props, patch); }
+    </script><OrbLight {...props} />`);
+    const canvas2d = installDetailedCanvas2D(h.window);
+    Object.defineProperty(h.window, 'devicePixelRatio', { configurable: true, value: 1 });
+    const comp = h.mount({
+      initial: {
+        class: 'echo-threaded-ring',
+        colors: Array(6).fill(TONE_COLOR.loading),
+        animationSpeed: 3,
+        transitionMs: 300,
+        eligible: true,
+        reducedMotion: false,
+        warning: false,
+        ...initial
+      }
+    }) as { update(patch: object): void };
+    // Alpha along the texture's brightest row: one value per rim bin.
+    const alpha = (bins: number) => {
+      const tex = canvas2d.lastImageData.get(canvas2d.created.find((c) => canvas2d.textureSizes.get(c)?.width === bins)!)!;
+      const row = (tex.length / 4 / bins - 1) / 2;
+      return Array.from({ length: bins }, (_, i) => tex[(row * bins + i) * 4 + 3]);
+    };
+    return { h, comp, alpha, close: async () => { canvas2d.restore(); await h.cleanup(); } };
+  };
+  const lit = (row: number[]) => row.map((a) => a > 0);
+  const release = 3280;
+  const returning = release + 1536;
+  const end = returning + MORPH_RETURN_MS + 320;
+
+  // Reference: an orb that spun in loading the whole time, painted on the same frame clock.
+  const restingOrb = new Map<number, number[]>();
+  const reference = await mountLight({ tone: 'loading', pose: 'ring', shell: { phase: 'resting', generation: 1 } });
+  try {
+    reference.h.frame(16);
+    for (let now = 3216; now <= end; now += 16) {
+      reference.h.frame(now);
+      if (now > returning + MORPH_RETURN_MS && (now - returning) % 64 === 0) restingOrb.set(now, reference.alpha(ORB_BINS));
+    }
+  } finally {
+    await reference.close();
+  }
+  expect(restingOrb.size).toBe(5);
+
+  const { h, comp, alpha, close } = await mountLight({ tone: 'active', pose: 'halo', shell: { phase: 'landed', generation: 1 } });
+  try {
+    // Recording on a landed preview reaches the cycle's resting interval (2.9..4.8 s), where the halo holds still.
+    h.frame(16);
+    h.frame(3216);
+    const halo = alpha(PILL_BINS);
+    for (let now = 3232; now <= release; now += 16) {
+      h.frame(now);
+      expect(alpha(PILL_BINS)).toEqual(halo);
+    }
+
+    // Release turns the tone to loading: lit placement moves at every 64 ms until the halo's rest would end.
+    comp.update({ tone: 'loading', pose: 'ring' });
+    h.flush();
+    let previous = lit(halo);
+    let samples = 0;
+    let firstTravelMs: number | undefined;
+    for (let elapsed = 16; elapsed <= returning - release; elapsed += 16) {
+      h.frame(release + elapsed);
+      if (elapsed % 64 !== 0) continue;
+      const placement = lit(alpha(PILL_BINS));
+      expect(placement).not.toEqual(previous);
+      // Off the halo only the fading-in spin gives light, so a bin going dark there means the spin travelled.
+      if (firstTravelMs === undefined && placement.some((on, i) => !on && previous[i] && halo[i] === 0)) {
+        firstTravelMs = elapsed;
+      }
+      previous = placement;
+      samples++;
+    }
+    expect(samples).toBe(24);
+    expect(firstTravelMs).toBeLessThanOrEqual(128);
+
+    // The preview returns to the orb on one unbroken frame loop, and the orb shows the reference spin:
+    // the same clock, with no restart or crossfade.
+    comp.update({ shell: { phase: 'returning', generation: 2 } });
+    h.flush();
+    for (let now = returning + 16; now <= returning + MORPH_RETURN_MS; now += 16) {
+      h.frame(now);
+      expect(h.frames.size).toBe(1);
+    }
+    comp.update({ shell: { phase: 'resting', generation: 3 } });
+    h.flush();
+    let previousOrb: number[] = [];
+    samples = 0;
+    for (let now = returning + MORPH_RETURN_MS + 16; now <= end; now += 16) {
+      h.frame(now);
+      expect(h.frames.size).toBe(1);
+      if ((now - returning) % 64 !== 0) continue;
+      const orb = alpha(ORB_BINS);
+      expect(orb).toEqual(restingOrb.get(now)!);
+      expect(orb).not.toEqual(previousOrb);
+      previousOrb = orb;
+      samples++;
+    }
+    expect(samples).toBe(5);
+
+    // Reduced motion keeps the loading pill lit and still, with no frame loop.
+    comp.update({ reducedMotion: true, shell: { phase: 'landed', generation: 4 } });
+    h.flush();
+    expect(h.frames.size).toBe(0);
+    const still = alpha(PILL_BINS);
+    expect(still.some((a) => a > 0)).toBe(true);
+    h.frame(end + 500);
+    comp.update({ shell: { phase: 'landed', generation: 5 } });
+    h.flush();
+    expect(h.frames.size).toBe(0);
+    expect(alpha(PILL_BINS)).toEqual(still);
+  } finally {
+    await close();
+  }
+});
+
 test('restartsOrbCycle covers all 8x8 tone pairs and terminal tones run at active tempo', () => {
   const allTones: readonly StatusTone[] = ['idle', ...ACTIVE_TONES];
   expect(allTones).toHaveLength(8);
@@ -1189,4 +1360,150 @@ test('restartsOrbCycle covers all 8x8 tone pairs and terminal tones run at activ
     }
   }
   expect([TONE_SPEED.idle, TONE_SPEED.success, TONE_SPEED.error, TONE_SPEED.copied]).toEqual([1, 3, 3, 3]);
+});
+
+// Independent probe of the lab's continuous ramp, including both sides of the cyclic top seam.
+function labPixel(
+  light: Float32Array, x: number, y: number, r: number, half: number, energy: number, warm: boolean
+) {
+  const n = light.length / 3;
+  const a = Math.max(0, Math.abs(x) - half);
+  const span = half === 142 ? 51 : n * half / (4 * half + 2 * Math.PI * r);
+  const pos = a > 0 ? span + (n / 2 - 2 * span) * Math.atan2(a, -y) / Math.PI
+    : y < 0 ? Math.abs(x) * span / half : n / 2 - Math.abs(x) * span / half;
+  const k = n + Math.sign(x) * pos - 0.5;
+  const mix = k - Math.floor(k);
+  const accent = warm ? [255, 139, 35] : [8, 185, 255];
+  function bin(index: number) {
+    const j = (index % n) * 3;
+    const rgb = light.slice(j, j + 3);
+    const peak = Math.max(...rgb);
+    const color = [...rgb].map((c, i) => c * 255 / Math.max(peak, 0.01) * 0.69 + 0.31 * accent[i]);
+    return [...color, 255 * Math.pow(Math.min(1, peak / 300), 0.85)];
+  }
+  const first = bin(Math.floor(k)), next = bin(Math.floor(k) + 1);
+  const rgba = first.map((v, i) => v * (1 - mix) + next[i] * mix);
+  const d = Math.round(Math.abs(Math.hypot(a, y) - r) * 24) / 24;
+  const v = 0.65 * Math.sqrt(energy);
+  const radius = 12 * (0.32 + 0.68 * v);
+  const falloff = 0.91 * Math.exp(-Math.pow(d / (0.68 + 1.55 * v), 2)) + 0.74 * Math.exp(-1.68 * (d / radius) ** 2);
+  rgba[3] *= Math.min(1, v * falloff) * Math.max(0, Math.min(1, (24 - d) / 5));
+  return new Uint8ClampedArray(rgba);
+}
+
+test.each(['active', 'handsFree'] as const)('voice glow matches the lab through attack, travel, reversal and decay in %s', async tone => {
+  const h = await clientHarness(`<script>
+    import OrbLight from '${sourcePath('src/lib/ui/overlay/OrbLight.svelte')}';
+    let { tone, colors, light } = $props();
+    let glowCanvas = $state();
+    let shell = $state({phase:'resting',generation:0});
+    export function move(phase) { shell = { phase, generation: shell.generation + 1 }; }
+  </script><canvas bind:this={glowCanvas}></canvas>
+    <OrbLight {tone} {colors} {light} {shell} {glowCanvas} pose="halo" animationSpeed={3} transitionMs={0} />`);
+  const ctx = installDetailedCanvas2D(h.window);
+  Object.defineProperty(h.window.document, 'timeline', { configurable: true, value: {
+    get currentTime() { return performance.now(); }
+  } });
+  let resize!: () => void;
+  h.install('ResizeObserver', class {
+    constructor(fn: () => void) { resize = fn; }
+    observe() {}
+    disconnect() {}
+  });
+  const original = h.window.HTMLElement.prototype.getBoundingClientRect;
+  let reads = 0, level: number | null = 0.25;
+  const light = { get level() { reads++; return level; } };
+  try {
+    const comp = h.mount({ tone, colors: [TONE_COLOR[tone]], light }) as { move(phase: string): void };
+    const glow = h.target.querySelector<HTMLCanvasElement>('canvas')!;
+    expect([glow.width, glow.height]).toEqual([570, 120]);
+    let resizes = 0, layouts = 0;
+    for (const key of ['width', 'height'] as const) {
+      const dim = glow[key];
+      Object.defineProperty(glow, key, { configurable: true, get: () => dim, set: () => resizes++ });
+    }
+    h.window.HTMLElement.prototype.getBoundingClientRect = function() { layouts++; return original.call(this); };
+    const size = createShellSizeModel('resting', tone);
+    let now = 0, clock = 0, energy = 0, core = 0, orb = true;
+    const move = (phase: 'outward' | 'landed' | 'returning' | 'resting') => {
+      comp.move(phase);
+      h.flush();
+      size.update(phase, tone, now, false);
+      orb = phase === 'resting';
+    };
+    const probe = () => {
+      const { width, height } = size.sample(now, { width: 0, height: 0 });
+      const half = (width - height) / 2;
+      const bins = orb ? 64 : 256;
+      const buf = new Float32Array(3 * bins);
+      const phase = { white: 0, color: 0, gap: 0, stretch: 0 };
+      evalCyclePhase(clock, phase);
+      addHighlights(buf, bins, phase, pair(TONE_COLOR[tone], [[0, 0, 0], [0, 0, 0]]), half / 142);
+      const profile = buildProfile(h.window.devicePixelRatio || 1);
+      const texture = new Uint8ClampedArray(4 * bins * profile.length);
+      fillLightTexture(buf, profile, bins, profile.length, texture, 1 + core);
+      const source = ctx.created.find(c => ctx.textureSizes.get(c)?.width === bins)!;
+      expect(ctx.lastImageData.get(source)).toEqual(texture);
+      if (level === null) return;
+      const pixels = ctx.lastImageData.get(glow)!;
+      let lit = 0, error = 0;
+      for (const col of [0, 39, 70, 71, 72, 190, 249, 253, 267, 284, 285, 290, 302, 316, 320, 433, 497, 498, 499, 530, 569]) {
+        for (let row = 0; row < 120; row += 2) {
+          const x = (col + 0.5) / 1.5 - 190, y = (row + 0.5) / 1.5 - 40;
+          const expected = labPixel(buf, x, y, height / 2 - 1, half, energy, tone === 'handsFree');
+          if (expected[3]) lit++;
+          for (let c = expected[3] ? 0 : 3; c < 4; c++) {
+            error = Math.max(error, Math.abs(expected[c] - pixels[4 * (row * 570 + col) + c]));
+          }
+        }
+      }
+      expect(lit).toBeGreaterThan(0);
+      expect(error).toBeLessThanOrEqual(1);
+    };
+    const step = (dt: number, value: number) => {
+      level = value;
+      const start = reads;
+      now += dt;
+      clock += dt / 1000;
+      h.frame(now);
+      expect(reads - start).toBe(1);
+      expect(h.frames.size).toBe(1);
+      energy = level + (energy - level) * Math.exp(-dt / (level > energy ? 20 : 30));
+      const target = 0.65 * Math.sqrt(value);
+      core = target + (core - target) * Math.exp(-dt / (target > core ? 20 : 30));
+      probe();
+    };
+    h.frame(0);
+    step(20, 0.25);
+    step(710, 0.25);
+    move('outward');
+    probe();
+    step(75, 0.65);
+    move('returning');
+    step(64, 0.65);
+    move('outward');
+    step(200, 1);
+    move('landed');
+    step(100, 1);
+    step(30, 0);
+    move('returning');
+    step(160, 1);
+    step(160, 1);
+    move('resting');
+    probe();
+    level = null;
+    Object.defineProperty(h.window, 'devicePixelRatio', { configurable: true, value: 2 });
+    resize();
+    core = 0;
+    probe();
+    expect([resizes, layouts]).toEqual([0, 0]);
+    await h.unmount();
+    const afterDetach = resizes;
+    resize();
+    expect(resizes).toBe(afterDetach);
+    expect(h.frames.size).toBe(0);
+  } finally {
+    h.window.HTMLElement.prototype.getBoundingClientRect = original;
+    ctx.restore(); await h.cleanup();
+  }
 });

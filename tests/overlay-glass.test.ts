@@ -109,7 +109,7 @@ test.each([
   ['inserting snapshot', false, (s) => { s.snapshot = { ...s.snapshot, state: 'inserting' }; }],
   ['visible success terminal state', false, (s) => { s.snapshot = { ...s.snapshot, state: 'done' }; s.terminalStateVisible = true; }],
   ['visible error terminal state', false, (s) => { s.actionError = 'Provider timed out'; s.terminalStateVisible = true; }],
-  ['copy notice active', false, (s) => { s.copyNotice = 'Copied latest message'; }],
+  ['copy notice active', false, (s) => { s.copyNotice = 'Copied'; }],
   ['transcription notice active', false, (s) => { s.transcriptionNotice = 'Retrying a transcription piece…'; }],
   ['final-minute recording warning active', false, (s) => { s.recordingProgress = { type: 'recording_progress', intentId: 'i1', sessionId: 's1', elapsedMs: 550_000, limitMs: 600_000 }; }],
   ['recording progress before warning threshold', false, (s) => { s.recordingProgress = { type: 'recording_progress', intentId: 'i1', sessionId: 's1', elapsedMs: 10_000, limitMs: 600_000 }; }],

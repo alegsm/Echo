@@ -31,6 +31,14 @@ impl PersistedSettings {
     }
 
     pub fn validate(&mut self) -> StorageResult<()> {
+        if self.recording_sound_volume > 100 {
+            return Err(StorageError::Validation("recordingSoundVolume"));
+        }
+        if self.microphone_input.as_ref().is_some_and(|key| {
+            key.len() != 64 || !key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        }) {
+            return Err(StorageError::Validation("microphoneInput"));
+        }
         self.push_to_talk_shortcut =
             bounded_trimmed(&self.push_to_talk_shortcut, 128, "pushToTalkShortcut")?;
         self.fallback_shortcut =
@@ -168,9 +176,27 @@ fn apply_capture_settings(
     changed: &mut Vec<SettingsField>,
 ) {
     apply(
+        &mut next.microphone_input,
+        patch.microphone_input.clone().into_change(),
+        SettingsField::MicrophoneInput,
+        changed,
+    );
+    apply(
         &mut next.voice_isolation,
         patch.voice_isolation,
         SettingsField::VoiceIsolation,
+        changed,
+    );
+    apply(
+        &mut next.recording_sounds,
+        patch.recording_sounds,
+        SettingsField::RecordingSounds,
+        changed,
+    );
+    apply(
+        &mut next.recording_sound_volume,
+        patch.recording_sound_volume,
+        SettingsField::RecordingSoundVolume,
         changed,
     );
     apply(

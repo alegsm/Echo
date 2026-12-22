@@ -171,7 +171,30 @@ async fn local_run(
     audio: Arc<[u8]>,
     gate: DispatchGate,
 ) -> Result<TranscriptionResult, SttJobError> {
-    let transcript = engine.run(audio, gate).await?;
+    // Engine::run checks admission before enqueue, the worker checks again
+    // before writing PCM and then checks liveness when returning its reply.
+    // Once dispatched, preserve the reply across a pause. Cancellation still
+    // stops the engine and fences result acceptance in SegmentState.
+    let queued = std::sync::atomic::AtomicBool::new(false);
+    let sent = std::sync::atomic::AtomicBool::new(false);
+    let transcript = engine
+        .run(
+            audio,
+            Arc::new(move || {
+                use std::sync::atomic::Ordering;
+                if sent.load(Ordering::Acquire) {
+                    return true;
+                }
+                if !gate() {
+                    return false;
+                }
+                if queued.swap(true, Ordering::AcqRel) {
+                    sent.store(true, Ordering::Release);
+                }
+                true
+            }),
+        )
+        .await?;
     Ok(TranscriptionResult {
         transcript,
         provider_id: None,
@@ -272,6 +295,8 @@ struct SegmentState {
     repairs_closed: bool,
     seen: usize,
     pending: usize,
+    suspended: bool,
+    interrupted: bool,
     sealed: bool,
     finishing: bool,
     canceled: bool,
@@ -295,6 +320,7 @@ pub(crate) struct SegmentedDictation {
     pub(crate) polish_markers: std::sync::OnceLock<super::credentials::polish::Markers>,
     pub(crate) polish: std::sync::OnceLock<Arc<super::polish::Ready>>,
     replacements: std::sync::OnceLock<Arc<Matcher>>,
+    resumed_engine: std::sync::OnceLock<Arc<super::local_engine::Engine>>,
     request: JobRequest,
     jobs: TranscriptionJobs,
     provider: Arc<dyn SegmentProvider>,
@@ -329,6 +355,7 @@ impl SegmentedDictation {
             polish_markers: Default::default(),
             polish: Default::default(),
             replacements: Default::default(),
+            resumed_engine: Default::default(),
             request,
             jobs,
             provider,
@@ -346,6 +373,8 @@ impl SegmentedDictation {
                 repairs_closed: false,
                 seen: 0,
                 pending: 0,
+                suspended: false,
+                interrupted: false,
                 sealed: false,
                 finishing: false,
                 canceled: false,
@@ -374,7 +403,7 @@ impl SegmentedDictation {
         if state.canceled {
             return Err(job_canceled());
         }
-        if state.sealed {
+        if state.suspended || state.sealed {
             return Ok(());
         }
         state.duration_ms = state.duration_ms.max(audio.metadata.duration_ms);
@@ -441,8 +470,54 @@ impl SegmentedDictation {
         Ok(())
     }
 
+    pub(crate) fn interrupt(&self) {
+        let mut state = self.state.lock().expect("dictation state lock");
+        state.suspended = true;
+        state.interrupted = true;
+        state.live.seal();
+        Self::wake_dispatchers(&mut state);
+    }
+
+    pub(crate) fn resume(&self, reset: Option<&Arc<super::local_engine::Engine>>) {
+        if let Some(engine) = reset {
+            let _ = self.resumed_engine.set(engine.restart());
+        }
+        let mut state = self.state.lock().expect("dictation state lock");
+        state.suspended = false;
+        Self::wake_dispatchers(&mut state);
+    }
+
+    // A permit waiting on capacity must not dispatch during the decision.
+    // Credential lookup and Local's worker queue can also outlive this check.
+    fn dispatch_gate(
+        self: &Arc<Self>,
+        job: &ActiveJob,
+        repair: Option<u32>,
+    ) -> (DispatchGate, Arc<std::sync::atomic::AtomicBool>) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let run = self.clone();
+        let job = job.clone();
+        let deferred = Arc::new(AtomicBool::new(false));
+        let blocked = deferred.clone();
+        let gate = Arc::new(move || {
+            let state = run.state.lock().expect("dictation state lock");
+            if !Self::accepts_chunk(&state)
+                || repair.is_some_and(|i| !Self::accepts_repair(&state, i))
+                || run.jobs.is_cancelled(&job).unwrap_or(true)
+            {
+                return false;
+            }
+            if state.suspended {
+                blocked.store(true, Ordering::Release);
+                return false;
+            }
+            true
+        });
+        (gate, deferred)
+    }
+
     async fn transcribe(self: &Arc<Self>, ordinal: u32, bytes: Arc<[u8]>) {
-        let Some(_permit) = self.wait_for_capacity().await else {
+        let Some(permit) = self.wait_for_capacity(|| self.jobs.provider_permit()).await else {
             let mut state = self.state.lock().expect("dictation state lock");
             state.pending -= 1;
             self.cleanup_canceled(&state);
@@ -480,28 +555,40 @@ impl SegmentedDictation {
             self.cleanup_canceled(&state);
             return;
         }
-        let run = Arc::clone(self);
-        let dispatch_job = job.clone();
-        let can_dispatch: DispatchGate = Arc::new(move || {
-            let state = run.state.lock().expect("dictation state lock");
-            Self::accepts_chunk(&state) && !run.jobs.is_cancelled(&dispatch_job).unwrap_or(true)
-        });
+        let mut permit = Some(permit);
         let mut result = None;
         let mut retried = false;
-        for attempt in 0..2 {
-            if !can_dispatch() {
+        let mut attempt = 0;
+        while attempt < 2 {
+            let _permit = match permit.take() {
+                Some(p) => p,
+                None => match self.wait_for_capacity(|| self.jobs.provider_permit()).await {
+                    Some(p) => p,
+                    None => break,
+                },
+            };
+            let (gate, deferred) = self.dispatch_gate(&job, None);
+            let started = Instant::now();
+            if !gate() {
+                if deferred.load(std::sync::atomic::Ordering::Acquire) {
+                    continue;
+                }
                 break;
             }
-            retried = attempt == 1;
-            let started = Instant::now();
-            result = Some(match &settings.local {
-                Some(engine) => local_run(engine, bytes.clone(), can_dispatch.clone()).await,
+            let outcome = match self.resumed_engine.get().or(settings.local.as_ref()) {
+                Some(engine) => local_run(engine, bytes.clone(), gate).await,
                 None => {
                     self.provider
-                        .transcribe(settings.clone(), bytes.clone(), can_dispatch.clone())
+                        .transcribe(settings.clone(), bytes.clone(), gate)
                         .await
                 }
-            });
+            };
+            // A denied preflight did not send audio or consume a retry.
+            if outcome.is_err() && deferred.load(std::sync::atomic::Ordering::Acquire) {
+                continue;
+            }
+            retried = attempt == 1;
+            result = Some(outcome);
             {
                 let mut state = self.state.lock().expect("dictation state lock");
                 // Failed and quiet attempts report no provider timer; count the call's wall time.
@@ -529,7 +616,10 @@ impl SegmentedDictation {
                 Some(Err(error)) if error.code == SttJobErrorCode::JobCanceled => break,
                 Some(Err(error)) if attempt == 0 && error.retryable => {
                     let state = self.state.lock().expect("dictation state lock");
-                    if Self::accepts_chunk(&state) && !self.jobs.is_cancelled(&job).unwrap_or(true)
+                    attempt += 1;
+                    if !state.interrupted
+                        && Self::accepts_chunk(&state)
+                        && !self.jobs.is_cancelled(&job).unwrap_or(true)
                     {
                         self.publish_status(&job, ordinal, PartialTranscriptStatus::Retrying);
                     }
@@ -547,7 +637,7 @@ impl SegmentedDictation {
             } else if Self::accepts_chunk(&state) {
                 match result {
                     Some(Ok(result)) => {
-                        if retried {
+                        if retried && !state.interrupted {
                             self.publish_status(&job, ordinal, PartialTranscriptStatus::Recovered);
                         }
                         state.results.insert(ordinal, Arc::new(result));
@@ -568,7 +658,9 @@ impl SegmentedDictation {
                                     | SttJobErrorCode::ProviderCredentialRejected
                             );
                             state.failures.insert(ordinal);
-                            self.publish_status(&job, ordinal, PartialTranscriptStatus::Gap);
+                            if !state.interrupted {
+                                self.publish_status(&job, ordinal, PartialTranscriptStatus::Gap);
+                            }
                             self.publish_contiguous_results(&job, &mut state)
                         }
                     }
@@ -620,6 +712,9 @@ impl SegmentedDictation {
     }
 
     fn publish_contiguous_results(self: &Arc<Self>, job: &ActiveJob, state: &mut SegmentState) {
+        if state.interrupted {
+            return;
+        }
         if let Some(local) = self.local_correction(job) {
             self.notify_local(job, state, local);
             return;
@@ -687,14 +782,25 @@ impl SegmentedDictation {
         }
     }
 
-    async fn wait_for_capacity(&self) -> Option<super::transcription_jobs::ProviderPermit> {
-        let mut capacity = Box::pin(self.jobs.provider_permit());
+    async fn wait_for_capacity<F: Future>(&self, acquire: impl Fn() -> F) -> Option<F::Output> {
+        let mut capacity = None;
         std::future::poll_fn(|context| {
             let mut state = self.state.lock().expect("dictation state lock");
             if !Self::accepts_chunk(&state) {
                 return std::task::Poll::Ready(None);
             }
-            match capacity.as_mut().poll(context) {
+            if state.suspended {
+                // Drop the queued receiver lock and any acquired repair slot.
+                // Other recordings must be able to use both while we wait.
+                capacity = None;
+                Self::register_dispatcher(&mut state, context.waker());
+                return std::task::Poll::Pending;
+            }
+            match capacity
+                .get_or_insert_with(|| Box::pin(acquire()))
+                .as_mut()
+                .poll(context)
+            {
                 std::task::Poll::Ready(permit) => std::task::Poll::Ready(Some(permit)),
                 std::task::Poll::Pending => {
                     Self::register_dispatcher(&mut state, context.waker());
@@ -744,6 +850,9 @@ impl SegmentedDictation {
     pub(crate) fn cancel(&self) {
         let mut state = self.state.lock().expect("dictation state lock");
         state.canceled = true;
+        if let Some(engine) = self.resumed_engine.get() {
+            engine.stop();
+        }
         state.audio = None;
         state.results.clear();
         Self::wake_dispatchers(&mut state);
@@ -774,17 +883,25 @@ impl SegmentedDictation {
             return Err(SttJobError::invalid());
         }
         self.submit(audio)?;
-        let (job, mut completion, mut spans) = match self.finish_with_spans().await {
+        let (mut job, mut completion, mut spans) = match self.finish_with_spans().await {
             Err(error) if error.code == SttJobErrorCode::InvalidAudio => {
                 // A silent recording can have zero RUNs. Reset its session
                 // even though it has no transcript to persist or deliver.
-                if let Some(engine) = self.job().and_then(|job| job.settings.local) {
+                if let Some(engine) = self
+                    .resumed_engine
+                    .get()
+                    .cloned()
+                    .or_else(|| self.job().and_then(|job| job.settings.local))
+                {
                     engine.finish().await?;
                 }
                 return Err(error);
             }
             result => result?,
         };
+        if let Some(engine) = self.resumed_engine.get() {
+            job.settings.local = Some(engine.clone());
+        }
         if completion.partial && audio.metadata.duration_ms < REPAIR_DURATION_LIMIT_MS {
             let (whole, provider_elapsed) = self
                 .until_canceled(async {
@@ -937,7 +1054,8 @@ impl SegmentedDictation {
     }
 
     fn schedule_repairs(self: &Arc<Self>, state: &mut SegmentState) {
-        if state.repairs_closed
+        if state.suspended
+            || state.repairs_closed
             || state.duration_ms >= REPAIR_DURATION_LIMIT_MS
             || state.repairs.len() >= MAX_SEAM_REPAIRS
             || !Self::accepts_chunk(state)
@@ -1039,28 +1157,40 @@ impl SegmentedDictation {
     async fn repair(self: Arc<Self>, left: u32, bytes: Arc<[u8]>, job: ActiveJob) {
         let result = self
             .while_repair_pending(left, async {
-                let _slot = self.jobs.repair_slot().await;
-                let _permit = self.jobs.provider_permit().await;
-                let run = Arc::clone(&self);
-                let dispatch_job = job.clone();
-                let can_dispatch: DispatchGate = Arc::new(move || {
-                    let state = run.state.lock().expect("dictation state lock");
-                    Self::accepts_repair(&state, left)
-                        && !run.jobs.is_cancelled(&dispatch_job).unwrap_or(true)
-                });
-                if !can_dispatch() {
-                    return (Err(job_canceled()), 0);
-                }
-                let started = Instant::now();
-                let result = match &job.settings.local {
-                    Some(engine) => local_run(engine, bytes, can_dispatch).await,
-                    None => {
-                        self.provider
-                            .transcribe_pair(job.settings.for_recognition(), bytes, can_dispatch)
-                            .await
+                loop {
+                    let Some(_permits) = self
+                        .wait_for_capacity(|| async {
+                            let slot = self.jobs.repair_slot().await;
+                            (slot, self.jobs.provider_permit().await)
+                        })
+                        .await
+                    else {
+                        return (Err(job_canceled()), 0);
+                    };
+                    let (gate, deferred) = self.dispatch_gate(&job, Some(left));
+                    let started = Instant::now();
+                    if !gate() {
+                        if deferred.load(std::sync::atomic::Ordering::Acquire) {
+                            continue;
+                        }
+                        return (Err(job_canceled()), 0);
                     }
-                };
-                (result, started.elapsed().as_millis())
+                    let outcome = match self.resumed_engine.get().or(job.settings.local.as_ref()) {
+                        Some(engine) => local_run(engine, bytes.clone(), gate).await,
+                        None => {
+                            self.provider
+                                .transcribe_pair(
+                                    job.settings.for_recognition(),
+                                    bytes.clone(),
+                                    gate,
+                                )
+                                .await
+                        }
+                    };
+                    if outcome.is_ok() || !deferred.load(std::sync::atomic::Ordering::Acquire) {
+                        return (outcome, started.elapsed().as_millis());
+                    }
+                }
             })
             .await;
         let mut state = self.state.lock().expect("dictation state lock");

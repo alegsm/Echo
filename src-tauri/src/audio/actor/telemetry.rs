@@ -35,6 +35,28 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
         }
     }
 
+    pub(super) fn emit_cancelled_start(
+        &mut self,
+        intent_id: &str,
+        session_id: Option<String>,
+        outcome: &'static str,
+    ) {
+        let mut snapshot = self.snapshot();
+        snapshot.phase = CapturePhase::Idle;
+        snapshot.purpose = Some(super::super::CapturePurpose::PushToTalk);
+        snapshot.intent_id = Some(intent_id.to_owned());
+        snapshot.session_id = session_id;
+        self.last_error = Some(CaptureErrorCode::CaptureCancelled);
+        snapshot.last_error = self.last_error;
+        self.emit_snapshot(
+            snapshot,
+            EventOccurrence::error(outcome, CaptureErrorCode::CaptureCancelled),
+            0,
+            false,
+            None,
+        );
+    }
+
     pub(super) fn fail_start(
         &mut self,
         reservation: &CaptureReservation,
@@ -52,6 +74,8 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
             snapshot,
             EventOccurrence::error("start_failed", error.code),
             0,
+            false,
+            None,
         );
         if let Some(observer) = diagnostics {
             observer.emit(
@@ -120,7 +144,7 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
                 .duration_since(active.capture_started_at)
                 .as_millis() as u64
         });
-        self.emit_snapshot(self.snapshot(), occurrence, elapsed);
+        self.emit_snapshot(self.snapshot(), occurrence, elapsed, false, None);
     }
 
     pub(super) fn emit_terminal(
@@ -149,6 +173,8 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
             self.now()
                 .duration_since(active.capture_started_at)
                 .as_millis() as u64,
+            active.interrupted,
+            active.sealed_at,
         );
     }
 
@@ -157,9 +183,18 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
         snapshot: CaptureSnapshot,
         occurrence: EventOccurrence,
         elapsed_ms: u64,
+        interrupted: bool,
+        sealed_at: Option<Instant>,
     ) {
         self.sequence += 1;
         (self.event_sink)(CaptureEvent {
+            interrupted,
+            sealed_at,
+            microphone_fallback: snapshot.phase == CapturePhase::Recording
+                && self
+                    .active
+                    .as_ref()
+                    .is_some_and(|active| active.microphone_fallback),
             voice_isolation_active: snapshot.phase == CapturePhase::Recording
                 && self
                     .active

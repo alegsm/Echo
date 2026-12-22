@@ -49,6 +49,8 @@ fn capture_cancellation_requires_the_registered_session() {
             reads: tauri::async_runtime::Mutex::new(()),
             released: std::sync::atomic::AtomicBool::new(false),
             release_timer: Mutex::new(None),
+            interruption: Default::default(),
+            timer_generation: Default::default(),
         }),
     );
     assert_eq!(
@@ -183,4 +185,22 @@ fn release_and_cancel_stop_deadlines_even_when_stop_event_arrives_late() {
         late_timer.recv_timeout(Duration::ZERO),
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
     );
+}
+
+#[test]
+fn repeat_refuses_an_unreleased_segment_and_remembers_it_after_retirement() {
+    let jobs = TranscriptionJobs::default();
+    let registry = CaptureDictations::default();
+    let before = registry.idle_epoch(&jobs).unwrap();
+    let entry = registry
+        .get_with(
+            request(),
+            jobs.clone(),
+            Arc::new(FakeProvider::default()),
+            Arc::new(|_| panic!("unreleased")),
+        )
+        .unwrap();
+    assert!(registry.idle_epoch(&jobs).is_none());
+    registry.retire(&entry);
+    assert_ne!(registry.idle_epoch(&jobs).unwrap(), before);
 }

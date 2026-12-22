@@ -65,6 +65,7 @@
   const haloProps = $derived(resolveTonePose(statusTone));
 
   const ariaStatusText = $derived.by(() => {
+    if (viewState.actions.recovery?.interrupted && !isBusy) return '';
     if (viewState.snapshot.state === 'recording') return 'Recording';
     if (viewState.snapshot.state === 'transcribing') return 'Transcribing';
     if (viewState.snapshot.state === 'done' && viewState.terminalStateVisible) return 'Transcript ready';
@@ -80,10 +81,11 @@
   const styleCacheAtRest = $derived(overlayAtRest(viewState) && !expanded);
 
   let navigating = $state(false);
-  let placements = $state(0);
-  const levelVisible = $derived(documentVisible && !navigating && !expanded && placements === 0
-    && viewState.snapshot.state === 'recording' && !hasVisibleError && !retainedPreview
-    && viewState.shell.phase === 'resting' && !viewState.actionError && !viewState.snapshot.lastError);
+  // The live preview and its morphs keep the voice pulse; notices, warnings and errors do not.
+  const levelVisible = $derived(documentVisible && !navigating && !expanded
+    && viewState.snapshot.state === 'recording' && !hasVisibleError && !presentation.recoveryNotice
+    && !presentation.warningText && !viewState.transcriptionNotice && !viewState.copyNotice
+    && !viewState.actionError && !viewState.snapshot.lastError);
 
   const controller = createOverlayController(viewState, {
     levelVisible: () => levelVisible,
@@ -92,7 +94,7 @@
   });
   const { handleRuntimeEvent } = controller;
 
-  // Own the expiry timer only while this document can display the meter.
+  // Own the expiry timer only while this document can display the voice pulse.
   $effect.pre(() => controller.syncLevelVisibility());
 
   async function recycleOverlay() {
@@ -144,7 +146,6 @@
       if (focused?.matches('.detail-actions button')) void restoreActionFocus(focused);
     });
 
-    placements++;
     void overlayWindow.initialize().then(placementFinished);
 
     runtime
@@ -236,12 +237,10 @@
   }
 
   function placementFinished() {
-    placements--;
     if (mounted) syncShell();
   }
 
   function refreshPreviewWindow() {
-    placements++;
     syncShell();
     void Promise.all([
       overlayWindow.setPreview(retainedPreview),
@@ -264,6 +263,10 @@
       if (!mounted || generation !== terminalGeneration) return;
       terminalStateTimer = undefined;
       viewState.terminalStateVisible = false;
+      if (viewState.interruptionError) {
+        viewState.interruptionError = false;
+        refreshPreviewWindow();
+      }
       viewState.copyStatus = null;
       viewState.actionError = null;
       if (viewState.snapshot.state === 'done' || viewState.snapshot.state === 'error') {
@@ -287,7 +290,7 @@
       await runtime.copyTranscript(transcript.id);
       viewState.copyStatus = 'Copied';
     } catch (error: unknown) {
-      // A failed copy ends a re-copy notice, as a runtime error does, so the button cannot read "Copied".
+      // A failed manual Copy replaces any repeat notice with its own error.
       controller.hideCopyNotice();
       viewState.actionError = error instanceof Error ? error.message : errorLabels.clipboard_failed;
       viewState.terminalStateVisible = true;
@@ -311,8 +314,6 @@
 
   async function toggleDetails(event: MouseEvent, collapse = false) {
     const keyboard = event.detail === 0;
-    placements++;
-    controller.syncLevelVisibility();
     const resize = collapse ? overlayWindow.collapseFrom(event) : overlayWindow.toggle(event);
     controller.motionChanged();
     await resize;
@@ -334,6 +335,7 @@
   light={levelVisible ? viewState.light : undefined}
   model={{
     actions: viewState.actions,
+    unsaved: viewState.unsaved,
     recoveryNotice: overlayWindow.previewReady ? presentation.recoveryNotice : '',
     actionError: viewState.actionError,
     activityText,
@@ -367,6 +369,12 @@
     warningAnnouncement: viewState.warningAnnouncement
   }}
   onCollapse={(event) => void toggleDetails(event, true)}
+  onInterruption={(id, action) => void runtime?.resolveInterruption(id, action)}
+  onCloseUnsaved={(id) => {
+    const focused = document.activeElement;
+    controller.dismissUnsaved(id);
+    if (focused) void restoreActionFocus(focused);
+  }}
   onRetry={(id) => void runtime?.retryLocal(id)}
   onDismiss={(id) => void runtime?.dismissLocal(id)}
   onCancel={(id) => void runtime?.cancelRecording(id)}

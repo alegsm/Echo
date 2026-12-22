@@ -30,6 +30,15 @@ fn evidence(source: TranscriptionSource, model: LocalModel, locale: Option<&str>
 fn encode(settings: &PersistedSettings, marker: Option<&str>) -> StorageResult<String> {
     let mut value = serde_json::to_value(settings).map_err(|_| StorageError::Database)?;
     let fields = value.as_object_mut().ok_or(StorageError::Database)?;
+    if settings.microphone_input.is_none() {
+        fields.remove("microphoneInput");
+    }
+    if !settings.recording_sounds {
+        fields.remove("recordingSounds");
+    }
+    if settings.recording_sound_volume == super::models::default_sound_volume() {
+        fields.remove("recordingSoundVolume");
+    }
     if !settings.voice_isolation {
         fields.remove("voiceIsolation");
     }
@@ -194,6 +203,25 @@ impl EchoStorage {
     }
 
     fn finish(&self, connection: &Connection, staged: StagedUpdate) -> SettingsUpdate {
+        use std::sync::atomic::Ordering;
+        if staged.changed_fields.iter().any(|field| {
+            matches!(
+                field,
+                SettingsField::HistoryRetentionDays
+                    | SettingsField::RecopyOnDoubleTap
+                    | SettingsField::RestoreClipboard
+                    | SettingsField::PushToTalkShortcut
+                    | SettingsField::FallbackShortcut
+            )
+        }) {
+            self.repeat_policy.fetch_add(1, Ordering::AcqRel);
+            self.history_revision
+                .store(staged.history_revision, Ordering::Release);
+            self.repeat_enabled.store(
+                staged.current.settings.recopy_on_double_tap,
+                Ordering::Release,
+            );
+        }
         SettingsUpdate {
             cleanup_status: self.cleanup_deleted_pages(connection),
             previous: staged.previous,
@@ -205,6 +233,7 @@ impl EchoStorage {
 
 /// A settings write made inside an open transaction, not yet committed.
 struct StagedUpdate {
+    history_revision: u64,
     previous: SettingsEnvelope,
     current: SettingsEnvelope,
     changed_fields: Vec<SettingsField>,
@@ -227,6 +256,7 @@ fn stage(
         )?;
     }
     Ok(StagedUpdate {
+        history_revision: super::history::history_revision(transaction)?,
         previous,
         current,
         changed_fields,
@@ -243,8 +273,18 @@ pub(super) fn read(connection: &Connection) -> StorageResult<SettingsEnvelope> {
     // source first so conflicting destinations can never become Hosted.
     #[derive(serde::Deserialize)]
     struct SourceEvidence {
+        #[serde(
+            default,
+            rename = "microphoneInput",
+            deserialize_with = "super::models::explicit_value"
+        )]
+        _microphone_input: Option<String>,
         #[serde(default, rename = "voiceIsolation")]
         _voice_isolation: bool,
+        #[serde(default, rename = "recordingSounds")]
+        _recording_sounds: bool,
+        #[serde(default, rename = "recordingSoundVolume")]
+        _recording_sound_volume: u8,
         #[serde(
             default,
             rename = "transcriptionSource",
@@ -433,6 +473,17 @@ fn voice_isolation_old_rows_default_off_and_ambiguous_rows_fail_closed() {
     let original = encode(&settings, None).unwrap();
     assert!(!original.contains("voiceIsolation"));
     for (extra, valid) in [
+        (r#""microphoneInput":null"#, false),
+        (r#""microphoneInput":"device""#, false),
+        (r#""microphoneInput":"a","microphoneInput":"b""#, false),
+        (r#""recordingSounds":false,"recordingSounds":true"#, false),
+        (
+            r#""recordingSoundVolume":20,"recordingSoundVolume":30"#,
+            false,
+        ),
+        (r#""recordingSounds":null"#, false),
+        (r#""recordingSoundVolume":null"#, false),
+        (r#""recordingSoundVolume":101"#, false),
         (r#""voiceIsolation":true"#, true),
         (r#""voiceIsolation":null"#, false),
         (r#""voiceIsolation":1"#, false),

@@ -82,6 +82,19 @@ struct JobEntry {
 }
 
 impl TranscriptionJobs {
+    pub(crate) fn idle_sequence(&self, dormant: &[(&str, &str)]) -> Option<u64> {
+        let registry = self.inner.try_lock().ok()?;
+        if registry.deliveries.pending()
+            || registry.active.values().any(|entry| {
+                let request = &entry.active.request;
+                !dormant.contains(&(request.intent_id.as_str(), request.session_id.as_str()))
+            })
+        {
+            return None;
+        }
+        Some(registry.next_sequence)
+    }
+
     /// Acquire before a provider permit so queued repairs consume no request capacity.
     pub(crate) async fn repair_slot(&self) -> ProviderPermit {
         self.repair_capacity.available.lock().await.recv().await;
@@ -91,6 +104,22 @@ impl TranscriptionJobs {
     pub(crate) async fn provider_permit(&self) -> ProviderPermit {
         self.provider_capacity.available.lock().await.recv().await;
         ProviderPermit(Arc::clone(&self.provider_capacity))
+    }
+
+    pub(crate) fn can_recover(&self, request: &JobRequest) -> bool {
+        let Ok(mut registry) = self.lock() else {
+            return false;
+        };
+        registry.reap();
+        let key = JobKey::from_request(request);
+        match registry.active.get(&key) {
+            Some(entry) => {
+                !entry.canceled && entry.active.request.artifact_id == request.artifact_id
+            }
+            None => {
+                registry.active.len() < MAX_ACTIVE_JOBS && !registry.tombstones.contains_key(&key)
+            }
+        }
     }
 
     pub fn admit_initial(
@@ -243,7 +272,7 @@ impl TranscriptionJobs {
         record: &mut crate::storage::TranscriptRecord,
         edit: Option<super::polish::Edit>,
         choices: super::dictation::corrections::Choices,
-        has_speech: bool,
+        allow_delivery: bool,
         write: impl FnOnce(
             crate::storage::TranscriptRecord,
         ) -> crate::storage::StorageResult<crate::storage::HistoryMutation>,
@@ -281,7 +310,7 @@ impl TranscriptionJobs {
             .remove_matching(&key, job)
             .ok_or_else(job_canceled)?;
         registry.add_tombstone(key);
-        if has_speech && !entry.canceled {
+        if allow_delivery && !entry.canceled {
             let revision = result
                 .as_ref()
                 .ok()

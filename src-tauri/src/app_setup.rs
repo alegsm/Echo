@@ -5,13 +5,12 @@ use crate::audio::{
 use crate::commands::stt::segments::CaptureDictations;
 use crate::services::apple_speech::AppleSpeech;
 use crate::services::background_mode::{self, CloseAction};
-use crate::services::dictation::{SegmentPublisher, TRANSCRIPTION_GAP};
 use crate::services::local_models::LocalModels;
 use crate::services::login_item;
 use crate::services::polish::Polish;
 use crate::services::runtime::EchoRuntime;
-use crate::services::transcription_jobs::TranscriptionJobs;
 use crate::services::updater;
+use crate::services::{repeat_paste::RepeatPaste, transcription_jobs::TranscriptionJobs};
 use crate::{commands, platform};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -106,6 +105,9 @@ fn show_tray_and_dashboard(app: &tauri::App, dashboard_visible: bool) {
 }
 
 pub fn shutdown_application<R: tauri::Runtime>(app: &AppHandle<R>) {
+    if let Some(repeat) = app.try_state::<RepeatPaste>() {
+        repeat.revoke(None);
+    }
     if let Some(levels) = app.try_state::<Arc<LevelDispatch>>() {
         levels.clear();
     }
@@ -192,12 +194,11 @@ fn initialize_runtime(
             }
         });
     }
+    app.manage(RepeatPaste::default());
     let levels = Arc::new(LevelDispatch::default());
     app.manage(levels.clone());
     let partial = commands::stt::events::overlay_partial_publisher(app.handle().clone());
-    app.manage(CaptureDictations::with_partial_publisher(
-        levels.partial_publisher(partial),
-    ));
+    app.manage(CaptureDictations::with_partial_publisher(partial));
     let level_handle = app.handle().clone();
     let event_handle = app.handle().clone();
     let runtime = app.state::<EchoRuntime>().inner().clone();
@@ -288,13 +289,18 @@ fn configure_overlay(app: &tauri::App, audio_capture: &DesktopAudioCapture) {
             event,
             WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed
         ) {
+            app_handle.state::<RepeatPaste>().revoke(None);
             app_handle.state::<Arc<LevelDispatch>>().clear();
             platform::set_fn_hotkey_capture_enabled(false);
             if let Err(error) = app_handle.global_shortcut().unregister_all() {
                 log::warn!("Could not unregister overlay shortcuts: {error}");
             }
             let _ = jobs.cancel_owner("overlay");
-            app_handle.state::<CaptureDictations>().cancel_all();
+            for job in app_handle.state::<CaptureDictations>().cancel_all() {
+                let _ = app_handle
+                    .state::<EchoRuntime>()
+                    .job_cancelled(job.job_sequence);
+            }
             let _ = capture.cleanup_owner(TrustedCaptureOwner::from_window_label("overlay"));
         }
     });
@@ -467,21 +473,6 @@ impl LevelDispatch {
                 } else if matches!(event.phase, CapturePhase::Stopping | CapturePhase::Idle) {
                     levels.retire(intent, session);
                 }
-            }
-            publish(event);
-        })
-    }
-
-    fn partial_publisher(self: &Arc<Self>, publish: SegmentPublisher) -> SegmentPublisher {
-        let levels = self.clone();
-        Arc::new(move |event| {
-            if event.status.is_none()
-                && event
-                    .text
-                    .split(TRANSCRIPTION_GAP)
-                    .any(|piece| !piece.trim().is_empty())
-            {
-                levels.retire(&event.dictation_id, &event.session_id);
             }
             publish(event);
         })

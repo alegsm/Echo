@@ -236,6 +236,7 @@ pub(crate) async fn update_settings_with<R: tauri::Runtime>(
             expected_revision,
             patch,
             crate::platform::voice_isolation_available,
+            |id| matches!(crate::audio::inputs::preferred_device(id), Ok(Some(_))),
             |on| login_item::set_registered(app, on),
             |update| {
                 let mut unloaded = Ok(());
@@ -276,9 +277,29 @@ fn commit_settings(
     expected_revision: u64,
     patch: SettingsPatch,
     isolation_available: fn() -> bool,
+    input_available: impl FnOnce(&str) -> bool,
     mut set_login_item: impl FnMut(bool) -> Result<(), String>,
     publish: impl FnOnce(&SettingsUpdate) -> Result<(), String>,
 ) -> Result<SettingsUpdate, String> {
+    if let crate::storage::PatchValue::Value(Some(id)) = &patch.microphone_input {
+        // Enumerate outside the storage lock. The commit checks the revision again.
+        let current = storage.read_settings().map_err(|error| error.to_string())?;
+        if current.revision != expected_revision {
+            return Err(StorageError::RevisionConflict {
+                resource: "settings",
+                expected: expected_revision,
+                actual: current.revision,
+            }
+            .to_string());
+        }
+        if current.settings.microphone_input.as_ref() != Some(id) {
+            let (mut next, _) = current.settings.apply_patch(patch.clone());
+            next.validate().map_err(|error| error.to_string())?;
+            if !input_available(id) {
+                return Err("microphone_input_unavailable".into());
+            }
+        }
+    }
     if patch.voice_isolation == Some(true) && !isolation_available() {
         return Err("voice_isolation_unavailable".into());
     }
@@ -328,6 +349,157 @@ mod tests {
     use crate::storage::PersistedSettings;
 
     #[test]
+    fn microphone_input_revalidates_only_new_choices_and_reset_removes_the_key() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.sqlite3");
+        let storage = crate::storage::test_support::initialized(&path);
+        let id = "a".repeat(64);
+        let save = |storage: &EchoStorage, revision, patch, available: Option<bool>| {
+            commit_settings(
+                storage,
+                revision,
+                serde_json::from_value(patch).unwrap(),
+                || panic!("isolation probe"),
+                |key| {
+                    assert_eq!(key, id);
+                    available.expect("unexpected enumeration")
+                },
+                |_| panic!("login change"),
+                |_| Ok(()),
+            )
+        };
+        assert_eq!(
+            storage.read_settings().unwrap().settings.microphone_input,
+            None
+        );
+        for invalid in ["".into(), "a".repeat(63), "A".repeat(64), format!(" {id}")] {
+            assert!(save(
+                &storage,
+                0,
+                serde_json::json!({"microphoneInput":invalid}),
+                None
+            )
+            .is_err());
+        }
+        let selection = serde_json::json!({"microphoneInput":id});
+        assert_eq!(
+            save(&storage, 0, selection.clone(), Some(false)).unwrap_err(),
+            "microphone_input_unavailable"
+        );
+        let update = save(&storage, 0, selection.clone(), Some(true)).unwrap();
+        assert_eq!(update.changed_fields, [SettingsField::MicrophoneInput]);
+        assert!(save(
+            &storage,
+            0,
+            serde_json::json!({"microphoneInput":"b".repeat(64)}),
+            None
+        )
+        .unwrap_err()
+        .contains("revision conflict"));
+        drop(storage);
+        let storage = crate::storage::test_support::initialized(&path);
+        assert_eq!(storage.read_settings().unwrap(), update.current);
+        let unrelated = save(
+            &storage,
+            1,
+            serde_json::json!({"debugLoggingEnabled":true}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            unrelated.current.settings.microphone_input.as_ref(),
+            Some(&id)
+        );
+        let same = save(&storage, unrelated.current.revision, selection, None).unwrap();
+        assert!(same.changed_fields.is_empty());
+        let reset = save(
+            &storage,
+            same.current.revision,
+            serde_json::json!({"microphoneInput":null}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(reset.changed_fields, [SettingsField::MicrophoneInput]);
+        assert_eq!(reset.current.settings.microphone_input, None);
+        let row: String = rusqlite::Connection::open(path)
+            .unwrap()
+            .query_row("SELECT value_json FROM settings", [], |row| row.get(0))
+            .unwrap();
+        assert!(!row.contains("microphoneInput"));
+    }
+
+    #[test]
+    fn recording_sounds_persist_only_nondefaults_and_reject_invalid_changes() {
+        for invalid in [
+            r#"{"recordingSounds":null}"#,
+            r#"{"recordingSounds":1}"#,
+            r#"{"recordingSounds":true,"recordingSounds":false}"#,
+            r#"{"recordingSoundVolume":null}"#,
+            r#"{"recordingSoundVolume":"20"}"#,
+            r#"{"recordingSoundVolume":0.5}"#,
+            r#"{"recordingSoundVolume":-1}"#,
+            r#"{"recordingSoundVolume":0,"recordingSoundVolume":50}"#,
+        ] {
+            assert!(serde_json::from_str::<SettingsPatch>(invalid).is_err());
+        }
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.sqlite3");
+        let storage = crate::storage::test_support::initialized(&path);
+        let original = storage.read_settings().unwrap();
+        let wire = serde_json::to_value(&original.settings).unwrap();
+        assert_eq!(wire["recordingSounds"], false);
+        assert_eq!(wire["recordingSoundVolume"], 50);
+        let row = || {
+            rusqlite::Connection::open(&path)
+                .unwrap()
+                .query_row("SELECT value_json FROM settings WHERE id=1", [], |r| {
+                    r.get::<_, String>(0)
+                })
+                .unwrap()
+        };
+        let legacy = row();
+        assert!(!legacy.contains("recordingSound"));
+        let save = |storage: &EchoStorage, revision, patch| {
+            commit_settings(
+                storage,
+                revision,
+                serde_json::from_value(patch).unwrap(),
+                || panic!("isolation probe"),
+                |_| panic!("input probe"),
+                |_| panic!("login change"),
+                |_| Ok(()),
+            )
+        };
+        assert!(save(
+            &storage,
+            0,
+            serde_json::json!({"recordingSounds":true, "recordingSoundVolume":101})
+        )
+        .is_err());
+        assert_eq!(storage.read_settings().unwrap(), original);
+        let update = save(
+            &storage,
+            0,
+            serde_json::json!({"recordingSounds":true, "recordingSoundVolume":100}),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&update).unwrap()["changedFields"],
+            serde_json::json!(["recordingSounds", "recordingSoundVolume"])
+        );
+        drop(storage);
+        let storage = crate::storage::test_support::initialized(&path);
+        assert_eq!(storage.read_settings().unwrap(), update.current);
+        assert!(save(&storage, 0, serde_json::json!({"recordingSoundVolume":0})).is_err());
+        let disabled = save(&storage, 1, serde_json::json!({"recordingSounds":false})).unwrap();
+        assert_eq!(disabled.current.settings.recording_sound_volume, 100);
+        assert!(!row().contains("recordingSounds"));
+        let reset = save(&storage, 2, serde_json::json!({"recordingSoundVolume":50})).unwrap();
+        assert_eq!(reset.current.settings, original.settings);
+        assert_eq!(row(), legacy);
+    }
+
+    #[test]
     fn voice_isolation_writes_survive_restart_and_allow_disabling_without_support() {
         for invalid in [
             r#"{"voiceIsolation":null}"#,
@@ -348,6 +520,7 @@ mod tests {
                 revision,
                 patch,
                 available,
+                |_| panic!("input probe"),
                 |_| panic!("login change"),
                 |_| Ok(()),
             )
@@ -440,6 +613,21 @@ mod tests {
             assert_eq!(marker(), 0);
             assert!(published.lock().unwrap().is_empty());
         };
+        refused(
+            tauri::async_runtime::block_on(update_settings_with(
+                0,
+                SettingsPatch {
+                    recording_sounds: Some(true),
+                    recording_sound_volume: Some(0),
+                    ..Default::default()
+                },
+                None,
+                overlay.clone(),
+                || panic!("helper probe"),
+                |_, _| panic!("unauthorized publish"),
+            )),
+            "window_not_authorized",
+        );
         refused(
             select(&overlay, 0, || panic!("unauthorized helper probe")),
             "window_not_authorized",
@@ -556,6 +744,7 @@ mod tests {
                     0,
                     launch(true),
                     || panic!("unrelated probe"),
+                    |_| panic!("input probe"),
                     |_| Ok(()),
                     |_| Ok(()),
                 )
@@ -569,6 +758,7 @@ mod tests {
                 before.revision,
                 patch,
                 || panic!("unrelated probe"),
+                |_| panic!("input probe"),
                 |on| {
                     calls.push(on);
                     registration.map_err(str::to_owned)

@@ -1,6 +1,79 @@
 use super::*;
 
 #[test]
+fn interruption_holds_preflight_and_retries_until_consent_and_keeps_each_ordinal() {
+    tauri::async_runtime::block_on(async {
+        for cancel in [false, true] {
+            let jobs = TranscriptionJobs::default();
+            let admission = jobs.clone();
+            let provider = Arc::new(FakeProvider {
+                preflight_ms: Some(80),
+                delay_ms: Some(0),
+                ..Default::default()
+            });
+            let run = SegmentedDictation::new(
+                request(),
+                jobs,
+                provider.clone(),
+                Arc::new(move |r| admission.admit_initial(r.clone(), settings())),
+            );
+            run.submit(&audio(1, false, None)).unwrap();
+            wait_until(|| provider.preflights.load(Ordering::SeqCst) == 1).await;
+            let job = run.job().unwrap();
+            run.interrupt();
+            run.submit(&audio(2, true, None)).unwrap();
+            wait_until(|| provider.preflights_finished.load(Ordering::SeqCst) == 1).await;
+            assert!(provider.calls.lock().unwrap().is_empty());
+            if cancel {
+                run.cancel();
+                assert!(run.release(&audio(2, true, None)).await.is_err());
+                assert!(provider.calls.lock().unwrap().is_empty());
+            } else {
+                run.resume(None);
+                let (completed, _) = run.release(&audio(2, true, None)).await.unwrap();
+                assert_eq!(completed.job_sequence, job.job_sequence);
+                assert_eq!(provider.calls.lock().unwrap().len(), 2);
+            }
+        }
+    });
+}
+
+#[test]
+fn interruption_frees_queued_capacity_and_defers_the_inflight_retry() {
+    tauri::async_runtime::block_on(async {
+        let jobs = TranscriptionJobs::default();
+        let mut held = Vec::new();
+        for _ in 0..5 {
+            held.push(jobs.provider_permit().await);
+        }
+        let (send, receive) = std::sync::mpsc::channel();
+        let provider = Arc::new(FakeProvider {
+            release: Some(Arc::new(Mutex::new(receive))),
+            delay_ms: Some(0),
+            fail_once: Some(0),
+            ..Default::default()
+        });
+        let run = dictation(&jobs, provider.clone(), Arc::new(Mutex::new(settings())));
+        run.submit(&audio(1, false, None)).unwrap();
+        wait_until(|| provider.calls.lock().unwrap().len() == 1).await;
+        run.submit(&audio(2, false, None)).unwrap();
+        run.interrupt();
+        send.send(()).unwrap();
+        let free = tokio::time::timeout(Duration::from_secs(2), jobs.provider_permit())
+            .await
+            .unwrap();
+        assert_eq!(provider.calls.lock().unwrap().len(), 1);
+        drop((held, free));
+        run.resume(None);
+        send.send(()).unwrap();
+        send.send(()).unwrap();
+        let (_, result) = run.release(&audio(2, true, None)).await.unwrap();
+        assert!(!result.partial);
+        assert_eq!(provider.calls.lock().unwrap().len(), 3);
+    });
+}
+
+#[test]
 fn quiet_segment_results_preserve_speech_and_ordered_nonempty_partials() {
     tauri::async_runtime::block_on(async {
         let silence = SttJobError::new(

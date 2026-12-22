@@ -13,6 +13,8 @@ type CaptureAttempt = {
   finalization?: Promise<CaptureStopOutcome>;
   intentId: string;
   isHeld: boolean;
+  startIssued?: boolean;
+  repeatClaimed?: boolean;
   levelsRetired?: boolean;
   levelSequence?: number;
   measuredAtMs?: number;
@@ -52,7 +54,7 @@ class CaptureIntentController {
     this.createIntentId = options.createIntentId ?? (() => crypto.randomUUID());
   }
 
-  press(): Promise<CaptureStartOutcome> {
+  press(intentId?: string, armRepeat = false): Promise<CaptureStartOutcome> {
     if (this.isDisposed) {
       return Promise.resolve({ status: 'cancelled', intentId: this.attempt?.intentId });
     }
@@ -60,13 +62,13 @@ class CaptureIntentController {
       return Promise.resolve({ status: 'duplicate', intentId: this.attempt.intentId });
     }
     const candidate = {
-      intentId: this.createIntentId(),
+      intentId: intentId ?? this.createIntentId(),
       isHeld: true,
       start: undefined as unknown as Promise<CaptureStartOutcome>
     };
     this.attempt = candidate;
     this.options.onIntent?.(candidate.intentId);
-    candidate.start = this.captureBarrier.then(() => this.begin(candidate));
+    candidate.start = this.captureBarrier.then(() => this.begin(candidate, armRepeat));
     this.setBarrier(candidate.start);
     return candidate.start;
   }
@@ -111,6 +113,23 @@ class CaptureIntentController {
     return candidate.finalization;
   }
 
+  claimRepeat(intentId: string, allowed: boolean) {
+    const candidate = this.attempt;
+    if (!candidate?.isHeld || candidate.intentId !== intentId) return;
+    const session = this.retireLevels(intentId);
+    candidate.isHeld = false;
+    candidate.repeatClaimed = true;
+    this.attempt = undefined;
+    // A press queued behind a previous stop never reached native. Leave that barrier intact.
+    if (!candidate.startIssued) return { session };
+    const cancellation = allowed
+      ? this.options.client.repeat(intentId, candidate.session?.sessionId)
+      : this.options.client.cancel(intentId, candidate.session?.sessionId, 'repeat_blocked').then(() => 'busy' as const);
+    // Native confirmation also covers a permission prompt that may outlive the gesture.
+    this.setBarrier(cancellation);
+    return { session, cancellation };
+  }
+
   async cancel(reason = 'renderer_cancelled') {
     const candidate = this.attempt;
     if (!candidate) return;
@@ -137,19 +156,26 @@ class CaptureIntentController {
     await Promise.all([cancellation, candidate.start.catch(() => undefined)]);
   }
 
-  private async begin(candidate: CaptureAttempt): Promise<CaptureStartOutcome> {
+  private async begin(candidate: CaptureAttempt, armRepeat: boolean): Promise<CaptureStartOutcome> {
     if (!this.isCurrent(candidate) || !candidate.isHeld) {
       return { status: 'cancelled', intentId: candidate.intentId };
     }
     try {
-      const session = await this.options.client.start(this.options.purpose, candidate.intentId);
-      if (!this.isCurrent(candidate) || (!candidate.isHeld && candidate.automaticSessionId !== session.sessionId)) {
+      candidate.startIssued = true;
+      const session = await this.options.client.start(this.options.purpose, candidate.intentId, armRepeat);
+      // The terminal event may have already reclaimed this session, even if
+      // a new press now owns the controller. Do not cancel the sealed bundle.
+      if (candidate.repeatClaimed || candidate.automaticSessionId === session.sessionId) {
+        return { status: 'cancelled', intentId: candidate.intentId };
+      }
+      if (!this.isCurrent(candidate) || !candidate.isHeld) {
         await this.options.client.cancel(candidate.intentId, session.sessionId, 'released_during_start');
         return { status: 'cancelled', intentId: candidate.intentId };
       }
       candidate.session = session;
       return { status: 'recording', session };
     } catch (error) {
+      candidate.startIssued = false;
       if (!this.isCurrent(candidate) || !candidate.isHeld || isCancellation(error)) {
         return { status: 'cancelled', intentId: candidate.intentId };
       }

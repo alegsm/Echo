@@ -5,6 +5,112 @@ use super::models::{
     TranscriptAudioMetadata, TranscriptRecord, TranscriptTiming, MAX_HISTORY_PAGE,
 };
 use super::EchoStorage;
+use std::sync::atomic::Ordering;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RepeatRevision {
+    history: u64,
+    policy: u64,
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) struct RepeatCandidate {
+    id: String,
+    revision: u64,
+    pub text: String,
+    pub restore: bool,
+    retention: Option<u32>,
+}
+
+impl EchoStorage {
+    pub(crate) fn repeat_revision(&self) -> Option<RepeatRevision> {
+        self.repeat_enabled
+            .load(Ordering::Acquire)
+            .then(|| RepeatRevision {
+                history: self.history_revision.load(Ordering::Acquire),
+                policy: self.repeat_policy.load(Ordering::Acquire),
+            })
+    }
+
+    // A writer may have committed SQLite but not published its revision yet.
+    pub(crate) fn repeat_current(&self, expected: RepeatRevision) -> bool {
+        self.connection
+            .try_lock()
+            .is_ok_and(|_guard| self.repeat_revision() == Some(expected))
+    }
+
+    // A large History must never queue microphone settings behind a scan. Use
+    // a short WAL read transaction and verify its revision against the writer.
+    pub(crate) fn repeat_candidate(
+        &self,
+        expected: RepeatRevision,
+        deadline: std::time::Instant,
+    ) -> StorageResult<Option<RepeatCandidate>> {
+        self.repeat_candidate_at(expected, deadline, "now")
+    }
+
+    fn repeat_candidate_at(
+        &self,
+        expected: RepeatRevision,
+        deadline: std::time::Instant,
+        now: &str,
+    ) -> StorageResult<Option<RepeatCandidate>> {
+        use rusqlite::OpenFlags;
+        let mut reader = Connection::open_with_flags(
+            &self.path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        reader.busy_timeout(std::time::Duration::ZERO)?;
+        let transaction = reader.transaction()?;
+        let settings = super::settings::read(&transaction)?.settings;
+        if self.repeat_revision() != Some(expected)
+            || !settings.recopy_on_double_tap
+            || history_revision(&transaction)? != expected.history
+        {
+            return Err(StorageError::Database);
+        }
+        let retention = settings.history_retention_days;
+        let mut statement = transaction.prepare(
+            "SELECT id,record_revision,insertion_mode,error_code,
+                    CASE WHEN length(CAST(text AS BLOB)) <= ?2 THEN text END
+             FROM transcripts WHERE (?1 IS NULL OR julianday(created_at)>=julianday(?3,?1))
+             ORDER BY julianday(created_at) DESC,id DESC",
+        )?;
+        let mut rows = statement.query(params![
+            retention.map(|days| format!("-{days} days")),
+            super::MAX_TRANSCRIPT_BYTES,
+            now
+        ])?;
+        while let Some(row) = rows.next()? {
+            if std::time::Instant::now() >= deadline {
+                return Err(StorageError::Database);
+            }
+            let mode: String = row.get(2)?;
+            let error: Option<String> = row.get(3)?;
+            if !matches!(
+                (mode.as_str(), error.as_deref()),
+                ("manual" | "copied" | "pasted", None)
+                    | ("failed", Some("clipboard_failed" | "insertion_failed"))
+            ) {
+                continue;
+            }
+            let Some(text) = row.get::<_, Option<String>>(4)? else {
+                continue;
+            };
+            if text.trim().is_empty() || text.contains('\0') {
+                continue;
+            }
+            return Ok(Some(RepeatCandidate {
+                id: row.get(0)?,
+                revision: row.get(1)?,
+                text,
+                restore: settings.restore_clipboard,
+                retention,
+            }));
+        }
+        Ok(None)
+    }
+}
 
 impl EchoStorage {
     pub fn get_transcript(&self, id: &str) -> StorageResult<Option<StoredTranscript>> {
@@ -49,6 +155,7 @@ impl EchoStorage {
                 id: stored.record.id.clone(),
             });
         transaction.commit()?;
+        self.history_revision.store(revision, Ordering::Release);
         Ok(HistoryPage {
             cleanup_status: if purged
                 || self
@@ -87,10 +194,11 @@ impl EchoStorage {
         stages: Option<super::LocalStages>,
     ) -> impl FnOnce(TranscriptRecord) -> StorageResult<HistoryMutation> + '_ {
         let connection = self.lock();
-        move |record| Self::append_locked(&mut *connection?, record, stages)
+        move |record| self.append_locked(&mut *connection?, record, stages)
     }
 
     fn append_locked(
+        &self,
         connection: &mut Connection,
         mut record: TranscriptRecord,
         stages: Option<super::LocalStages>,
@@ -124,6 +232,8 @@ impl EchoStorage {
         }
         let history_revision = increment_history_revision(&transaction)?;
         transaction.commit()?;
+        self.history_revision
+            .store(history_revision, Ordering::Release);
         Ok(HistoryMutation {
             cleanup_status: None,
             history_revision,
@@ -145,6 +255,8 @@ impl EchoStorage {
         transaction.execute("DELETE FROM transcripts WHERE id=?1", [id])?;
         let history_revision = increment_history_revision(&transaction)?;
         transaction.commit()?;
+        self.history_revision
+            .store(history_revision, Ordering::Release);
         Ok(HistoryMutation {
             cleanup_status: Some(self.cleanup_deleted_pages(&connection)),
             history_revision,
@@ -165,6 +277,7 @@ impl EchoStorage {
             expected
         };
         transaction.commit()?;
+        self.history_revision.store(revision, Ordering::Release);
         Ok(HistoryMutation {
             cleanup_status: Some(self.cleanup_deleted_pages(&connection)),
             history_revision: revision,
@@ -200,6 +313,8 @@ impl EchoStorage {
         let history_revision = increment_history_revision(&transaction)?;
         let transcript = find(&transaction, id)?;
         transaction.commit()?;
+        self.history_revision
+            .store(history_revision, Ordering::Release);
         Ok(HistoryMutation {
             cleanup_status: None,
             history_revision,
@@ -353,5 +468,165 @@ fn validate_record_id(id: &str) -> StorageResult<()> {
         Ok(())
     } else {
         Err(StorageError::Validation("transcript.id"))
+    }
+}
+
+#[cfg(test)]
+mod repeat_tests {
+    use super::*;
+    use crate::storage::{
+        test_support::{initialized, transcript},
+        PatchValue, SettingsPatch,
+    };
+    use std::time::{Duration, Instant};
+    fn latest(storage: &EchoStorage) -> Option<RepeatCandidate> {
+        storage
+            .repeat_candidate(
+                storage.repeat_revision().unwrap(),
+                Instant::now() + Duration::from_secs(2),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn repeat_reads_retained_history_after_restart_and_never_replaces_a_bound_candidate() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fixture.db");
+        let storage = initialized(&path);
+        storage
+            .update_settings(
+                0,
+                SettingsPatch {
+                    history_retention_days: PatchValue::Value(None),
+                    paste_after_transcription: Some(false),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(latest(&storage).is_none());
+        let original = "  Mañana 🎧\r\nExactly as saved.\t";
+        let mut first = transcript("a", "2001-01-01T01:00:00+01:00");
+        first.insertion_mode = "manual".into();
+        storage.append_transcript(first).unwrap();
+        let mut winner = transcript("b", "2001-01-01T00:00:00Z");
+        winner.text = original.into();
+        storage.append_transcript(winner).unwrap();
+        storage
+            .update_transcript_delivery("b", 1, "failed", Some("insertion_failed"))
+            .unwrap();
+        for i in 0..=MAX_HISTORY_PAGE {
+            let mut bad = transcript(&format!("failed-{i}"), "2002-01-01T00:00:00Z");
+            bad.text = "partial speech [Transcription gap]".into();
+            bad.error_code = Some("provider_failed".into());
+            bad.insertion_mode = "failed".into();
+            storage.append_transcript(bad).unwrap();
+        }
+        for (id, text) in [("blank", " \n\t"), ("nul", "a\0b")] {
+            let mut bad = transcript(id, "2003-01-01T00:00:00Z");
+            bad.text = text.into();
+            storage.append_transcript(bad).unwrap();
+        }
+        drop(storage);
+        let storage = initialized(&path);
+        let before = storage.list_history(1, None).unwrap();
+        let winner = latest(&storage).unwrap();
+        assert_eq!(
+            (winner.id.as_str(), winner.text.as_str(), winner.revision),
+            ("b", original, 2)
+        );
+        let after = storage.list_history(1, None).unwrap();
+        assert_eq!(
+            (before.revision, before.total_count),
+            (after.revision, after.total_count)
+        );
+        let bound = storage.repeat_revision().unwrap();
+        storage
+            .update_transcript_delivery("b", 2, "failed", Some("clipboard_failed"))
+            .unwrap();
+        assert!(storage
+            .repeat_candidate(bound, Instant::now() + Duration::from_secs(1))
+            .is_err());
+        assert_eq!(latest(&storage).unwrap().text, original);
+        let bound = storage.repeat_revision().unwrap();
+        storage.delete_transcript("b", 3).unwrap();
+        assert!(storage
+            .repeat_candidate(bound, Instant::now() + Duration::from_secs(1))
+            .is_err());
+        assert_eq!(latest(&storage).unwrap().id, "a");
+        storage.delete_transcript("a", 1).unwrap();
+        assert!(latest(&storage).is_none());
+        let revision = storage.list_history(1, None).unwrap().revision;
+        storage.clear_history(revision).unwrap();
+        assert!(latest(&storage).is_none());
+        storage
+            .lock()
+            .unwrap()
+            .execute("DROP TABLE transcripts", [])
+            .unwrap();
+        assert!(storage
+            .repeat_candidate(
+                storage.repeat_revision().unwrap(),
+                Instant::now() + Duration::from_secs(1)
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn repeat_applies_retention_without_purging_and_latches_policy_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = initialized(&dir.path().join("fixture.db"));
+        storage
+            .append_transcript(transcript("old", "2001-01-01T00:00:00Z"))
+            .unwrap();
+        assert!(latest(&storage).is_none());
+        assert!(storage.get_transcript("old").unwrap().is_some());
+        let at = |now| {
+            storage
+                .repeat_candidate_at(
+                    storage.repeat_revision().unwrap(),
+                    Instant::now() + Duration::from_secs(1),
+                    now,
+                )
+                .unwrap()
+        };
+        assert_eq!(at("2001-01-31T00:00:00.000Z").unwrap().id, "old");
+        assert!(at("2001-01-31T00:00:00.001Z").is_none());
+        let before = storage.repeat_revision();
+        storage
+            .update_settings(
+                0,
+                SettingsPatch {
+                    history_retention_days: PatchValue::Value(None),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(before != storage.repeat_revision());
+        assert_eq!(latest(&storage).unwrap().id, "old");
+        storage
+            .update_settings(
+                1,
+                SettingsPatch {
+                    history_retention_days: PatchValue::Value(Some(1)),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(latest(&storage).is_none());
+        assert!(storage.get_transcript("old").unwrap().is_none());
+        let before = storage.repeat_revision();
+        for (revision, on) in [(2, false), (3, true)] {
+            storage
+                .update_settings(
+                    revision,
+                    SettingsPatch {
+                        recopy_on_double_tap: Some(on),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(storage.repeat_revision().is_some(), on);
+        }
+        assert!(before != storage.repeat_revision());
     }
 }

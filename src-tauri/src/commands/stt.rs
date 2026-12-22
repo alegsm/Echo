@@ -111,6 +111,36 @@ pub struct LocalRecoveryRequest {
     token: String,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InterruptionAction {
+    Recover,
+    Discard,
+}
+
+#[tauri::command]
+pub async fn recover_interrupted_dictation(
+    request: LocalRecoveryRequest,
+    action: InterruptionAction,
+    window: WebviewWindow,
+    app: AppHandle,
+) -> Result<Option<TranscribeArtifactResult>, SttJobError> {
+    super::window_authorization::require_overlay(&window).map_err(|_| SttJobError::invalid())?;
+    let owner = TrustedCaptureOwner::from_window_label(window.label());
+    segments::interrupted_action(
+        &app,
+        &owner,
+        TranscribeArtifactRequest {
+            artifact_id: request.artifact_id,
+            session_id: request.session_id,
+            intent_id: request.intent_id,
+        },
+        &request.token,
+        action,
+    )
+    .await
+}
+
 async fn local_action(
     request: LocalRecoveryRequest,
     window: WebviewWindow,

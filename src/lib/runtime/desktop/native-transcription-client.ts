@@ -46,6 +46,16 @@ export function createNativeTranscriptionClient(boundary: Pick<NativeCaptureBoun
     transcribe(proof: ArtifactProof) {
       return boundary.invoke<NativeTranscriptionResult>('transcribe_audio_artifact', { request: proof });
     },
+    recoverInterrupted(proof: ArtifactProof, token: string) {
+      return boundary.invoke<NativeTranscriptionResult>('recover_interrupted_dictation', {
+        action: 'recover', request: { ...proof, token }
+      });
+    },
+    discardInterrupted(proof: ArtifactProof, token: string) {
+      return boundary.invoke<void>('recover_interrupted_dictation', {
+        action: 'discard', request: { ...proof, token }
+      });
+    },
     retryLocal(proof: ArtifactProof, token: string) {
       return boundary.invoke<NativeTranscriptionResult>('retry_local_dictation', { request: { ...proof, token } });
     },

@@ -393,6 +393,12 @@
           "markdownDescription": "Enables the install_update command without any pre-configured scope."
         },
         {
+          "description": "Enables the list_microphone_inputs command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-list-microphone-inputs",
+          "markdownDescription": "Enables the list_microphone_inputs command without any pre-configured scope."
+        },
+        {
           "description": "Enables the list_persisted_history command without any pre-configured scope.",
           "type": "string",
           "const": "allow-list-persisted-history",
@@ -447,6 +453,12 @@
           "markdownDescription": "Enables the record_diagnostic_event command without any pre-configured scope."
         },
         {
+          "description": "Enables the recover_interrupted_dictation command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-recover-interrupted-dictation",
+          "markdownDescription": "Enables the recover_interrupted_dictation command without any pre-configured scope."
+        },
+        {
           "description": "Enables the remove_local_model command without any pre-configured scope.",
           "type": "string",
           "const": "allow-remove-local-model",
@@ -463,6 +475,12 @@
           "type": "string",
           "const": "allow-remove-polish-model",
           "markdownDescription": "Enables the remove_polish_model command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the repeat_paste command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-repeat-paste",
+          "markdownDescription": "Enables the repeat_paste command without any pre-configured scope."
         },
         {
           "description": "Enables the report_transcript_delivery command without any pre-configured scope.",
@@ -813,6 +831,12 @@
           "markdownDescription": "Denies the install_update command without any pre-configured scope."
         },
         {
+          "description": "Denies the list_microphone_inputs command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-list-microphone-inputs",
+          "markdownDescription": "Denies the list_microphone_inputs command without any pre-configured scope."
+        },
+        {
           "description": "Denies the list_persisted_history command without any pre-configured scope.",
           "type": "string",
           "const": "deny-list-persisted-history",
@@ -867,6 +891,12 @@
           "markdownDescription": "Denies the record_diagnostic_event command without any pre-configured scope."
         },
         {
+          "description": "Denies the recover_interrupted_dictation command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-recover-interrupted-dictation",
+          "markdownDescription": "Denies the recover_interrupted_dictation command without any pre-configured scope."
+        },
+        {
           "description": "Denies the remove_local_model command without any pre-configured scope.",
           "type": "string",
           "const": "deny-remove-local-model",
@@ -883,6 +913,12 @@
           "type": "string",
           "const": "deny-remove-polish-model",
           "markdownDescription": "Denies the remove_polish_model command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the repeat_paste command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-repeat-paste",
+          "markdownDescription": "Denies the repeat_paste command without any pre-configured scope."
         },
         {
           "description": "Denies the report_transcript_delivery command without any pre-configured scope.",

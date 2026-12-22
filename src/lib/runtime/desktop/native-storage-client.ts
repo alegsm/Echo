@@ -5,8 +5,9 @@ import type { NativeCaptureBoundary } from '#lib/runtime/desktop/native-capture-
 
 export type PersistedSettings = { revision: number; settings: EchoSettings; destinationEpoch?: number };
 type NativeSettingsPatch = Omit<Partial<EchoSettings>,
-  'customPrompt' | 'fallbackShortcut' | 'historyRetentionDays' | 'language' | 'unlistedLanguage'
+  'microphoneInput' | 'customPrompt' | 'fallbackShortcut' | 'historyRetentionDays' | 'language' | 'unlistedLanguage'
 > & {
+  microphoneInput?: string | null;
   customPrompt?: string | null;
   fallbackShortcut?: string | null;
   historyRetentionDays?: number | null;
@@ -93,7 +94,7 @@ export type NativeStorageClient = ReturnType<typeof createNativeStorageClient>;
 
 function encodeSettingsPatch(patch: Partial<EchoSettings>): NativeSettingsPatch {
   const result: NativeSettingsPatch = { ...patch };
-  for (const field of ['fallbackShortcut', 'language', 'unlistedLanguage', 'customPrompt', 'historyRetentionDays'] as const) {
+  for (const field of ['microphoneInput', 'fallbackShortcut', 'language', 'unlistedLanguage', 'customPrompt', 'historyRetentionDays'] as const) {
     if (field in patch && patch[field] === undefined) result[field] = null;
   }
   return result;
@@ -105,8 +106,18 @@ function normalizeSettingsEnvelope(envelope: PersistedSettings): PersistedSettin
     throw new Error('Transcription source unavailable.');
   }
   const settings = { ...envelope.settings } as EchoSettings & Record<string, unknown>;
-  for (const field of ['fallbackShortcut', 'language', 'unlistedLanguage', 'customPrompt', 'historyRetentionDays'] as const) {
+  for (const field of ['microphoneInput', 'fallbackShortcut', 'language', 'unlistedLanguage', 'customPrompt', 'historyRetentionDays'] as const) {
     if (settings[field] === null) settings[field] = undefined;
+  }
+  if (settings.microphoneInput !== undefined &&
+    (typeof settings.microphoneInput !== 'string' || !/^[0-9a-f]{64}$/.test(settings.microphoneInput))) {
+    throw new Error('Invalid microphone input.');
+  }
+  if (settings.recordingSounds === undefined) settings.recordingSounds = false;
+  if (settings.recordingSoundVolume === undefined) settings.recordingSoundVolume = 50;
+  if (typeof settings.recordingSounds !== 'boolean' || !Number.isInteger(settings.recordingSoundVolume)
+    || settings.recordingSoundVolume < 0 || settings.recordingSoundVolume > 100) {
+    throw new Error('Invalid recording sound settings.');
   }
   if (settings.voiceIsolation === undefined) settings.voiceIsolation = false;
   if (typeof settings.voiceIsolation !== 'boolean') throw new Error('Invalid voice isolation setting.');

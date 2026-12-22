@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-recover-interrupted-dictation"
+description = "Enables the recover_interrupted_dictation command without any pre-configured scope."
+commands.allow = ["recover_interrupted_dictation"]
+
+[[permission]]
+identifier = "deny-recover-interrupted-dictation"
+description = "Denies the recover_interrupted_dictation command without any pre-configured scope."
+commands.deny = ["recover_interrupted_dictation"]

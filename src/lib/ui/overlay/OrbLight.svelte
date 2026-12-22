@@ -12,6 +12,9 @@
     reducedMotion?: boolean;
     shell?: ShellPhase;
     motion?: { colors: string[]; speed: number };
+    /** Recording level for the voice pulse; read per frame, never subscribed. */
+    light?: { level: number | null };
+    glowCanvas?: HTMLCanvasElement;
     colors: string[];
     tone: StatusTone;
     pose: TonePose;
@@ -30,7 +33,9 @@
     reducedMotion = false,
     warning = false,
     shell = emptyShell,
-    motion
+    motion,
+    glowCanvas,
+    light
   }: Props = $props();
 
   let painter: OrbLightPainter | undefined;
@@ -67,12 +72,21 @@
   // Read live motion samples without subscribing frames to Svelte reactivity.
   const readColor = () => (reducedMotion ? colors[0] : motion?.colors[0] ?? colors[0]) ?? REST_LINE_COLOR;
   const readSpeed = () => motion?.speed ?? animationSpeed;
+  const readLevel = () => light?.level ?? null;
 
   onMount(() => {
     return () => {
       painter?.dispose();
       painter = undefined;
     };
+  });
+
+  $effect(() => {
+    const canvas = glowCanvas;
+    if (!canvas) return;
+    const active = ensurePainter(canvas.ownerDocument);
+    active.setGlowCanvas(canvas);
+    return () => active.clearGlowCanvas(canvas);
   });
 
   $effect(() => {
@@ -95,7 +109,9 @@
       warning,
       transitionMs,
       readColor,
-      readSpeed
+      readSpeed,
+      capture: light,
+      readLevel
     });
   });
 </script>

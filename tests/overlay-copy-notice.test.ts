@@ -6,7 +6,7 @@ import { MORPH_OUTWARD_MS } from '../src/lib/ui/overlay/overlay-shell-phase';
 import { resolveTonePose, TONE_COLOR, TONE_SPEED } from '../src/lib/ui/overlay/state-tone';
 import { clientHarness } from './helpers/mount-svelte';
 
-const recopied: EchoRuntimeEvent = { type: 'transcript_recopied' };
+const recopied: EchoRuntimeEvent = { type: 'repeat_result', outcome: 'copied' };
 const stateEvent = (state: EchoSnapshot['state']): EchoRuntimeEvent => ({
   type: 'state_changed',
   snapshot: { mode: 'desktop', state, activeProviderId: 'groq-whisper-turbo', activeShortcut: 'Fn' }
@@ -41,21 +41,20 @@ function noticeTrace() {
 }
 
 // Keep: the notice owns its own state, survives the cancelled recording's idle snapshot and yields to errors.
-test('a re-copy shows the violet notice through idle and clears on a new recording or an error', () => {
+test('a repeat shows the violet notice through idle and clears on a new recording or an error', () => {
   for (const clearing of ['requesting_microphone', 'recording', 'error'] as const) {
     const h = noticeTrace();
     try {
       h.send(stateEvent('recording'));
       h.send(stateEvent('idle'));
       h.send(recopied);
-      expect(h.state.copyNotice).toBe('Copied latest message');
+      expect(h.state.copyNotice).toBe('Copied');
       expect(h.tone()).toBe('copied');
       h.send(stateEvent('idle'));
-      expect([h.state.copyNotice, h.tone()]).toEqual(['Copied latest message', 'copied']);
-      // An older dictation still transcribing hides neither the notice nor its tone. The button's
-      // "Copied" label follows the notice; the overlay test below proves it on screen.
+      expect([h.state.copyNotice, h.tone()]).toEqual(['Copied', 'copied']);
+      // An older dictation still transcribing hides neither the notice nor its tone.
       h.send(stateEvent('transcribing'));
-      expect([h.state.copyNotice, h.tone()]).toEqual(['Copied latest message', 'copied']);
+      expect([h.state.copyNotice, h.tone()]).toEqual(['Copied', 'copied']);
       if (clearing === 'error') h.send({ type: 'error', code: 'clipboard_failed', message: '' });
       else h.send(stateEvent(clearing));
       expect(h.state.copyNotice).toBe('');
@@ -65,7 +64,7 @@ test('a re-copy shows the violet notice through idle and clears on a new recordi
 });
 
 // Keep: the 2-second timer is independent of frames, restarts on a repeat and refreshes the preview window.
-test('the notice clears 2 seconds after the latest re-copy and refreshes the preview window', () => {
+test('the notice clears 2 seconds after the latest repeat and refreshes the preview window', () => {
   const h = noticeTrace();
   try {
     h.send(recopied);
@@ -74,7 +73,7 @@ test('the notice clears 2 seconds after the latest re-copy and refreshes the pre
     h.advance(1_500);
     h.send(recopied);
     h.advance(3_499);
-    expect(h.state.copyNotice).toBe('Copied latest message');
+    expect(h.state.copyNotice).toBe('Copied');
     h.advance(3_500);
     expect(h.state.copyNotice).toBe('');
     expect(h.tone()).toBe('idle');
@@ -82,26 +81,26 @@ test('the notice clears 2 seconds after the latest re-copy and refreshes the pre
   } finally { h.dispose(); }
 });
 
-// Keep: a re-copy while the notice shows is a new notice, so the polite region's content must change
+// Keep: a repeat while the notice shows is a new notice, so the polite region's content must change
 // for a screen reader to announce it again; the visible notice text stays exactly the same.
-test('each re-copy while the notice shows changes the announcement but not the notice text', () => {
+test('each repeat while the notice shows changes the announcement but not the notice text', () => {
   const h = noticeTrace();
   try {
     const announcements: string[] = [];
     for (const at of [0, 1_000, 1_500]) {
       h.advance(at);
       h.send(recopied);
-      expect(h.state.copyNotice).toBe('Copied latest message');
-      expect(h.state.copyAnnouncement.trim()).toBe('Copied latest message');
+      expect(h.state.copyNotice).toBe('Copied');
+      expect(h.state.copyAnnouncement.trim()).toBe('Copied');
       announcements.push(h.state.copyAnnouncement);
     }
-    expect(announcements[0]).toBe('Copied latest message');
+    expect(announcements[0]).toBe('Copied');
     expect(announcements[1]).not.toBe(announcements[0]);
     expect(announcements[2]).not.toBe(announcements[1]);
     h.advance(3_500);
     expect([h.state.copyNotice, h.state.copyAnnouncement]).toEqual(['', '']);
     h.send(recopied);
-    expect(h.state.copyAnnouncement).toBe('Copied latest message');
+    expect(h.state.copyAnnouncement).toBe('Copied');
   } finally { h.dispose(); }
 });
 
@@ -116,17 +115,14 @@ test('the copied tone uses one violet in the halo table and the outline styleshe
   expect(css).toMatch(/main\[data-tone='copied'\]\s+\.orb-halo \{ width: 68px; height: 68px; \}/);
 });
 
-// Keep: the intact overlay renders the notice in the landed preview pill, announces it, and while
-// expanded swaps the pill for the Copy button's "Copied" state. Whatever an older dictation does
-// meanwhile, the button reads "Copied" exactly while the notice shows, and never after it.
-test('the overlay shows the copy notice in the preview pill, or as "Copied" while expanded', async () => {
+// Keep repeat feedback distinct from the manual Copy button and its result.
+test('repeat shows in the pill and expanded details, independent of manual Copy', async () => {
   const idle = stateEvent('idle') as Extract<EchoRuntimeEvent, { type: 'state_changed' }>;
   const lastTranscript = { id: 'transcript-1', text: 'Dictation 1' } as EchoSnapshot['lastTranscript'];
   const newer = { id: 'transcript-2', text: 'Dictation 2' } as NonNullable<EchoSnapshot['lastTranscript']>;
   // `copy` clicks the expanded Copy button while the notice shows, with the clipboard working or failing.
   const endings = [
-    // An older dictation is still transcribing; the button exists only for the notice.
-    { name: 'transcribing', during: [] as EchoRuntimeEvent[], copy: 'none', label: ['Copied'], afterNotice: [] as string[] },
+    { name: 'transcribing', during: [] as EchoRuntimeEvent[], copy: 'none', label: [], afterNotice: [] as string[] },
     // The older dictation lands while the notice shows and the user copies it; its success keeps
     // the button afterwards, but "Copied" ends with the notice.
     {
@@ -138,7 +134,7 @@ test('the overlay shows the copy notice in the preview pill, or as "Copied" whil
       copy: 'succeeds', label: ['Copied'], afterNotice: ['Copy']
     },
     // A failed copy ends the notice, as a runtime error does, so the button never reads "Copied".
-    { name: 'copy button fails', during: [], copy: 'fails', label: [], afterNotice: [] }
+    { name: 'copy button fails', during: [{ ...idle, snapshot: { ...idle.snapshot, state: 'done', lastTranscript: newer } }, { type: 'transcript_completed', transcript: newer }] as EchoRuntimeEvent[], copy: 'fails', label: ['Copy'], afterNotice: ['Copy'] }
   ];
   for (const ending of endings) {
     const h = await clientHarness(new URL('../src/lib/ui/overlay/OverlayApp.svelte', import.meta.url));
@@ -166,30 +162,32 @@ test('the overlay shows the copy notice in the preview pill, or as "Copied" whil
       await settle();
       await send({ ...idle, snapshot: { ...idle.snapshot, lastTranscript } });
       await send(recopied);
-      expect(pill()).toBe('Copied latest message');
+      expect(pill()).toBe('Copied');
       expect(h.target.querySelector('main')?.getAttribute('data-tone')).toBe('copied');
-      expect(announced()).toContain('Copied latest message');
-      // A second re-copy changes the polite region's content in place, so it is announced again,
+      expect(announced()).toContain('Copied');
+      // A second repeat changes the polite region's content in place, so it is announced again,
       // while the pill keeps the same node and text (no flicker).
       const region = h.target.querySelector('[data-copy-announcement]');
       const pillNotice = h.target.querySelector('[data-preview-pill] [data-transcription-notice]');
       const firstAnnouncement = region?.textContent;
-      expect(firstAnnouncement).toBe('Copied latest message');
+      expect(firstAnnouncement).toBe('Copied');
       await send(recopied);
       expect(h.target.querySelector('[data-copy-announcement]')).toBe(region);
       expect(region?.textContent).not.toBe(firstAnnouncement);
-      expect(region?.textContent?.trim()).toBe('Copied latest message');
+      expect(region?.textContent?.trim()).toBe('Copied');
       expect(h.target.querySelector('[data-preview-pill] [data-transcription-notice]')).toBe(pillNotice);
-      expect(pill()).toBe('Copied latest message');
+      expect(pill()).toBe('Copied');
       expect(requests.filter(({ command }) => command === 'position_overlay').at(-1)?.args)
         .toMatchObject({ width: 380, height: 80 });
       h.target.querySelector<HTMLButtonElement>('.matrix-shell')!.click();
       await settle();
       expect(h.target.querySelector('main')?.classList.contains('expanded')).toBe(true);
       expect(h.target.querySelector('[data-preview-pill]')).toBeNull();
-      expect(detailButtons()).toEqual(['Copied']);
+      expect(h.target.querySelector('.detail-content')?.textContent?.trim()).toBe('Copied');
+      expect(detailButtons()).toEqual([]);
       await send({ ...idle, snapshot: { ...idle.snapshot, state: 'transcribing', lastTranscript } });
-      expect(detailButtons()).toEqual(['Copied']);
+      expect(h.target.querySelector('.detail-content')?.textContent?.trim()).toBe('Copied');
+      expect(detailButtons()).toEqual([]);
       for (const event of ending.during) await send(event);
       if (ending.copy !== 'none') {
         h.target.querySelector<HTMLButtonElement>('.detail-actions button')!.click();
@@ -229,9 +227,9 @@ async function noticeTimeline(reducedMotion: boolean) {
   const phaseTrace: [number, string | null][] = [];
   const pill = () => h.target.querySelector('[data-preview-pill] [data-transcription-notice]')?.textContent?.trim();
   const main = () => h.target.querySelector('main')!;
-  // Records each moment the "Copied latest message" pill appears or leaves, and each morph phase change.
+  // Records each moment the "Copied" pill appears or leaves, and each morph phase change.
   const observe = () => {
-    const shown = pill() === 'Copied latest message';
+    const shown = pill() === 'Copied';
     if (shown !== (pillTrace.at(-1)?.[1] ?? false)) pillTrace.push([now, shown]);
     const phase = main().getAttribute('data-morph-phase');
     if (phase !== phaseTrace.at(-1)?.[1]) phaseTrace.push([now, phase]);
@@ -280,7 +278,7 @@ async function noticeTimeline(reducedMotion: boolean) {
 
 // The cancelled first tap's idle snapshot reaches the overlay before the notice (the order the
 // simulated runtime uses) or after it (the native order: cancel returns before the actor
-// publishes idle). Times are in ms after `transcript_recopied`; recording begins 250 ms earlier.
+// publishes idle). Times are in ms after `repeat_result`; recording begins 250 ms earlier.
 const idleOrders = [
   { name: 'idle before the notice', idleAt: -10 },
   { name: 'idle 20 ms after the notice', idleAt: 20 },
@@ -367,3 +365,23 @@ test('idle during the notice still ends hands-free, the countdown and its announ
     } finally { await h.cleanup(); }
   }
 }, 60_000);
+
+test.each([
+  ['pasted', 'Paste shortcut sent'], ['copied', 'Copied'], ['empty', 'No transcript to repeat'],
+  ['history_unavailable', 'History unavailable or changed'], ['target_unavailable', 'Can’t verify this text field'],
+  ['busy', 'Repeat unavailable'], ['cancelled', 'Couldn’t confirm cancellation'],
+  ['clipboard_failed', 'Clipboard unavailable or changed'], ['insertion_failed', 'Paste failed']
+] as const)('repeat %s has a distinct two-second announcement through idle', (outcome, notice) => {
+  const h = noticeTrace();
+  try {
+    h.send({ type: 'repeat_result', outcome });
+    h.send(stateEvent('idle'));
+    h.advance(1_999);
+    expect(h.state.copyAnnouncement).toBe(notice);
+    expect(h.state.copyNotice).toBe(notice);
+    expect(h.tone()).toBe(['pasted', 'copied'].includes(outcome) ? 'copied' : 'error');
+    h.advance(2_000);
+    expect(h.state.copyAnnouncement).toBe('');
+    expect(h.tone()).toBe('idle');
+  } finally { h.dispose(); }
+});

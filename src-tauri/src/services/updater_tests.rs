@@ -586,6 +586,9 @@ fn cancel(capture: &DesktopAudioCapture, intent_id: &str) {
 #[cfg(echo_update_install)]
 fn capture_event(phase: CapturePhase) -> CaptureEvent {
     CaptureEvent {
+        interrupted: false,
+        sealed_at: None,
+        microphone_fallback: false,
         voice_isolation_active: false,
         elapsed_ms: 0,
         limit_ms: 0,

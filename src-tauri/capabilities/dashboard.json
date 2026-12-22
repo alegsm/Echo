@@ -15,6 +15,7 @@
     "allow-record-diagnostic-event",
     "allow-copy-transcript",
     "allow-get-desktop-permissions",
+    "allow-list-microphone-inputs",
     "allow-request-desktop-permission",
     "allow-open-desktop-permission-settings",
     "allow-change-fn-key-preference",

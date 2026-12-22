@@ -33,7 +33,7 @@ function boundary(text: string, offset: number) {
 
 /** Whole source words must refer to the exact previous publication. Old
  * changedWords events have no source proof, so only qualify for blue. */
-export function editPlan(text: string, previous: PreviewWord[], ordinal: number,
+export function editPlan(text: string, tokens: RegExpExecArray[], previous: PreviewWord[], ordinal: number,
   corrections?: PreviewCorrections, legacy?: Span[]) {
   const ranges = corrections === undefined ? legacy : corrections?.edits;
   if (!Array.isArray(ranges) || ranges.length > 256) return;
@@ -41,8 +41,9 @@ export function editPlan(text: string, previous: PreviewWord[], ordinal: number,
   const stale = corrections !== undefined && (corrections.baseOrdinal === undefined
     ? previous.length > 0 : corrections.baseOrdinal !== ordinal);
   const source = wordSpans(previous);
-  const outgoing = new Set<number>();
-  let cursor = 0, prior = 0;
+  // Both sides of a verified edit as half-open word intervals.
+  const spans: { from: number; to: number; start: number; end: number }[] = [];
+  let cursor = 0, prior = 0, target = 0;
   for (const range of ranges) {
     if (!range || !index(range.start) || !index(range.end) || range.start < cursor ||
         range.start > range.end || range.end > text.length || !boundary(text, range.start) || !boundary(text, range.end)) return;
@@ -60,13 +61,16 @@ export function editPlan(text: string, previous: PreviewWord[], ordinal: number,
     const first = source.findIndex(s => s.start === fromStart);
     const last = source.findIndex(s => s.end === fromEnd);
     if (first < 0 || last < first) return;
+    while (target < tokens.length && tokens[target].index + tokens[target][0].length <= range.start) target++;
+    const start = target;
     // A source at another repeated occurrence can still have valid bounds.
     // Reject it when a stable adjacent anchor contradicts that placement.
-    if (previous.some((word, i) => i !== first && word.text === previous[first].text)) {
-      const left = text.slice(0, range.start).trimEnd().split(/\p{White_Space}+/u).at(-1);
-      if (left && first > 0 && previous[first - 1].text !== left && !outgoing.has(first - 1)) continue;
+    if (spans.at(-1)?.to !== first && previous[first - 1]?.text !== tokens[start - 1]?.[0] &&
+        previous.some((word, i) => i !== first && word.text === previous[first].text)) return;
+    if (range.end > range.start) {
+      while (target < tokens.length && tokens[target].index < range.end) target++;
     }
-    for (let i = first; i <= last; i++) outgoing.add(i);
+    spans.push({ from: first, to: last + 1, start, end: target });
   }
-  return { ranges: stale ? [] : ranges, outgoing, stale };
+  return { ranges: stale ? [] : ranges, spans, stale };
 }

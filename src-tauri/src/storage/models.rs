@@ -139,8 +139,13 @@ impl TryFrom<String> for LanguageMode {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PersistedSettings {
+    pub microphone_input: Option<String>,
     #[serde(default)]
     pub voice_isolation: bool,
+    #[serde(default)]
+    pub recording_sounds: bool,
+    #[serde(default = "default_sound_volume")]
+    pub recording_sound_volume: u8,
     #[serde(default)]
     pub transcription_source: TranscriptionSource,
     #[serde(default)]
@@ -173,6 +178,10 @@ pub struct PersistedSettings {
     pub launch_at_login: bool,
 }
 
+pub(super) fn default_sound_volume() -> u8 {
+    50
+}
+
 fn default_recopy_on_double_tap() -> bool {
     true
 }
@@ -180,7 +189,10 @@ fn default_recopy_on_double_tap() -> bool {
 impl Default for PersistedSettings {
     fn default() -> Self {
         Self {
+            microphone_input: None,
             voice_isolation: false,
+            recording_sounds: false,
+            recording_sound_volume: default_sound_volume(),
             transcription_source: TranscriptionSource::Hosted,
             local_model: LocalModel::default(),
             apple_speech_locale: None,
@@ -217,12 +229,26 @@ impl Default for PersistedSettings {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SettingsPatch {
+    #[serde(default, skip_serializing_if = "PatchValue::is_missing")]
+    pub microphone_input: PatchValue<String>,
     #[serde(
         default,
         deserialize_with = "explicit_value",
         skip_serializing_if = "Option::is_none"
     )]
     pub voice_isolation: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "explicit_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub recording_sounds: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "explicit_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub recording_sound_volume: Option<u8>,
     #[serde(
         default,
         deserialize_with = "explicit_value",
@@ -321,7 +347,10 @@ pub struct SettingsEnvelope {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SettingsField {
+    MicrophoneInput,
     VoiceIsolation,
+    RecordingSounds,
+    RecordingSoundVolume,
     PushToTalkShortcut,
     FallbackShortcut,
     TranscriptionSource,

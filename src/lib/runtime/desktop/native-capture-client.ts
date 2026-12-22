@@ -1,4 +1,4 @@
-import { LEVEL_LIFETIME_MS } from '#lib/core/types.ts';
+import { LEVEL_LIFETIME_MS, type RepeatOutcome } from '#lib/core/types.ts';
 
 export type AudioLevel = {
   intentId: string;
@@ -63,6 +63,7 @@ type NativeCaptureError = {
 };
 
 export type CaptureSession = {
+  microphoneFallback?: boolean;
   channelCount: number;
   intentId: string;
   phase: 'recording';
@@ -73,6 +74,8 @@ export type CaptureSession = {
 };
 
 export type AudioArtifact = {
+  interrupted?: boolean;
+  interruption?: { token: string; expiresInMs: number };
   artifactId: string;
   byteSize: number;
   channelCount: number;
@@ -84,6 +87,8 @@ export type AudioArtifact = {
 };
 
 export type CaptureEvent = {
+  interrupted?: boolean;
+  microphoneFallback?: boolean;
   voiceIsolationActive?: boolean;
   elapsedMs: number;
   limitMs: number;
@@ -111,8 +116,10 @@ export type NativeCaptureBoundary = {
 /** Typed renderer adapter for the metadata-only native audio coordinator. */
 export function createNativeCaptureClient(boundary: NativeCaptureBoundary) {
   return {
-    start: (purpose: CapturePurpose, intentId: string) =>
-      boundary.invoke<CaptureSession>('start_audio_capture', { request: { purpose, intentId } }),
+    start: (purpose: CapturePurpose, intentId: string, armRepeat = false) =>
+      boundary.invoke<CaptureSession>('start_audio_capture', { request: { purpose, intentId, ...(armRepeat && { armRepeat }) } }),
+    repeat: (intentId: string, sessionId?: string) =>
+      boundary.invoke<RepeatOutcome>('repeat_paste', { request: { intentId, sessionId } }),
     stop: (sessionId: string, intentId: string) =>
       boundary.invoke<AudioArtifact>('stop_audio_capture', { request: { sessionId, intentId } }),
     cancel: (intentId: string, sessionId: string | undefined, reason: string) =>

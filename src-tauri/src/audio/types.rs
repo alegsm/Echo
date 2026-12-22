@@ -1,6 +1,6 @@
 use std::fmt;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -65,6 +65,8 @@ impl TrustedCaptureOwner {
 
 #[derive(Clone, Debug)]
 pub struct CaptureReservation {
+    pub(crate) sound_volume: u8,
+    pub(crate) microphone_input: Option<String>,
     pub(crate) route: Option<Arc<crate::services::dictation::FrozenJobSettings>>,
     pub(crate) replacements: Arc<Matcher>,
     pub(crate) owner: TrustedCaptureOwner,
@@ -100,6 +102,8 @@ pub struct CancelCapture {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CaptureSessionMetadata {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub microphone_fallback: bool,
     pub session_id: String,
     pub intent_id: String,
     pub purpose: CapturePurpose,
@@ -113,6 +117,8 @@ pub struct CaptureSessionMetadata {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AudioArtifactMetadata {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub interrupted: bool,
     pub artifact_id: String,
     pub session_id: String,
     pub intent_id: String,
@@ -230,6 +236,12 @@ fn is_retryable(code: CaptureErrorCode) -> bool {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CaptureEvent {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub interrupted: bool,
+    #[serde(skip)]
+    pub(crate) sealed_at: Option<Instant>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub microphone_fallback: bool,
     pub voice_isolation_active: bool,
     pub elapsed_ms: u64,
     pub limit_ms: u64,

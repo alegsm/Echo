@@ -2,6 +2,8 @@ import type { EchoSettings, TranscriptionSource } from './settings';
 import type { ProviderId } from './settings';
 import type { TranscriptRecord } from './transcript';
 
+export type MicrophoneInput = { id: string | null; label: string; selectable: boolean };
+
 export type PermissionKind = 'microphone' | 'accessibility' | 'input_monitoring';
 export type PermissionItem = {
   status: string;
@@ -86,29 +88,28 @@ export type PartialTranscriptProjection = {
 
 export type DictationActions = {
   pendingJob?: number;
-  recovery?: { id: number; secondsRemaining: number; count: number };
+  recovery?: { id: number; secondsRemaining: number; count: number; interrupted?: boolean; historyOnly?: boolean };
 };
 
 export const LEVEL_LIFETIME_MS = 150;
 
-export function hasPreviewSpeech(projection: PartialTranscriptProjection) {
-  return !projection.status && projection.text.split('[Transcription gap]').some(part => part.trim().length > 0);
-}
+export type RepeatOutcome = 'pasted' | 'copied' | 'empty' | 'history_unavailable' | 'busy'
+  | 'target_unavailable' | 'cancelled' | 'clipboard_failed' | 'insertion_failed';
 
 export type EchoRuntimeEvent =
   | { type: 'recording_level'; intentId: string; sessionId: string; measuredAtMs: number; level: number | null }
   | ({ type: 'dictation_actions_changed' } & DictationActions)
   | { type: 'state_changed'; snapshot: EchoSnapshot }
   | { type: 'hands_free_changed'; active: boolean }
-  | { type: 'recording_progress'; intentId: string; sessionId: string; elapsedMs: number; limitMs: number }
+  | { type: 'recording_progress'; microphoneFallback?: boolean; intentId: string; sessionId: string; elapsedMs: number; limitMs: number }
   | { type: 'partial_transcript_changed'; projection: PartialTranscriptProjection }
-  | { type: 'transcript_completed'; transcript: TranscriptRecord; dictationId?: string; corrections?: PreviewCorrections }
+  | { type: 'transcript_completed'; recovered?: { saved: boolean }; transcript: TranscriptRecord; dictationId?: string; corrections?: PreviewCorrections }
   | { type: 'history_changed'; recordId?: string }
   | { type: 'credentials_updated' }
   | { type: 'settings_changed' }
-  | { type: 'transcript_recopied' }
+  | { type: 'repeat_result'; outcome: RepeatOutcome }
   | { type: 'recycle_requested' }
-  | { type: 'error'; code: EchoErrorCode; message: string };
+  | { type: 'error'; code: EchoErrorCode; message: string; interrupted?: boolean };
 
 export type DestinationConsent = {
   revision: number;
@@ -130,6 +131,7 @@ export interface EchoRuntime {
   startRecording(): Promise<EchoSnapshot>;
   stopRecording(): Promise<EchoSnapshot>;
   cancelRecording(pendingJob?: number): Promise<EchoSnapshot>;
+  resolveInterruption(id: number, action: 'recover' | 'discard'): Promise<void>;
   retryLocal(id: number): Promise<void>;
   dismissLocal(id: number): Promise<void>;
   copyTranscript(id: string): Promise<void>;
@@ -145,6 +147,7 @@ export interface EchoRuntime {
   updateSettings(patch: Partial<EchoSettings>, change?: DestinationChange): Promise<EchoSettings>;
   getSnapshot(): Promise<EchoSnapshot>;
   subscribe(listener: (event: EchoRuntimeEvent) => void): () => void;
+  listMicrophoneInputs(): Promise<MicrophoneInput[]>;
   getDesktopPermissions(): Promise<DesktopPermissions>;
   requestDesktopPermission(kind: PermissionKind): Promise<DesktopPermissions>;
   openDesktopPermissionSettings(kind: PermissionKind): Promise<void>;

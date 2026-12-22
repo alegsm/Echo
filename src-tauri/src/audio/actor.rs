@@ -31,6 +31,12 @@ pub(crate) enum ActorCommand {
         SyncSender<Result<AudioArtifactMetadata, CaptureError>>,
     ),
     Cancel(CancelCapture),
+    CancelRecopy {
+        generation: u64,
+        intent_id: String,
+        session_id: Option<String>,
+        reply: SyncSender<bool>,
+    },
     #[cfg(test)]
     Snapshot(SyncSender<CaptureSnapshot>),
     Lease(
@@ -67,6 +73,11 @@ pub(crate) enum ActorCommand {
 }
 
 struct ActiveCapture<Stream> {
+    endpoint: Option<cpal::DeviceId>,
+    previous_callbacks: u64,
+    interrupted: bool,
+    sealed_at: Option<Instant>,
+    microphone_fallback: bool,
     reservation: CaptureReservation,
     session_id: String,
     phase: CapturePhase,
@@ -101,9 +112,12 @@ pub(crate) struct AudioActor<Backend: CaptureBackend> {
     level_sink: Option<super::LevelSink>,
     backend_events: Receiver<BackendEvent>,
     backend_event_sender: SyncSender<BackendEvent>,
+    #[cfg(test)]
+    injected_events: Arc<std::sync::Mutex<SyncSender<BackendEvent>>>,
     diagnostics: crate::microphone_diagnostic_event::DiagnosticControl,
     active: Option<ActiveCapture<Backend::Stream>>,
     artifacts: ArtifactStore,
+    cancelled_generation: Option<u64>,
     sequence: u64,
     last_error: Option<CaptureErrorCode>,
     #[cfg(test)]
@@ -117,6 +131,8 @@ pub(crate) struct ActorDependencies {
     pub(crate) level_sink: Option<super::LevelSink>,
     pub(crate) backend_events: Receiver<BackendEvent>,
     pub(crate) backend_event_sender: SyncSender<BackendEvent>,
+    #[cfg(test)]
+    pub(crate) injected_events: Arc<std::sync::Mutex<SyncSender<BackendEvent>>>,
     pub(crate) diagnostics: crate::microphone_diagnostic_event::DiagnosticControl,
 }
 
@@ -131,9 +147,12 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
             level_sink: dependencies.level_sink,
             backend_events: dependencies.backend_events,
             backend_event_sender: dependencies.backend_event_sender,
+            #[cfg(test)]
+            injected_events: dependencies.injected_events,
             diagnostics: dependencies.diagnostics,
             active: None,
             artifacts,
+            cancelled_generation: None,
             sequence: 0,
             last_error: None,
             #[cfg(test)]
@@ -191,7 +210,9 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
     fn handle_command(&mut self, command: ActorCommand) {
         match command {
             ActorCommand::Reserved(reservation) => {
-                self.emit_reservation(&reservation, "reserved", None);
+                if self.gate.is_current(reservation.generation) {
+                    self.emit_reservation(&reservation, "reserved", None);
+                }
             }
             ActorCommand::Begin(reservation, reply) => {
                 let _ = reply.send(self.begin(reservation));
@@ -200,6 +221,15 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
                 let _ = reply.send(self.stop(request));
             }
             ActorCommand::Cancel(request) => self.cancel_request(request),
+            ActorCommand::CancelRecopy {
+                generation,
+                intent_id,
+                session_id,
+                reply,
+            } => {
+                let confirmed = self.confirm_recopy(generation, &intent_id, session_id.as_deref());
+                let _ = reply.send(confirmed);
+            }
             #[cfg(test)]
             ActorCommand::Snapshot(reply) => {
                 let _ = reply.send(self.snapshot());

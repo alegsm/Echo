@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 use windows_sys::core::w;
 use windows_sys::Win32::Foundation::{GlobalFree, HGLOBAL, HWND};
 use windows_sys::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard,
-    RegisterClipboardFormatW, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardOwner,
+    GetClipboardSequenceNumber, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows_sys::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
@@ -163,22 +163,42 @@ pub fn snapshot() -> Result<String, ()> {
     Clipboard::open()?.read()
 }
 
-pub fn publish_protected(text: &str) -> Result<u64, ()> {
-    let formats = [
-        w!("ExcludeClipboardContentFromMonitorProcessing"),
-        w!("CanIncludeInClipboardHistory"),
-        w!("CanUploadToCloudClipboard"),
-    ];
-    let mut markers = Vec::with_capacity(3);
-    for name in formats {
-        // SAFETY: name points to a static NUL-terminated UTF-16 format name.
-        let format = unsafe { RegisterClipboardFormatW(name) };
-        if format == 0 {
-            return Err(());
+struct ProtectedText {
+    markers: Vec<(u32, Memory)>,
+    text: Memory,
+}
+
+impl ProtectedText {
+    fn prepare(text: &str) -> Result<Self, ()> {
+        let formats = [
+            w!("ExcludeClipboardContentFromMonitorProcessing"),
+            w!("CanIncludeInClipboardHistory"),
+            w!("CanUploadToCloudClipboard"),
+        ];
+        let mut markers = Vec::with_capacity(3);
+        for name in formats {
+            // SAFETY: name points to a static NUL-terminated UTF-16 format name.
+            let format = unsafe { RegisterClipboardFormatW(name) };
+            if format == 0 {
+                return Err(());
+            }
+            markers.push((format, Memory::new(&0u32.to_le_bytes())?));
         }
-        markers.push((format, Memory::new(&0u32.to_le_bytes())?));
+        let text = text_memory(text)?;
+        Ok(Self { markers, text })
     }
-    let text = text_memory(text)?;
+
+    fn publish(self) -> Result<(), ()> {
+        // Publish every exclusion before text becomes available. Fail closed on marker failure.
+        for (format, memory) in self.markers {
+            memory.publish(format)?;
+        }
+        self.text.publish(CF_UNICODETEXT)
+    }
+}
+
+pub fn publish_protected(text: &str) -> Result<u64, ()> {
+    let publication = ProtectedText::prepare(text)?;
     let clipboard = Clipboard::open()?;
     let previous = clipboard.read().ok();
     let saved = previous.as_deref().map(text_memory).transpose()?;
@@ -187,12 +207,7 @@ pub fn publish_protected(text: &str) -> Result<u64, ()> {
         previous.as_deref(),
         |clipboard| {
             clipboard.empty()?;
-            // Publish every exclusion before text becomes available. Fail closed on marker failure.
-            for (format, memory) in markers {
-                memory.publish(format)?;
-            }
-            text.publish(CF_UNICODETEXT)?;
-            Ok(())
+            publication.publish()
         },
         |clipboard, _| {
             clipboard.empty()?;
@@ -203,6 +218,63 @@ pub fn publish_protected(text: &str) -> Result<u64, ()> {
         // SAFETY: this process-wide sequence query takes no pointers or owned handles.
         || u64::from(unsafe { GetClipboardSequenceNumber() }),
     )
+}
+
+pub fn same_generation(expected: u64) -> bool {
+    // SAFETY: this process-wide sequence query takes no arguments.
+    u64::from(unsafe { GetClipboardSequenceNumber() }) == expected
+}
+
+pub fn owned(text: &str, expected: u64) -> bool {
+    let Ok(board) = Clipboard::open() else {
+        return false;
+    };
+    // SAFETY: the reader holds the clipboard lock for both sequence samples.
+    unsafe {
+        u64::from(GetClipboardSequenceNumber()) == expected
+            && board.read().is_ok_and(|s| {
+                super::super::clipboard_is_owned(
+                    expected,
+                    u64::from(GetClipboardSequenceNumber()),
+                    text,
+                    &s,
+                )
+            })
+    }
+}
+
+pub fn publish_checked(text: &str, live: impl Fn() -> bool) -> Result<(u64, Option<String>), ()> {
+    let publication = ProtectedText::prepare(text)?;
+    let clipboard = Clipboard::open()?;
+    let previous = clipboard.read().ok();
+    let saved = previous.as_deref().map(text_memory).transpose()?;
+    if !live() {
+        return Err(());
+    }
+    clipboard.empty()?;
+    if publication.publish().is_err() {
+        if let Some(saved) = saved {
+            clipboard.empty()?;
+            saved.publish(CF_UNICODETEXT)?;
+        }
+        return Err(());
+    }
+    // SAFETY: closing creates synthesized formats. Keep our unique owner HWND
+    // alive until the post-close sequence is bound to this publication.
+    unsafe {
+        if CloseClipboard() == 0 {
+            return Err(());
+        }
+        let window = clipboard.0;
+        std::mem::forget(clipboard);
+        let generation = GetClipboardSequenceNumber();
+        let ours = GetClipboardOwner() == window;
+        DestroyWindow(window);
+        if !ours || generation == 0 {
+            return Err(());
+        }
+        Ok((u64::from(generation), previous))
+    }
 }
 
 pub fn restore_if_owned(previous: &str, text: &str, expected: u64) -> Result<(), ()> {

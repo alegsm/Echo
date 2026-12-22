@@ -9,6 +9,7 @@ mod artifacts;
 mod backend;
 mod device_observation;
 mod gate;
+pub(crate) mod inputs;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod isolation;
 #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
@@ -18,6 +19,7 @@ mod processing;
 mod protected;
 mod resample;
 mod segmenter;
+mod sounds;
 mod tail_level;
 mod types;
 pub(crate) mod wav;
@@ -60,7 +62,7 @@ struct CoordinatorInner {
     operation_timeout: Duration,
     diagnostics: crate::microphone_diagnostic_event::DiagnosticControl,
     #[cfg(test)]
-    backend_events: SyncSender<backend::BackendEvent>,
+    backend_events: Arc<Mutex<SyncSender<backend::BackendEvent>>>,
 }
 
 impl DesktopAudioCapture {
@@ -101,7 +103,9 @@ impl DesktopAudioCapture {
         let (commands, command_receiver) = mpsc::channel();
         let (backend_events, backend_event_receiver) = mpsc::sync_channel(32);
         #[cfg(test)]
-        let test_backend_events = backend_events.clone();
+        let test_backend_events = Arc::new(Mutex::new(backend_events.clone()));
+        #[cfg(test)]
+        let injected_events = test_backend_events.clone();
         let actor_gate = Arc::clone(&gate);
         let diagnostics = crate::microphone_diagnostic_event::DiagnosticControl::default();
         let actor_diagnostics = diagnostics.clone();
@@ -118,6 +122,8 @@ impl DesktopAudioCapture {
                         level_sink,
                         backend_events: backend_event_receiver,
                         backend_event_sender: backend_events,
+                        #[cfg(test)]
+                        injected_events,
                         diagnostics: actor_diagnostics,
                     },
                 )
@@ -183,6 +189,61 @@ impl DesktopAudioCapture {
         self.inner.install_barrier.store(closed, Ordering::SeqCst);
     }
 
+    pub(crate) fn hold_permission(
+        &self,
+        reservation: &CaptureReservation,
+        activity: crate::services::local_engine::Activity,
+    ) -> Result<(), CaptureError> {
+        self.inner.gate.hold_permission(reservation, activity)
+    }
+
+    pub(crate) fn last_generation(&self) -> u64 {
+        self.inner.gate.last_generation()
+    }
+
+    pub(crate) fn is_current(&self, reservation: &CaptureReservation) -> bool {
+        self.inner.gate.is_current(reservation.generation)
+    }
+
+    /// Blocking. A revoked reservation alone does not prove its stream has closed.
+    pub(crate) fn cancel_recopy(
+        &self,
+        request: CancelCapture,
+        mark: impl FnOnce(),
+    ) -> Result<(), CaptureError> {
+        if request.owner.as_str() != "overlay" || request.reason != "recopy_gesture" {
+            return Err(CaptureError::new(
+                CaptureErrorCode::InvalidOwner,
+                "recopy_cancel",
+            ));
+        }
+        let (reply, response) = mpsc::sync_channel(1);
+        let generation =
+            self.inner
+                .gate
+                .cancel_recopy(&request, mark, |generation, session_id| {
+                    self.inner
+                        .commands
+                        .send(ActorCommand::CancelRecopy {
+                            generation,
+                            intent_id: request.intent_id.clone(),
+                            session_id,
+                            reply,
+                        })
+                        .map_err(|_| unavailable("recopy_cancel"))
+                })?;
+        let confirmed = self.await_reply(response);
+        let current = self.inner.gate.finish_recopy(generation)?;
+        if confirmed? && current {
+            Ok(())
+        } else {
+            Err(CaptureError::new(
+                CaptureErrorCode::InvalidReservation,
+                "recopy_cancel",
+            ))
+        }
+    }
+
     pub fn begin(
         &self,
         reservation: CaptureReservation,
@@ -202,14 +263,34 @@ impl DesktopAudioCapture {
     }
 
     pub fn cancel(&self, request: CancelCapture) -> Result<(), CaptureError> {
-        let had_active_intent = self.inner.gate.cancel(&request)?;
-        if had_active_intent {
-            self.inner
-                .commands
-                .send(ActorCommand::Cancel(request))
-                .map_err(|_| unavailable("cancel"))?;
+        if self.inner.gate.cancel(&request)? {
+            self.enqueue_cancel(request)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn cancel_start(&self, reservation: &CaptureReservation, reason: &'static str) {
+        let request = CancelCapture {
+            owner: reservation.owner.clone(),
+            intent_id: reservation.intent_id.clone(),
+            session_id: None,
+            reason,
+        };
+        if self
+            .inner
+            .gate
+            .cancel_generation(&request, Some(reservation.generation))
+            .unwrap_or(false)
+        {
+            let _ = self.enqueue_cancel(request);
+        }
+    }
+
+    fn enqueue_cancel(&self, request: CancelCapture) -> Result<(), CaptureError> {
+        self.inner
+            .commands
+            .send(ActorCommand::Cancel(request))
+            .map_err(|_| unavailable("cancel"))
     }
 
     #[cfg(test)]
@@ -292,6 +373,10 @@ impl DesktopAudioCapture {
             .commands
             .send(command(reply))
             .map_err(|_| unavailable("actor_request"))?;
+        self.await_reply(response)
+    }
+
+    fn await_reply<T>(&self, response: mpsc::Receiver<T>) -> Result<T, CaptureError> {
         response
             .recv_timeout(self.inner.operation_timeout)
             .map_err(|error| match error {
@@ -318,7 +403,12 @@ impl DesktopAudioCapture {
 
     #[cfg(test)]
     fn inject_backend_event(&self, event: backend::BackendEvent) {
-        self.inner.backend_events.try_send(event).unwrap();
+        self.inner
+            .backend_events
+            .lock()
+            .unwrap()
+            .try_send(event)
+            .unwrap();
     }
 
     #[cfg(test)]

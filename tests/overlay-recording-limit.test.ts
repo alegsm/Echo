@@ -310,52 +310,37 @@ test('countdown capsule stays absent until the 380x144 warning shape commits whi
   } finally { await h.cleanup(); }
 });
 
-test('the center light leaves before warning or speech placement and stays retired through corrections', async () => {
+test('a matching fallback announces once, clears and leaves the final minute warning intact', async () => {
   const h = await recordingOverlay(true);
   try {
-    const light = () => h.target.querySelector('.orb-shell > .recording-level');
-    const send = (intentId: string) => h.send({ type: 'recording_level', intentId, sessionId: 'session-' + intentId,
-      measuredAtMs: Date.now(), level: 0.8 });
     await h.begin();
-    await send('a');
-    expect(light()?.getAttribute('aria-hidden')).toBe('true');
-    const status = (value: 'retrying' | 'recovered') => h.send({ type: 'partial_transcript_changed', projection: {
-      dictationId: 'a', ordinal: -1, eligible: true, phase: 'active', text: '', status: value, statusOrdinal: 0
-    } });
-    await status('retrying');
-    await send('a');
-    expect(light()).toBeNull();
-    const returning = h.pause('position_overlay');
-    await status('recovered');
-    await returning.entered;
-    await send('a');
-    expect(light()).toBeNull();
-    returning();
-    await h.settle();
-    expect(light()).toBeNull();
-    await send('a');
-    expect(light()).not.toBeNull();
-    const warning = h.pause('position_overlay');
-    await h.progress(540_000);
-    await warning.entered;
-    expect(light()).toBeNull();
-    warning();
-    await h.settle();
+    const fallback = { type: 'recording_progress', intentId: 'a', sessionId: 'session-a',
+      elapsedMs: 0, limitMs: 600_000, microphoneFallback: true } as const;
+    await h.send({ ...fallback, intentId: 'foreign' });
+    expect(h.warning()).toBeUndefined();
+    await h.send(fallback);
+    expect(h.warning()).toBe('Using the system default microphone');
+    expect(h.announcement()).toBe(h.warning()!);
+    const tone = () => h.target.querySelector('main')?.getAttribute('data-tone');
+    expect(tone()).toBe('active');
+    await h.send({ type: 'hands_free_changed', active: true });
+    await h.send({ ...fallback, elapsedMs: 1_000 });
+    expect(tone()).toBe('handsFree');
+    expect(h.announcement()).toBe('Using the system default microphone');
+    await h.send({ ...fallback, elapsedMs: 5_000 });
+    expect(h.warning()).toBeUndefined();
+    expect(h.announcement()).toBe('');
+    await h.send(fallback);
+    expect(h.warning()).toBeUndefined();
+    await h.send({ ...fallback, elapsedMs: 540_000 });
+    expect(tone()).toBe('warning');
+    expect(h.announcement()).toBe('Recording stops in one minute.');
     await h.state('idle');
     await h.begin('b');
-    await send('b');
-    expect(light()).not.toBeNull();
-    const text = (ordinal: number, value: string) => h.send({ type: 'partial_transcript_changed', projection: {
-      dictationId: 'b', ordinal, text: value, changedWords: [], phase: 'active', eligible: true
-    } });
-    const placement = h.pause('position_overlay');
-    await text(0, '[Transcription gap] hello');
-    await placement.entered;
-    expect(light()).toBeNull();
-    placement();
-    await h.settle();
-    await text(1, '');
-    await send('b');
-    expect(light()).toBeNull();
+    await h.send(fallback);
+    expect(h.warning()).toBeUndefined();
+    await h.send({ ...fallback, intentId: 'b', sessionId: 'session-b', limitMs: 60_000 });
+    expect(h.warning()).toBe('Recording stops in 0:59');
+    expect(tone()).toBe('warning');
   } finally { await h.cleanup(); }
 });
