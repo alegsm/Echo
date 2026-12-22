@@ -596,12 +596,21 @@ impl CaptureDictations {
             }
         });
         if terminal_idle && event.error.is_some() {
+            // A revoked permission reservation never attached to a session or owned a job.
+            if event.outcome == "recopy_gesture" && event.session_id.is_none() {
+                return;
+            }
             if let Some(intent_id) = &event.intent_id {
                 let job = self.cancel_session(intent_id, event.session_id.as_deref());
                 if let Some(job) = job.filter(|_| {
                     event.interrupted
-                        || event.error
-                            == Some(crate::audio::CaptureErrorCode::VoiceIsolationUnavailable)
+                        || matches!(
+                            event.error,
+                            Some(
+                                crate::audio::CaptureErrorCode::VoiceIsolationUnavailable
+                                    | crate::audio::CaptureErrorCode::CaptureCancelled
+                            )
+                        )
                 }) {
                     on_retired(vec![job]);
                 }

@@ -495,3 +495,29 @@ fn voice_isolation_failure_retires_the_matching_preview_job() {
         assert!(fixture.entry.run.submit(&audio(2, true, None)).is_err());
     });
 }
+
+#[test]
+fn recopy_retires_only_the_attached_preview_job_once() {
+    tauri::async_runtime::block_on(async {
+        let fixture = DeadlineFixture::new().await;
+        let mut event = deadline_event("recopy_gesture", true);
+        event.error = Some(crate::audio::CaptureErrorCode::CaptureCancelled);
+        event.intent_id = Some("intent".into());
+        for session in [None, Some("foreign")] {
+            event.session_id = session.map(str::to_owned);
+            fixture.event(&event, Duration::from_secs(60));
+            assert!(fixture.registered());
+            assert!(fixture.retired.lock().unwrap().is_empty());
+        }
+        let job = fixture.entry.run.job().unwrap();
+        event.session_id = Some(job.request.session_id.clone());
+        fixture.event(&event, Duration::from_secs(60));
+        fixture.event(&event, Duration::from_secs(60));
+        assert!(!fixture.registered());
+        assert_eq!(
+            fixture.retired.lock().unwrap().as_slice(),
+            &[job.job_sequence]
+        );
+        assert!(fixture.entry.run.submit(&audio(2, true, None)).is_err());
+    });
+}

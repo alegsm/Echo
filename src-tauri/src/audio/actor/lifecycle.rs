@@ -39,17 +39,29 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
             self.fail_start(&reservation, None, error.clone());
             return Err(error);
         }
-        let owner = reservation.owner.clone();
-        let result = (|| {
-            let preparation = self.prepare_capture(&reservation, &session_id);
-            let played = self.open_and_play(&reservation, preparation)?;
-            self.activate_capture(reservation, session_id, artifact_id.clone(), played);
-            self.wait_for_first_callback()
-        })();
-        if result.is_err() {
-            let _ = self.artifacts.discard(&owner, &artifact_id);
-        }
-        result
+        let preparation = self.prepare_capture(&reservation, &session_id);
+        let played = match self.open_and_play(&reservation, preparation) {
+            Ok(played) => played,
+            Err(error) => {
+                let discarded = self
+                    .artifacts
+                    .discard(&reservation.owner, &artifact_id)
+                    .is_ok();
+                if error.code == CaptureErrorCode::CaptureCancelled {
+                    self.emit_cancelled_start(
+                        &reservation.intent_id,
+                        Some(session_id),
+                        "cancelled_during_start",
+                    );
+                    if discarded {
+                        self.cancelled_generation = Some(reservation.generation);
+                    }
+                }
+                return Err(error);
+            }
+        };
+        self.activate_capture(reservation, session_id, artifact_id, played);
+        self.wait_for_first_callback()
     }
 
     fn initialize_reservation(
@@ -238,11 +250,9 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
             observer.shutdown();
         }
         self.gate.release(reservation.generation);
-        self.last_error = Some(CaptureErrorCode::CaptureCancelled);
-        self.emit_current(EventOccurrence::error(
-            "cancelled_during_start",
-            CaptureErrorCode::CaptureCancelled,
-        ));
+        if let Some(BackendEvent::StreamError(_, code)) = preparation.buffer.latched_event() {
+            return Err(CaptureError::new(code, stage));
+        }
         Err(CaptureError::new(CaptureErrorCode::CaptureCancelled, stage))
     }
 

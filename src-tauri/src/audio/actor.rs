@@ -31,6 +31,12 @@ pub(crate) enum ActorCommand {
         SyncSender<Result<AudioArtifactMetadata, CaptureError>>,
     ),
     Cancel(CancelCapture),
+    CancelRecopy {
+        generation: u64,
+        intent_id: String,
+        session_id: Option<String>,
+        reply: SyncSender<bool>,
+    },
     #[cfg(test)]
     Snapshot(SyncSender<CaptureSnapshot>),
     Lease(
@@ -111,6 +117,7 @@ pub(crate) struct AudioActor<Backend: CaptureBackend> {
     diagnostics: crate::microphone_diagnostic_event::DiagnosticControl,
     active: Option<ActiveCapture<Backend::Stream>>,
     artifacts: ArtifactStore,
+    cancelled_generation: Option<u64>,
     sequence: u64,
     last_error: Option<CaptureErrorCode>,
     #[cfg(test)]
@@ -145,6 +152,7 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
             diagnostics: dependencies.diagnostics,
             active: None,
             artifacts,
+            cancelled_generation: None,
             sequence: 0,
             last_error: None,
             #[cfg(test)]
@@ -202,7 +210,9 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
     fn handle_command(&mut self, command: ActorCommand) {
         match command {
             ActorCommand::Reserved(reservation) => {
-                self.emit_reservation(&reservation, "reserved", None);
+                if self.gate.is_current(reservation.generation) {
+                    self.emit_reservation(&reservation, "reserved", None);
+                }
             }
             ActorCommand::Begin(reservation, reply) => {
                 let _ = reply.send(self.begin(reservation));
@@ -211,6 +221,15 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
                 let _ = reply.send(self.stop(request));
             }
             ActorCommand::Cancel(request) => self.cancel_request(request),
+            ActorCommand::CancelRecopy {
+                generation,
+                intent_id,
+                session_id,
+                reply,
+            } => {
+                let confirmed = self.confirm_recopy(generation, &intent_id, session_id.as_deref());
+                let _ = reply.send(confirmed);
+            }
             #[cfg(test)]
             ActorCommand::Snapshot(reply) => {
                 let _ = reply.send(self.snapshot());

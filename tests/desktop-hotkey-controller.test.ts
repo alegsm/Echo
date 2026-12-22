@@ -513,6 +513,28 @@ test('a repeat of the second press while the cancel is pending starts nothing', 
   await controller.dispose();
 });
 
+test('a release and another press during cancellation cannot start a recording or replay a stale gesture', async () => {
+  const h = createHarness({ recopyArmed: true });
+  const cancellation = deferred();
+  h.options.onCancel = () => { h.actions.push('cancel'); return cancellation.promise; };
+  const controller = createHotkeyController(h.options);
+  await controller.start();
+  await controller.configure('Fn');
+  const edge = await doubleTap(h, { secondPressAt: 300 });
+  edge(false);
+  edge(false);
+  h.clock.advance(100);
+  edge(true);
+  expect(h.actions).toEqual(['press', 'cancel']);
+  await controller.configure('Global');
+  cancellation.resolve();
+  for (let i = 0; i < 5; i += 1) await Promise.resolve();
+  expect(h.actions).toEqual(['press', 'cancel']);
+  h.shortcutListener({ state: 'Pressed' });
+  expect(h.actions).toEqual(['press', 'cancel', 'press']);
+  await controller.dispose();
+});
+
 // Keep: disposal while the gesture's cancel is pending ends the gesture, so the re-copy never runs.
 test('disposal while the re-copy cancel is pending skips the re-copy', async () => {
   const h = createHarness({ recopyArmed: true });

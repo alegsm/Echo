@@ -24,6 +24,7 @@ import {
   createNativeCaptureClient,
   isNativeCaptureError,
   type CaptureEvent,
+  type CaptureSession,
   type NativeCaptureBoundary
 } from '#lib/runtime/desktop/native-capture-client.ts';
 import { createNativeHistoryStore } from '#lib/runtime/desktop/native-history-store.ts';
@@ -41,6 +42,8 @@ const RECOPY_WINDOW_MS = 10_000;
 
 /** One settled delivery's re-copy window. Each delivery creates a new object, so identity tells slots apart. */
 type RecopySlot = { readonly transcriptId: string; readonly armedAt: number };
+
+type RecopyGesture = { slot: RecopySlot; intentId: string; claimed: boolean };
 
 type DesktopRuntimeOptions = {
   boundary: NativeCaptureBoundary;
@@ -135,12 +138,18 @@ class DesktopRuntime implements EchoRuntime {
       bindRecopy: (pressedAt) => this.bindRecopy(pressedAt),
       onError: (error) => this.emitShortcutError(error),
       clock: this.clock,
-      onCancel: async (cause) => (await this.cancelCapture(cause === 'recopy' ? 'recopy_gesture' : undefined)).ok,
+      onCancel: async (cause, gesture) => cause === 'recopy'
+        ? !!gesture && this.cancelRecopy(gesture)
+        : (await this.cancelCapture()).ok,
       onHandsFreeChanged: (active) => {
         if (options.hotkeyOwner) this.emit({ type: 'hands_free_changed', active });
       },
-      onPress: async () => (await this.startRecording()).state === 'recording',
-      onRecopy: (slot) => this.recopyLatestTranscript(slot),
+      onPress: async (gesture) => {
+        await this.ready;
+        if (gesture?.claimed || this.isDisposed) return false;
+        return (await this.settle(() => this.dictation.start(gesture?.intentId))).state === 'recording';
+      },
+      onRecopy: (gesture) => this.recopyLatestTranscript(gesture.slot),
       onRelease: async () => { await this.stopRecording(); }
     });
     this.state.subscribe((snapshot) => {
@@ -370,7 +379,10 @@ class DesktopRuntime implements EchoRuntime {
 
   private retireLevels(id?: string) {
     if (!this.options.hotkeyOwner) return;
-    const session = this.capture.retireLevels(id);
+    this.clearLevels(this.capture.retireLevels(id));
+  }
+
+  private clearLevels(session?: CaptureSession) {
     if (session) this.emit({ type: 'recording_level', intentId: session.intentId,
       sessionId: session.sessionId, measuredAtMs: Date.now(), level: null });
   }
@@ -413,23 +425,45 @@ class DesktopRuntime implements EchoRuntime {
       .catch((error: unknown) => this.emitShortcutError(error));
   }
 
-  /** Native settles a `recopy_gesture` cancel with no error; every other cancel keeps its reason. */
-  private async cancelCapture(reason?: 'recopy_gesture') {
+  private async cancelRecopy(gesture: RecopyGesture) {
+    gesture.claimed = true;
+    const { intentId } = gesture;
+    const claim = this.dictation.claimRecopy(intentId);
+    this.clearLevels(claim?.session);
+    this.partialTranscript.clear(intentId);
+    if (!claim?.cancellation) {
+      this.emitError('capture_failed', 'Could not confirm recording cancellation.');
+      return false;
+    }
+    try {
+      await claim.cancellation;
+      await this.state.refresh();
+      return true;
+    } catch (error) {
+      await this.state.refresh().catch(() => undefined);
+      if (this.partialTranscript.getProjection()?.dictationId === intentId) {
+        this.emitError('capture_failed', error instanceof Error ? error.message : 'Could not confirm recording cancellation.');
+      }
+      return false;
+    }
+  }
+
+  private async cancelCapture() {
     this.retireLevels();
     if (this.hotkeys.hasIntent()) this.hotkeys.reset();
     await this.ready;
     this.partialTranscript.clear();
-    return this.settleOutcome(() => this.dictation.cancel(reason));
+    return this.settleOutcome(() => this.dictation.cancel());
   }
 
   /**
    * The first press of a possible double tap reads the setting, the slot and its press time once here.
-   * The returned slot is the gesture's binding; later steps check it and never read these again.
+   * The gesture binds its new capture intent and the slot together.
    */
-  private bindRecopy(pressedAt: number) {
+  private bindRecopy(pressedAt: number): RecopyGesture | undefined {
     const slot = this.recopySlot;
     if (!this.recopyOnDoubleTap || !slot || pressedAt - slot.armedAt > RECOPY_WINDOW_MS) return undefined;
-    return slot;
+    return { slot, intentId: crypto.randomUUID(), claimed: false };
   }
 
   /**

@@ -33,7 +33,6 @@ pub struct CancelAudioCaptureRequest {
 }
 
 struct PendingCapture {
-    owner: TrustedCaptureOwner,
     intent_id: String,
     purpose: CapturePurpose,
     reservation: CaptureReservation,
@@ -101,7 +100,14 @@ async fn start_capture_with<R: tauri::Runtime>(
         .admit(None)
         .map_err(|_| unavailable("destination"))?;
     let mut pending = prepare_capture(request, window, capture)?;
+    capture.hold_permission(&pending.reservation, activity.clone())?;
     authorize(&pending, capture).await?;
+    if !capture.is_current(&pending.reservation) {
+        return Err(CaptureError::new(
+            CaptureErrorCode::CaptureCancelled,
+            "permission",
+        ));
+    }
     if models.engine.status().model_id.is_some() {
         if let Some(dictations) = app.try_state::<CaptureDictations>() {
             dictations.yield_parakeet(capture).await;
@@ -137,12 +143,7 @@ async fn start_capture_with<R: tauri::Runtime>(
     })
     .await;
     let Ok(Some((route, matcher, microphone_input, sound_volume))) = frozen else {
-        cancel_reservation(
-            capture,
-            &pending.owner,
-            &pending.intent_id,
-            "settings_unavailable",
-        );
+        capture.cancel_start(&pending.reservation, "settings_unavailable");
         return Err(unavailable("settings"));
     };
     pending.reservation.sound_volume = sound_volume;
@@ -180,14 +181,13 @@ fn prepare_capture(
     let owner = trusted_owner(window);
     validate_purpose_owner(&owner, request.purpose)?;
     let reservation = capture.reserve(
-        owner.clone(),
+        owner,
         CaptureIntent {
             intent_id: request.intent_id.clone(),
             purpose: request.purpose,
         },
     )?;
     Ok(PendingCapture {
-        owner,
         intent_id: request.intent_id.clone(),
         purpose: request.purpose,
         reservation,
@@ -218,12 +218,7 @@ async fn authorize_capture(
                 .await;
         let permission = match permission_result {
             Err(_) => {
-                cancel_reservation(
-                    capture,
-                    &pending.owner,
-                    &pending.intent_id,
-                    "permission_task_failed",
-                );
+                capture.cancel_start(&pending.reservation, "permission_task_failed");
                 return Err(unavailable("permission_task"));
             }
             Ok(permission) => permission,
@@ -232,12 +227,7 @@ async fn authorize_capture(
             Ok(permission) => permission,
             Err(_) => {
                 permission_diagnostics.request_failed();
-                cancel_reservation(
-                    capture,
-                    &pending.owner,
-                    &pending.intent_id,
-                    "permission_request_failed",
-                );
+                capture.cancel_start(&pending.reservation, "permission_request_failed");
                 return Err(permission_error("unknown", cfg!(target_os = "windows")));
             }
         };
@@ -255,12 +245,7 @@ fn check_permission(
     permission: &str,
 ) -> Result<(), CaptureError> {
     if !permission_allows_native_capture(permission) {
-        cancel_reservation(
-            capture,
-            &pending.owner,
-            &pending.intent_id,
-            "permission_unavailable",
-        );
+        capture.cancel_start(&pending.reservation, "permission_unavailable");
         return Err(permission_error(permission, cfg!(target_os = "windows")));
     }
     Ok(())
@@ -271,13 +256,11 @@ async fn begin_capture(
     capture: &DesktopAudioCapture,
 ) -> Result<CaptureSessionMetadata, CaptureError> {
     let coordinator = capture.clone();
-    let begin_owner = pending.owner;
-    let begin_intent = pending.intent_id;
-    let reservation = pending.reservation;
+    let reservation = pending.reservation.clone();
     match tauri::async_runtime::spawn_blocking(move || coordinator.begin(reservation)).await {
         Ok(result) => result,
         Err(_) => {
-            cancel_reservation(capture, &begin_owner, &begin_intent, "begin_task_failed");
+            capture.cancel_start(&pending.reservation, "begin_task_failed");
             Err(unavailable("begin_task"))
         }
     }
@@ -325,7 +308,7 @@ pub async fn stop_audio_capture(
 }
 
 #[tauri::command]
-pub fn cancel_audio_capture(
+pub async fn cancel_audio_capture(
     request: CancelAudioCaptureRequest,
     window: WebviewWindow,
     capture: State<'_, DesktopAudioCapture>,
@@ -342,15 +325,24 @@ pub fn cancel_audio_capture(
             .validate_session(&request.intent_id, request.session_id.as_deref())
             .map_err(|_| CaptureError::new(CaptureErrorCode::InvalidReservation, "cancel"))?;
     }
-    let reason = cancel_reason(&request.reason);
-    cancel_marking_recopy(&runtime, window.label(), &request.intent_id, reason, || {
-        capture.cancel(CancelCapture {
-            owner: trusted_owner(&window),
-            intent_id: request.intent_id.clone(),
-            session_id: request.session_id.clone(),
-            reason,
+    let cancel = CancelCapture {
+        owner: trusted_owner(&window),
+        intent_id: request.intent_id.clone(),
+        session_id: request.session_id.clone(),
+        reason: cancel_reason(&request.reason),
+    };
+    if cancel.reason == "recopy_gesture" {
+        let capture = capture.inner().clone();
+        let runtime = runtime.inner().clone();
+        // The actor publishes the matched terminal event through segments and runtime
+        // before replying. Never fall through to the ordinary intent-wide job cancel.
+        return tauri::async_runtime::spawn_blocking(move || {
+            cancel_marking_recopy(&runtime, &capture, cancel)
         })
-    })?;
+        .await
+        .map_err(|_| unavailable("recopy_cancel"))?;
+    }
+    capture.cancel(cancel)?;
     if window.label() == "overlay" {
         if let Some(job) =
             dictations.cancel_session(&request.intent_id, request.session_id.as_deref())
@@ -366,25 +358,28 @@ pub fn cancel_audio_capture(
     Ok(())
 }
 
-/// A re-copy double tap cancels the recording its first tap started. The mark is set before
-/// the cancel because the capture actor may report the cancel before `cancel` returns.
 fn cancel_marking_recopy(
     runtime: &EchoRuntime,
-    window_label: &str,
-    intent_id: &str,
-    reason: &'static str,
-    cancel: impl FnOnce() -> Result<(), CaptureError>,
+    capture: &DesktopAudioCapture,
+    request: CancelCapture,
 ) -> Result<(), CaptureError> {
-    let marks = reason == "recopy_gesture" && window_label == "overlay";
-    // A lock failure leaves no mark, so the cancel is reported as capture_failed, as before.
-    if marks {
-        let _ = runtime.mark_recopy_cancel(intent_id);
+    let intent_id = request.intent_id.clone();
+    let mut marked = false;
+    let result = capture.cancel_recopy(request, || {
+        // Only the winner of the gate claim may set or withdraw this mark.
+        marked = runtime.mark_recopy_cancel(&intent_id).is_ok();
+    });
+    if !marked {
+        return result.and(Err(unavailable("recopy_cancel")));
     }
-    let result = cancel();
-    if marks && result.is_err() {
-        let _ = runtime.clear_recopy_cancel(intent_id);
+    let unspent = runtime
+        .clear_recopy_cancel(&intent_id)
+        .map_err(|_| unavailable("recopy_cancel"))?;
+    result?;
+    if unspent {
+        return Err(unavailable("recopy_cancel"));
     }
-    result
+    Ok(())
 }
 
 fn trusted_owner(window: &WebviewWindow<impl tauri::Runtime>) -> TrustedCaptureOwner {
@@ -457,20 +452,6 @@ fn validate_purpose_owner(
             "purpose_owner",
         ))
     }
-}
-
-fn cancel_reservation(
-    capture: &DesktopAudioCapture,
-    owner: &TrustedCaptureOwner,
-    intent_id: &str,
-    reason: &'static str,
-) {
-    let _ = capture.cancel(CancelCapture {
-        owner: owner.clone(),
-        intent_id: intent_id.to_owned(),
-        session_id: None,
-        reason,
-    });
 }
 
 #[cfg(test)]
@@ -548,6 +529,31 @@ mod tests {
             assert!(opened.lock().unwrap().is_empty());
 
             let models = app.state::<std::sync::Arc<LocalModels>>();
+            let cancelled = start_capture_with(
+                &request("pending"),
+                &overlay,
+                &capture,
+                app.handle().clone(),
+                async |pending, capture| {
+                    assert!(models.engine.transition().is_err());
+                    let cancel = CancelCapture {
+                        owner: trusted_owner(&overlay),
+                        intent_id: pending.intent_id.clone(),
+                        session_id: None,
+                        reason: "recopy_gesture",
+                    };
+                    capture.cancel_recopy(cancel, || {}).unwrap();
+                    // A system prompt may remain open after the actor confirms cancellation.
+                    assert!(models.engine.transition().is_ok());
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(cancelled.code, CaptureErrorCode::CaptureCancelled);
+            assert!(!capture.has_reservation());
+            assert!(opened.lock().unwrap().is_empty());
+
             let switching = models.engine.transition().unwrap();
             let blocked = start_capture_with(
                 &request("blocked"),
@@ -688,70 +694,54 @@ mod tests {
         }
     }
 
-    fn cancel_leaves_capture_failed(runtime: &EchoRuntime) -> bool {
-        use crate::audio::{CaptureEvent, CapturePurpose};
-        for (phase, error) in [
-            (CapturePhase::Recording, None),
-            (CapturePhase::Idle, Some(CaptureErrorCode::CaptureCancelled)),
-        ] {
-            let event = CaptureEvent {
-                interrupted: false,
-                sealed_at: None,
-                microphone_fallback: false,
-                voice_isolation_active: false,
-                elapsed_ms: 0,
-                limit_ms: 600_000,
-                sequence: 1,
-                phase,
-                purpose: Some(CapturePurpose::PushToTalk),
-                intent_id: Some("intent-a".into()),
-                session_id: Some("session-a".into()),
-                artifact_id: None,
-                outcome: "test",
-                error,
-                has_observed_callback: true,
-                callback_count: 1,
-                sample_count: 0,
-                last_error: error,
-                artifact_count: 0,
-                artifact_bytes: 0,
-            };
-            runtime.apply_capture_event(&event).unwrap();
-        }
-        runtime
-            .desktop_snapshot()
-            .unwrap()
-            .snapshot
-            .last_error
-            .is_some()
-    }
-
-    // Keep: only the overlay's re-copy cancel spares its capture the error, and a cancel that
-    // fails withdraws the mark so a later cancel of that capture still reports.
     #[test]
     fn only_the_overlays_recopy_cancel_settles_without_an_error() {
-        for (label, reason, cancel_succeeds, settles_cleanly) in [
-            ("overlay", "recopy_gesture", true, true),
-            ("overlay", "recopy_gesture", false, false),
-            ("dashboard", "recopy_gesture", true, false),
-            ("overlay", "user_cancelled", true, false),
-            ("overlay", "dictation_cancelled", true, false),
+        use crate::audio::tests::fixtures::{begin, observe_capture, owner, FakeBackend};
+        for (label, reason, correct_session) in [
+            ("overlay", "recopy_gesture", true),
+            ("overlay", "recopy_gesture", false),
+            ("dashboard", "recopy_gesture", true),
+            ("overlay", "user_cancelled", true),
+            ("overlay", "dictation_cancelled", true),
         ] {
             let runtime = EchoRuntime::default();
-            let result =
-                cancel_marking_recopy(&runtime, label, "intent-a", cancel_reason(reason), || {
-                    if cancel_succeeds {
-                        Ok(())
-                    } else {
-                        Err(unavailable("cancel"))
-                    }
-                });
-            assert_eq!(result.is_ok(), cancel_succeeds);
-            assert_eq!(
-                cancel_leaves_capture_failed(&runtime),
-                !settles_cleanly,
-                "{label} {reason} {cancel_succeeds}"
+            let observer = runtime.clone();
+            let (backend, _) = FakeBackend::continuous();
+            let capture = observe_capture(
+                backend,
+                Default::default(),
+                std::sync::Arc::new(move |event| {
+                    observer.apply_capture_event(&event).unwrap();
+                }),
             );
+            let session = begin(&capture, owner("overlay"), "intent-a");
+            let request = CancelCapture {
+                owner: owner(label),
+                intent_id: session.intent_id.clone(),
+                session_id: Some(if correct_session {
+                    session.session_id.clone()
+                } else {
+                    "wrong".into()
+                }),
+                reason: cancel_reason(reason),
+            };
+            let result = cancel_marking_recopy(&runtime, &capture, request);
+            let confirmed = label == "overlay" && reason == "recopy_gesture" && correct_session;
+            assert_eq!(result.is_ok(), confirmed);
+            if !confirmed {
+                assert!(capture.has_reservation());
+                capture
+                    .cancel(CancelCapture {
+                        owner: owner("overlay"),
+                        intent_id: session.intent_id,
+                        session_id: Some(session.session_id),
+                        reason: "user_cancelled",
+                    })
+                    .unwrap();
+                capture.snapshot().unwrap();
+            }
+            let snapshot = runtime.desktop_snapshot().unwrap().snapshot;
+            assert_eq!(snapshot.last_error.is_none(), confirmed);
         }
     }
 

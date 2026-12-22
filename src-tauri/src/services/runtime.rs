@@ -179,6 +179,7 @@ impl EchoRuntime {
             // warning), which reads as feedback for the cancelled tap. An older job's outcome
             // that `preserve_job_outcome` protects stays.
             inner.settled_state = EchoState::Idle;
+            inner.last_error = None;
         } else if event.phase != CapturePhase::Idle {
             inner.last_error = None;
         }
@@ -193,13 +194,13 @@ impl EchoRuntime {
         Ok(())
     }
 
-    /// Withdraws the mark when the cancel it was set for did not reach the capture.
-    pub fn clear_recopy_cancel(&self, intent_id: &str) -> Result<(), RuntimeError> {
+    /// Returns true if the terminal capture event had not spent the mark.
+    pub fn clear_recopy_cancel(&self, intent_id: &str) -> Result<bool, RuntimeError> {
         let mut inner = self.lock()?;
-        if inner.recopy_cancel_intent_id.as_deref() == Some(intent_id) {
-            inner.recopy_cancel_intent_id = None;
-        }
-        Ok(())
+        Ok(inner
+            .recopy_cancel_intent_id
+            .take_if(|id| id == intent_id)
+            .is_some())
     }
 
     pub fn job_started_for_capture(

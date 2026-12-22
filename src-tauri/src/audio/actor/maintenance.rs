@@ -234,6 +234,31 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
         }
     }
 
+    pub(super) fn confirm_recopy(
+        &mut self,
+        generation: u64,
+        intent_id: &str,
+        session_id: Option<&str>,
+    ) -> bool {
+        let Some(session_id) = session_id else {
+            // The gate revoked this exact reservation before attach_session could win.
+            self.emit_cancelled_start(intent_id, None, "recopy_gesture");
+            return true;
+        };
+        if self.active.as_ref().is_some_and(|active| {
+            active.reservation.generation == generation
+                && active.reservation.intent_id == intent_id
+                && active.session_id == session_id
+        }) {
+            self.cancel_active(CaptureErrorCode::CaptureCancelled, "recopy_gesture");
+        }
+        // Begin or a live drain can observe revocation first. Only successful
+        // teardown of this generation counts, never the absence of a stream.
+        self.cancelled_generation
+            .take_if(|value| *value == generation)
+            .is_some()
+    }
+
     pub(super) fn cancel_request(&mut self, request: CancelCapture) {
         let should_cancel = self.active.as_ref().is_some_and(|active| {
             active.reservation.owner == request.owner
@@ -264,9 +289,10 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
         let Some(mut active) = self.active.take() else {
             return;
         };
-        let _ = self
+        let discarded = self
             .artifacts
-            .discard(&active.reservation.owner, &active.artifact_id);
+            .discard(&active.reservation.owner, &active.artifact_id)
+            .is_ok();
         self.gate.release(active.reservation.generation);
         self.last_error = Some(code);
         self.emit_terminal(&active, outcome, Some(code), CapturePhase::Idle);
@@ -276,6 +302,16 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
         emit_stream_drop(active.diagnostics.as_ref(), outcome);
         drop(active.stream.take());
         emit_stream_dropped(active.diagnostics.as_ref());
+        if code == CaptureErrorCode::CaptureCancelled
+            && discarded
+            && !active.interrupted
+            && !matches!(
+                active.buffer.latched_event(),
+                Some(BackendEvent::StreamError(..))
+            )
+        {
+            self.cancelled_generation = Some(active.reservation.generation);
+        }
         if let Some(observer) = active.diagnostics {
             observer.shutdown();
         }

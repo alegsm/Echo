@@ -25,10 +25,15 @@ pub(crate) struct FakeStream {
     buffer: CaptureBuffer,
     behavior: PlayBehavior,
     drops: Arc<AtomicUsize>,
+    drop_barrier: Option<(Sender<()>, Receiver<()>)>,
 }
 
 impl Drop for FakeStream {
     fn drop(&mut self) {
+        if let Some((entered, resume)) = self.drop_barrier.take() {
+            let _ = entered.send(());
+            let _ = resume.recv();
+        }
         self.drops.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -40,9 +45,10 @@ pub(crate) struct FakeBackend {
     pub(crate) opened: Arc<Mutex<Vec<Option<String>>>>,
     behaviors: VecDeque<PlayBehavior>,
     drops: Arc<AtomicUsize>,
+    drop_barrier: Option<(Sender<()>, Receiver<()>)>,
     open_started: Option<Sender<()>>,
     open_release: Option<Receiver<()>>,
-    open_error: Option<CaptureErrorCode>,
+    pub(super) open_error: Option<CaptureErrorCode>,
     input: Option<Arc<Mutex<Option<CaptureBuffer>>>>,
     format: (u32, u16),
 }
@@ -73,6 +79,13 @@ impl FakeBackend {
         (backend, started_receiver, release_sender, drops)
     }
 
+    pub(super) fn block_drop(&mut self) -> (Receiver<()>, Sender<()>) {
+        let (entered, waiting) = mpsc::channel();
+        let (resume, release) = mpsc::channel();
+        self.drop_barrier = Some((entered, release));
+        (waiting, resume)
+    }
+
     pub(super) fn sequence(behaviors: impl IntoIterator<Item = PlayBehavior>) -> Self {
         Self {
             missing: false,
@@ -81,6 +94,7 @@ impl FakeBackend {
             opened: Default::default(),
             behaviors: behaviors.into_iter().collect(),
             drops: Arc::new(AtomicUsize::new(0)),
+            drop_barrier: None,
             open_started: None,
             open_release: None,
             open_error: None,
@@ -143,6 +157,7 @@ impl CaptureBackend for FakeBackend {
                     None => panic!("fake behavior available"),
                 },
                 drops: Arc::clone(&self.drops),
+                drop_barrier: self.drop_barrier.take(),
             },
             sample_rate: self.format.0,
             channel_count: self.format.1,
@@ -200,7 +215,6 @@ pub(super) fn test_policy() -> AudioCapturePolicy {
     }
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) fn observe_capture(
     backend: FakeBackend,
     policy: AudioCapturePolicy,

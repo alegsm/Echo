@@ -108,10 +108,10 @@ type HotkeyControllerOptions<Binding extends object> = {
    * `cause` is `recopy` when a double tap cancels the recording its first tap started.
    * Returning `false` reports a failed cancel, and the re-copy does not run.
    */
-  onCancel(cause?: 'recopy'): void | boolean | Promise<void | boolean>;
+  onCancel(cause?: 'recopy', binding?: Binding): void | boolean | Promise<void | boolean>;
   onHandsFreeChanged?(active: boolean): void;
   onError?(error: unknown): void;
-  onPress(): void | boolean | Promise<void | boolean>;
+  onPress(binding?: Binding): void | boolean | Promise<void | boolean>;
   /** Runs after the first tap's capture is cancelled, with the binding its first press received. */
   onRecopy?(binding: Binding): void | Promise<void>;
   onRelease(): void | Promise<void>;
@@ -137,6 +137,7 @@ class HotkeyController<Binding extends object> {
   private state: HotkeyState<Binding> = { phase: 'idle' };
   private generation = 0;
   private suppressUntilRelease = false;
+  private cancellingRecopy = false;
   private cancelTimer: (() => void) | undefined;
   private readonly clock: HotkeyClock;
   private unlistenFn: (() => void) | undefined;
@@ -189,6 +190,7 @@ class HotkeyController<Binding extends object> {
     }
     this.configuredPrimary = undefined;
     this.configuredFallback = undefined;
+    if (this.cancellingRecopy) this.reset();
     await this.cancelIntent();
     await this.clearActiveShortcut();
     this.suppressUntilRelease = false;
@@ -266,8 +268,8 @@ class HotkeyController<Binding extends object> {
   /** Each physical edge reads the clock once; every decision about that edge uses this reading. */
   private edge(type: 'press' | 'release', at = this.clock.now()) {
     if (this.isDisposed) return;
-    if (this.suppressUntilRelease) {
-      if (type === 'release') this.suppressUntilRelease = false;
+    if (this.suppressUntilRelease || this.cancellingRecopy) {
+      this.suppressUntilRelease = type === 'press';
       return;
     }
     this.dispatch({ type: 'debounce', at });
@@ -299,7 +301,7 @@ class HotkeyController<Binding extends object> {
       const generation = ++this.generation;
       let starting: void | boolean | Promise<void | boolean>;
       try {
-        starting = this.options.onPress();
+        starting = this.options.onPress(input.type === 'press' ? input.recopy : undefined);
       } catch {
         void this.cancelIntent();
         return;
@@ -319,12 +321,19 @@ class HotkeyController<Binding extends object> {
   }
 
   private async recopy(binding: Binding) {
+    this.cancellingRecopy = true;
     this.reset();
+    const generation = this.generation;
     // The gesture fires on the second press edge, so that press is still held. Its repeats
     // and its release must not start or stop anything.
     this.suppressUntilRelease = true;
     try {
-      if (await this.options.onCancel('recopy') === false || this.isDisposed) return;
+      try {
+        if (await this.options.onCancel('recopy', binding) === false) return;
+      } finally {
+        this.cancellingRecopy = false;
+      }
+      if (this.isDisposed || generation !== this.generation) return;
       await this.options.onRecopy?.(binding);
     } catch (error) {
       this.options.onError?.(error);

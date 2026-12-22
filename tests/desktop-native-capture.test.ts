@@ -171,6 +171,36 @@ test('active recording returns artifact metadata and serializes the next press b
   expect((await secondStart).status).toBe('recording');
 });
 
+test('a queued tap cannot claim a previous stop, issue a late start or bypass that stop', async () => {
+  const stopped = deferred();
+  const calls = [];
+  const controller = createCaptureIntentController({
+    purpose: 'push_to_talk',
+    client: createClient({
+      start: async (_, id) => { calls.push(id); return session(id, 'session-' + id); },
+      stop: () => stopped.promise,
+      cancel: async () => { calls.push('cancel'); }
+    })
+  });
+  await controller.press('previous');
+  const releasing = controller.release();
+  expect(controller.claimRecopy('previous')).toBeUndefined();
+  const queued = controller.press('tap');
+  expect(controller.claimRecopy('other')).toBeUndefined();
+  expect(controller.claimRecopy('tap').cancellation).toBeUndefined();
+  expect(controller.claimRecopy('tap')).toBeUndefined();
+  expect((await controller.release()).status).toBe('duplicate');
+  const next = controller.press('next');
+  await flush();
+  expect(calls).toEqual(['previous']);
+  stopped.resolve(artifact('session-previous'));
+  expect((await releasing).status).toBe('captured');
+  expect((await queued).status).toBe('cancelled');
+  expect((await next).status).toBe('recording');
+  expect(calls).toEqual(['previous', 'next']);
+  await controller.dispose();
+});
+
 test('dispose cancels ownership and suppresses a late start response', async () => {
   const startResult = deferred();
   const calls = [];

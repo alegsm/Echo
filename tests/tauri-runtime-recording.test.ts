@@ -124,7 +124,7 @@ test.each([false, true])('desktop wiring smoke (overlay owner: %s)', async (hotk
 type RecopyOptions = {
   recopyOnDoubleTap?: boolean; copyFails?: boolean; cancelFails?: boolean; hotkeyOwner?: boolean;
   deliverFails?: 'insertion_failed' | 'clipboard_failed'; unsaved?: boolean;
-  /** Native order: `cancel_audio_capture` returns while the snapshot still reads `recording`; `nativeCancelSettles()` publishes idle. */
+  /** Simulate a delayed idle projection after native cancellation has already succeeded. */
   cancelReturnsBeforeIdle?: boolean;
   /** Moves the hotkey clock forward on every read after the first at one instant, so a second read shows. */
   readStepMs?: number;
@@ -140,8 +140,8 @@ async function recopyHarness(options: RecopyOptions = {}) {
   const pendingTranscriptions: Array<() => void> = [];
   let holdTranscriptions = false;
   // Held native calls wait here until the test releases them, so a test can act between them.
-  const heldCancels: Array<() => void> = [], heldSnapshotReads: Array<() => void> = [], heldCopies: Array<() => void> = [];
-  let holdCancels = false, holdSnapshotReads = false, holdCopies = false;
+  const heldStarts: Array<() => void> = [], heldCancels: Array<() => void> = [], heldSnapshotReads: Array<() => void> = [], heldCopies: Array<() => void> = [];
+  let holdStarts = false, holdCancels = false, holdSnapshotReads = false, holdCopies = false;
   const publish = (next: Partial<EchoSnapshot>) => {
     snapshot = { ...snapshot, ...next };
     const envelope = { sequence: ++sequence, snapshot };
@@ -167,6 +167,7 @@ async function recopyHarness(options: RecopyOptions = {}) {
           break;
         case 'start_audio_capture':
           publish({ state: 'recording' });
+          if (holdStarts) await new Promise<void>((resolve) => heldStarts.push(resolve));
           result = { intentId: request!.intentId, sessionId: `session-${request!.intentId}`, purpose: 'push_to_talk',
             phase: 'recording', channelCount: 1, sampleRate: 48000, sampleFormat: 'f32' };
           break;
@@ -191,7 +192,7 @@ async function recopyHarness(options: RecopyOptions = {}) {
           break;
         case 'report_transcript_delivery': result = { historyRevision: 1 }; break;
         case 'cancel_audio_capture':
-          // Native cancellation takes a round trip; the idle snapshot follows it.
+          // Allow a native cancellation round trip.
           for (let i = 0; i < 10; i++) await Promise.resolve();
           if (holdCancels) await new Promise<void>((resolve) => heldCancels.push(resolve));
           if (options.cancelFails) throw new Error('native cancel refused');
@@ -267,6 +268,7 @@ async function recopyHarness(options: RecopyOptions = {}) {
       await settle();
     },
     holdTranscriptions() { holdTranscriptions = true; },
+    holdStarts() { holdStarts = true; },
     holdCancels() { holdCancels = true; },
     holdSnapshotReads() { holdSnapshotReads = true; },
     holdCopies() { holdCopies = true; },
@@ -274,8 +276,8 @@ async function recopyHarness(options: RecopyOptions = {}) {
     /** Answers the oldest held snapshot read and keeps holding later ones. */
     async releaseSnapshotRead() { heldSnapshotReads.shift()!(); await settle(); },
     async releaseHeldCalls() {
-      holdCancels = holdSnapshotReads = holdCopies = false;
-      for (const release of [...heldCancels.splice(0), ...heldSnapshotReads.splice(0), ...heldCopies.splice(0)]) release();
+      holdStarts = holdCancels = holdSnapshotReads = holdCopies = false;
+      for (const release of [...heldStarts.splice(0), ...heldCancels.splice(0), ...heldSnapshotReads.splice(0), ...heldCopies.splice(0)]) release();
       await settle();
     },
     async finishTranscriptions(count = pendingTranscriptions.length) {
@@ -294,7 +296,7 @@ async function recopyHarness(options: RecopyOptions = {}) {
     },
     fnListening: () => fnListener !== undefined,
     nativeState: () => snapshot.state,
-    /** The capture actor finishes a cancel that returned before idle and publishes the idle snapshot. */
+    /** Deliver a delayed idle projection. */
     async nativeCancelSettles() { publish({ state: 'idle' }); await settle(); },
     async dictate(holdMs = 400) { await edge('pressed'); await advance(holdMs); await edge('released'); await advance(80); },
     async doubleTap() { await edge('pressed'); await advance(100); await edge('released'); await advance(200); await edge('pressed'); },
@@ -324,7 +326,7 @@ test('a double tap inside the window cancels the first tap and copies the delive
     expect(h.events.filter((event) => event.type === 'transcript_recopied')).toHaveLength(1);
     expect(h.events.filter((event) => event.type === 'error')).toEqual([]);
     // The first tap shows its recording state, then the cancel's idle snapshot precedes the notice.
-    // This simulated cancel publishes idle before it returns; the next test covers the native order.
+    // This simulated cancel publishes idle before it returns; the next test covers a delayed projection.
     const order = ['event:state_changed:recording', 'cancel_audio_capture', 'event:state_changed:idle', 'copy_transcript',
       'event:transcript_recopied']
       .map((entry) => h.log.lastIndexOf(entry));
@@ -337,10 +339,8 @@ test('a double tap inside the window cancels the first tap and copies the delive
   } finally { await h.dispose(); }
 });
 
-// Keep: native `cancel_audio_capture` only queues the cancel and returns; the capture actor publishes
-// idle later. The notice is then emitted while native still reads `recording`, and the overlay keeps
-// it through the late idle snapshot for its full 2 000 ms.
-test('in the native cancel order the overlay keeps the copy notice through the later idle snapshot', async () => {
+// Keep the notice for its full 2 000 ms even if idle reaches the overlay late.
+test('the overlay keeps the copy notice through a delayed idle snapshot', async () => {
   const h = await recopyHarness({ cancelReturnsBeforeIdle: true });
   // The overlay's notice timer uses the global timer API; a manual overlay clock replaces it here.
   // The runtime's own timers run on the harness's hotkey clock and are not affected.
@@ -621,13 +621,57 @@ test('a failed copy reports clipboard_failed and no copy notice', async () => {
   } finally { await h.dispose(); }
 });
 
+test('confirmed cancellation releases a pending start and a late success cannot cancel twice', async () => {
+  const h = await recopyHarness();
+  try {
+    await h.dictate();
+    h.holdStarts();
+    await h.doubleTap();
+    expect(h.cancelReasons()).toEqual(['recopy_gesture']);
+    expect(h.count('copy_transcript')).toBe(1);
+    await h.edge('released');
+    await h.edge('released');
+    await h.advance(100);
+    await h.edge('pressed');
+    expect(h.count('start_audio_capture')).toBe(3);
+    await h.releaseHeldCalls();
+    expect(h.cancelReasons()).toEqual(['recopy_gesture']);
+    expect(h.count('stop_audio_capture')).toBe(1);
+    expect(h.count('transcribe_audio_artifact')).toBe(1);
+    expect(h.count('copy_transcript')).toBe(1);
+  } finally { await h.releaseHeldCalls(); await h.dispose(); }
+});
+
+test('a gesture cannot cancel a recording already held by another start', async () => {
+  const h = await recopyHarness();
+  try {
+    await h.dictate();
+    await h.runtime.startRecording();
+    await h.doubleTap();
+    expect(h.cancelReasons()).toEqual([]);
+    expect(h.count('copy_transcript')).toBe(0);
+    expect(h.count('transcribe_audio_artifact')).toBe(1);
+    expect(h.events.filter(event => event.type === 'error')).toHaveLength(1);
+    expect(h.nativeState()).toBe('recording');
+  } finally { await h.dispose(); }
+});
+
 // Keep: a cancel that fails may leave the first tap's recording running, so the gesture stops there.
 test('a failed cancel reports its error and copies nothing', async () => {
   const h = await recopyHarness({ cancelFails: true });
   try {
     await h.dictate();
+    h.holdCancels();
     await h.doubleTap();
+    // An automatic stop may have won the native race while the refusal is in flight.
+    await h.captureEndsNatively();
+    await h.edge('released');
+    await h.edge('released');
+    await h.advance(100);
+    await h.releaseHeldCalls();
     expect(h.cancelReasons()).toEqual(['recopy_gesture']);
+    expect(h.count('stop_audio_capture')).toBe(1);
+    expect(h.count('transcribe_audio_artifact')).toBe(1);
     expect(h.count('copy_transcript')).toBe(0);
     expect(h.events.filter((event) => event.type === 'error' || event.type === 'transcript_recopied'))
       .toEqual([expect.objectContaining({ type: 'error', message: 'native cancel refused' })]);

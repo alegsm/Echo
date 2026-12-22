@@ -13,6 +13,8 @@ type CaptureAttempt = {
   finalization?: Promise<CaptureStopOutcome>;
   intentId: string;
   isHeld: boolean;
+  startIssued?: boolean;
+  recopyClaimed?: boolean;
   levelsRetired?: boolean;
   levelSequence?: number;
   measuredAtMs?: number;
@@ -52,7 +54,7 @@ class CaptureIntentController {
     this.createIntentId = options.createIntentId ?? (() => crypto.randomUUID());
   }
 
-  press(): Promise<CaptureStartOutcome> {
+  press(intentId?: string): Promise<CaptureStartOutcome> {
     if (this.isDisposed) {
       return Promise.resolve({ status: 'cancelled', intentId: this.attempt?.intentId });
     }
@@ -60,7 +62,7 @@ class CaptureIntentController {
       return Promise.resolve({ status: 'duplicate', intentId: this.attempt.intentId });
     }
     const candidate = {
-      intentId: this.createIntentId(),
+      intentId: intentId ?? this.createIntentId(),
       isHeld: true,
       start: undefined as unknown as Promise<CaptureStartOutcome>
     };
@@ -111,6 +113,21 @@ class CaptureIntentController {
     return candidate.finalization;
   }
 
+  claimRecopy(intentId: string) {
+    const candidate = this.attempt;
+    if (!candidate?.isHeld || candidate.intentId !== intentId) return;
+    const session = this.retireLevels(intentId);
+    candidate.isHeld = false;
+    candidate.recopyClaimed = true;
+    this.attempt = undefined;
+    // A press queued behind a previous stop never reached native. Leave that barrier intact.
+    if (!candidate.startIssued) return { session };
+    const cancellation = this.options.client.cancel(intentId, candidate.session?.sessionId, 'recopy_gesture');
+    // Native confirmation also covers a permission prompt that may outlive the gesture.
+    this.setBarrier(cancellation);
+    return { session, cancellation };
+  }
+
   async cancel(reason = 'renderer_cancelled') {
     const candidate = this.attempt;
     if (!candidate) return;
@@ -142,10 +159,11 @@ class CaptureIntentController {
       return { status: 'cancelled', intentId: candidate.intentId };
     }
     try {
+      candidate.startIssued = true;
       const session = await this.options.client.start(this.options.purpose, candidate.intentId);
       // The terminal event may have already reclaimed this session, even if
       // a new press now owns the controller. Do not cancel the sealed bundle.
-      if (candidate.automaticSessionId === session.sessionId) {
+      if (candidate.recopyClaimed || candidate.automaticSessionId === session.sessionId) {
         return { status: 'cancelled', intentId: candidate.intentId };
       }
       if (!this.isCurrent(candidate) || !candidate.isHeld) {
@@ -155,6 +173,7 @@ class CaptureIntentController {
       candidate.session = session;
       return { status: 'recording', session };
     } catch (error) {
+      candidate.startIssued = false;
       if (!this.isCurrent(candidate) || !candidate.isHeld || isCancellation(error)) {
         return { status: 'cancelled', intentId: candidate.intentId };
       }

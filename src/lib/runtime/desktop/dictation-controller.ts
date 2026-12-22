@@ -42,7 +42,7 @@ class DictationController {
   private latest = 0;
   constructor(private readonly options: DictationControllerOptions) {}
 
-  async start() {
+  async start(intentId?: string) {
     if (this.options.capture.isHeld()) {
       await this.options.capture.press();
       return this.refreshSnapshot();
@@ -52,7 +52,8 @@ class DictationController {
     this.capture = capture;
     this.publishActions();
     try {
-      const outcome = await this.options.capture.press();
+      const outcome = await this.options.capture.press(intentId);
+      if (capture.cancelled) return this.options.state.getSnapshot();
       if (outcome.status !== 'recording' && this.capture === capture) this.capture = undefined;
     } catch (error) {
       if (this.capture === capture) this.capture = undefined;
@@ -104,6 +105,15 @@ class DictationController {
     }
     this.options.onOrdinaryStop?.();
     return this.runTranscription(proof, ordinal);
+  }
+
+  claimRecopy(intentId: string) {
+    const claim = this.options.capture.claimRecopy(intentId);
+    if (!claim) return;
+    if (this.capture) this.capture.cancelled = true;
+    this.capture = undefined;
+    this.publishActions();
+    return claim;
   }
 
   async cancel(reason = 'dictation_cancelled') {

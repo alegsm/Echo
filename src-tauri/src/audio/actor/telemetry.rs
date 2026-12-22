@@ -35,6 +35,28 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
         }
     }
 
+    pub(super) fn emit_cancelled_start(
+        &mut self,
+        intent_id: &str,
+        session_id: Option<String>,
+        outcome: &'static str,
+    ) {
+        let mut snapshot = self.snapshot();
+        snapshot.phase = CapturePhase::Idle;
+        snapshot.purpose = Some(super::super::CapturePurpose::PushToTalk);
+        snapshot.intent_id = Some(intent_id.to_owned());
+        snapshot.session_id = session_id;
+        self.last_error = Some(CaptureErrorCode::CaptureCancelled);
+        snapshot.last_error = self.last_error;
+        self.emit_snapshot(
+            snapshot,
+            EventOccurrence::error(outcome, CaptureErrorCode::CaptureCancelled),
+            0,
+            false,
+            None,
+        );
+    }
+
     pub(super) fn fail_start(
         &mut self,
         reservation: &CaptureReservation,
