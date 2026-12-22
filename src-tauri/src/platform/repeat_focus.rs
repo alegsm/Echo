@@ -1,13 +1,25 @@
 //! Keep AX and COM objects on their own short-lived thread. An unresponsive
 //! provider cannot delay capture or accumulate additional observer threads.
-use crate::services::repeat_paste::Outcome;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+pub(crate) use macos::RepeatFocus;
+#[cfg(target_os = "macos")]
+pub(super) use macos::{Observation, State};
+
+#[cfg(not(target_os = "macos"))]
+use crate::services::repeat_paste::{Outcome, Verification};
+#[cfg(not(target_os = "macos"))]
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc, Arc,
 };
+#[cfg(not(target_os = "macos"))]
 use std::time::{Duration, Instant};
 
+#[cfg(not(target_os = "macos"))]
 type Reply = mpsc::Receiver<bool>;
+#[cfg(not(target_os = "macos"))]
 pub(crate) struct RepeatFocus {
     paste: bool,
     ready: Arc<AtomicBool>,
@@ -16,6 +28,7 @@ pub(crate) struct RepeatFocus {
     second: Option<Reply>,
 }
 
+#[cfg(not(target_os = "macos"))]
 impl RepeatFocus {
     pub(crate) fn start(deadline: Instant, live: Arc<AtomicBool>) -> Self {
         let (check, requests) = mpsc::channel::<mpsc::SyncSender<bool>>();
@@ -28,7 +41,7 @@ impl RepeatFocus {
             check,
             second: None,
         };
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        #[cfg(target_os = "windows")]
         {
             static IN_USE: AtomicBool = AtomicBool::new(false);
             struct Permit;
@@ -72,7 +85,7 @@ impl RepeatFocus {
                     changed.store(true, Ordering::Release);
                 });
         }
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        #[cfg(not(target_os = "windows"))]
         let _ = (deadline, live, requests);
         focus
     }
@@ -136,7 +149,7 @@ impl RepeatFocus {
         }
         Ok(())
     }
-    pub(crate) fn verify(&self) -> Result<(), Outcome> {
+    pub(crate) fn verify(&self, _: Verification) -> Result<(), Outcome> {
         if !self.paste {
             return Ok(());
         }

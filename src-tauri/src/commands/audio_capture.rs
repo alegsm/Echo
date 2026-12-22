@@ -421,24 +421,22 @@ pub(crate) async fn repeat_paste(
     };
     Ok(tauri::async_runtime::spawn_blocking(move || {
         // A refusal still retires its own tap. Never cancel jobs by intent here.
-        if cancel_marking_recopy(
+        let confirmed = cancel_marking_recopy(
             &window.state::<EchoRuntime>(),
             &window.state::<DesktopAudioCapture>(),
             cancel,
         )
-        .is_err()
-        {
-            return Outcome::Cancelled;
-        }
-        grant
-            .and_then(|grant| {
-                grant.deliver(
-                    window.app_handle(),
-                    &crate::platform::TranscriptDeliveryPlatform,
-                    std::thread::sleep,
-                )
-            })
-            .unwrap_or_else(|outcome| outcome)
+        .is_ok();
+        RepeatPaste::after_cancel(
+            grant,
+            confirmed,
+            window.app_handle(),
+            &crate::platform::TranscriptDeliveryPlatform,
+            std::thread::sleep,
+            #[cfg(target_os = "macos")]
+            |message| log::warn!("{message}"),
+        )
+        .unwrap_or_else(|outcome| outcome)
     })
     .await
     .unwrap_or(Outcome::Cancelled))

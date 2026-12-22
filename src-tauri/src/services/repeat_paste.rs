@@ -30,6 +30,12 @@ pub(crate) enum Outcome {
     InsertionFailed,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Verification {
+    Publication,
+    Dispatch,
+}
+
 #[derive(Default)]
 pub(crate) struct RepeatPaste {
     current: Mutex<Option<Arm>>,
@@ -155,18 +161,45 @@ impl RepeatPaste {
             return Err(Outcome::Cancelled);
         }
         // Queue a second-edge observation without delaying the actor barrier.
+        #[cfg(target_os = "macos")]
+        grant.focus.second_press();
+        #[cfg(not(target_os = "macos"))]
         grant.focus.second_press()?;
         Ok(grant)
+    }
+
+    pub(crate) fn after_cancel<R: Runtime>(
+        grant: Result<Grant, Outcome>,
+        confirmed: bool,
+        app: &AppHandle<R>,
+        platform: &impl RepeatPlatform,
+        sleep: impl Fn(Duration),
+        #[cfg(target_os = "macos")] warn: impl FnOnce(std::fmt::Arguments<'_>),
+    ) -> Result<Outcome, Outcome> {
+        if !confirmed {
+            return Err(Outcome::Cancelled);
+        }
+        let mut grant = grant?;
+        let result = grant.deliver(app, platform, sleep);
+        #[cfg(target_os = "macos")]
+        grant.focus.report(result, warn);
+        result
     }
 }
 
 impl Grant {
-    pub(crate) fn deliver<R: Runtime>(
-        mut self,
+    fn deliver<R: Runtime>(
+        &mut self,
         app: &AppHandle<R>,
         platform: &impl RepeatPlatform,
         sleep: impl Fn(Duration),
     ) -> Result<Outcome, Outcome> {
+        // Keep early refusal ahead of the History wait, but only report it
+        // once the command has confirmed cancellation.
+        #[cfg(target_os = "macos")]
+        if !self.focus.queued() {
+            return Err(Outcome::TargetUnavailable);
+        }
         let storage = app.state::<EchoStorage>();
         let capture = app.state::<DesktopAudioCapture>();
         let deadline = self.started + LIFETIME;
@@ -185,7 +218,7 @@ impl Grant {
                 && work(app) == Some(self.epoch.work)
                 && storage.repeat_current(self.epoch.revision)
         };
-        let verify = || {
+        let verify = |check| {
             if !self.focus.unchanged() {
                 return Err(Outcome::TargetUnavailable);
             }
@@ -201,7 +234,7 @@ impl Grant {
             if current.as_ref() != Some(&candidate) {
                 return Err(Outcome::HistoryUnavailable);
             }
-            self.focus.verify()?;
+            self.focus.verify(check)?;
             if !live() {
                 return Err(Outcome::Busy);
             }
@@ -233,11 +266,11 @@ fn repeat(
     text: &str,
     paste: bool,
     restore: bool,
-    verify: impl Fn() -> Result<(), Outcome>,
+    verify: impl Fn(Verification) -> Result<(), Outcome>,
     live: impl Fn() -> bool,
     sleep: impl Fn(Duration),
 ) -> Result<Outcome, Outcome> {
-    verify()?;
+    verify(Verification::Publication)?;
     let (generation, previous) = platform
         .publish(text, &live)
         .map_err(|_| Outcome::ClipboardFailed)?;
@@ -251,7 +284,7 @@ fn repeat(
         .owned(text, generation)
         .then_some(())
         .ok_or(Outcome::ClipboardFailed)
-        .and_then(|()| verify())
+        .and_then(|()| verify(Verification::Dispatch))
         .and_then(|()| {
             if !platform.same_generation(generation) {
                 return Err(Outcome::ClipboardFailed);
@@ -358,6 +391,8 @@ mod tests {
             "late_copy",
             "no_restore",
             "target",
+            "lost",
+            "lost_newer",
             "revoked",
         ] {
             let clipboard = Scratch {
@@ -374,8 +409,10 @@ mod tests {
                 "speech",
                 paste,
                 case != "no_restore",
-                || {
-                    if case == "target" {
+                |check| {
+                    if case == "target"
+                        || (case.starts_with("lost") && check == Verification::Dispatch)
+                    {
                         return Err(Outcome::TargetUnavailable);
                     }
                     if case == "during_focus" && clipboard.generation.get() == 1 {
@@ -396,7 +433,7 @@ mod tests {
                             "revoked" => current.set(false),
                             _ => {}
                         }
-                    } else if case == "late_copy" {
+                    } else if matches!(case, "late_copy" | "lost_newer") {
                         clipboard.text.replace("later".into());
                         clipboard.generation.set(2);
                     }
@@ -412,7 +449,8 @@ mod tests {
                 "identical" | "during_focus" => (Err(Outcome::ClipboardFailed), 0, "speech"),
                 "different" => (Err(Outcome::ClipboardFailed), 0, "other"),
                 "revoked" => (Err(Outcome::Busy), 0, "before"),
-                "target" => (Err(Outcome::TargetUnavailable), 0, "before"),
+                "target" | "lost" => (Err(Outcome::TargetUnavailable), 0, "before"),
+                "lost_newer" => (Err(Outcome::TargetUnavailable), 0, "later"),
                 _ => unreachable!(),
             };
             assert_eq!(outcome, expected, "{case}");
@@ -462,6 +500,14 @@ mod tests {
             "paste",
             "copy",
             "unready",
+            #[cfg(target_os = "macos")]
+            "pending",
+            #[cfg(target_os = "macos")]
+            "notification",
+            #[cfg(target_os = "macos")]
+            "cancelled",
+            "second",
+            "publication",
             "switch",
             "deleted",
             "during_wait",
@@ -488,12 +534,35 @@ mod tests {
             };
             let tap = reserve(case);
             let mut checks = 0;
-            RepeatPaste::arm(app.handle(), &capture, &tap, epoch, |_, _| {
-                RepeatFocus::simulated(case != "copy", case != "unready", move || {
-                    assert_ne!(case, "copy");
-                    checks += 1;
-                    case != "switch" || checks < 3
-                })
+            #[cfg(target_os = "macos")]
+            let mut pending = None;
+            #[cfg(target_os = "macos")]
+            let mut switch = None;
+            RepeatPaste::arm(app.handle(), &capture, &tap, epoch, |_deadline, _live| {
+                #[cfg(target_os = "macos")]
+                if case == "pending" {
+                    static IN_USE: AtomicBool = AtomicBool::new(false);
+                    let (focus, finish) = RepeatFocus::pending_metadata(_deadline, _live, &IN_USE);
+                    pending = Some(finish);
+                    return focus;
+                }
+                let focus = RepeatFocus::simulated(
+                    case != "copy",
+                    !matches!(case, "unready" | "cancelled"),
+                    move || {
+                        assert_ne!(case, "copy");
+                        checks += 1;
+                        !matches!(
+                            (case, checks),
+                            ("second", 1) | ("publication", 2) | ("switch", 3)
+                        )
+                    },
+                );
+                #[cfg(target_os = "macos")]
+                if case == "notification" {
+                    switch = Some(focus.simulate_switch());
+                }
+                focus
             });
             if case == "expired" {
                 service
@@ -524,6 +593,10 @@ mod tests {
                     || {},
                 )
                 .unwrap();
+            #[cfg(target_os = "macos")]
+            if let Some(finish) = pending {
+                finish.send("").unwrap();
+            }
             if case == "deleted" {
                 storage.delete_transcript("b", 1).unwrap();
             }
@@ -543,15 +616,58 @@ mod tests {
             }
             let newer = (case == "newer").then(|| reserve("foreign"));
             let board = Scratch::default();
-            let result = grant.and_then(|grant| {
-                grant.deliver(app.handle(), &board, |wait| {
+            #[cfg(target_os = "macos")]
+            let mut warnings = Vec::new();
+            let result = RepeatPaste::after_cancel(
+                grant,
+                case != "cancelled",
+                app.handle(),
+                &board,
+                |wait| {
+                    #[cfg(target_os = "macos")]
+                    if wait.as_millis() == 250 {
+                        if let Some(switch) = &switch {
+                            switch();
+                        }
+                    }
                     assert_ne!(case, "copy");
                     if case == "during_wait" && wait.as_millis() == 250 {
                         storage.delete_transcript("b", 1).unwrap();
                     }
-                })
-            });
-            let success = matches!(case, "paste" | "copy");
+                },
+                #[cfg(target_os = "macos")]
+                |message| warnings.push(message.to_string()),
+            );
+            #[cfg(target_os = "macos")]
+            {
+                if case == "cancelled" {
+                    assert_eq!(result, Err(Outcome::Cancelled));
+                }
+                let expected = match case {
+                    "unready" => Some("Second reason=Unbound"),
+                    "second" => Some("Second reason=FieldChanged"),
+                    "publication" => Some("Verify(Publication) reason=FieldChanged"),
+                    "switch" => Some("Verify(Dispatch) reason=FieldChanged"),
+                    "notification" => Some("Observe reason=FieldNotification"),
+                    _ => None,
+                };
+                assert_eq!(
+                    warnings,
+                    expected
+                        .map(|suffix| format!("repeat_focus stage={suffix}"))
+                        .as_slice(),
+                    "{case}"
+                );
+                assert_eq!(
+                    result == Err(Outcome::TargetUnavailable),
+                    expected.is_some()
+                );
+                if case == "notification" {
+                    assert_eq!(board.generation.get(), 1);
+                    assert_eq!(board.text.borrow().as_str(), "");
+                }
+            }
+            let success = matches!(case, "paste" | "pending" | "copy");
             if case == "copy" {
                 assert_eq!(result, Ok(Outcome::Copied));
                 assert_eq!(board.text.borrow().as_str(), text);
@@ -559,10 +675,10 @@ mod tests {
             assert_eq!(result.is_ok(), success, "{case} {result:?}");
             assert_eq!(
                 board.injections.get(),
-                usize::from(case == "paste"),
+                usize::from(matches!(case, "paste" | "pending")),
                 "{case}"
             );
-            if !success && !matches!(case, "switch" | "during_wait") {
+            if !success && !matches!(case, "switch" | "notification" | "during_wait") {
                 assert_eq!(board.generation.get(), 0, "{case}");
             }
             if let Some(next) = newer {

@@ -1,4 +1,5 @@
 //! A single gesture's AX references and run loop stay on the observer thread.
+use crate::platform::repeat_focus::{Observation, State};
 use block2::RcBlock;
 use core_foundation::{
     base::{CFType, CFTypeRef, TCFType},
@@ -15,10 +16,7 @@ use objc2_foundation::NSNotification;
 use std::{
     ffi::c_void,
     ptr::{null, NonNull},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
+    sync::Arc,
 };
 
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -53,110 +51,226 @@ extern "C" {
     static NSWorkspaceDidActivateApplicationNotification: *const AnyObject;
 }
 
-fn attribute(element: &CFType, name: &str) -> Result<CFType, i32> {
-    let mut value = null();
-    // SAFETY: the element is an AXUIElement and Copy returns a retained CF object.
-    unsafe {
-        let code = AXUIElementCopyAttributeValue(
-            element.as_CFTypeRef(),
-            CFString::new(name).as_concrete_TypeRef(),
-            &mut value,
-        );
-        if code != 0 || value.is_null() {
-            return Err(code);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::platform) enum Gate {
+    Window,
+    Field,
+    Membership,
+    Frontmost,
+    Focused,
+    Enabled,
+    Role,
+    Subrole,
+    Writable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::platform) enum Reason {
+    WorkerBusy,
+    WorkerSpawn,
+    Trust,
+    Process,
+    Activation,
+    Application,
+    MessagingTimeout,
+    ObserverCreation,
+    RegisterWindow,
+    RegisterField,
+    Source,
+    Unbound,
+    Transport(Gate),
+    Malformed(Gate),
+    WrongOwner(Gate),
+    Rejected(Gate),
+    ProcessChanged,
+    WindowChanged,
+    FieldChanged,
+    Activated,
+    WindowNotification,
+    FieldNotification,
+    Timeout,
+    Disconnected,
+}
+
+trait Ax {
+    fn attribute(&self, element: &CFType, name: &str) -> Result<CFType, i32>;
+    fn owner(&self, value: &CFType, gate: Gate) -> Result<i32, Reason>;
+    fn writable(&self, field: &CFType) -> Result<bool, Reason>;
+}
+
+struct System;
+impl Ax for System {
+    fn attribute(&self, element: &CFType, name: &str) -> Result<CFType, i32> {
+        let mut value = null();
+        // SAFETY: the element is an AXUIElement and Copy returns a retained CF object.
+        unsafe {
+            let code = AXUIElementCopyAttributeValue(
+                element.as_CFTypeRef(),
+                CFString::new(name).as_concrete_TypeRef(),
+                &mut value,
+            );
+            if code != 0 || value.is_null() {
+                return Err(code);
+            }
+            Ok(CFType::wrap_under_create_rule(value))
         }
-        Ok(CFType::wrap_under_create_rule(value))
+    }
+
+    fn owner(&self, value: &CFType, gate: Gate) -> Result<i32, Reason> {
+        let mut owner = 0;
+        // SAFETY: validate the dynamic CF type before calling AX functions.
+        unsafe {
+            if value.type_of() != AXUIElementGetTypeID() {
+                return Err(Reason::Malformed(gate));
+            }
+            if AXUIElementGetPid(value.as_CFTypeRef(), &mut owner) != 0
+                || AXUIElementSetMessagingTimeout(value.as_CFTypeRef(), 0.1) != 0
+            {
+                return Err(Reason::Transport(gate));
+            }
+        }
+        Ok(owner)
+    }
+
+    fn writable(&self, field: &CFType) -> Result<bool, Reason> {
+        let mut writable = 0;
+        // SAFETY: query only writability. Never read the user's field value.
+        let result = unsafe {
+            AXUIElementIsAttributeSettable(
+                field.as_CFTypeRef(),
+                CFString::new("AXValue").as_concrete_TypeRef(),
+                &mut writable,
+            )
+        };
+        if result != 0 {
+            return Err(Reason::Transport(Gate::Writable));
+        }
+        Ok(writable != 0)
     }
 }
 
-fn element(parent: &CFType, name: &str, pid: i32) -> Option<CFType> {
-    let value = attribute(parent, name).ok()?;
-    let mut owner = 0;
-    // SAFETY: validate the dynamic CF type before calling AX functions.
-    unsafe {
-        if value.type_of() != AXUIElementGetTypeID()
-            || AXUIElementGetPid(value.as_CFTypeRef(), &mut owner) != 0
-            || owner != pid
-            || AXUIElementSetMessagingTimeout(value.as_CFTypeRef(), 0.1) != 0
-        {
-            return None;
-        }
+fn read_error(code: i32, gate: Gate) -> Reason {
+    if code == 0 {
+        Reason::Malformed(gate)
+    } else {
+        Reason::Transport(gate)
     }
-    Some(value)
 }
 
-fn process() -> Option<(i32, u64)> {
+fn element(
+    ax: &impl Ax,
+    parent: &CFType,
+    name: &str,
+    gate: Gate,
+    pid: i32,
+) -> Result<CFType, Reason> {
+    let value = ax
+        .attribute(parent, name)
+        .map_err(|code| read_error(code, gate))?;
+    if ax.owner(&value, gate)? != pid {
+        return Err(Reason::WrongOwner(gate));
+    }
+    Ok(value)
+}
+
+fn process() -> Result<(i32, u64), Reason> {
     if !super::is_accessibility_trusted() {
-        return None;
+        return Err(Reason::Trust);
     }
     // SAFETY: NSWorkspace and NSRunningApplication return retained wrappers
     // for these selectors. A missing launch date cannot identify a process.
     autoreleasepool(|_| unsafe {
         let workspace: Retained<AnyObject> = msg_send![class!(NSWorkspace), sharedWorkspace];
         let app: Option<Retained<AnyObject>> = msg_send![&*workspace, frontmostApplication];
-        let app = app?;
+        let app = app.ok_or(Reason::Process)?;
         let pid: i32 = msg_send![&*app, processIdentifier];
         let date: Option<Retained<AnyObject>> = msg_send![&*app, launchDate];
-        let date = date?;
+        let date = date.ok_or(Reason::Process)?;
         let launch: f64 = msg_send![&*date, timeIntervalSinceReferenceDate];
         (pid > 0 && pid as u32 != std::process::id() && launch.is_finite())
             .then_some((pid, launch.to_bits()))
+            .ok_or(Reason::Process)
     })
 }
 
-fn editable_role(role: &CFString, subrole: Result<CFType, i32>) -> bool {
-    if !matches!(role.to_string().as_str(), "AXTextField" | "AXTextArea") {
-        return false;
-    }
-    // Plain controls commonly have no subrole. Reject secure and unknown
-    // subroles, as well as transport failures when requesting the attribute.
-    match subrole {
-        Err(-25205 | -25212) => true,
-        Ok(value) => value
-            .downcast::<CFString>()
-            .is_some_and(|value| value == "AXSearchField"),
-        _ => false,
-    }
+struct Target {
+    window: CFType,
+    field: CFType,
 }
 
-fn same_target(
-    identity: (i32, u64),
-    expected: &(CFType, CFType),
-    current: Option<(i32, u64)>,
-    read: impl FnOnce() -> Option<(CFType, CFType)>,
-) -> bool {
-    current == Some(identity) && read().as_ref() == Some(expected)
-}
-
-fn target(app: &CFType, pid: i32) -> Option<(CFType, CFType)> {
-    let window = element(app, "AXFocusedWindow", pid)?;
-    let field = element(app, "AXFocusedUIElement", pid)?;
-    if element(&field, "AXWindow", pid)? != window {
-        return None;
+impl Target {
+    fn bind(ax: &impl Ax, app: &CFType, pid: i32) -> Result<Self, Reason> {
+        Ok(Self {
+            window: element(ax, app, "AXFocusedWindow", Gate::Window, pid)?,
+            field: element(ax, app, "AXFocusedUIElement", Gate::Field, pid)?,
+        })
     }
-    for (item, name) in [
-        (app, "AXFrontmost"),
-        (&field, "AXFocused"),
-        (&field, "AXEnabled"),
-    ] {
-        if !bool::from(attribute(item, name).ok()?.downcast::<CFBoolean>()?) {
-            return None;
+
+    fn validate(&self, ax: &impl Ax, app: &CFType, pid: i32) -> Result<(), Reason> {
+        let field = &self.field;
+        if element(ax, field, "AXWindow", Gate::Membership, pid)? != self.window {
+            return Err(Reason::Rejected(Gate::Membership));
         }
+        for (item, name, gate) in [
+            (app, "AXFrontmost", Gate::Frontmost),
+            (field, "AXFocused", Gate::Focused),
+            (field, "AXEnabled", Gate::Enabled),
+        ] {
+            let flag = ax
+                .attribute(item, name)
+                .map_err(|code| read_error(code, gate))?
+                .downcast::<CFBoolean>()
+                .ok_or(Reason::Malformed(gate))?;
+            if !bool::from(flag) {
+                return Err(Reason::Rejected(gate));
+            }
+        }
+        let role = ax
+            .attribute(field, "AXRole")
+            .map_err(|code| read_error(code, Gate::Role))?
+            .downcast::<CFString>()
+            .ok_or(Reason::Malformed(Gate::Role))?;
+        if role != "AXTextField" && role != "AXTextArea" {
+            return Err(Reason::Rejected(Gate::Role));
+        }
+        // Only unsupported/no-value means a plain control without a subrole.
+        match ax.attribute(field, "AXSubrole") {
+            Err(-25205 | -25212) => {}
+            Ok(value) => {
+                let subrole = value
+                    .downcast::<CFString>()
+                    .ok_or(Reason::Malformed(Gate::Subrole))?;
+                if subrole != "AXSearchField" {
+                    return Err(Reason::Rejected(Gate::Subrole));
+                }
+            }
+            Err(code) => return Err(read_error(code, Gate::Subrole)),
+        }
+        if !ax.writable(field)? {
+            return Err(Reason::Rejected(Gate::Writable));
+        }
+        Ok(())
     }
-    let role = attribute(&field, "AXRole").ok()?.downcast::<CFString>()?;
-    if !editable_role(&role, attribute(&field, "AXSubrole")) {
-        return None;
+
+    fn recheck(
+        &self,
+        ax: &impl Ax,
+        app: &CFType,
+        identity: (i32, u64),
+        current: (i32, u64),
+    ) -> Result<(), Reason> {
+        if current != identity {
+            return Err(Reason::ProcessChanged);
+        }
+        let target = Self::bind(ax, app, identity.0)?;
+        if target.window != self.window {
+            return Err(Reason::WindowChanged);
+        }
+        if target.field != self.field {
+            return Err(Reason::FieldChanged);
+        }
+        target.validate(ax, app, identity.0)
     }
-    let mut writable = 0;
-    // SAFETY: query only writability. Never read the user's field value.
-    let result = unsafe {
-        AXUIElementIsAttributeSettable(
-            field.as_CFTypeRef(),
-            CFString::new("AXValue").as_concrete_TypeRef(),
-            &mut writable,
-        )
-    };
-    (result == 0 && writable != 0).then_some((window, field))
 }
 
 struct Activation {
@@ -164,14 +278,13 @@ struct Activation {
     token: Retained<AnyObject>,
 }
 impl Activation {
-    fn new(changed: Arc<AtomicBool>) -> Option<Self> {
+    fn new(state: Arc<State>) -> Option<Self> {
         // SAFETY: NSNotificationCenter copies the block, which owns its Arc.
         autoreleasepool(|_| unsafe {
             let workspace: Retained<AnyObject> = msg_send![class!(NSWorkspace), sharedWorkspace];
             let center: Retained<AnyObject> = msg_send![&*workspace, notificationCenter];
-            let block = RcBlock::new(move |_: NonNull<NSNotification>| {
-                changed.store(true, Ordering::Release)
-            });
+            let block =
+                RcBlock::new(move |_: NonNull<NSNotification>| state.changed(Reason::Activated));
             let token: Option<Retained<AnyObject>> = msg_send![&*center,addObserverForName:NSWorkspaceDidActivateApplicationNotification,object:null::<AnyObject>(),queue:null::<AnyObject>(),usingBlock:&*block];
             Some(Self {
                 center,
@@ -189,24 +302,43 @@ impl Drop for Activation {
     }
 }
 
-extern "C" fn change(_: CFTypeRef, _: CFTypeRef, _: CFStringRef, context: *mut c_void) {
-    // SAFETY: only the observer thread runs this source. Drop detaches it
-    // before releasing the Arc that backs the callback context.
-    unsafe { &*context.cast::<AtomicBool>() }.store(true, Ordering::Release);
+extern "C" fn change(_: CFTypeRef, _: CFTypeRef, name: CFStringRef, context: *mut c_void) {
+    // SAFETY: AX lends its notification name for this callback. Only the
+    // observer thread runs the source and detaches it before dropping state.
+    let (state, name) = unsafe {
+        (
+            &*context.cast::<State>(),
+            CFString::wrap_under_get_rule(name),
+        )
+    };
+    state.changed(if name == "AXFocusedWindowChanged" {
+        Reason::WindowNotification
+    } else {
+        Reason::FieldNotification
+    });
 }
 
-pub(crate) struct Observer {
+struct Source(CFRunLoopSource);
+impl Drop for Source {
+    fn drop(&mut self) {
+        // SAFETY: remove from the same mode and thread used in start.
+        CFRunLoop::get_current().remove_source(&self.0, unsafe { kCFRunLoopDefaultMode });
+    }
+}
+
+pub(in crate::platform) struct Observer {
+    // Detach first, including when binding or process confirmation fails.
+    _source: Source,
     _activation: Activation,
     _observer: CFType,
-    _changed: Arc<AtomicBool>,
-    source: CFRunLoopSource,
+    _state: Arc<State>,
     app: CFType,
     process: (i32, u64),
-    target: (CFType, CFType),
+    target: Target,
 }
 impl Observer {
-    pub(crate) fn start(changed: Arc<AtomicBool>) -> Option<Self> {
-        let activation = Activation::new(changed.clone())?;
+    pub(in crate::platform) fn start(state: Arc<State>) -> Result<Self, Reason> {
+        let activation = Activation::new(state.clone()).ok_or(Reason::Activation)?;
         let identity = process()?;
         let pid = identity.0;
         // SAFETY: Create results transfer ownership. Observer source follows
@@ -214,54 +346,69 @@ impl Observer {
         unsafe {
             let raw = AXUIElementCreateApplication(pid);
             if raw.is_null() {
-                return None;
+                return Err(Reason::Application);
             }
             let app = CFType::wrap_under_create_rule(raw);
             if AXUIElementSetMessagingTimeout(raw, 0.1) != 0 {
-                return None;
+                return Err(Reason::MessagingTimeout);
             }
             let mut observer = null();
             if AXObserverCreate(pid, change, &mut observer) != 0 || observer.is_null() {
-                return None;
+                return Err(Reason::ObserverCreation);
             }
             let observer = CFType::wrap_under_create_rule(observer);
-            for name in ["AXFocusedWindowChanged", "AXFocusedUIElementChanged"] {
+            for (name, failure) in [
+                ("AXFocusedWindowChanged", Reason::RegisterWindow),
+                ("AXFocusedUIElementChanged", Reason::RegisterField),
+            ] {
                 if AXObserverAddNotification(
                     observer.as_CFTypeRef(),
                     raw,
                     CFString::new(name).as_concrete_TypeRef(),
-                    Arc::as_ptr(&changed).cast_mut().cast(),
+                    Arc::as_ptr(&state).cast_mut().cast(),
                 ) != 0
                 {
-                    return None;
+                    return Err(failure);
                 }
             }
             let source = AXObserverGetRunLoopSource(observer.as_CFTypeRef());
             if source.is_null() {
-                return None;
+                return Err(Reason::Source);
             }
-            let source = CFRunLoopSource::wrap_under_get_rule(source);
-            let target = target(&app, pid)?;
-            CFRunLoop::get_current().add_source(&source, kCFRunLoopDefaultMode);
+            let source = Source(CFRunLoopSource::wrap_under_get_rule(source));
+            let run_loop = CFRunLoop::get_current();
+            run_loop.add_source(&source.0, kCFRunLoopDefaultMode);
+            if !run_loop.contains_source(&source.0, kCFRunLoopDefaultMode) {
+                return Err(Reason::Source);
+            }
+            let target = Target::bind(&System, &app, pid)?;
             let result = Self {
+                _source: source,
                 _activation: activation,
                 _observer: observer,
-                _changed: changed,
-                source,
+                _state: state,
                 app,
                 process: identity,
                 target,
             };
             result.pump();
-            (process() == Some(identity)).then_some(result)
+            if process()? != identity {
+                return Err(Reason::ProcessChanged);
+            }
+            Ok(result)
         }
     }
-    pub(crate) fn matches(&self) -> bool {
-        same_target(self.process, &self.target, process(), || {
-            target(&self.app, self.process.0)
-        })
+}
+
+impl Observation for Observer {
+    fn validate(&self) -> Result<(), Reason> {
+        self.target.validate(&System, &self.app, self.process.0)
     }
-    pub(crate) fn pump(&self) {
+    fn recheck(&self) -> Result<(), Reason> {
+        self.target
+            .recheck(&System, &self.app, self.process, process()?)
+    }
+    fn pump(&self) {
         // SAFETY: this mode is a system constant. Drain queued AX changes.
         CFRunLoop::run_in_mode(
             unsafe { kCFRunLoopDefaultMode },
@@ -270,49 +417,6 @@ impl Observer {
         );
     }
 }
-impl Drop for Observer {
-    fn drop(&mut self) {
-        // SAFETY: remove from the same mode and thread used in start.
-        CFRunLoop::get_current().remove_source(&self.source, unsafe { kCFRunLoopDefaultMode });
-    }
-}
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn repeat_focus_rejects_secure_or_unverifiable_roles() {
-        let role = CFString::new("AXTextField");
-        let subrole = |name| Ok(CFString::new(name).as_CFType());
-        assert!(editable_role(&role, Err(-25205)));
-        assert!(editable_role(&CFString::new("AXTextArea"), Err(-25212)));
-        assert!(editable_role(&role, subrole("AXSearchField")));
-        assert!(!editable_role(&role, subrole("AXSecureTextField")));
-        assert!(!editable_role(&role, subrole("unknown")));
-        assert!(!editable_role(&role, Err(-25204)));
-        assert!(!editable_role(&CFString::new("AXButton"), Err(-25205)));
-    }
-
-    #[test]
-    fn repeat_focus_rejects_reused_pid_permission_loss_or_same_app_switch() {
-        let pair = |window, field| {
-            (
-                CFString::new(window).as_CFType(),
-                CFString::new(field).as_CFType(),
-            )
-        };
-        let identity = (42, 1234);
-        let expected = pair("window", "field");
-        for current in [None, Some((42, 9876)), Some((43, 1234))] {
-            assert!(!same_target(identity, &expected, current, || panic!(
-                "foreign process"
-            )));
-        }
-        let matches = |actual| same_target(identity, &expected, Some(identity), || actual);
-        assert!(matches(Some(pair("window", "field"))));
-        assert!(!matches(None));
-        assert!(!matches(Some(pair("other", "field"))));
-        assert!(!matches(Some(pair("window", "other"))));
-    }
-}
+pub(in crate::platform) mod tests;
