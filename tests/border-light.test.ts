@@ -1071,7 +1071,7 @@ test('OrbLight sizes backing and texture stores at DPR 1 and 2, crossfades poses
     const shellCanvas = h.target.querySelector<HTMLCanvasElement>('.shell-light')!;
     expect([shellCanvas.width, shellCanvas.height]).toEqual([0, 0]);
 
-    // Loading spin crossfades into the pill cycle during an outward morph (effective pose becomes 'halo').
+    // Loading keeps spinning through an outward morph (the shell keeps the 'ring' pose).
     comp.update({
       tone: 'loading',
       pose: 'ring',
@@ -1170,6 +1170,128 @@ test('OrbLight sizes backing and texture stores at DPR 1 and 2, crossfades poses
   } finally {
     canvas2d.restore();
     await h.cleanup();
+  }
+});
+
+test('release mid-rest with a landed preview spins loading from the first frames and keeps the spin into the orb', async () => {
+  // Light stays in the loading colour throughout, so a texture change is a change of where light sits.
+  const mountLight = async (initial: object) => {
+    const h = await clientHarness(`<script>
+      import OrbLight from '${sourcePath('src/lib/ui/overlay/OrbLight.svelte')}';
+      let { initial } = $props();
+      let props = $state(initial);
+      export function update(patch) { Object.assign(props, patch); }
+    </script><OrbLight {...props} />`);
+    const canvas2d = installDetailedCanvas2D(h.window);
+    Object.defineProperty(h.window, 'devicePixelRatio', { configurable: true, value: 1 });
+    const comp = h.mount({
+      initial: {
+        class: 'echo-threaded-ring',
+        colors: Array(6).fill(TONE_COLOR.loading),
+        animationSpeed: 3,
+        transitionMs: 300,
+        eligible: true,
+        reducedMotion: false,
+        warning: false,
+        ...initial
+      }
+    }) as { update(patch: object): void };
+    // Alpha along the texture's brightest row: one value per rim bin.
+    const alpha = (bins: number) => {
+      const tex = canvas2d.lastImageData.get(canvas2d.created.find((c) => canvas2d.textureSizes.get(c)?.width === bins)!)!;
+      const row = (tex.length / 4 / bins - 1) / 2;
+      return Array.from({ length: bins }, (_, i) => tex[(row * bins + i) * 4 + 3]);
+    };
+    return { h, comp, alpha, close: async () => { canvas2d.restore(); await h.cleanup(); } };
+  };
+  const lit = (row: number[]) => row.map((a) => a > 0);
+  const release = 3280;
+  const returning = release + 1536;
+  const end = returning + MORPH_RETURN_MS + 320;
+
+  // Reference: an orb that spun in loading the whole time, painted on the same frame clock.
+  const restingOrb = new Map<number, number[]>();
+  const reference = await mountLight({ tone: 'loading', pose: 'ring', shell: { phase: 'resting', generation: 1 } });
+  try {
+    reference.h.frame(16);
+    for (let now = 3216; now <= end; now += 16) {
+      reference.h.frame(now);
+      if (now > returning + MORPH_RETURN_MS && (now - returning) % 64 === 0) restingOrb.set(now, reference.alpha(ORB_BINS));
+    }
+  } finally {
+    await reference.close();
+  }
+  expect(restingOrb.size).toBe(5);
+
+  const { h, comp, alpha, close } = await mountLight({ tone: 'active', pose: 'halo', shell: { phase: 'landed', generation: 1 } });
+  try {
+    // Recording on a landed preview reaches the cycle's resting interval (2.9..4.8 s), where the halo holds still.
+    h.frame(16);
+    h.frame(3216);
+    const halo = alpha(PILL_BINS);
+    for (let now = 3232; now <= release; now += 16) {
+      h.frame(now);
+      expect(alpha(PILL_BINS)).toEqual(halo);
+    }
+
+    // Release turns the tone to loading: lit placement moves at every 64 ms until the halo's rest would end.
+    comp.update({ tone: 'loading', pose: 'ring' });
+    h.flush();
+    let previous = lit(halo);
+    let samples = 0;
+    let firstTravelMs: number | undefined;
+    for (let elapsed = 16; elapsed <= returning - release; elapsed += 16) {
+      h.frame(release + elapsed);
+      if (elapsed % 64 !== 0) continue;
+      const placement = lit(alpha(PILL_BINS));
+      expect(placement).not.toEqual(previous);
+      // Off the halo only the fading-in spin gives light, so a bin going dark there means the spin travelled.
+      if (firstTravelMs === undefined && placement.some((on, i) => !on && previous[i] && halo[i] === 0)) {
+        firstTravelMs = elapsed;
+      }
+      previous = placement;
+      samples++;
+    }
+    expect(samples).toBe(24);
+    expect(firstTravelMs).toBeLessThanOrEqual(128);
+
+    // The preview returns to the orb on one unbroken frame loop, and the orb shows the reference spin:
+    // the same clock, with no restart or crossfade.
+    comp.update({ shell: { phase: 'returning', generation: 2 } });
+    h.flush();
+    for (let now = returning + 16; now <= returning + MORPH_RETURN_MS; now += 16) {
+      h.frame(now);
+      expect(h.frames.size).toBe(1);
+    }
+    comp.update({ shell: { phase: 'resting', generation: 3 } });
+    h.flush();
+    let previousOrb: number[] = [];
+    samples = 0;
+    for (let now = returning + MORPH_RETURN_MS + 16; now <= end; now += 16) {
+      h.frame(now);
+      expect(h.frames.size).toBe(1);
+      if ((now - returning) % 64 !== 0) continue;
+      const orb = alpha(ORB_BINS);
+      expect(orb).toEqual(restingOrb.get(now)!);
+      expect(orb).not.toEqual(previousOrb);
+      previousOrb = orb;
+      samples++;
+    }
+    expect(samples).toBe(5);
+
+    // Reduced motion keeps the loading pill lit and still, with no frame loop.
+    comp.update({ reducedMotion: true, shell: { phase: 'landed', generation: 4 } });
+    h.flush();
+    expect(h.frames.size).toBe(0);
+    const still = alpha(PILL_BINS);
+    expect(still.some((a) => a > 0)).toBe(true);
+    h.frame(end + 500);
+    comp.update({ shell: { phase: 'landed', generation: 5 } });
+    h.flush();
+    expect(h.frames.size).toBe(0);
+    expect(alpha(PILL_BINS)).toEqual(still);
+  } finally {
+    await close();
   }
 });
 

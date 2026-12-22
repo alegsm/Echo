@@ -906,7 +906,8 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
     const nextShellPhase: ShellPhase['phase'] = next.shell?.phase ?? 'resting';
     const wasResting = shellPhase === 'resting';
     const isResting = nextShellPhase === 'resting';
-    const effectivePose: TonePose = isResting ? next.pose : 'halo';
+    // Shells keep the loading spin so release shows motion at once; other poses travel the halo cycle.
+    const effectivePose: TonePose = isResting || next.pose === 'ring' ? next.pose : 'halo';
 
     eligible = next.eligible;
     reducedMotion = next.reducedMotion;
@@ -1017,9 +1018,8 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
       }
     }
 
-    if (reducedMotion) {
+    if (reducedMotion || (eligible && targetPose === 'rest' && !isTransitioning())) {
       stopLoop();
-      snapToTarget();
       syncSize();
       paint(now, true, sizeNow);
       return;
@@ -1032,13 +1032,6 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
         syncSize();
         paint(now, true, sizeNow);
       }
-      return;
-    }
-
-    if (targetPose === 'rest' && !isTransitioning()) {
-      stopLoop();
-      syncSize();
-      paint(now, true, sizeNow);
       return;
     }
 
