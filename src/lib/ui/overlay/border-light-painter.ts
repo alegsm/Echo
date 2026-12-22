@@ -48,8 +48,6 @@ import { restartsOrbCycle, type StatusTone, type TonePose } from './state-tone';
 const TAU = Math.PI * 2;
 /** The pill's light keeps one tempo in every tone, idle included, as it did on its own page clock. */
 const PILL_TONE_SPEED = 3;
-/** Full voice raises the moving light's alpha by this share; colour and geometry stay. */
-const VOICE_GAIN = 0.8;
 /** Frame smoothing between native level updates: quick rise, softer return to the unboosted light. */
 const VOICE_ATTACK_MS = 20;
 const VOICE_RELEASE_MS = 85;
@@ -458,7 +456,7 @@ export function createOrbLightPainter(doc: Document): OrbLightPainter {
   }
 
   function voiceGain(): number {
-    return eligible && !reducedMotion ? 1 + VOICE_GAIN * voice : 1;
+    return eligible && !reducedMotion ? 1 + voice : 1;
   }
 
   function fillBuffer(buf: Float32Array, bins: number, shape: LightShape, perimeter?: number): void {

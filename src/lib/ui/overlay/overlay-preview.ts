@@ -30,17 +30,24 @@ export type PreviewWord = {
   awaitingGlow?: boolean;
   outgoing?: boolean;
   concealed?: boolean;
-  revised?: boolean;
   chunkOrdinal: number;
   arrivedAt: number;
   revealDelayMs: number;
   revealDurationMs: number;
 };
 
+export function revealStart(word: PreviewWord) {
+  return word.arrivedAt + word.revealDelayMs;
+}
+
+export function revealEnd(word: PreviewWord) {
+  return revealStart(word) + word.revealDurationMs;
+}
+
 /** A remounted word resumes its original timeline, or stays fully revealed. */
 export function previewWordDelay(word: PreviewWord, now: number, reducedMotion = false): number | null {
-  const delay = word.arrivedAt + word.revealDelayMs - now;
-  return reducedMotion || word.revised || delay <= -word.revealDurationMs ? null : delay;
+  const delay = revealStart(word) - now;
+  return reducedMotion || delay <= -word.revealDurationMs ? null : delay;
 }
 
 type PreviewWordAnimation = { wordId: string; delayMs: number | null };
@@ -60,9 +67,9 @@ export function previewCaretState(words: PreviewWord[], now: number, reducedMoti
   if (reducedMotion) return null;
   for (let wordIndex = words.length - 1; wordIndex >= 0; wordIndex--) {
     const word = words[wordIndex];
-    const start = word.arrivedAt + word.revealDelayMs;
-    if (now < start) continue;
-    const progress = Math.min((now - start) / word.revealDurationMs, 1);
+    const start = revealStart(word);
+    if (word.concealed || now < start) continue;
+    const progress = word.revealDurationMs ? Math.min((now - start) / word.revealDurationMs, 1) : 1;
     const end = start + word.revealDurationMs;
     const opacity = wordIndex === words.length - 1
       ? Math.max(0, 1 - Math.max(0, now - end) / PREVIEW_CARET_FADE_MS) : 1;
@@ -85,7 +92,7 @@ type OverlayPreview = {
   phase: 'hidden' | 'visible' | 'fading';
   cleared: boolean;
   canCorrect?: boolean;
-  pending?: { words: PreviewWord[]; swapAt: number };
+  pending?: { words: PreviewWord[]; swapAt: number; strikes: { sources: string[]; targets: string[] }[] };
   releaseUntil?: number;
   completed?: boolean;
   fadeUntil?: number;
@@ -129,57 +136,78 @@ function align(previous: string[], next: string[]): (number | undefined)[] {
   return matches;
 }
 
-function snapshotWords(previous: PreviewWord[], projection: PartialTranscriptProjection, now: number,
+function snapshotWords(previous: PreviewWord[], projection: PartialTranscriptProjection, tokens: RegExpExecArray[], now: number,
   plan: ReturnType<typeof editPlan>, measured: boolean, final: boolean): PreviewWord[] {
   const { text, dictationId, ordinal } = projection;
   const changedWords = plan?.ranges ?? [];
-  const tokens = [...text.matchAll(/\P{White_Space}+/gu)];
   let range = 0;
   const changed = tokens.map(token => {
     while (range < changedWords.length &&
       (changedWords[range].end <= token.index || changedWords[range].start === changedWords[range].end)) range++;
     return range < changedWords.length && changedWords[range].start < token.index + token[0].length;
   });
-  // A confirmed final replaces queued speech, including unchanged words.
-  // Reusing those nodes would keep their concealment and scheduled reveals.
-  const matches = align(previous.map((word, i) => plan?.outgoing.has(i) || (final && word.concealed) ? '' : word.text),
-    tokens.map((token, i) => projection.corrections && changed[i] ? ' ' : token[0]));
-  let appendFrom = 0;
-  let consumed = 0;
-  // New text inside an edit borrows the old timeline. Only a genuine tail
-  // extends the writing edge, even when a correction arrives after it faded.
-  for (let i = 0; i < matches.length; i++) {
-    const index = matches[i];
-    if (index !== undefined) {
-      appendFrom = i + 1;
-      consumed = index + 1;
+  const words: PreviewWord[] = [];
+  let old = 0;
+
+  // Divide a source interval among its replacements. An insertion has only
+  // the space between anchors, possibly a single instant between chunks.
+  function replace(end: number, to: number) {
+    if (words.length < end) {
+      const first = previous[old];
+      const left = previous[old - 1];
+      const start = old === to && left ? revealEnd(left) : revealStart(first);
+      const stop = old < to ? revealEnd(previous[to - 1]) : revealStart(first);
+      const duration = Math.max(0, stop - start) / (end - words.length);
+      const offset = words.length;
+      while (words.length < end) {
+        const i = words.length;
+        words.push({
+          id: JSON.stringify([dictationId, ordinal, i]), text: tokens[i][0], chunkOrdinal: ordinal,
+          arrivedAt: now, revealDelayMs: start + (i - offset) * duration - now,
+          revealDurationMs: duration
+        });
+      }
     }
+    old = to;
   }
-  appendFrom = Math.min(tokens.length, appendFrom + previous.length - consumed);
-  if (consumed < previous.length) {
-    while (changed[appendFrom]) appendFrom++;
+
+  // Verified source spans pin the alignment on both sides. Within each gap
+  // unchanged words keep their keys, mounted animations and absolute times.
+  function gap(end: number, to: number, tail = false) {
+    const offset = words.length, from = old;
+    const matches = align(previous.slice(from, to).map(w => final && w.concealed ? '' : w.text),
+      tokens.slice(offset, end).map((t, i) => projection.corrections && changed[offset + i] ? ' ' : t[0]));
+    matches.forEach((index, i) => {
+      if (index === undefined) return;
+      replace(offset + i, from + index);
+      words.push(previous[old++]);
+    });
+    if (tail) {
+      end = Math.min(end, words.length + to - old);
+      if (old < to) while (changed[end]) end++;
+    }
+    replace(end, to);
   }
-  const appended = tokens.slice(appendFrom).map(token => token[0]);
-  const tail = schedule(previous, appended, dictationId, ordinal, now, appendFrom);
-  let old = 0, end = 0;
-  return tokens.map(([value], i) => {
+
+  for (const span of plan?.spans ?? []) {
+    gap(span.start, span.from);
+    replace(span.end, span.to);
+  }
+  gap(tokens.length, previous.length, true);
+  const appended = tokens.slice(words.length).map(token => token[0]);
+  words.push(...schedule(previous, appended, dictationId, ordinal, now, words.length));
+  let end = 0;
+  return words.map((word, i) => {
     const start = tokens[i].index;
     const separator = text.slice(end, start);
-    end = start + value.length;
+    end = start + word.text.length;
     const trailing = i === tokens.length - 1 ? text.slice(end) : '';
-    const index = matches[i];
-    if (index !== undefined) {
-      old = index + 1;
-      const word = previous[index];
-      return word.separator === separator && word.trailing === trailing ? word : { ...word, separator, trailing };
-    }
-    const revised = i < appendFrom || final;
-    const word = revised ? {
-      ...previous[Math.min(old++, previous.length - 1)],
-      text: value, id: JSON.stringify([dictationId, ordinal, i]), chunkOrdinal: ordinal, revised
-    } : tail[i - appendFrom];
-    const emphasisUntil = changed[i] && !measured ? now + (revised ? 0 : word.revealDelayMs) + EMPHASIS_MS : undefined;
-    return { ...word, separator, trailing, emphasisUntil, awaitingGlow: measured && changed[i], concealed: false };
+    if (word.separator === separator && word.trailing === trailing) return word;
+    if (word.chunkOrdinal !== ordinal) return { ...word, separator, trailing };
+    // A confirmed final has no queued wipe, even when the source was concealed.
+    if (final) word = { ...word, arrivedAt: 0, revealDelayMs: 0, revealDurationMs: 0 };
+    const emphasisUntil = changed[i] && !measured ? Math.max(now, revealStart(word)) + EMPHASIS_MS : undefined;
+    return { ...word, separator, trailing, emphasisUntil, awaitingGlow: measured && changed[i] };
   });
 }
 
@@ -188,7 +216,7 @@ function schedule(previous: PreviewWord[], appended: string[], dictationId: stri
     + Math.max(0, appended.length - 1);
   const intervalMs = characterCount ? Math.min(PREVIEW_CHARACTER_MS, PREVIEW_CHUNK_MAX_MS / characterCount) : 0;
   const last = previous.at(-1);
-  const previousEnd = last ? last.arrivedAt + last.revealDelayMs + last.revealDurationMs : now;
+  const previousEnd = last ? revealEnd(last) : now;
   let revealDelayMs = Math.max(0, previousEnd - now);
   return appended.map((word, index) => {
     const revealDurationMs = Array.from(word).length * intervalMs;
@@ -242,8 +270,9 @@ function advance(state: OverlayPreview, now: number, measured?: ReadonlySet<stri
     const word = state.words[i];
     let next = word;
     if (word.awaitingGlow && measured) {
-      if (measured.has(word.id)) next = { ...word, awaitingGlow: false, emphasisUntil: now + EMPHASIS_MS };
-      else if (word.revised || now >= word.arrivedAt + word.revealDelayMs + word.revealDurationMs) next = settle(word);
+      if (!word.concealed && measured.has(word.id) && now >= revealStart(word)) {
+        next = { ...word, awaitingGlow: false, emphasisUntil: now + EMPHASIS_MS };
+      } else if (now >= revealEnd(word)) next = settle(word);
     } else if (word.emphasisUntil && (now >= word.emphasisUntil || (measured && !measured.has(word.id)))) {
       next = settle(word);
     }
@@ -264,8 +293,10 @@ function release(state: OverlayPreview, now: number, visible?: ReadonlySet<strin
   const last = state.words.findLastIndex(w => visible?.has(w.id));
   const words = last === state.words.length - 1 ? state.words :
     state.words.map((w, i) => i > last ? { ...settle(w), concealed: true } : w);
+  // A queued target can pass its start during red without ever reaching the screen.
+  const edge = Math.min(now, revealEnd(words[last]));
   const pending = state.pending && { ...state.pending, words: state.pending.words.map(word =>
-    !word.revised && !visible?.has(word.id) && word.arrivedAt + word.revealDelayMs >= now
+    !visible?.has(word.id) && revealStart(word) >= edge
       ? { ...settle(word), concealed: true } : word) };
   return { ...state, words, pending, releaseUntil: now + RELEASE_MS };
 }
@@ -274,29 +305,34 @@ function reconcile(state: OverlayPreview, projection: PartialTranscriptProjectio
   visible?: ReadonlySet<string>, final = false): OverlayPreview {
   const previous = (state.pending?.words ?? state.words).slice(-768);
   const { text, corrections, changedWords } = projection;
-  const plan = editPlan(text, previous, state.ordinal, corrections, changedWords);
+  const tokens = [...text.matchAll(/\P{White_Space}+/gu)];
+  const plan = editPlan(text, tokens, previous, state.ordinal, corrections, changedWords);
   if (final && !plan) return state;
   // A valid silent refresh still owns the final text. Cancel any pending
   // strike whose target the final snapshot supersedes.
   if (plan?.stale || (final && !plan?.ranges.length)) {
-    const words = snapshotWords(previous, projection, now, plan, true, final).map(settle);
+    const words = snapshotWords(previous, projection, tokens, now, plan, true, final).map(settle);
     return { ...state, text, words, pending: undefined };
   }
-  const words = snapshotWords(previous, projection, now, plan, visible !== undefined, final);
+  const words = snapshotWords(previous, projection, tokens, now, plan, visible !== undefined, final);
   if (final) state = { ...state, text };
-  const red = new Set<string>();
-  for (const i of plan?.outgoing ?? []) {
-    const id = previous[i].id;
-    if (visible?.has(id)) red.add(id);
+  const ids = new Set(words.map(w => w.id));
+  const strikes = state.pending?.strikes.filter(s => !s.targets.length || s.targets.some(id => ids.has(id))) ?? [];
+  const retain = strikes.length > 0;
+  for (const { from, to, start, end } of plan?.spans ?? []) {
+    const sources = previous.slice(from, to).filter(w => !w.concealed && visible?.has(w.id)).map(w => w.id);
+    if (sources.length) strikes.push({ sources, targets: words.slice(start, end).map(w => w.id) });
   }
-  // Appends during red preserve the deadline and the pending corrected nodes.
-  const retain = state.pending && words.some(w => w.awaitingGlow && previous.some(p => p.id === w.id));
-  if (retain) for (const word of state.words) if (word.outgoing) red.add(word.id);
-  if (!red.size) return { ...state, words, pending: undefined };
+  if (!strikes.length) return { ...state, words, pending: undefined };
+  const red = new Set(strikes.flatMap(s => s.sources));
   return {
     ...state,
-    words: state.words.map(w => red.has(w.id) ? { ...settle(w), outgoing: true } : w.outgoing ? settle(w) : w),
-    pending: { words, swapAt: retain ? state.pending!.swapAt : now + RED_MS }
+    words: state.words.map(w => {
+      if (red.has(w.id)) return w.outgoing ? w : { ...settle(w), outgoing: true };
+      if (!ids.has(w.id) && (w.outgoing || (!visible?.has(w.id) && revealEnd(w) > now))) return { ...settle(w), concealed: true };
+      return w;
+    }),
+    pending: { words, strikes, swapAt: retain ? state.pending!.swapAt : now + RED_MS }
   };
 }
 

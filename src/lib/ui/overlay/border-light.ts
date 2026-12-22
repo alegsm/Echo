@@ -549,7 +549,9 @@ export function fillRestLight(out: Float32Array, bins: number): void {
 /**
  * Expand binned RGB light and the radial cross-section into an unpremultiplied
  * RGBA texture buffer (alpha = max channel), matching the lab `rim()` encoding.
- * `gain` scales only alpha, so colour holds and a saturated core stays at full alpha.
+ * Speech (gain 1..2) lifts each channel by the same fraction of its headroom,
+ * preserving hue even at full alpha. Raise the softer rows more than the core
+ * with a smooth curve that keeps zero transparent and full coverage opaque.
  */
 export function fillLightTexture(
   light: Float32Array,
@@ -559,6 +561,9 @@ export function fillLightTexture(
   out: Uint8ClampedArray,
   gain = 1
 ): void {
+  const pulse = smoothstep(gain - 1);
+  const lift = 0.46 * pulse;
+  const width = 3.5 * pulse;
   for (let r = 0; r < rows; r++) {
     const f = profile[r];
     const rowOffset = r * bins * 4;
@@ -577,17 +582,12 @@ export function fillLightTexture(
         out[k + 1] = 0;
         out[k + 2] = 0;
         out[k + 3] = 0;
-      } else if (alpha < 255) {
-        const unit = 255 / alpha;
-        out[k] = cr * unit;
-        out[k + 1] = cg * unit;
-        out[k + 2] = cb * unit;
-        out[k + 3] = alpha * gain;
       } else {
-        out[k] = cr;
-        out[k + 1] = cg;
-        out[k + 2] = cb;
-        out[k + 3] = 255;
+        const unit = (255 / alpha) * (1 - lift);
+        out[k] = cr * unit + 255 * lift;
+        out[k + 1] = cg * unit + 255 * lift;
+        out[k + 2] = cb * unit + 255 * lift;
+        out[k + 3] = alpha * (1 + width) / (1 + width * alpha / 255);
       }
     }
   }

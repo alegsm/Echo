@@ -315,6 +315,94 @@ test('expanding a settled replacement into several changed words leaves the care
   expect(previewTiming.previewCaretState(revised.words, 1000)).toBeNull();
 });
 
+test('a correction borrows the future or elapsed part of the source wipe and glows only at reveal', () => {
+  const first = reduceOverlayPreview(emptyPreview, partial({
+    text: 'We should leave by the end of the light', changedWords: [], corrections: { tailStart: 0, edits: [] }
+  }), 0);
+  const correction = partial({
+    ordinal: 1, text: 'We should leave by the end of the night', changedWords: [],
+    corrections: { tailStart: 0, baseOrdinal: 0, edits: [{ fromStart: 34, fromEnd: 39, start: 34, end: 39 }] }
+  });
+  const queued = reduceOverlayPreview(first, correction, 165);
+  const night = queued.words.at(-1)!;
+  expect(night.emphasisUntil).toBe(408 + previewTiming.EMPHASIS_MS);
+  expect(previewTiming.previewWordDelay(night, 165)).toBe(243);
+  expect(previewTiming.previewWordDelay(night, 438)).toBe(-30);
+  expect(previewTiming.previewWordDelay(night, 468)).toBeNull();
+  for (const now of [165, 407, 408, 438, 468, 768]) {
+    expect(previewTiming.previewCaretState(queued.words, now)).toEqual(previewTiming.previewCaretState(first.words, now));
+  }
+  const partialWipe = reduceOverlayPreview(first, correction, 438, new Set());
+  expect(previewTiming.previewWordDelay(partialWipe.words.at(-1)!, 438)).toBe(-30);
+  const measured = reduceOverlayPreview(first, correction, 165, new Set());
+  const released = reduceOverlayPreview(measured, partial({ phase: 'completed' }), 180, new Set([first.words[0].id]));
+  expect(released.words.at(-1)).toMatchObject({ concealed: true, awaitingGlow: false });
+  expect(reduceOverlayPreview(released, { type: 'preview_tick' }, 500).words.at(-1)?.concealed).toBeTrue();
+});
+
+test('adjacent edits share only their own source spans, including a contraction and a true append', () => {
+  const first = reduceOverlayPreview(emptyPreview, partial({ text: 'go north by bus', changedWords: [] }), 0);
+  const next = reduceOverlayPreview(first, partial({
+    ordinal: 1, text: 'go  up hill\tbusway now ', corrections: { tailStart: 0, baseOrdinal: 0, edits: [
+      { fromStart: 3, fromEnd: 8, start: 4, end: 11 },
+      { fromStart: 9, fromEnd: 15, start: 12, end: 18 }
+    ] }
+  }), 10);
+  expect(next.words.map(w => w.separator! + w.text + w.trailing!).join('')).toBe(next.text);
+  const [, up, hill, busway, now] = next.words;
+  const start = (w: typeof up) => w.arrivedAt + w.revealDelayMs;
+  expect(start(up)).toBe(36);
+  expect(start(hill)).toBeGreaterThan(start(up));
+  expect(start(hill)).toBeGreaterThanOrEqual(start(up) + up.revealDurationMs);
+  expect(start(hill) + hill.revealDurationMs).toBe(96);
+  expect(start(busway)).toBe(108);
+  expect(start(busway) + busway.revealDurationMs).toBe(180);
+  expect(start(now)).toBe(180);
+  expect(now.revealDurationMs).toBe(36);
+  expect(previewTiming.previewWordDelay(busway, 10)).toBe(98);
+});
+
+test.each([false, true])('an inserted word fits between stable anchors, gapless=%s', gapless => {
+  const initial = reduceOverlayPreview(emptyPreview, partial({ text: gapless ? 'go' : 'go home', changedWords: [] }), 0);
+  const first = gapless ? reduceOverlayPreview(initial, partial({ ordinal: 1, text: 'go home', changedWords: [] }), 5) : initial;
+  const next = reduceOverlayPreview(first, partial({ ordinal: 2, text: 'go right home',
+    corrections: { tailStart: 0, baseOrdinal: first.ordinal, edits: [{ start: 3, end: 8 }] }
+  }), 10);
+  expect(next.words[0]).toBe(first.words[0]);
+  expect(next.words[2]).toBe(first.words[1]);
+  expect(previewTiming.previewWordDelay(next.words[1], 10)).toBe(14);
+  expect(next.words[1].revealDurationMs).toBe(gapless ? 0 : 12);
+  expect(previewTiming.previewWordDelay(next.words[1], gapless ? 24 : 36)).toBeNull();
+  expect(previewTiming.previewCaretState(next.words, 24)?.progress).toBe(0);
+});
+
+test('a strike never exposes a queued source and a superseding deletion cancels only its pending target', () => {
+  const first = reduceOverlayPreview(emptyPreview, partial({ text: 'one two three four', changedWords: [] }), 0);
+  const seen = new Set([first.words[0].id]);
+  const red = reduceOverlayPreview(first, partial({ ordinal: 1, text: 'One Two three four',
+    corrections: { baseOrdinal: 0, tailStart: 0, edits: [
+      { fromStart: 0, fromEnd: 3, start: 0, end: 3 }, { fromStart: 4, fromEnd: 7, start: 4, end: 7 }
+    ] }
+  }), 40, seen);
+  expect(red.words[0].outgoing).toBeTrue();
+  expect(red.words[1].concealed).toBeTrue();
+  expect(previewTiming.previewCaretState(red.words, 60)?.wordIndex).toBe(0);
+  const released = reduceOverlayPreview(red, partial({ phase: 'completed' }), 65, seen);
+  const frozen = reduceOverlayPreview(released, { type: 'preview_tick' }, 140);
+  expect(frozen.words.filter(w => !w.concealed).map(w => w.text)).toEqual(['One']);
+  expect(frozen.words[1].awaitingGlow).toBeFalse();
+  const updated = reduceOverlayPreview(red, partial({ ordinal: 2, text: 'One three four',
+    corrections: { baseOrdinal: 1, tailStart: 0, edits: [{ fromStart: 4, fromEnd: 7, start: 4, end: 4 }] }
+  }), 65, seen);
+  expect(previewTiming.nextPreviewDeadline(updated)).toBe(140);
+  expect(updated.words[0].outgoing).toBeTrue();
+  expect(updated.words[1].concealed).toBeTrue();
+  const swapped = reduceOverlayPreview(updated, { type: 'preview_tick' }, 140);
+  expect(swapped.words.map(w => w.text)).toEqual(['One', 'three', 'four']);
+  expect(swapped.words.filter(w => w.awaitingGlow).map(w => w.text)).toEqual(['One']);
+  expect(swapped.words.slice(1)).toEqual(first.words.slice(2));
+});
+
 test('a verified correction holds only visible outgoing words, swaps once and fades after the incoming glow', () => {
   const first = reduceOverlayPreview(emptyPreview, partial({ text: 'please open git hub now', changedWords: [] }), 0);
   const seen = new Set(first.words.map(w => w.id));
@@ -368,7 +456,9 @@ test('duplicate anchors, Unicode, malformed ranges and superseding edits do not 
   }), 500, seen);
   const revision = edit(6, 8);
   expect(revision.words.filter(w => w.outgoing).map(w => w.id)).toEqual([initial.words[2].id]);
-  for (const state of [edit(1, 2), edit(6, 80), edit(6, 8, 1)]) expect(state.words.some(w => w.outgoing)).toBe(false);
+  for (const state of [edit(1, 2), edit(6, 80), edit(6, 8, 1), edit(3, 5)]) {
+    expect(state.words.some(w => w.outgoing || w.awaitingGlow || w.emphasisUntil)).toBe(false);
+  }
   const newer = reduceOverlayPreview(revision, partial({ ordinal: 2, text: '🎧 go gone now', changedWords: [] }), 530, seen);
   expect(reduceOverlayPreview(newer, { type: 'preview_tick' }, 700, seen).words[2].text).toBe('gone');
   const removed = reduceOverlayPreview(initial, partial({ ordinal: 1, text: '🎧 go now', changedWords: [],
@@ -457,6 +547,10 @@ test('a restart strikes the first copy and keeps the second copy’s word IDs', 
 test('a missing base refreshes silently and a bounded final tail can replace text without highlights', () => {
   const first = reduceOverlayPreview(emptyPreview, partial({ text: 'go go now', changedWords: [] }), 0);
   const seen = new Set(first.words.map(w => w.id));
+  const wrongCopy = reduceOverlayPreview(first, partial({ ordinal: 1, text: 'go GO now', changedWords: [],
+    corrections: { tailStart: 0, baseOrdinal: 0, edits: [{ start: 3, end: 5, fromStart: 0, fromEnd: 2 }] }
+  }), 500, seen);
+  expect(wrongCopy.words.some(w => w.awaitingGlow || w.outgoing)).toBeFalse();
   const missing = reduceOverlayPreview(emptyPreview, partial({ ordinal: 3, text: 'go GO now', changedWords: [],
     corrections: { tailStart: 0, baseOrdinal: 2, edits: [{ start: 3, end: 5, fromStart: 3, fromEnd: 5 }] }
   }), 500, new Set());

@@ -6,7 +6,7 @@
   import type { DictationActions, EchoSnapshot } from '#lib/core/types.ts';
   import type { OverlayState } from './overlay-controller';
   import type { StatusTone, TonePose } from './state-tone';
-  import { EMPHASIS_MS, PREVIEW_CARET_FADE_MS, previewCaretState, previewContentOffset, previewWordAnimation, type PreviewWord } from './overlay-preview';
+  import { EMPHASIS_MS, PREVIEW_CARET_FADE_MS, previewCaretState, previewContentOffset, previewWordAnimation, revealEnd, revealStart, type PreviewWord } from './overlay-preview';
 
   type SurfaceModel = {
     actions?: DictationActions;
@@ -186,6 +186,7 @@
       let first = 0;
       if (!fullMeasure && rows.length) {
         while (first < previous.length && previous[first].id === words[first]?.id &&
+          previous[first].concealed === words[first].concealed &&
           previous[first].separator === words[first].separator && previous[first].trailing === words[first].trailing) first++;
         first = Math.max(0, first - 1);
         while (first > 0 && rows[first - 1].top === rows[first].top) first--;
@@ -199,11 +200,11 @@
         row.top = rect.top - contentRect.top;
         row.width = rect.width;
         row.bottom = node.offsetTop + node.offsetHeight;
-        row.revealAt = words[i].concealed ? Infinity : settled.has(words[i].id) || words[i].revised ? 0 : Number(node.dataset.revealAtMs);
+        row.revealAt = !words[i].concealed && settled.has(words[i].id) ? 0 : Number(node.dataset.revealAtMs);
       }
       caret = content.querySelector<HTMLElement>('[data-preview-caret]');
       const last = words.at(-1);
-      caretEnd = last && !settled.has(last.id) ? last.arrivedAt + last.revealDelayMs + last.revealDurationMs + PREVIEW_CARET_FADE_MS : 0;
+      caretEnd = last && !settled.has(last.id) ? revealEnd(last) + PREVIEW_CARET_FADE_MS : 0;
       dirty = false;
       fullMeasure = false;
     }
@@ -225,7 +226,7 @@
         const visible: string[] = [];
         for (let i = 0; i < rows.length; i++) {
           const row = rows[i];
-          if (row.revealAt >= now && !words[i].revised) {
+          if (row.revealAt > now) {
             nextReveal = Math.min(nextReveal, row.revealAt);
             continue;
           }
@@ -261,7 +262,7 @@
     observer.observe(clip);
     // Literal whitespace edits can update a text node without changing any keys.
     const wordsObserver = new MutationObserver(() => invalidate());
-    wordsObserver.observe(content, { childList: true, subtree: true, characterData: true });
+    wordsObserver.observe(content, { childList: true, subtree: true, characterData: true, attributeFilter: ['data-reveal-at-ms'] });
     const fonts = document.fonts;
     const fontChanged = () => invalidate(true);
     fonts?.addEventListener('loadingdone', fontChanged);
@@ -322,7 +323,7 @@
                     data-word-id={word.id}
                     data-chunk-ordinal={word.chunkOrdinal}
                     data-reveal-delay-ms={word.revealDelayMs}
-                    data-reveal-at-ms={word.arrivedAt + word.revealDelayMs}
+                    data-reveal-at-ms={word.concealed ? Infinity : revealStart(word)}
                     data-reveal-duration-ms={word.revealDurationMs}
                     class="preview-word"
                     class:preview-outgoing={word.outgoing}

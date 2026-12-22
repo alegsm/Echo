@@ -425,14 +425,15 @@ function cycleTexture(shape: 'orb' | 'pill', clockSeconds: number, dpr: number) 
   return out;
 }
 
-// Voice may only raise alpha within the 1.8x bound: colour, footprint and saturated texels stay.
+// Speech can lift colour and alpha, keeping white centres and transparent texels exact.
 function voiceBoost(actual: Uint8ClampedArray, base: Uint8ClampedArray) {
   let violations = 0, sum = 0, baseSum = 0, saturated = 0;
   for (let k = 0; k < base.length; k += 4) {
-    if (actual[k] !== base[k] || actual[k + 1] !== base[k + 1] || actual[k + 2] !== base[k + 2]) violations++;
-    // Stored alpha is rounded, so the bound allows the half step the unrounded alpha may hold.
-    if (actual[k + 3] < base[k + 3] || actual[k + 3] > Math.min(255, Math.round((base[k + 3] + 0.5) * 1.8))) violations++;
-    if (base[k + 3] === 0 && actual[k + 3] !== 0) violations++;
+    for (let c = k; c < k + 3; c++) {
+      if (actual[c] < base[c] || actual[c] > Math.ceil((255 + base[c]) / 2)) violations++;
+    }
+    if (actual[k + 3] < base[k + 3]) violations++;
+    if (!base[k + 3] && (actual[k] || actual[k + 1] || actual[k + 2] || actual[k + 3])) violations++;
     if (base[k + 3] === 255) saturated++;
     sum += actual[k + 3];
     baseSum += base[k + 3];
@@ -472,12 +473,16 @@ test('voice brightens the moving light in proportion, keeps colour and phase in 
 
     // Louder input brightens more; the core stays saturated and the cycle keeps its clock.
     light.level = 0.5;
+    through(32);
+    const rising = voiceBoost(orb(), cycleTexture('orb', clock, dpr));
     through(160);
     const half = voiceBoost(orb(), cycleTexture('orb', clock, dpr));
     light.level = 1;
     through(320);
     const full = voiceBoost(orb(), cycleTexture('orb', clock, dpr));
-    expect(half.violations + full.violations).toBe(0);
+    expect(rising.violations + half.violations + full.violations).toBe(0);
+    expect(rising.ratio).toBeGreaterThan(1);
+    expect(rising.ratio).toBeLessThan(half.ratio);
     expect(full.saturated).toBeGreaterThan(0);
     expect(half.ratio).toBeGreaterThan(1.15);
     expect(full.ratio).toBeGreaterThan(half.ratio + 0.1);
@@ -632,7 +637,48 @@ test('preview batches geometry reads, moves the caret by transform, then sleeps 
   } finally { contentStyleObserver.disconnect(); prototype.getBoundingClientRect = original; await h.cleanup(); }
 });
 
-// Keep: warning-only layers mirror the orb canvas shape; host renders and traces verify colour and compositing.
+test('the mounted overlay waits for the corrected word’s original wipe before reporting it visible', async () => {
+  const h = await overlay();
+  const proto = h.window.HTMLElement.prototype;
+  const original = proto.getBoundingClientRect;
+  proto.getBoundingClientRect = function() {
+    return { left: 0, top: 0, width: 32, height: 18, bottom: 18, right: 32, x: 0, y: 0, toJSON() {} } as any;
+  };
+  const words = () => [...h.target.querySelectorAll<import('happy-dom').HTMLElement>('[data-preview-word]')];
+  const send = (ordinal: number) => h.send({ type: 'partial_transcript_changed', projection: {
+    dictationId: 'live', phase: 'active', eligible: true, ordinal, changedWords: [],
+    text: 'We should leave by the end of the ' + (ordinal ? 'night' : 'light'),
+    corrections: ordinal ? { tailStart: 0, baseOrdinal: 0, edits: [{ start: 34, end: 39, fromStart: 34, fromEnd: 39 }] }
+      : { tailStart: 0, edits: [] }
+  } });
+  try {
+    await h.state('recording');
+    await send(0);
+    const clip = h.target.querySelector('[data-preview-clip]')!;
+    Object.defineProperties(clip, { clientHeight: { value: 36 }, clientWidth: { value: 296 } });
+    const before = words();
+    for (const node of before) Object.defineProperty(node, 'offsetHeight', { value: 18 });
+    const caret = h.target.querySelector('[data-preview-caret]');
+    h.frame(165);
+    await send(1);
+    const night = words().at(-1)!;
+    Object.defineProperty(night, 'offsetHeight', { value: 18 });
+    expect(night.textContent).toBe('night');
+    expect(night.classList.contains('preview-word-settled')).toBeFalse();
+    expect(night.style.getPropertyValue('--reveal-delay')).toBe('243ms');
+    expect(words()[7]).toBe(before[7]);
+    expect(h.target.querySelector('[data-preview-caret]')).toBe(caret);
+    for (const [id, timer] of h.timers) if (timer.delay === 232) { h.timers.delete(id); timer.fn(); }
+    h.flush();
+    h.frame(407);
+    expect(night.classList.contains('preview-replaced')).toBeFalse();
+    h.frame(409);
+    expect(night.classList.contains('preview-replaced')).toBeTrue();
+    expect(night.style.getPropertyValue('--reveal-delay')).toBe('243ms');
+    expect(words().at(-1)).toBe(night);
+  } finally { proto.getBoundingClientRect = original; await h.cleanup(); }
+});
+
 test('replacement motion keeps stable nodes and caret, and stops on notices or reduced motion', async () => {
   const h = await surface();
   let preview = emptyPreview;
@@ -1470,7 +1516,7 @@ test.each(['projection', 'delivery', 'silent'])('visible release with %s first s
 });
 
 // Runs one script twice with the same frames and events, levels only in the first run,
-// so equal textures mean no pulse and a bounded alpha rise means the pulse reached the light.
+// so equal textures mean no pulse and broader coverage means the pulse reached the light.
 test('the voice pulse follows fresh levels of the live recording through its preview, and leaves for notices, warnings, details, hiding and stop', async () => {
   const original = Date.now;
   async function run(withLevels: boolean) {
@@ -1509,7 +1555,13 @@ test('the voice pulse follows fresh levels of the live recording through its pre
       await level(1); // 2
       h.elapse(t);
       tick(600);
-      shot(); // 3: expired, back to the unboosted light
+      if (withLevels) {
+        for (const [sessionId, value] of [['s-a', NaN], ['s-a', 1.1], ['other', 1]] as const) {
+          await h.send({ type: 'recording_level', intentId: 'a', sessionId, measuredAtMs: now, level: value });
+        }
+      }
+      tick();
+      shot(); // 3: expired, invalid and foreign levels leave the light unboosted
       h.hidden(true);
       now += 10;
       h.hidden(false);
@@ -1567,6 +1619,7 @@ test('the voice pulse follows fresh levels of the live recording through its pre
     expect(shot.where).toBe(quiet[index].where);
     const boost = voiceBoost(shot.texture, quiet[index].texture);
     expect(boost.violations).toBe(0);
+    if (boost.ratio === 1) expect(shot.texture).toEqual(quiet[index].texture);
     return boost.ratio > 1.15 ? shot.where : boost.ratio === 1 ? '' : `partial ${boost.ratio}`;
   });
   expect(pulsed).toEqual([

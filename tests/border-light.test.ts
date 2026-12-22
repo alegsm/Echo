@@ -308,6 +308,47 @@ test('cycle and spin laws satisfy lap timing, gap schedule, wrap continuity and 
   expect(easeInOut(0.25) + easeInOut(0.75)).toBeCloseTo(1, 5);
 });
 
+test.each(['orb', 'pill'] as const)('speech brightens and widens the same coloured %s highlights at 2×', shape => {
+  const bins = shape === 'orb' ? ORB_BINS : PILL_BINS;
+  const light = new Float32Array(bins * 3);
+  const profile = buildProfile(2);
+  const phase = evalCyclePhase(0.8, { ...STILL_PHASE });
+  addHighlights(light, bins, phase, pair(TONE_COLOR.active, [[0, 0, 0], [0, 0, 0]]), shape);
+  const render = (gain?: number) => {
+    const out = new Uint8ClampedArray(bins * profile.length * 4);
+    fillLightTexture(light, profile, bins, profile.length, out, gain);
+    return out;
+  };
+  const quiet = render();
+  expect(render(1)).toEqual(quiet);
+  // Composite over black. Select once so a wider halo cannot dilute the bright sample.
+  const peaks: number[] = [];
+  for (let k = 0; k < quiet.length; k += 4) {
+    const alpha = quiet[k + 3] / 255;
+    if ((quiet[k + 2] - quiet[k]) * alpha >= 50 && Math.max(quiet[k + 1], quiet[k + 2]) * alpha >= 165) peaks.push(k);
+  }
+  expect(peaks.length).toBeGreaterThan(0);
+  const columns = new Set(peaks.map(k => k / 4 % bins));
+  const samples = [quiet, render(1.35), render(1.75), render(2)].map(texture => {
+    let luma = 0, coverage = 0;
+    for (const k of peaks) {
+      luma += (0.2126 * texture[k] + 0.7152 * texture[k + 1] + 0.0722 * texture[k + 2]) * texture[k + 3] / 255;
+      const hue = (t: Uint8ClampedArray) => rgbToHsl([t[k], t[k + 1], t[k + 2]]).h;
+      expect(Math.abs(signedHueDelta(hue(texture), hue(quiet)))).toBeLessThan(2);
+    }
+    for (const bin of columns) for (let row = 0; row < profile.length; row++) {
+      if (texture[(row * bins + bin) * 4 + 3] >= 128) coverage++;
+    }
+    return { luma: luma / peaks.length, coverage };
+  });
+  for (let i = 1; i < samples.length; i++) {
+    expect(samples[i].luma).toBeGreaterThan(samples[i - 1].luma);
+    expect(samples[i].coverage).toBeGreaterThanOrEqual(samples[i - 1].coverage);
+  }
+  expect(samples[2].luma - samples[1].luma).toBeGreaterThanOrEqual(12);
+  expect(samples[2].coverage - samples[1].coverage).toBeGreaterThanOrEqual(columns.size);
+});
+
 test('still pose is deterministic, places white at top and bottom centre flanked by tones, and encodes unpremultiplied texture', () => {
   const tonePair = pair(TONE_COLOR.active, [
     [0, 0, 0],
