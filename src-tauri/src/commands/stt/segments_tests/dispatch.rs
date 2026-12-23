@@ -342,6 +342,170 @@ fn long_release_sends_only_tail_with_one_delay_and_stitches_out_of_order_results
 }
 
 #[test]
+fn hosted_models_upload_long_audio_once_with_frozen_settings() {
+    use crate::commands::stt::settings::freeze_provider_settings;
+    use crate::storage::{LanguageMode, PersistedSettings};
+    use UploadKind::{Pair, Piece, Whole};
+
+    // Failures name the model and duration only, never a prompt, term or transcript.
+    fn same_recognition(left: &FrozenJobSettings, right: &FrozenJobSettings) -> [bool; 6] {
+        [
+            left.provider_id == right.provider_id,
+            left.language_context == right.language_context,
+            left.language == right.language,
+            left.prompt == right.prompt,
+            left.keyterms == right.keyterms,
+            left.options == right.options,
+        ]
+    }
+    let pcm = |wav: &[u8]| crate::audio::wav::pcm16_mono_data(wav).unwrap().to_vec();
+
+    tauri::async_runtime::block_on(async {
+        for model in [
+            ProviderId::GroqWhisperTurbo,
+            ProviderId::OpenAiTranscribe,
+            ProviderId::ElevenLabsScribeV3,
+            ProviderId::DeepgramNova3,
+        ] {
+            for duration in [59_999, 60_000] {
+                let case = format!("{model:?} at {duration} ms");
+                let short = duration < 60_000;
+                let saved = PersistedSettings {
+                    language_mode: if short {
+                        LanguageMode::Dynamic
+                    } else {
+                        LanguageMode::Fixed
+                    },
+                    language: (!short).then(|| "es".into()),
+                    favorite_languages: vec!["es".into(), "en".into()],
+                    phrasebook_terms: vec!["Zorvex".into(), "Quillmar".into()],
+                    custom_prompt: Some("Frozen fixture prompt.".into()),
+                    scribe_keep_fillers: true,
+                    deepgram_share_audio: true,
+                    ..Default::default()
+                };
+                let frozen = freeze_provider_settings(&saved, model).unwrap();
+                // Both of these models send a prompt, so the change is visible for all four.
+                let next_model = if model == ProviderId::GroqWhisperTurbo {
+                    ProviderId::OpenAiTranscribe
+                } else {
+                    ProviderId::GroqWhisperTurbo
+                };
+                let changed = freeze_provider_settings(
+                    &PersistedSettings {
+                        language_mode: if short {
+                            LanguageMode::Fixed
+                        } else {
+                            LanguageMode::Dynamic
+                        },
+                        language: short.then(|| "fr".into()),
+                        favorite_languages: vec!["fr".into(), "de".into()],
+                        phrasebook_terms: vec!["Brandle".into()],
+                        custom_prompt: Some("Later fixture prompt.".into()),
+                        ..Default::default()
+                    },
+                    next_model,
+                )
+                .unwrap();
+                assert_eq!(same_recognition(&frozen, &changed), [false; 6], "{case}");
+
+                let mut bundle = release_audio(duration, 6);
+                let pieces = Arc::make_mut(&mut bundle.segments);
+                pieces[0].cut_kind = crate::audio::SegmentCutKind::Valley;
+                for (ordinal, piece) in (0u8..).zip(pieces.iter_mut()) {
+                    let samples = vec![0.1 * f32::from(ordinal + 1); 16 + usize::from(ordinal)];
+                    let mut wav = crate::audio::encode_wav(&samples, 16_000, 1);
+                    wav[44] = ordinal;
+                    piece.bytes = Some(wav.into());
+                }
+                let source: Vec<_> = bundle
+                    .segments
+                    .iter()
+                    .map(|piece| pcm(piece.bytes.as_ref().unwrap()))
+                    .collect();
+                let live = |count: usize| {
+                    let mut prefix = bundle.clone();
+                    prefix.is_complete = false;
+                    prefix.metadata.duration_ms = count as u64 * 10_000;
+                    prefix.segments = bundle.segments[..count].to_vec().into();
+                    prefix
+                };
+
+                let provider = Arc::new(FakeProvider {
+                    uploads: Some(Mutex::default()),
+                    wav_ordinals: true,
+                    delay_ms: Some(1),
+                    fail: short.then_some(3),
+                    pair_outcomes: vec![(0, Ok("early pair".into()))],
+                    whole_outcome: Some(Ok("whole reply".into())),
+                    ..Default::default()
+                });
+                let jobs = TranscriptionJobs::default();
+                let current = Arc::new(Mutex::new(frozen.clone()));
+                let run = dictation(&jobs, provider.clone(), current.clone());
+                run.submit(&live(1)).unwrap();
+                wait_until(|| provider.calls.lock().unwrap().len() == 1).await;
+                *current.lock().unwrap() = changed;
+                run.submit(&live(2)).unwrap();
+                wait_until(|| provider.pair_completed.load(Ordering::SeqCst) == 1).await;
+                let (_, result) = run.release(&bundle).await.unwrap();
+
+                assert_eq!(
+                    result.provider.transcript,
+                    if short {
+                        "whole reply"
+                    } else {
+                        "piece-0 piece-1 piece-2 piece-3 piece-4 piece-5"
+                    },
+                    "{case}"
+                );
+                let mut uploads = provider.uploads.as_ref().unwrap().lock().unwrap();
+                uploads.sort_by_key(|upload| upload.kind);
+                let kinds: Vec<_> = uploads.iter().map(|upload| upload.kind).collect();
+                let expected = if short {
+                    vec![
+                        Piece(0),
+                        Piece(1),
+                        Piece(2),
+                        Piece(3),
+                        Piece(3),
+                        Piece(4),
+                        Piece(5),
+                        Pair(0),
+                        Whole,
+                    ]
+                } else {
+                    vec![
+                        Piece(0),
+                        Piece(1),
+                        Piece(2),
+                        Piece(3),
+                        Piece(4),
+                        Piece(5),
+                        Pair(0),
+                    ]
+                };
+                assert_eq!(kinds, expected, "{case}");
+                for upload in uploads.iter() {
+                    let kind = upload.kind;
+                    let sent = match kind {
+                        Piece(ordinal) => source[usize::from(ordinal)].clone(),
+                        Pair(left) => source[usize::from(left)..][..2].concat(),
+                        Whole => source.concat(),
+                    };
+                    assert!(pcm(&upload.audio) == sent, "{case}: {kind:?} audio");
+                    assert_eq!(
+                        same_recognition(&upload.settings, &frozen),
+                        [true; 6],
+                        "{case}: {kind:?} settings"
+                    );
+                }
+            }
+        }
+    });
+}
+
+#[test]
 fn partial_events_publish_contiguous_segment_results_once_and_in_ordinal_order() {
     tauri::async_runtime::block_on(async {
         let jobs = TranscriptionJobs::default();

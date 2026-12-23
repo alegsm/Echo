@@ -27,8 +27,23 @@ use crate::services::dictation::{
 };
 use crate::services::transcription_jobs::TranscriptionJobs;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum UploadKind {
+    Piece(u8),
+    Pair(u8),
+    Whole,
+}
+
+struct Upload {
+    kind: UploadKind,
+    settings: FrozenJobSettings,
+    audio: Arc<[u8]>,
+}
+
 #[derive(Default)]
 struct FakeProvider {
+    /// Every request with its audio, recorded only when a test supplies the list.
+    uploads: Option<Mutex<Vec<Upload>>>,
     protected_audio: Mutex<Vec<Arc<[u8]>>>,
     reconstructed: Mutex<Vec<Arc<[u8]>>>,
     pair_calls: Mutex<Vec<(u8, FrozenJobSettings)>>,
@@ -57,6 +72,18 @@ struct FakeProvider {
     preflights_finished: AtomicUsize,
     active: AtomicUsize,
     peak_active: AtomicUsize,
+}
+
+impl FakeProvider {
+    fn record(&self, kind: UploadKind, settings: &FrozenJobSettings, audio: &Arc<[u8]>) {
+        if let Some(uploads) = &self.uploads {
+            uploads.lock().unwrap().push(Upload {
+                kind,
+                settings: settings.clone(),
+                audio: audio.clone(),
+            });
+        }
+    }
 }
 
 impl SegmentProvider for FakeProvider {
@@ -92,6 +119,7 @@ impl SegmentProvider for FakeProvider {
             } else {
                 audio[0]
             };
+            self.record(UploadKind::Piece(ordinal), &settings, &audio);
             let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
             self.peak_active.fetch_max(active, Ordering::SeqCst);
             let first_attempt = {
@@ -145,7 +173,7 @@ impl SegmentProvider for FakeProvider {
                     .edges
                     .iter()
                     .find(|(id, _)| *id == ordinal)
-                    .map_or(Some(confident_edges()), |(_, edges)| *edges),
+                    .map_or_else(|| default_edges(settings.provider_id), |(_, edges)| *edges),
                 transcript,
                 provider_id: Some(settings.provider_id),
                 provider_model: settings.provider_id.model(),
@@ -165,6 +193,7 @@ impl SegmentProvider for FakeProvider {
                 self.reconstructed.lock().unwrap().push(audio.clone());
             }
             let ordinal = audio[44];
+            self.record(UploadKind::Pair(ordinal), &settings, &audio);
             self.pair_calls
                 .lock()
                 .unwrap()
@@ -181,7 +210,7 @@ impl SegmentProvider for FakeProvider {
                 .unwrap_or_else(|| Err(fixture_error(SttJobErrorCode::ProviderLowConfidence)))?;
             Ok(TranscriptionResult {
                 transcript: text,
-                edges: (!self.pair_missing_evidence).then_some(confident_edges()),
+                edges: default_edges(settings.provider_id).filter(|_| !self.pair_missing_evidence),
                 provider_id: Some(settings.provider_id),
                 provider_model: settings.provider_id.model(),
                 provider_ms: 1,
@@ -199,6 +228,7 @@ impl SegmentProvider for FakeProvider {
             if settings.voice_isolation {
                 self.reconstructed.lock().unwrap().push(audio.whole_wav());
             }
+            self.record(UploadKind::Whole, &settings, &audio.whole_wav());
             self.whole_calls.lock().unwrap().push(settings.clone());
             if let Some(release) = self.whole_release.clone() {
                 tauri::async_runtime::spawn_blocking(move || {
@@ -209,7 +239,7 @@ impl SegmentProvider for FakeProvider {
             }
             if let Some(outcome) = &self.whole_outcome {
                 return Ok(TranscriptionResult {
-                    edges: Some(confident_edges()),
+                    edges: default_edges(settings.provider_id),
                     transcript: outcome.clone()?,
                     provider_id: Some(settings.provider_id),
                     provider_model: settings.provider_id.model(),
@@ -360,6 +390,11 @@ fn confident_edges() -> TranscriptionEdges {
         first: edge,
         last: edge,
     }
+}
+
+/// Only Groq reports edge confidence, so the other models return none.
+fn default_edges(provider_id: ProviderId) -> Option<TranscriptionEdges> {
+    provider_id.reports_edge_confidence().then(confident_edges)
 }
 
 fn fixture_error(code: SttJobErrorCode) -> SttJobError {

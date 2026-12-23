@@ -57,6 +57,8 @@ Previews can take longer or wait until release. Echo can split soft sounds acros
 
 Open **AI Correction** to choose how Echo corrects text after Replacements. Local models update the preview while you speak. Hosted models correct the final text. AI Correction starts **Off** on each launch. Browsing models leaves both AI Correction and **Next recording** unchanged.
 
+Echo keeps repeated phrases when it joins pieces of a recording. If you restart a phrase after a pause, you may see it twice. AI Correction can clean up an accidental repeat.
+
 On Apple silicon Macs, choose [ONIVO v2 by minomonchan](https://huggingface.co/minomonchan/ONIVO-speech-correction-v2-GGUF) or [S1-mini by Superwhisper](https://huggingface.co/superwhisper/s1-mini-GGUF). S1-mini runs only when dictation has an explicit English language hint. Choose Fixed English, or Automatic with an English Apple Speech locale. S1-mini skips Dynamic. Both models use [llama.cpp](https://github.com/ggml-org/llama.cpp/releases/tag/b13171).
 
 Choose **Download** to install a model with its engine. The first download is about 547 MB for ONIVO or 502 MB for S1-mini. Echo reuses the other model’s verified engine when possible. **Cancel** keeps saved progress. **Resume** downloads the remaining bytes or verifies complete files offline. If Echo already verified an installation, go straight to **Use**.

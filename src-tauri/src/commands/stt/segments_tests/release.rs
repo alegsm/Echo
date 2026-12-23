@@ -1838,7 +1838,7 @@ fn local_winners_past_the_request_limit_keep_only_the_newest_changes() {
 }
 
 #[test]
-fn dynamic_overlap_keeps_only_new_speech_and_skips_s1() {
+fn dynamic_correction_keeps_trailing_speech_and_skips_s1() {
     use crate::services::{dictation::LanguageContext, polish::Ready};
     tauri::async_runtime::block_on(async {
         for s1 in [false, true] {
@@ -1851,7 +1851,7 @@ fn dynamic_overlap_keeps_only_new_speech_and_skips_s1() {
                 delay_ms: Some(1),
                 outcomes: vec![
                     (0, Ok("when we visit the library with our friends we speak two languages.".into())),
-                    (1, Ok("speak two languages. seguimos con otra frase mientras nos preparamos para volver a casa mañana".into())),
+                    (1, Ok("seguimos con otra frase mientras nos preparamos para volver a casa mañana".into())),
                     (2, Ok("y más".into())),
                 ],
                 ..Default::default()

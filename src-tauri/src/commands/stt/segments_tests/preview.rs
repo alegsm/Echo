@@ -146,19 +146,19 @@ fn segments_seams_match_ordered_preview_and_final_stitch() {
                     "One two three one two three",
                     "One two three one two three Again",
                 ],
-                "One two three one two three Again",
+                "One two three one two three one two three one two three Again",
             ),
             (
                 vec!["We need the release notes.", "THE release notes. Next"],
-                "We need the release notes. Next",
+                "We need the release notes. THE release notes. Next",
             ),
             (
                 vec!["We need the release notes", "THE RELEASE NOTES Today"],
-                "We need the release notes Today",
+                "We need the release notes THE RELEASE NOTES Today",
             ),
             (
                 vec!["One two three one two three", "One two three Again"],
-                "One two three one two three Again",
+                "One two three one two three one two three Again",
             ),
             (vec!["One two", "One two three"], "One two one two three"),
             (
@@ -178,7 +178,7 @@ fn segments_seams_match_ordered_preview_and_final_stitch() {
             ),
             (
                 vec!["...", "Alpha beta gamma", "ALPHA BETA GAMMA", "", "Delta"],
-                "Alpha beta gamma Delta",
+                "Alpha beta gamma ALPHA BETA GAMMA Delta",
             ),
             (
                 vec!["We need release notes.", "Release notes. For tomorrow"],
@@ -186,7 +186,7 @@ fn segments_seams_match_ordered_preview_and_final_stitch() {
             ),
             (
                 vec!["Alpha beta gamma", "Alpha beta gamma delta"],
-                "Alpha beta gamma delta",
+                "Alpha beta gamma Alpha beta gamma delta",
             ),
         ];
         for (chunks, expected) in cases {

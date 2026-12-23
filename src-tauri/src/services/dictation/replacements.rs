@@ -526,13 +526,15 @@ mod tests {
             Some("b"),
             None,
             Some("alpha beta echo"),
-            Some("alpha beta echo studio"),
+            Some("alpha beta echo"),
+            Some("studio"),
         ] {
             let (text, _) = raw.preview(&matcher, chunk).unwrap();
             assert!(!text.contains("wrong") && !text.contains("cascade"));
             assert!(text.starts_with("pair "));
-            if chunk == Some("alpha beta echo studio") {
-                assert!(text.ends_with("pair [Transcription gap] alpha beta Echo studio"));
+            if chunk == Some("studio") {
+                assert!(text
+                    .ends_with("pair [Transcription gap] alpha beta echo alpha beta Echo studio"));
             }
         }
     }

@@ -65,13 +65,13 @@ fn segments_seam_classification_and_capture_repair_preserve_original_preview() {
                 true,
             ),
             (
-                "overlap",
+                "repeated phrase",
                 Some(confident_edges()),
                 Some(confident_edges()),
                 crate::audio::SegmentCutKind::QuietWindow,
                 "one two three",
                 "one two three four",
-                true,
+                false,
             ),
         ] {
             for out_of_order in [false, true] {
@@ -110,6 +110,7 @@ fn segments_seam_classification_and_capture_repair_preserve_original_preview() {
                     usize::from(doubtful),
                     "{name}"
                 );
+                assert_eq!(original_preview, format!("{left} {right}"), "{name}");
                 assert_eq!(
                     result.provider.transcript,
                     if doubtful {
@@ -310,7 +311,7 @@ fn segments_unusable_pair_and_silent_audio_ordinals_keep_originals() {
 }
 
 #[test]
-fn segments_overlap_spanning_a_short_left_chunk_repairs_the_join() {
+fn segments_valley_cut_after_a_short_left_chunk_repairs_the_join() {
     tauri::async_runtime::block_on(async {
         let jobs = TranscriptionJobs::default();
         let provider = Arc::new(FakeProvider {
@@ -328,6 +329,7 @@ fn segments_overlap_spanning_a_short_left_chunk_repairs_the_join() {
         let run = dictation_with_publisher(&jobs, provider.clone(), published.clone());
         let mut bundle = release_audio(3_000, 3);
         bundle.is_complete = false;
+        Arc::make_mut(&mut bundle.segments)[1].cut_kind = crate::audio::SegmentCutKind::Valley;
         for count in 1..=3 {
             let mut prefix = bundle.clone();
             prefix.segments = bundle.segments[..count].to_vec().into();
@@ -341,6 +343,14 @@ fn segments_overlap_spanning_a_short_left_chunk_repairs_the_join() {
             "one two three four five six repaired"
         );
         assert_eq!(provider.pair_calls.lock().unwrap()[0].0, 1);
-        assert_eq!(published.lock().unwrap()[2].text, "six");
+        assert_eq!(
+            published
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|e| e.text.as_str())
+                .collect::<Vec<_>>(),
+            ["one two three", "four five", "three four five six"]
+        );
     });
 }

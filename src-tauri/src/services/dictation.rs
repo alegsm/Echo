@@ -6,7 +6,7 @@ use corrections::{Choices, Corrections, Published};
 use stitching::{Origin, Piece, Span};
 
 use replacements::{Matcher, Transcript};
-use stitching::{clean_seam, clean_seam_details, stitch, strip_edge_ellipses};
+use stitching::{clean_seam, stitch, strip_edge_ellipses};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -1084,13 +1084,6 @@ impl SegmentedDictation {
             {
                 continue;
             }
-            let prefix = stitch(
-                state
-                    .results
-                    .range(..=left)
-                    .map(|(_, result)| result.as_ref()),
-            );
-            let overlap = clean_seam_details(&prefix, &second.transcript).1;
             let missing_or_uncertain_edges = first
                 .provider_id
                 .is_some_and(|id| id.reports_edge_confidence())
@@ -1102,8 +1095,7 @@ impl SegmentedDictation {
                         .edges
                         .and_then(|edges| edges.first)
                         .is_some_and(|edge| edge.confident()));
-            if !overlap && pair[0].cut_kind != SegmentCutKind::Valley && !missing_or_uncertain_edges
-            {
+            if pair[0].cut_kind != SegmentCutKind::Valley && !missing_or_uncertain_edges {
                 continue;
             }
             let Some(bytes) = audio.pair_wav(left) else {
