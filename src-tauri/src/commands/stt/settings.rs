@@ -1,6 +1,6 @@
 use tauri::{AppHandle, Manager};
 
-use crate::providers::ProviderId;
+use crate::providers::{self, ProviderId, RequestOptions};
 use crate::services::credentials;
 use crate::services::dictation::{
     FrozenJobSettings, LanguageContext, SttJobError, SttJobErrorCode, SttJobStage,
@@ -53,6 +53,8 @@ pub(crate) fn freeze_settings(
                 engine
             }
         });
+    } else if frozen.diagnostics {
+        log_phrasebook_fit(&settings, provider_id);
     }
     Ok(frozen)
 }
@@ -86,38 +88,47 @@ pub(super) fn freeze_provider_settings(
         language: settings.language.clone(),
         prompt,
         keyterms: settings.phrasebook_terms.clone(),
+        options: RequestOptions::default(),
         paste_after_transcription: settings.paste_after_transcription,
         restore_clipboard: settings.restore_clipboard,
         diagnostics: settings.debug_logging_enabled,
     })
 }
 
+/// History stores this prompt, so it is fitted here rather than in the adapter.
 fn transcription_prompt(provider_id: ProviderId, settings: &PersistedSettings) -> Option<String> {
-    if !provider_id.accepts_prompt() {
-        return None;
-    }
-    let phrasebook = if settings.phrasebook_terms.is_empty() {
-        None
-    } else {
-        let terms = settings.phrasebook_terms.join(", ");
-        // The sentence is English, and Groq expects the prompt in the audio's language, so
-        // it is sent only when English is the saved language. Auto-detect and every other
-        // language get the bare terms, which carry no language of their own.
-        Some(if saved_language_is_english(settings) {
-            format!(
-                "This is English dictation for software and product work. Use these exact spellings when heard: {terms}."
+    let custom = settings.custom_prompt.as_deref();
+    match provider_id {
+        ProviderId::GroqWhisperTurbo => {
+            providers::groq::prompt(
+                custom,
+                &settings.phrasebook_terms,
+                saved_language_is_english(settings),
             )
-        } else {
-            format!("{terms}.")
-        })
-    };
-    let prompt = [settings.custom_prompt.clone(), phrasebook]
-        .into_iter()
-        .flatten()
-        .filter(|value| !value.trim().is_empty())
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    (!prompt.is_empty()).then_some(prompt)
+            .text
+        }
+        ProviderId::OpenAiTranscribe => providers::openai::prompt(custom).map(str::to_owned),
+        _ => None,
+    }
+}
+
+/// One record per recording whose model does not receive the whole Phrasebook or custom
+/// prompt. It carries counts only, never a term or prompt text.
+fn log_phrasebook_fit(settings: &PersistedSettings, provider_id: ProviderId) {
+    let saved = settings.phrasebook_terms.len();
+    let fit = providers::vocabulary_fit(
+        provider_id,
+        settings.custom_prompt.as_deref(),
+        &settings.phrasebook_terms,
+    );
+    if fit.sent < saved || fit.prompt_cut {
+        log::info!(
+            "phrasebook_fit provider={} saved={saved} sent={} prompt_cut={}",
+            provider_id.as_str(),
+            fit.sent,
+            fit.prompt_cut,
+        );
+    }
 }
 
 /// True when the saved language's primary subtag is "en" ("en", "en-US", "en-GB").
@@ -409,7 +420,8 @@ mod tests {
 
     // Keep: the English Phrasebook sentence is sent only for English. Auto-detect and every
     // other saved language get the terms alone, so the prompt never pulls non-English audio
-    // towards English. The user's own prompt is passed through unchanged in every case.
+    // towards English. The user's own prompt is passed through unchanged in every case. OpenAI
+    // receives the terms as keywords, so its prompt never repeats them.
     #[test]
     fn frozen_prompt_uses_the_english_sentence_only_for_english() {
         const ENGLISH: &str = "This is English dictation for software and product work. Use these exact spellings when heard: Sample, Echo.";
@@ -425,7 +437,10 @@ mod tests {
             (Some("en-GB"), ENGLISH),
             (Some("EN"), ENGLISH),
         ] {
-            for provider in [ProviderId::GroqWhisperTurbo, ProviderId::OpenAiTranscribe] {
+            for (provider, phrasebook) in [
+                (ProviderId::GroqWhisperTurbo, Some(phrasebook)),
+                (ProviderId::OpenAiTranscribe, None),
+            ] {
                 let settings = PersistedSettings {
                     language_mode: if language.is_some() {
                         LanguageMode::Fixed
@@ -437,15 +452,16 @@ mod tests {
                     ..Default::default()
                 };
                 let frozen = freeze_provider_settings(&settings, provider).unwrap();
-                assert_eq!(frozen.prompt.as_deref(), Some(phrasebook), "{language:?}");
+                assert_eq!(frozen.prompt.as_deref(), phrasebook, "{language:?}");
                 let settings = PersistedSettings {
                     custom_prompt: Some("Custom instruction".into()),
                     ..settings
                 };
                 let frozen = freeze_provider_settings(&settings, provider).unwrap();
+                let custom = ["Custom instruction"].into_iter().chain(phrasebook);
                 assert_eq!(
                     frozen.prompt,
-                    Some(format!("Custom instruction\n\n{phrasebook}")),
+                    Some(custom.collect::<Vec<_>>().join("\n\n")),
                     "{language:?}"
                 );
             }
@@ -473,7 +489,7 @@ mod tests {
                 };
                 let frozen = freeze_provider_settings(&settings, provider).unwrap();
                 assert_eq!(frozen.keyterms, terms);
-                let phrasebook = if terms.is_empty() {
+                let phrasebook = if terms.is_empty() || provider == ProviderId::OpenAiTranscribe {
                     String::new()
                 } else {
                     "\n\nThis is English dictation for software and product work. Use these exact spellings when heard: Sample, Echo.".into()
@@ -503,6 +519,98 @@ mod tests {
                 .prompt,
             None
         );
+    }
+
+    // Keep: Debug log says when a model does not receive the whole Phrasebook or custom
+    // prompt, with counts only. The log facade accepts one logger per process, so this runs
+    // in a child process.
+    #[test]
+    fn phrasebook_fit_is_logged_only_with_diagnostics_and_never_with_text() {
+        const CHILD: &str = "ECHO_TEST_PHRASEBOOK_FIT_LOG_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            let status = crate::test_support::clear_child_environment(&mut command)
+                .env(CHILD, "1")
+                .args([
+                    "--exact",
+                    "commands::stt::settings::tests::phrasebook_fit_is_logged_only_with_diagnostics_and_never_with_text",
+                    "--nocapture",
+                ])
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        struct Records(std::sync::Mutex<Vec<String>>);
+        static RECORDS: Records = Records(std::sync::Mutex::new(Vec::new()));
+        impl log::Log for Records {
+            fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+                true
+            }
+            fn log(&self, record: &log::Record<'_>) {
+                self.0.lock().unwrap().push(record.args().to_string());
+            }
+            fn flush(&self) {}
+        }
+        log::set_logger(&RECORDS).unwrap();
+        log::set_max_level(log::LevelFilter::Info);
+
+        let dir = tempfile::tempdir().unwrap();
+        let models = std::sync::Arc::new(crate::services::local_models::LocalModels::new(
+            dir.path().into(),
+        ));
+        let logged = |provider: ProviderId, debug: bool, terms: usize, prompt: &str| {
+            RECORDS.0.lock().unwrap().clear();
+            let settings = PersistedSettings {
+                provider_id: provider.as_str().into(),
+                debug_logging_enabled: debug,
+                phrasebook_terms: (0..terms).map(|i| format!("Fixture {i:03}")).collect(),
+                custom_prompt: Some(prompt.into()),
+                ..Default::default()
+            };
+            freeze_settings(settings, &models, None).unwrap();
+            RECORDS.0.lock().unwrap().clone()
+        };
+        let long = "invented words ".repeat(40);
+        // A Fixture term costs 9 of Groq's estimated tokens and 12 of Deepgram's.
+        for (provider, terms, prompt, expected) in [
+            (
+                ProviderId::GroqWhisperTurbo,
+                100,
+                "Short note",
+                "saved=100 sent=24 prompt_cut=false",
+            ),
+            (
+                ProviderId::GroqWhisperTurbo,
+                2,
+                long.as_str(),
+                "saved=2 sent=2 prompt_cut=true",
+            ),
+            (
+                ProviderId::OpenAiTranscribe,
+                100,
+                long.as_str(),
+                "saved=100 sent=50 prompt_cut=false",
+            ),
+            (
+                ProviderId::DeepgramNova3,
+                100,
+                "",
+                "saved=100 sent=41 prompt_cut=false",
+            ),
+        ] {
+            assert_eq!(
+                logged(provider, true, terms, prompt),
+                [format!(
+                    "phrasebook_fit provider={} {expected}",
+                    provider.as_str()
+                )]
+            );
+            assert!(logged(provider, false, terms, prompt).is_empty());
+        }
+        for provider in ProviderId::ALL {
+            assert!(logged(provider, true, 2, "Short note").is_empty());
+        }
     }
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

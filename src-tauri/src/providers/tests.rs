@@ -11,7 +11,7 @@ use crate::test_support::clear_child_environment;
 
 use super::{
     execute_with_verdict, multipart_file, parse_transcript, status_error, ProviderErrorCode,
-    ProviderId, TranscriptionRequest, MAX_PROVIDER_RESPONSE_BYTES,
+    ProviderId, RequestOptions, TranscriptionRequest, MAX_PROVIDER_RESPONSE_BYTES,
 };
 
 fn test_client() -> reqwest::Client {
@@ -672,11 +672,37 @@ fn invalid_audio_mime_is_rejected_before_network_use() {
         language: None,
         prompt: None,
         keyterms: Vec::new(),
+        options: Default::default(),
         diagnostics: false,
     };
 
     let error = multipart_file(&request).expect_err("invalid MIME type must fail");
     assert_eq!(error.code, ProviderErrorCode::InvalidAudio);
+
+    // Scribe v3 is told the upload is 16 kHz mono PCM, so any other audio stops here.
+    let wav = level_wav(&[(0.1, 0.1)]);
+    let patched = |offset: usize, value: u8| {
+        let mut bytes = wav.to_vec();
+        bytes[offset] = value;
+        Arc::<[u8]>::from(bytes)
+    };
+    for (name, audio) in [
+        ("not a WAV", Arc::from(*b"ECHO_AUDIO")),
+        ("two channels", patched(22, 2)),
+        ("another sample rate", patched(24, 0)),
+        ("8-bit samples", patched(34, 8)),
+        ("a missing last sample", Arc::from(&wav[..wav.len() - 2])),
+    ] {
+        let error = super::build_request(
+            ProviderId::ElevenLabsScribeV3,
+            &test_client(),
+            &request_with_audio(audio, false),
+            "test-only-key",
+            "http://127.0.0.1:9",
+        )
+        .expect_err(name);
+        assert_eq!(error.code, ProviderErrorCode::InvalidAudio, "{name}");
+    }
 }
 
 #[test]
@@ -751,6 +777,7 @@ fn segments_pair_wav_multipart_preserves_selected_pcm_and_frozen_fields() {
             language: Some("en".into()),
             prompt: Some(prompt.into()),
             keyterms: Vec::new(),
+            options: Default::default(),
             diagnostics: false,
         };
         let provider_request =
@@ -855,7 +882,20 @@ fn vocabulary_request(language: Option<&str>) -> TranscriptionRequest {
         language: language.map(str::to_owned),
         prompt: Some("Custom instruction".into()),
         keyterms: vec!["Sample".into(), "a<b".into(), "x\ny".into()],
+        options: Default::default(),
         diagnostics: false,
+    }
+}
+
+/// A request whose audio `provider` accepts: Scribe v3 takes nothing but Echo's own WAV.
+fn adapter_request(provider: ProviderId, language: Option<&str>) -> TranscriptionRequest {
+    let request = vocabulary_request(language);
+    if provider != ProviderId::ElevenLabsScribeV3 {
+        return request;
+    }
+    TranscriptionRequest {
+        audio: level_wav(&[(0.1, 0.1)]),
+        ..request
     }
 }
 
@@ -948,46 +988,49 @@ fn sent_request(provider: ProviderId, request: &TranscriptionRequest) -> Vec<u8>
 /// The values a request carries in its language fields: the multipart parts `language`,
 /// `languages[]` and `language_code`, or Deepgram's `language` query parameter.
 fn language_values(provider: ProviderId, received: &[u8]) -> Vec<String> {
-    let text = String::from_utf8_lossy(received);
     if provider == ProviderId::DeepgramNova3 {
-        let target = text
-            .lines()
-            .next()
-            .unwrap()
-            .split_whitespace()
-            .nth(1)
-            .unwrap();
-        let url = reqwest::Url::parse(&format!("http://localhost{target}")).unwrap();
-        return url
-            .query_pairs()
-            .filter(|(key, _)| key == "language")
-            .map(|(_, value)| value.into_owned())
-            .collect();
+        return query_values(received, "language");
     }
     ["language", "languages[]", "language_code"]
         .into_iter()
-        .flat_map(|field| {
-            let marker = format!("name=\"{field}\"\r\n\r\n");
-            text.match_indices(&marker)
-                .map(|(at, _)| {
-                    let rest = &text[at + marker.len()..];
-                    rest[..rest.find("\r\n").unwrap()].to_owned()
-                })
-                .collect::<Vec<_>>()
+        .flat_map(|field| form_values(received, field))
+        .collect()
+}
+
+/// Every value of one multipart text field, in order.
+fn form_values(received: &[u8], field: &str) -> Vec<String> {
+    let text = String::from_utf8_lossy(received);
+    let marker = format!("name=\"{field}\"\r\n\r\n");
+    text.match_indices(&marker)
+        .map(|(at, _)| {
+            let rest = &text[at + marker.len()..];
+            rest[..rest.find("\r\n").unwrap()].to_owned()
         })
         .collect()
 }
 
-// Keep: Auto-detect (no saved language) sends no language to any provider, never English,
-// and every saved tag reaches each provider as it did before. Deepgram alone, which
-// assumes English when the language is omitted, gets its multilingual mode instead.
+/// Every value of one parameter in the request's query string, in order.
+fn query_values(received: &[u8], name: &str) -> Vec<String> {
+    let text = String::from_utf8_lossy(received);
+    let target = text.split_whitespace().nth(1).unwrap();
+    let url = reqwest::Url::parse(&format!("http://localhost{target}")).unwrap();
+    url.query_pairs()
+        .filter(|(key, _)| key == name)
+        .map(|(_, value)| value.into_owned())
+        .collect()
+}
+
+// Keep: Auto-detect (no saved language) sends no language to any provider, never English.
+// Deepgram alone, which assumes English when the language is omitted, gets its multilingual
+// mode instead. The current models receive only codes their provider documents, because an
+// unsupported one rejects the whole request; the older models keep what they always sent.
 #[test]
 fn adapter_language_parts_follow_saved_tags_and_auto_detect() {
     const NONE: [&[&str]; 5] = [&[], &[], &[], &[], &[]];
     // Saved language, then what Groq, OpenAI, xAI, ElevenLabs and Mistral send, then
     // Deepgram, then whether xAI also sends `format` (it requires a language).
     #[allow(clippy::type_complexity)]
-    let rows: [(Option<&str>, [&[&str]; 5], &[&str], bool); 10] = [
+    let mut rows: Vec<(Option<&str>, [&[&str]; 5], &[&str], bool)> = vec![
         (None, NONE, &["multi"], false),
         (Some(""), NONE, &["multi"], false),
         (Some("  "), NONE, &["multi"], false),
@@ -999,13 +1042,13 @@ fn adapter_language_parts_follow_saved_tags_and_auto_detect() {
         ),
         (
             Some("en-US"),
-            [&["en-US"], &["en"], &["en"], &["en"], &["en"]],
+            [&["en"], &["en"], &["en"], &["en"], &["en"]],
             &["en-US"],
             true,
         ),
         (
             Some("pt-BR"),
-            [&["pt-BR"], &["pt"], &["pt"], &["pt"], &["pt"]],
+            [&["pt"], &["pt"], &["pt"], &["pt"], &["pt"]],
             &["pt-BR"],
             true,
         ),
@@ -1015,15 +1058,40 @@ fn adapter_language_parts_follow_saved_tags_and_auto_detect() {
             &["es"],
             true,
         ),
+        (Some("pl"), [&["pl"]; 5], &["pl"], true),
+        // Deepgram lists `es` but not `es-MX`.
+        (Some("es-MX"), [&["es"]; 5], &["es"], true),
+        // OpenAI lists `zh-tw` beside the two-letter codes.
+        (
+            Some("zh-TW"),
+            [&["zh"], &["zh-tw"], &["zh"], &["zh"], &["zh"]],
+            &["zh-TW"],
+            true,
+        ),
         // No two-letter primary subtag: the primary-subtag providers send nothing.
-        (Some("fil"), [&["fil"], &[], &[], &[], &[]], &["fil"], false),
-        (Some("12"), [&["12"], &[], &[], &[], &[]], &["12"], false),
+        (Some("fil"), NONE, &["multi"], false),
+        (Some("12"), NONE, &["multi"], false),
         // Two bytes long but not ASCII letters: not a usable primary subtag either.
-        (Some("é"), [&["é"], &[], &[], &[], &[]], &["é"], false),
+        (Some("é"), NONE, &["multi"], false),
     ];
+    // Echo's ten languages; `en` and `es` are above.
+    const OTHERS: [[&str; 1]; 8] = [
+        ["pt"],
+        ["fr"],
+        ["de"],
+        ["it"],
+        ["nl"],
+        ["ja"],
+        ["ko"],
+        ["zh"],
+    ];
+    rows.extend(
+        OTHERS
+            .iter()
+            .map(|code| (Some(code[0]), [&code[..]; 5], &code[..], true)),
+    );
     assert_eq!(super::primary_language(&vocabulary_request(None)), None);
     for (language, [groq, openai, xai, elevenlabs, mistral], deepgram, xai_format) in rows {
-        let request = vocabulary_request(language);
         for (provider, expected) in [
             (ProviderId::GroqWhisperTurbo, groq),
             (ProviderId::OpenAiTranscribe, openai),
@@ -1033,7 +1101,7 @@ fn adapter_language_parts_follow_saved_tags_and_auto_detect() {
             (ProviderId::DeepgramNova3, deepgram),
             (ProviderId::MistralVoxtral3, mistral),
         ] {
-            let received = sent_request(provider, &request);
+            let received = sent_request(provider, &adapter_request(provider, language));
             let values = language_values(provider, &received);
             assert_eq!(values, expected, "{language:?} to {}", provider.as_str());
             if language.is_none_or(|tag| tag.trim().is_empty()) {
@@ -1062,6 +1130,16 @@ fn adapter_language_parts_follow_saved_tags_and_auto_detect() {
                 assert!(text.contains("name=\"keyterm\"\r\n\r\nSample"));
             }
         }
+    }
+    // A tag is saved as typed; the current models get the documented spelling.
+    for (provider, expected) in [
+        (ProviderId::GroqWhisperTurbo, "en"),
+        (ProviderId::OpenAiTranscribe, "en"),
+        (ProviderId::ElevenLabsScribeV3, "en"),
+        (ProviderId::DeepgramNova3, "en-US"),
+    ] {
+        let received = sent_request(provider, &adapter_request(provider, Some("EN-us")));
+        assert_eq!(language_values(provider, &received), [expected]);
     }
 }
 
@@ -1104,7 +1182,7 @@ fn upgraded_adapters_preserve_empty_and_credential_errors_without_body_text() {
                 super::build_request(
                     provider,
                     &test_client(),
-                    &vocabulary_request(None),
+                    &adapter_request(provider, None),
                     "test-only-key",
                     &server.url,
                 )
@@ -1399,6 +1477,7 @@ fn adapters_send_each_provider_request_contract() {
                 language: None,
                 prompt: Some("Sample Echo".to_string()),
                 keyterms: Vec::new(),
+                options: Default::default(),
                 diagnostics: false,
             };
             AdapterCase {
@@ -1420,12 +1499,11 @@ fn adapters_send_each_provider_request_contract() {
                 provider: ProviderId::ElevenLabsScribeV2,
                 request,
                 model: "scribe_v2",
-                verify: |bytes, _| assert_elevenlabs_request(bytes, "scribe_v2"),
+                verify: scribe_v2_adapter_sends_vocabulary_language_and_wav,
             }
         },
         {
-            let language = Some("pt-BR");
-            let mut request = vocabulary_request(language);
+            let mut request = adapter_request(ProviderId::ElevenLabsScribeV3, Some("pt-BR"));
             request.keyterms = vec![
                 "Sample".into(),
                 "a{b}".into(),
@@ -1435,7 +1513,7 @@ fn adapters_send_each_provider_request_contract() {
                 provider: ProviderId::ElevenLabsScribeV3,
                 request,
                 model: "scribe_v3",
-                verify: |bytes, _| assert_elevenlabs_request(bytes, "scribe_v3"),
+                verify: scribe_v3_adapter_sends_raw_pcm_and_explicit_options,
             }
         },
         {
@@ -1607,7 +1685,7 @@ fn groq_adapter_serializes_prompt_without_language(bytes: &[u8], _request: &Tran
     assert!(received.contains("name=\"response_format\"\r\n\r\nverbose_json"));
 }
 
-/// Both Scribe models send the same filtered keyterms, primary language and file.
+/// Both Scribe models send the same filtered keyterms and primary language.
 fn assert_elevenlabs_request(bytes: &[u8], model: &str) {
     let received = String::from_utf8_lossy(bytes);
     assert!(received.starts_with("POST /v1/speech-to-text HTTP/1.1"));
@@ -1617,7 +1695,6 @@ fn assert_elevenlabs_request(bytes: &[u8], model: &str) {
         format!("name=\"model_id\"\r\n\r\n{model}\r\n").as_str(),
         "name=\"language_code\"\r\n\r\npt",
         "name=\"keyterms\"\r\n\r\nSample",
-        "ECHO_AUDIO",
     ] {
         assert!(received.contains(field), "missing {field}");
     }
@@ -1625,6 +1702,37 @@ fn assert_elevenlabs_request(bytes: &[u8], model: &str) {
     assert!(!received.contains("a{b}"));
     assert!(!received.contains("one two three four five six"));
     assert!(!received.contains("name=\"prompt\""));
+}
+
+fn scribe_v2_adapter_sends_vocabulary_language_and_wav(
+    bytes: &[u8],
+    _request: &TranscriptionRequest,
+) {
+    assert_elevenlabs_request(bytes, "scribe_v2");
+    assert!(find_bytes(bytes, b"ECHO_AUDIO").is_some());
+}
+
+fn scribe_v3_adapter_sends_raw_pcm_and_explicit_options(
+    bytes: &[u8],
+    request: &TranscriptionRequest,
+) {
+    assert_elevenlabs_request(bytes, "scribe_v3");
+    for (field, expected) in [
+        ("file_format", "pcm_s16le_16"),
+        ("no_verbatim", "true"),
+        ("tag_audio_events", "false"),
+        ("diarize", "false"),
+        ("timestamps_granularity", "word"),
+    ] {
+        assert_eq!(form_values(bytes, field), [expected], "{field}");
+    }
+    let head = b"name=\"file\"; filename=\"echo-dictation.pcm\"\r\nContent-Type: application/octet-stream\r\n\r\n";
+    let start = find_bytes(bytes, head).expect("the PCM part") + head.len();
+    // The samples follow the WAV header and nothing else does.
+    let pcm = &request.audio[44..];
+    assert_eq!(&bytes[start..start + pcm.len()], pcm);
+    assert!(bytes[start + pcm.len()..].starts_with(b"\r\n--"));
+    assert!(find_bytes(bytes, b"RIFF").is_none());
 }
 
 fn deepgram_adapter_sends_encoded_query_and_exact_raw_audio(
@@ -1654,6 +1762,7 @@ fn deepgram_adapter_sends_encoded_query_and_exact_raw_audio(
             ("model", "nova-3"),
             ("smart_format", "true"),
             ("language", language.unwrap_or("multi")),
+            ("mip_opt_out", "true"),
             ("keyterm", "Sample Echo"),
             ("keyterm", "a&b+#?")
         ]
@@ -1703,9 +1812,9 @@ fn test_http_server_fails_on_a_read_error() {
 #[test]
 fn dynamic_languages_keep_all_ordered_hints_only_on_supported_routes() {
     let ids = ["es", "en", "zh", "pt", "fr", "nl", "de", "it", "ko", "ja"];
-    let mut request = vocabulary_request(None);
-    request.dynamic_languages = ids.map(str::to_owned).to_vec();
     for provider in ProviderId::ALL {
+        let mut request = adapter_request(provider, None);
+        request.dynamic_languages = ids.map(str::to_owned).to_vec();
         let received = sent_request(provider, &request);
         let fields = language_values(provider, &received);
         let text = String::from_utf8_lossy(&received);
@@ -1716,20 +1825,268 @@ fn dynamic_languages_keep_all_ordered_hints_only_on_supported_routes() {
             }
             ProviderId::DeepgramNova3 => {
                 assert_eq!(fields, ["multi"]);
-                let target = text.split_whitespace().nth(1).unwrap();
-                let url = reqwest::Url::parse(&format!("http://localhost{target}")).unwrap();
-                let hints: Vec<_> = url
-                    .query_pairs()
-                    .filter(|(key, _)| key == "language_hint")
-                    .map(|(_, v)| v)
-                    .collect();
-                assert_eq!(hints, ids);
+                assert_eq!(query_values(&received, "language_hint"), ids);
+            }
+            // The first favorite is the main language, the rest are secondary, in order.
+            ProviderId::ElevenLabsScribeV3 => {
+                assert_eq!(fields, ids[..1]);
+                assert_eq!(form_values(&received, "secondary_language_codes"), ids[1..]);
             }
             _ => {
                 assert!(fields.is_empty());
                 assert!(!text.contains("name=\"format\""));
                 assert!(!text.contains("language_hint"));
+                assert!(!text.contains("secondary_language_codes"));
             }
         }
     }
+}
+
+/// A Phrasebook that crosses every current model's budget: 60 terms of 11 bytes, then one
+/// term over the 50-character limit of xAI and ElevenLabs.
+fn long_phrasebook() -> Vec<String> {
+    (0..60)
+        .map(|index| format!("Fixture {index:03}"))
+        .chain(["w".repeat(51)])
+        .collect()
+}
+
+/// The bytes a legacy adapter sends, with the two values that change on every run (the
+/// multipart boundary and the loopback port) replaced by fixed names.
+fn normalized_request(received: &[u8]) -> String {
+    let text = String::from_utf8(received.to_vec()).unwrap();
+    let boundary = text
+        .split_once("boundary=")
+        .and_then(|(_, rest)| rest.split_once("\r\n"))
+        .unwrap()
+        .0
+        .to_owned();
+    let host = text
+        .split_once("host: ")
+        .and_then(|(_, rest)| rest.split_once("\r\n"))
+        .unwrap()
+        .0
+        .to_owned();
+    text.replace(&boundary, "BOUNDARY").replace(&host, "HOST")
+}
+
+// Keep: the older models' requests stay byte-identical to 80b56b9, where these expected
+// requests were recorded before any adapter changed. The vocabulary crosses every current
+// model's budget, so a budget that reaches a legacy adapter fails here.
+#[test]
+fn legacy_adapters_send_the_recorded_requests() {
+    let form_field = |name: &str, value: &str| {
+        format!("--BOUNDARY\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n")
+    };
+    // Provider, path, credential header, vocabulary field and the terms sent of 61, then
+    // the leading fields and content length for Fixed pt-BR and for Dynamic es, en.
+    for (provider, path, credential, term_field, sent, fixed, dynamic) in [
+        (
+            ProviderId::XaiStt,
+            "/v1/stt",
+            "authorization: Bearer test-only-key",
+            "keyterm",
+            60,
+            (
+                vec![
+                    ("model", "grok-voice-transcribe-2.0"),
+                    ("format", "true"),
+                    ("language", "pt"),
+                ],
+                8690,
+            ),
+            (vec![("model", "grok-voice-transcribe-2.0")], 8438),
+        ),
+        (
+            ProviderId::ElevenLabsScribeV2,
+            "/v1/speech-to-text",
+            "xi-api-key: test-only-key",
+            "keyterms",
+            60,
+            (
+                vec![("model_id", "scribe_v2"), ("language_code", "pt")],
+                8616,
+            ),
+            (vec![("model_id", "scribe_v2")], 8485),
+        ),
+        (
+            ProviderId::MistralVoxtral3,
+            "/v1/audio/transcriptions",
+            "authorization: Bearer test-only-key",
+            "context_bias",
+            61,
+            (
+                vec![("model", "voxtral-mini-transcribe-3-0"), ("language", "pt")],
+                9045,
+            ),
+            (vec![("model", "voxtral-mini-transcribe-3-0")], 8919),
+        ),
+    ] {
+        for (language, favorites, (fields, content_length)) in [
+            (Some("pt-BR"), vec![], fixed),
+            (None, vec!["es", "en"], dynamic),
+        ] {
+            let leading: String = fields
+                .iter()
+                .map(|(name, value)| form_field(name, value))
+                .collect();
+            let terms: String = long_phrasebook()[..sent]
+                .iter()
+                .map(|term| form_field(term_field, term))
+                .collect();
+            let expected = [
+                format!("POST {path} HTTP/1.1\r\n{credential}\r\n").as_str(),
+                "content-type: multipart/form-data; boundary=BOUNDARY\r\n",
+                &format!("content-length: {content_length}\r\naccept: */*\r\nhost: HOST\r\n\r\n"),
+                &leading,
+                &terms,
+                "--BOUNDARY\r\nContent-Disposition: form-data; name=\"file\"; filename=\"capture.wav\"\r\n",
+                "Content-Type: audio/wav\r\n\r\nECHO_AUDIO\r\n--BOUNDARY--\r\n",
+            ]
+            .concat();
+            for on in [true, false] {
+                let request = TranscriptionRequest {
+                    dynamic_languages: favorites.iter().copied().map(str::to_owned).collect(),
+                    keyterms: long_phrasebook(),
+                    options: RequestOptions {
+                        remove_fillers: on,
+                        training_opt_out: on,
+                    },
+                    ..vocabulary_request(language)
+                };
+                assert_eq!(
+                    normalized_request(&sent_request(provider, &request)),
+                    expected,
+                    "{} {language:?} options {on}",
+                    provider.as_str()
+                );
+            }
+        }
+    }
+}
+
+// Keep: each option reaches the one field it controls, on its own.
+#[test]
+fn request_options_turn_off_filler_removal_and_training_opt_out() {
+    for (remove_fillers, training_opt_out) in
+        [(false, false), (true, false), (false, true), (true, true)]
+    {
+        let sent = |provider| {
+            let request = TranscriptionRequest {
+                options: RequestOptions {
+                    remove_fillers,
+                    training_opt_out,
+                },
+                ..adapter_request(provider, None)
+            };
+            sent_request(provider, &request)
+        };
+        assert_eq!(
+            form_values(&sent(ProviderId::ElevenLabsScribeV3), "no_verbatim"),
+            [remove_fillers.to_string()]
+        );
+        assert_eq!(
+            query_values(&sent(ProviderId::DeepgramNova3), "mip_opt_out"),
+            vec!["true"; usize::from(training_opt_out)]
+        );
+    }
+}
+
+/// 100 terms of ten letters, except the oldest, which is short enough for the room that
+/// longer terms leave over.
+fn oversized_phrasebook() -> Vec<String> {
+    (0..100_u8)
+        .map(|index| {
+            if index == 0 {
+                return "zed".into();
+            }
+            let letter = |value: u8| char::from(b'a' + value);
+            format!("fixture{}{}s", letter(index / 26), letter(index % 26))
+        })
+        .collect()
+}
+
+// Keep: an oversized Phrasebook sends the newest terms that fit, in saved order. A term that
+// does not fit is skipped, not the end of the list.
+#[test]
+fn oversized_phrasebooks_send_the_newest_terms_that_fit() {
+    let terms = oversized_phrasebook();
+    let sent = |provider, field: fn(&[u8]) -> Vec<String>| {
+        let request = TranscriptionRequest {
+            keyterms: terms.clone(),
+            ..adapter_request(provider, None)
+        };
+        field(&sent_request(provider, &request))
+    };
+
+    // 45 terms cost 11 each; the 5 left over hold the oldest term.
+    let deepgram = sent(ProviderId::DeepgramNova3, |bytes| {
+        query_values(bytes, "keyterm")
+    });
+    assert_eq!(deepgram, [&terms[..1], &terms[55..]].concat());
+    assert_eq!(
+        deepgram.iter().map(|term| term.len() + 1).sum::<usize>(),
+        499
+    );
+
+    let openai = sent(ProviderId::OpenAiTranscribe, |bytes| {
+        form_values(bytes, "keywords[]")
+    });
+    assert_eq!(openai, terms[50..]);
+
+    let scribe = sent(ProviderId::ElevenLabsScribeV3, |bytes| {
+        form_values(bytes, "keyterms")
+    });
+    assert_eq!(scribe, terms);
+}
+
+// Keep: Groq has one 224-token field for the custom prompt and the terms. Neither may push
+// the other out, and the estimate must hold for text that costs a full token per byte.
+#[test]
+fn groq_prompt_fits_the_custom_prompt_and_the_newest_terms() {
+    fn estimate(text: &str) -> f64 {
+        let cheap = text
+            .bytes()
+            .filter(|byte| byte.is_ascii_lowercase() || *byte == b' ')
+            .count();
+        text.len() as f64 - cheap as f64 / 2.0
+    }
+    let terms = oversized_phrasebook();
+    for (name, custom, kept) in [
+        ("words", "say it ".repeat(200), "say it say"),
+        ("one long word", "x".repeat(1_000), "xxxxxxxxxx"),
+        ("two-byte letters", "é".repeat(500), "éééééééééé"),
+    ] {
+        let prompt = super::groq::prompt(Some(&custom), &terms, true);
+        let text = prompt.text.unwrap();
+        assert!(prompt.cut, "{name}");
+        assert!(estimate(&text) <= 224.0, "{name}: {}", estimate(&text));
+        let (custom_part, list) = text.split_once("\n\n").unwrap();
+        assert!(custom_part.starts_with(kept) && custom.starts_with(custom_part));
+        assert!(
+            name != "words" || custom[custom_part.len()..].starts_with(' '),
+            "{name}: cut inside a word"
+        );
+        let list: Vec<_> = list.strip_suffix('.').unwrap().split(", ").collect();
+        assert_eq!(list.len(), prompt.terms, "{name}");
+        // Their 112 tokens hold 17 terms of 6.5 each, the newest ones.
+        assert_eq!(list[list.len() - 17..], terms[83..], "{name}");
+    }
+
+    // Alone, the terms fill the whole budget.
+    let alone = super::groq::prompt(None, &terms, true);
+    assert!(!alone.cut);
+    assert!(estimate(alone.text.as_deref().unwrap()) <= 224.0);
+    assert!(alone.terms > 30);
+
+    // A short custom prompt stays whole, and terms take the room it leaves.
+    let short = super::groq::prompt(Some("Team notes"), &terms, false);
+    assert!(!short.cut && short.terms > 17);
+    assert!(short.text.unwrap().starts_with("Team notes\n\n"));
+
+    // The English sentence gives way before a term does.
+    let some = &terms[70..];
+    let english = super::groq::prompt(None, some, true);
+    assert_eq!(english.terms, 30);
+    assert_eq!(english.text, Some(format!("{}.", some.join(", "))));
 }

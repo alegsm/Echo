@@ -92,10 +92,6 @@ impl ProviderId {
         matches!(self, Self::GroqWhisperTurbo)
     }
 
-    pub const fn accepts_prompt(self) -> bool {
-        matches!(self, Self::GroqWhisperTurbo | Self::OpenAiTranscribe)
-    }
-
     const fn transcript_pointer(self) -> &'static str {
         match self {
             Self::DeepgramNova3 => "/results/channels/0/alternatives/0/transcript",
@@ -144,6 +140,25 @@ impl TryFrom<&str> for ProviderId {
     }
 }
 
+/// What the user chose about how a provider treats the audio. Each field reaches only the
+/// models that document it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RequestOptions {
+    /// Scribe v3 leaves out filler words and false starts.
+    pub remove_fillers: bool,
+    /// Deepgram keeps the audio out of model training.
+    pub training_opt_out: bool,
+}
+
+impl Default for RequestOptions {
+    fn default() -> Self {
+        Self {
+            remove_fillers: true,
+            training_opt_out: true,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct TranscriptionRequest {
     pub audio: Arc<[u8]>,
@@ -153,6 +168,7 @@ pub struct TranscriptionRequest {
     pub dynamic_languages: Vec<String>,
     pub prompt: Option<String>,
     pub keyterms: Vec<String>,
+    pub options: RequestOptions,
     /// Debug log is on: providers may write numeric diagnostics, never transcript text.
     pub diagnostics: bool,
 }
@@ -179,6 +195,84 @@ pub(super) fn vocabulary<'a>(
         .take(rules.max_terms)
 }
 
+/// Chooses terms for a model that cannot take the whole Phrasebook. The newest term is
+/// offered first, so a term just added takes effect; one that does not fit is skipped. The
+/// result keeps the saved order.
+fn newest_that_fit<'a>(
+    terms: &[&'a str],
+    budget: usize,
+    cost: impl Fn(&str) -> usize,
+) -> Vec<&'a str> {
+    let mut left = budget;
+    let mut kept: Vec<_> = terms
+        .iter()
+        .rev()
+        .copied()
+        .filter(|term| {
+            let rest = left.checked_sub(cost(term));
+            left = rest.unwrap_or(left);
+            rest.is_some()
+        })
+        .collect();
+    kept.reverse();
+    kept
+}
+
+/// The beginning of `text` that costs at most `budget`, cut at the last space that fits, or
+/// at a character boundary when there is none.
+fn leading_text(text: &str, budget: usize, cost: impl Fn(&str) -> usize) -> &str {
+    let mut left = budget;
+    for (at, character) in text.char_indices() {
+        let end = at + character.len_utf8();
+        let Some(rest) = left.checked_sub(cost(&text[at..end])) else {
+            // `end` includes the first character that does not fit: if that is the space
+            // after a word, the whole word stays.
+            return match text[..end].rfind(char::is_whitespace) {
+                Some(space) => text[..space].trim_end(),
+                None => &text[..at],
+            };
+        };
+        left = rest;
+    }
+    text
+}
+
+/// What a model receives of the saved vocabulary and custom prompt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct VocabularyFit {
+    pub sent: usize,
+    pub prompt_cut: bool,
+}
+
+pub(crate) fn vocabulary_fit(
+    provider_id: ProviderId,
+    custom_prompt: Option<&str>,
+    terms: &[String],
+) -> VocabularyFit {
+    let (sent, prompt_cut) = match provider_id {
+        ProviderId::GroqWhisperTurbo => {
+            // Groq's English sentence never takes room from terms or prompt, so the
+            // language does not change either answer.
+            let prompt = groq::prompt(custom_prompt, terms, false);
+            (prompt.terms, prompt.cut)
+        }
+        ProviderId::OpenAiTranscribe => (
+            openai::keywords(terms).len(),
+            openai::prompt(custom_prompt) != non_empty(custom_prompt),
+        ),
+        ProviderId::DeepgramNova3 => (deepgram::keyterms(terms).len(), false),
+        ProviderId::ElevenLabsScribeV2 | ProviderId::ElevenLabsScribeV3 => (
+            vocabulary(terms, &elevenlabs::VOCABULARY_RULES).count(),
+            false,
+        ),
+        ProviderId::XaiStt => (vocabulary(terms, &xai::VOCABULARY_RULES).count(), false),
+        ProviderId::MistralVoxtral3 => {
+            (vocabulary(terms, &mistral::VOCABULARY_RULES).count(), false)
+        }
+    };
+    VocabularyFit { sent, prompt_cut }
+}
+
 /// Trims a saved text value and treats blank as absent.
 pub(super) fn non_empty(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|value| !value.is_empty())
@@ -188,11 +282,32 @@ pub(super) fn non_empty(value: Option<&str>) -> Option<&str> {
 /// Auto-detect and for tags without one: no adapter may substitute English, because
 /// providers detect the spoken language when none is sent.
 pub(super) fn primary_language(request: &TranscriptionRequest) -> Option<&str> {
-    let language = request.language.as_deref()?;
-    let primary = language
-        .split_once('-')
-        .map_or(language, |(primary, _)| primary);
+    primary_subtag(request.language.as_deref()?)
+}
+
+fn primary_subtag(tag: &str) -> Option<&str> {
+    let primary = tag.split_once('-').map_or(tag, |(primary, _)| primary);
     (primary.len() == 2 && primary.bytes().all(|ch| ch.is_ascii_alphabetic())).then_some(primary)
+}
+
+/// The language code Groq, OpenAI and Scribe v3 receive for a saved tag. They publish no
+/// list of supported codes, so a tag outside Echo's ten languages is sent as well; a filter
+/// here would leave those tags to detection instead.
+fn two_letter_code(tag: &str) -> Option<String> {
+    primary_subtag(tag).map(str::to_ascii_lowercase)
+}
+
+/// The entry of a provider's documented code list that serves `tag`, ignoring case.
+/// Trailing subtags are dropped until one matches ("es-MX" -> "es"). An unsupported code
+/// makes a provider reject the whole request, so `None` must be left out.
+fn documented_code(tag: &str, codes: &[&'static str]) -> Option<&'static str> {
+    let mut tag = tag;
+    loop {
+        if let Some(code) = codes.iter().find(|code| code.eq_ignore_ascii_case(tag)) {
+            return Some(code);
+        }
+        tag = tag.rsplit_once('-')?.0;
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -336,8 +451,11 @@ fn build_request(
         ProviderId::GroqWhisperTurbo => groq::build_request(client, request, api_key, origin),
         ProviderId::OpenAiTranscribe => openai::build_request(client, request, api_key, origin),
         ProviderId::XaiStt => xai::build_request(client, request, api_key, origin),
-        ProviderId::ElevenLabsScribeV2 | ProviderId::ElevenLabsScribeV3 => {
+        ProviderId::ElevenLabsScribeV2 => {
             elevenlabs::build_request(client, request, api_key, origin, provider_id.model())
+        }
+        ProviderId::ElevenLabsScribeV3 => {
+            elevenlabs::build_v3_request(client, request, api_key, origin)
         }
         ProviderId::DeepgramNova3 => deepgram::build_request(client, request, api_key, origin),
         ProviderId::MistralVoxtral3 => mistral::build_request(client, request, api_key, origin),
@@ -356,18 +474,28 @@ pub(super) fn sensitive_header(value: &str) -> Result<reqwest::header::HeaderVal
 pub(super) fn multipart_file(
     request: &TranscriptionRequest,
 ) -> Result<reqwest::multipart::Part, ProviderError> {
-    reqwest::multipart::Part::stream_with_length(
+    audio_part(
         bytes::Bytes::from_owner(Arc::clone(&request.audio)),
-        request.audio.len() as u64,
+        request.file_name.clone(),
+        &request.mime_type,
     )
-    .file_name(request.file_name.clone())
-    .mime_str(&request.mime_type)
-    .map_err(|_| {
-        ProviderError::new(
-            ProviderErrorCode::InvalidAudio,
-            "Recorded audio has an invalid MIME type.",
-        )
-    })
+}
+
+fn audio_part(
+    audio: bytes::Bytes,
+    file_name: String,
+    mime_type: &str,
+) -> Result<reqwest::multipart::Part, ProviderError> {
+    let length = audio.len() as u64;
+    reqwest::multipart::Part::stream_with_length(audio, length)
+        .file_name(file_name)
+        .mime_str(mime_type)
+        .map_err(|_| {
+            ProviderError::new(
+                ProviderErrorCode::InvalidAudio,
+                "Recorded audio has an invalid MIME type.",
+            )
+        })
 }
 
 pub(super) async fn execute_with_verdict(

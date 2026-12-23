@@ -134,6 +134,7 @@ pub(super) fn build_wav_request(
         },
         prompt: settings.prompt.clone(),
         keyterms: settings.keyterms.clone(),
+        options: settings.options,
         diagnostics: settings.diagnostics,
     }
 }

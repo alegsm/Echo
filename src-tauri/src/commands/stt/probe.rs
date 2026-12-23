@@ -4,7 +4,7 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 
-use crate::providers::{self, ProviderErrorCode, ProviderId, TranscriptionRequest};
+use crate::providers::{self, ProviderErrorCode, ProviderId, RequestOptions, TranscriptionRequest};
 use crate::services::dictation::SttJobError;
 
 use super::errors::provider_error;
@@ -40,26 +40,11 @@ pub async fn probe_provider(
     let provider_id =
         ProviderId::try_from(request.provider_id.as_str()).map_err(|_| SttJobError::invalid())?;
     let settings = freeze_provider_settings(&read_persisted_settings(&app)?, provider_id)?;
+    let probe = probe_request(settings.options);
     let api_key = resolve_credential(&app, settings).await?;
     let provider_started_at = Instant::now();
-    let probe = crate::audio::encode_wav(&vec![0.0; 12_800], 16_000, 1);
     let client = app.state::<reqwest::Client>();
-    let result = providers::transcribe(
-        &client,
-        provider_id,
-        &TranscriptionRequest {
-            audio: Arc::from(probe),
-            mime_type: "audio/wav".to_string(),
-            file_name: "echo-provider-probe.wav".to_string(),
-            dynamic_languages: Vec::new(),
-            language: Some("en".to_string()),
-            prompt: None,
-            keyterms: Vec::new(),
-            diagnostics: false,
-        },
-        &api_key,
-    )
-    .await;
+    let result = providers::transcribe(&client, provider_id, &probe, &api_key).await;
     let provider_ms = provider_started_at.elapsed().as_millis();
     match result {
         Ok(result) => Ok(response(
@@ -85,6 +70,21 @@ pub async fn probe_provider(
     }
 }
 
+/// 800 ms of silence, sent with the same options as a recording.
+fn probe_request(options: RequestOptions) -> TranscriptionRequest {
+    TranscriptionRequest {
+        audio: Arc::from(crate::audio::encode_wav(&vec![0.0; 12_800], 16_000, 1)),
+        mime_type: "audio/wav".to_string(),
+        file_name: "echo-provider-probe.wav".to_string(),
+        dynamic_languages: Vec::new(),
+        language: Some("en".to_string()),
+        prompt: None,
+        keyterms: Vec::new(),
+        options,
+        diagnostics: false,
+    }
+}
+
 fn response(
     provider_id: ProviderId,
     provider_model: &str,
@@ -99,5 +99,26 @@ fn response(
             provider_ms,
             backend_ms: started_at.elapsed().as_millis(),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Keep: the key check follows the user's privacy and cleanup options, and its audio is
+    // the PCM that Scribe v3 accepts.
+    #[test]
+    fn probe_request_keeps_the_frozen_options_and_sends_800_ms_of_pcm() {
+        for (remove_fillers, training_opt_out) in [(true, false), (false, true)] {
+            let options = RequestOptions {
+                remove_fillers,
+                training_opt_out,
+            };
+            let request = probe_request(options);
+            assert_eq!(request.options, options);
+            let pcm = crate::audio::wav::pcm16_mono_data(&request.audio).unwrap();
+            assert_eq!(pcm.len(), 25_600);
+        }
     }
 }

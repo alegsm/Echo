@@ -100,7 +100,7 @@ When you stop, Echo keeps corrections that still match the speech and gives unfi
 Open **Settings → Languages** to choose how Echo handles speech and AI Correction. Changes start with the next recording. They leave your model, provider, pending retries and AI Correction activation alone.
 
 - **Automatic** is the default. Recognition uses detection where available. Echo sends no favorites.
-- **Dynamic** allows switches within a sentence. Add two to ten **Favorite languages** first. OpenAI and Deepgram receive the whole list in order. Groq, xAI, ElevenLabs and Mistral detect speech without hints.
+- **Dynamic** allows switches within a sentence. Add two to ten **Favorite languages** first. OpenAI, Deepgram and ElevenLabs Scribe v3 receive the whole list in order. Scribe v3 treats the first favorite as the main language. Groq, xAI, ElevenLabs Scribe v2 and Mistral detect speech without hints.
 - **Fixed** sends one language hint where supported. AI Correction explicitly names English or Spanish in its instructions. Choose the language to save it. Your previous language tag remains available in this menu. Echo keeps your favorites for later.
 
 Parakeet always detects speech. Apple Speech always uses the exact installed locale selected in Transcription. For Apple Speech, Fixed must agree with that locale’s primary language for AI Correction to run.
@@ -150,10 +150,21 @@ Setup and **Transcription > Hosted models** offer four current models. Audio is 
 | --- | --- | --- | --- |
 | Groq | Whisper Large v3 Turbo, `whisper-large-v3-turbo` | Custom prompt | $0.04 per hour, with a 10-second minimum per request |
 | OpenAI | GPT-Transcribe, `gpt-transcribe` | Custom prompt, Dynamic favorites | $0.27 per hour ($0.0045 per minute) |
-| ElevenLabs | Scribe v3, `scribe_v3` | | $0.20 per hour. Key terms add 20% |
+| ElevenLabs | Scribe v3, `scribe_v3` | Dynamic favorites | $0.20 per hour. Key terms add 20% |
 | Deepgram | Nova-3, `nova-3` | Dynamic favorites | $0.26 per hour in one language ($0.0043 per minute) or $0.31 multilingual ($0.0052 per minute). Key terms add $0.0013 per minute |
 
-Rates are US dollars per hour of audio, read from the providers’ published prices on 2026-12-22. Echo sends your Phrasebook terms as key terms. Check your provider for current prices.
+Rates are US dollars per hour of audio, read from the providers’ published prices on 2026-12-22. Check your provider for current prices.
+
+Echo sends your Phrasebook terms as key terms, or inside the prompt on Groq. When a model cannot take the whole Phrasebook, Echo sends the newest terms that fit. The two token counts are estimates, because neither provider says how it counts them.
+
+| Provider | Phrasebook terms per request |
+| --- | --- |
+| Groq | Terms and custom prompt share 224 tokens. A custom prompt that is too long keeps its beginning |
+| OpenAI | 50 terms |
+| ElevenLabs | 100 terms, each up to 50 characters and five words |
+| Deepgram | 500 tokens, about 45 terms of ten letters |
+
+Scribe v3 leaves out filler words and false starts. Every Deepgram request, **Check key** included, opts out of model training.
 
 These older models keep working, and Echo never moves you off one. They appear under **Older models** while selected. xAI and Mistral also appear while their own key is saved, so you can still use or remove it. Provider billing applies.
 
@@ -218,7 +229,7 @@ If Local fails, expand the overlay and choose **Retry locally** or **Dismiss** b
 - **Parakeet downloads:** only Download, Resume or Retry for a download can contact `huggingface.co` and `us.aws.cdn.hf.co` over HTTPS. The hosts see your IP address, the requested model and any requested byte range. Echo sends no audio, transcript, API key or settings. Opening Transcription, inspecting languages and verifying a file are offline model operations.
 - Local AI Correction runs offline. Only explicit Download or Resume can request weights from `huggingface.co` or `us.aws.cdn.hf.co`, and the runtime from `github.com` or `release-assets.githubusercontent.com`. These hosts see your IP address, requested file and byte range. Echo sends no audio, text, settings or credentials to them.
 - Hosted AI Correction runs only after you choose **Allow** and **Use**. Each activation requires a model, a key source and consent to send final text and incur possible charges. Groq (GPT-OSS 20B) or Anthropic (Haiku 5.5) receives the current text after Replacements with the effective language and selected instructions, including active Custom text. This includes text from local transcription. In Dynamic mode, instructions identify your English and Spanish favorites. AI Correction sends no audio, partial results, speech prompts or previous transcripts. Turning it off cannot recall a request or reverse a charge.
-- **Provider uploads:** in Hosted mode, recorded audio and the selected language, prompt and Phrasebook terms can leave the device for provider processing. Only OpenAI and Deepgram receive Dynamic favorites for recognition. Some chunks upload while recording continues. Cancellation suppresses results but cannot recall a request already sent. Provider retention and account policies apply.
+- **Provider uploads:** in Hosted mode, recorded audio and the selected language, prompt and Phrasebook terms can leave the device for provider processing. Only OpenAI, Deepgram and ElevenLabs Scribe v3 receive Dynamic favorites for recognition. Every Deepgram request asks Deepgram to keep the audio out of model training. Some chunks upload while recording continues. Cancellation suppresses results but cannot recall a request already sent. Provider retention and account policies apply.
 - **Renderer text:** the webviews receive transcript text and metadata. The overlay can show partial text during recording. Ordinary transcripts reach History and clipboard delivery. Recovered transcripts go to History only.
 - **Credentials:** keys entered in dashboard drafts pass to native code for OS credential storage. Capture and transcription responses do not return saved keys to the renderer. Keys are not stored in SQLite or logs.
 - **SQLite:** the local database stores plaintext transcript text, replacement rules, settings including favorites, prompts, AI Correction strength and Custom instructions, language, provider/model, recording metadata, timings and delivery outcomes. It stores no recorded audio or API keys.

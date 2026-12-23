@@ -134,6 +134,7 @@ pub struct FrozenJobSettings {
     pub language: Option<String>,
     pub prompt: Option<String>,
     pub keyterms: Vec<String>,
+    pub options: crate::providers::RequestOptions,
     pub paste_after_transcription: bool,
     pub restore_clipboard: bool,
     /// Frozen from the Debug log setting; lets the provider layer write level records.

@@ -4,10 +4,10 @@ import type { DashboardContext } from '../context';
 type Preferences = Pick<EchoSettings, 'languageMode' | 'language' | 'favoriteLanguages' | 'unlistedLanguage'>;
 export type LanguagesState = { saving: boolean; stagedRevision?: number; error?: string; saved?: boolean };
 export const languages = Object.keys(languageNames) as LanguageId[];
-export const hostedLanguageNotice = 'In Dynamic mode, OpenAI and Deepgram also receive your favorite languages as hints.';
+export const hostedLanguageNotice = 'In Dynamic mode, OpenAI, Deepgram and ElevenLabs Scribe v3 also receive your favorite languages as hints.';
 
 export function acceptsFavorites(provider: ProviderId) {
-  return provider === 'openai-gpt-4o-mini-transcribe' || provider === 'deepgram-nova-3';
+  return provider === 'openai-gpt-4o-mini-transcribe' || provider === 'deepgram-nova-3' || provider === 'elevenlabs-scribe-v3';
 }
 
 export function unlisted(settings: Preferences) {
@@ -23,9 +23,11 @@ export function recognitionGuide(settings: EchoSettings) {
     return 'Parakeet always detects speech. Language settings still guide AI Correction.';
   }
   const provider = providerOptions.find(p => p.id === settings.providerId)!;
-  return acceptsFavorites(provider.id)
-    ? `${provider.label} receives all your favorites as hints in Dynamic mode.`
-    : `${provider.label} detects speech in Dynamic mode. For multiple hints, choose OpenAI or Deepgram.`;
+  if (!acceptsFavorites(provider.id)) {
+    return `${provider.label} detects speech in Dynamic mode. For multiple hints, choose OpenAI, Deepgram or ElevenLabs Scribe v3.`;
+  }
+  const main = provider.id === 'elevenlabs-scribe-v3' ? ' The first is the main language.' : '';
+  return `${provider.label} receives all your favorites as hints in Dynamic mode.${main}`;
 }
 
 export function polishGuide(settings: EchoSettings) {

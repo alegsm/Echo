@@ -142,20 +142,37 @@ The shared [provider client](../src-tauri/src/providers/mod.rs) requires HTTPS, 
 
 [Capture settings](../src-tauri/src/commands/stt/settings.rs) freeze `LanguageContext` separately from the recognition tag. Segments, seam repairs, whole requests and Local retries reuse the same context. History records the original Fixed tag for hosted speech, the exact installed locale for Apple Speech and no tag for Parakeet or hosted detection. Inactive favorites and displaced tags stay out of requests.
 
-[Request assembly](../src-tauri/src/commands/stt/pipeline.rs) passes ordered IDs separately for Dynamic. The [adapters](../src-tauri/src/providers/mod.rs) preserve Fixed tags for Groq and Deepgram. Other providers use the two-letter primary subtag and fall back to detection when it is unavailable.
+[Request assembly](../src-tauri/src/commands/stt/pipeline.rs) passes ordered IDs separately for Dynamic. The [adapters](../src-tauri/src/providers/mod.rs) turn each saved tag into a code the provider accepts, because one unsupported code can reject the whole request. A tag without such a code is left out, and the provider detects the language.
+
+- Deepgram gets a code from its documented Nova-3 lists, one list for Fixed and the multilingual list for hints. `documented_code` drops trailing subtags until one matches, so `es-MX` becomes `es`.
+- OpenAI gets one of its longer documented codes, such as `zh-tw`, or else the two-letter primary subtag in lowercase.
+- Groq and Scribe v3 get the two-letter primary subtag in lowercase. The older models get it as saved.
 
 | Provider | Automatic | Dynamic | Fixed |
 | --- | --- | --- | --- |
 | Groq | Detect | Detect | `language` |
 | OpenAI | Detect | Repeat `languages[]` in order | One `languages[]` |
 | xAI | Detect without `format` | Detect without `format` | `language` with `format=true` |
-| ElevenLabs | Detect | Detect | `language_code` |
-| Deepgram | `language=multi` | `language=multi` with repeated `language_hint` in order | `language` |
+| ElevenLabs Scribe v3 | Detect | First favorite as `language_code`, the rest as repeated `secondary_language_codes` in order | `language_code` |
+| ElevenLabs Scribe v2 | Detect | Detect | `language_code` |
+| Deepgram | `language=multi` | `language=multi` with repeated `language_hint` in order | `language`, or `multi` when the tag has no documented code |
 | Mistral | Detect | Detect | `language` |
 
-The Phrasebook part of the prompt that Groq and OpenAI receive follows the same rule, because Groq expects the prompt in the audio's language. [settings.rs](../src-tauri/src/commands/stt/settings.rs) `transcription_prompt` uses the English sentence ("This is English dictation for software and product work. Use these exact spellings when heard: ...") only when the saved language's primary subtag is `en` (`en`, `en-US`, `en-GB`). With Automatic, Dynamic or another Fixed language it sends only the terms, joined with ", " and ending with a full stop, so it carries no English sentence. Terms that are English words, and an English custom prompt, can still bias the model. The custom prompt is the user's own text and is passed through unchanged in every case.
+`newest_that_fit` chooses the Phrasebook terms for a model with a budget. It offers the newest term first, skips one that does not fit and returns the saved order. Neither Deepgram nor Groq documents how it counts tokens, so both budgets are estimates that lean toward fewer terms.
 
-The provider check in `probe.rs` keeps an explicit English language and is unaffected. Known limit: each piece of a long recording is detected on its own, so a very short piece can be detected wrongly, for example as another language, and choosing a fixed language avoids that.
+| Provider | Budget | Cost of a term |
+| --- | --- | --- |
+| Deepgram | 500 tokens | Its UTF-8 bytes plus one |
+| OpenAI | 50 `keywords[]` | One |
+| Groq | 224 tokens, shared with the custom prompt | Half a token for each lowercase ASCII letter or space, one for every other byte, separators included |
+
+[groq.rs](../src-tauri/src/providers/groq.rs) `prompt` fits Groq's one text field when settings freeze, so History stores what was sent. Terms get up to 112 tokens first. The custom prompt then keeps its beginning, cut at the last space that fits, and more terms fill the rest. Terms are joined with ", " and end with a full stop. Groq expects the prompt in the audio's language, so the English sentence ("This is English dictation for software and product work. Use these exact spellings when heard: ...") is sent only when the saved language's primary subtag is `en` and everything else fits whole. With Automatic, Dynamic or another Fixed language the prompt carries no English sentence. Terms that are English words, and an English custom prompt, can still bias the model. OpenAI's `prompt` is the custom prompt alone, sent whole; its terms travel only as keywords.
+
+With **Debug log** on, a hosted recording whose model does not receive every term, or the whole custom prompt, writes one line: `phrasebook_fit provider=<id> saved=<n> sent=<n> prompt_cut=<true|false>`. It carries counts only.
+
+Scribe v3 receives the samples without their WAV header, as `file_format=pcm_s16le_16`. Audio that is not Echo's 16 kHz mono WAV fails as `InvalidAudio` before any network use. The request also states `tag_audio_events=false`, `diarize=false` and `timestamps_granularity=word`. `RequestOptions` travels with the frozen settings and turns on two defaults: `no_verbatim=true` for Scribe v3, which leaves out filler words and false starts, and `mip_opt_out=true` for Deepgram, which opts out of model training.
+
+The provider check in `probe.rs` keeps an explicit English language and sends the same `RequestOptions` as a recording. Known limit: each piece of a long recording is detected on its own, so a very short piece can be detected wrongly, for example as another language, and choosing a fixed language avoids that.
 
 The sealed native artifact carries the `Instant` from stop entry through final assembly. Typed dictation completion carries that wall duration and partial/speech status into persistence. Stored timing keys and old rows stay readable without rewriting: `recording_ms` is captured duration, `stop_to_transcript_ms` is wall time from native stop entry to final assembly, and `provider_ms` is aggregate provider request time across pieces, retries, repairs and fallback. A successful attempt contributes the provider's own request timer; a failed or quiet attempt contributes the wall time measured around the call, so a loaded machine can raise it. Parallel requests can make the aggregate larger than wall time; work completed during recording contributes only to the aggregate. `backend_ms` retains the aggregate value for compatibility, and `blob_ready_ms` and `upload_ms` remain zero. Historical `stop_to_transcript_ms` values keep their earlier aggregate meaning.
 

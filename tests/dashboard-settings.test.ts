@@ -72,6 +72,17 @@ test('Settings composes the available sections in order without section navigati
   for (const control of ['Manage models and API keys', 'Desktop permissions', 'Detailed logging']) expect(html).toContain(control);
 });
 
+// Keep: the language panel says which models take favorites, and that Scribe v3 has a main one.
+test.each([
+  ['elevenlabs-scribe-v3', 'ElevenLabs receives all your favorites as hints in Dynamic mode. The first is the main language.'],
+  ['deepgram-nova-3', 'Deepgram receives all your favorites as hints in Dynamic mode. '],
+  ['elevenlabs-scribe-v2', 'choose OpenAI, Deepgram or ElevenLabs Scribe v3.']
+] as const)('Languages explains how %s uses favorites', (providerId, guide) => {
+  const html = render({ providerId });
+  expect(html).toContain(guide);
+  expect(html.includes('main language')).toBe(providerId === 'elevenlabs-scribe-v3');
+});
+
 test('the sidebar brand shows the Echo mark alone, without the word Echo', () => {
   const html = render();
   const brand = html.match(/<span[^>]*class="[^"]*dashboard-brand[^"]*"[^>]*>([\s\S]*?)<\/span>/)?.[1];
@@ -126,11 +137,13 @@ test('fresh Setup offers four current models with their facts and the selected p
   const facts = [
     ['Processed on Groq servers', 'custom prompt', '$0.04 per audio hour', 'at least 10 seconds'],
     ['Processed on OpenAI servers', 'custom prompt', 'favorite languages', '$0.27 per audio hour ($0.0045 per minute)'],
-    ['Processed on ElevenLabs servers', 'Phrasebook terms', '$0.20 per audio hour', 'add 20%'],
+    ['Processed on ElevenLabs servers', 'Phrasebook terms', 'favorite languages', '$0.20 per audio hour', 'add 20%'],
     ['Processed on Deepgram servers', 'favorite languages', '$0.26', '$0.0043 per minute', '$0.31', '$0.0052 per minute', 'add $0.0013 per minute']
   ];
   for (const [index, expected] of facts.entries()) for (const fact of expected) expect(tiles[index].description).toContain(fact);
   expect(tiles[2].description).not.toContain('custom prompt');
+  expect(tiles[0].description).not.toContain('favorite languages');
+  expect(text).toContain('OpenAI, Deepgram and ElevenLabs Scribe v3 also receive your favorite languages');
   expect(text).toContain('US dollar rates, checked 2026-12-22');
   expect(text).not.toContain('shared by Scribe');
   expect(keyField).toBe('password');

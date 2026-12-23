@@ -237,6 +237,7 @@ fn settings() -> FrozenJobSettings {
         language: Some("en".into()),
         prompt: Some("original".into()),
         keyterms: Vec::new(),
+        options: Default::default(),
         paste_after_transcription: true,
         restore_clipboard: true,
         diagnostics: false,

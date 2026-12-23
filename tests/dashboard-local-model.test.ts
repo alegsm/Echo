@@ -620,7 +620,7 @@ test('Transcription browsing is passive and selection commits only a verified, s
     expect(cards.map(card => card.querySelector('h3')?.textContent)).toEqual(['Whisper Large v3 Turbo', 'GPT-Transcribe', 'Scribe v3', 'Nova-3']);
     for (const [index, facts] of [
       ['Groq', 'custom prompt', '$0.04 per audio hour'], ['OpenAI', 'favorite languages', '$0.0045 per minute'],
-      ['ElevenLabs', 'Phrasebook terms', '$0.20 per audio hour'], ['Deepgram', 'favorite languages', '$0.0052 per minute']
+      ['ElevenLabs', 'Phrasebook terms, favorite languages', '$0.20 per audio hour'], ['Deepgram', 'favorite languages', '$0.0052 per minute']
     ].entries()) {
       expect(cards[index].textContent).toContain(`Processed on ${facts[0]} servers`);
       for (const fact of facts) expect(cards[index].textContent).toContain(fact);
@@ -660,7 +660,8 @@ test('Local can adopt, check, replace and remove another model’s key before ex
     const { id } = providerOptions[1];
     await m.providers();
     await m.click('[data-section="hosted"]');
-    expect(m.h.target.querySelector('.catalog-note')?.textContent).toContain('favorite languages');
+    expect(m.h.target.querySelector('.catalog-note')?.textContent)
+      .toContain('OpenAI, Deepgram and ElevenLabs Scribe v3 also receive your favorite languages');
     await m.click('[aria-label="Add key for OpenAI"]');
     expect(m.credentials).toEqual([]);
     await m.click('.find-key');
@@ -798,6 +799,12 @@ test('either Scribe card finds, checks and removes the shared key while Local st
     m.patches.length = 0;
     await m.click('[aria-label="Use model Scribe v3"]');
     expect(m.h.target.querySelector('dialog[open]')?.textContent).toContain('ElevenLabs for Scribe v3');
+    expect(m.h.target.querySelector('dialog[open]')?.textContent).toContain('ElevenLabs Scribe v3 also receive your favorite languages');
+    await m.click('dialog[open] button:first-child');
+    // Scribe v2 detects speech and receives no favorites, so its switch does not disclose any.
+    await m.click('[aria-label="Use model Scribe v2"]');
+    expect(m.h.target.querySelector('dialog[open]')?.textContent).toContain('ElevenLabs for Scribe v2');
+    expect(m.h.target.querySelector('dialog[open]')?.textContent).not.toContain('favorite languages');
     await m.click('dialog[open] button:first-child');
     expect(m.patches).toEqual([]);
     expect(m.read()).toMatchObject({ transcriptionSource: 'local', providerId: v2 });
