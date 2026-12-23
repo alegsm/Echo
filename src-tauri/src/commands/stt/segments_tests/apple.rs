@@ -535,3 +535,130 @@ fn voice_isolation_local_retries_reuse_the_original_filtered_audio_and_route() {
         }
     });
 }
+
+// Keep: where speech goes and whether text may be corrected are separate choices. A user who
+// allowed Hosted correction keeps it when only the speech destination changes.
+#[test]
+fn changing_where_speech_goes_leaves_a_valid_hosted_correction_usable() {
+    use crate::services::credentials::polish::{check_markers, fixture_saved, Provider, Source};
+    use crate::services::polish::{Action, Dispatch, HostedModel, Polish};
+    const TEXT: &str = "we heard the the sample";
+    const EDIT: &str = "we heard the sample";
+    let root = tempfile::tempdir().unwrap();
+    let fixture = Fixture::synthetic_apple(root.path(), "ok");
+    let app = fixture.app.handle();
+    let storage = app.state::<EchoStorage>();
+    let service = app.state::<crate::services::credentials::CredentialService>();
+    let polish = Polish::new(root.path().into(), fixture.models.engine.clone(), |_| {});
+    service.polish.bind(&polish);
+    let engine = &fixture.models.engine;
+    let source = Source::Transcription;
+    let generation = fixture_saved(&service, &storage, engine, Provider::Groq, source);
+    let status = polish.request(Action::Read, "").unwrap();
+    polish
+        .use_hosted(
+            &service,
+            HostedModel::Gpt,
+            source,
+            &status.generation,
+            generation,
+        )
+        .unwrap();
+    let sent = Arc::new(AtomicUsize::new(0));
+    let count = sent.clone();
+    polish.mock_transport(Arc::new(move |_| {
+        count.fetch_add(1, Ordering::SeqCst);
+        let content = json!({"dictation": EDIT}).to_string();
+        let reply = json!({"choices": [{"finish_reason": "stop", "message": {
+            "role": "assistant", "content": content}}]});
+        Box::pin(async move { Ok((reqwest::StatusCode::OK, vec![reply.to_string().into()])) })
+    }));
+    let mut corrections = 0;
+    let mut correct = |change: &str| {
+        let ready = polish
+            .ready()
+            .unwrap_or_else(|| panic!("{change} ended correction"));
+        let handle = app.clone();
+        let job = Dispatch {
+            markers: Some(Arc::new(move |id| {
+                check_markers(&handle.state::<EchoStorage>(), id)
+            })),
+            ..Dispatch::fixture()
+        };
+        let edit = ready.correct_for(TEXT, vec![], Some("en"), job);
+        assert!(tauri::async_runtime::block_on(edit).is_some(), "{change}");
+        corrections += 1;
+        assert_eq!(sent.load(Ordering::SeqCst), corrections, "{change}");
+    };
+    correct("nothing");
+    let consent = |to: &str, model: Option<&str>, locales: [Option<&str>; 2]| {
+        let current = storage.read_settings().unwrap();
+        json!({
+            "revision": current.revision, "from": "local", "to": to, "discardRetries": true,
+            "fromLocalModel": current.settings.local_model, "toLocalModel": model,
+            "fromAppleSpeechLocale": locales[0], "toAppleSpeechLocale": locales[1],
+        })
+    };
+    let mut to_hosted = consent("hosted", None, [Some("en-GB"), None]);
+    to_hosted["providerId"] = json!("groq-whisper-turbo");
+    to_hosted["keySaved"] = json!(true);
+    // Each change goes through the command the dashboard uses, with a new destination epoch.
+    let steps: [(&str, serde_json::Value, serde_json::Value); 6] = [
+        (
+            "Apple Speech language",
+            json!({"appleSpeechLocale": "en-GB"}),
+            consent(
+                "local",
+                Some("apple-speech"),
+                [Some("en-US"), Some("en-GB")],
+            ),
+        ),
+        (
+            "speech source",
+            json!({"transcriptionSource": "hosted"}),
+            to_hosted,
+        ),
+        (
+            "Hosted model",
+            json!({"providerId": "deepgram-nova-3"}),
+            json!(null),
+        ),
+        (
+            "source again",
+            json!({"transcriptionSource": "local"}),
+            json!(null),
+        ),
+        (
+            "Local model",
+            json!({"localModel": LOCAL_MODEL}),
+            consent("local", Some(LOCAL_MODEL), [Some("en-GB"), None]),
+        ),
+        (
+            "Parakeet size",
+            json!({"localModel": LOCAL_MODEL_Q8}),
+            consent("local", Some(LOCAL_MODEL_Q8), [None, None]),
+        ),
+    ];
+    for (epoch, (change, patch, mut consent)) in (1..).zip(steps) {
+        let current = storage.read_settings().unwrap();
+        if let Some(consent) = consent.as_object_mut() {
+            consent.insert("revision".into(), json!(current.revision));
+            let model = json!(current.settings.local_model);
+            consent.insert("fromLocalModel".into(), model);
+        }
+        let update = update_settings_with(
+            current.revision,
+            serde_json::from_value(patch).unwrap(),
+            serde_json::from_value(consent).unwrap(),
+            fixture.dashboard(),
+            || true,
+            |_, _| Ok(()),
+        );
+        tauri::async_runtime::block_on(update).unwrap();
+        assert_eq!(engine.epoch(), epoch, "{change}");
+        correct(change);
+    }
+    // The fixture expects Local recordings never to read a key. Only corrections did here.
+    let store = app.state::<crate::services::credentials::tests::CountingStore>();
+    store.reset_calls();
+}

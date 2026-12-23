@@ -1,9 +1,12 @@
 use tauri::{AppHandle, Manager};
 
+use crate::services::credentials::polish::KeyRef;
 use crate::services::dictation::{ActiveJob, DictationCompletion, SttJobError};
 use crate::services::runtime::{DesktopStateEnvelope, EchoErrorCode, EchoRuntime};
 use crate::services::transcription_jobs::TranscriptionJobs;
-use crate::storage::{EchoStorage, TranscriptAudioMetadata, TranscriptRecord, TranscriptTiming};
+use crate::storage::{
+    EchoStorage, KeyStatus, TranscriptAudioMetadata, TranscriptRecord, TranscriptTiming,
+};
 
 use super::errors::runtime_unavailable;
 use super::events::{emit_history_committed, emit_job, emit_state, JobEvent};
@@ -21,17 +24,8 @@ pub(super) fn persist_success(
     job: ActiveJob,
     mut completion: SuccessfulTranscription,
 ) -> Result<TranscribeArtifactResult, SttJobError> {
-    let provider_status = if job.settings.local.is_some() {
-        None
-    } else if completion.provider.credential_rejected {
-        Some("invalid")
-    } else if completion.provider.has_speech {
-        Some("valid")
-    } else {
-        None
-    };
-    if let Some(status) = provider_status {
-        super::settings::persist_provider_status(app, &job.settings, status);
+    if let Some(key) = proved_key(&completion.provider) {
+        super::settings::record_key_status(app, key, KeyStatus::Valid);
     }
     let allow_delivery = completion.provider.has_speech && !completion.audio.interrupted;
     let edit = completion.provider.edit.take();
@@ -88,6 +82,14 @@ pub(super) fn persist_success(
             error_code: (!saved).then_some("history_write_failed"),
         },
     })
+}
+
+/// The key this recording proved to work. A refused key was already recorded when the provider
+/// answered, so a recording that lost speech to one proves nothing.
+pub(super) fn proved_key(completion: &DictationCompletion) -> Option<KeyRef> {
+    completion
+        .credential
+        .filter(|_| completion.has_speech && !completion.credential_rejected)
 }
 
 pub(super) fn completion_warning(

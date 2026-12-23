@@ -277,6 +277,8 @@ pub(crate) struct DictationCompletion {
     pub provider: TranscriptionResult,
     pub partial: bool,
     pub credential_rejected: bool,
+    /// The key the provider last accepted for this recording. Local models have none.
+    pub credential: Option<super::credentials::polish::KeyRef>,
     pub has_speech: bool,
     pub stop_to_transcript_ms: u128,
 }
@@ -302,6 +304,11 @@ pub(crate) trait SegmentProvider: Send + Sync {
         audio: NativeAudioArtifact,
         can_dispatch: DispatchGate,
     ) -> ProviderFuture<'_>;
+
+    /// The key behind the last accepted request.
+    fn accepted_key(&self) -> Option<super::credentials::polish::KeyRef> {
+        None
+    }
 }
 
 pub(crate) type StartJob = Arc<dyn Fn(&JobRequest) -> Result<ActiveJob, SttJobError> + Send + Sync>;
@@ -981,6 +988,7 @@ impl SegmentedDictation {
                     completion.gap_ranges.clear();
                     completion.partial = false;
                     completion.credential_rejected = false;
+                    completion.credential = self.provider.accepted_key();
                     completion.has_speech = true;
                     for ordinal in &state.failures {
                         self.publish_status(&job, *ordinal, PartialTranscriptStatus::Recovered);
@@ -1406,6 +1414,7 @@ impl SegmentedDictation {
                             provider: result,
                             partial,
                             credential_rejected,
+                            credential: self.provider.accepted_key(),
                             has_speech,
                             stop_to_transcript_ms: stopped
                                 .map_or(0, |stop| stop.elapsed().as_millis()),

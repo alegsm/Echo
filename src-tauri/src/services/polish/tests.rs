@@ -1152,6 +1152,215 @@ pub(super) mod hosted {
         }
     }
 
+    const SPEECH: &str = "app.echostt.desktop";
+    const CORRECTION: &str = "app.echostt.desktop.polish";
+
+    // Keep: saving and checking a speech key is consent to transcribe. Correction sends text to
+    // another endpoint, so it starts only after its own inspection and its own choice.
+    #[test]
+    fn a_saved_and_valid_speech_key_alone_never_authorizes_correction() {
+        use crate::providers::ProviderId;
+        use crate::storage::KeyStatus;
+        let f = Fixture::new(Gpt, Dedicated);
+        f.polish
+            .mock_transport(Arc::new(|_| panic!("unauthorized dispatch")));
+        let id = ProviderId::GroqWhisperTurbo;
+        f.credentials
+            .save(&f.db, id, "fixture-speech", |_| {})
+            .unwrap();
+        let key = f.credentials.resolve(&f.db, id, |_| {}).unwrap();
+        let checked = f
+            .credentials
+            .record_status(&f.db, key.reference(), KeyStatus::Valid, |_| {});
+        assert_eq!(checked, Ok(true));
+        assert!(f.polish.ready().is_none());
+        // Even a request that names the current state of the speech row is refused.
+        let snapshot = json!(f.credentials.polish.snapshot().unwrap());
+        let row = &snapshot["entries"][1];
+        assert_eq!(row["source"], "transcription");
+        assert_eq!(row["presence"], "unknown");
+        let generation = row["generation"].as_str().unwrap().to_owned();
+        let chosen = f.polish.use_hosted(
+            &f.credentials,
+            Gpt,
+            Transcription,
+            &f.status().generation,
+            generation,
+        );
+        assert!(chosen.is_err());
+        assert!(f.polish.ready().is_none());
+        assert!(json!(f.status())["hosted"].is_null());
+    }
+
+    // Keep: whatever happens to a key, every permission given for it ends at once, in either
+    // feature and before the next dictation. What a provider says about the old key later may
+    // not touch the key saved since.
+    #[test]
+    fn each_key_event_ends_its_grants_and_a_late_answer_changes_nothing() {
+        use crate::providers::{keys::GroqSlot, ProviderId};
+        use crate::services::credentials::AccountStore;
+        use crate::storage::KeyStatus;
+        let id = ProviderId::GroqWhisperTurbo;
+        for (legacy, source) in [
+            (false, Transcription),
+            (true, Transcription),
+            (true, Dedicated),
+        ] {
+            for event in [
+                "replaced", "removed", "lost", "rotated", "denied", "refused",
+            ] {
+                let case = format!("{event} {source:?} legacy={legacy}");
+                let f = Fixture::new(Haiku, Dedicated);
+                f.polish
+                    .mock_transport(Arc::new(|_| panic!("unauthorized dispatch")));
+                let (service, account) = if legacy {
+                    let revision = f.db.read_settings().unwrap().revision;
+                    let empty = Some((false, KeyStatus::Unchecked));
+                    f.db.select_groq(revision, GroqSlot::Legacy, empty).unwrap();
+                    (CORRECTION, "polish-groq")
+                } else {
+                    (SPEECH, id.account())
+                };
+                let saved = || fixture_saved(&f.credentials, &f.db, &f.gate, Groq, source);
+                f.activate_with(Gpt, source, &saved());
+                let key = f.credentials.resolve(&f.db, id, |_| {}).unwrap();
+                let reference = key.reference();
+                assert!(f.polish.ready().is_some(), "{case}");
+                match event {
+                    "replaced" => f
+                        .credentials
+                        .save(&f.db, id, "fixture-next", |_| {})
+                        .unwrap(),
+                    "removed" => {
+                        let removed = f.credentials.remove(&f.db, id.as_str(), |_| {});
+                        removed.unwrap();
+                    }
+                    "lost" => {
+                        f.store.delete_item(service, account).unwrap();
+                        assert!(f.credentials.resolve(&f.db, id, |_| {}).is_err());
+                    }
+                    "rotated" => {
+                        f.store
+                            .write_item(service, account, "fixture-outside")
+                            .unwrap();
+                        f.credentials.resolve(&f.db, id, |_| {}).unwrap();
+                    }
+                    "denied" => {
+                        f.store.deny_reads(true);
+                        assert!(f.credentials.resolve(&f.db, id, |_| {}).is_err());
+                        f.store.deny_reads(false);
+                    }
+                    _ => {
+                        let record = |key| {
+                            f.credentials
+                                .record_status(&f.db, key, KeyStatus::Invalid, |_| {})
+                                .unwrap();
+                            // The permission had ended before the refusal was written down.
+                            assert!(f.polish.ready().is_none(), "{case}");
+                        };
+                        assert!(key.refuse(record));
+                    }
+                }
+                assert!(f.polish.ready().is_none(), "{case}");
+                assert!(json!(f.status())["hosted"].is_null(), "{case}");
+
+                // The user removes what is left, saves a new key and allows it again.
+                f.credentials.remove(&f.db, id.as_str(), |_| {}).unwrap();
+                f.activate_with(Gpt, source, &saved());
+                let before = f.db.read_settings().unwrap();
+                assert!(!key.refuse(|_| panic!("a late refusal was recorded")));
+                for status in [KeyStatus::Valid, KeyStatus::Invalid] {
+                    let late = f.credentials.record_status(&f.db, reference, status, |_| {
+                        panic!("a late answer was published")
+                    });
+                    assert_eq!(late, Ok(false), "{case}");
+                }
+                assert!(f.polish.ready().is_some(), "{case}");
+                assert_eq!(f.db.read_settings().unwrap(), before);
+            }
+        }
+    }
+
+    // Keep: a correction reads only the item that is selected when it starts. A permission for
+    // another item ends without a read, a request or a fallback.
+    #[test]
+    fn a_grant_for_an_item_that_is_no_longer_selected_ends_without_a_read() {
+        use crate::providers::keys::GroqSlot;
+        use crate::storage::KeyStatus;
+        for (source, slot) in [
+            (Transcription, GroqSlot::Legacy),
+            (Dedicated, GroqSlot::Speech),
+        ] {
+            let f = Fixture::new(Gpt, source);
+            f.polish
+                .mock_transport(Arc::new(|_| panic!("unauthorized dispatch")));
+            let ready = f.activate(Gpt, source);
+            let metadata = (slot == GroqSlot::Legacy).then_some((true, KeyStatus::Valid));
+            let revision = f.db.read_settings().unwrap().revision;
+            f.db.select_groq(revision, slot, metadata).unwrap();
+            assert!(block_on(ready.correct_for(TEXT, vec![], Some("en"), f.job())).is_none());
+            assert!(f.store.calls().is_empty(), "{source:?}");
+            assert!(f.polish.ready().is_none(), "{source:?}");
+        }
+    }
+
+    // Keep: a correction that finds its key gone, changed or unreadable has learned something
+    // about the key itself. Transcription results for that key are then late as well, even when
+    // the dictation that asked stopped waiting. A refused correction says nothing about speech.
+    #[test]
+    fn a_failed_correction_lookup_ends_the_key_but_a_refused_correction_does_not() {
+        use crate::providers::ProviderId;
+        use crate::services::credentials::AccountStore;
+        let id = ProviderId::GroqWhisperTurbo;
+        for event in ["lost", "rotated", "denied", "denied late", "refused"] {
+            let f = Fixture::new(Gpt, Transcription);
+            let key = f.credentials.resolve(&f.db, id, |_| {}).unwrap();
+            let ready = f.activate(Gpt, Transcription);
+            f.polish.mock_transport(Arc::new(|_| {
+                Box::pin(async { Ok((StatusCode::FORBIDDEN, vec![])) })
+            }));
+            match event {
+                "lost" => {
+                    f.store.delete_item(SPEECH, id.account()).unwrap();
+                }
+                "rotated" => {
+                    f.store.write_item(SPEECH, id.account(), "outside").unwrap();
+                }
+                "refused" => (),
+                _ => f.store.deny_reads(true),
+            }
+            let before = f.db.read_settings().unwrap();
+            if event == "denied late" {
+                // The reader finishes after the dictation gave up on it.
+                let grant = Grant {
+                    model_id: Gpt,
+                    provider: Groq,
+                    source: Transcription,
+                    credential_generation: f.generation.clone(),
+                    grant_id: json!(f.status())["hosted"]["grantId"]
+                        .as_str()
+                        .unwrap()
+                        .into(),
+                    active: true,
+                };
+                let late = f
+                    .credentials
+                    .polish
+                    .with_saved(&grant, |_, saved| Ok(saved));
+                let db = f.db.clone();
+                let reader = f.credentials.reader(late.unwrap());
+                let markers = Arc::new(move |id| check_markers(&db, id));
+                assert!(reader.lookup(&grant, Some(markers), || true).is_err());
+            } else {
+                assert!(block_on(ready.correct_for(TEXT, vec![], Some("en"), f.job())).is_none());
+            }
+            assert!(f.polish.ready().is_none(), "{event}");
+            let current = f.credentials.polish.is_current(key.reference());
+            assert_eq!(current, event == "refused", "{event}");
+            assert_eq!(f.db.read_settings().unwrap(), before);
+        }
+    }
+
     #[test]
     fn revoked_or_expired_lookup_holds_capacity_until_the_os_returns() {
         for mode in ["off", "revoke", "close", "timeout", "switch"] {

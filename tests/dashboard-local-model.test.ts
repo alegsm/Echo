@@ -161,7 +161,8 @@ async function mount(initial = snapshot(1, 'missing'), transcriptionSource: 'hos
         case 'set_provider_api_key':
         case 'find_provider_api_key':
           keyTargets.push(args.providerId);
-          settings = { ...settings, providerKeySaved: { ...settings.providerKeySaved, [keyAccount(args.providerId)]: true } };
+          settings = { ...settings, providerKeySaved: { ...settings.providerKeySaved, [keyAccount(args.providerId)]: true },
+            providerKeyStatuses: { ...settings.providerKeyStatuses, [keyAccount(args.providerId)]: 'unchecked' } };
           revision++;
           return { outcome: 'found' };
         case 'delete_provider_api_key':
@@ -171,9 +172,15 @@ async function mount(initial = snapshot(1, 'missing'), transcriptionSource: 'hos
           if (args.providerId === defaultSettings.providerId || deletion === 'failed') throw new Error('private native detail');
           if (deletion === 'unconfirmed') return deletion;
           settings = { ...settings, providerKeySaved: { ...settings.providerKeySaved, [keyAccount(args.providerId)]: false } };
+          // Rust drops the status of a removed model and resets the status of a current one.
+          if (providerOptions.some((option) => option.id === args.providerId)) settings.providerKeyStatuses = { ...settings.providerKeyStatuses, [keyAccount(args.providerId)]: 'unchecked' };
           revision++;
           return deletion;
-        case 'probe_provider': keyTargets.push(args.request.providerId); return { ok: true };
+        case 'probe_provider':
+          keyTargets.push(args.request.providerId);
+          settings = { ...settings, providerKeyStatuses: { ...settings.providerKeyStatuses, [keyAccount(args.request.providerId)]: 'valid' } };
+          revision++;
+          return { ok: true };
         case 'list_persisted_history': return { records: [], totalCount: 0, revision: 1, cleanupStatus: 'complete' };
         case 'update_persisted_settings':
           writes.push(args);

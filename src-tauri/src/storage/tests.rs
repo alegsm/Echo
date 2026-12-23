@@ -2080,7 +2080,13 @@ fn rows_from_0_5_2_keep_their_destination_through_unrelated_saves() {
             };
             let update = save(serde_json::json!({"debugLoggingEnabled": true}));
             assert_eq!(update.changed_fields, [SettingsField::DebugLoggingEnabled]);
-            save(serde_json::json!({"providerKeyStatuses": {"groq-whisper-turbo": "valid"}}));
+            let revision = storage.read_settings().unwrap().revision;
+            storage
+                .update_settings(
+                    revision,
+                    test_support::status_patch("groq-whisper-turbo", "valid"),
+                )
+                .unwrap();
             storage
                 .set_provider_key_saved("deepgram-nova-3", true)
                 .unwrap();
@@ -2260,12 +2266,14 @@ fn removed_models_cannot_be_chosen_and_the_move_cannot_be_forged() {
     write(&xai.replacen('{', r#"{"movedFromScribeV2":true,"#, 1));
     assert!(storage.read_settings().is_err());
     write(&xai);
-    let refused = |patch: serde_json::Value, field| {
+    let refused_patch = |patch: SettingsPatch, field| {
         let before = storage.read_settings().unwrap();
-        let patch = serde_json::from_value(patch).unwrap();
         let result = storage.update_settings(before.revision, patch);
         assert_eq!(result.unwrap_err(), StorageError::Validation(field));
         assert_eq!(storage.read_settings().unwrap(), before);
+    };
+    let refused = |patch: serde_json::Value, field| {
+        refused_patch(serde_json::from_value(patch).unwrap(), field)
     };
     for id in [
         "xai-stt",
@@ -2276,8 +2284,8 @@ fn removed_models_cannot_be_chosen_and_the_move_cannot_be_forged() {
         refused(json!({"providerId": id}), "providerId");
     }
     for id in ["xai-stt", "mistral-voxtral-3", "elevenlabs-scribe-v3"] {
-        refused(
-            json!({"providerKeyStatuses": {id: "valid"}}),
+        refused_patch(
+            test_support::status_patch(id, "valid"),
             "providerKeyStatuses",
         );
     }
@@ -2298,5 +2306,145 @@ fn removed_models_cannot_be_chosen_and_the_move_cannot_be_forged() {
     assert_eq!(update.current.settings.provider_id, "deepgram-nova-3");
     assert!(update.current.settings.provider_key_saved["xai-stt"]);
     drop(storage);
+    cleanup(&path);
+}
+
+// Keep: only native code knows what a provider answered. A window can neither claim that a key
+// is valid nor hide a rejection, alone or beside another change.
+#[test]
+fn a_settings_patch_cannot_name_a_key_status_or_marker() {
+    for patch in [
+        serde_json::json!({"providerKeyStatuses": {"groq-whisper-turbo": "valid"}}),
+        serde_json::json!({"language": "fr", "providerKeyStatuses": {"groq-whisper-turbo": "unchecked"}}),
+        serde_json::json!({"providerKeySaved": {"groq-whisper-turbo": true}}),
+    ] {
+        let refused = serde_json::from_value::<SettingsPatch>(patch).unwrap_err();
+        assert!(
+            refused.to_string().starts_with("unknown field"),
+            "{refused}"
+        );
+    }
+}
+
+// Keep: 0.5.2 knows neither the table nor the second Groq item. Whatever Echo records for the
+// selected item, that build must find the four speech keys as it left them, and what it writes
+// must not disturb the selection.
+#[test]
+fn a_groq_selection_leaves_the_row_and_the_accounts_0_5_2_uses() {
+    let path = test_database("groq-selection-downgrade");
+    let storage = initialized(&path);
+    let statuses = serde_json::json!({
+        "groq-whisper-turbo": "valid", "openai-gpt-4o-mini-transcribe": "invalid",
+        "elevenlabs-scribe-v2": "unchecked", "deepgram-nova-3": "valid",
+    });
+    let others = [
+        "openai-gpt-4o-mini-transcribe",
+        "elevenlabs-scribe-v2",
+        "deepgram-nova-3",
+    ];
+    let original = row_0_5_2("groq-whisper-turbo", statuses, &others);
+    let connection = rusqlite::Connection::open(&path).unwrap();
+    let write = |row: &str| {
+        connection
+            .execute(
+                "UPDATE settings SET revision=revision+1,value_json=?1",
+                [row],
+            )
+            .unwrap();
+    };
+    write(&original);
+    let stored = || -> serde_json::Value {
+        let row: String = connection
+            .query_row("SELECT value_json FROM settings", [], |row| row.get(0))
+            .unwrap();
+        serde_json::from_str(&row).unwrap()
+    };
+    let groq = |storage: &EchoStorage| {
+        let settings = storage.read_settings().unwrap().settings;
+        let status = settings.provider_key_statuses["groq-whisper-turbo"].clone();
+        (settings.provider_key_saved["groq-whisper-turbo"], status)
+    };
+    let before = read_by_0_5_2(&original).unwrap();
+    assert_eq!(before.1.len(), 4);
+    // Any save drops the markers of removed models without a key. That is not part of this test.
+    let accounts = ["groq-whisper-turbo"].into_iter().chain(others);
+    let maps = |row: &serde_json::Value| {
+        ["providerKeySaved", "providerKeyStatuses"].map(|map| {
+            let entry = |account| (account, row[map][account].clone());
+            accounts.clone().map(entry).collect::<Vec<_>>()
+        })
+    };
+    let kept = maps(&stored());
+
+    test_support::select_groq_row(&path, "legacy", Some((false, "unchecked")));
+    assert_eq!(groq(&storage), (false, "unchecked".into()));
+    let revision = storage.read_settings().unwrap().revision;
+    let patch = serde_json::json!({"debugLoggingEnabled": true});
+    let update = storage
+        .update_settings(revision, serde_json::from_value(patch).unwrap())
+        .unwrap();
+    // The commit reports the selected item, and the row still describes the speech item.
+    assert!(!update.current.settings.provider_key_saved["groq-whisper-turbo"]);
+    assert_eq!(update.changed_fields, [SettingsField::DebugLoggingEnabled]);
+    assert_eq!(maps(&stored()), kept);
+    assert_eq!(read_by_0_5_2(&stored().to_string()), Ok(before));
+    drop(storage);
+
+    // 0.5.2 records what its own speech key answered.
+    let mut downgraded = stored();
+    downgraded["providerKeyStatuses"]["groq-whisper-turbo"] = "invalid".into();
+    write(&downgraded.to_string());
+    let reopened = initialized(&path);
+    assert_eq!(groq(&reopened), (false, "unchecked".into()));
+    assert_eq!(maps(&stored()), maps(&downgraded));
+    drop(reopened);
+    drop(connection);
+    cleanup(&path);
+}
+
+// Keep: a slot decides which key Echo sends to a provider. Echo stops on a row it does not
+// understand rather than guess an account.
+#[test]
+fn an_unknown_credential_row_stops_settings_instead_of_choosing_an_account() {
+    let path = test_database("groq-selection-invalid");
+    let storage = initialized(&path);
+    let connection = rusqlite::Connection::open(&path).unwrap();
+    test_support::select_groq_row(&path, "speech", None);
+    let before = storage.read_settings().unwrap();
+    for (accepted, row) in [
+        (true, "'groq','legacy',0,'unchecked'"),
+        (true, "'groq','legacy',1,'invalid'"),
+        (true, "'anthropic','legacy',1,'valid'"),
+        (false, "'groq','speech',1,'valid'"),
+        (false, "'groq','speech',NULL,'valid'"),
+        (false, "'groq','legacy',NULL,NULL"),
+        (false, "'groq','legacy',1,NULL"),
+        (false, "'groq','legacy',2,'valid'"),
+        (false, "'groq','legacy',1,'Valid'"),
+        (false, "'groq','polish',1,'valid'"),
+        (false, "'anthropic','speech',NULL,NULL"),
+        (false, "'openai','legacy',1,'valid'"),
+        (false, "'mistral','legacy',1,'valid'"),
+    ] {
+        connection
+            .execute_batch(&format!(
+                "DELETE FROM provider_credentials; INSERT INTO provider_credentials VALUES({row});"
+            ))
+            .unwrap();
+        assert_eq!(storage.read_settings().is_ok(), accepted, "{row}");
+        let patch = SettingsPatch {
+            debug_logging_enabled: Some(true),
+            ..Default::default()
+        };
+        if !accepted {
+            assert!(storage.update_settings(before.revision, patch).is_err());
+            assert!(
+                EchoStorage::open(&path).unwrap().initialize().is_err(),
+                "{row}"
+            );
+        }
+    }
+    drop(storage);
+    drop(connection);
     cleanup(&path);
 }

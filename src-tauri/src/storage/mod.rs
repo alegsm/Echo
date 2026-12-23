@@ -7,6 +7,7 @@
 //! but another reader or an I/O error prevented WAL truncation; the next purge or
 //! launch retries it. This does not erase backups.
 
+mod credentials;
 mod database;
 mod history;
 mod models;
@@ -26,6 +27,7 @@ use std::sync::{
 use rusqlite::Connection;
 
 use crate::services::dictation::replacements::Matcher;
+pub(crate) use credentials::{KeyRecord, KeyStatus};
 pub(crate) use history::{RepeatCandidate, RepeatRevision};
 pub use models::*;
 pub(crate) use polish_preferences::{PolishPreferences, Strength, MAX_REVISION};
@@ -65,7 +67,7 @@ impl EchoStorage {
         database::initialize(&connection)?;
         let transaction = connection.transaction()?;
         settings::ensure_default(&transaction)?;
-        let settings = settings::read(&transaction)?.settings;
+        let settings = credentials::project(&transaction, settings::read(&transaction)?)?.settings;
         retention::purge_with_current_time(&transaction, settings.history_retention_days)?;
         let revision = history::history_revision(&transaction)?;
         transaction.commit()?;

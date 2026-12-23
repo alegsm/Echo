@@ -25,7 +25,7 @@ for (const platform of ['macos', 'windows'] as const) {
       apiKeyDrafts: () => drafts,
       providerKeyPresence: () => ({ [id]: stored }),
       setApiKeyDraft(key: string, draft: string) { drafts[key] = draft; }, setActionError() {},
-      async updateSettings(patch: object) { calls.push('status'); settings = { ...settings, ...patch }; },
+      async updateSettings(patch: object) { calls.push('settings'); settings = { ...settings, ...patch }; },
       async refreshProviderKeyPresence() { calls.push('refresh'); },
       runtime: () => ({
         async setProviderApiKey() { calls.push('save'); stored = true; },
@@ -68,7 +68,7 @@ for (const platform of ['macos', 'windows'] as const) {
       expect(key.value).toBe('synthetic-input');
       button('Check key').click(); await settle();
       save.click(); save.click(); await settle();
-      expect(calls.filter((call) => ['save', 'status', 'probe'].includes(call)).slice(0, 3)).toEqual(['save', 'status', 'probe']);
+      expect(calls.filter((call) => call !== 'refresh')).toEqual(['save', 'probe']);
       expect(calls.filter((call) => call === 'save')).toHaveLength(1);
       expect(drafts[id]).toBe('');
     } finally { await h.cleanup(); }

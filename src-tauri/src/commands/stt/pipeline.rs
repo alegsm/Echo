@@ -7,6 +7,7 @@ use crate::audio::{
     ArtifactReleaseDisposition, ArtifactReleaseRequest, DesktopAudioCapture, TrustedCaptureOwner,
 };
 use crate::providers::{self, TranscriptionRequest, TranscriptionResult};
+use crate::services::credentials::polish::{KeyRef, ResolvedKey};
 use crate::services::dictation::{
     replacements::Matcher, ActiveJob, DictationCompletion, DispatchGate, FrozenJobSettings,
     JobRequest, SttJobError,
@@ -20,40 +21,73 @@ use super::persistence::{persist_success, SuccessfulTranscription};
 use super::settings::resolve_credential;
 use super::TranscribeArtifactResult;
 
+pub(super) type ProviderResult = Result<TranscriptionResult, providers::ProviderError>;
+
+type RecordRefusal = Box<dyn Fn(KeyRef) + Send + Sync>;
+
 /// Per-dictation API key cell. Holds no `Debug`, `Display` or `Serialize` impls so the key
 /// cannot reach logs, errors or events, and drops when the dictation ends.
 #[derive(Default)]
 pub(super) struct DictationCredential {
-    slot: tauri::async_runtime::Mutex<Option<Arc<CachedApiKey>>>,
-}
-
-pub(super) struct CachedApiKey(String);
-
-impl CachedApiKey {
-    pub(super) fn as_str(&self) -> &str {
-        &self.0
-    }
+    slot: tauri::async_runtime::Mutex<Option<Arc<ResolvedKey>>>,
+    accepted: std::sync::Mutex<Option<KeyRef>>,
+    record_refusal: Option<RecordRefusal>,
 }
 
 impl DictationCredential {
+    pub(super) fn recording(refusal: impl Fn(KeyRef) + Send + Sync + 'static) -> Self {
+        Self {
+            record_refusal: Some(Box::new(refusal)),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn accepted(&self) -> Option<KeyRef> {
+        *self.accepted.lock().expect("accepted key lock")
+    }
+
+    /// Runs one request with `key`. When the provider refuses the key, permission to correct
+    /// with it ends before this returns, so no recovery can run first. The next request reads
+    /// the key again.
+    pub(super) async fn send<F: Future<Output = ProviderResult>>(
+        &self,
+        key: Arc<ResolvedKey>,
+        request: impl FnOnce(Arc<ResolvedKey>) -> F,
+    ) -> ProviderResult {
+        let result = request(Arc::clone(&key)).await;
+        match &result {
+            Ok(_) => *self.accepted.lock().expect("accepted key lock") = Some(key.reference()),
+            Err(error) if error.code == providers::ProviderErrorCode::CredentialRejected => {
+                key.refuse(|refused| {
+                    if let Some(record) = &self.record_refusal {
+                        record(refused);
+                    }
+                });
+                self.clear(&key).await;
+            }
+            Err(_) => {}
+        }
+        result
+    }
+
     pub(super) async fn resolve_with<F, Fut>(
         &self,
         fetch: F,
-    ) -> Result<Arc<CachedApiKey>, SttJobError>
+    ) -> Result<Arc<ResolvedKey>, SttJobError>
     where
         F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<String, SttJobError>>,
+        Fut: Future<Output = Result<ResolvedKey, SttJobError>>,
     {
         let mut slot = self.slot.lock().await;
         if let Some(key) = slot.as_ref() {
             return Ok(Arc::clone(key));
         }
-        let key = Arc::new(CachedApiKey(fetch().await?));
+        let key = Arc::new(fetch().await?);
         *slot = Some(Arc::clone(&key));
         Ok(key)
     }
 
-    pub(super) async fn clear(&self, rejected: &Arc<CachedApiKey>) {
+    async fn clear(&self, rejected: &Arc<ResolvedKey>) {
         let mut slot = self.slot.lock().await;
         if slot
             .as_ref()
@@ -92,9 +126,9 @@ pub(super) async fn transcribe_strict_wav_with<R, RFut, T, TFut>(
 ) -> Result<TranscriptionResult, SttJobError>
 where
     R: FnOnce() -> RFut,
-    RFut: Future<Output = Result<String, SttJobError>>,
-    T: FnOnce(Arc<CachedApiKey>) -> TFut,
-    TFut: Future<Output = Result<TranscriptionResult, providers::ProviderError>>,
+    RFut: Future<Output = Result<ResolvedKey, SttJobError>>,
+    T: FnOnce(Arc<ResolvedKey>) -> TFut,
+    TFut: Future<Output = ProviderResult>,
 {
     if !can_dispatch() {
         return Err(job_canceled());
@@ -103,14 +137,7 @@ where
     if !can_dispatch() {
         return Err(job_canceled());
     }
-    let result = send(Arc::clone(&api_key)).await;
-    if matches!(
-        &result,
-        Err(error) if error.code == providers::ProviderErrorCode::CredentialRejected
-    ) {
-        credential.clear(&api_key).await;
-    }
-    result.map_err(provider_error)
+    credential.send(api_key, send).await.map_err(provider_error)
 }
 
 pub(super) fn build_transcription_request(
@@ -348,13 +375,6 @@ pub(super) fn finish_failure<T>(
 ) -> Result<T, SttJobError> {
     if !jobs.complete_failure(job)? {
         return finish_canceled(app, job);
-    }
-    if matches!(
-        error.code,
-        crate::services::dictation::SttJobErrorCode::MissingProviderKey
-            | crate::services::dictation::SttJobErrorCode::ProviderCredentialRejected
-    ) {
-        super::settings::persist_provider_status(app, &job.settings, "invalid");
     }
     let snapshot = app
         .state::<EchoRuntime>()

@@ -100,6 +100,7 @@ async fn execute<R: Runtime>(window: WebviewWindow<R>, intent: Intent) -> Result
                     &app.state::<crate::storage::EchoStorage>(),
                     &gate,
                     job,
+                    |update| super::storage::events::emit_settings(&app, update),
                 )
             })
             .await

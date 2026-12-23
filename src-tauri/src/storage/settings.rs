@@ -127,9 +127,10 @@ impl EchoStorage {
         }
     }
 
+    /// The settings the app uses. Groq's key metadata describes the selected item.
     pub fn read_settings(&self) -> StorageResult<SettingsEnvelope> {
         let connection = self.lock()?;
-        read(&connection)
+        super::credentials::project(&connection, read(&connection)?)
     }
 
     /// Keep the validated revision stable through one short, nonblocking action.
@@ -214,7 +215,7 @@ impl EchoStorage {
         Ok(self.finish(&connection, staged))
     }
 
-    fn finish(&self, connection: &Connection, staged: StagedUpdate) -> SettingsUpdate {
+    pub(super) fn finish(&self, connection: &Connection, staged: StagedUpdate) -> SettingsUpdate {
         use std::sync::atomic::Ordering;
         if staged.changed_fields.iter().any(|field| {
             matches!(
@@ -244,14 +245,14 @@ impl EchoStorage {
 }
 
 /// A settings write made inside an open transaction, not yet committed.
-struct StagedUpdate {
-    history_revision: u64,
-    previous: SettingsEnvelope,
-    current: SettingsEnvelope,
-    changed_fields: Vec<SettingsField>,
+pub(super) struct StagedUpdate {
+    pub history_revision: u64,
+    pub previous: SettingsEnvelope,
+    pub current: SettingsEnvelope,
+    pub changed_fields: Vec<SettingsField>,
 }
 
-fn stage(
+pub(super) fn stage(
     transaction: &Transaction<'_>,
     expected_revision: u64,
     patch: SettingsPatch,
@@ -268,12 +269,13 @@ fn stage(
     }
     Ok(StagedUpdate {
         history_revision: super::history::history_revision(transaction)?,
-        previous,
-        current,
+        previous: super::credentials::project(transaction, previous)?,
+        current: super::credentials::project(transaction, current)?,
         changed_fields,
     })
 }
 
+/// The stored row as it is. Key metadata here is that of the speech accounts.
 pub(super) fn read(connection: &Connection) -> StorageResult<SettingsEnvelope> {
     let (revision, value): (u64, String) = connection.query_row(
         "SELECT revision,value_json FROM settings WHERE id=1",
@@ -425,7 +427,7 @@ pub(super) fn write(
     Ok(SettingsEnvelope { revision, settings })
 }
 
-fn ensure_revision(expected: u64, actual: u64) -> StorageResult<()> {
+pub(super) fn ensure_revision(expected: u64, actual: u64) -> StorageResult<()> {
     if expected == actual {
         return Ok(());
     }

@@ -1,7 +1,14 @@
 //! In-memory observations only. No Polish setup operation grants permission to send text.
-use super::{service_name, validate_api_key, CredentialService, CredentialStore, ProviderId};
+use super::{
+    delete_confirmed, service_name, validate_api_key, CredentialService, CredentialStore,
+    DeleteOutcome,
+};
+use crate::providers::keys::{GroqSlot, KeyAddress, KeyProvider};
+#[cfg(test)]
+use crate::providers::ProviderId;
+use crate::services::local_engine::Supervisor;
 use crate::services::polish::{Grant, Polish, WeakPolish};
-use crate::{services::local_engine::Supervisor, storage::EchoStorage};
+use crate::storage::{EchoStorage, KeyRecord, KeyStatus, SettingsUpdate};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -18,20 +25,11 @@ pub(crate) enum Provider {
 impl Provider {
     // The dashboard selects a provider, never an arbitrary model or account.
     // GPT-OSS uses Groq and Haiku uses Anthropic.
-    fn account(self) -> &'static str {
+    const fn item(self) -> KeyAddress {
         match self {
-            Self::Groq => "polish-groq",
-            Self::Anthropic => "polish-anthropic",
+            Self::Groq => KeyProvider::Groq.address(Some(GroqSlot::Legacy)),
+            Self::Anthropic => KeyProvider::Anthropic.address(None),
         }
-    }
-    fn speech(self) -> Option<ProviderId> {
-        match self {
-            Self::Groq => Some(ProviderId::GroqWhisperTurbo),
-            Self::Anthropic => None,
-        }
-    }
-    fn for_speech(id: ProviderId) -> Option<Self> {
-        (Self::Groq.speech() == Some(id)).then_some(Self::Groq)
     }
 }
 
@@ -89,6 +87,8 @@ pub(crate) enum Action {
 #[derive(PartialEq, Eq, Clone, Copy)]
 struct Observation {
     presence: Presence,
+    /// The item that was read, if any was.
+    address: Option<KeyAddress>,
     identity: Option<[u8; 32]>,
 }
 
@@ -96,13 +96,45 @@ impl Observation {
     fn absent(presence: Presence) -> Self {
         Self {
             presence,
+            address: None,
             identity: None,
         }
     }
 }
 
+/// One saved key as Echo last used it. The epoch changes when Echo writes or removes the key,
+/// cannot read it, finds another one in its place, or learns that the provider refused it. An
+/// earlier reference then proves nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct KeyRef {
+    address: KeyAddress,
+    epoch: u64,
+}
+
+impl KeyRef {
+    pub(super) const fn address(self) -> KeyAddress {
+        self.address
+    }
+}
+
+#[derive(Default)]
+struct Item {
+    epoch: u64,
+    identity: Option<[u8; 32]>,
+}
+
+/// The item an inspection found, and the key it found there.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SavedKey {
+    address: KeyAddress,
+    identity: [u8; 32],
+}
+
 struct Record {
     entry: Entry,
+    /// The item this row describes. A row for the transcription key has none until an
+    /// inspection finds which item is selected.
+    address: Option<KeyAddress>,
     identity: Option<[u8; 32]>,
     inspected: bool,
     writers: usize,
@@ -117,6 +149,7 @@ impl Record {
                 presence: Presence::Unknown,
                 generation: uuid(),
             },
+            address: (source == Source::Dedicated).then_some(provider.item()),
             identity: None,
             inspected: false,
             writers: 0,
@@ -127,6 +160,9 @@ impl Record {
         self.entry.presence = observation.presence;
         self.identity = observation.identity;
         self.inspected = inspected;
+        if self.entry.source == Source::Transcription {
+            self.address = observation.address;
+        }
     }
     fn revoke(&mut self) {
         self.set(Observation::absent(Presence::Unknown), false);
@@ -140,6 +176,7 @@ fn uuid() -> String {
 struct State {
     sequence: u64,
     records: [Record; 3],
+    items: [Item; KeyAddress::ALL.len()],
     operation: Option<Operation>,
     error: Option<&'static str>,
     closed: bool,
@@ -151,6 +188,7 @@ impl Default for State {
         use Source::*;
         Self {
             sequence: 0,
+            items: Default::default(),
             operation: None,
             error: None,
             closed: false,
@@ -181,6 +219,36 @@ impl State {
             .iter()
             .position(|r| r.entry.provider == provider && r.entry.source == source)
             .ok_or("invalid_request")
+    }
+    fn key(&self, address: KeyAddress) -> KeyRef {
+        KeyRef {
+            address,
+            epoch: self.items[address as usize].epoch,
+        }
+    }
+    /// Ends every reference to the key at `address`.
+    fn renew(&mut self, address: KeyAddress) {
+        let item = &mut self.items[address as usize];
+        item.epoch += 1;
+        item.identity = None;
+    }
+    /// Rows that describe `address`. A transcription row without an item may be about to
+    /// describe either Groq item, so any Groq address includes it.
+    fn rows(&self, address: KeyAddress) -> Vec<usize> {
+        let groq = matches!(address, KeyAddress::GroqSpeech | KeyAddress::GroqLegacy);
+        let describes = |row: &Record| match row.address {
+            Some(described) => described == address,
+            None => groq,
+        };
+        (0..self.records.len())
+            .filter(|index| describes(&self.records[*index]))
+            .collect()
+    }
+    /// Rows besides `index` that an inspection tied to the item at `address`.
+    fn others(&self, address: KeyAddress, index: usize) -> Vec<usize> {
+        (0..self.records.len())
+            .filter(|row| *row != index && self.records[*row].address == Some(address))
+            .collect()
     }
     fn check(&self, job: &Job) -> Result<()> {
         if self.closed {
@@ -223,24 +291,28 @@ pub(crate) struct Authority {
     manager: OnceLock<WeakPolish>,
 }
 
-pub(crate) struct SpeechChange<'a> {
+/// Keeps the affected rows closed to new inspections until the change of the key has committed.
+/// Its event goes out when it is dropped, after the settings it depends on.
+pub(crate) struct KeyChange<'a> {
     authority: &'a Authority,
-    notify: Option<Publication>,
-    index: usize,
+    notify: Vec<Publication>,
+    rows: Vec<usize>,
 }
-impl Drop for SpeechChange<'_> {
+impl Drop for KeyChange<'_> {
     fn drop(&mut self) {
         let mut state = self.authority.state.lock().unwrap();
-        let row = &mut state.records[self.index];
-        row.writers -= 1;
-        if row.writers == 0 && !state.closed {
-            let event = state.changed();
-            drop(state);
-            self.authority.publish(event);
-        } else {
-            drop(state);
+        let mut idle = false;
+        for index in &self.rows {
+            let row = &mut state.records[*index];
+            row.writers -= 1;
+            idle |= row.writers == 0;
         }
-        if let Some(notify) = self.notify.take() {
+        let event = (idle && !state.closed).then(|| state.changed());
+        drop(state);
+        if let Some(event) = event {
+            self.authority.publish(event);
+        }
+        for notify in self.notify.drain(..) {
             notify();
         }
     }
@@ -263,7 +335,7 @@ impl Authority {
     pub fn with_saved<T>(
         &self,
         grant: &Grant,
-        check: impl FnOnce(Polish, [u8; 32]) -> Result<T>,
+        check: impl FnOnce(Polish, SavedKey) -> Result<T>,
     ) -> Result<T> {
         let state = self.state.lock().unwrap();
         let row = &state.records[state.index(grant.provider, grant.source)?];
@@ -274,13 +346,23 @@ impl Authority {
         {
             return Err("stale_generation");
         }
-        check(
-            self.manager().ok_or("closed")?,
-            row.identity.ok_or("stale_generation")?,
-        )
+        let saved = row
+            .address
+            .zip(row.identity)
+            .map(|(address, identity)| SavedKey { address, identity })
+            .ok_or("stale_generation")?;
+        check(self.manager().ok_or("closed")?, saved)
     }
 
+    /// Ends one correction permission. A provider that refuses a correction says nothing about
+    /// transcription, so other uses of the same key continue.
     fn reject(&self, grant: &Grant, reason: Presence) {
+        self.end(grant, reason, None)
+    }
+
+    /// `lost` names an item that no longer holds the key it was read for. Then every use of
+    /// that key ends, not only this permission.
+    fn end(&self, grant: &Grant, reason: Presence, lost: Option<KeyAddress>) {
         let mut state = self.state.lock().unwrap();
         let Ok(index) = state.index(grant.provider, grant.source) else {
             return;
@@ -296,10 +378,16 @@ impl Authority {
             return;
         };
         row.set(Observation::absent(reason), false);
+        let change = lost.map(|address| {
+            state.renew(address);
+            let others = state.others(address, index);
+            self.begin_change(&mut state, others)
+        });
         let event = state.changed();
         drop(state);
         notify();
-        self.publish(event)
+        self.publish(event);
+        drop(change);
     }
 
     pub fn observe(&self, emit: impl Fn(Snapshot) + Send + Sync + 'static) {
@@ -328,42 +416,108 @@ impl Authority {
             row.revoke()
         }
     }
-    // Never retain the authority lock while waiting for speech I/O or SQLite.
-    pub fn speech_change(&self, id: ProviderId) -> Option<SpeechChange<'_>> {
-        let provider = Provider::for_speech(id)?;
+    /// The key at `address` is about to change or can no longer be read. Every permission and
+    /// reference taken from it ends now, whatever happens next. The authority lock is never held
+    /// across the OS call or the settings commit that follows.
+    pub fn change(&self, address: KeyAddress) -> KeyChange<'_> {
         let mut state = self.state.lock().unwrap();
-        let index = state.index(provider, Source::Transcription).ok()?;
-        Some(self.begin_change(&mut state, index))
+        state.renew(address);
+        let rows = state.rows(address);
+        self.begin_change(&mut state, rows)
     }
-    fn begin_change(&self, state: &mut State, index: usize) -> SpeechChange<'_> {
-        let row = &mut state.records[index];
-        let notify = if row.writers == 0 {
-            let notify = self.invalidate(row);
-            row.revoke();
-            state.sequence += 1;
-            notify
-        } else {
-            None
-        };
-        state.records[index].writers += 1;
-        SpeechChange {
+    fn begin_change(
+        &self,
+        state: &mut State,
+        rows: impl IntoIterator<Item = usize>,
+    ) -> KeyChange<'_> {
+        let mut change = KeyChange {
             authority: self,
-            notify,
-            index,
+            notify: Vec::new(),
+            rows: rows.into_iter().collect(),
+        };
+        let mut closed = false;
+        for index in &change.rows {
+            let row = &mut state.records[*index];
+            if row.writers == 0 {
+                change.notify.extend(self.invalidate(row));
+                row.revoke();
+                closed = true;
+            }
+            row.writers += 1;
         }
+        state.sequence += u64::from(closed);
+        change
     }
-    pub(super) fn observe_speech(&self, id: ProviderId, key: &str) -> Option<SpeechChange<'_>> {
-        let provider = Provider::for_speech(id)?;
+    /// Records that `address` holds `key`, and returns the reference its results must carry.
+    /// The second value is true when another key was there before. Rows that describe another
+    /// key, or that are being inspected right now, close.
+    pub(super) fn observe_key(
+        &self,
+        address: KeyAddress,
+        key: &str,
+    ) -> (KeyRef, bool, KeyChange<'_>) {
         let identity = Some(fingerprint(key));
         let mut state = self.state.lock().unwrap();
-        let index = state.index(provider, Source::Transcription).unwrap();
+        let known = state.items[address as usize].identity;
+        let mut rows = state.rows(address);
+        let differs = |known: Option<[u8; 32]>| known.is_some() && known != identity;
+        let rotated =
+            differs(known) || rows.iter().any(|row| differs(state.records[*row].identity));
         let inspecting = state
             .operation
             .as_ref()
-            .is_some_and(|op| op.provider == provider && op.source == Source::Transcription);
-        let row = &state.records[index];
-        let changed = row.inspected && row.identity != identity;
-        (inspecting || changed).then(|| self.begin_change(&mut state, index))
+            .and_then(|op| state.index(op.provider, op.source).ok());
+        rows.retain(|index| {
+            let row = &state.records[*index];
+            inspecting == Some(*index)
+                || differs(row.identity)
+                || (row.inspected && row.identity != identity)
+        });
+        if rotated {
+            state.renew(address);
+        }
+        state.items[address as usize].identity = identity;
+        let change = self.begin_change(&mut state, rows);
+        (state.key(address), rotated, change)
+    }
+    /// What an inspection found at `address`. Anything but the key Echo last saw there ends
+    /// every other use of that key. The inspected row reports the result itself.
+    fn inspected(
+        &self,
+        address: KeyAddress,
+        identity: Option<[u8; 32]>,
+        index: usize,
+    ) -> KeyChange<'_> {
+        let mut state = self.state.lock().unwrap();
+        let mut rows = state.others(address, index);
+        rows.retain(|row| {
+            let known = state.records[*row].identity;
+            known.is_some() && known != identity
+        });
+        let known = state.items[address as usize].identity;
+        if identity.is_none() || !rows.is_empty() || (known.is_some() && known != identity) {
+            state.renew(address);
+        }
+        state.items[address as usize].identity = identity;
+        self.begin_change(&mut state, rows)
+    }
+    /// Whether nothing has changed or refused the key since `key` was taken.
+    pub fn is_current(&self, key: KeyRef) -> bool {
+        let state = self.state.lock().unwrap();
+        !state.closed && state.key(key.address) == key
+    }
+    /// The provider refused the key. Unless the key has already changed, every permission taken
+    /// from it ends, and the new reference admits the "invalid" status. The rows stay closed
+    /// until the returned change is dropped.
+    fn refuse(&self, key: KeyRef) -> Option<(KeyRef, KeyChange<'_>)> {
+        let mut state = self.state.lock().unwrap();
+        if state.closed || state.key(key.address) != key {
+            return None;
+        }
+        state.renew(key.address);
+        let rows = state.rows(key.address);
+        let change = self.begin_change(&mut state, rows);
+        Some((state.key(key.address), change))
     }
     pub fn begin(
         &self,
@@ -374,7 +528,7 @@ impl Authority {
         action: Action,
     ) -> Result<Job> {
         if source == Source::Transcription
-            && (provider.speech().is_none() || !matches!(action, Action::Inspect))
+            && (provider != Provider::Groq || !matches!(action, Action::Inspect))
         {
             return Err("invalid_request");
         }
@@ -464,9 +618,14 @@ impl Authority {
     }
 }
 
-fn dedicated_service() -> &'static str {
-    static SERVICE: OnceLock<String> = OnceLock::new();
-    SERVICE.get_or_init(|| format!("{}.polish", service_name()))
+/// The service that holds the item. AI Correction keys have one of their own.
+pub(super) fn service_of(address: KeyAddress) -> &'static str {
+    static CORRECTION: OnceLock<String> = OnceLock::new();
+    if address.is_correction_item() {
+        CORRECTION.get_or_init(|| format!("{}.polish", service_name()))
+    } else {
+        service_name()
+    }
 }
 
 fn fingerprint(key: &str) -> [u8; 32] {
@@ -479,32 +638,102 @@ fn fingerprint(key: &str) -> [u8; 32] {
         .into()
 }
 
-pub(crate) type Markers =
-    Arc<dyn Fn(ProviderId) -> std::result::Result<(), Presence> + Send + Sync>;
+/// A key read for one job. It never leaves native code, and nothing prints it.
+pub(crate) struct ResolvedKey {
+    pub(super) key: String,
+    pub(super) reference: KeyRef,
+    pub(super) authority: Arc<Authority>,
+}
 
-pub(crate) fn check_markers(db: &EchoStorage, id: ProviderId) -> std::result::Result<(), Presence> {
+impl ResolvedKey {
+    pub(crate) fn as_str(&self) -> &str {
+        &self.key
+    }
+    pub(crate) fn reference(&self) -> KeyRef {
+        self.reference
+    }
+    /// The provider refused this key. Permission to correct with it ends before `record` runs,
+    /// and `record` receives the reference that admits the "invalid" status. A late refusal of
+    /// a key that has since changed does nothing and answers false.
+    pub(crate) fn refuse(&self, record: impl FnOnce(KeyRef)) -> bool {
+        let refused = self.authority.refuse(self.reference);
+        if let Some((reference, _)) = &refused {
+            record(*reference);
+        }
+        refused.is_some()
+    }
+}
+
+#[cfg(test)]
+impl From<&str> for ResolvedKey {
+    fn from(key: &str) -> Self {
+        let authority = Arc::<Authority>::default();
+        let reference = authority.state.lock().unwrap().key(KeyAddress::GroqSpeech);
+        Self {
+            key: key.into(),
+            reference,
+            authority,
+        }
+    }
+}
+#[cfg(test)]
+impl std::fmt::Debug for ResolvedKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ResolvedKey(<redacted>)")
+    }
+}
+#[cfg(test)]
+impl PartialEq for ResolvedKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key
+    }
+}
+#[cfg(test)]
+impl PartialEq<&str> for ResolvedKey {
+    fn eq(&self, other: &&str) -> bool {
+        self.key == *other
+    }
+}
+
+pub(crate) type Markers =
+    Arc<dyn Fn((Provider, Source)) -> std::result::Result<KeyAddress, Presence> + Send + Sync>;
+
+/// The item a correction choice may use now, from saved metadata alone. The transcription key
+/// is the selected Groq item. AI Correction's own Groq item stays usable until a saved choice
+/// names the speech item for both features.
+pub(crate) fn check_markers(
+    db: &EchoStorage,
+    (provider, source): (Provider, Source),
+) -> std::result::Result<KeyAddress, Presence> {
     let settings = db
         .read_settings()
         .map_err(|_| Presence::Unavailable)?
         .settings;
-    if settings.provider_key_saved.get(id.as_str()) != Some(&true) {
-        return Err(Presence::Missing);
-    }
-    if settings
+    let account = KeyAddress::GroqSpeech.account();
+    let refused = settings
         .provider_key_statuses
-        .get(id.as_str())
-        .is_some_and(|v| v == "invalid")
-    {
-        return Err(Presence::Invalid);
+        .get(account)
+        .is_some_and(|status| status == KeyStatus::Invalid.as_str());
+    match (provider, source, settings.groq_slot) {
+        (Provider::Anthropic, Source::Dedicated, _) => Ok(provider.item()),
+        (Provider::Anthropic, Source::Transcription, _) => Err(Presence::Invalid),
+        (Provider::Groq, Source::Dedicated, None) => Ok(provider.item()),
+        (Provider::Groq, Source::Dedicated, Some(GroqSlot::Speech)) => Err(Presence::Unknown),
+        (Provider::Groq, Source::Transcription, _)
+            if settings.provider_key_saved.get(account) != Some(&true) =>
+        {
+            Err(Presence::Missing)
+        }
+        (Provider::Groq, ..) if refused => Err(Presence::Invalid),
+        (Provider::Groq, ..) => Ok(KeyProvider::Groq.address(settings.groq_slot)),
     }
-    Ok(())
 }
 
 #[derive(Clone)]
 pub(crate) struct Reader {
     authority: Arc<Authority>,
     store: Arc<dyn CredentialStore + Send + Sync>,
-    identity: [u8; 32],
+    saved: SavedKey,
 }
 
 impl Reader {
@@ -515,8 +744,8 @@ impl Reader {
         deadline: tokio::time::Instant,
     ) -> bool {
         self.authority
-            .with_saved(grant, |manager, identity| {
-                Ok(identity == self.identity && manager.allows(grant, ready, deadline))
+            .with_saved(grant, |manager, saved| {
+                Ok(saved == self.saved && manager.allows(grant, ready, deadline))
             })
             .unwrap_or(false)
     }
@@ -534,72 +763,97 @@ impl Reader {
         if !live() {
             return Err(Presence::Unknown);
         }
-        let (service, account) = match grant.source {
-            Source::Dedicated => (dedicated_service(), grant.provider.account()),
-            Source::Transcription => {
-                let id = grant.provider.speech().ok_or(Presence::Invalid)?;
-                markers.as_ref().ok_or(Presence::Unavailable)?(id)?;
-                (service_name(), id.as_str())
-            }
+        let address = match (&markers, grant.source) {
+            (Some(selected), source) => selected((grant.provider, source))?,
+            (None, Source::Dedicated) => grant.provider.item(),
+            (None, Source::Transcription) => return Err(Presence::Unavailable),
         };
+        // Another item was selected since the user allowed this one.
+        if address != self.saved.address {
+            return Err(Presence::Unknown);
+        }
         // Release the job's storage accessor before a potentially stalled OS prompt.
         drop(markers);
         if !live() {
             return Err(Presence::Unknown);
         }
-        let key = self
-            .store
-            .read_item(service, account)
-            .map_err(|_| Presence::Unavailable)?
-            .ok_or(Presence::Missing)?;
-        if fingerprint(&key) != self.identity {
-            return Err(Presence::Unknown);
-        }
-        validate_api_key(&key)
-            .map(str::to_owned)
-            .map_err(|_| Presence::Invalid)
+        let item = self.store.read_item(service_of(address), address.account());
+        let read = match item {
+            Err(_) => Err(Presence::Unavailable),
+            Ok(None) => Err(Presence::Missing),
+            Ok(Some(key)) if fingerprint(&key) != self.saved.identity => Err(Presence::Unknown),
+            Ok(Some(key)) => {
+                return validate_api_key(&key)
+                    .map(str::to_owned)
+                    .map_err(|_| Presence::Invalid)
+            }
+        };
+        // This holds even when the dictation has stopped waiting for a stalled prompt.
+        read.inspect_err(|reason| self.authority.end(grant, *reason, Some(address)))
     }
 }
 
 impl CredentialService {
-    pub fn reader(&self, identity: [u8; 32]) -> Reader {
+    pub fn reader(&self, saved: SavedKey) -> Reader {
         Reader {
             authority: self.polish.clone(),
             store: self.store.clone(),
-            identity,
+            saved,
         }
     }
-    fn sample(&self, db: &EchoStorage, job: &Job) -> Result<Observation> {
-        let item = match job.source {
-            Source::Dedicated => self
-                .store
-                .read_item(dedicated_service(), job.provider.account()),
-            Source::Transcription => {
-                let id = job.provider.speech().ok_or("invalid_request")?;
-                match check_markers(db, id) {
-                    Ok(()) => (),
-                    Err(Presence::Unavailable) => return Err("io_failed"),
-                    Err(presence) => return Ok(Observation::absent(presence)),
-                }
-                self.store.read(service_name(), id)
-            }
-        }
-        .map_err(|_| "io_failed")?;
-        Ok(match item {
-            None => Observation::absent(Presence::Missing),
-            Some(key) => Observation {
-                presence: if validate_api_key(&key).is_ok() {
-                    Presence::Saved
-                } else {
-                    Presence::Invalid
-                },
-                identity: Some(fingerprint(&key)),
-            },
+    /// Reads one item for `job` and closes every other use of a key that is no longer there.
+    fn read_for(&self, job: &Job, address: KeyAddress) -> Result<Observation> {
+        let item = self.store.read_item(service_of(address), address.account());
+        let identity = item
+            .as_ref()
+            .ok()
+            .and_then(|key| key.as_deref().map(fingerprint));
+        drop(self.polish.inspected(address, identity, job.index));
+        let presence = match item.map_err(|_| "io_failed")? {
+            None => Presence::Missing,
+            Some(key) if validate_api_key(&key).is_ok() => Presence::Saved,
+            Some(_) => Presence::Invalid,
+        };
+        Ok(Observation {
+            presence,
+            address: Some(address),
+            identity,
         })
     }
 
-    fn work(&self, db: &EchoStorage, gate: &Supervisor, job: &Job) -> Result<Observation> {
+    fn sample(&self, db: &EchoStorage, job: &Job) -> Result<Observation> {
+        match (job.source, check_markers(db, (job.provider, job.source))) {
+            (_, Err(Presence::Unavailable)) => Err("io_failed"),
+            (_, Ok(address)) => self.read_for(job, address),
+            (Source::Transcription, Err(presence)) => Ok(Observation::absent(presence)),
+            // AI Correction's own item can still be replaced or deleted when it may not be used.
+            (Source::Dedicated, Err(reason)) => {
+                let mut found = self.read_for(job, job.provider.item())?;
+                if found.presence == Presence::Saved && reason == Presence::Invalid {
+                    found.presence = reason;
+                }
+                Ok(found)
+            }
+        }
+    }
+
+    fn work(
+        &self,
+        db: &EchoStorage,
+        gate: &Supervisor,
+        job: &Job,
+        publish: impl FnOnce(&SettingsUpdate),
+    ) -> Result<Observation> {
         self.polish.state.lock().unwrap().check(job)?;
+        // Declared before the lock, so its event goes out after the lock is released.
+        let _change;
+        let _operation = match job.source {
+            Source::Dedicated => self.lock_item(job.provider.item()),
+            Source::Transcription => self
+                .lock_selected(db, KeyProvider::Groq, || "io_failed".into())
+                .map(|locked| locked.operation),
+        }
+        .map_err(|_| "io_failed")?;
         let before = self.sample(db, job)?;
         self.polish.state.lock().unwrap().check(job)?;
         let key = match &job.action {
@@ -621,37 +875,63 @@ impl CredentialService {
         if transition.serial() != job.serial {
             return Err("busy");
         }
+        let address = job.provider.item();
         let mut state = self.polish.state.lock().unwrap();
         state.check(job)?;
         state.operation.as_mut().unwrap().phase = "committing";
+        // This job's row closed when it began. Close the other uses of the same item.
+        state.renew(address);
+        let others = state.others(address, job.index);
+        _change = self.polish.begin_change(&mut state, others);
         let event = state.changed();
         drop(state);
         self.polish.publish(event);
-        let service = dedicated_service();
-        let account = job.provider.account();
+        let (service, account) = (service_of(address), address.account());
         let result = match key {
-            Some(key) => self.store.write_item(service, account, key),
-            None => self.store.delete_item(service, account).map(|_| ()),
+            Some(key) => self.store.write_item(service, account, key).map(|()| None),
+            None => delete_confirmed(|| self.store.delete_item(service, account)).map(Some),
         };
         drop(transition);
-        result.map_err(|_| "io_failed")?;
+        let deleted = result.map_err(|_| "io_failed")?;
         let mut state = self.polish.state.lock().unwrap();
         state.check(job)?;
         state.operation.as_mut().unwrap().phase = "verifying";
         let event = state.changed();
         drop(state);
         self.polish.publish(event);
-        let after = self.sample(db, job)?;
+        let after = match deleted {
+            // The deletion that said so is the evidence. The key is never read to find out.
+            Some(DeleteOutcome::Deleted | DeleteOutcome::NotFound) => {
+                Observation::absent(Presence::Missing)
+            }
+            Some(DeleteOutcome::Unconfirmed) => return Err("io_failed"),
+            None => self.read_for(job, address)?,
+        };
         if after.identity != key.map(fingerprint) {
             return Err("io_failed");
+        }
+        let update = db
+            .record_key(address, KeyRecord::item(key.is_some()), || true)
+            .map_err(|_| "io_failed")?;
+        if let Some(update) = update {
+            publish(&update);
         }
         Ok(after)
     }
 
-    pub fn run_polish(&self, db: &EchoStorage, gate: &Supervisor, job: Job) -> Result<Snapshot> {
-        let result =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.work(db, gate, &job)))
-                .unwrap_or(Err("io_failed"));
+    /// Runs an admitted job. `publish` receives the settings a changed key committed, before
+    /// the result is announced.
+    pub fn run_polish(
+        &self,
+        db: &EchoStorage,
+        gate: &Supervisor,
+        job: Job,
+        publish: impl FnOnce(&SettingsUpdate),
+    ) -> Result<Snapshot> {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.work(db, gate, &job, publish)
+        }))
+        .unwrap_or(Err("io_failed"));
         let transition = gate.transition().ok();
         let current = transition
             .as_ref()
@@ -700,7 +980,7 @@ pub(crate) fn fixture_saved(
     };
     if source == Source::Transcription {
         service
-            .save(db, provider.speech().unwrap(), "fixture-speech", |_| {})
+            .save(db, ProviderId::GroqWhisperTurbo, "fixture-speech", |_| {})
             .unwrap();
     }
     let run = |action| {
@@ -708,7 +988,13 @@ pub(crate) fn fixture_saved(
             .polish
             .begin(gate, provider, source, &generation(), action)
             .unwrap();
-        assert_eq!(service.run_polish(db, gate, job).unwrap().error_code, None);
+        assert_eq!(
+            service
+                .run_polish(db, gate, job, |_| {})
+                .unwrap()
+                .error_code,
+            None
+        );
     };
     run(Action::Inspect);
     if source == Source::Dedicated {
@@ -765,7 +1051,9 @@ mod tests {
             )
         }
         fn run(&self, job: Job) -> Snapshot {
-            self.service.run_polish(&self.db, &self.gate, job).unwrap()
+            self.service
+                .run_polish(&self.db, &self.gate, job, |_| {})
+                .unwrap()
         }
         fn inspect(&self, provider: Provider, source: Source) -> Entry {
             let entry = self.entry(provider, source);
@@ -910,7 +1198,7 @@ mod tests {
         f.service.polish.reject(&old, Presence::Invalid);
         assert_eq!(serde_json::json!(status()), next);
         assert_eq!(f.entry(Groq, Dedicated).generation, saved.generation);
-        let unrelated = f.service.polish.speech_change(ProviderId::GroqWhisperTurbo);
+        let unrelated = f.service.polish.change(KeyAddress::GroqSpeech);
         assert!(manager.ready().is_some());
         drop(unrelated);
         let job = f.begin(&saved, Inspect).unwrap();
@@ -932,6 +1220,98 @@ mod tests {
         f.run(replacement);
         assert!(manager.ready().is_none());
         assert_ne!(f.entry(Groq, Dedicated).generation, inspected.generation);
+    }
+
+    // Keep: with AI Correction's Groq item selected, its editor changes the key transcription
+    // uses too. The other uses end, and the shared metadata commits before the result shows.
+    #[test]
+    fn a_dedicated_change_of_the_selected_item_reaches_every_use_of_it() {
+        use super::super::AccountStore;
+        const ITEM: (&str, &str) = ("app.echostt.desktop.polish", "polish-groq");
+        let f = Fixture::new();
+        let id = ProviderId::GroqWhisperTurbo;
+        let revision = f.db.read_settings().unwrap().revision;
+        let empty = Some((false, KeyStatus::Unchecked));
+        f.db.select_groq(revision, GroqSlot::Legacy, empty).unwrap();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let events = log.clone();
+        f.service.polish.observe(move |event| {
+            let done = event.operation.is_none();
+            events
+                .lock()
+                .unwrap()
+                .push(if done { "done" } else { "progress" });
+        });
+        let metadata = || {
+            let settings = f.db.read_settings().unwrap().settings;
+            let status = settings.provider_key_statuses[id.account()].clone();
+            (settings.key_saved(id), status)
+        };
+        let run = |entry: &Entry, action| {
+            let job = f.begin(entry, action).unwrap();
+            f.store.reset_calls();
+            log.lock().unwrap().clear();
+            let publish = |_: &SettingsUpdate| log.lock().unwrap().push("settings");
+            f.service
+                .run_polish(&f.db, &f.gate, job, publish)
+                .unwrap()
+                .error_code
+        };
+        let settings_before_result = || {
+            let log = log.lock().unwrap();
+            let settings = log.iter().position(|event| *event == "settings");
+            settings.is_some_and(|at| !log[..at].contains(&"done") && log[at..].contains(&"done"))
+        };
+
+        let absent = f.inspect(Groq, Dedicated);
+        assert_eq!(run(&absent, Create("synthetic-1".into())), None);
+        assert_eq!(metadata(), (true, "unchecked".into()));
+        assert!(settings_before_result());
+
+        for change in ["replace", "delete"] {
+            let key = f.service.resolve(&f.db, id, |_| {}).unwrap();
+            assert_eq!(f.inspect(Groq, Transcription).presence, Presence::Saved);
+            assert!(key.refuse(|key| {
+                f.service
+                    .record_status(&f.db, key, KeyStatus::Invalid, |_| {})
+                    .unwrap();
+            }));
+            // A refused key may not be used for correction, but its editor still works.
+            let refused = f.inspect(Groq, Dedicated);
+            assert_eq!(refused.presence, Presence::Invalid);
+            let key = f.service.resolve(&f.db, id, |_| {}).unwrap();
+            let script = [Ok(DeleteOutcome::Unconfirmed), Ok(DeleteOutcome::NotFound)];
+            let (action, calls, after) = if change == "replace" {
+                let calls = vec!["read", "write", "read"];
+                (Replace("synthetic-2".into()), calls, true)
+            } else {
+                f.store.0.lock().unwrap().deletions.extend(script);
+                (Delete, vec!["read", "delete", "delete"], false)
+            };
+            assert_eq!(run(&refused, action), None);
+            let calls: Vec<_> = calls.iter().flat_map(|call| ["construct", call]).collect();
+            assert_eq!(f.store.calls(), calls);
+            assert_eq!(metadata(), (after, "unchecked".into()), "{change}");
+            assert!(settings_before_result(), "{change}");
+            assert!(!f.service.polish.is_current(key.reference()), "{change}");
+            assert_eq!(f.entry(Groq, Transcription).presence, Presence::Unknown);
+        }
+
+        // A deletion nobody confirmed keeps the marker, so the user can try again.
+        f.service.save(&f.db, id, "synthetic-3", |_| {}).unwrap();
+        f.store.0.lock().unwrap().unconfirmed_delete = true;
+        let saved = f.inspect(Groq, Dedicated);
+        assert_eq!(run(&saved, Delete), Some("io_failed"));
+        assert_eq!(
+            f.store.calls().iter().filter(|c| **c == "delete").count(),
+            2
+        );
+        assert_eq!(metadata(), (true, "unchecked".into()));
+        assert!(f.store.read_item(ITEM.0, ITEM.1).unwrap().is_some());
+        f.store.0.lock().unwrap().unconfirmed_delete = false;
+        let again = f.inspect(Groq, Dedicated);
+        assert_eq!(run(&again, Delete), None);
+        assert!(!metadata().0);
     }
 
     #[test]
@@ -1026,7 +1406,7 @@ mod tests {
             let id = job.id.clone();
             let (wait, release) = pause(&f.store, matches!(case, "commit" | "verify"));
             std::thread::scope(|scope| {
-                let worker = scope.spawn(|| f.service.run_polish(&f.db, &f.gate, job));
+                let worker = scope.spawn(|| f.service.run_polish(&f.db, &f.gate, job, |_| {}));
                 wait.recv_timeout(std::time::Duration::from_secs(5))
                     .unwrap();
                 let authority = &f.service.polish;
@@ -1121,7 +1501,7 @@ mod tests {
             let worker = scope.spawn(|| f.run(job));
             wait.recv_timeout(std::time::Duration::from_secs(5))
                 .unwrap();
-            let change = f.service.polish.speech_change(id);
+            let change = f.service.polish.change(KeyAddress::GroqSpeech);
             f.db.update_settings(
                 f.db.read_settings().unwrap().revision,
                 crate::storage::SettingsPatch {

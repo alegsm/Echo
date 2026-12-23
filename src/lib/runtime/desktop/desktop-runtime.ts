@@ -237,15 +237,7 @@ class DesktopRuntime implements EchoRuntime {
 
   async updateSettings(patch: Partial<EchoSettings>, change?: DestinationChange) {
     await this.ready;
-    const expectedRevision = this.settings.getRevision();
-    try {
-      return await this.settings.update(patch, change);
-    } catch (error) {
-      if (change || Object.keys(patch).length !== 1 || !patch.providerKeyStatuses
-        || this.settings.getRevision() <= expectedRevision) throw error;
-      // The store reloads before rejecting. Retry status metadata once if settings advanced.
-      return this.settings.update(patch);
-    }
+    return this.settings.update(patch, change);
   }
 
   async getPhrasebookFit() {
@@ -292,12 +284,18 @@ class DesktopRuntime implements EchoRuntime {
 
   async probeProviderKey(params: { providerId: ProviderId }) {
     await this.ready;
-    return this.options.boundary.invoke<{
-      ok: true;
-      providerId: ProviderId;
-      providerModel: string;
-      timings: { backendMs: number; providerMs: number };
-    }>('probe_provider', { request: { providerId: params.providerId } });
+    try {
+      return await this.options.boundary.invoke<{
+        ok: true;
+        providerId: ProviderId;
+        providerModel: string;
+        timings: { backendMs: number; providerMs: number };
+      }>('probe_provider', { request: { providerId: params.providerId } });
+    } finally {
+      // Rust recorded the answer either way. A failed reload never hides it; the
+      // committed-settings event reloads again.
+      await this.settings.reload().catch(() => undefined);
+    }
   }
 
   async setProviderApiKey(providerId: ProviderId, apiKey: string) {

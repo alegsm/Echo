@@ -1,7 +1,9 @@
 use super::*;
 use crate::providers::ProviderId;
 use crate::services::credentials::{tests::CountingStore, CredentialService, CredentialStore};
-use crate::storage::test_support::{cleanup, initialized, test_database, transcript};
+use crate::storage::test_support::{
+    cleanup, initialized, select_groq_row, test_database, transcript,
+};
 use crate::storage::{EchoStorage, PersistedSettings};
 use crate::test_support::clear_child_environment;
 
@@ -56,7 +58,14 @@ fn credentials_bootstrap_and_authorized_presence_never_access_the_store() {
     }
     for mode in ["literal", "env"] {
         for marker in [None, Some(false), Some(true)] {
-            for item in ["missing", "present", "denied"] {
+            for (item, selection) in [
+                ("missing", None),
+                ("present", None),
+                ("denied", None),
+                ("missing", Some(("legacy", Some((true, "invalid"))))),
+                ("present", Some(("legacy", Some((false, "unchecked"))))),
+                ("denied", Some(("speech", None))),
+            ] {
                 let path = test_database("bootstrap");
                 let directory = path.parent().unwrap();
                 let storage = initialized(&path);
@@ -84,6 +93,12 @@ fn credentials_bootstrap_and_authorized_presence_never_access_the_store() {
                     .unwrap();
                 drop(connection);
                 drop(storage);
+                if let Some((slot, metadata)) = selection {
+                    select_groq_row(&path, slot, metadata);
+                }
+                // The selected item describes Groq. Every other key keeps the row's metadata.
+                let speech = (marker.unwrap_or(mode == "literal"), "valid");
+                let groq = selection.and_then(|(_, legacy)| legacy).unwrap_or(speech);
                 stale_receipts(directory);
                 let store = CountingStore::default();
                 for provider in ProviderId::ALL {
@@ -145,9 +160,13 @@ fn credentials_bootstrap_and_authorized_presence_never_access_the_store() {
                         commands::credentials::provider_api_key_presence(dashboard.clone()),
                     )
                     .unwrap();
+                    let settings = app.state::<EchoStorage>().read_settings().unwrap().settings;
                     for provider in ProviderId::ALL {
-                        let expected = marker.unwrap_or(mode == "literal");
-                        assert_eq!(presence[provider.as_str()], expected);
+                        let selected = provider == ProviderId::GroqWhisperTurbo;
+                        let (saved, status) = if selected { groq } else { speech };
+                        assert_eq!(presence[provider.as_str()], saved);
+                        assert_eq!(settings.provider_key_saved[provider.account()], saved);
+                        assert_eq!(settings.provider_key_statuses[provider.account()], status);
                     }
                 }
                 assert!(
@@ -320,7 +339,13 @@ fn hosted_speech_bootstrap_switching_back_leaves_a_row_the_previous_build_accept
                 .update_settings(revision, serde_json::from_value(patch).unwrap())
                 .unwrap()
         };
-        save(serde_json::json!({"providerKeyStatuses": {"elevenlabs-scribe-v2": "valid"}}));
+        let revision = storage.read_settings().unwrap().revision;
+        storage
+            .update_settings(
+                revision,
+                crate::storage::test_support::status_patch("elevenlabs-scribe-v2", "valid"),
+            )
+            .unwrap();
         save(serde_json::json!({"debugLoggingEnabled": true}));
         let row = || serde_json::from_str::<serde_json::Value>(&saved_row(&path).1).unwrap();
         assert_eq!(row()["providerId"], SCRIBE_V3);
@@ -332,13 +357,45 @@ fn hosted_speech_bootstrap_switching_back_leaves_a_row_the_previous_build_accept
         assert_eq!(row()["providerKeySaved"]["elevenlabs-scribe-v2"], true);
         save(serde_json::json!({"providerId": "deepgram-nova-3"}));
         assert!(!row().to_string().contains(SCRIBE_V3));
+        // The previous build reads these two maps and ignores the selection beside them.
+        let maps = || {
+            [
+                row()["providerKeySaved"].clone(),
+                row()["providerKeyStatuses"].clone(),
+            ]
+        };
+        let original = maps();
+        assert_eq!(original[0]["groq-whisper-turbo"], false);
+        select_groq_row(&path, "legacy", Some((true, "valid")));
+        save(serde_json::json!({"debugLoggingEnabled": false}));
+        assert_eq!(maps(), original);
         drop(app);
 
         let store = CountingStore::default();
         let app = self::app(store.clone());
         let reopened = bootstrap(&app, path.parent().unwrap()).unwrap();
         assert_eq!(reopened.settings.provider_id, "deepgram-nova-3");
+        // Echo restores the selection from its own table and reads neither Groq key for it.
+        assert!(reopened.settings.provider_key_saved["groq-whisper-turbo"]);
+        assert_eq!(
+            reopened.settings.provider_key_statuses["groq-whisper-turbo"],
+            "valid"
+        );
         assert!(store.calls().is_empty());
+        // The selected item is gone. The speech key beside it is never used in its place.
+        let groq = ProviderId::GroqWhisperTurbo;
+        store
+            .write("app.echostt.desktop", groq, "synthetic-speech")
+            .unwrap();
+        store.reset_calls();
+        let service = app.state::<CredentialService>();
+        assert!(service
+            .resolve(&app.state::<EchoStorage>(), groq, |_| {})
+            .is_err());
+        assert_eq!(store.calls(), ["construct", "read"]);
+        let lost = app.state::<EchoStorage>().read_settings().unwrap().settings;
+        assert!(!lost.provider_key_saved["groq-whisper-turbo"]);
+        assert_eq!(maps(), original);
         assert_eq!(
             app.state::<EchoStorage>()
                 .list_history(10, None)
@@ -375,7 +432,7 @@ fn polish_credential_events_target_dashboard_and_shutdown_closes_observation() {
     drop(
         credentials
             .polish
-            .speech_change(ProviderId::GroqWhisperTurbo),
+            .change(crate::providers::keys::KeyAddress::GroqSpeech),
     );
     assert_eq!(events.try_iter().collect::<Vec<_>>(), ["dashboard"]);
     shutdown_application(app.handle());

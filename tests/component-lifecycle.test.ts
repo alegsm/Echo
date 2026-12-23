@@ -323,13 +323,8 @@ for (const outcome of ['found', 'not_found'] as const) for (const tab of ['provi
           if (command === 'list_persisted_history') return { records: [], totalCount: 0, revision: 1, cleanupStatus: 'complete' };
           if (command === 'find_provider_api_key') {
             await new Promise<void>((resolve) => { release = resolve; });
-            if (outcome === 'found') { settings = { ...settings, providerKeySaved: { [id]: true } }; revision++; }
+            if (outcome === 'found') { settings = { ...settings, providerKeySaved: { [id]: true }, providerKeyStatuses: { [id]: 'unchecked' } }; revision++; }
             return { outcome };
-          }
-          if (command === 'update_persisted_settings') {
-            const previous = { revision, settings };
-            settings = { ...settings, providerKeyStatuses: { ...settings.providerKeyStatuses, ...args.patch.providerKeyStatuses } };
-            return { previous, current: { revision: ++revision, settings }, changedFields: Object.keys(args.patch), cleanupStatus: 'complete' };
           }
           return undefined;
         }
@@ -364,12 +359,10 @@ for (const outcome of ['found', 'not_found'] as const) for (const tab of ['provi
       const after = names().slice(searched);
       const status = dashboard.target.querySelector('.check-result')!;
       if (outcome === 'found') {
-        // The runtime reloads committed settings before the status reset; presence refreshes after it.
+        // The runtime reloads the committed marker and status; presence refreshes after it.
         expect(after[0]).toBe('get_persisted_settings');
-        const update = after.indexOf('update_persisted_settings');
-        expect(update).toBeGreaterThan(0);
-        expect(after.lastIndexOf('provider_api_key_presence')).toBeGreaterThan(update);
-        expect(commands[searched + update][1].patch).toEqual({ providerKeyStatuses: { [id]: 'unchecked' } });
+        expect(after.lastIndexOf('provider_api_key_presence')).toBeGreaterThan(0);
+        expect(after).not.toContain('update_persisted_settings');
         expect(button('Find saved key')).toBeUndefined();
         expect(button('Remove key')).toBeDefined();
         expect(dashboard.window.document.activeElement).toBe(button('Check key')!);

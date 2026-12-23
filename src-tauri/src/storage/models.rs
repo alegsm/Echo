@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::providers::ProviderId;
+use crate::providers::{keys::GroqSlot, ProviderId};
 
 pub const APPLE_MODEL: &str = "apple-speech";
 
@@ -168,6 +168,10 @@ pub struct PersistedSettings {
     pub moved_from_scribe_v2: bool,
     pub provider_key_statuses: BTreeMap<String, String>,
     pub provider_key_saved: BTreeMap<String, bool>,
+    /// The saved Groq choice, from its own table. With `Legacy` the Groq entries of the two maps
+    /// above describe that item. The stored row always describes the speech item.
+    #[serde(skip)]
+    pub(crate) groq_slot: Option<GroqSlot>,
     pub phrasebook_terms: Vec<String>,
     #[serde(default)]
     pub language_mode: LanguageMode,
@@ -220,6 +224,7 @@ impl Default for PersistedSettings {
             provider_id: "groq-whisper-turbo".into(),
             moved_from_scribe_v2: false,
             provider_key_statuses: BTreeMap::new(),
+            groq_slot: None,
             provider_key_saved: ProviderId::accounts()
                 .map(|account| (account.into(), false))
                 .collect(),
@@ -297,6 +302,8 @@ pub struct SettingsPatch {
     #[serde(default, skip_serializing_if = "PatchValue::is_missing")]
     pub fallback_shortcut: PatchValue<String>,
     pub provider_id: Option<String>,
+    /// Only native code knows what a provider answered, so a window can name neither map.
+    #[serde(skip)]
     pub provider_key_statuses: Option<BTreeMap<String, String>>,
     #[serde(skip)]
     pub provider_key_saved: Option<BTreeMap<String, bool>>,

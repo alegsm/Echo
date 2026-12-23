@@ -118,12 +118,15 @@ export function createProviderController(ctx: ProviderContext, state: ProviderSt
     try {
       const runtime = ctx.runtime();
       if (!runtime) throw new Error('Runtime unavailable');
-      await runtime.deleteProviderApiKey(id);
-      removed = true;
-      if (editor() === id && ctx.apiKeyDrafts()[id] === draft) ctx.setApiKeyDraft(id, '');
-      await ctx.updateSettings({ providerKeyStatuses: { [keyAccount(id)]: 'unchecked' } });
+      if (await runtime.deleteProviderApiKey(id) === 'unconfirmed') {
+        const label = selectedProvider({ providerId: id })?.label ?? '';
+        message = `Echo couldn’t confirm deletion of your ${label} key. Check your system credential store.`;
+      } else {
+        removed = true;
+        if (editor() === id && ctx.apiKeyDrafts()[id] === draft) ctx.setApiKeyDraft(id, '');
+      }
     } catch {
-      message = removed ? 'Key removed. Check its saved status again.' : 'Key could not be removed. Try again.';
+      message = 'Key could not be removed. Try again.';
     } finally {
       await ctx.refreshProviderKeyPresence().catch(() => {
         if (removed) message = 'Key removed. Check its saved status again.';
@@ -177,9 +180,6 @@ export function createProviderController(ctx: ProviderContext, state: ProviderSt
         if (runtime) outcome = await runtime.findProviderApiKey(id);
       } catch { /* Any rejection means no result exists; it never claims a key was found. */ }
       // The marker is already committed after `found`; follow-up failures cannot change that result.
-      if (outcome === 'found' && selected()) {
-        await ctx.updateSettings({ providerKeyStatuses: { [keyAccount(id)]: 'unchecked' } }).catch(() => undefined);
-      }
       if (outcome === 'found' || outcome === 'already_saved' || outcome === 'failed') {
         await ctx.refreshProviderKeyPresence().catch(() => undefined);
       }
@@ -281,11 +281,8 @@ export function createProviderController(ctx: ProviderContext, state: ProviderSt
         ctx.setApiKeyDraft(id, '');
         expectedDraft = '';
       }
-      if (draft) await ctx.updateSettings({ providerKeyStatuses: { [keyAccount(id)]: 'unchecked' } });
-      if (!current()) return;
+      // Rust records what the provider answered before it returns.
       await runtime.probeProviderKey({ providerId: id });
-      if (!current()) return;
-      await ctx.updateSettings({ providerKeyStatuses: { [keyAccount(id)]: 'valid' } });
       if (!current()) return;
       await ctx.refreshProviderKeyPresence().catch(() => undefined);
       if (!current()) return;
@@ -296,11 +293,6 @@ export function createProviderController(ctx: ProviderContext, state: ProviderSt
       if (!current()) return;
       const code = error && typeof error === 'object' && 'code' in error ? error.code : undefined;
       const credentialError = ['missing_provider_key', 'credential_unavailable', 'provider_credential_rejected'].includes(String(code));
-      if (credentialError) {
-        try { await ctx.updateSettings({ providerKeyStatuses: { [keyAccount(id)]: 'invalid' } }); }
-        catch { /* Keep retry available when the warning cannot be persisted. */ }
-      }
-      if (!current()) return;
       await ctx.refreshProviderKeyPresence().catch(() => undefined);
       if (!current()) return;
       if (!active) return;

@@ -299,6 +299,7 @@ fn partial_completion_keeps_provider_error_and_reports_capture_cleanup_warning()
             partial: true,
             has_speech: true,
             credential_rejected: false,
+            credential: None,
             stop_to_transcript_ms: 1,
         },
     );

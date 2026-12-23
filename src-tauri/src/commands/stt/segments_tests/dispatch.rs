@@ -875,6 +875,7 @@ struct CountingCredentialProvider {
     fail_once: Option<u8>,
     fail_always: Option<u8>,
     reject_ordinal: Option<u8>,
+    reject_strict: bool,
     segment_keys: Mutex<Vec<(u8, String)>>,
     pair_keys: Mutex<Vec<String>>,
     whole_keys: Mutex<Vec<String>>,
@@ -893,6 +894,7 @@ impl CountingCredentialProvider {
             fail_once: None,
             fail_always: None,
             reject_ordinal: None,
+            reject_strict: false,
             segment_keys: Mutex::default(),
             pair_keys: Mutex::default(),
             whole_keys: Mutex::default(),
@@ -900,7 +902,10 @@ impl CountingCredentialProvider {
         }
     }
 
-    async fn fetch_key(&self, provider_id: ProviderId) -> Result<String, SttJobError> {
+    async fn fetch_key(
+        &self,
+        provider_id: ProviderId,
+    ) -> Result<crate::services::credentials::polish::ResolvedKey, SttJobError> {
         let service = Arc::clone(&self.service);
         let storage = Arc::clone(&self.storage);
         tauri::async_runtime::spawn_blocking(move || {
@@ -976,6 +981,12 @@ impl SegmentProvider for CountingCredentialProvider {
                 |key| async move {
                     self.pair_keys.lock().unwrap().push(key.as_str().to_owned());
                     self.pair_attempts.fetch_add(1, Ordering::SeqCst);
+                    if self.reject_strict {
+                        return Err(crate::providers::ProviderError::new(
+                            crate::providers::ProviderErrorCode::CredentialRejected,
+                            "Fixture key rejected.",
+                        ));
+                    }
                     Ok(TranscriptionResult {
                         transcript: "repaired-pair".into(),
                         provider_id: Some(provider),
@@ -1006,6 +1017,12 @@ impl SegmentProvider for CountingCredentialProvider {
                         .lock()
                         .unwrap()
                         .push(key.as_str().to_owned());
+                    if self.reject_strict {
+                        return Err(crate::providers::ProviderError::new(
+                            crate::providers::ProviderErrorCode::CredentialRejected,
+                            "Fixture key rejected.",
+                        ));
+                    }
                     Ok(TranscriptionResult {
                         transcript: "recovered-whole".into(),
                         provider_id: Some(provider),
@@ -1017,6 +1034,10 @@ impl SegmentProvider for CountingCredentialProvider {
             )
             .await
         })
+    }
+
+    fn accepted_key(&self) -> Option<crate::services::credentials::polish::KeyRef> {
+        self.credential.accepted()
     }
 }
 
@@ -1400,4 +1421,176 @@ fn failed_or_rejected_credential_reads_are_not_cached_and_cancellation_gates_hol
         drop(storage);
         cleanup(&path);
     });
+}
+
+// Keep: the provider refused the key AI Correction may also use, so the permission ends with the
+// answer. It must not last until the recording is saved, because recovery runs before that.
+#[test]
+fn a_rejected_segment_repair_or_fallback_revokes_correction_before_it_returns() {
+    use crate::services::credentials::polish::{fixture_saved, Provider, Source};
+    use crate::services::credentials::{tests::CountingStore, CredentialService};
+    use crate::storage::test_support::initialized;
+
+    let mut still_allowed = Vec::new();
+    for request in ["segment", "repair", "fallback"] {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(initialized(&dir.path().join("db")));
+        let service = Arc::new(CredentialService::new(CountingStore::default()));
+        let gate = crate::services::local_engine::Supervisor::default();
+        let row = || {
+            let snapshot = serde_json::to_value(service.polish.snapshot().unwrap()).unwrap();
+            let entries = snapshot["entries"].as_array().unwrap().clone();
+            let row = entries
+                .into_iter()
+                .find(|row| row["source"] == "transcription");
+            row.unwrap()
+        };
+        fixture_saved(
+            &service,
+            &storage,
+            &gate,
+            Provider::Groq,
+            Source::Transcription,
+        );
+        assert_eq!(row()["presence"], "saved");
+        let provider = CountingCredentialProvider {
+            reject_ordinal: Some(7),
+            reject_strict: true,
+            ..CountingCredentialProvider::new(Arc::clone(&service), Arc::clone(&storage))
+        };
+        let live: crate::services::dictation::DispatchGate = Arc::new(|| true);
+        let error = tauri::async_runtime::block_on(async {
+            match request {
+                "segment" => {
+                    provider
+                        .transcribe(settings(), vec![7; 45].into(), live)
+                        .await
+                }
+                "repair" => {
+                    provider
+                        .transcribe_pair(settings(), vec![7; 45].into(), live)
+                        .await
+                }
+                _ => {
+                    let audio = release_audio(4_000, 2);
+                    provider.transcribe_whole(settings(), audio, live).await
+                }
+            }
+        })
+        .unwrap_err();
+        assert_eq!(error.code, SttJobErrorCode::ProviderCredentialRejected);
+        if row()["presence"] != "unknown" {
+            still_allowed.push(request);
+        }
+    }
+    assert!(still_allowed.is_empty(), "{still_allowed:?}");
+}
+
+// Keep: "valid" is written when the recording is saved, long after the requests. Only the key
+// that produced the whole result may be shown as valid, and only while it is still saved.
+#[test]
+fn a_recording_proves_only_the_key_that_recovered_all_of_it() {
+    use crate::commands::stt::persistence::proved_key;
+    use crate::services::credentials::{tests::CountingStore, CredentialService};
+    use crate::storage::{test_support::initialized, KeyStatus};
+
+    let groq = ProviderId::GroqWhisperTurbo;
+    for (case, rejected, fallback_rejected, replaced) in [
+        ("accepted", None, false, false),
+        ("recovered", Some(1), false, false),
+        ("partial", Some(1), true, false),
+        ("replaced", None, false, true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(initialized(&dir.path().join("db")));
+        let service = Arc::new(CredentialService::new(CountingStore::default()));
+        service.save(&storage, groq, "synthetic-1", |_| {}).unwrap();
+        let provider = Arc::new(CountingCredentialProvider {
+            reject_ordinal: rejected,
+            reject_strict: fallback_rejected,
+            ..CountingCredentialProvider::new(Arc::clone(&service), Arc::clone(&storage))
+        });
+        let jobs = TranscriptionJobs::default();
+        let registry = jobs.clone();
+        let run = SegmentedDictation::new(
+            request(),
+            jobs,
+            provider,
+            Arc::new(move |request| registry.admit_initial(request.clone(), settings())),
+        );
+        let (_, completion) =
+            tauri::async_runtime::block_on(run.release(&release_audio(4_000, 2))).unwrap();
+        assert!(completion.has_speech, "{case}");
+        let key = proved_key(&completion);
+        assert_eq!(key.is_some(), case != "partial", "{case}");
+        if replaced {
+            service.save(&storage, groq, "synthetic-2", |_| {}).unwrap();
+        }
+        let Some(key) = key else { continue };
+        let recorded = service.record_status(&storage, key, KeyStatus::Valid, |_| {});
+        assert_eq!(recorded, Ok(!replaced), "{case}");
+        let statuses = storage
+            .read_settings()
+            .unwrap()
+            .settings
+            .provider_key_statuses;
+        let valid = statuses
+            .get(groq.account())
+            .is_some_and(|status| status == "valid");
+        assert_eq!(valid, !replaced, "{case}");
+    }
+}
+
+// Keep: a request can outlive its key. Its refusal belongs to the old key, so it may not end a
+// permission the user gave for the new one or show the new key as rejected.
+#[test]
+fn a_late_refusal_leaves_the_key_saved_since_and_its_permission_alone() {
+    use crate::commands::stt::pipeline::{transcribe_strict_wav_with, DictationCredential};
+    use crate::services::credentials::polish::{fixture_saved, Provider, Source};
+    use crate::services::credentials::{tests::CountingStore, CredentialService};
+    use crate::storage::test_support::initialized;
+
+    for segment in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = initialized(&dir.path().join("db"));
+        let service = CredentialService::new(CountingStore::default());
+        let gate = crate::services::local_engine::Supervisor::default();
+        let groq = ProviderId::GroqWhisperTurbo;
+        service
+            .save(&storage, groq, "synthetic-old", |_| {})
+            .unwrap();
+        let cell = DictationCredential::recording(|_| panic!("a late refusal was recorded"));
+        let resolve = || async { Ok(service.resolve(&storage, groq, |_| {}).unwrap()) };
+        let send = |key: Arc<crate::services::credentials::polish::ResolvedKey>| {
+            assert_eq!(key.as_str(), "synthetic-old");
+            fixture_saved(
+                &service,
+                &storage,
+                &gate,
+                Provider::Groq,
+                Source::Transcription,
+            );
+            async {
+                Err(crate::providers::ProviderError::new(
+                    crate::providers::ProviderErrorCode::CredentialRejected,
+                    "Fixture key rejected.",
+                ))
+            }
+        };
+        let live: crate::services::dictation::DispatchGate = Arc::new(|| true);
+        let error = tauri::async_runtime::block_on(async {
+            if segment {
+                transcribe_segment_with(&cell, live, resolve, send).await
+            } else {
+                transcribe_strict_wav_with(&cell, live, resolve, send).await
+            }
+        })
+        .unwrap_err();
+        assert_eq!(error.code, SttJobErrorCode::ProviderCredentialRejected);
+        let snapshot = serde_json::to_value(service.polish.snapshot().unwrap()).unwrap();
+        let entries = snapshot["entries"].as_array().unwrap();
+        let row = entries.iter().find(|row| row["source"] == "transcription");
+        assert_eq!(row.unwrap()["presence"], "saved");
+        assert_eq!(cell.accepted(), None);
+    }
 }

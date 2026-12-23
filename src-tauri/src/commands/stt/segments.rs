@@ -12,18 +12,19 @@ use crate::audio::{
     DesktopAudioCapture, TrustedCaptureOwner,
 };
 use crate::providers::{self, TranscriptionResult};
+use crate::services::credentials::polish::{KeyRef, ResolvedKey};
 use crate::services::dictation::{
     ActiveJob, DispatchGate, FrozenJobSettings, JobRequest, LocalRecovery, SegmentProvider,
     SegmentPublisher, SegmentedDictation, StartJob, SttJobError, SttJobErrorCode, SttJobStage,
 };
 use crate::services::transcription_jobs::{too_many_jobs, TranscriptionJobs, MAX_ACTIVE_JOBS};
-use crate::storage::EchoStorage;
+use crate::storage::{EchoStorage, KeyStatus};
 
 use super::errors::{
     artifact_error, artifact_unavailable, history_error, job_canceled, provider_error,
 };
 use super::pipeline::{self, TranscriptionContext};
-use super::settings::resolve_credential;
+use super::settings::{record_key_status, resolve_credential};
 use super::{TranscribeArtifactRequest, TranscribeArtifactResult};
 
 #[derive(Clone)]
@@ -110,22 +111,15 @@ async fn transcribe_segment_with<R, RFut, T, TFut>(
 ) -> Result<TranscriptionResult, SttJobError>
 where
     R: FnOnce() -> RFut,
-    RFut: Future<Output = Result<String, SttJobError>>,
-    T: FnOnce(Arc<pipeline::CachedApiKey>) -> TFut,
-    TFut: Future<Output = Result<TranscriptionResult, providers::ProviderError>>,
+    RFut: Future<Output = Result<ResolvedKey, SttJobError>>,
+    T: FnOnce(Arc<ResolvedKey>) -> TFut,
+    TFut: Future<Output = pipeline::ProviderResult>,
 {
     let key = credential.resolve_with(resolve).await?;
     if !can_dispatch() {
         return Err(job_canceled());
     }
-    let result = send(Arc::clone(&key)).await;
-    if matches!(
-        &result,
-        Err(error) if error.code == providers::ProviderErrorCode::CredentialRejected
-    ) {
-        credential.clear(&key).await;
-    }
-    result.map_err(|error| {
+    credential.send(key, send).await.map_err(|error| {
         if error.code == providers::ProviderErrorCode::Silence {
             SttJobError::new(
                 SttJobErrorCode::ProviderSilence,
@@ -201,6 +195,10 @@ impl<R: tauri::Runtime> SegmentProvider for NativeProvider<R> {
             .await
         })
     }
+
+    fn accepted_key(&self) -> Option<KeyRef> {
+        self.credential.accepted()
+    }
 }
 
 impl CaptureDictations {
@@ -262,7 +260,12 @@ impl CaptureDictations {
         let provider = Arc::new(NativeProvider {
             app: app.clone(),
             client: app.state::<reqwest::Client>().inner().clone(),
-            credential: pipeline::DictationCredential::default(),
+            credential: pipeline::DictationCredential::recording({
+                let app = app.clone();
+                move |key| {
+                    record_key_status(&app, key, KeyStatus::Invalid);
+                }
+            }),
         });
         #[cfg(test)]
         let provider = app

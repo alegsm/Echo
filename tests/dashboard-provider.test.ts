@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
 import { createProviderController, type ProviderState } from '../src/lib/ui/dashboard/panels/provider-controller';
 import { defaultSettings, keyAccount, providerOptions } from '../src/lib/core/settings';
-import type { EchoSettings, ProviderId } from '../src/lib/core/settings';
+import type { EchoSettings, ProviderId, ProviderKeyStatus } from '../src/lib/core/settings';
 import type { DesktopPermissions, EchoSnapshot, ProviderKeySearchOutcome } from '../src/lib/core/types';
 
 // Keep: directly imported provider operations with a simulated credential boundary. Live Keychain and browser gates belong to the host harness.
@@ -18,6 +18,10 @@ async function providerHandlers(present = true, selectedId: ProviderId = provide
     if (failures.has(name)) throw new Error('private native detail');
   }
   let rejection: unknown, saves = 0, stored = present;
+  // The runtime publishes the status Rust committed before each operation returns.
+  function commit(status: ProviderKeyStatus) {
+    settings = { ...settings, providerKeyStatuses: { ...settings.providerKeyStatuses, [keyAccount(id)]: status } };
+  }
   let outcome: ProviderKeySearchOutcome = 'not_found', snapshotState: EchoSnapshot['state'] = 'idle';
   let platform: DesktopPermissions['platform'] = 'macos', offline = false;
   const ctx = {
@@ -26,15 +30,20 @@ async function providerHandlers(present = true, selectedId: ProviderId = provide
     apiKeyDrafts: () => drafts,
     providerKeyPresence: () => Object.fromEntries(providerOptions.map((p) => [p.id, keyAccount(p.id) === keyAccount(id) && present])) as Record<ProviderId, boolean>, setActionError() {},
     setApiKeyDraft(provider: ProviderId, value: string) { drafts[provider] = value; },
+    // Only the native side may change a status; a write from the controller shows up here.
     async updateSettings(patch: Partial<EchoSettings>) {
-      if (patch.providerKeyStatuses?.[keyAccount(id)] === 'unchecked') { calls.push('reset'); await boundary('reset'); }
+      if (patch.providerKeyStatuses) calls.push('status-write');
       settings = { ...settings, ...patch, providerKeyStatuses: { ...settings.providerKeyStatuses, ...patch.providerKeyStatuses } }; return settings;
     },
     refreshProviderKeyPresence: async () => { calls.push("refresh"); if (failures.has('refresh')) throw new Error('private native detail'); present = stored; },
-    runtime: () => offline ? undefined : ({ async setProviderApiKey(provider: ProviderId) { if (provider !== id) throw new Error('wrong provider'); saves++; calls.push('store'); await boundary('store'); stored = true; },
-      async deleteProviderApiKey(provider: ProviderId) { calls.push(`delete:${provider}`); if (rejection) throw rejection; stored = false; return 'deleted' as const; },
-      async findProviderApiKey(provider: ProviderId) { calls.push(`find:${provider}`); await boundary('find'); if (rejection) throw rejection; if (outcome === 'found') stored = true; return outcome; },
-      async probeProviderKey(request: { providerId: ProviderId }) { if (request.providerId !== id) throw new Error('wrong provider'); calls.push('probe'); resolvedStatuses.push(settings.providerKeyStatuses?.[keyAccount(id)]); await boundary('probe'); if (rejection) throw rejection; return { ok: true as const, providerId: id, providerModel: providerOptions.find((p) => p.id === id)!.model, timings: { backendMs: 10 } }; } })
+    runtime: () => offline ? undefined : ({ async setProviderApiKey(provider: ProviderId) { if (provider !== id) throw new Error('wrong provider'); saves++; calls.push('store'); await boundary('store'); stored = true; commit('unchecked'); },
+      async deleteProviderApiKey(provider: ProviderId) { calls.push(`delete:${provider}`); if (rejection) throw rejection; stored = false; commit('unchecked'); return 'deleted' as const; },
+      async findProviderApiKey(provider: ProviderId) { calls.push(`find:${provider}`); await boundary('find'); if (rejection) throw rejection; if (outcome === 'found') { stored = true; commit('unchecked'); } return outcome; },
+      async probeProviderKey(request: { providerId: ProviderId }) { if (request.providerId !== id) throw new Error('wrong provider'); calls.push('probe'); resolvedStatuses.push(settings.providerKeyStatuses?.[keyAccount(id)]); await boundary('probe');
+        const code = (rejection as { code?: string } | undefined)?.code;
+        if (code === 'provider_credential_rejected') commit('invalid');
+        if (code === 'missing_provider_key') { stored = false; commit('unchecked'); }
+        if (rejection) throw rejection; commit('valid'); return { ok: true as const, providerId: id, providerModel: providerOptions.find((p) => p.id === id)!.model, timings: { backendMs: 10 } }; } })
   };
   function mount() {
     const state: ProviderState = { operation: { busy: false, checking: null }, messages: {}, resultTones: {}, removalProvider: null };
@@ -52,7 +61,7 @@ async function providerHandlers(present = true, selectedId: ProviderId = provide
     };
     return { actions, destroy: controller.dispose };
   }
-  return { ...mount(), remount: mount, calls, resolvedStatuses, ctx, id, saves: () => saves, reject: (error: unknown) => { rejection = error; },
+  return { ...mount(), remount: mount, calls, resolvedStatuses, ctx, id, commit, saves: () => saves, reject: (error: unknown) => { rejection = error; },
     search(value: ProviderKeySearchOutcome) { outcome = value; },
     offline(value: boolean) { offline = value; },
     platform(value: DesktopPermissions['platform']) { platform = value; },
@@ -78,24 +87,26 @@ test('a new draft is stored and cleared before verification', async () => {
   const h = await providerHandlers();
   h.ctx.setApiKeyDraft(h.id, 'synthetic-input');
   await h.actions.checkAndSave(h.id);
-  expect(h.calls.slice(0, 3)).toEqual(['store', 'reset', 'probe']);
+  expect(h.calls.slice(0, 3)).toEqual(['store', 'probe', 'refresh']);
   expect(h.ctx.apiKeyDrafts()[h.id]).toBe('');
 });
 
-// Keep: only credential errors warn; transient failures leave existing status unchanged.
+// Keep: only a rejected key warns. A missing, unreadable or unchecked key keeps the status Rust
+// committed, and the message still says what to do.
 test.each([
   { error: { code: 'provider_credential_rejected' }, status: 'invalid' },
-  { error: { code: 'missing_provider_key' }, status: 'invalid' },
-  { error: { code: 'credential_unavailable' }, status: 'invalid' },
+  { error: { code: 'missing_provider_key' }, status: 'unchecked' },
+  { error: { code: 'credential_unavailable' }, status: undefined },
   { error: new Error('private native detail'), status: undefined }
-])('failed checks warn, credential errors persist invalid, and replacement or success clears it: $status', async ({ error, status }) => {
+] as const)('failed checks show the native status, and replacement or success clears a rejection: $status', async ({ error, status }) => {
   const h = await providerHandlers();
   h.reject(error);
   await h.actions.checkAndSave(h.id);
-  expect(h.actions.message(h.id)).toBe(status === 'invalid' ? 'Key unavailable or rejected. Update it and try again.' : 'Key check failed. Try again.');
+  expect(h.actions.message(h.id)).toBe('code' in error ? 'Key unavailable or rejected. Update it and try again.' : 'Key check failed. Try again.');
   expect(h.ctx.settings().providerKeyStatuses?.[keyAccount(h.id)]).toBe(status);
   expect(h.actions.warning(h.id)).toBe(status === 'invalid');
   expect(h.actions.pending()).toBeNull();
+  expect(h.calls).not.toContain('status-write');
   h.reject({ code: 'provider_timeout' });
   await h.actions.checkAndSave(h.id);
   expect(h.ctx.settings().providerKeyStatuses?.[keyAccount(h.id)]).toBe(status);
@@ -115,7 +126,7 @@ for (const provider of providerOptions) test(`${provider.label} ${provider.model
   expect(h.ctx.settings().providerId).toBe(provider.id);
   h.ctx.setApiKeyDraft(provider.id, 'synthetic-input');
   await h.actions.checkAndSave(provider.id);
-  expect(h.calls.filter((c) => ['store', 'reset', 'probe'].includes(c))).toEqual(['store', 'reset', 'probe']);
+  expect(h.calls.filter((c) => ['store', 'status-write', 'probe'].includes(c))).toEqual(['store', 'probe']);
   expect(h.ctx.settings().providerKeyStatuses?.[keyAccount(provider.id)]).toBe('valid');
 });
 
@@ -131,7 +142,7 @@ test('Remove key requires confirmation, resets status, refreshes presence and re
   expect(h.calls).toEqual(['confirm']);
   expect(h.ctx.providerKeyPresence()[h.id]).toBe(true);
   await h.actions.removeProviderKey();
-  expect(h.calls).toEqual([`confirm`, `delete:${h.id}`, 'reset', 'refresh', 'close', 'focus:provider-key']);
+  expect(h.calls).toEqual([`confirm`, `delete:${h.id}`, 'refresh', 'close', 'focus:provider-key']);
   expect(h.ctx.providerKeyPresence()[h.id]).toBe(false);
   expect(h.ctx.settings().providerKeyStatuses?.[keyAccount(h.id)]).toBe('unchecked');
   h.calls.length = 0;
@@ -174,7 +185,8 @@ test('check feedback includes the success time or a sanitized retryable failure 
 // about the key and changes no destination.
 test('a refused request keeps the key status and points to another Hosted model', async () => {
   const h = await providerHandlers(true, 'deepgram-nova-3');
-  await h.ctx.updateSettings({ providerId: h.id, providerKeyStatuses: { 'deepgram-nova-3': 'valid' } });
+  await h.ctx.updateSettings({ providerId: h.id });
+  h.commit('valid');
   const before = structuredClone(h.ctx.settings());
   h.reject({ code: 'provider_failed', message: 'private native detail' });
   await h.actions.checkAndSave(h.id);
@@ -197,17 +209,18 @@ test('dialog Tab and Shift+Tab wrap on every press and leave Escape available', 
 });
 
 // Keep: deferred native boundaries expose ordering, stale results and serialized retries.
-test('replacement status resets before probing and pending checks are serialized', async () => {
+test('a replaced key is unchecked before probing and pending checks are serialized', async () => {
   const h = await providerHandlers();
+  h.commit('valid');
   h.ctx.setApiKeyDraft(h.id, 'synthetic-input');
-  const gate = h.hold('reset');
+  const gate = h.hold('store');
   const checking = h.actions.checkAndSave(h.id);
   await gate.started;
   expect(h.calls).not.toContain('probe');
   expect(h.actions.pending()).toBe(h.id);
   expect(h.actions.message(h.id)).toBe('Checking key with Groq');
   await h.actions.checkAndSave(h.id);
-  expect(h.calls.filter((call) => call === 'reset')).toHaveLength(1);
+  expect(h.calls.filter((call) => call === 'store')).toHaveLength(1);
   gate.release(); await checking;
   expect(h.resolvedStatuses).toEqual(['unchecked']);
   expect(h.actions.pending()).toBeNull();
@@ -221,11 +234,12 @@ test.each(['provider', 'draft'])('a changed %s discards both success and failure
     await gate.started;
     if (change === 'provider') await h.ctx.updateSettings({ providerId: providerOptions[1].id });
     if (change === 'draft') h.ctx.setApiKeyDraft(h.id, 'synthetic-newer-input');
-    const before = structuredClone(h.ctx.settings());
+    const { providerId } = h.ctx.settings();
     if (failed) h.reject({ code: 'provider_credential_rejected', message: 'private native detail' });
     gate.release();
     await checking;
-    expect(h.ctx.settings()).toEqual(before);
+    expect(h.ctx.settings().providerId).toBe(providerId);
+    expect(h.calls).not.toContain('status-write');
     expect(h.actions.tone(h.id)).toBeUndefined();
     expect(h.actions.message(h.id)).toBe('');
     expect(h.actions.pending()).toBeNull();
@@ -255,16 +269,16 @@ test('a stored key stays configured when its probe fails', async () => {
   expect(h.actions.warning(h.id)).toBe(true);
 });
 
-test.each(['reset', 'store'])('a failed %s commit stops the probe and allows retry', async (boundary) => {
+test('a failed save stops the probe and allows retry', async () => {
   const h = await providerHandlers();
   h.ctx.setApiKeyDraft(h.id, 'synthetic-input');
-  h.fail(boundary);
+  h.fail('store');
   await h.actions.checkAndSave(h.id);
   expect(h.calls).not.toContain('probe');
-  if (boundary === 'store') expect(h.ctx.apiKeyDrafts()[h.id]).toBe('synthetic-input');
+  expect(h.ctx.apiKeyDrafts()[h.id]).toBe('synthetic-input');
   expect(h.actions.message(h.id)).toBe('Key check failed. Try again.');
   expect(h.actions.pending()).toBeNull();
-  h.fail(boundary, false);
+  h.fail('store', false);
   await h.actions.checkAndSave(h.id);
   expect(h.actions.tone(h.id)).toBe('success');
 });
@@ -291,14 +305,14 @@ test('a Settings remount cannot start another check until the old native probe s
 // Keep: remounting changes local message ownership, not the credential operation.
 test.each([false, true])('a check settling after Settings remount persists its status, failed: %s', async (failed) => {
   const h = await providerHandlers();
-  await h.ctx.updateSettings({ providerKeyStatuses: { [h.id]: 'invalid' } });
+  h.commit('invalid');
   const gate = h.hold('probe');
   const checking = h.actions.checkAndSave(h.id);
   await gate.started;
   h.destroy();
   const next = h.remount();
   if (failed) {
-    await h.ctx.updateSettings({ providerKeyStatuses: { [h.id]: 'unchecked' } });
+    h.commit('unchecked');
     h.reject({ code: 'provider_credential_rejected' });
   }
   gate.release();
@@ -325,7 +339,7 @@ test('a later native transcription success clears a previous local credential wa
   h.reject({ code: 'provider_credential_rejected' });
   await h.actions.checkAndSave(h.id);
   expect(h.actions.warning(h.id)).toBe(true);
-  await h.ctx.updateSettings({ providerKeyStatuses: { [h.id]: 'valid' } });
+  h.commit('valid');
   expect(h.actions.warning(h.id)).toBe(false);
 });
 
@@ -354,7 +368,7 @@ test('drafts wait for acknowledgement, cancel cleanly and require it again', asy
   h.calls.length = 0;
   await h.actions.verifyProvider(h.id);
   await h.actions.confirmSave();
-  expect(h.calls.slice(0, 3)).toEqual(['store', 'reset', 'probe']);
+  expect(h.calls.slice(0, 3)).toEqual(['store', 'probe', 'refresh']);
   h.calls.length = 0;
   h.ctx.setApiKeyDraft(h.id, 'synthetic-replacement');
   await h.actions.verifyProvider(h.id);
@@ -379,10 +393,10 @@ test.each(['provider', 'draft', 'unmount', 'recording'])('changed %s invalidates
 // Keep: Find saved key crosses the simulated native search; only an explicit request reaches it.
 test('Find saved key searches the selected provider, resets a stale warning and moves focus to Check key', async () => {
   const h = await providerHandlers(false);
-  await h.ctx.updateSettings({ providerKeyStatuses: { [h.id]: 'invalid' } });
+  h.commit('invalid');
   h.search('found');
   await h.actions.findSavedKey(h.id);
-  expect(h.calls).toEqual([`find:${h.id}`, 'reset', 'refresh', 'focus:check-key']);
+  expect(h.calls).toEqual([`find:${h.id}`, 'refresh', 'focus:check-key']);
   expect(h.ctx.settings().providerKeyStatuses?.[keyAccount(h.id)]).toBe('unchecked');
   expect(h.actions.warning(h.id)).toBe(false);
   expect(h.actions.configured(h.id)).toBe(true);
@@ -407,7 +421,7 @@ for (const platform of ['macos', 'windows'] as const) {
   ] as const)(`${platform} search $outcome reports its copy and tone and keeps focus on Find saved key`, async ({ outcome, message, tone, calls }) => {
     const h = await providerHandlers(false);
     h.platform(platform);
-    await h.ctx.updateSettings({ providerKeyStatuses: { [h.id]: 'invalid' } });
+    h.commit('invalid');
     h.calls.length = 0;
     if (outcome === 'rejected') h.reject(new Error('private native detail'));
     else h.search(outcome);
@@ -453,7 +467,7 @@ test('Find saved key holds the provider lock and is unavailable while busy, reco
 
 test.each(['provider', 'unmount'])('a %s change during Find saved key discards its message and focus', async (change) => {
   const h = await providerHandlers(false);
-  await h.ctx.updateSettings({ providerKeyStatuses: { [h.id]: 'invalid' } });
+  h.commit('invalid');
   h.calls.length = 0;
   h.search('found');
   const gate = h.hold('find');
@@ -466,8 +480,8 @@ test.each(['provider', 'unmount'])('a %s change during Find saved key discards i
   expect(h.actions.message(h.id)).toBe('');
   expect(h.actions.tone(h.id)).toBeUndefined();
   expect(h.calls.some((call) => call.startsWith('focus:'))).toBe(false);
-  // The native marker is committed either way; only the still-selected provider's warning resets.
-  expect(h.ctx.settings().providerKeyStatuses?.[keyAccount(h.id)]).toBe(change === 'unmount' ? 'unchecked' : 'invalid');
+  // Adoption committed the marker and its status, whatever the dashboard shows now.
+  expect(h.ctx.settings().providerKeyStatuses?.[keyAccount(h.id)]).toBe('unchecked');
   expect(h.calls).toContain('refresh');
   expect(next?.actions.message(h.id)).toBeUndefined();
   expect((next ?? h).actions.providerLocked()).toBe(false);
@@ -476,7 +490,7 @@ test.each(['provider', 'unmount'])('a %s change during Find saved key discards i
 // Keep: only a committed-marker failure may say a key was found; every rejection uses neutral copy.
 test.each(['Saved key search failed. Try again.', 'window_not_authorized', 'runtime unavailable'])('a search rejection (%s) reports neutral failure copy', async (cause) => {
   const h = await providerHandlers(false);
-  await h.ctx.updateSettings({ providerKeyStatuses: { [h.id]: 'invalid' } });
+  h.commit('invalid');
   h.calls.length = 0;
   if (cause === 'runtime unavailable') h.offline(true);
   else h.reject(cause);
@@ -490,18 +504,18 @@ test.each(['Saved key search failed. Try again.', 'window_not_authorized', 'runt
 });
 
 // Keep: the marker is committed once the search reports found, so follow-up failures keep the found result.
-test.each(['reset', 'refresh'])('a failed %s after found keeps the found copy', async (failure) => {
+test('a failed refresh after found keeps the found copy', async () => {
   const h = await providerHandlers(false);
-  await h.ctx.updateSettings({ providerKeyStatuses: { [h.id]: 'invalid' } });
+  h.commit('invalid');
   h.calls.length = 0;
   h.search('found');
-  h.fail(failure);
+  h.fail('refresh');
   await h.actions.findSavedKey(h.id);
-  expect(h.calls).toEqual([`find:${h.id}`, 'reset', 'refresh', failure === 'refresh' ? 'focus:find-key' : 'focus:check-key']);
+  expect(h.calls).toEqual([`find:${h.id}`, 'refresh', 'focus:find-key']);
   expect(h.actions.message(h.id)).toBe('Found your saved Groq key. Select Check key to test it.');
   expect(h.actions.tone(h.id)).toBe('success');
-  expect(h.actions.configured(h.id)).toBe(failure !== 'refresh');
-  expect(h.ctx.settings().providerKeyStatuses?.[keyAccount(h.id)]).toBe(failure === 'reset' ? 'invalid' : 'unchecked');
+  expect(h.actions.configured(h.id)).toBe(false);
+  expect(h.ctx.settings().providerKeyStatuses?.[keyAccount(h.id)]).toBe('unchecked');
   expect(h.actions.providerLocked()).toBe(false);
 });
 

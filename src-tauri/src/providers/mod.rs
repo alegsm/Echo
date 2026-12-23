@@ -9,6 +9,7 @@ use reqwest::{RequestBuilder, Response, StatusCode};
 pub mod deepgram;
 pub mod elevenlabs;
 pub mod groq;
+pub(crate) mod keys;
 pub mod openai;
 pub(crate) mod retired;
 
@@ -62,16 +63,6 @@ impl ProviderId {
             Self::OpenAiTranscribe => "openai-gpt-4o-mini-transcribe",
             Self::ElevenLabsScribeV3 => "elevenlabs-scribe-v3",
             Self::DeepgramNova3 => "deepgram-nova-3",
-        }
-    }
-
-    /// The name of this model's OS key item and its saved-key metadata. Settings maps and
-    /// key operations use this name; requests, consent and History use the model ID. Scribe
-    /// v3 keeps the name its key was first saved under.
-    pub const fn account(self) -> &'static str {
-        match self {
-            Self::ElevenLabsScribeV3 => retired::SCRIBE_V2,
-            other => other.as_str(),
         }
     }
 

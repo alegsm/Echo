@@ -26,6 +26,34 @@ pub fn legacy_settings(settings: &PersistedSettings) -> serde_json::Value {
     row
 }
 
+/// A status as only native code can write it. No settings patch from a window may carry one.
+pub fn status_patch(account: &str, status: &str) -> SettingsPatch {
+    SettingsPatch {
+        provider_key_statuses: Some([(account.into(), status.into())].into()),
+        ..Default::default()
+    }
+}
+
+/// Persists the Groq item both features use, as a later build writes it.
+pub fn select_groq_row(path: &std::path::Path, slot: &str, metadata: Option<(bool, &str)>) {
+    let connection = rusqlite::Connection::open(path).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TABLE IF NOT EXISTS provider_credentials(provider TEXT PRIMARY KEY, slot TEXT NOT NULL, saved INTEGER, status TEXT)",
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT OR REPLACE INTO provider_credentials VALUES('groq',?1,?2,?3)",
+            rusqlite::params![
+                slot,
+                metadata.map(|(saved, _)| saved),
+                metadata.map(|(_, status)| status)
+            ],
+        )
+        .unwrap();
+}
+
 pub fn initialized(path: &std::path::Path) -> EchoStorage {
     let storage = EchoStorage::open(path).unwrap();
     storage.initialize().unwrap();

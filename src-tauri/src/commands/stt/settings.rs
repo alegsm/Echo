@@ -1,11 +1,16 @@
 use tauri::{AppHandle, Manager};
 
 use crate::providers::{self, ProviderId, RequestOptions};
-use crate::services::credentials;
+use crate::services::credentials::{
+    self,
+    polish::{KeyRef, ResolvedKey},
+};
 use crate::services::dictation::{
     FrozenJobSettings, LanguageContext, SttJobError, SttJobErrorCode, SttJobStage,
 };
-use crate::storage::{EchoStorage, LanguageMode, PersistedSettings, TranscriptionSource};
+use crate::storage::{
+    EchoStorage, KeyStatus, LanguageMode, PersistedSettings, TranscriptionSource,
+};
 
 use super::errors::{credential_error, credential_unavailable, settings_unavailable};
 
@@ -195,7 +200,7 @@ fn saved_language_is_english(settings: &PersistedSettings) -> bool {
 pub(super) async fn resolve_credential(
     app: &AppHandle<impl tauri::Runtime>,
     settings: FrozenJobSettings,
-) -> Result<String, SttJobError> {
+) -> Result<ResolvedKey, SttJobError> {
     let provider = settings.hosted_provider()?;
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -215,67 +220,27 @@ fn resolve_credential_with(
     storage: &EchoStorage,
     provider: ProviderId,
     publish: impl FnOnce(&crate::storage::SettingsUpdate),
-) -> Result<String, SttJobError> {
+) -> Result<ResolvedKey, SttJobError> {
     service
         .resolve(storage, provider, publish)
         .map_err(credential_error)
 }
 
-// Status writes belong to native STT: the overlay cannot call dashboard-only settings commands.
-pub(super) fn persist_provider_status(
+/// Records what the provider answered for `key`. Only native code writes a key's status, because
+/// only it knows which key was sent. Answers false when nothing could be recorded for that key.
+pub(super) fn record_key_status(
     app: &AppHandle<impl tauri::Runtime>,
-    settings: &FrozenJobSettings,
-    status: &str,
-) {
-    let Ok(provider) = settings.hosted_provider() else {
-        return;
-    };
-    let storage = app.state::<EchoStorage>();
-    let service = app.try_state::<credentials::CredentialService>();
-    let change = service
-        .as_ref()
-        .filter(|_| status == "invalid")
-        .and_then(|service| service.polish.speech_change(provider));
-    let result = save_provider_status(&storage, provider, status);
-    drop(change);
-    match result {
-        Ok(Some(update)) => {
-            crate::commands::storage::events::emit_settings(app, &update);
-        }
-        Ok(None) => {}
-        Err(_) => eprintln!("Provider credential status could not be saved."),
-    }
-}
-
-fn save_provider_status(
-    storage: &EchoStorage,
-    provider: ProviderId,
-    status: &str,
-) -> crate::storage::StorageResult<Option<crate::storage::SettingsUpdate>> {
-    let id = provider.account();
-    loop {
-        let current = storage.read_settings()?;
-        if current
-            .settings
-            .provider_key_statuses
-            .get(id)
-            .is_some_and(|saved| saved == status)
-        {
-            return Ok(None);
-        }
-        match storage.update_settings(
-            current.revision,
-            crate::storage::SettingsPatch {
-                provider_key_statuses: Some(
-                    [(id.to_owned(), status.to_owned())].into_iter().collect(),
-                ),
-                ..Default::default()
-            },
-        ) {
-            Err(crate::storage::StorageError::RevisionConflict { .. }) => continue,
-            result => return result.map(Some),
-        }
-    }
+    key: KeyRef,
+    status: KeyStatus,
+) -> bool {
+    app.state::<credentials::CredentialService>()
+        .record_status(&app.state::<EchoStorage>(), key, status, |update| {
+            crate::commands::storage::events::emit_settings(app, update)
+        })
+        .unwrap_or_else(|_| {
+            eprintln!("Provider credential status could not be saved.");
+            false
+        })
 }
 
 #[cfg(test)]
@@ -401,8 +366,12 @@ mod tests {
         }
     }
 
+    // Keep: a recording and Check key are the two places a provider can refuse a key. Each ends
+    // correction with that key and records the refusal, and touches no other permission.
     #[test]
     fn both_status_writers_revoke_only_the_rejected_transcription_reference() {
+        use super::super::{pipeline, probe};
+        use crate::providers::{ProviderError, ProviderErrorCode};
         use crate::services::local_models::LocalModels;
         use credentials::{
             polish::{Action, Provider, Source},
@@ -417,9 +386,6 @@ mod tests {
             .manage(initialized(&dir.path().join("db")))
             .build(tauri::test::mock_context(tauri::test::noop_assets()))
             .unwrap();
-        let dashboard = tauri::WebviewWindowBuilder::new(&app, "dashboard", Default::default())
-            .build()
-            .unwrap();
         let db = app.state::<EchoStorage>();
         let service = app.state::<CredentialService>();
         let entries = || {
@@ -428,41 +394,52 @@ mod tests {
                 .unwrap()
                 .clone()
         };
+        let status = |id: ProviderId| {
+            let settings = db.read_settings().unwrap().settings;
+            settings.provider_key_statuses[id.account()].clone()
+        };
         let save_valid = |id: ProviderId| {
             service.save(&db, id, "synthetic", |_| {}).unwrap();
-            save_provider_status(&db, id, "valid").unwrap();
+            let key = service.resolve(&db, id, |_| {}).unwrap().reference();
+            assert!(record_key_status(app.handle(), key, KeyStatus::Valid));
+            assert_eq!(status(id), "valid");
         };
-        let reject = |id: ProviderId, from_dashboard: bool| {
-            let current = db.read_settings().unwrap();
-            if from_dashboard {
-                tauri::async_runtime::block_on(
-                    crate::commands::storage::settings::update_settings_with(
-                        current.revision,
-                        crate::storage::SettingsPatch {
-                            provider_key_statuses: Some(
-                                [(id.as_str().into(), "invalid".into())]
-                                    .into_iter()
-                                    .collect(),
-                            ),
-                            ..Default::default()
-                        },
-                        None,
-                        dashboard.clone(),
-                        || false,
-                        |_, _| Ok(()),
-                    ),
-                )
-                .unwrap();
-            } else {
-                let frozen = freeze_provider_settings(&current.settings, id).unwrap();
-                persist_provider_status(app.handle(), &frozen, "invalid");
-            }
-            assert_eq!(
-                db.read_settings().unwrap().settings.provider_key_statuses[id.as_str()],
-                "invalid"
-            );
+        let refused = || {
+            Err(ProviderError::new(
+                ProviderErrorCode::CredentialRejected,
+                "Fixture key rejected.",
+            ))
         };
-        for from_dashboard in [false, true] {
+        let reject = |id: ProviderId, from_check: bool| {
+            let error = tauri::async_runtime::block_on(async {
+                if from_check {
+                    let request = serde_json::json!({"providerId": id.as_str()});
+                    let request = serde_json::from_value(request).unwrap();
+                    let handle = app.handle().clone();
+                    probe::probe_with(request, handle, |_, _, _| async { refused() })
+                        .await
+                        .unwrap_err()
+                } else {
+                    let settings = db.read_settings().unwrap().settings;
+                    let frozen = freeze_provider_settings(&settings, id).unwrap();
+                    let handle = app.handle().clone();
+                    let cell = pipeline::DictationCredential::recording(move |key| {
+                        record_key_status(&handle, key, KeyStatus::Invalid);
+                    });
+                    pipeline::transcribe_strict_wav_with(
+                        &cell,
+                        std::sync::Arc::new(|| true),
+                        || resolve_credential(app.handle(), frozen),
+                        |_| async { refused() },
+                    )
+                    .await
+                    .unwrap_err()
+                }
+            });
+            assert_eq!(error.code, SttJobErrorCode::ProviderCredentialRejected);
+            assert_eq!(status(id), "invalid");
+        };
+        for from_check in [false, true] {
             let id = ProviderId::GroqWhisperTurbo;
             save_valid(id);
             let index = entries()
@@ -479,10 +456,12 @@ mod tests {
                     Action::Inspect,
                 )
                 .unwrap();
-            service.run_polish(&db, &models.engine, job).unwrap();
+            service
+                .run_polish(&db, &models.engine, job, |_| {})
+                .unwrap();
             let before = entries();
             assert_eq!(before[index]["presence"], "saved");
-            reject(id, from_dashboard);
+            reject(id, from_check);
             for (i, entry) in entries().iter().enumerate() {
                 if i == index {
                     assert_eq!(entry["presence"], "unknown");
@@ -496,33 +475,45 @@ mod tests {
             let before = snapshot();
             let id = ProviderId::DeepgramNova3;
             save_valid(id);
-            reject(id, from_dashboard);
+            reject(id, from_check);
             assert_eq!(snapshot(), before);
         }
     }
 
     #[test]
     fn provider_warnings_persist_and_repeated_status_does_not_write() {
+        use credentials::{tests::CountingStore, CredentialService};
         let path = test_database("echo-provider-status");
         let storage = initialized(&path);
+        let service = CredentialService::new(CountingStore::default());
         // Scribe v3 records its outcome under the name its key was first saved with.
         for (id, account) in [
             (ProviderId::GroqWhisperTurbo, "groq-whisper-turbo"),
             (ProviderId::ElevenLabsScribeV3, "elevenlabs-scribe-v2"),
         ] {
+            service.save(&storage, id, "synthetic", |_| {}).unwrap();
+            let key = service.resolve(&storage, id, |_| {}).unwrap().reference();
             let before = storage
                 .read_settings()
                 .unwrap()
                 .settings
                 .provider_key_statuses;
-            for status in ["invalid", "valid"] {
-                let update = save_provider_status(&storage, id, status).unwrap().unwrap();
+            for status in [KeyStatus::Invalid, KeyStatus::Valid] {
                 let mut expected = before.clone();
-                expected.insert(account.into(), status.into());
-                assert_eq!(update.current.settings.provider_key_statuses, expected);
-                assert!(save_provider_status(&storage, id, status)
-                    .unwrap()
-                    .is_none());
+                expected.insert(account.into(), status.as_str().into());
+                let published = std::cell::RefCell::new(None);
+                let record = || {
+                    service
+                        .record_status(&storage, key, status, |update| {
+                            let statuses = &update.current.settings.provider_key_statuses;
+                            published.replace(Some(statuses.clone()));
+                        })
+                        .unwrap()
+                };
+                assert!(record());
+                assert_eq!(published.take(), Some(expected));
+                assert!(record());
+                assert_eq!(published.take(), None);
             }
         }
         drop(storage);
