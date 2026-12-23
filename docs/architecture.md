@@ -366,7 +366,7 @@ Saved maps are validated in full first. Echo then drops the false markers and th
 | `deleted` | The OS store confirmed the deletion | Cleared |
 | `not_found` | The OS store has no such item, or no marker is saved | Cleared |
 | `unconfirmed` | macOS reported success, which keyring 3.6.3 does not verify, or the marker could not be saved | Kept |
-| Error | The OS store refused, or settings could not be read | Kept |
+| Error | The OS store refused, settings could not be read, or Hosted still selects the account | Kept |
 
 Echo never reads the key to check a deletion. A kept marker keeps **Delete key** on screen across restarts, and on macOS a later attempt returns `not_found` once the item is gone. A current model’s key keeps the simpler rule above: any accepted deletion clears its marker.
 

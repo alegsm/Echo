@@ -1047,9 +1047,12 @@ test('choosing a tile in Setup replaces a removed model and deletes its key', as
     await m.click(card('openai-gpt-4o-mini-transcribe'));
     const tiles = [...m.h.target.querySelectorAll<HTMLButtonElement>('.provider')];
     expect(tiles.map(tile => [tile.disabled, tile.getAttribute('aria-disabled')])).toEqual(tiles.map(() => [false, 'true']));
-    await m.click(card('deepgram-nova-3'));
+    const focused = () => m.h.window.document.activeElement?.id;
+    expect(focused()).toBe('provider-openai-gpt-4o-mini-transcribe');
+    // Clicked without the helper, which focuses its target: the guarded tile must not take the choice.
+    m.h.target.querySelector<HTMLButtonElement>(card('deepgram-nova-3'))!.click(); await m.settle();
     expect(m.writes).toHaveLength(1);
-    m.h.target.querySelector<HTMLButtonElement>(card('openai-gpt-4o-mini-transcribe'))!.focus();
+    expect(focused()).toBe('provider-openai-gpt-4o-mini-transcribe');
     release(); await m.settle();
     expect(m.writes).toHaveLength(1);
     expect(tiles.map(tile => tile.getAttribute('aria-disabled'))).toEqual(tiles.map(() => 'false'));

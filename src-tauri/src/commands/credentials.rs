@@ -442,9 +442,9 @@ mod tests {
                 };
 
                 let original = row();
-                assert_eq!(
-                    delete(selected).unwrap_err(),
-                    "Credential removal failed. Try again."
+                assert!(
+                    delete(selected).is_err(),
+                    "{selected}: deletion was accepted"
                 );
                 assert!(
                     store.calls().is_empty(),
