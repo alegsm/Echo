@@ -398,8 +398,10 @@ fn hosted(settings: &FrozenJobSettings) -> ProviderId {
     settings.hosted_provider().unwrap()
 }
 
+/// Named here, not read from `reports_edge_confidence`, so a wider production rule fails the
+/// upload counts.
 fn default_edges(provider_id: ProviderId) -> Option<TranscriptionEdges> {
-    provider_id.reports_edge_confidence().then(confident_edges)
+    (provider_id == ProviderId::GroqWhisperTurbo).then(confident_edges)
 }
 
 fn fixture_error(code: SttJobErrorCode) -> SttJobError {
