@@ -1264,6 +1264,26 @@ for (const [modelId, provider] of [
   }
 }
 
+test.each([
+  ['gpt', 'groq', 'Groq'], ['haiku', 'anthropic', 'Anthropic']
+] as const)('%s names the %s key before choosing, replacing or deleting it', async (modelId, provider, name) => {
+  const m = await mount({ keys: async command => command === keyRead ? keys() : keys(1, { provider, presence: 'saved' }) });
+  const text = (selector: string) => m.h.target.querySelector('#polish-details ' + selector)?.textContent.trim();
+  // The warning a person hears on the button that commits the change.
+  const warning = (action: string) => text('#' + m.action(action)?.getAttribute('aria-describedby'));
+  try {
+    await m.open();
+    await m.inspect(modelId);
+    expect(text('[role=status]')).toBe(`Choose the ${name} key for AI Correction.`);
+    await m.press('Add AI Correction key');
+    await m.press('Replace');
+    expect(warning('Confirm replacement')).toBe(`Replace the ${name} AI Correction key? Echo can’t restore the old key.`);
+    await m.press('Cancel');
+    await m.press('Delete');
+    expect(warning('Confirm deletion')).toBe(`Delete the ${name} AI Correction key from your OS key store? You can’t undo it.`);
+  } finally { await m.h.cleanup(); }
+});
+
 test('dedicated drafts clear on departure and submit, inspection grants one mutation and verified save permits Use', async () => {
   let seq = 0;
   let stored = false;

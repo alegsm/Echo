@@ -807,6 +807,7 @@ pub(super) mod hosted {
         tests::CountingStore,
         CredentialService,
     };
+    use crate::services::local_engine::Supervisor;
     use crate::storage::{test_support::initialized, EchoStorage};
     use reqwest::StatusCode;
     use std::sync::{
@@ -817,11 +818,11 @@ pub(super) mod hosted {
     pub(crate) struct Fixture {
         _dir: tempfile::TempDir,
         db: Arc<EchoStorage>,
+        gate: Arc<Supervisor>,
         credentials: CredentialService,
         pub store: CountingStore,
         pub polish: Polish,
         generation: String,
-        haiku_generation: String,
         events: Arc<Mutex<Vec<Value>>>,
     }
     impl Fixture {
@@ -839,7 +840,7 @@ pub(super) mod hosted {
         }
 
         pub fn switch(&self) {
-            self.activate(Haiku, Dedicated);
+            self.activate_with(Haiku, Dedicated, &self.save_haiku_key());
         }
 
         pub fn gpt() -> Self {
@@ -864,41 +865,50 @@ pub(super) mod hosted {
             credentials
                 .polish
                 .observe(move |event| log.lock().unwrap().push(json!(event)));
-            let save = |provider, source| fixture_saved(&credentials, &db, &gate, provider, source);
-            let generation = save(model.provider(), source);
-            // A Groq fixture can also switch to Haiku, which needs its own key.
-            let haiku_generation = match model.provider() {
-                Groq => save(Anthropic, Dedicated),
-                Anthropic => generation.clone(),
-            };
+            let generation = fixture_saved(&credentials, &db, &gate, model.provider(), source);
             assert!(polish.ready().is_none());
             store.reset_calls();
             Self {
                 _dir: dir,
                 db,
+                gate,
                 credentials,
                 store,
                 polish,
                 generation,
-                haiku_generation,
                 events,
             }
         }
         fn status(&self) -> Envelope {
             self.polish.request(Action::Read, "").unwrap()
         }
+        /// Only a test that switches models may hold a second provider's key. With
+        /// both saved, a lookup that reads the wrong account would go unnoticed.
+        fn save_haiku_key(&self) -> String {
+            fixture_saved(
+                &self.credentials,
+                &self.db,
+                &self.gate,
+                Anthropic,
+                Dedicated,
+            )
+        }
         fn activate(&self, model: HostedModel, source: Source) -> Arc<Ready> {
-            let generation = match model {
-                Gpt => &self.generation,
-                Haiku => &self.haiku_generation,
-            };
+            self.activate_with(model, source, &self.generation)
+        }
+        fn activate_with(
+            &self,
+            model: HostedModel,
+            source: Source,
+            credential: &str,
+        ) -> Arc<Ready> {
             self.polish
                 .use_hosted(
                     &self.credentials,
                     model,
                     source,
                     &self.status().generation,
-                    generation.clone(),
+                    credential.into(),
                 )
                 .unwrap();
             self.polish.ready().unwrap()
@@ -1146,6 +1156,8 @@ pub(super) mod hosted {
     fn revoked_or_expired_lookup_holds_capacity_until_the_os_returns() {
         for mode in ["off", "revoke", "close", "timeout", "switch"] {
             let f = Fixture::new(Gpt, Dedicated);
+            let haiku = f.save_haiku_key();
+            f.store.reset_calls();
             let old = f.activate(Gpt, Dedicated);
             let (entered, wait) = std::sync::mpsc::channel();
             let (release, paused) = std::sync::mpsc::channel();
@@ -1179,13 +1191,13 @@ pub(super) mod hosted {
                 }
                 "close" => f.polish.close(),
                 "switch" => {
-                    f.activate(Haiku, Dedicated);
+                    f.activate_with(Haiku, Dedicated, &haiku);
                 }
                 _ => (),
             }
             assert!(block_on(pending).unwrap().is_none());
             if mode != "close" {
-                let next = f.activate(Haiku, Dedicated);
+                let next = f.activate_with(Haiku, Dedicated, &haiku);
                 let (sink, records) = diagnostic_sink();
                 let mut evaluation = Evaluation::new(Some(&next), Some(&sink));
                 assert!(block_on(next.evaluate_for(

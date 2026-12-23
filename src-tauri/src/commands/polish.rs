@@ -577,7 +577,6 @@ mod tests {
                     ("consent", json!("true")),
                     ("source", json!("fallback")),
                     ("provider", json!("anthropic")),
-                    ("modelId", json!("openai/gpt-oss-20b")),
                     ("modelId", json!("qwen")),
                     (
                         "credentialGeneration",
@@ -591,6 +590,16 @@ mod tests {
                     let mut bad = intent.clone();
                     bad[key] = value;
                     assert_eq!(use_hosted(bad), Err(json!("invalid_request")));
+                }
+                // Both ids fit the length limit, so only the parser can refuse the wire id.
+                for (id, error) in [
+                    ("claude-haiku-5-5", "invalid_request"),
+                    ("haiku", "stale_generation"),
+                ] {
+                    let mut request = intent.clone();
+                    request["provider"] = json!("anthropic");
+                    request["modelId"] = json!(id);
+                    assert_eq!(use_hosted(request), Err(json!(error)));
                 }
                 let mut bad = intent.clone();
                 bad.as_object_mut().unwrap().remove("consent");
