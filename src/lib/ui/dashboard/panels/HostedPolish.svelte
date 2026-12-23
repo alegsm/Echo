@@ -97,6 +97,8 @@
       {/if}
     {:else if !keys.chosen(use)}
       <p>Select {action}, then compare your Groq keys to choose one for AI Correction.</p>
+    {:else if keyState === 'invalid' && keys.refusedForSpeech(use)}
+      <p>{name} refused this key for Transcription. Select Check key in Transcription or replace the key before you allow access.</p>
     {:else if keyState === 'invalid' || keys.access(use) === 'denied'}
       <p>Check or replace the {name} key before you allow access.</p>
     {/if}

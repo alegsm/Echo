@@ -954,7 +954,8 @@ pub(crate) mod tests {
                 }
                 _ => {
                     reject_metadata(true);
-                    assert!(service.remove(&storage, id, |_| {}).is_err());
+                    let removed = service.remove(&storage, id, |_| {});
+                    assert_eq!(removed, Ok(DeleteOutcome::Unconfirmed));
                     reject_metadata(false);
                 }
             }
@@ -1152,6 +1153,11 @@ pub(crate) mod tests {
                 |_: &crate::storage::SettingsUpdate| panic!("failed mutation published success");
             let error = if failure == "metadata-missing" {
                 service.resolve(&storage, provider, publish).unwrap_err()
+            } else if failure == "metadata-delete" {
+                // The key is gone, so the failure may not read as a key that is still there.
+                let removed = service.remove(&storage, provider, publish);
+                assert_eq!(removed, Ok(DeleteOutcome::Unconfirmed));
+                String::new()
             } else if previous {
                 service
                     .remove(&storage, provider, publish)

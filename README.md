@@ -69,11 +69,11 @@ See the [ONIVO model card and license](https://huggingface.co/minomonchan/ONIVO-
 
 For **Hosted** AI Correction, choose GPT-OSS on Groq or Haiku on Anthropic. Select **Add key** or **Manage key** to [set up its key](#transcription-providers). Each provider has one key in Echo, so Transcription and AI Correction share your Groq key.
 
-Saving a key never turns on AI Correction. **Check key** sends one fixed test sentence to the provider and shows whether the key can use that model. The provider may charge for it. A key that works for Transcription can still be refused here. Review the 30-day sample with your own dictation count and tokens per dictation. Include the selected instructions and all billable output. The estimate uses the displayed rates and never reads History.
+Saving a key never turns on AI Correction. **Check key** sends one fixed test sentence to the provider and shows whether the key can use that model. The provider may charge for it. A key that works for Transcription can still be refused here. If the provider refused your Groq key for Transcription, check it in Transcription or replace it before you allow AI Correction. Review the 30-day sample with your own dictation count and tokens per dictation. Include the selected instructions and all billable output. The estimate uses the displayed rates and never reads History.
 
 Stop any running local model first. Choose **Allow** for the model, then **Use**. The provider receives final text after Replacements with the effective language and selected instructions, including Custom text when active. This applies even after local transcription. Charges may apply. **Turn off AI Correction** stops future sends. **Revoke consent** also removes the session grant. Both work during dictation. Each activation needs fresh consent. Echo never falls back to another model.
 
-Finding, replacing or removing a key ends any AI Correction permission that uses it. A key your provider rejects, or that Echo finds missing or changed, does the same. Choose **Allow** and **Use** again.
+Finding, replacing or removing a key ends any AI Correction permission that uses it. A key your provider rejects, or that Echo finds missing or changed, does the same. Choosing a Groq key after a comparison ends any AI Correction permission that uses a Groq key, even if you choose the same one again. The permission ends when the operation starts, so cancelling doesn’t bring it back. Choose **Allow** and **Use** again.
 
 **Strength** applies to all four models. New and upgraded installations start on **Low**. Choose a model and expand **Exact instructions** to see the prompt, language and input format without running it.
 

@@ -57,7 +57,7 @@ const chooseFirst = 'Choose a model before you check a key.';
 const compareFailed = 'Echo couldn’t compare the Groq keys. Check access and try again.';
 const checkFailed = 'Key check failed. Try again.';
 const keyRejected = 'Key unavailable or rejected. Update it and try again.';
-const cancelled: Outcome = { message: 'Cancelled. Nothing changed.' };
+const cancelled: Outcome = { message: 'Cancelled. The key didn’t change.' };
 const failed = (message: string, focus?: KeyControl): Outcome => ({ message, tone: 'error', focus });
 
 /** The longest key Rust accepts is 4,096 UTF-8 bytes. */
@@ -90,8 +90,10 @@ type KeyContext = Pick<DashboardContext, 'settings' | 'providerKeyPresence' | 'r
 /**
  * One controller for every key editor. Rust owns the keys. This side asks, shows what Rust
  * answers and stops a request whose editor, key or question is no longer current.
+ * `permitted` says whether AI Correction has a permission that uses the provider's key.
  */
-export function createKeyController(ctx: KeyContext, state: KeyState, client: ProviderCredentialsClient) {
+export function createKeyController(ctx: KeyContext, state: KeyState, client: ProviderCredentialsClient,
+  permitted: (provider: KeyProvider) => boolean = () => false) {
   state.operation = operationFor(ctx, state.operation);
   let editor: Editor | undefined;
   /** Changes when the draft or the question ends, so that nothing asked before it is written. */
@@ -138,6 +140,12 @@ export function createKeyController(ctx: KeyContext, state: KeyState, client: Pr
     if (!saved(use)) return 'missing';
     // AI Correction is the only use of this key, so its check answers for the key itself.
     return row.access === 'unchecked' ? row.access : row.access === 'confirmed' ? 'valid' : 'invalid';
+  }
+
+  /** Transcription's own check is the only one that can clear a key the provider refused there. */
+  function refusedForSpeech(use: KeyUse) {
+    const model = speechModel(keyCompany(use));
+    return !!model && ctx.settings().providerKeyStatuses?.[keyAccount(model)] === 'invalid';
   }
 
   const access = (use: KeyUse) => entry(keyCompany(use))?.access ?? 'unchecked';
@@ -216,6 +224,15 @@ export function createKeyController(ctx: KeyContext, state: KeyState, client: Pr
     return next;
   }
 
+  /** Rust ends a permission when an operation begins, so cancelling the operation cannot keep it. */
+  async function tellEnded<T extends CredentialEntry | Outcome>(provider: KeyProvider, work: () => Promise<T>) {
+    const before = permitted(provider);
+    const outcome = await work();
+    return 'message' in outcome && outcome.message === cancelled.message && before && !permitted(provider)
+      ? { ...outcome, message: `${cancelled.message} AI Correction permission for ${companyName(provider)} ended.` }
+      : outcome;
+  }
+
   /** Runs one operation at a time and gives its result to the editor that asked, if it is still open. */
   async function run(kind: Work, provider: KeyProvider, work: () => Promise<Outcome>) {
     const view = editor;
@@ -225,7 +242,7 @@ export function createKeyController(ctx: KeyContext, state: KeyState, client: Pr
     state.operation.busy = true;
     let outcome: Outcome = {};
     try {
-      outcome = await work();
+      outcome = await tellEnded(provider, work);
     } finally {
       state.pending = null;
       state.operation.busy = false;
@@ -363,11 +380,14 @@ export function createKeyController(ctx: KeyContext, state: KeyState, client: Pr
   async function chooseGroq(generation: string, item: GroqItem, first: boolean, use: KeyUse): Promise<Outcome> {
     const reply = await send(client.choose(generation, item));
     await reload();
-    if (typeof reply !== 'string' && reply.errorCode === 'cancelled') return { ...cancelled, focus: 'compare' };
-    if (typeof reply === 'string' || reply.errorCode || reply.groqItem !== item) return failed(compareFailed, 'compare');
+    const code = typeof reply === 'string' ? reply : reply.errorCode;
+    if (code === 'cancelled') return { ...cancelled, focus: 'compare' };
+    // `unconfirmed` means the choice was saved and something after it failed.
+    if (code && code !== 'unconfirmed') return failed(compareFailed, 'compare');
     if (first) return { focus: 'key' };
-    return { message: `Transcription and AI Correction now use the Groq key from ${groqItems[item]}.`,
-      tone: 'success', focus: saved(use) ? 'check' : 'key' };
+    const message = `Transcription and AI Correction now use the Groq key from ${groqItems[item]}.`;
+    if (code) return failed(`${message} Echo couldn’t save the key’s status. Select Check key to test it.`, 'check');
+    return { message, tone: 'success', focus: saved(use) ? 'check' : 'key' };
   }
 
   function ask(question: KeyQuestion) {
@@ -377,7 +397,7 @@ export function createKeyController(ctx: KeyContext, state: KeyState, client: Pr
   }
 
   return {
-    state, entry, saved, chosen, keyState, access, removable, busy, locked, accept, refresh,
+    state, entry, saved, chosen, keyState, refusedForSpeech, access, removable, busy, locked, accept, refresh,
     /** The last result. Choosing a model answers the request to choose one. */
     result(): Result | undefined {
       if (state.result?.message === chooseFirst && !needsHostedModel(ctx.settings())) return;
@@ -471,7 +491,7 @@ export function createKeyController(ctx: KeyContext, state: KeyState, client: Pr
       state.pending = { kind: 'inspect', provider };
       state.operation.busy = true;
       try {
-        const row = await inspectRow(provider);
+        const row = await tellEnded(provider, () => inspectRow(provider));
         return 'presence' in row ? row : row.message;
       } finally {
         state.pending = null;

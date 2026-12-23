@@ -78,7 +78,8 @@ for (const [platform, store, description] of [
       expect(dialog.getAttribute('aria-labelledby')).toBe(heading.id);
       expect(heading.textContent).toBe('Save Groq key');
       expect(dialog.textContent).toContain(`Echo will save your key in ${description} on this device.`);
-      expect(dialog.textContent).toContain('Echo reads it only to call Groq');
+      // Echo also reads keys to find, compare, replace, remove and allow them.
+      expect(dialog.textContent).not.toContain('only to call');
       expect(dialog.textContent?.includes('macOS may ask you to allow Echo access')).toBe(platform === 'macos');
       // Saving is offline, so its question promises no request.
       expect(dialog.textContent).not.toMatch(/audio|charges/);

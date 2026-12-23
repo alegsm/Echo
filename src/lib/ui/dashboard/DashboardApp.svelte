@@ -83,7 +83,8 @@
       heading?.scrollIntoView({ block: 'start' });
     }
   });
-  const keys = createKeyController(controller.context, keyState, createProviderCredentialsClient({ invoke, listen }));
+  const keys = createKeyController(controller.context, keyState, createProviderCredentialsClient({ invoke, listen }),
+    provider => polishState.status?.hosted?.provider === provider);
   const polish = createPolishController(controller.context, polishState, () => viewState.settingsTab === 'polish',
     createPolishClient({ invoke, listen }), keys);
   const { selectTab } = controller;

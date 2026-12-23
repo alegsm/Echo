@@ -3,6 +3,7 @@ import type { HTMLButtonElement, HTMLElement, HTMLInputElement } from 'happy-dom
 import { defaultSettings, keyAccount, providerOptions, type EchoSettings } from '../src/lib/core/settings';
 import type { PolishEnvelope } from '../src/lib/runtime/desktop/polish-client';
 import type { GroqItem } from '../src/lib/runtime/desktop/provider-credentials-client';
+import { hostedProviders } from '../src/lib/ui/dashboard/panels/polish-catalog';
 import { clientHarness } from './helpers/mount-svelte';
 import { nativeKeys, speechModels, type Item } from './helpers/native-keys';
 
@@ -17,8 +18,8 @@ const off: PolishEnvelope = {
 const legacyOf = { speech: 'groq', legacy: 'polish-groq' } as const satisfies Record<GroqItem, Item>;
 
 /** The mounted dashboard, client and runtime over key commands in memory. */
-async function open({ items, item, ...saved }: Partial<EchoSettings> & {
-  items?: Partial<Record<Item, string>>; item?: GroqItem;
+async function open({ items, item, allowed, ...saved }: Partial<EchoSettings> & {
+  items?: Partial<Record<Item, string>>; item?: GroqItem; allowed?: 'gpt' | 'haiku';
 } = {}) {
   const h = await clientHarness(new URL('../src/lib/ui/dashboard/DashboardApp.svelte', import.meta.url));
   const callbacks = new Map<number, (value: unknown) => void>();
@@ -27,7 +28,15 @@ async function open({ items, item, ...saved }: Partial<EchoSettings> & {
   let callbackId = 0, revision = 1, desktop = 1;
   let settings: EchoSettings = { ...defaultSettings, languageMode: 'fixed', language: 'en', ...saved };
   const emit = (event: string, payload: unknown) => callbacks.get(listeners.get(event)!)?.({ payload });
+  let polish: PolishEnvelope = { ...off, hosted: allowed ? {
+    modelId: allowed, provider: hostedProviders[allowed], credentialGeneration: id(4), grantId: id(5), active: true
+  } : null };
   const native = nativeKeys({ items, item, settings: () => settings, emit,
+    endPermission(company) {
+      if (polish.hosted?.provider !== company) return;
+      polish = { ...polish, sequence: polish.sequence + 1, generation: id(6), hosted: null };
+      emit('echo-polish-status', polish);
+    },
     commit(patch) {
       settings = { ...settings, ...patch };
       emit('echo-settings-committed', { revision: ++revision, changedFields: Object.keys(patch) });
@@ -56,7 +65,7 @@ async function open({ items, item, ...saved }: Partial<EchoSettings> & {
           case 'get_launch_at_login_status': return { registered: false };
           case 'get_diagnostic_context': return { logFilePath: 'fixture' };
           case 'list_persisted_history': return { records: [], totalCount: 0, revision: 1, cleanupStatus: 'complete' };
-          case 'get_polish_status': return off;
+          case 'get_polish_status': return polish;
           case 'get_polish_preferences': return { revision: 0, strength: 'low', custom: null };
           case 'preview_polish_prompt': return { low: 'Low', medium: 'Medium', customCapacity: 300, language: 'english',
             eligible: true, system: 'Low', userTemplate: '<dictation>' };
@@ -91,6 +100,7 @@ async function open({ items, item, ...saved }: Partial<EchoSettings> & {
   await settle();
   return {
     h, native, commands, settle, press, button, dialog, editor, at,
+    permission: () => polish.hosted?.provider,
     settings: () => settings,
     names: () => commands.map(([name]) => name),
     text: () => h.target.querySelector('main')!.textContent,
@@ -250,6 +260,10 @@ test.each([
     await m.press('Cancel');
     expect(m.native.reads).toEqual([]);
     expect(await compare(m)).toBe(says);
+    // Choosing ends a permission even when it names the item already in use, so the question says so.
+    const warning = m.dialog()!.querySelector('#key-dialog-permission')!;
+    expect(warning.textContent).toBe('This ends any AI Correction permission that uses a Groq key.');
+    expect(m.dialog()!.getAttribute('aria-describedby')!.split(' ')).toEqual(['key-dialog-text', warning.id]);
     expect(m.choices()).toEqual([...offered]);
     expect(m.focus()?.textContent.trim()).toBe('Cancel');
     expect(m.native.reads).toEqual(['groq', 'polish-groq']);
@@ -295,6 +309,7 @@ test('without any Groq key the comparison leads to a first key at the Transcript
     await m.correction('gpt');
     await m.press('Add key for Groq');
     expect(await compare(m)).toBe('No Groq key was found. Add a key to continue.');
+    expect(m.dialog()!.querySelector('#key-dialog-permission')).toBeNull();
     expect(m.choices()).toEqual(['Cancel', 'Add key']);
     await m.press('Add key');
     expect(m.focus() === m.field()).toBeTrue();
@@ -363,7 +378,7 @@ test.each(['denied', 'unstable', 'stale', 'rotated', 'cancelled'] as const)('a %
       expect(m.names()).not.toContain('choose_groq_key');
     }
     expect(m.dialog()).toBeNull();
-    if (reason !== 'rotated') expect(m.status()).toBe(reason === 'cancelled' ? 'Cancelled. Nothing changed.' : failed);
+    if (reason !== 'rotated') expect(m.status()).toBe(reason === 'cancelled' ? 'Cancelled. The key didn’t change.' : failed);
     expect(m.native.snapshot().groqItem).toBeNull();
     expect(m.native.writes).toEqual([]);
     expect(m.button('Compare Groq keys')!.disabled).toBeFalse();
@@ -466,7 +481,7 @@ test('a key operation can be cancelled before it commits, and a refused or uncer
     expect(m.status()).toBe('Cancelling OpenAI key…');
     gate.release();
     await m.settle();
-    expect(m.status()).toBe('Cancelled. Nothing changed.');
+    expect(m.status()).toBe('Cancelled. The key didn’t change.');
     expect(m.native.writes).toEqual([]);
 
     m.native.fail('inspect', 'io_failed');
@@ -488,6 +503,64 @@ test('a key operation can be cancelled before it commits, and a refused or uncer
     expect(m.field()!.value).toBe('');
     expect(m.h.target.innerHTML).not.toContain('new-key');
     expect(m.native.store.get('openai')).toBe('old-key');
+  } finally { await m.h.cleanup(); }
+}, 30_000);
+
+// Keep: Echo ends a permission before a key operation can be cancelled. Cancelled may not read as
+// though AI Correction were still on, or name a permission that never ended.
+test.each([
+  { model: 'gpt', name: 'Groq', other: 'haiku' }, { model: 'haiku', name: 'Anthropic', other: 'gpt' }
+] as const)('a cancelled $name change says that its AI Correction permission ended, and only then', async ({ model, name, other }) => {
+  const items = { groq: 'speech-key', anthropic: 'anthropic-key' };
+  async function cancel(m: Dashboard, step: string, begin: () => Promise<void>) {
+    const gate = m.native.gate(step);
+    await begin();
+    await m.press('Cancel');
+    gate.release();
+    await m.settle();
+    return m.status();
+  }
+  const unchanged = 'Cancelled. The key didn’t change.';
+  const ended = `${unchanged} AI Correction permission for ${name} ended.`;
+  for (const allowed of [model, other]) {
+    const m = await open({ items, item: 'speech', allowed, providerKeySaved: { 'groq-whisper-turbo': true } });
+    const twice = (first: string, second: string) => async () => {
+      await m.press(first);
+      await m.press(second);
+    };
+    try {
+      await m.correction(model);
+      await m.at(`[aria-label$="key for ${name}"]`);
+      if (model === 'gpt') {
+        // A comparison keeps the permission, also when it is cancelled.
+        expect(await cancel(m, 'compare', twice('Compare Groq keys', 'Compare Groq keys'))).toBe(unchanged);
+        expect(m.permission()).toBe(hostedProviders[allowed]);
+      }
+      const change = model === 'gpt' ? twice('Remove key', 'Remove saved key') : () => m.press('Find saved key');
+      expect(await cancel(m, 'inspect', change)).toBe(allowed === model ? ended : unchanged);
+      expect(m.permission()).toBe(allowed === model ? undefined : hostedProviders[allowed]);
+      // Nothing is left to end the next time.
+      expect(await cancel(m, 'inspect', change)).toBe(unchanged);
+      expect(m.native.writes).toEqual([]);
+      expect(Object.fromEntries(m.native.store)).toEqual(items);
+    } finally { await m.h.cleanup(); }
+  }
+}, 30_000);
+
+// Keep: once the choice has committed, both features use it, so a later failure is not a failed comparison.
+test('a failure after a Groq choice says that the choice took effect', async () => {
+  const m = await open({ items: both, providerKeySaved: { 'groq-whisper-turbo': true } });
+  try {
+    await m.correction('gpt');
+    await m.press('Manage key for Groq');
+    await compare(m);
+    m.native.failAfter('choose', 'unconfirmed');
+    await m.press('Use AI Correction key');
+    expect(m.native.snapshot().groqItem).toBe('legacy');
+    expect(m.status()).toBe('Transcription and AI Correction now use the Groq key from AI Correction. Echo couldn’t save the key’s status. Select Check key to test it.');
+    m.native.heal();
+    await m.press('Check key');
+    expect(m.native.requests).toEqual(['correction gpt polish-groq']);
   } finally { await m.h.cleanup(); }
 }, 30_000);
 

@@ -14,6 +14,7 @@ use crate::storage::{
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use std::cell::Cell;
 use std::sync::{Arc, Mutex, OnceLock};
 use uuid::Uuid;
 
@@ -395,6 +396,17 @@ pub(crate) struct Job {
     /// The comparison a choice was offered from.
     comparison: Option<Comparison>,
     action: Action,
+    /// The store took the change, or the Groq choice committed. From then on no failure may be
+    /// reported as if nothing had happened.
+    landed: Cell<bool>,
+}
+
+impl Job {
+    /// Whether no dictation has started since the job began.
+    fn undisturbed(&self, gate: &Supervisor) -> bool {
+        gate.transition()
+            .is_ok_and(|transition| transition.serial() == self.serial)
+    }
 }
 
 /// What a finished job leaves behind.
@@ -779,6 +791,7 @@ impl Authority {
             expected,
             comparison,
             action,
+            landed: Cell::new(false),
         };
         state.operation = Some(Operation {
             operation_id: job.id.clone(),
@@ -1203,20 +1216,21 @@ impl CredentialService {
         if slot == GroqSlot::Speech {
             adopt()?;
         }
-        loop {
+        let update = loop {
             let current = db.read_settings().map_err(|_| "io_failed")?;
             if current.settings.groq_slot == Some(slot) {
-                break;
+                break None;
             }
             let metadata = (slot == GroqSlot::Legacy).then_some((true, KeyStatus::Unchecked));
             match db.select_groq(current.revision, slot, metadata) {
-                Ok(update) => {
-                    publish(&update);
-                    break;
-                }
+                Ok(update) => break Some(update),
                 Err(StorageError::RevisionConflict { .. }) => continue,
                 Err(_) => return Err("io_failed"),
             }
+        };
+        job.landed.set(true);
+        if let Some(update) = update {
+            publish(&update);
         }
         if slot == GroqSlot::Legacy {
             adopt()?;
@@ -1224,9 +1238,11 @@ impl CredentialService {
         Ok(())
     }
 
-    /// Whether the item holds what the job asked for, after the OS accepted the change.
+    /// Whether the item holds what the job asked for, after the OS accepted the change. A
+    /// dictation that started since leaves the answer open, so no metadata is saved for it.
     fn verify(
         &self,
+        gate: &Supervisor,
         job: &Job,
         address: KeyAddress,
         expected: Option<[u8; 32]>,
@@ -1241,8 +1257,8 @@ impl CredentialService {
             Some(DeleteOutcome::Unconfirmed) => return Err("unconfirmed"),
             None => self.observe_item(address)?,
         };
-        if after.identity != expected {
-            return Err("io_failed");
+        if after.identity != expected || !job.undisturbed(gate) {
+            return Err("unconfirmed");
         }
         Ok(after)
     }
@@ -1303,15 +1319,18 @@ impl CredentialService {
             state.doubt(address);
         }
         let (service, account) = (service_of(address), address.account());
+        // Only a store that refuses the change says for certain that the item is as it was.
+        job.landed.set(true);
         let result = match key {
             Some(key) => self.store.write_item(service, account, key).map(|()| None),
             None => delete_confirmed(|| self.store.delete_item(service, account)).map(Some),
         };
         drop(transition);
+        job.landed.set(result.is_ok());
         let deleted = result.map_err(|_| "io_failed")?;
         let expected = key.map(fingerprint);
         let after = self
-            .verify(job, address, expected, deleted)
+            .verify(gate, job, address, expected, deleted)
             .inspect_err(|_| {
                 if key.is_some() {
                     self.record_unverified(db, address, publish);
@@ -1388,18 +1407,24 @@ impl CredentialService {
 
     fn finish(&self, gate: &Supervisor, job: Job, result: Result<Done>) -> Result<Snapshot> {
         let transition = gate.transition().ok();
-        // An answer from the provider stays true when a dictation started meanwhile.
+        let landed = job.landed.get();
+        // An answer from the provider, and a change that has landed, stay true when a dictation
+        // started meanwhile.
         let current = matches!(job.action, Action::Check(_))
+            || landed
             || transition
                 .as_ref()
                 .is_some_and(|t| t.serial() == job.serial);
         let mut state = self.polish.state.lock().unwrap();
         if state.closed {
-            return Err("closed");
+            return Err(if landed { "unconfirmed" } else { "closed" });
         }
         let mut result = state
             .check(&job)
             .and(if current { result } else { Err("busy") });
+        if landed {
+            result = result.map_err(|_| "unconfirmed");
+        }
         let index = job.provider as usize;
         let mut notify = None;
         match result {
@@ -1555,7 +1580,7 @@ mod tests {
         store: CountingStore,
         service: CredentialService,
         db: EchoStorage,
-        gate: Supervisor,
+        gate: Arc<Supervisor>,
     }
     impl Fixture {
         fn new() -> Self {
@@ -1565,7 +1590,7 @@ mod tests {
                 db: initialized(&dir.path().join("settings.sqlite3")),
                 service: CredentialService::new(store.clone()),
                 store,
-                gate: Supervisor::default(),
+                gate: Arc::default(),
                 _dir: dir,
             }
         }
@@ -1617,6 +1642,16 @@ mod tests {
         fn settings(&self) -> PersistedSettings {
             self.db.read_settings().unwrap().settings
         }
+        /// Runs `statement` on the settings database from outside Echo's own connection.
+        fn sql(&self, statement: &str) {
+            sql(self._dir.path(), statement)
+        }
+    }
+    fn sql(dir: &std::path::Path, statement: &str) {
+        rusqlite::Connection::open(dir.join("settings.sqlite3"))
+            .unwrap()
+            .execute_batch(statement)
+            .unwrap();
     }
 
     #[test]
@@ -1967,6 +2002,26 @@ mod tests {
         }
     }
 
+    // Keep: once the choice has committed both features use it, so a later failure may not be
+    // reported as a choice that did not happen.
+    #[test]
+    fn a_failure_after_a_groq_choice_commits_says_the_choice_may_stand() {
+        let f = Fixture::new();
+        f.outside(SPEECH, "synthetic-1");
+        f.outside(LEGACY, "synthetic-2");
+        let job = f.choice(&f.compare(), GroqSlot::Legacy).unwrap();
+        let dir = f._dir.path().to_owned();
+        let failed = f.service.run_polish(&f.db, &f.gate, job, |update| {
+            // The choice has just committed. Nothing after it can be saved or read.
+            assert_eq!(update.current.settings.groq_slot, Some(GroqSlot::Legacy));
+            sql(&dir, "ALTER TABLE settings RENAME TO unreadable");
+        });
+        f.sql("ALTER TABLE unreadable RENAME TO settings");
+        assert_eq!(f.settings().groq_slot, Some(GroqSlot::Legacy));
+        assert_eq!(failed.unwrap().error_code, Some("unconfirmed"));
+        assert_eq!(f.inspect(Groq).presence, Presence::Saved);
+    }
+
     // Keep: a selected item that is gone reads as missing. The other key is offered only through
     // a new comparison, and finding no key at all changes no earlier choice.
     #[test]
@@ -2207,6 +2262,78 @@ mod tests {
         assert!(!metadata().0);
     }
 
+    // Keep: after the store has changed the old key is gone, whatever fails next. The user is
+    // told that the change is unconfirmed, and the marker stays so that Remove key does too.
+    #[test]
+    fn a_failure_after_the_store_changed_is_unconfirmed_and_can_be_tried_again() {
+        let id = ProviderId::GroqWhisperTurbo;
+        let mut wrong = Vec::new();
+        for change in ["remove", "replace"] {
+            for event in [
+                "metadata",
+                "dictation",
+                "panic",
+                "dictation after the commit",
+            ] {
+                let f = Fixture::new();
+                f.service.save(&f.db, id, "synthetic-1", |_| {}).unwrap();
+                let key = f.service.resolve(&f.db, id, |_| {}).unwrap();
+                f.service
+                    .record_status(&f.db, key.reference(), KeyStatus::Valid, |_| {})
+                    .unwrap();
+                let action = match change {
+                    "remove" => Delete,
+                    _ => Replace("synthetic-2".into()),
+                };
+                let job = f.begin(&f.inspect(Groq), action).unwrap();
+                if event == "metadata" {
+                    f.sql("CREATE TRIGGER reject_metadata BEFORE UPDATE ON settings BEGIN SELECT RAISE(FAIL,'fixture'); END;");
+                }
+                let gate = f.gate.clone();
+                f.service.polish.observe(move |snapshot| {
+                    let verifying = |op: &Operation| op.phase == "verifying";
+                    if event == "dictation" && snapshot.operation.as_ref().is_some_and(verifying) {
+                        drop(gate.admit(None).unwrap());
+                    }
+                });
+                let done = f.service.run_polish(&f.db, &f.gate, job, |_| match event {
+                    "panic" => panic!("fixture"),
+                    "dictation after the commit" => drop(f.gate.admit(None).unwrap()),
+                    _ => {}
+                });
+                let error = done.unwrap().error_code;
+                let left = f.items().into_values().next();
+                let expected = (change == "replace").then(|| "synthetic-2".to_string());
+                assert_eq!(left, expected, "{change} {event}: the store did not change");
+                // The change and its metadata are both saved, so there is nothing left to doubt.
+                let complete = event == "dictation after the commit";
+                if error != (!complete).then_some("unconfirmed") {
+                    wrong.push((change, event, format!("{error:?}")));
+                }
+                let marker = f.settings().key_saved(id);
+                let committed = complete || event == "panic";
+                if marker != (change == "replace" || !committed) {
+                    wrong.push((change, event, format!("marker {marker}")));
+                }
+                if matches!(event, "metadata" | "dictation") {
+                    f.sql("DROP TRIGGER IF EXISTS reject_metadata");
+                    f.service.polish.observe(|_| {});
+                    let found = f.inspect(Groq).presence;
+                    let marker = f.settings().key_saved(id);
+                    let after = match change {
+                        "remove" => (Presence::Missing, false),
+                        _ => (Presence::Saved, true),
+                    };
+                    assert_eq!((found, marker), after, "{change} {event}: the retry");
+                    // The answer was about the old key.
+                    let status = &f.settings().provider_key_statuses[id.account()];
+                    assert_eq!(status, "unchecked", "{change} {event}");
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
     // Keep: an inspection or the correction editor can be the first to meet a key another
     // program saved. The saved answer belongs to the old key, so it goes before the new key is
     // offered, and the next transcription must not find it again.
@@ -2254,7 +2381,7 @@ mod tests {
                         f.store.0.lock().unwrap().before_write =
                             Some(Box::new(move || denied.deny_reads(true)));
                         let failed = f.run(f.begin(&saved, Replace("synthetic-2".into())).unwrap());
-                        assert_eq!(failed.error_code, Some("io_failed"));
+                        assert_eq!(failed.error_code, Some("unconfirmed"));
                         f.store.deny_reads(false);
                         if status(&f) != "unchecked" {
                             wrong.push((address, event, "after the save"));
@@ -2330,7 +2457,7 @@ mod tests {
         let current = f.inspect(Anthropic);
         f.store.0.lock().unwrap().lose_write = true;
         let failed = f.run(f.begin(&current, Replace("replacement".into())).unwrap());
-        assert_eq!(failed.error_code, Some("io_failed"));
+        assert_eq!(failed.error_code, Some("unconfirmed"));
         assert_eq!(f.entry(Anthropic).presence, Presence::Unavailable);
         assert!(f.begin(&current, Delete).is_err());
         f.store.0.lock().unwrap().fail_delete = true;
@@ -2431,6 +2558,8 @@ mod tests {
                     match case {
                         "commit" => None,
                         "cancel" => Some("cancelled"),
+                        // The key was written before the dictation started.
+                        "verify" => Some("unconfirmed"),
                         _ => Some("busy"),
                     }
                 );
@@ -2440,10 +2569,10 @@ mod tests {
                 );
                 assert_eq!(
                     f.entry(Groq).presence,
-                    if case == "commit" {
-                        Presence::Saved
-                    } else {
-                        Presence::Unknown
+                    match case {
+                        "commit" => Presence::Saved,
+                        "verify" => Presence::Unavailable,
+                        _ => Presence::Unknown,
                     }
                 );
                 assert_eq!(f.gate.epoch(), 0);
@@ -2500,7 +2629,8 @@ mod tests {
         assert_eq!(f.store.calls(), ["construct", "read"].repeat(2));
         rusqlite::Connection::open(f._dir.path().join("settings.sqlite3")).unwrap()
             .execute_batch("CREATE TRIGGER reject_metadata BEFORE UPDATE ON settings BEGIN SELECT RAISE(FAIL,'fixture'); END;").unwrap();
-        assert!(f.service.remove(&f.db, id, |_| unreachable!()).is_err());
+        let removed = f.service.remove(&f.db, id, |_| unreachable!());
+        assert_eq!(removed, Ok(DeleteOutcome::Unconfirmed));
         assert_ne!(f.entry(Groq).generation, invalid.generation);
         assert_eq!(f.entry(Groq).presence, Presence::Unavailable);
     }

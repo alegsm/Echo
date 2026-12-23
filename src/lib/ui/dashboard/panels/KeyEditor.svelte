@@ -68,12 +68,13 @@
 {/snippet}
 
 {#snippet question(asked: KeyQuestion)}
-  <dialog {@attach show} aria-labelledby="key-dialog-title" aria-describedby="key-dialog-text" onkeydown={trapDialogFocus}
+  {@const warned = asked.kind === 'choose' && asked.outcome !== 'none'}
+  <dialog {@attach show} aria-labelledby="key-dialog-title" aria-describedby={`key-dialog-text${warned ? ' key-dialog-permission' : ''}`} onkeydown={trapDialogFocus}
     oncancel={event => { event.preventDefault(); void keys.dismiss(); }} onclose={() => void keys.dismiss()}>
     <h3 id="key-dialog-title">{#if asked.kind === 'compare' || asked.kind === 'choose'}Compare Groq keys{:else}{{ save: 'Save', replace: 'Replace', remove: 'Remove' }[asked.kind]} {name} key{/if}</h3>
     <p id="key-dialog-text">
       {#if asked.kind === 'save'}
-        Echo will save your key in {credentialStoreDescription(platform)} on this device. Echo reads it only to call {name}.
+        Echo will save your key in {credentialStoreDescription(platform)} on this device.
         {#if platform === 'macos'}macOS may ask you to allow Echo access.{/if}
       {:else if asked.kind === 'replace'}
         Replace the saved {name} key in {store}? Echo can’t restore the old key. This ends any AI Correction permission that uses it.{@render which()}
@@ -93,6 +94,7 @@
         {/if}
       {/if}
     </p>
+    {#if warned}<p id="key-dialog-permission">This ends any AI Correction permission that uses a Groq key.</p>{/if}
     <div class="dialog-actions">
       <button type="button" onclick={() => void keys.dismiss()}>Cancel</button>
       {#if asked.kind === 'choose'}

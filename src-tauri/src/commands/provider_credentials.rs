@@ -14,6 +14,7 @@ use crate::services::{
 };
 use crate::storage::EchoStorage;
 use serde::de::DeserializeOwned;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 use tauri::{
     ipc::{InvokeBody, Request},
@@ -173,11 +174,15 @@ async fn check<R: Runtime>(
     let credentials = app.state::<CredentialService>();
     let reading = app.clone();
     let (job, key) = tauri::async_runtime::spawn_blocking(move || {
-        let key = reading.state::<CredentialService>().key_to_check(
-            &reading.state::<EchoStorage>(),
-            &job,
-            |update| super::storage::events::emit_settings(&reading, update),
-        );
+        let read = || {
+            reading.state::<CredentialService>().key_to_check(
+                &reading.state::<EchoStorage>(),
+                &job,
+                |update| super::storage::events::emit_settings(&reading, update),
+            )
+        };
+        // The job must reach `finish_check` even then, or no key operation could start again.
+        let key = catch_unwind(AssertUnwindSafe(read)).unwrap_or(Err("io_failed"));
         (job, key)
     })
     .await
@@ -382,15 +387,27 @@ mod tests {
         store.reset_calls();
         for label in ["overlay", "dashboard"] {
             let window = desktop.window(label);
-            for cmd in [GET, INSPECT, SAVE, REMOVE, CANCEL, COMPARE, CHOOSE, CHECK] {
-                for body in [
-                    InvokeBody::Raw(vec![]),
-                    InvokeBody::Json(json!({"unknown":"private-sentinel"})),
+            for raw in [true, false] {
+                for (command, cmd) in [
+                    (Command::Get, GET),
+                    (Command::Inspect, INSPECT),
+                    (Command::Save, SAVE),
+                    (Command::Remove, REMOVE),
+                    (Command::Cancel, CANCEL),
+                    (Command::Compare, COMPARE),
+                    (Command::Choose, CHOOSE),
+                    (Command::Check, CHECK),
                 ] {
+                    let body = match raw {
+                        true => InvokeBody::Raw(vec![]),
+                        false => InvokeBody::Json(json!({"unknown":"private-sentinel"})),
+                    };
                     if label == "overlay" {
+                        // The command checks the window itself, behind the compiled permission.
                         assert_eq!(
-                            decode(&window, Command::Get, &body).err().unwrap(),
-                            "window_not_authorized"
+                            decode(&window, command, &body).err().unwrap(),
+                            "window_not_authorized",
+                            "{cmd}"
                         );
                         assert!(invoke(&window, cmd, body)
                             .unwrap_err()
@@ -597,8 +614,8 @@ mod tests {
                 .unwrap();
                 let succeeded = matches!(change, "create" | "replace" | "remove");
                 assert_eq!(done["errorCode"].is_null(), succeeded, "{case}");
-                if change == "unconfirmed" {
-                    assert_eq!(done["errorCode"], "unconfirmed");
+                if matches!(change, "unconfirmed" | "metadata") {
+                    assert_eq!(done["errorCode"], "unconfirmed", "{case}");
                 }
                 let gone = matches!(change, "remove");
                 assert_eq!(row(&done, provider)["saved"], !gone, "{case}");
@@ -708,6 +725,25 @@ mod tests {
                 assert!(!checked.to_string().contains("fixture-"));
             }
         }
+    }
+
+    // Keep: a check that dies while it reads the key must not hold every later key operation.
+    #[test]
+    fn a_correction_check_that_panics_reading_the_key_releases_the_operation() {
+        let desktop = Desktop::new();
+        let sent = desktop.answer(200);
+        let window = desktop.window("dashboard");
+        desktop.put(KeyAddress::Anthropic, "synthetic");
+        let inspected = inspect(&window, "anthropic");
+        let generation = &row(&inspected, "anthropic")["generation"];
+        let body = json!({"provider":"anthropic","modelId":"haiku","generation":generation});
+        desktop.store.pause_after_read(|| panic!("fixture"));
+        let checked = call(&window, CHECK, body);
+        let after = call(&window, GET, json!({})).unwrap();
+        assert_eq!(after["operation"], Value::Null);
+        assert_eq!(checked.unwrap()["errorCode"], "io_failed");
+        assert!(sent.lock().unwrap().is_empty());
+        assert_eq!(inspect(&window, "openai")["errorCode"], Value::Null);
     }
 
     // Keep: without a choice of Groq item, or without a key, there is nothing to check.

@@ -24,18 +24,21 @@ export function keyUuid(sequence: number, prefix = '9') {
  * change needs a current inspection, settings commit before the key notice, and only a check
  * sends a request. `commit` saves settings the way the harness does.
  */
-export function nativeKeys({ items = {}, item = null, settings, commit, emit }: {
+export function nativeKeys({ items = {}, item = null, settings, commit, emit, endPermission }: {
   items?: Partial<Record<Item, string>>;
   item?: GroqItem | null;
   settings: () => EchoSettings;
   commit: (patch: Partial<EchoSettings>) => void;
   emit: (event: string, payload: unknown) => void;
+  /** The native side ends a correction permission when an operation begins, before it can be cancelled. */
+  endPermission?: (company: KeyProvider) => void;
 }) {
   const store = new Map(Object.entries(items) as [Item, string][]);
   const reads: Item[] = [];
   const writes: string[] = [];
   const requests: string[] = [];
   const faults = new Map<string, string>();
+  const lateFaults = new Map<string, string>();
   const gates = new Map<string, { entered: () => void; wait: Promise<void> }>();
   let correctionAllowed = true;
   let speechError: string | undefined;
@@ -103,7 +106,10 @@ export function nativeKeys({ items = {}, item = null, settings, commit, emit }: 
     }
     operation = { operationId: keyUuid(++operations, 'b'), provider: company, action, phase: 'checking' };
     error = null;
-    if (action !== 'compare' && action !== 'check') rows[company] = fresh();
+    if (action !== 'compare' && action !== 'check') {
+      rows[company] = fresh();
+      endPermission?.(company);
+    }
     publish();
   }
   async function finish(company: KeyProvider, name: string, work: () => string | void) {
@@ -113,7 +119,13 @@ export function nativeKeys({ items = {}, item = null, settings, commit, emit }: 
     else if (faults.has(name)) {
       error = faults.get(name)!;
       if (error === 'io_failed') rows[company] = fresh('unavailable');
-    } else changed = work() ?? undefined;
+    } else {
+      changed = work() ?? undefined;
+      if (lateFaults.has(name)) {
+        error = lateFaults.get(name)!;
+        rows[company] = fresh('unavailable');
+      }
+    }
     operation = null;
     publish();
     if (changed) emit('echo-credentials-updated', { action: changed, providerId: company === 'anthropic' ? company : speechModels[company] });
@@ -225,7 +237,9 @@ export function nativeKeys({ items = {}, item = null, settings, commit, emit }: 
     handles: (command: string) => /_provider_credentials?$|_groq_keys?$|probe_correction_model|provider_api_key_presence|find_provider_api_key|probe_provider/.test(command),
     /** Answers `name` with a native error code until `heal`. */
     fail(name: string, code: string) { faults.set(name, code); },
-    heal() { faults.clear(); speechError = undefined; },
+    /** Answers `name` with a native error code after its change has committed. */
+    failAfter(name: string, code: string) { lateFaults.set(name, code); },
+    heal() { faults.clear(); lateFaults.clear(); speechError = undefined; },
     rejectSpeech(code: string) { speechError = code; },
     denyCorrection(denied = true) { correctionAllowed = !denied; },
     gate(name: string) {

@@ -1415,7 +1415,7 @@ test('hosted Off and revoke bypass recording, downloads and failed credential re
   } finally { await m.h.cleanup(); }
 });
 
-test('a refused Groq key stops new consent until it is checked or replaced', async () => {
+test('a refused Groq key stops new consent and names the check that can clear it', async () => {
   const m = await mount({}, { transcriptionSource: 'hosted' });
   try {
     await m.open();
@@ -1423,11 +1423,17 @@ test('a refused Groq key stops new consent until it is checked or replaced', asy
     expect(m.action('Allow')).toBeDefined();
     await m.commit({ providerKeyStatuses: { [groq]: 'invalid' } });
     expect(m.detail()).toContain('Key: Invalid');
-    expect(m.detail()).toContain('Check or replace the Groq key before you allow access.');
+    // Only a Transcription check can clear this. The one on this page asks about GPT-OSS.
+    expect(m.detail()).toContain('Groq refused this key for Transcription. Select Check key in Transcription or replace the key before you allow access.');
+    expect(m.detail()).not.toContain('Check or replace the Groq key');
     expect(m.action('Allow')).toBeUndefined();
     await m.commit({ providerKeyStatuses: { [groq]: 'valid' } });
     expect(m.detail()).toContain('Key: Valid');
     expect(m.action('Allow')).toBeDefined();
+    m.emitKeys(keys(5, { access: 'denied' }));
+    await m.settle();
+    expect(m.detail()).toContain('Check or replace the Groq key before you allow access.');
+    expect(m.action('Allow')).toBeUndefined();
   } finally { await m.h.cleanup(); }
 });
 
