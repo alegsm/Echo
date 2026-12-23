@@ -706,8 +706,10 @@ fn retired_settings_filter_keeps_live_validation_and_patch_rejection_strict() {
         serde_json::json!({"providerId": "unknown"}),
         serde_json::json!({"pushToTalkShortcut": ""}),
         serde_json::json!({"providerKeySaved": {"unknown": true}}),
+        serde_json::json!({"providerKeySaved": {"elevenlabs-scribe-v3": true}}),
         serde_json::json!({"providerKeySaved": {"xai-stt": "true"}}),
         serde_json::json!({"providerKeyStatuses": {"unknown": "valid"}}),
+        serde_json::json!({"providerKeyStatuses": {"elevenlabs-scribe-v3": "valid"}}),
         serde_json::json!({"providerKeyStatuses": {"xai-stt": "unknown"}}),
         serde_json::json!({"runInBackground": "true"}),
         serde_json::json!({"runInBackground": null}),
@@ -899,7 +901,7 @@ fn credentials_saved_marker_upgrades_legacy_rows_and_preserves_explicit_false() 
                 crate::storage::test_support::legacy_settings(&PersistedSettings::default());
             row.as_object_mut().unwrap().remove("providerKeySaved");
             row["providerCredentialModes"] = serde_json::json!({});
-            for provider in ProviderId::ALL {
+            for provider in ProviderId::accounts() {
                 row["providerCredentialModes"][provider.as_str()] = serde_json::json!(mode);
                 if let Some(status) = status {
                     row["providerKeyStatuses"][provider.as_str()] = serde_json::json!(status);
@@ -911,12 +913,13 @@ fn credentials_saved_marker_upgrades_legacy_rows_and_preserves_explicit_false() 
                 .unwrap();
             let loaded = storage.read_settings().unwrap();
             let json = serde_json::to_value(&loaded.settings).unwrap();
-            for provider in ProviderId::ALL {
+            for provider in ProviderId::accounts() {
                 assert_eq!(
                     json["providerKeySaved"][provider.as_str()],
                     mode == "literal" && status.is_some()
                 );
             }
+            assert_eq!(json["providerKeySaved"].as_object().unwrap().len(), 6);
             assert_eq!(loaded.revision, 7);
             let raw: String = connection
                 .query_row("SELECT value_json FROM settings", [], |r| r.get(0))
@@ -933,7 +936,7 @@ fn credentials_saved_marker_upgrades_legacy_rows_and_preserves_explicit_false() 
                 .unwrap();
             let mut explicit =
                 crate::storage::test_support::legacy_settings(&saved.current.settings);
-            for provider in ProviderId::ALL {
+            for provider in ProviderId::accounts() {
                 explicit["providerKeySaved"][provider.as_str()] = false.into();
             }
             connection
@@ -1537,6 +1540,18 @@ fn local_history_requires_exact_provenance_and_reopens_both_parakeets_apple_and_
     let storage = initialized(&path);
     let hosted = transcript("hosted", "9998-01-01T00:00:00Z");
     storage.append_transcript(hosted.clone()).unwrap();
+    let scribes = [
+        ("scribe_v2", "elevenlabs-scribe-v2"),
+        ("scribe_v3", "elevenlabs-scribe-v3"),
+    ]
+    .map(|(model, provider)| {
+        let mut row = hosted.clone();
+        row.id = model.into();
+        row.provider_id = provider.into();
+        row.provider_model = Some(model.into());
+        storage.append_transcript(row.clone()).unwrap();
+        row
+    });
     let mut row = hosted.clone();
     row.provider_id = "local".into();
     row.id = "apple".into();
@@ -1592,8 +1607,8 @@ fn local_history_requires_exact_provenance_and_reopens_both_parakeets_apple_and_
     storage.append_with_stages(q8.clone(), stages).unwrap();
     drop(storage);
     let page = initialized(&path).list_history(10, None).unwrap();
-    assert_eq!(page.total_count, 4);
-    for expected in [hosted, row, q4, q8] {
+    assert_eq!(page.total_count, 6);
+    for expected in [hosted, row, q4, q8].into_iter().chain(scribes) {
         assert!(page.records.iter().any(|item| item.record == expected));
     }
 }

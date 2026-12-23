@@ -144,16 +144,28 @@ History supports Copy, individual deletion, clearing and retention changes. Dele
 
 ## Transcription providers
 
-Echo offers one code-defined model per provider. These model names come from [the native provider catalog](src-tauri/src/providers/mod.rs). This is the single provider catalog for the documentation.
+Setup and **Transcription > Hosted models** offer four current models. Audio is processed on the provider’s servers, and every model accepts Phrasebook terms. The model names come from [the native provider catalog](src-tauri/src/providers/mod.rs). This is the single provider catalog for the documentation.
 
-| Provider | Model |
+| Provider | Model | Also uses | Provider rate |
+| --- | --- | --- | --- |
+| Groq | Whisper Large v3 Turbo, `whisper-large-v3-turbo` | Custom prompt | $0.04 per hour, with a 10-second minimum per request |
+| OpenAI | GPT-Transcribe, `gpt-transcribe` | Custom prompt, Dynamic favorites | $0.27 per hour ($0.0045 per minute) |
+| ElevenLabs | Scribe v3, `scribe_v3` | | $0.20 per hour. Key terms add 20% |
+| Deepgram | Nova-3, `nova-3` | Dynamic favorites | $0.26 per hour in one language ($0.0043 per minute) or $0.31 multilingual ($0.0052 per minute). Key terms add $0.0013 per minute |
+
+Rates are US dollars per hour of audio, read from the providers’ published prices on 2026-12-22. Echo sends your Phrasebook terms as key terms. Check your provider for current prices.
+
+These older models keep working, and Echo never moves you off one. They appear under **Older models** while selected. xAI and Mistral also appear while their own key is saved, so you can still use or remove it. Provider billing applies.
+
+| Provider | Older model |
 | --- | --- |
-| Groq | `whisper-large-v3-turbo` |
-| OpenAI | `gpt-transcribe` |
-| xAI | `grok-voice-transcribe-2.0` |
-| ElevenLabs | `scribe_v2` |
-| Deepgram | `nova-3` |
-| Mistral | `voxtral-mini-transcribe-3-0` |
+| xAI | Grok Voice 2.0, `grok-voice-transcribe-2.0` |
+| ElevenLabs | Scribe v2, `scribe_v2` |
+| Mistral | Voxtral Mini 3, `voxtral-mini-transcribe-3-0` |
+
+Scribe v2 and Scribe v3 share one ElevenLabs key. Finding, replacing or removing it on either model changes both. **Check key** tests the model whose card you opened. To move from Scribe v2, choose **Use model** on Scribe v3. Your saved key and History stay as they are.
+
+If a provider refuses a request, choose another model in **Transcription > Hosted models**. Echo doesn’t switch models for you.
 
 In **Transcription > Hosted models**, choose **Add key** or **Manage key** on the model you want. You can manage any provider’s key while Local or another provider stays active. Browsing, checking a key and removing a key leave the recording destination unchanged.
 

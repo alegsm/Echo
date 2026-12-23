@@ -1,12 +1,12 @@
 import { expect, test } from 'bun:test';
-import { defaultSettings, type EchoSettings } from '../src/lib/core/settings';
+import { defaultSettings, keyAccount, providerOptions, savedKey, type EchoSettings, type ProviderId } from '../src/lib/core/settings';
 import { createDesktopRuntime } from '../src/lib/runtime/desktop/desktop-runtime';
 import type { NativeCaptureBoundary } from '../src/lib/runtime/desktop/native-capture-client';
 import { createDashboardController, initialDashboardState } from '../src/lib/ui/dashboard/dashboard-controller';
 import { createLanguagesController, type LanguagesState } from '../src/lib/ui/dashboard/panels/languages-controller';
 import { createProviderController, type ProviderState } from '../src/lib/ui/dashboard/panels/provider-controller';
 
-const id = defaultSettings.providerId;
+const id = keyAccount(defaultSettings.providerId);
 function deferred<T>() {
   let resolve!: (value: T) => void;
   const promise = new Promise<T>((done) => { resolve = done; });
@@ -15,8 +15,9 @@ function deferred<T>() {
 async function drain() { for (let i = 0; i < 100; i++) await Promise.resolve(); }
 
 // Keep: real controllers and runtime, with only native IO replaced. No OS store is opened.
-function harness() {
-  let settings: EchoSettings = structuredClone(defaultSettings);
+function harness(providerId: ProviderId = id) {
+  let settings: EchoSettings = { ...structuredClone(defaultSettings), providerId };
+  const probed: unknown[] = [];
   let revision = 0, saves = 0, probes = 0, conflicts = 0;
   const listeners = new Map<string, (event: { payload: unknown }) => void>();
   const initial = deferred<void>();
@@ -36,10 +37,10 @@ function harness() {
   async function invoke(command: string, args?: Record<string, unknown>): Promise<unknown> {
     if (command === 'get_persisted_settings') { if (holdInitial) await initial.promise; return { revision, settings: structuredClone(settings) }; }
     if (command === 'get_desktop_runtime_snapshot') return { sequence: 0, snapshot: { mode: 'desktop', state: 'idle', activeProviderId: id, activeShortcut: 'Fn' } };
-    if (command === 'provider_api_key_presence') return settings.providerKeySaved;
+    if (command === 'provider_api_key_presence') return Object.fromEntries(providerOptions.map((p) => [p.id, savedKey(settings, p.id)]));
     if (command === 'set_provider_api_key' || command === 'delete_provider_api_key') {
       if (command === 'set_provider_api_key') saves++;
-      settings.providerKeySaved = { ...settings.providerKeySaved, [id]: command === 'set_provider_api_key' };
+      settings.providerKeySaved = { ...settings.providerKeySaved, [keyAccount(args!.providerId as ProviderId)]: command === 'set_provider_api_key' };
       revision++;
       return;
     }
@@ -53,7 +54,7 @@ function harness() {
       revision++;
       return { previous, current: { revision, settings: structuredClone(settings) }, changedFields: Object.keys(patch), cleanupStatus: 'complete' };
     }
-    if (command === 'probe_provider') { probes++; if (probeError) throw { code: probeError, message: 'private native detail' }; return { ok: true, providerId: id, providerModel: 'whisper-large-v3-turbo', timings: { backendMs: 1, providerMs: 1 } }; }
+    if (command === 'probe_provider') { probes++; probed.push(args?.request); if (probeError) throw { code: probeError, message: 'private native detail' }; return { ok: true, providerId: id, providerModel: 'whisper-large-v3-turbo', timings: { backendMs: 1, providerMs: 1 } }; }
     return undefined;
   }
   const boundary: NativeCaptureBoundary = {
@@ -74,7 +75,7 @@ function harness() {
   const providerState: ProviderState = { operation: { busy: false, checking: null }, messages: {}, resultTones: {}, removalProvider: null };
   const provider = createProviderController(dashboard.context, providerState, { tick: async () => {}, dialog: () => null, activeElement: () => null, focusKey() {} });
   return { runtime, state, dashboard, provider, providerState, emit,
-    counts: () => ({ saves, probes, conflicts }),
+    counts: () => ({ saves, probes, conflicts }), probed,
     updateAttempts: () => updateAttempts,
     rejectSettings(error: string) { settingsError = error; },
     holdInitial() { holdInitial = true; }, releaseInitial() { holdInitial = false; initial.resolve(); },
@@ -101,6 +102,33 @@ test('first acknowledged save completes even before its settings event; second c
     console.info('save ordering evidence', { first, second });
     expect(first).toEqual({ saves: 1, probes: 1, conflicts: 0, tone: 'success' });
     expect(second).toEqual({ saves: 1, probes: 2, conflicts: 0, tone: 'success' });
+  } finally { unmount(); await h.runtime.dispose(); }
+});
+
+// Keep: both Scribe models show one key. Checking from v3 sends v3, and its status and presence
+// land on the shared account while the unsaved v2 draft stays with v2.
+test('a Scribe v3 save, check and removal update the key both Scribe models share', async () => {
+  const v2 = 'elevenlabs-scribe-v2', v3 = 'elevenlabs-scribe-v3';
+  const h = harness(v3);
+  const unmount = h.dashboard.mount(() => h.runtime);
+  try {
+    await h.runtime.getSettings(); await drain();
+    h.dashboard.context.setApiKeyDraft(v2, 'synthetic v2 draft');
+    h.dashboard.context.setApiKeyDraft(v3, 'synthetic v3 draft');
+    await h.provider.verifyProvider(v3);
+    await h.provider.confirmSave();
+    expect(h.probed).toEqual([{ providerId: v3 }]);
+    expect(h.state.settings.providerKeyStatuses).toEqual({ [v2]: 'valid' });
+    expect([v2, v3].map((model) => h.state.providerKeyPresence[model as ProviderId])).toEqual([true, true]);
+    expect(h.dashboard.context.apiKeyDrafts()).toMatchObject({ [v2]: 'synthetic v2 draft', [v3]: '' });
+    h.rejectProbe('provider_credential_rejected');
+    await h.provider.verifyProvider(v3);
+    expect([h.provider.warning(v2), h.provider.warning(v3)]).toEqual([true, true]);
+    h.provider.requestRemoveKey(v3);
+    await h.provider.removeProviderKey();
+    expect([v2, v3].map((model) => h.state.providerKeyPresence[model as ProviderId])).toEqual([false, false]);
+    expect(h.state.settings.providerKeyStatuses).toEqual({ [v2]: 'unchecked' });
+    expect(h.state.settings.providerId).toBe(v3);
   } finally { unmount(); await h.runtime.dispose(); }
 });
 

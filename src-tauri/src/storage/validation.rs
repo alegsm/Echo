@@ -9,6 +9,11 @@ use super::models::{
 const LANGUAGES: [&str; 10] = ["en", "es", "pt", "fr", "de", "it", "nl", "ja", "ko", "zh"];
 
 impl PersistedSettings {
+    /// Whether the account behind this model has a saved key. Absent metadata means no key.
+    pub(crate) fn key_saved(&self, provider: ProviderId) -> bool {
+        self.provider_key_saved.get(provider.account().as_str()) == Some(&true)
+    }
+
     pub(crate) fn selected_parakeet(&self) -> Option<ModelId> {
         if self.transcription_source != super::TranscriptionSource::Local {
             return None;
@@ -49,7 +54,7 @@ impl PersistedSettings {
             return Err(StorageError::Validation("appleSpeechLocale"));
         }
         validate_provider_id(&self.provider_id)?;
-        for provider in ProviderId::ALL {
+        for provider in ProviderId::accounts() {
             self.provider_key_saved
                 .entry(provider.as_str().into())
                 .or_insert(false);
@@ -412,17 +417,17 @@ fn validate_provider_id(value: &str) -> StorageResult<()> {
         .map_err(|_| StorageError::Validation("providerId"))
 }
 
+/// Key maps name accounts only, so a model that shares a key never appears in them.
+fn is_account(value: &str) -> bool {
+    ProviderId::accounts().any(|id| id.as_str() == value)
+}
+
 fn validate_provider_maps(settings: &PersistedSettings) -> StorageResult<()> {
-    if settings
-        .provider_key_saved
-        .keys()
-        .any(|id| validate_provider_id(id).is_err())
-    {
+    if settings.provider_key_saved.keys().any(|id| !is_account(id)) {
         return Err(StorageError::Validation("providerKeySaved"));
     }
     if settings.provider_key_statuses.iter().any(|(id, status)| {
-        validate_provider_id(id).is_err()
-            || !matches!(status.as_str(), "unchecked" | "valid" | "invalid")
+        !is_account(id) || !matches!(status.as_str(), "unchecked" | "valid" | "invalid")
     }) {
         return Err(StorageError::Validation("providerKeyStatuses"));
     }

@@ -10,3 +10,4 @@
 .providers-page .active-tag { color: var(--tone-success); font: 500 12px/1.4 var(--font); white-space: nowrap; }
 .providers-page .use-model { background: var(--echo-light); color: var(--echo-ink-on-light); }
 .providers-page .use-model:enabled:not([aria-disabled=true]):hover { background: var(--tone-record); }
+.providers-page .model-facts { margin: 0; padding: 0; list-style: none; display: grid; gap: 2px; font: var(--t-meta); color: var(--echo-fg-2); }

@@ -178,10 +178,12 @@ fn provider_ids_are_strict() {
         "openai-gpt-4o-mini-transcribe",
         "xai-stt",
         "elevenlabs-scribe-v2",
+        "elevenlabs-scribe-v3",
         "deepgram-nova-3",
         "mistral-voxtral-3",
     ];
 
+    assert_eq!(ProviderId::ALL.map(ProviderId::as_str), expected);
     for provider_id in expected {
         let parsed = ProviderId::try_from(provider_id).expect("provider should be supported");
         assert_eq!(parsed.as_str(), provider_id);
@@ -1027,6 +1029,7 @@ fn adapter_language_parts_follow_saved_tags_and_auto_detect() {
             (ProviderId::OpenAiTranscribe, openai),
             (ProviderId::XaiStt, xai),
             (ProviderId::ElevenLabsScribeV2, elevenlabs),
+            (ProviderId::ElevenLabsScribeV3, elevenlabs),
             (ProviderId::DeepgramNova3, deepgram),
             (ProviderId::MistralVoxtral3, mistral),
         ] {
@@ -1073,6 +1076,21 @@ fn upgraded_adapters_preserve_empty_and_credential_errors_without_body_text() {
                 401,
                 b"private provider body".as_slice(),
                 ProviderErrorCode::CredentialRejected,
+            ),
+            (
+                403,
+                b"private provider body".as_slice(),
+                ProviderErrorCode::CredentialRejected,
+            ),
+            (
+                404,
+                b"private provider body".as_slice(),
+                ProviderErrorCode::RequestFailed,
+            ),
+            (
+                503,
+                b"private provider body".as_slice(),
+                ProviderErrorCode::RequestFailed,
             ),
             (
                 200,
@@ -1402,7 +1420,22 @@ fn adapters_send_each_provider_request_contract() {
                 provider: ProviderId::ElevenLabsScribeV2,
                 request,
                 model: "scribe_v2",
-                verify: elevenlabs_adapter_sends_filtered_keyterms_and_primary_language,
+                verify: |bytes, _| assert_elevenlabs_request(bytes, "scribe_v2"),
+            }
+        },
+        {
+            let language = Some("pt-BR");
+            let mut request = vocabulary_request(language);
+            request.keyterms = vec![
+                "Sample".into(),
+                "a{b}".into(),
+                "one two three four five six".into(),
+            ];
+            AdapterCase {
+                provider: ProviderId::ElevenLabsScribeV3,
+                request,
+                model: "scribe_v3",
+                verify: |bytes, _| assert_elevenlabs_request(bytes, "scribe_v3"),
             }
         },
         {
@@ -1456,9 +1489,9 @@ fn adapters_send_each_provider_request_contract() {
                 br#"{"results":{"channels":[{"alternatives":[{"transcript":"hi"}]}]}}"#,
                 "hi",
             ),
-            ProviderId::ElevenLabsScribeV2 | ProviderId::MistralVoxtral3 => {
-                (br#"{"text":"hi"}"#, "hi")
-            }
+            ProviderId::ElevenLabsScribeV2
+            | ProviderId::ElevenLabsScribeV3
+            | ProviderId::MistralVoxtral3 => (br#"{"text":"hi"}"#, "hi"),
             _ => (br#"{"text":"ok"}"#, "ok"),
         };
         let server = TestServer::start(200, body, Duration::ZERO);
@@ -1574,16 +1607,14 @@ fn groq_adapter_serializes_prompt_without_language(bytes: &[u8], _request: &Tran
     assert!(received.contains("name=\"response_format\"\r\n\r\nverbose_json"));
 }
 
-fn elevenlabs_adapter_sends_filtered_keyterms_and_primary_language(
-    bytes: &[u8],
-    _request: &TranscriptionRequest,
-) {
+/// Both Scribe models send the same filtered keyterms, primary language and file.
+fn assert_elevenlabs_request(bytes: &[u8], model: &str) {
     let received = String::from_utf8_lossy(bytes);
     assert!(received.starts_with("POST /v1/speech-to-text HTTP/1.1"));
     assert!(received.contains("xi-api-key: test-only-key\r\n"));
     assert!(!received.contains("authorization:"));
     for field in [
-        "name=\"model_id\"\r\n\r\nscribe_v2",
+        format!("name=\"model_id\"\r\n\r\n{model}\r\n").as_str(),
         "name=\"language_code\"\r\n\r\npt",
         "name=\"keyterms\"\r\n\r\nSample",
         "ECHO_AUDIO",

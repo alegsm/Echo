@@ -95,17 +95,16 @@ impl EchoStorage {
         saved: bool,
         mut commit: impl FnMut(u64, SettingsPatch) -> StorageResult<SettingsUpdate>,
     ) -> StorageResult<Option<SettingsUpdate>> {
+        let account = provider.account().as_str();
         loop {
             let current = self.read_settings()?;
-            if current.settings.provider_key_saved.get(provider.as_str()) == Some(&saved) {
+            if current.settings.provider_key_saved.get(account) == Some(&saved) {
                 return Ok(None);
             }
             match commit(
                 current.revision,
                 SettingsPatch {
-                    provider_key_saved: Some(
-                        [(provider.as_str().into(), saved)].into_iter().collect(),
-                    ),
+                    provider_key_saved: Some([(account.into(), saved)].into_iter().collect()),
                     ..Default::default()
                 },
             ) {
@@ -335,8 +334,7 @@ pub(super) fn read(connection: &Connection) -> StorageResult<SettingsEnvelope> {
         fields.remove("turboModeEnabled");
         fields.remove("providerEnvVarNames");
         if !fields.contains_key("providerKeySaved") {
-            let saved: std::collections::BTreeMap<_, _> = crate::providers::ProviderId::ALL
-                .into_iter()
+            let saved: std::collections::BTreeMap<_, _> = crate::providers::ProviderId::accounts()
                 .map(|provider| {
                     let id = provider.as_str();
                     let literal = fields

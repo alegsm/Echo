@@ -1,11 +1,11 @@
 <script lang="ts">
   import { tick } from 'svelte';
-  import { localLabel, providerOptions, type TranscriptionSource } from '#lib/core/settings.ts';
+  import { keyAccount, localLabel, providerOptions, type TranscriptionSource } from '#lib/core/settings.ts';
   import { getDashboardContext } from '../context';
   import PageHeader from '../layout/PageHeader.svelte';
-  import { keySaved } from './provider-controller';
+  import { keySaved, visibleProviders } from './provider-controller';
   import { localSummary } from './local-model-controller';
-  import { recording } from './provider-selection';
+  import { modelLabel, recording } from './provider-selection';
   import ProviderEntry from './ProviderEntry.svelte';
   import LocalModelSession from './LocalModelSession.svelte';
   import AppleSpeechCard from './AppleSpeechCard.svelte';
@@ -14,12 +14,12 @@
   import './providers.css';
 
   const ctx = getDashboardContext();
-  const saved = $derived(providerOptions.filter(({ id }) => keySaved(ctx, id)).length);
+  const saved = $derived(providerOptions.filter(({ id }) => keyAccount(id) === id && keySaved(ctx, id)).length);
   const local = $derived(ctx.settings().transcriptionSource === 'local');
   const needsKey = $derived(!local && !keySaved(ctx, ctx.settings().providerId));
   const destination = $derived(local
     ? localLabel(ctx.settings().localModel, ctx.settings().appleSpeechLocale)
-    : providerOptions.find(({ id }) => id === ctx.settings().providerId)?.label);
+    : modelLabel(ctx.settings().providerId));
   let current = $state<TranscriptionSource>();
   let page: HTMLDivElement;
   let catalog = $state<HTMLDivElement>();
@@ -43,7 +43,7 @@
     {#snippet children(models, apple)}
       <div class="sections" class:compact={!!current}>
         <ProviderEntry section="local" {current} {open} count={models.length + Number(apple.visible())} status={localSummary(models, apple)} />
-        <ProviderEntry section="hosted" {current} {open} count={providerOptions.length} status="{saved} {saved === 1 ? 'key' : 'keys'} saved" />
+        <ProviderEntry section="hosted" {current} {open} count={visibleProviders(ctx).length} status="{saved} {saved === 1 ? 'key' : 'keys'} saved" />
       </div>
       {#if current}
         <div class="section-heading">

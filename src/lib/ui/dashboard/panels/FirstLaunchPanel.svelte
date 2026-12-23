@@ -6,10 +6,11 @@
   import { hostedLanguageNotice } from './languages-controller';
   import { dashboardGlow } from '../dashboard-motion';
   import { tick, untrack } from 'svelte';
-  import { localLabel, providerOptions } from '#lib/core/settings.ts';
+  import { localLabel } from '#lib/core/settings.ts';
   import EchoMark from '#lib/ui/brand/EchoMark.svelte';
   import { getDashboardContext } from '../context.js';
   import { createSetupController } from './setup-controller';
+  import { modelLabel } from './provider-selection';
   import { desktopPlatform } from './permissions-controller';
   import PermissionsPanel from './PermissionsPanel.svelte';
   import DashboardCard from '../layout/DashboardCard.svelte';
@@ -22,7 +23,7 @@
   const initial = untrack(() => initialState);
   const ctx = getDashboardContext();
   const local = $derived(ctx.settings().transcriptionSource === 'local');
-  const provider = $derived(providerOptions.find(({ id }) => id === ctx.settings().providerId)?.label);
+  const provider = $derived(modelLabel(ctx.settings().providerId));
   let permissionIntro = $derived({
     windows: 'Give Echo access to your microphone.',
     linux: 'Linux shows no permission prompts. On Wayland, Control+Super needs your user in the input group.'

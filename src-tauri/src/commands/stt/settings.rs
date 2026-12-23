@@ -191,9 +191,9 @@ fn save_provider_status(
     frozen: &FrozenJobSettings,
     status: &str,
 ) -> crate::storage::StorageResult<Option<crate::storage::SettingsUpdate>> {
+    let id = frozen.provider_id.account().as_str();
     loop {
         let current = storage.read_settings()?;
-        let id = frozen.provider_id.as_str();
         if current
             .settings
             .provider_key_statuses
@@ -261,7 +261,8 @@ mod tests {
                 );
                 assert_eq!(updates.get(), if denied { 0 } else { 1 });
                 assert_eq!(
-                    storage.read_settings().unwrap().settings.provider_key_saved[provider.as_str()],
+                    storage.read_settings().unwrap().settings.provider_key_saved
+                        [provider.account().as_str()],
                     denied
                 );
                 assert_eq!(store.calls(), ["construct", "read"]);
@@ -363,20 +364,30 @@ mod tests {
     fn provider_warnings_persist_and_repeated_status_does_not_write() {
         let path = test_database("echo-provider-status");
         let storage = initialized(&path);
-        let id = ProviderId::GroqWhisperTurbo;
-        let frozen =
-            freeze_provider_settings(&storage.read_settings().unwrap().settings, id).unwrap();
-        for status in ["invalid", "valid"] {
-            let update = save_provider_status(&storage, &frozen, status)
+        // Scribe v3 records its outcome against the key it shares with Scribe v2.
+        for (id, account) in [
+            (ProviderId::GroqWhisperTurbo, "groq-whisper-turbo"),
+            (ProviderId::ElevenLabsScribeV3, "elevenlabs-scribe-v2"),
+            (ProviderId::ElevenLabsScribeV2, "elevenlabs-scribe-v2"),
+        ] {
+            let before = storage
+                .read_settings()
                 .unwrap()
-                .unwrap();
-            assert_eq!(
-                update.current.settings.provider_key_statuses[id.as_str()],
-                status
-            );
-            assert!(save_provider_status(&storage, &frozen, status)
-                .unwrap()
-                .is_none());
+                .settings
+                .provider_key_statuses;
+            let frozen =
+                freeze_provider_settings(&storage.read_settings().unwrap().settings, id).unwrap();
+            for status in ["invalid", "valid"] {
+                let update = save_provider_status(&storage, &frozen, status)
+                    .unwrap()
+                    .unwrap();
+                let mut expected = before.clone();
+                expected.insert(account.into(), status.into());
+                assert_eq!(update.current.settings.provider_key_statuses, expected);
+                assert!(save_provider_status(&storage, &frozen, status)
+                    .unwrap()
+                    .is_none());
+            }
         }
         drop(storage);
         cleanup(&path);

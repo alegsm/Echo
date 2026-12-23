@@ -1,15 +1,32 @@
-import { providerOptions, type EchoSettings, type ProviderId } from '#lib/core/settings.ts';
+import { providerOptions, savedKey, type EchoSettings, type ProviderId } from '#lib/core/settings.ts';
 import type { DestinationConsent, EchoSnapshot } from '#lib/core/types.ts';
 import type { DashboardContext } from '../context';
+import { acceptsFavorites } from './languages-controller';
 
 export const names = {
     'whisper-large-v3-turbo': 'Whisper Large v3 Turbo',
-    'gpt-transcribe': 'GPT Transcribe',
+    'gpt-transcribe': 'GPT-Transcribe',
     'grok-voice-transcribe-2.0': 'Grok Voice 2.0',
     'scribe_v2': 'Scribe v2',
-    'nova-3': 'Nova 3',
+    'scribe_v3': 'Scribe v3',
+    'nova-3': 'Nova-3',
     'voxtral-mini-transcribe-3-0': 'Voxtral Mini 3'
   } satisfies Record<typeof providerOptions[number]['model'], string>;
+
+export const chooseAnotherModel = 'Choose another model in Transcription > Hosted models.';
+
+export function modelLabel(id: ProviderId) {
+  const option = providerOptions.find((provider) => provider.id === id)!;
+  return `${option.label} ${names[option.model]}`;
+}
+
+/** Where a model runs, what it accepts and what its provider charges. */
+export function modelFacts({ id, label, rate }: typeof providerOptions[number]) {
+  const accepts = ['Phrasebook terms'];
+  if (id === 'groq-whisper-turbo' || id === 'openai-gpt-4o-mini-transcribe') accepts.push('custom prompt');
+  if (acceptsFavorites(id)) accepts.push('favorite languages in Dynamic mode');
+  return [`Processed on ${label} servers`, `Uses ${accepts.join(', ')}`, rate];
+}
 
 export type ProviderOperation = {
   busy: boolean;
@@ -68,11 +85,11 @@ export async function saveDestination(
         ...(previous.localModel === 'apple-speech' && { fromAppleSpeechLocale: previous.appleSpeechLocale }) } as const;
       const providerId = next.providerId;
       consent = next.transcriptionSource === 'hosted'
-        ? { ...common, to: 'hosted', providerId, keySaved: previous.providerKeySaved?.[providerId] === true }
+        ? { ...common, to: 'hosted', providerId, keySaved: savedKey(previous, providerId) }
         : { ...common, to: 'local', toLocalModel: next.localModel, ...(next.localModel === 'apple-speech' && { toAppleSpeechLocale: next.appleSpeechLocale }) };
       if (!await operation.confirmDestination(consent)) return;
       if (recording(ctx) || !unchanged() || revision !== ctx.settingsRevision?.()
-        || (consent.to === 'hosted' && consent.keySaved !== (ctx.settings().providerKeySaved?.[providerId] === true))) {
+        || (consent.to === 'hosted' && consent.keySaved !== savedKey(ctx.settings(), providerId))) {
         return 'Settings or dictation changed. Check the destination and try again.';
       }
     }

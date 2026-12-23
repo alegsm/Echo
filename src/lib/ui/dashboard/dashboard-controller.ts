@@ -1,8 +1,9 @@
 import { voiceIsolationError, type DestinationChange } from '#lib/core/types.ts';
-import { defaultSettings, providerOptions, type EchoSettings, type ProviderId } from '#lib/core/settings.ts';
+import { defaultSettings, providerOptions, savedKey, type EchoSettings, type ProviderId } from '#lib/core/settings.ts';
 import type { EchoErrorCode, EchoRuntime, EchoRuntimeEvent, EchoSnapshot, DesktopPermissions } from '#lib/core/types.ts';
 import type { TranscriptRecord } from '#lib/core/transcript.ts';
 import type { DashboardContext, SettingsTab } from './context';
+import { chooseAnotherModel } from './panels/provider-selection';
 
 const permissionCheckError = 'Permission check failed. Re-check to try again.';
 
@@ -60,7 +61,7 @@ export const errorLabels: Record<EchoErrorCode, string> = {
   empty_audio: 'No speech was captured.',
   missing_provider_key: 'Provider key missing. Add a key or use Find saved key in Transcription > Hosted models.',
   provider_timeout: 'Provider timed out.',
-  provider_failed: 'Provider transcription failed.',
+  provider_failed: `Provider transcription failed. ${chooseAnotherModel}`,
   local_failed: 'Local transcription failed. Check Transcription > Local models.',
   clipboard_failed: 'Transcript could not be copied.',
   insertion_failed: 'Transcript could not be inserted.',
@@ -147,7 +148,7 @@ export function createDashboardController(state: DashboardState, effects: Dashbo
     if (state.settings.transcriptionSource === 'local') {
       setupEvaluated = true;
       state.providerKeyPresence = Object.fromEntries(providerOptions.map(({ id }) =>
-        [id, state.settings.providerKeySaved?.[id] === true])) as Record<ProviderId, boolean>;
+        [id, savedKey(state.settings, id)])) as Record<ProviderId, boolean>;
       state.providerPresenceKnown = true;
       effects.reconcileKey?.('known');
       return;

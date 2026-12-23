@@ -656,6 +656,16 @@ test.each([
   }
 );
 
+test('a failed provider alert names the route to another model and leaves the destination alone', () => {
+  const state = initialDashboardState();
+  state.snapshot.lastError = 'provider_failed';
+  const before = structuredClone(state.settings);
+  const shell = createDashboardController(state, { tick: async () => {}, focusPermissions() {} });
+  expect(shell.alert()?.message).toBe('Provider transcription failed. Choose another model in Transcription > Hosted models.');
+  expect(errorLabels.missing_provider_key).not.toContain('another model');
+  expect(state.settings).toEqual(before);
+});
+
 // Cut: shortcut instruction copy is proved by dashboard-settings.test.ts.
 // Keep: a native transcript replaces its prior ID projection without duplicating other rows.
 test('dashboard runtime events project snapshots, transcripts and fixed error labels', () => {

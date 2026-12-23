@@ -205,8 +205,7 @@ impl Default for PersistedSettings {
             fallback_shortcut: Some("CommandOrControl+Shift+Space".into()),
             provider_id: "groq-whisper-turbo".into(),
             provider_key_statuses: BTreeMap::new(),
-            provider_key_saved: ProviderId::ALL
-                .iter()
+            provider_key_saved: ProviderId::accounts()
                 .map(|provider| (provider.as_str().into(), false))
                 .collect(),
             phrasebook_terms: Vec::new(),

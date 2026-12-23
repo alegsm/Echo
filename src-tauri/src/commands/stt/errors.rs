@@ -160,10 +160,15 @@ mod tests {
             let error = provider_error(ProviderError::new(provider_code, "sanitized"));
             assert_eq!(public_error(error.code), EchoErrorCode::MissingProviderKey);
         }
-        assert_eq!(
-            public_error(SttJobErrorCode::ProviderFailed),
-            EchoErrorCode::ProviderFailed
-        );
+        // A refused request, such as a retired model, stays a retryable service failure.
+        let failed = provider_error(ProviderError::new(
+            ProviderErrorCode::RequestFailed,
+            "sanitized",
+        ));
+        assert_eq!(failed.code, SttJobErrorCode::ProviderFailed);
+        assert_eq!(failed.message, "The transcription provider failed.");
+        assert!(failed.retryable);
+        assert_eq!(public_error(failed.code), EchoErrorCode::ProviderFailed);
         assert_eq!(
             public_error(SttJobErrorCode::ProviderTimeout),
             EchoErrorCode::ProviderTimeout

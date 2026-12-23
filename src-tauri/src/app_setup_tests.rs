@@ -67,7 +67,7 @@ fn credentials_bootstrap_and_authorized_presence_never_access_the_store() {
                     crate::storage::test_support::legacy_settings(&PersistedSettings::default());
                 row["providerCredentialModes"] = serde_json::json!({});
                 row["providerId"] = ProviderId::OpenAiTranscribe.as_str().into();
-                for provider in ProviderId::ALL {
+                for provider in ProviderId::accounts() {
                     row["providerCredentialModes"][provider.as_str()] = mode.into();
                     row["providerKeyStatuses"][provider.as_str()] = "valid".into();
                     if let Some(saved) = marker {
@@ -174,6 +174,143 @@ fn credentials_bootstrap_and_authorized_presence_never_access_the_store() {
                 cleanup(&path);
             }
         }
+    }
+}
+
+const SCRIBE_V3: &str = "elevenlabs-scribe-v3";
+/// Every provider ID the build before Scribe v3 accepts in a settings row.
+const PRE_V3_IDS: [&str; 6] = [
+    "groq-whisper-turbo",
+    "openai-gpt-4o-mini-transcribe",
+    "xai-stt",
+    "elevenlabs-scribe-v2",
+    "deepgram-nova-3",
+    "mistral-voxtral-3",
+];
+
+fn saved_row(path: &std::path::Path) -> (u64, String) {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .query_row("SELECT revision,value_json FROM settings", [], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .unwrap()
+}
+
+/// A disposable database with one History row whose saved destination names `id`.
+fn hosted_speech_database(id: &str, local: bool) -> std::path::PathBuf {
+    let path = test_database("hosted-speech");
+    let storage = initialized(&path);
+    storage
+        .append_transcript(transcript("retained", "9998-01-01T00:00:00Z"))
+        .unwrap();
+    if local {
+        storage
+            .update_settings(
+                0,
+                crate::storage::SettingsPatch {
+                    transcription_source: Some(crate::storage::TranscriptionSource::Local),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+    drop(storage);
+    let mut row: serde_json::Value = serde_json::from_str(&saved_row(&path).1).unwrap();
+    row["providerId"] = id.into();
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute("UPDATE settings SET value_json=?1", [row.to_string()])
+        .unwrap();
+    path
+}
+
+// Keep: bootstrap runs before either window opens, so an ID it refuses blocks startup even
+// while Local is active. Neither outcome may rewrite the row or touch the credential store.
+#[test]
+fn hosted_speech_bootstrap_accepts_every_known_id_and_refuses_unknown_without_rewriting() {
+    let mut refused = Vec::new();
+    for id in PRE_V3_IDS
+        .into_iter()
+        .chain([SCRIBE_V3, "elevenlabs-scribe-unknown"])
+    {
+        for local in [false, true] {
+            let path = hosted_speech_database(id, local);
+            let original = saved_row(&path);
+            let store = CountingStore::default();
+            let app = app(store.clone());
+            match bootstrap(&app, path.parent().unwrap()) {
+                Ok(saved) => assert_eq!(saved.settings.provider_id, id),
+                Err(error) => refused.push(format!("{id} local={local}: {error}")),
+            }
+            assert!(app.webview_windows().is_empty());
+            assert!(store.calls().is_empty());
+            assert_eq!(saved_row(&path), original, "startup rewrote the row");
+            drop(app);
+            cleanup(&path);
+        }
+    }
+    assert_eq!(
+        refused,
+        [false, true].map(|local| format!(
+            "elevenlabs-scribe-unknown local={local}: invalid storage field: providerId"
+        ))
+    );
+}
+
+// Keep: a build without Scribe v3 rejects any row that names it, in the destination or in
+// either key map. Key work on v3 and unrelated saves must leave only IDs that build accepts.
+#[test]
+fn hosted_speech_bootstrap_switching_back_leaves_a_row_the_previous_build_accepts() {
+    for local in [false, true] {
+        let path = hosted_speech_database(SCRIBE_V3, local);
+        let store = CountingStore::default();
+        let app = app(store.clone());
+        bootstrap(&app, path.parent().unwrap()).unwrap();
+        let storage = app.state::<EchoStorage>();
+        app.state::<CredentialService>()
+            .save(
+                &storage,
+                ProviderId::try_from(SCRIBE_V3).unwrap(),
+                "synthetic-fixture",
+                |_| {},
+            )
+            .unwrap();
+        let save = |patch: serde_json::Value| {
+            let revision = storage.read_settings().unwrap().revision;
+            storage
+                .update_settings(revision, serde_json::from_value(patch).unwrap())
+                .unwrap()
+        };
+        save(serde_json::json!({"providerKeyStatuses": {"elevenlabs-scribe-v2": "valid"}}));
+        save(serde_json::json!({"debugLoggingEnabled": true}));
+        let row = || serde_json::from_str::<serde_json::Value>(&saved_row(&path).1).unwrap();
+        assert_eq!(row()["providerId"], SCRIBE_V3);
+        for map in ["providerKeySaved", "providerKeyStatuses"] {
+            for id in row()[map].as_object().unwrap().keys() {
+                assert!(PRE_V3_IDS.contains(&id.as_str()), "{map} names {id}");
+            }
+        }
+        assert_eq!(row()["providerKeySaved"]["elevenlabs-scribe-v2"], true);
+        save(serde_json::json!({"providerId": "deepgram-nova-3"}));
+        assert!(!row().to_string().contains(SCRIBE_V3));
+        drop(app);
+
+        let store = CountingStore::default();
+        let app = self::app(store.clone());
+        let reopened = bootstrap(&app, path.parent().unwrap()).unwrap();
+        assert_eq!(reopened.settings.provider_id, "deepgram-nova-3");
+        assert!(store.calls().is_empty());
+        assert_eq!(
+            app.state::<EchoStorage>()
+                .list_history(10, None)
+                .unwrap()
+                .records[0]
+                .record,
+            transcript("retained", "9998-01-01T00:00:00Z")
+        );
+        drop(app);
+        cleanup(&path);
     }
 }
 

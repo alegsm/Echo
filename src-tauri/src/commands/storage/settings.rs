@@ -1,5 +1,6 @@
 //! Initialized native settings reads and dashboard-only revision-checked updates.
 
+use crate::providers::ProviderId;
 use crate::services::local_models::{LocalModels, ModelId};
 use crate::storage::{LocalModel, PersistedSettings, TranscriptionSource};
 use std::sync::Arc;
@@ -72,13 +73,8 @@ fn validate_consent(
             Destination::Hosted(id) => Some(id),
             _ => None,
         };
-        let key_saved = provider.map(|id| {
-            settings
-                .provider_key_saved
-                .get(id)
-                .copied()
-                .unwrap_or(false)
-        });
+        let key_saved = provider
+            .map(|id| ProviderId::try_from(id).is_ok_and(|target| settings.key_saved(target)));
         if consent.is_some_and(|c| {
             c.revision == current.revision
                 && c.from == settings.transcription_source
@@ -227,7 +223,7 @@ pub(crate) async fn update_settings_with<R: tauri::Runtime>(
             .flatten()
             .filter(|(_, status)| *status == "invalid")
             .filter_map(|(id, _)| {
-                let provider = crate::providers::ProviderId::try_from(id.as_str()).ok()?;
+                let provider = ProviderId::try_from(id.as_str()).ok()?;
                 credentials.as_ref()?.polish.speech_change(provider)
             })
             .collect();
@@ -697,6 +693,70 @@ mod tests {
                 assert_eq!(result.unwrap_err(), "local_unavailable");
                 assert_eq!(models.engine.epoch(), 1);
                 assert_eq!(storage.read_settings().unwrap(), saved);
+            }
+        }
+    }
+
+    // Keep: leaving Local sends audio to a paid provider. Both Scribe models read one key,
+    // but consent for one of them never covers the other.
+    #[test]
+    fn leaving_local_requires_consent_for_the_exact_model_and_its_shared_key() {
+        let envelope = |saved: Option<bool>| {
+            let mut settings = PersistedSettings {
+                transcription_source: TranscriptionSource::Local,
+                ..Default::default()
+            };
+            settings.provider_key_saved.remove("elevenlabs-scribe-v2");
+            if let Some(saved) = saved {
+                settings
+                    .provider_key_saved
+                    .insert("elevenlabs-scribe-v2".into(), saved);
+            }
+            SettingsEnvelope {
+                revision: 4,
+                settings,
+            }
+        };
+        for target in ["elevenlabs-scribe-v2", "elevenlabs-scribe-v3"] {
+            for saved in [None, Some(false), Some(true)] {
+                let current = envelope(saved);
+                let next = PersistedSettings {
+                    transcription_source: TranscriptionSource::Hosted,
+                    provider_id: target.into(),
+                    ..current.settings.clone()
+                };
+                let key = saved == Some(true);
+                let check = |changes: serde_json::Value| {
+                    let mut consent = serde_json::json!({
+                        "revision": 4, "from": "local", "to": "hosted", "providerId": target,
+                        "keySaved": key, "discardRetries": true, "fromLocalModel": ModelId::Q4,
+                    });
+                    consent
+                        .as_object_mut()
+                        .unwrap()
+                        .extend(changes.as_object().unwrap().clone());
+                    let consent = serde_json::from_value(consent).unwrap();
+                    validate_consent(&current, &next, Some(&consent))
+                };
+                assert_eq!(check(serde_json::json!({})), Ok(()));
+                let other = ["elevenlabs-scribe-v2", "elevenlabs-scribe-v3"]
+                    .into_iter()
+                    .find(|id| *id != target);
+                for mismatch in [
+                    serde_json::json!({"providerId": other}),
+                    serde_json::json!({"providerId": "deepgram-nova-3"}),
+                    serde_json::json!({"keySaved": !key}),
+                    serde_json::json!({"keySaved": null}),
+                    serde_json::json!({"revision": 3}),
+                    serde_json::json!({"discardRetries": false}),
+                ] {
+                    assert_eq!(
+                        check(mismatch.clone()),
+                        Err("destination_confirmation_required".into()),
+                        "{target} saved={saved:?} accepted {mismatch}"
+                    );
+                }
+                assert!(validate_consent(&current, &next, None).is_err());
             }
         }
     }

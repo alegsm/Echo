@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { compile } from 'svelte/compiler';
 import { compileRenderer, sourcePath } from './helpers/render-svelte';
 import { clientHarness } from './helpers/mount-svelte';
-import { defaultSettings, providerOptions } from '../src/lib/core/settings';
+import { defaultSettings, keyAccount, providerOptions } from '../src/lib/core/settings';
 import type { EchoSettings } from '../src/lib/core/settings';
 import type { EchoRuntime } from '../src/lib/core/types';
 import type { TranscriptionState } from '../src/lib/ui/dashboard/panels/transcription-controller';
@@ -94,18 +94,48 @@ test('Shortcut shows the current key and Change; Paste exposes both named switch
   }
 });
 
-test('Provider shows data-driven model tiles and the selected password field', () => {
+// Keep: setup offers only current models, with what each costs and accepts before a key is added.
+test('fresh Setup offers four current models with their facts and the selected password field', () => {
   const html = renderSetup();
-  for (const [name, model] of [['Groq', 'whisper-large-v3-turbo'], ['OpenAI', 'gpt-transcribe'], ['xAI', 'grok-voice-transcribe-2.0'], ['ElevenLabs', 'scribe_v2'], ['Deepgram', 'nova-3'], ['Mistral', 'voxtral-mini-transcribe-3-0']]) {
-    expect(html).toContain(name);
-    expect(html).toContain(model);
-  }
-  expect(html.match(/id="provider-(?:groq-whisper-turbo|openai-gpt-4o-mini-transcribe|xai-stt|elevenlabs-scribe-v2|deepgram-nova-3|mistral-voxtral-3)"/g)).toHaveLength(6);
+  const tiles = [...html.matchAll(/<button[^>]*id="provider-([^"]+)"[^>]*aria-label="([^"]+)"[^]*?<\/button>/g)];
+  expect(tiles.map(([, id, name]) => [id, name])).toEqual([
+    ['groq-whisper-turbo', 'Groq Whisper Large v3 Turbo'], ['openai-gpt-4o-mini-transcribe', 'OpenAI GPT-Transcribe'],
+    ['elevenlabs-scribe-v3', 'ElevenLabs Scribe v3'], ['deepgram-nova-3', 'Deepgram Nova-3']
+  ]);
+  const facts = [
+    ['Processed on Groq servers', 'custom prompt', '$0.04 per audio hour', 'at least 10 seconds'],
+    ['Processed on OpenAI servers', 'custom prompt', 'favorite languages', '$0.27 per audio hour ($0.0045 per minute)'],
+    ['Processed on ElevenLabs servers', 'Phrasebook terms', '$0.20 per audio hour', 'add 20%'],
+    ['Processed on Deepgram servers', 'favorite languages', '$0.26', '$0.0043 per minute', '$0.31', '$0.0052 per minute', 'add $0.0013 per minute']
+  ];
+  for (const [index, expected] of facts.entries()) for (const fact of expected) expect(tiles[index][0]).toContain(fact);
+  expect(tiles[2][0]).not.toContain('custom prompt');
+  expect(html).toContain('US dollar rates, checked 2026-12-22');
+  expect(html).not.toContain('Older models');
+  expect(html).not.toContain('shared by Scribe');
   expect(html).toMatch(/<input[^>]*id="provider-key"[^>]*type="password"/);
 });
 
+// Keep: an older model stays while it is selected or has its own key. Scribe v2 shares its key,
+// so that key alone never brings it back.
+test.each([
+  ['groq-whisper-turbo', ['elevenlabs-scribe-v2'], []],
+  ['groq-whisper-turbo', ['mistral-voxtral-3'], ['mistral-voxtral-3']],
+  ['xai-stt', [], ['xai-stt']],
+  ['elevenlabs-scribe-v2', ['xai-stt'], ['xai-stt', 'elevenlabs-scribe-v2']],
+  ['elevenlabs-scribe-v3', ['elevenlabs-scribe-v2'], []]
+] as const)('Setup with %s selected and keys %p groups older models %p', (providerId, keys, older) => {
+  const presence = Object.fromEntries(providerOptions.map(({ id }) => [id, keys.some((key) => key === keyAccount(id))]));
+  const [current, group = ''] = renderSetup({ providerId }, presence).split('Older models');
+  const ids = (html: string) => [...html.matchAll(/id="provider-([a-z0-9-]+)"[^>]*aria-pressed/g)].map(([, id]) => id);
+  expect(ids(current)).toHaveLength(4);
+  expect(ids(group)).toEqual([...older]);
+  expect(group.match(/Provider billing applies\./g) ?? []).toHaveLength(older.length);
+  expect((current + group).includes('This key is shared by Scribe v2 and Scribe v3.')).toBe(providerId.startsWith('elevenlabs'));
+});
+
 // Keep: compiled settings markup contains no phrasebook support flow for any provider.
-for (const provider of providerOptions) test(`${provider.label} settings has no phrasebook support dialog`, () => {
+for (const provider of providerOptions) test(`${provider.label} ${provider.model} settings has no phrasebook support dialog`, () => {
   const html = render({ providerId: provider.id });
   expect(html).not.toContain('aria-label="Phrasebook support"');
   expect(html).not.toContain('ignores phrasebook');

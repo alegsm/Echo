@@ -1,8 +1,8 @@
-import { providerOptions, type ProviderId } from '#lib/core/settings.ts';
+import { keyAccount, providerOptions, savedKey, type ProviderId } from '#lib/core/settings.ts';
 import type { EchoRuntime, EchoSnapshot, ProviderKeySearchOutcome } from '#lib/core/types.ts';
 import type { DashboardContext } from '../context';
 import { credentialStoreName, desktopPlatform } from './permissions-controller';
-import { operationFor, recording, selectionLocked, saveDestination, type ProviderOperation } from './provider-selection';
+import { chooseAnotherModel, operationFor, recording, selectionLocked, saveDestination, type ProviderOperation } from './provider-selection';
 
 export type ProviderState = {
   operation: ProviderOperation;
@@ -30,7 +30,32 @@ type ResultTone = ProviderState['resultTones'][ProviderId];
 
 export function keySaved(ctx: Pick<DashboardContext, 'settings' | 'providerKeyPresence'>, id: ProviderId) {
   return ctx.settings().transcriptionSource === 'local'
-    ? ctx.settings().providerKeySaved?.[id] === true : ctx.providerKeyPresence()[id] === true;
+    ? savedKey(ctx.settings(), id) : ctx.providerKeyPresence()[id] === true;
+}
+
+export function sharesKey(id: ProviderId) {
+  return providerOptions.some((other) => other.id !== id && keyAccount(other.id) === keyAccount(id));
+}
+
+/**
+ * The one rule for which Hosted models Setup, Transcription and its count show: every current
+ * model, the saved destination, and an older model whose own key is saved. An older model that
+ * shares its key stays hidden unless selected, because the current model manages that key.
+ */
+export function visibleProviders(ctx: Pick<DashboardContext, 'settings' | 'providerKeyPresence'>) {
+  return providerOptions.filter(({ id, older }) => !older || id === ctx.settings().providerId
+    || (!sharesKey(id) && keySaved(ctx, id)));
+}
+
+export function keyInvalid(ctx: Pick<DashboardContext, 'settings'>, id: ProviderId) {
+  return ctx.settings().providerKeyStatuses?.[keyAccount(id)] === 'invalid';
+}
+
+/** Call before the DOM updates. When `card` leaves the list with the focus, focus moves to `fallback`. */
+export async function keepCardFocus(card: Element | null | undefined, tick: () => Promise<void>, fallback: () => HTMLElement | null) {
+  if (!card) return;
+  await tick();
+  if (!card.isConnected && document.activeElement === document.body) fallback()?.focus();
 }
 
 export function createProviderController(ctx: ProviderContext, state: ProviderState, effects: ProviderEffects) {
@@ -53,7 +78,7 @@ export function createProviderController(ctx: ProviderContext, state: ProviderSt
   }
 
   function warning(id: ProviderId) {
-    return ctx.settings().providerKeyStatuses?.[id] === 'invalid';
+    return keyInvalid(ctx, id);
   }
 
   async function selectProvider(id: ProviderId) {
@@ -108,7 +133,7 @@ export function createProviderController(ctx: ProviderContext, state: ProviderSt
       await runtime.deleteProviderApiKey(id);
       removed = true;
       if (editor() === id && ctx.apiKeyDrafts()[id] === draft) ctx.setApiKeyDraft(id, '');
-      await ctx.updateSettings({ providerKeyStatuses: { [id]: 'unchecked' } });
+      await ctx.updateSettings({ providerKeyStatuses: { [keyAccount(id)]: 'unchecked' } });
     } catch {
       message = removed ? 'Key removed. Check its saved status again.' : 'Key could not be removed. Try again.';
     } finally {
@@ -165,7 +190,7 @@ export function createProviderController(ctx: ProviderContext, state: ProviderSt
       } catch { /* Any rejection means no result exists; it never claims a key was found. */ }
       // The marker is already committed after `found`; follow-up failures cannot change that result.
       if (outcome === 'found' && selected()) {
-        await ctx.updateSettings({ providerKeyStatuses: { [id]: 'unchecked' } }).catch(() => undefined);
+        await ctx.updateSettings({ providerKeyStatuses: { [keyAccount(id)]: 'unchecked' } }).catch(() => undefined);
       }
       if (outcome === 'found' || outcome === 'already_saved' || outcome === 'failed') {
         await ctx.refreshProviderKeyPresence().catch(() => undefined);
@@ -263,11 +288,11 @@ export function createProviderController(ctx: ProviderContext, state: ProviderSt
         ctx.setApiKeyDraft(id, '');
         expectedDraft = '';
       }
-      if (draft) await ctx.updateSettings({ providerKeyStatuses: { [id]: 'unchecked' } });
+      if (draft) await ctx.updateSettings({ providerKeyStatuses: { [keyAccount(id)]: 'unchecked' } });
       if (!current()) return;
       await runtime.probeProviderKey({ providerId: id });
       if (!current()) return;
-      await ctx.updateSettings({ providerKeyStatuses: { [id]: 'valid' } });
+      await ctx.updateSettings({ providerKeyStatuses: { [keyAccount(id)]: 'valid' } });
       if (!current()) return;
       await ctx.refreshProviderKeyPresence().catch(() => undefined);
       if (!current()) return;
@@ -279,7 +304,7 @@ export function createProviderController(ctx: ProviderContext, state: ProviderSt
       const code = error && typeof error === 'object' && 'code' in error ? error.code : undefined;
       const credentialError = ['missing_provider_key', 'credential_unavailable', 'provider_credential_rejected'].includes(String(code));
       if (credentialError) {
-        try { await ctx.updateSettings({ providerKeyStatuses: { [id]: 'invalid' } }); }
+        try { await ctx.updateSettings({ providerKeyStatuses: { [keyAccount(id)]: 'invalid' } }); }
         catch { /* Keep retry available when the warning cannot be persisted. */ }
       }
       if (!current()) return;
@@ -287,7 +312,8 @@ export function createProviderController(ctx: ProviderContext, state: ProviderSt
       if (!current()) return;
       if (!active) return;
       state.resultTones[id] = 'error';
-      state.messages[id] = credentialError ? 'Key unavailable or rejected. Update it and try again.' : 'Key check failed. Try again.';
+      state.messages[id] = credentialError ? 'Key unavailable or rejected. Update it and try again.'
+        : `Key check failed. Try again.${code === 'provider_failed' ? ` ${chooseAnotherModel}` : ''}`;
     } finally {
       if (!active || !current()) {
         state.messages[id] = '';

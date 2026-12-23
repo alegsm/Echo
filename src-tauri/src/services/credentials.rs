@@ -38,13 +38,13 @@ pub(crate) trait AccountStore {
 
 pub(crate) trait CredentialStore: AccountStore {
     fn read(&self, service: &str, provider: ProviderId) -> Result<Option<String>, String> {
-        self.read_item(service, provider.as_str())
+        self.read_item(service, provider.account().as_str())
     }
     fn write(&self, service: &str, provider: ProviderId, key: &str) -> Result<(), String> {
-        self.write_item(service, provider.as_str(), key)
+        self.write_item(service, provider.account().as_str(), key)
     }
     fn delete(&self, service: &str, provider: ProviderId) -> Result<(), String> {
-        self.delete_item(service, provider.as_str())
+        self.delete_item(service, provider.account().as_str())
     }
 }
 
@@ -111,8 +111,7 @@ impl CredentialService {
         Self {
             polish: Default::default(),
             store: std::sync::Arc::new(store),
-            operations: ProviderId::ALL
-                .into_iter()
+            operations: ProviderId::accounts()
                 .map(|id| (id.as_str(), std::sync::Mutex::new(())))
                 .collect(),
         }
@@ -132,7 +131,7 @@ impl CredentialService {
         publish: impl FnOnce(&crate::storage::SettingsUpdate),
     ) -> Result<(), String> {
         let _change;
-        let _operation = self.operations[provider.as_str()]
+        let _operation = self.operations[provider.account().as_str()]
             .lock()
             .map_err(|_| "Credential operation unavailable. Try again.".to_string())?;
         _change = self.polish.speech_change(provider);
@@ -147,7 +146,7 @@ impl CredentialService {
         publish: impl FnOnce(&crate::storage::SettingsUpdate),
     ) -> Result<(), String> {
         let _change;
-        let _operation = self.operations[provider.as_str()]
+        let _operation = self.operations[provider.account().as_str()]
             .lock()
             .map_err(|_| "Credential operation unavailable. Try again.".to_string())?;
         _change = self.polish.speech_change(provider);
@@ -164,14 +163,14 @@ impl CredentialService {
         publish: impl FnOnce(&crate::storage::SettingsUpdate),
     ) -> Result<String, String> {
         let _change;
-        let _operation = self.operations[provider.as_str()]
+        let _operation = self.operations[provider.account().as_str()]
             .lock()
             .map_err(|_| "Credential operation unavailable. Try again.".to_string())?;
         let settings = storage
             .read_settings()
             .map_err(|_| metadata_error())?
             .settings;
-        if settings.provider_key_saved.get(provider.as_str()) != Some(&true) {
+        if !settings.key_saved(provider) {
             return Err(missing_key());
         }
         let item = self.store.read(service_name(), provider);
@@ -196,14 +195,14 @@ impl CredentialService {
         publish: impl FnOnce(&crate::storage::SettingsUpdate),
     ) -> Result<FindOutcome, String> {
         let _change;
-        let _operation = self.operations[provider.as_str()]
+        let _operation = self.operations[provider.account().as_str()]
             .lock()
             .map_err(|_| "Credential operation unavailable. Try again.".to_string())?;
         let settings = storage
             .read_settings()
             .map_err(|_| search_error())?
             .settings;
-        if settings.provider_key_saved.get(provider.as_str()) == Some(&true) {
+        if settings.key_saved(provider) {
             return Ok(FindOutcome::AlreadySaved);
         }
         // Read failures carry OS detail; the outcome alone leaves Rust.
@@ -258,13 +257,7 @@ fn metadata_error() -> String {
 fn list_presence(settings: &crate::storage::PersistedSettings) -> HashMap<String, bool> {
     ProviderId::ALL
         .into_iter()
-        .map(|provider| {
-            let id = provider.as_str();
-            (
-                id.into(),
-                settings.provider_key_saved.get(id) == Some(&true),
-            )
-        })
+        .map(|provider| (provider.as_str().into(), settings.key_saved(provider)))
         .collect()
 }
 
@@ -375,8 +368,10 @@ pub(crate) mod tests {
             let storage = initialized(&path);
             let store = CountingStore::default();
             let service = CredentialService::new(store.clone());
-            let marker =
-                || storage.read_settings().unwrap().settings.provider_key_saved[provider.as_str()];
+            let marker = || {
+                storage.read_settings().unwrap().settings.provider_key_saved
+                    [provider.account().as_str()]
+            };
             let publications = std::cell::Cell::new(0);
             assert_eq!(
                 service
@@ -388,7 +383,9 @@ pub(crate) mod tests {
             service
                 .save(&storage, provider, "  synthetic-fixture  ", |update| {
                     assert!(marker());
-                    assert!(update.current.settings.provider_key_saved[provider.as_str()]);
+                    assert!(
+                        update.current.settings.provider_key_saved[provider.account().as_str()]
+                    );
                     publications.set(publications.get() + 1);
                 })
                 .unwrap();
@@ -397,7 +394,8 @@ pub(crate) mod tests {
             let mut row = crate::storage::test_support::legacy_settings(
                 &storage.read_settings().unwrap().settings,
             );
-            row["providerCredentialModes"] = serde_json::json!({provider.as_str(): "env"});
+            row["providerCredentialModes"] =
+                serde_json::json!({provider.account().as_str(): "env"});
             rusqlite::Connection::open(&path)
                 .unwrap()
                 .execute("UPDATE settings SET value_json=?1", [row.to_string()])
@@ -423,7 +421,10 @@ pub(crate) mod tests {
                 service
                     .resolve(&storage, provider, |update| {
                         assert!(!marker());
-                        assert!(!update.current.settings.provider_key_saved[provider.as_str()]);
+                        assert!(
+                            !update.current.settings.provider_key_saved
+                                [provider.account().as_str()]
+                        );
                         publications.set(publications.get() + 1);
                     })
                     .unwrap_err(),
@@ -506,7 +507,8 @@ pub(crate) mod tests {
             assert!(!error.contains("private"));
             assert!(!error.contains("synthetic"));
             assert_eq!(
-                storage.read_settings().unwrap().settings.provider_key_saved[provider.as_str()],
+                storage.read_settings().unwrap().settings.provider_key_saved
+                    [provider.account().as_str()],
                 previous
             );
             let expected: &[&str] = match failure {
@@ -525,66 +527,147 @@ pub(crate) mod tests {
     #[test]
     fn credentials_provider_lock_covers_mutation_metadata_and_publication() {
         use std::sync::{mpsc, Arc};
-        let path = test_database("echo-credential-lock");
-        let storage = Arc::new(initialized(&path));
-        let store = CountingStore::default();
-        let service = Arc::new(CredentialService::new(store.clone()));
-        let provider = ProviderId::GroqWhisperTurbo;
-        let (published, publication) = mpsc::channel();
-        let (release, released) = mpsc::channel();
-        let saving = {
-            let service = Arc::clone(&service);
-            let storage = Arc::clone(&storage);
-            std::thread::spawn(move || {
-                service.save(&storage, provider, "synthetic-fixture", |_| {
-                    published.send(()).unwrap();
-                    released.recv().unwrap();
+        for (provider, removed) in [
+            (ProviderId::GroqWhisperTurbo, ProviderId::GroqWhisperTurbo),
+            (
+                ProviderId::ElevenLabsScribeV2,
+                ProviderId::ElevenLabsScribeV3,
+            ),
+            (
+                ProviderId::ElevenLabsScribeV3,
+                ProviderId::ElevenLabsScribeV2,
+            ),
+        ] {
+            let path = test_database("echo-credential-lock");
+            let storage = Arc::new(initialized(&path));
+            let store = CountingStore::default();
+            let service = Arc::new(CredentialService::new(store.clone()));
+            let (published, publication) = mpsc::channel();
+            let (release, released) = mpsc::channel();
+            let saving = {
+                let service = Arc::clone(&service);
+                let storage = Arc::clone(&storage);
+                std::thread::spawn(move || {
+                    service.save(&storage, provider, "synthetic-fixture", |_| {
+                        published.send(()).unwrap();
+                        released.recv().unwrap();
+                    })
                 })
-            })
-        };
-        publication.recv().unwrap();
-        let (started, starting) = mpsc::channel();
-        let (finished, completion) = mpsc::channel();
-        let removing = {
-            let service = Arc::clone(&service);
-            let storage = Arc::clone(&storage);
-            std::thread::spawn(move || {
-                started.send(()).unwrap();
-                let result = service.remove(&storage, provider, |_| {});
-                finished.send(()).unwrap();
-                result
-            })
-        };
-        starting.recv().unwrap();
-        service
-            .save(
-                &storage,
-                ProviderId::OpenAiTranscribe,
-                "synthetic-fixture",
-                |_| {},
-            )
-            .unwrap();
-        let removal_waited = completion
-            .recv_timeout(std::time::Duration::from_millis(30))
-            .is_err();
-        let before_release = store.calls();
-        release.send(()).unwrap();
-        saving.join().unwrap().unwrap();
-        removing.join().unwrap().unwrap();
-        assert!(
-            removal_waited,
-            "removal overtook the pending save publication"
-        );
-        assert!(!before_release.contains(&"delete"));
-        let markers = storage.read_settings().unwrap().settings.provider_key_saved;
-        assert!(!markers[provider.as_str()]);
-        assert!(markers[ProviderId::OpenAiTranscribe.as_str()]);
-        drop(storage);
-        cleanup(&path);
+            };
+            publication.recv().unwrap();
+            let (started, starting) = mpsc::channel();
+            let (finished, completion) = mpsc::channel();
+            let removing = {
+                let service = Arc::clone(&service);
+                let storage = Arc::clone(&storage);
+                std::thread::spawn(move || {
+                    started.send(()).unwrap();
+                    let result = service.remove(&storage, removed, |_| {});
+                    finished.send(()).unwrap();
+                    result
+                })
+            };
+            starting.recv().unwrap();
+            service
+                .save(
+                    &storage,
+                    ProviderId::OpenAiTranscribe,
+                    "synthetic-fixture",
+                    |_| {},
+                )
+                .unwrap();
+            let removal_waited = completion
+                .recv_timeout(std::time::Duration::from_millis(30))
+                .is_err();
+            let before_release = store.calls();
+            release.send(()).unwrap();
+            saving.join().unwrap().unwrap();
+            removing.join().unwrap().unwrap();
+            assert!(
+                removal_waited,
+                "removal overtook the pending save publication"
+            );
+            assert!(!before_release.contains(&"delete"));
+            let markers = storage.read_settings().unwrap().settings.provider_key_saved;
+            assert!(!markers[provider.account().as_str()]);
+            assert!(markers[ProviderId::OpenAiTranscribe.as_str()]);
+            drop(storage);
+            cleanup(&path);
+        }
+    }
+
+    // Keep: one ElevenLabs secret serves both Scribe models. A second item would ask for the
+    // key again and could leave a removed key usable from the other model.
+    #[test]
+    fn credentials_scribe_models_share_one_item_and_leave_other_accounts_alone() {
+        const ITEM: &str = "elevenlabs-scribe-v2";
+        let scribes = [
+            ProviderId::ElevenLabsScribeV2,
+            ProviderId::ElevenLabsScribeV3,
+        ];
+        for (writer, reader) in [(scribes[0], scribes[1]), (scribes[1], scribes[0])] {
+            let path = test_database("echo-credential-shared");
+            let storage = initialized(&path);
+            let store = CountingStore::default();
+            let service = CredentialService::new(store.clone());
+            let items = || store.0.lock().unwrap().values.clone();
+            service
+                .save(
+                    &storage,
+                    ProviderId::DeepgramNova3,
+                    "synthetic-other",
+                    |_| {},
+                )
+                .unwrap();
+            let other = items();
+            let present = |expected: bool| {
+                let presence = service.presence(&storage.read_settings().unwrap().settings);
+                for id in ProviderId::ALL {
+                    let shared = scribes.contains(&id) && expected;
+                    let saved = shared || id == ProviderId::DeepgramNova3;
+                    assert_eq!(presence[id.as_str()], saved, "{}", id.as_str());
+                }
+            };
+            service
+                .save(&storage, writer, "synthetic-fixture", |_| {})
+                .unwrap();
+            let mut both = other.clone();
+            both.insert(
+                (service_name().into(), ITEM.into()),
+                "synthetic-fixture".into(),
+            );
+            assert_eq!(items(), both);
+            present(true);
+            assert_eq!(
+                service.resolve(&storage, reader, |_| {}).unwrap(),
+                "synthetic-fixture"
+            );
+            assert_eq!(
+                service.find(&storage, reader, |_| panic!("shared marker republished")),
+                Ok(FindOutcome::AlreadySaved)
+            );
+            service.remove(&storage, reader, |_| {}).unwrap();
+            assert_eq!(items(), other);
+            present(false);
+            store
+                .write_item(service_name(), ITEM, "synthetic-found")
+                .unwrap();
+            assert_eq!(
+                service.find(&storage, reader, |_| {}),
+                Ok(FindOutcome::Found)
+            );
+            present(true);
+            assert_eq!(
+                service.resolve(&storage, writer, |_| {}).unwrap(),
+                "synthetic-found"
+            );
+            drop(storage);
+            cleanup(&path);
+        }
     }
 
     fn marker(storage: &crate::storage::EchoStorage, provider: ProviderId) -> bool {
-        storage.read_settings().unwrap().settings.provider_key_saved[provider.as_str()]
+        storage.read_settings().unwrap().settings.provider_key_saved[provider.account().as_str()]
     }
 
     fn stored(store: &CountingStore, provider: ProviderId) -> Option<String> {
@@ -593,7 +676,7 @@ pub(crate) mod tests {
             .lock()
             .unwrap()
             .values
-            .get(&(service_name().into(), provider.as_str().into()))
+            .get(&(service_name().into(), provider.account().as_str().into()))
             .cloned()
     }
 
@@ -613,7 +696,9 @@ pub(crate) mod tests {
             assert_eq!(
                 service.find(&storage, provider, |update| {
                     assert!(marker(&storage, provider));
-                    assert!(update.current.settings.provider_key_saved[provider.as_str()]);
+                    assert!(
+                        update.current.settings.provider_key_saved[provider.account().as_str()]
+                    );
                     publications.set(publications.get() + 1);
                 }),
                 Ok(FindOutcome::Found)
@@ -626,7 +711,7 @@ pub(crate) mod tests {
             );
             for other in ProviderId::ALL
                 .into_iter()
-                .filter(|other| *other != provider)
+                .filter(|other| other.account() != provider.account())
             {
                 assert!(!marker(&storage, other));
             }
@@ -879,7 +964,7 @@ pub(crate) mod tests {
                 for provider in ProviderId::ALL {
                     settings
                         .provider_key_saved
-                        .insert(provider.as_str().into(), saved);
+                        .insert(provider.account().as_str().into(), saved);
                     if os_item {
                         store
                             .write(service_name(), provider, "synthetic-fixture")

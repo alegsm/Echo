@@ -2,9 +2,10 @@
   import { hostedLanguageNotice } from './languages-controller';
   import { dashboardGlow } from '../dashboard-motion';
   import { onDestroy, tick } from 'svelte';
-  import { providerOptions, type ProviderId } from '#lib/core/settings.ts';
+  import { providerOptions, ratesCheckedOn, type ProviderId } from '#lib/core/settings.ts';
   import { getDashboardContext } from '../context.js';
-  import { createProviderController, type ProviderState } from './provider-controller';
+  import { createProviderController, keepCardFocus, sharesKey, visibleProviders, type ProviderState } from './provider-controller';
+  import { modelFacts, modelLabel, names } from './provider-selection';
   import { credentialStoreDescription, credentialStoreName, desktopPlatform } from './permissions-controller';
   import DashboardCard from '../layout/DashboardCard.svelte';
   import ProviderCheckLight from './ProviderCheckLight.svelte';
@@ -14,6 +15,9 @@
   let platform = $derived(desktopPlatform(ctx.permissions()));
   let credentialStore = $derived(credentialStoreName(platform));
   let provider = $derived(providerOptions.find((p) => p.id === (target ?? ctx.settings().providerId))!);
+  const visible = $derived(visibleProviders(ctx));
+  const older = $derived(visible.filter((option) => option.older));
+  let heading = $state<HTMLHeadingElement>();
   const viewState = $state<ProviderState>({
     operation: { busy: false, checking: null, finding: null }, messages: {}, resultTones: {}, removalProvider: null
   });
@@ -49,11 +53,16 @@
     if (viewState.removalProvider && !removalCurrent()) invalidateRemoval();
     if (viewState.pendingSave && !pendingCurrent()) invalidatePendingSave();
   });
+  // Choosing a current model hides an older one that no longer qualifies.
+  $effect.pre(() => {
+    void visible;
+    void keepCardFocus(document.activeElement?.closest('.provider'), tick, () => heading ?? null);
+  });
   onDestroy(dispose);
 </script>
 
 {#snippet keyEditor()}
-  <p class="disclosure">Check key sends silent audio to {provider.label}. Provider charges may apply.</p>
+  <p class="disclosure">Check key sends silent audio to {provider.label}. Provider charges may apply.{#if sharesKey(provider.id)} This key is shared by Scribe v2 and Scribe v3.{/if}</p>
   <div class="credential-row">
     <div class="field-wrap">
       <label class="sr-only" for="provider-key">{provider.label} API key</label>
@@ -73,6 +82,14 @@
   <p class="check-result" role="status">{#if pendingMessage || viewState.messages[provider.id]}{#if pendingMessage || viewState.resultTones[provider.id]}<span class="result-dot" class:loading={!!pendingMessage} class:success={viewState.resultTones[provider.id] === 'success'} class:error={viewState.resultTones[provider.id] === 'error'} aria-hidden="true"></span>{/if}{pendingMessage || viewState.messages[provider.id]}{/if}</p>
 {/snippet}
 
+{#snippet modelTile(option: typeof visible[number])}
+  <button {@attach dashboardGlow} id="provider-{option.id}" type="button" class="provider" aria-label={modelLabel(option.id)} aria-describedby="provider-facts-{option.id}" class:echo-lit={provider.id === option.id} aria-pressed={provider.id === option.id} disabled={providerLocked() && provider.id !== option.id} onclick={() => void selectProvider(option.id)}>
+    <span><b>{option.label}</b><small>{names[option.model]}</small><span id="provider-facts-{option.id}">{#each modelFacts(option) as fact (fact)}<small>{fact}</small>{/each}{#if configured(option.id)}<small>Configured</small>{/if}</span></span>
+    {#if warning(option.id)}<span class="warning" role="img" aria-label="Credential needs attention">⚠</span>
+    {:else if provider.id === option.id}<svg class="selected-mark" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="m5 12 4 4L19 6" /></svg>{/if}
+  </button>
+{/snippet}
+
 {#if target}
   <div class="key-editor">
     <h4>{provider.label} API key</h4>
@@ -81,17 +98,21 @@
 {:else}
   <section aria-labelledby="settings-provider">
     <DashboardCard padding="var(--card-pad)">
-      <div class="card-head"><h2 id="settings-provider" tabindex="-1">Provider</h2><span>One model each</span></div>
+      <div class="card-head"><h2 bind:this={heading} id="settings-provider" tabindex="-1">Provider</h2><span>US dollar rates, checked {ratesCheckedOn}</span></div>
       <p class="disclosure">{hostedLanguageNotice}</p>
       <div class="providers" role="group" aria-label="Provider">
-        {#each providerOptions as option}
-          <button {@attach dashboardGlow} id="provider-{option.id}" type="button" class="provider" class:echo-lit={provider.id === option.id} aria-pressed={provider.id === option.id} disabled={providerLocked() && provider.id !== option.id} onclick={() => void selectProvider(option.id)}>
-            <span><b>{option.label}</b><small>{option.model}</small>{#if configured(option.id)}<small>Configured</small>{/if}</span>
-            {#if warning(option.id)}<span class="warning" role="img" aria-label="Credential needs attention">⚠</span>
-            {:else if provider.id === option.id}<svg class="selected-mark" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="m5 12 4 4L19 6" /></svg>{/if}
-          </button>
+        {#each visible.filter((option) => !option.older) as option (option.id)}
+          {@render modelTile(option)}
         {/each}
       </div>
+      {#if older.length}
+        <h3 id="setup-older-models">Older models</h3>
+        <div class="providers" role="group" aria-labelledby="setup-older-models">
+          {#each older as option (option.id)}
+            {@render modelTile(option)}
+          {/each}
+        </div>
+      {/if}
       {@render keyEditor()}
     </DashboardCard>
   </section>
@@ -123,14 +144,15 @@
   .disclosure { margin: 4px 0 10px; font: var(--t-meta); color: var(--echo-fg-2); }
   .card-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
   h2 { margin: 0; font: var(--t-caps); letter-spacing: 0.08em; text-transform: uppercase; color: var(--echo-fg-3); }
+  section h3 { margin: 0; font: var(--t-label); }
   .card-head > span { font: var(--t-meta); color: var(--echo-fg-3); }
   button { border: 0; color: var(--echo-fg); cursor: pointer; font: 500 13px/1 var(--font); }
   button:disabled, input:disabled { opacity: 0.45; cursor: default; }
-  .providers { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; padding: 12px 0; }
+  .providers { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; padding: 12px 0; }
   .provider { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 11px 14px; border-radius: 14px; background: var(--echo-well); box-shadow: inset 0 0 0 1px var(--echo-hairline); text-align: left; min-width: 0; }
   .provider[aria-pressed='true'] { background: var(--echo-fill-2); box-shadow: none; }
   .provider b { display: block; font: 500 13.5px/1.2 var(--font); }
-  .provider small { display: block; margin-top: 3px; font: 400 10.5px/1.2 var(--mono); color: var(--echo-fg-2); overflow-wrap: anywhere; }
+  .provider small { display: block; margin-top: 3px; font: 400 11px/1.35 var(--font); color: var(--echo-fg-2); overflow-wrap: anywhere; }
   .selected-mark { color: var(--tone-record); flex: none; }
   .credential-row { display: flex; align-items: center; gap: 8px; }
   .field-wrap { min-width: 0; flex: 1; }

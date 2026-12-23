@@ -47,16 +47,18 @@ pub enum ProviderId {
     OpenAiTranscribe,
     XaiStt,
     ElevenLabsScribeV2,
+    ElevenLabsScribeV3,
     DeepgramNova3,
     MistralVoxtral3,
 }
 
 impl ProviderId {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::GroqWhisperTurbo,
         Self::OpenAiTranscribe,
         Self::XaiStt,
         Self::ElevenLabsScribeV2,
+        Self::ElevenLabsScribeV3,
         Self::DeepgramNova3,
         Self::MistralVoxtral3,
     ];
@@ -67,9 +69,23 @@ impl ProviderId {
             Self::OpenAiTranscribe => "openai-gpt-4o-mini-transcribe",
             Self::XaiStt => "xai-stt",
             Self::ElevenLabsScribeV2 => "elevenlabs-scribe-v2",
+            Self::ElevenLabsScribeV3 => "elevenlabs-scribe-v3",
             Self::DeepgramNova3 => "deepgram-nova-3",
             Self::MistralVoxtral3 => "mistral-voxtral-3",
         }
+    }
+
+    /// The ID that owns this model's OS key item and its saved-key metadata. Settings maps
+    /// and key operations use this ID; requests, consent and History use `self`.
+    pub const fn account(self) -> Self {
+        match self {
+            Self::ElevenLabsScribeV3 => Self::ElevenLabsScribeV2,
+            other => other,
+        }
+    }
+
+    pub fn accounts() -> impl Iterator<Item = Self> {
+        Self::ALL.into_iter().filter(|id| id.account() == *id)
     }
 
     pub(crate) const fn reports_edge_confidence(self) -> bool {
@@ -92,7 +108,7 @@ impl ProviderId {
             Self::GroqWhisperTurbo => groq::TRANSCRIPTIONS_URL,
             Self::OpenAiTranscribe => openai::ORIGIN,
             Self::XaiStt => xai::ORIGIN,
-            Self::ElevenLabsScribeV2 => elevenlabs::ORIGIN,
+            Self::ElevenLabsScribeV2 | Self::ElevenLabsScribeV3 => elevenlabs::ORIGIN,
             Self::DeepgramNova3 => deepgram::ORIGIN,
             Self::MistralVoxtral3 => mistral::ORIGIN,
         }
@@ -104,6 +120,7 @@ impl ProviderId {
             Self::OpenAiTranscribe => "gpt-transcribe",
             Self::XaiStt => "grok-voice-transcribe-2.0",
             Self::ElevenLabsScribeV2 => "scribe_v2",
+            Self::ElevenLabsScribeV3 => "scribe_v3",
             Self::DeepgramNova3 => "nova-3",
             Self::MistralVoxtral3 => "voxtral-mini-transcribe-3-0",
         }
@@ -119,6 +136,7 @@ impl TryFrom<&str> for ProviderId {
             "openai-gpt-4o-mini-transcribe" => Ok(Self::OpenAiTranscribe),
             "xai-stt" => Ok(Self::XaiStt),
             "elevenlabs-scribe-v2" => Ok(Self::ElevenLabsScribeV2),
+            "elevenlabs-scribe-v3" => Ok(Self::ElevenLabsScribeV3),
             "deepgram-nova-3" => Ok(Self::DeepgramNova3),
             "mistral-voxtral-3" => Ok(Self::MistralVoxtral3),
             _ => Err(ProviderError::unsupported_provider()),
@@ -318,8 +336,8 @@ fn build_request(
         ProviderId::GroqWhisperTurbo => groq::build_request(client, request, api_key, origin),
         ProviderId::OpenAiTranscribe => openai::build_request(client, request, api_key, origin),
         ProviderId::XaiStt => xai::build_request(client, request, api_key, origin),
-        ProviderId::ElevenLabsScribeV2 => {
-            elevenlabs::build_request(client, request, api_key, origin)
+        ProviderId::ElevenLabsScribeV2 | ProviderId::ElevenLabsScribeV3 => {
+            elevenlabs::build_request(client, request, api_key, origin, provider_id.model())
         }
         ProviderId::DeepgramNova3 => deepgram::build_request(client, request, api_key, origin),
         ProviderId::MistralVoxtral3 => mistral::build_request(client, request, api_key, origin),

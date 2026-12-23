@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
 import type { HTMLButtonElement, HTMLInputElement, HTMLSelectElement } from 'happy-dom';
 import type { ModelCatalog, ModelEnvelope, ModelStatus } from '../src/lib/runtime/desktop/local-model-client';
-import { defaultSettings, providerOptions, type LocalModel } from '../src/lib/core/settings';
+import { defaultSettings, keyAccount, providerOptions, savedKey as hasKey, type EchoSettings, type LocalModel } from '../src/lib/core/settings';
 import { clientHarness } from './helpers/mount-svelte';
 
 const q4 = 'parakeet-v3-q4-k-m';
@@ -48,7 +48,8 @@ function installing(sequence: number, operationId: string, phase = 'installing')
   return inventory(sequence, { generation: null, operation: { operationId, locale: 'en-GB', phase } });
 }
 
-async function mount(initial = snapshot(1, 'missing'), transcriptionSource: 'hosted' | 'local' = 'hosted', savedKey = false, localModel: LocalModel = q4) {
+async function mount(initial = snapshot(1, 'missing'), transcriptionSource: 'hosted' | 'local' = 'hosted', savedKey = false, localModel: LocalModel = q4,
+  saved: Partial<EchoSettings> = {}) {
   const h = await clientHarness(new URL('../src/lib/ui/dashboard/DashboardApp.svelte', import.meta.url));
   const callbacks = new Map<number, (value: unknown) => void>();
   let callbackId = 0, modelListener = 0, stateListener = 0, stateSequence = 1;
@@ -78,9 +79,9 @@ async function mount(initial = snapshot(1, 'missing'), transcriptionSource: 'hos
   let revision = 1;
   let settingsListener = 0;
   let registration: Promise<void> | undefined;
-  let settings = { ...defaultSettings, transcriptionSource, localModel, languageMode: 'fixed' as const, language: 'pt-BR', customPrompt: 'Preserve' };
+  let settings: EchoSettings = { ...defaultSettings, transcriptionSource, localModel, languageMode: 'fixed', language: 'pt-BR', customPrompt: 'Preserve', ...saved };
   if (localModel === 'apple-speech') settings.appleSpeechLocale = 'en-US';
-  if (savedKey) settings.providerKeySaved = { [settings.providerId]: true };
+  if (savedKey) settings.providerKeySaved = { [keyAccount(settings.providerId)]: true };
   const desktop = { mode: 'desktop', state: 'idle', activeProviderId: settings.providerId, activeShortcut: 'Fn' };
   (h.window as any).__TAURI_INTERNALS__ = {
     metadata: { currentWindow: { label: 'dashboard' } },
@@ -147,13 +148,13 @@ async function mount(initial = snapshot(1, 'missing'), transcriptionSource: 'hos
           return { ...permissions, microphone: granted };
         case 'get_launch_at_login_status': return { registered: false };
         case 'get_diagnostic_context': return { logFilePath: 'fixture' };
-        case 'provider_api_key_presence': return settings.providerKeySaved;
+        case 'provider_api_key_presence': return Object.fromEntries(providerOptions.map(({ id }) => [id, hasKey(settings, id)]));
         case 'set_provider_api_key':
         case 'find_provider_api_key':
         case 'delete_provider_api_key':
           keyTargets.push(args.providerId);
           if (command === 'delete_provider_api_key' && args.providerId === defaultSettings.providerId) throw new Error('private native detail');
-          settings = { ...settings, providerKeySaved: { ...settings.providerKeySaved, [args.providerId]: command !== 'delete_provider_api_key' } };
+          settings = { ...settings, providerKeySaved: { ...settings.providerKeySaved, [keyAccount(args.providerId)]: command !== 'delete_provider_api_key' } };
           revision++;
           return { outcome: 'found' };
         case 'probe_provider': keyTargets.push(args.request.providerId); return { ok: true };
@@ -165,7 +166,7 @@ async function mount(initial = snapshot(1, 'missing'), transcriptionSource: 'hos
             const providerId: typeof settings.providerId = args.patch.providerId ?? settings.providerId;
             expect(args.consent).toEqual({ revision, from: 'local', fromLocalModel: settings.localModel, to: 'hosted', providerId,
               ...(settings.localModel === 'apple-speech' && { fromAppleSpeechLocale: settings.appleSpeechLocale }),
-              keySaved: !!settings.providerKeySaved?.[providerId], discardRetries: true });
+              keySaved: hasKey(settings, providerId), discardRetries: true });
           } else if (settings.transcriptionSource === 'local' && args.patch.localModel) {
             expect(args.consent).toEqual({ revision, from: 'local', fromLocalModel: settings.localModel,
               to: 'local', toLocalModel: args.patch.localModel,
@@ -615,8 +616,17 @@ test('Transcription browsing is passive and selection commits only a verified, s
     expect(m.h.target.textContent).toContain('1 key saved');
     await m.click('[data-section="hosted"]');
     expect(m.focus()).toBe('Hosted models');
-    for (const option of providerOptions) expect(m.h.target.textContent).toContain(option.label);
-    expect(m.h.target.querySelectorAll('article')).toHaveLength(6);
+    const cards = [...m.h.target.querySelectorAll('article')];
+    expect(cards.map(card => card.querySelector('h3')?.textContent)).toEqual(['Whisper Large v3 Turbo', 'GPT-Transcribe', 'Scribe v3', 'Nova-3']);
+    for (const [index, facts] of [
+      ['Groq', 'custom prompt', '$0.04 per audio hour'], ['OpenAI', 'favorite languages', '$0.0045 per minute'],
+      ['ElevenLabs', 'Phrasebook terms', '$0.20 per audio hour'], ['Deepgram', 'favorite languages', '$0.0052 per minute']
+    ].entries()) {
+      expect(cards[index].textContent).toContain(`Processed on ${facts[0]} servers`);
+      for (const fact of facts) expect(cards[index].textContent).toContain(fact);
+    }
+    expect(m.h.target.textContent).toContain('US dollars, checked 2026-12-22');
+    expect(m.h.target.textContent).not.toContain('Older models');
     await m.click('.overview');
     expect(m.focus()).toBe('Transcription');
     await m.click('[data-section="local"]');
@@ -707,6 +717,107 @@ test('Local can adopt, check, replace and remove another model’s key before ex
     expect(m.patches.filter((patch: any) => patch.providerId || patch.transcriptionSource))
       .toEqual([{ providerId: id, transcriptionSource: 'hosted' }]);
     expect(m.h.target.querySelector('.provider-label')?.textContent).toBe('OpenAI');
+  } finally { await m.h.cleanup(); }
+});
+
+// Keep: an upgrade never moves a Scribe v2 user. v3 needs one explicit choice and no new key.
+test('a saved Scribe v2 destination switches to v3 only by choice, and older cards leave with their focus', async () => {
+  const m = await mount(snapshot(1, 'installed'), 'hosted', false, q4, { providerId: 'elevenlabs-scribe-v2',
+    providerKeySaved: { 'elevenlabs-scribe-v2': true, 'xai-stt': true }, providerKeyStatuses: { 'elevenlabs-scribe-v2': 'invalid' } });
+  const cards = (group: string) => [...m.h.target.querySelectorAll(`${group} article`)].map(({ id }) => id.replace('provider-', ''));
+  const hosted = () => m.h.target.querySelector('[data-section="hosted"]')?.textContent;
+  try {
+    await m.providers();
+    expect(hosted()).toContain('6 models');
+    expect(hosted()).toContain('2 keys saved');
+    await m.click('[data-section="hosted"]');
+    expect(m.h.target.querySelector('.destination')?.textContent).toContain('ElevenLabs Scribe v2');
+    expect(cards('')).toHaveLength(6);
+    expect(cards('[aria-labelledby="older-models"]')).toEqual(['xai-stt', 'elevenlabs-scribe-v2']);
+    expect(m.h.target.querySelector('#older-models')?.textContent).toBe('Older models');
+    m.credentials.length = 0;
+    for (const id of ['elevenlabs-scribe-v2', 'elevenlabs-scribe-v3']) {
+      expect(m.h.target.querySelector(`#provider-${id} .warning`)?.textContent).toContain('Key needs attention');
+      await m.click(`#provider-${id} .manage`);
+      expect(m.h.target.querySelector(`#provider-${id} .key-editor`)?.textContent).toContain('This key is shared by Scribe v2 and Scribe v3.');
+    }
+    expect(m.patches).toEqual([]);
+    await m.click('#provider-elevenlabs-scribe-v2 .manage');
+    await m.click('[aria-label="Use model Scribe v3"]');
+    expect(m.h.target.querySelector('dialog[open]')).toBeNull();
+    expect(m.patches).toEqual([{ providerId: 'elevenlabs-scribe-v3', transcriptionSource: 'hosted' }]);
+    expect(m.credentials.filter(command => command !== 'provider_api_key_presence')).toEqual([]);
+    expect(m.h.target.querySelector('.destination')?.textContent).toContain('ElevenLabs Scribe v3');
+    expect(cards('[aria-labelledby="older-models"]')).toEqual(['xai-stt']);
+    expect(m.h.target.querySelector('.key-editor')).toBeNull();
+    expect(m.h.window.document.activeElement?.closest('article')?.id).toBe('provider-elevenlabs-scribe-v3');
+
+    await m.click('[aria-label="Manage key for xAI"]');
+    await m.click('.remove-key');
+    await m.click('dialog[open] button:last-child');
+    expect(m.keyTargets).toEqual(['xai-stt']);
+    expect(cards('')).toEqual(['groq-whisper-turbo', 'openai-gpt-4o-mini-transcribe', 'elevenlabs-scribe-v3', 'deepgram-nova-3']);
+    expect(m.focus()).toBe('Hosted models');
+    expect(m.h.target.querySelector('#older-models')).toBeNull();
+    expect(hosted()).toContain('1 key saved');
+    expect(m.read().providerId).toBe('elevenlabs-scribe-v3');
+    // The lock is free again, so the next card opens.
+    await m.click('[aria-label="Add key for Deepgram"]');
+    expect(m.h.target.querySelector('.key-editor h4')?.textContent).toBe('Deepgram API key');
+  } finally { await m.h.cleanup(); }
+});
+
+test('either Scribe card finds, checks and removes the shared key while Local stays selected', async () => {
+  const m = await mount(snapshot(1, 'installed'), 'local', false, q4, { providerId: 'elevenlabs-scribe-v2' });
+  const v2 = 'elevenlabs-scribe-v2', v3 = 'elevenlabs-scribe-v3';
+  const actions = () => [v2, v3].map(id => m.h.target.querySelector(`#provider-${id} .manage`)?.textContent?.trim());
+  try {
+    await m.providers();
+    await m.click('[data-section="hosted"]');
+    expect(actions()).toEqual(['Add key', 'Add key']);
+    for (const [first, second] of [[v3, v2], [v2, v3]]) {
+      m.keyTargets.length = 0;
+      await m.click(`#provider-${first} .manage`);
+      await m.click('.find-key');
+      expect(actions()).toEqual(['Manage key', 'Manage key']);
+      expect(m.h.target.querySelector('[data-section="hosted"]')?.textContent).toContain('1 key saved');
+      await m.click('.check-key');
+      expect(m.read().providerKeyStatuses).toEqual({ [v2]: 'valid' });
+      await m.click(`#provider-${second} .manage`);
+      await m.click('.check-key');
+      await m.click('.remove-key');
+      await m.click('dialog[open] button:last-child');
+      expect(m.keyTargets).toEqual([first, first, second, second]);
+      expect(actions()).toEqual(['Add key', 'Add key']);
+      expect(m.read().providerKeyStatuses).toEqual({ [v2]: 'unchecked' });
+      await m.click(`#provider-${second} .manage`);
+    }
+    expect(m.read()).toMatchObject({ transcriptionSource: 'local', providerId: v2 });
+    await m.click(`#provider-${v3} .manage`);
+    await m.click('.find-key');
+    m.patches.length = 0;
+    await m.click('[aria-label="Use model Scribe v3"]');
+    expect(m.h.target.querySelector('dialog[open]')?.textContent).toContain('ElevenLabs for Scribe v3');
+    await m.click('dialog[open] button:first-child');
+    expect(m.patches).toEqual([]);
+    expect(m.read()).toMatchObject({ transcriptionSource: 'local', providerId: v2 });
+    await m.click('[aria-label="Use model Scribe v3"]');
+    await m.click('dialog[open] button:last-child');
+    expect(m.patches).toEqual([{ providerId: v3, transcriptionSource: 'hosted' }]);
+  } finally { await m.h.cleanup(); }
+});
+
+test('Setup moves focus to its heading when the focused older model leaves', async () => {
+  const m = await mount(snapshot(1, 'missing'), 'hosted', false, q4, { providerId: 'elevenlabs-scribe-v2' });
+  try {
+    await m.settings();
+    await m.click('.setup-entry');
+    await m.click('.first-launch .primary');
+    expect(m.h.target.querySelector('#setup-hosted')?.textContent).toBe('Hosted · ElevenLabs Scribe v2');
+    m.h.target.querySelector<HTMLButtonElement>('#provider-elevenlabs-scribe-v2')!.focus();
+    await m.externalSelection();
+    expect(m.h.target.querySelector('#provider-elevenlabs-scribe-v2')).toBeNull();
+    expect(m.focus()).toBe('Provider');
   } finally { await m.h.cleanup(); }
 });
 

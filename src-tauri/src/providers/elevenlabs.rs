@@ -1,7 +1,7 @@
-//! ElevenLabs Scribe v2 transcription.
+//! ElevenLabs Scribe transcription. Scribe v2 and v3 differ only in the model name.
 
 use super::{
-    multipart_file, primary_language, sensitive_header, vocabulary, ProviderError, ProviderId,
+    multipart_file, primary_language, sensitive_header, vocabulary, ProviderError,
     TranscriptionRequest, VocabularyRules,
 };
 
@@ -19,9 +19,9 @@ pub(super) fn build_request(
     request: &TranscriptionRequest,
     api_key: &str,
     origin: &str,
+    model: &'static str,
 ) -> Result<reqwest::RequestBuilder, ProviderError> {
-    let mut form =
-        reqwest::multipart::Form::new().text("model_id", ProviderId::ElevenLabsScribeV2.model());
+    let mut form = reqwest::multipart::Form::new().text("model_id", model);
     if let Some(language) = primary_language(request) {
         form = form.text("language_code", language.to_owned());
     }
