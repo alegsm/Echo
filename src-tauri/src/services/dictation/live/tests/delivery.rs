@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures_util::FutureExt;
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::{Data, OpCode};
 use tokio_tungstenite::tungstenite::protocol::frame::Frame;
@@ -339,30 +340,53 @@ fn a_provider_that_never_stops_talking_holds_up_nothing_the_session_says() {
             // and two pings, each of which ends the session if it is not answered.
             let (chunks, before_commit) = (290, 250);
             let (mut heard, mut commits, mut pings) = (Vec::new(), 0, 0);
-            for chunk in 0..chunks {
-                let taken = live.ingress.push(&speech(chunk * CHUNK, CHUNK));
-                assert_eq!(taken, Ok(()), "{chatter:?} held up the audio");
-                tick(Duration::from_millis(100)).await;
+            let (mut spoken, mut goodbye) = (0, false);
+            let opened = Instant::now();
+            // The peer listens and answers until the session ends, which its own bounds see to.
+            let finished = loop {
+                let finished = live.session.finished().now_or_never();
                 for sent in peer.arrived() {
+                    assert!(!goodbye, "{chatter:?}: {sent:?} came after the end");
                     match sent {
-                        Sent::Audio(samples) => heard.extend(samples),
-                        Sent::Commit => {
+                        Sent::Audio(samples) => {
+                            assert_eq!(samples.len(), CHUNK);
+                            heard.extend(samples);
+                        }
+                        Sent::Commit if commits == 0 => {
                             assert_eq!(heard.len(), before_commit * CHUNK);
                             commits += 1;
                             peer.committed(0, "habla sin").await;
                         }
+                        Sent::Commit => {
+                            assert_eq!(heard.len(), chunks * CHUNK, "{chatter:?}");
+                            commits += 1;
+                            peer.finalized(1, "parar").await;
+                        }
                         Sent::Ping => pings += 1,
+                        Sent::Close => goodbye = true,
                         other => panic!("{chatter:?}: received {other:?}"),
                     }
                 }
-            }
-            assert_eq!((commits, pings), (1, 2), "{chatter:?}");
-            live.session.stop(Instant::now());
-            live.ingress.finish();
-            let_quiet_pass(Protocol::Json).await;
+                if let Some(finished) = finished {
+                    break finished;
+                }
+                if spoken < chunks {
+                    let taken = live.ingress.push(&speech(spoken * CHUNK, CHUNK));
+                    assert_eq!(taken, Ok(()), "{chatter:?} held up the audio");
+                    spoken += 1;
+                } else {
+                    // Only the first time counts.
+                    live.session.stop(Instant::now());
+                    live.ingress.finish();
+                }
+                tick(Duration::from_millis(100)).await;
+            };
+            assert_text(finished, "habla sin parar");
             assert!(heard == speech(0, chunks * CHUNK), "the audio changed");
-            peer.finish(1, "parar").await;
-            assert_text(live.session.finished().await, "habla sin parar");
+            assert!(goodbye, "{chatter:?}: no close");
+            assert_eq!(commits, 2, "{chatter:?}");
+            let due = opened.elapsed().as_secs() / 10;
+            assert!((2..=due).contains(&pings), "{chatter:?}: {pings} pings");
         });
     }
 }

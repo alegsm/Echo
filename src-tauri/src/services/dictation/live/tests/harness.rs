@@ -39,6 +39,9 @@ const STEP: Duration = Duration::from_millis(100);
 /// What a wire holds in each direction when a test wants a write to stall: the upgrade, and then
 /// less than two binary audio messages or 32 answers to the longest ping.
 pub(super) const STALLS_SOON: usize = 4_096;
+const LONG_PING: usize = 125;
+/// What the client's answer to a long ping takes: two bytes of header, the mask and the payload.
+pub(super) const LONG_ANSWER: usize = 2 + 4 + LONG_PING;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Protocol {
@@ -349,14 +352,26 @@ impl Peer {
     }
 
     /// Reads nothing more and pings until the client's answers fill `wire`. From then on nothing
-    /// the client says can leave, while it still hears this peer.
-    pub(super) async fn block_the_client(&mut self, wire: &Wire) {
-        let ping = Message::Ping("p".repeat(125).into());
-        for _ in 0..STALLS_SOON / 125 {
-            self.send(ping.clone()).await;
+    /// the client says can leave, while it still hears this peer. Returns the number of answers.
+    pub(super) async fn block_the_client(&mut self, wire: &Wire) -> usize {
+        let pings = STALLS_SOON / LONG_PING;
+        for _ in 0..pings {
+            self.long_ping().await;
             settle().await;
         }
         assert!(wire.is_stalled(), "the answers still leave");
+        pings
+    }
+
+    pub(super) async fn long_ping(&mut self) {
+        self.send(Message::Ping("p".repeat(LONG_PING).into())).await;
+    }
+
+    /// Takes `bytes` from what the client sent, unread. The peer understands the client again
+    /// once whole messages are gone.
+    pub(super) async fn make_room(&mut self, bytes: usize) {
+        let connection = self.socket.get_mut();
+        connection.read_exact(&mut vec![0; bytes]).await.unwrap();
     }
 
     pub(super) async fn failure(&mut self, name: &str) {

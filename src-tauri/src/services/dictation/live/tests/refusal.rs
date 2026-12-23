@@ -122,29 +122,36 @@ async fn reach(wait: Wait, key: Arc<ResolvedKey>) -> (Dictation, Far) {
 #[test]
 fn cancel_and_disposal_end_every_wait_without_another_send_or_preview() {
     for wait in WAITS {
-        for dispose in [false, true] {
+        for (dispose, late_result) in [(false, true), (true, false), (true, true)] {
             run(async {
                 let (mut live, mut far) = reach(wait, Arc::new(KEY.into())).await;
                 live.note_previews();
+                let mut previews = live.session.previews.observer();
                 // This audio is in the queue before the user cancels. It must stay there.
                 let _ = live.ingress.push(&speech(0, CHUNK));
-                if dispose {
-                    drop(live.session);
-                } else {
-                    live.session.cancel();
-                    // A result that arrives now is too late.
-                    if let Far::Open(peer) | Far::Stalled(peer, _) = &mut far {
-                        peer.finalized(0, "demasiado tarde").await;
-                    }
-                    let (finished, elapsed) = ends(&mut live.session, NOW).await;
+                // Only a session that is kept can be canceled. Otherwise it is gone here.
+                let mut kept = (!dispose).then_some(live.session);
+                if let Some(session) = &kept {
+                    session.cancel();
+                }
+                if let (true, Far::Open(peer) | Far::Stalled(peer, _)) = (late_result, &mut far) {
+                    peer.finalized(0, "demasiado tarde").await;
+                }
+                if let Some(session) = &mut kept {
+                    let (finished, elapsed) = ends(session, NOW).await;
                     assert_eq!(finished, Err(LiveFailure::Canceled), "{wait:?}");
                     assert_eq!(elapsed, Duration::ZERO, "{wait:?}");
-                    live.assert_no_new_preview();
+                    let later = session.next_preview().await;
+                    assert!(later.is_none(), "{wait:?} was followed by a preview");
                 }
                 far.left_without_a_word(wait).await;
                 assert_eq!(live.ingress.push(&speech(0, CHUNK)), Err(IngressClosed));
                 tick(Duration::from_secs(1)).await;
                 assert!(!live.listener.has_connection(), "{wait:?} reconnected");
+                assert!(
+                    previews.unseen().is_none(),
+                    "{wait:?} was followed by a preview, disposed: {dispose}"
+                );
             });
         }
     }

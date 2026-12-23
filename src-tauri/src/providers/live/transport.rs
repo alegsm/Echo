@@ -134,14 +134,16 @@ impl<T: AsyncRead + AsyncWrite + Send + Unpin> Connection for T {}
 
 pub(crate) type Socket = WebSocketStream<Box<dyn Connection>>;
 
+pub(crate) use verified::Verified;
+
 /// Connects and verifies the server. No credential is involved yet.
-pub(crate) async fn connect(endpoint: &Endpoint) -> Result<Box<dyn Connection>, TransportError> {
+pub(crate) async fn connect(endpoint: &Endpoint) -> Result<Verified, TransportError> {
     let failed = TransportError::Connect;
     let stream = TcpStream::connect((endpoint.host.as_str(), endpoint.port))
         .await
         .map_err(|_| failed)?;
     stream.set_nodelay(true).map_err(|_| failed)?;
-    secure(endpoint, Box::new(stream)).await
+    verified::secure(endpoint, Box::new(stream)).await
 }
 
 /// `connect`, but over a connection the test may have opened itself.
@@ -149,36 +151,52 @@ pub(crate) async fn connect(endpoint: &Endpoint) -> Result<Box<dyn Connection>, 
 pub(crate) async fn connect_over(
     opened: Option<Box<dyn Connection>>,
     endpoint: &Endpoint,
-) -> Result<Box<dyn Connection>, TransportError> {
+) -> Result<Verified, TransportError> {
     match opened {
-        Some(stream) => secure(endpoint, stream).await,
+        Some(stream) => verified::secure(endpoint, stream).await,
         None => connect(endpoint).await,
     }
 }
 
-/// Verifies the server at the other end of `stream`, unless the endpoint is plaintext.
-async fn secure(
-    endpoint: &Endpoint,
-    stream: Box<dyn Connection>,
-) -> Result<Box<dyn Connection>, TransportError> {
-    let failed = TransportError::Connect;
-    let Some(name) = &endpoint.tls else {
-        return Ok(stream);
-    };
-    let connector = tls_connector().map_err(|_| failed)?;
-    let stream = connector
-        .connect(name.clone(), stream)
-        .await
-        .map_err(|_| failed)?;
-    Ok(Box::new(stream))
+/// Keeps the making of a `Verified` connection in one function. `upgrade`, which sends the key,
+/// takes nothing else, so no way of connecting can carry the key over a `wss` origin without TLS.
+mod verified {
+    use super::{tls_connector, Connection, Endpoint, TransportError};
+
+    /// A connection that `secure` has returned.
+    pub(crate) struct Verified(Box<dyn Connection>);
+
+    impl Verified {
+        pub(super) fn into_connection(self) -> Box<dyn Connection> {
+            self.0
+        }
+    }
+
+    /// Verifies the server at the other end of `stream`, unless the endpoint is plaintext.
+    pub(super) async fn secure(
+        endpoint: &Endpoint,
+        stream: Box<dyn Connection>,
+    ) -> Result<Verified, TransportError> {
+        let failed = TransportError::Connect;
+        let Some(name) = &endpoint.tls else {
+            return Ok(Verified(stream));
+        };
+        let connector = tls_connector().map_err(|_| failed)?;
+        let stream = connector
+            .connect(name.clone(), stream)
+            .await
+            .map_err(|_| failed)?;
+        Ok(Verified(Box::new(stream)))
+    }
 }
 
 /// Sends the one request that carries the key. Any answer but the upgrade is an error.
 pub(crate) async fn upgrade(
     endpoint: &Endpoint,
-    connection: Box<dyn Connection>,
+    connection: Verified,
     (name, value): (HeaderName, HeaderValue),
 ) -> Result<Socket, TransportError> {
+    let connection = connection.into_connection();
     let mut request = (&endpoint.uri)
         .into_client_request()
         .map_err(|_| TransportError::Endpoint)?;

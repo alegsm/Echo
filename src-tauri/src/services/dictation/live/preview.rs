@@ -33,4 +33,25 @@ impl Previews {
         self.0.changed().await.ok()?;
         Some(self.0.borrow_and_update().clone())
     }
+
+    #[cfg(test)]
+    pub(super) fn observer(&self) -> Observer {
+        let mut later = self.0.clone();
+        later.mark_unchanged();
+        Observer(later)
+    }
+}
+
+/// Outlives the session, so that a test can see a preview that comes after it. It keeps to the
+/// rule above: copies only.
+#[cfg(test)]
+pub(super) struct Observer(watch::Receiver<LivePreview>);
+
+#[cfg(test)]
+impl Observer {
+    /// The latest preview, if it came since the last call.
+    pub(super) fn unseen(&mut self) -> Option<LivePreview> {
+        let latest = self.0.borrow_and_update();
+        latest.has_changed().then(|| latest.clone())
+    }
 }
