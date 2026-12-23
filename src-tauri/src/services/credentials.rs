@@ -183,6 +183,8 @@ impl CredentialService {
         })
     }
 
+    /// Refuses while Hosted still selects the account, because no replacement has committed. Once
+    /// left, a retired model cannot be selected again, so a later save cannot undo this check.
     /// Only a confirmed deletion or a missing key clears the marker, because the marker is what
     /// keeps "Delete key" on screen.
     fn remove_retired(
@@ -198,6 +200,9 @@ impl CredentialService {
             .read_settings()
             .map_err(|_| removal_error())?
             .settings;
+        if settings.needs_hosted_model() && settings.provider_id == account {
+            return Err(removal_error());
+        }
         if settings.provider_key_saved.get(account) != Some(&true) {
             return Ok(DeleteOutcome::NotFound);
         }

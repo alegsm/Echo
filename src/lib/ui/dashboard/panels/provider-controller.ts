@@ -28,6 +28,8 @@ type ProviderEffects = {
 };
 type ResultTone = ProviderState['resultTones'][ProviderId];
 
+const chooseFirst = 'Choose a model before you check a key.';
+
 export function keySaved(ctx: Pick<DashboardContext, 'settings' | 'providerKeyPresence'>, id: ProviderId) {
   return ctx.settings().transcriptionSource === 'local'
     ? savedKey(ctx.settings(), id) : ctx.providerKeyPresence()[id] === true;
@@ -58,6 +60,13 @@ export function createProviderController(ctx: ProviderContext, state: ProviderSt
 
   function warning(id: ProviderId) {
     return keyInvalid(ctx, id);
+  }
+
+  /** The last result for `id`. Choosing a model answers the request to choose one. */
+  function result(id: ProviderId): { message?: string; tone?: ResultTone } {
+    const message = state.messages[id];
+    if (message === chooseFirst && !needsHostedModel(ctx.settings())) return {};
+    return { message, tone: state.resultTones[id] };
   }
 
   async function selectProvider(id: ProviderId) {
@@ -231,7 +240,7 @@ export function createProviderController(ctx: ProviderContext, state: ProviderSt
   async function verifyProvider(id: ProviderId) {
     if (providerLocked() || !active || editor() !== id) return;
     if (needsHostedModel(ctx.settings())) {
-      state.messages[id] = 'Choose a model before you check a key.';
+      state.messages[id] = chooseFirst;
       state.resultTones[id] = 'error';
       return;
     }
@@ -312,7 +321,7 @@ export function createProviderController(ctx: ProviderContext, state: ProviderSt
     }
   }
   return {
-    providerLocked, configured, removable, warning, selectProvider,
+    providerLocked, configured, removable, warning, result, selectProvider,
     trapDialogFocus, requestRemoveKey, removeProviderKey, closeRemovalDialog, verifyProvider,
     confirmSave, cancelSave, pendingCurrent, invalidatePendingSave, findSavedKey,
     removalCurrent, invalidateRemoval,

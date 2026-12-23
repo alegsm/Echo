@@ -86,6 +86,41 @@ pub async fn start_audio_capture(
     .await
 }
 
+/// Refuses a capture while Hosted has no usable model, before Echo asks for the microphone.
+fn require_chosen_model<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Result<(), CaptureError> {
+    use tauri::{Emitter, Manager};
+    let runtime = app.try_state::<EchoRuntime>();
+    let loaded = runtime
+        .as_ref()
+        .and_then(|runtime| runtime.needs_hosted_model());
+    let unchosen = match loaded {
+        Some(unchosen) => unchosen,
+        // The runtime holds no settings yet, so the committed row decides.
+        None => {
+            let saved = app
+                .state::<crate::storage::EchoStorage>()
+                .read_settings()
+                .map_err(|_| {
+                    CaptureError::new(CaptureErrorCode::CoordinatorUnavailable, "settings")
+                })?;
+            if let Some(runtime) = &runtime {
+                let _ = runtime.replace_persisted_settings(saved.revision, &saved.settings);
+            }
+            saved.settings.needs_hosted_model()
+        }
+    };
+    if !unchosen {
+        return Ok(());
+    }
+    if let Some(refusal) = runtime.and_then(|runtime| runtime.refuse_unchosen_model()) {
+        let _ = app.emit("echo-desktop-state", refusal);
+    }
+    Err(CaptureError::new(
+        CaptureErrorCode::HostedModelRequired,
+        "settings",
+    ))
+}
+
 async fn start_capture_with<R: tauri::Runtime>(
     request: &StartAudioCaptureRequest,
     window: &WebviewWindow<R>,
@@ -93,7 +128,7 @@ async fn start_capture_with<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     authorize: impl AsyncFnOnce(&PendingCapture, &DesktopAudioCapture) -> Result<(), CaptureError>,
 ) -> Result<CaptureSessionMetadata, CaptureError> {
-    use tauri::{Emitter, Manager};
+    use tauri::Manager;
     validate_purpose_owner(&trusted_owner(window), request.purpose)?;
     let models = app
         .state::<std::sync::Arc<crate::services::local_models::LocalModels>>()
@@ -103,16 +138,7 @@ async fn start_capture_with<R: tauri::Runtime>(
         .engine
         .admit(None)
         .map_err(|_| unavailable("destination"))?;
-    if let Some(refusal) = app
-        .try_state::<EchoRuntime>()
-        .and_then(|runtime| runtime.refuse_unchosen_model())
-    {
-        let _ = app.emit("echo-desktop-state", refusal);
-        return Err(CaptureError::new(
-            CaptureErrorCode::HostedModelRequired,
-            "settings",
-        ));
-    }
+    require_chosen_model(&app)?;
     let epoch = request.arm_repeat.then(|| Epoch::read(&app)).flatten();
     let mut pending = prepare_capture(request, window, capture)?;
     if request.arm_repeat {
@@ -835,11 +861,21 @@ mod tests {
             };
             let asked = std::cell::Cell::new(0);
 
-            // The committed row still decides if the runtime has not read it yet.
+            // The committed row decides if the runtime has not read it yet, and a row nobody can
+            // read allows no recording.
+            db.execute_batch("ALTER TABLE settings RENAME TO unreadable")
+                .unwrap();
+            let unreadable = start("unreadable", &asked).unwrap_err();
+            assert_eq!(unreadable.code, CaptureErrorCode::CoordinatorUnavailable);
+            assert_eq!(asked.get(), 0);
+            db.execute_batch("ALTER TABLE unreadable RENAME TO settings")
+                .unwrap();
             let late = start("late", &asked).unwrap_err();
             assert_eq!(late.code, CaptureErrorCode::HostedModelRequired);
             assert!(!late.retryable);
-            assert_eq!(asked.take(), 1);
+            assert_eq!(asked.get(), 0);
+            assert_eq!(*states.lock().unwrap(), ["hosted_model_required"]);
+            states.lock().unwrap().clear();
 
             let storage = app.state::<EchoStorage>();
             let settings = storage.read_settings().unwrap().settings;

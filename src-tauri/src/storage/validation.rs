@@ -21,6 +21,14 @@ impl PersistedSettings {
             && retired::account(&self.provider_id).is_some()
     }
 
+    /// The source and Local model, with the Apple Speech language while that model is active.
+    fn model_choice(&self) -> (super::TranscriptionSource, super::LocalModel, Option<&str>) {
+        let apple = self.transcription_source == super::TranscriptionSource::Local
+            && self.local_model == super::LocalModel::AppleSpeech;
+        let locale = self.apple_speech_locale.as_deref().filter(|_| apple);
+        (self.transcription_source, self.local_model, locale)
+    }
+
     pub(crate) fn selected_parakeet(&self) -> Option<ModelId> {
         if self.transcription_source != super::TranscriptionSource::Local {
             return None;
@@ -50,8 +58,7 @@ impl PersistedSettings {
         apply_background_settings(&mut next, &patch, &mut changed);
         apply_output_settings(&mut next, patch, &mut changed);
         // Any saved model choice accepts the move, and so does saving Scribe v3 again.
-        let model = |settings: &Self| (settings.transcription_source, settings.local_model);
-        if next.moved_from_scribe_v2 && (chosen || model(&next) != model(self)) {
+        if next.moved_from_scribe_v2 && (chosen || next.model_choice() != self.model_choice()) {
             next.moved_from_scribe_v2 = false;
             if !changed.contains(&SettingsField::ProviderId) {
                 changed.push(SettingsField::ProviderId);

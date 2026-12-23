@@ -144,7 +144,8 @@ export function createDashboardController(state: DashboardState, effects: Dashbo
 
   async function deleteRetiredKey(account: RetiredAccount) {
     if (state.retiredKeys[account]?.busy) return;
-    state.retiredKeys[account] = { ...state.retiredKeys[account], busy: true };
+    // Clearing the last outcome lets screen readers announce the same result again.
+    state.retiredKeys[account] = { busy: true };
     let outcome: RetiredKeyState['outcome'] = 'failed';
     try {
       if (state.runtime) outcome = await state.runtime.deleteProviderApiKey(account);

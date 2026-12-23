@@ -377,6 +377,107 @@ mod tests {
         cleanup(&path);
     }
 
+    // Keep: until a replacement commits, the removed model is still the user's choice, so its key
+    // stays. A key no destination uses may go, also while Local holds the removed ID.
+    #[test]
+    fn a_selected_retired_key_is_deleted_only_after_its_replacement_commits() {
+        use crate::providers::retired;
+        use crate::services::credentials::{tests::CountingStore, AccountStore, CredentialService};
+        use crate::storage::EchoStorage;
+        use std::sync::{Arc, Mutex};
+        use tauri::Listener;
+        const SERVICE: &str = "app.echostt.desktop";
+        for [selected, unused] in [
+            retired::ACCOUNTS,
+            [retired::ACCOUNTS[1], retired::ACCOUNTS[0]],
+        ] {
+            for replacement in [
+                serde_json::json!({"providerId": "deepgram-nova-3"}),
+                serde_json::json!({"transcriptionSource": "local"}),
+            ] {
+                let path = test_database("echo-credential-retired-selected");
+                let store = CountingStore::default();
+                let storage = initialized(&path);
+                for account in retired::ACCOUNTS {
+                    store
+                        .write_item(SERVICE, account, "synthetic-retired")
+                        .unwrap();
+                    storage.set_provider_key_saved(account, true).unwrap();
+                }
+                let connection = rusqlite::Connection::open(&path).unwrap();
+                connection
+                    .execute(
+                        "UPDATE settings SET value_json=json_set(value_json,'$.providerId',?1,
+                         '$.providerKeyStatuses',json_object(?1,'valid'))",
+                        [selected],
+                    )
+                    .unwrap();
+                let row = || -> (u64, String) {
+                    connection
+                        .query_row("SELECT revision,value_json FROM settings", [], |row| {
+                            Ok((row.get(0)?, row.get(1)?))
+                        })
+                        .unwrap()
+                };
+                store.reset_calls();
+                let app = tauri::test::mock_builder()
+                    .manage(CredentialService::new(store.clone()))
+                    .manage(storage)
+                    .build(tauri::test::mock_context(tauri::test::noop_assets()))
+                    .unwrap();
+                let events = Arc::new(Mutex::new(0));
+                for name in ["echo-settings-committed", "echo-credentials-updated"] {
+                    let events = Arc::clone(&events);
+                    app.listen(name, move |_| *events.lock().unwrap() += 1);
+                }
+                let dashboard =
+                    tauri::WebviewWindowBuilder::new(&app, "dashboard", Default::default())
+                        .build()
+                        .unwrap();
+                let delete = |id: &str| {
+                    tauri::async_runtime::block_on(delete_provider_api_key(
+                        id.into(),
+                        dashboard.clone(),
+                    ))
+                };
+
+                let original = row();
+                assert_eq!(
+                    delete(selected).unwrap_err(),
+                    "Credential removal failed. Try again."
+                );
+                assert!(
+                    store.calls().is_empty(),
+                    "{selected}: refusal used the store"
+                );
+                assert_eq!(row(), original);
+                assert_eq!(*events.lock().unwrap(), 0);
+
+                // The other removed model's key is not in use.
+                let deleted = credentials::DeleteOutcome::Deleted;
+                assert_eq!(delete(unused), Ok(deleted));
+
+                let storage = app.state::<EchoStorage>();
+                let revision = storage.read_settings().unwrap().revision;
+                let patch = serde_json::from_value(replacement).unwrap();
+                storage.update_settings(revision, patch).unwrap();
+                assert_eq!(delete(selected), Ok(deleted));
+                assert_eq!(
+                    store.calls(),
+                    ["construct", "delete", "construct", "delete"]
+                );
+                let settings = storage.read_settings().unwrap().settings;
+                for account in retired::ACCOUNTS {
+                    assert_eq!(settings.provider_key_saved.get(account), None);
+                }
+                drop(dashboard);
+                drop(app);
+                drop(connection);
+                cleanup(&path);
+            }
+        }
+    }
+
     #[test]
     fn find_responses_serialize_only_their_outcome() {
         use crate::services::credentials::FindOutcome;

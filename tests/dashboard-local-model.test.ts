@@ -923,6 +923,11 @@ for (const [account, provider, model] of [['xai-stt', 'xAI', 'xAI Grok Voice 2.0
       expect(m.h.target.querySelector('.check-result')?.textContent).toContain('Choose a model before you check a key.');
       expect(m.patches).toEqual([]);
       expect(m.credentials.filter(command => command !== 'provider_api_key_presence')).toEqual([]);
+      // The choice answers the request, while the key editor stays open.
+      await m.click(`${card('groq-whisper-turbo')} .use-model`);
+      expect(m.read().providerId).toBe('groq-whisper-turbo');
+      expect(m.h.target.querySelector('.check-result')?.textContent).toBe('');
+      expect(m.h.target.querySelector('.check-result .result-dot')).toBeNull();
     } finally { await m.h.cleanup(); }
   });
 
@@ -953,7 +958,15 @@ for (const [account, provider, model] of [['xai-stt', 'xAI', 'xAI Grok Voice 2.0
         return;
       }
       // The failed deletion keeps its button, and a retry keeps the focus there.
+      const region = [...m.h.target.querySelectorAll('.outcome')].find(node => node.textContent === message)!;
+      const release = m.hold();
       const button = await press(m, unused[0], 'Delete key');
+      // Screen readers announce a change only, so the same result must leave before it returns.
+      expect(region.isConnected).toBe(true);
+      expect(region.textContent).toBe('');
+      expect(notices(m)).toContain(unused[0]);
+      release(); await m.settle();
+      expect(region.textContent).toBe(message);
       expect(outcomes(m)).toEqual([message]);
       expect(m.h.window.document.activeElement).toBe(button as never);
       m.answerDeletion('not_found');
@@ -1029,7 +1042,17 @@ test('choosing a tile in Setup replaces a removed model and deletes its key', as
     // With no other key saved, Echo opens Setup by itself.
     await m.click('.first-launch .primary');
     expect(notices(m)).toEqual(['Choose a transcription model', 'Unused Mistral key']);
+    // Browsers drop focus from a button that becomes disabled, and happy-dom does not.
+    const release = m.hold();
     await m.click(card('openai-gpt-4o-mini-transcribe'));
+    const tiles = [...m.h.target.querySelectorAll<HTMLButtonElement>('.provider')];
+    expect(tiles.map(tile => [tile.disabled, tile.getAttribute('aria-disabled')])).toEqual(tiles.map(() => [false, 'true']));
+    await m.click(card('deepgram-nova-3'));
+    expect(m.writes).toHaveLength(1);
+    m.h.target.querySelector<HTMLButtonElement>(card('openai-gpt-4o-mini-transcribe'))!.focus();
+    release(); await m.settle();
+    expect(m.writes).toHaveLength(1);
+    expect(tiles.map(tile => tile.getAttribute('aria-disabled'))).toEqual(tiles.map(() => 'false'));
     expect(m.deletions).toEqual([['xai-stt', 'hosted', 'openai-gpt-4o-mini-transcribe']]);
     expect(outcomes(m)).toEqual(['Your xAI key was deleted.']);
     expect(notices(m)).toEqual(['Unused Mistral key']);

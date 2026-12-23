@@ -25,7 +25,7 @@
   let findButton = $state<HTMLButtonElement | null>(null);
   // Search results move focus only when it was lost with the disabled or unmounted button.
   const focusUnclaimed = () => [null, document.body, findButton].includes(document.activeElement as HTMLButtonElement | null);
-  const { providerLocked, configured, removable, warning, selectProvider,
+  const { providerLocked, configured, removable, warning, result, selectProvider,
     removalCurrent, invalidateRemoval, trapDialogFocus, requestRemoveKey, removeProviderKey, closeRemovalDialog, verifyProvider, confirmSave, cancelSave, pendingCurrent, invalidatePendingSave, findSavedKey, dispose } = createProviderController(ctx, viewState, {
     tick, editor: () => provider?.id,
     dialog: () => ({
@@ -55,6 +55,7 @@
 </script>
 
 {#snippet keyEditor(provider: Provider)}
+  {@const { message, tone } = result(provider.id)}
   <p class="disclosure">Check key sends silent audio to {provider.label}. Provider charges may apply.</p>
   <div class="credential-row">
     <div class="field-wrap">
@@ -72,12 +73,13 @@
       {#if platform === 'macos'}<span>macOS may ask you to allow Echo access.</span>{/if}
     </div>
   {/if}
-  <p class="check-result" role="status">{#if pendingMessage || viewState.messages[provider.id]}{#if pendingMessage || viewState.resultTones[provider.id]}<span class="result-dot" class:loading={!!pendingMessage} class:success={viewState.resultTones[provider.id] === 'success'} class:error={viewState.resultTones[provider.id] === 'error'} aria-hidden="true"></span>{/if}{pendingMessage || viewState.messages[provider.id]}{/if}</p>
+  <p class="check-result" role="status">{#if pendingMessage || message}{#if pendingMessage || tone}<span class="result-dot" class:loading={!!pendingMessage} class:success={tone === 'success'} class:error={tone === 'error'} aria-hidden="true"></span>{/if}{pendingMessage || message}{/if}</p>
 {/snippet}
 
 {#snippet modelTile(option: Provider)}
   {@const selected = provider?.id === option.id}
-  <button {@attach dashboardGlow} id="provider-{option.id}" type="button" class="provider" aria-label={modelLabel(option.id)} aria-describedby="provider-facts-{option.id}{warning(option.id) ? ` provider-warning-${option.id}` : ''}" class:echo-lit={selected} aria-pressed={selected} disabled={providerLocked() && !selected} onclick={() => void selectProvider(option.id)}>
+  <!-- A pending save uses aria-disabled so the chosen tile keeps keyboard focus. selectProvider guards the lock. -->
+  <button {@attach dashboardGlow} id="provider-{option.id}" type="button" class="provider" aria-label={modelLabel(option.id)} aria-describedby="provider-facts-{option.id}{warning(option.id) ? ` provider-warning-${option.id}` : ''}" class:echo-lit={selected} aria-pressed={selected} aria-disabled={providerLocked() && !selected} onclick={() => void selectProvider(option.id)}>
     <span><b>{option.label}</b><small>{names[option.model]}</small><span id="provider-facts-{option.id}">{#each modelFacts(option) as fact (fact)}<small>{fact}</small>{/each}{#if sharingNotice(ctx.settings(), option.id)}<small>{sharingNotice(ctx.settings(), option.id)}</small>{/if}{#if configured(option.id)}<small>Configured</small>{/if}</span></span>
     {#if warning(option.id)}<span id="provider-warning-{option.id}" class="warning" role="img" aria-label="Credential needs attention">⚠</span>
     {:else if selected}<svg class="selected-mark" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="m5 12 4 4L19 6" /></svg>{/if}
@@ -132,7 +134,7 @@
   h2 { margin: 0; font: var(--t-caps); letter-spacing: 0.08em; text-transform: uppercase; color: var(--echo-fg-3); }
   .card-head > span { font: var(--t-meta); color: var(--echo-fg-3); }
   button { border: 0; color: var(--echo-fg); cursor: pointer; font: 500 13px/1 var(--font); }
-  button:disabled, input:disabled { opacity: 0.45; cursor: default; }
+  button:disabled, button[aria-disabled='true'], input:disabled { opacity: 0.45; cursor: default; }
   .providers { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; padding: 12px 0; }
   .provider { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 11px 14px; border-radius: 14px; background: var(--echo-well); box-shadow: inset 0 0 0 1px var(--echo-hairline); text-align: left; min-width: 0; }
   .provider[aria-pressed='true'] { background: var(--echo-fill-2); box-shadow: none; }

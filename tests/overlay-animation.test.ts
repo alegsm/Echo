@@ -1481,6 +1481,35 @@ test('a removed Hosted model shows Choose a model and the refusal names where to
   } finally { await h.cleanup(); }
 });
 
+// Keep: the compact overlay is the only window a user sees while dictating.
+test('a refused recording says where to choose a model without expanding, then clears', async () => {
+  const h = await overlay();
+  const refuse = async () => {
+    await h.send({ type: 'state_changed', snapshot: { ...initialOverlayState().snapshot, activeProviderId: 'xai-stt',
+      state: 'error', lastError: 'hosted_model_required' } });
+    await h.send({ type: 'error', code: 'hosted_model_required', message: '' });
+  };
+  const pill = () => h.target.querySelector('[data-preview-pill] [data-transcription-notice]')?.textContent;
+  const message = 'Choose a transcription model in Transcription > Hosted models.';
+  try {
+    h.reduced(true);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await refuse();
+      expect(h.target.querySelector('main')?.classList.contains('expanded')).toBeFalse();
+      expect(pill()).toBe(message);
+      // One announcement, from the alert.
+      expect(h.target.querySelector('[role="alert"]')?.textContent).toBe(message);
+      expect([...h.target.querySelectorAll('[role="status"]')].some(node => node.textContent.includes(message))).toBeFalse();
+      for (const timer of [...h.timers.values()]) if (timer.delay === 4000) timer.fn();
+      await h.settle();
+      expect(pill()).toBeUndefined();
+    }
+    // Other errors keep their detail for the expanded view.
+    await h.send({ type: 'error', code: 'provider_failed', message: '' });
+    expect(pill()).toBeUndefined();
+  } finally { await h.cleanup(); }
+});
+
 test('Q8 recovery names the selected variant', async () => {
   const h = await overlay();
   try {

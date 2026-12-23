@@ -187,6 +187,13 @@ impl EchoRuntime {
         Ok(inner.envelope())
     }
 
+    /// Whether Hosted has no usable model, or `None` until the committed settings are loaded.
+    pub(crate) fn needs_hosted_model(&self) -> Option<bool> {
+        let inner = self.lock().ok()?;
+        inner.settings_revision?;
+        Some(inner.settings.needs_hosted_model())
+    }
+
     /// Refuses a capture while Hosted has no usable model. Reads the committed settings held in
     /// memory, so a key released right after this still finds the capture it must cancel.
     pub(crate) fn refuse_unchosen_model(&self) -> Option<DesktopStateEnvelope> {

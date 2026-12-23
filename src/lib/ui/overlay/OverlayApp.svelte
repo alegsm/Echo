@@ -263,8 +263,8 @@
       if (!mounted || generation !== terminalGeneration) return;
       terminalStateTimer = undefined;
       viewState.terminalStateVisible = false;
-      if (viewState.interruptionError) {
-        viewState.interruptionError = false;
+      if (viewState.compactError) {
+        viewState.compactError = false;
         refreshPreviewWindow();
       }
       viewState.copyStatus = null;

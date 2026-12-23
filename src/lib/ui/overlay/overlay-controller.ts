@@ -47,7 +47,7 @@ export function initialOverlayState() {
     warningAnnouncement: '',
     captureIntentId: undefined as string | undefined,
     transcriptionNotice: '',
-    interruptionError: false,
+    compactError: false,
     unsaved: [] as { id: string; text: string }[],
     copyNotice: '', repeatFailed: false,
     copyAnnouncement: ''
@@ -83,7 +83,7 @@ export function overlayPresentation(state: OverlayState) {
   const unsavedCount = state.unsaved.length;
   const recoveryNotice = recovery?.interrupted && !isBusy
     ? `Interrupted · Open to recover · ${recovery.secondsRemaining}s`
-    : state.interruptionError && terminalStateVisible && !isBusy && actionError ? actionError
+    : state.compactError && terminalStateVisible && !isBusy && actionError ? actionError
     : unsavedCount > 1 && !isBusy ? `${unsavedCount} unsaved · Open to read`
     : unsavedCount && !isBusy ? 'Not saved · Open to read'
     : recovery && !isBusy && !isLoading && !state.copyNotice
@@ -341,7 +341,8 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
 
     if (event.type === 'error') {
       state.actionError = event.message || errorLabels[event.code];
-      state.interruptionError = event.interrupted === true;
+      // The compact overlay shows these itself, because the user must act or has lost speech.
+      state.compactError = event.interrupted === true || event.code === 'hosted_model_required';
       state.copyStatus = null;
       effects.showTerminalStateTemporarily();
     }

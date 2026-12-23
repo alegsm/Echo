@@ -237,7 +237,14 @@ fn hosted_speech_bootstrap_accepts_every_known_id_and_refuses_unknown_without_re
         for local in [false, true] {
             let path = hosted_speech_database(id, local);
             for key_saved in [false, true] {
-                if let Some(account) = PRE_V3_IDS.into_iter().find(|other| *other == id) {
+                // Scribe v3 reads the key saved for Scribe v2.
+                let account = if id == SCRIBE_V3 {
+                    "elevenlabs-scribe-v2"
+                } else {
+                    id
+                };
+                let known = PRE_V3_IDS.contains(&account);
+                if known {
                     let mut row: serde_json::Value =
                         serde_json::from_str(&saved_row(&path).1).unwrap();
                     row["providerKeySaved"][account] = key_saved.into();
@@ -253,6 +260,9 @@ fn hosted_speech_bootstrap_accepts_every_known_id_and_refuses_unknown_without_re
                     let app = app(store.clone());
                     match bootstrap(&app, path.parent().unwrap()) {
                         Ok(saved) => {
+                            assert!(known, "{id} started");
+                            let marker = saved.settings.provider_key_saved.get(account);
+                            assert_eq!(marker == Some(&true), key_saved, "{id}");
                             // Scribe v2 opens as Scribe v3; the other removed models stay.
                             let moved = id == "elevenlabs-scribe-v2";
                             let opened_as = if moved { SCRIBE_V3 } else { id };
@@ -261,10 +271,13 @@ fn hosted_speech_bootstrap_accepts_every_known_id_and_refuses_unknown_without_re
                             let snapshot = app.state::<EchoRuntime>().desktop_snapshot().unwrap();
                             assert_eq!(snapshot.snapshot.active_provider_id, opened_as);
                         }
-                        Err(error) if !key_saved => {
+                        Err(error) => {
+                            assert!(
+                                !known,
+                                "{id} local={local} key_saved={key_saved} did not start: {error}"
+                            );
                             refused.push(format!("{id} local={local}: {error}"))
                         }
-                        Err(_) => (),
                     }
                     assert!(app.webview_windows().is_empty());
                     assert!(store.calls().is_empty());

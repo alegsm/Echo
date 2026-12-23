@@ -1976,31 +1976,47 @@ fn read_by_0_5_2(row: &str) -> Result<(String, Vec<String>), String> {
     Ok((id.into(), saved.map(|(id, _)| id.clone()).collect()))
 }
 
-const RETIRED_CASES: [(&str, &str, &[&str]); 7] = [
-    ("elevenlabs-scribe-v2", "valid", &["elevenlabs-scribe-v2"]),
-    ("elevenlabs-scribe-v2", "", &[]),
-    ("xai-stt", "valid", &["xai-stt"]),
-    ("xai-stt", "", &[]),
-    ("mistral-voxtral-3", "invalid", &["mistral-voxtral-3"]),
-    ("mistral-voxtral-3", "", &[]),
+/// A saved Hosted model, the key statuses and the accounts with a saved key.
+type RetiredCase = (
+    &'static str,
+    &'static [(&'static str, &'static str)],
+    &'static [&'static str],
+);
+
+const RETIRED_CASES: [RetiredCase; 7] = [
+    (
+        "elevenlabs-scribe-v2",
+        &[("elevenlabs-scribe-v2", "valid")],
+        &["elevenlabs-scribe-v2"],
+    ),
+    ("elevenlabs-scribe-v2", &[], &[]),
+    ("xai-stt", &[("xai-stt", "valid")], &["xai-stt"]),
+    ("xai-stt", &[], &[]),
+    (
+        "mistral-voxtral-3",
+        &[("mistral-voxtral-3", "invalid")],
+        &["mistral-voxtral-3"],
+    ),
+    ("mistral-voxtral-3", &[], &[]),
     // Another model is in use, and two keys are left over.
-    ("groq-whisper-turbo", "", &["mistral-voxtral-3", "xai-stt"]),
+    (
+        "groq-whisper-turbo",
+        &[("xai-stt", "valid"), ("mistral-voxtral-3", "unchecked")],
+        &["mistral-voxtral-3", "xai-stt"],
+    ),
 ];
 
 // Keep: every 0.5.2 destination opens without a write, and unrelated saves leave a row that
 // 0.5.2 still opens on the same model with the same saved keys.
 #[test]
 fn rows_from_0_5_2_keep_their_destination_through_unrelated_saves() {
-    for (id, status, saved) in RETIRED_CASES {
+    for (id, statuses, saved) in RETIRED_CASES {
         for local in [false, true] {
             let path = test_database("from-0.5.2");
             drop(initialized(&path));
             let connection = Connection::open(&path).unwrap();
-            let statuses = match status {
-                "" => serde_json::json!({}),
-                status => serde_json::json!({ id: status }),
-            };
-            let mut original = row_0_5_2(id, statuses, saved);
+            let written: std::collections::BTreeMap<_, _> = statuses.iter().copied().collect();
+            let mut original = row_0_5_2(id, serde_json::json!(written), saved);
             if local {
                 original = original.replacen('{', r#"{"transcriptionSource":"local","#, 1);
                 connection
@@ -2045,6 +2061,10 @@ fn rows_from_0_5_2_keep_their_destination_through_unrelated_saves() {
                 let key = moved && !saved.is_empty();
                 let scribe = settings.provider_key_statuses.get("elevenlabs-scribe-v2");
                 assert_eq!(scribe.is_some(), key, "{case}");
+                // A removed model's key status says nothing any more. Its marker stays.
+                for account in ["xai-stt", "mistral-voxtral-3"] {
+                    assert_eq!(settings.provider_key_statuses.get(account), None, "{case}");
+                }
                 settings
             };
             for _ in 0..2 {
@@ -2073,6 +2093,10 @@ fn rows_from_0_5_2_keep_their_destination_through_unrelated_saves() {
             keys.sort();
             let after = stored().1;
             assert!(!after.contains("movedFromScribeV2"), "{case}");
+            let row: serde_json::Value = serde_json::from_str(&after).unwrap();
+            for account in ["xai-stt", "mistral-voxtral-3"] {
+                assert_eq!(row["providerKeyStatuses"].get(account), None, "{case}");
+            }
             if local {
                 let refused = read_by_0_5_2(&after).unwrap_err();
                 assert_eq!(refused, "unknown field transcriptionSource", "{case}");
@@ -2167,6 +2191,53 @@ fn the_scribe_move_ends_only_with_a_saved_model_choice() {
                 Ok(("groq-whisper-turbo".into(), keys))
             );
         }
+        drop(storage);
+        cleanup(&path);
+    }
+}
+
+// Keep: with Apple Speech active its language is part of the destination, so a new one is a
+// choice. While another destination is active, the saved language is not.
+#[test]
+fn an_active_apple_language_change_ends_the_scribe_move() {
+    use serde_json::json;
+    for (source, model, ends) in [
+        ("local", "apple-speech", true),
+        ("hosted", "apple-speech", false),
+        ("local", LOCAL_MODEL_Q8, false),
+    ] {
+        let path = test_database("scribe-move-apple");
+        let storage = initialized(&path);
+        let save = |patch: serde_json::Value| {
+            let revision = storage.read_settings().unwrap().revision;
+            let patch = serde_json::from_value(patch).unwrap();
+            storage.update_settings(revision, patch).unwrap().current
+        };
+        save(
+            json!({"transcriptionSource": source, "localModel": model, "appleSpeechLocale": "en-US"}),
+        );
+        Connection::open(&path)
+            .unwrap()
+            .execute(
+                "UPDATE settings SET value_json=json_set(value_json,'$.providerId','elevenlabs-scribe-v2')",
+                [],
+            )
+            .unwrap();
+        for patch in [
+            json!({"debugLoggingEnabled": true}),
+            json!({"appleSpeechLocale": "en-US"}),
+        ] {
+            assert!(save(patch).settings.moved_from_scribe_v2);
+        }
+        let saved = save(json!({"appleSpeechLocale": "fr-CA"}));
+        assert_eq!(saved.settings.apple_speech_locale.as_deref(), Some("fr-CA"));
+        assert_eq!(
+            saved.settings.moved_from_scribe_v2, !ends,
+            "{source} {model}"
+        );
+        drop(storage);
+        let storage = initialized(&path);
+        assert_eq!(storage.read_settings().unwrap(), saved);
         drop(storage);
         cleanup(&path);
     }
