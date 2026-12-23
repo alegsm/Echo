@@ -16,13 +16,13 @@
   import { invoke } from '@tauri-apps/api/core';
   import { listen } from '@tauri-apps/api/event';
   import { createPolishClient } from '#lib/runtime/desktop/polish-client.ts';
-  import { createPolishCredentialsClient } from '#lib/runtime/desktop/polish-credentials-client.ts';
+  import { createProviderCredentialsClient } from '#lib/runtime/desktop/provider-credentials-client.ts';
   import './dashboard-app.css';
   import './dashboard-tokens.css';
   import { observeDashboardMotion } from './dashboard-motion';
   import ParticleField from './ParticleField.svelte';
   import { createEchoRuntime } from '#lib/runtime/runtime.ts';
-  import { provideDashboardContext } from './context.js';
+  import { provideDashboardContext, provideKeys } from './context';
   import { createDashboardController, initialDashboardState } from './dashboard-controller';
   import DashboardNav from './nav/DashboardNav.svelte';
   import TitleBar from './TitleBar.svelte';
@@ -35,6 +35,7 @@
   import FirstLaunchPanel from './panels/FirstLaunchPanel.svelte';
   import AlertBanner from './AlertBanner.svelte';
   import ModelNotices from './ModelNotices.svelte';
+  import { createKeyController, initialKeyState } from './panels/key-controller';
   import { createPolishController, initialPolishState } from './panels/polish-controller';
 
   let { initialState = {} }: {
@@ -47,22 +48,29 @@
   // Component-owned proxies keep controller writes reactive across panel remounts.
   const viewState = $state(initialDashboardState(initial));
   const editor = $state(initialReplacementsState());
+  const keyState = $state(initialKeyState());
   const polishState = $state(initialPolishState());
   let scroller: HTMLElement;
   function focusLostToHeading() {
     if (document.activeElement === document.body) scroller.querySelector<HTMLElement>('h1')?.focus();
   }
   const controller = createDashboardController(viewState, {
-    leavePolish: () => polish.leave(),
+    leavePage: tab => {
+      keys.leave();
+      if (tab === 'polish') polish.leave();
+    },
     resetScroll: () => { scroller.scrollTop = 0; },
     focusHeading: focusLostToHeading,
     focusModels: section => {
       scroller.querySelector('.model-catalog')?.scrollTo?.(0, 0);
       scroller.querySelector<HTMLElement>(section ? '.section-heading h2' : 'h1')?.focus({ preventScroll: true });
     },
-    snapshotChanged: () => polish.snapshotChanged(),
+    snapshotChanged: () => {
+      keys.snapshotChanged();
+      polish.snapshotChanged();
+    },
     credentialsChanged: () => polish.credentialsChanged(),
-    reconcileKey: presence => polish.reconcileKey(presence),
+    reconcileKey: () => polish.reconcileKey(),
     settingsChanged: status => polish.strength.settingsChanged(status),
     focusLanguages: () => {
       const heading = document.getElementById('settings-languages');
@@ -75,14 +83,17 @@
       heading?.scrollIntoView({ block: 'start' });
     }
   });
+  const keys = createKeyController(controller.context, keyState, createProviderCredentialsClient({ invoke, listen }));
   const polish = createPolishController(controller.context, polishState, () => viewState.settingsTab === 'polish',
-    createPolishClient({ invoke, listen }), createPolishCredentialsClient({ invoke, listen }));
+    createPolishClient({ invoke, listen }), keys);
   const { selectTab } = controller;
   const alert = $derived(controller.alert());
   provideDashboardContext(controller.context);
+  provideKeys(keys);
   onMount(() => controller.mount(() => createEchoRuntime({ hotkeyOwner: false }), html));
   onDestroy(() => {
     polish.dispose();
+    keys.dispose();
     html?.removeAttribute('data-theme');
     html?.removeAttribute('data-accent');
   });

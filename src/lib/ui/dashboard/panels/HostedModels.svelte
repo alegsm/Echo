@@ -1,17 +1,19 @@
 <script lang="ts">
   import { hostedLanguageNotice } from './languages-controller';
-  import { onDestroy, tick } from 'svelte';
+  import { onDestroy, onMount, tick } from 'svelte';
   import { needsHostedModel, providerOptions, ratesCheckedOn, type ProviderId } from '#lib/core/settings.ts';
-  import { getDashboardContext } from '../context';
+  import { getDashboardContext, getKeys } from '../context';
   import DashboardCard from '../layout/DashboardCard.svelte';
   import ModelHeading from './ModelHeading.svelte';
   import ModelOption from './ModelOption.svelte';
-  import ProviderPanel from './ProviderPanel.svelte';
+  import KeyEditor from './KeyEditor.svelte';
+  import { keyStates } from './key-controller';
   import { keyInvalid, keySaved } from './provider-controller';
   import { modelFacts, modelOptions, names, operationFor, selectionLocked, saveDestination, type ProviderOperation } from './provider-selection';
 
   const ctx = getDashboardContext();
-  const initial = $state<ProviderOperation>({ busy: false, checking: null });
+  const keys = getKeys();
+  const initial = $state<ProviderOperation>({ busy: false });
   const operation = operationFor(ctx, initial);
   const locked = $derived(selectionLocked(ctx, operation));
   // The first choice needs no key, because a key can be checked only for a chosen model.
@@ -19,6 +21,7 @@
   let editor = $state<ProviderId>();
   let error = $state<{ id: ProviderId; message: string }>();
   let mounted = true;
+  onMount(() => void keys.refresh());
   onDestroy(() => { mounted = false; });
 
   async function edit(id: ProviderId, trigger: HTMLButtonElement) {
@@ -73,6 +76,7 @@
       <ul class="model-facts" aria-label="{names[option.model]} details">
         {#each modelFacts(option) as fact (fact)}<li>{fact}</li>{/each}
       </ul>
+      {#if editor !== id}<p class="key-state">Key: {keyStates[keys.keyState({ kind: 'speech', id })]}</p>{/if}
       {#if setting}<ModelOption option={setting} {operation} />{/if}
       {#if saved && keyInvalid(ctx, id)}
         <p class="warning">Key needs attention. Check or replace it before recording.</p>
@@ -80,7 +84,7 @@
         <p class="warning">A key is required. Select Add key to paste one or find a saved key.</p>
       {/if}
       {#if error?.id === id && !active}<p role="alert">{error.message}</p>{/if}
-      {#if editor === id}<ProviderPanel target={id} />{/if}
+      {#if editor === id}<KeyEditor use={{ kind: 'speech', id }} />{/if}
     </DashboardCard>
   </article>
 {/each}
@@ -90,6 +94,7 @@
   button { display: inline-flex; gap: 6px; align-items: center; border: 0; border-radius: var(--r-bar); background: var(--echo-fill-1); box-shadow: inset 0 0 0 1px var(--echo-fill-3); padding: 7px 13px; min-height: 34px; color: var(--echo-fg); font: 500 13px/1.3 var(--font); cursor: pointer; }
   .manage:enabled:hover, button[aria-expanded=true] { background: var(--echo-fill-3); }
   button:disabled, button[aria-disabled=true] { opacity: .55; cursor: default; }
+  .key-state { font: var(--t-meta); color: var(--echo-fg-2); margin: 0; }
   .warning, [role=alert] { font: var(--t-meta); color: var(--tone-handsfree); margin: 0; }
   [role=alert] { color: var(--tone-error-text); }
 </style>

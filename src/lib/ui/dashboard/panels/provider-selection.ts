@@ -55,8 +55,6 @@ export type ProviderOperation = {
   busy: boolean;
   appleInstalling?: boolean;
   appleSequence?: number;
-  checking: ProviderId | null;
-  finding?: ProviderId | null;
   confirmDestination?: (consent: DestinationConsent) => Promise<boolean>;
 };
 type SelectionContext = Pick<DashboardContext, 'settings' | 'updateSettings' | 'settingsRevision'

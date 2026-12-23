@@ -4,7 +4,7 @@ use super::{
     Grant, HostedModel, Ready,
 };
 use crate::services::{
-    credentials::{polish::Source, CredentialService},
+    credentials::{polish::ResolvedKey, CredentialService},
     local_engine::Supervisor,
 };
 use std::{path::PathBuf, sync::Arc};
@@ -481,8 +481,8 @@ mod shared {
         pub fn use_hosted(
             &self,
             credentials: &CredentialService,
+            storage: &EchoStorage,
             model: HostedModel,
-            source: Source,
             generation: &str,
             credential_generation: String,
         ) -> Result<Envelope> {
@@ -491,7 +491,6 @@ mod shared {
             let grant = Grant {
                 model_id: model,
                 provider: model.provider(),
-                source,
                 credential_generation,
                 grant_id: uuid(),
                 active: true,
@@ -500,7 +499,7 @@ mod shared {
                 #[cfg(test)]
                 self.0.transport.clone(),
             )?;
-            let event = credentials.polish.with_saved(&grant, |manager, identity| {
+            let event = credentials.permit(storage, &grant, |manager, reader| {
                 let mut s = self.lock();
                 if !Arc::ptr_eq(&manager.0, &self.0)
                     || s.closed
@@ -513,12 +512,8 @@ mod shared {
                 if s.status.generation != generation {
                     return Err("stale_generation");
                 }
-                let sender = hosted::Sender::new(
-                    grant.clone(),
-                    credentials.reader(identity),
-                    self.0.slot.clone(),
-                    transport,
-                );
+                let sender =
+                    hosted::Sender::new(grant.clone(), reader, self.0.slot.clone(), transport);
                 s.revoke();
                 s.status.selected_model_id = None;
                 s.status.hosted = Some(grant.clone());
@@ -529,6 +524,19 @@ mod shared {
             drop(setup);
             self.emit(event.clone());
             Ok(event)
+        }
+
+        /// Asks the provider once whether `key` may use `model`. It turns nothing on.
+        pub async fn check_key(
+            &self,
+            model: HostedModel,
+            key: &ResolvedKey,
+        ) -> Result<Option<bool>> {
+            let transport = hosted::Transport::new(
+                #[cfg(test)]
+                self.0.transport.clone(),
+            )?;
+            Ok(hosted::check_key(transport, model, key).await)
         }
 
         pub fn allows(&self, grant: &Grant, ready: &Ready, deadline: tokio::time::Instant) -> bool {

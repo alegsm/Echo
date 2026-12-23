@@ -371,13 +371,9 @@ mod tests {
     #[test]
     fn both_status_writers_revoke_only_the_rejected_transcription_reference() {
         use super::super::{pipeline, probe};
-        use crate::providers::{ProviderError, ProviderErrorCode};
+        use crate::providers::{keys::KeyProvider, ProviderError, ProviderErrorCode};
         use crate::services::local_models::LocalModels;
-        use credentials::{
-            polish::{Action, Provider, Source},
-            tests::CountingStore,
-            CredentialService,
-        };
+        use credentials::{polish::Action, tests::CountingStore, CredentialService};
         let dir = tempfile::tempdir().unwrap();
         let models = std::sync::Arc::new(LocalModels::new(dir.path().into()));
         let app = tauri::test::mock_builder()
@@ -442,16 +438,13 @@ mod tests {
         for from_check in [false, true] {
             let id = ProviderId::GroqWhisperTurbo;
             save_valid(id);
-            let index = entries()
-                .iter()
-                .position(|e| e["provider"] == "groq" && e["source"] == "transcription")
-                .unwrap();
+            let index = KeyProvider::Groq as usize;
+            assert_eq!(entries()[index]["provider"], "groq");
             let job = service
                 .polish
                 .begin(
                     &models.engine,
-                    Provider::Groq,
-                    Source::Transcription,
+                    KeyProvider::Groq,
                     entries()[index]["generation"].as_str().unwrap(),
                     Action::Inspect,
                 )
@@ -470,13 +463,15 @@ mod tests {
                     assert_eq!(*entry, before[i])
                 }
             }
-            // AI Correction never observes the Deepgram speech key.
-            let snapshot = || serde_json::to_value(service.polish.snapshot().unwrap()).unwrap();
-            let before = snapshot();
+            // A refused Deepgram key says nothing about any other company's key.
             let id = ProviderId::DeepgramNova3;
+            let index = id.key_provider() as usize;
             save_valid(id);
+            let before = entries();
             reject(id, from_check);
-            assert_eq!(snapshot(), before);
+            for (i, entry) in entries().iter().enumerate() {
+                assert_eq!(*entry == before[i], i != index, "{entry}");
+            }
         }
     }
 

@@ -1,6 +1,8 @@
 import { expect, test } from 'bun:test';
 import { EventTarget, type HTMLButtonElement as TestButton } from 'happy-dom';
 import { clientHarness } from './helpers/mount-svelte';
+import { nativeKeys } from './helpers/native-keys';
+import { createProviderCredentialsClient } from '../src/lib/runtime/desktop/provider-credentials-client';
 import { defaultSettings } from '../src/lib/core/settings';
 
 // Keep: intact components own their real subscriptions, frames and shine timers.
@@ -86,21 +88,26 @@ test('a provider check settles its result while its background decoration stays 
   const probe = new Promise<void>((resolve) => { complete = resolve; });
   const h = await motionHarness(`<script>
     import ProviderPanel from '#lib/ui/dashboard/panels/ProviderPanel.svelte';
-    import { provideDashboardContext } from '#lib/ui/dashboard/context.ts';
+    import { provideDashboardContext, provideKeys } from '#lib/ui/dashboard/context.ts';
+    import { createKeyController, initialKeyState } from '#lib/ui/dashboard/panels/key-controller.ts';
     import { defaultSettings } from '#lib/core/settings.ts';
-    let { probe } = $props();
+    let { probe, client } = $props();
     let settings = $state({ ...defaultSettings });
-    provideDashboardContext({
+    const context = {
       settings: () => settings, permissions: () => ({ platform: 'macos' }),
       snapshot: () => ({ state: 'idle' }), runtime: () => ({ probeProviderKey: () => probe }),
-      apiKeyDrafts: () => ({ 'groq-whisper-turbo': '' }),
       providerKeyPresence: () => ({ 'groq-whisper-turbo': true }),
       updateSettings: async (patch) => { Object.assign(settings, patch); return settings; },
       refreshProviderKeyPresence: async () => {}, setActionError() {}
-    });
+    };
+    provideDashboardContext(context);
+    const keyState = $state(initialKeyState());
+    provideKeys(createKeyController(context, keyState, client));
   </script><ProviderPanel />`);
   try {
-    h.mount({ probe }); h.showAll();
+    const native = nativeKeys({ settings: () => ({ ...defaultSettings, providerKeySaved: { 'groq-whisper-turbo': true } }), commit() {}, emit() {} });
+    const client = createProviderCredentialsClient({ invoke: async <T>(command: string) => await native.invoke(command) as T, listen: async () => () => {} });
+    h.mount({ probe, client }); h.showAll();
     const button = h.target.querySelector<TestButton>('.check-key')!;
     button.click(); h.settleEvents(); h.showAll();
     expect(button.getAttribute('aria-busy')).toBe('true');
@@ -108,7 +115,7 @@ test('a provider check settles its result while its background decoration stays 
     h.focus(false);
     expect(h.frames.size).toBe(0);
     complete();
-    for (let i = 0; i < 10; i++) await Promise.resolve();
+    for (let i = 0; i < 20; i++) await Promise.resolve();
     h.flush();
     expect(button.getAttribute('aria-busy')).toBe('false');
     expect(h.target.querySelector('.check-result')!.textContent).toContain('Key works');

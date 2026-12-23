@@ -1,7 +1,7 @@
 import type { LocalModelId, PolishClient, PolishEnvelope, PolishError, PolishRow } from '#lib/runtime/desktop/polish-client.ts';
 import type { DashboardContext } from '../context';
 import { models, type ModelId } from './polish-catalog';
-import type { PolishCredentialsClient } from '#lib/runtime/desktop/polish-credentials-client.ts';
+import type { KeyController } from './key-controller';
 import { createHostedController, initialHostedState } from './hosted-polish-controller';
 import { createCorrectionController, initialEditor } from './correction-controller';
 import { recording } from './provider-selection';
@@ -71,7 +71,7 @@ function storage(status: PolishEnvelope, id: LocalModelId) {
 type Rendered = { inspected?: string; proof?: string; sequence?: string };
 
 export function createPolishController(ctx: DashboardContext, state: PolishState,
-  visible: () => boolean, local: PolishClient, credentials: PolishCredentialsClient) {
+  visible: () => boolean, local: PolishClient, keys: KeyController) {
   let disposed = false;
   let unlisten: (() => void) | undefined;
   let mutation = 0;
@@ -79,8 +79,8 @@ export function createPolishController(ctx: DashboardContext, state: PolishState
   const inspectedLocal = () => state.inspected === 'onivo' || state.inspected === 's1' ? state.inspected : null;
 
   const strength = createCorrectionController(ctx, state, local, visible, locked, accept, refreshStatus,
-    () => { if (state.hosted.step === 'use') hosted.reset(); });
-  const hosted = createHostedController(ctx, state, credentials, local, locked, visible, accept, refresh, strength.canActivate);
+    () => hosted.busy());
+  const hosted = createHostedController(state, keys, local, locked, visible, accept, refresh, strength.canActivate);
 
   function error() {
     if (state.localError === 'unreachable') return state.localError;
@@ -126,7 +126,7 @@ export function createPolishController(ctx: DashboardContext, state: PolishState
   function refresh() {
     if (disposed || !visible()) return;
     void refreshStatus();
-    void hosted.read();
+    void keys.refresh();
   }
 
   async function refreshStatus() {
@@ -238,15 +238,16 @@ export function createPolishController(ctx: DashboardContext, state: PolishState
     inspect(id: ModelId) {
       if (!visible() || id === state.inspected) return;
       hosted.reset();
+      keys.leave();
       state.confirming = null;
       state.inspected = id;
       return strength.preview();
     },
     credentialsChanged() {
-      hosted.speechChanged('unknown');
+      hosted.reset();
       if (visible()) refresh();
     },
-    reconcileKey: hosted.speechChanged,
+    reconcileKey: hosted.reconcileKey,
     snapshotChanged() {
       if (recording(ctx)) {
         state.confirming = null;

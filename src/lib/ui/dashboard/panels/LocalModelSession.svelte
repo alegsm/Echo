@@ -19,7 +19,7 @@
     { modelId: parakeetQ8, pending: false, savingSource: false }
   ]);
   const engine = $state<EngineView>({});
-  const initial = $state<ProviderOperation>({ busy: false, checking: null });
+  const initial = $state<ProviderOperation>({ busy: false });
   const operation = operationFor(ctx, initial);
   let dialog: HTMLDialogElement;
   let installation = $state<AppleApproval>();

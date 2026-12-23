@@ -1,11 +1,9 @@
 import type { HostedModelId } from '#lib/runtime/desktop/polish-client.ts';
-import type { PolishProvider } from '#lib/runtime/desktop/polish-credentials-client.ts';
+import type { KeyProvider } from '#lib/core/settings.ts';
 
-export const providers = { groq: 'Groq', anthropic: 'Anthropic' } as const;
-export const speechKeys = { groq: 'groq-whisper-turbo' } as const;
 export const hostedProviders = {
   gpt: 'groq', haiku: 'anthropic'
-} as const satisfies Record<HostedModelId, PolishProvider>;
+} as const satisfies Record<HostedModelId, KeyProvider>;
 
 // USD cents per million input and billable output tokens, Dec 19, 2026.
 type Pricing = { input: number; output: number };

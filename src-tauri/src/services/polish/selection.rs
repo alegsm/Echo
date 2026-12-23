@@ -1,4 +1,4 @@
-use crate::services::credentials::polish::{Provider, Source};
+use crate::providers::keys::KeyProvider;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -8,10 +8,10 @@ pub(crate) enum HostedModel {
 }
 
 impl HostedModel {
-    pub fn provider(self) -> Provider {
+    pub fn provider(self) -> KeyProvider {
         match self {
-            Self::Gpt => Provider::Groq,
-            Self::Haiku => Provider::Anthropic,
+            Self::Gpt => KeyProvider::Groq,
+            Self::Haiku => KeyProvider::Anthropic,
         }
     }
 }
@@ -20,8 +20,7 @@ impl HostedModel {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Grant {
     pub model_id: HostedModel,
-    pub provider: Provider,
-    pub source: Source,
+    pub provider: KeyProvider,
     pub credential_generation: String,
     pub grant_id: String,
     pub active: bool,

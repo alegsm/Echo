@@ -1,10 +1,13 @@
 import { expect, test } from 'bun:test';
-import { defaultSettings, keyAccount, providerOptions, savedKey, type EchoSettings, type ProviderId, type ProviderKeyStatus } from '../src/lib/core/settings';
+import { defaultSettings, type EchoSettings, type ProviderId } from '../src/lib/core/settings';
 import { createDesktopRuntime } from '../src/lib/runtime/desktop/desktop-runtime';
 import type { NativeCaptureBoundary } from '../src/lib/runtime/desktop/native-capture-client';
+import { createProviderCredentialsClient } from '../src/lib/runtime/desktop/provider-credentials-client';
 import { createDashboardController, initialDashboardState } from '../src/lib/ui/dashboard/dashboard-controller';
+import { createKeyController, initialKeyState } from '../src/lib/ui/dashboard/panels/key-controller';
 import { createLanguagesController, type LanguagesState } from '../src/lib/ui/dashboard/panels/languages-controller';
-import { createProviderController, type ProviderState } from '../src/lib/ui/dashboard/panels/provider-controller';
+import { keyInvalid } from '../src/lib/ui/dashboard/panels/provider-controller';
+import { nativeKeys } from './helpers/native-keys';
 
 const id = 'groq-whisper-turbo';
 function deferred<T>() {
@@ -17,14 +20,12 @@ async function drain() { for (let i = 0; i < 100; i++) await Promise.resolve(); 
 // Keep: real controllers and runtime, with only native IO replaced. No OS store is opened.
 function harness(providerId: ProviderId = id) {
   let settings: EchoSettings = { ...structuredClone(defaultSettings), providerId };
-  const probed: unknown[] = [];
-  let revision = 0, saves = 0, probes = 0, conflicts = 0;
-  const listeners = new Map<string, (event: { payload: unknown }) => void>();
+  let revision = 0, conflicts = 0;
+  const listeners = new Map<string, Set<(event: { payload: unknown }) => void>>();
+  const send = (name: string, payload: unknown) => listeners.get(name)?.forEach(listener => listener({ payload }));
   const initial = deferred<void>();
   let holdInitial = false;
-  let probeError: string | undefined;
   let reloadError = false;
-  let deletion = 'deleted';
   let updateAttempts = 0;
   let barrier: { command: string; phase: 'before' | 'after'; remaining: number; entered: ReturnType<typeof deferred<void>>; release: ReturnType<typeof deferred<void>> } | undefined;
   async function pause(command: string, phase: 'before' | 'after') {
@@ -34,23 +35,14 @@ function harness(providerId: ProviderId = id) {
     gate.entered.resolve();
     await gate.release.promise;
   }
-  // Rust commits the marker and the status with the key operation that changed them.
-  function record(model: ProviderId, saved: boolean, status: ProviderKeyStatus) {
-    const account = keyAccount(model);
-    settings.providerKeySaved = { ...settings.providerKeySaved, [account]: saved };
-    settings.providerKeyStatuses = { ...settings.providerKeyStatuses, [account]: status };
-    revision++;
-  }
-  function emit() { listeners.get('echo-settings-committed')?.({ payload: { revision, changedFields: ['providerKeySaved'] } }); }
+  // The settings event stays manual, so a test decides when it arrives.
+  const native = nativeKeys({ settings: () => settings, emit: send,
+    commit(patch) { settings = { ...settings, ...patch }; revision++; } });
+  function emit() { send('echo-settings-committed', { revision, changedFields: ['providerKeySaved'] }); }
   async function invoke(command: string, args?: Record<string, unknown>): Promise<unknown> {
+    if (native.handles(command)) return native.invoke(command, args);
     if (command === 'get_persisted_settings') { if (holdInitial) await initial.promise; if (reloadError) throw 'settings storage unavailable'; return { revision, settings: structuredClone(settings) }; }
     if (command === 'get_desktop_runtime_snapshot') return { sequence: 0, snapshot: { mode: 'desktop', state: 'idle', activeProviderId: id, activeShortcut: 'Fn' } };
-    if (command === 'provider_api_key_presence') return Object.fromEntries(providerOptions.map((p) => [p.id, savedKey(settings, p.id)]));
-    if (command === 'set_provider_api_key') { saves++; record(args!.providerId as ProviderId, true, 'unchecked'); return undefined; }
-    if (command === 'delete_provider_api_key') {
-      if (deletion !== 'unconfirmed') record(args!.providerId as ProviderId, false, 'unchecked');
-      return deletion;
-    }
     if (command === 'update_persisted_settings') {
       updateAttempts++;
       if (Object.keys(args!.patch as object).some((key) => key.startsWith('providerKey'))) throw 'invalid args `patch`: unknown field `providerKeyStatuses`';
@@ -61,14 +53,6 @@ function harness(providerId: ProviderId = id) {
       revision++;
       return { previous, current: { revision, settings: structuredClone(settings) }, changedFields: Object.keys(patch), cleanupStatus: 'complete' };
     }
-    if (command === 'probe_provider') {
-      probes++; probed.push(args?.request);
-      const { providerId } = args!.request as { providerId: ProviderId };
-      if (probeError === 'provider_credential_rejected') record(providerId, true, 'invalid');
-      if (probeError) throw { code: probeError, message: 'private native detail' };
-      record(providerId, true, 'valid');
-      return { ok: true, providerId: id, providerModel: 'whisper-large-v3-turbo', timings: { backendMs: 1, providerMs: 1 } };
-    }
     return undefined;
   }
   const boundary: NativeCaptureBoundary = {
@@ -78,24 +62,32 @@ function harness(providerId: ProviderId = id) {
       finally { await pause(command, 'after'); }
     },
     listen: async <T>(name: string, listener: (event: { payload: T }) => void) => {
-      listeners.set(name, listener as (event: { payload: unknown }) => void);
-      return () => { listeners.delete(name); };
+      const receive = listener as (event: { payload: unknown }) => void;
+      const set = listeners.get(name) ?? new Set();
+      listeners.set(name, set.add(receive));
+      return () => { set.delete(receive); };
     }
   };
   const runtime = createDesktopRuntime({ boundary, hotkeyOwner: false, syncDiagnostics: async () => {},
     hotkeyBoundary: { listenFn: async () => () => {}, register: async () => {}, unregister: async () => {}, setFnCaptureEnabled: async () => false } });
   const state = initialDashboardState({ tab: 'settings' });
   const dashboard = createDashboardController(state, { tick: async () => {}, focusPermissions() {} });
-  const providerState: ProviderState = { operation: { busy: false, checking: null }, messages: {}, resultTones: {}, removalProvider: null };
-  const provider = createProviderController(dashboard.context, providerState, { tick: async () => {}, dialog: () => null, activeElement: () => null, focusKey() {} });
-  return { runtime, state, dashboard, provider, providerState, emit,
-    counts: () => ({ saves, probes, conflicts }), probed,
+  const keys = createKeyController(dashboard.context, initialKeyState(), createProviderCredentialsClient(boundary));
+  const view = { value: '' };
+  keys.register({ use: { kind: 'speech', id: providerId }, draft: () => view.value, clear() { view.value = ''; }, focus() {} });
+  return { runtime, state, dashboard, keys, native, view, emit,
+    async start() {
+      const unmount = dashboard.mount(() => runtime);
+      await runtime.getSettings(); await keys.refresh(); await drain();
+      return unmount;
+    },
+    async save(key: string) { view.value = key; keys.requestSave(); await keys.confirm(); },
+    tone: () => keys.result()?.tone, message: () => keys.result()?.message,
+    counts: () => ({ saves: native.writes.length, probes: native.requests.length, conflicts }),
     updateAttempts: () => updateAttempts,
     failReloads() { reloadError = true; },
-    leaveDeletionUnconfirmed() { deletion = 'unconfirmed'; },
     holdInitial() { holdInitial = true; }, releaseInitial() { holdInitial = false; initial.resolve(); },
     externalWrite() { settings.languageMode = 'fixed'; settings.language = 'de'; revision++; },
-    rejectProbe(code: string) { probeError = code; },
     hold(command: string, phase: 'before' | 'after', occurrence = 1) {
       const entered = deferred<void>(), release = deferred<void>();
       barrier = { command, phase, remaining: occurrence, entered, release };
@@ -103,20 +95,16 @@ function harness(providerId: ProviderId = id) {
     } };
 }
 
-test('first acknowledged save completes even before its settings event; second check needs no repair', async () => {
+test('an acknowledged save completes before its settings event, and each check is its own request', async () => {
   const h = harness();
-  const unmount = h.dashboard.mount(() => h.runtime);
+  const unmount = await h.start();
   try {
-    await h.runtime.getSettings(); await drain();
-    h.dashboard.context.setApiKeyDraft(id, '<redacted>');
-    await h.provider.verifyProvider(id);
-    await h.provider.confirmSave();
-    const first = { ...h.counts(), tone: h.providerState.resultTones[id] };
-    await h.provider.verifyProvider(id);
-    const second = { ...h.counts(), tone: h.providerState.resultTones[id] };
-    console.info('save ordering evidence', { first, second });
-    expect(first).toEqual({ saves: 1, probes: 1, conflicts: 0, tone: 'success' });
-    expect(second).toEqual({ saves: 1, probes: 2, conflicts: 0, tone: 'success' });
+    await h.save('<redacted>');
+    expect({ ...h.counts(), tone: h.tone() }).toEqual({ saves: 1, probes: 0, conflicts: 0, tone: 'success' });
+    await h.keys.check();
+    expect({ ...h.counts(), tone: h.tone() }).toEqual({ saves: 1, probes: 1, conflicts: 0, tone: 'success' });
+    await h.keys.check();
+    expect({ ...h.counts(), tone: h.tone() }).toEqual({ saves: 1, probes: 2, conflicts: 0, tone: 'success' });
   } finally { unmount(); await h.runtime.dispose(); }
 });
 
@@ -125,23 +113,20 @@ test('first acknowledged save completes even before its settings event; second c
 test('a Scribe v3 save, check and removal use the account Scribe v2 saved', async () => {
   const v3 = 'elevenlabs-scribe-v3', account = 'elevenlabs-scribe-v2';
   const h = harness(v3);
-  const unmount = h.dashboard.mount(() => h.runtime);
+  const unmount = await h.start();
   try {
-    await h.runtime.getSettings(); await drain();
-    h.dashboard.context.setApiKeyDraft(id, 'synthetic Groq draft');
-    h.dashboard.context.setApiKeyDraft(v3, 'synthetic v3 draft');
-    await h.provider.verifyProvider(v3);
-    await h.provider.confirmSave();
-    expect(h.probed).toEqual([{ providerId: v3 }]);
+    await h.save('synthetic v3 key');
+    await h.keys.check(); await drain();
+    expect(h.native.requests).toEqual([`speech ${v3} elevenlabs`]);
     expect(h.state.settings.providerKeyStatuses).toEqual({ [account]: 'valid' });
     expect(h.state.settings.providerKeySaved?.[account]).toBe(true);
     expect([id, v3].map((model) => h.state.providerKeyPresence[model as ProviderId])).toEqual([false, true]);
-    expect(h.dashboard.context.apiKeyDrafts()).toMatchObject({ [id]: 'synthetic Groq draft', [v3]: '' });
-    h.rejectProbe('provider_credential_rejected');
-    await h.provider.verifyProvider(v3);
-    expect([h.provider.warning(id), h.provider.warning(v3)]).toEqual([false, true]);
-    h.provider.requestRemoveKey(v3);
-    await h.provider.removeProviderKey();
+    h.native.rejectSpeech('provider_credential_rejected');
+    await h.keys.check(); await drain();
+    expect([keyInvalid(h.dashboard.context, id), keyInvalid(h.dashboard.context, v3)]).toEqual([false, true]);
+    h.keys.requestRemove();
+    await h.keys.confirm();
+    h.emit(); await drain();
     expect(h.state.providerKeyPresence[v3]).toBe(false);
     expect(h.state.settings.providerKeySaved?.[account]).toBe(false);
     expect(h.state.settings.providerKeyStatuses).toEqual({ [account]: 'unchecked' });
@@ -149,149 +134,144 @@ test('a Scribe v3 save, check and removal use the account Scribe v2 saved', asyn
   } finally { unmount(); await h.runtime.dispose(); }
 });
 
-test('late initial settings response preserves a draft entered while loading', async () => {
+test('late initial settings and key responses preserve a draft entered while loading', async () => {
   const h = harness(); h.holdInitial();
   const unmount = h.dashboard.mount(() => h.runtime);
   try {
-    h.dashboard.context.setApiKeyDraft(id, '<redacted>');
+    h.view.value = '<redacted>';
     h.releaseInitial();
-    await h.runtime.getSettings(); await drain();
-    expect(h.dashboard.context.apiKeyDrafts()[id]).toBe('<redacted>');
+    await h.runtime.getSettings(); await h.keys.refresh(); await drain();
+    expect(h.view.value).toBe('<redacted>');
   } finally { unmount(); await h.runtime.dispose(); }
 });
 
 // Keep: native response gates exercise settings events at each success/error await.
 for (const outcome of ['success', 'provider_credential_rejected', 'provider_timeout'] as const) {
-  const stages: [string, number][] = [
-    ['set_provider_api_key', 1], ['get_persisted_settings', 1],
-    ['probe_provider', 1], ['get_persisted_settings', 2],
-    ['provider_api_key_presence', 1]
+  const stages: ['save' | 'check', string, number][] = [
+    ['save', 'inspect_provider_credential', 1], ['save', 'save_provider_credential', 1], ['save', 'provider_api_key_presence', 1],
+    ['check', 'probe_provider', 1], ['check', 'get_persisted_settings', 1], ['check', 'provider_api_key_presence', 1]
   ];
-  for (const [command, occurrence] of stages) for (const phase of ['before', 'after'] as const) {
+  for (const [action, command, occurrence] of stages) for (const phase of ['before', 'after'] as const) {
     for (const arrival of ['before', 'during', 'after'] as const) {
-      test(`${outcome}: settings event ${arrival} ${command} #${occurrence} ${phase} response gate`, async () => {
-        const h = harness(); const unmount = h.dashboard.mount(() => h.runtime);
+      test(`${outcome}: settings event ${arrival} ${action} ${command} #${occurrence} ${phase} response gate`, async () => {
+        const h = harness(); const unmount = await h.start();
         try {
-          await h.runtime.getSettings(); await drain();
-          if (outcome !== 'success') h.rejectProbe(outcome);
-          h.dashboard.context.setApiKeyDraft(id, '<redacted>');
-          await h.provider.verifyProvider(id);
+          if (outcome !== 'success') h.native.rejectSpeech(outcome);
+          if (action === 'check') { await h.save('<redacted>'); await drain(); }
           const gate = h.hold(command, phase, occurrence);
           if (arrival === 'before') h.emit();
-          const checking = h.provider.confirmSave();
+          const work = action === 'save' ? h.save('<redacted>') : h.keys.check();
           await gate.entered;
           if (arrival === 'during') { h.emit(); await drain(); }
           gate.release();
           if (arrival === 'after') { await Promise.resolve(); h.emit(); }
-          await checking; await drain();
+          await work; await drain();
+          if (action === 'save') {
+            expect(h.counts()).toEqual({ saves: 1, probes: 0, conflicts: 0 });
+            expect(h.tone()).toBe('success');
+            await h.keys.check(); await drain();
+          }
           expect(h.counts()).toEqual({ saves: 1, probes: 1, conflicts: 0 });
           expect(h.updateAttempts()).toBe(0);
           expect(h.state.settings.providerKeySaved?.[id]).toBe(true);
           expect(h.state.settings.providerKeyStatuses?.[id]).toBe(outcome === 'success' ? 'valid' : outcome === 'provider_timeout' ? 'unchecked' : 'invalid');
-          expect(h.providerState.resultTones[id]).toBe(outcome === 'success' ? 'success' : 'error');
-          expect(h.providerState.messages[id]).not.toContain('private');
-          expect(h.providerState.operation.busy).toBe(false);
+          expect(h.tone()).toBe(outcome === 'success' ? 'success' : 'error');
+          expect(h.message()).not.toContain('private');
+          expect(h.keys.state.operation.busy).toBe(false);
         } finally { unmount(); await h.runtime.dispose(); }
       });
     }
   }
 }
 
-// Keep: the replaced key was valid, so the status shown for its replacement must reset even
-// though nothing checks the replacement.
-test('a newer draft survives the old save and prevents its probe through the real runtime', async () => {
-  const h = harness(); const unmount = h.dashboard.mount(() => h.runtime);
+// Keep: the replaced key was valid, so the status shown for its replacement must reset, and only
+// a check can change it again.
+test('a newer draft survives the old save, and the replacement stays unchecked through the real runtime', async () => {
+  const h = harness(); const unmount = await h.start();
   try {
-    await h.runtime.getSettings(); await drain();
-    h.dashboard.context.setApiKeyDraft(id, 'synthetic first key');
-    await h.provider.verifyProvider(id); await h.provider.confirmSave();
+    await h.save('synthetic first key');
+    await h.keys.check(); await drain();
     expect(h.state.settings.providerKeyStatuses?.[id]).toBe('valid');
-    h.dashboard.context.setApiKeyDraft(id, '<redacted>');
-    await h.provider.verifyProvider(id);
-    const gate = h.hold('set_provider_api_key', 'after');
-    const checking = h.provider.confirmSave(); await gate.entered;
-    h.dashboard.context.setApiKeyDraft(id, 'newer synthetic draft');
-    h.emit(); await drain(); gate.release(); await checking;
-    expect(h.dashboard.context.apiKeyDrafts()[id]).toBe('newer synthetic draft');
+    const gate = h.hold('save_provider_credential', 'after');
+    const saving = h.save('synthetic second key'); await gate.entered;
+    expect(h.view.value).toBe('');
+    h.view.value = 'newer synthetic draft';
+    h.emit(); await drain(); gate.release(); await saving; await drain();
+    expect(h.view.value).toBe('newer synthetic draft');
+    expect(h.native.store.get('groq')).toBe('synthetic second key');
     expect(h.state.settings.providerKeyStatuses?.[id]).toBe('unchecked');
     expect(h.counts()).toEqual({ saves: 2, probes: 1, conflicts: 0 });
-    expect(h.providerState.resultTones[id]).toBeUndefined();
   } finally { unmount(); await h.runtime.dispose(); }
 });
 
 test('confirmed removal shows the committed marker and status and preserves a newer draft', async () => {
-  const h = harness(); const unmount = h.dashboard.mount(() => h.runtime);
+  const h = harness(); const unmount = await h.start();
   try {
-    await h.runtime.getSettings(); await drain();
-    h.dashboard.context.setApiKeyDraft(id, '<redacted>');
-    await h.provider.verifyProvider(id); await h.provider.confirmSave();
-    h.provider.requestRemoveKey(id);
-    const gate = h.hold('delete_provider_api_key', 'after');
-    const removing = h.provider.removeProviderKey(); await gate.entered;
-    h.dashboard.context.setApiKeyDraft(id, 'newer synthetic draft');
-    gate.release(); await removing;
+    await h.save('<redacted>'); await h.keys.check(); await drain();
+    h.keys.requestRemove();
+    const gate = h.hold('remove_provider_credential', 'after');
+    const removing = h.keys.confirm(); await gate.entered;
+    h.view.value = 'newer synthetic draft';
+    h.emit(); gate.release(); await removing; await drain();
     expect(h.state.settings.providerKeySaved?.[id]).toBe(false);
     expect(h.state.settings.providerKeyStatuses?.[id]).toBe('unchecked');
     expect(h.state.providerKeyPresence[id]).toBe(false);
-    expect(h.dashboard.context.apiKeyDrafts()[id]).toBe('newer synthetic draft');
+    expect(h.view.value).toBe('newer synthetic draft');
     expect(h.updateAttempts()).toBe(0);
   } finally { unmount(); await h.runtime.dispose(); }
 });
 
 // Keep: a removal the store did not confirm claims nothing and leaves Remove key for a retry.
 test('an unconfirmed removal keeps the key, its status and the retry', async () => {
-  const h = harness(); const unmount = h.dashboard.mount(() => h.runtime);
+  const h = harness(); const unmount = await h.start();
   try {
-    await h.runtime.getSettings(); await drain();
-    h.dashboard.context.setApiKeyDraft(id, '<redacted>');
-    await h.provider.verifyProvider(id); await h.provider.confirmSave();
-    h.leaveDeletionUnconfirmed();
-    h.dashboard.context.setApiKeyDraft(id, 'synthetic draft');
-    h.provider.requestRemoveKey(id);
-    await h.provider.removeProviderKey();
+    await h.save('<redacted>'); await h.keys.check(); await drain();
+    h.native.fail('remove', 'unconfirmed');
+    h.keys.requestRemove();
+    await h.keys.confirm();
+    const use = { kind: 'speech', id } as const;
     expect(h.state.providerKeyPresence[id]).toBe(true);
     expect(h.state.settings.providerKeyStatuses?.[id]).toBe('valid');
-    expect(h.dashboard.context.apiKeyDrafts()[id]).toBe('synthetic draft');
-    expect(h.providerState.messages[id]).toBe('Echo couldn’t confirm deletion of your Groq key. Check your system credential store.');
-    expect(h.providerState.resultTones[id]).toBe('error');
-    expect(h.provider.removable(id)).toBe(true);
-    expect(h.providerState.operation.busy).toBe(false);
+    expect(h.message()).toBe('Echo couldn’t confirm deletion of your Groq key. Check your system credential store.');
+    expect(h.tone()).toBe('error');
+    expect(h.keys.removable(use)).toBe(true);
+    expect(h.keys.state.operation.busy).toBe(false);
+    h.native.heal();
+    h.keys.requestRemove();
+    await h.keys.confirm();
+    expect(h.native.store.size).toBe(0);
   } finally { unmount(); await h.runtime.dispose(); }
 });
 
 // Keep: the provider answered, so a failed settings reload cannot turn its answer around.
 test.each([undefined, 'provider_credential_rejected'])('a failed reload after a check keeps the native result: %s', async (code) => {
-  const h = harness(); const unmount = h.dashboard.mount(() => h.runtime);
+  const h = harness(); const unmount = await h.start();
   try {
-    await h.runtime.getSettings(); await drain();
-    h.dashboard.context.setApiKeyDraft(id, '<redacted>');
-    await h.provider.verifyProvider(id); await h.provider.confirmSave();
-    if (code) h.rejectProbe(code);
+    await h.save('<redacted>'); await drain();
+    if (code) h.native.rejectSpeech(code);
     const gate = h.hold('probe_provider', 'after');
-    const checking = h.provider.verifyProvider(id); await gate.entered;
+    const checking = h.keys.check(); await gate.entered;
     h.failReloads();
     gate.release(); await checking;
-    expect(h.providerState.resultTones[id]).toBe(code ? 'error' : 'success');
-    expect(h.providerState.messages[id]).toMatch(code ? /^Key unavailable or rejected\./ : /^Key works, checked at /);
+    expect(h.tone()).toBe(code ? 'error' : 'success');
+    expect(h.message()).toMatch(code ? /^Key unavailable or rejected\./ : /^Key works, checked at /);
   } finally { unmount(); await h.runtime.dispose(); }
 });
 
-// Keep: another window can commit between the save and the result of its check.
+// Keep: another window can commit between a check and its result.
 test('a competing language commit survives one save and one probe', async () => {
-  const h = harness(); const unmount = h.dashboard.mount(() => h.runtime);
+  const h = harness(); const unmount = await h.start();
   try {
-    await h.runtime.getSettings(); await drain();
-    h.dashboard.context.setApiKeyDraft(id, '<redacted>');
-    await h.provider.verifyProvider(id);
+    await h.save('<redacted>');
     const gate = h.hold('probe_provider', 'before');
-    const checking = h.provider.confirmSave(); await gate.entered;
+    const checking = h.keys.check(); await gate.entered;
     h.externalWrite();
-    gate.release(); await checking;
+    gate.release(); await checking; await drain();
     expect(h.counts()).toEqual({ saves: 1, probes: 1, conflicts: 0 });
     expect(h.updateAttempts()).toBe(0);
     expect(h.state.settings.language).toBe('de');
     expect(h.state.settings.providerKeyStatuses?.[id]).toBe('valid');
-    expect(h.providerState.resultTones[id]).toBe('success');
+    expect(h.tone()).toBe('success');
   } finally { unmount(); await h.runtime.dispose(); }
 });
 

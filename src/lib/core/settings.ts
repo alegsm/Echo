@@ -5,24 +5,28 @@ export const ratesCheckedOn = '2026-12-22';
 export const providerOptions = [
   {
     id: 'groq-whisper-turbo',
+    company: 'groq',
     label: 'Groq',
     model: 'whisper-large-v3-turbo',
     rate: '$0.04 per audio hour. Each request is billed for at least 10 seconds.'
   },
   {
     id: 'openai-gpt-4o-mini-transcribe',
+    company: 'openai',
     label: 'OpenAI',
     model: 'gpt-transcribe',
     rate: '$0.27 per audio hour ($0.0045 per minute).'
   },
   {
     id: 'elevenlabs-scribe-v3',
+    company: 'elevenlabs',
     label: 'ElevenLabs',
     model: 'scribe_v3',
     rate: '$0.20 per audio hour. Key terms from Phrasebook add 20%.'
   },
   {
     id: 'deepgram-nova-3',
+    company: 'deepgram',
     label: 'Deepgram',
     model: 'nova-3',
     rate: '$0.26 per audio hour in one language ($0.0043 per minute) or $0.31 multilingual ($0.0052 per minute). Key terms from Phrasebook add $0.0013 per minute.'
@@ -30,6 +34,13 @@ export const providerOptions = [
 ] as const;
 
 export type ProviderId = (typeof providerOptions)[number]['id'];
+
+/** A company with one saved key for all its models. Anthropic has no transcription model. */
+export type KeyProvider = (typeof providerOptions)[number]['company'] | 'anthropic';
+
+export function companyName(company: KeyProvider) {
+  return providerOptions.find((option) => option.company === company)?.label ?? 'Anthropic';
+}
 
 /** Models Echo no longer offers. History rows and performance reports still name them. */
 export const retiredModels = {

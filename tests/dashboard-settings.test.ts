@@ -729,7 +729,6 @@ test('a successful Grant moves focus to Permissions when its focused action disa
 test.each(['invalid', 'valid', 'failure'] as const)('native settings reload preserves drafts and refreshes presence once (%s)', async (status) => {
   const failure = status === 'failure';
   const state = initialDashboardState();
-  state.apiKeyDrafts[defaultSettings.providerId] = 'synthetic-draft';
   state.hotkeyDraft = 'Control+K';
   let reads = 0;
   const saved = { ...defaultSettings, providerKeyStatuses: { [defaultSettings.providerId]: failure ? 'valid' as const : status } };
@@ -741,7 +740,6 @@ test.each(['invalid', 'valid', 'failure'] as const)('native settings reload pres
   shell.handleRuntimeEvent({ type: 'settings_changed' });
   for (let i = 0; i < 5; i++) await Promise.resolve();
   expect(state.settings).toEqual(failure ? defaultSettings : saved);
-  expect(state.apiKeyDrafts[defaultSettings.providerId]).toBe('synthetic-draft');
   expect(state.hotkeyDraft).toBe('Control+K');
   expect(reads).toBe(failure ? 0 : 1);
   expect(state.actionError).toBe(failure ? 'Settings could not be refreshed. Try again.' : null);

@@ -4,6 +4,7 @@ import type { ModelCatalog, ModelEnvelope, ModelStatus } from '../src/lib/runtim
 import { defaultSettings, keyAccount, providerOptions, savedKey as hasKey, selectedProvider, type EchoSettings, type LocalModel } from '../src/lib/core/settings';
 import type { ProviderKeyDeletion } from '../src/lib/core/types';
 import { clientHarness } from './helpers/mount-svelte';
+import { companies, nativeKeys, speechModels } from './helpers/native-keys';
 
 const q4 = 'parakeet-v3-q4-k-m';
 const q8 = 'parakeet-v3-q8-0';
@@ -83,11 +84,21 @@ async function mount(initial = snapshot(1, 'missing'), transcriptionSource: 'hos
   let barrier: Promise<void> | undefined;
   let revision = 1;
   let settingsListener = 0;
+  const keyListeners = new Map<string, number>();
   let registration: Promise<void> | undefined;
   let settings: EchoSettings = { ...defaultSettings, transcriptionSource, localModel, languageMode: 'fixed', language: 'pt-BR', customPrompt: 'Preserve', ...saved };
   const settingsAfter = (patch: Partial<EchoSettings>) => ({ ...settings, ...patch });
   if (localModel === 'apple-speech') settings.appleSpeechLocale = 'en-US';
   if (savedKey) settings.providerKeySaved = { [keyAccount(selectedProvider(settings)!.id)]: true };
+  // Every provider has an item in the store. The markers say which of them Echo knows about.
+  const native = nativeKeys({
+    items: Object.fromEntries(companies.map(company => [company, `${company}-key`])), settings: () => settings,
+    commit(patch) {
+      settings = { ...settings, ...patch };
+      callbacks.get(settingsListener)?.({ payload: { revision: ++revision, changedFields: Object.keys(patch) } });
+    },
+    emit(name, payload) { callbacks.get(keyListeners.get(name)!)?.({ payload }); }
+  });
   const desktop = { mode: 'desktop', state: 'idle', activeProviderId: settings.providerId, activeShortcut: 'Fn' };
   (h.window as any).__TAURI_INTERNALS__ = {
     metadata: { currentWindow: { label: 'dashboard' } },
@@ -106,6 +117,7 @@ async function mount(initial = snapshot(1, 'missing'), transcriptionSource: 'hos
         if (args.event === 'echo-local-engine-status') engineListener = args.handler;
         if (args.event === 'echo-settings-committed') settingsListener = args.handler;
         if (args.event === 'echo-desktop-state') stateListener = args.handler;
+        if (['echo-provider-credentials', 'echo-credentials-updated'].includes(args.event)) keyListeners.set(args.event, args.handler);
         if (args.event === event) {
           calls.push([command, args.event]);
           if (command.endsWith('|listen')) {
@@ -125,11 +137,17 @@ async function mount(initial = snapshot(1, 'missing'), transcriptionSource: 'hos
         const response = await handlers[modelId](command);
         return command === getStatus ? { catalog: modelId === q4 ? catalog : catalogQ8, ...response } : response;
       }
-      if (command.includes('provider') || command.includes('key')) credentials.push(command);
+      // Reading the key metadata never reaches the store. Everything else here must be asked for.
+      if (/provider|_key/.test(command) && command !== 'get_provider_credentials') credentials.push(command);
+      if (native.handles(command)) {
+        const target = command.startsWith('save_') || command.startsWith('remove_')
+          ? speechModels[args.provider as keyof typeof speechModels] : args?.providerId ?? args?.request?.providerId;
+        if (target) keyTargets.push(target);
+        return native.invoke(command, args);
+      }
       switch (command) {
         case 'plugin:window|is_maximized': return false;
         case 'get_desktop_runtime_snapshot': return { sequence: 1, snapshot: desktop };
-        case 'get_polish_credentials': return { sequence: 0, entries: [], operation: null, errorCode: null };
         case 'get_polish_status': {
           const unavailable = { state: 'unavailable', installed: false, runtimeBytes: 35006808,
             downloadedBytes: 0, totalBytes: 0, errorCode: 'unsupported_platform' };
@@ -157,30 +175,15 @@ async function mount(initial = snapshot(1, 'missing'), transcriptionSource: 'hos
           return { providerId: settings.providerId, saved: 3, sent: 2, promptCut: false };
         case 'get_launch_at_login_status': return { registered: false };
         case 'get_diagnostic_context': return { logFilePath: 'fixture' };
-        case 'provider_api_key_presence': return Object.fromEntries(providerOptions.map(({ id }) => [id, hasKey(settings, id)]));
-        case 'set_provider_api_key':
-        case 'find_provider_api_key':
-          keyTargets.push(args.providerId);
-          settings = { ...settings, providerKeySaved: { ...settings.providerKeySaved, [keyAccount(args.providerId)]: true },
-            providerKeyStatuses: { ...settings.providerKeyStatuses, [keyAccount(args.providerId)]: 'unchecked' } };
-          revision++;
-          return { outcome: 'found' };
         case 'delete_provider_api_key':
           keyTargets.push(args.providerId);
           deletions.push([args.providerId, settings.transcriptionSource, settings.providerId]);
           await barrier;
-          if (args.providerId === defaultSettings.providerId || deletion === 'failed') throw new Error('private native detail');
+          if (deletion === 'failed') throw new Error('private native detail');
           if (deletion === 'unconfirmed') return deletion;
           settings = { ...settings, providerKeySaved: { ...settings.providerKeySaved, [keyAccount(args.providerId)]: false } };
-          // Rust drops the status of a removed model and resets the status of a current one.
-          if (providerOptions.some((option) => option.id === args.providerId)) settings.providerKeyStatuses = { ...settings.providerKeyStatuses, [keyAccount(args.providerId)]: 'unchecked' };
           revision++;
           return deletion;
-        case 'probe_provider':
-          keyTargets.push(args.request.providerId);
-          settings = { ...settings, providerKeyStatuses: { ...settings.providerKeyStatuses, [keyAccount(args.request.providerId)]: 'valid' } };
-          revision++;
-          return { ok: true };
         case 'list_persisted_history': return { records: [], totalCount: 0, revision: 1, cleanupStatus: 'complete' };
         case 'update_persisted_settings':
           writes.push(args);
@@ -231,7 +234,7 @@ async function mount(initial = snapshot(1, 'missing'), transcriptionSource: 'hos
     node.focus(); node.click();
     await settle();
   }
-  return { h, calls, subscriptions, patches, credentials, reject: (reject: boolean | 'apple_speech_unavailable' | 'engine_shutdown_failed') => { rejectChange = reject; }, button, click, settle,
+  return { h, native, calls, subscriptions, patches, credentials, reject: (reject: boolean | 'apple_speech_unavailable' | 'engine_shutdown_failed') => { rejectChange = reject; }, button, click, settle,
     permissionCalls, speechCalls, writes, speech(next: typeof speech) { speech = next; },
     emit: async (payload: unknown) => { callbacks.get(speechListener)!({ payload }); await settle(); },
     draft: async (locale: string) => {
@@ -279,13 +282,14 @@ test('Local keeps the failed saved-key removal in the status region after the di
     await m.click('[data-section="hosted"]');
     await m.click('[aria-label="Manage key for Groq"]');
     await m.click('.remove-key');
-    const dialog = 'dialog[aria-label="Remove saved key"]';
-    expect(m.h.target.querySelector(dialog)?.hasAttribute('open')).toBe(true);
-    await m.click(`${dialog} button:last-child`);
-    expect(m.h.target.querySelector(dialog)?.hasAttribute('open')).toBe(false);
+    expect(m.h.target.querySelector('dialog[open] h3')?.textContent).toBe('Remove Groq key');
+    m.native.fail('remove', 'busy');
+    await m.click('dialog[open] button:last-child');
+    expect(m.h.target.querySelector('dialog[open]')).toBeNull();
     expect(m.h.target.querySelector('.check-result[role="status"]')?.textContent).toBe('Key could not be removed. Try again.');
     expect(m.h.target.textContent).not.toContain('private native detail');
-    expect(m.credentials.filter(command => command === 'delete_provider_api_key')).toHaveLength(1);
+    expect(m.native.store.has('groq')).toBeTrue();
+    expect(m.credentials.filter(command => command === 'remove_provider_credential')).toHaveLength(1);
     expect(m.h.target.querySelector('.provider-label')?.textContent).toBe('Local · Parakeet v3 Q4_K_M');
     expect(m.patches).toEqual([]);
   } finally { await m.h.cleanup(); }
@@ -675,6 +679,23 @@ test('Transcription browsing is passive and selection commits only a verified, s
     expect(m.focus()).toBe('Switch to Hosted');
     expect(m.button('hosted').hasAttribute('aria-describedby')).toBeFalse();
     expect(m.text()).not.toContain('Groq');
+    // Every key editor, here and in a new window, shows saved metadata without reading a key.
+    for (const visit of ['same window', 'new window']) {
+      if (visit === 'new window') {
+        await m.h.unmount();
+        m.h.mount({ initialState: { providerPresenceKnown: true } });
+        await m.settle();
+        await m.providers();
+      }
+      await m.click('[data-section="hosted"]');
+      for (const { id } of providerOptions) {
+        await m.click(`#provider-${id} .manage`);
+        expect(m.h.target.querySelector('.key-editor')).not.toBeNull();
+      }
+    }
+    expect(m.credentials).toEqual([]);
+    expect(m.native.reads).toEqual([]);
+    expect(m.native.requests).toEqual([]);
   } finally { await m.h.cleanup(); }
 });
 
@@ -694,22 +715,32 @@ test('Local can adopt, check, replace and remove another model’s key before ex
     const field = m.h.target.querySelector<HTMLInputElement>('input[type="password"]')!;
     field.value = '<redacted>';
     field.dispatchEvent(new m.h.window.Event('input', { bubbles: true }));
-    await m.click('.check-key');
+    await m.settle();
+    await m.click('.save-key');
     expect(m.keyTargets).toHaveLength(2);
-    expect(m.h.target.querySelector('dialog[open]')?.textContent).toContain('Save OpenAI key');
+    expect(m.h.target.querySelector('dialog[open]')?.textContent).toContain('Replace OpenAI key');
     await m.click('dialog[open] button:first-child');
+    // Leaving the editor clears the key that was typed there.
     await m.click('[aria-label="Manage key for Groq"]');
+    expect(field.value).toBe('');
     expect(m.h.target.querySelector('input')?.value).toBe('');
     await m.click('[aria-label="Manage key for OpenAI"]');
-    expect(m.h.target.querySelector('input')?.value).toBe('<redacted>');
-    await m.click('.check-key');
+    const next = m.h.target.querySelector<HTMLInputElement>('input[type="password"]')!;
+    expect(next.value).toBe('');
+    next.value = '<redacted>';
+    next.dispatchEvent(new m.h.window.Event('input', { bubbles: true }));
+    await m.settle();
+    await m.click('.save-key');
     await m.click('dialog[open] button:last-child');
+    expect(m.keyTargets).toEqual([id, id, id]);
+    await m.click('.check-key');
     expect(m.keyTargets).toEqual([id, id, id, id]);
     expect(m.h.window.document.activeElement?.matches('.check-key')).toBeTrue();
     await m.click('.remove-key');
     expect(m.focus()).toBe('Cancel');
     await m.click('dialog[open] button:last-child');
     expect(m.read().providerKeySaved?.[id]).toBeFalse();
+    m.native.store.set('openai', 'another-key');
     await m.click('.find-key');
     expect(m.keyTargets).toEqual(Array(6).fill(id));
     expect(m.read()).toMatchObject({ transcriptionSource: 'local', providerId: defaultSettings.providerId });
@@ -810,6 +841,7 @@ test('the Scribe v3 card finds, checks and removes the Scribe v2 key while Local
     expect(m.keyTargets).toEqual([v3, v3, v3]);
     expect(action()).toBe('Add key');
     expect(m.read().providerKeyStatuses).toEqual({ [scribeAccount]: 'unchecked' });
+    m.native.store.set('elevenlabs', 'another-key');
     await m.click('.find-key');
     m.patches.length = 0;
     await m.click('[aria-label="Use model Scribe v3"]');

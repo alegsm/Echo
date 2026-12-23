@@ -1,10 +1,8 @@
 //! Flat dashboard intent only. Do not let serde reflect hostile payloads.
 use super::window_authorization::require_dashboard;
+use crate::providers::keys::KeyProvider;
 use crate::services::{
-    credentials::{
-        polish::{Provider, Source},
-        CredentialService,
-    },
+    credentials::CredentialService,
     polish::{
         self, Action, Envelope, HostedModel, Instructions, Language, ModelId, Polish, PromptPreview,
     },
@@ -202,16 +200,14 @@ pub async fn use_hosted_polish<R: Runtime>(
     let InvokeBody::Json(data) = payload.body() else {
         return Err("invalid_request".into());
     };
-    if data.as_object().is_none_or(|fields| fields.len() != 6) || data["consent"] != true {
+    if data.as_object().is_none_or(|fields| fields.len() != 5) || data["consent"] != true {
         return Err("invalid_request".into());
     }
     let field = |key: &str| string(&data[key], 16);
     let model: HostedModel =
         serde_json::from_value(field("modelId")?.into()).map_err(|_| "invalid_request")?;
-    let provider: Provider =
+    let provider: KeyProvider =
         serde_json::from_value(field("provider")?.into()).map_err(|_| "invalid_request")?;
-    let source: Source =
-        serde_json::from_value(field("source")?.into()).map_err(|_| "invalid_request")?;
     if model.provider() != provider {
         return Err("invalid_request".into());
     }
@@ -221,8 +217,8 @@ pub async fn use_hosted_polish<R: Runtime>(
         .state::<Polish>()
         .use_hosted(
             &window.state::<CredentialService>(),
+            &window.state::<EchoStorage>(),
             model,
-            source,
             &generation,
             credential,
         )
@@ -387,7 +383,8 @@ mod tests {
             },
         );
         service.polish.bind(&polish);
-        let credential = fixture_saved(&service, &db, &gate, Provider::Groq, Source::Dedicated);
+        let address = crate::providers::keys::KeyAddress::GroqLegacy;
+        let credential = fixture_saved(&service, &db, &gate, address);
         store.reset_calls();
         let app = mock_builder()
             .manage(db)
@@ -571,11 +568,11 @@ mod tests {
                 }
                 let use_hosted = |body| invoke("use_hosted_polish", InvokeBody::Json(body));
                 let intent = json!({"generation":first["generation"], "credentialGeneration":credential,
-                    "provider":"groq", "modelId":"gpt", "source":"dedicated", "consent":true});
+                    "provider":"groq", "modelId":"gpt", "consent":true});
                 for (key, value) in [
                     ("consent", json!(false)),
                     ("consent", json!("true")),
-                    ("source", json!("fallback")),
+                    ("source", json!("dedicated")),
                     ("provider", json!("anthropic")),
                     ("modelId", json!("qwen")),
                     (
@@ -605,10 +602,7 @@ mod tests {
                 bad.as_object_mut().unwrap().remove("consent");
                 assert_eq!(use_hosted(bad), Err(json!("invalid_request")));
                 let mut wrong = intent.clone();
-                wrong["source"] = json!("transcription");
-                assert_eq!(use_hosted(wrong.clone()), Err(json!("stale_generation")));
                 wrong["modelId"] = json!("haiku");
-                wrong["provider"] = json!("anthropic");
                 assert_eq!(use_hosted(wrong), Err(json!("invalid_request")));
                 let get = || invoke("get_polish_preferences", InvokeBody::Json(json!({}))).unwrap();
                 let save = |body| invoke("save_polish_preferences", InvokeBody::Json(body));
@@ -670,7 +664,7 @@ mod tests {
                 let grant = &active["hosted"]["grantId"];
                 assert_eq!(
                     active["hosted"],
-                    json!({"modelId":"gpt", "provider":"groq","source":"dedicated",
+                    json!({"modelId":"gpt", "provider":"groq",
                     "credentialGeneration":credential,"active":true,"grantId":grant})
                 );
                 change["confirmedGrantId"] = grant.clone();

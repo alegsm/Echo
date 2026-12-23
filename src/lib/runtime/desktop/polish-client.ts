@@ -1,12 +1,10 @@
-import type { EchoSettings } from '#lib/core/settings.ts';
+import type { EchoSettings, KeyProvider } from '#lib/core/settings.ts';
 import type { NativeCaptureBoundary } from './native-capture-client';
-import type { KeySource, PolishProvider } from './polish-credentials-client';
 
 export type HostedModelId = 'gpt' | 'haiku';
 export type HostedGrant = {
   modelId: HostedModelId;
-  provider: PolishProvider;
-  source: KeySource;
+  provider: KeyProvider;
   credentialGeneration: string;
   grantId: string;
   active: boolean;
@@ -82,9 +80,8 @@ export function createPolishClient(boundary: NativeCaptureBoundary) {
         languageMode: settings.languageMode, language: settings.language ?? null,
         favoriteLanguages: [...settings.favoriteLanguages], appleSpeechLocale: settings.appleSpeechLocale ?? null
       }),
-    useHosted: (modelId: HostedModelId, provider: PolishProvider, source: KeySource,
-      generation: string, credentialGeneration: string) =>
-      boundary.invoke<PolishEnvelope>('use_hosted_polish', { modelId, provider, source, generation, credentialGeneration, consent: true }),
+    useHosted: (modelId: HostedModelId, provider: KeyProvider, generation: string, credentialGeneration: string) =>
+      boundary.invoke<PolishEnvelope>('use_hosted_polish', { modelId, provider, generation, credentialGeneration, consent: true }),
     revoke: (generation: string, grantId: string) =>
       boundary.invoke<PolishEnvelope>('revoke_hosted_polish', { generation, grantId }),
     download: scoped('download_polish_model'),

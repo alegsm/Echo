@@ -1433,7 +1433,8 @@ fn failed_or_rejected_credential_reads_are_not_cached_and_cancellation_gates_hol
 // answer. It must not last until the recording is saved, because recovery runs before that.
 #[test]
 fn a_rejected_segment_repair_or_fallback_revokes_correction_before_it_returns() {
-    use crate::services::credentials::polish::{fixture_saved, Provider, Source};
+    use crate::providers::keys::KeyAddress;
+    use crate::services::credentials::polish::fixture_saved;
     use crate::services::credentials::{tests::CountingStore, CredentialService};
     use crate::storage::test_support::initialized;
 
@@ -1446,18 +1447,10 @@ fn a_rejected_segment_repair_or_fallback_revokes_correction_before_it_returns() 
         let row = || {
             let snapshot = serde_json::to_value(service.polish.snapshot().unwrap()).unwrap();
             let entries = snapshot["entries"].as_array().unwrap().clone();
-            let row = entries
-                .into_iter()
-                .find(|row| row["source"] == "transcription");
+            let row = entries.into_iter().find(|row| row["provider"] == "groq");
             row.unwrap()
         };
-        fixture_saved(
-            &service,
-            &storage,
-            &gate,
-            Provider::Groq,
-            Source::Transcription,
-        );
+        fixture_saved(&service, &storage, &gate, KeyAddress::GroqSpeech);
         assert_eq!(row()["presence"], "saved");
         let provider = CountingCredentialProvider {
             reject_ordinal: Some(7),
@@ -1552,7 +1545,8 @@ fn a_recording_proves_only_the_key_that_recovered_all_of_it() {
 #[test]
 fn a_late_refusal_leaves_the_key_saved_since_and_its_permission_alone() {
     use crate::commands::stt::pipeline::{transcribe_strict_wav_with, DictationCredential};
-    use crate::services::credentials::polish::{fixture_saved, Provider, Source};
+    use crate::providers::keys::KeyAddress;
+    use crate::services::credentials::polish::fixture_saved;
     use crate::services::credentials::{tests::CountingStore, CredentialService};
     use crate::storage::test_support::initialized;
 
@@ -1569,13 +1563,7 @@ fn a_late_refusal_leaves_the_key_saved_since_and_its_permission_alone() {
         let resolve = || async { Ok(service.resolve(&storage, groq, |_| {}).unwrap()) };
         let send = |key: Arc<crate::services::credentials::polish::ResolvedKey>| {
             assert_eq!(key.as_str(), "synthetic-old");
-            fixture_saved(
-                &service,
-                &storage,
-                &gate,
-                Provider::Groq,
-                Source::Transcription,
-            );
+            fixture_saved(&service, &storage, &gate, KeyAddress::GroqSpeech);
             async {
                 Err(crate::providers::ProviderError::new(
                     crate::providers::ProviderErrorCode::CredentialRejected,
@@ -1595,7 +1583,7 @@ fn a_late_refusal_leaves_the_key_saved_since_and_its_permission_alone() {
         assert_eq!(error.code, SttJobErrorCode::ProviderCredentialRejected);
         let snapshot = serde_json::to_value(service.polish.snapshot().unwrap()).unwrap();
         let entries = snapshot["entries"].as_array().unwrap();
-        let row = entries.iter().find(|row| row["source"] == "transcription");
+        let row = entries.iter().find(|row| row["provider"] == "groq");
         assert_eq!(row.unwrap()["presence"], "saved");
         assert_eq!(cell.accepted(), None);
     }
@@ -1655,7 +1643,7 @@ fn a_key_changed_between_two_requests_never_carries_the_second() {
             match change {
                 "replaced" => service.save(&storage, groq, "synthetic-2", |_| {}).unwrap(),
                 "removed" => {
-                    service.remove(&storage, groq.as_str(), |_| {}).unwrap();
+                    service.remove(&storage, groq, |_| {}).unwrap();
                 }
                 "rotated" => {
                     let service_id = "app.echostt.desktop";

@@ -96,6 +96,13 @@ fn credentials_bootstrap_and_authorized_presence_never_access_the_store() {
                 if let Some((slot, metadata)) = selection {
                     select_groq_row(&path, slot, metadata);
                 }
+                let anthropic = item == "missing" && marker == Some(true);
+                if anthropic {
+                    let connection = rusqlite::Connection::open(&path).unwrap();
+                    let row = "INSERT INTO provider_credentials(provider,slot,saved,status)
+                               VALUES('anthropic','legacy',1,'unchecked')";
+                    connection.execute(row, []).unwrap();
+                }
                 // The selected item describes Groq. Every other key keeps the row's metadata.
                 let speech = (marker.unwrap_or(mode == "literal"), "valid");
                 let groq = selection.and_then(|(_, legacy)| legacy).unwrap_or(speech);
@@ -145,16 +152,22 @@ fn credentials_bootstrap_and_authorized_presence_never_access_the_store() {
                     Err("window_not_authorized".into())
                 );
                 for _ in 0..2 {
-                    let cached = serde_json::to_value(
-                        app.state::<CredentialService>().polish.snapshot().unwrap(),
-                    )
-                    .unwrap();
-                    assert_eq!(cached["entries"].as_array().unwrap().len(), 3);
-                    assert!(cached["entries"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .all(|row| row["presence"] == "unknown"));
+                    // Opening Transcription or AI Correction reads this and the presence below.
+                    let cached = app.state::<CredentialService>().polish.snapshot().unwrap();
+                    let cached = commands::provider_credentials::describe(app.handle(), cached);
+                    let cached = serde_json::to_value(cached).unwrap();
+                    let saved =
+                        serde_json::json!([groq.0, speech.0, speech.0, speech.0, anthropic]);
+                    let rows = cached["entries"].as_array().unwrap();
+                    assert_eq!(rows.len(), 5);
+                    for (row, saved) in rows.iter().zip(saved.as_array().unwrap()) {
+                        assert_eq!(row["presence"], "unknown");
+                        assert_eq!(row["access"], "unchecked");
+                        assert_eq!(row["saved"], *saved, "{row}");
+                    }
+                    let slot = selection.map(|(slot, _)| slot);
+                    assert_eq!(cached["groqItem"], serde_json::json!(slot));
+                    assert!(cached["comparison"].is_null());
                     assert!(cached["operation"].is_null());
                     let presence = tauri::async_runtime::block_on(
                         commands::credentials::provider_api_key_presence(dashboard.clone()),
@@ -315,6 +328,46 @@ fn hosted_speech_bootstrap_accepts_every_known_id_and_refuses_unknown_without_re
     );
 }
 
+// Keep: Echo writes key records from now on, so one it cannot read must stop startup with the
+// same message as any other unreadable setting, and without touching the row or a key.
+#[test]
+fn an_unreadable_key_record_stops_startup_and_names_what_it_could_not_read() {
+    let path = hosted_speech_database("groq-whisper-turbo", false);
+    let database = rusqlite::Connection::open(&path).unwrap();
+    let store = CountingStore::default();
+    for row in [
+        "'groq','polish',1,'valid'",
+        "'groq','legacy',1,'expired'",
+        "'groq','legacy','yes','valid'",
+        "'mistral','legacy',1,'valid'",
+    ] {
+        database
+            .execute_batch(&format!(
+                "DELETE FROM provider_credentials; INSERT INTO provider_credentials VALUES({row});"
+            ))
+            .unwrap();
+        let original = saved_row(&path);
+        let app = app(store.clone());
+        let error = bootstrap(&app, path.parent().unwrap()).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "invalid storage field: providerCredentials",
+            "{row}"
+        );
+        assert!(app.webview_windows().is_empty());
+        assert!(store.calls().is_empty());
+        assert_eq!(saved_row(&path), original);
+        let kept: i64 = database
+            .query_row("SELECT count(*) FROM provider_credentials", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(kept, 1);
+    }
+    drop(database);
+    cleanup(&path);
+}
+
 // Keep: a build without Scribe v3 rejects any row that names it, in the destination or in
 // either key map. Key work on v3 and unrelated saves must leave only IDs that build accepts.
 #[test]
@@ -423,7 +476,7 @@ fn polish_credential_events_target_dashboard_and_shutdown_closes_observation() {
             .build()
             .unwrap();
         let sender = sender.clone();
-        window.listen("echo-polish-credentials", move |_| {
+        window.listen("echo-provider-credentials", move |_| {
             sender.send(label).unwrap();
         });
         window
@@ -444,7 +497,7 @@ fn polish_credential_events_target_dashboard_and_shutdown_closes_observation() {
 #[test]
 fn hosted_polish_status_is_dashboard_only_and_shutdown_revokes_frozen_authority() {
     use crate::services::{
-        credentials::polish::{fixture_saved, Provider, Source},
+        credentials::polish::fixture_saved,
         polish::{Action, HostedModel},
     };
     use tauri::Listener;
@@ -473,16 +526,15 @@ fn hosted_polish_status_is_dashboard_only_and_shutdown_revokes_frozen_authority(
         &credentials,
         &app.state::<EchoStorage>(),
         &models.engine,
-        Provider::Groq,
-        Source::Dedicated,
+        crate::providers::keys::KeyAddress::GroqLegacy,
     );
     assert!(polish.ready().is_none());
     store.reset_calls();
     let active = polish
         .use_hosted(
             &credentials,
+            &app.state::<EchoStorage>(),
             HostedModel::Gpt,
-            Source::Dedicated,
             &initial.generation,
             generation,
         )

@@ -298,13 +298,7 @@ class DesktopRuntime implements EchoRuntime {
     }
   }
 
-  async setProviderApiKey(providerId: ProviderId, apiKey: string) {
-    await this.ready;
-    await this.options.boundary.invoke('set_provider_api_key', { providerId, apiKey });
-    await this.settings.reload();
-  }
-
-  async deleteProviderApiKey(providerId: ProviderId | RetiredAccount) {
+  async deleteProviderApiKey(providerId: RetiredAccount) {
     await this.ready;
     const outcome = await this.options.boundary.invoke<ProviderKeyDeletion>('delete_provider_api_key', { providerId });
     // A failed reload never discards the native outcome; the committed-settings event reloads again.

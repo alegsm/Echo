@@ -254,7 +254,7 @@ mod tests {
                 let meanwhile = || match change {
                     "replaced" => service.save(&storage, GROQ, "synthetic-2", |_| {}).unwrap(),
                     "removed" => {
-                        service.remove(&storage, GROQ.as_str(), |_| {}).unwrap();
+                        service.remove(&storage, GROQ, |_| {}).unwrap();
                     }
                     _ => {
                         use crate::services::credentials::CredentialStore;

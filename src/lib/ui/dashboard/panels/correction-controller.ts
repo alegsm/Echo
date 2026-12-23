@@ -35,7 +35,7 @@ export function initialEditor(): Editor {
 
 export function createCorrectionController(ctx: DashboardContext, page: PolishState, client: PolishClient,
   visible: () => boolean, locked: () => boolean, accept: (next: PolishEnvelope) => void,
-  refreshStatus: () => Promise<void>, invalidateConsent: () => void) {
+  refreshStatus: () => Promise<void>, hostedBusy: () => boolean) {
   const view = page.editor;
   let readId = 0;
   let disposed = false;
@@ -62,7 +62,6 @@ export function createCorrectionController(ctx: DashboardContext, page: PolishSt
     view.confirmation = null;
     view.preview = null;
     view.previewPending = view.previewFailed = false;
-    invalidateConsent();
   }
 
   async function preview() {
@@ -140,7 +139,7 @@ export function createCorrectionController(ctx: DashboardContext, page: PolishSt
   }
 
   const canSave = () => ready() && dirty() && !locked() && !validation() && !page.reading
-    && !page.localPending && !page.hosted.pending && !page.hosted.snapshot?.operation && !page.hosted.stopping
+    && !page.localPending && !hostedBusy() && !page.hosted.stopping
     && !page.status?.operationId && view.settings === 'ready'
     && (!!view.preview || (page.inspected === 'off' && view.strength !== 'custom'));
   const canActivate = () => ready() && !dirty() && !!view.preview && !view.confirmation;
@@ -160,7 +159,6 @@ export function createCorrectionController(ctx: DashboardContext, page: PolishSt
     };
     view.confirmation = view.message = null;
     view.saving = true;
-    invalidateConsent();
     let reload = false;
     try {
       const saved = await client.savePreferences(args);

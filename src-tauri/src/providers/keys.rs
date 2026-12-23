@@ -4,7 +4,8 @@
 use super::ProviderId;
 
 /// A company whose API key Echo can hold.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub(crate) enum KeyProvider {
     Groq,
     OpenAi,
@@ -14,7 +15,8 @@ pub(crate) enum KeyProvider {
 }
 
 /// The two saved items a Groq key can live in. No other company has a choice.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub(crate) enum GroqSlot {
     /// The item Echo saves for transcription.
     Speech,
@@ -63,6 +65,14 @@ impl KeyAddress {
 }
 
 impl KeyProvider {
+    pub const ALL: [Self; 5] = [
+        Self::Groq,
+        Self::OpenAi,
+        Self::ElevenLabs,
+        Self::Deepgram,
+        Self::Anthropic,
+    ];
+
     /// The item this company's key is in. Without a saved choice Groq uses the speech item.
     pub const fn address(self, groq: Option<GroqSlot>) -> KeyAddress {
         match (self, groq) {

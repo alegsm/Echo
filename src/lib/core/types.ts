@@ -163,8 +163,8 @@ export interface EchoRuntime {
   probeProviderKey(params: {
     providerId: ProviderId;
   }): Promise<{ ok: true; providerId: string; providerModel: string; timings: { backendMs: number } }>;
-  setProviderApiKey(providerId: ProviderId, apiKey: string): Promise<void>;
-  deleteProviderApiKey(providerId: ProviderId | RetiredAccount): Promise<ProviderKeyDeletion>;
+  /** Deletes the key of a removed model. The key editor removes every other key. */
+  deleteProviderApiKey(providerId: RetiredAccount): Promise<ProviderKeyDeletion>;
   findProviderApiKey(providerId: ProviderId): Promise<ProviderKeySearchOutcome>;
   getProviderApiKeyPresence(): Promise<Record<ProviderId, boolean>>;
   dispose(): void | Promise<void>;

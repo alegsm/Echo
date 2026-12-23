@@ -243,8 +243,12 @@ fn polish_commit_selects_one_record_after_storage_and_allows_cancel_during_write
                 })
             })
         };
-        let edit =
-            tauri::async_runtime::block_on(engine.correct(original, vec![], Some("en"))).unwrap();
+        let work = crate::services::polish::Dispatch {
+            markers: hosted.as_ref().map(|f| f.markers()),
+            ..crate::services::polish::Dispatch::fixture()
+        };
+        let edit = engine.correct_for(original, vec![], Some("en"), work);
+        let edit = tauri::async_runtime::block_on(edit).unwrap();
         let mut row = transcript(phase, "2026-01-01T00:00:00Z");
         row.text = original.into();
         let cancel = || jobs.cancel("dashboard", "s", phase).unwrap();

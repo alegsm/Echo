@@ -891,29 +891,21 @@ fn interrupted_transfer_relaunch_inspects_without_truncating_then_resumes_or_rem
 
 #[test]
 fn hosted_use_requires_a_reaped_runner_and_never_resumes_after_local_use() {
-    use crate::services::credentials::{
-        polish::{fixture_saved, Provider},
-        tests::CountingStore,
-    };
+    use crate::services::credentials::{polish::fixture_saved, tests::CountingStore};
     for valid in [false, true] {
         let f = Fixture::synthetic(|_| {});
         let db = crate::storage::test_support::initialized(&f.path("db"));
         let store = CountingStore::default();
         let credentials = CredentialService::new(store.clone());
         credentials.polish.bind(&f.service);
-        let proof = fixture_saved(
-            &credentials,
-            &db,
-            &f.engine,
-            Provider::Groq,
-            Source::Dedicated,
-        );
+        let address = crate::providers::keys::KeyAddress::GroqLegacy;
+        let proof = fixture_saved(&credentials, &db, &f.engine, address);
         store.reset_calls();
         let hosted = |status: &Envelope| {
             f.service.use_hosted(
                 &credentials,
+                &db,
                 HostedModel::Gpt,
-                Source::Dedicated,
                 &status.generation,
                 proof.clone(),
             )

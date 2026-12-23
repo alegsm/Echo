@@ -28,7 +28,7 @@ async function shell(present?: ProviderId) {
     async getDesktopPermissions() { return { microphone: { granted: false } }; },
     async getProviderApiKeyPresence() { calls.push('presence'); if (fail) throw new Error('private native detail'); return hold ?? presence; },
     async probeProviderKey() { calls.push('probe'); },
-    async setProviderApiKey() { calls.push('store'); }
+    async findProviderApiKey() { calls.push('store'); }
   };
   const state = initialDashboardState();
   const controller = createDashboardController(state, { tick: async () => {}, focusPermissions() {} });
@@ -80,17 +80,14 @@ test('no native credential opens setup once; browsing and finish remain availabl
   expect(h.calls).not.toContain('probe');
 });
 
-test('presence refresh removes and restores quiet entries without reopening setup or clearing drafts', async () => {
+test('presence refresh removes and restores quiet entries without reopening setup', async () => {
   const h = await shell(); h.mount(); await settle(); h.ctx.setActiveTab('history');
-  h.ctx.setApiKeyDraft(defaultSettings.providerId, 'synthetic-input');
   h.presence({ [providerOptions[2].id]: true });
   h.notify({ type: 'credentials_updated' }); await settle();
   expect(h.ctx.setupRequired()).toBe(false);
   h.presence({}); h.notify({ type: 'settings_changed' }); await settle();
   expect(h.ctx.setupRequired()).toBe(true);
   expect(h.actions.tab()).toBe('history');
-  h.ctx.setActiveTab('setup');
-  expect(h.ctx.apiKeyDrafts()[defaultSettings.providerId]).toBe('synthetic-input');
 });
 
 test('failed and stale presence reads cannot falsely open setup; a later successful read can', async () => {

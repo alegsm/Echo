@@ -1,22 +1,22 @@
 <script lang="ts">
   import type { HostedModelId, PolishPreferences, PromptPreview } from '#lib/runtime/desktop/polish-client.ts';
-  import type { KeySource } from '#lib/runtime/desktop/polish-credentials-client.ts';
-  import { models, hostedProviders, providers } from './polish-catalog';
+  import { companyName } from '#lib/core/settings.ts';
+  import { models, hostedProviders } from './polish-catalog';
   import { languages, strengths } from './correction-controller';
 
-  let { id, model, source, instructions, language }: {
+  let { id, model, instructions, language }: {
     id: string;
     model: HostedModelId;
-    source: KeySource;
     instructions: Pick<PolishPreferences, 'strength' | 'custom'>;
     language: PromptPreview['language'];
   } = $props();
+  const provider = $derived(companyName(hostedProviders[model]));
 </script>
 
 <div {id}>
-  <p>{providers[hostedProviders[model]]} · {models[model].name} · {source === 'dedicated' ? 'AI Correction' : 'Transcription'} key</p>
-  <p>For this session, {providers[hostedProviders[model]]} receives final text after Replacements, even after local transcription,
-    with {strengths[instructions.strength]} instructions and the recording language ({languages[language]}).
+  <p>{provider} · {models[model].name}</p>
+  <p>For this session, {provider} receives final text after Replacements for {models[model].name}, even when transcription is local.
+    Echo sends the recording language ({languages[language]}) and {strengths[instructions.strength]} instructions.
     {#if language === 'bilingual'}Dynamic instructions identify your English and Spanish favorites.{/if}
     AI Correction sends no audio or previews. The provider may charge for tokens.</p>
   {#if language === 'unsupported'}<p>Echo skips correction until you choose supported languages.</p>{/if}

@@ -2430,23 +2430,27 @@ fn an_unknown_credential_row_stops_settings_instead_of_choosing_an_account() {
         (false, "'anthropic','speech',NULL,NULL"),
         (false, "'openai','legacy',1,'valid'"),
         (false, "'mistral','legacy',1,'valid'"),
+        (false, "'groq','legacy','yes','valid'"),
+        (false, "'groq','legacy',1,7.5"),
+        (false, "'groq',x'00','1','valid'"),
     ] {
         connection
             .execute_batch(&format!(
                 "DELETE FROM provider_credentials; INSERT INTO provider_credentials VALUES({row});"
             ))
             .unwrap();
-        assert_eq!(storage.read_settings().is_ok(), accepted, "{row}");
+        // The message names what is unreadable, like any other setting Echo cannot read.
+        let unreadable = || Err(StorageError::Validation("providerCredentials"));
+        let expected = if accepted { Ok(()) } else { unreadable() };
+        assert_eq!(storage.read_settings().map(|_| ()), expected, "{row}");
         let patch = SettingsPatch {
             debug_logging_enabled: Some(true),
             ..Default::default()
         };
         if !accepted {
             assert!(storage.update_settings(before.revision, patch).is_err());
-            assert!(
-                EchoStorage::open(&path).unwrap().initialize().is_err(),
-                "{row}"
-            );
+            let reopened = EchoStorage::open(&path).unwrap().initialize();
+            assert_eq!(reopened.map(|_| ()), unreadable(), "{row}");
         }
     }
     drop(storage);

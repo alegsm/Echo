@@ -3,6 +3,7 @@ import { getContext, setContext } from 'svelte';
 import type { TranscriptRecord } from '#lib/core/transcript.ts';
 import type { EchoRuntime, EchoSnapshot, DesktopPermissions, ProviderKeyDeletion } from '#lib/core/types.ts';
 import type { EchoSettings, ProviderId, RetiredAccount, TranscriptionSource } from '#lib/core/settings.ts';
+import type { KeyController } from './panels/key-controller';
 export type { PermissionKind, PermissionItem, DesktopPermissions } from '#lib/core/types.ts';
 
 export type SettingsTab = 'history' | 'phrasebook' | 'providers' | 'polish' | 'settings' | 'setup' | 'permissions' | 'languages';
@@ -11,6 +12,7 @@ export type SettingsTab = 'history' | 'phrasebook' | 'providers' | 'polish' | 's
 export type RetiredKeyState = { busy?: boolean; outcome?: ProviderKeyDeletion | 'failed' };
 
 const KEY = Symbol('echo:dashboard');
+const PROVIDER_KEYS = Symbol('echo:provider-keys');
 
 export type DashboardContext = {
   runtime: () => EchoRuntime | undefined;
@@ -46,12 +48,12 @@ export type DashboardContext = {
   // Native presence reports saved-key markers without reading the credential store.
   providerKeyPresence: () => Record<ProviderId, boolean>;
   refreshProviderKeyPresence: () => Promise<void>;
+  /** `failed` means the last read of the markers failed, so what they say may be old. */
+  presenceStatus?: () => 'loading' | 'ready' | 'failed';
   setupRequired: () => boolean;
 
   // Drafts — shell-owned, panel-mutated. Lifted here so they survive tab
   // switches (panels unmount/remount; shell stays alive).
-  apiKeyDrafts: () => Record<ProviderId, string>;
-  setApiKeyDraft: (provider: ProviderId, value: string) => void;
   hotkeyDraft: () => string;
   setHotkeyDraft: (value: string) => void;
   phrasebookInput: () => string;
@@ -66,4 +68,15 @@ export function getDashboardContext(): DashboardContext {
   const ctx = getContext<DashboardContext>(KEY);
   if (!ctx) throw new Error('Dashboard context missing — must be inside DashboardApp');
   return ctx;
+}
+
+/** One key controller serves every page, so an operation keeps its lock across page changes. */
+export function provideKeys(keys: KeyController): void {
+  setContext(PROVIDER_KEYS, keys);
+}
+
+export function getKeys(): KeyController {
+  const keys = getContext<KeyController>(PROVIDER_KEYS);
+  if (!keys) throw new Error('Key controller missing — must be inside DashboardApp');
+  return keys;
 }

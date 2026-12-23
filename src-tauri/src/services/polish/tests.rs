@@ -798,12 +798,12 @@ fn cancellation_and_revocation_take_precedence_over_framing() {
 pub(super) mod hosted {
     use super::super::HostedModel::*;
     use super::*;
+    use crate::providers::keys::{
+        KeyAddress::{self, Anthropic, GroqLegacy, GroqSpeech},
+        KeyProvider,
+    };
     use crate::services::credentials::{
-        polish::{
-            fixture_saved,
-            Provider::*,
-            Source::{self, *},
-        },
+        polish::{fixture_saved, Markers, Reader},
         tests::CountingStore,
         CredentialService,
     };
@@ -840,16 +840,16 @@ pub(super) mod hosted {
         }
 
         pub fn switch(&self) {
-            self.activate_with(Haiku, Dedicated, &self.save_haiku_key());
+            self.activate_with(Haiku, &self.save_haiku_key());
         }
 
         pub fn gpt() -> Self {
-            let f = Self::new(Gpt, Dedicated);
-            f.activate(Gpt, Dedicated);
+            let f = Self::new(GroqSpeech);
+            f.activate(Gpt);
             f
         }
 
-        fn new(model: HostedModel, source: Source) -> Self {
+        fn new(address: KeyAddress) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let db = Arc::new(initialized(&dir.path().join("db")));
             let gate = Arc::default();
@@ -865,7 +865,7 @@ pub(super) mod hosted {
             credentials
                 .polish
                 .observe(move |event| log.lock().unwrap().push(json!(event)));
-            let generation = fixture_saved(&credentials, &db, &gate, model.provider(), source);
+            let generation = fixture_saved(&credentials, &db, &gate, address);
             assert!(polish.ready().is_none());
             store.reset_calls();
             Self {
@@ -879,34 +879,27 @@ pub(super) mod hosted {
                 events,
             }
         }
+        /// The settings a dictation checks before it reads a key.
+        pub fn markers(&self) -> Markers {
+            self.db.clone()
+        }
         fn status(&self) -> Envelope {
             self.polish.request(Action::Read, "").unwrap()
         }
         /// Only a test that switches models may hold a second provider's key. With
         /// both saved, a lookup that reads the wrong account would go unnoticed.
         fn save_haiku_key(&self) -> String {
-            fixture_saved(
-                &self.credentials,
-                &self.db,
-                &self.gate,
-                Anthropic,
-                Dedicated,
-            )
+            fixture_saved(&self.credentials, &self.db, &self.gate, Anthropic)
         }
-        fn activate(&self, model: HostedModel, source: Source) -> Arc<Ready> {
-            self.activate_with(model, source, &self.generation)
+        fn activate(&self, model: HostedModel) -> Arc<Ready> {
+            self.activate_with(model, &self.generation)
         }
-        fn activate_with(
-            &self,
-            model: HostedModel,
-            source: Source,
-            credential: &str,
-        ) -> Arc<Ready> {
+        fn activate_with(&self, model: HostedModel, credential: &str) -> Arc<Ready> {
             self.polish
                 .use_hosted(
                     &self.credentials,
+                    &self.db,
                     model,
-                    source,
                     &self.status().generation,
                     credential.into(),
                 )
@@ -915,9 +908,26 @@ pub(super) mod hosted {
         }
         fn job(&self) -> Dispatch<'static> {
             Dispatch {
-                markers: Some(self.db.clone()),
+                markers: Some(self.markers()),
                 ..Dispatch::fixture()
             }
+        }
+        /// The active permission, as a dictation holds it.
+        fn grant(&self, model: HostedModel) -> (Grant, Reader) {
+            let grant = Grant {
+                model_id: model,
+                provider: model.provider(),
+                credential_generation: self.generation.clone(),
+                grant_id: json!(self.status())["hosted"]["grantId"]
+                    .as_str()
+                    .unwrap()
+                    .into(),
+                active: true,
+            };
+            let reader = self
+                .credentials
+                .permit(&self.db, &grant, |_, reader| Ok(reader));
+            (grant, reader.unwrap())
         }
     }
     const TEXT: &str = "we visit North  Studio every week";
@@ -931,20 +941,30 @@ pub(super) mod hosted {
 
     #[test]
     fn each_explicit_route_builds_one_exact_post_and_reads_only_its_source() {
-        for (model, id, provider) in [
-            (Gpt, "openai/gpt-oss-20b", Groq),
+        for (model, id, address) in [
+            (Gpt, "openai/gpt-oss-20b", GroqSpeech),
+            (Gpt, "openai/gpt-oss-20b", GroqLegacy),
             (Haiku, "claude-haiku-5-5", Anthropic),
         ] {
-            for (source, language) in [
-                (Dedicated, Language::English),
-                (Transcription, Language::English),
-                (Dedicated, Language::Bilingual),
-            ] {
-                if provider == Anthropic && source == Transcription {
-                    continue;
-                }
+            for language in [Language::English, Language::Bilingual] {
                 let system = expected_low(language, false);
-                let f = Fixture::new(model, source);
+                let f = Fixture::new(address);
+                // Every other item holds a key that must stay unread.
+                use crate::services::credentials::AccountStore;
+                for other in KeyAddress::ALL
+                    .into_iter()
+                    .filter(|other| *other != address)
+                {
+                    let service = if other.is_correction_item() {
+                        CORRECTION
+                    } else {
+                        SPEECH
+                    };
+                    f.store
+                        .write_item(service, other.account(), "fixture-unselected")
+                        .unwrap();
+                }
+                f.store.reset_calls();
                 let before = f.db.read_settings().unwrap();
                 let calls = Arc::new(AtomicUsize::new(0));
                 let count = calls.clone();
@@ -953,24 +973,20 @@ pub(super) mod hosted {
                     assert_eq!(request.method(), "POST");
                     assert_eq!(
                         request.url().as_str(),
-                        match provider {
-                            Groq => "https://api.groq.com/openai/v1/chat/completions",
-                            Anthropic => "https://api.anthropic.com/v1/messages",
+                        match model {
+                            Gpt => "https://api.groq.com/openai/v1/chat/completions",
+                            Haiku => "https://api.anthropic.com/v1/messages",
                         }
                     );
                     let h = request.headers();
                     assert_eq!(h["content-type"], "application/json");
-                    let key = if source == Transcription {
-                        "fixture-speech"
-                    } else {
-                        "fixture-dedicated"
-                    };
+                    let key = format!("fixture-{}", address.account());
                     let user =
                         json!({"role":"user","content":json!({"dictation":TEXT}).to_string()});
                     let mut expected = json!({"stream":false,"model":id});
-                    let response = if provider == Anthropic {
+                    let response = if model == Haiku {
                         assert_eq!(h.len(), 3);
-                        assert!(h["x-api-key"].is_sensitive() && h["x-api-key"] == key);
+                        assert!(h["x-api-key"].is_sensitive() && h["x-api-key"] == *key);
                         assert_eq!(h["anthropic-version"], "2023-06-01");
                         expected["system"] = json!(system);
                         expected["messages"] = json!([user]);
@@ -996,7 +1012,7 @@ pub(super) mod hosted {
                     );
                     Box::pin(async move { Ok((StatusCode::OK, vec![response.into()])) })
                 }));
-                let ready = f.activate(model, source);
+                let ready = f.activate(model);
                 assert!(block_on(ready.correct("too short", vec![], None)).is_none());
                 assert_eq!(calls.load(SeqCst), 0);
                 assert!(f.store.calls().is_empty());
@@ -1012,8 +1028,9 @@ pub(super) mod hosted {
                 assert_eq!(edit.text(), EDIT);
                 assert_eq!(calls.load(SeqCst), 1);
                 assert_eq!(f.store.calls(), ["construct", "read"]);
+                assert_eq!(f.store.read_accounts(), [address.account()]);
                 assert_eq!(before, f.db.read_settings().unwrap());
-                let fresh = f.activate(model, source);
+                let fresh = f.activate(model);
                 assert!(edit.into_live_text().is_none());
                 assert!(!Arc::ptr_eq(&ready, &fresh));
                 assert_eq!(calls.load(SeqCst), 1);
@@ -1064,7 +1081,7 @@ pub(super) mod hosted {
             "nul",
             "stall",
         ] {
-            let f = Fixture::new(Gpt, Transcription);
+            let f = Fixture::new(GroqSpeech);
             let calls = Arc::new(AtomicUsize::new(0));
             let count = calls.clone();
             f.polish.mock_transport(Arc::new(move |_| {
@@ -1089,7 +1106,7 @@ pub(super) mod hosted {
                     Ok((status, chunks))
                 })
             }));
-            let ready = f.activate(Gpt, Transcription);
+            let ready = f.activate(Gpt);
             let before = f.db.read_settings().unwrap();
             assert!(block_on(ready.correct_for(TEXT, vec![], Some("en"), f.job())).is_none());
             assert_eq!(calls.load(SeqCst), 1);
@@ -1110,10 +1127,10 @@ pub(super) mod hosted {
         use crate::services::credentials::CredentialStore;
         let id = ProviderId::GroqWhisperTurbo;
         for mode in ["changed", "denied", "missing", "invalid", "same"] {
-            let f = Fixture::new(Gpt, Transcription);
+            let f = Fixture::new(GroqSpeech);
             f.polish
                 .mock_transport(Arc::new(|_| panic!("unauthorized dispatch")));
-            let old = f.activate(Gpt, Transcription);
+            let old = f.activate(Gpt);
             match mode {
                 "changed" => f
                     .store
@@ -1123,7 +1140,7 @@ pub(super) mod hosted {
                 "denied" => f.store.deny_reads(true),
                 "same" => f
                     .credentials
-                    .save(&f.db, id, "fixture-speech", |_| {})
+                    .save(&f.db, id, "fixture-groq-whisper-turbo", |_| {})
                     .unwrap(),
                 _ => {
                     f.db.update_settings(
@@ -1147,7 +1164,16 @@ pub(super) mod hosted {
             if matches!(mode, "invalid" | "same") {
                 assert!(f.store.calls().is_empty());
             }
-            assert_eq!(before, f.db.read_settings().unwrap());
+            // A key that is gone is remembered as gone. Nothing else changes what is saved.
+            let saved = || f.db.read_settings().unwrap().settings.key_saved(id);
+            let until = std::time::Instant::now() + Duration::from_secs(3);
+            while mode == "missing" && saved() && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(saved(), mode != "missing");
+            if mode != "missing" {
+                assert_eq!(before, f.db.read_settings().unwrap());
+            }
         }
     }
 
@@ -1160,7 +1186,8 @@ pub(super) mod hosted {
     fn a_saved_and_valid_speech_key_alone_never_authorizes_correction() {
         use crate::providers::ProviderId;
         use crate::storage::KeyStatus;
-        let f = Fixture::new(Gpt, Dedicated);
+        // The Haiku fixture has made no Groq choice.
+        let f = Fixture::new(Anthropic);
         f.polish
             .mock_transport(Arc::new(|_| panic!("unauthorized dispatch")));
         let id = ProviderId::GroqWhisperTurbo;
@@ -1173,18 +1200,30 @@ pub(super) mod hosted {
             .record_status(&f.db, key.reference(), KeyStatus::Valid, |_| {});
         assert_eq!(checked, Ok(true));
         assert!(f.polish.ready().is_none());
-        // Even a request that names the current state of the speech row is refused.
-        let snapshot = json!(f.credentials.polish.snapshot().unwrap());
-        let row = &snapshot["entries"][1];
-        assert_eq!(row["source"], "transcription");
-        assert_eq!(row["presence"], "unknown");
-        let generation = row["generation"].as_str().unwrap().to_owned();
+        // Even a request that names an inspected Groq key is refused before a choice was made.
+        let row = || {
+            let snapshot = json!(f.credentials.polish.snapshot().unwrap());
+            let row = snapshot["entries"][0].clone();
+            assert_eq!(row["provider"], "groq");
+            row
+        };
+        let generation = || row()["generation"].as_str().unwrap().to_owned();
+        let job = f.credentials.polish.begin(
+            &f.gate,
+            KeyProvider::Groq,
+            &generation(),
+            crate::services::credentials::polish::Action::Inspect,
+        );
+        f.credentials
+            .run_polish(&f.db, &f.gate, job.unwrap(), |_| {})
+            .unwrap();
+        assert_eq!(row()["presence"], "saved");
         let chosen = f.polish.use_hosted(
             &f.credentials,
+            &f.db,
             Gpt,
-            Transcription,
             &f.status().generation,
-            generation,
+            generation(),
         );
         assert!(chosen.is_err());
         assert!(f.polish.ready().is_none());
@@ -1196,32 +1235,26 @@ pub(super) mod hosted {
     // not touch the key saved since.
     #[test]
     fn each_key_event_ends_its_grants_and_a_late_answer_changes_nothing() {
-        use crate::providers::{keys::GroqSlot, ProviderId};
+        use crate::providers::ProviderId;
         use crate::services::credentials::AccountStore;
         use crate::storage::KeyStatus;
         let id = ProviderId::GroqWhisperTurbo;
-        for (legacy, source) in [
-            (false, Transcription),
-            (true, Transcription),
-            (true, Dedicated),
-        ] {
+        for address in [GroqSpeech, GroqLegacy] {
             for event in [
                 "replaced", "removed", "lost", "rotated", "denied", "refused",
             ] {
-                let case = format!("{event} {source:?} legacy={legacy}");
-                let f = Fixture::new(Haiku, Dedicated);
+                let case = format!("{event} {address:?}");
+                let f = Fixture::new(Anthropic);
                 f.polish
                     .mock_transport(Arc::new(|_| panic!("unauthorized dispatch")));
-                let (service, account) = if legacy {
-                    let revision = f.db.read_settings().unwrap().revision;
-                    let empty = Some((false, KeyStatus::Unchecked));
-                    f.db.select_groq(revision, GroqSlot::Legacy, empty).unwrap();
-                    (CORRECTION, "polish-groq")
+                let service = if address == GroqLegacy {
+                    CORRECTION
                 } else {
-                    (SPEECH, id.account())
+                    SPEECH
                 };
-                let saved = || fixture_saved(&f.credentials, &f.db, &f.gate, Groq, source);
-                f.activate_with(Gpt, source, &saved());
+                let account = address.account();
+                let saved = || fixture_saved(&f.credentials, &f.db, &f.gate, address);
+                f.activate_with(Gpt, &saved());
                 let key = f.credentials.resolve(&f.db, id, |_| {}).unwrap();
                 let reference = key.reference();
                 assert!(f.polish.ready().is_some(), "{case}");
@@ -1231,7 +1264,7 @@ pub(super) mod hosted {
                         .save(&f.db, id, "fixture-next", |_| {})
                         .unwrap(),
                     "removed" => {
-                        let removed = f.credentials.remove(&f.db, id.as_str(), |_| {});
+                        let removed = f.credentials.remove(&f.db, id, |_| {});
                         removed.unwrap();
                     }
                     "lost" => {
@@ -1264,8 +1297,8 @@ pub(super) mod hosted {
                 assert!(json!(f.status())["hosted"].is_null(), "{case}");
 
                 // The user removes what is left, saves a new key and allows it again.
-                f.credentials.remove(&f.db, id.as_str(), |_| {}).unwrap();
-                f.activate_with(Gpt, source, &saved());
+                f.credentials.remove(&f.db, id, |_| {}).unwrap();
+                f.activate_with(Gpt, &saved());
                 let before = f.db.read_settings().unwrap();
                 assert!(!key.refuse(|_| panic!("a late refusal was recorded")));
                 for status in [KeyStatus::Valid, KeyStatus::Invalid] {
@@ -1280,26 +1313,103 @@ pub(super) mod hosted {
         }
     }
 
+    // Keep: a user can allow a key right after inspecting it, and then replace or remove it with
+    // that same inspection. The permission ends when the change starts, not when it succeeds.
+    #[test]
+    fn a_confirmed_change_ends_a_permission_given_since_the_inspection() {
+        use crate::services::credentials::polish::Action::{self, Delete, Inspect, Replace};
+        for address in [GroqSpeech, GroqLegacy, Anthropic] {
+            let model = if address == Anthropic { Haiku } else { Gpt };
+            let provider = model.provider();
+            for replace in [true, false] {
+                let case = format!("{address:?} replace {replace}");
+                let f = Fixture::new(address);
+                f.polish
+                    .mock_transport(Arc::new(|_| panic!("unauthorized dispatch")));
+                let authority = &f.credentials.polish;
+                let generation = || {
+                    let entries = json!(authority.snapshot().unwrap())["entries"].clone();
+                    let mut rows = entries.as_array().unwrap().iter();
+                    let row = rows.find(|row| row["provider"] == json!(provider));
+                    row.unwrap()["generation"].as_str().unwrap().to_owned()
+                };
+                let begin = |action: Action| {
+                    let job = authority.begin(&f.gate, provider, &generation(), action);
+                    job.unwrap()
+                };
+                let run = |job| f.credentials.run_polish(&f.db, &f.gate, job, |_| {});
+                run(begin(Inspect)).unwrap();
+                f.activate_with(model, &generation());
+
+                let change = begin(if replace {
+                    Replace("fixture-next".into())
+                } else {
+                    Delete
+                });
+                assert!(f.polish.ready().is_none(), "{case}");
+                assert!(json!(f.status())["hosted"].is_null(), "{case}");
+                assert!(run(change).unwrap().succeeded(), "{case}");
+                assert!(f.polish.ready().is_none(), "{case}");
+                let settings = f.db.read_settings().unwrap().settings;
+                assert_eq!(settings.key_saved_for(provider), replace, "{case}");
+            }
+        }
+    }
+
+    // Keep: a permission lasts for one session. The next launch finds the same saved key and no
+    // permission, and a dictation left over from the last session sends nothing.
+    #[test]
+    fn a_restart_keeps_the_saved_key_and_ends_every_permission_for_it() {
+        for address in [GroqSpeech, GroqLegacy, Anthropic] {
+            let model = if address == Anthropic { Haiku } else { Gpt };
+            let mut f = Fixture::new(address);
+            f.polish
+                .mock_transport(Arc::new(|_| panic!("unauthorized dispatch")));
+            let late = f.activate(model);
+            let settings = f.db.read_settings().unwrap().settings;
+            assert!(settings.key_saved_for(model.provider()));
+
+            f.credentials.polish.close();
+            f.polish.close();
+            f.gate = Arc::default();
+            f.polish = Polish::new(f._dir.path().to_owned(), f.gate.clone(), |_| {});
+            f.credentials = CredentialService::new(f.store.clone());
+            f.credentials.polish.bind(&f.polish);
+            assert!(f.polish.ready().is_none(), "{address:?}");
+            assert!(json!(f.status())["hosted"].is_null(), "{address:?}");
+            assert_eq!(f.db.read_settings().unwrap().settings, settings);
+            assert!(block_on(late.correct_for(TEXT, vec![], Some("en"), f.job())).is_none());
+            // What the last session inspected proves nothing in this one.
+            let generation = f.status().generation;
+            let old = f.generation.clone();
+            let again = f
+                .polish
+                .use_hosted(&f.credentials, &f.db, model, &generation, old);
+            assert_eq!(again.unwrap_err(), "stale_generation");
+            assert!(f.store.calls().is_empty(), "{address:?}");
+        }
+    }
+
     // Keep: a correction reads only the item that is selected when it starts. A permission for
     // another item ends without a read, a request or a fallback.
     #[test]
     fn a_grant_for_an_item_that_is_no_longer_selected_ends_without_a_read() {
         use crate::providers::keys::GroqSlot;
         use crate::storage::KeyStatus;
-        for (source, slot) in [
-            (Transcription, GroqSlot::Legacy),
-            (Dedicated, GroqSlot::Speech),
+        for (address, slot) in [
+            (GroqSpeech, GroqSlot::Legacy),
+            (GroqLegacy, GroqSlot::Speech),
         ] {
-            let f = Fixture::new(Gpt, source);
+            let f = Fixture::new(address);
             f.polish
                 .mock_transport(Arc::new(|_| panic!("unauthorized dispatch")));
-            let ready = f.activate(Gpt, source);
+            let ready = f.activate(Gpt);
             let metadata = (slot == GroqSlot::Legacy).then_some((true, KeyStatus::Valid));
             let revision = f.db.read_settings().unwrap().revision;
             f.db.select_groq(revision, slot, metadata).unwrap();
             assert!(block_on(ready.correct_for(TEXT, vec![], Some("en"), f.job())).is_none());
-            assert!(f.store.calls().is_empty(), "{source:?}");
-            assert!(f.polish.ready().is_none(), "{source:?}");
+            assert!(f.store.calls().is_empty(), "{address:?}");
+            assert!(f.polish.ready().is_none(), "{address:?}");
         }
     }
 
@@ -1313,12 +1423,12 @@ pub(super) mod hosted {
         use crate::storage::KeyStatus;
         let id = ProviderId::GroqWhisperTurbo;
         for event in ["lost", "rotated", "denied", "denied late", "refused"] {
-            let f = Fixture::new(Gpt, Transcription);
+            let f = Fixture::new(GroqSpeech);
             let key = f.credentials.resolve(&f.db, id, |_| {}).unwrap();
             f.credentials
                 .record_status(&f.db, key.reference(), KeyStatus::Valid, |_| {})
                 .unwrap();
-            let ready = f.activate(Gpt, Transcription);
+            let ready = f.activate(Gpt);
             f.polish.mock_transport(Arc::new(|_| {
                 Box::pin(async { Ok((StatusCode::FORBIDDEN, vec![])) })
             }));
@@ -1335,22 +1445,7 @@ pub(super) mod hosted {
             let before = f.db.read_settings().unwrap();
             if event == "denied late" {
                 // The reader finishes after the dictation gave up on it.
-                let grant = Grant {
-                    model_id: Gpt,
-                    provider: Groq,
-                    source: Transcription,
-                    credential_generation: f.generation.clone(),
-                    grant_id: json!(f.status())["hosted"]["grantId"]
-                        .as_str()
-                        .unwrap()
-                        .into(),
-                    active: true,
-                };
-                let late = f
-                    .credentials
-                    .polish
-                    .with_saved(&grant, |_, saved| Ok(saved));
-                let reader = f.credentials.reader(late.unwrap());
+                let (grant, reader) = f.grant(Gpt);
                 assert!(reader.lookup(&grant, Some(f.db.clone()), || true).is_err());
             } else {
                 assert!(block_on(ready.correct_for(TEXT, vec![], Some("en"), f.job())).is_none());
@@ -1358,7 +1453,7 @@ pub(super) mod hosted {
             assert!(f.polish.ready().is_none(), "{event}");
             let current = f.credentials.polish.is_current(key.reference());
             assert_eq!(current, event == "refused", "{event}");
-            if event != "rotated" {
+            if !matches!(event, "rotated" | "lost") {
                 assert_eq!(f.db.read_settings().unwrap(), before, "{event}");
                 continue;
             }
@@ -1370,6 +1465,11 @@ pub(super) mod hosted {
                 std::thread::sleep(Duration::from_millis(5));
             }
             assert_eq!(speech_status(&f), "unchecked");
+            let saved = f.db.read_settings().unwrap().settings.key_saved(id);
+            assert_eq!(saved, event == "rotated");
+            if event == "lost" {
+                continue;
+            }
             let key = f.credentials.resolve(&f.db, id, |_| {}).unwrap();
             assert_eq!(key, "outside");
             assert_eq!(speech_status(&f), "unchecked");
@@ -1393,14 +1493,14 @@ pub(super) mod hosted {
         let mut kept = Vec::new();
         for event in ["lost", "rotated", "denied", "unchanged"] {
             for end in ["off", "revoke"] {
-                let f = Fixture::new(Gpt, Transcription);
+                let f = Fixture::new(GroqSpeech);
                 f.polish
                     .mock_transport(Arc::new(|_| panic!("unauthorized dispatch")));
                 let key = f.credentials.resolve(&f.db, id, |_| {}).unwrap();
                 f.credentials
                     .record_status(&f.db, key.reference(), KeyStatus::Valid, |_| {})
                     .unwrap();
-                let ready = f.activate(Gpt, Transcription);
+                let ready = f.activate(Gpt);
                 match event {
                     "lost" => {
                         f.store.delete_item(SPEECH, id.account()).unwrap();
@@ -1410,20 +1510,7 @@ pub(super) mod hosted {
                     _ => (),
                 }
                 let status = f.status();
-                let grant = Grant {
-                    model_id: Gpt,
-                    provider: Groq,
-                    source: Transcription,
-                    credential_generation: f.generation.clone(),
-                    grant_id: json!(status)["hosted"]["grantId"].as_str().unwrap().into(),
-                    active: true,
-                };
-                let saved = f
-                    .credentials
-                    .polish
-                    .with_saved(&grant, |_, saved| Ok(saved))
-                    .unwrap();
-                let reader = f.credentials.reader(saved);
+                let (grant, reader) = f.grant(Gpt);
                 // The permission ends at the second liveness check, just before the read.
                 let ended = std::cell::Cell::new(0);
                 let live = || {
@@ -1460,10 +1547,10 @@ pub(super) mod hosted {
     #[test]
     fn revoked_or_expired_lookup_holds_capacity_until_the_os_returns() {
         for mode in ["off", "revoke", "close", "timeout", "switch"] {
-            let f = Fixture::new(Gpt, Dedicated);
+            let f = Fixture::new(GroqLegacy);
             let haiku = f.save_haiku_key();
             f.store.reset_calls();
-            let old = f.activate(Gpt, Dedicated);
+            let old = f.activate(Gpt);
             let (entered, wait) = std::sync::mpsc::channel();
             let (release, paused) = std::sync::mpsc::channel();
             f.store.pause_after_read(move || {
@@ -1476,10 +1563,10 @@ pub(super) mod hosted {
                 count.fetch_add(1, SeqCst);
                 Box::pin(async { Err(()) })
             }));
-            let pending =
-                tauri::async_runtime::spawn(
-                    async move { old.correct(TEXT, vec![], Some("en")).await },
-                );
+            let job = f.job();
+            let pending = tauri::async_runtime::spawn(async move {
+                old.correct_for(TEXT, vec![], Some("en"), job).await
+            });
             wait.recv_timeout(Duration::from_secs(3)).unwrap();
             let status = f.status();
             match mode {
@@ -1496,13 +1583,13 @@ pub(super) mod hosted {
                 }
                 "close" => f.polish.close(),
                 "switch" => {
-                    f.activate_with(Haiku, Dedicated, &haiku);
+                    f.activate_with(Haiku, &haiku);
                 }
                 _ => (),
             }
             assert!(block_on(pending).unwrap().is_none());
             if mode != "close" {
-                let next = f.activate_with(Haiku, Dedicated, &haiku);
+                let next = f.activate_with(Haiku, &haiku);
                 let (sink, records) = diagnostic_sink();
                 let mut evaluation = Evaluation::new(Some(&next), Some(&sink));
                 assert!(block_on(next.evaluate_for(

@@ -35,11 +35,11 @@ export type DashboardState = {
   permissionCheckState: 'checking' | 'ready' | 'unknown';
   bootError: string | null;
   actionError: string | null;
-  apiKeyDrafts: Record<ProviderId, string>;
   hotkeyDraft: string;
   phrasebookInput: string;
   providerKeyPresence: Record<ProviderId, boolean>;
   providerPresenceKnown: boolean;
+  providerPresenceFailed: boolean;
 };
 
 export function initialDashboardState(initial: DashboardSeed = {}): DashboardState {
@@ -51,10 +51,9 @@ export function initialDashboardState(initial: DashboardSeed = {}): DashboardSta
     history: initial.history ?? [], historyLimit: 100,
     permissions: initial.permissions, permissionCheckState: initial.permissionCheckState ?? 'checking',
     bootError: null, actionError: initial.actionError ?? null,
-    apiKeyDrafts: Object.fromEntries(providerOptions.map((p) => [p.id, ''])) as Record<ProviderId, string>,
     hotkeyDraft: defaultSettings.pushToTalkShortcut, phrasebookInput: '',
     providerKeyPresence: Object.fromEntries(providerOptions.map((p) => [p.id, initial.providerKeyPresence?.[p.id] ?? false])) as Record<ProviderId, boolean>,
-    providerPresenceKnown: initial.providerPresenceKnown ?? false
+    providerPresenceKnown: initial.providerPresenceKnown ?? false, providerPresenceFailed: false
   };
 }
 
@@ -89,10 +88,10 @@ type DashboardEffects = {
   focusHeading?: () => void;
   focusModels?: (section?: TranscriptionSource) => void;
   resetScroll?: () => void;
-  leavePolish?: () => void;
+  leavePage?: (tab: SettingsTab) => void;
   snapshotChanged?: () => void;
   credentialsChanged?: () => void;
-  reconcileKey?: (presence?: 'known' | 'failed') => void;
+  reconcileKey?: () => void;
 };
 
 export function createDashboardController(state: DashboardState, effects: DashboardEffects) {
@@ -119,7 +118,7 @@ export function createDashboardController(state: DashboardState, effects: Dashbo
     const request = ++navigation;
     const destination = tab === 'permissions' || tab === 'languages' ? 'settings' : tab;
     if (state.settingsTab !== destination) {
-      if (state.settingsTab === 'polish') effects.leavePolish?.();
+      effects.leavePage?.(state.settingsTab);
       state.settingsTab = destination;
       state.modelSection = undefined;
       // A finished deletion has been read by now. A failed one stays with its Delete key button.
@@ -187,7 +186,8 @@ export function createDashboardController(state: DashboardState, effects: Dashbo
       state.providerKeyPresence = Object.fromEntries(providerOptions.map(({ id }) =>
         [id, savedKey(state.settings, id)])) as Record<ProviderId, boolean>;
       state.providerPresenceKnown = true;
-      effects.reconcileKey?.('known');
+      state.providerPresenceFailed = false;
+      effects.reconcileKey?.();
       return;
     }
     try {
@@ -195,7 +195,8 @@ export function createDashboardController(state: DashboardState, effects: Dashbo
       if (presence && request === presenceRequest) {
         state.providerKeyPresence = presence;
         state.providerPresenceKnown = true;
-        effects.reconcileKey?.('known');
+        state.providerPresenceFailed = false;
+        effects.reconcileKey?.();
         if (!setupEvaluated) {
           setupEvaluated = true;
           if (needsSetup() && state.settingsTab === 'history') state.settingsTab = 'setup';
@@ -203,7 +204,8 @@ export function createDashboardController(state: DashboardState, effects: Dashbo
       }
     } catch {
       if (request === presenceRequest) {
-        effects.reconcileKey?.('failed');
+        state.providerPresenceFailed = true;
+        effects.reconcileKey?.();
         state.actionError = 'Provider configuration could not be checked. Try again.';
       }
     }
@@ -286,8 +288,7 @@ export function createDashboardController(state: DashboardState, effects: Dashbo
     permissions: () => state.permissions, permissionCheckState: () => state.permissionCheckState,
     loadHistory, refreshPermissions, setActionError, updateSettings, setPermissions,
     providerKeyPresence: () => state.providerKeyPresence, refreshProviderKeyPresence, setupRequired: needsSetup,
-    apiKeyDrafts: () => state.apiKeyDrafts,
-    setApiKeyDraft: (provider, value) => { state.apiKeyDrafts = { ...state.apiKeyDrafts, [provider]: value }; },
+    presenceStatus: () => state.providerPresenceFailed ? 'failed' : state.providerPresenceKnown ? 'ready' : 'loading',
     hotkeyDraft: () => state.hotkeyDraft, setHotkeyDraft: (value) => { state.hotkeyDraft = value; },
     phrasebookInput: () => state.phrasebookInput, setPhrasebookInput: (value) => { state.phrasebookInput = value; },
     setActiveTab: tab => selectTab(tab, true),

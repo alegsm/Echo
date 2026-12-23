@@ -133,7 +133,7 @@
       </p>
       {#if polish.state.status?.operationId}<p>Wait for setup or download to finish before saving.</p>{/if}
       {#if view.confirmation && grant?.active && preview}
-        <CorrectionDisclosure id="confirm-transfer" model={grant.modelId} source={grant.source}
+        <CorrectionDisclosure id="confirm-transfer" model={grant.modelId}
           instructions={{ strength: 'custom', custom: view.custom }} language={preview.language} />
         <div class="bar">
           <button type="button" bind:this={cancel} onclick={() => { heading.focus(); view.confirmation = null; }}>Keep editing</button>

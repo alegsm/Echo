@@ -601,6 +601,9 @@ fn final_offsets_follow_the_committed_text_even_after_a_release_tail_or_revocati
                 })
             };
             assert!(run.polish.set(ready.clone()).is_ok());
+            if let Some(f) = &hosted {
+                assert!(run.polish_markers.set(f.markers()).is_ok());
+            }
             let bundle = release_audio(60000, 2);
             let mut first = bundle.clone();
             first.is_complete = false;
@@ -860,6 +863,7 @@ fn hosted_polish_cancellation_during_lookup_or_response_never_replays_work() {
             let (_, records) = observe_polish(&run, true);
             let f = HostedFixture::gpt();
             assert!(run.polish.set(f.polish.ready().unwrap()).is_ok());
+            assert!(run.polish_markers.set(f.markers()).is_ok());
             let calls = Arc::new(AtomicUsize::new(0));
             let count = calls.clone();
             let (started, wait) = std::sync::mpsc::channel();
@@ -1563,6 +1567,7 @@ fn hosted_receives_only_final_replacements_even_when_preview_is_eligible() {
             calls.clone(),
         );
         assert!(run.polish.set(hosted.polish.ready().unwrap()).is_ok());
+        assert!(run.polish_markers.set(hosted.markers()).is_ok());
         let mut first = release_audio(60000, 1);
         first.is_complete = false;
         run.submit(&first).unwrap();

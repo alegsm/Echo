@@ -541,7 +541,8 @@ fn voice_isolation_local_retries_reuse_the_original_filtered_audio_and_route() {
 #[test]
 fn changing_where_speech_goes_leaves_a_valid_hosted_correction_usable() {
     use crate::commands::stt::segments::AppKeyMetadata;
-    use crate::services::credentials::polish::{fixture_saved, Provider, Source};
+    use crate::providers::keys::KeyAddress;
+    use crate::services::credentials::polish::fixture_saved;
     use crate::services::polish::{Action, Dispatch, HostedModel, Polish};
     const TEXT: &str = "we heard the the sample";
     const EDIT: &str = "we heard the sample";
@@ -553,14 +554,13 @@ fn changing_where_speech_goes_leaves_a_valid_hosted_correction_usable() {
     let polish = Polish::new(root.path().into(), fixture.models.engine.clone(), |_| {});
     service.polish.bind(&polish);
     let engine = &fixture.models.engine;
-    let source = Source::Transcription;
-    let generation = fixture_saved(&service, &storage, engine, Provider::Groq, source);
+    let generation = fixture_saved(&service, &storage, engine, KeyAddress::GroqSpeech);
     let status = polish.request(Action::Read, "").unwrap();
     polish
         .use_hosted(
             &service,
+            &storage,
             HostedModel::Gpt,
-            source,
             &status.generation,
             generation,
         )
@@ -666,7 +666,8 @@ fn changing_where_speech_goes_leaves_a_valid_hosted_correction_usable() {
 #[test]
 fn a_replaced_key_met_by_a_correction_tells_the_dashboard_it_is_unchecked() {
     use crate::commands::stt::segments::AppKeyMetadata;
-    use crate::services::credentials::polish::{fixture_saved, Provider, Source};
+    use crate::providers::keys::KeyAddress;
+    use crate::services::credentials::polish::fixture_saved;
     use crate::services::credentials::AccountStore;
     use crate::services::polish::{Action, Dispatch, HostedModel, Polish};
     use crate::storage::KeyStatus;
@@ -679,14 +680,13 @@ fn a_replaced_key_met_by_a_correction_tells_the_dashboard_it_is_unchecked() {
     let polish = Polish::new(root.path().into(), fixture.models.engine.clone(), |_| {});
     service.polish.bind(&polish);
     let engine = &fixture.models.engine;
-    let source = Source::Transcription;
-    let generation = fixture_saved(&service, &storage, engine, Provider::Groq, source);
+    let generation = fixture_saved(&service, &storage, engine, KeyAddress::GroqSpeech);
     let status = polish.request(Action::Read, "").unwrap();
     polish
         .use_hosted(
             &service,
+            &storage,
             HostedModel::Gpt,
-            source,
             &status.generation,
             generation,
         )

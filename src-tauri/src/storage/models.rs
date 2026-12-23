@@ -172,6 +172,10 @@ pub struct PersistedSettings {
     /// above describe that item. The stored row always describes the speech item.
     #[serde(skip)]
     pub(crate) groq_slot: Option<GroqSlot>,
+    /// Whether Echo knows a saved Anthropic key, from the same table. No speech model uses it, so
+    /// the maps above never name it.
+    #[serde(skip)]
+    pub(crate) anthropic_key_saved: bool,
     pub phrasebook_terms: Vec<String>,
     #[serde(default)]
     pub language_mode: LanguageMode,
@@ -225,6 +229,7 @@ impl Default for PersistedSettings {
             moved_from_scribe_v2: false,
             provider_key_statuses: BTreeMap::new(),
             groq_slot: None,
+            anthropic_key_saved: false,
             provider_key_saved: ProviderId::accounts()
                 .map(|account| (account.into(), false))
                 .collect(),

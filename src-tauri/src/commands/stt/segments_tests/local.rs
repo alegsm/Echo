@@ -2138,6 +2138,13 @@ fn polish_recovery_retains_the_original_handle_through_history_and_delivery() {
             let calls = Arc::new(AtomicUsize::new(0));
             if let Some(f) = &hosted {
                 f.reply("we heard the sample", OUTPUT, calls.clone());
+                // The app keeps its own settings, so they name the item the fixture uses.
+                let groq = "groq-whisper-turbo";
+                storage.set_provider_key_saved(groq, true).unwrap();
+                let revision = storage.read_settings().unwrap().revision;
+                storage
+                    .select_groq(revision, crate::providers::keys::GroqSlot::Speech, None)
+                    .unwrap();
                 app.manage(f.polish.clone());
             }
             if mode == "local" {

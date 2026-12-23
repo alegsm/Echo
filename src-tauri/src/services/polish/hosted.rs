@@ -1,11 +1,14 @@
 //! An activation contains no key. Only the final dictation future owns a send.
-use super::{wire, Dispatch, Grant, Ready, Skip, Stage, Status};
-use crate::services::credentials::polish::{Presence, Provider, Reader};
+use super::{
+    selection::Route, wire, Dispatch, Grant, HostedModel, Instructions, Language, Ready, Skip,
+    Stage, Status,
+};
+use crate::services::credentials::polish::{Presence, Reader, ResolvedKey};
 use reqwest::{
     header::{HeaderValue, AUTHORIZATION, CONTENT_TYPE},
     Client, Request, StatusCode,
 };
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 use tokio::{sync::Semaphore, time::Instant};
 
 #[cfg(test)]
@@ -16,6 +19,10 @@ type Pending = std::pin::Pin<Box<dyn std::future::Future<Output = Response> + Se
 pub(crate) type SendRequest = Arc<dyn Fn(Request) -> Pending + Send + Sync>;
 #[cfg(test)]
 pub(super) type Mock = Arc<std::sync::OnceLock<SendRequest>>;
+
+/// How long a key check waits for the provider. Nobody's text depends on it, so it may take
+/// longer than a correction.
+const CHECK_LIMIT: Duration = Duration::from_secs(15);
 
 pub(super) struct Transport {
     client: Client,
@@ -43,14 +50,14 @@ impl Transport {
         })
     }
 
-    fn request(&self, provider: Provider, key: &str, body: Vec<u8>) -> Result<Request, ()> {
-        let (url, header, mut value) = match provider {
-            Provider::Groq => (
+    fn request(&self, model: HostedModel, key: &str, body: Vec<u8>) -> Result<Request, ()> {
+        let (url, header, mut value) = match model {
+            HostedModel::Gpt => (
                 "https://api.groq.com/openai/v1/chat/completions",
                 AUTHORIZATION,
                 HeaderValue::from_str(&format!("Bearer {key}")).map_err(|_| ())?,
             ),
-            Provider::Anthropic => (
+            HostedModel::Haiku => (
                 "https://api.anthropic.com/v1/messages",
                 reqwest::header::HeaderName::from_static("x-api-key"),
                 HeaderValue::from_str(key).map_err(|_| ())?,
@@ -63,7 +70,7 @@ impl Transport {
             .header(header, value)
             .header(CONTENT_TYPE, "application/json")
             .body(body);
-        if provider == Provider::Anthropic {
+        if model == HostedModel::Haiku {
             post = post.header("anthropic-version", "2023-06-01");
         }
         post.build().map_err(|_| ())
@@ -85,6 +92,30 @@ impl Transport {
         }
         let (status, chunks) = self.mock.get().ok_or(())?(request).await?;
         Ok((status, Chunks(chunks.into_iter())))
+    }
+}
+
+/// Sends one fixed sentence to `model` and answers whether the provider let this key use it.
+/// `None` means the provider did not answer that. Nothing from the user is sent, and nothing is
+/// sent again.
+pub(super) async fn check_key(
+    transport: Transport,
+    model: HostedModel,
+    key: &ResolvedKey,
+) -> Option<bool> {
+    let body = wire::request(
+        Route::Hosted(model),
+        "This is a test.",
+        Language::English,
+        &Instructions::Low,
+    )?;
+    let request = transport.request(model, key.as_str(), body).ok()?;
+    let answer = tokio::time::timeout(CHECK_LIMIT, transport.execute(request)).await;
+    match answer.ok()?.ok()?.0 {
+        StatusCode::OK => Some(true),
+        // A company also answers "not found" for a model this key may not use.
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND => Some(false),
+        _ => None,
     }
 }
 
@@ -145,7 +176,7 @@ impl Sender {
         let key = result.map_err(reject)?;
         let request = self
             .transport
-            .request(self.grant.provider, &key, body)
+            .request(self.grant.model_id, &key, body)
             .map_err(|_| reject(Presence::Invalid))?;
         drop(key);
         // Linearization point. No state lock crosses transport I/O.
@@ -161,7 +192,9 @@ impl Sender {
         match status {
             StatusCode::OK => wire::bounded(response).await.map_err(|()| Status::Failed),
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
-                reject(Presence::Invalid);
+                if authorized() {
+                    self.reader.deny(&self.grant);
+                }
                 Err(Status::Failed)
             }
             _ => Err(Status::Failed),

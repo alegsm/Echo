@@ -1,80 +1,37 @@
 use std::collections::HashMap;
-use std::future::Future;
 
 use serde::Serialize;
-use tauri::{Emitter, Manager, WebviewWindow};
+use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 
 use crate::commands::storage::events::emit_settings;
-use crate::providers::ProviderId;
+use crate::providers::{keys::KeyProvider, ProviderId};
 use crate::services::credentials;
 
-#[tauri::command]
-pub async fn set_provider_api_key(
-    provider_id: String,
-    api_key: String,
-    window: WebviewWindow,
-) -> Result<(), String> {
-    let provider = provider_id.clone();
-    let app = window.app_handle().clone();
-    update_credential(
-        super::window_authorization::require_dashboard(&window),
-        CredentialsUpdated {
-            action: "set",
-            provider_id: &provider_id,
-        },
-        async move {
-            tauri::async_runtime::spawn_blocking(move || {
-                let provider =
-                    ProviderId::try_from(provider.as_str()).map_err(|error| error.to_string())?;
-                app.state::<credentials::CredentialService>().save(
-                    &app.state::<crate::storage::EchoStorage>(),
-                    provider,
-                    &api_key,
-                    |update| emit_settings(&app, update),
-                )
-            })
-            .await
-            .map_err(|_| "Keychain write failed.".to_string())?
-        },
-        |()| true,
-        |name, payload| {
-            let _ = window.app_handle().emit(name, payload);
-        },
-    )
-    .await
-}
-
+/// Deletes the key of a removed model. The current keys change only through the key editor, which
+/// inspects them first.
 #[tauri::command]
 pub async fn delete_provider_api_key<R: tauri::Runtime>(
     provider_id: String,
     window: WebviewWindow<R>,
 ) -> Result<credentials::DeleteOutcome, String> {
-    let provider = provider_id.clone();
+    super::window_authorization::require_dashboard(&window)?;
     let app = window.app_handle().clone();
-    update_credential(
-        super::window_authorization::require_dashboard(&window),
-        CredentialsUpdated {
-            action: "delete",
-            provider_id: &provider_id,
-        },
-        async move {
-            tauri::async_runtime::spawn_blocking(move || {
-                app.state::<credentials::CredentialService>().remove(
-                    &app.state::<crate::storage::EchoStorage>(),
-                    &provider,
-                    |update| emit_settings(&app, update),
-                )
-            })
-            .await
-            .map_err(|_| "Keychain delete failed.".to_string())?
-        },
-        // An unconfirmed deletion leaves the saved-key marker as it was.
-        |outcome| *outcome != credentials::DeleteOutcome::Unconfirmed,
-        |name, payload| {
-            let _ = window.app_handle().emit(name, payload);
-        },
-    )
+    let account = provider_id.clone();
+    let outcome = tauri::async_runtime::spawn_blocking(move || {
+        app.state::<credentials::CredentialService>()
+            .remove_retired(
+                &app.state::<crate::storage::EchoStorage>(),
+                &account,
+                |update| emit_settings(&app, update),
+            )
+    })
     .await
+    .map_err(|_| "Keychain delete failed.".to_string())??;
+    // An unconfirmed deletion leaves the saved-key marker as it was.
+    if outcome != credentials::DeleteOutcome::Unconfirmed {
+        announce(window.app_handle(), "delete", &provider_id);
+    }
+    Ok(outcome)
 }
 
 /// The renderer learns only the search outcome; the key stays in Rust.
@@ -112,19 +69,27 @@ struct CredentialsUpdated<'a> {
     provider_id: &'a str,
 }
 
-async fn update_credential<T>(
-    authorization: Result<(), String>,
-    notification: CredentialsUpdated<'_>,
-    operation: impl Future<Output = Result<T, String>>,
-    changed: impl FnOnce(&T) -> bool,
-    publish: impl FnOnce(&str, CredentialsUpdated<'_>),
-) -> Result<T, String> {
-    authorization?;
-    let outcome = operation.await?;
-    if changed(&outcome) {
-        publish("echo-credentials-updated", notification);
-    }
-    Ok(outcome)
+/// Tells the windows that a key was saved or deleted. The settings it depends on are already
+/// published.
+fn announce<R: tauri::Runtime>(app: &AppHandle<R>, action: &'static str, provider_id: &str) {
+    let change = CredentialsUpdated {
+        action,
+        provider_id,
+    };
+    let _ = app.emit("echo-credentials-updated", change);
+}
+
+/// Announces a change of a current key under its transcription model, or under the company's
+/// name when it has none.
+pub(super) fn announce_change<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    action: &'static str,
+    provider: KeyProvider,
+) {
+    let model = ProviderId::ALL
+        .into_iter()
+        .find(|id| id.key_provider() == provider);
+    announce(app, action, model.map_or("anthropic", ProviderId::as_str));
 }
 
 #[tauri::command]
@@ -147,88 +112,6 @@ mod tests {
     use super::*;
     use crate::commands::window_authorization::WINDOW_NOT_AUTHORIZED;
     use crate::storage::test_support::{cleanup, initialized, test_database};
-    use std::cell::Cell;
-
-    // Keep: authorized command sequencing crosses the real credential service and SQLite boundary.
-    #[test]
-    fn credentials_commands_publish_settings_before_success_and_withhold_failed_metadata() {
-        use crate::services::credentials::{tests::CountingStore, CredentialService};
-        for authorized in [false, true] {
-            for fails_metadata in [false, true] {
-                for action in ["set", "delete"] {
-                    let path = test_database("echo-credential-command");
-                    let storage = initialized(&path);
-                    let store = CountingStore::default();
-                    let service = CredentialService::new(store.clone());
-                    let provider = ProviderId::GroqWhisperTurbo;
-                    if action == "delete" {
-                        service
-                            .save(&storage, provider, "synthetic-fixture", |_| {})
-                            .unwrap();
-                    }
-                    if fails_metadata {
-                        rusqlite::Connection::open(&path).unwrap().execute_batch("CREATE TRIGGER reject_marker BEFORE UPDATE ON settings BEGIN SELECT RAISE(FAIL,'private database detail'); END;").unwrap();
-                    }
-                    store.reset_calls();
-                    let events = std::cell::RefCell::new(Vec::new());
-                    let result = tauri::async_runtime::block_on(update_credential(
-                        if authorized {
-                            Ok(())
-                        } else {
-                            Err(WINDOW_NOT_AUTHORIZED.into())
-                        },
-                        CredentialsUpdated {
-                            action,
-                            provider_id: provider.as_str(),
-                        },
-                        async {
-                            let publish = |_: &crate::storage::SettingsUpdate| {
-                                assert_eq!(
-                                    storage.read_settings().unwrap().settings.provider_key_saved
-                                        [provider.as_str()],
-                                    action == "set"
-                                );
-                                events.borrow_mut().push("settings");
-                            };
-                            if action == "set" {
-                                service.save(&storage, provider, "synthetic-fixture", publish)
-                            } else {
-                                let removed = service.remove(&storage, provider.as_str(), publish);
-                                removed.map(|_| ())
-                            }
-                        },
-                        |()| true,
-                        |_, _| {
-                            events.borrow_mut().push("credentials");
-                        },
-                    ));
-                    assert_eq!(result.is_ok(), authorized && !fails_metadata);
-                    assert_eq!(
-                        *events.borrow(),
-                        if authorized && !fails_metadata {
-                            vec!["settings", "credentials"]
-                        } else {
-                            vec![]
-                        }
-                    );
-                    if !authorized {
-                        assert!(store.calls().is_empty());
-                    } else {
-                        assert_eq!(
-                            store.calls(),
-                            if action == "set" {
-                                vec!["construct", "write", "construct", "read"]
-                            } else {
-                                vec!["construct", "delete"]
-                            }
-                        );
-                    }
-                    drop(storage);
-                    cleanup(&path);
-                }
-            }
-        }
-    }
 
     // Keep: mock windows cross the real command, credential service and SQLite boundary.
     #[test]
@@ -493,61 +376,5 @@ mod tests {
             assert_eq!(response, serde_json::json!({ "outcome": name }));
             assert_eq!(response.as_object().unwrap().len(), 1);
         }
-    }
-
-    #[test]
-    fn credential_notifications_follow_success_and_never_follow_failure_or_denial() {
-        tauri::async_runtime::block_on(async {
-            for action in ["set", "delete"] {
-                for authorized in [true, false] {
-                    for succeeds in [true, false] {
-                        let mutated = Cell::new(false);
-                        let mut notifications = Vec::new();
-                        let result = update_credential(
-                            if authorized {
-                                Ok(())
-                            } else {
-                                Err(WINDOW_NOT_AUTHORIZED.into())
-                            },
-                            CredentialsUpdated {
-                                action,
-                                provider_id: "groq-whisper-turbo",
-                            },
-                            async {
-                                if !succeeds {
-                                    return Err("Keychain operation failed.".into());
-                                }
-                                mutated.set(true);
-                                Ok(())
-                            },
-                            |()| true,
-                            |name, payload| {
-                                assert!(mutated.get(), "notification preceded credential mutation");
-                                notifications.push((
-                                    name.to_owned(),
-                                    serde_json::to_value(payload).unwrap(),
-                                ));
-                            },
-                        )
-                        .await;
-                        assert_eq!(mutated.get(), authorized && succeeds);
-                        assert_eq!(result.is_ok(), authorized && succeeds);
-                        if authorized && succeeds {
-                            assert_eq!(
-                                notifications,
-                                vec![(
-                                    "echo-credentials-updated".into(),
-                                    serde_json::json!({
-                                        "action": action, "providerId": "groq-whisper-turbo"
-                                    })
-                                )]
-                            );
-                        } else {
-                            assert!(notifications.is_empty());
-                        }
-                    }
-                }
-            }
-        });
     }
 }

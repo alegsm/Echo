@@ -5,7 +5,8 @@
   import PolishStartupOrb from './PolishStartupOrb.svelte';
   import DashboardCard from '../layout/DashboardCard.svelte';
   import PageHeader from '../layout/PageHeader.svelte';
-  import { models, choice, estimate, groups, sampleFields, hostedId, hostedProviders, providers, type ModelId } from './polish-catalog';
+  import { companyName } from '#lib/core/settings.ts';
+  import { models, choice, estimate, groups, sampleFields, hostedId, hostedProviders, type ModelId } from './polish-catalog';
   import { megabytes, type LocalAction, type PolishController } from './polish-controller';
 
   let { polish }: { polish: PolishController } = $props();
@@ -164,7 +165,7 @@
           <button class="link stacked" type="button" onclick={() => focusSection(false)}>↑ Back to model list</button>
           {#if grant}
             <div class="grant">
-              <p>{models[grant.modelId].name} · {grant.source === 'dedicated' ? 'AI Correction' : 'Transcription'} key · {grant.active ? 'Active' : 'Inactive'}</p>
+              <p>{models[grant.modelId].name} · {companyName(grant.provider)} · {grant.active ? 'Active' : 'Inactive'}</p>
               {#key status?.generation}
                 <div class="actions">
                   {#if grant.active}
@@ -196,7 +197,7 @@
           {:else if localId}
             {@render localSetup()}
           {:else if hosted}
-            <HostedPolish {polish} id={hosted} />
+            {#key hosted}<HostedPolish {polish} id={hosted} />{/key}
           {/if}
 
           <div class="cost">
@@ -220,7 +221,7 @@
               {#if amount === null}
                 <p id="sample-error" class="error" role="alert">Enter whole numbers of zero or more. Reduce large counts.</p>
               {/if}
-              <p>{providers[hostedProviders[hosted]]} pricing · Dec 19, 2026{view.inspected === 'haiku' ? ' · Short prompts' : ''}<br />
+              <p>{companyName(hostedProviders[hosted])} pricing · Dec 19, 2026{view.inspected === 'haiku' ? ' · Short prompts' : ''}<br />
                 USD per 1M tokens · ${(rates.input / 100).toFixed(2)} in / ${(rates.output / 100).toFixed(2)} out</p>
             {:else}
               <div class="total"><h3>30-day API fees</h3><output>$0</output></div>

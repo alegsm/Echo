@@ -256,7 +256,8 @@ fn bootstrap<R: tauri::Runtime>(
     app.state::<crate::services::credentials::CredentialService>()
         .polish
         .observe(move |event| {
-            let _ = dashboard.emit_to("dashboard", "echo-polish-credentials", event);
+            let event = commands::provider_credentials::describe(&dashboard, event);
+            let _ = dashboard.emit_to("dashboard", "echo-provider-credentials", event);
         });
     let persisted = commands::storage::setup::initialize(app, directory)?;
     app.state::<EchoRuntime>()

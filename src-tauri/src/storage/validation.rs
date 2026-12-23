@@ -1,4 +1,4 @@
-use crate::providers::{retired, ProviderId};
+use crate::providers::{keys::KeyProvider, retired, ProviderId};
 use crate::services::local_models::ModelId;
 
 use super::models::{
@@ -11,7 +11,16 @@ const LANGUAGES: [&str; 10] = ["en", "es", "pt", "fr", "de", "it", "nl", "ja", "
 impl PersistedSettings {
     /// Whether the account behind this model has a saved key. Absent metadata means no key.
     pub(crate) fn key_saved(&self, provider: ProviderId) -> bool {
-        self.provider_key_saved.get(provider.account()) == Some(&true)
+        self.key_saved_for(provider.key_provider())
+    }
+
+    /// Whether Echo knows a saved key for this company. For Groq that is the selected item.
+    pub(crate) fn key_saved_for(&self, provider: KeyProvider) -> bool {
+        if provider == KeyProvider::Anthropic {
+            return self.anthropic_key_saved;
+        }
+        let account = provider.address(None).account();
+        self.provider_key_saved.get(account) == Some(&true)
     }
 
     /// Whether Hosted is active with a removed model that nothing replaces. Echo cannot

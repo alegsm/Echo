@@ -2,8 +2,9 @@ import { expect, test } from 'bun:test';
 import type { Element, HTMLButtonElement, HTMLInputElement } from 'happy-dom';
 import { defaultSettings, type EchoSettings } from '../src/lib/core/settings';
 import type { LocalModelId, PolishEnvelope, PolishRow } from '../src/lib/runtime/desktop/polish-client';
-import type { CredentialSnapshot, CredentialEntry } from '../src/lib/runtime/desktop/polish-credentials-client';
+import type { CredentialSnapshot, CredentialEntry } from '../src/lib/runtime/desktop/provider-credentials-client';
 import { clientHarness } from './helpers/mount-svelte';
+import { companies } from './helpers/native-keys';
 
 const groq = 'groq-whisper-turbo';
 const event = 'echo-polish-status';
@@ -67,18 +68,19 @@ type Native = {
   keys?: (command: string, args: Record<string, unknown>) => Promise<CredentialSnapshot>;
   reply?: (command: string) => Promise<PolishEnvelope>;
 };
-const keyEvent = 'echo-polish-credentials';
-const keyRead = 'get_polish_credentials';
+const keyEvent = 'echo-provider-credentials';
+const keyRead = 'get_provider_credentials';
+/** The user has chosen the Transcription item, and both providers have a saved key. */
 function keys(sequence = 0, changes: Partial<CredentialEntry> = {}): CredentialSnapshot {
-  const entries = (['groq', 'anthropic'] as const).flatMap(provider =>
-    (['dedicated', 'transcription'] as const).filter(source => provider !== 'anthropic' || source === 'dedicated')
-      .map((source): CredentialEntry => ({ provider, source, presence: 'unknown', generation: uuid(0, String(
-        (provider === 'groq' ? 4 : 8) + Number(source === 'transcription'))) })));
-  const row = entries.find(e => e.provider === (changes.provider ?? 'groq') && e.source === (changes.source ?? 'dedicated'))!;
-  if (sequence) Object.assign(row, changes, { generation: uuid(sequence, '9') });
-  return { sequence, entries, operation: null, errorCode: null };
+  const entries = companies.map((provider, index): CredentialEntry => ({
+    provider, presence: 'unknown', generation: uuid(index, '4'), access: 'unchecked',
+    saved: provider === 'groq' || provider === 'anthropic'
+  }));
+  const row = entries.find(e => e.provider === (changes.provider ?? 'groq'))!;
+  Object.assign(row, changes, sequence ? { generation: uuid(sequence, '9') } : {});
+  return { sequence, entries, groqItem: 'speech', comparison: null, operation: null, errorCode: null };
 }
-const grant = { modelId: 'gpt', provider: 'groq', source: 'dedicated', active: true,
+const grant = { modelId: 'gpt', provider: 'groq', active: true,
   credentialGeneration: uuid(1, '9'), grantId: uuid(1, 'a') } as const;
 
 function promptFixture(args: Record<string, unknown>) {
@@ -153,7 +155,7 @@ async function mount(native: Native = {}, initial: Partial<EchoSettings> = {}) {
           return native.preview ? native.preview(args) : promptFixture(args);
         }
         commands.push(command);
-        if (/polish_(credential|key)/.test(command)) {
+        if (/provider_credential|groq_key|probe_correction_model/.test(command)) {
           keyCalls.push([command, 'apiKey' in args ? { ...args, apiKey: '<redacted>' } : args]);
           return native.keys ? native.keys(command, args) : keys();
         }
@@ -194,10 +196,18 @@ async function mount(native: Native = {}, initial: Partial<EchoSettings> = {}) {
     node.click();
     await settle();
   }
+  /** Answers the open dialog. */
+  async function answer(text: string) {
+    const node = [...h.target.querySelectorAll<HTMLButtonElement>('dialog[open] button')].find(b => b.textContent.trim() === text);
+    if (!node) throw new Error('Missing answer ' + text);
+    node.focus();
+    node.click();
+    await settle();
+  }
   h.mount({ initialState: { tab: native.tab ?? 'settings' } });
   await settle();
   return {
-    h, commands, calls, keyCalls, correctionCalls, settle, click, button, action,
+    h, answer, question: () => h.target.querySelector('dialog[open] #key-dialog-text')?.textContent, commands, calls, keyCalls, correctionCalls, settle, click, button, action,
     emitKeys: (value: CredentialSnapshot) => emit(keyEvent, value),
     draft(value: string) {
       const field = h.target.querySelector<HTMLInputElement>('input[type=password]')!;
@@ -253,7 +263,7 @@ test('AI Correction has its own destination and passive catalog with keyboard ac
       expect(m.detail()).toContain(models[index]);
       if (index >= 1 && index <= 2) expect(m.detail()).toContain('unavailable');
       if (index < 3) expect(m.detail()).toContain('$0');
-      if (index >= 3) expect(m.action('Add AI Correction key')).toBeTruthy();
+      if (index >= 3) expect(m.action('Manage key')).toBeTruthy();
       expect(m.detail()).not.toMatch(/Download|Use ONIVO|Set up ONIVO|Allow Groq|Use GPT-OSS|Revoke consent/);
     }
     await m.click('#polish-haiku + button');
@@ -273,7 +283,7 @@ test('AI Correction has its own destination and passive catalog with keyboard ac
     await m.open();
     expect(main.scrollTop).toBe(0);
     await m.inspect('gpt');
-    expect(m.detail()).toContain('Groq key saved');
+    expect(m.detail()).toContain('Key: Saved · unchecked');
     await m.press('Open Transcription');
     expect(m.focus()?.textContent).toBe('Transcription');
     expect(m.button('nav [aria-current="page"]').getAttribute('aria-label')).toBe('Transcription');
@@ -288,7 +298,19 @@ test('AI Correction has its own destination and passive catalog with keyboard ac
     await m.click('.setup-entry');
     expect(m.h.target.querySelector('nav [aria-current]')).toBeNull();
     expect(m.focus()?.textContent).toBe('Welcome to Echo');
-    expect(m.commands.filter(command => /update_persisted_settings|probe_provider|download|install_|set_provider/.test(command))).toEqual([]);
+    // Coming back in a new window reads the same metadata and nothing else.
+    await m.h.unmount();
+    m.h.mount({ initialState: { tab: 'polish' } });
+    await m.settle();
+    await m.inspect('gpt');
+    await m.press('Manage key');
+    await m.inspect('haiku');
+    await m.press('Manage key');
+    expect(m.commands).toContain('provider_api_key_presence');
+    expect(m.keyCalls.filter(([command]) => !command.startsWith('plugin:'))
+      .every(([command]) => command === keyRead)).toBeTrue();
+    expect(m.commands.filter(command =>
+      /update_persisted_settings|probe_|download|install_|find_|inspect_|save_|remove_|compare_|choose_|use_hosted/.test(command))).toEqual([]);
   } finally { await m.h.cleanup(); }
 });
 
@@ -441,17 +463,17 @@ test('installation, verification, selection, Stop and confirmed removal are inde
   } finally { await m.h.cleanup(); }
 });
 
-test('missing speech markers leave dedicated setup available without a local engine', async () => {
-  const m = await mount({}, { transcriptionSource: 'local', providerKeySaved: {} });
+test('a missing key leaves setup available without a local engine', async () => {
+  const m = await mount({ keys: async () => ({ ...keys(), groqItem: null }) }, { transcriptionSource: 'local', providerKeySaved: {} });
   try {
     await m.open();
     await m.inspect('onivo');
     expect(m.action('Download')).toBeUndefined();
     expect(m.detail()).toContain('engine is unavailable');
     await m.inspect('gpt');
-    expect(m.detail()).toContain('No Groq key');
-    expect(m.action('Reuse')).toBeUndefined();
-    expect(m.action('Add AI Correction key')?.disabled).toBeFalse();
+    expect(m.detail()).toContain('Key: Missing');
+    expect(m.action('Allow')).toBeUndefined();
+    expect(m.action('Add key')?.disabled).toBeFalse();
     expect(m.commands).not.toContain('provider_api_key_presence');
   } finally { await m.h.cleanup(); }
 });
@@ -470,7 +492,8 @@ test('dictation locks every phase and stale results stay discarded across idle a
       await m.settle();
       expect(m.action('Cancel')?.disabled).toBe(true);
       await m.inspect('gpt');
-      expect(m.action('Add AI Correction key')?.disabled).toBe(true);
+      expect(m.action('Manage key')?.disabled).toBe(true);
+      expect(m.action('Allow')?.disabled).toBe(true);
       await m.inspect('onivo');
     }
     m.state('idle');
@@ -483,7 +506,7 @@ test('dictation locks every phase and stale results stay discarded across idle a
     await m.settle();
     expect(m.detail()).not.toContain('failed');
     await m.inspect('gpt');
-    expect(m.action('Add AI Correction key')?.disabled).toBeFalse();
+    expect(m.action('Manage key')?.disabled).toBeFalse();
   } finally { await m.h.cleanup(); }
 });
 
@@ -1221,87 +1244,93 @@ test('a rejected model command stays scoped to its row and newer observations su
   } finally { await m.h.cleanup(); }
 });
 
-for (const [modelId, provider] of [
-  ['gpt', 'groq'], ['haiku', 'anthropic']
-] as const) {
-  for (const source of ['dedicated', 'transcription'] as const) {
-    if (source === 'transcription' && provider === 'anthropic') continue;
-    test(`${modelId} requires explicit ${provider} ${source} setup, consent and Use`, async () => {
-      const entry = keys().entries.find(e => e.provider === provider && e.source === source)!;
-      const credentialGeneration = uuid(1, '9');
-      const hosted = { ...grant, modelId, provider, source, credentialGeneration };
-      const m = await mount({
-        keys: async command => command === keyRead ? keys() : keys(1, { provider, source, presence: 'saved' }),
-        reply: async command => command === read ? unsupported : { ...status(1, 'unavailable'), hosted }
-      }, { providerKeySaved: { [groq]: true } });
-      try {
-        await m.open();
-        await m.inspect(modelId);
-        expect(m.keyCalls).toEqual([['plugin:event|listen', keyEvent], [keyRead, {}]]);
-        expect(m.action('Allow') ?? m.action('Use')).toBeUndefined();
-        if (provider === 'anthropic') expect(m.action('Reuse')).toBeUndefined();
-        await m.press(source === 'dedicated' ? 'Add AI Correction key' : 'Reuse Transcription');
-        expect(m.keyCalls.at(-1)).toEqual(['inspect_polish_credential', { provider, source, generation: entry.generation }]);
-        expect(m.action('Use')).toBeUndefined();
-        if (source === 'transcription') expect(m.action('Replace') ?? m.action('Delete')).toBeUndefined();
-        for (const disclosure of [/after Replacements/, /Low/, /Spanish/, /no audio/i, /preview/i, /charge/i, /session/]) {
-          expect(m.detail()).toMatch(disclosure);
-        }
-        await m.press('Allow');
-        expect(m.active()).toBe('polish-off');
-        const use = m.action('Use')!;
-        use.click();
-        use.click();
-        await m.settle();
-        expect(m.calls.slice(2)).toEqual([['use_hosted_polish', {
-          modelId, provider, source, generation: uuid(0), credentialGeneration, consent: true
-        }]]);
-        expect(m.active()).toBe('polish-' + modelId);
-        expect(m.summary()).toContain(m.h.target.querySelector('#polish-title')!.textContent);
-        expect(m.commands.filter(c => /probe|update_persisted_settings|download|set_provider/.test(c))).toEqual([]);
-      } finally { await m.h.cleanup(); }
-    });
-  }
+for (const [modelId, provider, name, model] of [
+  ['gpt', 'groq', 'Groq', 'GPT-OSS 20B'], ['haiku', 'anthropic', 'Anthropic', 'Haiku 5.5']
+] as const) for (const transcriptionSource of ['hosted', 'local'] as const) {
+  test(`each hosted model requires its selected provider key, Allow and Use: ${model} with ${transcriptionSource} speech`, async () => {
+    const entry = keys().entries.find(e => e.provider === provider)!;
+    const credentialGeneration = uuid(2, '9');
+    const hosted = { ...grant, modelId, provider, credentialGeneration };
+    const m = await mount({
+      // The Groq key that transcribes is saved from the start, and nobody has chosen it for AI Correction.
+      keys: async command => command === keyRead ? { ...keys(0, { provider: 'anthropic', saved: false }), groqItem: null }
+        : keys(2, { provider, presence: 'saved' }),
+      reply: async command => command === read ? unsupported : { ...status(1, 'unavailable'), hosted }
+    }, { transcriptionSource, providerKeySaved: { [groq]: true } });
+    try {
+      await m.open();
+      await m.inspect(modelId);
+      expect(m.keyCalls).toEqual([['plugin:event|listen', keyEvent], [keyRead, {}]]);
+      expect(m.action('Allow') ?? m.action('Use')).toBeUndefined();
+      m.emitKeys({ ...keys(1), entries: keys().entries });
+      await m.settle();
+      expect(m.action('Use')).toBeUndefined();
+      expect(m.h.target.querySelector('#disclosure p')?.textContent).toBe(`${name} · ${model}`);
+      expect(m.h.target.querySelector('#disclosure')?.textContent.replace(/\s+/g, ' ')).toContain(
+        `For this session, ${name} receives final text after Replacements for ${model}, even when transcription is local. `
+        + 'Echo sends the recording language (Spanish) and Low instructions. AI Correction sends no audio or previews. The provider may charge for tokens.');
+      expect(m.action('Allow')?.getAttribute('aria-describedby')).toBe('disclosure');
+      await m.press('Allow ' + model);
+      expect(m.keyCalls.at(-1)).toEqual(['inspect_provider_credential', { provider, generation: entry.generation }]);
+      expect(m.active()).toBe('polish-off');
+      expect(m.commands).not.toContain('use_hosted_polish');
+      const use = m.action('Use')!;
+      use.click();
+      use.click();
+      await m.settle();
+      expect(m.calls.slice(2)).toEqual([['use_hosted_polish', {
+        modelId, provider, generation: uuid(0), credentialGeneration, consent: true
+      }]]);
+      expect(m.active()).toBe('polish-' + modelId);
+      expect(m.summary()).toContain(model);
+      expect(m.commands.filter(c => /probe|update_persisted_settings|download|save_|compare_|choose_/.test(c))).toEqual([]);
+    } finally { await m.h.cleanup(); }
+  });
 }
 
 test.each([
   ['gpt', 'groq', 'Groq'], ['haiku', 'anthropic', 'Anthropic']
-] as const)('%s names the %s key before choosing, replacing or deleting it', async (modelId, provider, name) => {
+] as const)('%s names the %s key before replacing or removing it', async (modelId, provider, name) => {
   const m = await mount({ keys: async command => command === keyRead ? keys() : keys(1, { provider, presence: 'saved' }) });
-  const text = (selector: string) => m.h.target.querySelector('#polish-details ' + selector)?.textContent.trim();
-  // The warning a person hears on the button that commits the change.
-  const warning = (action: string) => text('#' + m.action(action)?.getAttribute('aria-describedby'));
+  const item = provider === 'groq' ? ' This is the Groq key from Transcription.' : '';
   try {
     await m.open();
     await m.inspect(modelId);
-    expect(text('[role=status]')).toBe(`Choose the ${name} key for AI Correction.`);
-    await m.press('Add AI Correction key');
-    await m.press('Replace');
-    expect(warning('Confirm replacement')).toBe(`Replace the ${name} AI Correction key? Echo can’t restore the old key.`);
-    await m.press('Cancel');
-    await m.press('Delete');
-    expect(warning('Confirm deletion')).toBe(`Delete the ${name} AI Correction key from your OS key store? You can’t undo it.`);
+    await m.press('Manage key');
+    expect(m.detail()).toContain(name + ' API key');
+    m.draft('fixture');
+    await m.settle();
+    await m.press('Replace key');
+    const dialog = m.h.target.querySelector('dialog[open]')!;
+    expect(dialog.getAttribute('aria-describedby')).toBe('key-dialog-text');
+    expect(m.question()?.trim()).toBe(`Replace the saved ${name} key in Keychain? Echo can’t restore the old key. This ends any AI Correction permission that uses it.${item}`);
+    await m.answer('Cancel');
+    await m.press('Remove key');
+    expect(m.question()?.trim()).toBe(`Remove the saved ${name} key from Keychain? You can’t undo this. This ends any AI Correction permission that uses it.${item}`);
+    await m.answer('Cancel');
+    expect(m.keyCalls).toHaveLength(2);
   } finally { await m.h.cleanup(); }
 });
 
-test('dedicated drafts clear on departure and submit, inspection grants one mutation and verified save permits Use', async () => {
+test('shared drafts clear and one inspection permits one mutation', async () => {
   let seq = 0;
   let stored = false;
   let trimmed = false;
-  const native: Native = { keys: async (command, args) => {
-    if (command === 'save_polish_key') {
+  const provider = 'anthropic';
+  const m = await mount({ keys: async (command, args) => {
+    if (command === 'save_provider_credential') {
       trimmed = args.apiKey === 'é'.repeat(2048);
       stored = true;
     }
-    if (command === 'delete_polish_key') stored = false;
-    return command === keyRead ? keys(seq, { presence: stored ? 'saved' : 'missing' })
-      : keys(++seq, { presence: stored ? 'saved' : 'missing' });
-  } };
-  const m = await mount(native);
+    if (command === 'remove_provider_credential') stored = false;
+    return keys(command === keyRead ? seq : ++seq, { provider, presence: stored ? 'saved' : 'missing', saved: stored });
+  } });
+  const mutations = () => m.keyCalls.filter(([name]) => name.startsWith('save_') || name.startsWith('remove_'));
+  const inspections = () => m.keyCalls.filter(([name]) => name.startsWith('inspect_')).length;
   try {
     await m.open();
-    await m.inspect('gpt');
-    await m.press('Add AI Correction key');
+    await m.inspect('haiku');
+    await m.press('Add key');
     const first = m.draft('fixture');
     expect(first.autocomplete).toBe('off');
     m.button('nav [aria-label="Settings"]').click();
@@ -1309,51 +1338,51 @@ test('dedicated drafts clear on departure and submit, inspection grants one muta
     await m.settle();
     await m.open();
     expect(m.h.target.querySelector('input[type=password]')).toBeNull();
-    await m.press('Add AI Correction key');
+    await m.press('Add key');
     for (const invalid of ['  ', 'é'.repeat(2049)]) {
       m.draft(invalid);
       await m.settle();
-      expect(m.action('Save')?.disabled).toBeTrue();
+      expect(m.action('Save key')?.disabled).toBeTrue();
     }
     const field = m.draft('  ' + 'é'.repeat(2048) + ' ');
     await m.settle();
-    const save = m.action('Save')!;
+    await m.press('Save key');
+    expect(inspections()).toBe(0);
+    const save = [...m.h.target.querySelectorAll<HTMLButtonElement>('dialog[open] button')].at(-1)!;
     save.click();
     save.click();
-    expect(field.value.length).toBe(0);
     await m.settle();
+    expect(field.value.length).toBe(0);
     expect(trimmed).toBeTrue();
-    expect(m.keyCalls.filter(([name]) => name === 'save_polish_key')).toEqual([
-      ['save_polish_key', { provider: 'groq', generation: uuid(2, '9'), intent: 'create', apiKey: '<redacted>' }]
+    expect(inspections()).toBe(1);
+    expect(mutations()).toEqual([
+      ['save_provider_credential', { provider, generation: uuid(1, '9'), intent: 'create', apiKey: '<redacted>' }]
     ]);
-    expect(m.action('Delete') ?? m.action('Replace')).toBeUndefined();
     expect(m.active()).toBe('polish-off');
     await m.press('Allow');
     expect(m.action('Use')).toBeTruthy();
     await m.press('Cancel');
-    await m.press('Manage AI Correction key');
-    await m.press('Replace');
+    expect(m.action('Use')).toBeUndefined();
+
     const replacement = m.draft('fixture');
     await m.settle();
-    await m.press('Cancel');
+    await m.press('Replace key');
+    expect(m.focus()?.textContent).toBe('Cancel');
+    await m.answer('Cancel');
+    expect(replacement.value.length).toBe(7);
+    expect(m.focus() === replacement).toBeTrue();
+    await m.press('Replace key');
+    await m.answer('Replace saved key');
     expect(replacement.value.length).toBe(0);
-    expect(m.focus() === m.action('Replace')).toBeTrue();
-    await m.press('Replace');
-    m.draft('fixture');
-    await m.settle();
-    await m.press('Confirm replacement');
-    expect(m.keyCalls.at(-1)).toEqual(['save_polish_key', { provider: 'groq', generation: uuid(4, '9'), intent: 'replace', apiKey: '<redacted>' }]);
-    expect(m.action('Delete')).toBeUndefined();
-    await m.press('Manage AI Correction key');
-    await m.press('Delete');
-    expect(m.focus() === m.action('Cancel')).toBeTrue();
-    await m.press('Cancel');
-    expect(m.focus() === m.action('Delete')).toBeTrue();
-    await m.press('Delete');
-    await m.press('Confirm deletion');
-    expect(m.keyCalls.at(-1)).toEqual(['delete_polish_key', { provider: 'groq', generation: uuid(6, '9'), intent: 'delete' }]);
-    expect(m.action('Allow') ?? m.action('Delete')).toBeUndefined();
-    expect(m.detail()).toMatch(/deleted/i);
+    expect(inspections()).toBe(2);
+    expect(mutations().at(-1)).toEqual(['save_provider_credential', { provider, generation: uuid(3, '9'), intent: 'replace', apiKey: '<redacted>' }]);
+    await m.press('Remove key');
+    await m.answer('Remove saved key');
+    expect(inspections()).toBe(3);
+    expect(mutations().at(-1)).toEqual(['remove_provider_credential', { provider, generation: uuid(5, '9') }]);
+    expect(mutations()).toHaveLength(3);
+    expect(m.action('Allow') ?? m.action('Remove')).toBeUndefined();
+    expect(m.detail()).toContain('Anthropic key removed.');
   } finally { await m.h.cleanup(); }
 });
 
@@ -1386,41 +1415,36 @@ test('hosted Off and revoke bypass recording, downloads and failed credential re
   } finally { await m.h.cleanup(); }
 });
 
-test('a pending Transcription key refresh is distinct from an invalid key', async () => {
-  const pending = Promise.withResolvers<Record<string, boolean>>();
+test('a refused Groq key stops new consent until it is checked or replaced', async () => {
   const m = await mount({}, { transcriptionSource: 'hosted' });
   try {
     await m.open();
     await m.inspect('gpt');
-    m.credentials(pending.promise);
-    await m.settle();
-    expect(m.detail()).toContain('Checking Groq Transcription key');
-    expect(m.detail()).not.toContain('needs attention');
-    expect(m.action('Reuse')).toBeUndefined();
-    pending.resolve({ [groq]: true });
-    await m.settle();
-    expect(m.action('Reuse')).toBeDefined();
+    expect(m.action('Allow')).toBeDefined();
     await m.commit({ providerKeyStatuses: { [groq]: 'invalid' } });
-    expect(m.detail()).toContain('Groq Transcription key needs attention');
-    expect(m.action('Reuse')).toBeUndefined();
+    expect(m.detail()).toContain('Key: Invalid');
+    expect(m.detail()).toContain('Check or replace the Groq key before you allow access.');
+    expect(m.action('Allow')).toBeUndefined();
+    await m.commit({ providerKeyStatuses: { [groq]: 'valid' } });
+    expect(m.detail()).toContain('Key: Valid');
+    expect(m.action('Allow')).toBeDefined();
   } finally { await m.h.cleanup(); }
 });
 
-for (const presence of ['missing', 'saved'] as const) {
-  test(`unrelated updates preserve the focused AI Correction key draft for a ${presence} item`, async () => {
-    const inspected = keys(1, { presence });
-    const m = await mount({ keys: async command => command === keyRead ? keys() : inspected });
+for (const saved of [false, true]) {
+  test(`unrelated updates preserve the focused key draft while a key is ${saved ? 'saved' : 'missing'}`, async () => {
+    const current = keys(1, { provider: 'anthropic', saved });
+    const m = await mount({ keys: async () => current });
     try {
       await m.open();
-      await m.inspect('gpt');
-      await m.press('Add AI Correction key');
-      if (presence === 'saved') await m.press('Replace');
+      await m.inspect('haiku');
+      await m.press(saved ? 'Manage key' : 'Add key');
       const field = m.draft('fixture');
       field.focus();
       await m.settle();
-      const unrelated = structuredClone(inspected);
+      const unrelated = structuredClone(current);
       unrelated.sequence++;
-      unrelated.entries.find(e => e.provider === 'anthropic')!.generation = uuid(2, '8');
+      unrelated.entries.find(e => e.provider === 'groq')!.generation = uuid(2, '8');
       m.emitKeys(unrelated);
       await m.settle();
       expect(m.focus() === field).toBeTrue();
@@ -1428,50 +1452,45 @@ for (const presence of ['missing', 'saved'] as const) {
       await m.publish(status(1, 'installed'));
       expect(m.focus() === field).toBeTrue();
       expect(field.value.length).toBe(7);
-      const submit = m.action(presence === 'saved' ? 'Confirm replacement' : 'Save AI Correction key')!;
+      const submit = m.action(saved ? 'Replace key' : 'Save key')!;
       expect(submit.disabled).toBeFalse();
-      m.emitKeys(keys(3, { presence: 'unknown' }));
+      m.emitKeys(keys(3, { provider: 'anthropic', saved }));
       submit.click();
       expect(field.value.length).toBe(0);
       await m.settle();
-      expect(m.commands).not.toContain('save_polish_key');
-      expect(m.h.target.querySelector('input[type=password]')).toBeNull();
+      expect(m.question()).toBeUndefined();
+      expect(m.keyCalls).toHaveLength(2);
     } finally { await m.h.cleanup(); }
   });
 }
 
 test('rotation, recording, model changes and navigation invalidate rendered actions and drafts before repaint', async () => {
   let sequence = 0;
-  let presence: CredentialEntry['presence'] = 'missing';
-  const native: Native = { keys: async command => {
-    if (command !== keyRead) sequence++;
-    return keys(sequence, { presence });
-  } };
+  const presence = 'saved';
+  const native: Native = { keys: async command => keys(command === keyRead ? sequence : ++sequence, { presence }) };
   const m = await mount(native);
+  const answer = (text: string) => [...m.h.target.querySelectorAll<HTMLButtonElement>('dialog[open] button')].find(b => b.textContent.trim() === text)!;
   try {
     await m.open();
     await m.inspect('gpt');
-    await m.press('Add AI Correction key');
+    await m.press('Manage key');
     const draft = m.draft('fixture');
     await m.settle();
-    const save = m.action('Save')!;
+    await m.press('Replace key');
+    const replace = answer('Replace saved key');
     m.state('recording');
     m.state('idle');
-    save.click();
+    replace.click();
     expect(draft.value.length).toBe(0);
     await m.settle();
-    expect(m.keyCalls.filter(([c]) => c === 'save_polish_key')).toEqual([]);
-    presence = 'saved';
-    await m.press('Add AI Correction key');
-    await m.press('Delete');
-    const confirm = m.action('Confirm deletion')!;
+    await m.press('Remove key');
+    const remove = answer('Remove saved key');
     m.emitKeys(keys(++sequence, { presence }));
-    confirm.click();
+    remove.click();
     await m.settle();
-    expect(m.action('Delete')).toBeUndefined();
-    expect(m.keyCalls.filter(([c]) => c === 'delete_polish_key')).toEqual([]);
+    expect(m.question()).toBeUndefined();
+    expect(m.keyCalls.filter(([c]) => /^(inspect|save|remove)_/.test(c))).toEqual([]);
     for (const reason of ['status', 'key', 'model', 'departure', 'recording']) {
-      await m.press('Manage AI Correction key');
       await m.press('Allow');
       const use = m.action('Use')!;
       if (reason === 'status') m.emitStatus(status(1, 'unavailable'));
@@ -1490,7 +1509,7 @@ test('rotation, recording, model changes and navigation invalidate rendered acti
   } finally { await m.h.cleanup(); }
 });
 
-test('matching grant inspection warns first, and a delayed inspection cannot grant a different page permission', async () => {
+test('matching grant inspection warns first, and a delayed inspection cannot change the key from another page', async () => {
   const pending = Promise.withResolvers<CredentialSnapshot>();
   const native: Native = {
     keys: async command => command === keyRead ? keys(1, { presence: 'saved' }) : pending.promise,
@@ -1500,13 +1519,16 @@ test('matching grant inspection warns first, and a delayed inspection cannot gra
   try {
     await m.open();
     await m.inspect('gpt');
-    await m.press('Manage AI Correction key');
-    expect(m.detail()).toMatch(/revokes consent for GPT-OSS/);
-    expect(m.focus() === m.action('Cancel')).toBeTrue();
-    await m.press('Cancel');
+    // The model is already allowed and active, so there is nothing more to allow.
+    expect(m.action('Allow')).toBeUndefined();
+    await m.press('Manage key');
+    await m.press('Remove key');
+    expect(m.question()).toContain('This ends any AI Correction permission that uses it.');
+    expect(m.focus()?.textContent).toBe('Cancel');
+    await m.answer('Cancel');
     expect(m.keyCalls).toHaveLength(2);
-    await m.press('Manage AI Correction key');
-    await m.press('Inspect key');
+    await m.press('Remove key');
+    await m.answer('Remove saved key');
     await m.open();
     expect(m.keyCalls).toHaveLength(3);
     await m.settings();
@@ -1515,7 +1537,8 @@ test('matching grant inspection warns first, and a delayed inspection cannot gra
     pending.resolve(keys(2, { presence: 'saved' }));
     await m.settle();
     expect(m.active()).toBe('polish-off');
-    expect(m.action('Allow') ?? m.action('Delete')).toBeUndefined();
+    expect(m.action('Use')).toBeUndefined();
+    expect(m.commands).not.toContain('remove_provider_credential');
     expect(m.action('Manage')).toBeTruthy();
   } finally { await m.h.cleanup(); }
 });
@@ -1529,47 +1552,52 @@ test('inspection errors, invalid items and uncertain changes never create author
     await m.inspect('gpt');
     for (const presence of ['unavailable', 'unknown', 'invalid'] as const) {
       native.keys = async () => keys(++sequence, { presence });
-      await m.press('Add AI Correction key');
-      expect(m.action('Allow')).toBeUndefined();
-      expect(!!m.action('Delete')).toBe(presence === 'invalid');
+      await m.press('Allow');
+      expect(m.action('Use')).toBeUndefined();
+      expect(m.h.target.querySelector('#polish-details [role=alert]')?.textContent).toMatch(presence === 'invalid' ? /Replace it/ : /couldn’t read/);
+      expect(!!m.action('Allow')).toBe(presence !== 'invalid');
     }
+    await m.press('Manage key');
     for (const failure of ['busy', 'unverified', 'wrong item', 'rejected']) {
-      await m.press('Replace');
-      m.draft('fixture');
-      await m.settle();
       native.keys = async command => {
-        if (command === keyRead) return keys(sequence, { presence: 'invalid' });
+        if (command !== 'save_provider_credential') return keys(++sequence, { presence: 'invalid' });
         if (failure === 'rejected') throw new Error('sensitive');
         return { ...keys(++sequence, { provider: failure === 'wrong item' ? 'anthropic' : 'groq',
           presence: failure === 'unverified' ? 'missing' : 'saved' }), errorCode: failure === 'busy' ? 'busy' : null };
       };
-      await m.press('Confirm replacement');
+      m.draft('fixture');
+      await m.settle();
+      if (m.action('Save key')) {
+        // The last answer said the key was gone, so the new inspection has to ask again.
+        await m.press('Save key');
+        await m.answer('Save to Keychain');
+      } else await m.press('Replace key');
+      await m.answer('Replace saved key');
       expect(m.detail()).not.toMatch(/sensitive|fixture/);
-      expect(m.detail()).toMatch(/inspect again/i);
-      expect(m.action('Allow') ?? m.action('Delete') ?? m.action('Replace')).toBeUndefined();
-      native.keys = async () => keys(++sequence, { presence: 'invalid' });
-      await m.press(m.action('Manage') ? 'Manage' : 'Add AI Correction key');
+      expect(m.detail()).toMatch(/may have changed/i);
+      expect(m.action('Use')).toBeUndefined();
     }
-    expect(m.commands.filter(c => c === 'save_polish_key')).toHaveLength(4);
+    expect(m.commands.filter(c => c === 'save_provider_credential')).toHaveLength(4);
+    expect(m.commands).not.toContain('use_hosted_polish');
   } finally { await m.h.cleanup(); }
 });
 
 function operation(sequence: number, phase: NonNullable<CredentialSnapshot['operation']>['phase'], id = operationId): CredentialSnapshot {
   return { ...keys(sequence), operation: {
-    operationId: id, provider: 'groq', source: 'dedicated', phase, action: phase === 'checking' ? 'inspect' : 'create'
+    operationId: id, provider: 'groq', phase, action: phase === 'checking' ? 'inspect' : 'create'
   } };
 }
 
 test('only a current checking operation can be cancelled and setup waits for native completion', async () => {
   const pending = Promise.withResolvers<CredentialSnapshot>();
   const m = await mount({
-    keys: async command => command === keyRead ? keys() : command === 'cancel_polish_credential'
+    keys: async command => command === keyRead ? keys() : command === 'cancel_provider_credential'
       ? operation(3, 'cancelling', uuid(2)) : pending.promise, reply: async () => status(0, 'missing')
   });
   try {
     await m.open();
     await m.inspect('gpt');
-    await m.press('Add AI Correction key');
+    await m.press('Allow');
     m.emitKeys(operation(1, 'checking'));
     await m.settle();
     const cancel = m.action('Cancel')!;
@@ -1580,7 +1608,7 @@ test('only a current checking operation can be cancelled and setup waits for nat
     current.click();
     current.click();
     await m.settle();
-    expect(m.keyCalls.slice(3)).toEqual([['cancel_polish_credential', { operationId: uuid(2) }]]);
+    expect(m.keyCalls.slice(3)).toEqual([['cancel_provider_credential', { operationId: uuid(2) }]]);
     expect(m.action('Cancel')).toBeUndefined();
     await m.inspect('onivo');
     expect(m.action('Download')?.disabled).toBeTrue();
@@ -1588,60 +1616,78 @@ test('only a current checking operation can be cancelled and setup waits for nat
     await m.settle();
     expect(m.action('Download')?.disabled).toBeFalse();
     await m.inspect('gpt');
-    for (const [seq, phase] of [[5, 'committing'], [6, 'verifying']] as const) {
+    expect(m.action('Use')).toBeUndefined();
+    for (const [seq, phase, label] of [[5, 'committing', 'Updating Groq key…'], [6, 'verifying', 'Verifying Groq key…']] as const) {
       m.emitKeys(operation(seq, phase));
       await m.settle();
-      expect(m.action('Cancel') ?? m.action('Add')).toBeUndefined();
-      expect(m.detail()).toMatch(/Wait/);
+      expect(m.action('Cancel')).toBeUndefined();
+      expect(m.action('Allow')?.disabled).toBeTrue();
+      expect(m.action('Manage')?.disabled).toBeTrue();
+      expect(m.detail()).toContain(label);
     }
     m.emitKeys(keys(7, { presence: 'saved' }));
     await m.settle();
-    expect(m.action('Manage')).toBeTruthy();
-    expect(m.action('Delete')).toBeUndefined();
+    expect(m.action('Manage')?.disabled).toBeFalse();
+    expect(m.action('Use')).toBeUndefined();
   } finally { await m.h.cleanup(); }
 });
 
-test('speech marker changes, revocation while away and late activation replies never restore stale reuse', async () => {
+test('selected credential changes invalidate consent', async () => {
   const pending = Promise.withResolvers<PolishEnvelope>();
   let seq = 0;
   const m = await mount({
-    keys: async command => command === keyRead ? keys(seq, { source: 'transcription', presence: 'saved' })
-      : keys(++seq, { source: 'transcription', presence: 'saved' }),
+    keys: async command => keys(command === keyRead ? seq : ++seq, { presence: 'saved' }),
     reply: async command => command === read ? unsupported : pending.promise
   });
+  const inspections = () => m.keyCalls.filter(([c]) => c === 'inspect_provider_credential').length;
   try {
     await m.open();
     await m.inspect('gpt');
-    await m.press('Reuse');
+    await m.press('Allow');
     await m.press('Cancel');
-    expect(m.focus() === m.action('Reuse')).toBeTrue();
-    await m.press('Reuse');
+    expect(m.focus() === m.action('Allow')).toBeTrue();
+    // The provider refused the key for Transcription, and then a check accepted it.
     await m.press('Allow');
     await m.commit({ providerKeyStatuses: { [groq]: 'invalid' } });
-    expect(m.action('Use') ?? m.action('Reuse')).toBeUndefined();
+    expect(m.action('Use') ?? m.action('Allow')).toBeUndefined();
     await m.commit({ providerKeyStatuses: { [groq]: 'valid' } });
-    await m.press('Reuse');
+    expect(m.action('Use')).toBeUndefined();
+    // A saved, replaced or removed key.
     await m.press('Allow');
     m.credentials(Promise.resolve({ [groq]: true }));
     m.action('Use')!.click();
     await m.settle();
     expect(m.commands).not.toContain('use_hosted_polish');
-    await m.press('Reuse');
+    expect(m.action('Use')).toBeUndefined();
+    // Another key, or the other Groq item.
+    for (const next of [{ ...keys(++seq, { presence: 'unknown' }) }, { ...keys(++seq, { presence: 'saved' }), groqItem: 'legacy' as const }]) {
+      await m.press('Allow');
+      const use = m.action('Use')!;
+      m.emitKeys({ ...next, sequence: ++seq });
+      use.click();
+      await m.settle();
+      expect(m.action('Use')).toBeUndefined();
+    }
+    expect(m.commands).not.toContain('use_hosted_polish');
+    m.emitKeys(keys(++seq, { presence: 'unknown' }));
+    await m.settle();
+    const before = inspections();
     await m.press('Allow');
+    expect(inspections()).toBe(before + 1);
     await m.press('Use');
-    const active = { ...status(1, 'unavailable'), hosted: { ...grant, source: 'transcription' as const, credentialGeneration: uuid(seq, '9') } };
+    const active = { ...status(1, 'unavailable'), hosted: { ...grant, credentialGeneration: uuid(seq, '9') } };
     await m.publish(active);
     expect(m.active()).toBe('polish-gpt');
     await m.settings();
-    m.emitKeys(keys(++seq, { source: 'transcription', presence: 'unknown' }));
+    m.emitKeys(keys(++seq, { presence: 'missing' }));
     m.credentials(Promise.resolve({ [groq]: false }));
     await m.publish(status(2, 'unavailable'));
     await m.open();
+    // The reply to Use arrives after the key and its permission are gone.
     pending.resolve(active);
     await m.settle();
     expect(m.active()).toBe('polish-off');
-    expect(m.action('Use') ?? m.action('Reuse') ?? m.action('Revoke')).toBeUndefined();
-    expect(m.keyCalls.filter(([c]) => c === keyRead)).toHaveLength(3);
+    expect(m.action('Use') ?? m.action('Allow') ?? m.action('Revoke')).toBeUndefined();
   } finally { await m.h.cleanup(); }
 });
 
@@ -1659,9 +1705,10 @@ test('credential registration retries and stale reads cannot overwrite an event 
     await m.settings();
     await m.open();
     m.emitKeys(keys(3, { presence: 'saved' }));
-    pending.resolve(keys(1));
+    pending.resolve(keys(1, { presence: 'missing' }));
     await m.settle();
     expect(m.action('Manage')).toBeTruthy();
+    expect(m.detail()).toContain('Key: Saved · unchecked');
     expect(m.keyCalls.slice(1)).toEqual([['plugin:event|listen', keyEvent], [keyRead, {}]]);
     await m.h.unmount();
     const registration = Promise.withResolvers<void>();
@@ -1678,25 +1725,27 @@ test('credential registration retries and stale reads cannot overwrite an event 
 
 test('interrupted verification requires a new inspection, even when the error arrives after recording', async () => {
   const pending = Promise.withResolvers<CredentialSnapshot>();
-  const m = await mount({ keys: async command => command === keyRead ? keys()
-    : command === 'inspect_polish_credential' ? keys(1, { presence: 'missing' }) : pending.promise });
+  const m = await mount({ keys: async command => command === keyRead ? keys(0, { provider: 'anthropic', saved: false })
+    : command === 'inspect_provider_credential' ? keys(1, { provider: 'anthropic', presence: 'missing', saved: false }) : pending.promise });
   try {
     await m.open();
-    await m.inspect('gpt');
-    await m.press('Add AI Correction key');
+    await m.inspect('haiku');
+    await m.press('Add key');
     m.draft('fixture');
     await m.settle();
-    await m.press('Save');
-    m.emitKeys(operation(2, 'verifying'));
+    await m.press('Save key');
+    await m.answer('Save to Keychain');
+    m.emitKeys({ ...operation(2, 'verifying'), entries: keys(2, { provider: 'anthropic', saved: false }).entries });
     await m.settle();
     expect(m.action('Cancel')).toBeUndefined();
     m.state('recording');
     m.state('idle');
-    pending.resolve({ ...keys(3), errorCode: 'busy' });
+    pending.resolve({ ...keys(3, { provider: 'anthropic', saved: false }), errorCode: 'busy' });
     await m.settle();
-    expect(m.detail()).toMatch(/inspect again/i);
-    expect(m.action('Allow') ?? m.action('Save')).toBeUndefined();
-    expect(m.keyCalls.filter(([c]) => c === 'save_polish_key')).toHaveLength(1);
+    expect(m.detail()).toMatch(/may have changed/i);
+    expect(m.action('Allow') ?? m.action('Use')).toBeUndefined();
+    expect(m.action('Save key')?.disabled).toBeTrue();
+    expect(m.keyCalls.filter(([c]) => c === 'save_provider_credential')).toHaveLength(1);
   } finally { await m.h.cleanup(); }
 });
 
@@ -1714,18 +1763,16 @@ test('a stopped runner, fresh consent and a current grant are required across ac
   try {
     await m.open();
     await m.inspect('gpt');
-    await m.press('Add AI Correction key');
     expect(m.action('Allow')).toBeUndefined();
+    expect(m.detail()).toContain('Stop ONIVO v2');
     await m.publish(status(1, 'stopping', { operationId }));
-    expect(m.action('Manage')?.disabled).toBeTrue();
+    expect(m.action('Allow')?.disabled).toBeTrue();
     await m.publish(status(2, 'installed', { selected: true }));
-    await m.press('Manage');
     await m.press('Allow');
     await m.press('Use');
     expect(m.detail()).not.toContain('sensitive');
     expect(m.detail()).toMatch(/couldn’t activate/i);
     expect(m.action('Use')).toBeUndefined();
-    await m.press('Manage');
     await m.press('Allow');
     native.reply = async () => active;
     await m.press('Use');
@@ -1854,7 +1901,6 @@ test.each(['row', 'body'])('only the current inspection reveals its row after pr
 
 test('Custom seeds, escaped capacity, retry and cancel stay independent of key drafts', async () => {
   const native: Native = {
-    keys: async command => command === keyRead ? keys() : keys(1, { presence: 'missing' }),
     save: async () => { throw 'busy'; }
   };
   const m = await mount(native);
@@ -1867,7 +1913,7 @@ test('Custom seeds, escaped capacity, retry and cancel stay independent of key d
   try {
     await m.open();
     await m.inspect('gpt');
-    await m.press('Add AI Correction key');
+    await m.press('Manage key');
     const key = m.draft('fixture');
     await m.click('#strength-custom');
     await m.click('#seed-low');
@@ -1965,7 +2011,6 @@ test('a changed status between preference reads requires new consent with the sa
   try {
     await m.open();
     await m.inspect('gpt');
-    await m.press('Add AI Correction key');
     expect(m.detail()).toContain('Current words');
     expect(m.detail()).not.toContain('Previous words');
     await m.press('Allow');
