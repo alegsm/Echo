@@ -30,6 +30,8 @@ enum Purpose {
     Ping(Bytes),
     /// Asks for committed text: the periodic commit, or the final request.
     Request,
+    /// Answers the provider's ping. The socket library writes it itself.
+    Pong,
     /// Keeps the connection alive or ends the protocol.
     Other,
 }
@@ -39,7 +41,7 @@ enum Phase {
     Speaking,
     /// The final result is asked for.
     Finishing,
-    /// The final result is here. Only the last messages of the protocol are left to send.
+    /// The final result is here and decided. Only a goodbye is left, and it may fail.
     Leaving,
 }
 
@@ -89,30 +91,30 @@ impl<'a, A: LiveAdapter> Exchange<'a, A> {
         }
     }
 
-    /// Reads, writes and takes audio until none of them can go on, then waits for all of them
-    /// together. A write that stalls therefore never holds up a read.
     pub(super) fn poll(&mut self, context: &mut Context<'_>) -> Poll<Result<(), LiveFailure>> {
+        let ended = match ready!(self.converse(context)) {
+            Err(failure @ (LiveFailure::Canceled | LiveFailure::KeyChanged)) => Err(failure),
+            // Whatever else ends the goodbye does not take back the text.
+            Err(_) if self.phase == Phase::Leaving => Ok(()),
+            ended => ended,
+        };
+        Poll::Ready(ended)
+    }
+
+    /// Reads, writes and takes audio until none of them can go on, then waits for all of them
+    /// together. A write that stalls therefore never holds up a read, and a provider that never
+    /// stops talking never holds up the audio.
+    fn converse(&mut self, context: &mut Context<'_>) -> Poll<Result<(), LiveFailure>> {
         self.task.guard.control.wake_on_signal(context);
         loop {
             let now = Instant::now();
-            self.task.guard.check(now)?;
-            self.check_answers(now)?;
-            if self.is_idle() {
-                if self.phase == Phase::Leaving {
-                    return Poll::Ready(Ok(()));
-                }
-                self.queue_due(now);
+            let read = self.poll_read(now, context)?;
+            let wrote = self.poll_write(context)?;
+            if self.phase == Phase::Leaving && self.is_idle() {
+                return Poll::Ready(Ok(()));
             }
-            // Reading also answers the provider's pings, after the check above.
-            let read = self.phase != Phase::Leaving && self.poll_read(context)?;
-            let wrote = match self.poll_write(context) {
-                // Everything is acknowledged, so the provider may close first.
-                Err(LiveFailure::Disconnected) if self.phase == Phase::Leaving => {
-                    return Poll::Ready(Ok(()));
-                }
-                wrote => wrote?,
-            };
-            if read || wrote || self.poll_audio(context)? {
+            let queued = self.poll_queue(now, context)?;
+            if read || wrote || queued {
                 continue;
             }
             let wake = self.next_wake(now);
@@ -140,7 +142,17 @@ impl<'a, A: LiveAdapter> Exchange<'a, A> {
         Ok(())
     }
 
-    /// Queues what is due now. Called only while idle and before the final result.
+    /// Queues the next message once everything before it has left: what is due now, or else one
+    /// chunk of audio.
+    fn poll_queue(&mut self, now: Instant, context: &mut Context<'_>) -> Result<bool, LiveFailure> {
+        if !self.is_idle() {
+            return Ok(false);
+        }
+        self.queue_due(now);
+        Ok(!self.outbox.is_empty() || self.poll_audio(context)?)
+    }
+
+    /// Called only while idle and before the final result.
     fn queue_due(&mut self, now: Instant) {
         if self.next_ping <= now && self.ping.is_none() {
             let nonce = Bytes::copy_from_slice(uuid::Uuid::new_v4().as_bytes());
@@ -199,20 +211,33 @@ impl<'a, A: LiveAdapter> Exchange<'a, A> {
             .fold(now + KEY_CHECK_EVERY, Instant::min)
     }
 
-    fn poll_read(&mut self, context: &mut Context<'_>) -> Result<bool, LiveFailure> {
-        let message = match Pin::new(&mut self.socket).poll_next(context) {
+    /// Every turn comes through here first, so this is also where a deadline ends the session.
+    /// Reading is admitted like a write, because it can send the answer to an earlier ping.
+    fn poll_read(&mut self, now: Instant, context: &mut Context<'_>) -> Result<bool, LiveFailure> {
+        let answers = self.check_answers(now);
+        let socket = Pin::new(&mut self.socket);
+        let read = || answers.map(|()| socket.poll_next(context));
+        let message = match self.task.guard.admit(read)?? {
             Poll::Pending => return Ok(false),
             Poll::Ready(None) => return Err(LiveFailure::Disconnected),
             Poll::Ready(Some(message)) => message.map_err(TransportError::from)?,
         };
         let adapter = &mut self.task.adapter;
         let event = match &message {
+            // Too late to change the result.
+            Message::Text(_) if self.phase == Phase::Leaving => return Ok(true),
             Message::Text(text) => adapter.decode(text.as_str()),
             Message::Pong(nonce) => {
                 self.ping.take_if(|(sent, _)| sent == nonce);
                 return Ok(true);
             }
-            Message::Ping(_) => return Ok(true),
+            Message::Ping(_) => {
+                // `poll_write` sees the answer out. Behind a message that is still on its way it
+                // shares that message's bound, because the socket finishes both together.
+                let by = Instant::now() + WRITE_TIMEOUT;
+                self.writing.get_or_insert((Purpose::Pong, by));
+                return Ok(true);
+            }
             Message::Close(_) => return Err(LiveFailure::ClosedByProvider),
             Message::Binary(_) | Message::Frame(_) => return Err(LiveFailure::Malformed),
         };
@@ -242,7 +267,7 @@ impl<'a, A: LiveAdapter> Exchange<'a, A> {
         if changed {
             let preview = self.task.text.preview().clone();
             let publish = || self.task.preview.send_replace(preview);
-            self.task.guard.control.unless_canceled(publish)?;
+            self.task.guard.admit(publish)?;
         }
         Ok(())
     }
@@ -255,7 +280,8 @@ impl<'a, A: LiveAdapter> Exchange<'a, A> {
         }
     }
 
-    /// Starts the next message, or goes on with the one that is on its way.
+    /// Starts the next message, or goes on with the one that is on its way. The socket takes a
+    /// message only inside `admit`.
     fn poll_write(&mut self, context: &mut Context<'_>) -> Result<bool, LiveFailure> {
         let now = Instant::now();
         let (purpose, by) = match self.writing.take() {
@@ -264,26 +290,27 @@ impl<'a, A: LiveAdapter> Exchange<'a, A> {
                 if self.outbox.is_empty() {
                     return Ok(false);
                 }
-                let ready = Pin::new(&mut self.socket).poll_ready(context);
+                let socket = Pin::new(&mut self.socket);
+                let ready = self.task.guard.admit(|| socket.poll_ready(context))?;
                 if ready.map_err(TransportError::from)?.is_pending() {
                     return Ok(false);
                 }
                 let Some((purpose, message)) = self.outbox.pop_front() else {
                     return Ok(false);
                 };
-                self.task.guard.check(now)?;
-                Pin::new(&mut self.socket)
-                    .start_send(message)
-                    .map_err(TransportError::from)?;
+                let socket = Pin::new(&mut self.socket);
+                let started = self.task.guard.admit(|| socket.start_send(message))?;
+                started.map_err(TransportError::from)?;
                 match &purpose {
                     Purpose::Ping(nonce) => self.ping = Some((nonce.clone(), now + ANSWER_TIMEOUT)),
                     Purpose::Request => self.request = Some(now + ANSWER_TIMEOUT),
-                    Purpose::Audio { .. } | Purpose::Other => {}
+                    Purpose::Audio { .. } | Purpose::Pong | Purpose::Other => {}
                 }
                 (purpose, now + WRITE_TIMEOUT)
             }
         };
-        let flushed = Pin::new(&mut self.socket).poll_flush(context);
+        let socket = Pin::new(&mut self.socket);
+        let flushed = self.task.guard.admit(|| socket.poll_flush(context))?;
         if flushed.map_err(TransportError::from)?.is_pending() {
             self.writing = Some((purpose, by));
             return Ok(false);
@@ -293,16 +320,16 @@ impl<'a, A: LiveAdapter> Exchange<'a, A> {
             self.uncommitted_samples += samples;
             self.task.samples_sent += samples;
         }
-        // A provider may not count a ping as a message.
-        if !matches!(purpose, Purpose::Ping(_)) {
+        // A provider may not count a ping or its answer as a message.
+        if !matches!(purpose, Purpose::Ping(_) | Purpose::Pong) {
             self.last_message = now;
         }
         Ok(true)
     }
 
-    /// Takes one chunk from the queue once everything before it has left.
+    /// Takes one chunk from the queue, or notes that there are no more.
     fn poll_audio(&mut self, context: &mut Context<'_>) -> Result<bool, LiveFailure> {
-        if self.audio_ended || !self.is_idle() {
+        if self.audio_ended {
             return Ok(false);
         }
         match self.task.audio.poll_recv(context) {

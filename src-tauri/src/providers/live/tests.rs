@@ -21,7 +21,7 @@ fn only_verified_tls_names_are_reachable_and_plaintext_needs_a_test_build_and_lo
         TransportError::Endpoint,
         "a release build must refuse plaintext, even to loopback"
     );
-    for refused in [
+    for (case, refused) in [
         "ws://192.0.2.7:9",
         "ws://10.0.0.7:9",
         "ws://localhost:9",
@@ -30,15 +30,23 @@ fn only_verified_tls_names_are_reachable_and_plaintext_needs_a_test_build_and_lo
         "wss://user:secret@live.invalid",
         "wss://live.invalid/path",
         "wss://live.invalid?query",
+        // A port that is not one must not turn into the default port.
+        "wss://live.invalid:99999",
+        "wss://live.invalid:",
+        "ws://127.0.0.1:99999",
         "https://live.invalid",
         "http://127.0.0.1:9",
         "live.invalid",
         "",
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // One of these holds a password, so a failure names only its place.
         assert_eq!(
-            Endpoint::parse(refused, PATH, true).unwrap_err(),
-            TransportError::Endpoint,
-            "{refused}"
+            Endpoint::parse(refused, PATH, true).err(),
+            Some(TransportError::Endpoint),
+            "refused origin {case}"
         );
     }
     for path in ["", ".other.invalid/fixture", "/a b"] {
@@ -49,10 +57,11 @@ fn only_verified_tls_names_are_reachable_and_plaintext_needs_a_test_build_and_lo
     }
 }
 
-// Keep: tungstenite writes the upgrade request, key header included, at trace.
+// Keep: tungstenite writes the upgrade request, key header included, at trace, and what the
+// provider says when it closes at debug. src/lib.rs asserts the same for every build.
 #[test]
-fn no_build_can_emit_a_trace_record() {
-    assert!(log::STATIC_MAX_LEVEL <= log::LevelFilter::Debug);
+fn no_build_can_emit_a_debug_or_trace_record() {
+    assert!(log::STATIC_MAX_LEVEL <= log::LevelFilter::Info);
 }
 
 /// What a TLS client offers: the cipher suites, then the extensions for key groups, signature

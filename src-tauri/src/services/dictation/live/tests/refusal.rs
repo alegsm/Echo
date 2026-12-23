@@ -162,7 +162,7 @@ fn a_new_session_in_the_same_place_ends_the_one_before() {
         settle().await;
         tick(Duration::from_millis(500)).await;
         peer.finish(0, "la segunda").await;
-        assert_eq!(text(place.finished().await), "la segunda");
+        assert_text(place.finished().await, "la segunda");
     });
 }
 
@@ -234,6 +234,25 @@ fn nothing_is_sent_after_the_key_stopped_being_current() {
 }
 
 #[test]
+fn a_key_replaced_while_a_message_is_read_shows_no_preview() {
+    run(async {
+        let keys = Arc::new(Keys::new());
+        let key = keys.current();
+        let replace = {
+            let keys = Arc::clone(&keys);
+            move || keys.save("invented-key-next")
+        };
+        let mut live = start_while_reading(key, replace);
+        let mut peer = live.listener.accept().await.open(Protocol::Json).await;
+        let preview = freeze(&live.session);
+        peer.interim(0, "ya no se muestra").await;
+        let finished = live.session.finished().await;
+        assert_eq!(finished, Err(LiveFailure::KeyChanged));
+        preview.assert_unchanged();
+    });
+}
+
+#[test]
 fn the_key_is_checked_again_before_a_result_is_accepted() {
     run(async {
         let keys = Keys::new();
@@ -273,7 +292,8 @@ fn a_refused_key_is_reported_once_and_only_while_it_is_the_saved_one() {
                     // A late refusal is about the old key, so the new one keeps its status.
                     assert_eq!(finished, Err(LiveFailure::KeyChanged));
                     assert_eq!(refusals, 0);
-                    assert_eq!(*keys.current(), "invented-key-next");
+                    let kept = *keys.current() == "invented-key-next";
+                    assert!(kept, "the refusal changed the new key");
                 } else {
                     assert_eq!(finished, Err(LiveFailure::KeyRefused));
                     assert_eq!(refusals, 1);
@@ -372,6 +392,27 @@ fn an_origin_outside_the_policy_is_refused_before_any_connection() {
             start_at(Protocol::Json, "ws://192.0.2.7:9", Arc::new(KEY.into()));
         let finished = session.finished().await;
         assert_eq!(finished, Err(LiveFailure::InvalidEndpoint));
+    });
+}
+
+// Every system resolves this name itself, and no port has to stay closed.
+#[test]
+fn a_server_that_does_not_speak_tls_never_sees_the_key() {
+    run(async {
+        let listener = Listener::bind();
+        let origin = listener.origin.replace("ws://127.0.0.1", "wss://localhost");
+        let origin = Box::leak(origin.into_boxed_str());
+        let (mut session, _ingress, _) = start_at(Protocol::Binary, origin, Arc::new(KEY.into()));
+        let stream = listener.connection().await;
+        stream.readable().await.unwrap();
+        let mut hello = [0; 4096];
+        let read = stream.try_read(&mut hello).unwrap();
+        let hello = String::from_utf8_lossy(&hello[..read]);
+        assert!(hello.starts_with('\u{16}'), "this is not a TLS handshake");
+        assert!(!hello.contains(KEY), "the key left before the handshake");
+        stream.try_write(b"HTTP/1.1 400 No\r\n\r\n").unwrap();
+        let finished = session.finished().await;
+        assert_eq!(finished, Err(LiveFailure::ConnectFailed));
     });
 }
 

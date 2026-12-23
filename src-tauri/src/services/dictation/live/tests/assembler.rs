@@ -24,11 +24,20 @@ fn spans_out_of_order_or_changed_after_they_were_final_are_refused() {
     };
     assert_eq!(spans.commit(&separated), Err(SpanError::Order));
     assert_eq!(spans.interim(&span(2, "too early")), Err(SpanError::Order));
-    assert_eq!(spans.preview().text, "la primera nota");
+    assert!(
+        spans.preview().text == "la primera nota",
+        "the text is wrong"
+    );
     // Text that never became final is shown but not returned.
     spans.interim(&span(1, "pendiente")).unwrap();
-    assert_eq!(spans.preview().interim(), " pendiente");
-    assert_eq!(spans.into_committed(), "la primera nota");
+    assert!(
+        spans.preview().interim() == " pendiente",
+        "the text is wrong"
+    );
+    assert!(
+        spans.into_committed() == "la primera nota",
+        "the text is wrong"
+    );
 }
 
 #[test]
@@ -37,11 +46,11 @@ fn a_late_revision_of_final_text_changes_nothing() {
     spans.commit(&span(0, "uno")).unwrap();
     assert_eq!(spans.interim(&span(1, "dos")), Ok(true));
     assert_eq!(spans.interim(&span(0, "una")), Ok(false));
-    assert_eq!(spans.preview().text, "uno dos");
+    assert!(spans.preview().text == "uno dos", "the text is wrong");
     // A span without words adds no separator either.
     assert_eq!(spans.commit(&span(1, "")), Ok(true));
     spans.commit(&span(2, "tres")).unwrap();
-    assert_eq!(spans.into_committed(), "uno tres");
+    assert!(spans.into_committed() == "uno tres", "the text is wrong");
 }
 
 #[test]

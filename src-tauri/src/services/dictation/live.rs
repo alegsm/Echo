@@ -30,7 +30,8 @@ use crate::providers::live::{LiveAdapter, SAMPLE_RATE};
 use crate::services::credentials::polish::{KeyRef, ResolvedKey};
 
 /// From the moment the user stopped to the final text. It covers whatever is still open then:
-/// the upgrade, queued audio, outstanding answers and the end of the provider's protocol.
+/// the upgrade, queued audio and outstanding answers. Once the final text is here, it only bounds
+/// the last messages of the provider's protocol.
 pub(crate) const LIVE_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 /// 100 ms of audio.
 const CHUNK_SAMPLES: usize = SAMPLE_RATE as usize / 10;
@@ -172,6 +173,11 @@ impl fmt::Debug for LiveTranscript {
 
 /// What the outside tells the task. It does not go through the audio queue, so a full queue
 /// delays neither a stop nor a cancellation.
+///
+/// The session holds this lock while it hands over a message, a preview or the result, so a
+/// cancellation that has returned is never followed by one. Lock order: these signals first, then
+/// the state of the key authority, which is never held across an OS call and knows no session.
+/// Nothing waits or blocks while it holds this lock.
 #[derive(Default)]
 struct Control(Mutex<Signals>);
 
@@ -210,16 +216,6 @@ impl Control {
 
     fn wake_on_signal(&self, context: &Context<'_>) {
         self.signals().task = Some(context.waker().clone());
-    }
-
-    /// Runs `publish` unless the session was canceled. A cancellation that has returned is
-    /// therefore never followed by another preview or by a successful result.
-    fn unless_canceled<T>(&self, publish: impl FnOnce() -> T) -> Result<T, LiveFailure> {
-        let signals = self.signals();
-        if signals.canceled {
-            return Err(LiveFailure::Canceled);
-        }
-        Ok(publish())
     }
 }
 
@@ -364,18 +360,21 @@ struct Guard {
 
 impl Guard {
     /// The start of the drain: the stop, or the capture limit if nobody stops.
-    fn drains_from(&self) -> Instant {
+    fn drains_from(&self, signals: &Signals) -> Instant {
         let limit = self.started + AudioCapturePolicy::default().maximum_capture_duration;
-        let stop = self.control.signals().stop_requested;
+        let stop = signals.stop_requested;
         stop.map_or(limit, |stop| stop.min(limit))
     }
 
     fn drained_by(&self) -> Instant {
-        self.drains_from() + LIVE_DRAIN_TIMEOUT
+        self.drains_from(&self.control.signals()) + LIVE_DRAIN_TIMEOUT
     }
 
-    /// Runs before every send and at every turn of a wait. Cancellation comes first.
-    fn check(&self, now: Instant) -> Result<(), LiveFailure> {
+    /// Does `step` only while the session may go on, and lets no cancellation return between
+    /// the check and the step. Cancellation comes first. `step` must not touch the signals.
+    /// Every turn of a wait goes through here once, so a waiting session looks at its key no more
+    /// often than `KEY_CHECK_EVERY`.
+    fn admit<T>(&self, step: impl FnOnce() -> T) -> Result<T, LiveFailure> {
         let signals = self.control.signals();
         if signals.canceled {
             return Err(LiveFailure::Canceled);
@@ -383,14 +382,13 @@ impl Guard {
         if signals.overflowed {
             return Err(LiveFailure::Overflow);
         }
-        drop(signals);
         if !self.key.is_current() {
             return Err(LiveFailure::KeyChanged);
         }
-        if self.drained_by() <= now {
+        if self.drains_from(&signals) + LIVE_DRAIN_TIMEOUT <= Instant::now() {
             return Err(LiveFailure::DrainTimeout);
         }
-        Ok(())
+        Ok(step())
     }
 
     /// Waits for one step of the connection, at most until `upgraded_by`.
@@ -405,12 +403,16 @@ impl Guard {
             self.control.wake_on_signal(context);
             loop {
                 let now = Instant::now();
-                self.check(now)?;
-                if upgraded_by <= now {
-                    return Poll::Ready(Err(LiveFailure::UpgradeTimeout));
-                }
-                if let Poll::Ready(done) = step.as_mut().poll(context) {
-                    return Poll::Ready(done.map_err(LiveFailure::from));
+                let step = self.admit(|| {
+                    let in_time = now < upgraded_by;
+                    in_time.then(|| step.as_mut().poll(context))
+                })?;
+                match step {
+                    None => return Poll::Ready(Err(LiveFailure::UpgradeTimeout)),
+                    Some(Poll::Ready(done)) => {
+                        return Poll::Ready(done.map_err(LiveFailure::from));
+                    }
+                    Some(Poll::Pending) => {}
                 }
                 let next = upgraded_by.min(self.drained_by());
                 timer.as_mut().reset(next.min(now + KEY_CHECK_EVERY));
@@ -439,29 +441,38 @@ impl<A: LiveAdapter> Task<A> {
     ) {
         // The socket is closed when this returns.
         let mut result = self.converse().await;
-        let Guard { control, key, .. } = &self.guard;
+        let mut record = self.record();
+        let Guard { control, key, .. } = self.guard;
         if result == Err(LiveFailure::KeyRefused) {
             key.refuse(refused);
         }
-        let accepted = control.unless_canceled(|| {
-            if result.is_ok() && !key.is_current() {
+        let reference = key.reference();
+        let text = self.text.into_committed();
+        drop(self.audio);
+        {
+            // One step for a cancellation: it comes before the decision, or the receiver has the
+            // result already.
+            let signals = control.signals();
+            if signals.canceled {
+                result = Err(LiveFailure::Canceled);
+            } else if result.is_ok() && !key.is_current() {
                 result = Err(LiveFailure::KeyChanged);
             }
-            result
-        });
-        let result = accepted.and_then(|result| result);
-        log::info!("{}", self.record(result.err()));
-        let key = key.reference();
-        drop((self.audio, self.guard));
-        let _ = complete.send(result.map(|()| LiveTranscript {
-            text: self.text.into_committed(),
-            key,
-        }));
+            drop(key);
+            let _ = complete.send(result.map(|()| LiveTranscript {
+                text,
+                key: reference,
+            }));
+        }
+        record.failure = result.err();
+        log::info!("{record}");
     }
 
-    fn record(&self, failure: Option<LiveFailure>) -> LiveRecord {
+    /// The session as it stands, before anything has decided that it failed.
+    fn record(&self) -> LiveRecord {
         let now = Instant::now();
-        let stage = if self.guard.drains_from() <= now {
+        let signals = self.guard.control.signals();
+        let stage = if self.guard.drains_from(&signals) <= now {
             Stage::Draining
         } else if self.connected {
             Stage::Streaming
@@ -471,10 +482,10 @@ impl<A: LiveAdapter> Task<A> {
         LiveRecord {
             provider: self.adapter.provider(),
             stage,
-            failure,
+            failure: None,
             elapsed_ms: (now - self.guard.started).as_millis(),
             audio_ms: audio_duration(self.samples_sent).as_millis(),
-            queue_peak: self.guard.control.signals().queue_peak,
+            queue_peak: signals.queue_peak,
         }
     }
 
@@ -491,7 +502,7 @@ impl<A: LiveAdapter> Task<A> {
             .adapter
             .credential(self.guard.key.as_str())
             .map_err(|_| LiveFailure::UpgradeFailed)?;
-        // `wait` checks the key once more before the request that carries it leaves.
+        // `wait` admits the request that carries the key like any other message.
         let socket = transport::upgrade(&endpoint, connection, credential);
         let socket = self.guard.wait(upgraded_by, socket).await?;
         self.connected = true;

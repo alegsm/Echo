@@ -1,18 +1,20 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use futures_util::FutureExt;
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::frame::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::Message;
 
 use super::super::diagnostics::{LiveRecord, Stage};
-use super::super::{IngressClosed, LiveFailure, LivePreview, LiveTranscript};
+use super::super::{
+    IngressClosed, LiveFailure, LivePreview, LiveSession, LiveTranscript, SpanError,
+};
 use super::harness::*;
 use crate::providers::live::transport::{Endpoint, TransportError};
 use crate::providers::live::{LiveEvent, LiveProvider, Malformed, Span};
 use crate::services::credentials::polish::ResolvedKey;
-use crate::test_support::clear_child_environment;
 
 const SPOKEN: &str = "la clave es nebulosa";
 
@@ -41,36 +43,115 @@ const REASONS: [(LiveFailure, &str); 21] = [
     (LiveFailure::Silence, "silence"),
 ];
 
-// The log facade accepts one logger per process, so this runs in a child process.
+/// Every record this process writes. A failing test must not print one.
+struct Records(Mutex<Vec<String>>);
+static RECORDS: Records = Records(Mutex::new(Vec::new()));
+
+impl log::Log for Records {
+    fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+        true
+    }
+    fn log(&self, record: &log::Record<'_>) {
+        self.0.lock().unwrap().push(record.args().to_string());
+    }
+    fn flush(&self) {}
+}
+
+fn capture_records() {
+    log::set_logger(&RECORDS).unwrap();
+    // More than any build of Echo asks for, so that only the crate features hold a record back.
+    log::set_max_level(log::LevelFilter::Trace);
+}
+
 #[test]
-fn each_session_logs_one_record_without_the_key_or_a_word() {
-    const CHILD: &str = "ECHO_TEST_LIVE_LOG_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-        let name = "services::dictation::live::tests::diagnostics::each_session_logs_one_record_without_the_key_or_a_word";
-        let status = clear_child_environment(&mut command)
-            .env(CHILD, "1")
-            .args(["--exact", name, "--nocapture"])
-            .status()
-            .unwrap();
-        assert!(status.success());
+fn a_close_reason_never_reaches_anything_echo_prints() {
+    if !is_alone("diagnostics::a_close_reason_never_reaches_anything_echo_prints") {
         return;
     }
-    struct Records(Mutex<Vec<(log::Level, String)>>);
-    static RECORDS: Records = Records(Mutex::new(Vec::new()));
-    impl log::Log for Records {
-        fn enabled(&self, _: &log::Metadata<'_>) -> bool {
-            true
-        }
-        fn log(&self, record: &log::Record<'_>) {
-            let line = record.args().to_string();
-            self.0.lock().unwrap().push((record.level(), line));
-        }
-        fn flush(&self) {}
+    capture_records();
+    for protocol in PROTOCOLS {
+        run(async {
+            let (mut live, mut peer) = connected(protocol).await;
+            let preview = freeze(&live.session);
+            let code = CloseCode::Policy;
+            let reason = format!("{KEY}: {SPOKEN}").into();
+            peer.send(Message::Close(Some(CloseFrame { code, reason })))
+                .await;
+            let finished = live.session.finished().await;
+            preview.assert_unchanged();
+            let failure = finished.unwrap_err();
+            assert_eq!(failure, LiveFailure::ClosedByProvider);
+            let printed = format!("{failure} {failure:?} {:?}", failure.code());
+            assert!(is_clean(&printed), "the error repeats the close reason");
+        });
     }
-    log::set_logger(&RECORDS).unwrap();
-    // More than any build of Echo asks for, so that only the crate features hold back trace.
-    log::set_max_level(log::LevelFilter::Trace);
+    let records = RECORDS.0.lock().unwrap();
+    let clean = records.iter().all(|line| is_clean(line));
+    assert!(clean, "a record repeats the close reason");
+    let expected = PROTOCOLS.len();
+    assert_eq!(records.len(), expected, "one record for each session");
+}
+
+fn is_clean(printed: &str) -> bool {
+    [KEY, SPOKEN, "nebulosa", "clave"]
+        .iter()
+        .all(|secret| !printed.contains(secret))
+}
+
+/// Cancels a session from inside its own log record, the one moment between the end of the
+/// conversation and the end of the task at which a test can act on the task's own thread.
+struct CancelAtRecord(Mutex<Option<(LiveSession, Option<Finished>)>>);
+static CANCEL_AT_RECORD: CancelAtRecord = CancelAtRecord(Mutex::new(None));
+
+impl log::Log for CancelAtRecord {
+    fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+        true
+    }
+    fn log(&self, record: &log::Record<'_>) {
+        // An answer can be taken from the session only once.
+        if let Some((session, seen @ None)) = &mut *self.0.lock().unwrap() {
+            if record.args().to_string().starts_with("live_session ") {
+                session.cancel();
+                *seen = session.finished().now_or_never();
+            }
+        }
+    }
+    fn flush(&self) {}
+}
+
+// Keep: a user who canceled must not see the text arrive afterwards.
+#[test]
+fn a_cancel_that_returned_is_never_followed_by_a_result() {
+    if !is_alone("diagnostics::a_cancel_that_returned_is_never_followed_by_a_result") {
+        return;
+    }
+    log::set_logger(&CANCEL_AT_RECORD).unwrap();
+    log::set_max_level(log::LevelFilter::Info);
+    run(async {
+        let (mut live, mut peer) = connected(Protocol::Binary).await;
+        live.session.stop(Instant::now());
+        live.ingress.finish();
+        *CANCEL_AT_RECORD.0.lock().unwrap() = Some((live.session, None));
+        peer.finish(0, SPOKEN).await;
+        settle().await;
+        let ended = CANCEL_AT_RECORD.0.lock().unwrap().take();
+        let (mut session, seen) = ended.unwrap();
+        match seen {
+            Some(finished) => assert_text(finished, SPOKEN),
+            None => {
+                let later = session.finished().await;
+                assert_eq!(later, Err(LiveFailure::Canceled), "success after a cancel");
+            }
+        }
+    });
+}
+
+#[test]
+fn each_session_logs_one_record_without_the_key_or_a_word() {
+    if !is_alone("diagnostics::each_session_logs_one_record_without_the_key_or_a_word") {
+        return;
+    }
+    capture_records();
 
     run(async {
         let (mut live, mut peer) = connected(Protocol::Json).await;
@@ -83,7 +164,7 @@ fn each_session_logs_one_record_without_the_key_or_a_word() {
         live.ingress.finish();
         settle().await;
         peer.finish(0, SPOKEN).await;
-        assert_eq!(text(live.session.finished().await), SPOKEN);
+        assert_text(live.session.finished().await, SPOKEN);
     });
     run(async {
         let (mut live, mut peer) = connected(Protocol::Binary).await;
@@ -112,30 +193,18 @@ fn each_session_logs_one_record_without_the_key_or_a_word() {
         settle().await;
     });
 
-    let records = RECORDS.0.lock().unwrap().clone();
-    let visible: Vec<_> = records
-        .iter()
-        .filter(|(level, _)| *level <= log::Level::Info)
-        .map(|(_, line)| line.as_str())
-        .collect();
-    assert_eq!(
-        visible,
-        [
+    let records = RECORDS.0.lock().unwrap();
+    assert!(
+        *records == [
             "live_session provider=json_fixture stage=draining outcome=completed reason=none elapsed_ms=1200 audio_ms=300 queue_peak=3",
             "live_session provider=binary_fixture stage=streaming outcome=failed reason=closed_by_provider elapsed_ms=0 audio_ms=0 queue_peak=0",
             "live_session provider=binary_fixture stage=connecting outcome=failed reason=key_refused elapsed_ms=0 audio_ms=0 queue_peak=7",
             "live_session provider=json_fixture stage=draining outcome=canceled reason=canceled elapsed_ms=300 audio_ms=0 queue_peak=0",
-        ]
+        ],
+        "the four sessions wrote {} records, or one with other values",
+        records.len()
     );
-    assert!(records.iter().all(|(level, _)| *level < log::Level::Trace));
-    let debug = records.iter().any(|(level, _)| *level == log::Level::Debug);
-    assert!(
-        debug,
-        "the socket library's own records must reach this logger"
-    );
-    for (level, line) in &records {
-        assert!(!line.contains(KEY), "a {level} record holds the key");
-    }
+    assert!(records.iter().all(|line| is_clean(line)));
 }
 
 #[test]
@@ -174,6 +243,9 @@ fn nothing_the_session_can_print_holds_the_key_or_a_word() {
         ),
         format!("{endpoint:?} {Malformed:?} {IngressClosed:?}"),
     ];
+    for error in [SpanError::Order, SpanError::Limit] {
+        printed.push(format!("{error:?} {}", LiveFailure::from(error)));
+    }
     for error in [
         TransportError::Endpoint,
         TransportError::Connect,
@@ -183,7 +255,7 @@ fn nothing_the_session_can_print_holds_the_key_or_a_word() {
         TransportError::Oversized,
         TransportError::Malformed,
     ] {
-        printed.push(format!("{error:?}"));
+        printed.push(format!("{error:?} {}", LiveFailure::from(error)));
     }
     for (failure, reason) in REASONS {
         assert_eq!(failure.to_string(), reason);

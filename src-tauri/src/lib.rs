@@ -61,6 +61,12 @@ pub fn run() {
     disable_webkit_dmabuf_renderer();
     panic_log::install();
     let context = tauri::generate_context!();
+    // The WebSocket library writes the API key at trace and the provider's words at debug. No
+    // build may contain those records, whatever level the logger below asks for.
+    const _: () = assert!(
+        log::STATIC_MAX_LEVEL as usize <= log::LevelFilter::Info as usize,
+        "a dependency turned debug records on; see the log features in Cargo.toml"
+    );
     let log_directory = bounded_log::platform_log_directory(&context.config().identifier)
         .expect("Echo log directory should be available");
     let (log_dispatch, retention) = bounded_log::deferred(log_directory);

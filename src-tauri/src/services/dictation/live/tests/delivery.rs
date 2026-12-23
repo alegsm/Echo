@@ -1,5 +1,9 @@
+use std::io::Write;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use tokio::sync::mpsc;
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::{Data, OpCode};
 use tokio_tungstenite::tungstenite::protocol::frame::Frame;
@@ -42,15 +46,17 @@ fn a_late_upgrade_loses_no_audio_and_the_tail_is_padded_once() {
             let mut expected = captured.clone();
             expected.resize(96 * CHUNK, 0);
             assert!(heard == expected, "{protocol:?} changed the audio");
-            assert_eq!(
-                (heard[0], heard[95 * CHUNK + tail - 1]),
-                (-16_000, captured[95 * CHUNK + tail - 1])
+            let last = captured[95 * CHUNK + tail - 1];
+            let ends_intact = heard[0] == captured[0] && heard[95 * CHUNK + tail - 1] == last;
+            assert!(
+                ends_intact,
+                "{protocol:?} changed the first or the last word"
             );
-            assert_ne!(captured[95 * CHUNK + tail - 1], 0);
+            assert!(captured[0] != 0 && last != 0, "silence would prove nothing");
 
             let_quiet_pass(protocol).await;
             peer.finish(0, "toma la primera nota").await;
-            assert_eq!(text(live.session.finished().await), "toma la primera nota");
+            assert_text(live.session.finished().await, "toma la primera nota");
         });
     }
 }
@@ -87,7 +93,7 @@ fn interim_text_is_replaced_in_place_and_committed_text_stays() {
             };
             peer.finish(span, last).await;
             let finished = live.session.finished().await;
-            assert_eq!(text(finished), expected);
+            assert_text(finished, expected);
         });
     }
 }
@@ -98,13 +104,15 @@ fn long_speech_is_committed_every_25_seconds_with_one_commit_outstanding() {
         let (mut live, mut peer) = connected(Protocol::Json).await;
         let mut heard = Vec::new();
         let mut pushed = 0;
-        for chunks in [100, 100, 50] {
+        for (chunks, before_commit) in [(100, 100), (100, 100), (60, 50)] {
             let audio = speech(pushed, chunks * CHUNK);
             live.ingress.push(&audio).unwrap();
             pushed += audio.len();
-            heard.extend(peer.audio(chunks).await);
+            heard.extend(peer.audio(before_commit).await);
         }
+        // One second more is in the queue already. The commit does not wait for it.
         peer.expect(Sent::Commit).await;
+        heard.extend(peer.audio(10).await);
         // The next 25 s pass before the first commit is acknowledged. The second one waits.
         for chunks in [100, 100, 60] {
             let audio = speech(pushed, chunks * CHUNK);
@@ -126,9 +134,9 @@ fn long_speech_is_committed_every_25_seconds_with_one_commit_outstanding() {
         live.ingress.finish();
         let_quiet_pass(Protocol::Json).await;
         peer.finish(2, "and close the ticket").await;
-        assert_eq!(
-            text(live.session.finished().await),
-            "primero revisa the budget luego llama a Priya and close the ticket"
+        assert_text(
+            live.session.finished().await,
+            "primero revisa the budget luego llama a Priya and close the ticket",
         );
     });
 }
@@ -157,10 +165,7 @@ fn a_committed_span_the_provider_sends_twice_appears_once() {
             live.ingress.finish();
             let_quiet_pass(protocol).await;
             peer.finish(1, "y la puerta").await;
-            assert_eq!(
-                text(live.session.finished().await),
-                "abre la ventana y la puerta"
-            );
+            assert_text(live.session.finished().await, "abre la ventana y la puerta");
         });
     }
 }
@@ -177,9 +182,9 @@ fn a_phrase_the_speaker_repeats_is_kept_every_time() {
         live.session.stop(Instant::now());
         live.ingress.finish();
         peer.finish(3, "no, espera").await;
-        assert_eq!(
-            text(live.session.finished().await),
-            "no, espera no, espera no, espera no, espera"
+        assert_text(
+            live.session.finished().await,
+            "no, espera no, espera no, espera no, espera",
         );
     });
 }
@@ -197,10 +202,7 @@ fn every_segment_up_to_the_finalized_one_is_part_of_the_result() {
         peer.expect_nothing_for(Duration::from_secs(1)).await;
         peer.finalized(1, "at 10:45").await;
         assert_eq!(peer.rest().await, [Sent::CloseStream, Sent::Close]);
-        assert_eq!(
-            text(live.session.finished().await),
-            "el vuelo sale at 10:45"
-        );
+        assert_text(live.session.finished().await, "el vuelo sale at 10:45");
     });
 }
 
@@ -233,11 +235,12 @@ fn a_quick_stop_an_ordinary_stop_and_a_second_stop_each_give_one_result() {
                         upgrade.complete(protocol).await
                     }
                 };
-                assert_eq!(peer.audio(1).await[..700], speech(0, 700));
+                let heard = peer.audio(1).await;
+                assert!(heard[..700] == speech(0, 700), "the audio changed");
                 let_quiet_pass(protocol).await;
                 // `finish` also proves that no second request and no more audio follow.
                 peer.finish(0, "guarda el archivo").await;
-                assert_eq!(text(live.session.finished().await), "guarda el archivo");
+                assert_text(live.session.finished().await, "guarda el archivo");
                 assert!(stopped.elapsed() < LIVE_DRAIN_TIMEOUT);
                 live.session.stop(Instant::now());
                 live.session.cancel();
@@ -263,7 +266,7 @@ fn the_final_commit_waits_half_a_second_after_the_last_audio() {
         tick(Duration::from_millis(100)).await;
         assert_eq!(last_audio.elapsed(), QUIET);
         peer.finish(0, "listo").await;
-        assert_eq!(text(live.session.finished().await), "listo");
+        assert_text(live.session.finished().await, "listo");
     });
 }
 
@@ -301,7 +304,7 @@ fn a_pause_longer_than_30_seconds_survives() {
             live.ingress.finish();
             let_quiet_pass(protocol).await;
             peer.finish(0, "después de la pausa").await;
-            assert_eq!(text(live.session.finished().await), "después de la pausa");
+            assert_text(live.session.finished().await, "después de la pausa");
         });
     }
 }
@@ -316,7 +319,7 @@ fn a_session_nobody_stops_starts_draining_at_the_capture_limit() {
             if ends_audio {
                 live.ingress.finish();
                 peer.finish(0, "diez minutos").await;
-                assert_eq!(text(live.session.finished().await), "diez minutos");
+                assert_text(live.session.finished().await, "diez minutos");
             } else {
                 let limit = LIVE_DRAIN_TIMEOUT;
                 let ended = ends(&mut live.session, limit).await;
@@ -324,6 +327,48 @@ fn a_session_nobody_stops_starts_draining_at_the_capture_limit() {
             }
         });
     }
+}
+
+// Keep: a provider that revises its text without a pause must not cost the user any words.
+#[test]
+fn a_provider_that_never_stops_talking_does_not_hold_up_the_audio() {
+    let mut noise = vec![0x81, 0];
+    noise.extend_from_slice(br#"{"message_type":"fixture_noise"}"#);
+    noise[1] = u8::try_from(noise.len() - 2).unwrap();
+    run(async {
+        let line = Arc::new(OnceLock::<(std::net::TcpStream, mpsc::Sender<Vec<i16>>)>::new());
+        let read_first = Arc::new(AtomicUsize::new(0));
+        // Each message the session reads brings another one, so there is always a next one. This
+        // counts the messages that were read while audio waited.
+        let more = {
+            let (line, read_first, noise) = (line.clone(), read_first.clone(), noise.clone());
+            move || {
+                let (mut line, queue) = line.get().map(|(line, queue)| (line, queue)).unwrap();
+                line.write_all(&noise).unwrap();
+                let waits = queue.capacity() < queue.max_capacity();
+                read_first.fetch_add(usize::from(waits), Ordering::Relaxed);
+            }
+        };
+        let mut live = start_while_reading(Arc::new(KEY.into()), more);
+        let (upgrade, mut shared) = live.listener.accept().await.share();
+        let mut peer = upgrade.open(Protocol::Json).await;
+        shared.write_all(&noise.repeat(64)).unwrap();
+        line.set((shared, live.ingress.queue.clone().unwrap()))
+            .unwrap();
+        // Twenty seconds of speech, more than the queue holds, in pieces no socket stalls on.
+        let (rounds, chunks) = (40, 5);
+        for round in 0..rounds {
+            let speech = speech(round * chunks * CHUNK, chunks * CHUNK);
+            assert_eq!(live.ingress.push(&speech), Ok(()));
+            assert!(peer.audio(chunks).await == speech, "the audio changed");
+        }
+        let read_first = read_first.load(Ordering::Relaxed);
+        assert!(
+            read_first <= 2 * rounds * chunks,
+            "{read_first} messages went before the audio"
+        );
+        live.session.cancel();
+    });
 }
 
 #[test]

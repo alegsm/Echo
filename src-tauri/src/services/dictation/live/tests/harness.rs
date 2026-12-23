@@ -10,6 +10,7 @@ use std::time::Duration;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use futures_util::future::{select, Either};
 use futures_util::{FutureExt, SinkExt, StreamExt};
+use reqwest::header::{HeaderName, HeaderValue};
 use serde_json::{json, Value};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::watch;
@@ -20,14 +21,20 @@ use tokio_tungstenite::WebSocketStream;
 
 use super::super::{session, LiveFailure, LiveIngress, LivePreview, LiveSession, LiveTranscript};
 use crate::providers::live::fixtures::{BinaryFixture, JsonFixture};
-use crate::providers::ProviderId;
+use crate::providers::live::{
+    Frame, KeepAlive, LiveAdapter, LiveEvent, LiveProvider, Malformed, PeriodicCommit, StopActions,
+};
+use crate::providers::{ProviderError, ProviderId};
 use crate::services::credentials::polish::{KeyRef, ResolvedKey};
 use crate::services::credentials::{tests::CountingStore, CredentialService};
 use crate::storage::{test_support, EchoStorage};
+use crate::test_support::clear_child_environment;
 
 pub(super) const KEY: &str = "invented-key-41c7";
 pub(super) const CHUNK: usize = 1_600;
 const STEP: Duration = Duration::from_millis(100);
+/// The answers take 4 MB, about eight times what macOS holds for one connection.
+const FILLING_PINGS: usize = 32_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Protocol {
@@ -59,6 +66,24 @@ pub(super) fn run<F: Future<Output = ()>>(test: F) {
             );
         }
     });
+}
+
+/// Runs `test`, a path below this module, once more in a process of its own, for tests that
+/// install the one logger a process can have. Answers whether this already is that process.
+pub(super) fn is_alone(test: &str) -> bool {
+    const CHILD: &str = "ECHO_TEST_LIVE_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        return true;
+    }
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    let name = format!("services::dictation::live::tests::{test}");
+    let status = clear_child_environment(&mut command)
+        .env(CHILD, "1")
+        .args(["--exact", &name, "--nocapture"])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    false
 }
 
 /// Lets every task that can go on do so, without moving the clock.
@@ -113,7 +138,9 @@ impl fmt::Debug for Sent {
 }
 
 impl Sent {
-    fn read(message: Message) -> Option<Self> {
+    /// Reads `message` as `protocol` defines it. Each protocol has its own way to send audio and
+    /// its own control messages, and the other's are an error.
+    fn read(protocol: Protocol, message: Message) -> Option<Self> {
         let samples = |bytes: &[u8]| {
             let pairs = bytes.chunks_exact(2);
             assert!(pairs.remainder().is_empty());
@@ -121,29 +148,32 @@ impl Sent {
                 .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
                 .collect::<Vec<_>>()
         };
-        Some(match message {
-            Message::Binary(bytes) => Self::Audio(samples(&bytes)),
-            Message::Ping(_) => Self::Ping,
-            Message::Close(_) => Self::Close,
-            Message::Pong(_) | Message::Frame(_) => return None,
-            Message::Text(text) => {
+        Some(match (protocol, message) {
+            (_, Message::Ping(_)) => Self::Ping,
+            (_, Message::Close(_)) => Self::Close,
+            (_, Message::Pong(_) | Message::Frame(_)) => return None,
+            (Protocol::Binary, Message::Binary(bytes)) => Self::Audio(samples(&bytes)),
+            (Protocol::Json, Message::Binary(_)) => panic!("this protocol has no binary message"),
+            (Protocol::Binary, Message::Text(text)) => {
                 let message: Value = serde_json::from_str(&text).unwrap();
                 match message["type"].as_str() {
                     Some("KeepAlive") => Self::KeepAlive,
                     Some("Finalize") => Self::Finalize,
                     Some("CloseStream") => Self::CloseStream,
-                    Some(_) => panic!("unknown control message"),
-                    None => {
-                        assert_eq!(message["message_type"], "input_audio_chunk");
-                        let audio = message["fixture_audio"].as_str().unwrap();
-                        let audio = samples(&STANDARD.decode(audio).unwrap());
-                        if message["commit"] == true {
-                            assert!(audio.is_empty(), "a commit carries no audio");
-                            Self::Commit
-                        } else {
-                            Self::Audio(audio)
-                        }
-                    }
+                    _ => panic!("the binary protocol has no such text message"),
+                }
+            }
+            (Protocol::Json, Message::Text(text)) => {
+                let message: Value = serde_json::from_str(&text).unwrap();
+                let known = message["message_type"] == "input_audio_chunk";
+                assert!(known, "the JSON protocol has no such message");
+                let audio = message["fixture_audio"].as_str().unwrap();
+                let audio = samples(&STANDARD.decode(audio).unwrap());
+                if message["commit"] == true {
+                    assert!(audio.is_empty(), "a commit carries no audio");
+                    Self::Commit
+                } else {
+                    Self::Audio(audio)
                 }
             }
         })
@@ -170,9 +200,13 @@ impl Listener {
         }
     }
 
+    pub(super) async fn connection(&self) -> TcpStream {
+        self.inner.accept().await.unwrap().0
+    }
+
     /// The next connection, with its complete upgrade request and no answer yet.
     pub(super) async fn accept(&self) -> Upgrade {
-        let (stream, _) = self.inner.accept().await.unwrap();
+        let stream = self.connection().await;
         let mut head = String::new();
         while !head.ends_with("\r\n\r\n") {
             let mut part = [0; 1024];
@@ -228,8 +262,18 @@ impl Upgrade {
         let mut peer = self.complete(protocol).await;
         peer.send(Message::Ping("open".into())).await;
         let answer = peer.socket.next().await.unwrap().unwrap();
-        assert_eq!(answer, Message::Pong("open".into()));
+        let answered = answer == Message::Pong("open".into());
+        assert!(answered, "the client did not answer the ping first");
         peer
+    }
+
+    /// A second way to write to the client, which needs no task of its own.
+    pub(super) fn share(self) -> (Self, std::net::TcpStream) {
+        let stream = self.stream.into_std().unwrap();
+        stream.set_nodelay(true).unwrap();
+        let shared = stream.try_clone().unwrap();
+        let stream = TcpStream::from_std(stream).unwrap();
+        (Self { stream, ..self }, shared)
     }
 
     /// Waits for the client to close, and fails if it sends anything more.
@@ -257,7 +301,7 @@ impl Peer {
     pub(super) async fn next(&mut self) -> Option<Sent> {
         loop {
             let message = self.socket.next().await?.ok()?;
-            if let Some(sent) = Sent::read(message) {
+            if let Some(sent) = Sent::read(self.protocol, message) {
                 return Some(sent);
             }
         }
@@ -308,6 +352,36 @@ impl Peer {
     /// Sends to a client that may already have left.
     pub(super) async fn feed(&mut self, message: Message) {
         let _ = self.socket.send(message).await;
+    }
+
+    /// Reads nothing more and pings until the client's answers fill every buffer between the
+    /// two. From then on nothing the client says can leave, while it still hears this peer.
+    pub(super) async fn block_the_client(&mut self) {
+        for _ in 0..FILLING_PINGS / 100 {
+            for _ in 0..100 {
+                let ping = Message::Ping("p".repeat(125).into());
+                self.socket.feed(ping).await.unwrap();
+            }
+            self.flush().await;
+            settle().await;
+        }
+    }
+
+    /// What reaches a peer that starts to read again after `block_the_client`.
+    pub(super) async fn backlog(&mut self) -> Vec<Sent> {
+        let mut backlog = Vec::new();
+        let mut pauses = 0;
+        while pauses < 20 {
+            match self.next().now_or_never() {
+                Some(Some(sent)) => backlog.push(sent),
+                Some(None) => break,
+                None => {
+                    pauses += 1;
+                    settle().await;
+                }
+            }
+        }
+        backlog
     }
 
     pub(super) async fn failure(&mut self, name: &str) {
@@ -462,8 +536,69 @@ pub(super) fn waiting(ingress: &LiveIngress) -> usize {
 
 pub(super) type Finished = Result<LiveTranscript, LiveFailure>;
 
-pub(super) fn text(finished: Finished) -> String {
-    finished.expect("the dictation should succeed").text
+/// A failing test must not print the transcript.
+pub(super) fn assert_text(finished: Finished, expected: &str) {
+    let text = finished.expect("the dictation should succeed").text;
+    assert!(text == expected, "the transcript is not the expected one");
+}
+
+/// An adapter that lets a test act while the session reads a message: after it has left the
+/// socket and before the session does anything about it.
+pub(super) struct WhileReading<A, F> {
+    pub adapter: A,
+    pub act: F,
+}
+
+impl<A: LiveAdapter, F: FnMut() + Send> LiveAdapter for WhileReading<A, F> {
+    fn provider(&self) -> LiveProvider {
+        self.adapter.provider()
+    }
+    fn origin(&self) -> &'static str {
+        self.adapter.origin()
+    }
+    fn path_and_query(&self) -> String {
+        self.adapter.path_and_query()
+    }
+    fn credential(&self, key: &str) -> Result<(HeaderName, HeaderValue), ProviderError> {
+        self.adapter.credential(key)
+    }
+    fn audio(&self, samples: &[i16]) -> Frame {
+        self.adapter.audio(samples)
+    }
+    fn decode(&mut self, message: &str) -> Result<Option<LiveEvent>, Malformed> {
+        (self.act)();
+        self.adapter.decode(message)
+    }
+    fn keep_alive(&self) -> Option<KeepAlive> {
+        self.adapter.keep_alive()
+    }
+    fn periodic_commit(&self) -> Option<PeriodicCommit> {
+        self.adapter.periodic_commit()
+    }
+    fn stop(&self) -> StopActions {
+        self.adapter.stop()
+    }
+}
+
+/// A JSON dictation in which `act` runs whenever the session reads a message.
+pub(super) fn start_while_reading(
+    key: Arc<ResolvedKey>,
+    act: impl FnMut() + Send + 'static,
+) -> Dictation {
+    let listener = Listener::bind();
+    let origin = listener.origin;
+    let adapter = WhileReading {
+        adapter: JsonFixture { origin },
+        act,
+    };
+    let (session, ingress, task) = session(adapter, key, |_| {});
+    tokio::spawn(task);
+    Dictation {
+        session,
+        ingress,
+        listener,
+        refusals: Refusals::default(),
+    }
 }
 
 /// Moves the clock until the session ends. Returns how it ended and how long that took.

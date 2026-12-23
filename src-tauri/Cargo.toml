@@ -28,8 +28,9 @@ thiserror = "2.0.21"
 uuid = { version = "1.29.0", features = ["v4"] }
 tauri-plugin-clipboard-manager = "2.5.0"
 tauri-plugin-log = "2.10.1"
-# No trace record exists in any build: tungstenite writes the upgrade request, key included, at trace.
-log = { version = "0.4.35", features = ["max_level_debug"] }
+# No build has a debug or trace record: tungstenite writes the upgrade request, key included, at
+# trace and the provider's close reason at debug. src/lib.rs fails the build if this changes.
+log = { version = "0.4.35", features = ["max_level_info", "release_max_level_info"] }
 fern = "0.7.1"
 bytes = "1.12.1"
 sha2 = "0.10.9"

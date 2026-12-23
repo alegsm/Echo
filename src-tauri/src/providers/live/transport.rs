@@ -98,8 +98,14 @@ impl Endpoint {
             }
             _ => return Err(refused),
         };
+        let port = match uri.port_u16() {
+            Some(port) => port,
+            // `Uri` keeps a port it cannot read and then answers that there is none.
+            None if authority.contains(':') => return Err(refused),
+            None => default_port,
+        };
         Ok(Self {
-            port: uri.port_u16().unwrap_or(default_port),
+            port,
             uri,
             host,
             tls,
