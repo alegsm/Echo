@@ -72,13 +72,13 @@ fn a_close_reason_never_reaches_anything_echo_prints() {
     for protocol in PROTOCOLS {
         run(async {
             let (mut live, mut peer) = connected(protocol).await;
-            let preview = freeze(&live.session);
+            live.note_previews();
             let code = CloseCode::Policy;
             let reason = format!("{KEY}: {SPOKEN}").into();
             peer.send(Message::Close(Some(CloseFrame { code, reason })))
                 .await;
             let finished = live.session.finished().await;
-            preview.assert_unchanged();
+            live.assert_no_new_preview();
             let failure = finished.unwrap_err();
             assert_eq!(failure, LiveFailure::ClosedByProvider);
             let printed = format!("{failure} {failure:?} {:?}", failure.code());
@@ -178,7 +178,7 @@ fn each_session_logs_one_record_without_the_key_or_a_word() {
     });
     run(async {
         let mut live = start(Protocol::Binary);
-        let upgrade = live.listener.accept().await;
+        let mut upgrade = live.listener.accept().await;
         live.ingress.push(&speech(0, 7 * CHUNK)).unwrap();
         let answer = format!("HTTP/1.1 401 {SPOKEN}\r\nX-Echo: {KEY}\r\n\r\n{SPOKEN}");
         upgrade.answer(&answer).await;

@@ -9,6 +9,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use reqwest::header::{HeaderName, HeaderValue, AUTHORIZATION};
 use serde_json::{json, Value};
 
+use super::transport::Connection;
 use super::{
     pcm16le, Frame, KeepAlive, LiveAdapter, LiveEvent, LiveProvider, Malformed, PeriodicCommit,
     Span, StopActions,
@@ -18,11 +19,13 @@ use crate::providers::{sensitive_header, ProviderError};
 /// Base64 audio inside JSON text, committed by the client.
 pub(crate) struct JsonFixture {
     pub origin: &'static str,
+    pub opened: Option<Box<dyn Connection>>,
 }
 
 /// Binary audio, with results the provider finalizes itself.
 pub(crate) struct BinaryFixture {
     pub origin: &'static str,
+    pub opened: Option<Box<dyn Connection>>,
 }
 
 fn commit(commit: bool, audio: &[u8]) -> Frame {
@@ -64,6 +67,10 @@ impl LiveAdapter for JsonFixture {
 
     fn origin(&self) -> &'static str {
         self.origin
+    }
+
+    fn opened(&mut self) -> Option<Box<dyn Connection>> {
+        self.opened.take()
     }
 
     fn path_and_query(&self) -> String {
@@ -120,6 +127,10 @@ impl LiveAdapter for BinaryFixture {
 
     fn origin(&self) -> &'static str {
         self.origin
+    }
+
+    fn opened(&mut self) -> Option<Box<dyn Connection>> {
+        self.opened.take()
     }
 
     fn path_and_query(&self) -> String {

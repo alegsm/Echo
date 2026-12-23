@@ -1,9 +1,6 @@
-use std::io::Write;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::mpsc;
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::{Data, OpCode};
 use tokio_tungstenite::tungstenite::protocol::frame::Frame;
@@ -11,6 +8,7 @@ use tokio_tungstenite::tungstenite::protocol::Message;
 
 use super::super::{LiveFailure, LIVE_DRAIN_TIMEOUT};
 use super::harness::*;
+use super::wire::Chatter;
 
 const QUIET: Duration = Duration::from_millis(500);
 
@@ -329,46 +327,44 @@ fn a_session_nobody_stops_starts_draining_at_the_capture_limit() {
     }
 }
 
-// Keep: a provider that revises its text without a pause must not cost the user any words.
+// Keep: a provider that revises its text or pings without a pause must not cost the user words.
 #[test]
-fn a_provider_that_never_stops_talking_does_not_hold_up_the_audio() {
-    let mut noise = vec![0x81, 0];
-    noise.extend_from_slice(br#"{"message_type":"fixture_noise"}"#);
-    noise[1] = u8::try_from(noise.len() - 2).unwrap();
-    run(async {
-        let line = Arc::new(OnceLock::<(std::net::TcpStream, mpsc::Sender<Vec<i16>>)>::new());
-        let read_first = Arc::new(AtomicUsize::new(0));
-        // Each message the session reads brings another one, so there is always a next one. This
-        // counts the messages that were read while audio waited.
-        let more = {
-            let (line, read_first, noise) = (line.clone(), read_first.clone(), noise.clone());
-            move || {
-                let (mut line, queue) = line.get().map(|(line, queue)| (line, queue)).unwrap();
-                line.write_all(&noise).unwrap();
-                let waits = queue.capacity() < queue.max_capacity();
-                read_first.fetch_add(usize::from(waits), Ordering::Relaxed);
+fn a_provider_that_never_stops_talking_holds_up_nothing_the_session_says() {
+    for chatter in [Chatter::Text, Chatter::Ping] {
+        run(async {
+            let key = Arc::new(KEY.into());
+            let (mut live, mut peer, wire) = wired(Protocol::Json, key, 64 * 1024).await;
+            wire.never_stop(chatter);
+            // Speech at the speed of speech, far more than the queue holds. It passes one commit
+            // and two pings, each of which ends the session if it is not answered.
+            let (chunks, before_commit) = (290, 250);
+            let (mut heard, mut commits, mut pings) = (Vec::new(), 0, 0);
+            for chunk in 0..chunks {
+                let taken = live.ingress.push(&speech(chunk * CHUNK, CHUNK));
+                assert_eq!(taken, Ok(()), "{chatter:?} held up the audio");
+                tick(Duration::from_millis(100)).await;
+                for sent in peer.arrived() {
+                    match sent {
+                        Sent::Audio(samples) => heard.extend(samples),
+                        Sent::Commit => {
+                            assert_eq!(heard.len(), before_commit * CHUNK);
+                            commits += 1;
+                            peer.committed(0, "habla sin").await;
+                        }
+                        Sent::Ping => pings += 1,
+                        other => panic!("{chatter:?}: received {other:?}"),
+                    }
+                }
             }
-        };
-        let mut live = start_while_reading(Arc::new(KEY.into()), more);
-        let (upgrade, mut shared) = live.listener.accept().await.share();
-        let mut peer = upgrade.open(Protocol::Json).await;
-        shared.write_all(&noise.repeat(64)).unwrap();
-        line.set((shared, live.ingress.queue.clone().unwrap()))
-            .unwrap();
-        // Twenty seconds of speech, more than the queue holds, in pieces no socket stalls on.
-        let (rounds, chunks) = (40, 5);
-        for round in 0..rounds {
-            let speech = speech(round * chunks * CHUNK, chunks * CHUNK);
-            assert_eq!(live.ingress.push(&speech), Ok(()));
-            assert!(peer.audio(chunks).await == speech, "the audio changed");
-        }
-        let read_first = read_first.load(Ordering::Relaxed);
-        assert!(
-            read_first <= 2 * rounds * chunks,
-            "{read_first} messages went before the audio"
-        );
-        live.session.cancel();
-    });
+            assert_eq!((commits, pings), (1, 2), "{chatter:?}");
+            live.session.stop(Instant::now());
+            live.ingress.finish();
+            let_quiet_pass(Protocol::Json).await;
+            assert!(heard == speech(0, chunks * CHUNK), "the audio changed");
+            peer.finish(1, "parar").await;
+            assert_text(live.session.finished().await, "habla sin parar");
+        });
+    }
 }
 
 #[test]

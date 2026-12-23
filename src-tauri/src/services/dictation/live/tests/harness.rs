@@ -1,5 +1,6 @@
-//! Real loopback sockets on a clock the test moves. The peer is written against the two
-//! invented protocols of `providers::live::fixtures` and does only what a test tells it to.
+//! Real loopback sockets, or a `wire` in memory, on a clock the test moves. The peer is written
+//! against the two invented protocols of `providers::live::fixtures` and does only what a test
+//! tells it to.
 
 use std::fmt;
 use std::future::Future;
@@ -12,15 +13,17 @@ use futures_util::future::{select, Either};
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use reqwest::header::{HeaderName, HeaderValue};
 use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
-use tokio::sync::watch;
 use tokio::time::{self, Instant};
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::{Message, Role};
 use tokio_tungstenite::WebSocketStream;
 
 use super::super::{session, LiveFailure, LiveIngress, LivePreview, LiveSession, LiveTranscript};
+use super::wire::{wire, Wire};
 use crate::providers::live::fixtures::{BinaryFixture, JsonFixture};
+use crate::providers::live::transport::{Connection, Socket};
 use crate::providers::live::{
     Frame, KeepAlive, LiveAdapter, LiveEvent, LiveProvider, Malformed, PeriodicCommit, StopActions,
 };
@@ -33,8 +36,9 @@ use crate::test_support::clear_child_environment;
 pub(super) const KEY: &str = "invented-key-41c7";
 pub(super) const CHUNK: usize = 1_600;
 const STEP: Duration = Duration::from_millis(100);
-/// The answers take 4 MB, about eight times what macOS holds for one connection.
-const FILLING_PINGS: usize = 32_000;
+/// What a wire holds in each direction when a test wants a write to stall: the upgrade, and then
+/// less than two binary audio messages or 32 answers to the longest ping.
+pub(super) const STALLS_SOON: usize = 4_096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Protocol {
@@ -188,8 +192,6 @@ pub(super) struct Listener {
 impl Listener {
     pub(super) fn bind() -> Self {
         let socket = TcpSocket::new_v4().unwrap();
-        // A small window makes a peer that does not read stall the client soon.
-        socket.set_recv_buffer_size(16 * 1024).unwrap();
         socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let inner = socket.listen(8).unwrap();
         let origin = format!("ws://{}", inner.local_addr().unwrap());
@@ -200,25 +202,19 @@ impl Listener {
         }
     }
 
-    pub(super) async fn connection(&self) -> TcpStream {
+    async fn connection(&self) -> TcpStream {
         self.inner.accept().await.unwrap().0
+    }
+
+    /// Both ends of a connection to this listener, which no name lookup is needed for.
+    pub(super) async fn opened(&self) -> (TcpStream, TcpStream) {
+        let client = TcpStream::connect(self.inner.local_addr().unwrap()).await;
+        (client.unwrap(), self.connection().await)
     }
 
     /// The next connection, with its complete upgrade request and no answer yet.
     pub(super) async fn accept(&self) -> Upgrade {
-        let stream = self.connection().await;
-        let mut head = String::new();
-        while !head.ends_with("\r\n\r\n") {
-            let mut part = [0; 1024];
-            stream.readable().await.unwrap();
-            match stream.try_read(&mut part) {
-                Ok(0) => panic!("the client closed before its request ended"),
-                Ok(read) => head.push_str(std::str::from_utf8(&part[..read]).unwrap()),
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
-                Err(error) => panic!("{error}"),
-            }
-        }
-        Upgrade { stream, head }
+        Upgrade::read(Box::new(self.connection().await)).await
     }
 
     pub(super) fn has_connection(&self) -> bool {
@@ -227,18 +223,27 @@ impl Listener {
 }
 
 pub(super) struct Upgrade {
-    pub stream: TcpStream,
+    stream: Box<dyn Connection>,
     pub head: String,
 }
 
 impl Upgrade {
-    pub(super) async fn answer(&self, response: &str) {
-        self.stream.writable().await.unwrap();
-        let sent = self.stream.try_write(response.as_bytes()).unwrap();
-        assert_eq!(sent, response.len());
+    async fn read(mut stream: Box<dyn Connection>) -> Self {
+        let mut head = String::new();
+        while !head.ends_with("\r\n\r\n") {
+            let mut part = [0; 1024];
+            let read = stream.read(&mut part).await.unwrap();
+            assert!(read > 0, "the client closed before its request ended");
+            head.push_str(std::str::from_utf8(&part[..read]).unwrap());
+        }
+        Self { stream, head }
     }
 
-    pub(super) async fn complete(self, protocol: Protocol) -> Peer {
+    pub(super) async fn answer(&mut self, response: &str) {
+        self.stream.write_all(response.as_bytes()).await.unwrap();
+    }
+
+    pub(super) async fn complete(mut self, protocol: Protocol) -> Peer {
         let key = self
             .head
             .lines()
@@ -267,31 +272,15 @@ impl Upgrade {
         peer
     }
 
-    /// A second way to write to the client, which needs no task of its own.
-    pub(super) fn share(self) -> (Self, std::net::TcpStream) {
-        let stream = self.stream.into_std().unwrap();
-        stream.set_nodelay(true).unwrap();
-        let shared = stream.try_clone().unwrap();
-        let stream = TcpStream::from_std(stream).unwrap();
-        (Self { stream, ..self }, shared)
-    }
-
     /// Waits for the client to close, and fails if it sends anything more.
-    pub(super) async fn closed(&self) {
-        loop {
-            self.stream.readable().await.unwrap();
-            match self.stream.try_read(&mut [0; 64]) {
-                Ok(0) => return,
-                Ok(_) => panic!("the client sent more"),
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
-                Err(_) => return,
-            }
-        }
+    pub(super) async fn closed(&mut self) {
+        let read = self.stream.read(&mut [0; 64]).await;
+        assert!(matches!(read, Ok(0) | Err(_)), "the client sent more");
     }
 }
 
 pub(super) struct Peer {
-    pub socket: WebSocketStream<TcpStream>,
+    pub socket: Socket,
     protocol: Protocol,
 }
 
@@ -354,34 +343,20 @@ impl Peer {
         let _ = self.socket.send(message).await;
     }
 
-    /// Reads nothing more and pings until the client's answers fill every buffer between the
-    /// two. From then on nothing the client says can leave, while it still hears this peer.
-    pub(super) async fn block_the_client(&mut self) {
-        for _ in 0..FILLING_PINGS / 100 {
-            for _ in 0..100 {
-                let ping = Message::Ping("p".repeat(125).into());
-                self.socket.feed(ping).await.unwrap();
-            }
-            self.flush().await;
-            settle().await;
-        }
+    /// What has arrived by now, without waiting for more.
+    pub(super) fn arrived(&mut self) -> Vec<Sent> {
+        std::iter::from_fn(|| self.next().now_or_never().flatten()).collect()
     }
 
-    /// What reaches a peer that starts to read again after `block_the_client`.
-    pub(super) async fn backlog(&mut self) -> Vec<Sent> {
-        let mut backlog = Vec::new();
-        let mut pauses = 0;
-        while pauses < 20 {
-            match self.next().now_or_never() {
-                Some(Some(sent)) => backlog.push(sent),
-                Some(None) => break,
-                None => {
-                    pauses += 1;
-                    settle().await;
-                }
-            }
+    /// Reads nothing more and pings until the client's answers fill `wire`. From then on nothing
+    /// the client says can leave, while it still hears this peer.
+    pub(super) async fn block_the_client(&mut self, wire: &Wire) {
+        let ping = Message::Ping("p".repeat(125).into());
+        for _ in 0..STALLS_SOON / 125 {
+            self.send(ping.clone()).await;
+            settle().await;
         }
-        backlog
+        assert!(wire.is_stalled(), "the answers still leave");
     }
 
     pub(super) async fn failure(&mut self, name: &str) {
@@ -463,6 +438,7 @@ pub(super) fn start_at(
     protocol: Protocol,
     origin: &'static str,
     key: Arc<ResolvedKey>,
+    opened: Option<Box<dyn Connection>>,
 ) -> (LiveSession, LiveIngress, Refusals) {
     let refusals = Refusals::default();
     let record = {
@@ -471,12 +447,12 @@ pub(super) fn start_at(
     };
     let (session, ingress) = match protocol {
         Protocol::Json => {
-            let (session, ingress, task) = session(JsonFixture { origin }, key, record);
+            let (session, ingress, task) = session(JsonFixture { origin, opened }, key, record);
             tokio::spawn(task);
             (session, ingress)
         }
         Protocol::Binary => {
-            let (session, ingress, task) = session(BinaryFixture { origin }, key, record);
+            let (session, ingress, task) = session(BinaryFixture { origin, opened }, key, record);
             tokio::spawn(task);
             (session, ingress)
         }
@@ -485,8 +461,18 @@ pub(super) fn start_at(
 }
 
 pub(super) fn start_with(protocol: Protocol, key: Arc<ResolvedKey>) -> Dictation {
+    start_over(protocol, key, None)
+}
+
+/// The listener belongs to the origin even when the session is given its connection, so that a
+/// second one would show there.
+fn start_over(
+    protocol: Protocol,
+    key: Arc<ResolvedKey>,
+    opened: Option<Box<dyn Connection>>,
+) -> Dictation {
     let listener = Listener::bind();
-    let (session, ingress, refusals) = start_at(protocol, listener.origin, key);
+    let (session, ingress, refusals) = start_at(protocol, listener.origin, key, opened);
     Dictation {
         session,
         ingress,
@@ -505,33 +491,51 @@ pub(super) async fn connected(protocol: Protocol) -> (Dictation, Peer) {
     (dictation, peer)
 }
 
+/// A connected session over a wire that holds `room` bytes in each direction.
+pub(super) async fn wired(
+    protocol: Protocol,
+    key: Arc<ResolvedKey>,
+    room: usize,
+) -> (Dictation, Peer, Wire) {
+    let (wire, client, server) = wire(room);
+    let dictation = start_over(protocol, key, Some(Box::new(client)));
+    let peer = Upgrade::read(Box::new(server)).await.open(protocol).await;
+    (dictation, peer, wire)
+}
+
 impl Dictation {
     /// Waits until the preview shows `text`, of which the first `committed` bytes are final.
     /// A peer that speaks and then waits here knows that everything it sent before was read.
     pub(super) async fn shows(&mut self, committed: &str, interim: &str) {
-        let shown = |preview: &LivePreview| {
-            preview.committed() == committed && preview.interim() == interim
-        };
-        self.session.preview.wait_for(shown).await.unwrap();
+        let shown =
+            |preview: LivePreview| preview.committed() == committed && preview.interim() == interim;
+        while !shown(self.session.preview()) {
+            let next = self.session.next_preview().await;
+            assert!(next.is_some(), "the session ended before it showed this");
+        }
     }
 
-    /// Pushes audio at a rate the socket keeps up with, unless the peer has stopped reading.
-    /// Returns once audio waits in the queue because a write no longer finishes.
-    pub(super) async fn stall(&mut self) -> usize {
-        for pushed in 0..6_000 {
-            if waiting(&self.ingress) >= 20 {
-                return pushed;
-            }
-            self.ingress.push(&speech(pushed * CHUNK, CHUNK)).unwrap();
+    /// Takes note of every preview so far, so that `assert_no_new_preview` sees only later ones.
+    pub(super) fn note_previews(&mut self) {
+        while self.new_preview() {}
+    }
+
+    pub(super) fn assert_no_new_preview(&mut self) {
+        assert!(!self.new_preview(), "a preview came later");
+    }
+
+    fn new_preview(&mut self) -> bool {
+        matches!(self.session.next_preview().now_or_never(), Some(Some(_)))
+    }
+
+    /// Speaks to a peer that has stopped reading until a message no longer finds room.
+    pub(super) async fn stall(&mut self, wire: &Wire) {
+        for chunk in 0..STALLS_SOON.div_ceil(2 * CHUNK) {
+            self.ingress.push(&speech(chunk * CHUNK, CHUNK)).unwrap();
             settle().await;
         }
-        panic!("the peer took ten minutes of audio without reading it");
+        assert!(wire.is_stalled(), "the audio still leaves");
     }
-}
-
-pub(super) fn waiting(ingress: &LiveIngress) -> usize {
-    let queue = ingress.queue.as_ref().unwrap();
-    queue.max_capacity() - queue.capacity()
 }
 
 pub(super) type Finished = Result<LiveTranscript, LiveFailure>;
@@ -588,7 +592,10 @@ pub(super) fn start_while_reading(
     let listener = Listener::bind();
     let origin = listener.origin;
     let adapter = WhileReading {
-        adapter: JsonFixture { origin },
+        adapter: JsonFixture {
+            origin,
+            opened: None,
+        },
         act,
     };
     let (session, ingress, task) = session(adapter, key, |_| {});
@@ -611,23 +618,6 @@ pub(super) async fn ends(session: &mut LiveSession, within: Duration) -> (Finish
         }
         assert!(started.elapsed() < within, "the session outlived its bound");
         tick(STEP).await;
-    }
-}
-
-/// A preview that nobody may change any more.
-pub(super) struct Frozen(watch::Receiver<LivePreview>);
-
-pub(super) fn freeze(session: &LiveSession) -> Frozen {
-    let mut preview = session.preview.clone();
-    preview.mark_unchanged();
-    Frozen(preview)
-}
-
-impl Frozen {
-    /// `has_changed` is an error once the session is gone, so the last value decides.
-    pub(super) fn assert_unchanged(mut self) {
-        let update = self.0.changed().now_or_never();
-        assert!(!matches!(update, Some(Ok(()))), "a preview came later");
     }
 }
 

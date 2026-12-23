@@ -118,6 +118,12 @@ pub(crate) trait LiveAdapter: Send {
     fn keep_alive(&self) -> Option<KeepAlive>;
     fn periodic_commit(&self) -> Option<PeriodicCommit>;
     fn stop(&self) -> StopActions;
+    /// A connection the test has opened itself, in place of the name lookup and TCP. The origin
+    /// is still checked, and a `wss` one still needs its TLS handshake.
+    #[cfg(test)]
+    fn opened(&mut self) -> Option<Box<dyn transport::Connection>> {
+        None
+    }
 }
 
 pub(crate) fn pcm16le(samples: &[i16]) -> Vec<u8> {

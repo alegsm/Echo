@@ -141,8 +141,29 @@ pub(crate) async fn connect(endpoint: &Endpoint) -> Result<Box<dyn Connection>, 
         .await
         .map_err(|_| failed)?;
     stream.set_nodelay(true).map_err(|_| failed)?;
+    secure(endpoint, Box::new(stream)).await
+}
+
+/// `connect`, but over a connection the test may have opened itself.
+#[cfg(test)]
+pub(crate) async fn connect_over(
+    opened: Option<Box<dyn Connection>>,
+    endpoint: &Endpoint,
+) -> Result<Box<dyn Connection>, TransportError> {
+    match opened {
+        Some(stream) => secure(endpoint, stream).await,
+        None => connect(endpoint).await,
+    }
+}
+
+/// Verifies the server at the other end of `stream`, unless the endpoint is plaintext.
+async fn secure(
+    endpoint: &Endpoint,
+    stream: Box<dyn Connection>,
+) -> Result<Box<dyn Connection>, TransportError> {
+    let failed = TransportError::Connect;
     let Some(name) = &endpoint.tls else {
-        return Ok(Box::new(stream));
+        return Ok(stream);
     };
     let connector = tls_connector().map_err(|_| failed)?;
     let stream = connector

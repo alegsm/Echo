@@ -4,3 +4,4 @@ mod diagnostics;
 mod goodbye;
 mod harness;
 mod refusal;
+mod wire;

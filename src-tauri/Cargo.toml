@@ -98,4 +98,4 @@ strip = "none"
 base64 = "0.22.1"
 tempfile = "3.27.0"
 tauri = { version = "2.12.5", features = ["test"] }
-tokio = { version = "1.53.3", features = ["test-util"] }
+tokio = { version = "1.53.3", features = ["io-util", "test-util"] }

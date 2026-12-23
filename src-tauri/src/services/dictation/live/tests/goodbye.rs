@@ -1,6 +1,7 @@
 //! What a provider that stops taking messages does to a session, before and after it has
 //! answered the last request.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::time::Instant;
@@ -30,20 +31,20 @@ enum Cause {
 /// the protocol is what waits.
 async fn end_by(cause: Cause, answer: Option<&str>) -> (Finished, Duration) {
     let keys = Keys::new();
-    let mut live = start_with(Protocol::Binary, keys.current());
-    let mut peer = live.listener.accept().await.open(Protocol::Binary).await;
+    let (mut live, mut peer, wire) = wired(Protocol::Binary, keys.current(), STALLS_SOON).await;
     live.session.stop(Instant::now());
     live.ingress.finish();
     peer.expect(Sent::Finalize).await;
     if cause == Cause::DrainDeadline {
         tick(LIVE_DRAIN_TIMEOUT - REST_OF_DRAIN).await;
     }
-    peer.block_the_client().await;
+    peer.block_the_client(&wire).await;
     if let Some(answer) = answer {
         peer.finalized(0, answer).await;
         live.shows(answer, "").await;
     }
     settle().await;
+    assert!(wire.is_stalled(), "something still leaves");
     let blocked = Instant::now();
     // The clock moves only for what a clock ends, so that no bound can pass for another cause.
     let finished = match cause {
@@ -55,7 +56,9 @@ async fn end_by(cause: Cause, answer: Option<&str>) -> (Finished, Duration) {
         }
         Cause::Disconnect => {
             drop(peer);
-            return (live.session.finished().await, blocked.elapsed());
+            let finished = live.session.finished().await;
+            assert!(wire.is_closed(), "the session kept the connection");
+            return (finished, blocked.elapsed());
         }
         Cause::Cancel => {
             live.session.cancel();
@@ -70,7 +73,8 @@ async fn end_by(cause: Cause, answer: Option<&str>) -> (Finished, Duration) {
         }
     };
     let elapsed = blocked.elapsed();
-    assert_eq!(peer.backlog().await, [], "{cause:?} came too late");
+    assert!(wire.is_closed(), "the session kept the connection");
+    assert_eq!(peer.rest().await, [], "{cause:?} came too late");
     (finished, elapsed)
 }
 
@@ -130,10 +134,16 @@ fn before_the_final_result_each_of_them_is_an_error() {
 fn an_answer_to_a_ping_that_cannot_leave_ends_the_session_like_any_other_write() {
     for protocol in PROTOCOLS {
         run(async {
-            let (mut live, mut peer) = connected(protocol).await;
-            peer.block_the_client().await;
-            let ended = ends(&mut live.session, 2 * WRITE_TIMEOUT).await;
-            assert_eq!(ended, (Err(LiveFailure::WriteTimeout), WRITE_TIMEOUT));
+            let key = Arc::new(KEY.into());
+            let (mut live, mut peer, wire) = wired(protocol, key, STALLS_SOON).await;
+            peer.block_the_client(&wire).await;
+            // A message that waits behind the answer does not give it more time.
+            tick(WRITE_TIMEOUT / 2).await;
+            live.ingress.push(&speech(0, CHUNK)).unwrap();
+            let ended = ends(&mut live.session, WRITE_TIMEOUT).await;
+            assert_eq!(ended, (Err(LiveFailure::WriteTimeout), WRITE_TIMEOUT / 2));
+            assert!(wire.is_closed(), "the session kept the connection");
+            assert_eq!(peer.rest().await, []);
         });
     }
 }

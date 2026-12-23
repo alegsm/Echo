@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::json;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::{CloseCode, Data, OpCode};
 use tokio_tungstenite::tungstenite::protocol::frame::{CloseFrame, Frame};
@@ -9,7 +10,9 @@ use tokio_tungstenite::tungstenite::protocol::Message;
 
 use super::super::{IngressClosed, LiveFailure, LIVE_DRAIN_TIMEOUT, QUEUE_CHUNKS};
 use super::harness::*;
+use super::wire::Wire;
 use crate::providers::live::transport::{UPGRADE_TIMEOUT, WRITE_TIMEOUT};
+use crate::services::credentials::polish::ResolvedKey;
 use crate::services::dictation::SttJobErrorCode;
 use crate::test_support::clear_child_environment;
 
@@ -42,6 +45,8 @@ const WAITS: [Wait; 8] = [
 enum Far {
     Waiting(Upgrade),
     Open(Box<Peer>),
+    /// The first audio message has left. The second one waits for room.
+    Stalled(Box<Peer>, Wire),
 }
 
 impl Far {
@@ -51,12 +56,12 @@ impl Far {
             Self::Waiting(upgrade) => upgrade.closed().await,
             Self::Open(peer) => {
                 let rest = peer.rest().await;
-                let stalled = matches!(wait, Wait::StalledWrite);
-                assert!(
-                    rest.iter()
-                        .all(|sent| stalled && matches!(sent, Sent::Audio(_))),
-                    "{wait:?} was followed by another message"
-                );
+                assert_eq!(rest, [], "{wait:?} was followed by another message");
+            }
+            Self::Stalled(peer, wire) => {
+                settle().await;
+                assert!(wire.is_closed(), "the session kept the connection");
+                assert_eq!(peer.rest().await, [Sent::Audio(speech(0, CHUNK))]);
             }
         }
     }
@@ -69,27 +74,29 @@ fn protocol_of(wait: Wait) -> Protocol {
     }
 }
 
-/// Brings a session of `protocol_of(wait)` to that wait.
-async fn reach(live: &mut Dictation, wait: Wait) -> Far {
+/// Starts a session of `protocol_of(wait)` and brings it to that wait.
+async fn reach(wait: Wait, key: Arc<ResolvedKey>) -> (Dictation, Far) {
+    let protocol = protocol_of(wait);
+    if let Wait::StalledWrite = wait {
+        let (mut live, peer, wire) = wired(protocol, key, STALLS_SOON).await;
+        live.stall(&wire).await;
+        return (live, Far::Stalled(Box::new(peer), wire));
+    }
+    let mut live = start_with(protocol, key);
     let upgrade = live.listener.accept().await;
     if let Wait::Upgrade | Wait::UpgradeAfterStop = wait {
         live.ingress.push(&speech(0, 3 * CHUNK)).unwrap();
         if let Wait::UpgradeAfterStop = wait {
             live.session.stop(Instant::now());
         }
-        return Far::Waiting(upgrade);
+        return (live, Far::Waiting(upgrade));
     }
-    let mut peer = upgrade.open(protocol_of(wait)).await;
-    if !matches!(wait, Wait::StalledWrite) {
-        peer.interim(0, "antes").await;
-        live.shows("", "antes").await;
-    }
+    let mut peer = upgrade.open(protocol).await;
+    peer.interim(0, "antes").await;
+    live.shows("", "antes").await;
     match wait {
-        Wait::Upgrade | Wait::UpgradeAfterStop => unreachable!(),
+        Wait::Upgrade | Wait::UpgradeAfterStop | Wait::StalledWrite => unreachable!(),
         Wait::Speech => {}
-        Wait::StalledWrite => {
-            live.stall().await;
-        }
         Wait::PeriodicAcknowledgment => {
             for chunks in [100, 100, 50] {
                 live.ingress.push(&speech(0, chunks * CHUNK)).unwrap();
@@ -109,7 +116,7 @@ async fn reach(live: &mut Dictation, wait: Wait) -> Far {
             }
         }
     }
-    Far::Open(Box::new(peer))
+    (live, Far::Open(Box::new(peer)))
 }
 
 #[test]
@@ -117,29 +124,24 @@ fn cancel_and_disposal_end_every_wait_without_another_send_or_preview() {
     for wait in WAITS {
         for dispose in [false, true] {
             run(async {
-                let mut live = start(protocol_of(wait));
-                let mut far = reach(&mut live, wait).await;
-                let preview = freeze(&live.session);
+                let (mut live, mut far) = reach(wait, Arc::new(KEY.into())).await;
+                live.note_previews();
                 // This audio is in the queue before the user cancels. It must stay there.
                 let _ = live.ingress.push(&speech(0, CHUNK));
                 if dispose {
                     drop(live.session);
                 } else {
                     live.session.cancel();
-                    // A result that arrives now is too late. The stalled peer sends none: its
-                    // system could miss the reset that a closed socket answers with.
-                    match &mut far {
-                        Far::Open(peer) if !matches!(wait, Wait::StalledWrite) => {
-                            peer.finalized(0, "demasiado tarde").await;
-                        }
-                        _ => {}
+                    // A result that arrives now is too late.
+                    if let Far::Open(peer) | Far::Stalled(peer, _) = &mut far {
+                        peer.finalized(0, "demasiado tarde").await;
                     }
                     let (finished, elapsed) = ends(&mut live.session, NOW).await;
                     assert_eq!(finished, Err(LiveFailure::Canceled), "{wait:?}");
                     assert_eq!(elapsed, Duration::ZERO, "{wait:?}");
+                    live.assert_no_new_preview();
                 }
                 far.left_without_a_word(wait).await;
-                preview.assert_unchanged();
                 assert_eq!(live.ingress.push(&speech(0, CHUNK)), Err(IngressClosed));
                 tick(Duration::from_secs(1)).await;
                 assert!(!live.listener.has_connection(), "{wait:?} reconnected");
@@ -193,9 +195,8 @@ fn a_key_that_changes_during_any_wait_ends_the_session() {
         for removed in [false, true] {
             run(async {
                 let keys = Keys::new();
-                let mut live = start_with(protocol_of(wait), keys.current());
-                let mut far = reach(&mut live, wait).await;
-                let preview = freeze(&live.session);
+                let (mut live, mut far) = reach(wait, keys.current()).await;
+                live.note_previews();
                 if removed {
                     keys.remove();
                 } else {
@@ -205,7 +206,7 @@ fn a_key_that_changes_during_any_wait_ends_the_session() {
                 assert_eq!(finished, Err(LiveFailure::KeyChanged), "{wait:?}");
                 assert!(elapsed <= NOW, "{wait:?} noticed after {elapsed:?}");
                 far.left_without_a_word(wait).await;
-                preview.assert_unchanged();
+                live.assert_no_new_preview();
                 assert!(live.refusals.lock().unwrap().is_empty());
                 if !removed {
                     assert!(keys.current().is_current());
@@ -244,11 +245,11 @@ fn a_key_replaced_while_a_message_is_read_shows_no_preview() {
         };
         let mut live = start_while_reading(key, replace);
         let mut peer = live.listener.accept().await.open(Protocol::Json).await;
-        let preview = freeze(&live.session);
+        live.note_previews();
         peer.interim(0, "ya no se muestra").await;
         let finished = live.session.finished().await;
         assert_eq!(finished, Err(LiveFailure::KeyChanged));
-        preview.assert_unchanged();
+        live.assert_no_new_preview();
     });
 }
 
@@ -278,7 +279,7 @@ fn a_refused_key_is_reported_once_and_only_while_it_is_the_saved_one() {
                 let keys = Keys::new();
                 let key = keys.current();
                 let mut live = start_with(protocol, Arc::clone(&key));
-                let upgrade = live.listener.accept().await;
+                let mut upgrade = live.listener.accept().await;
                 assert_eq!(upgrade.head.matches(KEY).count(), 1);
                 assert!(!upgrade.head.lines().next().unwrap().contains(KEY));
                 if replaced {
@@ -332,7 +333,7 @@ fn an_upgrade_that_is_not_accepted_is_never_followed_or_tried_again() {
             let keys = Keys::new();
             let key = keys.current();
             let mut live = start_with(Protocol::Json, Arc::clone(&key));
-            let upgrade = live.listener.accept().await;
+            let mut upgrade = live.listener.accept().await;
             let answer = match case {
                 "accept key" => "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n\
                      Upgrade: websocket\r\nSec-WebSocket-Accept: d3Jvbmc=\r\n\r\n"
@@ -388,31 +389,43 @@ fn the_live_socket_ignores_system_proxies() {
 #[test]
 fn an_origin_outside_the_policy_is_refused_before_any_connection() {
     run(async {
-        let (mut session, _ingress, _) =
-            start_at(Protocol::Json, "ws://192.0.2.7:9", Arc::new(KEY.into()));
+        let key = Arc::new(KEY.into());
+        let (mut session, _ingress, _) = start_at(Protocol::Json, "ws://192.0.2.7:9", key, None);
         let finished = session.finished().await;
         assert_eq!(finished, Err(LiveFailure::InvalidEndpoint));
     });
 }
 
-// Every system resolves this name itself, and no port has to stay closed.
 #[test]
-fn a_server_that_does_not_speak_tls_never_sees_the_key() {
+fn a_tls_handshake_that_fails_after_tcp_accepted_ends_the_session_without_the_key() {
     run(async {
         let listener = Listener::bind();
-        let origin = listener.origin.replace("ws://127.0.0.1", "wss://localhost");
-        let origin = Box::leak(origin.into_boxed_str());
-        let (mut session, _ingress, _) = start_at(Protocol::Binary, origin, Arc::new(KEY.into()));
-        let stream = listener.connection().await;
-        stream.readable().await.unwrap();
-        let mut hello = [0; 4096];
-        let read = stream.try_read(&mut hello).unwrap();
-        let hello = String::from_utf8_lossy(&hello[..read]);
-        assert!(hello.starts_with('\u{16}'), "this is not a TLS handshake");
-        assert!(!hello.contains(KEY), "the key left before the handshake");
-        stream.try_write(b"HTTP/1.1 400 No\r\n\r\n").unwrap();
+        // The session takes the server name from its origin. Nothing asks a resolver for it.
+        let (client, mut server) = listener.opened().await;
+        let (mut session, _ingress, _) = start_at(
+            Protocol::Binary,
+            "wss://live.invalid",
+            Arc::new(KEY.into()),
+            Some(Box::new(client)),
+        );
+        let mut record = [0; 5];
+        server.read_exact(&mut record).await.unwrap();
+        assert_eq!(record[0], 22, "this is not a TLS handshake");
+        let length = u16::from_be_bytes([record[3], record[4]]);
+        let mut heard = vec![0; length.into()];
+        server.read_exact(&mut heard).await.unwrap();
+        let server_name = b"live.invalid";
+        let named = heard.windows(server_name.len());
+        assert!(named.into_iter().any(|name| name == server_name));
+
+        server.write_all(b"HTTP/1.1 400 No\r\n\r\n").await.unwrap();
         let finished = session.finished().await;
         assert_eq!(finished, Err(LiveFailure::ConnectFailed));
+        // A reset is a way to close too. What came before it is in `heard`.
+        let _ = server.read_to_end(&mut heard).await;
+        let mut sent = heard.windows(KEY.len());
+        assert!(!sent.any(|part| part == KEY.as_bytes()), "the key left");
+        assert!(!listener.has_connection(), "the session tried again");
     });
 }
 
@@ -443,8 +456,7 @@ fn a_provider_that_does_not_answer_fails_at_its_bound() {
         ),
     ] {
         run(async {
-            let mut live = start(protocol_of(wait));
-            let mut far = reach(&mut live, wait).await;
+            let (mut live, mut far) = reach(wait, Arc::new(KEY.into())).await;
             let ended = ends(&mut live.session, bound).await;
             assert_eq!(ended, (Err(reason), bound), "{wait:?}");
             far.left_without_a_word(wait).await;
@@ -457,7 +469,7 @@ fn a_provider_that_does_not_answer_fails_at_its_bound() {
 fn the_upgrade_bound_also_ends_a_stop_that_came_late() {
     run(async {
         let mut live = start(Protocol::Json);
-        let upgrade = live.listener.accept().await;
+        let mut upgrade = live.listener.accept().await;
         tick(Duration::from_secs(9)).await;
         live.session.stop(Instant::now());
         let ended = ends(&mut live.session, UPGRADE_TIMEOUT).await;
@@ -488,12 +500,9 @@ fn an_unanswered_ping_ends_the_session_after_five_seconds() {
 #[test]
 fn a_write_that_does_not_finish_ends_the_session() {
     run(async {
-        let mut live = start(Protocol::Binary);
-        let mut far = reach(&mut live, Wait::StalledWrite).await;
-        // The system may still take one message while its buffers settle.
-        let (finished, elapsed) = ends(&mut live.session, 2 * WRITE_TIMEOUT).await;
-        assert_eq!(finished, Err(LiveFailure::WriteTimeout));
-        assert!(elapsed >= WRITE_TIMEOUT);
+        let (mut live, mut far) = reach(Wait::StalledWrite, Arc::new(KEY.into())).await;
+        let ended = ends(&mut live.session, WRITE_TIMEOUT).await;
+        assert_eq!(ended, (Err(LiveFailure::WriteTimeout), WRITE_TIMEOUT));
         far.left_without_a_word(Wait::StalledWrite).await;
     });
 }
@@ -502,7 +511,7 @@ fn a_write_that_does_not_finish_ends_the_session() {
 fn audio_the_queue_cannot_hold_ends_the_session_instead_of_being_dropped() {
     run(async {
         let mut live = start(Protocol::Json);
-        let upgrade = live.listener.accept().await;
+        let mut upgrade = live.listener.accept().await;
         live.ingress
             .push(&speech(0, QUEUE_CHUNKS * CHUNK + CHUNK - 1))
             .expect("the queue and the producer's own chunk hold this much");
@@ -594,9 +603,9 @@ fn a_peer_that_breaks_off_or_the_protocol_ends_the_session_with_one_error() {
         ("disconnect", &[], Disconnected),
     ] {
         run(async {
-            let (mut live, peer) = connected(Protocol::Json).await;
+            let (mut live, mut peer) = connected(Protocol::Json).await;
             if !bytes.is_empty() {
-                assert_eq!(peer.socket.get_ref().try_write(bytes).unwrap(), bytes.len());
+                peer.socket.get_mut().write_all(bytes).await.unwrap();
             }
             let kept = (!bytes.is_empty()).then_some(peer);
             let finished = live.session.finished().await;

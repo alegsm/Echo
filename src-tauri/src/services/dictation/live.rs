@@ -7,6 +7,7 @@
 mod assembler;
 mod diagnostics;
 mod exchange;
+mod preview;
 
 use std::fmt;
 use std::future::{poll_fn, Future};
@@ -15,13 +16,14 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{ready, Context, Poll, Waker};
 use std::time::Duration;
 
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::{sleep_until, Instant};
 
 pub(crate) use assembler::LivePreview;
 use assembler::{Assembler, SpanError};
 use diagnostics::{LiveRecord, Stage};
 use exchange::Exchange;
+use preview::{Previews, Publisher};
 
 use super::SttJobErrorCode;
 use crate::audio::AudioCapturePolicy;
@@ -222,7 +224,7 @@ impl Control {
 /// The controls of one live dictation. Dropping it cancels the dictation.
 pub(crate) struct LiveSession {
     control: Arc<Control>,
-    preview: watch::Receiver<LivePreview>,
+    previews: Previews,
     completion: oneshot::Receiver<Result<LiveTranscript, LiveFailure>>,
 }
 
@@ -234,6 +236,17 @@ impl LiveSession {
 
     pub(crate) fn cancel(&self) {
         self.control.signal(|signals| signals.canceled = true);
+    }
+
+    /// The text so far, as a copy.
+    pub(crate) fn preview(&self) -> LivePreview {
+        self.previews.latest()
+    }
+
+    /// Waits for text that came after the last copy this returned. `None` means that the session
+    /// is over and nothing did.
+    pub(crate) async fn next_preview(&mut self) -> Option<LivePreview> {
+        self.previews.next().await
     }
 
     /// Waits for the one result. Call it until it answers, and not again.
@@ -321,7 +334,7 @@ pub(crate) fn session<A: LiveAdapter + 'static>(
 ) -> (LiveSession, LiveIngress, impl Future<Output = ()> + Send) {
     let control = Arc::<Control>::default();
     let (queue, audio) = mpsc::channel(QUEUE_CHUNKS);
-    let (preview, previews) = watch::channel(LivePreview::default());
+    let (preview, previews) = preview::channel();
     let (complete, completion) = oneshot::channel();
     let task = Task {
         adapter,
@@ -339,7 +352,7 @@ pub(crate) fn session<A: LiveAdapter + 'static>(
     (
         LiveSession {
             control: Arc::clone(&control),
-            preview: previews,
+            previews,
             completion,
         },
         LiveIngress {
@@ -427,7 +440,7 @@ struct Task<A> {
     adapter: A,
     guard: Guard,
     audio: mpsc::Receiver<Vec<i16>>,
-    preview: watch::Sender<LivePreview>,
+    preview: Publisher,
     text: Assembler,
     connected: bool,
     samples_sent: usize,
@@ -496,7 +509,10 @@ impl<A: LiveAdapter> Task<A> {
         }
         let endpoint = Endpoint::new(self.adapter.origin(), &self.adapter.path_and_query())?;
         let upgraded_by = self.guard.started + UPGRADE_TIMEOUT;
+        #[cfg(not(test))]
         let connection = transport::connect(&endpoint);
+        #[cfg(test)]
+        let connection = transport::connect_over(self.adapter.opened(), &endpoint);
         let connection = self.guard.wait(upgraded_by, connection).await?;
         let credential = self
             .adapter
