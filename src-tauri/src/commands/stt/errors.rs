@@ -40,14 +40,19 @@ pub(super) fn artifact_error(error: CaptureError) -> SttJobError {
 
 pub(super) fn credential_error(message: String) -> SttJobError {
     if message.starts_with("Add and verify") {
-        return SttJobError::new(
-            SttJobErrorCode::MissingProviderKey,
-            SttJobStage::Credential,
-            false,
-            "Add and verify an API key for the selected provider before recording.",
-        );
+        return missing_key();
     }
     credential_unavailable()
+}
+
+/// Also the outcome for a request whose key is no longer the saved one.
+pub(super) const fn missing_key() -> SttJobError {
+    SttJobError::new(
+        SttJobErrorCode::MissingProviderKey,
+        SttJobStage::Credential,
+        false,
+        "Add and verify an API key for the selected provider before recording.",
+    )
 }
 
 pub(super) fn history_error(_: StorageError) -> SttJobError {

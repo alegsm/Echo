@@ -540,7 +540,8 @@ fn voice_isolation_local_retries_reuse_the_original_filtered_audio_and_route() {
 // allowed Hosted correction keeps it when only the speech destination changes.
 #[test]
 fn changing_where_speech_goes_leaves_a_valid_hosted_correction_usable() {
-    use crate::services::credentials::polish::{check_markers, fixture_saved, Provider, Source};
+    use crate::commands::stt::segments::AppKeyMetadata;
+    use crate::services::credentials::polish::{fixture_saved, Provider, Source};
     use crate::services::polish::{Action, Dispatch, HostedModel, Polish};
     const TEXT: &str = "we heard the the sample";
     const EDIT: &str = "we heard the sample";
@@ -578,11 +579,8 @@ fn changing_where_speech_goes_leaves_a_valid_hosted_correction_usable() {
         let ready = polish
             .ready()
             .unwrap_or_else(|| panic!("{change} ended correction"));
-        let handle = app.clone();
         let job = Dispatch {
-            markers: Some(Arc::new(move |id| {
-                check_markers(&handle.state::<EchoStorage>(), id)
-            })),
+            markers: Some(Arc::new(AppKeyMetadata(app.clone()))),
             ..Dispatch::fixture()
         };
         let edit = ready.correct_for(TEXT, vec![], Some("en"), job);

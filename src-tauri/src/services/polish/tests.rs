@@ -800,7 +800,7 @@ pub(super) mod hosted {
     use super::*;
     use crate::services::credentials::{
         polish::{
-            check_markers, fixture_saved,
+            fixture_saved,
             Provider::*,
             Source::{self, *},
         },
@@ -914,9 +914,8 @@ pub(super) mod hosted {
             self.polish.ready().unwrap()
         }
         fn job(&self) -> Dispatch<'static> {
-            let db = self.db.clone();
             Dispatch {
-                markers: Some(Arc::new(move |id| check_markers(&db, id))),
+                markers: Some(self.db.clone()),
                 ..Dispatch::fixture()
             }
         }
@@ -1311,10 +1310,14 @@ pub(super) mod hosted {
     fn a_failed_correction_lookup_ends_the_key_but_a_refused_correction_does_not() {
         use crate::providers::ProviderId;
         use crate::services::credentials::AccountStore;
+        use crate::storage::KeyStatus;
         let id = ProviderId::GroqWhisperTurbo;
         for event in ["lost", "rotated", "denied", "denied late", "refused"] {
             let f = Fixture::new(Gpt, Transcription);
             let key = f.credentials.resolve(&f.db, id, |_| {}).unwrap();
+            f.credentials
+                .record_status(&f.db, key.reference(), KeyStatus::Valid, |_| {})
+                .unwrap();
             let ready = f.activate(Gpt, Transcription);
             f.polish.mock_transport(Arc::new(|_| {
                 Box::pin(async { Ok((StatusCode::FORBIDDEN, vec![])) })
@@ -1347,18 +1350,111 @@ pub(super) mod hosted {
                     .credentials
                     .polish
                     .with_saved(&grant, |_, saved| Ok(saved));
-                let db = f.db.clone();
                 let reader = f.credentials.reader(late.unwrap());
-                let markers = Arc::new(move |id| check_markers(&db, id));
-                assert!(reader.lookup(&grant, Some(markers), || true).is_err());
+                assert!(reader.lookup(&grant, Some(f.db.clone()), || true).is_err());
             } else {
                 assert!(block_on(ready.correct_for(TEXT, vec![], Some("en"), f.job())).is_none());
             }
             assert!(f.polish.ready().is_none(), "{event}");
             let current = f.credentials.polish.is_current(key.reference());
             assert_eq!(current, event == "refused", "{event}");
-            assert_eq!(f.db.read_settings().unwrap(), before);
+            if event != "rotated" {
+                assert_eq!(f.db.read_settings().unwrap(), before, "{event}");
+                continue;
+            }
+            // Nobody has checked the key that is there now. The correction itself says so, and the
+            // next transcription does not find the old answer again. The reader saves this after
+            // the pass has already stopped waiting for it.
+            let until = std::time::Instant::now() + Duration::from_secs(3);
+            while speech_status(&f) == "valid" && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(speech_status(&f), "unchecked");
+            let key = f.credentials.resolve(&f.db, id, |_| {}).unwrap();
+            assert_eq!(key, "outside");
+            assert_eq!(speech_status(&f), "unchecked");
         }
+    }
+
+    fn speech_status(f: &Fixture) -> String {
+        let settings = f.db.read_settings().unwrap().settings;
+        let account = crate::providers::ProviderId::GroqWhisperTurbo.account();
+        settings.provider_key_statuses[account].clone()
+    }
+
+    // Keep: turning correction off while the OS is still answering ends the permission, not what
+    // the answer says about the key. Transcription must not go on with a key that is gone.
+    #[test]
+    fn a_key_lost_during_a_lookup_ends_even_when_the_permission_ended_first() {
+        use crate::providers::ProviderId;
+        use crate::services::credentials::AccountStore;
+        use crate::storage::KeyStatus;
+        let id = ProviderId::GroqWhisperTurbo;
+        let mut kept = Vec::new();
+        for event in ["lost", "rotated", "denied", "unchanged"] {
+            for end in ["off", "revoke"] {
+                let f = Fixture::new(Gpt, Transcription);
+                f.polish
+                    .mock_transport(Arc::new(|_| panic!("unauthorized dispatch")));
+                let key = f.credentials.resolve(&f.db, id, |_| {}).unwrap();
+                f.credentials
+                    .record_status(&f.db, key.reference(), KeyStatus::Valid, |_| {})
+                    .unwrap();
+                let ready = f.activate(Gpt, Transcription);
+                match event {
+                    "lost" => {
+                        f.store.delete_item(SPEECH, id.account()).unwrap();
+                    }
+                    "rotated" => f.store.write_item(SPEECH, id.account(), "outside").unwrap(),
+                    "denied" => f.store.deny_reads(true),
+                    _ => (),
+                }
+                let status = f.status();
+                let grant = Grant {
+                    model_id: Gpt,
+                    provider: Groq,
+                    source: Transcription,
+                    credential_generation: f.generation.clone(),
+                    grant_id: json!(status)["hosted"]["grantId"].as_str().unwrap().into(),
+                    active: true,
+                };
+                let saved = f
+                    .credentials
+                    .polish
+                    .with_saved(&grant, |_, saved| Ok(saved))
+                    .unwrap();
+                let reader = f.credentials.reader(saved);
+                // The permission ends between the read and what Echo does with its answer.
+                let ended = std::cell::Cell::new(0);
+                let live = || {
+                    ended.set(ended.get() + 1);
+                    if ended.get() == 2 {
+                        let id = &grant.grant_id;
+                        let ended = if end == "off" {
+                            f.polish.request(Action::Off, &status.generation)
+                        } else {
+                            f.polish.revoke_hosted(&status.generation, id)
+                        };
+                        ended.unwrap();
+                    }
+                    true
+                };
+                let answer = reader.lookup(&grant, f.job().markers, live);
+                assert_eq!(answer.is_ok(), event == "unchanged");
+                assert!(f.polish.ready().is_none());
+                drop(ready);
+                let current = f.credentials.polish.is_current(key.reference());
+                if current != (event == "unchanged") {
+                    kept.push((event, end));
+                }
+                f.store.deny_reads(false);
+                if event == "rotated" {
+                    f.credentials.resolve(&f.db, id, |_| {}).unwrap();
+                    assert_eq!(speech_status(&f), "unchecked");
+                }
+            }
+        }
+        assert!(kept.is_empty(), "{kept:?}");
     }
 
     #[test]

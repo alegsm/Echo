@@ -29,7 +29,9 @@ type RecordRefusal = Box<dyn Fn(KeyRef) + Send + Sync>;
 /// cannot reach logs, errors or events, and drops when the dictation ends.
 #[derive(Default)]
 pub(super) struct DictationCredential {
-    slot: tauri::async_runtime::Mutex<Option<Arc<ResolvedKey>>>,
+    kept: std::sync::Mutex<Option<Arc<ResolvedKey>>>,
+    /// Held while the store is read, so requests that need the key together share one read.
+    reading: tauri::async_runtime::Mutex<()>,
     accepted: std::sync::Mutex<Option<KeyRef>>,
     record_refusal: Option<RecordRefusal>,
 }
@@ -46,30 +48,39 @@ impl DictationCredential {
         *self.accepted.lock().expect("accepted key lock")
     }
 
-    /// Runs one request with `key`. When the provider refuses the key, permission to correct
-    /// with it ends before this returns, so no recovery can run first. The next request reads
-    /// the key again.
+    /// Runs one request with `key`, unless the key is no longer the saved one. When the provider
+    /// refuses the key, permission to correct with it ends before this returns, so no recovery
+    /// can run first. The next request reads the key again.
     pub(super) async fn send<F: Future<Output = ProviderResult>>(
         &self,
         key: Arc<ResolvedKey>,
         request: impl FnOnce(Arc<ResolvedKey>) -> F,
-    ) -> ProviderResult {
+        failed: impl FnOnce(providers::ProviderError) -> SttJobError,
+    ) -> Result<TranscriptionResult, SttJobError> {
+        if !key.is_current() {
+            self.drop_key(&key);
+            return Err(missing_key());
+        }
         let result = request(Arc::clone(&key)).await;
         match &result {
             Ok(_) => *self.accepted.lock().expect("accepted key lock") = Some(key.reference()),
             Err(error) if error.code == providers::ProviderErrorCode::CredentialRejected => {
                 key.refuse(|refused| {
+                    // Recording waits for the settings database. No request may take the key then.
+                    self.drop_key(&key);
                     if let Some(record) = &self.record_refusal {
                         record(refused);
                     }
                 });
-                self.clear(&key).await;
+                self.drop_key(&key);
             }
             Err(_) => {}
         }
-        result
+        result.map_err(failed)
     }
 
+    /// The key this dictation uses, read from the store at first. A kept key that is no longer
+    /// the saved one fails this request like a missing key. The next request reads the store.
     pub(super) async fn resolve_with<F, Fut>(
         &self,
         fetch: F,
@@ -78,23 +89,25 @@ impl DictationCredential {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<ResolvedKey, SttJobError>>,
     {
-        let mut slot = self.slot.lock().await;
-        if let Some(key) = slot.as_ref() {
-            return Ok(Arc::clone(key));
+        let _reading = self.reading.lock().await;
+        let kept = self.kept.lock().expect("kept key lock").clone();
+        if let Some(key) = kept {
+            if key.is_current() {
+                return Ok(key);
+            }
+            self.drop_key(&key);
+            return Err(missing_key());
         }
         let key = Arc::new(fetch().await?);
-        *slot = Some(Arc::clone(&key));
+        *self.kept.lock().expect("kept key lock") = Some(Arc::clone(&key));
         Ok(key)
     }
 
-    async fn clear(&self, rejected: &Arc<ResolvedKey>) {
-        let mut slot = self.slot.lock().await;
-        if slot
-            .as_ref()
-            .is_some_and(|cached| Arc::ptr_eq(cached, rejected))
-        {
-            *slot = None;
-        }
+    fn drop_key(&self, stale: &Arc<ResolvedKey>) {
+        self.kept
+            .lock()
+            .expect("kept key lock")
+            .take_if(|kept| Arc::ptr_eq(kept, stale));
     }
 }
 
@@ -137,7 +150,7 @@ where
     if !can_dispatch() {
         return Err(job_canceled());
     }
-    credential.send(api_key, send).await.map_err(provider_error)
+    credential.send(api_key, send, provider_error).await
 }
 
 pub(super) fn build_transcription_request(

@@ -1100,7 +1100,8 @@ fn dictation_reuses_one_credential_read_across_pieces_retry_repair_and_fallback(
         );
         assert_eq!(store.calls(), ["construct", "read"]);
 
-        // A key replaced in Settings mid-dictation stays unchanged until that dictation ends.
+        // A key replaced in Settings mid-dictation carries no further piece. The piece that had
+        // it becomes a gap, and the whole-audio fallback reads the key saved since.
         let third_provider = Arc::new(CountingCredentialProvider::new(
             Arc::clone(&service),
             Arc::clone(&storage),
@@ -1128,7 +1129,8 @@ fn dictation_reuses_one_credential_read_across_pieces_retry_repair_and_fallback(
             )
             .unwrap();
         store.reset_calls();
-        third.release(&release_audio(4_000, 2)).await.unwrap();
+        let (_, completion) = third.release(&release_audio(4_000, 2)).await.unwrap();
+        assert_eq!(completion.provider.transcript, "recovered-whole");
         assert_eq!(
             third_provider
                 .segment_keys
@@ -1137,9 +1139,13 @@ fn dictation_reuses_one_credential_read_across_pieces_retry_repair_and_fallback(
                 .iter()
                 .map(|(_, key)| key.as_str())
                 .collect::<Vec<_>>(),
-            ["synthetic-fixture-1", "synthetic-fixture-1"]
+            ["synthetic-fixture-1"]
         );
-        assert!(store.calls().is_empty());
+        assert_eq!(
+            *third_provider.whole_keys.lock().unwrap(),
+            ["synthetic-fixture-2"]
+        );
+        assert_eq!(store.calls(), ["construct", "read"]);
 
         // Two requests entering an empty cell together coalesce into one read.
         let cell = Arc::new(crate::commands::stt::pipeline::DictationCredential::default());
@@ -1593,4 +1599,159 @@ fn a_late_refusal_leaves_the_key_saved_since_and_its_permission_alone() {
         assert_eq!(row.unwrap()["presence"], "saved");
         assert_eq!(cell.accepted(), None);
     }
+}
+
+// Keep: a dictation keeps its key in memory, so it must notice when that key stops being the
+// saved one. Nothing spoken after that may reach the account of the old key.
+#[test]
+fn a_key_changed_between_two_requests_never_carries_the_second() {
+    use crate::providers::{ProviderError, ProviderErrorCode};
+    use crate::services::credentials::{tests::CountingStore, CredentialService, CredentialStore};
+    use crate::storage::test_support::initialized;
+
+    let groq = ProviderId::GroqWhisperTurbo;
+    let live: crate::services::dictation::DispatchGate = Arc::new(|| true);
+    let mut sent_anyway = Vec::new();
+    for request in ["segment", "repair", "fallback"] {
+        for change in ["replaced", "removed", "rotated", "refused elsewhere"] {
+            let dir = tempfile::tempdir().unwrap();
+            let storage = Arc::new(initialized(&dir.path().join("db")));
+            let store = CountingStore::default();
+            let service = Arc::new(CredentialService::new(store.clone()));
+            let provider = || CountingCredentialProvider::new(service.clone(), storage.clone());
+            let send = |provider: &CountingCredentialProvider| {
+                tauri::async_runtime::block_on(async {
+                    let audio: Arc<[u8]> = vec![7; 45].into();
+                    match request {
+                        "segment" => provider.transcribe(settings(), audio, live.clone()).await,
+                        "repair" => {
+                            provider
+                                .transcribe_pair(settings(), audio, live.clone())
+                                .await
+                        }
+                        _ => {
+                            let audio = release_audio(4_000, 2);
+                            provider
+                                .transcribe_whole(settings(), audio, live.clone())
+                                .await
+                        }
+                    }
+                })
+            };
+            let keys = |provider: &CountingCredentialProvider| {
+                let segments = provider.segment_keys.lock().unwrap();
+                let mut keys: Vec<_> = segments.iter().map(|(_, key)| key.clone()).collect();
+                keys.extend(provider.pair_keys.lock().unwrap().iter().cloned());
+                keys.extend(provider.whole_keys.lock().unwrap().iter().cloned());
+                keys
+            };
+            let missing = send(&provider()).unwrap_err();
+            assert_eq!(missing.code, SttJobErrorCode::MissingProviderKey);
+
+            service.save(&storage, groq, "synthetic-1", |_| {}).unwrap();
+            let dictation = provider();
+            send(&dictation).unwrap();
+            assert_eq!(keys(&dictation), ["synthetic-1"]);
+            match change {
+                "replaced" => service.save(&storage, groq, "synthetic-2", |_| {}).unwrap(),
+                "removed" => {
+                    service.remove(&storage, groq.as_str(), |_| {}).unwrap();
+                }
+                "rotated" => {
+                    let service_id = "app.echostt.desktop";
+                    store.write(service_id, groq, "synthetic-2").unwrap();
+                    service.resolve(&storage, groq, |_| {}).unwrap();
+                }
+                _ => {
+                    let checked = service.resolve(&storage, groq, |_| {}).unwrap();
+                    assert!(checked.refuse(|_| {}));
+                }
+            }
+            let second = send(&dictation);
+            if second != Err(missing.clone()) || keys(&dictation).len() != 1 {
+                sent_anyway.push((request, change));
+                continue;
+            }
+            // Only the request that held the old key fails. The next one reads the store.
+            let third = send(&dictation);
+            if change == "removed" {
+                assert_eq!(third, Err(missing));
+            } else {
+                third.unwrap();
+                let saved = if change == "refused elsewhere" {
+                    "synthetic-1"
+                } else {
+                    "synthetic-2"
+                };
+                assert_eq!(keys(&dictation), ["synthetic-1", saved]);
+            }
+        }
+
+        // The key can also change after it was read and before the first request leaves.
+        let dir = tempfile::tempdir().unwrap();
+        let storage = initialized(&dir.path().join("db"));
+        let service = CredentialService::new(CountingStore::default());
+        service.save(&storage, groq, "synthetic-1", |_| {}).unwrap();
+        let resolve = || async {
+            let key = service.resolve(&storage, groq, |_| {}).unwrap();
+            service.save(&storage, groq, "synthetic-2", |_| {}).unwrap();
+            Ok(key)
+        };
+        let sends = AtomicUsize::new(0);
+        let send = |_| {
+            sends.fetch_add(1, Ordering::SeqCst);
+            async { Err(ProviderError::new(ProviderErrorCode::Timeout, "Fixture.")) }
+        };
+        let cell = crate::commands::stt::pipeline::DictationCredential::default();
+        let result = tauri::async_runtime::block_on(async {
+            if request == "segment" {
+                transcribe_segment_with(&cell, live.clone(), resolve, send).await
+            } else {
+                use crate::commands::stt::pipeline::transcribe_strict_wav_with;
+                transcribe_strict_wav_with(&cell, live.clone(), resolve, send).await
+            }
+        });
+        if sends.load(Ordering::SeqCst) != 0 {
+            sent_anyway.push((request, "replaced after the read"));
+        } else {
+            let code = result.unwrap_err().code;
+            assert_eq!(code, SttJobErrorCode::MissingProviderKey);
+        }
+    }
+    assert!(sent_anyway.is_empty(), "{sent_anyway:?}");
+}
+
+// Keep: recording a refusal waits for the settings database. Another piece of the dictation can
+// ask for the key meanwhile, and it must not get the one the provider has just refused.
+#[test]
+fn a_refused_key_is_gone_before_the_refusal_is_recorded() {
+    use crate::commands::stt::pipeline::{transcribe_strict_wav_with, DictationCredential};
+
+    let shared = Arc::new(std::sync::OnceLock::<Arc<DictationCredential>>::new());
+    let taken = Arc::new(Mutex::new(None));
+    let (dictation, seen) = (shared.clone(), taken.clone());
+    let cell = Arc::new(DictationCredential::recording(move |_| {
+        let cell = dictation.get().unwrap().clone();
+        let piece = std::thread::spawn(move || {
+            let read = cell.resolve_with(|| async { Ok("synthetic-next".into()) });
+            let key = tauri::async_runtime::block_on(read).unwrap();
+            key.as_str().to_owned()
+        });
+        *seen.lock().unwrap() = Some(piece.join().unwrap());
+    }));
+    assert!(shared.set(cell.clone()).is_ok());
+    let error = tauri::async_runtime::block_on(transcribe_strict_wav_with(
+        &cell,
+        Arc::new(|| true),
+        || async { Ok("synthetic-refused".into()) },
+        |_| async {
+            Err(crate::providers::ProviderError::new(
+                crate::providers::ProviderErrorCode::CredentialRejected,
+                "Fixture key rejected.",
+            ))
+        },
+    ))
+    .unwrap_err();
+    assert_eq!(error.code, SttJobErrorCode::ProviderCredentialRejected);
+    assert_eq!(taken.lock().unwrap().as_deref(), Some("synthetic-next"));
 }

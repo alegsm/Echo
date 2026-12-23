@@ -5,7 +5,7 @@ use crate::providers::{
     retired, ProviderId,
 };
 use crate::storage::{EchoStorage, KeyRecord, KeyStatus, PersistedSettings, SettingsUpdate};
-use polish::{service_of, KeyRef, ResolvedKey};
+use polish::{fingerprint, service_of, KeyRef, ResolvedKey};
 
 pub(crate) mod polish;
 
@@ -109,25 +109,6 @@ impl AccountStore for NativeCredentialStore {
     }
 }
 
-fn write_verified(
-    store: &(impl CredentialStore + ?Sized),
-    address: KeyAddress,
-    api_key: &str,
-) -> Result<(), String> {
-    let api_key = validate_api_key(api_key)?;
-    let (service, account) = (service_of(address), address.account());
-    store
-        .write_item(service, account, api_key)
-        .map_err(|_| "Keychain write failed.".to_string())?;
-    let verified = store
-        .read_item(service, account)
-        .map_err(|_| "Keychain verification failed.".to_string())?;
-    if verified.as_deref() != Some(api_key) {
-        return Err("Keychain verification failed.".to_string());
-    }
-    Ok(())
-}
-
 /// The backend stays dormant until an explicit save, removal, saved-key search or saved-key use.
 pub struct CredentialService {
     pub(crate) polish: std::sync::Arc<polish::Authority>,
@@ -210,9 +191,21 @@ impl CredentialService {
     ) -> Result<(), String> {
         let _change;
         let item = self.lock_selected(storage, provider.key_provider(), metadata_error)?;
-        _change = self.polish.change(item.address);
-        write_verified(self.store.as_ref(), item.address, key)?;
-        self.record(storage, item.address, KeyRecord::item(true), publish)
+        let address = item.address;
+        _change = self.polish.change(address);
+        let key = validate_api_key(key)?;
+        let (service, account) = (service_of(address), address.account());
+        self.polish.doubt(address);
+        self.store
+            .write_item(service, account, key)
+            .map_err(|_| "Keychain write failed.".to_string())?;
+        let verified = self.store.read_item(service, account);
+        if verified.is_ok_and(|saved| saved.as_deref() == Some(key)) {
+            let found = Some(fingerprint(key));
+            return self.record(storage, address, KeyRecord::item(true), found, publish);
+        }
+        self.record_unverified(storage, address, publish);
+        Err("Keychain verification failed.".to_string())
     }
 
     /// Deletes the key saved for `id`, a current model or a retired account.
@@ -230,11 +223,12 @@ impl CredentialService {
         let item = self.lock_selected(storage, provider.key_provider(), removal_error)?;
         let (service, account) = (service_of(item.address), item.address.account());
         _change = self.polish.change(item.address);
+        self.polish.doubt(item.address);
         let outcome = delete_confirmed(|| self.store.delete_item(service, account))
             .map_err(|_| removal_error())?;
         // The marker keeps "Remove key" on screen, so only a key that is gone clears it.
         if outcome != DeleteOutcome::Unconfirmed {
-            self.record(storage, item.address, KeyRecord::item(false), publish)?;
+            self.record(storage, item.address, KeyRecord::item(false), None, publish)?;
         }
         Ok(outcome)
     }
@@ -296,7 +290,7 @@ impl CredentialService {
             other => {
                 _change = self.polish.change(address);
                 other.map_err(|_| "Keychain read failed.".to_string())?;
-                self.record(storage, address, KeyRecord::item(false), publish)?;
+                self.record(storage, address, KeyRecord::item(false), None, publish)?;
                 return Err(missing_key());
             }
         };
@@ -304,12 +298,9 @@ impl CredentialService {
         _change = change;
         if rotated {
             // Another program replaced the key, so the last answer was about another one.
-            self.record(
-                storage,
-                address,
-                KeyRecord::checked(KeyStatus::Unchecked),
-                publish,
-            )?;
+            let unchecked = KeyRecord::checked(KeyStatus::Unchecked);
+            let found = Some(fingerprint(&found));
+            self.record(storage, address, unchecked, found, publish)?;
         }
         Ok(ResolvedKey {
             key: validate_api_key(&found)?.to_owned(),
@@ -338,15 +329,15 @@ impl CredentialService {
         let Some(key) = found else {
             return Ok(FindOutcome::NotFound);
         };
-        let valid = validate_api_key(&key).is_ok();
-        drop(key);
-        if !valid {
+        if validate_api_key(&key).is_err() {
             return Ok(FindOutcome::Invalid);
         }
+        let found = Some(fingerprint(&key));
+        drop(key);
         _change = self.polish.change(address);
         // A valid key was read, so a failed commit is an outcome rather than a search failure.
         if self
-            .record(storage, address, KeyRecord::item(true), publish)
+            .record(storage, address, KeyRecord::item(true), found, publish)
             .is_err()
         {
             return Ok(FindOutcome::SaveFailed);
@@ -375,20 +366,38 @@ impl CredentialService {
         Ok(self.polish.is_current(key))
     }
 
+    /// Saves a status for what `address` holds now: `found`, if Echo knows it. If the commit
+    /// fails, the next read of the item still finds that the saved status is about another key.
+    /// The caller holds the item's lock.
     fn record(
         &self,
         storage: &EchoStorage,
         address: KeyAddress,
         record: KeyRecord,
+        found: Option<[u8; 32]>,
         publish: impl FnOnce(&SettingsUpdate),
     ) -> Result<(), String> {
-        if let Some(update) = storage
+        let key = self.polish.doubt(address);
+        let update = storage
             .record_key(address, record, || true)
-            .map_err(|_| metadata_error())?
-        {
+            .map_err(|_| metadata_error())?;
+        self.polish.settle(key, found);
+        if let Some(update) = update {
             publish(&update);
         }
         Ok(())
+    }
+
+    /// The OS accepted a new key that Echo could not read back. The operation has already
+    /// failed, so a status that cannot be saved either waits for the next read.
+    fn record_unverified(
+        &self,
+        storage: &EchoStorage,
+        address: KeyAddress,
+        publish: impl FnOnce(&SettingsUpdate),
+    ) {
+        let unchecked = KeyRecord::checked(KeyStatus::Unchecked);
+        let _ = self.record(storage, address, unchecked, None, publish);
     }
 }
 
@@ -870,6 +879,101 @@ pub(crate) mod tests {
                 cleanup(&path);
             }
         }
+    }
+
+    // Keep: an answer describes the key it was given for. Whatever Echo went through before it
+    // reads another key in that place, the old answer must not end up on the new key.
+    #[test]
+    fn a_key_never_keeps_the_answer_another_key_got() {
+        let id = ProviderId::GroqWhisperTurbo;
+        let mut wrong = Vec::new();
+        for case in [
+            "read denied",
+            "refused",
+            "status not saved",
+            "save not verified",
+            "first save not verified",
+            "first save failed",
+            "removal not recorded",
+            "same key after a denied read",
+            "same key after a failed save",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("db");
+            let storage = initialized(&path);
+            let store = CountingStore::default();
+            let mut service = CredentialService::new(store.clone());
+            let outside = |key: &str| store.write(service_name(), id, key).unwrap();
+            let reject_metadata = |reject: bool| {
+                let sql = if reject {
+                    "CREATE TRIGGER reject_metadata BEFORE UPDATE ON settings BEGIN SELECT RAISE(FAIL,'fixture'); END;"
+                } else {
+                    "DROP TRIGGER reject_metadata;"
+                };
+                let database = rusqlite::Connection::open(&path).unwrap();
+                database.execute_batch(sql).unwrap();
+            };
+            service.save(&storage, id, "synthetic-1", |_| {}).unwrap();
+            let key = service.resolve(&storage, id, |_| {}).unwrap();
+            let valid = service.record_status(&storage, key.reference(), KeyStatus::Valid, |_| {});
+            assert_eq!(valid, Ok(true));
+            if case.starts_with("first") {
+                // Echo has just started and has not read the key yet.
+                service = CredentialService::new(store.clone());
+            }
+            match case {
+                "read denied" | "same key after a denied read" => {
+                    store.deny_reads(true);
+                    assert!(service.resolve(&storage, id, |_| {}).is_err());
+                    store.deny_reads(false);
+                }
+                "refused" => {
+                    assert!(key.refuse(|key| {
+                        service
+                            .record_status(&storage, key, KeyStatus::Invalid, |_| {})
+                            .unwrap();
+                    }));
+                }
+                "status not saved" => {
+                    outside("synthetic-2");
+                    reject_metadata(true);
+                    assert!(service.resolve(&storage, id, |_| {}).is_err());
+                    reject_metadata(false);
+                }
+                "save not verified" | "first save not verified" => {
+                    let denied = store.clone();
+                    store.0.lock().unwrap().before_write =
+                        Some(Box::new(move || denied.deny_reads(true)));
+                    assert!(service.save(&storage, id, "synthetic-2", |_| {}).is_err());
+                    store.deny_reads(false);
+                    // Nobody may read the key again before Echo closes.
+                    if status(&storage, id.account()).as_deref() != Some("unchecked") {
+                        wrong.push((case, "before the next read"));
+                    }
+                }
+                "first save failed" | "same key after a failed save" => {
+                    store.0.lock().unwrap().fail_write = true;
+                    assert!(service.save(&storage, id, "synthetic-2", |_| {}).is_err());
+                    store.0.lock().unwrap().fail_write = false;
+                }
+                _ => {
+                    reject_metadata(true);
+                    assert!(service.remove(&storage, id.as_str(), |_| {}).is_err());
+                    reject_metadata(false);
+                }
+            }
+            let same = case.starts_with("same");
+            if !same {
+                outside("synthetic-2");
+            }
+            let key = service.resolve(&storage, id, |_| {}).unwrap();
+            assert_eq!(key.as_str() == "synthetic-1", same);
+            let expected = if same { "valid" } else { "unchecked" };
+            if status(&storage, id.account()).as_deref() != Some(expected) {
+                wrong.push((case, "after the next read"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
     }
 
     // Keep: the selected item is the only one Echo opens. A missing one never sends Echo to the

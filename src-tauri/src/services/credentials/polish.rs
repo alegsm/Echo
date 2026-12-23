@@ -117,10 +117,32 @@ impl KeyRef {
     }
 }
 
+/// The key that the saved status of an item is about.
+#[derive(Clone, Copy, Default)]
+enum Described {
+    /// Echo has read no key there since it started, so it takes the saved status as it is.
+    #[default]
+    Unread,
+    Key([u8; 32]),
+    /// A write, a deletion or a loss came between, and no new status has been saved yet.
+    Unknown,
+}
+
+impl Described {
+    /// Whether the saved status is about another key than the one found now.
+    fn differs(self, found: [u8; 32]) -> bool {
+        match self {
+            Self::Unread => false,
+            Self::Key(described) => described != found,
+            Self::Unknown => true,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Item {
     epoch: u64,
-    identity: Option<[u8; 32]>,
+    described: Described,
 }
 
 /// The item an inspection found, and the key it found there.
@@ -226,11 +248,18 @@ impl State {
             epoch: self.items[address as usize].epoch,
         }
     }
-    /// Ends every reference to the key at `address`.
+    /// Ends every reference to the key at `address`. What the saved status is about stays known,
+    /// so a key found later is still compared with it.
     fn renew(&mut self, address: KeyAddress) {
-        let item = &mut self.items[address as usize];
-        item.epoch += 1;
-        item.identity = None;
+        self.items[address as usize].epoch += 1;
+    }
+    /// The item may hold another key from now on. The next key found there is not trusted with
+    /// the saved status, unless Echo knows that the status is about that very key.
+    fn doubt(&mut self, address: KeyAddress) {
+        let described = &mut self.items[address as usize].described;
+        if matches!(described, Described::Unread) {
+            *described = Described::Unknown;
+        }
     }
     /// Rows that describe `address`. A transcription row without an item may be about to
     /// describe either Groq item, so any Groq address includes it.
@@ -357,37 +386,47 @@ impl Authority {
     /// Ends one correction permission. A provider that refuses a correction says nothing about
     /// transcription, so other uses of the same key continue.
     fn reject(&self, grant: &Grant, reason: Presence) {
-        self.end(grant, reason, None)
+        self.end(grant, reason, None);
     }
 
-    /// `lost` names an item that no longer holds the key it was read for. Then every use of
-    /// that key ends, not only this permission.
-    fn end(&self, grant: &Grant, reason: Presence, lost: Option<KeyAddress>) {
+    /// `lost` is the key an item was read for and no longer gave. Every use of that key ends,
+    /// even when this permission has already ended, unless the key had changed since the read
+    /// began. The new reference stands for what the item holds now.
+    fn end(&self, grant: &Grant, reason: Presence, lost: Option<KeyRef>) -> Option<KeyRef> {
         let mut state = self.state.lock().unwrap();
-        let Ok(index) = state.index(grant.provider, grant.source) else {
-            return;
-        };
-        let row = &mut state.records[index];
-        if row.entry.generation != grant.credential_generation {
-            return;
-        }
-        let Some(notify) = self
-            .manager()
-            .and_then(|m| m.invalidate(&grant.credential_generation, Some(grant)))
-        else {
-            return;
-        };
-        row.set(Observation::absent(reason), false);
-        let change = lost.map(|address| {
-            state.renew(address);
-            let others = state.others(address, index);
-            self.begin_change(&mut state, others)
+        let lost = lost.filter(|key| !state.closed && state.key(key.address) == *key);
+        let index = state.index(grant.provider, grant.source).ok()?;
+        let own = state.records[index].entry.generation == grant.credential_generation;
+        let notify = self.manager().filter(|_| own).and_then(|manager| {
+            let only = lost.is_none().then_some(grant);
+            manager.invalidate(&grant.credential_generation, only)
         });
-        let event = state.changed();
+        let mut event = None;
+        if own && (lost.is_some() || notify.is_some()) {
+            state.records[index].set(Observation::absent(reason), false);
+            event = Some(state.changed());
+        }
+        let change = lost.map(|KeyRef { address, .. }| {
+            state.renew(address);
+            if reason != Presence::Unavailable {
+                state.doubt(address);
+            }
+            let mut rows = state.others(address, index);
+            // Inspected again since, and that inspection found the key that is gone now.
+            let row = &state.records[index];
+            if row.address == Some(address) && row.identity.is_some() {
+                rows.push(index);
+            }
+            (state.key(address), self.begin_change(&mut state, rows))
+        });
         drop(state);
-        notify();
-        self.publish(event);
-        drop(change);
+        if let Some(notify) = notify {
+            notify();
+        }
+        if let Some(event) = event {
+            self.publish(event);
+        }
+        change.map(|(key, _)| key)
     }
 
     pub fn observe(&self, emit: impl Fn(Snapshot) + Send + Sync + 'static) {
@@ -448,21 +487,43 @@ impl Authority {
         state.sequence += u64::from(closed);
         change
     }
-    /// Records that `address` holds `key`, and returns the reference its results must carry.
-    /// The second value is true when another key was there before. Rows that describe another
-    /// key, or that are being inspected right now, close.
+    /// The reference to whatever `address` holds now.
+    fn current(&self, address: KeyAddress) -> KeyRef {
+        self.state.lock().unwrap().key(address)
+    }
+    /// Call before anything that may leave another key at `address`, and before saving a status
+    /// for it. Only `settle` takes the doubt away, so a failure in between is not forgotten.
+    pub(super) fn doubt(&self, address: KeyAddress) -> KeyRef {
+        let mut state = self.state.lock().unwrap();
+        state.doubt(address);
+        state.key(address)
+    }
+    /// The saved status now fits what `address` holds: `found`, or any key when that is not
+    /// known, because "unchecked" is true of every key. Does nothing if the key changed since.
+    pub(super) fn settle(&self, key: KeyRef, found: Option<[u8; 32]>) {
+        let mut state = self.state.lock().unwrap();
+        if state.key(key.address) == key {
+            state.items[key.address as usize].described =
+                found.map_or(Described::Unread, Described::Key);
+        }
+    }
+    /// Notes that `address` holds `key`, and returns the reference its results must carry.
+    /// The second value is true when the saved status is about another key. The caller must then
+    /// save "unchecked". Rows that describe another key, or that are being inspected right now,
+    /// close.
     pub(super) fn observe_key(
         &self,
         address: KeyAddress,
         key: &str,
     ) -> (KeyRef, bool, KeyChange<'_>) {
-        let identity = Some(fingerprint(key));
+        let found = fingerprint(key);
+        let identity = Some(found);
         let mut state = self.state.lock().unwrap();
-        let known = state.items[address as usize].identity;
+        let described = state.items[address as usize].described;
         let mut rows = state.rows(address);
         let differs = |known: Option<[u8; 32]>| known.is_some() && known != identity;
-        let rotated =
-            differs(known) || rows.iter().any(|row| differs(state.records[*row].identity));
+        let rotated = described.differs(found)
+            || rows.iter().any(|row| differs(state.records[*row].identity));
         let inspecting = state
             .operation
             .as_ref()
@@ -475,31 +536,36 @@ impl Authority {
         });
         if rotated {
             state.renew(address);
+        } else {
+            state.items[address as usize].described = Described::Key(found);
         }
-        state.items[address as usize].identity = identity;
         let change = self.begin_change(&mut state, rows);
         (state.key(address), rotated, change)
     }
     /// What an inspection found at `address`. Anything but the key Echo last saw there ends
-    /// every other use of that key. The inspected row reports the result itself.
+    /// every other use of that key. The inspected row reports the result itself. The first value
+    /// is true when the saved status is about another key and the caller must save "unchecked".
     fn inspected(
         &self,
         address: KeyAddress,
         identity: Option<[u8; 32]>,
         index: usize,
-    ) -> KeyChange<'_> {
+    ) -> (bool, KeyChange<'_>) {
         let mut state = self.state.lock().unwrap();
         let mut rows = state.others(address, index);
         rows.retain(|row| {
             let known = state.records[*row].identity;
             known.is_some() && known != identity
         });
-        let known = state.items[address as usize].identity;
-        if identity.is_none() || !rows.is_empty() || (known.is_some() && known != identity) {
+        let described = state.items[address as usize].described;
+        let changed = identity.is_some_and(|found| described.differs(found));
+        if identity.is_none() || !rows.is_empty() || changed {
             state.renew(address);
         }
-        state.items[address as usize].identity = identity;
-        self.begin_change(&mut state, rows)
+        if let Some(found) = identity.filter(|_| !changed) {
+            state.items[address as usize].described = Described::Key(found);
+        }
+        (changed, self.begin_change(&mut state, rows))
     }
     /// Whether nothing has changed or refused the key since `key` was taken.
     pub fn is_current(&self, key: KeyRef) -> bool {
@@ -628,7 +694,7 @@ pub(super) fn service_of(address: KeyAddress) -> &'static str {
     }
 }
 
-fn fingerprint(key: &str) -> [u8; 32] {
+pub(super) fn fingerprint(key: &str) -> [u8; 32] {
     static SALT: OnceLock<Uuid> = OnceLock::new();
     Sha256::new()
         .chain_update(SALT.get_or_init(Uuid::new_v4).as_bytes())
@@ -651,6 +717,10 @@ impl ResolvedKey {
     }
     pub(crate) fn reference(&self) -> KeyRef {
         self.reference
+    }
+    /// Whether this is still the saved key, as far as Echo knows. A request may leave only then.
+    pub(crate) fn is_current(&self) -> bool {
+        self.authority.is_current(self.reference)
     }
     /// The provider refused this key. Permission to correct with it ends before `record` runs,
     /// and `record` receives the reference that admits the "invalid" status. A late refusal of
@@ -695,8 +765,21 @@ impl PartialEq<&str> for ResolvedKey {
     }
 }
 
-pub(crate) type Markers =
-    Arc<dyn Fn((Provider, Source)) -> std::result::Result<KeyAddress, Presence> + Send + Sync>;
+/// The saved-key metadata a correction checks before it reads a key, and corrects when it finds
+/// another one.
+pub(crate) trait KeyMetadata: Send + Sync {
+    fn storage(&self) -> &EchoStorage;
+    fn publish(&self, update: &SettingsUpdate);
+}
+pub(crate) type Markers = Arc<dyn KeyMetadata>;
+
+#[cfg(test)]
+impl KeyMetadata for EchoStorage {
+    fn storage(&self) -> &EchoStorage {
+        self
+    }
+    fn publish(&self, _: &SettingsUpdate) {}
+}
 
 /// The item a correction choice may use now, from saved metadata alone. The transcription key
 /// is the selected Groq item. AI Correction's own Groq item stays usable until a saved choice
@@ -764,7 +847,7 @@ impl Reader {
             return Err(Presence::Unknown);
         }
         let address = match (&markers, grant.source) {
-            (Some(selected), source) => selected((grant.provider, source))?,
+            (Some(saved), source) => check_markers(saved.storage(), (grant.provider, source))?,
             (None, Source::Dedicated) => grant.provider.item(),
             (None, Source::Transcription) => return Err(Presence::Unavailable),
         };
@@ -773,23 +856,42 @@ impl Reader {
             return Err(Presence::Unknown);
         }
         // Release the job's storage accessor before a potentially stalled OS prompt.
-        drop(markers);
+        let markers = markers.map(|markers| Arc::downgrade(&markers));
+        let expected = self.authority.current(address);
         if !live() {
             return Err(Presence::Unknown);
         }
         let item = self.store.read_item(service_of(address), address.account());
-        let read = match item {
-            Err(_) => Err(Presence::Unavailable),
-            Ok(None) => Err(Presence::Missing),
-            Ok(Some(key)) if fingerprint(&key) != self.saved.identity => Err(Presence::Unknown),
-            Ok(Some(key)) => {
+        let found = item
+            .as_ref()
+            .ok()
+            .and_then(|key| key.as_deref().map(fingerprint));
+        let reason = match item {
+            Err(_) => Presence::Unavailable,
+            Ok(None) => Presence::Missing,
+            Ok(Some(key)) if found == Some(self.saved.identity) => {
                 return validate_api_key(&key)
                     .map(str::to_owned)
                     .map_err(|_| Presence::Invalid)
             }
+            Ok(Some(_)) => Presence::Unknown,
         };
         // This holds even when the dictation has stopped waiting for a stalled prompt.
-        read.inspect_err(|reason| self.authority.end(grant, *reason, Some(address)))
+        let key = self.authority.end(grant, reason, Some(expected));
+        // Another program replaced the key. Without the accessor, or when the commit fails, the
+        // next read of the key saves this instead.
+        let markers = markers.and_then(|markers| markers.upgrade());
+        if let (Some(key), Some(_), Some(markers)) = (key, found, markers) {
+            let unchecked = KeyRecord::checked(KeyStatus::Unchecked);
+            let admitted = || self.authority.is_current(key);
+            if let Ok(update) = markers.storage().record_key(address, unchecked, admitted) {
+                self.authority.settle(key, found);
+                if let Some(update) = update {
+                    markers.publish(&update);
+                }
+            }
+        }
+        Err(reason)
     }
 }
 
@@ -801,40 +903,93 @@ impl CredentialService {
             saved,
         }
     }
-    /// Reads one item for `job` and closes every other use of a key that is no longer there.
-    fn read_for(&self, job: &Job, address: KeyAddress) -> Result<Observation> {
+    fn observe_item(&self, address: KeyAddress) -> Result<Observation> {
         let item = self.store.read_item(service_of(address), address.account());
-        let identity = item
-            .as_ref()
-            .ok()
-            .and_then(|key| key.as_deref().map(fingerprint));
-        drop(self.polish.inspected(address, identity, job.index));
-        let presence = match item.map_err(|_| "io_failed")? {
-            None => Presence::Missing,
-            Some(key) if validate_api_key(&key).is_ok() => Presence::Saved,
-            Some(_) => Presence::Invalid,
-        };
+        let item = item.map_err(|_| "io_failed")?;
         Ok(Observation {
-            presence,
+            presence: match item.as_deref().map(validate_api_key) {
+                None => Presence::Missing,
+                Some(Ok(_)) => Presence::Saved,
+                Some(Err(_)) => Presence::Invalid,
+            },
             address: Some(address),
-            identity,
+            identity: item.as_deref().map(fingerprint),
         })
     }
 
-    fn sample(&self, db: &EchoStorage, job: &Job) -> Result<Observation> {
-        match (job.source, check_markers(db, (job.provider, job.source))) {
+    /// Reads one item for `job` and closes every other use of a key that is no longer there. The
+    /// caller holds the item's lock.
+    fn read_for(
+        &self,
+        db: &EchoStorage,
+        job: &Job,
+        address: KeyAddress,
+        publish: &dyn Fn(&SettingsUpdate),
+    ) -> Result<Observation> {
+        let found = self.observe_item(address);
+        let identity = found.as_ref().ok().and_then(|found| found.identity);
+        let (changed, _change) = self.polish.inspected(address, identity, job.index);
+        let found = found?;
+        if identity.is_none() {
+            self.polish.doubt(address);
+        }
+        if changed {
+            // Another program replaced the key, so the last answer was about another one.
+            let unchecked = KeyRecord::checked(KeyStatus::Unchecked);
+            self.record(db, address, unchecked, identity, publish)
+                .map_err(|_| "io_failed")?;
+        }
+        Ok(found)
+    }
+
+    fn sample(
+        &self,
+        db: &EchoStorage,
+        job: &Job,
+        publish: &dyn Fn(&SettingsUpdate),
+    ) -> Result<Observation> {
+        let markers = || check_markers(db, (job.provider, job.source));
+        match (job.source, markers()) {
             (_, Err(Presence::Unavailable)) => Err("io_failed"),
-            (_, Ok(address)) => self.read_for(job, address),
+            (_, Ok(address)) => self.read_for(db, job, address, publish),
             (Source::Transcription, Err(presence)) => Ok(Observation::absent(presence)),
             // AI Correction's own item can still be replaced or deleted when it may not be used.
-            (Source::Dedicated, Err(reason)) => {
-                let mut found = self.read_for(job, job.provider.item())?;
-                if found.presence == Presence::Saved && reason == Presence::Invalid {
-                    found.presence = reason;
+            (Source::Dedicated, Err(_)) => {
+                let mut found = self.read_for(db, job, job.provider.item(), publish)?;
+                // The read clears a refusal that was about another key.
+                if found.presence == Presence::Saved && markers() == Err(Presence::Invalid) {
+                    found.presence = Presence::Invalid;
                 }
                 Ok(found)
             }
         }
+    }
+
+    /// Whether the item holds what the job asked for, after the OS accepted the change.
+    fn verify(
+        &self,
+        job: &Job,
+        expected: Option<[u8; 32]>,
+        deleted: Option<DeleteOutcome>,
+    ) -> Result<Observation> {
+        let mut state = self.polish.state.lock().unwrap();
+        state.check(job)?;
+        state.operation.as_mut().unwrap().phase = "verifying";
+        let event = state.changed();
+        drop(state);
+        self.polish.publish(event);
+        let after = match deleted {
+            // The deletion that said so is the evidence. The key is never read to find out.
+            Some(DeleteOutcome::Deleted | DeleteOutcome::NotFound) => {
+                Observation::absent(Presence::Missing)
+            }
+            Some(DeleteOutcome::Unconfirmed) => return Err("io_failed"),
+            None => self.observe_item(job.provider.item())?,
+        };
+        if after.identity != expected {
+            return Err("io_failed");
+        }
+        Ok(after)
     }
 
     fn work(
@@ -842,7 +997,7 @@ impl CredentialService {
         db: &EchoStorage,
         gate: &Supervisor,
         job: &Job,
-        publish: impl FnOnce(&SettingsUpdate),
+        publish: &dyn Fn(&SettingsUpdate),
     ) -> Result<Observation> {
         self.polish.state.lock().unwrap().check(job)?;
         // Declared before the lock, so its event goes out after the lock is released.
@@ -854,11 +1009,11 @@ impl CredentialService {
                 .map(|locked| locked.operation),
         }
         .map_err(|_| "io_failed")?;
-        let before = self.sample(db, job)?;
+        let before = self.sample(db, job, publish)?;
         self.polish.state.lock().unwrap().check(job)?;
         let key = match &job.action {
             Action::Inspect => {
-                if before != self.sample(db, job)? {
+                if before != self.sample(db, job, publish)? {
                     return Err("identity_changed");
                 }
                 return Ok(before);
@@ -881,6 +1036,7 @@ impl CredentialService {
         state.operation.as_mut().unwrap().phase = "committing";
         // This job's row closed when it began. Close the other uses of the same item.
         state.renew(address);
+        state.doubt(address);
         let others = state.others(address, job.index);
         _change = self.polish.begin_change(&mut state, others);
         let event = state.changed();
@@ -893,29 +1049,20 @@ impl CredentialService {
         };
         drop(transition);
         let deleted = result.map_err(|_| "io_failed")?;
-        let mut state = self.polish.state.lock().unwrap();
-        state.check(job)?;
-        state.operation.as_mut().unwrap().phase = "verifying";
-        let event = state.changed();
-        drop(state);
-        self.polish.publish(event);
-        let after = match deleted {
-            // The deletion that said so is the evidence. The key is never read to find out.
-            Some(DeleteOutcome::Deleted | DeleteOutcome::NotFound) => {
-                Observation::absent(Presence::Missing)
+        let expected = key.map(fingerprint);
+        let after = self.verify(job, expected, deleted).inspect_err(|_| {
+            if key.is_some() {
+                self.record_unverified(db, address, publish);
             }
-            Some(DeleteOutcome::Unconfirmed) => return Err("io_failed"),
-            None => self.read_for(job, address)?,
-        };
-        if after.identity != key.map(fingerprint) {
-            return Err("io_failed");
-        }
-        let update = db
-            .record_key(address, KeyRecord::item(key.is_some()), || true)
-            .map_err(|_| "io_failed")?;
-        if let Some(update) = update {
-            publish(&update);
-        }
+        })?;
+        self.record(
+            db,
+            address,
+            KeyRecord::item(key.is_some()),
+            expected,
+            publish,
+        )
+        .map_err(|_| "io_failed")?;
         Ok(after)
     }
 
@@ -926,10 +1073,10 @@ impl CredentialService {
         db: &EchoStorage,
         gate: &Supervisor,
         job: Job,
-        publish: impl FnOnce(&SettingsUpdate),
+        publish: impl Fn(&SettingsUpdate),
     ) -> Result<Snapshot> {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.work(db, gate, &job, publish)
+            self.work(db, gate, &job, &publish)
         }))
         .unwrap_or(Err("io_failed"));
         let transition = gate.transition().ok();
@@ -1312,6 +1459,107 @@ mod tests {
         let again = f.inspect(Groq, Dedicated);
         assert_eq!(run(&again, Delete), None);
         assert!(!metadata().0);
+    }
+
+    // Keep: an inspection or the correction editor can be the first to meet a key another
+    // program saved. The saved answer belongs to the old key, so it goes before the new key is
+    // offered, and the next transcription must not find it again.
+    #[test]
+    fn a_key_met_first_by_ai_correction_is_unchecked_for_transcription_too() {
+        use super::super::AccountStore;
+        let id = ProviderId::GroqWhisperTurbo;
+        let mut wrong = Vec::new();
+        for (source, legacy) in [
+            (Transcription, false),
+            (Transcription, true),
+            (Dedicated, true),
+        ] {
+            for event in [
+                "changed",
+                "refused and changed",
+                "lost and saved again",
+                "not verified",
+            ] {
+                // The transcription row has no editor, and a refused key is not read for it.
+                if source == Transcription
+                    && matches!(event, "refused and changed" | "not verified")
+                {
+                    continue;
+                }
+                let mut f = Fixture::new();
+                let (service, account) = if legacy {
+                    let revision = f.db.read_settings().unwrap().revision;
+                    let empty = Some((false, KeyStatus::Unchecked));
+                    f.db.select_groq(revision, GroqSlot::Legacy, empty).unwrap();
+                    ("app.echostt.desktop.polish", "polish-groq")
+                } else {
+                    (service_name(), id.account())
+                };
+                let status = |f: &Fixture| {
+                    let settings = f.db.read_settings().unwrap().settings;
+                    settings.provider_key_statuses[id.account()].clone()
+                };
+                let outside = |f: &Fixture, key| f.store.write_item(service, account, key).unwrap();
+                f.service.save(&f.db, id, "synthetic-1", |_| {}).unwrap();
+                let key = f.service.resolve(&f.db, id, |_| {}).unwrap();
+                let answer = |key, status| {
+                    let recorded = f.service.record_status(&f.db, key, status, |_| {});
+                    assert_eq!(recorded, Ok(true));
+                };
+                answer(key.reference(), KeyStatus::Valid);
+                let published = std::cell::Cell::new(0);
+                let mut inspected = Presence::Saved;
+                match event {
+                    "changed" => outside(&f, "synthetic-2"),
+                    "refused and changed" => {
+                        assert!(key.refuse(|key| answer(key, KeyStatus::Invalid)));
+                        outside(&f, "synthetic-2");
+                    }
+                    "lost and saved again" => {
+                        f.store.delete_item(service, account).unwrap();
+                        // The inspection is the first read since Echo started.
+                        f.service = CredentialService::new(f.store.clone());
+                        inspected = Presence::Missing;
+                    }
+                    _ => {
+                        let saved = f.inspect(Groq, source);
+                        let denied = f.store.clone();
+                        f.store.0.lock().unwrap().before_write =
+                            Some(Box::new(move || denied.deny_reads(true)));
+                        let failed = f.run(f.begin(&saved, Replace("synthetic-2".into())).unwrap());
+                        assert_eq!(failed.error_code, Some("io_failed"));
+                        f.store.deny_reads(false);
+                        if status(&f) != "unchecked" {
+                            wrong.push((source, legacy, event, "after the save"));
+                        }
+                    }
+                }
+                let job = f.begin(&f.entry(Groq, source), Inspect).unwrap();
+                f.service
+                    .run_polish(&f.db, &f.gate, job, |update| {
+                        let statuses = &update.current.settings.provider_key_statuses;
+                        assert_eq!(statuses[id.account()], "unchecked");
+                        published.set(published.get() + 1);
+                    })
+                    .unwrap();
+                if f.entry(Groq, source).presence != inspected {
+                    wrong.push((source, legacy, event, "in the inspection"));
+                }
+                if event.ends_with("changed") && (status(&f) != "unchecked" || published.get() != 1)
+                {
+                    wrong.push((source, legacy, event, "after the inspection"));
+                }
+                if event == "lost and saved again" {
+                    outside(&f, "synthetic-2");
+                }
+                let key = f.service.resolve(&f.db, id, |_| {}).unwrap();
+                assert_eq!(key.as_str(), "synthetic-2");
+                if status(&f) != "unchecked" {
+                    wrong.push((source, legacy, event, "after the next read"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
     }
 
     #[test]

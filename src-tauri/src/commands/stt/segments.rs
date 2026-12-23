@@ -12,13 +12,13 @@ use crate::audio::{
     DesktopAudioCapture, TrustedCaptureOwner,
 };
 use crate::providers::{self, TranscriptionResult};
-use crate::services::credentials::polish::{KeyRef, ResolvedKey};
+use crate::services::credentials::polish::{KeyMetadata, KeyRef, ResolvedKey};
 use crate::services::dictation::{
     ActiveJob, DispatchGate, FrozenJobSettings, JobRequest, LocalRecovery, SegmentProvider,
     SegmentPublisher, SegmentedDictation, StartJob, SttJobError, SttJobErrorCode, SttJobStage,
 };
 use crate::services::transcription_jobs::{too_many_jobs, TranscriptionJobs, MAX_ACTIVE_JOBS};
-use crate::storage::{EchoStorage, KeyStatus};
+use crate::storage::{EchoStorage, KeyStatus, SettingsUpdate};
 
 use super::errors::{
     artifact_error, artifact_unavailable, history_error, job_canceled, provider_error,
@@ -119,7 +119,7 @@ where
     if !can_dispatch() {
         return Err(job_canceled());
     }
-    credential.send(key, send).await.map_err(|error| {
+    let failed = |error: providers::ProviderError| {
         if error.code == providers::ProviderErrorCode::Silence {
             SttJobError::new(
                 SttJobErrorCode::ProviderSilence,
@@ -130,7 +130,20 @@ where
         } else {
             provider_error(error)
         }
-    })
+    };
+    credential.send(key, send, failed).await
+}
+
+/// Reaches the saved-key metadata from a correction that runs outside a command.
+struct AppKeyMetadata<R: tauri::Runtime>(AppHandle<R>);
+
+impl<R: tauri::Runtime> KeyMetadata for AppKeyMetadata<R> {
+    fn storage(&self) -> &EchoStorage {
+        self.0.state::<EchoStorage>().inner()
+    }
+    fn publish(&self, update: &SettingsUpdate) {
+        crate::commands::storage::events::emit_settings(&self.0, update);
+    }
 }
 
 impl<R: tauri::Runtime> SegmentProvider for NativeProvider<R> {
@@ -292,13 +305,8 @@ impl CaptureDictations {
                 .and_then(|p| p.ready()),
         };
         if let Some(ready) = ready {
-            let handle = app.clone();
-            let _ = entry.run.polish_markers.set(Arc::new(move |id| {
-                crate::services::credentials::polish::check_markers(
-                    &handle.state::<EchoStorage>(),
-                    id,
-                )
-            }));
+            let markers = Arc::new(AppKeyMetadata(app.clone()));
+            let _ = entry.run.polish_markers.set(markers);
             let _ = entry.run.polish.set(ready);
         }
         entry.capture = Some(app.state::<DesktopAudioCapture>().inner().clone());

@@ -2318,11 +2318,16 @@ fn a_settings_patch_cannot_name_a_key_status_or_marker() {
         serde_json::json!({"language": "fr", "providerKeyStatuses": {"groq-whisper-turbo": "unchecked"}}),
         serde_json::json!({"providerKeySaved": {"groq-whisper-turbo": true}}),
     ] {
-        let refused = serde_json::from_value::<SettingsPatch>(patch).unwrap_err();
-        assert!(
-            refused.to_string().starts_with("unknown field"),
-            "{refused}"
-        );
+        let read =
+            |patch: &serde_json::Value| serde_json::from_value::<SettingsPatch>(patch.clone());
+        assert!(read(&patch).is_err(), "{patch}");
+        // Nothing else about the patch is refused.
+        let mut allowed = patch;
+        allowed
+            .as_object_mut()
+            .unwrap()
+            .retain(|field, _| !field.starts_with("providerKey"));
+        assert!(read(&allowed).is_ok(), "{allowed}");
     }
 }
 
