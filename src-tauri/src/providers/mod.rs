@@ -218,8 +218,9 @@ fn newest_that_fit<'a>(
     kept
 }
 
-/// The beginning of `text` that costs at most `budget`, cut at the last space that fits, or
-/// at a character boundary when there is none.
+/// The beginning of `text` that costs at most `budget`, cut at the last space that fits. The
+/// cut falls at a character boundary instead when there is no space, or when the last space
+/// would drop more than half of what fits, as in text written without spaces.
 fn leading_text(text: &str, budget: usize, cost: impl Fn(&str) -> usize) -> &str {
     let mut left = budget;
     for (at, character) in text.char_indices() {
@@ -228,8 +229,8 @@ fn leading_text(text: &str, budget: usize, cost: impl Fn(&str) -> usize) -> &str
             // `end` includes the first character that does not fit: if that is the space
             // after a word, the whole word stays.
             return match text[..end].rfind(char::is_whitespace) {
-                Some(space) => text[..space].trim_end(),
-                None => &text[..at],
+                Some(space) if space >= at / 2 => text[..space].trim_end(),
+                _ => &text[..at],
             };
         };
         left = rest;

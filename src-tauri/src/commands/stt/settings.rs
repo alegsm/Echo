@@ -420,7 +420,7 @@ mod tests {
 
     // Keep: the English Phrasebook sentence is sent only for English. Auto-detect and every
     // other saved language get the terms alone, so the prompt never pulls non-English audio
-    // towards English. The user's own prompt is passed through unchanged in every case. OpenAI
+    // towards English. The user's own prompt is passed through unchanged when it fits. OpenAI
     // receives the terms as keywords, so its prompt never repeats them.
     #[test]
     fn frozen_prompt_uses_the_english_sentence_only_for_english() {

@@ -2056,6 +2056,12 @@ fn groq_prompt_fits_the_custom_prompt_and_the_newest_terms() {
         ("words", "say it ".repeat(200), "say it say"),
         ("one long word", "x".repeat(1_000), "xxxxxxxxxx"),
         ("two-byte letters", "é".repeat(500), "éééééééééé"),
+        // One early space must not cost the text after it: Japanese and Chinese have none.
+        (
+            "early space",
+            format!("Notas: {}", "語".repeat(600)),
+            "Notas: 語語語語語語語語語語",
+        ),
     ] {
         let prompt = super::groq::prompt(Some(&custom), &terms, true);
         let text = prompt.text.unwrap();
