@@ -660,3 +660,88 @@ fn changing_where_speech_goes_leaves_a_valid_hosted_correction_usable() {
     let store = app.state::<crate::services::credentials::tests::CountingStore>();
     store.reset_calls();
 }
+
+// Keep: when AI Correction is the first to meet a key another program replaced, the dashboard is
+// told its status changed. The correction runs outside a command, so it publishes through the app.
+#[test]
+fn a_replaced_key_met_by_a_correction_tells_the_dashboard_it_is_unchecked() {
+    use crate::commands::stt::segments::AppKeyMetadata;
+    use crate::services::credentials::polish::{fixture_saved, Provider, Source};
+    use crate::services::credentials::AccountStore;
+    use crate::services::polish::{Action, Dispatch, HostedModel, Polish};
+    use crate::storage::KeyStatus;
+    use tauri::Listener;
+    let root = tempfile::tempdir().unwrap();
+    let fixture = Fixture::synthetic_apple(root.path(), "ok");
+    let app = fixture.app.handle();
+    let storage = app.state::<EchoStorage>();
+    let service = app.state::<crate::services::credentials::CredentialService>();
+    let polish = Polish::new(root.path().into(), fixture.models.engine.clone(), |_| {});
+    service.polish.bind(&polish);
+    let engine = &fixture.models.engine;
+    let source = Source::Transcription;
+    let generation = fixture_saved(&service, &storage, engine, Provider::Groq, source);
+    let status = polish.request(Action::Read, "").unwrap();
+    polish
+        .use_hosted(
+            &service,
+            HostedModel::Gpt,
+            source,
+            &status.generation,
+            generation,
+        )
+        .unwrap();
+    let sent = Arc::new(AtomicUsize::new(0));
+    let count = sent.clone();
+    polish.mock_transport(Arc::new(move |_| {
+        count.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok((reqwest::StatusCode::FORBIDDEN, vec![])) })
+    }));
+    let id = ProviderId::GroqWhisperTurbo;
+    let key = service.resolve(&storage, id, |_| {}).unwrap();
+    service
+        .record_status(&storage, key.reference(), KeyStatus::Valid, |_| {})
+        .unwrap();
+    let speech_status = || {
+        let settings = storage.read_settings().unwrap().settings;
+        settings.provider_key_statuses[id.account()].clone()
+    };
+    assert_eq!(speech_status(), "valid");
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let seen = events.clone();
+    app.listen("echo-settings-committed", move |event| {
+        seen.lock().unwrap().push(event.payload().to_owned());
+    });
+    let store = app.state::<crate::services::credentials::tests::CountingStore>();
+    store
+        .write_item("app.echostt.desktop", id.account(), "outside")
+        .unwrap();
+    // Held here as well. A pass that runs out of time drops its job, and a read that finishes
+    // after that saves nothing. A pass that ran out of time before the read is tried again.
+    let markers: crate::services::credentials::polish::Markers =
+        Arc::new(AppKeyMetadata(app.clone()));
+    for _ in 0..20 {
+        let Some(ready) = polish.ready() else { break };
+        let job = Dispatch {
+            markers: Some(markers.clone()),
+            ..Dispatch::fixture()
+        };
+        let edit = ready.correct_for("we heard the the sample", vec![], Some("en"), job);
+        assert!(tauri::async_runtime::block_on(edit).is_none());
+    }
+    assert!(polish.ready().is_none());
+    assert_eq!(sent.load(Ordering::SeqCst), 0);
+    // The reader saves and publishes after the pass has stopped waiting for it.
+    let until = Instant::now() + Duration::from_secs(3);
+    while events.lock().unwrap().is_empty() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(speech_status(), "unchecked");
+    let events = events.lock().unwrap();
+    assert_eq!(events.len(), 1, "{events:?}");
+    let revision = storage.read_settings().unwrap().revision;
+    let event: serde_json::Value = serde_json::from_str(&events[0]).unwrap();
+    assert_eq!(event["revision"], json!(revision));
+    assert_eq!(event["changedFields"], json!(["providerKeyStatuses"]));
+    store.reset_calls();
+}

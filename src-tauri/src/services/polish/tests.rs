@@ -1424,7 +1424,7 @@ pub(super) mod hosted {
                     .with_saved(&grant, |_, saved| Ok(saved))
                     .unwrap();
                 let reader = f.credentials.reader(saved);
-                // The permission ends between the read and what Echo does with its answer.
+                // The permission ends at the second liveness check, just before the read.
                 let ended = std::cell::Cell::new(0);
                 let live = || {
                     ended.set(ended.get() + 1);
