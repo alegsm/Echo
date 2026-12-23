@@ -1,7 +1,9 @@
 import { createPhrasebookController, type PhrasebookState } from '../src/lib/ui/dashboard/panels/phrasebook-controller';
 import { beforeAll, expect, test } from 'bun:test';
-import { compileRenderer } from './helpers/render-svelte';
+import { compileRenderer, sourcePath } from './helpers/render-svelte';
+import { clientHarness } from './helpers/mount-svelte';
 import { defaultSettings, providerOptions, type EchoSettings } from '../src/lib/core/settings';
+import type { PhrasebookFit } from '../src/lib/core/types';
 import { createNativeStorageClient } from '../src/lib/runtime/desktop/native-storage-client';
 
 let render: (terms?: string[], query?: string, providerId?: string) => string;
@@ -148,4 +150,87 @@ test('failed saves retain the draft and saved terms and report a safe retry mess
   expect(h.ctx.settings().phrasebookTerms).toEqual(['Saved']);
   expect(h.actions.feedback()).toMatch(/try again/i);
   expect(h.actions.feedback()).not.toContain('private');
+});
+
+type FitReply = { resolve(fit: PhrasebookFit): void; reject(error: Error): void };
+/** Both panels that show the fit. Each settings revision queues one read per panel. */
+async function mountFit() {
+  const h = await clientHarness(`<script>
+    import PhrasebookPanel from '${sourcePath('src/lib/ui/dashboard/panels/PhrasebookPanel.svelte')}';
+    import TranscriptionPanel from '${sourcePath('src/lib/ui/dashboard/panels/TranscriptionPanel.svelte')}';
+    import { provideDashboardContext } from '${sourcePath('src/lib/ui/dashboard/context.ts')}';
+    let { runtime, initial } = $props();
+    let settings = $state(initial), revision = $state(1);
+    provideDashboardContext({
+      runtime: () => runtime, settings: () => settings, settingsRevision: () => revision,
+      phrasebookInput: () => '', setPhrasebookInput() {}, setActiveTab() {},
+      async updateSettings(patch) { settings = { ...settings, ...patch }; revision++; return settings; }
+    });
+    export const revise = () => { revision++; };
+  </script><PhrasebookPanel /><TranscriptionPanel />`);
+  const reads: FitReply[] = [];
+  const runtime = { getPhrasebookFit: () => new Promise<PhrasebookFit>((resolve, reject) => { reads.push({ resolve, reject }); }) };
+  const { revise } = h.mount({ runtime, initial: { ...defaultSettings } }) as { revise(): void };
+  const settle = async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); h.flush(); };
+  const prompt = () => h.target.querySelector('textarea')!;
+  return { h, reads, settle, prompt,
+    revise: () => { revise(); h.flush(); },
+    async answer(replies: FitReply[], fit?: PhrasebookFit) {
+      for (const reply of replies) if (fit) reply.resolve(fit); else reply.reject(new Error('private native detail'));
+      await settle();
+    },
+    lines: () => ({
+      phrasebook: h.target.querySelector('.phrasebook-panel [role="status"]')!.textContent,
+      prompt: h.target.querySelector('#prompt-fit[role="status"]')!.textContent,
+      described: prompt().getAttribute('aria-describedby')
+    }) };
+}
+const fit = (providerId: PhrasebookFit['providerId'], saved: number, sent: number, promptCut = false): PhrasebookFit => ({ providerId, saved, sent, promptCut });
+const cut = 'Groq uses only the start of your custom prompt.';
+const some = 'Groq Whisper Large v3 Turbo uses 24 of 100 terms. Echo leaves out terms the model can’t take and, if space runs out, keeps the newest.';
+
+// Keep: Settings shows native counts, and only claims a cut that native reported.
+test('Phrasebook and Custom prompt describe what the selected model receives', async () => {
+  const m = await mountFit();
+  try {
+    expect(m.lines()).toEqual({ phrasebook: '', prompt: '', described: 'prompt-help' });
+    for (const [reply, phrasebook] of [
+      [fit('groq-whisper-turbo', 100, 24), some],
+      [fit('groq-whisper-turbo', 100, 24, true), `${some} ${cut}`],
+      [fit('elevenlabs-scribe-v3', 3, 3), 'ElevenLabs Scribe v3 uses all 3 terms.'],
+      [fit('elevenlabs-scribe-v3', 1, 1), 'ElevenLabs Scribe v3 uses your 1 term.'],
+      [fit('groq-whisper-turbo', 0, 0, true), cut],
+      [fit(null, 3, 0), 'Local models don’t use terms. Replacements still apply.'],
+      [fit('groq-whisper-turbo', 2, 2, true), `Groq Whisper Large v3 Turbo uses all 2 terms. ${cut}`],
+      [undefined, ''],
+      [fit('groq-whisper-turbo', 0, 0), '']
+    ] as const) {
+      await m.answer(m.reads.splice(0), reply);
+      expect(m.lines()).toEqual({ phrasebook, prompt: reply?.promptCut ? cut : '',
+        described: reply?.promptCut ? 'prompt-help prompt-fit' : 'prompt-help' });
+      m.revise();
+    }
+  } finally { await m.h.cleanup(); }
+});
+
+test('a prompt save rereads the fit, and only the newest reply replaces the line on screen', async () => {
+  const m = await mountFit();
+  try {
+    await m.answer(m.reads.splice(0), fit('groq-whisper-turbo', 1, 1));
+    m.prompt().value = 'Invented note';
+    m.prompt().dispatchEvent(new m.h.window.Event('input', { bubbles: true }));
+    m.prompt().dispatchEvent(new m.h.window.Event('blur'));
+    await m.settle();
+    const saved = m.reads.splice(0);
+    expect(saved).toHaveLength(2);
+    m.revise();
+    const newest = m.reads.splice(0);
+    const single = 'Groq Whisper Large v3 Turbo uses your 1 term.';
+    expect(m.lines().phrasebook).toBe(single);
+    await m.answer(newest, fit('groq-whisper-turbo', 1, 1, true));
+    expect(m.lines()).toEqual({ phrasebook: `${single} ${cut}`, prompt: cut, described: 'prompt-help prompt-fit' });
+    await m.answer(saved.slice(0, 1), fit('elevenlabs-scribe-v3', 9, 9));
+    await m.answer(saved.slice(1));
+    expect(m.lines()).toEqual({ phrasebook: `${single} ${cut}`, prompt: cut, described: 'prompt-help prompt-fit' });
+  } finally { await m.h.cleanup(); }
 });

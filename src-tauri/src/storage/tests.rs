@@ -1830,3 +1830,58 @@ fn language_preferences_reopen_and_reject_inconsistent_updates_atomically() {
         assert_eq!(settings(&db)["unlistedLanguage"], tag);
     }
 }
+
+// Keep: an older build rejects a settings key it does not know, so a row with both model
+// switches off must keep the bytes that build wrote. The literal is value_json as stored by
+// commit 9326d10, the last build without the switches.
+#[test]
+fn rows_with_both_model_switches_off_match_the_build_before_them() {
+    const EARLIER: &str = r#"{"customPrompt":"Invented note","debugLoggingEnabled":true,"fallbackShortcut":"CommandOrControl+Shift+Space","favoriteLanguages":["es","en","pt"],"historyRetentionDays":30,"language":null,"languageMode":"dynamic","launchAtLogin":false,"pasteAfterTranscription":true,"phrasebookTerms":["Zorvex"],"providerId":"deepgram-nova-3","providerKeySaved":{"deepgram-nova-3":false,"elevenlabs-scribe-v2":false,"groq-whisper-turbo":false,"mistral-voxtral-3":false,"openai-gpt-4o-mini-transcribe":false,"xai-stt":false},"providerKeyStatuses":{},"pushToTalkShortcut":"Fn","recopyOnDoubleTap":true,"restoreClipboard":true,"runInBackground":false,"voiceIsolation":true}"#;
+    let path = test_database("model-switches");
+    let storage = initialized(&path);
+    let connection = Connection::open(&path).unwrap();
+    let stored = || {
+        connection
+            .query_row("SELECT value_json FROM settings WHERE id=1", [], |row| {
+                row.get::<_, String>(0)
+            })
+            .unwrap()
+    };
+    // The same choices, saved by this build.
+    storage
+        .update_settings(
+            0,
+            serde_json::from_value(serde_json::json!({
+                "pushToTalkShortcut": "Fn",
+                "providerId": "deepgram-nova-3",
+                "voiceIsolation": true,
+                "languageMode": "dynamic",
+                "favoriteLanguages": ["es", "en", "pt"],
+                "phrasebookTerms": ["Zorvex"],
+                "customPrompt": "Invented note",
+                "debugLoggingEnabled": true
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(stored(), EARLIER);
+
+    // The earlier build's row loads with both switches off and survives unrelated saves.
+    connection
+        .execute("UPDATE settings SET value_json=?1", [EARLIER])
+        .unwrap();
+    let loaded = storage.read_settings().unwrap();
+    assert!(!loaded.settings.scribe_keep_fillers);
+    assert!(!loaded.settings.deepgram_share_audio);
+    for debug in [false, true] {
+        let revision = storage.read_settings().unwrap().revision;
+        let patch = SettingsPatch {
+            debug_logging_enabled: Some(debug),
+            ..Default::default()
+        };
+        storage.update_settings(revision, patch).unwrap();
+    }
+    assert_eq!(stored(), EARLIER);
+    drop(storage);
+    cleanup(&path);
+}

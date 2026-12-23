@@ -345,6 +345,12 @@
           "markdownDescription": "Enables the get_persisted_transcript command without any pre-configured scope."
         },
         {
+          "description": "Enables the get_phrasebook_fit command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-get-phrasebook-fit",
+          "markdownDescription": "Enables the get_phrasebook_fit command without any pre-configured scope."
+        },
+        {
           "description": "Enables the get_polish_credentials command without any pre-configured scope.",
           "type": "string",
           "const": "allow-get-polish-credentials",
@@ -781,6 +787,12 @@
           "type": "string",
           "const": "deny-get-persisted-transcript",
           "markdownDescription": "Denies the get_persisted_transcript command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the get_phrasebook_fit command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-get-phrasebook-fit",
+          "markdownDescription": "Denies the get_phrasebook_fit command without any pre-configured scope."
         },
         {
           "description": "Denies the get_polish_credentials command without any pre-configured scope.",

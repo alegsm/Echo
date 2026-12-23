@@ -14,6 +14,8 @@ pub fn legacy_settings(settings: &PersistedSettings) -> serde_json::Value {
         "transcriptionSource",
         "localModel",
         "appleSpeechLocale",
+        "scribeKeepFillers",
+        "deepgramShareAudio",
         "languageMode",
         "favoriteLanguages",
         "unlistedLanguage",

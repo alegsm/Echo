@@ -10,7 +10,7 @@
   import EchoMark from '#lib/ui/brand/EchoMark.svelte';
   import { getDashboardContext } from '../context.js';
   import { createSetupController } from './setup-controller';
-  import { modelLabel } from './provider-selection';
+  import { modelLabel, sharingNotice } from './provider-selection';
   import { desktopPlatform } from './permissions-controller';
   import PermissionsPanel from './PermissionsPanel.svelte';
   import DashboardCard from '../layout/DashboardCard.svelte';
@@ -74,7 +74,7 @@
           </div>
           <p class="hint" role="status">{saving ? 'Saving source…' : local
             ? `${localLabel(ctx.settings().localModel, ctx.settings().appleSpeechLocale)} selected. New recordings stay on this device.`
-            : `Hosted selected. New recordings go to ${provider}.`}</p>
+            : `Hosted selected. New recordings go to ${provider}. ${sharingNotice(ctx.settings(), ctx.settings().providerId)}`.trim()}</p>
         </DashboardCard>
         <h2>On this device · {models.length + Number(apple.visible())} models</h2>
         {#each models as controller (controller.modelId)}

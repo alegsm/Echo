@@ -42,6 +42,12 @@ fn encode(settings: &PersistedSettings, marker: Option<&str>) -> StorageResult<S
     if !settings.voice_isolation {
         fields.remove("voiceIsolation");
     }
+    if !settings.scribe_keep_fillers {
+        fields.remove("scribeKeepFillers");
+    }
+    if !settings.deepgram_share_audio {
+        fields.remove("deepgramShareAudio");
+    }
     if settings.language_mode != LanguageMode::Dynamic {
         fields.remove("languageMode");
     }
@@ -280,6 +286,10 @@ pub(super) fn read(connection: &Connection) -> StorageResult<SettingsEnvelope> {
         _microphone_input: Option<String>,
         #[serde(default, rename = "voiceIsolation")]
         _voice_isolation: bool,
+        #[serde(default, rename = "scribeKeepFillers")]
+        _scribe_keep_fillers: bool,
+        #[serde(default, rename = "deepgramShareAudio")]
+        _deepgram_share_audio: bool,
         #[serde(default, rename = "recordingSounds")]
         _recording_sounds: bool,
         #[serde(default, rename = "recordingSoundVolume")]
@@ -463,46 +473,46 @@ fn voice_isolation_old_rows_default_off_and_ambiguous_rows_fail_closed() {
     let path = directory.path().join("synthetic.sqlite3");
     let storage = super::test_support::initialized(&path);
     let settings = storage.read_settings().unwrap().settings;
-    assert_eq!(
-        serde_json::to_value(&settings).unwrap()["voiceIsolation"],
-        false
-    );
+    const SWITCHES: [&str; 3] = ["voiceIsolation", "scribeKeepFillers", "deepgramShareAudio"];
     let connection = storage.lock().unwrap();
     let original = encode(&settings, None).unwrap();
-    assert!(!original.contains("voiceIsolation"));
-    for (extra, valid) in [
-        (r#""microphoneInput":null"#, false),
-        (r#""microphoneInput":"device""#, false),
-        (r#""microphoneInput":"a","microphoneInput":"b""#, false),
-        (r#""recordingSounds":false,"recordingSounds":true"#, false),
-        (
-            r#""recordingSoundVolume":20,"recordingSoundVolume":30"#,
-            false,
-        ),
-        (r#""recordingSounds":null"#, false),
-        (r#""recordingSoundVolume":null"#, false),
-        (r#""recordingSoundVolume":101"#, false),
-        (r#""voiceIsolation":true"#, true),
-        (r#""voiceIsolation":null"#, false),
-        (r#""voiceIsolation":1"#, false),
-        (r#""voiceIsolation":true,"voiceIsolation":false"#, false),
-    ] {
-        let row = format!("{{{},{}", extra, &original[1..]);
+    for key in SWITCHES {
+        assert_eq!(serde_json::to_value(&settings).unwrap()[key], false);
+        assert!(!original.contains(key));
+    }
+    let load = |extra: &str| {
+        let row = format!("{{{extra},{}", &original[1..]);
         connection
             .execute("UPDATE settings SET value_json=?1", [row])
             .unwrap();
-        let result = read(&connection);
-        if valid {
-            let enabled = result.unwrap().settings;
-            assert_eq!(
-                serde_json::to_value(&enabled).unwrap()["voiceIsolation"],
-                true
-            );
-            assert!(encode(&enabled, None)
-                .unwrap()
-                .contains(r#""voiceIsolation":true"#));
-        } else {
-            assert!(result.is_err());
+        read(&connection)
+    };
+    for extra in [
+        r#""microphoneInput":null"#,
+        r#""microphoneInput":"device""#,
+        r#""microphoneInput":"a","microphoneInput":"b""#,
+        r#""recordingSounds":false,"recordingSounds":true"#,
+        r#""recordingSoundVolume":20,"recordingSoundVolume":30"#,
+        r#""recordingSounds":null"#,
+        r#""recordingSoundVolume":null"#,
+        r#""recordingSoundVolume":101"#,
+    ] {
+        assert!(load(extra).is_err(), "{extra}");
+    }
+    for key in SWITCHES {
+        let on = format!(r#""{key}":true"#);
+        let enabled = load(&on).unwrap().settings;
+        let wire = serde_json::to_value(&enabled).unwrap();
+        for other in SWITCHES {
+            assert_eq!(wire[other], other == key, "{key} {other}");
+        }
+        assert!(encode(&enabled, None).unwrap().contains(&on));
+        for extra in [
+            format!(r#""{key}":null"#),
+            format!(r#""{key}":1"#),
+            format!(r#"{on},"{key}":false"#),
+        ] {
+            assert!(load(&extra).is_err(), "{extra}");
         }
     }
 }

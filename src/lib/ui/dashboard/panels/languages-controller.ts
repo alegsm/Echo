@@ -26,8 +26,9 @@ export function recognitionGuide(settings: EchoSettings) {
   if (!acceptsFavorites(provider.id)) {
     return `${provider.label} detects speech in Dynamic mode. For multiple hints, choose OpenAI, Deepgram or ElevenLabs Scribe v3.`;
   }
-  const main = provider.id === 'elevenlabs-scribe-v3' ? ' The first is the main language.' : '';
-  return `${provider.label} receives all your favorites as hints in Dynamic mode.${main}`;
+  const main = provider.id === 'elevenlabs-scribe-v3'
+    ? 'Your main language goes first; the others are secondary.' : 'Only ElevenLabs Scribe v3 uses your main language.';
+  return `${provider.label} receives all your favorites as hints in Dynamic mode. ${main}`;
 }
 
 export function polishGuide(settings: EchoSettings) {
@@ -118,6 +119,12 @@ export function createLanguagesController(
       const selected = ctx.settings().favoriteLanguages;
       const language = languages.find(code => code === id);
       if (language && !selected.includes(language)) return favorites([...selected, language]);
+    },
+    /** The first favorite is the main language. */
+    makeMain: (id: string) => {
+      const selected = ctx.settings().favoriteLanguages;
+      const main = selected.find(code => code === id);
+      if (main && main !== selected[0]) return favorites([main, ...selected.filter(code => code !== main)]);
     },
     remove: (id: LanguageId) => favorites(ctx.settings().favoriteLanguages.filter(code => code !== id)),
     dispose: () => { disposed = true; }

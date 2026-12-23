@@ -23,6 +23,7 @@ macro_rules! for_each_echo_command {
             probe_provider => crate::commands::stt::probe_provider,
             cancel_transcription_job => crate::commands::stt::cancel_transcription_job,
             report_transcript_delivery => crate::commands::stt::report_transcript_delivery,
+            get_phrasebook_fit => crate::commands::stt::get_phrasebook_fit,
             get_persisted_settings => crate::commands::storage::settings::get_persisted_settings,
             update_persisted_settings => crate::commands::storage::settings::update_persisted_settings,
             get_replacement_rules => crate::commands::storage::replacements::get_replacement_rules,
@@ -614,6 +615,7 @@ mod tests {
             serde_json::from_str(include_str!("../gen/schemas/capabilities.json")).unwrap();
         for command in [
             "list_microphone_inputs",
+            "get_phrasebook_fit",
             "get_polish_credentials",
             "inspect_polish_credential",
             "save_polish_key",

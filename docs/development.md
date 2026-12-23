@@ -34,6 +34,8 @@ Before downgrading to a build without input selection, choose **System default**
 
 Before downgrading to a build without Voice isolation, turn it off in Settings > Microphone in the newer build. This removes `voiceIsolation` from the saved row. Older builds reject that key. Other downgrade restrictions still apply.
 
+Before downgrading to a build without these model settings, turn off Keep filler words and Share audio for training in Transcription > Hosted models in the newer build. Wait for each save, quit Echo, and verify the settings row omits `scribeKeepFillers` and `deepgramShareAudio`. Older builds reject those keys.
+
 For a downgrade to the immediate predecessor of Languages, first open Settings → Languages in the newer build. Leave Dynamic by choosing Automatic or Fixed. If the Fixed menu includes a saved tag outside the ten standard choices, restore it as Fixed. Remove every favorite. Quit Echo and verify the settings JSON in `echo.sqlite3` has no `languageMode`, `favoriteLanguages` or `unlistedLanguage` keys. This preserves History. Older destination restrictions still apply. Downgrading cannot recall information already sent.
 
 Choosing Q8_0 without a saved Apple Speech language writes the marker `[3,source,model]`. With a saved Apple language, Echo uses `[2,source,model,locale]`. Switching back to Hosted or Q4_K_M keeps the explicit model field. Restore a pre-Q8 backup before returning to a build without Q8 support. See [Storage](architecture.md#storage) for the older formats.

@@ -426,6 +426,20 @@ mod tests {
 
     #[test]
     fn recording_sounds_persist_only_nondefaults_and_reject_invalid_changes() {
+        const MODEL_SWITCHES: [&str; 2] = ["scribeKeepFillers", "deepgramShareAudio"];
+        for key in MODEL_SWITCHES {
+            for invalid in [
+                format!(r#"{{"{key}":null}}"#),
+                format!(r#"{{"{key}":1}}"#),
+                format!(r#"{{"{key}":"true"}}"#),
+                format!(r#"{{"{key}":true,"{key}":false}}"#),
+            ] {
+                assert!(
+                    serde_json::from_str::<SettingsPatch>(&invalid).is_err(),
+                    "{invalid}"
+                );
+            }
+        }
         for invalid in [
             r#"{"recordingSounds":null}"#,
             r#"{"recordingSounds":1}"#,
@@ -493,6 +507,29 @@ mod tests {
         let reset = save(&storage, 2, serde_json::json!({"recordingSoundVolume":50})).unwrap();
         assert_eq!(reset.current.settings, original.settings);
         assert_eq!(row(), legacy);
+
+        // Each model switch stores its own key alone while it is on, and nothing while off.
+        let mut storage = storage;
+        let mut revision = reset.current.revision;
+        for key in MODEL_SWITCHES {
+            let on = save(&storage, revision, serde_json::json!({key:true})).unwrap();
+            assert_eq!(
+                serde_json::to_value(&on).unwrap()["changedFields"],
+                serde_json::json!([key])
+            );
+            let mut expected: serde_json::Value = serde_json::from_str(&legacy).unwrap();
+            expected[key] = true.into();
+            assert_eq!(row(), expected.to_string());
+            drop(storage);
+            storage = crate::storage::test_support::initialized(&path);
+            assert_eq!(storage.read_settings().unwrap(), on.current);
+            assert!(save(&storage, revision, serde_json::json!({key:false})).is_err());
+            assert_eq!(storage.read_settings().unwrap(), on.current);
+            let off = save(&storage, revision + 1, serde_json::json!({key:false})).unwrap();
+            assert_eq!(off.current.settings, original.settings);
+            assert_eq!(row(), legacy);
+            revision = off.current.revision;
+        }
     }
 
     #[test]
@@ -615,6 +652,7 @@ mod tests {
                 SettingsPatch {
                     recording_sounds: Some(true),
                     recording_sound_volume: Some(0),
+                    deepgram_share_audio: Some(true),
                     ..Default::default()
                 },
                 None,

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-get-phrasebook-fit"
+description = "Enables the get_phrasebook_fit command without any pre-configured scope."
+commands.allow = ["get_phrasebook_fit"]
+
+[[permission]]
+identifier = "deny-get-phrasebook-fit"
+description = "Denies the get_phrasebook_fit command without any pre-configured scope."
+commands.deny = ["get_phrasebook_fit"]

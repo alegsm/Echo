@@ -35,18 +35,19 @@ test('revision conflict reloads committed settings before returning the error', 
   expect(store.get()?.language).toBe('fr');
 });
 
-test('missing voice isolation defaults off, and malformed IPC values cannot enable it', async () => {
-  const read = voiceIsolation => createNativeStorageClient({
-    async invoke() { return { revision: 7, settings: { ...defaultSettings, voiceIsolation } }; }
+test.each(['voiceIsolation', 'scribeKeepFillers', 'deepgramShareAudio'])('missing %s defaults off, and malformed IPC values cannot enable it', async (key) => {
+  const read = value => createNativeStorageClient({
+    async invoke() { return { revision: 7, settings: { ...defaultSettings, [key]: value } }; }
   }).getSettings();
-  expect((await read(undefined)).settings.voiceIsolation).toBe(false);
+  expect((await read(undefined)).settings[key]).toBe(false);
   for (const malformed of [null, 'false', 1]) {
-    await expect(read(malformed)).rejects.toThrow('Invalid voice isolation setting');
+    await expect(read(malformed)).rejects.toThrow(/^Invalid (voice isolation|model) setting\.$/);
   }
 });
 
 // Keep: switches reach native storage as plain booleans and read back from the committed row.
-test.each([['recopyOnDoubleTap', true], ['voiceIsolation', false], ['recordingSounds', false]])('%s round-trips through the native settings client', async (key, initial) => {
+test.each([['recopyOnDoubleTap', true], ['voiceIsolation', false], ['recordingSounds', false],
+  ['scribeKeepFillers', false], ['deepgramShareAudio', false]])('%s round-trips through the native settings client', async (key, initial) => {
   let revision = 1;
   let settings = { ...defaultSettings };
   const patches = [];

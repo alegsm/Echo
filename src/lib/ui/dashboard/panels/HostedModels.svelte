@@ -5,9 +5,10 @@
   import { getDashboardContext } from '../context';
   import DashboardCard from '../layout/DashboardCard.svelte';
   import ModelHeading from './ModelHeading.svelte';
+  import ModelOption from './ModelOption.svelte';
   import ProviderPanel from './ProviderPanel.svelte';
   import { keepCardFocus, keyInvalid, keySaved, sharesKey, visibleProviders } from './provider-controller';
-  import { modelFacts, modelLabel, names, operationFor, selectionLocked, saveDestination, type ProviderOperation } from './provider-selection';
+  import { modelFacts, modelLabel, modelOptions, names, operationFor, selectionLocked, saveDestination, type ProviderOperation } from './provider-selection';
 
   const ctx = getDashboardContext();
   const initial = $state<ProviderOperation>({ busy: false, checking: null });
@@ -61,6 +62,7 @@
   {@const id = option.id}
   {@const saved = keySaved(ctx, id)}
   {@const active = ctx.settings().transcriptionSource === 'hosted' && ctx.settings().providerId === id}
+  {@const setting = modelOptions[id]}
   {@const action = saved ? 'Manage key' : 'Add key'}
   <article id="provider-{id}" class="model-card" class:active>
     <DashboardCard padding="14px 15px">
@@ -84,6 +86,7 @@
       <ul class="model-facts" aria-label="{names[option.model]} details">
         {#each modelFacts(option) as fact (fact)}<li>{fact}</li>{/each}
       </ul>
+      {#if setting}<ModelOption option={setting} {operation} />{/if}
       {#if saved && keyInvalid(ctx, id)}
         <p class="warning">Key needs attention. Check or replace it before recording.</p>
       {:else if active && !saved}

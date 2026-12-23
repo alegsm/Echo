@@ -8,6 +8,7 @@ import type {
   EchoRuntimeEvent,
   EchoSnapshot,
   PermissionKind,
+  PhrasebookFit,
   RepeatOutcome,
   ProviderKeySearchOutcome
 } from '#lib/core/types.ts';
@@ -244,6 +245,11 @@ class DesktopRuntime implements EchoRuntime {
       // The store reloads before rejecting. Retry status metadata once if settings advanced.
       return this.settings.update(patch);
     }
+  }
+
+  async getPhrasebookFit() {
+    await this.ready;
+    return this.options.boundary.invoke<PhrasebookFit>('get_phrasebook_fit');
   }
 
   async getSnapshot() {

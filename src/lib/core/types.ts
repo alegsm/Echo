@@ -62,6 +62,9 @@ export type EchoSnapshot = {
 /** Outcome of an explicit saved-key search; it never carries the key. */
 export type ProviderKeySearchOutcome = 'found' | 'not_found' | 'invalid' | 'unavailable' | 'already_saved' | 'save_failed';
 
+/** What the selected model receives of the Phrasebook and custom prompt. Local has no provider. */
+export type PhrasebookFit = { providerId: ProviderId | null; saved: number; sent: number; promptCut: boolean };
+
 export type PartialTranscriptStatus = 'retrying' | 'gap' | 'recovered';
 
 /** Half-open UTF-16 ranges within bounded, complete word tails. */
@@ -145,6 +148,7 @@ export interface EchoRuntime {
   }>;
   getSettings(): Promise<EchoSettings>;
   updateSettings(patch: Partial<EchoSettings>, change?: DestinationChange): Promise<EchoSettings>;
+  getPhrasebookFit(): Promise<PhrasebookFit>;
   getSnapshot(): Promise<EchoSnapshot>;
   subscribe(listener: (event: EchoRuntimeEvent) => void): () => void;
   listMicrophoneInputs(): Promise<MicrophoneInput[]>;

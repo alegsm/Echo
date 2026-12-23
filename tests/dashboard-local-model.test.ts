@@ -58,6 +58,7 @@ async function mount(initial = snapshot(1, 'missing'), transcriptionSource: 'hos
   const subscriptions: [string, string][] = [];
   let engineListener = 0, speechListener = 0;
   const permissionCalls: [string, unknown][] = [];
+  let fitReads = 0;
   const granted = { status: 'granted', granted: true };
   const permissions = { platform: 'macos', microphone: { status: 'denied', granted: false },
     accessibility: granted, input_monitoring: granted };
@@ -146,6 +147,9 @@ async function mount(initial = snapshot(1, 'missing'), transcriptionSource: 'hos
         case 'request_desktop_permission':
           permissionCalls.push([command, args]);
           return { ...permissions, microphone: granted };
+        case 'get_phrasebook_fit':
+          fitReads++;
+          return { providerId: settings.providerId, saved: 3, sent: 2, promptCut: false };
         case 'get_launch_at_login_status': return { registered: false };
         case 'get_diagnostic_context': return { logFilePath: 'fixture' };
         case 'provider_api_key_presence': return Object.fromEntries(providerOptions.map(({ id }) => [id, hasKey(settings, id)]));
@@ -217,7 +221,7 @@ async function mount(initial = snapshot(1, 'missing'), transcriptionSource: 'hos
       await settle();
     },
     card: () => h.target.querySelector('#apple-speech')!.textContent!,
-    keyTargets, read: () => settings, stops,
+    keyTargets, read: () => settings, stops, fitReads: () => fitReads,
     holdEngineRead() {
       let release!: (value: unknown) => void;
       engineRead = new Promise(resolve => { release = resolve; });
@@ -892,6 +896,93 @@ test('leaving Local requires consent tied to the observed target and revision', 
     await m.click('dialog[open] button:last-child');
     expect(m.patches).toEqual([]);
     expect(m.read().providerId).toBe(providerOptions[2].id);
+  } finally { await m.h.cleanup(); }
+});
+
+// Keep: the dialog is the one confirmation before Local audio starts going to a provider.
+test.each([
+  ['deepgram-nova-3', true], ['deepgram-nova-3', false], ['groq-whisper-turbo', true]
+] as const)('leaving Local for %s with sharing %p describes audio sharing only for Deepgram', async (providerId, deepgramShareAudio) => {
+  const m = await mount(snapshot(1, 'installed'), 'local', false, q4, { providerId, deepgramShareAudio });
+  try {
+    await m.local();
+    await m.choose('hosted');
+    const description = described(m, m.h.target.querySelector('dialog[open]')!);
+    expect(description).toContain('Echo will upload future recordings');
+    expect(description.includes('Share audio for training is on for Deepgram.')).toBe(deepgramShareAudio && providerId === 'deepgram-nova-3');
+  } finally { await m.h.cleanup(); }
+});
+
+function described(m: Awaited<ReturnType<typeof mount>>, node: Pick<HTMLButtonElement, 'getAttribute'>) {
+  return node.getAttribute('aria-describedby')!.split(' ').map(id => m.h.window.document.getElementById(id)!.textContent).join(' ');
+}
+
+// Keep: a privacy choice must save alone, never show an uncommitted position, and send nothing.
+test.each(['hosted', 'local'] as const)('model switches save only their own setting while %s is selected', async (source) => {
+  const m = await mount(snapshot(1, 'installed'), source, false, q4, {
+    providerKeySaved: { 'deepgram-nova-3': true, 'xai-stt': true } });
+  const scribe = '#provider-elevenlabs-scribe-v3 [role="switch"]', deepgram = '#provider-deepgram-nova-3 [role="switch"]';
+  const at = (selector: string) => m.h.target.querySelector<HTMLButtonElement>(selector)!;
+  const state = (selector: string) => ['aria-checked', 'aria-disabled'].map(name => at(selector).getAttribute(name));
+  try {
+    await m.providers();
+    await m.click('[data-section="hosted"]');
+    m.credentials.length = 0;
+    const destination = m.h.target.querySelector('.destination')?.textContent;
+    // Groq, OpenAI and the older xAI show no switch. Scribe v3 shows one without a key.
+    expect([...m.h.target.querySelectorAll('.model-card [role="switch"]')].map(node => [node.closest('article')!.id, node.getAttribute('aria-label')])).toEqual([
+      ['provider-elevenlabs-scribe-v3', 'Keep filler words'], ['provider-deepgram-nova-3', 'Share audio for training']
+    ]);
+    expect(m.h.target.querySelector('#provider-xai-stt')).not.toBeNull();
+    for (const text of ['Off: Scribe v3 leaves out', 'On: Echo asks it to keep them', 'next recording']) expect(described(m, at(scribe))).toContain(text);
+    for (const text of ['Off: Deepgram keeps your audio only as long as', 'On: your requests join', 'can’t recall audio already shared', 'next recording']) {
+      expect(described(m, at(deepgram))).toContain(text);
+    }
+    await m.click('#provider-deepgram-nova-3 .manage');
+    const controls = [...m.h.target.querySelectorAll('#provider-deepgram-nova-3 :is(button, input):not(dialog *)')];
+    expect(controls.slice(0, 4).map(node => node.getAttribute('aria-label') ?? node.id)).toEqual(
+      ['Manage key for Deepgram', 'Use model Nova-3', 'Share audio for training', 'provider-key']);
+
+    const release = m.hold();
+    await m.click(deepgram);
+    expect(state(deepgram)).toEqual(['false', 'true']);
+    expect(state(scribe)).toEqual(['false', 'true']);
+    expect(at(deepgram).hasAttribute('disabled')).toBe(false);
+    expect(m.h.window.document.activeElement).toBe(at(deepgram) as never);
+    await m.click(scribe);
+    at(deepgram).focus();
+    release();
+    await m.settle();
+    expect(m.writes).toHaveLength(1);
+    expect(state(deepgram)).toEqual(['true', 'false']);
+    expect(state(scribe)).toEqual(['false', 'false']);
+    expect(m.h.window.document.activeElement).toBe(at(deepgram) as never);
+
+    // Recording does not lock the switch; the change applies from the next one.
+    await m.state('recording');
+    await m.click(scribe);
+    await m.state('idle');
+    expect(state(scribe)).toEqual(['true', 'false']);
+    expect(m.patches).toEqual([{ deepgramShareAudio: true }, { scribeKeepFillers: true }]);
+
+    m.reject(true);
+    await m.click(deepgram);
+    expect(state(deepgram)).toEqual(['true', 'false']);
+    expect(m.h.window.document.activeElement).toBe(at(deepgram) as never);
+    const alerts = () => [...m.h.target.querySelectorAll('.model-card [role="alert"]')].map(node => [node.closest('article')!.id, node.textContent]);
+    expect(alerts()).toEqual([['provider-deepgram-nova-3', 'Setting could not be saved. Try again.']]);
+    m.reject(false);
+    await m.click(deepgram);
+    expect(state(deepgram)).toEqual(['false', 'false']);
+    expect(alerts()).toEqual([]);
+    expect(m.patches.slice(2)).toEqual([{ deepgramShareAudio: false }]);
+    expect(m.read()).toMatchObject({ scribeKeepFillers: true, transcriptionSource: source, providerId: 'groq-whisper-turbo' });
+    expect(m.h.target.querySelector('.destination')?.textContent).toBe(destination!);
+
+    await m.click('nav [aria-label="Phrasebook"]');
+    expect(m.fitReads()).toBeGreaterThan(0);
+    expect(m.h.target.querySelector('.phrasebook-panel [role="status"]')?.textContent).toContain('uses 2 of 3 terms.');
+    expect(m.credentials.filter(command => command !== 'provider_api_key_presence')).toEqual([]);
   } finally { await m.h.cleanup(); }
 });
 
@@ -1583,5 +1674,50 @@ test('shared Languages keeps the legacy tag and ordered favorites through failed
     expect(m.h.target.querySelector('#language-error')).toBeNull();
     expect(field('language-mode').value).toBe('fixed');
     expect(m.patches).toHaveLength(5);
+  } finally { await m.h.cleanup(); }
+});
+
+// Keep: the first favorite is the main language, so choosing one is a reorder of saved favorites.
+test('Main language reorders favorites in Dynamic only, and a refused choice resets the select', async () => {
+  const m = await mount(snapshot(1, 'missing'), 'hosted', true, q4,
+    { languageMode: 'dynamic', language: undefined, favoriteLanguages: ['es', 'en', 'pt'] });
+  const field = (id: string) => m.h.target.querySelector<HTMLSelectElement>('#' + id);
+  const change = async (id: string, value: string) => {
+    const select = field(id)!;
+    select.focus();
+    select.value = value;
+    select.dispatchEvent(new m.h.window.Event('change', { bubbles: true }));
+    await m.settle();
+  };
+  const main = () => {
+    const select = field('main-language')!;
+    return { value: select.value, options: [...select.querySelectorAll('option')].map(option => option.textContent) };
+  };
+  try {
+    await m.settings();
+    expect(m.h.target.querySelector('label[for="main-language"]')?.textContent).toBe('Main language');
+    expect(main()).toEqual({ value: 'es', options: ['Spanish', 'English', 'Portuguese'] });
+    await change('main-language', 'pt');
+    expect(m.patches).toEqual([{ languageMode: 'dynamic', language: null, favoriteLanguages: ['pt', 'es', 'en'], unlistedLanguage: null }]);
+    expect(main().value).toBe('pt');
+    expect(m.h.window.document.activeElement?.id).toBe('main-language');
+    m.reject(true);
+    await change('main-language', 'en');
+    expect(main().value).toBe('pt');
+    expect(m.h.window.document.activeElement?.id).toBe('main-language');
+    expect(m.h.target.querySelector('#language-error')?.textContent).toContain('could not be saved');
+    m.reject(false);
+    await m.providers();
+    await m.settings();
+    expect(main()).toEqual({ value: 'pt', options: ['Portuguese', 'Spanish', 'English'] });
+    await m.click('button[aria-label="Remove Portuguese"]');
+    expect(m.read().favoriteLanguages).toEqual(['es', 'en']);
+    expect(main()).toEqual({ value: 'es', options: ['Spanish', 'English'] });
+    await change('language-mode', 'fixed');
+    expect(field('main-language')).toBeNull();
+    expect(field('transcription-language')).not.toBeNull();
+    await change('language-mode', 'automatic');
+    expect(field('main-language')).toBeNull();
+    expect(field('transcription-language')).toBeNull();
   } finally { await m.h.cleanup(); }
 });

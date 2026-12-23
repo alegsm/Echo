@@ -151,6 +151,12 @@ pub struct PersistedSettings {
     #[serde(default)]
     pub local_model: LocalModel,
     pub apple_speech_locale: Option<String>,
+    /// Off asks Scribe v3 to leave out filler words and false starts.
+    #[serde(default)]
+    pub scribe_keep_fillers: bool,
+    /// Off opts every Deepgram request out of model training.
+    #[serde(default)]
+    pub deepgram_share_audio: bool,
     pub push_to_talk_shortcut: String,
     pub fallback_shortcut: Option<String>,
     pub provider_id: String,
@@ -196,6 +202,8 @@ impl Default for PersistedSettings {
             transcription_source: TranscriptionSource::Hosted,
             local_model: LocalModel::default(),
             apple_speech_locale: None,
+            scribe_keep_fillers: false,
+            deepgram_share_audio: false,
             push_to_talk_shortcut: if cfg!(any(target_os = "windows", target_os = "linux")) {
                 "Control+Windows"
             } else {
@@ -266,6 +274,18 @@ pub struct SettingsPatch {
         skip_serializing_if = "Option::is_none"
     )]
     pub apple_speech_locale: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "explicit_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub scribe_keep_fillers: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "explicit_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub deepgram_share_audio: Option<bool>,
     pub push_to_talk_shortcut: Option<String>,
     #[serde(default, skip_serializing_if = "PatchValue::is_missing")]
     pub fallback_shortcut: PatchValue<String>,
@@ -355,6 +375,8 @@ pub enum SettingsField {
     TranscriptionSource,
     LocalModel,
     AppleSpeechLocale,
+    ScribeKeepFillers,
+    DeepgramShareAudio,
     ProviderId,
     ProviderKeyStatuses,
     ProviderKeySaved,

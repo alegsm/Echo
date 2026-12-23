@@ -74,13 +74,14 @@ test('Settings composes the available sections in order without section navigati
 
 // Keep: the language panel says which models take favorites, and that Scribe v3 has a main one.
 test.each([
-  ['elevenlabs-scribe-v3', 'ElevenLabs receives all your favorites as hints in Dynamic mode. The first is the main language.'],
-  ['deepgram-nova-3', 'Deepgram receives all your favorites as hints in Dynamic mode. '],
+  ['elevenlabs-scribe-v3', 'ElevenLabs receives all your favorites as hints in Dynamic mode. Your main language goes first; the others are secondary.'],
+  ['deepgram-nova-3', 'Deepgram receives all your favorites as hints in Dynamic mode. Only ElevenLabs Scribe v3 uses your main language.'],
+  ['openai-gpt-4o-mini-transcribe', 'OpenAI receives all your favorites as hints in Dynamic mode. Only ElevenLabs Scribe v3 uses your main language.'],
   ['elevenlabs-scribe-v2', 'choose OpenAI, Deepgram or ElevenLabs Scribe v3.']
 ] as const)('Languages explains how %s uses favorites', (providerId, guide) => {
   const html = render({ providerId });
   expect(html).toContain(guide);
-  expect(html.includes('main language')).toBe(providerId === 'elevenlabs-scribe-v3');
+  expect(html.includes('main language')).toBe(providerId !== 'elevenlabs-scribe-v2');
 });
 
 test('the sidebar brand shows the Echo mark alone, without the word Echo', () => {
@@ -121,7 +122,8 @@ async function readSetup(...args: Parameters<typeof renderSetup>) {
         id: tile.id.replace('provider-', ''), name: label(tile), description: referenced(tile, 'aria-describedby')
       }))
     })).filter(({ tiles }) => tiles.length);
-    return { groups, text: document.body.textContent, keyField: document.querySelector('#provider-key')?.getAttribute('type') };
+    return { groups, text: document.body.textContent,
+      source: [...document.querySelectorAll('[role="status"]')].map(label).find((line) => line.includes(' selected. ')), keyField: document.querySelector('#provider-key')?.getAttribute('type') };
   } finally { await window.happyDOM.close(); }
 }
 
@@ -166,6 +168,18 @@ test.each([
   expect(olderTiles.map(({ id }) => id)).toEqual([...older]);
   for (const { description } of olderTiles) expect(description).toContain('Provider billing applies.');
   expect(text.includes('This key is shared by Scribe v2 and Scribe v3.')).toBe(providerId.startsWith('elevenlabs'));
+});
+
+// Keep: Setup saves a destination without a dialog, so its tile and status name audio sharing.
+test.each([
+  ['deepgram-nova-3', true], ['deepgram-nova-3', false], ['groq-whisper-turbo', true]
+] as const)('Setup with %s selected and sharing %p names audio sharing only for Deepgram', async (providerId, deepgramShareAudio) => {
+  const notice = 'Share audio for training is on for Deepgram.';
+  const { groups, source } = await readSetup({ providerId, deepgramShareAudio });
+  const named = groups.flatMap(({ tiles }) => tiles).filter(({ description }) => description.includes(notice));
+  expect(named.map(({ id }) => id)).toEqual(deepgramShareAudio ? ['deepgram-nova-3'] : []);
+  expect(source).toContain('Hosted selected.');
+  expect(source!.includes(notice)).toBe(deepgramShareAudio && providerId === 'deepgram-nova-3');
 });
 
 // Keep: a tile's explicit name hides its content, so only the description can carry the key warning.

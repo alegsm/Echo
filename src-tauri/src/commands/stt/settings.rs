@@ -5,7 +5,7 @@ use crate::services::credentials;
 use crate::services::dictation::{
     FrozenJobSettings, LanguageContext, SttJobError, SttJobErrorCode, SttJobStage,
 };
-use crate::storage::{EchoStorage, LanguageMode, PersistedSettings};
+use crate::storage::{EchoStorage, LanguageMode, PersistedSettings, TranscriptionSource};
 
 use super::errors::{credential_error, credential_unavailable, settings_unavailable};
 
@@ -24,16 +24,9 @@ pub(crate) fn freeze_settings(
     models: &std::sync::Arc<crate::services::local_models::LocalModels>,
     speech: Option<&crate::services::apple_speech::AppleSpeech>,
 ) -> Result<FrozenJobSettings, SttJobError> {
-    let provider_id = ProviderId::try_from(settings.provider_id.as_str()).map_err(|_| {
-        SttJobError::new(
-            SttJobErrorCode::UnsupportedProvider,
-            SttJobStage::Settings,
-            false,
-            "Unsupported transcription provider.",
-        )
-    })?;
+    let provider_id = saved_provider(&settings)?;
     let mut frozen = freeze_provider_settings(&settings, provider_id)?;
-    if settings.transcription_source == crate::storage::TranscriptionSource::Local {
+    if settings.transcription_source == TranscriptionSource::Local {
         frozen.prompt = None;
         frozen.language = None;
         frozen.keyterms.clear();
@@ -54,9 +47,20 @@ pub(crate) fn freeze_settings(
             }
         });
     } else if frozen.diagnostics {
-        log_phrasebook_fit(&settings, provider_id);
+        log_phrasebook_fit(&phrasebook_fit(&settings)?);
     }
     Ok(frozen)
+}
+
+fn saved_provider(settings: &PersistedSettings) -> Result<ProviderId, SttJobError> {
+    ProviderId::try_from(settings.provider_id.as_str()).map_err(|_| {
+        SttJobError::new(
+            SttJobErrorCode::UnsupportedProvider,
+            SttJobStage::Settings,
+            false,
+            "Unsupported transcription provider.",
+        )
+    })
 }
 
 pub(crate) fn language_context(
@@ -88,7 +92,10 @@ pub(super) fn freeze_provider_settings(
         language: settings.language.clone(),
         prompt,
         keyterms: settings.phrasebook_terms.clone(),
-        options: RequestOptions::default(),
+        options: RequestOptions {
+            remove_fillers: !settings.scribe_keep_fillers,
+            training_opt_out: !settings.deepgram_share_audio,
+        },
         paste_after_transcription: settings.paste_after_transcription,
         restore_clipboard: settings.restore_clipboard,
         diagnostics: settings.debug_logging_enabled,
@@ -112,19 +119,51 @@ fn transcription_prompt(provider_id: ProviderId, settings: &PersistedSettings) -
     }
 }
 
-/// One record per recording whose model does not receive the whole Phrasebook or custom
-/// prompt. It carries counts only, never a term or prompt text.
-fn log_phrasebook_fit(settings: &PersistedSettings, provider_id: ProviderId) {
+/// What the selected model receives of the saved Phrasebook and custom prompt, as counts
+/// only. Local models receive neither.
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PhrasebookFit {
+    provider_id: Option<&'static str>,
+    saved: usize,
+    sent: usize,
+    prompt_cut: bool,
+}
+
+pub(super) fn phrasebook_fit(settings: &PersistedSettings) -> Result<PhrasebookFit, SttJobError> {
     let saved = settings.phrasebook_terms.len();
+    if settings.transcription_source == TranscriptionSource::Local {
+        return Ok(PhrasebookFit {
+            provider_id: None,
+            saved,
+            sent: 0,
+            prompt_cut: false,
+        });
+    }
+    let provider_id = saved_provider(settings)?;
     let fit = providers::vocabulary_fit(
         provider_id,
         settings.custom_prompt.as_deref(),
         &settings.phrasebook_terms,
     );
-    if fit.sent < saved || fit.prompt_cut {
+    Ok(PhrasebookFit {
+        provider_id: Some(provider_id.as_str()),
+        saved,
+        sent: fit.sent,
+        prompt_cut: fit.prompt_cut,
+    })
+}
+
+/// One record per recording whose model does not receive the whole Phrasebook or custom
+/// prompt. It carries counts only, never a term or prompt text.
+fn log_phrasebook_fit(fit: &PhrasebookFit) {
+    if let Some(provider) = fit
+        .provider_id
+        .filter(|_| fit.sent < fit.saved || fit.prompt_cut)
+    {
         log::info!(
-            "phrasebook_fit provider={} saved={saved} sent={} prompt_cut={}",
-            provider_id.as_str(),
+            "phrasebook_fit provider={provider} saved={} sent={} prompt_cut={}",
+            fit.saved,
             fit.sent,
             fit.prompt_cut,
         );
@@ -418,6 +457,31 @@ mod tests {
         cleanup(&path);
     }
 
+    // Keep: each switch reaches its own request option, and both options stay on by default.
+    #[test]
+    fn frozen_options_follow_their_own_model_switch() {
+        for (scribe_keep_fillers, deepgram_share_audio) in
+            [(false, false), (true, false), (false, true)]
+        {
+            let settings = PersistedSettings {
+                scribe_keep_fillers,
+                deepgram_share_audio,
+                ..Default::default()
+            };
+            for provider in [ProviderId::ElevenLabsScribeV3, ProviderId::DeepgramNova3] {
+                assert_eq!(
+                    freeze_provider_settings(&settings, provider)
+                        .unwrap()
+                        .options,
+                    RequestOptions {
+                        remove_fillers: !scribe_keep_fillers,
+                        training_opt_out: !deepgram_share_audio,
+                    }
+                );
+            }
+        }
+    }
+
     // Keep: the English Phrasebook sentence is sent only for English. Auto-detect and every
     // other saved language get the terms alone, so the prompt never pulls non-English audio
     // towards English. The user's own prompt is passed through unchanged when it fits. OpenAI
@@ -522,8 +586,8 @@ mod tests {
     }
 
     // Keep: Debug log says when a model does not receive the whole Phrasebook or custom
-    // prompt, with counts only. The log facade accepts one logger per process, so this runs
-    // in a child process.
+    // prompt, with counts only, and the dashboard reads the same counts. The log facade
+    // accepts one logger per process, so this runs in a child process.
     #[test]
     fn phrasebook_fit_is_logged_only_with_diagnostics_and_never_with_text() {
         const CHILD: &str = "ECHO_TEST_PHRASEBOOK_FIT_LOG_CHILD";
@@ -559,12 +623,36 @@ mod tests {
         let models = std::sync::Arc::new(crate::services::local_models::LocalModels::new(
             dir.path().into(),
         ));
-        let logged = |provider: ProviderId, debug: bool, terms: usize, prompt: &str| {
+        let app = tauri::test::mock_builder()
+            .manage(initialized(&dir.path().join("db")))
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let window = |label: &str| {
+            tauri::WebviewWindowBuilder::new(&app, label, Default::default())
+                .build()
+                .unwrap()
+        };
+        let (dashboard, overlay) = (window("dashboard"), window("overlay"));
+        let read = |patch: serde_json::Value| {
+            let storage = app.state::<EchoStorage>();
+            let revision = storage.read_settings().unwrap().revision;
+            storage
+                .update_settings(revision, serde_json::from_value(patch).unwrap())
+                .unwrap();
+            let fit =
+                tauri::async_runtime::block_on(super::super::get_phrasebook_fit(dashboard.clone()))
+                    .unwrap();
+            serde_json::to_value(fit).unwrap()
+        };
+        let fixtures = |count: usize| -> Vec<String> {
+            (0..count).map(|i| format!("Fixture {i:03}")).collect()
+        };
+        let logged = |provider: ProviderId, debug: bool, terms: &[String], prompt: &str| {
             RECORDS.0.lock().unwrap().clear();
             let settings = PersistedSettings {
                 provider_id: provider.as_str().into(),
                 debug_logging_enabled: debug,
-                phrasebook_terms: (0..terms).map(|i| format!("Fixture {i:03}")).collect(),
+                phrasebook_terms: terms.to_vec(),
                 custom_prompt: Some(prompt.into()),
                 ..Default::default()
             };
@@ -572,52 +660,80 @@ mod tests {
             RECORDS.0.lock().unwrap().clone()
         };
         let long = "invented words ".repeat(40);
+        // Scribe v3 takes no term over 50 characters, however new it is.
+        let newest_too_long = [fixtures(2), vec!["x".repeat(51)]].concat();
         // A Fixture term costs 9 of Groq's estimated tokens and 12 of Deepgram's.
-        for (provider, terms, prompt, expected) in [
+        for (provider, terms, prompt, sent, cut) in [
             (
                 ProviderId::GroqWhisperTurbo,
-                100,
+                fixtures(100),
                 "Short note",
-                "saved=100 sent=24 prompt_cut=false",
+                24,
+                false,
             ),
             (
                 ProviderId::GroqWhisperTurbo,
-                2,
+                fixtures(2),
                 long.as_str(),
-                "saved=2 sent=2 prompt_cut=true",
+                2,
+                true,
             ),
+            (ProviderId::GroqWhisperTurbo, vec![], long.as_str(), 0, true),
             (
                 ProviderId::OpenAiTranscribe,
-                100,
+                fixtures(100),
                 long.as_str(),
-                "saved=100 sent=50 prompt_cut=false",
+                50,
+                false,
             ),
+            (ProviderId::DeepgramNova3, fixtures(100), "", 41, false),
             (
-                ProviderId::DeepgramNova3,
-                100,
-                "",
-                "saved=100 sent=41 prompt_cut=false",
+                ProviderId::ElevenLabsScribeV3,
+                newest_too_long,
+                long.as_str(),
+                2,
+                false,
             ),
         ] {
+            let (id, saved) = (provider.as_str(), terms.len());
             assert_eq!(
-                logged(provider, true, terms, prompt),
+                logged(provider, true, &terms, prompt),
                 [format!(
-                    "phrasebook_fit provider={} {expected}",
-                    provider.as_str()
+                    "phrasebook_fit provider={id} saved={saved} sent={sent} prompt_cut={cut}"
                 )]
             );
-            assert!(logged(provider, false, terms, prompt).is_empty());
+            assert!(logged(provider, false, &terms, prompt).is_empty());
+            assert_eq!(
+                read(serde_json::json!({
+                    "providerId": id, "phrasebookTerms": terms, "customPrompt": prompt
+                })),
+                serde_json::json!({
+                    "providerId": id, "saved": saved, "sent": sent, "promptCut": cut
+                })
+            );
         }
         for provider in ProviderId::ALL {
-            assert!(logged(provider, true, 2, "Short note").is_empty());
+            assert!(logged(provider, true, &fixtures(2), "Short note").is_empty());
         }
+        // Groq would take these terms and cut this prompt. Local uses neither.
+        assert_eq!(
+            read(serde_json::json!({
+                "providerId": "groq-whisper-turbo", "transcriptionSource": "local",
+                "phrasebookTerms": fixtures(2), "customPrompt": long
+            })),
+            serde_json::json!({"providerId": null, "saved": 2, "sent": 0, "promptCut": false})
+        );
+        assert_eq!(
+            tauri::async_runtime::block_on(super::super::get_phrasebook_fit(overlay)).unwrap_err(),
+            "window_not_authorized"
+        );
     }
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
     fn frozen_local_recognition_evidence_is_independent_of_polish_eligibility() {
         use crate::services::{local_models::LocalModels, polish::Language};
-        use crate::storage::{LocalModel, TranscriptionSource};
+        use crate::storage::LocalModel;
         let dir = tempfile::tempdir().unwrap();
         let models = std::sync::Arc::new(LocalModels::new(dir.path().into()));
         let speech =

@@ -295,6 +295,18 @@ fn apply_provider_settings(
         changed,
     );
     apply(
+        &mut next.scribe_keep_fillers,
+        patch.scribe_keep_fillers,
+        SettingsField::ScribeKeepFillers,
+        changed,
+    );
+    apply(
+        &mut next.deepgram_share_audio,
+        patch.deepgram_share_audio,
+        SettingsField::DeepgramShareAudio,
+        changed,
+    );
+    apply(
         &mut next.provider_id,
         patch.provider_id.clone(),
         SettingsField::ProviderId,

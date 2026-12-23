@@ -102,6 +102,8 @@ export type EchoSettings = {
   recordingSoundVolume: number;
   localModel: LocalModel;
   appleSpeechLocale?: string;
+  scribeKeepFillers: boolean;
+  deepgramShareAudio: boolean;
   transcriptionSource: TranscriptionSource;
   pushToTalkShortcut: string;
   fallbackShortcut?: string;
@@ -143,6 +145,8 @@ export const defaultSettings: EchoSettings = {
   languageMode: 'automatic',
   favoriteLanguages: [],
   localModel: parakeet,
+  scribeKeepFillers: false,
+  deepgramShareAudio: false,
   pushToTalkShortcut: defaultPushToTalkShortcut(),
   fallbackShortcut: 'CommandOrControl+Shift+Space',
   providerId: 'groq-whisper-turbo',

@@ -121,6 +121,10 @@ function normalizeSettingsEnvelope(envelope: PersistedSettings): PersistedSettin
   }
   if (settings.voiceIsolation === undefined) settings.voiceIsolation = false;
   if (typeof settings.voiceIsolation !== 'boolean') throw new Error('Invalid voice isolation setting.');
+  for (const field of ['scribeKeepFillers', 'deepgramShareAudio'] as const) {
+    if (settings[field] === undefined) settings[field] = false;
+    if (typeof settings[field] !== 'boolean') throw new Error('Invalid model setting.');
+  }
   if (settings.languageMode === undefined) settings.languageMode = settings.language ? 'fixed' : 'automatic';
   if (settings.favoriteLanguages === undefined) settings.favoriteLanguages = [];
   const { localModel, appleSpeechLocale } = settings;

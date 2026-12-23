@@ -28,6 +28,28 @@ export function modelFacts({ id, label, rate }: typeof providerOptions[number]) 
   return [`Processed on ${label} servers`, `Uses ${accepts.join(', ')}`, rate];
 }
 
+export type ModelOption = { key: 'scribeKeepFillers' | 'deepgramShareAudio'; label: string; help: string };
+
+/** The settings a user changes for one Hosted model. Help covers both positions of the switch. */
+export const modelOptions: Partial<Record<ProviderId, ModelOption>> = {
+  'elevenlabs-scribe-v3': {
+    key: 'scribeKeepFillers',
+    label: 'Keep filler words',
+    help: 'Off: Scribe v3 leaves out filler words, false starts and non-speech sounds, and can drop a repeat you meant. On: Echo asks it to keep them. AI Correction can still remove them. Applies from your next recording.'
+  },
+  'deepgram-nova-3': {
+    key: 'deepgramShareAudio',
+    label: 'Share audio for training',
+    help: 'Off: Deepgram keeps your audio only as long as it needs to process each request. On: your requests join Deepgram’s Model Improvement Program, and Deepgram keeps the audio. Echo can’t recall audio already shared. Applies from your next recording.'
+  }
+};
+
+/** Shown wherever recordings can start going to a provider that would train on them. */
+export function sharingNotice(settings: EchoSettings, id: ProviderId) {
+  const option = modelOptions[id];
+  return option?.key === 'deepgramShareAudio' && settings.deepgramShareAudio ? `${option.label} is on for Deepgram.` : '';
+}
+
 export type ProviderOperation = {
   busy: boolean;
   appleInstalling?: boolean;
@@ -55,6 +77,21 @@ export function recording(ctx: SelectionContext) {
 
 export function selectionLocked(ctx: SelectionContext, operation: ProviderOperation) {
   return operation.busy || !!operation.appleInstalling || recording(ctx);
+}
+
+/** Flips one model setting and returns an error message if the committed value did not change. */
+export async function saveModelOption(ctx: SelectionContext, operation: ProviderOperation, key: ModelOption['key']) {
+  if (operation.busy) return;
+  const next = !ctx.settings()[key];
+  operation.busy = true;
+  try {
+    await ctx.updateSettings({ [key]: next });
+  } catch {
+    // The store reloads before rejecting, so a commit whose reply was lost already shows.
+    if (ctx.settings()[key] !== next) return 'Setting could not be saved. Try again.';
+  } finally {
+    operation.busy = false;
+  }
 }
 
 type Destination = Partial<Pick<EchoSettings, 'providerId' | 'transcriptionSource' | 'localModel' | 'appleSpeechLocale'>>;

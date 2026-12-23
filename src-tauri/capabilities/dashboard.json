@@ -22,6 +22,7 @@
     "allow-get-fn-key-preference",
     "allow-get-desktop-runtime-snapshot",
     "allow-probe-provider",
+    "allow-get-phrasebook-fit",
     "allow-get-persisted-settings",
     "allow-update-persisted-settings",
     "allow-get-replacement-rules",
