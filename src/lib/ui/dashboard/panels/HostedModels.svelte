@@ -22,7 +22,9 @@
 
   // Removing a key or leaving an older model can hide its card. Its editor closes with it.
   $effect.pre(() => {
-    const hidden = editor && !visible.some(({ id }) => id === editor) ? editor : undefined;
+    // Read `visible` even with no editor open, so a focused card that leaves still reruns this.
+    const shown = visible.some(({ id }) => id === editor);
+    const hidden = shown ? undefined : editor;
     const focused = document.activeElement;
     // Disabling a dialog button during the removal can already have dropped focus to the body.
     const card = hidden && focused === document.body

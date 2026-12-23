@@ -83,9 +83,9 @@
 {/snippet}
 
 {#snippet modelTile(option: typeof visible[number])}
-  <button {@attach dashboardGlow} id="provider-{option.id}" type="button" class="provider" aria-label={modelLabel(option.id)} aria-describedby="provider-facts-{option.id}" class:echo-lit={provider.id === option.id} aria-pressed={provider.id === option.id} disabled={providerLocked() && provider.id !== option.id} onclick={() => void selectProvider(option.id)}>
+  <button {@attach dashboardGlow} id="provider-{option.id}" type="button" class="provider" aria-label={modelLabel(option.id)} aria-describedby="provider-facts-{option.id}{warning(option.id) ? ` provider-warning-${option.id}` : ''}" class:echo-lit={provider.id === option.id} aria-pressed={provider.id === option.id} disabled={providerLocked() && provider.id !== option.id} onclick={() => void selectProvider(option.id)}>
     <span><b>{option.label}</b><small>{names[option.model]}</small><span id="provider-facts-{option.id}">{#each modelFacts(option) as fact (fact)}<small>{fact}</small>{/each}{#if configured(option.id)}<small>Configured</small>{/if}</span></span>
-    {#if warning(option.id)}<span class="warning" role="img" aria-label="Credential needs attention">⚠</span>
+    {#if warning(option.id)}<span id="provider-warning-{option.id}" class="warning" role="img" aria-label="Credential needs attention">⚠</span>
     {:else if provider.id === option.id}<svg class="selected-mark" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="m5 12 4 4L19 6" /></svg>{/if}
   </button>
 {/snippet}

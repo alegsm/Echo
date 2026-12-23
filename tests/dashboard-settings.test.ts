@@ -6,6 +6,7 @@ import { createPermissionsController } from '../src/lib/ui/dashboard/panels/perm
 import { createDebugLogController } from '../src/lib/ui/dashboard/panels/debug-log-controller';
 import { beforeAll, expect, test } from 'bun:test';
 import { fileURLToPath } from 'node:url';
+import { Window, type Element } from 'happy-dom';
 import { compile } from 'svelte/compiler';
 import { compileRenderer, sourcePath } from './helpers/render-svelte';
 import { clientHarness } from './helpers/mount-svelte';
@@ -94,11 +95,31 @@ test('Shortcut shows the current key and Change; Paste exposes both named switch
   }
 });
 
+// Reads the rendered Setup model tiles the way assistive technology does: by group, name and description.
+async function readSetup(...args: Parameters<typeof renderSetup>) {
+  const window = new Window();
+  try {
+    const { document } = window;
+    document.body.innerHTML = renderSetup(...args);
+    const label = (node: Element | null) => node?.getAttribute('aria-label') ?? node?.textContent ?? '';
+    const referenced = (node: Element, attribute: string) => (node.getAttribute(attribute) ?? '').split(/\s+/)
+      .filter(Boolean).map((id) => label(document.getElementById(id))).join(' ');
+    const groups = [...document.querySelectorAll('[role="group"]')].map((group) => ({
+      name: referenced(group, 'aria-labelledby') || label(group),
+      tiles: [...group.querySelectorAll('button[id^="provider-"]')].map((tile) => ({
+        id: tile.id.replace('provider-', ''), name: label(tile), description: referenced(tile, 'aria-describedby')
+      }))
+    })).filter(({ tiles }) => tiles.length);
+    return { groups, text: document.body.textContent, keyField: document.querySelector('#provider-key')?.getAttribute('type') };
+  } finally { await window.happyDOM.close(); }
+}
+
 // Keep: setup offers only current models, with what each costs and accepts before a key is added.
-test('fresh Setup offers four current models with their facts and the selected password field', () => {
-  const html = renderSetup();
-  const tiles = [...html.matchAll(/<button[^>]*id="provider-([^"]+)"[^>]*aria-label="([^"]+)"[^]*?<\/button>/g)];
-  expect(tiles.map(([, id, name]) => [id, name])).toEqual([
+test('fresh Setup offers four current models with their facts and the selected password field', async () => {
+  const { groups, text, keyField } = await readSetup();
+  expect(groups.map(({ name }) => name)).toEqual(['Provider']);
+  const [{ tiles }] = groups;
+  expect(tiles.map(({ id, name }) => [id, name])).toEqual([
     ['groq-whisper-turbo', 'Groq Whisper Large v3 Turbo'], ['openai-gpt-4o-mini-transcribe', 'OpenAI GPT-Transcribe'],
     ['elevenlabs-scribe-v3', 'ElevenLabs Scribe v3'], ['deepgram-nova-3', 'Deepgram Nova-3']
   ]);
@@ -108,12 +129,11 @@ test('fresh Setup offers four current models with their facts and the selected p
     ['Processed on ElevenLabs servers', 'Phrasebook terms', '$0.20 per audio hour', 'add 20%'],
     ['Processed on Deepgram servers', 'favorite languages', '$0.26', '$0.0043 per minute', '$0.31', '$0.0052 per minute', 'add $0.0013 per minute']
   ];
-  for (const [index, expected] of facts.entries()) for (const fact of expected) expect(tiles[index][0]).toContain(fact);
-  expect(tiles[2][0]).not.toContain('custom prompt');
-  expect(html).toContain('US dollar rates, checked 2026-12-22');
-  expect(html).not.toContain('Older models');
-  expect(html).not.toContain('shared by Scribe');
-  expect(html).toMatch(/<input[^>]*id="provider-key"[^>]*type="password"/);
+  for (const [index, expected] of facts.entries()) for (const fact of expected) expect(tiles[index].description).toContain(fact);
+  expect(tiles[2].description).not.toContain('custom prompt');
+  expect(text).toContain('US dollar rates, checked 2026-12-22');
+  expect(text).not.toContain('shared by Scribe');
+  expect(keyField).toBe('password');
 });
 
 // Keep: an older model stays while it is selected or has its own key. Scribe v2 shares its key,
@@ -124,14 +144,29 @@ test.each([
   ['xai-stt', [], ['xai-stt']],
   ['elevenlabs-scribe-v2', ['xai-stt'], ['xai-stt', 'elevenlabs-scribe-v2']],
   ['elevenlabs-scribe-v3', ['elevenlabs-scribe-v2'], []]
-] as const)('Setup with %s selected and keys %p groups older models %p', (providerId, keys, older) => {
+] as const)('Setup with %s selected and keys %p groups older models %p', async (providerId, keys, older) => {
   const presence = Object.fromEntries(providerOptions.map(({ id }) => [id, keys.some((key) => key === keyAccount(id))]));
-  const [current, group = ''] = renderSetup({ providerId }, presence).split('Older models');
-  const ids = (html: string) => [...html.matchAll(/id="provider-([a-z0-9-]+)"[^>]*aria-pressed/g)].map(([, id]) => id);
-  expect(ids(current)).toHaveLength(4);
-  expect(ids(group)).toEqual([...older]);
-  expect(group.match(/Provider billing applies\./g) ?? []).toHaveLength(older.length);
-  expect((current + group).includes('This key is shared by Scribe v2 and Scribe v3.')).toBe(providerId.startsWith('elevenlabs'));
+  const { groups, text } = await readSetup({ providerId }, presence);
+  expect(groups.map(({ name }) => name)).toEqual(older.length ? ['Provider', 'Older models'] : ['Provider']);
+  expect(groups[0].tiles).toHaveLength(4);
+  const olderTiles = groups.slice(1).flatMap(({ tiles }) => tiles);
+  expect(olderTiles.map(({ id }) => id)).toEqual([...older]);
+  for (const { description } of olderTiles) expect(description).toContain('Provider billing applies.');
+  expect(text.includes('This key is shared by Scribe v2 and Scribe v3.')).toBe(providerId.startsWith('elevenlabs'));
+});
+
+// Keep: a tile's explicit name hides its content, so only the description can carry the key warning.
+test('both Scribe tiles describe their shared invalid key as needing attention', async () => {
+  const presence = { 'elevenlabs-scribe-v2': true, 'elevenlabs-scribe-v3': true, 'groq-whisper-turbo': true };
+  const read = async (status: 'valid' | 'invalid') => (await readSetup({ providerId: 'elevenlabs-scribe-v2',
+    providerKeyStatuses: { 'elevenlabs-scribe-v2': status } }, presence)).groups.flatMap(({ tiles }) => tiles);
+  const warned = (await read('invalid')).filter(({ description }) => description.includes('needs attention'));
+  expect(warned.map(({ name }) => name)).toEqual(['ElevenLabs Scribe v3', 'ElevenLabs Scribe v2']);
+  for (const { description } of warned) {
+    expect(description).toContain('Processed on ElevenLabs servers');
+    expect(description).toContain('Configured');
+  }
+  expect((await read('valid')).filter(({ description }) => description.includes('needs attention'))).toEqual([]);
 });
 
 // Keep: compiled settings markup contains no phrasebook support flow for any provider.

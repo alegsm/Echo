@@ -821,6 +821,19 @@ test('Setup moves focus to its heading when the focused older model leaves', asy
   } finally { await m.h.cleanup(); }
 });
 
+test('Hosted models moves focus to its heading when the focused older card leaves with no editor open', async () => {
+  const m = await mount(snapshot(1, 'missing'), 'hosted', false, q4, { providerId: 'elevenlabs-scribe-v2' });
+  try {
+    await m.providers();
+    await m.click('[data-section="hosted"]');
+    m.h.target.querySelector<HTMLButtonElement>('#provider-elevenlabs-scribe-v2 .manage')!.focus();
+    expect(m.h.target.querySelector('.key-editor')).toBeNull();
+    await m.externalSelection();
+    expect(m.h.target.querySelector('#provider-elevenlabs-scribe-v2')).toBeNull();
+    expect(m.focus()).toBe('Hosted models');
+  } finally { await m.h.cleanup(); }
+});
+
 test('leaving Transcription before the listener resolves releases it without reading model status', async () => {
   const m = await mount();
   try {
