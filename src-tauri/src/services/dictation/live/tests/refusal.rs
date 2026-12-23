@@ -1,0 +1,615 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::json;
+use tokio::time::Instant;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::{CloseCode, Data, OpCode};
+use tokio_tungstenite::tungstenite::protocol::frame::{CloseFrame, Frame};
+use tokio_tungstenite::tungstenite::protocol::Message;
+
+use super::super::{IngressClosed, LiveFailure, LIVE_DRAIN_TIMEOUT, QUEUE_CHUNKS};
+use super::harness::*;
+use crate::providers::live::transport::{UPGRADE_TIMEOUT, WRITE_TIMEOUT};
+use crate::services::dictation::SttJobErrorCode;
+use crate::test_support::clear_child_environment;
+
+const NOW: Duration = Duration::from_millis(100);
+
+/// Every place where a session can wait for something.
+#[derive(Clone, Copy, Debug)]
+enum Wait {
+    Upgrade,
+    UpgradeAfterStop,
+    Speech,
+    StalledWrite,
+    PeriodicAcknowledgment,
+    EndOfAudio,
+    Quiet,
+    FinalResult,
+}
+
+const WAITS: [Wait; 8] = [
+    Wait::Upgrade,
+    Wait::UpgradeAfterStop,
+    Wait::Speech,
+    Wait::StalledWrite,
+    Wait::PeriodicAcknowledgment,
+    Wait::EndOfAudio,
+    Wait::Quiet,
+    Wait::FinalResult,
+];
+
+enum Far {
+    Waiting(Upgrade),
+    Open(Box<Peer>),
+}
+
+impl Far {
+    /// The client left without saying anything that was not already on its way.
+    async fn left_without_a_word(&mut self, wait: Wait) {
+        match self {
+            Self::Waiting(upgrade) => upgrade.closed().await,
+            Self::Open(peer) => {
+                let rest = peer.rest().await;
+                let stalled = matches!(wait, Wait::StalledWrite);
+                assert!(
+                    rest.iter()
+                        .all(|sent| stalled && matches!(sent, Sent::Audio(_))),
+                    "{wait:?} was followed by another message"
+                );
+            }
+        }
+    }
+}
+
+fn protocol_of(wait: Wait) -> Protocol {
+    match wait {
+        Wait::PeriodicAcknowledgment | Wait::Quiet => Protocol::Json,
+        _ => Protocol::Binary,
+    }
+}
+
+/// Brings a session of `protocol_of(wait)` to that wait.
+async fn reach(live: &mut Dictation, wait: Wait) -> Far {
+    let upgrade = live.listener.accept().await;
+    if let Wait::Upgrade | Wait::UpgradeAfterStop = wait {
+        live.ingress.push(&speech(0, 3 * CHUNK)).unwrap();
+        if let Wait::UpgradeAfterStop = wait {
+            live.session.stop(Instant::now());
+        }
+        return Far::Waiting(upgrade);
+    }
+    let mut peer = upgrade.open(protocol_of(wait)).await;
+    if !matches!(wait, Wait::StalledWrite) {
+        peer.interim(0, "antes").await;
+        live.shows("", "antes").await;
+    }
+    match wait {
+        Wait::Upgrade | Wait::UpgradeAfterStop => unreachable!(),
+        Wait::Speech => {}
+        Wait::StalledWrite => {
+            live.stall().await;
+        }
+        Wait::PeriodicAcknowledgment => {
+            for chunks in [100, 100, 50] {
+                live.ingress.push(&speech(0, chunks * CHUNK)).unwrap();
+                peer.audio(chunks).await;
+            }
+            peer.expect(Sent::Commit).await;
+        }
+        Wait::EndOfAudio | Wait::Quiet | Wait::FinalResult => {
+            live.session.stop(Instant::now());
+            settle().await;
+            if !matches!(wait, Wait::EndOfAudio) {
+                live.ingress.finish();
+                settle().await;
+            }
+            if matches!(wait, Wait::FinalResult) {
+                peer.expect(Sent::Finalize).await;
+            }
+        }
+    }
+    Far::Open(Box::new(peer))
+}
+
+#[test]
+fn cancel_and_disposal_end_every_wait_without_another_send_or_preview() {
+    for wait in WAITS {
+        for dispose in [false, true] {
+            run(async {
+                let mut live = start(protocol_of(wait));
+                let mut far = reach(&mut live, wait).await;
+                let preview = freeze(&live.session);
+                // This audio is in the queue before the user cancels. It must stay there.
+                let _ = live.ingress.push(&speech(0, CHUNK));
+                if dispose {
+                    drop(live.session);
+                } else {
+                    live.session.cancel();
+                    // A result that arrives now is too late. The stalled peer sends none: its
+                    // system could miss the reset that a closed socket answers with.
+                    match &mut far {
+                        Far::Open(peer) if !matches!(wait, Wait::StalledWrite) => {
+                            peer.finalized(0, "demasiado tarde").await;
+                        }
+                        _ => {}
+                    }
+                    let (finished, elapsed) = ends(&mut live.session, NOW).await;
+                    assert_eq!(finished, Err(LiveFailure::Canceled), "{wait:?}");
+                    assert_eq!(elapsed, Duration::ZERO, "{wait:?}");
+                }
+                far.left_without_a_word(wait).await;
+                preview.assert_unchanged();
+                assert_eq!(live.ingress.push(&speech(0, CHUNK)), Err(IngressClosed));
+                tick(Duration::from_secs(1)).await;
+                assert!(!live.listener.has_connection(), "{wait:?} reconnected");
+            });
+        }
+    }
+}
+
+#[test]
+fn a_new_session_in_the_same_place_ends_the_one_before() {
+    run(async {
+        let (mut first, mut first_peer) = connected(Protocol::Binary).await;
+        let (mut second, mut peer) = connected(Protocol::Json).await;
+        let mut place = first.session;
+        drop(std::mem::replace(&mut place, second.session));
+        assert_eq!(first_peer.rest().await, []);
+        assert_eq!(first.ingress.push(&speech(0, CHUNK)), Err(IngressClosed));
+        place.stop(Instant::now());
+        second.ingress.finish();
+        settle().await;
+        tick(Duration::from_millis(500)).await;
+        peer.finish(0, "la segunda").await;
+        assert_eq!(text(place.finished().await), "la segunda");
+    });
+}
+
+#[test]
+fn a_missing_or_replaced_key_opens_no_connection() {
+    for case in ["blank", "replaced", "removed", "refused"] {
+        run(async {
+            let keys = Keys::new();
+            let mut key = keys.current();
+            match case {
+                "blank" => key = Arc::new("  ".into()),
+                "replaced" => keys.save("invented-key-next"),
+                "removed" => keys.remove(),
+                _ => assert!(key.refuse(|_| {})),
+            }
+            let mut live = start_with(Protocol::Json, key);
+            let (finished, elapsed) = ends(&mut live.session, NOW).await;
+            assert_eq!(finished, Err(LiveFailure::MissingKey), "{case}");
+            assert_eq!(elapsed, Duration::ZERO);
+            assert!(!live.listener.has_connection(), "{case}");
+        });
+    }
+}
+
+#[test]
+fn a_key_that_changes_during_any_wait_ends_the_session() {
+    for wait in WAITS {
+        for removed in [false, true] {
+            run(async {
+                let keys = Keys::new();
+                let mut live = start_with(protocol_of(wait), keys.current());
+                let mut far = reach(&mut live, wait).await;
+                let preview = freeze(&live.session);
+                if removed {
+                    keys.remove();
+                } else {
+                    keys.save("invented-key-next");
+                }
+                let (finished, elapsed) = ends(&mut live.session, 2 * NOW).await;
+                assert_eq!(finished, Err(LiveFailure::KeyChanged), "{wait:?}");
+                assert!(elapsed <= NOW, "{wait:?} noticed after {elapsed:?}");
+                far.left_without_a_word(wait).await;
+                preview.assert_unchanged();
+                assert!(live.refusals.lock().unwrap().is_empty());
+                if !removed {
+                    assert!(keys.current().is_current());
+                }
+            });
+        }
+    }
+}
+
+// Keep: audio spoken after the user replaced the key must not leave with the old one.
+#[test]
+fn nothing_is_sent_after_the_key_stopped_being_current() {
+    run(async {
+        let keys = Keys::new();
+        let mut live = start_with(Protocol::Binary, keys.current());
+        let mut peer = live.listener.accept().await.open(Protocol::Binary).await;
+        live.ingress.push(&speech(0, CHUNK)).unwrap();
+        peer.audio(1).await;
+        keys.save("invented-key-next");
+        // The clock stands still, so no periodic check runs before this audio could leave.
+        live.ingress.push(&speech(CHUNK, CHUNK)).unwrap();
+        assert_eq!(peer.next().await, None);
+        let finished = live.session.finished().await;
+        assert_eq!(finished, Err(LiveFailure::KeyChanged));
+    });
+}
+
+#[test]
+fn the_key_is_checked_again_before_a_result_is_accepted() {
+    run(async {
+        let keys = Keys::new();
+        let mut live = start_with(Protocol::Json, keys.current());
+        let mut peer = live.listener.accept().await.open(Protocol::Json).await;
+        live.session.stop(Instant::now());
+        live.ingress.finish();
+        settle().await;
+        tick(Duration::from_millis(500)).await;
+        peer.expect(Sent::Commit).await;
+        keys.save("invented-key-next");
+        peer.finalized(0, "ya no vale").await;
+        let finished = live.session.finished().await;
+        assert_eq!(finished, Err(LiveFailure::KeyChanged));
+    });
+}
+
+#[test]
+fn a_refused_key_is_reported_once_and_only_while_it_is_the_saved_one() {
+    for protocol in PROTOCOLS {
+        for (status, replaced) in [(401, false), (403, false), (401, true)] {
+            run(async {
+                let keys = Keys::new();
+                let key = keys.current();
+                let mut live = start_with(protocol, Arc::clone(&key));
+                let upgrade = live.listener.accept().await;
+                assert_eq!(upgrade.head.matches(KEY).count(), 1);
+                assert!(!upgrade.head.lines().next().unwrap().contains(KEY));
+                if replaced {
+                    keys.save("invented-key-next");
+                }
+                let answer = format!("HTTP/1.1 {status} No\r\nContent-Length: 0\r\n\r\n");
+                upgrade.answer(&answer).await;
+                let finished = live.session.finished().await;
+                let refusals = live.refusals.lock().unwrap().len();
+                if replaced {
+                    // A late refusal is about the old key, so the new one keeps its status.
+                    assert_eq!(finished, Err(LiveFailure::KeyChanged));
+                    assert_eq!(refusals, 0);
+                    assert_eq!(*keys.current(), "invented-key-next");
+                } else {
+                    assert_eq!(finished, Err(LiveFailure::KeyRefused));
+                    assert_eq!(refusals, 1);
+                    assert!(!key.is_current());
+                }
+                tick(Duration::from_secs(1)).await;
+                assert!(!live.listener.has_connection());
+            });
+        }
+        run(async {
+            let (mut live, mut peer) = connected(protocol).await;
+            peer.failure("fixture_refused").await;
+            let finished = live.session.finished().await;
+            assert_eq!(finished, Err(LiveFailure::KeyRefused));
+            assert_eq!(live.refusals.lock().unwrap().len(), 1);
+        });
+    }
+}
+
+#[test]
+fn an_upgrade_that_is_not_accepted_is_never_followed_or_tried_again() {
+    let elsewhere = |listener: &Listener| listener.origin.replace("ws://", "http://");
+    for case in [
+        "301",
+        "302",
+        "307",
+        "308",
+        "429",
+        "500",
+        "200",
+        "accept key",
+        "not http",
+    ] {
+        run(async {
+            let trap = Listener::bind();
+            let keys = Keys::new();
+            let key = keys.current();
+            let mut live = start_with(Protocol::Json, Arc::clone(&key));
+            let upgrade = live.listener.accept().await;
+            let answer = match case {
+                "accept key" => "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n\
+                     Upgrade: websocket\r\nSec-WebSocket-Accept: d3Jvbmc=\r\n\r\n"
+                    .to_owned(),
+                "not http" => "not a response\r\n\r\n".to_owned(),
+                status => format!(
+                    "HTTP/1.1 {status} Status\r\nLocation: {}\r\nContent-Length: 0\r\n\r\n",
+                    elsewhere(&trap)
+                ),
+            };
+            upgrade.answer(&answer).await;
+            let finished = live.session.finished().await;
+            assert_eq!(finished, Err(LiveFailure::UpgradeFailed), "{case}");
+            assert!(key.is_current(), "{case} says nothing about the key");
+            assert!(live.refusals.lock().unwrap().is_empty());
+            tick(Duration::from_secs(1)).await;
+            assert!(!trap.has_connection(), "{case} was followed");
+            assert!(!live.listener.has_connection(), "{case} was retried");
+        });
+    }
+}
+
+// Keep: child isolation is the only way to give the session proxy variables.
+#[test]
+fn the_live_socket_ignores_system_proxies() {
+    const CHILD: &str = "ECHO_TEST_LIVE_PROXY_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        run(async {
+            let (live, mut peer) = connected(Protocol::Json).await;
+            live.session.cancel();
+            assert_eq!(peer.rest().await, []);
+        });
+        return;
+    }
+    let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    proxy.set_nonblocking(true).unwrap();
+    let url = format!("http://{}", proxy.local_addr().unwrap());
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    clear_child_environment(&mut command).env(CHILD, "1");
+    for name in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
+        command.env(name, &url).env(name.to_lowercase(), &url);
+    }
+    let test = "services::dictation::live::tests::refusal::the_live_socket_ignores_system_proxies";
+    let status = command
+        .args(["--exact", test, "--nocapture"])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let error = proxy.accept().expect_err("the live socket used the proxy");
+    assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+}
+
+#[test]
+fn an_origin_outside_the_policy_is_refused_before_any_connection() {
+    run(async {
+        let (mut session, _ingress, _) =
+            start_at(Protocol::Json, "ws://192.0.2.7:9", Arc::new(KEY.into()));
+        let finished = session.finished().await;
+        assert_eq!(finished, Err(LiveFailure::InvalidEndpoint));
+    });
+}
+
+#[test]
+fn a_provider_that_does_not_answer_fails_at_its_bound() {
+    let acknowledgment = Duration::from_secs(5);
+    for (wait, reason, bound) in [
+        (Wait::Upgrade, LiveFailure::UpgradeTimeout, UPGRADE_TIMEOUT),
+        (
+            Wait::UpgradeAfterStop,
+            LiveFailure::DrainTimeout,
+            LIVE_DRAIN_TIMEOUT,
+        ),
+        (
+            Wait::PeriodicAcknowledgment,
+            LiveFailure::CommitTimeout,
+            acknowledgment,
+        ),
+        (
+            Wait::EndOfAudio,
+            LiveFailure::DrainTimeout,
+            LIVE_DRAIN_TIMEOUT,
+        ),
+        (
+            Wait::FinalResult,
+            LiveFailure::DrainTimeout,
+            LIVE_DRAIN_TIMEOUT,
+        ),
+    ] {
+        run(async {
+            let mut live = start(protocol_of(wait));
+            let mut far = reach(&mut live, wait).await;
+            let ended = ends(&mut live.session, bound).await;
+            assert_eq!(ended, (Err(reason), bound), "{wait:?}");
+            far.left_without_a_word(wait).await;
+            assert!(!live.listener.has_connection(), "{wait:?} was retried");
+        });
+    }
+}
+
+#[test]
+fn the_upgrade_bound_also_ends_a_stop_that_came_late() {
+    run(async {
+        let mut live = start(Protocol::Json);
+        let upgrade = live.listener.accept().await;
+        tick(Duration::from_secs(9)).await;
+        live.session.stop(Instant::now());
+        let ended = ends(&mut live.session, UPGRADE_TIMEOUT).await;
+        assert_eq!(
+            ended,
+            (Err(LiveFailure::UpgradeTimeout), Duration::from_secs(1))
+        );
+        upgrade.closed().await;
+    });
+}
+
+#[test]
+fn an_unanswered_ping_ends_the_session_after_five_seconds() {
+    for wrong_answer in [false, true] {
+        run(async {
+            let (mut live, mut peer) = connected(Protocol::Json).await;
+            tick(Duration::from_secs(10)).await;
+            if wrong_answer {
+                peer.send(Message::Pong("other".into())).await;
+            }
+            let ended = ends(&mut live.session, Duration::from_secs(6)).await;
+            let expected = (Err(LiveFailure::PongTimeout), Duration::from_secs(5));
+            assert_eq!(ended, expected);
+        });
+    }
+}
+
+#[test]
+fn a_write_that_does_not_finish_ends_the_session() {
+    run(async {
+        let mut live = start(Protocol::Binary);
+        let mut far = reach(&mut live, Wait::StalledWrite).await;
+        // The system may still take one message while its buffers settle.
+        let (finished, elapsed) = ends(&mut live.session, 2 * WRITE_TIMEOUT).await;
+        assert_eq!(finished, Err(LiveFailure::WriteTimeout));
+        assert!(elapsed >= WRITE_TIMEOUT);
+        far.left_without_a_word(Wait::StalledWrite).await;
+    });
+}
+
+#[test]
+fn audio_the_queue_cannot_hold_ends_the_session_instead_of_being_dropped() {
+    run(async {
+        let mut live = start(Protocol::Json);
+        let upgrade = live.listener.accept().await;
+        live.ingress
+            .push(&speech(0, QUEUE_CHUNKS * CHUNK + CHUNK - 1))
+            .expect("the queue and the producer's own chunk hold this much");
+        settle().await;
+        assert_eq!(live.ingress.push(&speech(0, 1)), Err(IngressClosed));
+        let (finished, _) = ends(&mut live.session, NOW).await;
+        assert_eq!(finished, Err(LiveFailure::Overflow));
+        upgrade.closed().await;
+    });
+}
+
+#[test]
+fn audio_that_stops_without_an_explicit_end_is_not_a_complete_recording() {
+    run(async {
+        let (mut live, mut peer) = connected(Protocol::Binary).await;
+        live.session.stop(Instant::now());
+        drop(live.ingress);
+        let (finished, _) = ends(&mut live.session, NOW).await;
+        assert_eq!(finished, Err(LiveFailure::CaptureLost));
+        assert_eq!(peer.rest().await, []);
+    });
+}
+
+#[test]
+fn a_peer_that_breaks_off_or_the_protocol_ends_the_session_with_one_error() {
+    use LiveFailure::*;
+    let oversized = "x".repeat(64 * 1024 + 1);
+    let fragment = "x".repeat(60 * 1024);
+    let part =
+        |code, last| Message::Frame(Frame::message(fragment.clone(), OpCode::Data(code), last));
+    let committed = |span: usize, text: &str| {
+        Message::text(
+            json!({"message_type": "committed_transcript", "fixture_span": span, "fixture_text": text})
+                .to_string(),
+        )
+    };
+    let close = Message::Close(Some(CloseFrame {
+        code: CloseCode::Normal,
+        reason: "idle".into(),
+    }));
+    let cases = [
+        ("idle close", vec![close], ClosedByProvider),
+        ("large frame", vec![Message::text(oversized)], Oversized),
+        (
+            "large message",
+            vec![
+                part(Data::Text, false),
+                part(Data::Continue, false),
+                part(Data::Continue, false),
+                part(Data::Continue, false),
+                part(Data::Continue, true),
+            ],
+            Oversized,
+        ),
+        (
+            "stray fragment",
+            vec![part(Data::Continue, true)],
+            Malformed,
+        ),
+        ("not JSON", vec![Message::text("{")], Malformed),
+        ("no type", vec![Message::text("{}")], Malformed),
+        ("binary", vec![Message::binary(vec![1, 2, 3])], Malformed),
+        ("nobody asked", vec![committed(0, "uno")], SpanOrder),
+        (
+            "provider error",
+            vec![Message::text(r#"{"message_type":"fixture_failed"}"#)],
+            ProviderFailed,
+        ),
+    ];
+    for (case, messages, expected) in cases {
+        run(async {
+            let (mut live, mut peer) = connected(Protocol::Json).await;
+            peer.interim(0, "incompleto").await;
+            live.shows("", "incompleto").await;
+            for message in messages {
+                peer.feed(message).await;
+            }
+            let finished = live.session.finished().await;
+            assert_eq!(finished, Err(expected), "{case}");
+            tick(Duration::from_secs(1)).await;
+            assert!(!live.listener.has_connection(), "{case} was retried");
+        });
+    }
+    // These need bytes no WebSocket library would send, or none at all.
+    for (case, bytes, expected) in [
+        ("reserved bits", &[0xf1, 0x00][..], Malformed),
+        ("masked frame", &[0x81, 0x80, 1, 2, 3, 4], Malformed),
+        ("not UTF-8", &[0x81, 0x01, 0xff], Malformed),
+        ("disconnect", &[], Disconnected),
+    ] {
+        run(async {
+            let (mut live, peer) = connected(Protocol::Json).await;
+            if !bytes.is_empty() {
+                assert_eq!(peer.socket.get_ref().try_write(bytes).unwrap(), bytes.len());
+            }
+            let kept = (!bytes.is_empty()).then_some(peer);
+            let finished = live.session.finished().await;
+            assert_eq!(finished, Err(expected), "{case}");
+            drop(kept);
+        });
+    }
+}
+
+#[test]
+fn a_disconnect_after_the_stop_returns_no_partial_text() {
+    for protocol in PROTOCOLS {
+        run(async {
+            let (mut live, mut peer) = connected(protocol).await;
+            if protocol == Protocol::Binary {
+                peer.committed(0, "la mitad").await;
+                live.shows("la mitad", "").await;
+            }
+            live.session.stop(Instant::now());
+            live.ingress.finish();
+            settle().await;
+            tick(Duration::from_millis(500)).await;
+            assert_eq!(peer.next().await, Some(peer.last_request()));
+            drop(peer);
+            let finished = live.session.finished().await;
+            assert_eq!(finished, Err(LiveFailure::Disconnected));
+        });
+    }
+}
+
+#[test]
+fn acknowledged_silence_is_not_an_empty_success() {
+    for protocol in PROTOCOLS {
+        run(async {
+            let (mut live, mut peer) = connected(protocol).await;
+            live.ingress.push(&speech(0, CHUNK)).unwrap();
+            peer.audio(1).await;
+            live.session.stop(Instant::now());
+            live.ingress.finish();
+            settle().await;
+            if protocol == Protocol::Json {
+                tick(Duration::from_millis(500)).await;
+            }
+            peer.finish(0, " ").await;
+            let finished = live.session.finished().await;
+            assert_eq!(finished, Err(LiveFailure::Silence));
+            assert_eq!(
+                LiveFailure::Silence.code(),
+                SttJobErrorCode::ProviderSilence
+            );
+            assert_eq!(
+                LiveFailure::DrainTimeout.code(),
+                SttJobErrorCode::ProviderTimeout
+            );
+        });
+    }
+}

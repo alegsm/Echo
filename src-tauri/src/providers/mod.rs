@@ -10,6 +10,8 @@ pub mod deepgram;
 pub mod elevenlabs;
 pub mod groq;
 pub(crate) mod keys;
+#[cfg(test)]
+pub(crate) mod live;
 pub mod openai;
 pub(crate) mod retired;
 

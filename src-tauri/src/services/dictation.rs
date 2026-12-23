@@ -1,5 +1,7 @@
 pub(crate) mod corrections;
 mod incremental;
+#[cfg(test)]
+mod live;
 pub(crate) mod replacements;
 mod stitching;
 use corrections::{Choices, Corrections, Published};

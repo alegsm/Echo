@@ -458,6 +458,8 @@ Manual workflow runs perform the full age audit; compare a change against its ba
 
 CI uses `bun audit --audit-level=moderate`: moderate, high and critical npm advisories block it. From `src-tauri`, run `cargo deny --locked --config deny.toml check` for advisories, licenses, duplicate versions and dependency sources. [SECURITY](../SECURITY.md#accepted-dependency-exceptions) records accepted exceptions and their rationale. The Cargo policy lives in [deny.toml](../src-tauri/deny.toml).
 
+The live transcription socket uses `tokio-tungstenite` 0.30.0 with default features off and only `handshake` on, so the crate opens no connection and brings no TLS of its own. [transport.rs](../src-tauri/src/providers/live/transport.rs) opens the connection with Tokio and `tokio-rustls`, using the rustls version, `ring` provider and `webpki-roots` certificates that `reqwest` already locks for the HTTP client. `tokio-rustls` and `webpki-roots` are direct dependencies only so that Echo can name them. Update them together with `reqwest`; a test fails when a second version of `rustls`, `tokio-rustls`, `ring` or `webpki-roots` is locked or when the two clients offer different TLS settings. The `log` dependency sets `max_level_debug` because the WebSocket library writes the upgrade request, API key included, at trace level. After changing any of these, run `bun scripts/verify-dependency-age.ts --base <reviewed-base-commit>` and, from `src-tauri`, `cargo deny --locked --config deny.toml check`. No build uses the socket yet: only tests compile it.
+
 Keep bundled font license and source records with their assets.
 
 ## Physical acceptance

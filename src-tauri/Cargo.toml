@@ -28,11 +28,17 @@ thiserror = "2.0.21"
 uuid = { version = "1.29.0", features = ["v4"] }
 tauri-plugin-clipboard-manager = "2.5.0"
 tauri-plugin-log = "2.10.1"
-log = "0.4.35"
+# No trace record exists in any build: tungstenite writes the upgrade request, key included, at trace.
+log = { version = "0.4.35", features = ["max_level_debug"] }
 fern = "0.7.1"
 bytes = "1.12.1"
 sha2 = "0.10.9"
-tokio = { version = "1.53.3", features = ["rt", "time"] }
+tokio = { version = "1.53.3", features = ["rt", "time", "net", "sync"] }
+# The live transcription socket. It uses the TLS backend and roots reqwest already brings.
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
+tokio-rustls = { version = "0.26.5", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1.0.11"
+futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
 unicode-segmentation = "1.13.3"
 
 [target.'cfg(unix)'.dependencies]
@@ -88,5 +94,7 @@ strip = "symbols"
 strip = "none"
 
 [dev-dependencies]
+base64 = "0.22.1"
 tempfile = "3.27.0"
 tauri = { version = "2.12.5", features = ["test"] }
+tokio = { version = "1.53.3", features = ["test-util"] }

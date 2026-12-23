@@ -1,0 +1,131 @@
+//! What a live speech provider supplies to the shared session in `services::dictation::live`.
+//! The session owns the socket, the timers, cancellation and the text. An adapter only says
+//! where to connect, how to phrase each message and what an answer means.
+
+use std::fmt;
+use std::time::Duration;
+
+use reqwest::header::{HeaderName, HeaderValue};
+
+use super::ProviderError;
+
+#[cfg(test)]
+pub(crate) mod fixtures;
+pub(crate) mod transport;
+
+/// Every live provider receives 16-bit mono audio at this rate.
+pub(crate) const SAMPLE_RATE: u32 = 16_000;
+
+/// The closed name a diagnostic record gives a live provider.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LiveProvider {
+    #[cfg(test)]
+    JsonFixture,
+    #[cfg(test)]
+    BinaryFixture,
+}
+
+impl LiveProvider {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            #[cfg(test)]
+            Self::JsonFixture => "json_fixture",
+            #[cfg(test)]
+            Self::BinaryFixture => "binary_fixture",
+        }
+    }
+}
+
+/// One application message to the provider. It can hold audio, so it has no `Debug`.
+#[derive(Clone)]
+pub(crate) enum Frame {
+    Text(String),
+    Binary(Vec<u8>),
+}
+
+/// A stretch of text, numbered from zero within one connection.
+///
+/// An adapter gives a span the provider sends again the number it had, and gives a phrase the
+/// user repeats a new one. The session never compares words to tell the two apart.
+pub(crate) struct Span {
+    pub ordinal: usize,
+    /// What goes between this span and the text before it, if both have words.
+    pub separator: &'static str,
+    pub text: String,
+}
+
+impl fmt::Debug for Span {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "Span({}, <redacted>)", self.ordinal)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum LiveEvent {
+    /// Text the provider may still change. It replaces the interim text before it.
+    Interim(Span),
+    /// Text the provider will not change.
+    Committed {
+        span: Span,
+        /// Whether this answers the outstanding commit, or the last request of the session.
+        acknowledges: bool,
+    },
+    /// The provider refused the key after it had accepted the connection.
+    Refused,
+    /// The provider reported any other error.
+    Failed,
+}
+
+/// The provider sent something its protocol does not allow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Malformed;
+
+/// Sent whenever no application message has left for `idle`.
+pub(crate) struct KeepAlive {
+    pub idle: Duration,
+    pub frame: Frame,
+}
+
+/// Sent after every `audio` of speech. The next one waits until the provider has answered.
+pub(crate) struct PeriodicCommit {
+    pub audio: Duration,
+    pub frame: Frame,
+}
+
+/// How the provider's protocol ends.
+pub(crate) struct StopActions {
+    /// How long the last audio must have been gone before `finish`.
+    pub quiet: Duration,
+    /// Asks for the final result.
+    pub finish: Frame,
+    /// Sent after the final result, before the socket closes.
+    pub end: Option<Frame>,
+}
+
+pub(crate) trait LiveAdapter: Send {
+    fn provider(&self) -> LiveProvider;
+    /// `wss://` and a host name, compiled in. No setting and no window may supply it.
+    fn origin(&self) -> &'static str;
+    fn path_and_query(&self) -> String;
+    /// The only place where the key travels. The value must be marked sensitive.
+    fn credential(&self, key: &str) -> Result<(HeaderName, HeaderValue), ProviderError>;
+    /// Wraps mono samples at `SAMPLE_RATE`. `pcm16le` gives their bytes.
+    fn audio(&self, samples: &[i16]) -> Frame;
+    /// Reads one complete text message, whose size `transport` limits. `None` means it carries
+    /// nothing the session needs. Neither documented protocol answers in binary, so the session
+    /// refuses binary messages itself.
+    fn decode(&mut self, message: &str) -> Result<Option<LiveEvent>, Malformed>;
+    fn keep_alive(&self) -> Option<KeepAlive>;
+    fn periodic_commit(&self) -> Option<PeriodicCommit>;
+    fn stop(&self) -> StopActions;
+}
+
+pub(crate) fn pcm16le(samples: &[i16]) -> Vec<u8> {
+    samples
+        .iter()
+        .flat_map(|sample| sample.to_le_bytes())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests;
