@@ -976,6 +976,15 @@ test.each(['hosted', 'local'] as const)('model switches save only their own sett
     expect(state(deepgram)).toEqual(['false', 'false']);
     expect(alerts()).toEqual([]);
     expect(m.patches.slice(2)).toEqual([{ deepgramShareAudio: false }]);
+    // A save that commits but whose reply fails shows the committed value and no error.
+    m.reject('engine_shutdown_failed');
+    await m.click(deepgram);
+    expect(state(deepgram)).toEqual(['true', 'false']);
+    expect(alerts()).toEqual([]);
+    m.reject(false);
+    await m.click(deepgram);
+    expect(state(deepgram)).toEqual(['false', 'false']);
+    expect(m.patches.slice(3)).toEqual([{ deepgramShareAudio: true }, { deepgramShareAudio: false }]);
     expect(m.read()).toMatchObject({ scribeKeepFillers: true, transcriptionSource: source, providerId: 'groq-whisper-turbo' });
     expect(m.h.target.querySelector('.destination')?.textContent).toBe(destination!);
 

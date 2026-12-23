@@ -35,13 +35,14 @@ test('revision conflict reloads committed settings before returning the error', 
   expect(store.get()?.language).toBe('fr');
 });
 
-test.each(['voiceIsolation', 'scribeKeepFillers', 'deepgramShareAudio'])('missing %s defaults off, and malformed IPC values cannot enable it', async (key) => {
+test.each([['voiceIsolation', 'Invalid voice isolation setting.'], ['scribeKeepFillers', 'Invalid model setting.'],
+  ['deepgramShareAudio', 'Invalid model setting.']])('missing %s defaults off, and malformed IPC values cannot enable it', async (key, message) => {
   const read = value => createNativeStorageClient({
     async invoke() { return { revision: 7, settings: { ...defaultSettings, [key]: value } }; }
   }).getSettings();
   expect((await read(undefined)).settings[key]).toBe(false);
   for (const malformed of [null, 'false', 1]) {
-    await expect(read(malformed)).rejects.toThrow(/^Invalid (voice isolation|model) setting\.$/);
+    await expect(read(malformed)).rejects.toMatchObject({ message });
   }
 });
 

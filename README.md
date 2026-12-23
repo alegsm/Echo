@@ -155,7 +155,7 @@ Setup and **Transcription > Hosted models** offer four current models. Audio is 
 
 Rates are US dollars per hour of audio, read from the providers’ published prices on 2026-12-22. Check your provider for current prices.
 
-Echo sends your Phrasebook terms as key terms, or inside the prompt on Groq. When a model cannot take the whole Phrasebook, Echo sends the newest terms that fit. **Phrasebook → Terms** shows how many the selected model uses. The two token counts are estimates, because neither provider says how it counts them.
+Echo sends your Phrasebook terms as key terms, or inside the prompt on Groq. When a model cannot take the whole Phrasebook, Echo leaves out terms the model can’t take and, if space runs out, keeps the newest. **Phrasebook → Terms** shows how many the selected model uses. The two token counts are estimates, because neither provider says how it counts them.
 
 | Provider | Phrasebook terms per request |
 | --- | --- |
