@@ -579,7 +579,7 @@ fn final_offsets_follow_the_committed_text_even_after_a_release_tail_or_revocati
             ])));
             let calls = Arc::new(AtomicUsize::new(0));
             let count = calls.clone();
-            let hosted = matches!(mode, "hosted" | "switched").then(HostedFixture::qwen);
+            let hosted = matches!(mode, "hosted" | "switched").then(HostedFixture::gpt);
             let ready = if let Some(f) = &hosted {
                 f.reply(
                     "we visit GitHub every week",
@@ -858,7 +858,7 @@ fn hosted_polish_cancellation_during_lookup_or_response_never_replays_work() {
                 })),
             );
             let (_, records) = observe_polish(&run, true);
-            let f = HostedFixture::qwen();
+            let f = HostedFixture::gpt();
             assert!(run.polish.set(f.polish.ready().unwrap()).is_ok());
             let calls = Arc::new(AtomicUsize::new(0));
             let count = calls.clone();
@@ -1555,7 +1555,7 @@ fn hosted_receives_only_final_replacements_even_when_preview_is_eligible() {
         });
         let run = dictation_with_publisher(&jobs, provider, events.clone());
         run.bind_replacements(Arc::new(Matcher::compile([("git hub", "GitHub")])));
-        let hosted = HostedFixture::qwen();
+        let hosted = HostedFixture::gpt();
         let calls = Arc::new(AtomicUsize::new(0));
         hosted.reply(
             "when we finish our work for the day we go to GitHub every day",

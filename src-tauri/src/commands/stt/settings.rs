@@ -299,33 +299,15 @@ mod tests {
                 .unwrap()
                 .clone()
         };
-        for (provider, id, name) in [
-            (Provider::Groq, ProviderId::GroqWhisperTurbo, "groq"),
-            (Provider::Mistral, ProviderId::MistralVoxtral3, "mistral"),
-        ] {
+        let save_valid = |id: ProviderId| {
             service.save(&db, id, "synthetic", |_| {}).unwrap();
-            let index = entries()
-                .iter()
-                .position(|e| e["provider"] == name && e["source"] == "transcription")
-                .unwrap();
-            let job = service
-                .polish
-                .begin(
-                    &models.engine,
-                    provider,
-                    Source::Transcription,
-                    entries()[index]["generation"].as_str().unwrap(),
-                    Action::Inspect,
-                )
-                .unwrap();
-            service.run_polish(&db, &models.engine, job).unwrap();
-            let before = entries();
-            assert_eq!(before[index]["presence"], "saved");
+            let settings = db.read_settings().unwrap().settings;
+            let frozen = freeze_provider_settings(&settings, id).unwrap();
+            save_provider_status(&db, &frozen, "valid").unwrap();
+        };
+        let reject = |id: ProviderId, from_dashboard: bool| {
             let current = db.read_settings().unwrap();
-            if id == ProviderId::GroqWhisperTurbo {
-                let frozen = freeze_provider_settings(&current.settings, id).unwrap();
-                persist_provider_status(app.handle(), &frozen, "invalid");
-            } else {
+            if from_dashboard {
                 tauri::async_runtime::block_on(
                     crate::commands::storage::settings::update_settings_with(
                         current.revision,
@@ -344,7 +326,36 @@ mod tests {
                     ),
                 )
                 .unwrap();
+            } else {
+                let frozen = freeze_provider_settings(&current.settings, id).unwrap();
+                persist_provider_status(app.handle(), &frozen, "invalid");
             }
+            assert_eq!(
+                db.read_settings().unwrap().settings.provider_key_statuses[id.as_str()],
+                "invalid"
+            );
+        };
+        for from_dashboard in [false, true] {
+            let id = ProviderId::GroqWhisperTurbo;
+            save_valid(id);
+            let index = entries()
+                .iter()
+                .position(|e| e["provider"] == "groq" && e["source"] == "transcription")
+                .unwrap();
+            let job = service
+                .polish
+                .begin(
+                    &models.engine,
+                    Provider::Groq,
+                    Source::Transcription,
+                    entries()[index]["generation"].as_str().unwrap(),
+                    Action::Inspect,
+                )
+                .unwrap();
+            service.run_polish(&db, &models.engine, job).unwrap();
+            let before = entries();
+            assert_eq!(before[index]["presence"], "saved");
+            reject(id, from_dashboard);
             for (i, entry) in entries().iter().enumerate() {
                 if i == index {
                     assert_eq!(entry["presence"], "unknown");
@@ -353,10 +364,13 @@ mod tests {
                     assert_eq!(*entry, before[i])
                 }
             }
-            assert_eq!(
-                db.read_settings().unwrap().settings.provider_key_statuses[id.as_str()],
-                "invalid"
-            );
+            // AI Correction never observes the Voxtral speech key.
+            let snapshot = || serde_json::to_value(service.polish.snapshot().unwrap()).unwrap();
+            let before = snapshot();
+            let id = ProviderId::MistralVoxtral3;
+            save_valid(id);
+            reject(id, from_dashboard);
+            assert_eq!(snapshot(), before);
         }
     }
 

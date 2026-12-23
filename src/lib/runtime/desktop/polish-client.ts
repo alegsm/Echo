@@ -2,7 +2,7 @@ import type { EchoSettings } from '#lib/core/settings.ts';
 import type { NativeCaptureBoundary } from './native-capture-client';
 import type { KeySource, PolishProvider } from './polish-credentials-client';
 
-export type HostedModelId = 'qwen' | 'gpt' | 'haiku' | 'sonnet' | 'ministral';
+export type HostedModelId = 'gpt' | 'haiku';
 export type HostedGrant = {
   modelId: HostedModelId;
   provider: PolishProvider;

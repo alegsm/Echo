@@ -2133,7 +2133,7 @@ fn polish_recovery_retains_the_original_handle_through_history_and_delivery() {
                     &json!([{"heardAs":"sample","write":"we heard the sample","enabled":true}]),
                 )
                 .unwrap();
-            let hosted = matches!(mode, "hosted" | "revoked" | "invalid").then(HostedFixture::qwen);
+            let hosted = matches!(mode, "hosted" | "revoked" | "invalid").then(HostedFixture::gpt);
             let calls = Arc::new(AtomicUsize::new(0));
             if let Some(f) = &hosted {
                 f.reply("we heard the sample", OUTPUT, calls.clone());

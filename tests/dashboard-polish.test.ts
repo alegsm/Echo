@@ -70,15 +70,15 @@ type Native = {
 const keyEvent = 'echo-polish-credentials';
 const keyRead = 'get_polish_credentials';
 function keys(sequence = 0, changes: Partial<CredentialEntry> = {}): CredentialSnapshot {
-  const entries = (['groq', 'anthropic', 'mistral'] as const).flatMap(provider =>
+  const entries = (['groq', 'anthropic'] as const).flatMap(provider =>
     (['dedicated', 'transcription'] as const).filter(source => provider !== 'anthropic' || source === 'dedicated')
       .map((source): CredentialEntry => ({ provider, source, presence: 'unknown', generation: uuid(0, String(
-        (provider === 'groq' ? 4 : provider === 'mistral' ? 6 : 8) + Number(source === 'transcription'))) })));
+        (provider === 'groq' ? 4 : 8) + Number(source === 'transcription'))) })));
   const row = entries.find(e => e.provider === (changes.provider ?? 'groq') && e.source === (changes.source ?? 'dedicated'))!;
   if (sequence) Object.assign(row, changes, { generation: uuid(sequence, '9') });
   return { sequence, entries, operation: null, errorCode: null };
 }
-const grant = { modelId: 'qwen', provider: 'groq', source: 'dedicated', active: true,
+const grant = { modelId: 'gpt', provider: 'groq', source: 'dedicated', active: true,
   credentialGeneration: uuid(1, '9'), grantId: uuid(1, 'a') } as const;
 
 function promptFixture(args: Record<string, unknown>) {
@@ -239,9 +239,9 @@ test('AI Correction has its own destination and passive catalog with keyboard ac
     expect(m.button('nav [aria-current="page"]').getAttribute('aria-label')).toBe('AI Correction');
     expect(m.h.target.querySelector('main h1')?.textContent).toBe('AI Correction');
     expect(m.h.target.querySelector('main')?.textContent).not.toContain('Back to Settings');
-    const models = ['Off', 'ONIVO v2', 'S1-mini by Superwhisper', 'Qwen 3.8 27B', 'GPT-OSS 20B', 'Haiku 5.5', 'Sonnet 5.5', 'Ministral 3 3B'];
+    const models = ['Off', 'ONIVO v2', 'S1-mini by Superwhisper', 'GPT-OSS 20B', 'Haiku 5.5'];
     const rows = [...m.h.target.querySelectorAll<HTMLButtonElement>('button[aria-controls="polish-details"]')];
-    expect(rows).toHaveLength(8);
+    expect(rows).toHaveLength(5);
     expect(rows.filter(row => row.textContent.includes('Later'))).toHaveLength(0);
     expect(m.h.target.querySelector('.intro')?.textContent).toMatch(/after Replacements.*local.*live preview.*hosted.*final text/i);
     for (const [index, row] of rows.entries()) {
@@ -254,12 +254,12 @@ test('AI Correction has its own destination and passive catalog with keyboard ac
       if (index >= 1 && index <= 2) expect(m.detail()).toContain('unavailable');
       if (index < 3) expect(m.detail()).toContain('$0');
       if (index >= 3) expect(m.action('Add AI Correction key')).toBeTruthy();
-      expect(m.detail()).not.toMatch(/Download|Use ONIVO|Set up ONIVO|Allow Groq|Use Qwen|Revoke consent/);
+      expect(m.detail()).not.toMatch(/Download|Use ONIVO|Set up ONIVO|Allow Groq|Use GPT-OSS|Revoke consent/);
     }
-    await m.click('#polish-ministral + button');
+    await m.click('#polish-haiku + button');
     expect(m.focus()?.id).toBe('polish-title');
     await m.press('↑ Back');
-    expect(m.focus()?.id).toBe('polish-ministral');
+    expect(m.focus()?.id).toBe('polish-haiku');
     expect(m.commands).toEqual(before);
     expect(m.summary()).toContain('Off');
     await m.settings();
@@ -272,7 +272,7 @@ test('AI Correction has its own destination and passive catalog with keyboard ac
     main.scrollTop = 200;
     await m.open();
     expect(main.scrollTop).toBe(0);
-    await m.inspect('qwen');
+    await m.inspect('gpt');
     expect(m.detail()).toContain('Groq key saved');
     await m.press('Open Transcription');
     expect(m.focus()?.textContent).toBe('Transcription');
@@ -313,7 +313,7 @@ test('sample estimates share edits, preserve fractional cents and reject unsafe 
   try {
     await m.open();
     const before = [...m.commands];
-    for (const [model, usd] of Object.entries({ qwen: '0.64', gpt: '0.087', haiku: '0.08', sonnet: '1.60', ministral: '0.04' })) {
+    for (const [model, usd] of Object.entries({ gpt: '0.087', haiku: '0.08' })) {
       await m.inspect(model);
       expect(amount()).toBe('$' + usd);
       expect(m.detail()).toContain('Dec 19, 2026');
@@ -373,16 +373,16 @@ test('installation, verification, selection, Stop and confirmed removal are inde
     expect(m.detail()).not.toContain('private');
     native.reply = async () => ({ ...status(3, 'missing'), hosted: grant });
     await m.press('Retry');
-    expect(m.active()).toBe('polish-qwen');
+    expect(m.active()).toBe('polish-gpt');
     native.reply = async () => ({ ...transfer(4, 100, 'setup2'), hosted: grant });
     await m.press('Download');
     expect(m.detail()).toContain('Verifying');
     const summary = m.h.target.querySelector('#polish-details [role=status]')!.textContent;
-    expect(summary).toContain('Qwen 3.8 27B');
+    expect(summary).toContain('GPT-OSS 20B');
     expect(summary).toContain('Verifying');
-    expect(m.summary()).toContain('Qwen 3.8 27B');
+    expect(m.summary()).toContain('GPT-OSS 20B');
     expect(m.summary()).toContain('Verifying');
-    await m.inspect('qwen');
+    await m.inspect('gpt');
     native.reply = async () => ({ ...transfer(5, 100, 'setup2'), hosted: { ...grant, active: false } });
     await m.press('Turn off');
     expect(m.active()).toBe('polish-off');
@@ -448,7 +448,7 @@ test('missing speech markers leave dedicated setup available without a local eng
     await m.inspect('onivo');
     expect(m.action('Download')).toBeUndefined();
     expect(m.detail()).toContain('engine is unavailable');
-    await m.inspect('qwen');
+    await m.inspect('gpt');
     expect(m.detail()).toContain('No Groq key');
     expect(m.action('Reuse')).toBeUndefined();
     expect(m.action('Add AI Correction key')?.disabled).toBeFalse();
@@ -469,7 +469,7 @@ test('dictation locks every phase and stale results stay discarded across idle a
       m.state(phase);
       await m.settle();
       expect(m.action('Cancel')?.disabled).toBe(true);
-      await m.inspect('qwen');
+      await m.inspect('gpt');
       expect(m.action('Add AI Correction key')?.disabled).toBe(true);
       await m.inspect('onivo');
     }
@@ -482,7 +482,7 @@ test('dictation locks every phase and stale results stay discarded across idle a
     late.reject(new Error('stale failure'));
     await m.settle();
     expect(m.detail()).not.toContain('failed');
-    await m.inspect('qwen');
+    await m.inspect('gpt');
     expect(m.action('Add AI Correction key')?.disabled).toBeFalse();
   } finally { await m.h.cleanup(); }
 });
@@ -744,7 +744,7 @@ test('startup motion follows visibility and reduced motion only while AI Correct
     expect(h.frames.size).toBe(0);
     h.reduced(false);
     expect(h.frames.size).toBe(1);
-    await m.inspect('qwen');
+    await m.inspect('gpt');
     expect(m.orbs()).toBe(1);
     await m.publish(status(3, 'failed', { id: 's1', installed: true, errorCode: 'start_failed' }));
     await m.publish(startup);
@@ -999,11 +999,11 @@ for (const failed of [true, false]) {
       : { ...status(1, 'starting', { operationId }), hosted: inactive } });
     try {
       await m.open();
-      expect(m.active()).toBe('polish-qwen');
+      expect(m.active()).toBe('polish-gpt');
       await m.inspect('onivo');
       await m.press('Use');
       expect(m.summary()).toContain('Starting ONIVO');
-      expect(m.summary()).not.toContain('Qwen');
+      expect(m.summary()).not.toContain('GPT-OSS');
       if (!failed) {
         await m.press('Cancel');
         await m.publish({ ...status(2, 'stopping', { operationId }), hosted: inactive });
@@ -1017,7 +1017,7 @@ for (const failed of [true, false]) {
       expect(m.detail()).toContain('Removing ONIVO');
       await m.inspect('haiku');
       expect(m.summary()).toContain('Removing ONIVO');
-      expect(m.summary()).not.toContain('Qwen');
+      expect(m.summary()).not.toContain('GPT-OSS');
     } finally { await m.h.cleanup(); }
   });
 }
@@ -1222,7 +1222,7 @@ test('a rejected model command stays scoped to its row and newer observations su
 });
 
 for (const [modelId, provider] of [
-  ['qwen', 'groq'], ['gpt', 'groq'], ['haiku', 'anthropic'], ['sonnet', 'anthropic'], ['ministral', 'mistral']
+  ['gpt', 'groq'], ['haiku', 'anthropic']
 ] as const) {
   for (const source of ['dedicated', 'transcription'] as const) {
     if (source === 'transcription' && provider === 'anthropic') continue;
@@ -1233,16 +1233,13 @@ for (const [modelId, provider] of [
       const m = await mount({
         keys: async command => command === keyRead ? keys() : keys(1, { provider, source, presence: 'saved' }),
         reply: async command => command === read ? unsupported : { ...status(1, 'unavailable'), hosted }
-      }, { providerKeySaved: { [groq]: true, 'mistral-voxtral-3': true } });
+      }, { providerKeySaved: { [groq]: true } });
       try {
         await m.open();
         await m.inspect(modelId);
         expect(m.keyCalls).toEqual([['plugin:event|listen', keyEvent], [keyRead, {}]]);
         expect(m.action('Allow') ?? m.action('Use')).toBeUndefined();
-        if (provider === 'anthropic') {
-          expect(m.detail()).toMatch(/Haiku.*Sonnet/);
-          expect(m.action('Reuse')).toBeUndefined();
-        }
+        if (provider === 'anthropic') expect(m.action('Reuse')).toBeUndefined();
         await m.press(source === 'dedicated' ? 'Add AI Correction key' : 'Reuse Transcription');
         expect(m.keyCalls.at(-1)).toEqual(['inspect_polish_credential', { provider, source, generation: entry.generation }]);
         expect(m.action('Use')).toBeUndefined();
@@ -1283,7 +1280,7 @@ test('dedicated drafts clear on departure and submit, inspection grants one muta
   const m = await mount(native);
   try {
     await m.open();
-    await m.inspect('qwen');
+    await m.inspect('gpt');
     await m.press('Add AI Correction key');
     const first = m.draft('fixture');
     expect(first.autocomplete).toBe('off');
@@ -1351,7 +1348,7 @@ test('hosted Off and revoke bypass recording, downloads and failed credential re
     await m.inspect('onivo');
     m.state('recording');
     await m.settle();
-    expect(m.summary()).toMatch(/Qwen.*Downloading/);
+    expect(m.summary()).toMatch(/GPT-OSS.*Downloading/);
     const revoke = m.action('Revoke')!;
     await m.press('Turn off');
     expect(m.active()).toBe('polish-off');
@@ -1374,7 +1371,7 @@ test('a pending Transcription key refresh is distinct from an invalid key', asyn
   const m = await mount({}, { transcriptionSource: 'hosted' });
   try {
     await m.open();
-    await m.inspect('qwen');
+    await m.inspect('gpt');
     m.credentials(pending.promise);
     await m.settle();
     expect(m.detail()).toContain('Checking Groq Transcription key');
@@ -1395,7 +1392,7 @@ for (const presence of ['missing', 'saved'] as const) {
     const m = await mount({ keys: async command => command === keyRead ? keys() : inspected });
     try {
       await m.open();
-      await m.inspect('qwen');
+      await m.inspect('gpt');
       await m.press('Add AI Correction key');
       if (presence === 'saved') await m.press('Replace');
       const field = m.draft('fixture');
@@ -1403,7 +1400,7 @@ for (const presence of ['missing', 'saved'] as const) {
       await m.settle();
       const unrelated = structuredClone(inspected);
       unrelated.sequence++;
-      unrelated.entries.find(e => e.provider === 'mistral')!.generation = uuid(2, '6');
+      unrelated.entries.find(e => e.provider === 'anthropic')!.generation = uuid(2, '8');
       m.emitKeys(unrelated);
       await m.settle();
       expect(m.focus() === field).toBeTrue();
@@ -1433,7 +1430,7 @@ test('rotation, recording, model changes and navigation invalidate rendered acti
   const m = await mount(native);
   try {
     await m.open();
-    await m.inspect('qwen');
+    await m.inspect('gpt');
     await m.press('Add AI Correction key');
     const draft = m.draft('fixture');
     await m.settle();
@@ -1459,13 +1456,13 @@ test('rotation, recording, model changes and navigation invalidate rendered acti
       const use = m.action('Use')!;
       if (reason === 'status') m.emitStatus(status(1, 'unavailable'));
       if (reason === 'key') m.emitKeys(keys(++sequence, { presence }));
-      if (reason === 'model') m.button('#polish-gpt').click();
+      if (reason === 'model') m.button('#polish-haiku').click();
       if (reason === 'departure') m.button('nav [aria-label="Settings"]').click();
       if (reason === 'recording') { m.state('recording'); m.state('idle'); }
       use.click();
       await m.settle();
       if (reason === 'departure') await m.open();
-      if (reason === 'model') await m.inspect('qwen');
+      if (reason === 'model') await m.inspect('gpt');
       expect(m.action('Use')).toBeUndefined();
       expect(m.active()).toBe('polish-off');
     }
@@ -1484,7 +1481,7 @@ test('matching grant inspection warns first, and a delayed inspection cannot gra
     await m.open();
     await m.inspect('gpt');
     await m.press('Manage AI Correction key');
-    expect(m.detail()).toMatch(/revokes consent for Qwen/);
+    expect(m.detail()).toMatch(/revokes consent for GPT-OSS/);
     expect(m.focus() === m.action('Cancel')).toBeTrue();
     await m.press('Cancel');
     expect(m.keyCalls).toHaveLength(2);
@@ -1509,7 +1506,7 @@ test('inspection errors, invalid items and uncertain changes never create author
   const m = await mount(native);
   try {
     await m.open();
-    await m.inspect('qwen');
+    await m.inspect('gpt');
     for (const presence of ['unavailable', 'unknown', 'invalid'] as const) {
       native.keys = async () => keys(++sequence, { presence });
       await m.press('Add AI Correction key');
@@ -1523,7 +1520,7 @@ test('inspection errors, invalid items and uncertain changes never create author
       native.keys = async command => {
         if (command === keyRead) return keys(sequence, { presence: 'invalid' });
         if (failure === 'rejected') throw new Error('sensitive');
-        return { ...keys(++sequence, { provider: failure === 'wrong item' ? 'mistral' : 'groq',
+        return { ...keys(++sequence, { provider: failure === 'wrong item' ? 'anthropic' : 'groq',
           presence: failure === 'unverified' ? 'missing' : 'saved' }), errorCode: failure === 'busy' ? 'busy' : null };
       };
       await m.press('Confirm replacement');
@@ -1551,7 +1548,7 @@ test('only a current checking operation can be cancelled and setup waits for nat
   });
   try {
     await m.open();
-    await m.inspect('qwen');
+    await m.inspect('gpt');
     await m.press('Add AI Correction key');
     m.emitKeys(operation(1, 'checking'));
     await m.settle();
@@ -1570,7 +1567,7 @@ test('only a current checking operation can be cancelled and setup waits for nat
     pending.resolve({ ...keys(4), errorCode: 'cancelled' });
     await m.settle();
     expect(m.action('Download')?.disabled).toBeFalse();
-    await m.inspect('qwen');
+    await m.inspect('gpt');
     for (const [seq, phase] of [[5, 'committing'], [6, 'verifying']] as const) {
       m.emitKeys(operation(seq, phase));
       await m.settle();
@@ -1594,7 +1591,7 @@ test('speech marker changes, revocation while away and late activation replies n
   });
   try {
     await m.open();
-    await m.inspect('qwen');
+    await m.inspect('gpt');
     await m.press('Reuse');
     await m.press('Cancel');
     expect(m.focus() === m.action('Reuse')).toBeTrue();
@@ -1614,7 +1611,7 @@ test('speech marker changes, revocation while away and late activation replies n
     await m.press('Use');
     const active = { ...status(1, 'unavailable'), hosted: { ...grant, source: 'transcription' as const, credentialGeneration: uuid(seq, '9') } };
     await m.publish(active);
-    expect(m.active()).toBe('polish-qwen');
+    expect(m.active()).toBe('polish-gpt');
     await m.settings();
     m.emitKeys(keys(++seq, { source: 'transcription', presence: 'unknown' }));
     m.credentials(Promise.resolve({ [groq]: false }));
@@ -1634,7 +1631,7 @@ test('credential registration retries and stale reads cannot overwrite an event 
   const m = await mount(native);
   try {
     await m.open();
-    await m.inspect('qwen');
+    await m.inspect('gpt');
     expect(m.keyCalls).toEqual([['plugin:event|listen', keyEvent]]);
     expect(m.detail()).not.toContain('sensitive');
     native.listenKeys = async () => {};
@@ -1665,7 +1662,7 @@ test('interrupted verification requires a new inspection, even when the error ar
     : command === 'inspect_polish_credential' ? keys(1, { presence: 'missing' }) : pending.promise });
   try {
     await m.open();
-    await m.inspect('qwen');
+    await m.inspect('gpt');
     await m.press('Add AI Correction key');
     m.draft('fixture');
     await m.settle();
@@ -1696,7 +1693,7 @@ test('a stopped runner, fresh consent and a current grant are required across ac
   const m = await mount(native);
   try {
     await m.open();
-    await m.inspect('qwen');
+    await m.inspect('gpt');
     await m.press('Add AI Correction key');
     expect(m.action('Allow')).toBeUndefined();
     await m.publish(status(1, 'stopping', { operationId }));
@@ -1712,14 +1709,14 @@ test('a stopped runner, fresh consent and a current grant are required across ac
     await m.press('Allow');
     native.reply = async () => active;
     await m.press('Use');
-    expect(m.active()).toBe('polish-qwen');
+    expect(m.active()).toBe('polish-gpt');
     await m.h.unmount();
     native.reply = async () => unsupported;
     seq = 0;
     m.h.mount({ initialState: { tab: 'polish' } });
     await m.settle();
     expect(m.active()).toBe('polish-off');
-    await m.inspect('qwen');
+    await m.inspect('gpt');
     expect(m.action('Revoke') ?? m.action('Use') ?? m.action('Delete')).toBeUndefined();
   } finally { await m.h.cleanup(); }
 });
@@ -1786,7 +1783,7 @@ test.each(['row', 'body'])('only the current inspection reveals its row after pr
       return pending;
     }
     const late = await inspectLater('haiku');
-    const last = await inspectLater('ministral');
+    const last = await inspectLater('gpt');
     reveals.length = 0;
     late.resolve(promptFixture({ language: 'es' }));
     await m.settle();
@@ -1794,8 +1791,8 @@ test.each(['row', 'body'])('only the current inspection reveals its row after pr
     last.resolve(promptFixture({ language: 'es' }));
     await m.settle();
     expect(m.h.target.querySelector('#correction-strength details[open]')).toBeTruthy();
-    expect(reveals).toEqual(['polish-ministral']);
-    expect(m.focus() === expectedFocus('ministral')).toBeTrue();
+    expect(reveals).toEqual(['polish-gpt']);
+    expect(m.focus() === expectedFocus('gpt')).toBeTrue();
     const failed = await inspectLater('haiku');
     reveals.length = 0;
     failed.reject('io_failed');
@@ -1803,7 +1800,7 @@ test.each(['row', 'body'])('only the current inspection reveals its row after pr
     expect(m.button('#retry-preview')).toBeTruthy();
     expect(reveals).toEqual(['polish-haiku']);
     expect(m.focus() === expectedFocus('haiku')).toBeTrue();
-    const away = await inspectLater('ministral');
+    const away = await inspectLater('gpt');
     m.button('#correction-languages').focus();
     reveals.length = 0;
     away.resolve(promptFixture({ language: 'es' }));
@@ -1819,11 +1816,11 @@ test.each(['row', 'body'])('only the current inspection reveals its row after pr
     expect(m.focus() === expectedFocus('haiku')).toBeTrue();
     expect(reveals).toEqual([]);
 
-    const departed = await inspectLater('ministral');
+    const departed = await inspectLater('gpt');
     const languages = m.button('#correction-languages');
     languages.focus();
     languages.blur();
-    if (focus === 'row') m.button('#polish-ministral').focus();
+    if (focus === 'row') m.button('#polish-gpt').focus();
     departed.resolve(promptFixture({ language: 'en' }));
     await m.settle();
     expect(reveals).toEqual([]);
@@ -1849,7 +1846,7 @@ test('Custom seeds, escaped capacity, retry and cancel stay independent of key d
   }
   try {
     await m.open();
-    await m.inspect('qwen');
+    await m.inspect('gpt');
     await m.press('Add AI Correction key');
     const key = m.draft('fixture');
     await m.click('#strength-custom');
@@ -1910,7 +1907,7 @@ test('an unreadable preference or stale confirmation cannot grant a Custom trans
     expect(m.h.target.querySelector('#correction-strength details')?.textContent).toContain('ONIVO');
     await m.click('#save-strength');
     expect(!!m.h.target.querySelector('#correction-strength details')).toBeFalse();
-    expect(m.h.target.querySelector('#confirm-transfer')?.textContent).toContain('Qwen 3.8 27B');
+    expect(m.h.target.querySelector('#confirm-transfer')?.textContent).toContain('GPT-OSS 20B');
     await m.click('#confirm-transfer + div button');
     expect(m.h.target.querySelector('#correction-strength details')?.textContent).toContain('ONIVO');
     await m.inspect('s1');
@@ -1918,7 +1915,7 @@ test('an unreadable preference or stale confirmation cannot grant a Custom trans
     await m.click('#save-strength');
     const warning = m.h.target.querySelector('#confirm-transfer')!;
     expect(warning.textContent).toMatch(/Groq/);
-    expect(warning.textContent).toContain('Qwen 3.8 27B');
+    expect(warning.textContent).toContain('GPT-OSS 20B');
     expect(warning.textContent).toContain('Keep all names.');
     const confirm = m.button('#confirm-strength');
     active = { ...status(1, 'unavailable'), hosted: { ...grant, grantId: uuid(2, 'a') } };
@@ -1947,7 +1944,7 @@ test('a changed status between preference reads requires new consent with the sa
   const m = await mount(native);
   try {
     await m.open();
-    await m.inspect('qwen');
+    await m.inspect('gpt');
     await m.press('Add AI Correction key');
     expect(m.detail()).toContain('Current words');
     expect(m.detail()).not.toContain('Previous words');

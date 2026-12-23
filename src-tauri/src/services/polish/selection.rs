@@ -3,19 +3,15 @@ use crate::services::credentials::polish::{Provider, Source};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum HostedModel {
-    Qwen,
     Gpt,
-    Ministral,
     Haiku,
-    Sonnet,
 }
 
 impl HostedModel {
     pub fn provider(self) -> Provider {
         match self {
-            Self::Qwen | Self::Gpt => Provider::Groq,
-            Self::Ministral => Provider::Mistral,
-            Self::Haiku | Self::Sonnet => Provider::Anthropic,
+            Self::Gpt => Provider::Groq,
+            Self::Haiku => Provider::Anthropic,
         }
     }
 }
@@ -43,11 +39,8 @@ impl Route {
         match self {
             Self::Onivo => "cleanup.fast",
             Self::S1 => "s1-mini",
-            Self::Hosted(HostedModel::Qwen) => "qwen/qwen3.8-27b",
             Self::Hosted(HostedModel::Gpt) => "openai/gpt-oss-20b",
-            Self::Hosted(HostedModel::Ministral) => "ministral-3b-2512",
             Self::Hosted(HostedModel::Haiku) => "claude-haiku-5-5",
-            Self::Hosted(HostedModel::Sonnet) => "claude-sonnet-5-5",
         }
     }
 }
@@ -107,12 +100,12 @@ pub(super) mod experiment {
                     route: Route::Onivo,
                     generation: 0,
                 })
-            } else if id == Route::Hosted(super::HostedModel::Qwen).id()
+            } else if id == Route::Hosted(super::HostedModel::Gpt).id()
                 && self.key_ready.get()
                 && self.consent.get()
             {
                 Some(Permit {
-                    route: Route::Hosted(super::HostedModel::Qwen),
+                    route: Route::Hosted(super::HostedModel::Gpt),
                     generation: self.generation.get(),
                 })
             } else {

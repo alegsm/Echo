@@ -360,7 +360,7 @@ mod tests {
         assert_eq!(show(&data)["eligible"], false);
         data["languageMode"] = json!("dynamic");
         assert_eq!(show(&data)["eligible"], false);
-        data["modelId"] = json!("sonnet");
+        data["modelId"] = json!("haiku");
         assert_eq!(show(&data)["language"], "bilingual");
         data["favoriteLanguages"] = json!(["fr", "en"]);
         assert_eq!(show(&data)["eligible"], false);
@@ -571,13 +571,14 @@ mod tests {
                 }
                 let use_hosted = |body| invoke("use_hosted_polish", InvokeBody::Json(body));
                 let intent = json!({"generation":first["generation"], "credentialGeneration":credential,
-                    "provider":"groq", "modelId":"qwen", "source":"dedicated", "consent":true});
+                    "provider":"groq", "modelId":"gpt", "source":"dedicated", "consent":true});
                 for (key, value) in [
                     ("consent", json!(false)),
                     ("consent", json!("true")),
                     ("source", json!("fallback")),
-                    ("provider", json!("mistral")),
-                    ("modelId", json!("qwen/qwen3.8-27b")),
+                    ("provider", json!("anthropic")),
+                    ("modelId", json!("openai/gpt-oss-20b")),
+                    ("modelId", json!("qwen")),
                     (
                         "credentialGeneration",
                         json!("00000000-0000-4000-8000-00000000000A"),
@@ -660,7 +661,7 @@ mod tests {
                 let grant = &active["hosted"]["grantId"];
                 assert_eq!(
                     active["hosted"],
-                    json!({"modelId":"qwen", "provider":"groq","source":"dedicated",
+                    json!({"modelId":"gpt", "provider":"groq","source":"dedicated",
                     "credentialGeneration":credential,"active":true,"grantId":grant})
                 );
                 change["confirmedGrantId"] = grant.clone();

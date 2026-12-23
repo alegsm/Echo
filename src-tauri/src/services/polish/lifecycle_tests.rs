@@ -912,7 +912,7 @@ fn hosted_use_requires_a_reaped_runner_and_never_resumes_after_local_use() {
         let hosted = |status: &Envelope| {
             f.service.use_hosted(
                 &credentials,
-                HostedModel::Qwen,
+                HostedModel::Gpt,
                 Source::Dedicated,
                 &status.generation,
                 proof.clone(),

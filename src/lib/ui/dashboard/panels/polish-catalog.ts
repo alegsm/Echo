@@ -1,10 +1,10 @@
 import type { HostedModelId } from '#lib/runtime/desktop/polish-client.ts';
 import type { PolishProvider } from '#lib/runtime/desktop/polish-credentials-client.ts';
 
-export const providers = { groq: 'Groq', mistral: 'Mistral', anthropic: 'Anthropic' } as const;
-export const speechKeys = { groq: 'groq-whisper-turbo', mistral: 'mistral-voxtral-3' } as const;
+export const providers = { groq: 'Groq', anthropic: 'Anthropic' } as const;
+export const speechKeys = { groq: 'groq-whisper-turbo' } as const;
 export const hostedProviders = {
-  qwen: 'groq', gpt: 'groq', ministral: 'mistral', haiku: 'anthropic', sonnet: 'anthropic'
+  gpt: 'groq', haiku: 'anthropic'
 } as const satisfies Record<HostedModelId, PolishProvider>;
 
 // USD cents per million input and billable output tokens, Dec 19, 2026.
@@ -15,11 +15,8 @@ export const models = {
   off: { name: 'Off', detail: 'Skip correction' },
   onivo: { name: 'ONIVO v2', detail: '0.8B · Q4_K_M' },
   s1: { name: 'S1-mini by Superwhisper', detail: 'English only' },
-  qwen: { name: 'Qwen 3.8 27B', detail: 'Groq · Preview', pricing: { input: 80, output: 400 } },
   gpt: { name: 'GPT-OSS 20B', detail: 'Groq', pricing: { input: 17, output: 36 } },
-  haiku: { name: 'Haiku 5.5', detail: 'Anthropic', pricing: { input: 10, output: 50 } },
-  sonnet: { name: 'Sonnet 5.5', detail: 'Anthropic', pricing: { input: 200, output: 1000 } },
-  ministral: { name: 'Ministral 3 3B', detail: 'Mistral', pricing: { input: 10, output: 10 } }
+  haiku: { name: 'Haiku 5.5', detail: 'Anthropic', pricing: { input: 10, output: 50 } }
 } satisfies Record<string, Choice>;
 
 export type ModelId = keyof typeof models;
@@ -30,7 +27,7 @@ export function hostedId(id: ModelId): HostedModelId | null {
 export const groups = [
   { label: '', ids: ['off'] },
   { label: 'Local', ids: ['onivo', 's1'] },
-  { label: 'Hosted', ids: ['qwen', 'gpt', 'haiku', 'sonnet', 'ministral'] }
+  { label: 'Hosted', ids: ['gpt', 'haiku'] }
 ] as const satisfies { label: string; ids: ModelId[] }[];
 
 export function choice(id: ModelId): Choice {

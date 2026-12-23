@@ -55,20 +55,17 @@ fn answer(edit: &str) -> Vec<u8> {
         .into_bytes()
 }
 
-const ROUTES: [Route; 7] = [
+const ROUTES: [Route; 4] = [
     Route::Onivo,
     Route::S1,
-    Route::Hosted(HostedModel::Qwen),
     Route::Hosted(HostedModel::Gpt),
-    Route::Hosted(HostedModel::Ministral),
     Route::Hosted(HostedModel::Haiku),
-    Route::Hosted(HostedModel::Sonnet),
 ];
 
 fn route_answer(route: Route, proposed: &str) -> Vec<u8> {
     match route {
         Route::S1 => envelope(proposed).to_string().into_bytes(),
-        Route::Hosted(HostedModel::Haiku | HostedModel::Sonnet) => json!({
+        Route::Hosted(HostedModel::Haiku) => json!({
             "type":"message","role":"assistant","stop_reason":"end_turn",
             "content":[{"type":"text","text":json!({"dictation": proposed}).to_string()}]
         })
@@ -99,13 +96,13 @@ fn inert_choices_and_missing_authority_never_dispatch() {
     let off = Selection::default();
     assert_eq!(serde_json::to_value(&off).unwrap(), Value::Null);
     skipped(&input, &off, &access, Skip::Inactive);
-    for id in ["", "unknown", "Cleanup.fast", " qwen/qwen3.8-27b"] {
+    for id in ["", "unknown", "Cleanup.fast", " openai/gpt-oss-20b"] {
         let selection = round_trip(json!(id));
         skipped(&input, &selection, &access, Skip::Inactive);
     }
     let access = Access::default();
     skipped(&input, &choice(Route::Onivo), &access, Skip::Inactive);
-    let hosted = choice(Route::Hosted(HostedModel::Qwen));
+    let hosted = choice(Route::Hosted(HostedModel::Gpt));
     access.consent();
     skipped(&input, &hosted, &access, Skip::Inactive);
     access.key_ready(true);
@@ -122,7 +119,7 @@ fn inert_choices_and_missing_authority_never_dispatch() {
 #[test]
 fn eligibility_precedes_dispatch_even_for_escaped_json() {
     let access = ready();
-    for route in [Route::Hosted(HostedModel::Qwen), Route::Onivo] {
+    for route in [Route::Hosted(HostedModel::Gpt), Route::Onivo] {
         let selection = choice(route);
         let mut input = CASES[3].input();
         input.partial = true;
@@ -173,12 +170,12 @@ fn one_exact_request_per_choice_with_only_post_replacement_text() {
             }),
         ),
         (
-            "qwen/qwen3.8-27b",
-            Route::Hosted(HostedModel::Qwen),
+            "openai/gpt-oss-20b",
+            Route::Hosted(HostedModel::Gpt),
             json!({
-                "model":"qwen/qwen3.8-27b","stream":false,"max_completion_tokens":144,
+                "model":"openai/gpt-oss-20b","stream":false,"max_completion_tokens":144,
                 "messages":[{"role":"system","content":expected_low(Language::English, false)},user],
-                "reasoning_effort":"none","reasoning_format":"hidden","temperature":0,
+                "reasoning_effort":"low","include_reasoning":false,
                 "response_format":{"type":"json_object"}
             }),
         ),
@@ -207,7 +204,7 @@ fn offline_grades_distinguish_useful_and_harmful_replies_after_acceptance() {
     let access = ready();
     for case in CASES {
         let input = case.input();
-        for route in [Route::Onivo, Route::Hosted(HostedModel::Qwen)] {
+        for route in [Route::Onivo, Route::Hosted(HostedModel::Gpt)] {
             for candidate in [case.good, case.harmful]
                 .into_iter()
                 .chain(case.alternative)
@@ -363,7 +360,7 @@ fn instructions_and_escaped_capacity_hold_for_each_language_mode() {
         let language = Language::resolve(&context, locale);
         let bilingual = matches!(context, Dynamic(_));
         // Serialized bytes with empty dictation before the prompt change, in ROUTES order.
-        for (route, previous) in ROUTES.into_iter().zip([941, 666, 695, 678, 615, 587, 588]) {
+        for (route, previous) in ROUTES.into_iter().zip([941, 666, 678, 587]) {
             if route == Route::S1 && language != Language::English {
                 continue;
             }
@@ -438,7 +435,7 @@ fn revoked_consent_cannot_be_restored_for_a_pending_request() {
     for change_key in [false, true] {
         let access = ready();
         let input = CASES[0].input();
-        let hosted = choice(Route::Hosted(HostedModel::Qwen));
+        let hosted = choice(Route::Hosted(HostedModel::Gpt));
         let cancel = Cancellation::default();
         let result = block_on(correct(&input, &hosted, &access, &cancel, async |_, _| {
             if change_key {
@@ -516,12 +513,12 @@ fn failures_and_malformed_replies_fall_back_once() {
         let calls = Cell::new(0);
         let result = block_on(correct(
             &input,
-            &choice(Route::Hosted(HostedModel::Qwen)),
+            &choice(Route::Hosted(HostedModel::Gpt)),
             &access,
             &Cancellation::default(),
             async |selected, _| {
                 calls.set(calls.get() + 1);
-                assert_eq!(selected, Route::Hosted(HostedModel::Qwen));
+                assert_eq!(selected, Route::Hosted(HostedModel::Gpt));
                 failure
             },
         ));
@@ -552,7 +549,7 @@ fn chunk_limit_stops_reading_on_first_overflow() {
 fn cancellation_wins_before_dispatch_during_stall_and_at_publication() {
     let input = CASES[0].input();
     let access = ready();
-    let selection = choice(Route::Hosted(HostedModel::Qwen));
+    let selection = choice(Route::Hosted(HostedModel::Gpt));
     for stage in 0..3 {
         let cancel = Cancellation::default();
         if stage == 0 {
@@ -824,6 +821,7 @@ pub(super) mod hosted {
         pub store: CountingStore,
         pub polish: Polish,
         generation: String,
+        haiku_generation: String,
         events: Arc<Mutex<Vec<Value>>>,
     }
     impl Fixture {
@@ -841,12 +839,12 @@ pub(super) mod hosted {
         }
 
         pub fn switch(&self) {
-            self.activate(Gpt, Dedicated);
+            self.activate(Haiku, Dedicated);
         }
 
-        pub fn qwen() -> Self {
-            let f = Self::new(Qwen, Dedicated);
-            f.activate(Qwen, Dedicated);
+        pub fn gpt() -> Self {
+            let f = Self::new(Gpt, Dedicated);
+            f.activate(Gpt, Dedicated);
             f
         }
 
@@ -866,7 +864,13 @@ pub(super) mod hosted {
             credentials
                 .polish
                 .observe(move |event| log.lock().unwrap().push(json!(event)));
-            let generation = fixture_saved(&credentials, &db, &gate, model.provider(), source);
+            let save = |provider, source| fixture_saved(&credentials, &db, &gate, provider, source);
+            let generation = save(model.provider(), source);
+            // A Groq fixture can also switch to Haiku, which needs its own key.
+            let haiku_generation = match model.provider() {
+                Groq => save(Anthropic, Dedicated),
+                Anthropic => generation.clone(),
+            };
             assert!(polish.ready().is_none());
             store.reset_calls();
             Self {
@@ -876,6 +880,7 @@ pub(super) mod hosted {
                 store,
                 polish,
                 generation,
+                haiku_generation,
                 events,
             }
         }
@@ -883,13 +888,17 @@ pub(super) mod hosted {
             self.polish.request(Action::Read, "").unwrap()
         }
         fn activate(&self, model: HostedModel, source: Source) -> Arc<Ready> {
+            let generation = match model {
+                Gpt => &self.generation,
+                Haiku => &self.haiku_generation,
+            };
             self.polish
                 .use_hosted(
                     &self.credentials,
                     model,
                     source,
                     &self.status().generation,
-                    self.generation.clone(),
+                    generation.clone(),
                 )
                 .unwrap();
             self.polish.ready().unwrap()
@@ -914,11 +923,8 @@ pub(super) mod hosted {
     #[test]
     fn each_explicit_route_builds_one_exact_post_and_reads_only_its_source() {
         for (model, id, provider) in [
-            (Qwen, "qwen/qwen3.8-27b", Groq),
             (Gpt, "openai/gpt-oss-20b", Groq),
-            (Ministral, "ministral-3b-2512", Mistral),
             (Haiku, "claude-haiku-5-5", Anthropic),
-            (Sonnet, "claude-sonnet-5-5", Anthropic),
         ] {
             for (source, language) in [
                 (Dedicated, Language::English),
@@ -940,7 +946,6 @@ pub(super) mod hosted {
                         request.url().as_str(),
                         match provider {
                             Groq => "https://api.groq.com/openai/v1/chat/completions",
-                            Mistral => "https://api.mistral.ai/v1/chat/completions",
                             Anthropic => "https://api.anthropic.com/v1/messages",
                         }
                     );
@@ -971,27 +976,14 @@ pub(super) mod hosted {
                         );
                         expected["messages"] = json!([{"role":"system","content":system},user]);
                         expected["response_format"] = json!({"type":"json_object"});
-                        if provider == Groq {
-                            expected["max_completion_tokens"] = json!(144);
-                            if model == Qwen {
-                                expected["temperature"] = json!(0);
-                                expected["reasoning_effort"] = json!("none");
-                                expected["reasoning_format"] = json!("hidden");
-                            } else {
-                                expected["reasoning_effort"] = json!("low");
-                                expected["include_reasoning"] = json!(false);
-                            }
-                        } else {
-                            expected["max_tokens"] = json!(144);
-                        }
+                        expected["max_completion_tokens"] = json!(144);
+                        expected["reasoning_effort"] = json!("low");
+                        expected["include_reasoning"] = json!(false);
                         answer(EDIT)
                     };
                     assert_eq!(
-                        serde_json::from_slice::<Value>(
-                            request.body().unwrap().as_bytes().unwrap()
-                        )
-                        .unwrap(),
-                        expected
+                        request.body().unwrap().as_bytes().unwrap(),
+                        expected.to_string().into_bytes()
                     );
                     Box::pin(async move { Ok((StatusCode::OK, vec![response.into()])) })
                 }));
@@ -1045,7 +1037,7 @@ pub(super) mod hosted {
         ] {
             let mut invalid = valid.clone();
             *invalid.pointer_mut(path).unwrap() = value;
-            assert!(wire::reply(Route::Hosted(Sonnet), invalid.to_string().as_bytes()).is_none());
+            assert!(wire::reply(Route::Hosted(Haiku), invalid.to_string().as_bytes()).is_none());
         }
     }
 
@@ -1109,10 +1101,10 @@ pub(super) mod hosted {
         use crate::services::credentials::CredentialStore;
         let id = ProviderId::GroqWhisperTurbo;
         for mode in ["changed", "denied", "missing", "invalid", "same"] {
-            let f = Fixture::new(Qwen, Transcription);
+            let f = Fixture::new(Gpt, Transcription);
             f.polish
                 .mock_transport(Arc::new(|_| panic!("unauthorized dispatch")));
-            let old = f.activate(Qwen, Transcription);
+            let old = f.activate(Gpt, Transcription);
             match mode {
                 "changed" => f
                     .store
@@ -1153,8 +1145,8 @@ pub(super) mod hosted {
     #[test]
     fn revoked_or_expired_lookup_holds_capacity_until_the_os_returns() {
         for mode in ["off", "revoke", "close", "timeout", "switch"] {
-            let f = Fixture::new(Qwen, Dedicated);
-            let old = f.activate(Qwen, Dedicated);
+            let f = Fixture::new(Gpt, Dedicated);
+            let old = f.activate(Gpt, Dedicated);
             let (entered, wait) = std::sync::mpsc::channel();
             let (release, paused) = std::sync::mpsc::channel();
             f.store.pause_after_read(move || {
@@ -1187,13 +1179,13 @@ pub(super) mod hosted {
                 }
                 "close" => f.polish.close(),
                 "switch" => {
-                    f.activate(Gpt, Dedicated);
+                    f.activate(Haiku, Dedicated);
                 }
                 _ => (),
             }
             assert!(block_on(pending).unwrap().is_none());
             if mode != "close" {
-                let next = f.activate(Gpt, Dedicated);
+                let next = f.activate(Haiku, Dedicated);
                 let (sink, records) = diagnostic_sink();
                 let mut evaluation = Evaluation::new(Some(&next), Some(&sink));
                 assert!(block_on(next.evaluate_for(
@@ -1338,11 +1330,7 @@ fn previews_match_every_dispatch_and_custom_limit_reserves_a_full_plain_target()
     let exact = format!("{}{}", "x".repeat(capacity - 6), "\"\\é");
     assert_eq!(custom_size(&exact), capacity);
     let mut reached_limit = false;
-    for (route, id) in
-        ROUTES
-            .into_iter()
-            .zip(["onivo", "s1", "qwen", "gpt", "ministral", "haiku", "sonnet"])
-    {
+    for (route, id) in ROUTES.into_iter().zip(["onivo", "s1", "gpt", "haiku"]) {
         for language in [
             Language::English,
             Language::Spanish,

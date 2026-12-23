@@ -246,11 +246,11 @@ mod tests {
                 ),
                 (
                     inspect,
-                    json!({"provider":"other","source":"dedicated","generation":g}),
+                    json!({"provider":"mistral","source":"dedicated","generation":g}),
                 ),
                 (
                     inspect,
-                    json!({"provider":"groq","source":"dedicated","generation":g,"model":"qwen"}),
+                    json!({"provider":"groq","source":"dedicated","generation":g,"model":"gpt"}),
                 ),
                 (
                     inspect,

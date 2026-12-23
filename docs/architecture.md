@@ -161,13 +161,12 @@ The sealed native artifact carries the `Instant` from stop entry through final a
 
 ## Hosted AI Correction credentials
 
-[Native AI Correction credentials](../src-tauri/src/services/credentials/polish.rs) start with five unknown observations. AI Correction starts Off. Setup never selects a model, probes a provider or sends text. There is no settings migration, environment lookup or fallback.
+[Native AI Correction credentials](../src-tauri/src/services/credentials/polish.rs) start with three unknown observations. AI Correction starts Off. Setup never selects a model, probes a provider or sends text. There is no settings migration, environment lookup or fallback.
 
-| Provider | Models sharing one dedicated key | Account under `<configured identifier>.polish` | Optional Transcription reference under the original identifier |
+| Provider | Model | Account under `<configured identifier>.polish` | Optional Transcription reference under the original identifier |
 | --- | --- | --- | --- |
-| Groq | Qwen, GPT-OSS | `polish-groq` | `groq-whisper-turbo` |
-| Anthropic | Haiku, Sonnet | `polish-anthropic` | None |
-| Mistral | Ministral | `polish-mistral` | `mistral-voxtral-3` |
+| Groq | GPT-OSS | `polish-groq` | `groq-whisper-turbo` |
+| Anthropic | Haiku | `polish-anthropic` | None |
 
 [Dashboard-only commands](../src-tauri/src/commands/polish_credentials.rs) take flat JSON. Subscribe to `echo-polish-credentials` before calling `get_polish_credentials` with an empty object. Keep only newer sequences. Each snapshot gives `sequence`, `entries` (provider, source, presence and generation), `operation` and `errorCode`. A live operation includes its ID, provider, source, action and phase. Reopening the dashboard leaves native work running. Get only reads memory. Keys, process-keyed fingerprints and backend errors never appear in snapshots.
 
@@ -201,7 +200,7 @@ The [manager](../src-tauri/src/services/polish/manager.rs) publishes a nullable 
 
 [Hosted AI Correction](../src-tauri/src/services/polish/hosted.rs) shares the one-second deadline and [input checks](../src-tauri/src/services/polish/policy.rs) with local AI Correction. A blocking worker checks any required Transcription markers and samples the mapped OS item against its fingerprint. A stalled lookup keeps the single slot until it returns. New work skips correction. The worker cannot send text. Immediately before dispatch, release checks the segment, job sequence, credential generation, grant, frozen handle and deadline under short locks in that order. A missing, unreadable, changed or rejected key invalidates the matching grant without changing speech settings.
 
-[Wire adapters](../src-tauri/src/services/polish/wire.rs) send the selected instructions, including Custom text when active, and only the current final text after Replacements. Groq takes `qwen/qwen3.8-27b` or `openai/gpt-oss-20b`, Mistral takes `ministral-3b-2512` and Anthropic takes `claude-haiku-5-5` or `claude-sonnet-5-5`. Echo makes one HTTPS POST without proxy, redirect, retry or automatic decompression. It reads only HTTP 200 responses up to 16 KiB. The response must contain one completed assistant answer with a single JSON `dictation` string. Echo ignores recognized thinking blocks and rejects duplicate fields, ambiguous output, tool calls and refusals. Cancellation drops the request future. The provider may have already received the text and billed the account.
+[Wire adapters](../src-tauri/src/services/polish/wire.rs) send the selected instructions, including Custom text when active, and only the current final text after Replacements. Groq takes `openai/gpt-oss-20b` and Anthropic takes `claude-haiku-5-5`. Echo makes one HTTPS POST without proxy, redirect, retry or automatic decompression. It reads only HTTP 200 responses up to 16 KiB. The response must contain one completed assistant answer with a single JSON `dictation` string. Echo ignores recognized thinking blocks and rejects duplicate fields, ambiguous output, tool calls and refusals. Cancellation drops the request future. The provider may have already received the text and billed the account.
 
 ## Local AI Correction
 
@@ -244,7 +243,7 @@ A busy model waits for more speech or release. Failed and unchanged attempts sta
 
 [Input checks](../src-tauri/src/services/polish/policy.rs) require at least four whitespace-separated tokens containing letters, at most 384 bytes, no control characters or Unicode line or paragraph separators, and valid Replacement byte ranges. S1-mini requires an explicit English primary language subtag. ONIVO and Hosted AI Correction allow English, Spanish or no hint. Apple Speech supplies its locale in Automatic and must agree with Fixed by primary subtag. Parakeet uses the frozen preference for AI Correction even though recognition always detects speech.
 
-Dynamic requires exactly English and Spanish for AI Correction, in either order. Apple Speech also needs an English or Spanish locale. S1-mini always skips Dynamic. ONIVO and all five hosted models receive trusted bilingual instructions separate from the dictation. They ask for cleanup in both languages without translating mid-sentence switches. Unsupported sets skip the request.
+Dynamic requires exactly English and Spanish for AI Correction, in either order. Apple Speech also needs an English or Spanish locale. S1-mini always skips Dynamic. ONIVO and both hosted models receive trusted bilingual instructions separate from the dictation. They ask for cleanup in both languages without translating mid-sentence switches. Unsupported sets skip the request.
 
 Echo budgets one token per serialized request byte, 512 for chat markers and 144 for output, up to 2,048 tokens total.
 

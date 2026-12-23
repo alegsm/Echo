@@ -14,30 +14,24 @@ type Result<T> = std::result::Result<T, &'static str>;
 pub(crate) enum Provider {
     Groq,
     Anthropic,
-    Mistral,
 }
 impl Provider {
     // The dashboard selects a provider, never an arbitrary model or account.
-    // Qwen and GPT-OSS share Groq, Haiku and Sonnet share Anthropic, and
-    // Ministral uses Mistral.
+    // GPT-OSS uses Groq and Haiku uses Anthropic.
     fn account(self) -> &'static str {
         match self {
             Self::Groq => "polish-groq",
             Self::Anthropic => "polish-anthropic",
-            Self::Mistral => "polish-mistral",
         }
     }
     fn speech(self) -> Option<ProviderId> {
         match self {
             Self::Groq => Some(ProviderId::GroqWhisperTurbo),
-            Self::Mistral => Some(ProviderId::MistralVoxtral3),
             Self::Anthropic => None,
         }
     }
     fn for_speech(id: ProviderId) -> Option<Self> {
-        [Self::Groq, Self::Mistral]
-            .into_iter()
-            .find(|p| p.speech() == Some(id))
+        (Self::Groq.speech() == Some(id)).then_some(Self::Groq)
     }
 }
 
@@ -80,7 +74,7 @@ struct Operation {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Snapshot {
     sequence: u64,
-    entries: [Entry; 5],
+    entries: [Entry; 3],
     operation: Option<Operation>,
     error_code: Option<&'static str>,
 }
@@ -145,7 +139,7 @@ fn uuid() -> String {
 
 struct State {
     sequence: u64,
-    records: [Record; 5],
+    records: [Record; 3],
     operation: Option<Operation>,
     error: Option<&'static str>,
     closed: bool,
@@ -164,8 +158,6 @@ impl Default for State {
                 Record::new(Groq, Dedicated),
                 Record::new(Groq, Transcription),
                 Record::new(Anthropic, Dedicated),
-                Record::new(Mistral, Dedicated),
-                Record::new(Mistral, Transcription),
             ],
         }
     }
@@ -786,11 +778,7 @@ mod tests {
     fn dedicated_mutations_consume_inspection_and_never_touch_speech() {
         let mut f = Fixture::new();
         let settings = f.db.read_settings().unwrap();
-        for (provider, account) in [
-            (Groq, "polish-groq"),
-            (Anthropic, "polish-anthropic"),
-            (Mistral, "polish-mistral"),
-        ] {
+        for (provider, account) in [(Groq, "polish-groq"), (Anthropic, "polish-anthropic")] {
             let original = f.entry(provider, Dedicated);
             assert!(f.begin(&original, Create("synthetic".into())).is_err());
             let absent = f.inspect(provider, Dedicated);
@@ -818,58 +806,54 @@ mod tests {
     #[test]
     fn explicit_reuse_requires_speech_metadata_and_tracks_rotation_and_loss() {
         let f = Fixture::new();
-        for (provider, id) in [
-            (Groq, ProviderId::GroqWhisperTurbo),
-            (Mistral, ProviderId::MistralVoxtral3),
-        ] {
-            f.store.write(service_name(), id, "synthetic").unwrap();
-            f.store.reset_calls();
-            assert_eq!(
-                f.inspect(provider, Transcription).presence,
-                Presence::Missing
-            );
-            assert!(f.store.calls().is_empty());
-            f.service.save(&f.db, id, "synthetic", |_| {}).unwrap();
-            let before = f.db.read_settings().unwrap();
-            f.store.reset_calls();
-            let saved = f.inspect(provider, Transcription);
-            assert_eq!(saved.presence, Presence::Saved);
-            assert_eq!(f.store.calls(), ["construct", "read", "construct", "read"]);
-            assert!(f.begin(&saved, Delete).is_err());
-            f.run(
-                f.begin(&f.inspect(provider, Dedicated), Create("dedicated".into()))
-                    .unwrap(),
-            );
-            assert_eq!(f.db.read_settings().unwrap(), before);
-            assert!(f.service.resolve(&f.db, id, |_| unreachable!()).unwrap() == "synthetic");
-            assert_eq!(
-                f.entry(provider, Transcription).generation,
-                saved.generation
-            );
-            f.service
-                .save(&f.db, id, "rotated", |_| unreachable!())
-                .unwrap();
-            assert_ne!(
-                f.entry(provider, Transcription).generation,
-                saved.generation
-            );
-            let rotated = f.inspect(provider, Transcription);
-            f.store.write(service_name(), id, "external").unwrap();
-            f.service.resolve(&f.db, id, |_| unreachable!()).unwrap();
-            assert_ne!(
-                f.entry(provider, Transcription).generation,
-                rotated.generation
-            );
-            f.inspect(provider, Transcription);
-            f.store.delete(service_name(), id).unwrap();
-            assert_eq!(
-                f.inspect(provider, Transcription).presence,
-                Presence::Missing
-            );
-            assert_eq!(f.db.read_settings().unwrap(), before);
-            f.service.remove(&f.db, id, |_| {}).unwrap();
-            assert_eq!(f.entry(provider, Dedicated).presence, Presence::Saved);
-        }
+        let (provider, id) = (Groq, ProviderId::GroqWhisperTurbo);
+        f.store.write(service_name(), id, "synthetic").unwrap();
+        f.store.reset_calls();
+        assert_eq!(
+            f.inspect(provider, Transcription).presence,
+            Presence::Missing
+        );
+        assert!(f.store.calls().is_empty());
+        f.service.save(&f.db, id, "synthetic", |_| {}).unwrap();
+        let before = f.db.read_settings().unwrap();
+        f.store.reset_calls();
+        let saved = f.inspect(provider, Transcription);
+        assert_eq!(saved.presence, Presence::Saved);
+        assert_eq!(f.store.calls(), ["construct", "read", "construct", "read"]);
+        assert!(f.begin(&saved, Delete).is_err());
+        f.run(
+            f.begin(&f.inspect(provider, Dedicated), Create("dedicated".into()))
+                .unwrap(),
+        );
+        assert_eq!(f.db.read_settings().unwrap(), before);
+        assert!(f.service.resolve(&f.db, id, |_| unreachable!()).unwrap() == "synthetic");
+        assert_eq!(
+            f.entry(provider, Transcription).generation,
+            saved.generation
+        );
+        f.service
+            .save(&f.db, id, "rotated", |_| unreachable!())
+            .unwrap();
+        assert_ne!(
+            f.entry(provider, Transcription).generation,
+            saved.generation
+        );
+        let rotated = f.inspect(provider, Transcription);
+        f.store.write(service_name(), id, "external").unwrap();
+        f.service.resolve(&f.db, id, |_| unreachable!()).unwrap();
+        assert_ne!(
+            f.entry(provider, Transcription).generation,
+            rotated.generation
+        );
+        f.inspect(provider, Transcription);
+        f.store.delete(service_name(), id).unwrap();
+        assert_eq!(
+            f.inspect(provider, Transcription).presence,
+            Presence::Missing
+        );
+        assert_eq!(f.db.read_settings().unwrap(), before);
+        f.service.remove(&f.db, id, |_| {}).unwrap();
+        assert_eq!(f.entry(provider, Dedicated).presence, Presence::Saved);
     }
     #[test]
     fn speech_resolution_revokes_reuse_on_missing_or_unreadable_items() {
@@ -905,7 +889,7 @@ mod tests {
             manager
                 .use_hosted(
                     &f.service,
-                    HostedModel::Qwen,
+                    HostedModel::Gpt,
                     Dedicated,
                     &status().generation,
                     saved.generation.clone(),
@@ -914,7 +898,7 @@ mod tests {
         };
         let first = serde_json::json!(activate());
         let old = Grant {
-            model_id: HostedModel::Qwen,
+            model_id: HostedModel::Gpt,
             provider: Groq,
             source: Dedicated,
             credential_generation: saved.generation.clone(),

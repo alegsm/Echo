@@ -1,6 +1,6 @@
 import type { NativeCaptureBoundary } from './native-capture-client';
 
-export type PolishProvider = 'groq' | 'mistral' | 'anthropic';
+export type PolishProvider = 'groq' | 'anthropic';
 export type KeySource = 'dedicated' | 'transcription';
 export type CredentialEntry = {
   provider: PolishProvider;

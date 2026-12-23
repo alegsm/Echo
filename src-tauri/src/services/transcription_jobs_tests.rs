@@ -231,7 +231,7 @@ fn polish_commit_selects_one_record_after_storage_and_allows_cancel_during_write
             .admit_initial(request(phase, "s", "a"), settings())
             .unwrap();
         let hosted =
-            matches!(phase, "hosted" | "off").then(super::super::polish::HostedFixture::qwen);
+            matches!(phase, "hosted" | "off").then(super::super::polish::HostedFixture::gpt);
         let engine = if let Some(f) = &hosted {
             f.reply(original, accepted, Arc::default());
             f.polish.ready().unwrap()

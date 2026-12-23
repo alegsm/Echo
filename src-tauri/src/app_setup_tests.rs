@@ -134,7 +134,7 @@ fn credentials_bootstrap_and_authorized_presence_never_access_the_store() {
                         app.state::<CredentialService>().polish.snapshot().unwrap(),
                     )
                     .unwrap();
-                    assert_eq!(cached["entries"].as_array().unwrap().len(), 5);
+                    assert_eq!(cached["entries"].as_array().unwrap().len(), 3);
                     assert!(cached["entries"]
                         .as_array()
                         .unwrap()
@@ -386,7 +386,7 @@ fn hosted_polish_status_is_dashboard_only_and_shutdown_revokes_frozen_authority(
     let active = polish
         .use_hosted(
             &credentials,
-            HostedModel::Qwen,
+            HostedModel::Gpt,
             Source::Dedicated,
             &initial.generation,
             generation,

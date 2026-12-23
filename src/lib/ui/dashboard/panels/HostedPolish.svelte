@@ -73,8 +73,7 @@
     {:else if view.message}
       {view.message}
     {:else if step === 'choose'}
-      {provider === 'anthropic' ? 'Haiku and Sonnet share one Anthropic AI Correction key.' :
-        provider === 'groq' ? 'Qwen and GPT-OSS share one Groq AI Correction key.' : 'Choose a Mistral key for AI Correction.'}
+      Choose the {name} key for AI Correction.
     {:else}
       {name} · {source} key{row?.presence === 'saved' ? ' saved' : ''}
     {/if}
@@ -131,7 +130,7 @@
         </div>
       {:else if editing}
         {#if step === 'replace'}
-          <p role="alert" id="replace-key">Replace the {name} AI Correction key for all its models? Echo can’t restore the old key.</p>
+          <p role="alert" id="replace-key">Replace the {name} AI Correction key? Echo can’t restore the old key.</p>
         {/if}
         <label>New {name} AI Correction key
           <input type="password" autocomplete="off" autocapitalize="off" spellcheck="false" bind:this={field}
@@ -148,7 +147,7 @@
           </button>
         </div>
       {:else if step === 'delete'}
-        <p role="alert" id="delete-key">Delete the {name} AI Correction key from your OS key store? This affects every {name} AI Correction model. You can’t undo it.</p>
+        <p role="alert" id="delete-key">Delete the {name} AI Correction key from your OS key store? You can’t undo it.</p>
         <div class="actions">
           {@render cancel()}
           <button class="error" type="button" data-token={token} disabled={blocked} aria-describedby="delete-key"

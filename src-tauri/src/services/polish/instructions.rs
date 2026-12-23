@@ -86,15 +86,7 @@ pub(crate) fn custom_capacity() -> usize {
         let mut limit = wire::BUDGET;
         let transcript = "x".repeat(MAX_BYTES);
         let empty = Instructions::Custom("".into());
-        for route in [
-            Onivo,
-            S1,
-            Hosted(Qwen),
-            Hosted(Gpt),
-            Hosted(Ministral),
-            Hosted(Haiku),
-            Hosted(Sonnet),
-        ] {
+        for route in [Onivo, S1, Hosted(Gpt), Hosted(Haiku)] {
             for lang in [
                 Language::English,
                 Language::Spanish,

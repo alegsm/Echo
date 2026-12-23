@@ -40,25 +40,17 @@ pub(super) fn serialize(
                 }
             }}
         }),
-        Route::Hosted(HostedModel::Qwen) => json!({
-            "reasoning_effort": "none", "reasoning_format": "hidden",
-            "temperature": 0, "response_format": {"type": "json_object"}
-        }),
         Route::Hosted(HostedModel::Gpt) => {
             json!({"reasoning_effort":"low", "include_reasoning":false,
                 "response_format":{"type":"json_object"}})
         }
-        Route::Hosted(HostedModel::Ministral) => json!({"response_format":{"type":"json_object"}}),
-        Route::Hosted(HostedModel::Haiku | HostedModel::Sonnet) => {
+        Route::Hosted(HostedModel::Haiku) => {
             json!({"output_config":{"effort":"low"}})
         }
     };
     payload["model"] = json!(route.id());
     let user = json!({"role":"user","content":user});
-    if matches!(
-        route,
-        Route::Hosted(HostedModel::Haiku | HostedModel::Sonnet)
-    ) {
+    if matches!(route, Route::Hosted(HostedModel::Haiku)) {
         payload["system"] = json!(system);
         payload["messages"] = json!([user]);
     } else {
@@ -66,7 +58,7 @@ pub(super) fn serialize(
     }
     payload["stream"] = json!(false);
     let limit = match route {
-        Route::Hosted(HostedModel::Qwen | HostedModel::Gpt) => "max_completion_tokens",
+        Route::Hosted(HostedModel::Gpt) => "max_completion_tokens",
         _ => "max_tokens",
     };
     payload[limit] = json!(MAX_TOKENS);
@@ -101,7 +93,7 @@ pub(super) fn reply(route: Route, bytes: &[u8]) -> Option<String> {
         return None;
     }
     let content = match route {
-        Route::Hosted(HostedModel::Haiku | HostedModel::Sonnet) => anthropic(&outer)?,
+        Route::Hosted(HostedModel::Haiku) => anthropic(&outer)?,
         _ => chat(&outer)?,
     };
     let inner;

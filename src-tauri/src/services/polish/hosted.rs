@@ -45,12 +45,8 @@ impl Transport {
 
     fn request(&self, provider: Provider, key: &str, body: Vec<u8>) -> Result<Request, ()> {
         let (url, header, mut value) = match provider {
-            Provider::Groq | Provider::Mistral => (
-                if provider == Provider::Groq {
-                    "https://api.groq.com/openai/v1/chat/completions"
-                } else {
-                    "https://api.mistral.ai/v1/chat/completions"
-                },
+            Provider::Groq => (
+                "https://api.groq.com/openai/v1/chat/completions",
                 AUTHORIZATION,
                 HeaderValue::from_str(&format!("Bearer {key}")).map_err(|_| ())?,
             ),
