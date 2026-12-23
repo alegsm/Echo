@@ -1,4 +1,4 @@
-import { providerOptions } from '#lib/core/settings.ts';
+import { selectedProvider } from '#lib/core/settings.ts';
 import type { PhrasebookFit } from '#lib/core/types.ts';
 import type { DashboardContext } from '../context';
 import { modelLabel } from './provider-selection';
@@ -27,8 +27,8 @@ export function watchPhrasebookFit(ctx: Pick<DashboardContext, 'runtime' | 'sett
 
 /** The line under Custom prompt, empty when the selected model takes the whole prompt. */
 export function promptLine(fit?: PhrasebookFit) {
-  if (!fit?.promptCut) return '';
-  return `${providerOptions.find(({ id }) => id === fit.providerId)!.label} uses only the start of your custom prompt.`;
+  const provider = fit?.promptCut && fit.providerId && selectedProvider({ providerId: fit.providerId });
+  return provider ? `${provider.label} uses only the start of your custom prompt.` : '';
 }
 
 /** The Phrasebook line: what the selected model does with the saved terms, then the prompt. */
@@ -39,7 +39,7 @@ export function phrasebookLine(fit?: PhrasebookFit) {
 
 function termsLine({ providerId, saved, sent }: PhrasebookFit) {
   if (providerId === null) return 'Local models don’t use terms. Replacements still apply.';
-  if (!saved) return '';
+  if (!saved || !selectedProvider({ providerId })) return '';
   const model = modelLabel(providerId);
   if (sent < saved) {
     return `${model} uses ${sent} of ${saved} ${saved === 1 ? 'term' : 'terms'}. Echo leaves out terms the model can’t take and, if space runs out, keeps the newest.`;

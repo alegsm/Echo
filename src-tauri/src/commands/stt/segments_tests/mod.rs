@@ -173,10 +173,10 @@ impl SegmentProvider for FakeProvider {
                     .edges
                     .iter()
                     .find(|(id, _)| *id == ordinal)
-                    .map_or_else(|| default_edges(settings.provider_id), |(_, edges)| *edges),
+                    .map_or_else(|| default_edges(hosted(&settings)), |(_, edges)| *edges),
                 transcript,
-                provider_id: Some(settings.provider_id),
-                provider_model: settings.provider_id.model(),
+                provider_id: settings.provider_id,
+                provider_model: hosted(&settings).model(),
                 provider_ms: u128::from(delay),
             })
         })
@@ -210,9 +210,9 @@ impl SegmentProvider for FakeProvider {
                 .unwrap_or_else(|| Err(fixture_error(SttJobErrorCode::ProviderLowConfidence)))?;
             Ok(TranscriptionResult {
                 transcript: text,
-                edges: default_edges(settings.provider_id).filter(|_| !self.pair_missing_evidence),
-                provider_id: Some(settings.provider_id),
-                provider_model: settings.provider_id.model(),
+                edges: default_edges(hosted(&settings)).filter(|_| !self.pair_missing_evidence),
+                provider_id: settings.provider_id,
+                provider_model: hosted(&settings).model(),
                 provider_ms: 1,
             })
         })
@@ -239,10 +239,10 @@ impl SegmentProvider for FakeProvider {
             }
             if let Some(outcome) = &self.whole_outcome {
                 return Ok(TranscriptionResult {
-                    edges: default_edges(settings.provider_id),
+                    edges: default_edges(hosted(&settings)),
                     transcript: outcome.clone()?,
-                    provider_id: Some(settings.provider_id),
-                    provider_model: settings.provider_id.model(),
+                    provider_id: settings.provider_id,
+                    provider_model: hosted(&settings).model(),
                     provider_ms: 1,
                 });
             }
@@ -262,7 +262,7 @@ fn settings() -> FrozenJobSettings {
         correction: Some(Default::default()),
         activity: Default::default(),
         local: None,
-        provider_id: ProviderId::GroqWhisperTurbo,
+        provider_id: Some(ProviderId::GroqWhisperTurbo),
         language_context: crate::services::dictation::LanguageContext::Fixed("en".into()),
         language: Some("en".into()),
         prompt: Some("original".into()),
@@ -393,6 +393,11 @@ fn confident_edges() -> TranscriptionEdges {
 }
 
 /// Only Groq reports edge confidence, so the other models return none.
+/// The provider a fixture upload is for. A Local job here would be a defect.
+fn hosted(settings: &FrozenJobSettings) -> ProviderId {
+    settings.hosted_provider().unwrap()
+}
+
 fn default_edges(provider_id: ProviderId) -> Option<TranscriptionEdges> {
     provider_id.reports_edge_confidence().then(confident_edges)
 }

@@ -1460,6 +1460,27 @@ test('Apple Speech recovery identifies the failed locale and cancels only the cu
   } finally { await h.cleanup(); }
 });
 
+// Keep: the overlay names neither the removed model nor its ID, and offers no Local fallback.
+test('a removed Hosted model shows Choose a model and the refusal names where to choose', async () => {
+  const h = await overlay();
+  try {
+    h.reduced(true);
+    const snapshot = { ...initialOverlayState().snapshot, activeProviderId: 'xai-stt' };
+    await h.send({ type: 'state_changed', snapshot });
+    h.target.querySelector<import('happy-dom').HTMLButtonElement>('.matrix-shell')!.click();
+    h.settleEvents();
+    await h.settle();
+    expect(h.target.querySelector('.idle-grid')?.textContent).toContain('Choose a model');
+    await h.send({ type: 'state_changed', snapshot: { ...snapshot, activeProviderId: 'deepgram-nova-3' } });
+    expect(h.target.querySelector('.idle-grid')?.textContent).toContain('Deepgram / nova-3');
+    await h.send({ type: 'state_changed', snapshot: { ...snapshot, state: 'error', lastError: 'hosted_model_required' } });
+    await h.send({ type: 'error', code: 'hosted_model_required', message: '' });
+    expect(h.target.querySelector('.detail-content')?.textContent).toContain('Choose a transcription model in Transcription > Hosted models.');
+    expect(h.target.textContent).not.toContain('xai');
+    expect(h.target.querySelector('.retry-local')).toBeNull();
+  } finally { await h.cleanup(); }
+});
+
 test('Q8 recovery names the selected variant', async () => {
   const h = await overlay();
   try {

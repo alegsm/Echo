@@ -102,7 +102,7 @@ When you stop, Echo keeps corrections that still match the speech and gives unfi
 Open **Settings → Languages** to choose how Echo handles speech and AI Correction. Changes start with the next recording. They leave your model, provider, pending retries and AI Correction activation alone.
 
 - **Automatic** is the default. Recognition uses detection where available. Echo sends no favorites.
-- **Dynamic** allows switches within a sentence. Add two to ten **Favorite languages** first. OpenAI, Deepgram and ElevenLabs Scribe v3 receive the whole list in order. Pick your **Main language** from them. Echo puts it first in the list. Only Scribe v3 uses it, and treats the others as secondary. Groq, xAI, ElevenLabs Scribe v2 and Mistral detect speech without hints.
+- **Dynamic** allows switches within a sentence. Add two to ten **Favorite languages** first. OpenAI, Deepgram and ElevenLabs Scribe v3 receive the whole list in order. Pick your **Main language** from them. Echo puts it first in the list. Only Scribe v3 uses it, and treats the others as secondary. Groq detects speech without hints.
 - **Fixed** sends one language hint where supported. AI Correction explicitly names English or Spanish in its instructions. Choose the language to save it. Your previous language tag remains available in this menu. Echo keeps your favorites for later.
 
 Parakeet always detects speech. Apple Speech always uses the exact installed locale selected in Transcription. For Apple Speech, Fixed must agree with that locale’s primary language for AI Correction to run.
@@ -171,15 +171,13 @@ Two models have a switch on their card in **Transcription > Hosted models**. Bot
 - **Keep filler words** (Scribe v3): while it is off, Scribe v3 leaves out filler words, false starts and non-speech sounds, and can drop a repeat you meant.
 - **Share audio for training** (Deepgram): while it is off, every Deepgram request, **Check key** included, opts out of model training. While it is on, your requests join Deepgram’s Model Improvement Program and Deepgram keeps the audio. Turning it off cannot recall audio already shared.
 
-These older models keep working, and Echo never moves you off one. They appear under **Older models** while selected. xAI and Mistral also appear while their own key is saved, so you can still use or remove it. Provider billing applies.
+Echo no longer offers Scribe v2, xAI Grok Voice 2.0 or Mistral Voxtral Mini 3. History keeps their names. What changes depends on the Hosted model you had selected:
 
-| Provider | Older model |
-| --- | --- |
-| xAI | Grok Voice 2.0, `grok-voice-transcribe-2.0` |
-| ElevenLabs | Scribe v2, `scribe_v2` |
-| Mistral | Voxtral Mini 3, `voxtral-mini-transcribe-3-0` |
+- **Scribe v2**: Echo now uses Scribe v3 with the same saved ElevenLabs key. The dashboard explains the move until you choose **Got it** or another model, and opens at every start until then, even if Echo normally starts hidden. You can dictate meanwhile.
+- **xAI or Mistral**: Echo refuses Hosted recordings until you choose a Hosted or Local model. It opens no microphone and sends no audio. When you save that choice, Echo deletes the saved key of the model you left.
+- **Local**: Local dictation keeps working. If your previous Hosted model was xAI or Mistral, choose a new one before switching to Hosted.
 
-Scribe v2 and Scribe v3 share one ElevenLabs key. Finding, replacing or removing it on either model changes both. **Check key** tests the model whose card you opened. To move from Scribe v2, choose **Use model** on Scribe v3. Your saved key and History stay as they are.
+Any other saved xAI or Mistral key gets a notice above every page. Only its **Delete key** button removes that key. If Echo can’t delete the key or can’t confirm the deletion, it says so and keeps the button, also after a restart. On macOS, Echo can’t confirm a deletion the first time. Choose **Delete key** again: “No saved xAI key was found” means the key is gone.
 
 If a provider refuses a request, choose another model in **Transcription > Hosted models**. Echo doesn’t switch models for you.
 
@@ -187,7 +185,7 @@ In **Transcription > Hosted models**, choose **Add key** or **Manage key** on th
 
 Paste a key in the password field and select **Check key**. Echo asks before saving each new or replacement key in macOS Keychain, Windows Credential Manager or the Linux system keyring. Cancel or Escape keeps the draft without saving or checking it. Confirming saves the key and sends a short silent audio clip to that provider. Checking an existing key sends the same clip. The microphone stays off. Provider charges may apply.
 
-If you already have a key in the OS store, select **Find saved key** under **Add key**, then **Check key**. xAI and Mistral show **Find saved key** only while selected. After a [local reset](#delete-local-data), Echo no longer lists them and can’t find keys you left in the OS store, so remove those keys before the reset. Echo reads saved keys when you explicitly find or check one, or use Hosted transcription. Saved-key indicators come from metadata. They cannot confirm that the OS item still exists or the key works. A successful check applies at that moment. Network access and account limits still apply to later dictations.
+If you already have a key in the OS store, select **Find saved key** under **Add key**, then **Check key**. Find saved key can’t look for xAI or Mistral keys, so delete those before a [local reset](#delete-local-data). Echo reads saved keys when you explicitly find or check one, or use Hosted transcription. Saved-key indicators come from metadata. They cannot confirm that the OS item still exists or the key works. A successful check applies at that moment. Network access and account limits still apply to later dictations.
 
 ### On this device
 
@@ -273,7 +271,9 @@ To remove dedicated AI Correction keys, inspect each provider’s key in **AI Co
 
 To remove a local AI Correction model or partial download, turn off AI Correction if that model is selected. Choose **Remove** for the model and confirm. Echo keeps your original imports. See [recovery](docs/architecture.md#local-ai-correction) for damaged or unrecognized files.
 
-Turn off **Start Echo at login** in Settings > Background, restore any Fn preference changed through Echo on macOS and remove saved provider keys through Transcription > Hosted models > Manage key > Remove key. Confirm each removal. Quit Echo, then delete `echo.sqlite3` and any adjacent `echo.sqlite3-wal` and `echo.sqlite3-shm` files from the data directory above. Remove the three log files separately. Deleting the Echo app on macOS does not remove the login record, so turn the switch off before you delete or uninstall Echo on either OS. This resets local History, settings and replacement rules; removing the database alone does not remove OS credentials. Keys left in the OS store for current models can be reused through **Find saved key** after the reset, so remove them in Hosted models first if you don't want that. Always remove xAI and Mistral keys before the reset. Hosted models no longer lists those two afterwards, so you can’t find or remove their keys there.
+Turn off **Start Echo at login** in Settings > Background, restore any Fn preference changed through Echo on macOS and remove saved provider keys through Transcription > Hosted models > Manage key > Remove key. Confirm each removal. Quit Echo, then delete `echo.sqlite3` and any adjacent `echo.sqlite3-wal` and `echo.sqlite3-shm` files from the data directory above. Remove the three log files separately. Deleting the Echo app on macOS does not remove the login record, so turn the switch off before you delete or uninstall Echo on either OS. This resets local History, settings and replacement rules; removing the database alone does not remove OS credentials. Keys left in the OS store for current models can be reused through **Find saved key** after the reset, so remove them in Hosted models first if you don't want that. If Echo shows an **Unused xAI key** or **Unused Mistral key** notice, choose **Delete key** there before the reset.
+
+After a reset, Echo can’t see or delete an xAI or Mistral key left in the OS store. Remove it yourself in Keychain Access on macOS, Credential Manager on Windows or your keyring app on Linux. Look for service `app.echostt.desktop` with account `xai-stt` or `mistral-voxtral-3`. Windows joins them into one name, such as `xai-stt.app.echostt.desktop`. Leave the other `app.echostt.desktop` items alone unless you want to remove those keys too.
 
 Deletion does not retroactively compact free pages left by older versions, erase backups, or erase data already sent to providers or copied by other apps. [Storage mechanics](docs/architecture.md#storage) explain these limits.
 

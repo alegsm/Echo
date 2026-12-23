@@ -185,8 +185,8 @@ pub(crate) async fn update_settings_with<R: tauri::Runtime>(
                 }
                 .to_string());
             }
-            let (mut next, _) = current.settings.apply_patch(patch.clone());
-            next.validate().map_err(|e| e.to_string())?;
+            let patched = current.settings.patched(patch.clone());
+            let (next, _) = patched.map_err(|e| e.to_string())?;
             validate_consent(&current, &next, consent.as_ref())?;
             if destination(&current.settings) != destination(&next) {
                 match destination(&next) {
@@ -289,8 +289,8 @@ fn commit_settings(
             .to_string());
         }
         if current.settings.microphone_input.as_ref() != Some(id) {
-            let (mut next, _) = current.settings.apply_patch(patch.clone());
-            next.validate().map_err(|error| error.to_string())?;
+            let patched = current.settings.patched(patch.clone());
+            patched.map_err(|error| error.to_string())?;
             if !input_available(id) {
                 return Err("microphone_input_unavailable".into());
             }
@@ -735,29 +735,86 @@ mod tests {
         }
     }
 
-    // Keep: leaving Local sends audio to a paid provider. Both Scribe models read one key,
-    // but consent for one of them never covers the other.
+    // Keep: Local can still name a removed Hosted model. Switching to it must fail before Echo
+    // unloads the Local model or drops a pending retry, whatever the renderer consents to.
+    #[test]
+    fn local_cannot_switch_to_a_removed_hosted_model() {
+        use crate::services::local_models::LocalModels;
+        use std::sync::Arc;
+        for id in crate::providers::retired::ACCOUNTS {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("settings.sqlite3");
+            let app = tauri::test::mock_builder()
+                .manage(crate::storage::test_support::initialized(&path))
+                .manage(Arc::new(LocalModels::new(root.path().into())))
+                .build(tauri::test::mock_context(tauri::test::noop_assets()))
+                .unwrap();
+            rusqlite::Connection::open(&path)
+                .unwrap()
+                .execute_batch(&format!(
+                    "UPDATE settings SET value_json=json_set(value_json,'$.providerId','{id}','$.transcriptionSource','local');
+                     INSERT INTO schema_meta VALUES('transcription_source','1');"
+                ))
+                .unwrap();
+            let dashboard = tauri::WebviewWindowBuilder::new(&app, "dashboard", Default::default())
+                .build()
+                .unwrap();
+            let storage = app.state::<EchoStorage>();
+            let before = storage.read_settings().unwrap();
+            assert_eq!(before.settings.provider_id, id);
+            for provider_id in [None, Some(id.to_owned())] {
+                let consent = serde_json::json!({
+                    "revision": before.revision, "from": "local", "to": "hosted",
+                    "providerId": id, "keySaved": false, "discardRetries": true,
+                    "fromLocalModel": ModelId::Q4,
+                });
+                let refused = tauri::async_runtime::block_on(update_settings_with(
+                    before.revision,
+                    SettingsPatch {
+                        transcription_source: Some(TranscriptionSource::Hosted),
+                        provider_id,
+                        ..Default::default()
+                    },
+                    Some(serde_json::from_value(consent).unwrap()),
+                    dashboard.clone(),
+                    || panic!("helper probe"),
+                    |_, _| panic!("published a removed model"),
+                ));
+                assert_eq!(refused.unwrap_err(), "invalid storage field: providerId");
+                assert_eq!(app.state::<Arc<LocalModels>>().engine.epoch(), 0);
+                assert_eq!(storage.read_settings().unwrap(), before);
+            }
+        }
+    }
+
+    // Keep: leaving Local sends audio to a paid provider. Consent names the exact model, and
+    // Scribe v3 reports the key saved under the Scribe v2 account.
     #[test]
     fn leaving_local_requires_consent_for_the_exact_model_and_its_shared_key() {
-        let envelope = |saved: Option<bool>| {
+        const TARGETS: [(&str, &str); 2] = [
+            ("elevenlabs-scribe-v3", "elevenlabs-scribe-v2"),
+            (
+                "openai-gpt-4o-mini-transcribe",
+                "openai-gpt-4o-mini-transcribe",
+            ),
+        ];
+        let envelope = |account: &str, saved: Option<bool>| {
             let mut settings = PersistedSettings {
                 transcription_source: TranscriptionSource::Local,
                 ..Default::default()
             };
-            settings.provider_key_saved.remove("elevenlabs-scribe-v2");
+            settings.provider_key_saved.remove(account);
             if let Some(saved) = saved {
-                settings
-                    .provider_key_saved
-                    .insert("elevenlabs-scribe-v2".into(), saved);
+                settings.provider_key_saved.insert(account.into(), saved);
             }
             SettingsEnvelope {
                 revision: 4,
                 settings,
             }
         };
-        for target in ["elevenlabs-scribe-v2", "elevenlabs-scribe-v3"] {
+        for (target, account) in TARGETS {
             for saved in [None, Some(false), Some(true)] {
-                let current = envelope(saved);
+                let current = envelope(account, saved);
                 let next = PersistedSettings {
                     transcription_source: TranscriptionSource::Hosted,
                     provider_id: target.into(),
@@ -777,11 +834,13 @@ mod tests {
                     validate_consent(&current, &next, Some(&consent))
                 };
                 assert_eq!(check(serde_json::json!({})), Ok(()));
-                let other = ["elevenlabs-scribe-v2", "elevenlabs-scribe-v3"]
+                let other = TARGETS
+                    .map(|(id, _)| id)
                     .into_iter()
                     .find(|id| *id != target);
                 for mismatch in [
                     serde_json::json!({"providerId": other}),
+                    serde_json::json!({"providerId": "elevenlabs-scribe-v2"}),
                     serde_json::json!({"providerId": "deepgram-nova-3"}),
                     serde_json::json!({"keySaved": !key}),
                     serde_json::json!({"keySaved": null}),

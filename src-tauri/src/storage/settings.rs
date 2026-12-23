@@ -5,6 +5,7 @@ use super::models::{
     StorageError, StorageResult, SETTINGS_SCHEMA_VERSION,
 };
 use super::{EchoStorage, LanguageMode, LocalModel, TranscriptionSource};
+use crate::providers::{retired, ProviderId};
 use rusqlite::OptionalExtension;
 
 fn marker(connection: &Connection) -> StorageResult<Option<String>> {
@@ -30,6 +31,11 @@ fn evidence(source: TranscriptionSource, model: LocalModel, locale: Option<&str>
 fn encode(settings: &PersistedSettings, marker: Option<&str>) -> StorageResult<String> {
     let mut value = serde_json::to_value(settings).map_err(|_| StorageError::Database)?;
     let fields = value.as_object_mut().ok_or(StorageError::Database)?;
+    // Until the user accepts Scribe v3, the row keeps the ID a 0.5.2 build can open.
+    if settings.moved_from_scribe_v2 {
+        fields.insert("providerId".into(), retired::SCRIBE_V2.into());
+        fields.remove("movedFromScribeV2");
+    }
     if settings.microphone_input.is_none() {
         fields.remove("microphoneInput");
     }
@@ -87,24 +93,25 @@ pub fn ensure_default(connection: &Connection) -> StorageResult<()> {
 impl EchoStorage {
     pub(crate) fn set_provider_key_saved(
         &self,
-        provider: crate::providers::ProviderId,
+        account: &str,
         saved: bool,
     ) -> StorageResult<Option<SettingsUpdate>> {
-        self.set_provider_key_saved_with(provider, saved, |revision, patch| {
+        self.set_provider_key_saved_with(account, saved, |revision, patch| {
             self.update_settings(revision, patch)
         })
     }
 
     fn set_provider_key_saved_with(
         &self,
-        provider: crate::providers::ProviderId,
+        account: &str,
         saved: bool,
         mut commit: impl FnMut(u64, SettingsPatch) -> StorageResult<SettingsUpdate>,
     ) -> StorageResult<Option<SettingsUpdate>> {
-        let account = provider.account().as_str();
         loop {
             let current = self.read_settings()?;
-            if current.settings.provider_key_saved.get(account) == Some(&saved) {
+            let markers = &current.settings.provider_key_saved;
+            // An account without a marker has no saved key.
+            if markers.get(account).copied().unwrap_or(false) == saved {
                 return Ok(None);
             }
             match commit(
@@ -251,8 +258,7 @@ fn stage(
 ) -> StorageResult<StagedUpdate> {
     let previous = read(transaction)?;
     ensure_revision(expected_revision, previous.revision)?;
-    let (mut next, changed_fields) = previous.settings.apply_patch(patch);
-    next.validate()?;
+    let (next, changed_fields) = previous.settings.patched(patch)?;
     let current = write(transaction, previous.revision + 1, next)?;
     if changed_fields.contains(&SettingsField::HistoryRetentionDays) {
         super::retention::purge_with_current_time(
@@ -344,9 +350,9 @@ pub(super) fn read(connection: &Connection) -> StorageResult<SettingsEnvelope> {
         fields.remove("turboModeEnabled");
         fields.remove("providerEnvVarNames");
         if !fields.contains_key("providerKeySaved") {
-            let saved: std::collections::BTreeMap<_, _> = crate::providers::ProviderId::accounts()
-                .map(|provider| {
-                    let id = provider.as_str();
+            let saved: std::collections::BTreeMap<_, _> = ProviderId::accounts()
+                .chain(retired::ACCOUNTS)
+                .map(|id| {
                     let literal = fields
                         .get("providerCredentialModes")
                         .and_then(|modes| modes.get(id))
@@ -366,6 +372,10 @@ pub(super) fn read(connection: &Connection) -> StorageResult<SettingsEnvelope> {
     }
     let mut settings: PersistedSettings =
         serde_json::from_value(value).map_err(|_| StorageError::Database)?;
+    if settings.provider_id == retired::SCRIBE_V2 {
+        settings.provider_id = ProviderId::ElevenLabsScribeV3.as_str().into();
+        settings.moved_from_scribe_v2 = true;
+    }
     if raw.mode.is_none() {
         settings.language = super::record_validation::validate_language(settings.language.take())?;
         if settings.language.is_some() {
@@ -435,10 +445,10 @@ mod credential_tests {
     fn credentials_marker_retries_revision_conflicts_and_preserves_other_settings() {
         let path = super::super::test_support::test_database("marker-conflict");
         let storage = super::super::test_support::initialized(&path);
-        let provider = crate::providers::ProviderId::GroqWhisperTurbo;
+        let account = ProviderId::GroqWhisperTurbo.account();
         let mut attempts = 0;
         let update = storage
-            .set_provider_key_saved_with(provider, true, |revision, patch| {
+            .set_provider_key_saved_with(account, true, |revision, patch| {
                 attempts += 1;
                 if attempts == 1 {
                     storage.update_settings(
@@ -456,7 +466,7 @@ mod credential_tests {
         assert_eq!(attempts, 2);
         assert_eq!(update.current.revision, 2);
         assert!(update.current.settings.debug_logging_enabled);
-        assert!(update.current.settings.provider_key_saved[provider.as_str()]);
+        assert!(update.current.settings.provider_key_saved[account]);
         assert_eq!(update.changed_fields, [SettingsField::ProviderKeySaved]);
         drop(storage);
         let reopened = super::super::test_support::initialized(&path);

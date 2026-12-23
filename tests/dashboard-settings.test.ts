@@ -77,11 +77,17 @@ test.each([
   ['elevenlabs-scribe-v3', 'ElevenLabs receives all your favorites as hints in Dynamic mode. Your main language goes first; the others are secondary.'],
   ['deepgram-nova-3', 'Deepgram receives all your favorites as hints in Dynamic mode. Only ElevenLabs Scribe v3 uses your main language.'],
   ['openai-gpt-4o-mini-transcribe', 'OpenAI receives all your favorites as hints in Dynamic mode. Only ElevenLabs Scribe v3 uses your main language.'],
-  ['elevenlabs-scribe-v2', 'choose OpenAI, Deepgram or ElevenLabs Scribe v3.']
+  ['groq-whisper-turbo', 'choose OpenAI, Deepgram or ElevenLabs Scribe v3.']
 ] as const)('Languages explains how %s uses favorites', (providerId, guide) => {
   const html = render({ providerId });
   expect(html).toContain(guide);
-  expect(html.includes('main language')).toBe(providerId !== 'elevenlabs-scribe-v2');
+  expect(html.includes('main language')).toBe(providerId !== 'groq-whisper-turbo');
+});
+
+test('Languages asks for a model instead of describing a removed one', () => {
+  const html = render({ providerId: 'xai-stt' });
+  expect(html).toContain('Choose a model in Transcription > Hosted models to see how it uses your languages.');
+  expect(html).not.toContain('receives all your favorites');
 });
 
 test('the sidebar brand shows the Echo mark alone, without the word Echo', () => {
@@ -151,23 +157,27 @@ test('fresh Setup offers four current models with their facts and the selected p
   expect(keyField).toBe('password');
 });
 
-// Keep: an older model stays while it is selected or has its own key. Scribe v2 shares its key,
-// so that key alone never brings it back.
+// Keep: a removed model is never offered, not even while it is saved or its key is.
 test.each([
-  ['groq-whisper-turbo', ['elevenlabs-scribe-v2'], []],
-  ['groq-whisper-turbo', ['mistral-voxtral-3'], ['mistral-voxtral-3']],
-  ['xai-stt', [], ['xai-stt']],
-  ['elevenlabs-scribe-v2', ['xai-stt'], ['xai-stt', 'elevenlabs-scribe-v2']],
-  ['elevenlabs-scribe-v3', ['elevenlabs-scribe-v2'], []]
-] as const)('Setup with %s selected and keys %p groups older models %p', async (providerId, keys, older) => {
+  ['groq-whisper-turbo', ['mistral-voxtral-3'], ['groq-whisper-turbo']],
+  ['xai-stt', ['xai-stt'], []],
+  ['mistral-voxtral-3', [], []],
+  ['elevenlabs-scribe-v3', ['elevenlabs-scribe-v2'], ['elevenlabs-scribe-v3']]
+] as const)('Setup with %s saved and keys %p offers the four models and marks %p', async (providerId, keys, marked) => {
   const presence = Object.fromEntries(providerOptions.map(({ id }) => [id, keys.some((key) => key === keyAccount(id))]));
-  const { groups, text } = await readSetup({ providerId }, presence);
-  expect(groups.map(({ name }) => name)).toEqual(older.length ? ['Provider', 'Older models'] : ['Provider']);
-  expect(groups[0].tiles).toHaveLength(4);
-  const olderTiles = groups.slice(1).flatMap(({ tiles }) => tiles);
-  expect(olderTiles.map(({ id }) => id)).toEqual([...older]);
-  for (const { description } of olderTiles) expect(description).toContain('Provider billing applies.');
-  expect(text.includes('This key is shared by Scribe v2 and Scribe v3.')).toBe(providerId.startsWith('elevenlabs'));
+  const settings = { providerId, providerKeySaved: Object.fromEntries(keys.map((key) => [key, true])) };
+  const { groups, text, source, keyField } = await readSetup(settings, presence);
+  expect(groups.map(({ name }) => name)).toEqual(['Provider']);
+  expect(groups[0].tiles.map(({ id }) => id)).toEqual(providerOptions.map(({ id }) => id));
+  const html = renderSetup(settings, presence);
+  const pressed = [...html.matchAll(/<button(?=[^>]*aria-pressed="true")[^>]*id="provider-([^"]+)"/g)].map(([, id]) => id);
+  expect(pressed).toEqual([...marked]);
+  expect(text).not.toContain('Older models');
+  expect(keyField).toBe(marked.length ? 'password' : undefined);
+  if (!marked.length) {
+    expect(text).toContain('Hosted · Choose a model');
+    expect(source).toBe('Hosted selected. Choose a model before recording.');
+  }
 });
 
 // Keep: Setup saves a destination without a dialog, so its tile and status name audio sharing.
@@ -183,16 +193,15 @@ test.each([
 });
 
 // Keep: a tile's explicit name hides its content, so only the description can carry the key warning.
-test('both Scribe tiles describe their shared invalid key as needing attention', async () => {
-  const presence = { 'elevenlabs-scribe-v2': true, 'elevenlabs-scribe-v3': true, 'groq-whisper-turbo': true };
-  const read = async (status: 'valid' | 'invalid') => (await readSetup({ providerId: 'elevenlabs-scribe-v2',
+// The status is saved under the Scribe v2 account that Scribe v3 keeps using.
+test('the Scribe v3 tile describes an invalid key saved for Scribe v2 as needing attention', async () => {
+  const presence = { 'elevenlabs-scribe-v3': true, 'groq-whisper-turbo': true };
+  const read = async (status: 'valid' | 'invalid') => (await readSetup({ providerId: 'elevenlabs-scribe-v3',
     providerKeyStatuses: { 'elevenlabs-scribe-v2': status } }, presence)).groups.flatMap(({ tiles }) => tiles);
   const warned = (await read('invalid')).filter(({ description }) => description.includes('needs attention'));
-  expect(warned.map(({ name }) => name)).toEqual(['ElevenLabs Scribe v3', 'ElevenLabs Scribe v2']);
-  for (const { description } of warned) {
-    expect(description).toContain('Processed on ElevenLabs servers');
-    expect(description).toContain('Configured');
-  }
+  expect(warned.map(({ name }) => name)).toEqual(['ElevenLabs Scribe v3']);
+  expect(warned[0].description).toContain('Processed on ElevenLabs servers');
+  expect(warned[0].description).toContain('Configured');
   expect((await read('valid')).filter(({ description }) => description.includes('needs attention'))).toEqual([]);
 });
 
@@ -219,7 +228,7 @@ test('Keychain presence configures an unchecked key; warnings appear on its tile
 
 
 async function handlers(fail = false, platform = 'MacIntel') {
-  let settings = { ...defaultSettings, language: 'es' }, draft = settings.pushToTalkShortcut;
+  let settings: EchoSettings = { ...defaultSettings, language: 'es' }, draft = settings.pushToTalkShortcut;
   const patches: unknown[] = [], errors: unknown[] = [];
   const ctx = { settings: () => settings, hotkeyDraft: () => draft, setHotkeyDraft: (next: string) => { draft = next; },
     setActionError: (message: unknown) => errors.push(message),
@@ -1290,7 +1299,7 @@ test('Voice isolation keeps the saved switch separate from the current recording
 // Exercise the desktop store's reload and rethrow on refusal, and the real Permissions > Re-check action.
 async function mountMicrophone(saved: boolean, listInputs: () => Promise<unknown[]> = async () => []) {
   const h = await clientHarness(new URL('../src/lib/ui/dashboard/DashboardApp.svelte', import.meta.url));
-  let current = { revision: 7, settings: { ...defaultSettings, voiceIsolation: saved } };
+  let current: { revision: number; settings: EchoSettings } = { revision: 7, settings: { ...defaultSettings, voiceIsolation: saved } };
   const lastError = saved ? runtimeErrorCode({
     code: 'voice_isolation_unavailable', phase: 'opening', stage: 'voice_isolation', retryable: true
   }) : undefined;

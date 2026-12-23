@@ -369,6 +369,7 @@ async function waitFor(predicate) {
 
 // Keep: the public runtime distinguishes rejected credentials from transient failures.
 test.each([
+  ['hosted_model_required', 'hosted_model_required'],
   ['provider_credential_rejected', 'missing_provider_key'],
   ['missing_provider_key', 'missing_provider_key'],
   ['provider_timeout', 'provider_timeout'],

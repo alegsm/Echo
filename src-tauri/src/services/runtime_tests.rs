@@ -134,14 +134,14 @@ fn opening_capture_is_not_reported_as_recording() {
 fn older_job_start_cannot_regress_the_active_provider_setting() {
     let runtime = EchoRuntime::default();
     let settings = crate::storage::PersistedSettings {
-        provider_id: "xai-stt".to_string(),
+        provider_id: "deepgram-nova-3".to_string(),
         ..Default::default()
     };
     runtime.replace_persisted_settings(1, &settings).unwrap();
 
     let envelope = runtime.job_started_for_capture(1, "intent-1").unwrap();
 
-    assert_eq!(envelope.snapshot.active_provider_id, "xai-stt");
+    assert_eq!(envelope.snapshot.active_provider_id, "deepgram-nova-3");
 }
 
 #[test]
@@ -188,6 +188,53 @@ fn capture_error_is_sanitized_to_public_error_code() {
     );
 }
 
+// Keep: the refusal reaches both windows through the snapshot, and choosing a model ends it.
+#[test]
+fn a_removed_hosted_model_refuses_captures_until_one_is_chosen() {
+    use crate::storage::{PersistedSettings, TranscriptionSource};
+    let runtime = EchoRuntime::default();
+    assert!(runtime.refuse_unchosen_model().is_none());
+    let mut settings = PersistedSettings {
+        provider_id: "xai-stt".into(),
+        ..Default::default()
+    };
+    runtime.replace_persisted_settings(1, &settings).unwrap();
+    let refused = runtime.refuse_unchosen_model().unwrap();
+    assert_eq!(refused.snapshot.state, EchoState::Error);
+    assert_eq!(
+        serde_json::to_value(refused.snapshot.last_error).unwrap(),
+        "hosted_model_required"
+    );
+    assert_eq!(refused.snapshot.active_provider_id, "xai-stt");
+
+    settings.restore_clipboard = false;
+    let unrelated = runtime.replace_persisted_settings(2, &settings).unwrap();
+    assert_eq!(
+        unrelated.snapshot.last_error,
+        Some(EchoErrorCode::HostedModelRequired)
+    );
+    for (revision, provider, source) in [
+        (3, "deepgram-nova-3", TranscriptionSource::Hosted),
+        (5, "xai-stt", TranscriptionSource::Local),
+    ] {
+        let chosen = PersistedSettings {
+            provider_id: provider.into(),
+            transcription_source: source,
+            ..Default::default()
+        };
+        let answered = runtime
+            .replace_persisted_settings(revision, &chosen)
+            .unwrap();
+        assert_eq!(answered.snapshot.last_error, None);
+        assert_eq!(answered.snapshot.state, EchoState::Idle);
+        assert!(runtime.refuse_unchosen_model().is_none());
+        runtime
+            .replace_persisted_settings(revision + 1, &settings)
+            .unwrap();
+        assert!(runtime.refuse_unchosen_model().is_some());
+    }
+}
+
 #[test]
 fn stale_settings_revision_cannot_overwrite_runtime_state() {
     let runtime = EchoRuntime::default();
@@ -209,7 +256,7 @@ fn stale_settings_revision_cannot_overwrite_runtime_state() {
     assert!(runtime.detailed_logging());
     let mut latest = first.clone();
     latest.debug_logging_enabled = false;
-    latest.provider_id = "xai-stt".to_string();
+    latest.provider_id = "deepgram-nova-3".to_string();
     latest.push_to_talk_shortcut = "Alt+Space".to_string();
     let committed = runtime.replace_persisted_settings(2, &latest).unwrap();
     assert_eq!(committed.snapshot.active_provider_id, latest.provider_id);
@@ -219,13 +266,13 @@ fn stale_settings_revision_cannot_overwrite_runtime_state() {
     );
     let stale = runtime.replace_persisted_settings(1, &first).unwrap();
 
-    assert_eq!(stale.snapshot.active_provider_id, "xai-stt");
+    assert_eq!(stale.snapshot.active_provider_id, "deepgram-nova-3");
     assert_eq!(stale.snapshot.active_shortcut, "Alt+Space");
     let duplicate = runtime.replace_persisted_settings(2, &first).unwrap();
     assert!(!runtime.detailed_logging());
     assert_eq!(duplicate.sequence, stale.sequence);
     assert_eq!(duplicate.snapshot.active_shortcut, "Alt+Space");
-    assert_eq!(duplicate.snapshot.active_provider_id, "xai-stt");
+    assert_eq!(duplicate.snapshot.active_provider_id, "deepgram-nova-3");
 }
 
 #[test]

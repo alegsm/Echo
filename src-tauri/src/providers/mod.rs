@@ -9,9 +9,8 @@ use reqwest::{RequestBuilder, Response, StatusCode};
 pub mod deepgram;
 pub mod elevenlabs;
 pub mod groq;
-pub mod mistral;
 pub mod openai;
-pub mod xai;
+pub(crate) mod retired;
 
 const PROVIDER_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_PROVIDER_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
@@ -45,47 +44,40 @@ fn http_client_settings() -> HttpClientSettings {
 pub enum ProviderId {
     GroqWhisperTurbo,
     OpenAiTranscribe,
-    XaiStt,
-    ElevenLabsScribeV2,
     ElevenLabsScribeV3,
     DeepgramNova3,
-    MistralVoxtral3,
 }
 
 impl ProviderId {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 4] = [
         Self::GroqWhisperTurbo,
         Self::OpenAiTranscribe,
-        Self::XaiStt,
-        Self::ElevenLabsScribeV2,
         Self::ElevenLabsScribeV3,
         Self::DeepgramNova3,
-        Self::MistralVoxtral3,
     ];
 
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::GroqWhisperTurbo => "groq-whisper-turbo",
             Self::OpenAiTranscribe => "openai-gpt-4o-mini-transcribe",
-            Self::XaiStt => "xai-stt",
-            Self::ElevenLabsScribeV2 => "elevenlabs-scribe-v2",
             Self::ElevenLabsScribeV3 => "elevenlabs-scribe-v3",
             Self::DeepgramNova3 => "deepgram-nova-3",
-            Self::MistralVoxtral3 => "mistral-voxtral-3",
         }
     }
 
-    /// The ID that owns this model's OS key item and its saved-key metadata. Settings maps
-    /// and key operations use this ID; requests, consent and History use `self`.
-    pub const fn account(self) -> Self {
+    /// The name of this model's OS key item and its saved-key metadata. Settings maps and
+    /// key operations use this name; requests, consent and History use the model ID. Scribe
+    /// v3 keeps the name its key was first saved under.
+    pub const fn account(self) -> &'static str {
         match self {
-            Self::ElevenLabsScribeV3 => Self::ElevenLabsScribeV2,
-            other => other,
+            Self::ElevenLabsScribeV3 => retired::SCRIBE_V2,
+            other => other.as_str(),
         }
     }
 
-    pub fn accounts() -> impl Iterator<Item = Self> {
-        Self::ALL.into_iter().filter(|id| id.account() == *id)
+    /// The account of every current model.
+    pub fn accounts() -> impl Iterator<Item = &'static str> {
+        Self::ALL.into_iter().map(Self::account)
     }
 
     pub(crate) const fn reports_edge_confidence(self) -> bool {
@@ -103,10 +95,8 @@ impl ProviderId {
         match self {
             Self::GroqWhisperTurbo => groq::TRANSCRIPTIONS_URL,
             Self::OpenAiTranscribe => openai::ORIGIN,
-            Self::XaiStt => xai::ORIGIN,
-            Self::ElevenLabsScribeV2 | Self::ElevenLabsScribeV3 => elevenlabs::ORIGIN,
+            Self::ElevenLabsScribeV3 => elevenlabs::ORIGIN,
             Self::DeepgramNova3 => deepgram::ORIGIN,
-            Self::MistralVoxtral3 => mistral::ORIGIN,
         }
     }
 
@@ -114,11 +104,8 @@ impl ProviderId {
         match self {
             Self::GroqWhisperTurbo => "whisper-large-v3-turbo",
             Self::OpenAiTranscribe => "gpt-transcribe",
-            Self::XaiStt => "grok-voice-transcribe-2.0",
-            Self::ElevenLabsScribeV2 => "scribe_v2",
             Self::ElevenLabsScribeV3 => "scribe_v3",
             Self::DeepgramNova3 => "nova-3",
-            Self::MistralVoxtral3 => "voxtral-mini-transcribe-3-0",
         }
     }
 }
@@ -130,11 +117,8 @@ impl TryFrom<&str> for ProviderId {
         match value {
             "groq-whisper-turbo" => Ok(Self::GroqWhisperTurbo),
             "openai-gpt-4o-mini-transcribe" => Ok(Self::OpenAiTranscribe),
-            "xai-stt" => Ok(Self::XaiStt),
-            "elevenlabs-scribe-v2" => Ok(Self::ElevenLabsScribeV2),
             "elevenlabs-scribe-v3" => Ok(Self::ElevenLabsScribeV3),
             "deepgram-nova-3" => Ok(Self::DeepgramNova3),
-            "mistral-voxtral-3" => Ok(Self::MistralVoxtral3),
             _ => Err(ProviderError::unsupported_provider()),
         }
     }
@@ -262,14 +246,10 @@ pub(crate) fn vocabulary_fit(
             openai::prompt(custom_prompt) != non_empty(custom_prompt),
         ),
         ProviderId::DeepgramNova3 => (deepgram::keyterms(terms).len(), false),
-        ProviderId::ElevenLabsScribeV2 | ProviderId::ElevenLabsScribeV3 => (
+        ProviderId::ElevenLabsScribeV3 => (
             vocabulary(terms, &elevenlabs::VOCABULARY_RULES).count(),
             false,
         ),
-        ProviderId::XaiStt => (vocabulary(terms, &xai::VOCABULARY_RULES).count(), false),
-        ProviderId::MistralVoxtral3 => {
-            (vocabulary(terms, &mistral::VOCABULARY_RULES).count(), false)
-        }
     };
     VocabularyFit { sent, prompt_cut }
 }
@@ -279,13 +259,9 @@ pub(super) fn non_empty(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|value| !value.is_empty())
 }
 
-/// The two-letter primary subtag of the saved language ("pt-BR" -> "pt"). `None` for
-/// Auto-detect and for tags without one: no adapter may substitute English, because
-/// providers detect the spoken language when none is sent.
-pub(super) fn primary_language(request: &TranscriptionRequest) -> Option<&str> {
-    primary_subtag(request.language.as_deref()?)
-}
-
+/// The two-letter primary subtag of a saved language ("pt-BR" -> "pt"). `None` for tags
+/// without one: no adapter may substitute English, because providers detect the spoken
+/// language when none is sent.
 fn primary_subtag(tag: &str) -> Option<&str> {
     let primary = tag.split_once('-').map_or(tag, |(primary, _)| primary);
     (primary.len() == 2 && primary.bytes().all(|ch| ch.is_ascii_alphabetic())).then_some(primary)
@@ -451,15 +427,10 @@ fn build_request(
     match provider_id {
         ProviderId::GroqWhisperTurbo => groq::build_request(client, request, api_key, origin),
         ProviderId::OpenAiTranscribe => openai::build_request(client, request, api_key, origin),
-        ProviderId::XaiStt => xai::build_request(client, request, api_key, origin),
-        ProviderId::ElevenLabsScribeV2 => {
-            elevenlabs::build_request(client, request, api_key, origin, provider_id.model())
-        }
         ProviderId::ElevenLabsScribeV3 => {
-            elevenlabs::build_v3_request(client, request, api_key, origin)
+            elevenlabs::build_request(client, request, api_key, origin)
         }
         ProviderId::DeepgramNova3 => deepgram::build_request(client, request, api_key, origin),
-        ProviderId::MistralVoxtral3 => mistral::build_request(client, request, api_key, origin),
     }
 }
 

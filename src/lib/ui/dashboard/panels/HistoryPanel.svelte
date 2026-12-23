@@ -13,7 +13,7 @@
   import { createHistoryController, initialHistoryState, dayLabel, timeLabel } from './history-controller';
   import './history-panel.css';
   import { getDashboardContext } from '../context.js';
-  import { localLabel, providerOptions } from '#lib/core/settings.ts';
+  import { localLabel, providerOptions, retiredModels } from '#lib/core/settings.ts';
   import type { TranscriptRecord } from '#lib/core/transcript.ts';
   import AlertBanner from '../AlertBanner.svelte';
   import HistoryConfirmations from './HistoryConfirmations.svelte';
@@ -41,7 +41,9 @@
   function sourceLabel(record: TranscriptRecord) {
     if (record.providerId === 'local') return localLabel(record.providerModel ?? '', record.language);
     const provider = providerOptions.find(({ id }) => id === record.providerId);
-    return provider ? `Hosted · ${provider.label}` : record.providerId;
+    if (provider) return `Hosted · ${provider.label}`;
+    return Object.hasOwn(retiredModels, record.providerId)
+      ? `Hosted · ${retiredModels[record.providerId as keyof typeof retiredModels]}` : record.providerId;
   }
 
   onDestroy(dispose);

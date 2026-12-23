@@ -508,8 +508,7 @@ fn settings_patch_distinguishes_missing_null_and_empty_optional_values() {
         fallback_shortcut: Some("shortcut".into()),
         ..Default::default()
     };
-    let (mut settings, changed) = initial.apply_patch(patch);
-    settings.validate().unwrap();
+    let (settings, changed) = initial.patched(patch).unwrap();
     assert_eq!(settings.language, None);
     assert_eq!(settings.custom_prompt, None);
     assert_eq!(settings.fallback_shortcut, None);
@@ -575,7 +574,7 @@ fn retired_settings_rows_load_save_and_reopen_without_resetting_live_values() {
         let path = test_database("retired-settings");
         let storage = initialized(&path);
         let expected = PersistedSettings {
-            provider_id: "xai-stt".into(),
+            provider_id: "deepgram-nova-3".into(),
             push_to_talk_shortcut: "Alt+Space".into(),
             phrasebook_terms: vec!["Echo".into()],
             language_mode: LanguageMode::Fixed,
@@ -891,7 +890,8 @@ fn history_pages_without_purges_preserve_wal() {
 // Keep: real legacy rows infer presence once; explicit metadata survives status changes and restart.
 #[test]
 fn credentials_saved_marker_upgrades_legacy_rows_and_preserves_explicit_false() {
-    use crate::providers::ProviderId;
+    use crate::providers::{retired, ProviderId};
+    let accounts = || ProviderId::accounts().chain(retired::ACCOUNTS);
     for mode in ["literal", "env"] {
         for status in [None, Some("valid"), Some("unchecked"), Some("invalid")] {
             let path = test_database("saved-marker");
@@ -901,10 +901,10 @@ fn credentials_saved_marker_upgrades_legacy_rows_and_preserves_explicit_false() 
                 crate::storage::test_support::legacy_settings(&PersistedSettings::default());
             row.as_object_mut().unwrap().remove("providerKeySaved");
             row["providerCredentialModes"] = serde_json::json!({});
-            for provider in ProviderId::accounts() {
-                row["providerCredentialModes"][provider.as_str()] = serde_json::json!(mode);
+            for account in accounts() {
+                row["providerCredentialModes"][account] = serde_json::json!(mode);
                 if let Some(status) = status {
-                    row["providerKeyStatuses"][provider.as_str()] = serde_json::json!(status);
+                    row["providerKeyStatuses"][account] = serde_json::json!(status);
                 }
             }
             let original = row.to_string();
@@ -913,13 +913,16 @@ fn credentials_saved_marker_upgrades_legacy_rows_and_preserves_explicit_false() 
                 .unwrap();
             let loaded = storage.read_settings().unwrap();
             let json = serde_json::to_value(&loaded.settings).unwrap();
-            for provider in ProviderId::accounts() {
-                assert_eq!(
-                    json["providerKeySaved"][provider.as_str()],
-                    mode == "literal" && status.is_some()
-                );
+            let saved = mode == "literal" && status.is_some();
+            for account in ProviderId::accounts() {
+                assert_eq!(json["providerKeySaved"][account], saved);
             }
-            assert_eq!(json["providerKeySaved"].as_object().unwrap().len(), 6);
+            // A removed model keeps its marker only while a key may need deleting.
+            for account in retired::ACCOUNTS {
+                let marker = json["providerKeySaved"].get(account);
+                assert_eq!(marker, saved.then_some(&serde_json::json!(true)));
+                assert!(json["providerKeyStatuses"].get(account).is_none());
+            }
             assert_eq!(loaded.revision, 7);
             let raw: String = connection
                 .query_row("SELECT value_json FROM settings", [], |r| r.get(0))
@@ -936,8 +939,11 @@ fn credentials_saved_marker_upgrades_legacy_rows_and_preserves_explicit_false() 
                 .unwrap();
             let mut explicit =
                 crate::storage::test_support::legacy_settings(&saved.current.settings);
-            for provider in ProviderId::accounts() {
-                explicit["providerKeySaved"][provider.as_str()] = false.into();
+            // Explicit false wins over the literal mode, for removed models too.
+            explicit["providerCredentialModes"] = row["providerCredentialModes"].clone();
+            explicit["providerKeyStatuses"] = row["providerKeyStatuses"].clone();
+            for account in accounts() {
+                explicit["providerKeySaved"][account] = false.into();
             }
             connection
                 .execute("UPDATE settings SET value_json=?1", [explicit.to_string()])
@@ -945,7 +951,10 @@ fn credentials_saved_marker_upgrades_legacy_rows_and_preserves_explicit_false() 
             drop(storage);
             let reopened = initialized(&path);
             let json = serde_json::to_value(reopened.read_settings().unwrap().settings).unwrap();
-            assert_eq!(json["providerKeySaved"], explicit["providerKeySaved"]);
+            let expected: serde_json::Map<_, _> = ProviderId::accounts()
+                .map(|account| (account.into(), false.into()))
+                .collect();
+            assert_eq!(json["providerKeySaved"], serde_json::json!(expected));
             drop(reopened);
             drop(connection);
             cleanup(&path);
@@ -1128,7 +1137,8 @@ fn competing_credential_commit_waits_for_login_item_registration() {
                     let sender = sender.clone();
                     let storage = &storage;
                     scope.spawn(move || {
-                        let _ = sender.send(storage.set_provider_key_saved(provider, true));
+                        let _ =
+                            sender.send(storage.set_provider_key_saved(provider.account(), true));
                     });
                     assert!(
                         receiver
@@ -1540,9 +1550,12 @@ fn local_history_requires_exact_provenance_and_reopens_both_parakeets_apple_and_
     let storage = initialized(&path);
     let hosted = transcript("hosted", "9998-01-01T00:00:00Z");
     storage.append_transcript(hosted.clone()).unwrap();
-    let scribes = [
+    // History keeps every model Echo ever offered.
+    let other_models = [
         ("scribe_v2", "elevenlabs-scribe-v2"),
         ("scribe_v3", "elevenlabs-scribe-v3"),
+        ("grok-voice-transcribe-2.0", "xai-stt"),
+        ("voxtral-mini-transcribe-3-0", "mistral-voxtral-3"),
     ]
     .map(|(model, provider)| {
         let mut row = hosted.clone();
@@ -1552,6 +1565,13 @@ fn local_history_requires_exact_provenance_and_reopens_both_parakeets_apple_and_
         storage.append_transcript(row.clone()).unwrap();
         row
     });
+    let mut unknown = hosted.clone();
+    unknown.id = "unknown".into();
+    unknown.provider_id = "elevenlabs-scribe-v1".into();
+    assert_eq!(
+        storage.append_transcript(unknown).unwrap_err(),
+        StorageError::Validation("providerId")
+    );
     let mut row = hosted.clone();
     row.provider_id = "local".into();
     row.id = "apple".into();
@@ -1607,8 +1627,8 @@ fn local_history_requires_exact_provenance_and_reopens_both_parakeets_apple_and_
     storage.append_with_stages(q8.clone(), stages).unwrap();
     drop(storage);
     let page = initialized(&path).list_history(10, None).unwrap();
-    assert_eq!(page.total_count, 6);
-    for expected in [hosted, row, q4, q8].into_iter().chain(scribes) {
+    assert_eq!(page.total_count, 8);
+    for expected in [hosted, row, q4, q8].into_iter().chain(other_models) {
         assert!(page.records.iter().any(|item| item.record == expected));
     }
 }
@@ -1653,7 +1673,7 @@ fn q8_evidence_survives_restarts_metadata_and_first_apple_choice() {
     save(json!({"transcriptionSource":"local","localModel":LOCAL_MODEL_Q8}));
     assert_saved("local", LOCAL_MODEL_Q8, None);
     storage
-        .set_provider_key_saved(crate::providers::ProviderId::GroqWhisperTurbo, true)
+        .set_provider_key_saved("groq-whisper-turbo", true)
         .unwrap();
     assert_saved("local", LOCAL_MODEL_Q8, None);
     save(json!({"transcriptionSource":"hosted"}));
@@ -1864,7 +1884,12 @@ fn rows_with_both_model_switches_off_match_the_build_before_them() {
             .unwrap(),
         )
         .unwrap();
-    assert_eq!(stored(), EARLIER);
+    // This build no longer writes `false` for the two models it removed. That build reads a
+    // missing marker as false.
+    let expected = EARLIER
+        .replace(r#""mistral-voxtral-3":false,"#, "")
+        .replace(r#","xai-stt":false"#, "");
+    assert_eq!(stored(), expected);
 
     // The earlier build's row loads with both switches off and survives unrelated saves.
     connection
@@ -1881,7 +1906,326 @@ fn rows_with_both_model_switches_off_match_the_build_before_them() {
         };
         storage.update_settings(revision, patch).unwrap();
     }
-    assert_eq!(stored(), EARLIER);
+    assert_eq!(stored(), expected);
+    drop(storage);
+    cleanup(&path);
+}
+
+/// A settings row as 0.5.2 wrote it. The shape and the values come from
+/// `git show v0.5.2:src-tauri/src/storage/models.rs`, lines 53 to 110.
+fn row_0_5_2(id: &str, statuses: serde_json::Value, saved: &[&str]) -> String {
+    const ROW: &str = r#"{"pushToTalkShortcut":"Fn","fallbackShortcut":"CommandOrControl+Shift+Space","providerId":"<ID>","providerKeyStatuses":<STATUSES>,"providerKeySaved":{"deepgram-nova-3":false,"elevenlabs-scribe-v2":false,"groq-whisper-turbo":true,"mistral-voxtral-3":false,"openai-gpt-4o-mini-transcribe":false,"xai-stt":false},"phrasebookTerms":[],"language":"pt-BR","customPrompt":null,"pasteAfterTranscription":true,"restoreClipboard":false,"recopyOnDoubleTap":true,"debugLoggingEnabled":false,"historyRetentionDays":90,"runInBackground":true,"launchAtLogin":true}"#;
+    let mut row = ROW
+        .replace("<ID>", id)
+        .replace("<STATUSES>", &statuses.to_string());
+    for account in saved {
+        let marker = format!(r#""{account}":false"#);
+        assert!(row.contains(&marker));
+        row = row.replace(&marker, &format!(r#""{account}":true"#));
+    }
+    row
+}
+
+/// What 0.5.2 reads from `row`, or why it refuses it: the rules of `read` and `validate` in
+/// `git show v0.5.2:src-tauri/src/storage/{settings,validation}.rs`. Returns the model and
+/// the accounts it treats as saved.
+fn read_by_0_5_2(row: &str) -> Result<(String, Vec<String>), String> {
+    const IDS: [&str; 6] = [
+        "groq-whisper-turbo",
+        "openai-gpt-4o-mini-transcribe",
+        "xai-stt",
+        "elevenlabs-scribe-v2",
+        "deepgram-nova-3",
+        "mistral-voxtral-3",
+    ];
+    const FIELDS: [&str; 15] = [
+        "pushToTalkShortcut",
+        "fallbackShortcut",
+        "providerId",
+        "providerKeyStatuses",
+        "providerKeySaved",
+        "phrasebookTerms",
+        "language",
+        "customPrompt",
+        "pasteAfterTranscription",
+        "restoreClipboard",
+        "recopyOnDoubleTap",
+        "debugLoggingEnabled",
+        "historyRetentionDays",
+        "runInBackground",
+        "launchAtLogin",
+    ];
+    let row: serde_json::Value = serde_json::from_str(row).unwrap();
+    let fields = row.as_object().unwrap();
+    if let Some(field) = fields.keys().find(|key| !FIELDS.contains(&key.as_str())) {
+        return Err(format!("unknown field {field}"));
+    }
+    assert_eq!(fields.len(), FIELDS.len(), "0.5.2 requires every field");
+    let id = row["providerId"].as_str().unwrap();
+    let saved = row["providerKeySaved"].as_object().unwrap();
+    let statuses = row["providerKeyStatuses"].as_object().unwrap();
+    let mut named = saved.keys().chain(statuses.keys()).map(String::as_str);
+    if let Some(unknown) = named.by_ref().chain([id]).find(|id| !IDS.contains(id)) {
+        return Err(format!("unknown model {unknown}"));
+    }
+    assert!(statuses
+        .values()
+        .all(|status| ["unchecked", "valid", "invalid"].contains(&status.as_str().unwrap())));
+    // A missing marker reads as false there.
+    let saved = saved.iter().filter(|(_, saved)| **saved == true);
+    Ok((id.into(), saved.map(|(id, _)| id.clone()).collect()))
+}
+
+const RETIRED_CASES: [(&str, &str, &[&str]); 7] = [
+    ("elevenlabs-scribe-v2", "valid", &["elevenlabs-scribe-v2"]),
+    ("elevenlabs-scribe-v2", "", &[]),
+    ("xai-stt", "valid", &["xai-stt"]),
+    ("xai-stt", "", &[]),
+    ("mistral-voxtral-3", "invalid", &["mistral-voxtral-3"]),
+    ("mistral-voxtral-3", "", &[]),
+    // Another model is in use, and two keys are left over.
+    ("groq-whisper-turbo", "", &["mistral-voxtral-3", "xai-stt"]),
+];
+
+// Keep: every 0.5.2 destination opens without a write, and unrelated saves leave a row that
+// 0.5.2 still opens on the same model with the same saved keys.
+#[test]
+fn rows_from_0_5_2_keep_their_destination_through_unrelated_saves() {
+    for (id, status, saved) in RETIRED_CASES {
+        for local in [false, true] {
+            let path = test_database("from-0.5.2");
+            drop(initialized(&path));
+            let connection = Connection::open(&path).unwrap();
+            let statuses = match status {
+                "" => serde_json::json!({}),
+                status => serde_json::json!({ id: status }),
+            };
+            let mut original = row_0_5_2(id, statuses, saved);
+            if local {
+                original = original.replacen('{', r#"{"transcriptionSource":"local","#, 1);
+                connection
+                    .execute(
+                        "INSERT INTO schema_meta(key,value) VALUES('transcription_source','1')",
+                        [],
+                    )
+                    .unwrap();
+            }
+            connection
+                .execute("UPDATE settings SET revision=7,value_json=?1", [&original])
+                .unwrap();
+            let stored = || -> (u64, String) {
+                connection
+                    .query_row("SELECT revision,value_json FROM settings", [], |row| {
+                        Ok((row.get(0)?, row.get(1)?))
+                    })
+                    .unwrap()
+            };
+            let case = format!("{id} saved={saved:?} local={local}");
+            let moved = id == "elevenlabs-scribe-v2";
+            let opened_as = if moved { "elevenlabs-scribe-v3" } else { id };
+            let check = |storage: &EchoStorage| {
+                let settings = storage.read_settings().unwrap().settings;
+                assert_eq!(settings.provider_id, opened_as, "{case}");
+                assert_eq!(settings.moved_from_scribe_v2, moved, "{case}");
+                let retired = ["xai-stt", "mistral-voxtral-3"].contains(&id);
+                assert_eq!(settings.needs_hosted_model(), retired && !local, "{case}");
+                let wire = serde_json::to_value(&settings).unwrap();
+                assert_eq!(
+                    wire.get("movedFromScribeV2"),
+                    moved.then_some(&serde_json::json!(true)),
+                    "{case}"
+                );
+                for account in ["elevenlabs-scribe-v2", "xai-stt", "mistral-voxtral-3"] {
+                    assert_eq!(
+                        settings.provider_key_saved.get(account) == Some(&true),
+                        saved.contains(&account),
+                        "{case}: {account}"
+                    );
+                }
+                let key = moved && !saved.is_empty();
+                let scribe = settings.provider_key_statuses.get("elevenlabs-scribe-v2");
+                assert_eq!(scribe.is_some(), key, "{case}");
+                settings
+            };
+            for _ in 0..2 {
+                check(&initialized(&path));
+                assert_eq!(stored(), (7, original.clone()), "{case}: read wrote");
+            }
+
+            let storage = initialized(&path);
+            let save = |patch: serde_json::Value| {
+                let revision = storage.read_settings().unwrap().revision;
+                let patch = serde_json::from_value(patch).unwrap();
+                storage.update_settings(revision, patch).unwrap()
+            };
+            let update = save(serde_json::json!({"debugLoggingEnabled": true}));
+            assert_eq!(update.changed_fields, [SettingsField::DebugLoggingEnabled]);
+            save(serde_json::json!({"providerKeyStatuses": {"groq-whisper-turbo": "valid"}}));
+            storage
+                .set_provider_key_saved("deepgram-nova-3", true)
+                .unwrap();
+            check(&storage);
+            let mut keys: Vec<_> = ["deepgram-nova-3", "groq-whisper-turbo"]
+                .into_iter()
+                .chain(saved.iter().copied())
+                .map(str::to_owned)
+                .collect();
+            keys.sort();
+            let after = stored().1;
+            assert!(!after.contains("movedFromScribeV2"), "{case}");
+            if local {
+                let refused = read_by_0_5_2(&after).unwrap_err();
+                assert_eq!(refused, "unknown field transcriptionSource", "{case}");
+            } else {
+                // `languageMode` is the only newer rule a 0.5.2 row meets, and it stays out.
+                assert_eq!(read_by_0_5_2(&after), Ok((id.into(), keys)), "{case}");
+            }
+            drop(storage);
+            drop(connection);
+            cleanup(&path);
+        }
+    }
+}
+
+// Keep: the move to Scribe v3 ends with a model choice and with nothing else. A stored v3
+// row cannot open in 0.5.2 until another model is chosen.
+#[test]
+fn the_scribe_move_ends_only_with_a_saved_model_choice() {
+    use serde_json::json;
+    for (patch, provider) in [
+        (
+            json!({"providerId": "elevenlabs-scribe-v3"}),
+            "elevenlabs-scribe-v3",
+        ),
+        (
+            json!({"providerId": "openai-gpt-4o-mini-transcribe"}),
+            "openai-gpt-4o-mini-transcribe",
+        ),
+        (
+            json!({"transcriptionSource": "local"}),
+            "elevenlabs-scribe-v3",
+        ),
+        (
+            json!({"localModel": LOCAL_MODEL_Q8}),
+            "elevenlabs-scribe-v3",
+        ),
+    ] {
+        let path = test_database("scribe-move");
+        let storage = initialized(&path);
+        let stored = || -> String {
+            Connection::open(&path)
+                .unwrap()
+                .query_row("SELECT value_json FROM settings", [], |row| row.get(0))
+                .unwrap()
+        };
+        let row = row_0_5_2("elevenlabs-scribe-v2", json!({}), &["elevenlabs-scribe-v2"]);
+        Connection::open(&path)
+            .unwrap()
+            .execute("UPDATE settings SET value_json=?1", [&row])
+            .unwrap();
+        // Naming the current source and model again is not a choice.
+        let same = json!({"transcriptionSource": "hosted", "localModel": LOCAL_MODEL});
+        let unchanged = storage
+            .update_settings(0, serde_json::from_value(same).unwrap())
+            .unwrap();
+        assert!(unchanged.changed_fields.is_empty());
+        assert!(unchanged.current.settings.moved_from_scribe_v2);
+        assert!(stored().contains(r#""providerId":"elevenlabs-scribe-v2""#));
+        // A stale choice changes nothing.
+        let patch: SettingsPatch = serde_json::from_value(patch).unwrap();
+        assert!(storage.update_settings(0, patch.clone()).is_err());
+        assert!(
+            storage
+                .read_settings()
+                .unwrap()
+                .settings
+                .moved_from_scribe_v2
+        );
+
+        let chosen = storage.update_settings(1, patch).unwrap();
+        assert!(chosen.changed_fields.contains(&SettingsField::ProviderId));
+        assert!(!chosen.current.settings.moved_from_scribe_v2);
+        assert_eq!(chosen.current.settings.provider_id, provider);
+        assert!(chosen.current.settings.provider_key_saved["elevenlabs-scribe-v2"]);
+        drop(storage);
+        let storage = initialized(&path);
+        assert_eq!(storage.read_settings().unwrap(), chosen.current);
+        if provider == "elevenlabs-scribe-v3" {
+            assert!(read_by_0_5_2(&stored()).is_err());
+        }
+        // The documented way back, for a row without newer Local evidence.
+        if chosen.current.settings.transcription_source == TranscriptionSource::Hosted
+            && chosen.current.settings.local_model == LocalModel::Parakeet
+        {
+            let back = json!({"providerId": "groq-whisper-turbo"});
+            storage
+                .update_settings(2, serde_json::from_value(back).unwrap())
+                .unwrap();
+            let keys = vec!["elevenlabs-scribe-v2".into(), "groq-whisper-turbo".into()];
+            assert_eq!(
+                read_by_0_5_2(&stored()),
+                Ok(("groq-whisper-turbo".into(), keys))
+            );
+        }
+        drop(storage);
+        cleanup(&path);
+    }
+}
+
+// Keep: a removed model can only be left, never chosen, and no input can claim the move.
+#[test]
+fn removed_models_cannot_be_chosen_and_the_move_cannot_be_forged() {
+    use serde_json::json;
+    assert!(serde_json::from_value::<SettingsPatch>(json!({"movedFromScribeV2": false})).is_err());
+    let path = test_database("removed-choice");
+    let storage = initialized(&path);
+    let write = |row: &str| {
+        Connection::open(&path)
+            .unwrap()
+            .execute("UPDATE settings SET value_json=?1", [row])
+            .unwrap()
+    };
+    let xai = row_0_5_2("xai-stt", json!({}), &["xai-stt"]);
+    write(&xai.replacen('{', r#"{"movedFromScribeV2":true,"#, 1));
+    assert!(storage.read_settings().is_err());
+    write(&xai);
+    let refused = |patch: serde_json::Value, field| {
+        let before = storage.read_settings().unwrap();
+        let patch = serde_json::from_value(patch).unwrap();
+        let result = storage.update_settings(before.revision, patch);
+        assert_eq!(result.unwrap_err(), StorageError::Validation(field));
+        assert_eq!(storage.read_settings().unwrap(), before);
+    };
+    for id in [
+        "xai-stt",
+        "elevenlabs-scribe-v2",
+        "mistral-voxtral-3",
+        "unknown",
+    ] {
+        refused(json!({"providerId": id}), "providerId");
+    }
+    for id in ["xai-stt", "mistral-voxtral-3", "elevenlabs-scribe-v3"] {
+        refused(
+            json!({"providerKeyStatuses": {id: "valid"}}),
+            "providerKeyStatuses",
+        );
+    }
+    // Local keeps the old choice, and only a current model leads back to Hosted.
+    let local = json!({"transcriptionSource": "local"});
+    storage
+        .update_settings(0, serde_json::from_value(local).unwrap())
+        .unwrap();
+    assert_eq!(
+        storage.read_settings().unwrap().settings.provider_id,
+        "xai-stt"
+    );
+    refused(json!({"transcriptionSource": "hosted"}), "providerId");
+    let back = json!({"transcriptionSource": "hosted", "providerId": "deepgram-nova-3"});
+    let update = storage
+        .update_settings(1, serde_json::from_value(back).unwrap())
+        .unwrap();
+    assert_eq!(update.current.settings.provider_id, "deepgram-nova-3");
+    assert!(update.current.settings.provider_key_saved["xai-stt"]);
     drop(storage);
     cleanup(&path);
 }

@@ -305,6 +305,7 @@ pub(super) fn capture_error_name(code: CaptureErrorCode) -> &'static str {
         CaptureErrorCode::RecordingTooShort => "recording_too_short",
         CaptureErrorCode::VoiceIsolationUnavailable => "voice_isolation_unavailable",
         CaptureErrorCode::LowSignal => "low_signal",
+        CaptureErrorCode::HostedModelRequired => "hosted_model_required",
         _ => "capture_failed",
     }
 }

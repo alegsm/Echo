@@ -140,11 +140,12 @@ fn provider_redirects_never_send_credentials_to_a_second_host() {
         let target = TestServer::start(200, br#"{"text":"redirect followed"}"#, Duration::ZERO);
         let redirect =
             TestServer::start_redirect(status, target.url.replace("127.0.0.1", "localhost"));
-        let provider = ProviderId::ElevenLabsScribeV2;
+        let provider = ProviderId::ElevenLabsScribeV3;
+        let input = adapter_request(provider, None);
         let request = super::build_request(
             provider,
             &test_client(),
-            &vocabulary_request(None),
+            &input,
             "test-only-key",
             &redirect.url,
         )
@@ -152,7 +153,7 @@ fn provider_redirects_never_send_credentials_to_a_second_host() {
         let result = tauri::async_runtime::block_on(super::execute_with_verdict(
             provider,
             request,
-            &vocabulary_request(None),
+            &input,
             Instant::now(),
             super::VerdictMode::Strict,
         ));
@@ -176,11 +177,8 @@ fn provider_ids_are_strict() {
     let expected = [
         "groq-whisper-turbo",
         "openai-gpt-4o-mini-transcribe",
-        "xai-stt",
-        "elevenlabs-scribe-v2",
         "elevenlabs-scribe-v3",
         "deepgram-nova-3",
-        "mistral-voxtral-3",
     ];
 
     assert_eq!(ProviderId::ALL.map(ProviderId::as_str), expected);
@@ -189,8 +187,27 @@ fn provider_ids_are_strict() {
         assert_eq!(parsed.as_str(), provider_id);
     }
 
-    let error = ProviderId::try_from("groq-secret-alias").expect_err("alias must be rejected");
-    assert_eq!(error.code, ProviderErrorCode::UnsupportedProvider);
+    // The accounts keep the name each key was saved under, and each appears once.
+    let accounts: Vec<_> = ProviderId::accounts().collect();
+    assert_eq!(
+        accounts,
+        [
+            "groq-whisper-turbo",
+            "openai-gpt-4o-mini-transcribe",
+            "elevenlabs-scribe-v2",
+            "deepgram-nova-3",
+        ]
+    );
+
+    for refused in [
+        "groq-secret-alias",
+        "xai-stt",
+        "elevenlabs-scribe-v2",
+        "mistral-voxtral-3",
+    ] {
+        let error = ProviderId::try_from(refused).expect_err("ID must be rejected");
+        assert_eq!(error.code, ProviderErrorCode::UnsupportedProvider);
+    }
 }
 
 #[test]
@@ -653,7 +670,7 @@ fn provider_response_requires_non_empty_text() {
     assert_eq!(empty.code, ProviderErrorCode::EmptyTranscript);
 
     let transcript = parse_transcript(
-        ProviderId::XaiStt,
+        ProviderId::ElevenLabsScribeV3,
         &json!({ "text": "  hello  " }),
         &vocabulary_request(None),
         super::VerdictMode::Strict,
@@ -846,7 +863,7 @@ fn declared_oversized_response_is_rejected_without_buffering() {
         TestServer::start_with_length(200, b"", MAX_PROVIDER_RESPONSE_BYTES + 1, Duration::ZERO);
 
     let error = tauri::async_runtime::block_on(execute_with_verdict(
-        ProviderId::XaiStt,
+        ProviderId::DeepgramNova3,
         test_client().get(&server.url),
         &vocabulary_request(None),
         Instant::now(),
@@ -916,12 +933,12 @@ fn vocabulary_rules_drop_only_invalid_terms_and_preserve_order() {
             vec!["Sample".into(), "Echo".into()],
         ),
         (
-            &super::xai::VOCABULARY_RULES,
+            &super::elevenlabs::VOCABULARY_RULES,
             vec!["a".repeat(51), "é".repeat(50), "a".repeat(50), "z".into()],
             vec!["é".repeat(50), "a".repeat(50), "z".into()],
         ),
         (
-            &super::xai::VOCABULARY_RULES,
+            &super::elevenlabs::VOCABULARY_RULES,
             std::iter::once("a".repeat(51))
                 .chain((0..101).map(|i| format!("term{i}")))
                 .collect(),
@@ -954,7 +971,6 @@ fn vocabulary_rules_drop_only_invalid_terms_and_preserve_order() {
     for rules in [
         &super::elevenlabs::VOCABULARY_RULES,
         &super::deepgram::VOCABULARY_RULES,
-        &super::mistral::VOCABULARY_RULES,
     ] {
         assert_eq!(
             super::vocabulary(&terms, rules).collect::<Vec<_>>(),
@@ -1022,57 +1038,31 @@ fn query_values(received: &[u8], name: &str) -> Vec<String> {
 
 // Keep: Auto-detect (no saved language) sends no language to any provider, never English.
 // Deepgram alone, which assumes English when the language is omitted, gets its multilingual
-// mode instead. The current models receive only codes their provider documents, because an
-// unsupported one rejects the whole request; the older models keep what they always sent.
+// mode instead. Each model receives only codes its provider documents, because an
+// unsupported one rejects the whole request.
 #[test]
 fn adapter_language_parts_follow_saved_tags_and_auto_detect() {
-    const NONE: [&[&str]; 5] = [&[], &[], &[], &[], &[]];
-    // Saved language, then what Groq, OpenAI, xAI, ElevenLabs and Mistral send, then
-    // Deepgram, then whether xAI also sends `format` (it requires a language).
+    const NONE: [&[&str]; 3] = [&[], &[], &[]];
+    // Saved language, then what Groq, OpenAI and ElevenLabs send, then Deepgram.
     #[allow(clippy::type_complexity)]
-    let mut rows: Vec<(Option<&str>, [&[&str]; 5], &[&str], bool)> = vec![
-        (None, NONE, &["multi"], false),
-        (Some(""), NONE, &["multi"], false),
-        (Some("  "), NONE, &["multi"], false),
-        (
-            Some("en"),
-            [&["en"], &["en"], &["en"], &["en"], &["en"]],
-            &["en"],
-            true,
-        ),
-        (
-            Some("en-US"),
-            [&["en"], &["en"], &["en"], &["en"], &["en"]],
-            &["en-US"],
-            true,
-        ),
-        (
-            Some("pt-BR"),
-            [&["pt"], &["pt"], &["pt"], &["pt"], &["pt"]],
-            &["pt-BR"],
-            true,
-        ),
-        (
-            Some("es"),
-            [&["es"], &["es"], &["es"], &["es"], &["es"]],
-            &["es"],
-            true,
-        ),
-        (Some("pl"), [&["pl"]; 5], &["pl"], true),
+    let mut rows: Vec<(Option<&str>, [&[&str]; 3], &[&str])> = vec![
+        (None, NONE, &["multi"]),
+        (Some(""), NONE, &["multi"]),
+        (Some("  "), NONE, &["multi"]),
+        (Some("en"), [&["en"]; 3], &["en"]),
+        (Some("en-US"), [&["en"]; 3], &["en-US"]),
+        (Some("pt-BR"), [&["pt"]; 3], &["pt-BR"]),
+        (Some("es"), [&["es"]; 3], &["es"]),
+        (Some("pl"), [&["pl"]; 3], &["pl"]),
         // Deepgram lists `es` but not `es-MX`.
-        (Some("es-MX"), [&["es"]; 5], &["es"], true),
+        (Some("es-MX"), [&["es"]; 3], &["es"]),
         // OpenAI lists `zh-tw` beside the two-letter codes.
-        (
-            Some("zh-TW"),
-            [&["zh"], &["zh-tw"], &["zh"], &["zh"], &["zh"]],
-            &["zh-TW"],
-            true,
-        ),
+        (Some("zh-TW"), [&["zh"], &["zh-tw"], &["zh"]], &["zh-TW"]),
         // No two-letter primary subtag: the primary-subtag providers send nothing.
-        (Some("fil"), NONE, &["multi"], false),
-        (Some("12"), NONE, &["multi"], false),
+        (Some("fil"), NONE, &["multi"]),
+        (Some("12"), NONE, &["multi"]),
         // Two bytes long but not ASCII letters: not a usable primary subtag either.
-        (Some("é"), NONE, &["multi"], false),
+        (Some("é"), NONE, &["multi"]),
     ];
     // Echo's ten languages; `en` and `es` are above.
     const OTHERS: [[&str; 1]; 8] = [
@@ -1088,18 +1078,14 @@ fn adapter_language_parts_follow_saved_tags_and_auto_detect() {
     rows.extend(
         OTHERS
             .iter()
-            .map(|code| (Some(code[0]), [&code[..]; 5], &code[..], true)),
+            .map(|code| (Some(code[0]), [&code[..]; 3], &code[..])),
     );
-    assert_eq!(super::primary_language(&vocabulary_request(None)), None);
-    for (language, [groq, openai, xai, elevenlabs, mistral], deepgram, xai_format) in rows {
+    for (language, [groq, openai, elevenlabs], deepgram) in rows {
         for (provider, expected) in [
             (ProviderId::GroqWhisperTurbo, groq),
             (ProviderId::OpenAiTranscribe, openai),
-            (ProviderId::XaiStt, xai),
-            (ProviderId::ElevenLabsScribeV2, elevenlabs),
             (ProviderId::ElevenLabsScribeV3, elevenlabs),
             (ProviderId::DeepgramNova3, deepgram),
-            (ProviderId::MistralVoxtral3, mistral),
         ] {
             let received = sent_request(provider, &adapter_request(provider, language));
             let values = language_values(provider, &received);
@@ -1113,25 +1099,9 @@ fn adapter_language_parts_follow_saved_tags_and_auto_detect() {
                     provider.as_str()
                 );
             }
-            if provider == ProviderId::XaiStt {
-                let text = String::from_utf8_lossy(&received);
-                if xai_format {
-                    assert!(
-                        text.contains("name=\"format\"\r\n\r\ntrue\r\n"),
-                        "{language:?} xAI must send format=true"
-                    );
-                } else {
-                    assert!(
-                        !text.contains("name=\"format\""),
-                        "{language:?} xAI must not send format"
-                    );
-                }
-                // The rest of the request still goes out.
-                assert!(text.contains("name=\"keyterm\"\r\n\r\nSample"));
-            }
         }
     }
-    // A tag is saved as typed; the current models get the documented spelling.
+    // A tag is saved as typed; each model gets the documented spelling.
     for (provider, expected) in [
         (ProviderId::GroqWhisperTurbo, "en"),
         (ProviderId::OpenAiTranscribe, "en"),
@@ -1447,28 +1417,6 @@ fn adapters_send_each_provider_request_contract() {
             }
         },
         {
-            let language = None;
-            let mut request = vocabulary_request(language);
-            request.keyterms = vec!["Sample".into(), "a".repeat(51)];
-            AdapterCase {
-                provider: ProviderId::XaiStt,
-                request,
-                model: "grok-voice-transcribe-2.0",
-                verify: xai_adapter_sends_model_vocabulary_and_file_last_without_prompt_or_language,
-            }
-        },
-        {
-            let language = Some("pt-BR");
-            let mut request = vocabulary_request(language);
-            request.keyterms = vec!["Sample".into(), "a".repeat(51)];
-            AdapterCase {
-                provider: ProviderId::XaiStt,
-                request,
-                model: "grok-voice-transcribe-2.0",
-                verify: xai_adapter_sends_format_language_vocabulary_and_file_last_without_prompt,
-            }
-        },
-        {
             let request = TranscriptionRequest {
                 audio: Arc::from(*b"ECHO_AUDIO"),
                 mime_type: "audio/wav".to_string(),
@@ -1485,21 +1433,6 @@ fn adapters_send_each_provider_request_contract() {
                 request,
                 model: "whisper-large-v3-turbo",
                 verify: groq_adapter_serializes_prompt_without_language,
-            }
-        },
-        {
-            let language = Some("pt-BR");
-            let mut request = vocabulary_request(language);
-            request.keyterms = vec![
-                "Sample".into(),
-                "a{b}".into(),
-                "one two three four five six".into(),
-            ];
-            AdapterCase {
-                provider: ProviderId::ElevenLabsScribeV2,
-                request,
-                model: "scribe_v2",
-                verify: scribe_v2_adapter_sends_vocabulary_language_and_wav,
             }
         },
         {
@@ -1538,28 +1471,6 @@ fn adapters_send_each_provider_request_contract() {
                 verify: deepgram_adapter_sends_encoded_query_and_exact_raw_audio,
             }
         },
-        {
-            let language = Some("pt-BR");
-            let mut request = vocabulary_request(language);
-            request.keyterms = vec!["Sample".into(), "Echo".into()];
-            AdapterCase {
-                provider: ProviderId::MistralVoxtral3,
-                request,
-                model: "voxtral-mini-transcribe-3-0",
-                verify: mistral_adapter_sends_context_bias_and_omits_non_two_letter_language,
-            }
-        },
-        {
-            let language = Some("fil");
-            let mut request = vocabulary_request(language);
-            request.keyterms = vec!["Sample".into(), "Echo".into()];
-            AdapterCase {
-                provider: ProviderId::MistralVoxtral3,
-                request,
-                model: "voxtral-mini-transcribe-3-0",
-                verify: mistral_adapter_sends_context_bias_and_omits_non_two_letter_language,
-            }
-        },
     ];
     for case in cases {
         let (body, transcript): (&'static [u8], _) = match case.provider {
@@ -1567,9 +1478,7 @@ fn adapters_send_each_provider_request_contract() {
                 br#"{"results":{"channels":[{"alternatives":[{"transcript":"hi"}]}]}}"#,
                 "hi",
             ),
-            ProviderId::ElevenLabsScribeV2
-            | ProviderId::ElevenLabsScribeV3
-            | ProviderId::MistralVoxtral3 => (br#"{"text":"hi"}"#, "hi"),
+            ProviderId::ElevenLabsScribeV3 => (br#"{"text":"hi"}"#, "hi"),
             _ => (br#"{"text":"ok"}"#, "ok"),
         };
         let server = TestServer::start(200, body, Duration::ZERO);
@@ -1624,60 +1533,6 @@ fn openai_adapter_sends_transcribe_language_and_keywords(
     assert!(!received.contains("x\ny"));
 }
 
-/// Checks what every xAI request carries: endpoint, credential, the given parts in this
-/// order with the file last, no prompt, and only the valid keyterm.
-fn assert_xai_parts_in_order(bytes: &[u8], fields: &[&str]) -> String {
-    let received = String::from_utf8_lossy(bytes).into_owned();
-    assert!(received.starts_with("POST /v1/stt HTTP/1.1"));
-    assert!(received.contains("authorization: Bearer test-only-key\r\n"));
-    let mut previous = 0;
-    for field in fields {
-        let position = received
-            .find(field)
-            .unwrap_or_else(|| panic!("missing field {field}"));
-        assert!(position > previous);
-        previous = position;
-    }
-    assert!(!received[previous..].contains("\r\nContent-Disposition:"));
-    assert!(!received.contains("name=\"prompt\""));
-    assert!(!received.contains(&"a".repeat(51)));
-    assert_eq!(received.matches("name=\"keyterm\"").count(), 1);
-    received
-}
-
-fn xai_adapter_sends_model_vocabulary_and_file_last_without_prompt_or_language(
-    bytes: &[u8],
-    _request: &TranscriptionRequest,
-) {
-    let received = assert_xai_parts_in_order(
-        bytes,
-        &[
-            "name=\"model\"\r\n\r\ngrok-voice-transcribe-2.0",
-            "name=\"keyterm\"\r\n\r\nSample",
-            "name=\"file\"; filename=\"capture.wav\"",
-        ],
-    );
-    // Auto-detect: xAI rejects `format` without `language`, so neither is sent.
-    assert!(!received.contains("name=\"format\""));
-    assert!(!received.contains("name=\"language\""));
-}
-
-fn xai_adapter_sends_format_language_vocabulary_and_file_last_without_prompt(
-    bytes: &[u8],
-    _request: &TranscriptionRequest,
-) {
-    assert_xai_parts_in_order(
-        bytes,
-        &[
-            "name=\"model\"\r\n\r\ngrok-voice-transcribe-2.0",
-            "name=\"format\"\r\n\r\ntrue",
-            "name=\"language\"\r\n\r\npt",
-            "name=\"keyterm\"\r\n\r\nSample",
-            "name=\"file\"; filename=\"capture.wav\"",
-        ],
-    );
-}
-
 fn groq_adapter_serializes_prompt_without_language(bytes: &[u8], _request: &TranscriptionRequest) {
     let received = String::from_utf8_lossy(bytes);
     assert!(!received.contains("name=\"language\""));
@@ -1685,39 +1540,22 @@ fn groq_adapter_serializes_prompt_without_language(bytes: &[u8], _request: &Tran
     assert!(received.contains("name=\"response_format\"\r\n\r\nverbose_json"));
 }
 
-/// Both Scribe models send the same filtered keyterms and primary language.
-fn assert_elevenlabs_request(bytes: &[u8], model: &str) {
-    let received = String::from_utf8_lossy(bytes);
-    assert!(received.starts_with("POST /v1/speech-to-text HTTP/1.1"));
-    assert!(received.contains("xi-api-key: test-only-key\r\n"));
-    assert!(!received.contains("authorization:"));
-    for field in [
-        format!("name=\"model_id\"\r\n\r\n{model}\r\n").as_str(),
-        "name=\"language_code\"\r\n\r\npt",
-        "name=\"keyterms\"\r\n\r\nSample",
-    ] {
-        assert!(received.contains(field), "missing {field}");
-    }
-    assert_eq!(received.matches("name=\"keyterms\"").count(), 1);
-    assert!(!received.contains("a{b}"));
-    assert!(!received.contains("one two three four five six"));
-    assert!(!received.contains("name=\"prompt\""));
-}
-
-fn scribe_v2_adapter_sends_vocabulary_language_and_wav(
-    bytes: &[u8],
-    _request: &TranscriptionRequest,
-) {
-    assert_elevenlabs_request(bytes, "scribe_v2");
-    assert!(find_bytes(bytes, b"ECHO_AUDIO").is_some());
-}
-
 fn scribe_v3_adapter_sends_raw_pcm_and_explicit_options(
     bytes: &[u8],
     request: &TranscriptionRequest,
 ) {
-    assert_elevenlabs_request(bytes, "scribe_v3");
+    let received = String::from_utf8_lossy(bytes);
+    assert!(received.starts_with("POST /v1/speech-to-text HTTP/1.1"));
+    assert!(received.contains("xi-api-key: test-only-key\r\n"));
+    assert!(!received.contains("authorization:"));
+    // Only the valid term is sent, and the prompt is not.
+    assert_eq!(form_values(bytes, "keyterms"), ["Sample"]);
+    assert!(!received.contains("a{b}"));
+    assert!(!received.contains("one two three four five six"));
+    assert!(!received.contains("name=\"prompt\""));
     for (field, expected) in [
+        ("model_id", "scribe_v3"),
+        ("language_code", "pt"),
         ("file_format", "pcm_s16le_16"),
         ("no_verbatim", "true"),
         ("tag_audio_events", "false"),
@@ -1773,30 +1611,6 @@ fn deepgram_adapter_sends_encoded_query_and_exact_raw_audio(
     assert!(!headers.contains("multipart"));
 }
 
-fn mistral_adapter_sends_context_bias_and_omits_non_two_letter_language(
-    bytes: &[u8],
-    request: &TranscriptionRequest,
-) {
-    let received = String::from_utf8_lossy(bytes);
-    assert!(received.starts_with("POST /v1/audio/transcriptions HTTP/1.1"));
-    assert!(received.contains("authorization: Bearer test-only-key\r\n"));
-    for field in [
-        "name=\"model\"\r\n\r\nvoxtral-mini-transcribe-3-0",
-        "name=\"context_bias\"\r\n\r\nSample",
-        "name=\"context_bias\"\r\n\r\nEcho",
-        "ECHO_AUDIO",
-    ] {
-        assert!(received.contains(field), "missing {field}");
-    }
-    assert_eq!(received.matches("name=\"context_bias\"").count(), 2);
-    if request.language.as_deref() == Some("pt-BR") {
-        assert!(received.contains("name=\"language\"\r\n\r\npt"));
-    } else {
-        assert!(!received.contains("name=\"language\""));
-    }
-    assert!(!received.contains("name=\"prompt\""));
-}
-
 #[test]
 #[should_panic(expected = "test HTTP server read failed after 0 bytes")]
 fn test_http_server_fails_on_a_read_error() {
@@ -1837,129 +1651,6 @@ fn dynamic_languages_keep_all_ordered_hints_only_on_supported_routes() {
                 assert!(!text.contains("name=\"format\""));
                 assert!(!text.contains("language_hint"));
                 assert!(!text.contains("secondary_language_codes"));
-            }
-        }
-    }
-}
-
-/// A Phrasebook that crosses every current model's budget: 60 terms of 11 bytes, then one
-/// term over the 50-character limit of xAI and ElevenLabs.
-fn long_phrasebook() -> Vec<String> {
-    (0..60)
-        .map(|index| format!("Fixture {index:03}"))
-        .chain(["w".repeat(51)])
-        .collect()
-}
-
-/// The bytes a legacy adapter sends, with the two values that change on every run (the
-/// multipart boundary and the loopback port) replaced by fixed names.
-fn normalized_request(received: &[u8]) -> String {
-    let text = String::from_utf8(received.to_vec()).unwrap();
-    let boundary = text
-        .split_once("boundary=")
-        .and_then(|(_, rest)| rest.split_once("\r\n"))
-        .unwrap()
-        .0
-        .to_owned();
-    let host = text
-        .split_once("host: ")
-        .and_then(|(_, rest)| rest.split_once("\r\n"))
-        .unwrap()
-        .0
-        .to_owned();
-    text.replace(&boundary, "BOUNDARY").replace(&host, "HOST")
-}
-
-// Keep: the older models' requests stay byte-identical to 80b56b9, where these expected
-// requests were recorded before any adapter changed. The vocabulary crosses every current
-// model's budget, so a budget that reaches a legacy adapter fails here.
-#[test]
-fn legacy_adapters_send_the_recorded_requests() {
-    let form_field = |name: &str, value: &str| {
-        format!("--BOUNDARY\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n")
-    };
-    // Provider, path, credential header, vocabulary field and the terms sent of 61, then
-    // the leading fields and content length for Fixed pt-BR and for Dynamic es, en.
-    for (provider, path, credential, term_field, sent, fixed, dynamic) in [
-        (
-            ProviderId::XaiStt,
-            "/v1/stt",
-            "authorization: Bearer test-only-key",
-            "keyterm",
-            60,
-            (
-                vec![
-                    ("model", "grok-voice-transcribe-2.0"),
-                    ("format", "true"),
-                    ("language", "pt"),
-                ],
-                8690,
-            ),
-            (vec![("model", "grok-voice-transcribe-2.0")], 8438),
-        ),
-        (
-            ProviderId::ElevenLabsScribeV2,
-            "/v1/speech-to-text",
-            "xi-api-key: test-only-key",
-            "keyterms",
-            60,
-            (
-                vec![("model_id", "scribe_v2"), ("language_code", "pt")],
-                8616,
-            ),
-            (vec![("model_id", "scribe_v2")], 8485),
-        ),
-        (
-            ProviderId::MistralVoxtral3,
-            "/v1/audio/transcriptions",
-            "authorization: Bearer test-only-key",
-            "context_bias",
-            61,
-            (
-                vec![("model", "voxtral-mini-transcribe-3-0"), ("language", "pt")],
-                9045,
-            ),
-            (vec![("model", "voxtral-mini-transcribe-3-0")], 8919),
-        ),
-    ] {
-        for (language, favorites, (fields, content_length)) in [
-            (Some("pt-BR"), vec![], fixed),
-            (None, vec!["es", "en"], dynamic),
-        ] {
-            let leading: String = fields
-                .iter()
-                .map(|(name, value)| form_field(name, value))
-                .collect();
-            let terms: String = long_phrasebook()[..sent]
-                .iter()
-                .map(|term| form_field(term_field, term))
-                .collect();
-            let expected = [
-                format!("POST {path} HTTP/1.1\r\n{credential}\r\n").as_str(),
-                "content-type: multipart/form-data; boundary=BOUNDARY\r\n",
-                &format!("content-length: {content_length}\r\naccept: */*\r\nhost: HOST\r\n\r\n"),
-                &leading,
-                &terms,
-                "--BOUNDARY\r\nContent-Disposition: form-data; name=\"file\"; filename=\"capture.wav\"\r\n",
-                "Content-Type: audio/wav\r\n\r\nECHO_AUDIO\r\n--BOUNDARY--\r\n",
-            ]
-            .concat();
-            for on in [true, false] {
-                let request = TranscriptionRequest {
-                    dynamic_languages: favorites.iter().copied().map(str::to_owned).collect(),
-                    keyterms: long_phrasebook(),
-                    options: RequestOptions {
-                        remove_fillers: on,
-                        training_opt_out: on,
-                    },
-                    ..vocabulary_request(language)
-                };
-                assert_eq!(
-                    normalized_request(&sent_request(provider, &request)),
-                    expected,
-                    "{} {language:?} options {on}",
-                    provider.as_str()
-                );
             }
         }
     }

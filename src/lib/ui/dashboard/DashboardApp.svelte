@@ -34,6 +34,7 @@
   import { initialReplacementsState } from './panels/replacements-controller';
   import FirstLaunchPanel from './panels/FirstLaunchPanel.svelte';
   import AlertBanner from './AlertBanner.svelte';
+  import ModelNotices from './ModelNotices.svelte';
   import { createPolishController, initialPolishState } from './panels/polish-controller';
 
   let { initialState = {} }: {
@@ -48,11 +49,16 @@
   const editor = $state(initialReplacementsState());
   const polishState = $state(initialPolishState());
   let scroller: HTMLElement;
+  function focusLostToHeading() {
+    if (document.activeElement === document.body) scroller.querySelector<HTMLElement>('h1')?.focus();
+  }
   const controller = createDashboardController(viewState, {
     leavePolish: () => polish.leave(),
     resetScroll: () => { scroller.scrollTop = 0; },
-    focusHeading: () => {
-      if (document.activeElement === document.body) scroller.querySelector<HTMLElement>('h1')?.focus();
+    focusHeading: focusLostToHeading,
+    focusModels: section => {
+      scroller.querySelector('.model-catalog')?.scrollTo?.(0, 0);
+      scroller.querySelector<HTMLElement>(section ? '.section-heading h2' : 'h1')?.focus({ preventScroll: true });
     },
     snapshotChanged: () => polish.snapshotChanged(),
     credentialsChanged: () => polish.credentialsChanged(),
@@ -98,6 +104,7 @@
             <AlertBanner label={alert.label} message={alert.message} />
           {/if}
         </div>
+        <ModelNotices focusHeading={focusLostToHeading} />
         {#if viewState.settingsTab === 'setup'}
           <FirstLaunchPanel initialState={initial.setup} />
         {:else if viewState.settingsTab === 'history'}

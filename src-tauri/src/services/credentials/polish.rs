@@ -631,7 +631,7 @@ impl CredentialService {
         let account = job.provider.account();
         let result = match key {
             Some(key) => self.store.write_item(service, account, key),
-            None => self.store.delete_item(service, account),
+            None => self.store.delete_item(service, account).map(|_| ()),
         };
         drop(transition);
         result.map_err(|_| "io_failed")?;
@@ -852,7 +852,7 @@ mod tests {
             Presence::Missing
         );
         assert_eq!(f.db.read_settings().unwrap(), before);
-        f.service.remove(&f.db, id, |_| {}).unwrap();
+        f.service.remove(&f.db, id.as_str(), |_| {}).unwrap();
         assert_eq!(f.entry(provider, Dedicated).presence, Presence::Saved);
     }
     #[test]
@@ -1144,7 +1144,10 @@ mod tests {
         assert!(f.store.calls().is_empty());
         rusqlite::Connection::open(f._dir.path().join("settings.sqlite3")).unwrap()
             .execute_batch("CREATE TRIGGER reject_metadata BEFORE UPDATE ON settings BEGIN SELECT RAISE(FAIL,'fixture'); END;").unwrap();
-        assert!(f.service.remove(&f.db, id, |_| unreachable!()).is_err());
+        assert!(f
+            .service
+            .remove(&f.db, id.as_str(), |_| unreachable!())
+            .is_err());
         assert_ne!(f.entry(Groq, Transcription).generation, invalid.generation);
         assert_eq!(f.entry(Groq, Transcription).presence, Presence::Unknown);
     }

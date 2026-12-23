@@ -6,7 +6,7 @@
   import { hostedLanguageNotice } from './languages-controller';
   import { dashboardGlow } from '../dashboard-motion';
   import { tick, untrack } from 'svelte';
-  import { localLabel } from '#lib/core/settings.ts';
+  import { localLabel, selectedProvider } from '#lib/core/settings.ts';
   import EchoMark from '#lib/ui/brand/EchoMark.svelte';
   import { getDashboardContext } from '../context.js';
   import { createSetupController } from './setup-controller';
@@ -24,6 +24,7 @@
   const ctx = getDashboardContext();
   const local = $derived(ctx.settings().transcriptionSource === 'local');
   const provider = $derived(modelLabel(ctx.settings().providerId));
+  const selected = $derived(selectedProvider(ctx.settings()));
   let permissionIntro = $derived({
     windows: 'Give Echo access to your microphone.',
     linux: 'Linux shows no permission prompts. On Wayland, Control+Super needs your user in the input group.'
@@ -53,13 +54,13 @@
     <LocalModelSession>
       {#snippet children(models, apple)}
         {@const saving = models.some(model => model.view.savingSource)}
-        {@const selected = models.find(model => model.selected())}
+        {@const active = models.find(model => model.selected())}
         <DashboardCard padding="var(--card-pad)">
           <h2>Transcription source</h2>
           <p class="hint" id="setup-language">Hosted transcription may incur charges. {hostedLanguageNotice}</p>
           <div class="sources" role="group" aria-label="Transcription source" aria-busy={saving}>
             <button type="button" id="setup-hosted" aria-describedby="setup-language" data-action="hosted" aria-pressed={!local} aria-disabled={apple.locked()}
-              onclick={() => apple.active() ? apple.hosted() : selected?.select('hosted')}>Hosted · {provider}</button>
+              onclick={() => apple.active() ? apple.hosted() : active?.select('hosted')}>Hosted · {provider}</button>
             {#each models as model (model.modelId)}
               {@const disabled = !model.selected() && !model.canSelectLocal()}
               <button type="button" id="{model.modelId}-local" data-action="local" data-model-id={model.modelId}
@@ -74,7 +75,8 @@
           </div>
           <p class="hint" role="status">{saving ? 'Saving source…' : local
             ? `${localLabel(ctx.settings().localModel, ctx.settings().appleSpeechLocale)} selected. New recordings stay on this device.`
-            : `Hosted selected. New recordings go to ${provider}. ${sharingNotice(ctx.settings(), ctx.settings().providerId)}`.trim()}</p>
+            : selected ? `Hosted selected. New recordings go to ${provider}. ${sharingNotice(ctx.settings(), selected.id)}`.trim()
+            : 'Hosted selected. Choose a model before recording.'}</p>
         </DashboardCard>
         <h2>On this device · {models.length + Number(apple.visible())} models</h2>
         {#each models as controller (controller.modelId)}

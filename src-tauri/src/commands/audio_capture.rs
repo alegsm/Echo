@@ -8,6 +8,7 @@ use crate::audio::{
     CapturePhase, CapturePurpose, CaptureReservation, CaptureSessionMetadata, DesktopAudioCapture,
     StopCapture, TrustedCaptureOwner,
 };
+use crate::services::dictation::SttJobErrorCode;
 use crate::services::runtime::EchoRuntime;
 use crate::services::transcription_jobs::TranscriptionJobs;
 
@@ -92,7 +93,7 @@ async fn start_capture_with<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     authorize: impl AsyncFnOnce(&PendingCapture, &DesktopAudioCapture) -> Result<(), CaptureError>,
 ) -> Result<CaptureSessionMetadata, CaptureError> {
-    use tauri::Manager;
+    use tauri::{Emitter, Manager};
     validate_purpose_owner(&trusted_owner(window), request.purpose)?;
     let models = app
         .state::<std::sync::Arc<crate::services::local_models::LocalModels>>()
@@ -102,6 +103,16 @@ async fn start_capture_with<R: tauri::Runtime>(
         .engine
         .admit(None)
         .map_err(|_| unavailable("destination"))?;
+    if let Some(refusal) = app
+        .try_state::<EchoRuntime>()
+        .and_then(|runtime| runtime.refuse_unchosen_model())
+    {
+        let _ = app.emit("echo-desktop-state", refusal);
+        return Err(CaptureError::new(
+            CaptureErrorCode::HostedModelRequired,
+            "settings",
+        ));
+    }
     let epoch = request.arm_repeat.then(|| Epoch::read(&app)).flatten();
     let mut pending = prepare_capture(request, window, capture)?;
     if request.arm_repeat {
@@ -128,7 +139,10 @@ async fn start_capture_with<R: tauri::Runtime>(
     }
     let frozen = tauri::async_runtime::spawn_blocking(move || {
         let storage = app.state::<crate::storage::EchoStorage>();
-        let mut settings = storage.read_settings().ok()?.settings;
+        let mut settings = storage
+            .read_settings()
+            .map_err(|_| CaptureErrorCode::CoordinatorUnavailable)?
+            .settings;
         let microphone_input = settings.microphone_input.take();
         let sound_volume = if settings.recording_sounds {
             settings.recording_sound_volume
@@ -141,23 +155,30 @@ async fn start_capture_with<R: tauri::Runtime>(
             app.try_state::<crate::services::apple_speech::AppleSpeech>()
                 .as_deref(),
         )
-        .ok()?;
+        .map_err(|error| match error.code {
+            SttJobErrorCode::HostedModelRequired => CaptureErrorCode::HostedModelRequired,
+            _ => CaptureErrorCode::CoordinatorUnavailable,
+        })?;
         route.correction = storage
             .polish_preferences()
             .ok()
             .and_then(crate::services::polish::Instructions::selected);
         route.activity = activity;
-        Some((
+        Ok((
             std::sync::Arc::new(route),
             storage.replacement_matcher(),
             microphone_input,
             sound_volume,
         ))
     })
-    .await;
-    let Ok(Some((route, matcher, microphone_input, sound_volume))) = frozen else {
-        capture.cancel_start(&pending.reservation, "settings_unavailable");
-        return Err(unavailable("settings"));
+    .await
+    .unwrap_or(Err(CaptureErrorCode::CoordinatorUnavailable));
+    let (route, matcher, microphone_input, sound_volume) = match frozen {
+        Ok(frozen) => frozen,
+        Err(code) => {
+            capture.cancel_start(&pending.reservation, "settings_unavailable");
+            return Err(CaptureError::new(code, "settings"));
+        }
     };
     pending.reservation.sound_volume = sound_volume;
     pending.reservation.microphone_input = microphone_input;
@@ -751,6 +772,113 @@ mod tests {
                 .unwrap();
             assert!(!capture.has_reservation());
         });
+    }
+
+    // Keep: with a removed Hosted model Echo must refuse before it asks for the microphone, and
+    // never fall back to another destination. The same row on Local still records.
+    #[test]
+    fn a_removed_hosted_model_refuses_before_permission_and_local_still_records() {
+        use crate::audio::tests::fixtures::{spawn_coordinator, FakeBackend};
+        use crate::services::credentials::{tests::CountingStore, CredentialService};
+        use crate::services::local_models::LocalModels;
+        use crate::storage::EchoStorage;
+        use std::sync::{Arc, Mutex};
+        use tauri::{Listener, Manager};
+
+        for id in crate::providers::retired::ACCOUNTS {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("settings.sqlite3");
+            let store = CountingStore::default();
+            let runtime = EchoRuntime::default();
+            let app = tauri::test::mock_builder()
+                .manage(crate::storage::test_support::initialized(&path))
+                .manage(Arc::new(LocalModels::new(root.path().into())))
+                .manage(CredentialService::new(store.clone()))
+                .manage(runtime.clone())
+                .build(tauri::test::mock_context(tauri::test::noop_assets()))
+                .unwrap();
+            let states = Arc::new(Mutex::new(Vec::new()));
+            let seen = states.clone();
+            app.listen("echo-desktop-state", move |event| {
+                let state: serde_json::Value = serde_json::from_str(event.payload()).unwrap();
+                seen.lock()
+                    .unwrap()
+                    .push(state["snapshot"]["lastError"].clone());
+            });
+            let overlay = tauri::WebviewWindowBuilder::new(&app, "overlay", Default::default())
+                .build()
+                .unwrap();
+            let (backend, _input) = FakeBackend::continuous();
+            let opened = backend.opened.clone();
+            let capture = spawn_coordinator(backend, Default::default());
+            let db = rusqlite::Connection::open(&path).unwrap();
+            db.execute(
+                "UPDATE settings SET value_json=json_set(value_json,'$.providerId',?1)",
+                [id],
+            )
+            .unwrap();
+            let start = |intent: &str, asked: &std::cell::Cell<usize>| {
+                tauri::async_runtime::block_on(start_capture_with(
+                    &StartAudioCaptureRequest {
+                        arm_repeat: false,
+                        intent_id: intent.into(),
+                        purpose: CapturePurpose::PushToTalk,
+                    },
+                    &overlay,
+                    &capture,
+                    app.handle().clone(),
+                    async |_, _| {
+                        asked.set(asked.get() + 1);
+                        Ok(())
+                    },
+                ))
+            };
+            let asked = std::cell::Cell::new(0);
+
+            // The committed row still decides if the runtime has not read it yet.
+            let late = start("late", &asked).unwrap_err();
+            assert_eq!(late.code, CaptureErrorCode::HostedModelRequired);
+            assert!(!late.retryable);
+            assert_eq!(asked.take(), 1);
+
+            let storage = app.state::<EchoStorage>();
+            let settings = storage.read_settings().unwrap().settings;
+            runtime.replace_persisted_settings(1, &settings).unwrap();
+            let refused = start("refused", &asked).unwrap_err();
+            assert_eq!(
+                serde_json::to_value(refused.code).unwrap(),
+                "hosted_model_required"
+            );
+            assert_eq!(asked.get(), 0);
+            assert_eq!(*states.lock().unwrap(), ["hosted_model_required"]);
+            assert!(!capture.has_reservation());
+            assert_eq!(capture.snapshot().unwrap().artifact_count, 0);
+            assert!(opened.lock().unwrap().is_empty());
+            // The refusal gives the destination back, so the user can choose a model.
+            let models = app.state::<Arc<LocalModels>>();
+            drop(models.engine.transition().unwrap());
+
+            db.execute_batch(
+                "UPDATE settings SET value_json=json_set(value_json,'$.transcriptionSource','local');
+                 INSERT INTO schema_meta VALUES('transcription_source','1');",
+            )
+            .unwrap();
+            let settings = storage.read_settings().unwrap().settings;
+            assert_eq!(settings.provider_id, id);
+            runtime.replace_persisted_settings(2, &settings).unwrap();
+            let session = start("local", &asked).unwrap();
+            assert_eq!(asked.get(), 1);
+            assert_eq!(opened.lock().unwrap().len(), 1);
+            capture
+                .cancel(CancelCapture {
+                    owner: trusted_owner(&overlay),
+                    intent_id: session.intent_id,
+                    session_id: Some(session.session_id),
+                    reason: "user_cancelled",
+                })
+                .unwrap();
+            assert!(store.calls().is_empty());
+        }
     }
 
     #[test]

@@ -1,4 +1,4 @@
-import { LEVEL_LIFETIME_MS } from '#lib/core/types.ts';
+import { hostedModelRequired, LEVEL_LIFETIME_MS } from '#lib/core/types.ts';
 import { defaultSettings } from '#lib/core/settings.ts';
 import type { DictationActions, EchoErrorCode, EchoRuntimeEvent, EchoSnapshot, RepeatOutcome } from '#lib/core/types.ts';
 import { emptyShell, reduceShell } from './overlay-shell-phase';
@@ -25,6 +25,7 @@ export const errorLabels: Record<EchoErrorCode, string> = {
   voice_isolation_unavailable: 'Voice isolation unavailable',
   capture_failed: 'Capture failed',
   empty_audio: 'No speech detected',
+  hosted_model_required: hostedModelRequired,
   missing_provider_key: 'Provider key missing',
   provider_timeout: 'Provider timed out',
   provider_failed: 'Provider failed',

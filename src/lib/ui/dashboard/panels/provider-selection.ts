@@ -1,4 +1,7 @@
-import { providerOptions, savedKey, type EchoSettings, type ProviderId } from '#lib/core/settings.ts';
+import {
+  chooseModel, needsHostedModel, providerOptions, retiredAccounts, savedKey, selectedProvider,
+  type EchoSettings, type ProviderId
+} from '#lib/core/settings.ts';
 import type { DestinationConsent, EchoSnapshot } from '#lib/core/types.ts';
 import type { DashboardContext } from '../context';
 import { acceptsFavorites } from './languages-controller';
@@ -6,18 +9,16 @@ import { acceptsFavorites } from './languages-controller';
 export const names = {
     'whisper-large-v3-turbo': 'Whisper Large v3 Turbo',
     'gpt-transcribe': 'GPT-Transcribe',
-    'grok-voice-transcribe-2.0': 'Grok Voice 2.0',
-    'scribe_v2': 'Scribe v2',
     'scribe_v3': 'Scribe v3',
-    'nova-3': 'Nova-3',
-    'voxtral-mini-transcribe-3-0': 'Voxtral Mini 3'
+    'nova-3': 'Nova-3'
   } satisfies Record<typeof providerOptions[number]['model'], string>;
 
 export const chooseAnotherModel = 'Choose another model in Transcription > Hosted models.';
 
-export function modelLabel(id: ProviderId) {
-  const option = providerOptions.find((provider) => provider.id === id)!;
-  return `${option.label} ${names[option.model]}`;
+/** A model's full name, or the request to choose one when Echo no longer offers it. */
+export function modelLabel(providerId: EchoSettings['providerId']) {
+  const option = selectedProvider({ providerId });
+  return option ? `${option.label} ${names[option.model]}` : chooseModel;
 }
 
 /** Where a model runs, what it accepts and what its provider charges. */
@@ -58,7 +59,8 @@ export type ProviderOperation = {
   finding?: ProviderId | null;
   confirmDestination?: (consent: DestinationConsent) => Promise<boolean>;
 };
-type SelectionContext = Pick<DashboardContext, 'settings' | 'updateSettings' | 'settingsRevision'> & {
+type SelectionContext = Pick<DashboardContext, 'settings' | 'updateSettings' | 'settingsRevision'
+  | 'openModels' | 'deleteRetiredKey'> & {
   snapshot: () => Pick<EchoSnapshot, 'state'>;
 };
 
@@ -110,6 +112,12 @@ export async function saveDestination(
     && ctx.settings().localModel === previous.localModel
     && ctx.settings().appleSpeechLocale === previous.appleSpeechLocale;
   if (matches(previous)) return;
+  const target = selectedProvider(next);
+  if (next.transcriptionSource === 'hosted' && !target) {
+    // The saved Hosted model is gone. Nothing changes until the user chooses another one.
+    ctx.openModels?.('hosted');
+    return;
+  }
   operation.busy = true;
   try {
     const revision = ctx.settingsRevision?.();
@@ -120,13 +128,12 @@ export async function saveDestination(
       if (revision === undefined || !operation.confirmDestination) return 'Open Transcription again to confirm the switch.';
       const common = { revision, from: 'local', fromLocalModel: previous.localModel, discardRetries: true,
         ...(previous.localModel === 'apple-speech' && { fromAppleSpeechLocale: previous.appleSpeechLocale }) } as const;
-      const providerId = next.providerId;
-      consent = next.transcriptionSource === 'hosted'
-        ? { ...common, to: 'hosted', providerId, keySaved: savedKey(previous, providerId) }
+      consent = target && next.transcriptionSource === 'hosted'
+        ? { ...common, to: 'hosted', providerId: target.id, keySaved: savedKey(previous, target.id) }
         : { ...common, to: 'local', toLocalModel: next.localModel, ...(next.localModel === 'apple-speech' && { toAppleSpeechLocale: next.appleSpeechLocale }) };
       if (!await operation.confirmDestination(consent)) return;
       if (recording(ctx) || !unchanged() || revision !== ctx.settingsRevision?.()
-        || (consent.to === 'hosted' && consent.keySaved !== savedKey(ctx.settings(), providerId))) {
+        || (consent.to === 'hosted' && consent.keySaved !== savedKey(ctx.settings(), consent.providerId))) {
         return 'Settings or dictation changed. Check the destination and try again.';
       }
     }
@@ -135,7 +142,10 @@ export async function saveDestination(
     }
     const committed = revision === undefined ? await ctx.updateSettings(patch)
       : await ctx.updateSettings(patch, { revision, consent });
-    if (!matches(committed) && unchanged()) return 'Settings changed. Check the selected source.';
+    if (!matches(committed)) return unchanged() ? 'Settings changed. Check the selected source.' : undefined;
+    // The notice warned that this choice deletes the removed model's key.
+    const replaced = needsHostedModel(previous) && retiredAccounts.find((id) => id === previous.providerId);
+    if (replaced && committed.providerKeySaved?.[replaced]) await ctx.deleteRetiredKey?.(replaced);
   } catch (error) {
     if (unchanged()) {
       if (error === 'apple_speech_unavailable') return 'Apple Speech is unavailable for this language. Check its installation and try again.';

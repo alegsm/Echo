@@ -52,6 +52,7 @@ type CaptureErrorCode =
   | 'session_not_found'
   | 'capture_cancelled'
   | 'coordinator_unavailable'
+  | 'hosted_model_required'
   | 'update_installing';
 
 type NativeCaptureError = {

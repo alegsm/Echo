@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 
-use crate::providers::ProviderId;
+use crate::providers::{retired, ProviderId};
 
 pub(crate) mod polish;
 
@@ -30,21 +30,32 @@ pub enum FindOutcome {
     SaveFailed,
 }
 
+/// Result of an explicit key deletion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeleteOutcome {
+    Deleted,
+    NotFound,
+    /// The credential store did not say whether the key is gone, or Echo could not record it.
+    Unconfirmed,
+}
+
 pub(crate) trait AccountStore {
     fn read_item(&self, service: &str, account: &str) -> Result<Option<String>, String>;
     fn write_item(&self, service: &str, account: &str, key: &str) -> Result<(), String>;
-    fn delete_item(&self, service: &str, account: &str) -> Result<(), String>;
+    fn delete_item(&self, service: &str, account: &str) -> Result<DeleteOutcome, String>;
 }
 
 pub(crate) trait CredentialStore: AccountStore {
     fn read(&self, service: &str, provider: ProviderId) -> Result<Option<String>, String> {
-        self.read_item(service, provider.account().as_str())
+        self.read_item(service, provider.account())
     }
     fn write(&self, service: &str, provider: ProviderId, key: &str) -> Result<(), String> {
-        self.write_item(service, provider.account().as_str(), key)
+        self.write_item(service, provider.account(), key)
     }
+    #[cfg(test)]
     fn delete(&self, service: &str, provider: ProviderId) -> Result<(), String> {
-        self.delete_item(service, provider.account().as_str())
+        self.delete_item(service, provider.account()).map(|_| ())
     }
 }
 
@@ -67,9 +78,13 @@ impl AccountStore for NativeCredentialStore {
             .set_password(key)
             .map_err(|_| "Keychain write failed.".to_string())
     }
-    fn delete_item(&self, service: &str, account: &str) -> Result<(), String> {
+    fn delete_item(&self, service: &str, account: &str) -> Result<DeleteOutcome, String> {
         match keychain_entry(service, account)?.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            // keyring 3.6.3 drops the status macOS returns for the deletion, so its success
+            // confirms only that the item was there.
+            Ok(()) if cfg!(target_os = "macos") => Ok(DeleteOutcome::Unconfirmed),
+            Ok(()) => Ok(DeleteOutcome::Deleted),
+            Err(keyring::Error::NoEntry) => Ok(DeleteOutcome::NotFound),
             Err(_) => Err("Keychain delete failed.".into()),
         }
     }
@@ -112,7 +127,8 @@ impl CredentialService {
             polish: Default::default(),
             store: std::sync::Arc::new(store),
             operations: ProviderId::accounts()
-                .map(|id| (id.as_str(), std::sync::Mutex::new(())))
+                .chain(retired::ACCOUNTS)
+                .map(|account| (account, std::sync::Mutex::new(())))
                 .collect(),
         }
     }
@@ -131,7 +147,7 @@ impl CredentialService {
         publish: impl FnOnce(&crate::storage::SettingsUpdate),
     ) -> Result<(), String> {
         let _change;
-        let _operation = self.operations[provider.account().as_str()]
+        let _operation = self.operations[provider.account()]
             .lock()
             .map_err(|_| "Credential operation unavailable. Try again.".to_string())?;
         _change = self.polish.speech_change(provider);
@@ -139,21 +155,68 @@ impl CredentialService {
         self.commit_marker(storage, provider, true, publish)
     }
 
+    /// Deletes the key saved for `id`, a current model or a retired account.
     pub fn remove(
         &self,
         storage: &crate::storage::EchoStorage,
-        provider: ProviderId,
+        id: &str,
         publish: impl FnOnce(&crate::storage::SettingsUpdate),
-    ) -> Result<(), String> {
+    ) -> Result<DeleteOutcome, String> {
+        if let Some(account) = retired::account(id) {
+            return self.remove_retired(storage, account, publish);
+        }
+        let provider = ProviderId::try_from(id).map_err(|error| error.to_string())?;
         let _change;
-        let _operation = self.operations[provider.account().as_str()]
+        let _operation = self.operations[provider.account()]
             .lock()
             .map_err(|_| "Credential operation unavailable. Try again.".to_string())?;
         _change = self.polish.speech_change(provider);
-        self.store
-            .delete(service_name(), provider)
-            .map_err(|_| "Credential removal failed. Try again.".to_string())?;
-        self.commit_marker(storage, provider, false, publish)
+        let outcome = self
+            .store
+            .delete_item(service_name(), provider.account())
+            .map_err(|_| removal_error())?;
+        self.commit_marker(storage, provider, false, publish)?;
+        // A user can look for a current model's key again, so any accepted deletion counts.
+        Ok(match outcome {
+            DeleteOutcome::Unconfirmed => DeleteOutcome::Deleted,
+            outcome => outcome,
+        })
+    }
+
+    /// Only a confirmed deletion or a missing key clears the marker, because the marker is what
+    /// keeps "Delete key" on screen.
+    fn remove_retired(
+        &self,
+        storage: &crate::storage::EchoStorage,
+        account: &'static str,
+        publish: impl FnOnce(&crate::storage::SettingsUpdate),
+    ) -> Result<DeleteOutcome, String> {
+        let _operation = self.operations[account]
+            .lock()
+            .map_err(|_| "Credential operation unavailable. Try again.".to_string())?;
+        let settings = storage
+            .read_settings()
+            .map_err(|_| removal_error())?
+            .settings;
+        if settings.provider_key_saved.get(account) != Some(&true) {
+            return Ok(DeleteOutcome::NotFound);
+        }
+        let outcome = self
+            .store
+            .delete_item(service_name(), account)
+            .map_err(|_| removal_error())?;
+        if outcome == DeleteOutcome::Unconfirmed {
+            return Ok(outcome);
+        }
+        Ok(match storage.set_provider_key_saved(account, false) {
+            Ok(update) => {
+                if let Some(update) = update {
+                    publish(&update);
+                }
+                outcome
+            }
+            Err(_) => DeleteOutcome::Unconfirmed,
+        })
     }
 
     pub fn resolve(
@@ -163,7 +226,7 @@ impl CredentialService {
         publish: impl FnOnce(&crate::storage::SettingsUpdate),
     ) -> Result<String, String> {
         let _change;
-        let _operation = self.operations[provider.account().as_str()]
+        let _operation = self.operations[provider.account()]
             .lock()
             .map_err(|_| "Credential operation unavailable. Try again.".to_string())?;
         let settings = storage
@@ -195,7 +258,7 @@ impl CredentialService {
         publish: impl FnOnce(&crate::storage::SettingsUpdate),
     ) -> Result<FindOutcome, String> {
         let _change;
-        let _operation = self.operations[provider.account().as_str()]
+        let _operation = self.operations[provider.account()]
             .lock()
             .map_err(|_| "Credential operation unavailable. Try again.".to_string())?;
         let settings = storage
@@ -236,7 +299,7 @@ impl CredentialService {
         publish: impl FnOnce(&crate::storage::SettingsUpdate),
     ) -> Result<(), String> {
         if let Some(update) = storage
-            .set_provider_key_saved(provider, saved)
+            .set_provider_key_saved(provider.account(), saved)
             .map_err(|_| metadata_error())?
         {
             publish(&update);
@@ -248,6 +311,10 @@ impl CredentialService {
 /// Searches that fail before a result exists share one message that never claims a key was found.
 pub(crate) fn search_error() -> String {
     "Saved key search failed. Try again.".into()
+}
+
+fn removal_error() -> String {
+    "Credential removal failed. Try again.".into()
 }
 
 fn metadata_error() -> String {
@@ -296,9 +363,12 @@ pub(crate) mod tests {
         denied: bool,
         pub(super) after_read: Option<Box<dyn FnOnce() + Send>>,
         pub(super) before_write: Option<Box<dyn FnOnce() + Send>>,
+        before_delete: Option<Box<dyn FnOnce() + Send>>,
         pub(super) fail_write: bool,
         pub(super) lose_write: bool,
         pub(super) fail_delete: bool,
+        /// Answers a deletion the way keyring does on macOS.
+        unconfirmed_delete: bool,
     }
 
     impl CountingStore {
@@ -310,6 +380,9 @@ pub(crate) mod tests {
         }
         pub(crate) fn pause_after_read(&self, hook: impl FnOnce() + Send + 'static) {
             self.0.lock().unwrap().after_read = Some(Box::new(hook));
+        }
+        pub(crate) fn answer_deletions_unconfirmed(&self) {
+            self.0.lock().unwrap().unconfirmed_delete = true;
         }
         pub(crate) fn reset_calls(&self) {
             self.0.lock().unwrap().calls.clear();
@@ -349,14 +422,24 @@ pub(crate) mod tests {
             }
             Ok(())
         }
-        fn delete_item(&self, service: &str, account: &str) -> Result<(), String> {
+        fn delete_item(&self, service: &str, account: &str) -> Result<DeleteOutcome, String> {
             let mut state = self.0.lock().unwrap();
             state.calls.extend(["construct", "delete"]);
+            if let Some(hook) = state.before_delete.take() {
+                drop(state);
+                hook();
+                state = self.0.lock().unwrap();
+            }
             if state.fail_delete {
                 return Err("private OS detail".into());
             }
-            state.values.remove(&(service.into(), account.into()));
-            Ok(())
+            Ok(
+                match state.values.remove(&(service.into(), account.into())) {
+                    None => DeleteOutcome::NotFound,
+                    Some(_) if state.unconfirmed_delete => DeleteOutcome::Unconfirmed,
+                    Some(_) => DeleteOutcome::Deleted,
+                },
+            )
         }
     }
 
@@ -368,10 +451,8 @@ pub(crate) mod tests {
             let storage = initialized(&path);
             let store = CountingStore::default();
             let service = CredentialService::new(store.clone());
-            let marker = || {
-                storage.read_settings().unwrap().settings.provider_key_saved
-                    [provider.account().as_str()]
-            };
+            let marker =
+                || storage.read_settings().unwrap().settings.provider_key_saved[provider.account()];
             let publications = std::cell::Cell::new(0);
             assert_eq!(
                 service
@@ -383,9 +464,7 @@ pub(crate) mod tests {
             service
                 .save(&storage, provider, "  synthetic-fixture  ", |update| {
                     assert!(marker());
-                    assert!(
-                        update.current.settings.provider_key_saved[provider.account().as_str()]
-                    );
+                    assert!(update.current.settings.provider_key_saved[provider.account()]);
                     publications.set(publications.get() + 1);
                 })
                 .unwrap();
@@ -394,8 +473,7 @@ pub(crate) mod tests {
             let mut row = crate::storage::test_support::legacy_settings(
                 &storage.read_settings().unwrap().settings,
             );
-            row["providerCredentialModes"] =
-                serde_json::json!({provider.account().as_str(): "env"});
+            row["providerCredentialModes"] = serde_json::json!({provider.account(): "env"});
             rusqlite::Connection::open(&path)
                 .unwrap()
                 .execute("UPDATE settings SET value_json=?1", [row.to_string()])
@@ -421,10 +499,7 @@ pub(crate) mod tests {
                 service
                     .resolve(&storage, provider, |update| {
                         assert!(!marker());
-                        assert!(
-                            !update.current.settings.provider_key_saved
-                                [provider.account().as_str()]
-                        );
+                        assert!(!update.current.settings.provider_key_saved[provider.account()]);
                         publications.set(publications.get() + 1);
                     })
                     .unwrap_err(),
@@ -447,7 +522,7 @@ pub(crate) mod tests {
                 }
                 store.reset_calls();
                 service
-                    .remove(&storage, provider, |_| {
+                    .remove(&storage, provider.as_str(), |_| {
                         assert!(!marker());
                     })
                     .unwrap();
@@ -457,6 +532,167 @@ pub(crate) mod tests {
             drop(storage);
             cleanup(&path);
         }
+    }
+
+    // Keep: "Delete key" stays on screen while the marker is true, so only an outcome that says
+    // the key is gone may clear it, and a restart must not lose the retry.
+    #[test]
+    fn retired_keys_are_deleted_only_on_request_and_keep_their_marker_until_confirmed() {
+        let other = ProviderId::GroqWhisperTurbo;
+        for account in retired::ACCOUNTS {
+            for (case, expected) in [
+                ("deleted", Ok(DeleteOutcome::Deleted)),
+                ("missing", Ok(DeleteOutcome::NotFound)),
+                ("unconfirmed", Ok(DeleteOutcome::Unconfirmed)),
+                ("denied", Err(removal_error())),
+                ("metadata", Ok(DeleteOutcome::Unconfirmed)),
+            ] {
+                let path = test_database("echo-credential-retired");
+                let storage = initialized(&path);
+                let store = CountingStore::default();
+                let service = CredentialService::new(store.clone());
+                let saved = |storage: &crate::storage::EchoStorage| {
+                    let settings = storage.read_settings().unwrap().settings;
+                    settings.provider_key_saved.get(account) == Some(&true)
+                };
+                service
+                    .save(&storage, other, "synthetic-other", |_| {})
+                    .unwrap();
+                let unmarked = service.remove(&storage, account, |_| panic!("nothing changed"));
+                assert_eq!(unmarked, Ok(DeleteOutcome::NotFound));
+                assert_eq!(store.calls().iter().filter(|c| **c == "delete").count(), 0);
+
+                for key in retired::ACCOUNTS {
+                    if case != "missing" || key != account {
+                        store
+                            .write_item(service_name(), key, "synthetic-retired")
+                            .unwrap();
+                    }
+                    storage.set_provider_key_saved(key, true).unwrap();
+                }
+                {
+                    let mut state = store.0.lock().unwrap();
+                    state.fail_delete = case == "denied";
+                    state.unconfirmed_delete = case == "unconfirmed";
+                }
+                if case == "metadata" {
+                    rusqlite::Connection::open(&path).unwrap().execute_batch("CREATE TRIGGER reject_metadata BEFORE UPDATE ON settings BEGIN SELECT RAISE(FAIL,'private database detail'); END;").unwrap();
+                }
+                store.reset_calls();
+                let published = std::cell::Cell::new(0);
+                let outcome = service.remove(&storage, account, |update| {
+                    assert!(!saved(&storage));
+                    assert_ne!(
+                        update.current.settings.provider_key_saved.get(account),
+                        Some(&true)
+                    );
+                    published.set(published.get() + 1);
+                });
+                assert_eq!(outcome, expected, "{account} {case}");
+                // The key itself is never read to check that it is gone.
+                assert_eq!(store.calls(), ["construct", "delete"]);
+                let cleared = matches!(case, "deleted" | "missing");
+                assert_eq!(saved(&storage), !cleared);
+                assert_eq!(published.get(), usize::from(cleared));
+
+                // The next launch can still finish what this one could not confirm.
+                drop(storage);
+                {
+                    let mut state = store.0.lock().unwrap();
+                    state.fail_delete = false;
+                    state.unconfirmed_delete = false;
+                }
+                if case == "metadata" {
+                    rusqlite::Connection::open(&path)
+                        .unwrap()
+                        .execute_batch("DROP TRIGGER reject_metadata;")
+                        .unwrap();
+                }
+                let storage = initialized(&path);
+                let service = CredentialService::new(store.clone());
+                assert_eq!(saved(&storage), !cleared);
+                assert_eq!(
+                    service.remove(&storage, account, |_| {}),
+                    Ok(if case == "denied" {
+                        DeleteOutcome::Deleted
+                    } else {
+                        DeleteOutcome::NotFound
+                    })
+                );
+                assert!(!saved(&storage));
+                let kept = retired::ACCOUNTS.into_iter().find(|key| *key != account);
+                let mut accounts = [
+                    (service_name().to_string(), kept.unwrap().to_string()),
+                    (service_name().to_string(), other.account().to_string()),
+                ];
+                accounts.sort();
+                assert!(store.0.lock().unwrap().values.keys().eq(accounts.iter()));
+                let markers = storage.read_settings().unwrap().settings.provider_key_saved;
+                assert!(markers[kept.unwrap()] && markers[other.account()]);
+                drop(storage);
+                cleanup(&path);
+            }
+        }
+    }
+
+    // Keep: a marker commit that loses a revision race is retried without a second OS deletion.
+    #[test]
+    fn a_retired_deletion_survives_a_competing_settings_save() {
+        let path = test_database("echo-credential-retired-race");
+        let storage = std::sync::Arc::new(initialized(&path));
+        let store = CountingStore::default();
+        let service = CredentialService::new(store.clone());
+        let account = retired::ACCOUNTS[0];
+        store
+            .write_item(service_name(), account, "synthetic-retired")
+            .unwrap();
+        storage.set_provider_key_saved(account, true).unwrap();
+        store.reset_calls();
+        let racing = std::sync::Arc::clone(&storage);
+        store.0.lock().unwrap().before_delete = Some(Box::new(move || {
+            let revision = racing.read_settings().unwrap().revision;
+            let patch = serde_json::from_value(serde_json::json!({"restoreClipboard": false}));
+            racing.update_settings(revision, patch.unwrap()).unwrap();
+        }));
+        assert_eq!(
+            service.remove(&storage, account, |_| {}),
+            Ok(DeleteOutcome::Deleted)
+        );
+        assert_eq!(store.calls(), ["construct", "delete"]);
+        let settings = storage.read_settings().unwrap().settings;
+        assert!(!settings.restore_clipboard);
+        assert_ne!(settings.provider_key_saved.get(account), Some(&true));
+        drop(service);
+        drop(storage);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn a_removal_names_a_known_account_and_reports_a_missing_current_key() {
+        let path = test_database("echo-credential-remove-ids");
+        let storage = initialized(&path);
+        let store = CountingStore::default();
+        store.0.lock().unwrap().unconfirmed_delete = true;
+        let service = CredentialService::new(store.clone());
+        for id in ["elevenlabs-scribe-v2", "openai", ""] {
+            let refused = service.remove(&storage, id, |_| panic!("{id} changed settings"));
+            assert!(refused.is_err(), "{id}");
+        }
+        assert!(store.calls().is_empty());
+        let provider = ProviderId::OpenAiTranscribe;
+        service
+            .save(&storage, provider, "synthetic-fixture", |_| {})
+            .unwrap();
+        // A current model's marker clears on any deletion the store accepted, as it always has.
+        for expected in [DeleteOutcome::Deleted, DeleteOutcome::NotFound] {
+            assert_eq!(
+                service.remove(&storage, provider.as_str(), |_| {}),
+                Ok(expected)
+            );
+            assert!(!marker(&storage, provider));
+        }
+        drop(storage);
+        cleanup(&path);
     }
 
     #[test]
@@ -498,7 +734,9 @@ pub(crate) mod tests {
             let error = if failure == "metadata-missing" {
                 service.resolve(&storage, provider, publish).unwrap_err()
             } else if previous {
-                service.remove(&storage, provider, publish).unwrap_err()
+                service
+                    .remove(&storage, provider.as_str(), publish)
+                    .unwrap_err()
             } else {
                 service
                     .save(&storage, provider, "synthetic-fixture", publish)
@@ -507,8 +745,7 @@ pub(crate) mod tests {
             assert!(!error.contains("private"));
             assert!(!error.contains("synthetic"));
             assert_eq!(
-                storage.read_settings().unwrap().settings.provider_key_saved
-                    [provider.account().as_str()],
+                storage.read_settings().unwrap().settings.provider_key_saved[provider.account()],
                 previous
             );
             let expected: &[&str] = match failure {
@@ -527,17 +764,8 @@ pub(crate) mod tests {
     #[test]
     fn credentials_provider_lock_covers_mutation_metadata_and_publication() {
         use std::sync::{mpsc, Arc};
-        for (provider, removed) in [
-            (ProviderId::GroqWhisperTurbo, ProviderId::GroqWhisperTurbo),
-            (
-                ProviderId::ElevenLabsScribeV2,
-                ProviderId::ElevenLabsScribeV3,
-            ),
-            (
-                ProviderId::ElevenLabsScribeV3,
-                ProviderId::ElevenLabsScribeV2,
-            ),
-        ] {
+        // Scribe v3 takes the lock of the account its key is saved under.
+        for provider in [ProviderId::GroqWhisperTurbo, ProviderId::ElevenLabsScribeV3] {
             let path = test_database("echo-credential-lock");
             let storage = Arc::new(initialized(&path));
             let store = CountingStore::default();
@@ -562,7 +790,7 @@ pub(crate) mod tests {
                 let storage = Arc::clone(&storage);
                 std::thread::spawn(move || {
                     started.send(()).unwrap();
-                    let result = service.remove(&storage, removed, |_| {});
+                    let result = service.remove(&storage, provider.as_str(), |_| {});
                     finished.send(()).unwrap();
                     result
                 })
@@ -589,23 +817,21 @@ pub(crate) mod tests {
             );
             assert!(!before_release.contains(&"delete"));
             let markers = storage.read_settings().unwrap().settings.provider_key_saved;
-            assert!(!markers[provider.account().as_str()]);
+            assert!(!markers[provider.account()]);
             assert!(markers[ProviderId::OpenAiTranscribe.as_str()]);
             drop(storage);
             cleanup(&path);
         }
     }
 
-    // Keep: one ElevenLabs secret serves both Scribe models. A second item would ask for the
-    // key again and could leave a removed key usable from the other model.
+    // Keep: Scribe v3 uses the item and the marker Echo saved for Scribe v2, whichever build
+    // saved them. A second item would ask for the key again and could leave a removed key
+    // behind.
     #[test]
-    fn credentials_scribe_models_share_one_item_and_leave_other_accounts_alone() {
+    fn credentials_scribe_v3_uses_the_scribe_v2_item_and_leaves_other_accounts_alone() {
         const ITEM: &str = "elevenlabs-scribe-v2";
-        let scribes = [
-            ProviderId::ElevenLabsScribeV2,
-            ProviderId::ElevenLabsScribeV3,
-        ];
-        for (writer, reader) in [(scribes[0], scribes[1]), (scribes[1], scribes[0])] {
+        let scribe = ProviderId::ElevenLabsScribeV3;
+        for saved_before in [false, true] {
             let path = test_database("echo-credential-shared");
             let storage = initialized(&path);
             let store = CountingStore::default();
@@ -623,14 +849,20 @@ pub(crate) mod tests {
             let present = |expected: bool| {
                 let presence = service.presence(&storage.read_settings().unwrap().settings);
                 for id in ProviderId::ALL {
-                    let shared = scribes.contains(&id) && expected;
-                    let saved = shared || id == ProviderId::DeepgramNova3;
+                    let saved = (id == scribe && expected) || id == ProviderId::DeepgramNova3;
                     assert_eq!(presence[id.as_str()], saved, "{}", id.as_str());
                 }
             };
-            service
-                .save(&storage, writer, "synthetic-fixture", |_| {})
-                .unwrap();
+            if saved_before {
+                store
+                    .write_item(service_name(), ITEM, "synthetic-fixture")
+                    .unwrap();
+                storage.set_provider_key_saved(ITEM, true).unwrap();
+            } else {
+                service
+                    .save(&storage, scribe, "synthetic-fixture", |_| {})
+                    .unwrap();
+            }
             let mut both = other.clone();
             both.insert(
                 (service_name().into(), ITEM.into()),
@@ -639,26 +871,26 @@ pub(crate) mod tests {
             assert_eq!(items(), both);
             present(true);
             assert_eq!(
-                service.resolve(&storage, reader, |_| {}).unwrap(),
+                service.resolve(&storage, scribe, |_| {}).unwrap(),
                 "synthetic-fixture"
             );
             assert_eq!(
-                service.find(&storage, reader, |_| panic!("shared marker republished")),
+                service.find(&storage, scribe, |_| panic!("saved marker republished")),
                 Ok(FindOutcome::AlreadySaved)
             );
-            service.remove(&storage, reader, |_| {}).unwrap();
+            service.remove(&storage, scribe.as_str(), |_| {}).unwrap();
             assert_eq!(items(), other);
             present(false);
             store
                 .write_item(service_name(), ITEM, "synthetic-found")
                 .unwrap();
             assert_eq!(
-                service.find(&storage, reader, |_| {}),
+                service.find(&storage, scribe, |_| {}),
                 Ok(FindOutcome::Found)
             );
             present(true);
             assert_eq!(
-                service.resolve(&storage, writer, |_| {}).unwrap(),
+                service.resolve(&storage, scribe, |_| {}).unwrap(),
                 "synthetic-found"
             );
             drop(storage);
@@ -667,7 +899,7 @@ pub(crate) mod tests {
     }
 
     fn marker(storage: &crate::storage::EchoStorage, provider: ProviderId) -> bool {
-        storage.read_settings().unwrap().settings.provider_key_saved[provider.account().as_str()]
+        storage.read_settings().unwrap().settings.provider_key_saved[provider.account()]
     }
 
     fn stored(store: &CountingStore, provider: ProviderId) -> Option<String> {
@@ -676,7 +908,7 @@ pub(crate) mod tests {
             .lock()
             .unwrap()
             .values
-            .get(&(service_name().into(), provider.account().as_str().into()))
+            .get(&(service_name().into(), provider.account().into()))
             .cloned()
     }
 
@@ -696,9 +928,7 @@ pub(crate) mod tests {
             assert_eq!(
                 service.find(&storage, provider, |update| {
                     assert!(marker(&storage, provider));
-                    assert!(
-                        update.current.settings.provider_key_saved[provider.account().as_str()]
-                    );
+                    assert!(update.current.settings.provider_key_saved[provider.account()]);
                     publications.set(publications.get() + 1);
                 }),
                 Ok(FindOutcome::Found)
@@ -845,7 +1075,7 @@ pub(crate) mod tests {
         );
         assert!(store.calls().is_empty());
         store.deny_reads(false);
-        service.remove(&storage, provider, |_| {}).unwrap();
+        service.remove(&storage, provider.as_str(), |_| {}).unwrap();
         store.reset_calls();
         assert_eq!(
             service.find(&storage, provider, |_| panic!("removal adopted metadata")),
@@ -898,7 +1128,7 @@ pub(crate) mod tests {
             let service = Arc::clone(&service);
             let storage = Arc::clone(&storage);
             std::thread::spawn(move || {
-                service.remove(&storage, provider, |_| {
+                service.remove(&storage, provider.as_str(), |_| {
                     published.send(()).unwrap();
                     released.recv().unwrap();
                 })
@@ -964,7 +1194,7 @@ pub(crate) mod tests {
                 for provider in ProviderId::ALL {
                     settings
                         .provider_key_saved
-                        .insert(provider.account().as_str().into(), saved);
+                        .insert(provider.account().into(), saved);
                     if os_item {
                         store
                             .write(service_name(), provider, "synthetic-fixture")

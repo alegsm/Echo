@@ -1,11 +1,14 @@
 import type { DestinationChange } from '#lib/core/types.ts';
 import { getContext, setContext } from 'svelte';
 import type { TranscriptRecord } from '#lib/core/transcript.ts';
-import type { EchoRuntime, EchoSnapshot, DesktopPermissions } from '#lib/core/types.ts';
-import type { EchoSettings, ProviderId } from '#lib/core/settings.ts';
+import type { EchoRuntime, EchoSnapshot, DesktopPermissions, ProviderKeyDeletion } from '#lib/core/types.ts';
+import type { EchoSettings, ProviderId, RetiredAccount, TranscriptionSource } from '#lib/core/settings.ts';
 export type { PermissionKind, PermissionItem, DesktopPermissions } from '#lib/core/types.ts';
 
 export type SettingsTab = 'history' | 'phrasebook' | 'providers' | 'polish' | 'settings' | 'setup' | 'permissions' | 'languages';
+
+/** `failed` means Echo could not ask the credential store, or the store refused. */
+export type RetiredKeyState = { busy?: boolean; outcome?: ProviderKeyDeletion | 'failed' };
 
 const KEY = Symbol('echo:dashboard');
 
@@ -31,6 +34,14 @@ export type DashboardContext = {
 
   // In-content navigation focuses the destination heading.
   setActiveTab: (tab: SettingsTab) => void;
+
+  // The open list in Transcription. Any page can open it, and leaving Transcription closes it.
+  modelSection?: () => TranscriptionSource | undefined;
+  openModels?: (section?: TranscriptionSource) => void;
+
+  // Deletes the key saved for a removed model. The notices above every page show the outcome.
+  retiredKey?: (account: RetiredAccount) => RetiredKeyState;
+  deleteRetiredKey?: (account: RetiredAccount) => Promise<void>;
 
   // Native presence reports saved-key markers without reading the credential store.
   providerKeyPresence: () => Record<ProviderId, boolean>;

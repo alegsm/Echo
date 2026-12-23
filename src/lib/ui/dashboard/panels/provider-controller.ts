@@ -1,4 +1,4 @@
-import { keyAccount, providerOptions, savedKey, type ProviderId } from '#lib/core/settings.ts';
+import { keyAccount, needsHostedModel, savedKey, selectedProvider, type ProviderId } from '#lib/core/settings.ts';
 import type { EchoRuntime, EchoSnapshot, ProviderKeySearchOutcome } from '#lib/core/types.ts';
 import type { DashboardContext } from '../context';
 import { credentialStoreName, desktopPlatform } from './permissions-controller';
@@ -12,12 +12,12 @@ export type ProviderState = {
   pendingSave?: { id: ProviderId; draft: string } | null;
 };
 type ProviderContext = Pick<DashboardContext, 'settings' | 'apiKeyDrafts'
-  | 'providerKeyPresence' | 'setActionError' | 'setApiKeyDraft' | 'updateSettings' | 'refreshProviderKeyPresence'> & {
+  | 'openModels' | 'deleteRetiredKey' | 'providerKeyPresence' | 'setActionError' | 'setApiKeyDraft' | 'updateSettings' | 'refreshProviderKeyPresence'> & {
   runtime: () => Pick<EchoRuntime, 'setProviderApiKey' | 'deleteProviderApiKey' | 'findProviderApiKey' | 'probeProviderKey'> | undefined;
   snapshot: () => Pick<EchoSnapshot, 'state'>;
 } & Partial<Pick<DashboardContext, 'permissions'>>;
 type ProviderEffects = {
-  editor?: () => ProviderId;
+  editor?: () => ProviderId | undefined;
   tick: () => Promise<void>;
   dialog: () => Pick<HTMLDialogElement, 'showModal' | 'close'> | null | undefined;
   saveDialog?: () => Pick<HTMLDialogElement, 'showModal' | 'close'> | null | undefined;
@@ -33,34 +33,13 @@ export function keySaved(ctx: Pick<DashboardContext, 'settings' | 'providerKeyPr
     ? savedKey(ctx.settings(), id) : ctx.providerKeyPresence()[id] === true;
 }
 
-export function sharesKey(id: ProviderId) {
-  return providerOptions.some((other) => other.id !== id && keyAccount(other.id) === keyAccount(id));
-}
-
-/**
- * The one rule for which Hosted models Setup, Transcription and its count show: every current
- * model, the saved destination, and an older model whose own key is saved. An older model that
- * shares its key stays hidden unless selected, because the current model manages that key.
- */
-export function visibleProviders(ctx: Pick<DashboardContext, 'settings' | 'providerKeyPresence'>) {
-  return providerOptions.filter(({ id, older }) => !older || id === ctx.settings().providerId
-    || (!sharesKey(id) && keySaved(ctx, id)));
-}
-
 export function keyInvalid(ctx: Pick<DashboardContext, 'settings'>, id: ProviderId) {
   return ctx.settings().providerKeyStatuses?.[keyAccount(id)] === 'invalid';
 }
 
-/** Call before the DOM updates. When `card` leaves the list with the focus, focus moves to `fallback`. */
-export async function keepCardFocus(card: Element | null | undefined, tick: () => Promise<void>, fallback: () => HTMLElement | null) {
-  if (!card) return;
-  await tick();
-  if (!card.isConnected && document.activeElement === document.body) fallback()?.focus();
-}
-
 export function createProviderController(ctx: ProviderContext, state: ProviderState, effects: ProviderEffects) {
   state.operation = operationFor(ctx, state.operation);
-  const editor = effects.editor ?? (() => ctx.settings().providerId);
+  const editor = effects.editor ?? (() => selectedProvider(ctx.settings())?.id);
   let removalDraft: string | undefined;
   let active = true;
 
@@ -176,7 +155,7 @@ export function createProviderController(ctx: ProviderContext, state: ProviderSt
     if (providerLocked() || !active || editor() !== id || configured(id)) return;
     state.operation.busy = true;
     state.operation.finding = id;
-    const label = providerOptions.find((p) => p.id === id)!.label;
+    const label = selectedProvider({ providerId: id })?.label ?? '';
     const draft = ctx.apiKeyDrafts()[id];
     const selected = () => editor() === id && ctx.apiKeyDrafts()[id] === draft;
     const current = () => active && selected();
@@ -251,6 +230,11 @@ export function createProviderController(ctx: ProviderContext, state: ProviderSt
 
   async function verifyProvider(id: ProviderId) {
     if (providerLocked() || !active || editor() !== id) return;
+    if (needsHostedModel(ctx.settings())) {
+      state.messages[id] = 'Choose a model before you check a key.';
+      state.resultTones[id] = 'error';
+      return;
+    }
     const draft = ctx.apiKeyDrafts()[id];
     if (draft.trim()) {
       state.pendingSave = { id, draft };
@@ -269,11 +253,11 @@ export function createProviderController(ctx: ProviderContext, state: ProviderSt
   async function runVerification(id: ProviderId) {
     state.operation.busy = true;
     state.operation.checking = id;
-    const selected = providerOptions.find((p) => p.id === id)!;
+    const label = selectedProvider({ providerId: id })?.label ?? '';
     let expectedDraft = ctx.apiKeyDrafts()[id];
     const current = () => editor() === id
       && ctx.apiKeyDrafts()[id] === expectedDraft;
-    state.messages[id] = `Checking key with ${selected.label}`;
+    state.messages[id] = `Checking key with ${label}`;
     delete state.resultTones[id];
     try {
       const runtime = ctx.runtime();

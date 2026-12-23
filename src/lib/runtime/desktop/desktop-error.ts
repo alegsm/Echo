@@ -1,11 +1,11 @@
-import { voiceIsolationError, type EchoErrorCode } from '#lib/core/types.ts';
+import { hostedModelRequired, voiceIsolationError, type EchoErrorCode } from '#lib/core/types.ts';
 import { isNativeCaptureError, type CaptureEvent } from '#lib/runtime/desktop/native-capture-client.ts';
 import { isSttJobError } from '#lib/runtime/desktop/native-transcription-client.ts';
 
 export function runtimeErrorCode(error: unknown): EchoErrorCode {
   if (hasEchoErrorCode(error)) return error.code;
   if (isNativeCaptureError(error)) {
-    if (error.code === 'voice_isolation_unavailable') return error.code;
+    if (error.code === 'voice_isolation_unavailable' || error.code === 'hosted_model_required') return error.code;
     if (error.code === 'microphone_permission_denied') return 'microphone_permission_denied';
     // Matches capture_error in src-tauri/src/services/runtime.rs, which classifies capture events.
     if (error.code === 'microphone_unavailable' || error.code === 'device_unavailable') return 'microphone_unavailable';
@@ -14,7 +14,7 @@ export function runtimeErrorCode(error: unknown): EchoErrorCode {
   }
   if (isSttJobError(error)) {
     if (error.code === 'provider_silence' || error.code === 'invalid_audio') return 'empty_audio';
-    if (error.code === 'local_failed') return 'local_failed';
+    if (error.code === 'local_failed' || error.code === 'hosted_model_required') return error.code;
     if (error.code === 'missing_provider_key' || error.code === 'provider_credential_rejected') return 'missing_provider_key';
     if (error.code === 'provider_timeout') return 'provider_timeout';
     if (error.code === 'history_write_failed') return 'history_write_failed';
@@ -32,6 +32,7 @@ export function interruptionMessage(code: CaptureEvent['error']) {
 export function runtimeErrorMessage(error: unknown, code: EchoErrorCode) {
   if (isNativeCaptureError(error) && error.stage === 'interruption') return interruptionMessage(error.code);
   if (code === 'voice_isolation_unavailable') return voiceIsolationError;
+  if (code === 'hosted_model_required') return hostedModelRequired;
   if (code === 'local_failed') return 'Local transcription failed. Check Transcription > Local models.';
   if (isSttJobError(error)) return error.message;
   if (code === 'empty_audio') return 'No usable speech was captured.';

@@ -117,8 +117,11 @@ pub fn close_action(runtime: &EchoRuntime) -> CloseAction {
     }
 }
 
+/// A login launch starts hidden when the setting is on, unless the dashboard still has to
+/// tell the user that Scribe v2 became Scribe v3.
 pub fn dashboard_visible_at_start(launched_at_login: bool, runtime: &EchoRuntime) -> bool {
     !(launched_at_login && runtime.run_in_background().unwrap_or(false))
+        || runtime.moved_from_scribe_v2().unwrap_or(false)
 }
 
 /// Echo shows in the macOS Dock while the dashboard is visible. A hidden dashboard

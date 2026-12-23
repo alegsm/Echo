@@ -6,6 +6,7 @@ import { runtimeErrorCode, runtimeErrorMessage } from '../src/lib/runtime/deskto
 // rejected start and a capture event give the owner the same message for the same native code.
 test.each([
   ['voice_isolation_unavailable', 'voice_isolation', 'voice_isolation_unavailable', 'Voice isolation unavailable. Try again or turn it off in Settings > Microphone.'],
+  ['hosted_model_required', 'start', 'hosted_model_required', 'Choose a transcription model in Transcription > Hosted models.'],
   ['microphone_permission_denied', 'stream_build', 'microphone_permission_denied', 'Microphone permission was denied. Open Settings to allow access.'],
   ['microphone_unavailable', 'permission_unconfirmed', 'microphone_unavailable', 'Microphone access could not be confirmed. Open Settings to check access.'],
   ['microphone_unavailable', 'permission', 'microphone_unavailable', 'Check microphone access in Settings > Permissions.'],

@@ -72,12 +72,13 @@ pub(super) async fn transcribe_strict_wav(
     request: TranscriptionRequest,
     can_dispatch: DispatchGate,
 ) -> Result<TranscriptionResult, SttJobError> {
+    let provider = settings.hosted_provider()?;
     transcribe_strict_wav_with(
         credential,
         can_dispatch,
         || resolve_credential(app, settings.clone()),
         |api_key| async move {
-            providers::transcribe(client, settings.provider_id, &request, api_key.as_str()).await
+            providers::transcribe(client, provider, &request, api_key.as_str()).await
         },
     )
     .await

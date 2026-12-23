@@ -1,9 +1,8 @@
-//! ElevenLabs Scribe transcription. Scribe v2 uploads the WAV; v3 uploads its raw PCM and
-//! states every option it depends on.
+//! ElevenLabs Scribe v3 transcription. It uploads raw PCM and states every option it depends on.
 
 use super::{
-    audio_part, multipart_file, primary_language, sensitive_header, two_letter_code, vocabulary,
-    ProviderError, ProviderErrorCode, ProviderId, TranscriptionRequest, VocabularyRules,
+    audio_part, sensitive_header, two_letter_code, vocabulary, ProviderError, ProviderErrorCode,
+    ProviderId, TranscriptionRequest, VocabularyRules,
 };
 use std::sync::Arc;
 
@@ -19,27 +18,6 @@ pub(super) const VOCABULARY_RULES: VocabularyRules = VocabularyRules {
 const MAX_SECONDARY_LANGUAGES: usize = usize::MAX;
 
 pub(super) fn build_request(
-    client: &reqwest::Client,
-    request: &TranscriptionRequest,
-    api_key: &str,
-    origin: &str,
-    model: &'static str,
-) -> Result<reqwest::RequestBuilder, ProviderError> {
-    let mut form = reqwest::multipart::Form::new().text("model_id", model);
-    if let Some(language) = primary_language(request) {
-        form = form.text("language_code", language.to_owned());
-    }
-    for term in vocabulary(&request.keyterms, &VOCABULARY_RULES) {
-        form = form.text("keyterms", term.to_owned());
-    }
-    form = form.part("file", multipart_file(request)?);
-    Ok(client
-        .post(format!("{origin}{PATH}"))
-        .header("xi-api-key", sensitive_header(api_key)?)
-        .multipart(form))
-}
-
-pub(super) fn build_v3_request(
     client: &reqwest::Client,
     request: &TranscriptionRequest,
     api_key: &str,

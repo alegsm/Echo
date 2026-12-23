@@ -36,6 +36,7 @@ pub async fn set_provider_api_key(
             .await
             .map_err(|_| "Keychain write failed.".to_string())?
         },
+        |()| true,
         |name, payload| {
             let _ = window.app_handle().emit(name, payload);
         },
@@ -44,10 +45,10 @@ pub async fn set_provider_api_key(
 }
 
 #[tauri::command]
-pub async fn delete_provider_api_key(
+pub async fn delete_provider_api_key<R: tauri::Runtime>(
     provider_id: String,
-    window: WebviewWindow,
-) -> Result<(), String> {
+    window: WebviewWindow<R>,
+) -> Result<credentials::DeleteOutcome, String> {
     let provider = provider_id.clone();
     let app = window.app_handle().clone();
     update_credential(
@@ -58,17 +59,17 @@ pub async fn delete_provider_api_key(
         },
         async move {
             tauri::async_runtime::spawn_blocking(move || {
-                let provider =
-                    ProviderId::try_from(provider.as_str()).map_err(|error| error.to_string())?;
                 app.state::<credentials::CredentialService>().remove(
                     &app.state::<crate::storage::EchoStorage>(),
-                    provider,
+                    &provider,
                     |update| emit_settings(&app, update),
                 )
             })
             .await
             .map_err(|_| "Keychain delete failed.".to_string())?
         },
+        // An unconfirmed deletion leaves the saved-key marker as it was.
+        |outcome| *outcome != credentials::DeleteOutcome::Unconfirmed,
         |name, payload| {
             let _ = window.app_handle().emit(name, payload);
         },
@@ -111,16 +112,19 @@ struct CredentialsUpdated<'a> {
     provider_id: &'a str,
 }
 
-async fn update_credential(
+async fn update_credential<T>(
     authorization: Result<(), String>,
     notification: CredentialsUpdated<'_>,
-    operation: impl Future<Output = Result<(), String>>,
+    operation: impl Future<Output = Result<T, String>>,
+    changed: impl FnOnce(&T) -> bool,
     publish: impl FnOnce(&str, CredentialsUpdated<'_>),
-) -> Result<(), String> {
+) -> Result<T, String> {
     authorization?;
-    operation.await?;
-    publish("echo-credentials-updated", notification);
-    Ok(())
+    let outcome = operation.await?;
+    if changed(&outcome) {
+        publish("echo-credentials-updated", notification);
+    }
+    Ok(outcome)
 }
 
 #[tauri::command]
@@ -189,9 +193,11 @@ mod tests {
                             if action == "set" {
                                 service.save(&storage, provider, "synthetic-fixture", publish)
                             } else {
-                                service.remove(&storage, provider, publish)
+                                let removed = service.remove(&storage, provider.as_str(), publish);
+                                removed.map(|_| ())
                             }
                         },
+                        |()| true,
                         |_, _| {
                             events.borrow_mut().push("credentials");
                         },
@@ -287,6 +293,90 @@ mod tests {
         cleanup(&path);
     }
 
+    // Keep: mock windows cross the real command, credential service and SQLite boundary. Only the
+    // dashboard may delete a retired key, and nothing else may be done with one.
+    #[test]
+    fn retired_accounts_accept_only_a_dashboard_deletion() {
+        use crate::providers::retired;
+        use crate::services::credentials::{tests::CountingStore, AccountStore, CredentialService};
+        use std::sync::{Arc, Mutex};
+        use tauri::Listener;
+        let path = test_database("echo-credential-retired-command");
+        let store = CountingStore::default();
+        let storage = initialized(&path);
+        for account in retired::ACCOUNTS {
+            store
+                .write_item("app.echostt.desktop", account, "synthetic-retired")
+                .unwrap();
+            storage.set_provider_key_saved(account, true).unwrap();
+        }
+        store.reset_calls();
+        let app = tauri::test::mock_builder()
+            .manage(CredentialService::new(store.clone()))
+            .manage(storage)
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        for name in ["echo-settings-committed", "echo-credentials-updated"] {
+            let events = Arc::clone(&events);
+            app.listen(name, move |_| events.lock().unwrap().push(name));
+        }
+        let window = |label| {
+            tauri::WebviewWindowBuilder::new(&app, label, Default::default())
+                .build()
+                .unwrap()
+        };
+        let (dashboard, overlay) = (window("dashboard"), window("overlay"));
+        let delete = |window: &tauri::WebviewWindow<tauri::test::MockRuntime>, id: &str| {
+            tauri::async_runtime::block_on(delete_provider_api_key(id.into(), window.clone()))
+                .map(|outcome| serde_json::to_value(outcome).unwrap())
+        };
+        for account in retired::ACCOUNTS {
+            assert_eq!(delete(&overlay, account), Err(WINDOW_NOT_AUTHORIZED.into()));
+            let found = tauri::async_runtime::block_on(find_provider_api_key(
+                account.into(),
+                dashboard.clone(),
+            ));
+            assert!(found.is_err());
+        }
+        assert!(delete(&dashboard, retired::SCRIBE_V2).is_err());
+        assert!(store.calls().is_empty());
+        assert!(events.lock().unwrap().is_empty());
+
+        for outcome in ["deleted", "not_found"] {
+            assert_eq!(
+                delete(&dashboard, "xai-stt"),
+                Ok(serde_json::json!(outcome))
+            );
+        }
+        assert_eq!(store.calls(), ["construct", "delete"]);
+        assert_eq!(
+            *events.lock().unwrap(),
+            [
+                "echo-settings-committed",
+                "echo-credentials-updated",
+                "echo-credentials-updated"
+            ]
+        );
+        events.lock().unwrap().clear();
+        store.answer_deletions_unconfirmed();
+        assert_eq!(
+            delete(&dashboard, "mistral-voxtral-3"),
+            Ok(serde_json::json!("unconfirmed"))
+        );
+        assert!(events.lock().unwrap().is_empty());
+        let settings = app
+            .state::<crate::storage::EchoStorage>()
+            .read_settings()
+            .unwrap()
+            .settings;
+        assert_eq!(settings.provider_key_saved.get("xai-stt"), None);
+        assert!(settings.provider_key_saved["mistral-voxtral-3"]);
+        drop((dashboard, overlay));
+        drop(app);
+        cleanup(&path);
+    }
+
     #[test]
     fn find_responses_serialize_only_their_outcome() {
         use crate::services::credentials::FindOutcome;
@@ -329,6 +419,7 @@ mod tests {
                                 mutated.set(true);
                                 Ok(())
                             },
+                            |()| true,
                             |name, payload| {
                                 assert!(mutated.get(), "notification preceded credential mutation");
                                 notifications.push((

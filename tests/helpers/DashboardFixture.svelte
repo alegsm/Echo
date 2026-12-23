@@ -6,7 +6,7 @@
   import KeybindsPanel from '../../src/lib/ui/dashboard/panels/KeybindsPanel.svelte';
   import type { EchoSnapshot } from '../../src/lib/core/types';
   import FnKeyPreferenceControl, { type FnKeyInitialState } from '../../src/lib/ui/dashboard/panels/FnKeyPreferenceControl.svelte';
-  import { defaultSettings, providerOptions, type ProviderId } from '../../src/lib/core/settings';
+  import { defaultSettings, providerOptions, selectedProvider, type ProviderId } from '../../src/lib/core/settings';
   import { provideDashboardContext } from '../../src/lib/ui/dashboard/context';
 
   let { component = 'app', initialState = {}, phrasebook, fnKey, snapshot }: {
@@ -44,7 +44,7 @@
 {#if component === 'phrasebook'}
   <PhrasebookPanel initialState={phrasebook} />
 {:else if component === 'editor'}
-  <ProviderPanel target={settings.providerId} />
+  <ProviderPanel target={selectedProvider(settings)?.id} />
 {:else if component === 'keybinds'}
   <KeybindsPanel />
 {:else if component === 'fn-key'}

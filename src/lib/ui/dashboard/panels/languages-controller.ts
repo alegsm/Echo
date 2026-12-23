@@ -1,4 +1,4 @@
-import { languageNames, providerOptions, type EchoSettings, type LanguageId, type LanguageMode, type ProviderId } from '#lib/core/settings.ts';
+import { chooseModel, languageNames, selectedProvider, type EchoSettings, type LanguageId, type LanguageMode, type ProviderId } from '#lib/core/settings.ts';
 import type { DashboardContext } from '../context';
 
 type Preferences = Pick<EchoSettings, 'languageMode' | 'language' | 'favoriteLanguages' | 'unlistedLanguage'>;
@@ -22,7 +22,8 @@ export function recognitionGuide(settings: EchoSettings) {
     }
     return 'Parakeet always detects speech. Language settings still guide AI Correction.';
   }
-  const provider = providerOptions.find(p => p.id === settings.providerId)!;
+  const provider = selectedProvider(settings);
+  if (!provider) return `${chooseModel} in Transcription > Hosted models to see how it uses your languages.`;
   if (!acceptsFavorites(provider.id)) {
     return `${provider.label} detects speech in Dynamic mode. For multiple hints, choose OpenAI, Deepgram or ElevenLabs Scribe v3.`;
   }

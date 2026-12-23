@@ -1,65 +1,50 @@
 /** The date the provider price pages behind `rate` were read. */
 export const ratesCheckedOn = '2026-12-22';
 
-/**
- * Every Hosted model a saved destination or History row can name. `older` models leave new
- * selections but keep working. Each `rate` is in US dollars.
- */
+/** The Hosted models a user can choose. Each `rate` is in US dollars. */
 export const providerOptions = [
   {
     id: 'groq-whisper-turbo',
     label: 'Groq',
     model: 'whisper-large-v3-turbo',
-    older: false,
     rate: '$0.04 per audio hour. Each request is billed for at least 10 seconds.'
   },
   {
     id: 'openai-gpt-4o-mini-transcribe',
     label: 'OpenAI',
     model: 'gpt-transcribe',
-    older: false,
     rate: '$0.27 per audio hour ($0.0045 per minute).'
-  },
-  {
-    id: 'xai-stt',
-    label: 'xAI',
-    model: 'grok-voice-transcribe-2.0',
-    older: true,
-    rate: 'Provider billing applies.'
-  },
-  {
-    id: 'elevenlabs-scribe-v2',
-    label: 'ElevenLabs',
-    model: 'scribe_v2',
-    older: true,
-    rate: 'Provider billing applies.'
   },
   {
     id: 'elevenlabs-scribe-v3',
     label: 'ElevenLabs',
     model: 'scribe_v3',
-    older: false,
     rate: '$0.20 per audio hour. Key terms from Phrasebook add 20%.'
   },
   {
     id: 'deepgram-nova-3',
     label: 'Deepgram',
     model: 'nova-3',
-    older: false,
     rate: '$0.26 per audio hour in one language ($0.0043 per minute) or $0.31 multilingual ($0.0052 per minute). Key terms from Phrasebook add $0.0013 per minute.'
-  },
-  {
-    id: 'mistral-voxtral-3',
-    label: 'Mistral',
-    model: 'voxtral-mini-transcribe-3-0',
-    older: true,
-    rate: 'Provider billing applies.'
   }
 ] as const;
 
 export type ProviderId = (typeof providerOptions)[number]['id'];
+
+/** Models Echo no longer offers. History rows and performance reports still name them. */
+export const retiredModels = {
+  'elevenlabs-scribe-v2': 'ElevenLabs Scribe v2',
+  'xai-stt': 'xAI Grok Voice 2.0',
+  'mistral-voxtral-3': 'Mistral Voxtral Mini 3'
+} as const;
+
+/** Removed models that no current model replaces, and whose saved keys nothing else uses. */
+export const retiredProviders = { 'xai-stt': 'xAI', 'mistral-voxtral-3': 'Mistral' } as const;
+export type RetiredAccount = keyof typeof retiredProviders;
+export const retiredAccounts = Object.keys(retiredProviders) as RetiredAccount[];
+
 /** The ID that owns a model's saved key. Matches `ProviderId::account` in src-tauri/src/providers/mod.rs. */
-export type KeyAccount = Exclude<ProviderId, 'elevenlabs-scribe-v3'>;
+export type KeyAccount = Exclude<ProviderId, 'elevenlabs-scribe-v3'> | 'elevenlabs-scribe-v2' | RetiredAccount;
 export type ProviderKeyStatus = 'unchecked' | 'valid' | 'invalid';
 type ProviderKeyStatuses = Partial<Record<KeyAccount, ProviderKeyStatus>>;
 
@@ -73,6 +58,19 @@ export function savedKey(settings: Pick<EchoSettings, 'providerKeySaved'>, id: P
 }
 
 export type TranscriptionSource = 'hosted' | 'local';
+
+/** Shown wherever the Hosted model would be named when a removed one is still saved. */
+export const chooseModel = 'Choose a model';
+
+/** The saved Hosted model, or nothing when Echo no longer offers it. */
+export function selectedProvider(settings: { providerId: string }) {
+  return providerOptions.find(({ id }) => id === settings.providerId);
+}
+
+/** Hosted is active with a removed model, so Echo cannot record until the user chooses one. */
+export function needsHostedModel(settings: Pick<EchoSettings, 'providerId' | 'transcriptionSource'>) {
+  return settings.transcriptionSource === 'hosted' && !selectedProvider(settings);
+}
 
 export const parakeet = 'parakeet-v3-q4-k-m';
 export const parakeetQ8 = 'parakeet-v3-q8-0';
@@ -107,7 +105,10 @@ export type EchoSettings = {
   transcriptionSource: TranscriptionSource;
   pushToTalkShortcut: string;
   fallbackShortcut?: string;
-  providerId: ProviderId;
+  /** Local can keep a removed model here until the user chooses a Hosted one. */
+  providerId: ProviderId | RetiredAccount;
+  /** Read only: Scribe v2 now opens as Scribe v3 and the user has not accepted it yet. */
+  movedFromScribeV2?: boolean;
   providerKeyStatuses?: ProviderKeyStatuses;
   providerKeySaved?: Partial<Record<KeyAccount, boolean>>;
   phrasebookTerms?: string[];
@@ -137,7 +138,7 @@ function defaultPushToTalkShortcut() {
     : MACOS_DEFAULT_PUSH_TO_TALK_SHORTCUT;
 }
 
-export const defaultSettings: EchoSettings = {
+export const defaultSettings: EchoSettings & { providerId: ProviderId } = {
   voiceIsolation: false,
   recordingSounds: false,
   recordingSoundVolume: 50,

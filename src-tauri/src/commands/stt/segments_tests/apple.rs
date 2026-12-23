@@ -292,7 +292,7 @@ fn apple_changes_require_exact_consent_and_revoke_retries_only_on_commit() {
             })
         };
         change(
-            json!({"appleSpeechLocale":"en-US","providerId":"xai-stt"}),
+            json!({"appleSpeechLocale":"en-US","providerId":"deepgram-nova-3"}),
             json!(null),
             false,
         )
@@ -360,7 +360,7 @@ fn apple_changes_require_exact_consent_and_revoke_retries_only_on_commit() {
         .await
         .unwrap();
         assert_eq!(engine.epoch(), 3);
-        let hosted = || json!({"from":"local","fromLocalModel":"apple-speech","to":"hosted","revision":revision(),"providerId":"xai-stt","keySaved":false,"discardRetries":true});
+        let hosted = || json!({"from":"local","fromLocalModel":"apple-speech","to":"hosted","revision":revision(),"providerId":"deepgram-nova-3","keySaved":false,"discardRetries":true});
         let mut approval = hosted();
         assert!(change(
             json!({"transcriptionSource":"hosted"}),

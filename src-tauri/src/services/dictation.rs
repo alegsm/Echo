@@ -39,6 +39,8 @@ pub enum SttJobErrorCode {
     JobCanceled,
     TooManyJobs,
     UnsupportedProvider,
+    /// Hosted is active with a removed model, so the user must choose another one.
+    HostedModelRequired,
     MissingProviderKey,
     CredentialUnavailable,
     ProviderCredentialRejected,
@@ -105,6 +107,15 @@ impl SttJobError {
             "Transcription job identifiers are invalid.",
         )
     }
+
+    pub const fn hosted_model_required() -> Self {
+        Self::new(
+            SttJobErrorCode::HostedModelRequired,
+            SttJobStage::Settings,
+            false,
+            "Choose a transcription model in Transcription > Hosted models.",
+        )
+    }
 }
 
 impl fmt::Display for SttJobError {
@@ -128,7 +139,8 @@ pub struct FrozenJobSettings {
     pub(crate) correction: Option<super::polish::Instructions>,
     pub(crate) activity: super::local_engine::Activity,
     pub(crate) local: Option<Arc<super::local_engine::Engine>>,
-    pub provider_id: ProviderId,
+    /// The Hosted model, or `None` when a Local engine transcribes.
+    pub provider_id: Option<ProviderId>,
     pub language_context: LanguageContext,
     /// Recognition and History evidence, independent of Polish preferences.
     pub language: Option<String>,
@@ -142,6 +154,21 @@ pub struct FrozenJobSettings {
 }
 
 impl FrozenJobSettings {
+    /// The provider this job may upload to. A Local job has none.
+    pub(crate) fn hosted_provider(&self) -> Result<ProviderId, SttJobError> {
+        self.provider_id
+            .filter(|_| self.local.is_none())
+            .ok_or_else(SttJobError::invalid)
+    }
+
+    fn model(&self) -> &'static str {
+        match (&self.local, self.provider_id) {
+            (Some(engine), _) => engine.model(),
+            (None, Some(provider)) => provider.model(),
+            (None, None) => "",
+        }
+    }
+
     fn for_recognition(&self) -> Self {
         Self {
             correction: None,
@@ -607,8 +634,8 @@ impl SegmentedDictation {
                 {
                     result = Some(Ok(TranscriptionResult {
                         transcript: String::new(),
-                        provider_id: Some(settings.provider_id),
-                        provider_model: settings.provider_id.model(),
+                        provider_id: settings.hosted_provider().ok(),
+                        provider_model: settings.model(),
                         provider_ms: 0,
                         edges: None,
                     }));
@@ -1346,16 +1373,8 @@ impl SegmentedDictation {
                     let job = state.job.clone().ok_or_else(SttJobError::invalid)?;
                     let mut result = TranscriptionResult {
                         transcript: String::new(),
-                        provider_id: job
-                            .settings
-                            .local
-                            .is_none()
-                            .then_some(job.settings.provider_id),
-                        provider_model: if let Some(engine) = &job.settings.local {
-                            engine.model()
-                        } else {
-                            job.settings.provider_id.model()
-                        },
+                        provider_id: job.settings.hosted_provider().ok(),
+                        provider_model: job.settings.model(),
                         provider_ms: state.provider_ms,
                         edges: None,
                     };

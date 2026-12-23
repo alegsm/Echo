@@ -147,6 +147,7 @@ impl<R: tauri::Runtime> SegmentProvider for NativeProvider<R> {
         can_dispatch: DispatchGate,
     ) -> Pin<Box<dyn Future<Output = Result<TranscriptionResult, SttJobError>> + Send + '_>> {
         Box::pin(async move {
+            let provider = settings.hosted_provider()?;
             let resolve_settings = settings.clone();
             transcribe_segment_with(
                 &self.credential,
@@ -154,13 +155,8 @@ impl<R: tauri::Runtime> SegmentProvider for NativeProvider<R> {
                 move || resolve_credential(&self.app, resolve_settings),
                 move |key| async move {
                     let request = pipeline::build_wav_request(audio, &settings);
-                    providers::transcribe_segment(
-                        &self.client,
-                        settings.provider_id,
-                        &request,
-                        key.as_str(),
-                    )
-                    .await
+                    providers::transcribe_segment(&self.client, provider, &request, key.as_str())
+                        .await
                 },
             )
             .await

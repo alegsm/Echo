@@ -103,7 +103,7 @@ fn settings() -> FrozenJobSettings {
         correction: Some(Default::default()),
         activity: Default::default(),
         local: None,
-        provider_id: ProviderId::GroqWhisperTurbo,
+        provider_id: Some(ProviderId::GroqWhisperTurbo),
         language_context: crate::services::dictation::LanguageContext::Fixed("en".into()),
         language: Some("en".to_string()),
         prompt: Some("Echo, Sample".to_string()),

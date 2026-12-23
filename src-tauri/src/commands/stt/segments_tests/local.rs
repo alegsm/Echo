@@ -1829,7 +1829,8 @@ fn q8_switch_preserves_retries_until_commit_even_on_failed_close() {
         fs::write(&q8, b"bad!").unwrap();
         update_settings_with(
             1,
-            serde_json::from_value(json!({"providerId":"xai-stt","language":"fr"})).unwrap(),
+            serde_json::from_value(json!({"providerId":"deepgram-nova-3","language":"fr"}))
+                .unwrap(),
             None,
             fixture.dashboard(),
             || false,
@@ -1858,7 +1859,7 @@ fn q8_switch_preserves_retries_until_commit_even_on_failed_close() {
             ("toLocalModel", json!(null)),
             ("from", json!("hosted")),
             ("to", json!("hosted")),
-            ("providerId", json!("xai-stt")),
+            ("providerId", json!("deepgram-nova-3")),
             ("keySaved", json!(false)),
             ("fromAppleSpeechLocale", json!("en-US")),
             ("toAppleSpeechLocale", json!("en-US")),

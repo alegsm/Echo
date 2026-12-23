@@ -1,5 +1,5 @@
 import { voiceIsolationError, type DestinationChange } from '#lib/core/types.ts';
-import type { EchoSettings, ProviderId } from '#lib/core/settings.ts';
+import type { EchoSettings, ProviderId, RetiredAccount } from '#lib/core/settings.ts';
 import type {
   DesktopPermissions,
   MicrophoneInput,
@@ -10,6 +10,7 @@ import type {
   PermissionKind,
   PhrasebookFit,
   RepeatOutcome,
+  ProviderKeyDeletion,
   ProviderKeySearchOutcome
 } from '#lib/core/types.ts';
 import { createCaptureIntentController } from '#lib/runtime/desktop/capture-intent-controller.ts';
@@ -305,10 +306,12 @@ class DesktopRuntime implements EchoRuntime {
     await this.settings.reload();
   }
 
-  async deleteProviderApiKey(providerId: ProviderId) {
+  async deleteProviderApiKey(providerId: ProviderId | RetiredAccount) {
     await this.ready;
-    await this.options.boundary.invoke('delete_provider_api_key', { providerId });
-    await this.settings.reload();
+    const outcome = await this.options.boundary.invoke<ProviderKeyDeletion>('delete_provider_api_key', { providerId });
+    // A failed reload never discards the native outcome; the committed-settings event reloads again.
+    await this.settings.reload().catch(() => undefined);
+    return outcome;
   }
 
   async findProviderApiKey(providerId: ProviderId) {

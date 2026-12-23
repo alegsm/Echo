@@ -173,6 +173,8 @@ pub enum CaptureErrorCode {
     SessionNotFound,
     CaptureCancelled,
     CoordinatorUnavailable,
+    /// Hosted is active with a removed model, so the user must choose another one.
+    HostedModelRequired,
     /// An update install closed capture admission; retry after the restart.
     UpdateInstalling,
 }
@@ -230,6 +232,7 @@ fn is_retryable(code: CaptureErrorCode) -> bool {
             | CaptureErrorCode::ArtifactSizeLimit
             | CaptureErrorCode::PcmMemoryLimit
             | CaptureErrorCode::LowSignal
+            | CaptureErrorCode::HostedModelRequired
     )
 }
 

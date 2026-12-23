@@ -1,8 +1,11 @@
-import { voiceIsolationError, type DestinationChange } from '#lib/core/types.ts';
-import { defaultSettings, providerOptions, savedKey, type EchoSettings, type ProviderId } from '#lib/core/settings.ts';
+import { hostedModelRequired, voiceIsolationError, type DestinationChange } from '#lib/core/types.ts';
+import {
+  defaultSettings, needsHostedModel, providerOptions, savedKey,
+  type EchoSettings, type ProviderId, type RetiredAccount, type TranscriptionSource
+} from '#lib/core/settings.ts';
 import type { EchoErrorCode, EchoRuntime, EchoRuntimeEvent, EchoSnapshot, DesktopPermissions } from '#lib/core/types.ts';
 import type { TranscriptRecord } from '#lib/core/transcript.ts';
-import type { DashboardContext, SettingsTab } from './context';
+import type { DashboardContext, RetiredKeyState, SettingsTab } from './context';
 import { chooseAnotherModel } from './panels/provider-selection';
 
 const permissionCheckError = 'Permission check failed. Re-check to try again.';
@@ -24,6 +27,8 @@ export type DashboardState = {
   settings: EchoSettings;
   settingsRevision: number;
   settingsTab: SettingsTab;
+  modelSection: TranscriptionSource | undefined;
+  retiredKeys: Partial<Record<RetiredAccount, RetiredKeyState>>;
   history: TranscriptRecord[];
   historyLimit: number;
   permissions: DesktopPermissions | undefined;
@@ -42,6 +47,7 @@ export function initialDashboardState(initial: DashboardSeed = {}): DashboardSta
     runtime: undefined,
     snapshot: { mode: 'desktop', state: 'idle', activeProviderId: 'groq-whisper-turbo', activeShortcut: defaultSettings.pushToTalkShortcut },
     settingsRevision: 0, settings: { ...defaultSettings, ...initial.settings }, settingsTab: initial.tab ?? 'history',
+    modelSection: undefined, retiredKeys: {},
     history: initial.history ?? [], historyLimit: 100,
     permissions: initial.permissions, permissionCheckState: initial.permissionCheckState ?? 'checking',
     bootError: null, actionError: initial.actionError ?? null,
@@ -59,6 +65,7 @@ export const errorLabels: Record<EchoErrorCode, string> = {
   voice_isolation_unavailable: voiceIsolationError,
   capture_failed: 'Recording failed.',
   empty_audio: 'No speech was captured.',
+  hosted_model_required: hostedModelRequired,
   missing_provider_key: 'Provider key missing. Add a key or use Find saved key in Transcription > Hosted models.',
   provider_timeout: 'Provider timed out.',
   provider_failed: `Provider transcription failed. ${chooseAnotherModel}`,
@@ -69,12 +76,18 @@ export const errorLabels: Record<EchoErrorCode, string> = {
   not_implemented: 'This runtime path is not implemented yet.'
 };
 
+/** The store confirmed the deletion or held no key, so nothing is left to retry. */
+export function keyGone({ outcome }: RetiredKeyState = {}) {
+  return outcome === 'deleted' || outcome === 'not_found';
+}
+
 type DashboardEffects = {
   tick: () => Promise<void>;
   focusPermissions: () => void;
   focusLanguages?: () => void;
   settingsChanged?: (status: 'pending' | 'ready' | 'failed') => void;
   focusHeading?: () => void;
+  focusModels?: (section?: TranscriptionSource) => void;
   resetScroll?: () => void;
   leavePolish?: () => void;
   snapshotChanged?: () => void;
@@ -94,8 +107,9 @@ export function createDashboardController(state: DashboardState, effects: Dashbo
     if (state.bootError) return { label: 'Network Failure', message: state.bootError };
     if (state.actionError) return { label: 'Action failed', message: state.actionError };
     const code = state.snapshot.lastError;
-    if (!code || (code === 'missing_provider_key' && state.settings.transcriptionSource === 'local')) return null;
-    const label = code === 'missing_provider_key' ? 'Provider setup'
+    if (!code || (code === 'missing_provider_key' && state.settings.transcriptionSource === 'local')
+      || (code === 'hosted_model_required' && !needsHostedModel(state.settings))) return null;
+    const label = code === 'missing_provider_key' || code === 'hosted_model_required' ? 'Provider setup'
       : code === 'provider_timeout' || code === 'provider_failed' ? 'Network Failure'
       : 'Action failed';
     return { label, message: errorLabels[code] };
@@ -107,6 +121,9 @@ export function createDashboardController(state: DashboardState, effects: Dashbo
     if (state.settingsTab !== destination) {
       if (state.settingsTab === 'polish') effects.leavePolish?.();
       state.settingsTab = destination;
+      state.modelSection = undefined;
+      // A finished deletion has been read by now. A failed one stays with its Delete key button.
+      for (const key of Object.values(state.retiredKeys)) if (keyGone(key)) key.outcome = undefined;
       effects.resetScroll?.();
     }
     const focus = tab === 'permissions' ? effects.focusPermissions
@@ -114,6 +131,25 @@ export function createDashboardController(state: DashboardState, effects: Dashbo
     if (focus) void effects.tick().then(() => {
       if (request === navigation && state.settingsTab === destination) focus();
     });
+  }
+
+  function openModels(section?: TranscriptionSource) {
+    selectTab('providers');
+    state.modelSection = section;
+    const request = navigation;
+    void effects.tick().then(() => {
+      if (request === navigation && state.settingsTab === 'providers') effects.focusModels?.(section);
+    });
+  }
+
+  async function deleteRetiredKey(account: RetiredAccount) {
+    if (state.retiredKeys[account]?.busy) return;
+    state.retiredKeys[account] = { ...state.retiredKeys[account], busy: true };
+    let outcome: RetiredKeyState['outcome'] = 'failed';
+    try {
+      if (state.runtime) outcome = await state.runtime.deleteProviderApiKey(account);
+    } catch { /* The credential store refused, so the key and its marker are unchanged. */ }
+    state.retiredKeys[account] = { outcome };
   }
 
   function setActionError(message: string | null) {
@@ -253,7 +289,9 @@ export function createDashboardController(state: DashboardState, effects: Dashbo
     setApiKeyDraft: (provider, value) => { state.apiKeyDrafts = { ...state.apiKeyDrafts, [provider]: value }; },
     hotkeyDraft: () => state.hotkeyDraft, setHotkeyDraft: (value) => { state.hotkeyDraft = value; },
     phrasebookInput: () => state.phrasebookInput, setPhrasebookInput: (value) => { state.phrasebookInput = value; },
-    setActiveTab: tab => selectTab(tab, true)
+    setActiveTab: tab => selectTab(tab, true),
+    modelSection: () => state.modelSection, openModels,
+    retiredKey: account => state.retiredKeys[account] ?? {}, deleteRetiredKey
   };
 
   function mount(createRuntime: () => EchoRuntime, html?: Pick<HTMLElement, 'setAttribute'> | null) {

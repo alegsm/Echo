@@ -10,7 +10,7 @@ export type ArtifactProof = {
 
 type SttJobErrorCode =
   | 'local_failed' | 'invalid_job' | 'job_canceled' | 'too_many_jobs' | 'unsupported_provider'
-  | 'missing_provider_key' | 'credential_unavailable' | 'provider_credential_rejected'
+  | 'hosted_model_required' | 'missing_provider_key' | 'credential_unavailable' | 'provider_credential_rejected'
   | 'artifact_not_found' | 'artifact_expired' | 'artifact_busy' | 'invalid_audio'
   | 'provider_timeout' | 'provider_failed' | 'provider_invalid_response'
   | 'provider_empty_transcript' | 'provider_silence' | 'provider_low_confidence' | 'history_write_failed';

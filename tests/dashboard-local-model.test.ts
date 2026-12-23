@@ -1,7 +1,8 @@
 import { expect, test } from 'bun:test';
 import type { HTMLButtonElement, HTMLInputElement, HTMLSelectElement } from 'happy-dom';
 import type { ModelCatalog, ModelEnvelope, ModelStatus } from '../src/lib/runtime/desktop/local-model-client';
-import { defaultSettings, keyAccount, providerOptions, savedKey as hasKey, type EchoSettings, type LocalModel } from '../src/lib/core/settings';
+import { defaultSettings, keyAccount, providerOptions, savedKey as hasKey, selectedProvider, type EchoSettings, type LocalModel } from '../src/lib/core/settings';
+import type { ProviderKeyDeletion } from '../src/lib/core/types';
 import { clientHarness } from './helpers/mount-svelte';
 
 const q4 = 'parakeet-v3-q4-k-m';
@@ -76,13 +77,17 @@ async function mount(initial = snapshot(1, 'missing'), transcriptionSource: 'hos
   const credentials: string[] = [];
   let rejectChange: boolean | 'apple_speech_unavailable' | 'engine_shutdown_failed' = false;
   const keyTargets: string[] = [];
+  // Each deletion, with the destination that was committed when it reached the native side.
+  const deletions: string[][] = [];
+  let deletion: ProviderKeyDeletion | 'failed' = 'deleted';
   let barrier: Promise<void> | undefined;
   let revision = 1;
   let settingsListener = 0;
   let registration: Promise<void> | undefined;
   let settings: EchoSettings = { ...defaultSettings, transcriptionSource, localModel, languageMode: 'fixed', language: 'pt-BR', customPrompt: 'Preserve', ...saved };
+  const settingsAfter = (patch: Partial<EchoSettings>) => ({ ...settings, ...patch });
   if (localModel === 'apple-speech') settings.appleSpeechLocale = 'en-US';
-  if (savedKey) settings.providerKeySaved = { [keyAccount(settings.providerId)]: true };
+  if (savedKey) settings.providerKeySaved = { [keyAccount(selectedProvider(settings)!.id)]: true };
   const desktop = { mode: 'desktop', state: 'idle', activeProviderId: settings.providerId, activeShortcut: 'Fn' };
   (h.window as any).__TAURI_INTERNALS__ = {
     metadata: { currentWindow: { label: 'dashboard' } },
@@ -155,19 +160,26 @@ async function mount(initial = snapshot(1, 'missing'), transcriptionSource: 'hos
         case 'provider_api_key_presence': return Object.fromEntries(providerOptions.map(({ id }) => [id, hasKey(settings, id)]));
         case 'set_provider_api_key':
         case 'find_provider_api_key':
-        case 'delete_provider_api_key':
           keyTargets.push(args.providerId);
-          if (command === 'delete_provider_api_key' && args.providerId === defaultSettings.providerId) throw new Error('private native detail');
-          settings = { ...settings, providerKeySaved: { ...settings.providerKeySaved, [keyAccount(args.providerId)]: command !== 'delete_provider_api_key' } };
+          settings = { ...settings, providerKeySaved: { ...settings.providerKeySaved, [keyAccount(args.providerId)]: true } };
           revision++;
           return { outcome: 'found' };
+        case 'delete_provider_api_key':
+          keyTargets.push(args.providerId);
+          deletions.push([args.providerId, settings.transcriptionSource, settings.providerId]);
+          await barrier;
+          if (args.providerId === defaultSettings.providerId || deletion === 'failed') throw new Error('private native detail');
+          if (deletion === 'unconfirmed') return deletion;
+          settings = { ...settings, providerKeySaved: { ...settings.providerKeySaved, [keyAccount(args.providerId)]: false } };
+          revision++;
+          return deletion;
         case 'probe_provider': keyTargets.push(args.request.providerId); return { ok: true };
         case 'list_persisted_history': return { records: [], totalCount: 0, revision: 1, cleanupStatus: 'complete' };
         case 'update_persisted_settings':
           writes.push(args);
           expect(args.expectedRevision).toBe(revision);
           if (settings.transcriptionSource === 'local' && args.patch.transcriptionSource === 'hosted') {
-            const providerId: typeof settings.providerId = args.patch.providerId ?? settings.providerId;
+            const providerId = selectedProvider(settingsAfter(args.patch))!.id;
             expect(args.consent).toEqual({ revision, from: 'local', fromLocalModel: settings.localModel, to: 'hosted', providerId,
               ...(settings.localModel === 'apple-speech' && { fromAppleSpeechLocale: settings.appleSpeechLocale }),
               keySaved: hasKey(settings, providerId), discardRetries: true });
@@ -184,6 +196,7 @@ async function mount(initial = snapshot(1, 'missing'), transcriptionSource: 'hos
           const previous = { revision, settings };
           patches.push(args.patch);
           settings = { ...settings, ...args.patch };
+          if (['providerId', 'transcriptionSource', 'localModel'].some(field => field in args.patch)) delete settings.movedFromScribeV2;
           revision++;
           if (rejectChange === 'engine_shutdown_failed') throw rejectChange;
           return { previous, current: { revision, settings }, changedFields: Object.keys(args.patch) };
@@ -221,7 +234,7 @@ async function mount(initial = snapshot(1, 'missing'), transcriptionSource: 'hos
       await settle();
     },
     card: () => h.target.querySelector('#apple-speech')!.textContent!,
-    keyTargets, read: () => settings, stops, fitReads: () => fitReads,
+    keyTargets, deletions, answerDeletion(next: typeof deletion) { deletion = next; }, read: () => settings, stops, fitReads: () => fitReads,
     holdEngineRead() {
       let release!: (value: unknown) => void;
       engineRead = new Promise(resolve => { release = resolve; });
@@ -725,123 +738,330 @@ test('Local can adopt, check, replace and remove another model’s key before ex
   } finally { await m.h.cleanup(); }
 });
 
-// Keep: an upgrade never moves a Scribe v2 user. v3 needs one explicit choice and no new key.
-test('a saved Scribe v2 destination switches to v3 only by choice, and older cards leave with their focus', async () => {
-  const m = await mount(snapshot(1, 'installed'), 'hosted', false, q4, { providerId: 'elevenlabs-scribe-v2',
-    providerKeySaved: { 'elevenlabs-scribe-v2': true, 'xai-stt': true }, providerKeyStatuses: { 'elevenlabs-scribe-v2': 'invalid' } });
-  const cards = (group: string) => [...m.h.target.querySelectorAll(`${group} article`)].map(({ id }) => id.replace('provider-', ''));
+const scribeAccount = 'elevenlabs-scribe-v2', v3 = 'elevenlabs-scribe-v3';
+type Mounted = Awaited<ReturnType<typeof mount>>;
+const card = (id: string) => `#provider-${id}`;
+/** The regions above the page, by accessible name. */
+function notices(m: Mounted) {
+  return [...m.h.target.querySelectorAll('.model-notices section')].map(node =>
+    m.h.window.document.getElementById(node.getAttribute('aria-labelledby')!)!.textContent);
+}
+function notice(m: Mounted, name: string) {
+  const heading = [...m.h.target.querySelectorAll('.model-notices h2')].find(node => node.textContent === name)!;
+  return heading.closest('section')!;
+}
+async function press(m: Mounted, name: string, label: string) {
+  const button = [...notice(m, name).querySelectorAll('button')].find(node => node.textContent === label)!;
+  button.focus(); button.click();
+  await m.settle();
+  return button;
+}
+const outcomes = (m: Mounted) => [...m.h.target.querySelectorAll('.model-notices [role="status"]')]
+  .map(node => node.textContent).filter(Boolean);
+
+test('a saved ElevenLabs key counts once and its removal frees the lock for the next card', async () => {
+  const m = await mount(snapshot(1, 'installed'), 'hosted', false, q4, { providerId: v3,
+    providerKeySaved: { [scribeAccount]: true, 'mistral-voxtral-3': true }, providerKeyStatuses: { [scribeAccount]: 'invalid' } });
   const hosted = () => m.h.target.querySelector('[data-section="hosted"]')?.textContent;
   try {
     await m.providers();
-    expect(hosted()).toContain('6 models');
-    expect(hosted()).toContain('2 keys saved');
+    expect(hosted()).toContain('4 models');
+    expect(hosted()).toContain('1 key saved');
     await m.click('[data-section="hosted"]');
-    expect(m.h.target.querySelector('.destination')?.textContent).toContain('ElevenLabs Scribe v2');
-    expect(cards('')).toHaveLength(6);
-    expect(cards('[aria-labelledby="older-models"]')).toEqual(['xai-stt', 'elevenlabs-scribe-v2']);
-    expect(m.h.target.querySelector('#older-models')?.textContent).toBe('Older models');
-    m.credentials.length = 0;
-    for (const id of ['elevenlabs-scribe-v2', 'elevenlabs-scribe-v3']) {
-      expect(m.h.target.querySelector(`#provider-${id} .warning`)?.textContent).toContain('Key needs attention');
-      await m.click(`#provider-${id} .manage`);
-      expect(m.h.target.querySelector(`#provider-${id} .key-editor`)?.textContent).toContain('This key is shared by Scribe v2 and Scribe v3.');
-    }
-    expect(m.patches).toEqual([]);
-    await m.click('#provider-elevenlabs-scribe-v2 .manage');
-    await m.click('[aria-label="Use model Scribe v3"]');
-    expect(m.h.target.querySelector('dialog[open]')).toBeNull();
-    expect(m.patches).toEqual([{ providerId: 'elevenlabs-scribe-v3', transcriptionSource: 'hosted' }]);
-    expect(m.credentials.filter(command => command !== 'provider_api_key_presence')).toEqual([]);
     expect(m.h.target.querySelector('.destination')?.textContent).toContain('ElevenLabs Scribe v3');
-    expect(cards('[aria-labelledby="older-models"]')).toEqual(['xai-stt']);
-    expect(m.h.target.querySelector('.key-editor')).toBeNull();
-    expect(m.h.window.document.activeElement?.closest('article')?.id).toBe('provider-elevenlabs-scribe-v3');
-
-    await m.click('[aria-label="Manage key for xAI"]');
+    expect(m.h.target.querySelectorAll('article')).toHaveLength(4);
+    m.credentials.length = 0;
+    expect(m.h.target.querySelector(`${card(v3)} .warning`)?.textContent).toContain('Key needs attention');
+    await m.click(`${card(v3)} .manage`);
     await m.click('.remove-key');
     await m.click('dialog[open] button:last-child');
-    expect(m.keyTargets).toEqual(['xai-stt']);
-    expect(cards('')).toEqual(['groq-whisper-turbo', 'openai-gpt-4o-mini-transcribe', 'elevenlabs-scribe-v3', 'deepgram-nova-3']);
-    expect(m.focus()).toBe('Hosted models');
-    expect(m.h.target.querySelector('#older-models')).toBeNull();
-    expect(hosted()).toContain('1 key saved');
-    expect(m.read().providerId).toBe('elevenlabs-scribe-v3');
+    expect(m.keyTargets).toEqual([v3]);
+    expect(m.read().providerKeySaved).toMatchObject({ [scribeAccount]: false, 'mistral-voxtral-3': true });
+    expect(hosted()).toContain('0 keys saved');
+    expect(m.read().providerId).toBe(v3);
     // The lock is free again, so the next card opens.
     await m.click('[aria-label="Add key for Deepgram"]');
     expect(m.h.target.querySelector('.key-editor h4')?.textContent).toBe('Deepgram API key');
   } finally { await m.h.cleanup(); }
 });
 
-test('either Scribe card finds, checks and removes the shared key while Local stays selected', async () => {
-  const m = await mount(snapshot(1, 'installed'), 'local', false, q4, { providerId: 'elevenlabs-scribe-v2' });
-  const v2 = 'elevenlabs-scribe-v2', v3 = 'elevenlabs-scribe-v3';
-  const actions = () => [v2, v3].map(id => m.h.target.querySelector(`#provider-${id} .manage`)?.textContent?.trim());
+test('the Scribe v3 card finds, checks and removes the Scribe v2 key while Local stays selected', async () => {
+  const m = await mount(snapshot(1, 'installed'), 'local', false, q4, { providerId: v3, providerKeySaved: { 'groq-whisper-turbo': true } });
+  const action = () => m.h.target.querySelector(`${card(v3)} .manage`)?.textContent?.trim();
   try {
     await m.providers();
     await m.click('[data-section="hosted"]');
-    expect(actions()).toEqual(['Add key', 'Add key']);
-    for (const [first, second] of [[v3, v2], [v2, v3]]) {
-      m.keyTargets.length = 0;
-      await m.click(`#provider-${first} .manage`);
-      await m.click('.find-key');
-      expect(actions()).toEqual(['Manage key', 'Manage key']);
-      expect(m.h.target.querySelector('[data-section="hosted"]')?.textContent).toContain('1 key saved');
-      await m.click('.check-key');
-      expect(m.read().providerKeyStatuses).toEqual({ [v2]: 'valid' });
-      await m.click(`#provider-${second} .manage`);
-      await m.click('.check-key');
-      await m.click('.remove-key');
-      await m.click('dialog[open] button:last-child');
-      expect(m.keyTargets).toEqual([first, first, second, second]);
-      expect(actions()).toEqual(['Add key', 'Add key']);
-      expect(m.read().providerKeyStatuses).toEqual({ [v2]: 'unchecked' });
-      await m.click(`#provider-${second} .manage`);
-    }
-    expect(m.read()).toMatchObject({ transcriptionSource: 'local', providerId: v2 });
-    await m.click(`#provider-${v3} .manage`);
+    expect(action()).toBe('Add key');
+    await m.click(`${card(v3)} .manage`);
+    await m.click('.find-key');
+    expect(action()).toBe('Manage key');
+    expect(m.h.target.querySelector('[data-section="hosted"]')?.textContent).toContain('2 keys saved');
+    await m.click('.check-key');
+    expect(m.read().providerKeyStatuses).toEqual({ [scribeAccount]: 'valid' });
+    await m.click('.remove-key');
+    await m.click('dialog[open] button:last-child');
+    expect(m.keyTargets).toEqual([v3, v3, v3]);
+    expect(action()).toBe('Add key');
+    expect(m.read().providerKeyStatuses).toEqual({ [scribeAccount]: 'unchecked' });
     await m.click('.find-key');
     m.patches.length = 0;
     await m.click('[aria-label="Use model Scribe v3"]');
     expect(m.h.target.querySelector('dialog[open]')?.textContent).toContain('ElevenLabs for Scribe v3');
     expect(m.h.target.querySelector('dialog[open]')?.textContent).toContain('ElevenLabs Scribe v3 also receive your favorite languages');
     await m.click('dialog[open] button:first-child');
-    // Scribe v2 detects speech and receives no favorites, so its switch does not disclose any.
-    await m.click('[aria-label="Use model Scribe v2"]');
-    expect(m.h.target.querySelector('dialog[open]')?.textContent).toContain('ElevenLabs for Scribe v2');
+    // Groq detects speech and receives no favorites, so its switch does not disclose any.
+    await m.click('[aria-label="Use model Whisper Large v3 Turbo"]');
+    expect(m.h.target.querySelector('dialog[open]')?.textContent).toContain('Groq for Whisper Large v3 Turbo');
     expect(m.h.target.querySelector('dialog[open]')?.textContent).not.toContain('favorite languages');
     await m.click('dialog[open] button:first-child');
     expect(m.patches).toEqual([]);
-    expect(m.read()).toMatchObject({ transcriptionSource: 'local', providerId: v2 });
+    expect(m.read()).toMatchObject({ transcriptionSource: 'local', providerId: v3 });
     await m.click('[aria-label="Use model Scribe v3"]');
     await m.click('dialog[open] button:last-child');
     expect(m.patches).toEqual([{ providerId: v3, transcriptionSource: 'hosted' }]);
   } finally { await m.h.cleanup(); }
 });
 
-test('Setup moves focus to its heading when the focused older model leaves', async () => {
-  const m = await mount(snapshot(1, 'missing'), 'hosted', false, q4, { providerId: 'elevenlabs-scribe-v2' });
+test.each(['Setup', 'Hosted models'])('a focused card in %s stays focused when another window changes the model', async (page) => {
+  const m = await mount(snapshot(1, 'missing'), 'hosted', false, q4, { providerId: 'deepgram-nova-3' });
   try {
-    await m.settings();
-    await m.click('.setup-entry');
-    await m.click('.first-launch .primary');
-    expect(m.h.target.querySelector('#setup-hosted')?.textContent).toBe('Hosted · ElevenLabs Scribe v2');
-    m.h.target.querySelector<HTMLButtonElement>('#provider-elevenlabs-scribe-v2')!.focus();
+    if (page === 'Setup') {
+      await m.settings();
+      await m.click('.setup-entry');
+      await m.click('.first-launch .primary');
+      expect(m.h.target.querySelector('#setup-hosted')?.textContent).toBe('Hosted · Deepgram Nova-3');
+    } else {
+      await m.providers();
+      await m.click('[data-section="hosted"]');
+    }
+    const focused = m.h.target.querySelector<HTMLButtonElement>(card('deepgram-nova-3') + (page === 'Setup' ? '' : ' .manage'))!;
+    focused.focus();
     await m.externalSelection();
-    expect(m.h.target.querySelector('#provider-elevenlabs-scribe-v2')).toBeNull();
-    expect(m.focus()).toBe('Provider');
+    expect(m.read().providerId).toBe(v3);
+    expect(m.h.window.document.activeElement).toBe(focused as never);
   } finally { await m.h.cleanup(); }
 });
 
-test('Hosted models moves focus to its heading when the focused older card leaves with no editor open', async () => {
-  const m = await mount(snapshot(1, 'missing'), 'hosted', false, q4, { providerId: 'elevenlabs-scribe-v2' });
+// Keep: the move is announced on every page, reads no key, and ends only by a saved choice.
+test.each([true, false])('a moved Scribe setup with its key saved %p explains Scribe v3 until Got it', async (saved) => {
+  const m = await mount(snapshot(1, 'missing'), 'hosted', false, q4, { providerId: v3, movedFromScribeV2: true,
+    providerKeySaved: { [scribeAccount]: saved, 'groq-whisper-turbo': true, 'xai-stt': true, 'mistral-voxtral-3': true } });
+  const name = 'Scribe v3 update';
+  try {
+    // Every notice shows at once and none takes focus.
+    expect(notices(m)).toEqual([name, 'Unused xAI key', 'Unused Mistral key']);
+    expect(m.h.window.document.activeElement).toBe(m.h.window.document.body as never);
+    const text = notice(m, name).textContent!;
+    expect(text).toContain('Scribe v2 is no longer available, so Echo changed your Hosted model to Scribe v3.');
+    expect(text).toContain('$0.20 per audio hour. Key terms from Phrasebook add 20%.');
+    expect(text.includes('It uses your saved ElevenLabs key.')).toBe(saved);
+    expect(text.includes('Add an ElevenLabs key in Transcription > Hosted models before you record with it.')).toBe(!saved);
+    expect(m.h.target.querySelector('.provider-label')?.textContent).toBe('ElevenLabs');
+    for (const page of ['Phrasebook', 'Transcription', 'AI Correction', 'Settings', 'History']) {
+      await m.click(`nav [aria-label="${page}"]`);
+      expect(notices(m)).toContain(name);
+    }
+    expect(m.writes).toEqual([]);
+
+    m.reject(true);
+    const button = await press(m, name, 'Got it');
+    expect(notice(m, name).querySelector('[role="alert"]')?.textContent).toBe('Echo couldn’t save this. Try again.');
+    expect(m.h.window.document.activeElement).toBe(button as never);
+    expect(m.read().movedFromScribeV2).toBe(true);
+    m.reject(false);
+    m.writes.length = 0;
+    await press(m, name, 'Got it');
+    expect(m.writes).toEqual([{ expectedRevision: 1, patch: { providerId: v3 } }]);
+    expect(notices(m)).toEqual(['Unused xAI key', 'Unused Mistral key']);
+    expect(m.focus()).toBe('History');
+    expect(m.read().providerId).toBe(v3);
+    expect(m.keyTargets).toEqual([]);
+    expect(m.credentials.filter(command => command !== 'provider_api_key_presence')).toEqual([]);
+  } finally { await m.h.cleanup(); }
+});
+
+test('choosing another model ends the Scribe move without touching the ElevenLabs key', async () => {
+  const m = await mount(snapshot(1, 'missing'), 'hosted', false, q4, { providerId: v3, movedFromScribeV2: true,
+    providerKeySaved: { [scribeAccount]: true, 'groq-whisper-turbo': true } });
   try {
     await m.providers();
     await m.click('[data-section="hosted"]');
-    m.h.target.querySelector<HTMLButtonElement>('#provider-elevenlabs-scribe-v2 .manage')!.focus();
-    expect(m.h.target.querySelector('.key-editor')).toBeNull();
-    await m.externalSelection();
-    expect(m.h.target.querySelector('#provider-elevenlabs-scribe-v2')).toBeNull();
-    expect(m.focus()).toBe('Hosted models');
+    await m.click(`${card('groq-whisper-turbo')} .use-model`);
+    expect(notices(m)).toEqual([]);
+    expect(m.read()).toMatchObject({ providerId: 'groq-whisper-turbo', providerKeySaved: { [scribeAccount]: true } });
+    expect(m.keyTargets).toEqual([]);
+  } finally { await m.h.cleanup(); }
+});
+
+for (const [account, provider, model] of [['xai-stt', 'xAI', 'xAI Grok Voice 2.0'], ['mistral-voxtral-3', 'Mistral', 'Mistral Voxtral Mini 3']] as const) {
+  const other = account === 'xai-stt' ? 'mistral-voxtral-3' : 'xai-stt';
+
+  // Keep: with a removed model saved, every surface asks for a choice and no key can be checked.
+  test.each([true, false])(`Hosted ${model} with its key saved %p asks for a model on every page`, async (saved) => {
+    const m = await mount(snapshot(1, 'missing'), 'hosted', false, q4, { providerId: account,
+      providerKeySaved: { [account]: saved, 'groq-whisper-turbo': true } });
+    const name = 'Choose a transcription model';
+    try {
+      expect(notices(m)).toEqual([name]);
+      const text = notice(m, name).textContent!;
+      expect(text).toContain(`${model} is no longer available. Choose a Hosted or Local model before you record.`);
+      expect(text.includes(`Saving your choice deletes your saved ${provider} key.`)).toBe(saved);
+      expect(m.h.target.querySelector('.provider-label')?.textContent).toBe('Choose a model');
+      await m.settings();
+      await m.click('.setup-entry');
+      await m.click('.first-launch .primary');
+      expect(notices(m)).toEqual([name]);
+      expect(m.h.target.querySelector('#setup-hosted')?.textContent).toBe('Hosted · Choose a model');
+      expect(m.h.target.querySelector('.provider[aria-pressed="true"]')).toBeNull();
+      await press(m, name, 'Open Hosted models');
+      expect(m.focus()).toBe('Hosted models');
+      expect(m.h.target.querySelector('.destination')?.textContent).toBe('Next recording · Choose a model');
+      expect(m.h.target.querySelector('.model-card.active')).toBeNull();
+      expect(m.h.target.querySelectorAll('.use-model')).toHaveLength(4);
+      await m.click(`${card('groq-whisper-turbo')} .manage`);
+      await m.click('.check-key');
+      expect(m.h.target.querySelector('.check-result')?.textContent).toContain('Choose a model before you check a key.');
+      expect(m.patches).toEqual([]);
+      expect(m.credentials.filter(command => command !== 'provider_api_key_presence')).toEqual([]);
+    } finally { await m.h.cleanup(); }
+  });
+
+  // Keep: the choice is committed first, then only the replaced model's own key is deleted.
+  test.each([
+    ['deleted', `Your ${provider} key was deleted.`],
+    ['not_found', `No saved ${provider} key was found.`],
+    ['failed', `Echo couldn’t delete your ${provider} key. Try again.`],
+    ['unconfirmed', `Echo couldn’t confirm deletion of your ${provider} key. Check your system credential store.`]
+  ] as const)(`choosing Hosted after ${provider} reports a %s deletion and keeps the choice`, async (outcome, message) => {
+    const m = await mount(snapshot(1, 'missing'), 'hosted', false, q4, { providerId: account,
+      providerKeySaved: { [account]: true, [other]: true } });
+    const gone = outcome === 'deleted' || outcome === 'not_found';
+    const unused = [`Unused ${provider} key`], untouched = `Unused ${provider === 'xAI' ? 'Mistral' : 'xAI'} key`;
+    try {
+      m.answerDeletion(outcome);
+      await press(m, 'Choose a transcription model', 'Open Hosted models');
+      await m.click(`${card('deepgram-nova-3')} .use-model`);
+      expect(m.patches).toEqual([{ providerId: 'deepgram-nova-3', transcriptionSource: 'hosted' }]);
+      expect(m.deletions).toEqual([[account, 'hosted', 'deepgram-nova-3']]);
+      expect(outcomes(m)).toEqual([message]);
+      expect(m.read().providerKeySaved).toEqual({ [account]: !gone, [other]: true });
+      expect(m.h.window.document.activeElement?.closest('article')?.id).toBe('provider-deepgram-nova-3');
+      expect(notices(m).sort()).toEqual([...(gone ? [] : unused), untouched].sort());
+      if (gone) {
+        await m.settings();
+        expect(outcomes(m)).toEqual([]);
+        return;
+      }
+      // The failed deletion keeps its button, and a retry keeps the focus there.
+      const button = await press(m, unused[0], 'Delete key');
+      expect(outcomes(m)).toEqual([message]);
+      expect(m.h.window.document.activeElement).toBe(button as never);
+      m.answerDeletion('not_found');
+      await press(m, unused[0], 'Delete key');
+      expect(outcomes(m)).toEqual([`No saved ${provider} key was found.`]);
+      expect(notices(m)).toEqual([untouched]);
+      expect(m.focus()).toBe('Transcription');
+      expect(m.deletions.map(([id]) => id)).toEqual([account, account, account]);
+      expect(m.read().providerId).toBe('deepgram-nova-3');
+    } finally { await m.h.cleanup(); }
+  });
+
+  test(`choosing Local after Hosted ${provider} deletes its key once the choice is saved`, async () => {
+    const m = await mount(snapshot(1, 'installed'), 'hosted', false, q4, { providerId: account, providerKeySaved: { [account]: true, [other]: true } });
+    try {
+      await m.local();
+      m.reject(true);
+      await m.choose('local');
+      expect(m.deletions).toEqual([]);
+      m.reject(false);
+      await m.choose('local');
+      expect(m.deletions).toEqual([[account, 'local', account]]);
+      expect(m.read()).toMatchObject({ transcriptionSource: 'local', providerKeySaved: { [account]: false, [other]: true } });
+      expect(outcomes(m)).toEqual([`Your ${provider} key was deleted.`]);
+    } finally { await m.h.cleanup(); }
+  });
+
+  test(`a choice without a saved ${provider} key deletes nothing`, async () => {
+    const m = await mount(snapshot(1, 'missing'), 'hosted', false, q4, { providerId: account, providerKeySaved: { [other]: true } });
+    try {
+      await press(m, 'Choose a transcription model', 'Open Hosted models');
+      await m.click(`${card('deepgram-nova-3')} .use-model`);
+      expect(m.read().providerId).toBe('deepgram-nova-3');
+      expect(m.deletions).toEqual([]);
+      expect(outcomes(m)).toEqual([]);
+    } finally { await m.h.cleanup(); }
+  });
+
+  // Keep: Local ignores the removed model until the user asks for Hosted, which then needs a choice.
+  test(`Local with a dormant ${provider} model opens Hosted models instead of switching to it`, async () => {
+    const m = await mount(snapshot(1, 'installed'), 'local', false, q4, { providerId: account,
+      providerKeySaved: { [account]: true, 'groq-whisper-turbo': true } });
+    try {
+      expect(notices(m)).toEqual([`Unused ${provider} key`]);
+      expect(notice(m, `Unused ${provider} key`).textContent)
+        .toContain(`Echo no longer offers ${provider} transcription, but your ${provider} key is still saved.`);
+      await m.local();
+      await m.choose('hosted');
+      expect(m.writes).toEqual([]);
+      expect(m.h.target.querySelector('dialog[open]')).toBeNull();
+      expect(m.focus()).toBe('Hosted models');
+      expect(m.read()).toMatchObject({ transcriptionSource: 'local', providerId: account });
+      // Local stays selected, so a model still needs its key and the usual consent.
+      expect(m.h.target.querySelectorAll('.use-model')).toHaveLength(1);
+      await m.click(`${card('groq-whisper-turbo')} .use-model`);
+      expect(m.h.target.querySelector('dialog[open]')?.textContent).toContain('Groq for Whisper Large v3 Turbo');
+      await m.click('dialog[open] button:first-child');
+      expect(m.writes).toEqual([]);
+      await m.click(`${card('groq-whisper-turbo')} .use-model`);
+      await m.click('dialog[open] button:last-child');
+      expect(m.read()).toMatchObject({ transcriptionSource: 'hosted', providerId: 'groq-whisper-turbo' });
+      // The warned deletion belongs to a Hosted choice only. This key waits for Delete key.
+      expect(m.deletions).toEqual([]);
+      expect(notices(m)).toEqual([`Unused ${provider} key`]);
+    } finally { await m.h.cleanup(); }
+  });
+}
+
+// Keep: Setup is a page like any other, so a tile there is a choice with the same consequences.
+test('choosing a tile in Setup replaces a removed model and deletes its key', async () => {
+  const m = await mount(snapshot(1, 'missing'), 'hosted', false, q4, { providerId: 'xai-stt', providerKeySaved: { 'xai-stt': true, 'mistral-voxtral-3': true } });
+  try {
+    // With no other key saved, Echo opens Setup by itself.
+    await m.click('.first-launch .primary');
+    expect(notices(m)).toEqual(['Choose a transcription model', 'Unused Mistral key']);
+    await m.click(card('openai-gpt-4o-mini-transcribe'));
+    expect(m.deletions).toEqual([['xai-stt', 'hosted', 'openai-gpt-4o-mini-transcribe']]);
+    expect(outcomes(m)).toEqual(['Your xAI key was deleted.']);
+    expect(notices(m)).toEqual(['Unused Mistral key']);
+    expect(m.h.target.querySelector('#setup-hosted')?.textContent).toBe('Hosted · OpenAI GPT-Transcribe');
+    expect(m.h.window.document.activeElement?.id).toBe('provider-openai-gpt-4o-mini-transcribe');
+  } finally { await m.h.cleanup(); }
+});
+
+test('a recording in progress blocks the replacement and the deletion that follows it', async () => {
+  const m = await mount(snapshot(1, 'missing'), 'hosted', false, q4, { providerId: 'xai-stt', providerKeySaved: { 'xai-stt': true } });
+  try {
+    await press(m, 'Choose a transcription model', 'Open Hosted models');
+    await m.state('recording');
+    await m.click(`${card('deepgram-nova-3')} .use-model`);
+    expect(m.writes).toEqual([]);
+    expect(m.deletions).toEqual([]);
+    expect(m.read().providerId).toBe('xai-stt');
+  } finally { await m.h.cleanup(); }
+});
+
+test('Delete key runs once while it is pending', async () => {
+  const m = await mount(snapshot(1, 'missing'), 'hosted', false, q4, { providerKeySaved: { 'groq-whisper-turbo': true, 'xai-stt': true } });
+  try {
+    const release = m.hold();
+    const button = await press(m, 'Unused xAI key', 'Delete key');
+    expect(button.getAttribute('aria-disabled')).toBe('true');
+    expect(button.hasAttribute('disabled')).toBe(false);
+    await press(m, 'Unused xAI key', 'Delete key');
+    release(); await m.settle();
+    expect(m.keyTargets).toEqual(['xai-stt']);
+    expect(outcomes(m)).toEqual(['Your xAI key was deleted.']);
+    expect(m.focus()).toBe('History');
   } finally { await m.h.cleanup(); }
 });
 
@@ -870,7 +1090,7 @@ test('a later committed destination wins over a rejected activation without stal
     await m.externalSelection();
     release();
     await m.settle();
-    expect(m.h.target.querySelector('.provider-label')?.textContent).toBe('xAI');
+    expect(m.h.target.querySelector('.provider-label')?.textContent).toBe('ElevenLabs');
     expect(m.h.target.querySelector('.model-card.active')?.textContent).toContain('Add key');
     expect(m.h.target.querySelector('.model-card.active')?.textContent).toContain('A key is required');
     expect(m.h.target.querySelector('[role="alert"]')).toBeNull();
@@ -920,7 +1140,7 @@ function described(m: Awaited<ReturnType<typeof mount>>, node: Pick<HTMLButtonEl
 // Keep: a privacy choice must save alone, never show an uncommitted position, and send nothing.
 test.each(['hosted', 'local'] as const)('model switches save only their own setting while %s is selected', async (source) => {
   const m = await mount(snapshot(1, 'installed'), source, false, q4, {
-    providerKeySaved: { 'deepgram-nova-3': true, 'xai-stt': true } });
+    providerKeySaved: { 'deepgram-nova-3': true } });
   const scribe = '#provider-elevenlabs-scribe-v3 [role="switch"]', deepgram = '#provider-deepgram-nova-3 [role="switch"]';
   const at = (selector: string) => m.h.target.querySelector<HTMLButtonElement>(selector)!;
   const state = (selector: string) => ['aria-checked', 'aria-disabled'].map(name => at(selector).getAttribute(name));
@@ -929,11 +1149,10 @@ test.each(['hosted', 'local'] as const)('model switches save only their own sett
     await m.click('[data-section="hosted"]');
     m.credentials.length = 0;
     const destination = m.h.target.querySelector('.destination')?.textContent;
-    // Groq, OpenAI and the older xAI show no switch. Scribe v3 shows one without a key.
+    // Groq and OpenAI show no switch. Scribe v3 shows one without a key.
     expect([...m.h.target.querySelectorAll('.model-card [role="switch"]')].map(node => [node.closest('article')!.id, node.getAttribute('aria-label')])).toEqual([
       ['provider-elevenlabs-scribe-v3', 'Keep filler words'], ['provider-deepgram-nova-3', 'Share audio for training']
     ]);
-    expect(m.h.target.querySelector('#provider-xai-stt')).not.toBeNull();
     for (const text of ['Off: Scribe v3 leaves out', 'On: Echo asks it to keep them', 'next recording']) expect(described(m, at(scribe))).toContain(text);
     for (const text of ['Off: Deepgram keeps your audio only as long as', 'On: your requests join', 'can’t recall audio already shared', 'next recording']) {
       expect(described(m, at(deepgram))).toContain(text);

@@ -24,10 +24,13 @@ pub(crate) fn freeze_settings(
     models: &std::sync::Arc<crate::services::local_models::LocalModels>,
     speech: Option<&crate::services::apple_speech::AppleSpeech>,
 ) -> Result<FrozenJobSettings, SttJobError> {
-    let provider_id = saved_provider(&settings)?;
-    let mut frozen = freeze_provider_settings(&settings, provider_id)?;
+    // Local keeps the saved Hosted model only for a later switch, so a removed one is no error.
+    let provider_id = match settings.transcription_source {
+        TranscriptionSource::Hosted => Some(saved_provider(&settings)?),
+        TranscriptionSource::Local => None,
+    };
+    let mut frozen = freeze_with(&settings, provider_id)?;
     if settings.transcription_source == TranscriptionSource::Local {
-        frozen.prompt = None;
         frozen.language = None;
         frozen.keyterms.clear();
         use crate::services::local_engine::Engine;
@@ -53,6 +56,9 @@ pub(crate) fn freeze_settings(
 }
 
 fn saved_provider(settings: &PersistedSettings) -> Result<ProviderId, SttJobError> {
+    if settings.needs_hosted_model() {
+        return Err(SttJobError::hosted_model_required());
+    }
     ProviderId::try_from(settings.provider_id.as_str()).map_err(|_| {
         SttJobError::new(
             SttJobErrorCode::UnsupportedProvider,
@@ -80,8 +86,15 @@ pub(super) fn freeze_provider_settings(
     settings: &PersistedSettings,
     provider_id: ProviderId,
 ) -> Result<FrozenJobSettings, SttJobError> {
+    freeze_with(settings, Some(provider_id))
+}
+
+fn freeze_with(
+    settings: &PersistedSettings,
+    provider_id: Option<ProviderId>,
+) -> Result<FrozenJobSettings, SttJobError> {
     let language_context = language_context(settings)?;
-    let prompt = transcription_prompt(provider_id, settings);
+    let prompt = provider_id.and_then(|id| transcription_prompt(id, settings));
     Ok(FrozenJobSettings {
         voice_isolation: settings.voice_isolation,
         correction: None,
@@ -183,15 +196,13 @@ pub(super) async fn resolve_credential(
     app: &AppHandle<impl tauri::Runtime>,
     settings: FrozenJobSettings,
 ) -> Result<String, SttJobError> {
-    if settings.local.is_some() {
-        return Err(SttJobError::invalid());
-    }
+    let provider = settings.hosted_provider()?;
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         resolve_credential_with(
             &app.state::<credentials::CredentialService>(),
             &app.state::<EchoStorage>(),
-            settings,
+            provider,
             |update| crate::commands::storage::events::emit_settings(&app, update),
         )
     })
@@ -202,11 +213,11 @@ pub(super) async fn resolve_credential(
 fn resolve_credential_with(
     service: &credentials::CredentialService,
     storage: &EchoStorage,
-    settings: FrozenJobSettings,
+    provider: ProviderId,
     publish: impl FnOnce(&crate::storage::SettingsUpdate),
 ) -> Result<String, SttJobError> {
     service
-        .resolve(storage, settings.provider_id, publish)
+        .resolve(storage, provider, publish)
         .map_err(credential_error)
 }
 
@@ -216,16 +227,16 @@ pub(super) fn persist_provider_status(
     settings: &FrozenJobSettings,
     status: &str,
 ) {
-    if settings.local.is_some() {
+    let Ok(provider) = settings.hosted_provider() else {
         return;
-    }
+    };
     let storage = app.state::<EchoStorage>();
     let service = app.try_state::<credentials::CredentialService>();
     let change = service
         .as_ref()
         .filter(|_| status == "invalid")
-        .and_then(|service| service.polish.speech_change(settings.provider_id));
-    let result = save_provider_status(&storage, settings, status);
+        .and_then(|service| service.polish.speech_change(provider));
+    let result = save_provider_status(&storage, provider, status);
     drop(change);
     match result {
         Ok(Some(update)) => {
@@ -238,10 +249,10 @@ pub(super) fn persist_provider_status(
 
 fn save_provider_status(
     storage: &EchoStorage,
-    frozen: &FrozenJobSettings,
+    provider: ProviderId,
     status: &str,
 ) -> crate::storage::StorageResult<Option<crate::storage::SettingsUpdate>> {
-    let id = frozen.provider_id.account().as_str();
+    let id = provider.account();
     loop {
         let current = storage.read_settings()?;
         if current
@@ -272,6 +283,77 @@ mod tests {
     use super::*;
     use crate::storage::test_support::{cleanup, initialized, test_database};
 
+    // Keep: a removed model blocks Hosted work and the key check that would contact a provider,
+    // while Local keeps recording with the same saved id.
+    #[test]
+    fn a_removed_hosted_model_blocks_hosted_work_and_key_checks_but_not_local() {
+        use crate::services::{credentials::tests::CountingStore, local_models::LocalModels};
+        let dir = tempfile::tempdir().unwrap();
+        let models = std::sync::Arc::new(LocalModels::new(dir.path().into()));
+        let path = dir.path().join("settings.sqlite3");
+        let store = CountingStore::default();
+        let app = tauri::test::mock_builder()
+            .manage(credentials::CredentialService::new(store.clone()))
+            .manage(initialized(&path))
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let storage = app.state::<EchoStorage>();
+        storage
+            .set_provider_key_saved("deepgram-nova-3", true)
+            .unwrap();
+        for id in providers::retired::ACCOUNTS {
+            rusqlite::Connection::open(&path)
+                .unwrap()
+                .execute(
+                    "UPDATE settings SET value_json=json_set(value_json,'$.providerId',?1)",
+                    [id],
+                )
+                .unwrap();
+            let hosted = storage.read_settings().unwrap().settings;
+            let required = SttJobError::hosted_model_required();
+            assert_eq!(
+                serde_json::to_value(&required).unwrap(),
+                serde_json::json!({
+                    "code": "hosted_model_required", "stage": "settings", "retryable": false,
+                    "message": "Choose a transcription model in Transcription > Hosted models.",
+                })
+            );
+            assert_eq!(
+                freeze_settings(hosted.clone(), &models, None).unwrap_err(),
+                required
+            );
+            assert_eq!(phrasebook_fit(&hosted).unwrap_err(), required);
+            // The app manages no HTTP client, so a check that got further would panic.
+            for checked in ["deepgram-nova-3", id] {
+                let request = serde_json::json!({"providerId": checked});
+                let error = tauri::async_runtime::block_on(super::super::probe::probe_provider(
+                    serde_json::from_value(request).unwrap(),
+                    app.handle().clone(),
+                ))
+                .unwrap_err();
+                let refused = if checked == id {
+                    SttJobErrorCode::InvalidJob
+                } else {
+                    SttJobErrorCode::HostedModelRequired
+                };
+                assert_eq!(error.code, refused);
+            }
+
+            let local = PersistedSettings {
+                transcription_source: TranscriptionSource::Local,
+                phrasebook_terms: vec!["Fixture".into()],
+                ..hosted
+            };
+            let fit = phrasebook_fit(&local).unwrap();
+            assert_eq!((fit.provider_id, fit.saved, fit.sent), (None, 1, 0));
+            let frozen = freeze_settings(local, &models, None).unwrap();
+            assert_eq!(frozen.provider_id, None);
+            assert!(frozen.hosted_provider().is_err());
+            frozen.local.unwrap().stop();
+        }
+        assert!(store.calls().is_empty());
+    }
+
     // Keep: explicit check and transcription share missing-vs-denied reconciliation and public error codes.
     #[test]
     fn credentials_resolution_distinguishes_missing_items_from_access_denial() {
@@ -294,10 +376,7 @@ mod tests {
                 }
                 store.reset_calls();
                 let updates = std::cell::Cell::new(0);
-                let settings =
-                    freeze_provider_settings(&storage.read_settings().unwrap().settings, provider)
-                        .unwrap();
-                let error = resolve_credential_with(&service, &storage, settings, |_| {
+                let error = resolve_credential_with(&service, &storage, provider, |_| {
                     updates.set(updates.get() + 1);
                 })
                 .unwrap_err();
@@ -312,7 +391,7 @@ mod tests {
                 assert_eq!(updates.get(), if denied { 0 } else { 1 });
                 assert_eq!(
                     storage.read_settings().unwrap().settings.provider_key_saved
-                        [provider.account().as_str()],
+                        [provider.account()],
                     denied
                 );
                 assert_eq!(store.calls(), ["construct", "read"]);
@@ -351,9 +430,7 @@ mod tests {
         };
         let save_valid = |id: ProviderId| {
             service.save(&db, id, "synthetic", |_| {}).unwrap();
-            let settings = db.read_settings().unwrap().settings;
-            let frozen = freeze_provider_settings(&settings, id).unwrap();
-            save_provider_status(&db, &frozen, "valid").unwrap();
+            save_provider_status(&db, id, "valid").unwrap();
         };
         let reject = |id: ProviderId, from_dashboard: bool| {
             let current = db.read_settings().unwrap();
@@ -414,10 +491,10 @@ mod tests {
                     assert_eq!(*entry, before[i])
                 }
             }
-            // AI Correction never observes the Voxtral speech key.
+            // AI Correction never observes the Deepgram speech key.
             let snapshot = || serde_json::to_value(service.polish.snapshot().unwrap()).unwrap();
             let before = snapshot();
-            let id = ProviderId::MistralVoxtral3;
+            let id = ProviderId::DeepgramNova3;
             save_valid(id);
             reject(id, from_dashboard);
             assert_eq!(snapshot(), before);
@@ -428,27 +505,22 @@ mod tests {
     fn provider_warnings_persist_and_repeated_status_does_not_write() {
         let path = test_database("echo-provider-status");
         let storage = initialized(&path);
-        // Scribe v3 records its outcome against the key it shares with Scribe v2.
+        // Scribe v3 records its outcome under the name its key was first saved with.
         for (id, account) in [
             (ProviderId::GroqWhisperTurbo, "groq-whisper-turbo"),
             (ProviderId::ElevenLabsScribeV3, "elevenlabs-scribe-v2"),
-            (ProviderId::ElevenLabsScribeV2, "elevenlabs-scribe-v2"),
         ] {
             let before = storage
                 .read_settings()
                 .unwrap()
                 .settings
                 .provider_key_statuses;
-            let frozen =
-                freeze_provider_settings(&storage.read_settings().unwrap().settings, id).unwrap();
             for status in ["invalid", "valid"] {
-                let update = save_provider_status(&storage, &frozen, status)
-                    .unwrap()
-                    .unwrap();
+                let update = save_provider_status(&storage, id, status).unwrap().unwrap();
                 let mut expected = before.clone();
                 expected.insert(account.into(), status.into());
                 assert_eq!(update.current.settings.provider_key_statuses, expected);
-                assert!(save_provider_status(&storage, &frozen, status)
+                assert!(save_provider_status(&storage, id, status)
                     .unwrap()
                     .is_none());
             }
@@ -572,13 +644,13 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            freeze_provider_settings(&settings, ProviderId::XaiStt)
+            freeze_provider_settings(&settings, ProviderId::DeepgramNova3)
                 .unwrap()
                 .keyterms,
             settings.phrasebook_terms
         );
         assert_eq!(
-            freeze_provider_settings(&settings, ProviderId::XaiStt)
+            freeze_provider_settings(&settings, ProviderId::DeepgramNova3)
                 .unwrap()
                 .prompt,
             None

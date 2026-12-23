@@ -22,6 +22,7 @@ pub enum EchoErrorCode {
     VoiceIsolationUnavailable,
     CaptureFailed,
     EmptyAudio,
+    HostedModelRequired,
     MissingProviderKey,
     ProviderTimeout,
     ProviderFailed,

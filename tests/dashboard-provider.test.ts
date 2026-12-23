@@ -32,7 +32,7 @@ async function providerHandlers(present = true, selectedId: ProviderId = provide
     },
     refreshProviderKeyPresence: async () => { calls.push("refresh"); if (failures.has('refresh')) throw new Error('private native detail'); present = stored; },
     runtime: () => offline ? undefined : ({ async setProviderApiKey(provider: ProviderId) { if (provider !== id) throw new Error('wrong provider'); saves++; calls.push('store'); await boundary('store'); stored = true; },
-      async deleteProviderApiKey(provider: ProviderId) { calls.push(`delete:${provider}`); if (rejection) throw rejection; stored = false; },
+      async deleteProviderApiKey(provider: ProviderId) { calls.push(`delete:${provider}`); if (rejection) throw rejection; stored = false; return 'deleted' as const; },
       async findProviderApiKey(provider: ProviderId) { calls.push(`find:${provider}`); await boundary('find'); if (rejection) throw rejection; if (outcome === 'found') stored = true; return outcome; },
       async probeProviderKey(request: { providerId: ProviderId }) { if (request.providerId !== id) throw new Error('wrong provider'); calls.push('probe'); resolvedStatuses.push(settings.providerKeyStatuses?.[keyAccount(id)]); await boundary('probe'); if (rejection) throw rejection; return { ok: true as const, providerId: id, providerModel: providerOptions.find((p) => p.id === id)!.model, timings: { backendMs: 10 } }; } })
   };
@@ -173,8 +173,8 @@ test('check feedback includes the success time or a sanitized retryable failure 
 // Keep: a refused request can mean a retired model, so it names the way out. It says nothing
 // about the key and changes no destination.
 test('a refused request keeps the key status and points to another Hosted model', async () => {
-  const h = await providerHandlers(true, 'mistral-voxtral-3');
-  await h.ctx.updateSettings({ providerId: h.id, providerKeyStatuses: { 'mistral-voxtral-3': 'valid' } });
+  const h = await providerHandlers(true, 'deepgram-nova-3');
+  await h.ctx.updateSettings({ providerId: h.id, providerKeyStatuses: { 'deepgram-nova-3': 'valid' } });
   const before = structuredClone(h.ctx.settings());
   h.reject({ code: 'provider_failed', message: 'private native detail' });
   await h.actions.checkAndSave(h.id);

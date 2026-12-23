@@ -2,22 +2,20 @@
   import { hostedLanguageNotice } from './languages-controller';
   import { dashboardGlow } from '../dashboard-motion';
   import { onDestroy, tick } from 'svelte';
-  import { providerOptions, ratesCheckedOn, type ProviderId } from '#lib/core/settings.ts';
+  import { providerOptions, ratesCheckedOn, selectedProvider, type ProviderId } from '#lib/core/settings.ts';
   import { getDashboardContext } from '../context.js';
-  import { createProviderController, keepCardFocus, sharesKey, visibleProviders, type ProviderState } from './provider-controller';
+  import { createProviderController, type ProviderState } from './provider-controller';
   import { modelFacts, modelLabel, names, sharingNotice } from './provider-selection';
   import { credentialStoreDescription, credentialStoreName, desktopPlatform } from './permissions-controller';
   import DashboardCard from '../layout/DashboardCard.svelte';
   import ProviderCheckLight from './ProviderCheckLight.svelte';
 
+  type Provider = typeof providerOptions[number];
   let { target }: { target?: ProviderId } = $props();
   const ctx = getDashboardContext();
   let platform = $derived(desktopPlatform(ctx.permissions()));
   let credentialStore = $derived(credentialStoreName(platform));
-  let provider = $derived(providerOptions.find((p) => p.id === (target ?? ctx.settings().providerId))!);
-  const visible = $derived(visibleProviders(ctx));
-  const older = $derived(visible.filter((option) => option.older));
-  let heading = $state<HTMLHeadingElement>();
+  let provider = $derived(selectedProvider({ providerId: target ?? ctx.settings().providerId }));
   const viewState = $state<ProviderState>({
     operation: { busy: false, checking: null, finding: null }, messages: {}, resultTones: {}, removalProvider: null
   });
@@ -29,7 +27,7 @@
   const focusUnclaimed = () => [null, document.body, findButton].includes(document.activeElement as HTMLButtonElement | null);
   const { providerLocked, configured, removable, warning, selectProvider,
     removalCurrent, invalidateRemoval, trapDialogFocus, requestRemoveKey, removeProviderKey, closeRemovalDialog, verifyProvider, confirmSave, cancelSave, pendingCurrent, invalidatePendingSave, findSavedKey, dispose } = createProviderController(ctx, viewState, {
-    tick, editor: () => target ?? ctx.settings().providerId,
+    tick, editor: () => provider?.id,
     dialog: () => ({
       showModal() { removalDialog?.showModal(); removalDialog?.querySelector<HTMLButtonElement>('button')?.focus(); },
       close() { removalDialog?.close(); }
@@ -46,23 +44,18 @@
     },
     focusFind: () => { if (focusUnclaimed()) findButton?.focus(); }
   });
-  let checking = $derived(viewState.operation.checking === provider.id);
-  let finding = $derived(viewState.operation.finding === provider.id);
-  let pendingMessage = $derived(checking ? `Checking key with ${provider.label}` : finding ? `Looking in ${credentialStore}` : '');
+  let checking = $derived(!!provider && viewState.operation.checking === provider.id);
+  let finding = $derived(!!provider && viewState.operation.finding === provider.id);
+  let pendingMessage = $derived(checking ? `Checking key with ${provider?.label}` : finding ? `Looking in ${credentialStore}` : '');
   $effect(() => {
     if (viewState.removalProvider && !removalCurrent()) invalidateRemoval();
     if (viewState.pendingSave && !pendingCurrent()) invalidatePendingSave();
   });
-  // Choosing a current model hides an older one that no longer qualifies.
-  $effect.pre(() => {
-    void visible;
-    void keepCardFocus(document.activeElement?.closest('.provider'), tick, () => heading ?? null);
-  });
   onDestroy(dispose);
 </script>
 
-{#snippet keyEditor()}
-  <p class="disclosure">Check key sends silent audio to {provider.label}. Provider charges may apply.{#if sharesKey(provider.id)} This key is shared by Scribe v2 and Scribe v3.{/if}</p>
+{#snippet keyEditor(provider: Provider)}
+  <p class="disclosure">Check key sends silent audio to {provider.label}. Provider charges may apply.</p>
   <div class="credential-row">
     <div class="field-wrap">
       <label class="sr-only" for="provider-key">{provider.label} API key</label>
@@ -82,46 +75,39 @@
   <p class="check-result" role="status">{#if pendingMessage || viewState.messages[provider.id]}{#if pendingMessage || viewState.resultTones[provider.id]}<span class="result-dot" class:loading={!!pendingMessage} class:success={viewState.resultTones[provider.id] === 'success'} class:error={viewState.resultTones[provider.id] === 'error'} aria-hidden="true"></span>{/if}{pendingMessage || viewState.messages[provider.id]}{/if}</p>
 {/snippet}
 
-{#snippet modelTile(option: typeof visible[number])}
-  <button {@attach dashboardGlow} id="provider-{option.id}" type="button" class="provider" aria-label={modelLabel(option.id)} aria-describedby="provider-facts-{option.id}{warning(option.id) ? ` provider-warning-${option.id}` : ''}" class:echo-lit={provider.id === option.id} aria-pressed={provider.id === option.id} disabled={providerLocked() && provider.id !== option.id} onclick={() => void selectProvider(option.id)}>
+{#snippet modelTile(option: Provider)}
+  {@const selected = provider?.id === option.id}
+  <button {@attach dashboardGlow} id="provider-{option.id}" type="button" class="provider" aria-label={modelLabel(option.id)} aria-describedby="provider-facts-{option.id}{warning(option.id) ? ` provider-warning-${option.id}` : ''}" class:echo-lit={selected} aria-pressed={selected} disabled={providerLocked() && !selected} onclick={() => void selectProvider(option.id)}>
     <span><b>{option.label}</b><small>{names[option.model]}</small><span id="provider-facts-{option.id}">{#each modelFacts(option) as fact (fact)}<small>{fact}</small>{/each}{#if sharingNotice(ctx.settings(), option.id)}<small>{sharingNotice(ctx.settings(), option.id)}</small>{/if}{#if configured(option.id)}<small>Configured</small>{/if}</span></span>
     {#if warning(option.id)}<span id="provider-warning-{option.id}" class="warning" role="img" aria-label="Credential needs attention">⚠</span>
-    {:else if provider.id === option.id}<svg class="selected-mark" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="m5 12 4 4L19 6" /></svg>{/if}
+    {:else if selected}<svg class="selected-mark" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="m5 12 4 4L19 6" /></svg>{/if}
   </button>
 {/snippet}
 
-{#if target}
+{#if target && provider}
   <div class="key-editor">
     <h4>{provider.label} API key</h4>
-    {@render keyEditor()}
+    {@render keyEditor(provider)}
   </div>
 {:else}
   <section aria-labelledby="settings-provider">
     <DashboardCard padding="var(--card-pad)">
-      <div class="card-head"><h2 bind:this={heading} id="settings-provider" tabindex="-1">Provider</h2><span>US dollar rates, checked {ratesCheckedOn}</span></div>
+      <div class="card-head"><h2 id="settings-provider">Provider</h2><span>US dollar rates, checked {ratesCheckedOn}</span></div>
       <p class="disclosure">{hostedLanguageNotice}</p>
       <div class="providers" role="group" aria-label="Provider">
-        {#each visible.filter((option) => !option.older) as option (option.id)}
+        {#each providerOptions as option (option.id)}
           {@render modelTile(option)}
         {/each}
       </div>
-      {#if older.length}
-        <h3 id="setup-older-models">Older models</h3>
-        <div class="providers" role="group" aria-labelledby="setup-older-models">
-          {#each older as option (option.id)}
-            {@render modelTile(option)}
-          {/each}
-        </div>
-      {/if}
-      {@render keyEditor()}
+      {#if provider}{@render keyEditor(provider)}{/if}
     </DashboardCard>
   </section>
 {/if}
 
 <dialog bind:this={saveDialog} aria-labelledby="save-key-heading" onkeydown={trapDialogFocus} oncancel={(event) => { event.preventDefault(); void cancelSave(); }} onclose={() => { if (!saveDialog?.open) void cancelSave(); }}>
-  <h3 id="save-key-heading">Save {provider.label} key</h3>
-  <p>Echo will save your key in {credentialStoreDescription(platform)} on this device. Echo reads it only to call {provider.label}.</p>
-  <p>Echo will send silent audio to {provider.label} to check the key. Provider charges may apply.</p>
+  <h3 id="save-key-heading">Save {provider?.label} key</h3>
+  <p>Echo will save your key in {credentialStoreDescription(platform)} on this device. Echo reads it only to call {provider?.label}.</p>
+  <p>Echo will send silent audio to {provider?.label} to check the key. Provider charges may apply.</p>
   {#if credentialStore === 'Keychain'}<p>macOS may ask you to allow Echo access.</p>{/if}
   <div class="dialog-actions">
     <button type="button" onclick={() => void cancelSave()}>Cancel</button>
@@ -130,7 +116,7 @@
 </dialog>
 
 <dialog bind:this={removalDialog} aria-label="Remove saved key" onkeydown={trapDialogFocus} oncancel={(event) => { event.preventDefault(); invalidateRemoval(); }} onclose={() => { if (!removalDialog?.open) void closeRemovalDialog(); }}>
-  <p>Remove the saved {provider.label} key from {credentialStore}?</p>
+  <p>Remove the saved {provider?.label} key from {credentialStore}?</p>
   <div class="dialog-actions">
     <button type="button" disabled={viewState.operation.busy && !viewState.removalProvider} onclick={invalidateRemoval}>Cancel</button>
     <button type="button" disabled={!viewState.removalProvider} onclick={() => void removeProviderKey()}>Remove saved key</button>
@@ -144,7 +130,6 @@
   .disclosure { margin: 4px 0 10px; font: var(--t-meta); color: var(--echo-fg-2); }
   .card-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
   h2 { margin: 0; font: var(--t-caps); letter-spacing: 0.08em; text-transform: uppercase; color: var(--echo-fg-3); }
-  section h3 { margin: 0; font: var(--t-label); }
   .card-head > span { font: var(--t-meta); color: var(--echo-fg-3); }
   button { border: 0; color: var(--echo-fg); cursor: pointer; font: 500 13px/1 var(--font); }
   button:disabled, input:disabled { opacity: 0.45; cursor: default; }

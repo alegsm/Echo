@@ -34,12 +34,17 @@ struct ProbeTimings {
 
 pub async fn probe_provider(
     request: ProbeProviderRequest,
-    app: AppHandle,
+    app: AppHandle<impl tauri::Runtime>,
 ) -> Result<ProbeProviderResponse, SttJobError> {
     let started_at = Instant::now();
     let provider_id =
         ProviderId::try_from(request.provider_id.as_str()).map_err(|_| SttJobError::invalid())?;
-    let settings = freeze_provider_settings(&read_persisted_settings(&app)?, provider_id)?;
+    let settings = read_persisted_settings(&app)?;
+    // A key check would contact a provider the user has not chosen yet.
+    if settings.needs_hosted_model() {
+        return Err(SttJobError::hosted_model_required());
+    }
+    let settings = freeze_provider_settings(&settings, provider_id)?;
     let probe = probe_request(settings.options);
     let api_key = resolve_credential(&app, settings).await?;
     let provider_started_at = Instant::now();

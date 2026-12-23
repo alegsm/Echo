@@ -1,4 +1,4 @@
-use crate::providers::ProviderId;
+use crate::providers::{retired, ProviderId};
 use crate::services::local_models::ModelId;
 
 use super::models::{
@@ -11,7 +11,14 @@ const LANGUAGES: [&str; 10] = ["en", "es", "pt", "fr", "de", "it", "nl", "ja", "
 impl PersistedSettings {
     /// Whether the account behind this model has a saved key. Absent metadata means no key.
     pub(crate) fn key_saved(&self, provider: ProviderId) -> bool {
-        self.provider_key_saved.get(provider.account().as_str()) == Some(&true)
+        self.provider_key_saved.get(provider.account()) == Some(&true)
+    }
+
+    /// Whether Hosted is active with a removed model that nothing replaces. Echo cannot
+    /// record until the user chooses a model.
+    pub(crate) fn needs_hosted_model(&self) -> bool {
+        self.transcription_source == super::TranscriptionSource::Hosted
+            && retired::account(&self.provider_id).is_some()
     }
 
     pub(crate) fn selected_parakeet(&self) -> Option<ModelId> {
@@ -25,14 +32,38 @@ impl PersistedSettings {
         }
     }
 
-    pub fn apply_patch(&self, patch: SettingsPatch) -> (Self, Vec<SettingsField>) {
+    /// The validated settings after `patch`, and the fields it changed.
+    pub fn patched(&self, patch: SettingsPatch) -> StorageResult<(Self, Vec<SettingsField>)> {
+        let chosen = patch.provider_id.as_deref();
+        if chosen.is_some_and(|id| ProviderId::try_from(id).is_err()) {
+            return Err(StorageError::Validation("providerId"));
+        }
+        let mut statuses = patch.provider_key_statuses.iter().flatten();
+        if statuses.any(|(id, _)| !is_account(id)) {
+            return Err(StorageError::Validation("providerKeyStatuses"));
+        }
+        let chosen = chosen.is_some();
         let mut next = self.clone();
         let mut changed = Vec::new();
         apply_capture_settings(&mut next, &patch, &mut changed);
         apply_provider_settings(&mut next, &patch, &mut changed);
         apply_background_settings(&mut next, &patch, &mut changed);
         apply_output_settings(&mut next, patch, &mut changed);
-        (next, changed)
+        // Any saved model choice accepts the move, and so does saving Scribe v3 again.
+        let model = |settings: &Self| (settings.transcription_source, settings.local_model);
+        if next.moved_from_scribe_v2 && (chosen || model(&next) != model(self)) {
+            next.moved_from_scribe_v2 = false;
+            if !changed.contains(&SettingsField::ProviderId) {
+                changed.push(SettingsField::ProviderId);
+            }
+        }
+        if next.needs_hosted_model()
+            && self.transcription_source != super::TranscriptionSource::Hosted
+        {
+            return Err(StorageError::Validation("providerId"));
+        }
+        next.validate()?;
+        Ok((next, changed))
     }
 
     pub fn validate(&mut self) -> StorageResult<()> {
@@ -53,13 +84,22 @@ impl PersistedSettings {
         } else if self.local_model == super::LocalModel::AppleSpeech {
             return Err(StorageError::Validation("appleSpeechLocale"));
         }
-        validate_provider_id(&self.provider_id)?;
-        for provider in ProviderId::accounts() {
+        // `patched` lets no patch name a removed model; one can only come from a stored row.
+        if ProviderId::try_from(self.provider_id.as_str()).is_err()
+            && retired::account(&self.provider_id).is_none()
+        {
+            return Err(StorageError::Validation("providerId"));
+        }
+        for account in ProviderId::accounts() {
             self.provider_key_saved
-                .entry(provider.as_str().into())
+                .entry(account.into())
                 .or_insert(false);
         }
         validate_provider_maps(self)?;
+        // Of a removed model, only a key Echo may still have to delete matters.
+        self.provider_key_statuses.retain(|id, _| is_account(id));
+        self.provider_key_saved
+            .retain(|id, saved| *saved || is_account(id));
         normalize_phrasebook(&mut self.phrasebook_terms)?;
         self.language = super::record_validation::validate_language(self.language.take())?;
         if (self.language_mode == LanguageMode::Fixed) != self.language.is_some() {
@@ -120,7 +160,7 @@ impl TranscriptRecord {
                 return Err(StorageError::Validation("transcript.providerModel"));
             }
         } else {
-            validate_provider_id(&self.provider_id)?;
+            validate_history_provider(&self.provider_id)?;
             self.language = super::record_validation::validate_language(self.language.take())?;
         }
         self.provider_model =
@@ -423,23 +463,26 @@ fn apply<T: PartialEq>(
     }
 }
 
-fn validate_provider_id(value: &str) -> StorageResult<()> {
-    ProviderId::try_from(value)
-        .map(|_| ())
-        .map_err(|_| StorageError::Validation("providerId"))
+/// History keeps rows made with every model Echo ever offered.
+fn validate_history_provider(value: &str) -> StorageResult<()> {
+    if ProviderId::try_from(value).is_ok() || retired::is_retired(value) {
+        return Ok(());
+    }
+    Err(StorageError::Validation("providerId"))
 }
 
-/// Key maps name accounts only, so a model that shares a key never appears in them.
+/// Key maps name accounts only, so a model whose key has another name never appears in them.
 fn is_account(value: &str) -> bool {
-    ProviderId::accounts().any(|id| id.as_str() == value)
+    ProviderId::accounts().any(|account| account == value)
 }
 
 fn validate_provider_maps(settings: &PersistedSettings) -> StorageResult<()> {
-    if settings.provider_key_saved.keys().any(|id| !is_account(id)) {
+    let known = |id: &str| is_account(id) || retired::account(id).is_some();
+    if settings.provider_key_saved.keys().any(|id| !known(id)) {
         return Err(StorageError::Validation("providerKeySaved"));
     }
     if settings.provider_key_statuses.iter().any(|(id, status)| {
-        !is_account(id) || !matches!(status.as_str(), "unchecked" | "valid" | "invalid")
+        !known(id) || !matches!(status.as_str(), "unchecked" | "valid" | "invalid")
     }) {
         return Err(StorageError::Validation("providerKeyStatuses"));
     }

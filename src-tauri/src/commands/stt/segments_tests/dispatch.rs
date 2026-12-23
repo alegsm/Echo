@@ -126,10 +126,10 @@ fn quiet_segment_results_preserve_speech_and_ordered_nonempty_partials() {
             assert_eq!(result.provider.transcript, expected, "{name}");
             assert!(provider.pair_calls.lock().unwrap().is_empty());
             assert!(provider.whole_calls.lock().unwrap().is_empty());
-            assert_eq!(result.provider.provider_id, Some(job.settings.provider_id));
+            assert_eq!(result.provider.provider_id, job.settings.provider_id);
             assert_eq!(
                 result.provider.provider_model,
-                job.settings.provider_id.model()
+                hosted(&job.settings).model()
             );
             assert_eq!(
                 provider.calls.lock().unwrap().len(),
@@ -702,7 +702,7 @@ fn settings_freeze_at_first_dispatch_after_capacity_becomes_available() {
         {
             let mut changed = current.lock().unwrap();
             changed.prompt = Some("later".into());
-            changed.provider_id = ProviderId::XaiStt;
+            changed.provider_id = Some(ProviderId::DeepgramNova3);
             changed.language = Some("es".into());
             changed.paste_after_transcription = false;
             changed.restore_clipboard = false;
@@ -713,7 +713,7 @@ fn settings_freeze_at_first_dispatch_after_capacity_becomes_available() {
         assert!(job.settings.paste_after_transcription && job.settings.restore_clipboard);
         for (_, frozen) in provider.calls.lock().unwrap().iter() {
             assert_eq!(frozen.prompt.as_deref(), Some("first dispatch"));
-            assert_eq!(frozen.provider_id, ProviderId::GroqWhisperTurbo);
+            assert_eq!(frozen.provider_id, Some(ProviderId::GroqWhisperTurbo));
             assert_eq!(frozen.language.as_deref(), Some("en"));
         }
     });
@@ -922,10 +922,11 @@ impl SegmentProvider for CountingCredentialProvider {
     ) -> Pin<Box<dyn Future<Output = Result<TranscriptionResult, SttJobError>> + Send + '_>> {
         Box::pin(async move {
             let ordinal = audio[44];
+            let provider = hosted(&settings);
             transcribe_segment_with(
                 &self.credential,
                 can_dispatch,
-                || self.fetch_key(settings.provider_id),
+                || self.fetch_key(provider),
                 |key| async move {
                     let first_attempt = {
                         let mut seen = self.segment_keys.lock().unwrap();
@@ -949,8 +950,8 @@ impl SegmentProvider for CountingCredentialProvider {
                     }
                     Ok(TranscriptionResult {
                         transcript: format!("piece-{ordinal}"),
-                        provider_id: Some(settings.provider_id),
-                        provider_model: settings.provider_id.model(),
+                        provider_id: Some(provider),
+                        provider_model: provider.model(),
                         provider_ms: 1,
                         edges: Some(confident_edges()),
                     })
@@ -967,17 +968,18 @@ impl SegmentProvider for CountingCredentialProvider {
         can_dispatch: crate::services::dictation::DispatchGate,
     ) -> Pin<Box<dyn Future<Output = Result<TranscriptionResult, SttJobError>> + Send + '_>> {
         Box::pin(async move {
+            let provider = hosted(&settings);
             crate::commands::stt::pipeline::transcribe_strict_wav_with(
                 &self.credential,
                 can_dispatch,
-                || self.fetch_key(settings.provider_id),
+                || self.fetch_key(provider),
                 |key| async move {
                     self.pair_keys.lock().unwrap().push(key.as_str().to_owned());
                     self.pair_attempts.fetch_add(1, Ordering::SeqCst);
                     Ok(TranscriptionResult {
                         transcript: "repaired-pair".into(),
-                        provider_id: Some(settings.provider_id),
-                        provider_model: settings.provider_id.model(),
+                        provider_id: Some(provider),
+                        provider_model: provider.model(),
                         provider_ms: 1,
                         edges: Some(confident_edges()),
                     })
@@ -994,10 +996,11 @@ impl SegmentProvider for CountingCredentialProvider {
         can_dispatch: crate::services::dictation::DispatchGate,
     ) -> Pin<Box<dyn Future<Output = Result<TranscriptionResult, SttJobError>> + Send + '_>> {
         Box::pin(async move {
+            let provider = hosted(&settings);
             crate::commands::stt::pipeline::transcribe_strict_wav_with(
                 &self.credential,
                 can_dispatch,
-                || self.fetch_key(settings.provider_id),
+                || self.fetch_key(provider),
                 |key| async move {
                     self.whole_keys
                         .lock()
@@ -1005,8 +1008,8 @@ impl SegmentProvider for CountingCredentialProvider {
                         .push(key.as_str().to_owned());
                     Ok(TranscriptionResult {
                         transcript: "recovered-whole".into(),
-                        provider_id: Some(settings.provider_id),
-                        provider_model: settings.provider_id.model(),
+                        provider_id: Some(provider),
+                        provider_model: provider.model(),
                         provider_ms: 1,
                         edges: Some(confident_edges()),
                     })

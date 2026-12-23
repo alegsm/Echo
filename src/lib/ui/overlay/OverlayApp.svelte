@@ -8,7 +8,7 @@
   import { reduceShell, retainsPreviewWindow } from './overlay-shell-phase';
   import { createOverlayController, initialOverlayState, overlayAtRest, overlayPresentation, errorLabels } from './overlay-controller';
   import { cancelStyleCacheFlush, flushStyleCache } from './style-cache-flush';
-  import { localLabel, providerOptions } from '#lib/core/settings.ts';
+  import { chooseModel, localLabel, selectedProvider } from '#lib/core/settings.ts';
   import { createEchoRuntime } from '#lib/runtime/runtime.ts';
   import type { EchoRuntime } from '#lib/core/types.ts';
 
@@ -51,10 +51,10 @@
   const hasVisibleError = $derived(presentation.hasVisibleError);
   const hasVisibleSuccess = $derived(presentation.hasVisibleSuccess);
   const statusTone = $derived(presentation.statusTone);
-  const activeProvider = $derived(providerOptions.find((provider) => provider.id === viewState.snapshot.activeProviderId));
+  const activeProvider = $derived(selectedProvider({ providerId: viewState.snapshot.activeProviderId }));
   const currentModelText = $derived(
     viewState.snapshot.transcriptionSource === 'local' ? localLabel(viewState.snapshot.localModel, viewState.snapshot.appleSpeechLocale) :
-    activeProvider ? `${activeProvider.label} / ${activeProvider.model}` : viewState.snapshot.activeProviderId
+    activeProvider ? `${activeProvider.label} / ${activeProvider.model}` : chooseModel
   );
   const activityText = $derived(presentation.activityText);
   const windowRadius = $derived(expanded ? '28px' : retainedPreview ? '0px' : '999px');

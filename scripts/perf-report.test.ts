@@ -23,12 +23,17 @@ test('the report reads legacy and extended History without disclosing arbitrary 
     insert.run(21, '2026-03-01', 'xai-stt', 'invalid');
     insert.run(22, '2026-01-01', 'privateField', '{"providerMs":1}');
     insert.run(23, '2026-02-01', 'groq-whisper-turbo', '{"recordingMs":0,"uploadMs":-1,"providerMs":"3"}');
+    // Reports keep every removed model by its History ID.
+    insert.run(26, '2026-02-03', 'elevenlabs-scribe-v2', '{"providerMs":31}');
+    insert.run(27, '2026-02-04', 'mistral-voxtral-3', '{"providerMs":32}');
     db.close();
     const before = readFileSync(file);
     const legacy = report(file);
     expect(legacy.code).toBe(0);
     expect(legacy.output.trim().split('\n').sort()).toEqual([
+      'elevenlabs-scribe-v2 providerMs n=1 p50=31 p90=31 p95=31 2026-02-03..2026-02-03',
       'groq-whisper-turbo recordingMs n=1 p50=0 p90=0 p95=0 2026-02-01..2026-02-01',
+      'mistral-voxtral-3 providerMs n=1 p50=32 p90=32 p95=32 2026-02-04..2026-02-04',
       'stages: unavailable',
       'xai-stt providerMs n=20 p50=10 p90=18 p95=19 2026-01-01..2026-02-01'
     ]);
@@ -47,9 +52,11 @@ test('the report reads legacy and extended History without disclosing arbitrary 
     const result = report(file);
     expect(result.code).toBe(0);
     expect(result.output.trim().split('\n').sort()).toEqual([
+      'elevenlabs-scribe-v2 providerMs n=1 p50=31 p90=31 p95=31 2026-02-03..2026-02-03',
       'groq-whisper-turbo recordingMs n=1 p50=0 p90=0 p95=0 2026-02-01..2026-02-01',
       'local engineLoadMs n=1 p50=12 p90=12 p95=12 2026-02-01..2026-02-01',
       'local localTranscribeMs n=2 p50=23 p90=37 p95=37 2026-02-01..2026-02-02',
+      'mistral-voxtral-3 providerMs n=1 p50=32 p90=32 p95=32 2026-02-04..2026-02-04',
       'xai-stt providerMs n=20 p50=10 p90=18 p95=19 2026-01-01..2026-02-01',
       'xai-stt stopToPasteMs n=1 p50=450.5 p90=450.5 p95=450.5 2026-03-01..2026-03-01'
     ]);

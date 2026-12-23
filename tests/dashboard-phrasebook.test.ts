@@ -3,6 +3,7 @@ import { beforeAll, expect, test } from 'bun:test';
 import { compileRenderer, sourcePath } from './helpers/render-svelte';
 import { clientHarness } from './helpers/mount-svelte';
 import { defaultSettings, providerOptions, type EchoSettings } from '../src/lib/core/settings';
+import { phrasebookLine, promptLine } from '../src/lib/ui/dashboard/panels/phrasebook-fit';
 import type { PhrasebookFit } from '../src/lib/core/types';
 import { createNativeStorageClient } from '../src/lib/runtime/desktop/native-storage-client';
 
@@ -62,6 +63,14 @@ for (const provider of providerOptions) test(`${provider.label} keeps Add, searc
   expect(html).toContain('>Saved<');
   expect(html.includes(`${provider.label} ignores phrasebook terms. Your terms are kept.`)).toBe(false);
   expect(render(['Saved'], 'absent', provider.id)).not.toContain('>Saved<');
+});
+
+test('the fit lines stay empty for a model Echo no longer offers', () => {
+  const retired = { providerId: 'xai-stt', saved: 3, sent: 2, promptCut: true } as unknown as PhrasebookFit;
+  expect([phrasebookLine(retired), promptLine(retired)]).toEqual(['', '']);
+  const current = { ...retired, providerId: 'deepgram-nova-3' } as const;
+  expect(phrasebookLine(current)).toContain('Deepgram Nova-3 uses 2 of 3 terms.');
+  expect(promptLine(current)).toBe('Deepgram uses only the start of your custom prompt.');
 });
 
 async function handlers(terms: string[] = []) {

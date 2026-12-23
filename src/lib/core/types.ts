@@ -1,5 +1,5 @@
 import type { EchoSettings, TranscriptionSource } from './settings';
-import type { ProviderId } from './settings';
+import type { ProviderId, RetiredAccount } from './settings';
 import type { TranscriptRecord } from './transcript';
 
 export type MicrophoneInput = { id: string | null; label: string; selectable: boolean };
@@ -16,6 +16,7 @@ export type DesktopPermissions = Record<PermissionKind, PermissionItem> & {
 };
 
 export const voiceIsolationError = 'Voice isolation unavailable. Try again or turn it off in Settings > Microphone.';
+export const hostedModelRequired = 'Choose a transcription model in Transcription > Hosted models.';
 
 type EchoMode = 'desktop';
 
@@ -36,6 +37,7 @@ export type EchoErrorCode =
   | 'voice_isolation_unavailable'
   | 'capture_failed'
   | 'empty_audio'
+  | 'hosted_model_required'
   | 'missing_provider_key'
   | 'provider_timeout'
   | 'provider_failed'
@@ -61,6 +63,9 @@ export type EchoSnapshot = {
 
 /** Outcome of an explicit saved-key search; it never carries the key. */
 export type ProviderKeySearchOutcome = 'found' | 'not_found' | 'invalid' | 'unavailable' | 'already_saved' | 'save_failed';
+
+/** Outcome of deleting a saved key. `unconfirmed` means the key may still be in the credential store. */
+export type ProviderKeyDeletion = 'deleted' | 'not_found' | 'unconfirmed';
 
 /** What the selected model receives of the Phrasebook and custom prompt. Local has no provider. */
 export type PhrasebookFit = { providerId: ProviderId | null; saved: number; sent: number; promptCut: boolean };
@@ -159,7 +164,7 @@ export interface EchoRuntime {
     providerId: ProviderId;
   }): Promise<{ ok: true; providerId: string; providerModel: string; timings: { backendMs: number } }>;
   setProviderApiKey(providerId: ProviderId, apiKey: string): Promise<void>;
-  deleteProviderApiKey(providerId: ProviderId): Promise<void>;
+  deleteProviderApiKey(providerId: ProviderId | RetiredAccount): Promise<ProviderKeyDeletion>;
   findProviderApiKey(providerId: ProviderId): Promise<ProviderKeySearchOutcome>;
   getProviderApiKeyPresence(): Promise<Record<ProviderId, boolean>>;
   dispose(): void | Promise<void>;

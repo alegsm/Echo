@@ -67,11 +67,11 @@ fn credentials_bootstrap_and_authorized_presence_never_access_the_store() {
                     crate::storage::test_support::legacy_settings(&PersistedSettings::default());
                 row["providerCredentialModes"] = serde_json::json!({});
                 row["providerId"] = ProviderId::OpenAiTranscribe.as_str().into();
-                for provider in ProviderId::accounts() {
-                    row["providerCredentialModes"][provider.as_str()] = mode.into();
-                    row["providerKeyStatuses"][provider.as_str()] = "valid".into();
+                for account in ProviderId::accounts() {
+                    row["providerCredentialModes"][account] = mode.into();
+                    row["providerKeyStatuses"][account] = "valid".into();
                     if let Some(saved) = marker {
-                        row["providerKeySaved"][provider.as_str()] = saved.into();
+                        row["providerKeySaved"][account] = saved.into();
                     }
                 }
                 if marker.is_none() {
@@ -236,20 +236,45 @@ fn hosted_speech_bootstrap_accepts_every_known_id_and_refuses_unknown_without_re
     {
         for local in [false, true] {
             let path = hosted_speech_database(id, local);
-            let original = saved_row(&path);
-            let store = CountingStore::default();
-            let app = app(store.clone());
-            match bootstrap(&app, path.parent().unwrap()) {
-                Ok(saved) => assert_eq!(saved.settings.provider_id, id),
-                Err(error) => refused.push(format!("{id} local={local}: {error}")),
+            for key_saved in [false, true] {
+                if let Some(account) = PRE_V3_IDS.into_iter().find(|other| *other == id) {
+                    let mut row: serde_json::Value =
+                        serde_json::from_str(&saved_row(&path).1).unwrap();
+                    row["providerKeySaved"][account] = key_saved.into();
+                    rusqlite::Connection::open(&path)
+                        .unwrap()
+                        .execute("UPDATE settings SET value_json=?1", [row.to_string()])
+                        .unwrap();
+                }
+                let original = saved_row(&path);
+                let store = CountingStore::default();
+                // The second start proves that the first one acknowledged nothing.
+                for _ in 0..2 {
+                    let app = app(store.clone());
+                    match bootstrap(&app, path.parent().unwrap()) {
+                        Ok(saved) => {
+                            // Scribe v2 opens as Scribe v3; the other removed models stay.
+                            let moved = id == "elevenlabs-scribe-v2";
+                            let opened_as = if moved { SCRIBE_V3 } else { id };
+                            assert_eq!(saved.settings.provider_id, opened_as);
+                            assert_eq!(saved.settings.moved_from_scribe_v2, moved);
+                            let snapshot = app.state::<EchoRuntime>().desktop_snapshot().unwrap();
+                            assert_eq!(snapshot.snapshot.active_provider_id, opened_as);
+                        }
+                        Err(error) if !key_saved => {
+                            refused.push(format!("{id} local={local}: {error}"))
+                        }
+                        Err(_) => (),
+                    }
+                    assert!(app.webview_windows().is_empty());
+                    assert!(store.calls().is_empty());
+                    assert_eq!(saved_row(&path), original, "startup rewrote the row");
+                }
             }
-            assert!(app.webview_windows().is_empty());
-            assert!(store.calls().is_empty());
-            assert_eq!(saved_row(&path), original, "startup rewrote the row");
-            drop(app);
             cleanup(&path);
         }
     }
+    refused.dedup();
     assert_eq!(
         refused,
         [false, true].map(|local| format!(
@@ -570,8 +595,15 @@ fn hidden_login_app(
     name: &str,
     windows: Vec<tauri::utils::config::WindowConfig>,
 ) -> (tauri::App<tauri::test::MockRuntime>, std::path::PathBuf) {
+    let path = login_database(name);
+    let app = login_app(&path, windows, CountingStore::default());
+    assert!(app.get_webview_window("dashboard").is_none());
+    (app, path)
+}
+
+/// A database whose login launch starts hidden, with one History row.
+fn login_database(name: &str) -> std::path::PathBuf {
     let path = test_database(name);
-    let directory = path.parent().unwrap();
     let storage = initialized(&path);
     storage
         .append_transcript(transcript("pre-open dictation", "9998-01-01T00:00:00Z"))
@@ -587,24 +619,96 @@ fn hidden_login_app(
         )
         .unwrap();
     drop(storage);
+    path
+}
 
+/// Echo as a login launch leaves it, before anything opens the dashboard.
+fn login_app(
+    path: &std::path::Path,
+    windows: Vec<tauri::utils::config::WindowConfig>,
+    store: CountingStore,
+) -> tauri::App<tauri::test::MockRuntime> {
     let mut context = tauri::test::mock_context(tauri::test::noop_assets());
     context.config_mut().app.windows = windows;
     let app = tauri::test::mock_builder()
         .manage(EchoRuntime::default())
-        .manage(CredentialService::new(CountingStore::default()))
+        .manage(CredentialService::new(store))
         .manage(background_mode::DeferredDashboard::default())
         .manage(updater::UpdaterService::<updater::ProductionPending>::new(
             |_| {},
         ))
         .build(context)
         .unwrap();
-    bootstrap(&app, directory).unwrap();
+    bootstrap(&app, path.parent().unwrap()).unwrap();
     let dashboard_visible =
         background_mode::dashboard_visible_at_start(true, &app.state::<EchoRuntime>());
-    assert!(!dashboard_visible);
     create_startup_windows(&app, dashboard_visible).unwrap();
-    (app, path)
+    app
+}
+
+// Keep: of the removed models only Scribe v2 opens the dashboard on a login launch, and it
+// does so on every launch until a model is saved. Opening it again reuses the one window,
+// closing keeps its normal behaviour, and no key is touched.
+#[test]
+fn an_unaccepted_scribe_move_opens_one_dashboard_on_every_login_launch() {
+    use std::sync::atomic::Ordering;
+
+    for id in PRE_V3_IDS.into_iter().chain([SCRIBE_V3]) {
+        for local in [false, true] {
+            let path = login_database("scribe-move-login");
+            let storage = initialized(&path);
+            if local {
+                let patch = crate::storage::SettingsPatch {
+                    transcription_source: Some(crate::storage::TranscriptionSource::Local),
+                    ..Default::default()
+                };
+                storage.update_settings(1, patch).unwrap();
+            }
+            drop(storage);
+            let mut row: serde_json::Value = serde_json::from_str(&saved_row(&path).1).unwrap();
+            row["providerId"] = id.into();
+            rusqlite::Connection::open(&path)
+                .unwrap()
+                .execute("UPDATE settings SET value_json=?1", [row.to_string()])
+                .unwrap();
+            let original = saved_row(&path);
+            let store = CountingStore::default();
+            let moved = id == "elevenlabs-scribe-v2";
+            for launch in 0..2 {
+                let app = login_app(&path, config_windows(), store.clone());
+                let shown = app.get_webview_window("dashboard").is_some();
+                assert_eq!(shown, moved, "{id} local={local} launch {launch}");
+                if moved {
+                    let created = count_dashboard_window_created(&app);
+                    for _ in 0..2 {
+                        assert!(background_mode::open_dashboard(app.handle()).is_none());
+                    }
+                    assert_eq!(created.load(Ordering::SeqCst), 0);
+                    assert_eq!(app.webview_windows().len(), 2);
+                    assert_eq!(
+                        background_mode::close_action(&app.state::<EchoRuntime>()),
+                        CloseAction::Hide
+                    );
+                }
+                assert!(store.calls().is_empty());
+                assert_eq!(saved_row(&path), original, "startup rewrote the row");
+            }
+            if moved {
+                let app = login_app(&path, config_windows(), store.clone());
+                let patch = crate::storage::SettingsPatch {
+                    provider_id: Some(SCRIBE_V3.into()),
+                    ..Default::default()
+                };
+                app.state::<EchoStorage>()
+                    .update_settings(original.0, patch)
+                    .unwrap();
+                drop(app);
+                let app = login_app(&path, config_windows(), store.clone());
+                assert!(app.get_webview_window("dashboard").is_none());
+            }
+            cleanup(&path);
+        }
+    }
 }
 
 // Keep: hidden login startup builds only the overlay; first open through either

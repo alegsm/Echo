@@ -1,9 +1,8 @@
 <script lang="ts">
-  import { tick } from 'svelte';
-  import { keyAccount, localLabel, providerOptions, type TranscriptionSource } from '#lib/core/settings.ts';
+  import { localLabel, providerOptions, selectedProvider, type TranscriptionSource } from '#lib/core/settings.ts';
   import { getDashboardContext } from '../context';
   import PageHeader from '../layout/PageHeader.svelte';
-  import { keySaved, visibleProviders } from './provider-controller';
+  import { keySaved } from './provider-controller';
   import { localSummary } from './local-model-controller';
   import { modelLabel, recording } from './provider-selection';
   import ProviderEntry from './ProviderEntry.svelte';
@@ -14,26 +13,18 @@
   import './providers.css';
 
   const ctx = getDashboardContext();
-  const saved = $derived(providerOptions.filter(({ id }) => keyAccount(id) === id && keySaved(ctx, id)).length);
+  const saved = $derived(providerOptions.filter(({ id }) => keySaved(ctx, id)).length);
   const local = $derived(ctx.settings().transcriptionSource === 'local');
-  const needsKey = $derived(!local && !keySaved(ctx, ctx.settings().providerId));
+  const selected = $derived(selectedProvider(ctx.settings()));
+  const needsKey = $derived(!local && !!selected && !keySaved(ctx, selected.id));
   const destination = $derived(local
     ? localLabel(ctx.settings().localModel, ctx.settings().appleSpeechLocale)
     : modelLabel(ctx.settings().providerId));
-  let current = $state<TranscriptionSource>();
-  let page: HTMLDivElement;
-  let catalog = $state<HTMLDivElement>();
-
-  async function open(section?: TranscriptionSource) {
-    current = section;
-    await tick();
-    if (!page?.isConnected || current !== section) return;
-    if (catalog) catalog.scrollTop = 0;
-    page.querySelector<HTMLElement>(section ? 'h2' : 'h1')?.focus({ preventScroll: true });
-  }
+  const current = $derived(ctx.modelSection?.());
+  const open = (section?: TranscriptionSource) => ctx.openModels?.(section);
 </script>
 
-<div class="providers-page" bind:this={page}>
+<div class="providers-page">
   <PageHeader title="Transcription">
     {#snippet actions()}
       <span class="destination" role="status">Next recording · <strong>{destination}</strong>{#if needsKey} · Key required{/if}</span>
@@ -43,19 +34,20 @@
     {#snippet children(models, apple)}
       <div class="sections" class:compact={!!current}>
         <ProviderEntry section="local" {current} {open} count={models.length + Number(apple.visible())} status={localSummary(models, apple)} />
-        <ProviderEntry section="hosted" {current} {open} count={visibleProviders(ctx).length} status="{saved} {saved === 1 ? 'key' : 'keys'} saved" />
+        <ProviderEntry section="hosted" {current} {open} count={providerOptions.length} status="{saved} {saved === 1 ? 'key' : 'keys'} saved" />
       </div>
       {#if current}
         <div class="section-heading">
           <h2 tabindex="-1">{current === 'local' ? 'Local models' : 'Hosted models'}</h2>
           <button type="button" class="overview" onclick={() => open()}><span aria-hidden="true">‹</span> Overview</button>
         </div>
-        <div class="model-catalog" bind:this={catalog}>
+        <div class="model-catalog">
           {#if recording(ctx)}<p role="status" class="catalog-note">Finish dictation to change models or manage keys.</p>{/if}
           {#if current === 'local'}
             <p class="catalog-note">
               {#if local}New recordings stay on this device.
-              {:else}Choose a model for offline dictation. Installing a model keeps {destination} selected.{/if}
+              {:else if selected}Choose a model for offline dictation. Installing a model keeps {destination} selected.
+              {:else}Choose a model for offline dictation. Installing a model doesn’t select it.{/if}
             </p>
             {#each models as controller (controller.modelId)}
               <LocalSettings {controller} noHostedKeys={saved === 0} />

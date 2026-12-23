@@ -6,7 +6,7 @@ import { createDashboardController, initialDashboardState } from '../src/lib/ui/
 import { createLanguagesController, type LanguagesState } from '../src/lib/ui/dashboard/panels/languages-controller';
 import { createProviderController, type ProviderState } from '../src/lib/ui/dashboard/panels/provider-controller';
 
-const id = keyAccount(defaultSettings.providerId);
+const id = 'groq-whisper-turbo';
 function deferred<T>() {
   let resolve!: (value: T) => void;
   const promise = new Promise<T>((done) => { resolve = done; });
@@ -42,7 +42,7 @@ function harness(providerId: ProviderId = id) {
       if (command === 'set_provider_api_key') saves++;
       settings.providerKeySaved = { ...settings.providerKeySaved, [keyAccount(args!.providerId as ProviderId)]: command === 'set_provider_api_key' };
       revision++;
-      return;
+      return command === 'delete_provider_api_key' ? 'deleted' : undefined;
     }
     if (command === 'update_persisted_settings') {
       updateAttempts++;
@@ -105,29 +105,31 @@ test('first acknowledged save completes even before its settings event; second c
   } finally { unmount(); await h.runtime.dispose(); }
 });
 
-// Keep: both Scribe models show one key. Checking from v3 sends v3, and its status and presence
-// land on the shared account while the unsaved v2 draft stays with v2.
-test('a Scribe v3 save, check and removal update the key both Scribe models share', async () => {
-  const v2 = 'elevenlabs-scribe-v2', v3 = 'elevenlabs-scribe-v3';
+// Keep: Scribe v3 keeps the key, marker and status saved under the Scribe v2 account. Checking
+// sends the v3 model, never the account name.
+test('a Scribe v3 save, check and removal use the account Scribe v2 saved', async () => {
+  const v3 = 'elevenlabs-scribe-v3', account = 'elevenlabs-scribe-v2';
   const h = harness(v3);
   const unmount = h.dashboard.mount(() => h.runtime);
   try {
     await h.runtime.getSettings(); await drain();
-    h.dashboard.context.setApiKeyDraft(v2, 'synthetic v2 draft');
+    h.dashboard.context.setApiKeyDraft(id, 'synthetic Groq draft');
     h.dashboard.context.setApiKeyDraft(v3, 'synthetic v3 draft');
     await h.provider.verifyProvider(v3);
     await h.provider.confirmSave();
     expect(h.probed).toEqual([{ providerId: v3 }]);
-    expect(h.state.settings.providerKeyStatuses).toEqual({ [v2]: 'valid' });
-    expect([v2, v3].map((model) => h.state.providerKeyPresence[model as ProviderId])).toEqual([true, true]);
-    expect(h.dashboard.context.apiKeyDrafts()).toMatchObject({ [v2]: 'synthetic v2 draft', [v3]: '' });
+    expect(h.state.settings.providerKeyStatuses).toEqual({ [account]: 'valid' });
+    expect(h.state.settings.providerKeySaved?.[account]).toBe(true);
+    expect([id, v3].map((model) => h.state.providerKeyPresence[model as ProviderId])).toEqual([false, true]);
+    expect(h.dashboard.context.apiKeyDrafts()).toMatchObject({ [id]: 'synthetic Groq draft', [v3]: '' });
     h.rejectProbe('provider_credential_rejected');
     await h.provider.verifyProvider(v3);
-    expect([h.provider.warning(v2), h.provider.warning(v3)]).toEqual([true, true]);
+    expect([h.provider.warning(id), h.provider.warning(v3)]).toEqual([false, true]);
     h.provider.requestRemoveKey(v3);
     await h.provider.removeProviderKey();
-    expect([v2, v3].map((model) => h.state.providerKeyPresence[model as ProviderId])).toEqual([false, false]);
-    expect(h.state.settings.providerKeyStatuses).toEqual({ [v2]: 'unchecked' });
+    expect(h.state.providerKeyPresence[v3]).toBe(false);
+    expect(h.state.settings.providerKeySaved?.[account]).toBe(false);
+    expect(h.state.settings.providerKeyStatuses).toEqual({ [account]: 'unchecked' });
     expect(h.state.settings.providerId).toBe(v3);
   } finally { unmount(); await h.runtime.dispose(); }
 });

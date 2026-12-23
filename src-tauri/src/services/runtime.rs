@@ -187,6 +187,19 @@ impl EchoRuntime {
         Ok(inner.envelope())
     }
 
+    /// Refuses a capture while Hosted has no usable model. Reads the committed settings held in
+    /// memory, so a key released right after this still finds the capture it must cancel.
+    pub(crate) fn refuse_unchosen_model(&self) -> Option<DesktopStateEnvelope> {
+        let mut inner = self.lock().ok()?;
+        if !inner.settings.needs_hosted_model() {
+            return None;
+        }
+        inner.last_error = Some(EchoErrorCode::HostedModelRequired);
+        inner.settled_state = EchoState::Error;
+        inner.advance();
+        Some(inner.envelope())
+    }
+
     /// Marks the capture a re-copy double tap is about to cancel, so that cancel settles with
     /// no error. One mark exists at a time; the capture reaching idle spends it.
     pub fn mark_recopy_cancel(&self, intent_id: &str) -> Result<(), RuntimeError> {
@@ -338,6 +351,13 @@ impl EchoRuntime {
         }
         inner.settings_revision = Some(revision);
         inner.settings = settings.clone();
+        // Choosing a model answers the refusal.
+        if inner.last_error == Some(EchoErrorCode::HostedModelRequired)
+            && !settings.needs_hosted_model()
+        {
+            inner.last_error = None;
+            inner.settled_state = EchoState::Idle;
+        }
         inner.advance();
         Ok(inner.envelope())
     }
@@ -388,6 +408,11 @@ impl EchoRuntime {
     /// The committed "Keep Echo running when the dashboard closes" setting.
     pub fn run_in_background(&self) -> Result<bool, RuntimeError> {
         Ok(self.lock()?.settings.run_in_background)
+    }
+
+    /// Whether the user has yet to accept the move from Scribe v2 to Scribe v3.
+    pub fn moved_from_scribe_v2(&self) -> Result<bool, RuntimeError> {
+        Ok(self.lock()?.settings.moved_from_scribe_v2)
     }
 
     /// The committed "Start Echo at login" setting.
@@ -494,6 +519,7 @@ fn capture_error(error: CaptureErrorCode) -> EchoErrorCode {
         CaptureErrorCode::MicrophoneUnavailable | CaptureErrorCode::DeviceUnavailable => {
             EchoErrorCode::MicrophoneUnavailable
         }
+        CaptureErrorCode::HostedModelRequired => EchoErrorCode::HostedModelRequired,
         _ => EchoErrorCode::CaptureFailed,
     }
 }

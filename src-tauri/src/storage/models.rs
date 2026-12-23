@@ -159,7 +159,13 @@ pub struct PersistedSettings {
     pub deepgram_share_audio: bool,
     pub push_to_talk_shortcut: String,
     pub fallback_shortcut: Option<String>,
+    /// The model the user chose. It names a removed model with no replacement until the user
+    /// chooses another one.
     pub provider_id: String,
+    /// The stored row still names Scribe v2, so `provider_id` is an unacknowledged move to
+    /// Scribe v3. Output only: input that names this field is refused, and it is never stored.
+    #[serde(skip_deserializing, skip_serializing_if = "std::ops::Not::not")]
+    pub moved_from_scribe_v2: bool,
     pub provider_key_statuses: BTreeMap<String, String>,
     pub provider_key_saved: BTreeMap<String, bool>,
     pub phrasebook_terms: Vec<String>,
@@ -212,9 +218,10 @@ impl Default for PersistedSettings {
             .into(),
             fallback_shortcut: Some("CommandOrControl+Shift+Space".into()),
             provider_id: "groq-whisper-turbo".into(),
+            moved_from_scribe_v2: false,
             provider_key_statuses: BTreeMap::new(),
             provider_key_saved: ProviderId::accounts()
-                .map(|provider| (provider.as_str().into(), false))
+                .map(|account| (account.into(), false))
                 .collect(),
             phrasebook_terms: Vec::new(),
             language_mode: LanguageMode::Automatic,
