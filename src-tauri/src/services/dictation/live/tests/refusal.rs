@@ -223,6 +223,21 @@ fn a_key_that_changes_during_any_wait_ends_the_session() {
     }
 }
 
+#[test]
+fn an_idle_session_looks_at_its_key_ten_times_a_second() {
+    for protocol in PROTOCOLS {
+        run(async {
+            let key = Arc::new(KEY.into());
+            let (live, _peer, _wire) = wired(protocol, key, STALLS_SOON).await;
+            settle().await;
+            let looked = || live.session.control.signals().key_checks.get();
+            let before = looked();
+            tick(Duration::from_secs(1)).await;
+            assert_eq!(looked() - before, 10, "{protocol:?}");
+        });
+    }
+}
+
 // Keep: audio spoken after the user replaced the key must not leave with the old one.
 #[test]
 fn nothing_is_sent_after_the_key_stopped_being_current() {

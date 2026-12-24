@@ -28,7 +28,8 @@ enum Cause {
 
 /// Stops a session, blocks everything it still wants to say, and then lets `cause` end it. When
 /// `answer` is given, the provider sends it as the final result first, so that the end frame of
-/// the protocol is what waits.
+/// the protocol is what waits. Otherwise the answer to a ping does, unless the session must hear
+/// the provider: it reads nothing while such an answer waits.
 async fn end_by(cause: Cause, answer: Option<&str>) -> (Finished, Duration) {
     let keys = Keys::new();
     let (mut live, mut peer, wire) = wired(Protocol::Binary, keys.current(), STALLS_SOON).await;
@@ -38,13 +39,16 @@ async fn end_by(cause: Cause, answer: Option<&str>) -> (Finished, Duration) {
     if cause == Cause::DrainDeadline {
         tick(LIVE_DRAIN_TIMEOUT - REST_OF_DRAIN).await;
     }
-    peer.block_the_client(&wire).await;
+    peer.fill_the_wire().await;
+    let waits = answer.is_some() || cause != Cause::ProviderCloses;
     if let Some(answer) = answer {
         peer.finalized(0, answer).await;
         live.shows(answer, "").await;
+    } else if waits {
+        peer.long_ping().await;
     }
     settle().await;
-    assert!(wire.is_stalled(), "something still leaves");
+    assert_eq!(wire.is_stalled(), waits, "{cause:?}");
     let blocked = Instant::now();
     // The clock moves only for what a clock ends, so that no bound can pass for another cause.
     let finished = match cause {
@@ -179,15 +183,15 @@ fn output_that_stays_backed_up_ends_the_session_however_much_of_it_leaves() {
         run(async {
             let key = Arc::new(KEY.into());
             let (mut live, mut peer, wire) = wired(protocol, key, STALLS_SOON).await;
-            peer.block_the_client(&wire).await;
-            let blocked = Instant::now();
-            let step = Duration::from_millis(100);
-            while blocked.elapsed() < WRITE_TIMEOUT - step {
+            let answers = peer.block_the_client(&wire).await;
+            let (step, steps) = (Duration::from_millis(100), 19);
+            // All of what waits leaves before the bound, except for the last byte.
+            let part = (answers * LONG_ANSWER - STALLS_SOON - 1) / steps;
+            for _ in 0..steps {
                 tick(step).await;
-                // One more answer waits before a part of the older ones leaves.
                 peer.long_ping().await;
                 settle().await;
-                peer.make_room(LONG_ANSWER - 1).await;
+                peer.make_room(part).await;
                 settle().await;
                 assert!(wire.is_stalled(), "everything has left");
             }
@@ -228,12 +232,35 @@ fn output_that_empties_again_and_again_never_ends_the_session() {
     });
 }
 
-/// What the socket library keeps of its answers to pings. It holds the next one back, and says
-/// that everything has left while it still has that one.
+// Keep: this is the price of the rule that no answer waits longer than its own two seconds.
+#[test]
+fn a_provider_whose_answer_waits_is_heard_as_soon_as_the_answer_has_left() {
+    run(async {
+        let key = Arc::new(KEY.into());
+        let (mut live, mut peer, wire) = wired(Protocol::Json, key, STALLS_SOON).await;
+        let answers = peer.block_the_client(&wire).await;
+        live.note_previews();
+        peer.interim(0, "espera").await;
+        tick(WRITE_TIMEOUT - Duration::from_millis(100)).await;
+        live.assert_no_new_preview();
+        peer.make_room(answers * LONG_ANSWER - STALLS_SOON).await;
+        live.shows("", "espera").await;
+        peer.make_room(STALLS_SOON).await;
+        tick(WRITE_TIMEOUT).await;
+        live.session.stop(Instant::now());
+        live.ingress.finish();
+        settle().await;
+        peer.finish(0, "espera un poco").await;
+        assert_text(live.session.finished().await, "espera un poco");
+    });
+}
+
+/// What the socket library keeps of its output. When that is full it holds one answer back, and
+/// it would send that one during a read.
 const KEEPS: usize = 256 * 1024;
 
 #[test]
-fn an_answer_the_full_buffer_held_back_has_no_more_time_than_the_others() {
+fn an_answer_has_its_own_two_seconds_when_the_output_empties_just_before_a_read() {
     run(async {
         let key = Arc::new(KEY.into());
         // As much room as the library keeps, so that all of it can leave at once.
@@ -243,13 +270,24 @@ fn an_answer_the_full_buffer_held_back_has_no_more_time_than_the_others() {
             peer.long_ping().await;
             settle().await;
         }
-        tick(WRITE_TIMEOUT / 2).await;
-        // All that was kept leaves and fills the connection again. The last answer finds no room.
+        // A session that reads while an answer waits has read all of these pings by now. This is
+        // room for the answer it holds back to join the others.
+        peer.make_room(LONG_ANSWER).await;
+        settle().await;
+        assert!(wire.is_stalled(), "everything has left");
+        tick(WRITE_TIMEOUT - Duration::from_millis(100)).await;
+        // The session finds no room to write. Right after that there is room for all that waits,
+        // and none for the answer to the ping that is there to read.
+        wire.refuse_one_write();
+        peer.long_ping().await;
         peer.make_room(kept * LONG_ANSWER - KEEPS).await;
         settle().await;
-        assert!(wire.is_stalled(), "the last answer found room");
-        let ended = ends(&mut live.session, WRITE_TIMEOUT).await;
-        assert_eq!(ended, (Err(LiveFailure::WriteTimeout), WRITE_TIMEOUT / 2));
+        // The clock stands still until the last answer waits, however many leave before it.
+        while !wire.is_stalled() {
+            settle().await;
+        }
+        let ended = ends(&mut live.session, 2 * WRITE_TIMEOUT).await;
+        assert_eq!(ended, (Err(LiveFailure::WriteTimeout), WRITE_TIMEOUT));
         assert!(wire.is_closed(), "the session kept the connection");
     });
 }

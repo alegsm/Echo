@@ -25,6 +25,7 @@ const PING: &[u8] = b"\x89\x00";
 #[derive(Default)]
 struct State {
     stalled: AtomicBool,
+    refuses: AtomicBool,
     chatter: OnceLock<Chatter>,
 }
 
@@ -59,6 +60,12 @@ impl Wire {
     /// Whether the client's last write is waiting because the pipe is full.
     pub(super) fn is_stalled(&self) -> bool {
         self.0.stalled.load(Ordering::Relaxed)
+    }
+
+    /// Makes the client's next write wait although there may be room, and wakes it at once. So the
+    /// output becomes writable right after the session has found that it is not.
+    pub(super) fn refuse_one_write(&self) {
+        self.0.refuses.store(true, Ordering::Relaxed);
     }
 
     /// Whether the session has dropped its end.
@@ -115,6 +122,10 @@ impl AsyncWrite for ClientEnd {
         context: &mut Context<'_>,
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
+        if self.state.refuses.swap(false, Ordering::Relaxed) {
+            context.waker().wake_by_ref();
+            return Poll::Pending;
+        }
         let wrote = Pin::new(&mut self.pipe).poll_write(context, bytes);
         // Tokio also makes a task wait that has done enough for one turn. That is no stall.
         let stalled = wrote.is_pending() && coop::has_budget_remaining();

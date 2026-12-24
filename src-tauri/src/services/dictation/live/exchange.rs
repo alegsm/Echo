@@ -55,13 +55,12 @@ pub(super) struct Exchange<'a, A> {
     outbox: VecDeque<(Purpose, Message)>,
     /// The one message on its way, and when the output must have been empty.
     writing: Option<(Purpose, Instant)>,
-    /// When the output must have been empty since the provider's ping was read. The socket library
-    /// writes the answer itself, so it takes the place of no message.
+    /// Set while the answer to a provider's ping is unsent: when the output must have been empty.
+    /// The socket library writes the answer itself, so it takes the place of no message.
     ///
     /// `WRITE_TIMEOUT` limits how long the socket's output may stay backed up. It runs from the
     /// first unsent byte: from the `start_send` of a message, or from the moment a ping is read.
-    /// Bytes that leave, later messages and later pings give no more time. Only output that was
-    /// empty once does.
+    /// Bytes that leave and later messages give no more time. Only output that was empty once does.
     pong: Option<Instant>,
     next_ping: Instant,
     /// The outstanding ping, and when its answer must be here.
@@ -109,23 +108,25 @@ impl<'a, A: LiveAdapter> Exchange<'a, A> {
     }
 
     /// Writes, reads and takes audio until none of them can go on, then waits for all of them
-    /// together. A write that stalls therefore never holds up a read, and a provider that never
+    /// together. A message that stalls therefore never holds up a read, and a provider that never
     /// stops talking or pinging never holds up a message.
     ///
-    /// Every turn first ends the session if a deadline has passed. It writes before it reads,
-    /// because a read also writes and does not tell: output that emptied there would go unnoticed,
-    /// and the answer to the ping it returns would inherit the time of the one before.
+    /// Only the unsent answer to a ping holds up reads. The socket library would write it during
+    /// the read and not tell that the output was empty. Without such an answer a read never writes,
+    /// so `poll_flush` sees every time the output empties. What the provider says waits for
+    /// `WRITE_TIMEOUT` at most.
+    ///
+    /// Every turn goes through `admit` before it waits: it flushes the answer, or else it reads.
     fn converse(&mut self, context: &mut Context<'_>) -> Poll<Result<(), LiveFailure>> {
         self.task.guard.control.wake_on_signal(context);
         loop {
+            // For what is due. A bound is checked and set by the clock of its own `admit`.
             let now = Instant::now();
-            let answers = self.check_answers(now);
-            self.task.guard.admit(|| answers)??;
-            let wrote = self.poll_write(now, context)?;
+            let wrote = self.poll_write(context)?;
             if self.phase == Phase::Leaving && self.is_idle() {
                 return Poll::Ready(Ok(()));
             }
-            let read = self.poll_read(context)?;
+            let read = self.pong.is_none() && self.poll_read(context)?;
             let queued = self.poll_queue(now, context)?;
             if read || wrote || queued {
                 continue;
@@ -141,18 +142,35 @@ impl<'a, A: LiveAdapter> Exchange<'a, A> {
         self.outbox.is_empty() && self.writing.is_none()
     }
 
-    fn check_answers(&self, now: Instant) -> Result<(), LiveFailure> {
-        let late = |by: Option<Instant>| by.is_some_and(|by| by <= now);
-        if late(self.writing.as_ref().map(|(_, by)| *by)) || late(self.pong) {
-            return Err(LiveFailure::WriteTimeout);
-        }
-        if late(self.ping.as_ref().map(|(_, by)| *by)) {
-            return Err(LiveFailure::PongTimeout);
-        }
-        if late(self.request) {
-            return Err(LiveFailure::CommitTimeout);
-        }
-        Ok(())
+    /// The bounds of everything the session waits for, and how it fails once one has passed.
+    fn bounds(&self) -> [(Option<Instant>, LiveFailure); 4] {
+        let written = self.writing.as_ref().map(|(_, by)| *by);
+        let ponged = self.ping.as_ref().map(|(_, by)| *by);
+        [
+            (written, LiveFailure::WriteTimeout),
+            (self.pong, LiveFailure::WriteTimeout),
+            (ponged, LiveFailure::PongTimeout),
+            (self.request, LiveFailure::CommitTimeout),
+        ]
+    }
+
+    /// Does `step`, one operation on the socket, only while the session may go on and no bound has
+    /// passed. Also returns the moment of that check, from which a bound that `step` begins runs.
+    /// Nothing else uses the socket.
+    fn admit<T>(
+        &mut self,
+        step: impl FnOnce(Pin<&mut Socket>) -> T,
+    ) -> Result<(T, Instant), LiveFailure> {
+        let bounds = self.bounds();
+        let socket = Pin::new(&mut self.socket);
+        self.task.guard.admit(|| {
+            let now = Instant::now();
+            let late = |by: Option<Instant>| by.is_some_and(|by| by <= now);
+            match bounds.into_iter().find(|(by, _)| late(*by)) {
+                Some((_, failure)) => Err(failure),
+                None => Ok((step(socket), now)),
+            }
+        })?
     }
 
     /// Queues the next message once everything before it has left: what is due now, or else one
@@ -202,13 +220,8 @@ impl<'a, A: LiveAdapter> Exchange<'a, A> {
 
     /// The next moment at which something can be due or late.
     fn next_wake(&self, now: Instant) -> Instant {
-        let mut moments = vec![
-            Some(self.task.guard.drained_by()),
-            self.writing.as_ref().map(|(_, by)| *by),
-            self.pong,
-            self.ping.as_ref().map(|(_, by)| *by),
-            self.request,
-        ];
+        let mut moments = vec![Some(self.task.guard.drained_by())];
+        moments.extend(self.bounds().map(|(by, _)| by));
         if self.is_idle() {
             let keep_alive = self.keep_alive.as_ref();
             moments.extend([
@@ -225,10 +238,10 @@ impl<'a, A: LiveAdapter> Exchange<'a, A> {
             .fold(now + KEY_CHECK_EVERY, Instant::min)
     }
 
-    /// Reading is admitted like a write, because it can send the answer to an earlier ping.
+    /// Called only while no answer to a ping is unsent.
     fn poll_read(&mut self, context: &mut Context<'_>) -> Result<bool, LiveFailure> {
-        let socket = Pin::new(&mut self.socket);
-        let message = match self.task.guard.admit(|| socket.poll_next(context))? {
+        let (next, now) = self.admit(|socket| socket.poll_next(context))?;
+        let message = match next {
             Poll::Pending => return Ok(false),
             Poll::Ready(None) => return Err(LiveFailure::Disconnected),
             Poll::Ready(Some(message)) => message.map_err(TransportError::from)?,
@@ -243,8 +256,9 @@ impl<'a, A: LiveAdapter> Exchange<'a, A> {
                 return Ok(true);
             }
             Message::Ping(_) => {
-                // `poll_write` sees the answer out.
-                self.pong.get_or_insert(Instant::now() + WRITE_TIMEOUT);
+                // This takes no earlier answer's place, or nothing would have been read.
+                // `poll_write` sees it out.
+                self.pong = Some(now + WRITE_TIMEOUT);
                 return Ok(true);
             }
             Message::Close(_) => return Err(LiveFailure::ClosedByProvider),
@@ -290,23 +304,20 @@ impl<'a, A: LiveAdapter> Exchange<'a, A> {
     }
 
     /// Sees out what the socket already holds and then starts the next message, so a provider
-    /// that pings without a pause gets its answers and no message loses its turn to them. The
-    /// socket takes a message only inside `admit`.
-    fn poll_write(&mut self, now: Instant, context: &mut Context<'_>) -> Result<bool, LiveFailure> {
-        let flushed = self.poll_flush(now, context)?;
+    /// that pings without a pause gets its answers and no message loses its turn to them.
+    fn poll_write(&mut self, context: &mut Context<'_>) -> Result<bool, LiveFailure> {
+        let flushed = self.poll_flush(context)?;
         if self.writing.is_some() || self.pong.is_some() || self.outbox.is_empty() {
             return Ok(flushed);
         }
-        let socket = Pin::new(&mut self.socket);
-        let ready = self.task.guard.admit(|| socket.poll_ready(context))?;
+        let (ready, _) = self.admit(|socket| socket.poll_ready(context))?;
         if ready.map_err(TransportError::from)?.is_pending() {
             return Ok(flushed);
         }
         let Some((purpose, message)) = self.outbox.pop_front() else {
             return Ok(flushed);
         };
-        let socket = Pin::new(&mut self.socket);
-        let started = self.task.guard.admit(|| socket.start_send(message))?;
+        let (started, now) = self.admit(|socket| socket.start_send(message))?;
         started.map_err(TransportError::from)?;
         match &purpose {
             Purpose::Ping(nonce) => self.ping = Some((nonce.clone(), now + ANSWER_TIMEOUT)),
@@ -314,22 +325,21 @@ impl<'a, A: LiveAdapter> Exchange<'a, A> {
             Purpose::Audio { .. } | Purpose::Other => {}
         }
         self.writing = Some((purpose, now + WRITE_TIMEOUT));
-        Ok(self.poll_flush(now, context)? || flushed)
+        Ok(self.poll_flush(context)? || flushed)
     }
 
     /// Answers whether something was on its way and the output is empty now.
-    fn poll_flush(&mut self, now: Instant, context: &mut Context<'_>) -> Result<bool, LiveFailure> {
+    ///
+    /// The library holds an answer back when its buffer is full, and a flush does not mention that.
+    /// Here the buffer never fills: it holds at most one message and one answer, and no message
+    /// of an adapter comes within an answer's length of the buffer's limit.
+    fn poll_flush(&mut self, context: &mut Context<'_>) -> Result<bool, LiveFailure> {
         if self.writing.is_none() && self.pong.is_none() {
             return Ok(false);
         }
-        // A full buffer holds one answer back, and the flush that empties the buffer does not
-        // mention it. The second flush sends it.
-        for _ in 0..2 {
-            let socket = Pin::new(&mut self.socket);
-            let flushed = self.task.guard.admit(|| socket.poll_flush(context))?;
-            if flushed.map_err(TransportError::from)?.is_pending() {
-                return Ok(false);
-            }
+        let (flushed, now) = self.admit(|socket| socket.poll_flush(context))?;
+        if flushed.map_err(TransportError::from)?.is_pending() {
+            return Ok(false);
         }
         self.pong = None;
         let Some((purpose, _)) = self.writing.take() else {

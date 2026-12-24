@@ -192,6 +192,8 @@ struct Signals {
     stop_requested: Option<Instant>,
     queue_peak: usize,
     task: Option<Waker>,
+    #[cfg(test)]
+    key_checks: std::cell::Cell<usize>,
 }
 
 impl Control {
@@ -395,6 +397,8 @@ impl Guard {
         if signals.overflowed {
             return Err(LiveFailure::Overflow);
         }
+        #[cfg(test)]
+        signals.key_checks.set(signals.key_checks.get() + 1);
         if !self.key.is_current() {
             return Err(LiveFailure::KeyChanged);
         }

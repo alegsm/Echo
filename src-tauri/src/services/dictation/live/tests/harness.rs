@@ -351,8 +351,8 @@ impl Peer {
         std::iter::from_fn(|| self.next().now_or_never().flatten()).collect()
     }
 
-    /// Reads nothing more and pings until the client's answers fill `wire`. From then on nothing
-    /// the client says can leave, while it still hears this peer. Returns the number of answers.
+    /// Reads nothing more and pings until an answer of the client no longer fits `wire`. The
+    /// client hears this peer again once that answer has left. Returns the number of answers.
     pub(super) async fn block_the_client(&mut self, wire: &Wire) -> usize {
         let pings = STALLS_SOON / LONG_PING;
         for _ in 0..pings {
@@ -361,6 +361,18 @@ impl Peer {
         }
         assert!(wire.is_stalled(), "the answers still leave");
         pings
+    }
+
+    /// Reads nothing more and pings until the client's answers fill a wire of `STALLS_SOON` to the
+    /// last byte. They have all left, so the client still hears this peer but can say no more.
+    pub(super) async fn fill_the_wire(&mut self) {
+        for _ in 0..STALLS_SOON / LONG_ANSWER {
+            self.long_ping().await;
+            settle().await;
+        }
+        let rest = STALLS_SOON % LONG_ANSWER - (LONG_ANSWER - LONG_PING);
+        self.send(Message::Ping("p".repeat(rest).into())).await;
+        settle().await;
     }
 
     pub(super) async fn long_ping(&mut self) {
