@@ -3,6 +3,7 @@ import type { EchoSettings, ProviderId, RetiredAccount } from '#lib/core/setting
 import type {
   DesktopPermissions,
   MicrophoneInput,
+  NamedResult,
   EchoErrorCode,
   EchoRuntime,
   EchoRuntimeEvent,
@@ -48,6 +49,8 @@ type DesktopRuntimeOptions = {
   hotkeyBoundary: HotkeyBoundary;
   hotkeyClock?: HotkeyClock;
   hotkeyOwner: boolean;
+  /** The owner of the state that the overlay held when it reloaded itself. */
+  carriedOwner?: NamedResult;
   syncDiagnostics(enabled: boolean): Promise<void>;
 };
 
@@ -85,7 +88,7 @@ class DesktopRuntime implements EchoRuntime {
     const captureClient = createNativeCaptureClient(options.boundary);
     const storageClient = createNativeStorageClient(options.boundary);
     this.settings = createNativeSettingsStore(storageClient);
-    this.state = createNativeRuntimeState(options.boundary, (result) => this.emit({ type: 'result_named', result }));
+    this.state = createNativeRuntimeState(options.boundary, (result, owner) => this.emit({ type: 'result_named', result, owner }), options.carriedOwner);
     this.history = createNativeHistoryStore({
       client: storageClient,
       onChanged: (event) => this.emit({ type: 'history_changed', recordId: event.recordId })
@@ -147,8 +150,8 @@ class DesktopRuntime implements EchoRuntime {
       onRepeatSettled: ({ outcome }) => this.emit({ type: 'repeat_result', outcome }),
       onRelease: async () => { await this.stopRecording(); }
     });
-    this.state.subscribe((snapshot) => {
-      this.emit({ type: 'state_changed', snapshot });
+    this.state.subscribe((snapshot, owner) => {
+      this.emit({ type: 'state_changed', snapshot, owner });
     });
     this.settings.subscribe((settings) => {
       this.dictation.advanceEpoch(this.settings.destinationEpoch());
@@ -256,10 +259,10 @@ class DesktopRuntime implements EchoRuntime {
   subscribe(listener: (event: EchoRuntimeEvent) => void) {
     if (this.isDisposed) return () => undefined;
     this.listeners.add(listener);
-    const result = this.state.getNewestResult();
-    if (result) listener({ type: 'result_named', result });
+    const result = this.state.getNewestResult(), owner = this.state.getOwner();
+    if (result) listener({ type: 'result_named', result, owner });
     const snapshot = this.state.getSnapshot();
-    if (snapshot) listener({ type: 'state_changed', snapshot });
+    if (snapshot) listener({ type: 'state_changed', snapshot, owner });
     if (this.options.hotkeyOwner) listener({ type: 'hands_free_changed', active: this.hotkeys.isHandsFree() });
     if (this.options.hotkeyOwner) listener({ type: 'dictation_actions_changed', ...this.dictation.actions() });
     const projection = this.partialTranscript.getProjection();

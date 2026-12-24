@@ -3,11 +3,13 @@ import { LogicalSize } from '@tauri-apps/api/dpi';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
 import { getCurrentWindow, type Window as TauriWindow } from '@tauri-apps/api/window';
+import type { NamedResult } from '#lib/core/types.ts';
 import { OverlayWindowShapes } from './overlay-window-shape';
 
 type OverlayWindowOptions = { onError(message: string): void };
 type DragStart = { dragging: boolean; x: number; y: number };
 const RESUMED_STORAGE_KEY = 'echo-overlay-resumed';
+const OWNER_STORAGE_KEY = 'echo-overlay-owner';
 
 /** Owns Tauri overlay sizing and pointer-drag transitions. */
 export function createOverlayWindowController(options: OverlayWindowOptions) {
@@ -38,11 +40,30 @@ class OverlayWindowController {
     return this.shapes.atRest;
   }
 
-  markResumed() {
+  /** Leaves the reloaded overlay its hints: that it resumes, and which result owns the state held now, never its text. */
+  markResumed(owner?: NamedResult) {
     try {
       window.sessionStorage.setItem(RESUMED_STORAGE_KEY, '1');
+      if (owner) {
+        const { sequence, id, fallback } = owner;
+        window.sessionStorage.setItem(OWNER_STORAGE_KEY, JSON.stringify({ sequence, id, fallback }));
+      }
     } catch {
-      // Best-effort cell preservation hint: never block a recycle reload.
+      // Best-effort hints: never block a recycle reload.
+    }
+  }
+
+  /** Reads the owner once. Anything but its exact shape counts as none. */
+  takeCarriedOwner(): NamedResult | undefined {
+    try {
+      const stored = window.sessionStorage.getItem(OWNER_STORAGE_KEY);
+      if (stored === null) return;
+      window.sessionStorage.removeItem(OWNER_STORAGE_KEY);
+      const { sequence, id, fallback, ...rest } = JSON.parse(stored) as Record<string, unknown>;
+      if (typeof sequence === 'number' && Number.isFinite(sequence) && typeof id === 'string' && id
+        && typeof fallback === 'boolean' && !Object.keys(rest).length) return { sequence, id, fallback };
+    } catch {
+      // Without the hint the overlay starts as if no result had been named.
     }
   }
 

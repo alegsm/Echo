@@ -110,19 +110,21 @@ export type RepeatOutcome = 'pasted' | 'copied' | 'empty' | 'history_unavailable
 /** Why the local fallback of a Hosted dictation produced no text. */
 export type FallbackFailure = 'unavailable' | 'failed';
 
-/** A finished result as native named it: its transcript id, and whether a local fallback produced it. */
-export type NamedResult = { id: string; fallback: boolean };
+/** A finished result as native named it: the sequence of that snapshot, its transcript id, and whether a local fallback produced it. */
+export type NamedResult = { sequence: number; id: string; fallback: boolean };
 
 export type EchoRuntimeEvent =
   | { type: 'recording_level'; intentId: string; sessionId: string; measuredAtMs: number; level: number | null }
   | ({ type: 'dictation_actions_changed' } & DictationActions)
-  | { type: 'state_changed'; snapshot: EchoSnapshot }
+  /** `owner` is the result this state belongs to by the native order, also when the state no longer names it. */
+  | { type: 'state_changed'; snapshot: EchoSnapshot; owner?: NamedResult }
   | { type: 'hands_free_changed'; active: boolean }
   | { type: 'recording_progress'; microphoneFallback?: boolean; intentId: string; sessionId: string; elapsedMs: number; limitMs: number }
   | { type: 'partial_transcript_changed'; projection: PartialTranscriptProjection }
   | { type: 'transcript_completed'; recovered?: { saved: boolean }; transcript: TranscriptRecord; dictationId?: string; corrections?: PreviewCorrections }
-  /** Native named another result the newest one. It comes before the state that shows it, or after a newer state overtook that. */
-  | { type: 'result_named'; result: NamedResult }
+  /** Another result is the newest one native named, or a late name changed the `owner` of the state sent last. The name of the
+   * newest result comes before the state that shows it, or after a newer state overtook that. */
+  | { type: 'result_named'; result: NamedResult; owner?: NamedResult }
   /** The text of a local fallback was delivered, and its dictation was not canceled meanwhile. */
   | { type: 'fallback_delivered'; transcript: TranscriptRecord; dictationId: string }
   | { type: 'history_changed'; recordId?: string }

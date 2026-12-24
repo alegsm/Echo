@@ -43,7 +43,8 @@ export const errorLabels: Record<EchoErrorCode, string> = {
 
 /**
  * The newest result, by transcript id, and only if a local fallback produced it. It outlives its History record and older
- * work that still runs, until another result replaces it. Without it every result shows as native reports it.
+ * work that still runs, until another result replaces it. Without it a finished state shows as native reports it, unless
+ * the result that owns it is a fallback.
  * A fallback counts as finished only while it is `shown`. Its own delivery takes it there, and its own cancellation or
  * failure, or a new recording, makes it `over`. Only a `result_named` event starts or replaces this record, and the
  * runtime orders those by the native sequence. A native snapshot changes neither the record nor its delivery.
@@ -68,7 +69,7 @@ export function initialOverlayState() {
     /** Keeps the generic status silent when a switched dictation is cancelled before the native state follows. */
     fallbackSwitched: false,
     fallbackResult: undefined as FallbackResult | undefined,
-    /** The fallback record hides a finished native state that no error has ended since. */
+    /** A fallback hides a finished native state that no error has ended since. */
     doneHidden: false,
     compactError: false,
     unsaved: [] as { id: string; text: string }[],
@@ -223,13 +224,16 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
   }
   // The state native last reported. The overlay leaves a finished state earlier than native does.
   let nativeState: EchoSnapshot['state'] = state.snapshot.state;
-  // The finished state of this result can be up already, when a History clear overtook the snapshot that names it.
-  function nameResult({ id, fallback }: NamedResult) {
-    state.fallbackResult = fallback ? { id, delivery: 'open' } : undefined;
-    if (fallback && state.snapshot.state === 'done') {
+  // The finished state of this result can be up already, when a History clear overtook the snapshot that names it. A name
+  // can also come ahead of its state. Then the snapshot here still belongs to an earlier result, and a fallback stays hidden.
+  function nameResult({ id, fallback }: NamedResult, owner?: NamedResult) {
+    // A name that only tells the owner leaves the newest result, and so the delivery of its fallback, as it is.
+    if (state.fallbackResult?.id !== id) state.fallbackResult = fallback ? { id, delivery: 'open' } : undefined;
+    const hidden = state.fallbackResult || owner?.fallback;
+    if (hidden && state.snapshot.state === 'done') {
       state.snapshot = { ...state.snapshot, state: 'idle' };
       state.doneHidden = true;
-    } else if (!fallback && state.doneHidden) {
+    } else if (!hidden && state.doneHidden) {
       state.snapshot = { ...state.snapshot, state: 'done' };
       state.doneHidden = false;
     }
@@ -399,8 +403,11 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
     updatePreview(event);
     if (event.type === 'state_changed') {
       const { fallbackResult: result } = state;
-      // A fallback that waits for its delivery, or is over, is no finished result, whatever native settles on.
-      const hidden = result && event.snapshot.state === 'done' && !(result.delivery === 'shown' && state.snapshot.state === 'done');
+      // A fallback that waits for its delivery, or is over, is no finished result, whatever native settles on. One that owns
+      // the snapshot without a record is over, because a newer result was named ahead of its own state. A `shown` one always
+      // owns the snapshot: it was shown from its own state, and it is still the newest result.
+      const fallback = result || event.owner?.fallback;
+      const hidden = fallback && event.snapshot.state === 'done' && !(result?.delivery === 'shown' && state.snapshot.state === 'done');
       state.snapshot = hidden ? { ...event.snapshot, state: 'idle' } : event.snapshot;
       state.doneHidden = Boolean(hidden);
       if (isRuntimeBusyState(event.snapshot.state)) {
@@ -411,7 +418,7 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
       }
       showDelivered();
     }
-    if (event.type === 'result_named') nameResult(event.result);
+    if (event.type === 'result_named') nameResult(event.result, event.owner);
     if (event.type === 'fallback_delivered' && event.dictationId === state.captureIntentId) {
       const { fallbackResult: result } = state;
       if (result?.id === event.transcript.id && result.delivery === 'open') {

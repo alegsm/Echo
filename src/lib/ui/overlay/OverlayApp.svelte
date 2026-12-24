@@ -10,7 +10,7 @@
   import { cancelStyleCacheFlush, flushStyleCache } from './style-cache-flush';
   import { chooseModel, localLabel, selectedProvider } from '#lib/core/settings.ts';
   import { createEchoRuntime } from '#lib/runtime/runtime.ts';
-  import type { EchoRuntime } from '#lib/core/types.ts';
+  import type { EchoRuntime, NamedResult } from '#lib/core/types.ts';
 
   let { createRuntime = createEchoRuntime }: { createRuntime?: typeof createEchoRuntime } = $props();
 
@@ -80,6 +80,8 @@
   let mounted = false;
   let flushAfterDictation = false;
   let unsubscribeRuntime: (() => void) | undefined;
+  // The result that owns the state the runtime sent last. A reload hands it to the next runtime.
+  let stateOwner: NamedResult | undefined;
   const styleCacheAtRest = $derived(overlayAtRest(viewState) && !expanded);
 
   let navigating = $state(false);
@@ -105,7 +107,7 @@
     unsubscribeRuntime = undefined;
     flushAfterDictation = false;
     if (typeof document !== 'undefined') cancelStyleCacheFlush(document);
-    overlayWindow.markResumed();
+    overlayWindow.markResumed(stateOwner);
     clearTerminalStateTimer();
     controller.dispose();
     const currentRuntime = runtime;
@@ -135,10 +137,11 @@
     syncMotion(); syncVisibility();
     preference.addEventListener('change', syncMotion);
     document.addEventListener('visibilitychange', syncVisibility);
-    runtime = createRuntime({ hotkeyOwner: true });
+    runtime = createRuntime({ hotkeyOwner: true, carriedOwner: overlayWindow.takeCarriedOwner() });
     let receivedState = false;
     unsubscribeRuntime = runtime.subscribe((event) => {
       if (event.type === 'state_changed') receivedState = true;
+      if (event.type === 'state_changed' || event.type === 'result_named') stateOwner = event.owner;
       if (event.type === 'recycle_requested') {
         void recycleOverlay();
         return;
