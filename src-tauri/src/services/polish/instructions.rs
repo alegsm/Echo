@@ -5,8 +5,8 @@ use crate::storage::{PolishPreferences, Strength};
 use serde_json::json;
 use std::sync::{Arc, LazyLock};
 
-const LOW: &str = "Keep wording, openings, voice, repeats, doubts, options, fragments, facts, order, names, IDs, numbers, quotes. Fix case, spacing, punctuation. Join false breaks. Drop clear fillers/restarts. Never smooth, extend, finish or invent signoffs. If unsure, copy.";
-const MEDIUM: &str = "Keep voice, meaning, doubts, options, fragments, facts, names, IDs, numbers and quotes. Fix grammar, case, spacing and punctuation. Join false breaks. Remove fillers, false starts and accidental repeats. Honor explicit repairs. Never finish thoughts or invent signoffs.";
+const LOW: &str = "Keep wording, openings, voice, repeats, doubts, options, fragments, facts, order, names, IDs, numbers, quotes. Fix case, spacing, punctuation. Replace — or – between words with one space. Join false breaks. Drop clear fillers/restarts. Never smooth, extend, finish or invent signoffs. If unsure, copy.";
+const MEDIUM: &str = "Keep voice, meaning, doubts, options, fragments, facts, names, IDs, numbers and quotes. Fix grammar, case, spacing and punctuation. Replace — or – between words with one space. Join false breaks. Remove fillers, false starts and accidental repeats. Honor explicit repairs. Never finish thoughts or invent signoffs.";
 
 #[derive(Clone, Default)]
 pub(crate) enum Instructions {

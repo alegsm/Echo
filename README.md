@@ -81,6 +81,8 @@ Finding, replacing or removing a key ends any AI Correction permission that uses
 - **Medium** also asks for grammar fixes, removal of accidental repeats and explicit self-corrections. Low does not ask the model to apply those self-corrections.
 - **Custom** lets you write instructions or start from either preset. Echo keeps the language, data and output rules. The counter includes escaping for quotes, backslashes and line breaks.
 
+Low and Medium also ask the model to replace long dashes between words with a space. Hyphens inside compound words, such as well-known, are not part of that request.
+
 **Save** applies to future recordings. **Cancel** restores your saved settings. Echo remembers Strength and your saved Custom instructions across launches, even if you switch to a preset. When a hosted model is active, review the provider, model, key and Custom text before confirming the change. Keep secrets out of instructions.
 
 Models can ignore these requests. ONIVO may give the same answer at every strength, even with Custom instructions. S1-mini uses a more formal style on Medium and may ignore Custom instructions.

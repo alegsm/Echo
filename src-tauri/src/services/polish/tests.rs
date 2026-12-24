@@ -9,7 +9,9 @@ use serde_json::{json, Value};
 use std::{cell::Cell, future::pending};
 use tauri::async_runtime::block_on;
 
-const LOW_BODY: &str = "Keep wording, openings, voice, repeats, doubts, options, fragments, facts, order, names, IDs, numbers, quotes. Fix case, spacing, punctuation. Join false breaks. Drop clear fillers/restarts. Never smooth, extend, finish or invent signoffs. If unsure, copy.";
+const LOW_BODY: &str = "Keep wording, openings, voice, repeats, doubts, options, fragments, facts, order, names, IDs, numbers, quotes. Fix case, spacing, punctuation. Replace — or – between words with one space. Join false breaks. Drop clear fillers/restarts. Never smooth, extend, finish or invent signoffs. If unsure, copy.";
+const MEDIUM_BODY: &str = "Keep voice, meaning, doubts, options, fragments, facts, names, IDs, numbers and quotes. Fix grammar, case, spacing and punctuation. Replace — or – between words with one space. Join false breaks. Remove fillers, false starts and accidental repeats. Honor explicit repairs. Never finish thoughts or invent signoffs.";
+
 fn expected_low(language: Language, s1: bool) -> String {
     let hint = match language {
         Language::English => "Language: English. Keep language switches.",
@@ -190,7 +192,7 @@ fn one_exact_request_per_choice_with_only_post_replacement_text() {
             async |route, body| {
                 calls.set(calls.get() + 1);
                 assert_eq!(route, expected_route);
-                assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), expected);
+                assert!(serde_json::from_slice::<Value>(&body).unwrap() == expected);
                 Ok(answer(CASES[0].good))
             },
         ));
@@ -359,8 +361,10 @@ fn instructions_and_escaped_capacity_hold_for_each_language_mode() {
     ] {
         let language = Language::resolve(&context, locale);
         let bilingual = matches!(context, Dynamic(_));
-        // Serialized bytes with empty dictation before the prompt change, in ROUTES order.
-        for (route, previous) in ROUTES.into_iter().zip([941, 666, 678, 587]) {
+        // These pins stop Low from growing unnoticed: every byte it gains is one byte less for
+        // dictation in the fixed request budget. `most` is the serialized size with empty
+        // dictation, in ROUTES order. The long-dash sentence raised every pin by its 49 bytes.
+        for (route, most) in ROUTES.into_iter().zip([990, 715, 727, 636]) {
             if route == Route::S1 && language != Language::English {
                 continue;
             }
@@ -373,17 +377,17 @@ fn instructions_and_escaped_capacity_hold_for_each_language_mode() {
                 .unwrap();
             let expected = expected_low(language, route == Route::S1);
             let (suffix, cap) = if route == Route::S1 {
-                ("Follow the control line. Return only cleaned text.", 365)
+                ("Follow the control line. Return only cleaned text.", 414)
             } else {
                 (
                     "Return only JSON with one string field named dictation.",
-                    if bilingual { 351 } else { 365 },
+                    if bilingual { 400 } else { 414 },
                 )
             };
-            assert_eq!(system, expected);
+            assert!(system == expected);
             assert!(system.strip_suffix(suffix).unwrap().len() <= cap);
             let overhead = bytes.len() - 384;
-            assert!(overhead <= previous - (365 - cap));
+            assert!(overhead <= most - (414 - cap));
             // Quotes and backslashes occupy four bytes through two JSON layers, two in S1.
             let width = if route == Route::S1 { 2 } else { 4 };
             let room = BUDGET - overhead - prefix.len();
@@ -666,16 +670,16 @@ fn s1_requires_frozen_english_and_honors_revocation() {
     let sent = calls.clone();
     let engine = Ready::with_route(Route::S1, move |body| {
         sent.fetch_add(1, Ordering::SeqCst);
-        assert_eq!(
-            serde_json::from_slice::<Value>(&body).unwrap(),
-            json!({
-                "model":"s1-mini","stream":false,"temperature":0,"max_tokens":144,
-                "chat_template_kwargs":{"enable_thinking":false},
-                "messages":[
-                    {"role":"system","content":expected_low(Language::English, true)},
-                    {"role":"user","content":"[Styling: semi-formal] [Structure: prose] [Context: general]\nwe open the green door"}
-                ]
-            })
+        assert!(
+            serde_json::from_slice::<Value>(&body).unwrap()
+                == json!({
+                    "model":"s1-mini","stream":false,"temperature":0,"max_tokens":144,
+                    "chat_template_kwargs":{"enable_thinking":false},
+                    "messages":[
+                        {"role":"system","content":expected_low(Language::English, true)},
+                        {"role":"user","content":"[Styling: semi-formal] [Structure: prose] [Context: general]\nwe open the green door"}
+                    ]
+                })
         );
         Box::pin(async {
             Ok(envelope("We open the green door.\r\n")
@@ -1006,9 +1010,9 @@ pub(super) mod hosted {
                         expected["include_reasoning"] = json!(false);
                         answer(EDIT)
                     };
-                    assert_eq!(
-                        request.body().unwrap().as_bytes().unwrap(),
-                        expected.to_string().into_bytes()
+                    assert!(
+                        request.body().unwrap().as_bytes().unwrap()
+                            == expected.to_string().as_bytes()
                     );
                     Box::pin(async move { Ok((StatusCode::OK, vec![response.into()])) })
                 }));
@@ -1745,8 +1749,9 @@ fn previews_match_every_dispatch_and_custom_limit_reserves_a_full_plain_target()
             let show = |instructions| json!(preview(id, language, instructions).unwrap());
             let preset = show(Instructions::Low);
             assert_eq!(preset["customCapacity"], capacity);
-            assert_eq!(preset["low"], LOW_BODY);
+            assert!(preset["low"] == LOW_BODY);
             let medium = preset["medium"].as_str().unwrap();
+            assert!(medium == MEDIUM_BODY);
             for rule in ["grammar", "repeats", "false starts", "explicit repairs"] {
                 assert!(medium.contains(rule));
             }
@@ -1794,7 +1799,7 @@ fn previews_match_every_dispatch_and_custom_limit_reserves_a_full_plain_target()
                         let user = body["messages"].as_array().unwrap().last().unwrap()["content"]
                             .as_str()
                             .unwrap();
-                        assert_eq!(system, shown["system"]);
+                        assert!(system == shown["system"]);
                         assert_eq!(
                             user,
                             shown["userTemplate"]
@@ -1807,12 +1812,13 @@ fn previews_match_every_dispatch_and_custom_limit_reserves_a_full_plain_target()
                                 && system.contains("Never translate")
                         );
                         assert!(!system.contains("private-sentinel"));
-                        if strength == Strength::Custom {
-                            assert!(system.starts_with(custom));
-                        }
-                        if strength == Strength::Low {
-                            assert!(system.contains("If unsure, copy."));
-                        }
+                        let selected = match strength {
+                            Strength::Low => LOW_BODY,
+                            Strength::Medium => MEDIUM_BODY,
+                            Strength::Custom => custom,
+                        };
+                        let rest = system.strip_prefix(selected);
+                        assert!(rest.is_some_and(|rest| rest.starts_with('\n')));
                         if route == Route::S1 {
                             let style = if strength == Strength::Medium {
                                 "formal"
