@@ -13,6 +13,7 @@ const tag = 'On this Mac';
 const done = 'Transcribed on this Mac.';
 const hosted = 'Rejected provider draft';
 const local = 'Amber kettles whistle on Thursdays';
+const ordinaryRecord = { providerId: defaultSettings.providerId, fallbackFrom: undefined };
 
 type Job = { proof: ArtifactProof; native: number; resolve(value: NativeTranscriptionResult): void; reject(error: unknown): void };
 type Delivery = { resolve(outcome: 'pasted'): void; reject(error: unknown): void };
@@ -283,19 +284,23 @@ async function fallbackOverlay(reducedMotion = false) {
       listeners.get('echo-stt-job')!({ jobSequence, sessionId: 'session-' + captures, intentId, state, error: null, ...identity });
       await settle();
     },
-    // The native order: the snapshot, the job event, then the command's own answer with that same snapshot.
+    // The native order: the snapshot, the job event, then the command's own answer with that same snapshot. Native sends the
+    // snapshot after it released its state, so a change made by `overtake` meanwhile can reach the overlay first.
     async finish(index: number, jobSequence: number, words: string, { saved = true, record = {} as Partial<TranscriptRecord>, historyOnly = false,
-      answerAfter = 0 } = {}) {
+      answerAfter = 0, overtake = undefined as (() => Promise<void>) | undefined, beforeAnswer = undefined as (() => Promise<void>) | undefined } = {}) {
       const transcript: TranscriptRecord = { id: 'result-' + index, text: words, createdAt: '', durationMs: 300, source: 'desktop',
         providerId: 'local', providerModel: 'parakeet-v3-q8-0', fallbackFrom: defaultSettings.providerId,
         timings: { recordingMs: 300, blobReadyMs: 0, stopToTranscriptMs: 10, uploadMs: 0 },
         audio: { byteSize: 20, mimeType: 'audio/wav' }, insertionMode: 'manual', ...record };
       const { proof, native: job } = jobs[index];
       if (saved) history.set(transcript.id, transcript);
-      const envelope = publish(historyOnly ? native.end(job) : native.complete(job, transcript, saved ? undefined : 'history_write_failed'));
+      const envelope = historyOnly ? native.end(job) : native.complete(job, transcript, saved ? undefined : 'history_write_failed');
+      await overtake?.();
+      publish(envelope);
       listeners.get('echo-stt-job')!({ jobSequence, ...proof, state: 'completed', error: null });
       await settle();
       if (answerAfter) await this.advance(answerAfter);
+      await beforeAnswer?.();
       jobs[index].resolve({ jobSequence, transcript, snapshot: envelope, persistence: { saved },
         delivery: { pasteAfterTranscription: true, restoreClipboard: true } });
       await settle();
@@ -825,14 +830,15 @@ for (const at of ['during the recording', 'after release']) for (const end of ['
 for (const noticed of [true, false]) for (const [failing, error, message] of [
   ['paste', { code: 'insertion_failed' }, 'Transcript could not be pasted.'],
   ['report', undefined, 'The transcript could not be saved.']
-] as const) test(`a fallback ${noticed ? 'with' : 'without'} a notice claims no success when its record is cleared and its ${failing} fails`, async () => {
+] as const) for (const overtakes of [false, true]) test(`a fallback ${noticed ? 'with' : 'without'} a notice claims no success when its record is cleared${overtakes ? ', the clear overtakes its snapshot' : ''} and its ${failing} fails`, async () => {
   const h = await fallbackOverlay(true);
   try {
     if (noticed) await switched(h);
     else { h.holdDelivery(); await h.hold(); await h.release(); }
     const polite = [...h.spoken.polite];
-    await h.finish(0, 7, local);
-    await h.clearHistory();
+    await h.finish(0, 7, local, overtakes ? { overtake: h.clearHistory } : {});
+    if (!overtakes) await h.clearHistory();
+    expect([noticed, h.pill(), h.main('data-state')]).toEqual([noticed, noticed ? notice : undefined, 'idle']);
     expect(h.spoken).toEqual({ polite, alert: [] });
     await h.deliver(0, error);
     expect([noticed, h.pill(), h.main('data-tone')]).toEqual([noticed, undefined, 'error']);
@@ -843,19 +849,89 @@ for (const noticed of [true, false]) for (const [failing, error, message] of [
   } finally { await h.cleanup(); }
 }, 60_000);
 
-test('an ordinary result keeps its announcement when its History record is cleared', async () => {
+for (const overtakes of [false, true]) test(`an ordinary result keeps its announcement when its History record is cleared${overtakes ? ' and the clear overtakes its snapshot' : ''}`, async () => {
   const h = await fallbackOverlay(true);
   try {
     h.holdDelivery();
     await h.hold();
     await h.release();
-    await h.finish(0, 7, hosted, { record: { providerId: defaultSettings.providerId, fallbackFrom: undefined } });
-    await h.clearHistory();
+    await h.finish(0, 7, hosted, { record: ordinaryRecord, ...(overtakes && { overtake: h.clearHistory }) });
+    if (!overtakes) await h.clearHistory();
     const status = () => h.target.querySelector('[role="status"]')!.textContent;
-    expect([status(), h.main('data-tone')]).toEqual(['Transcript ready', 'success']);
+    // The completion opens the four seconds only for a result that the native state still names.
+    expect([status(), h.main('data-tone'), h.main('data-state')]).toEqual(overtakes ? ['', 'idle', 'done'] : ['Transcript ready', 'success', 'done']);
     await h.deliver(0, { code: 'insertion_failed' });
     expect(status()).toBe('Transcript ready');
     expect(h.spoken).toEqual({ polite: ['Recording', 'Transcribing', 'Transcript ready'], alert: ['Transcript could not be pasted.'] });
+  } finally { await h.cleanup(); }
+}, 60_000);
+
+// The clear overtakes the snapshot, and the user cancels before the command answers, so the dictation never completes here.
+for (const kind of ['fallback', 'ordinary'] as const) test(`a result that was canceled before its answer, after a clear overtook its snapshot, is finished only if it is ordinary (${kind})`, async () => {
+  const h = await fallbackOverlay(true);
+  try {
+    const ordinary = kind === 'ordinary';
+    h.holdDelivery();
+    await h.hold();
+    await h.job('transcribing', 7);
+    if (!ordinary) await h.job('fallback_pending', 7);
+    await h.release();
+    await h.finish(0, 7, ordinary ? hosted : local, { ...(ordinary && { record: ordinaryRecord }), overtake: h.clearHistory,
+      async beforeAnswer() { void h.runtime.cancelRecording(); await h.settle(); } });
+    h.spoken.polite.length = 0;
+    expect([h.pill(), h.main('data-state')]).toEqual([undefined, ordinary ? 'done' : 'idle']);
+    await h.error('Shortcut is already in use.');
+    expect(h.spoken).toEqual({ polite: ordinary ? ['Transcript ready'] : [], alert: ['Shortcut is already in use.'] });
+  } finally { await h.cleanup(); }
+}, 60_000);
+
+// The overlay still remembers the earlier fallback when the ordinary result loses its snapshot to a clear.
+for (const error of ['none', 'visible', 'expired'] as const) test(`an ordinary result whose snapshot a clear overtook replaces an earlier fallback, with an error before its answer: ${error}`, async () => {
+  const h = await fallbackOverlay(true);
+  try {
+    h.holdDelivery();
+    await h.hold();
+    await h.release();
+    await h.finish(0, 7, local);
+    await h.deliver(0);
+    await h.advance(4_000);
+    await h.hold();
+    await h.job('transcribing', 8);
+    await h.release();
+    h.spoken.polite.length = 0;
+    await h.finish(1, 8, hosted, { record: ordinaryRecord, overtake: h.clearHistory, async beforeAnswer() {
+      if (error !== 'none') await h.error('Shortcut is already in use.');
+      if (error === 'expired') await h.advance(4_000);
+    } });
+    expect([error, h.main('data-state')]).toEqual([error, error === 'expired' ? 'idle' : 'done']);
+    h.spoken.alert.length = 0;
+    await h.deliver(1, { code: 'insertion_failed' });
+    expect([error, h.main('data-tone'), h.pill()]).toEqual([error, 'error', undefined]);
+    // An error that expired took the finished state with it.
+    if (error !== 'expired') expect(h.spoken).toEqual({ polite: ['Transcript ready'], alert: ['Transcript could not be pasted.'] });
+    else expect(h.main('data-state')).toBe('idle');
+  } finally { await h.cleanup(); }
+}, 60_000);
+
+// Native no longer names a dictation that finishes after a newer one, so its completion replaces nothing.
+test('an older fallback that finishes after a newer ordinary result leaves that result as it is, also after a History clear', async () => {
+  const h = await fallbackOverlay(true);
+  try {
+    h.holdDelivery();
+    await h.hold();
+    await h.release();
+    await h.job('transcribing', 6);
+    await h.hold();
+    await h.release();
+    await h.job('transcribing', 7);
+    await h.finish(1, 7, hosted, { record: ordinaryRecord });
+    await h.clearHistory();
+    await h.finish(0, 6, local);
+    h.spoken.polite.length = 0;
+    expect(h.main('data-state')).toBe('done');
+    await h.error('Shortcut is already in use.');
+    expect(h.spoken).toEqual({ polite: ['Transcript ready'], alert: ['Shortcut is already in use.'] });
+    expect(h.target.textContent).not.toContain(tag);
   } finally { await h.cleanup(); }
 }, 60_000);
 
@@ -1077,12 +1153,13 @@ for (const kind of ['ordinary', 'fallback'] as const) test(`an error after older
 // Every order of the events that can decide the result of a dictation, while an older one may still run.
 // A replacing recording has speech and goes on. A tapped one is canceled before any speech, which replaces no result.
 // The clear sits before, between or after the two other moments: the older work settles, the newer dictation ends.
+// Or it follows the result at once and overtakes the snapshot that names it, which then arrives as an old one.
 const orders = [
-  { older: 'no older work', first: 'the end', clears: ['never', 'before the end', 'after the end'] },
-  { older: 'a queued older job', first: 'the older work', clears: ['never', 'before both', 'in between', 'after both'] },
-  { older: 'a queued older job', first: 'the end', clears: ['never', 'before both', 'in between', 'after both'] },
-  { older: 'an older recovery', first: 'the older work', clears: ['never', 'before both', 'in between', 'after both'] },
-  { older: 'an older recovery', first: 'the end', clears: ['never', 'before both', 'in between', 'after both'] }
+  { older: 'no older work', first: 'the end', clears: ['never', 'ahead of the result', 'before the end', 'after the end'] },
+  { older: 'a queued older job', first: 'the older work', clears: ['never', 'ahead of the result', 'before both', 'in between', 'after both'] },
+  { older: 'a queued older job', first: 'the end', clears: ['never', 'ahead of the result', 'before both', 'in between', 'after both'] },
+  { older: 'an older recovery', first: 'the older work', clears: ['never', 'ahead of the result', 'before both', 'in between', 'after both'] },
+  { older: 'an older recovery', first: 'the end', clears: ['never', 'ahead of the result', 'before both', 'in between', 'after both'] }
 ] as const;
 const cells = (['fallback', 'ordinary'] as const).flatMap(kind => orders.flatMap(({ older, first, clears }) =>
   (['delivered', 'failed', 'canceled', 'replaced', 'tapped'] as const).flatMap(end => clears.flatMap(clear =>
@@ -1112,7 +1189,8 @@ for (const cell of cells) test(`order: ${cell.kind}, ${cell.older}, ${cell.first
     await h.release();
     if (fallback) await h.job('fallback_running', 7);
     const job = running ? 1 : 0;
-    await h.finish(job, 7, words, fallback ? {} : { record: { providerId: defaultSettings.providerId, fallbackFrom: undefined } });
+    await h.finish(job, 7, words, { ...(!fallback && { record: ordinaryRecord }),
+      ...(clear === 'ahead of the result' && { overtake: h.clearHistory }) });
 
     const delivery = older === 'a queued older job' ? 1 : 0;
     async function endNewer() {
@@ -1161,7 +1239,7 @@ function expectedOrder({ kind, older, first, end, clear, error }: typeof cells[n
   // Nothing older runs anymore when the dictation ends.
   const settled = !running || first === 'the older work';
   const replaced = end === 'replaced', tapped = end === 'tapped', taken = replaced || tapped;
-  const cleared = clear !== 'never', clearedLast = clear.startsWith('after');
+  const cleared = clear !== 'never', overtaken = clear === 'ahead of the result', clearedLast = clear.startsWith('after');
   const clearedBeforeEnd = cleared && !clearedLast && (settled || clear !== 'in between');
   const pasted = end === 'delivered' || end === 'failed';
   // Native changes the History record of a paste, unless the user cleared it. Then also a paste that lands fails.
@@ -1171,12 +1249,14 @@ function expectedOrder({ kind, older, first, end, clear, error }: typeof cells[n
   const errorAtEnd = !taken && (settled ? failed || error === 'visible'
     : clear !== 'in between' && (failed || (error === 'visible' && !reported)));
   const shown = fallback && end === 'delivered' && !failed && (settled ? error !== 'visible' : clear !== 'in between');
-  const readyAtEnd = !fallback && !running && error === 'none' && !taken && !failed;
+  // A completion opens the four seconds of an ordinary result only while the native state names it.
+  const completes = !fallback && !running && !overtaken;
+  const readyAtEnd = completes && error === 'none' && !taken && !failed;
   // An expired error takes a finished result with it, until native sends the state again.
   const expired = settled && error === 'expired' && !reported && !clearedLast;
 
   const polite = ['Recording', fallback ? notice : 'Transcribing'];
-  let announced = !fallback && !running;
+  let announced = completes;
   if (announced) polite.push(ready);
   const underError = () => { if (!fallback && !announced) polite.push(ready); announced = true; };
   if (recovery && settled) polite.push(recovered);

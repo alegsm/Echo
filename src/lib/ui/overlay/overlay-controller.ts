@@ -46,7 +46,8 @@ export const errorLabels: Record<EchoErrorCode, string> = {
  * The newest result, by transcript id, and only if a local fallback produced it. It outlives its History record and older
  * work that still runs, until another result replaces it. Without it every result shows as native reports it.
  * A fallback counts as finished only while it is `shown`. Its own delivery takes it there, and its own cancellation or
- * failure, or a new recording, makes it `over`. A native snapshot can name a result but never moves its delivery.
+ * failure, or a new recording, makes it `over`. A native snapshot can name a result but never moves its delivery. The
+ * answer of the dictation's own command names it too, because a newer snapshot can arrive before the one that did.
  */
 export type FallbackResult = { id: string; delivery: 'open' | 'delivered' | 'shown' | 'over' };
 
@@ -68,6 +69,8 @@ export function initialOverlayState() {
     /** Keeps the generic status silent when a switched dictation is cancelled before the native state follows. */
     fallbackSwitched: false,
     fallbackResult: undefined as FallbackResult | undefined,
+    /** The fallback record hides a finished native state that no error has ended since. */
+    doneHidden: false,
     compactError: false,
     unsaved: [] as { id: string; text: string }[],
     copyNotice: '', repeatFailed: false,
@@ -224,6 +227,17 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
   function identify({ id, fallbackFrom }: TranscriptRecord) {
     if (state.fallbackResult?.id === id) return;
     state.fallbackResult = fallbackFrom ? { id, delivery: 'open' } : undefined;
+  }
+  // The same record, when the snapshot that named the result was lost to a newer one that no longer does.
+  function identifyNamed(transcript: TranscriptRecord) {
+    identify(transcript);
+    if (state.fallbackResult?.delivery === 'open' && state.snapshot.state === 'done') {
+      state.snapshot = { ...state.snapshot, state: 'idle' };
+      state.doneHidden = true;
+    } else if (!state.fallbackResult && state.doneHidden) {
+      state.snapshot = { ...state.snapshot, state: 'done' };
+      state.doneHidden = false;
+    }
   }
   function endFallback() {
     state.fallbackNotice = '';
@@ -396,6 +410,7 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
       // A fallback that waits for its delivery, or is over, is no finished result, whatever native settles on.
       const hidden = result && event.snapshot.state === 'done' && !(result.delivery === 'shown' && state.snapshot.state === 'done');
       state.snapshot = hidden ? { ...event.snapshot, state: 'idle' } : event.snapshot;
+      state.doneHidden = Boolean(hidden);
       if (isRuntimeBusyState(event.snapshot.state)) {
         state.actionError = null;
         state.copyStatus = null;
@@ -404,6 +419,7 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
       }
       showDelivered();
     }
+    if (event.type === 'result_named') identifyNamed(event.transcript);
     if (event.type === 'fallback_delivered' && event.dictationId === state.captureIntentId) {
       const { fallbackResult: result } = state;
       if (result?.id === event.transcript.id && result.delivery === 'open') {

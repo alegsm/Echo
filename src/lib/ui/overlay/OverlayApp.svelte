@@ -266,6 +266,7 @@
       if (!mounted || generation !== terminalGeneration) return;
       terminalStateTimer = undefined;
       viewState.terminalStateVisible = false;
+      viewState.doneHidden = false;
       if (viewState.compactError || viewState.fallbackText) {
         viewState.compactError = false;
         viewState.fallbackText = '';

@@ -19,6 +19,8 @@ type DictationControllerOptions = {
   onSettled?(intentId: string, phase: 'completed' | 'cleared'): void;
   /** The user chose to recover this interrupted dictation. */
   onRecover?(intentId: string): void;
+  /** Native named this result the newest one. The state may never show that, because a newer snapshot can arrive first. */
+  onResultNamed?(transcript: TranscriptRecord): void;
   onFallbackDelivered?(transcript: TranscriptRecord, dictationId: string): void;
   onPersistenceError(): void;
   onTranscript(transcript: TranscriptRecord, dictationId: string, corrections?: PreviewCorrections, recovered?: { saved: boolean }): void;
@@ -271,6 +273,8 @@ class DictationController {
     this.publishActions();
     try {
       const completed = await request;
+      // Native names no result of a dictation that a newer one replaced, and none that goes to History only.
+      if (completed.snapshot.snapshot.lastTranscript?.id === completed.transcript.id) this.options.onResultNamed?.(completed.transcript);
       if (!live()) return this.options.state.getSnapshot();
       this.options.onSettled?.(proof.intentId, 'completed');
       this.options.state.apply(completed.snapshot);

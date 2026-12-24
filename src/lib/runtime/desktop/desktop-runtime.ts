@@ -110,6 +110,7 @@ class DesktopRuntime implements EchoRuntime {
       onActions: options.hotkeyOwner ? actions => this.emit({ type: 'dictation_actions_changed', ...actions }) : undefined,
       onSettled: (id, phase) => this.partialTranscript.clear(id, phase),
       onRecover: (id) => this.partialTranscript.reopen(id),
+      onResultNamed: (transcript) => this.emit({ type: 'result_named', transcript }),
       onFallbackDelivered: (transcript, dictationId) => this.emit({ type: 'fallback_delivered', transcript, dictationId }),
       onPersistenceError: () => this.emitError(
         'history_write_failed',
