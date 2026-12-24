@@ -110,6 +110,9 @@ export type RepeatOutcome = 'pasted' | 'copied' | 'empty' | 'history_unavailable
 /** Why the local fallback of a Hosted dictation produced no text. */
 export type FallbackFailure = 'unavailable' | 'failed';
 
+/** A finished result as native named it: its transcript id, and whether a local fallback produced it. */
+export type NamedResult = { id: string; fallback: boolean };
+
 export type EchoRuntimeEvent =
   | { type: 'recording_level'; intentId: string; sessionId: string; measuredAtMs: number; level: number | null }
   | ({ type: 'dictation_actions_changed' } & DictationActions)
@@ -118,8 +121,8 @@ export type EchoRuntimeEvent =
   | { type: 'recording_progress'; microphoneFallback?: boolean; intentId: string; sessionId: string; elapsedMs: number; limitMs: number }
   | { type: 'partial_transcript_changed'; projection: PartialTranscriptProjection }
   | { type: 'transcript_completed'; recovered?: { saved: boolean }; transcript: TranscriptRecord; dictationId?: string; corrections?: PreviewCorrections }
-  /** Native finished a dictation and named its result the newest one, whether or not the dictation was canceled meanwhile. */
-  | { type: 'result_named'; transcript: TranscriptRecord }
+  /** Native named another result the newest one. It comes before the state that shows it, or after a newer state overtook that. */
+  | { type: 'result_named'; result: NamedResult }
   /** The text of a local fallback was delivered, and its dictation was not canceled meanwhile. */
   | { type: 'fallback_delivered'; transcript: TranscriptRecord; dictationId: string }
   | { type: 'history_changed'; recordId?: string }

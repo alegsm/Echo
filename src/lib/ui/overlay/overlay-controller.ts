@@ -1,7 +1,6 @@
 import { hostedModelRequired, LEVEL_LIFETIME_MS } from '#lib/core/types.ts';
 import { defaultSettings } from '#lib/core/settings.ts';
-import type { DictationActions, EchoErrorCode, EchoRuntimeEvent, EchoSnapshot, FallbackFailure, RepeatOutcome } from '#lib/core/types.ts';
-import type { TranscriptRecord } from '#lib/core/transcript.ts';
+import type { DictationActions, EchoErrorCode, EchoRuntimeEvent, EchoSnapshot, FallbackFailure, NamedResult, RepeatOutcome } from '#lib/core/types.ts';
 import { emptyShell, reduceShell } from './overlay-shell-phase';
 import { emptyPreview, nextPreviewDeadline, reduceOverlayPreview } from './overlay-preview';
 
@@ -46,8 +45,8 @@ export const errorLabels: Record<EchoErrorCode, string> = {
  * The newest result, by transcript id, and only if a local fallback produced it. It outlives its History record and older
  * work that still runs, until another result replaces it. Without it every result shows as native reports it.
  * A fallback counts as finished only while it is `shown`. Its own delivery takes it there, and its own cancellation or
- * failure, or a new recording, makes it `over`. A native snapshot can name a result but never moves its delivery. The
- * answer of the dictation's own command names it too, because a newer snapshot can arrive before the one that did.
+ * failure, or a new recording, makes it `over`. Only a `result_named` event starts or replaces this record, and the
+ * runtime orders those by the native sequence. A native snapshot changes neither the record nor its delivery.
  */
 export type FallbackResult = { id: string; delivery: 'open' | 'delivered' | 'shown' | 'over' };
 
@@ -224,17 +223,13 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
   }
   // The state native last reported. The overlay leaves a finished state earlier than native does.
   let nativeState: EchoSnapshot['state'] = state.snapshot.state;
-  function identify({ id, fallbackFrom }: TranscriptRecord) {
-    if (state.fallbackResult?.id === id) return;
-    state.fallbackResult = fallbackFrom ? { id, delivery: 'open' } : undefined;
-  }
-  // The same record, when the snapshot that named the result was lost to a newer one that no longer does.
-  function identifyNamed(transcript: TranscriptRecord) {
-    identify(transcript);
-    if (state.fallbackResult?.delivery === 'open' && state.snapshot.state === 'done') {
+  // The finished state of this result can be up already, when a History clear overtook the snapshot that names it.
+  function nameResult({ id, fallback }: NamedResult) {
+    state.fallbackResult = fallback ? { id, delivery: 'open' } : undefined;
+    if (fallback && state.snapshot.state === 'done') {
       state.snapshot = { ...state.snapshot, state: 'idle' };
       state.doneHidden = true;
-    } else if (!state.fallbackResult && state.doneHidden) {
+    } else if (!fallback && state.doneHidden) {
       state.snapshot = { ...state.snapshot, state: 'done' };
       state.doneHidden = false;
     }
@@ -381,11 +376,8 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
       state.handsFree = event.active;
     }
     if (event.type === 'state_changed') {
-      const { state: next, lastTranscript } = event.snapshot;
-      if (next !== 'done') state.fallbackText = '';
-      // Native names a result when it finishes, also behind older work.
-      if (lastTranscript) identify(lastTranscript);
-      nativeState = next;
+      nativeState = event.snapshot.state;
+      if (nativeState !== 'done') state.fallbackText = '';
       if (event.snapshot.state !== 'stopping' && event.snapshot.state !== 'transcribing') state.fallbackSwitched = false;
       if (event.snapshot.state === 'idle' || event.snapshot.state === 'error') state.fallbackNotice = '';
     }
@@ -419,7 +411,7 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
       }
       showDelivered();
     }
-    if (event.type === 'result_named') identifyNamed(event.transcript);
+    if (event.type === 'result_named') nameResult(event.result);
     if (event.type === 'fallback_delivered' && event.dictationId === state.captureIntentId) {
       const { fallbackResult: result } = state;
       if (result?.id === event.transcript.id && result.delivery === 'open') {

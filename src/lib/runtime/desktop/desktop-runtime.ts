@@ -85,7 +85,7 @@ class DesktopRuntime implements EchoRuntime {
     const captureClient = createNativeCaptureClient(options.boundary);
     const storageClient = createNativeStorageClient(options.boundary);
     this.settings = createNativeSettingsStore(storageClient);
-    this.state = createNativeRuntimeState(options.boundary);
+    this.state = createNativeRuntimeState(options.boundary, (result) => this.emit({ type: 'result_named', result }));
     this.history = createNativeHistoryStore({
       client: storageClient,
       onChanged: (event) => this.emit({ type: 'history_changed', recordId: event.recordId })
@@ -110,7 +110,6 @@ class DesktopRuntime implements EchoRuntime {
       onActions: options.hotkeyOwner ? actions => this.emit({ type: 'dictation_actions_changed', ...actions }) : undefined,
       onSettled: (id, phase) => this.partialTranscript.clear(id, phase),
       onRecover: (id) => this.partialTranscript.reopen(id),
-      onResultNamed: (transcript) => this.emit({ type: 'result_named', transcript }),
       onFallbackDelivered: (transcript, dictationId) => this.emit({ type: 'fallback_delivered', transcript, dictationId }),
       onPersistenceError: () => this.emitError(
         'history_write_failed',
@@ -257,6 +256,8 @@ class DesktopRuntime implements EchoRuntime {
   subscribe(listener: (event: EchoRuntimeEvent) => void) {
     if (this.isDisposed) return () => undefined;
     this.listeners.add(listener);
+    const result = this.state.getNewestResult();
+    if (result) listener({ type: 'result_named', result });
     const snapshot = this.state.getSnapshot();
     if (snapshot) listener({ type: 'state_changed', snapshot });
     if (this.options.hotkeyOwner) listener({ type: 'hands_free_changed', active: this.hotkeys.isHandsFree() });

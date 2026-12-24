@@ -46,6 +46,7 @@ function nativeRuntime() {
     read,
     /** A change that touches neither work nor results, such as the availability of the shortcut key. */
     touch: advance,
+    isCapturing: (intent: string) => capture === intent,
     jobOf: (intent: string) => [...active].find(([, owner]) => owner === intent)?.[0],
     /** A sealed segment or artifact makes its capture the newest. One that is canceled before that keeps an older job's outcome. */
     capture(next: typeof phase, intent: string, { sealed = false, canceled = false } = {}) {
@@ -102,6 +103,8 @@ async function fallbackOverlay(reducedMotion = false) {
   const jobs: Job[] = [];
   const deliveries: Delivery[] = [];
   const commands: string[] = [];
+  const answers = new Map<string, Promise<void>>();
+  let lateSnapshots: ReturnType<typeof native.read>[] | undefined;
   const boundary: NativeCaptureBoundary = {
     async invoke<T>(command: string, args?: Record<string, unknown>) {
       const request = args?.request as ArtifactProof & { token?: string };
@@ -137,8 +140,13 @@ async function fallbackOverlay(reducedMotion = false) {
           break;
         }
         case 'cancel_audio_capture': {
-          publish(native.capture('idle', request.intentId, { canceled: true }));
           const job = native.jobOf(request.intentId);
+          // `src-tauri/src/audio/gate.rs`: a capture that is sealed already has nothing to cancel, and native sends nothing.
+          if (!native.isCapturing(request.intentId)) {
+            if (job !== undefined) native.end(job);
+            break;
+          }
+          publish(native.capture('idle', request.intentId, { canceled: true }));
           if (job !== undefined) publish(native.end(job));
           break;
         }
@@ -159,6 +167,7 @@ async function fallbackOverlay(reducedMotion = false) {
         case 'dismiss_local_dictation': break;
         default: throw new Error(command);
       }
+      if (answers.has(command)) await answers.get(command);
       return value as T;
     },
     async listen<T>(name: string, receive: (event: { payload: T }) => void) {
@@ -167,8 +176,14 @@ async function fallbackOverlay(reducedMotion = false) {
     }
   };
   function publish<T extends ReturnType<typeof native.read> | undefined>(envelope: T) {
-    if (envelope) listeners.get('echo-desktop-state')?.(envelope);
+    if (envelope && lateSnapshots) lateSnapshots.push(envelope);
+    else if (envelope) listeners.get('echo-desktop-state')?.(envelope);
     return envelope;
+  }
+  function clearHistory() {
+    const { lastTranscript } = native.read().snapshot;
+    history.clear();
+    if (lastTranscript) publish(native.replace(lastTranscript.id));
   }
   function start(intent: string) {
     const { job, envelope } = native.start(intent);
@@ -213,16 +228,25 @@ async function fallbackOverlay(reducedMotion = false) {
       if (error) deliveries[index].reject(error); else deliveries[index].resolve('pasted');
       await settle();
     },
+    /** Native does the work of this command at once. Its answer waits for the returned function. */
+    holdAnswer(command: string) {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      answers.set(command, promise);
+      return async () => { answers.delete(command); resolve(); await settle(); };
+    },
+    /** Every snapshot event waits, in its order, for the returned function. The answers of commands do not. */
+    delaySnapshots() {
+      const late = lateSnapshots = [] as ReturnType<typeof native.read>[];
+      return async () => { lateSnapshots = undefined; late.forEach(publish); await settle(); };
+    },
     /** An error of the runtime that belongs to no dictation. */
     async error(message: string) { send({ type: 'error', code: 'shortcut_conflict', message }); await settle(); },
     async republish() { publish(native.touch()); await settle(); },
     /** The user clears History: the native state stays, its last transcript goes. */
-    async clearHistory() {
-      const { lastTranscript } = native.read().snapshot;
-      history.clear();
-      if (lastTranscript) publish(native.replace(lastTranscript.id));
-      await settle();
-    },
+    async clearHistory() { clearHistory(); await settle(); },
+    /** The same clear, with the next event right behind it, before the overlay draws. */
+    clearHistoryAtOnce: clearHistory,
+    status: () => h.target.querySelector('[role="status"]')!.textContent,
     /** The microphone goes away and Echo offers what it heard. */
     async interrupt() {
       interrupted = true;
@@ -285,9 +309,11 @@ async function fallbackOverlay(reducedMotion = false) {
       await settle();
     },
     // The native order: the snapshot, the job event, then the command's own answer with that same snapshot. Native sends the
-    // snapshot after it released its state, so a change made by `overtake` meanwhile can reach the overlay first.
+    // snapshot after it released its state, so a change made by `overtake` meanwhile can reach the overlay first. With
+    // `beforeSnapshot` the answer overtakes the snapshot too, and that runs between the two.
     async finish(index: number, jobSequence: number, words: string, { saved = true, record = {} as Partial<TranscriptRecord>, historyOnly = false,
-      answerAfter = 0, overtake = undefined as (() => Promise<void>) | undefined, beforeAnswer = undefined as (() => Promise<void>) | undefined } = {}) {
+      answerAfter = 0, overtake = undefined as (() => Promise<void> | void) | undefined, beforeAnswer = undefined as (() => Promise<void>) | undefined,
+      beforeSnapshot = undefined as (() => Promise<void>) | undefined } = {}) {
       const transcript: TranscriptRecord = { id: 'result-' + index, text: words, createdAt: '', durationMs: 300, source: 'desktop',
         providerId: 'local', providerModel: 'parakeet-v3-q8-0', fallbackFrom: defaultSettings.providerId,
         timings: { recordingMs: 300, blobReadyMs: 0, stopToTranscriptMs: 10, uploadMs: 0 },
@@ -295,15 +321,21 @@ async function fallbackOverlay(reducedMotion = false) {
       const { proof, native: job } = jobs[index];
       if (saved) history.set(transcript.id, transcript);
       const envelope = historyOnly ? native.end(job) : native.complete(job, transcript, saved ? undefined : 'history_write_failed');
-      await overtake?.();
-      publish(envelope);
-      listeners.get('echo-stt-job')!({ jobSequence, ...proof, state: 'completed', error: null });
-      await settle();
+      const overtaking = overtake?.();
+      if (overtaking) await overtaking;
+      const announce = () => {
+        publish(envelope);
+        listeners.get('echo-stt-job')!({ jobSequence, ...proof, state: 'completed', error: null });
+        return settle();
+      };
+      if (!beforeSnapshot) await announce();
       if (answerAfter) await this.advance(answerAfter);
       await beforeAnswer?.();
       jobs[index].resolve({ jobSequence, transcript, snapshot: envelope, persistence: { saved },
         delivery: { pasteAfterTranscription: true, restoreClipboard: true } });
       await settle();
+      await beforeSnapshot?.();
+      if (beforeSnapshot) await announce();
     },
     async fail(index: number, jobSequence: number, error: object, lastError: EchoErrorCode = 'local_failed') {
       const { proof, native: job } = jobs[index];
@@ -885,6 +917,81 @@ for (const kind of ['fallback', 'ordinary'] as const) test(`a result that was ca
   } finally { await h.cleanup(); }
 }, 60_000);
 
+// Here the clear and the answer both overtake the snapshot, so only the answer of the canceled command can name the result.
+for (const kind of ['fallback', 'ordinary'] as const) test(`a canceled result whose snapshot arrives last is known from its answer (${kind})`, async () => {
+  const h = await fallbackOverlay(true);
+  try {
+    const ordinary = kind === 'ordinary', state = ordinary ? 'done' : 'idle';
+    h.holdDelivery();
+    if (ordinary) {
+      await h.hold();
+      await h.release();
+      await h.finish(0, 6, local);
+      await h.deliver(0);
+      await h.advance(4_000);
+    }
+    await h.hold();
+    await h.job('transcribing', 7);
+    await h.release();
+    const spoken = { polite: ordinary ? ['Transcript ready'] : [], alert: ['Shortcut is already in use.'] };
+    await h.finish(ordinary ? 1 : 0, 7, ordinary ? hosted : local, { ...(ordinary && { record: ordinaryRecord }), overtake: h.clearHistory,
+      async beforeAnswer() { void h.runtime.cancelRecording(); await h.settle(); h.spoken.polite.length = 0; },
+      async beforeSnapshot() {
+        expect(h.main('data-state')).toBe(state);
+        await h.error('Shortcut is already in use.');
+        expect(h.spoken).toEqual(spoken);
+      } });
+    expect([h.main('data-state'), h.spoken]).toEqual([state, spoken]);
+  } finally { await h.cleanup(); }
+}, 60_000);
+
+// The user cancels a newer recording whose stop still runs, just after the result, and then a clear removes the record. Every
+// snapshot event and the answer of the finished dictation are late, so only the answer of the cancel names the result.
+for (const kind of ['fallback', 'ordinary'] as const) test(`a result is known from the answer of a cancel during stop when nothing else has named it (${kind})`, async () => {
+  const h = await fallbackOverlay(true);
+  try {
+    const ordinary = kind === 'ordinary', state = ordinary ? 'done' : 'idle';
+    h.holdDelivery();
+    if (ordinary) {
+      // The overlay still remembers this fallback.
+      await h.hold();
+      await h.release();
+      await h.finish(0, 6, local);
+      await h.deliver(0);
+      await h.advance(4_000);
+      h.spoken.polite.length = 0;
+    }
+    const index = ordinary ? 1 : 0;
+    await h.hold();
+    await h.job('transcribing', 7);
+    await h.release();
+    await h.hold();
+    const before = ['Recording', 'Transcribing', 'Recording'];
+    const spoken = { polite: ordinary ? [...before, 'Transcript ready'] : before, alert: ['Shortcut is already in use.'] };
+    await h.finish(index, 7, ordinary ? hosted : local, { ...(ordinary && { record: ordinaryRecord }), async overtake() {
+      const arrive = h.delaySnapshots(), stopped = h.holdAnswer('stop_audio_capture'), canceled = h.holdAnswer('cancel_audio_capture');
+      await h.release();
+      void h.runtime.cancelRecording();
+      await h.settle();
+      await stopped();
+      expect(h.commands.slice(-3)).toEqual(['stop_audio_capture', 'cancel_audio_capture', 'cancel_transcription_job']);
+      await h.clearHistory();
+      await canceled();
+      expect([h.main('data-state'), h.main('data-tone'), h.spoken]).toEqual([state, 'idle', { polite: before, alert: [] }]);
+      await h.error('Shortcut is already in use.');
+      expect([h.main('data-state'), h.main('data-tone'), h.spoken]).toEqual([state, 'error', spoken]);
+      await arrive();
+      expect([h.main('data-state'), h.main('data-tone'), h.spoken]).toEqual([state, 'error', spoken]);
+    } });
+    await h.deliver(index);
+    expect([h.main('data-state'), h.main('data-tone'), h.spoken]).toEqual([state, 'error', spoken]);
+    await h.advance(4_000);
+    expect([h.main('data-state'), h.main('data-tone'), h.spoken]).toEqual(['idle', 'idle', spoken]);
+    expect(h.jobs).toHaveLength(index + 1);
+    expect(h.target.textContent).not.toContain(tag);
+  } finally { await h.cleanup(); }
+}, 60_000);
+
 // The overlay still remembers the earlier fallback when the ordinary result loses its snapshot to a clear.
 for (const error of ['none', 'visible', 'expired'] as const) test(`an ordinary result whose snapshot a clear overtook replaces an earlier fallback, with an error before its answer: ${error}`, async () => {
   const h = await fallbackOverlay(true);
@@ -907,9 +1014,94 @@ for (const error of ['none', 'visible', 'expired'] as const) test(`an ordinary r
     h.spoken.alert.length = 0;
     await h.deliver(1, { code: 'insertion_failed' });
     expect([error, h.main('data-tone'), h.pill()]).toEqual([error, 'error', undefined]);
+    expect(h.spoken).toEqual({ polite: ['Transcript ready'], alert: ['Transcript could not be pasted.'] });
     // An error that expired took the finished state with it.
-    if (error !== 'expired') expect(h.spoken).toEqual({ polite: ['Transcript ready'], alert: ['Transcript could not be pasted.'] });
-    else expect(h.main('data-state')).toBe('idle');
+    expect(h.main('data-state')).toBe(error === 'expired' ? 'idle' : 'done');
+  } finally { await h.cleanup(); }
+}, 60_000);
+
+// The snapshot that a clear overtook still names the result, and the command's answer is yet to come. An error falls between.
+for (const kind of ['fallback with a notice', 'fallback without a notice', 'ordinary'] as const)
+  for (const gap of [false, true]) for (const end of ['paste fails', 'replaced before the answer'] as const)
+    for (const earlier of ['no error', 'an error already visible'] as const) test(`a result that a clear overtook ${gap ? 'by a moment' : 'at once'} is known from its late snapshot, before its answer, with ${earlier} at the clear, ${end} (${kind})`, async () => {
+  const h = await fallbackOverlay(true);
+  try {
+    const ordinary = kind === 'ordinary', noticed = kind === 'fallback with a notice', visible = earlier !== 'no error';
+    const [first, second] = ['Shortcut is already in use.', 'Another shortcut is already in use.'];
+    h.holdDelivery();
+    if (ordinary) {
+      // The overlay still remembers this fallback.
+      await h.hold();
+      await h.release();
+      await h.finish(0, 6, local);
+      await h.deliver(0);
+      await h.advance(4_000);
+      h.spoken.polite.length = 0;
+    }
+    const index = ordinary ? 1 : 0;
+    await h.hold();
+    await h.job('transcribing', 7);
+    if (noticed) await h.job('fallback_pending', 7);
+    await h.release();
+    if (visible) await h.error(first);
+    // Until the late snapshot arrives nothing tells the kind of the result, and a visible error meets a finished state.
+    const guessed = kind === 'fallback without a notice' && gap && visible;
+    const ready = ordinary || guessed ? ['Transcript ready'] : [];
+    const polite = ['Recording', noticed ? notice : 'Transcribing', ...ready], alert = [...(visible ? [first] : []), second];
+    await h.finish(index, 7, ordinary ? hosted : local, { ...(ordinary && { record: ordinaryRecord }),
+      overtake: gap ? h.clearHistory : h.clearHistoryAtOnce,
+      async beforeAnswer() {
+        const quiet = noticed ? notice : '';
+        expect([h.main('data-state'), h.status()]).toEqual(ordinary ? ['done', visible ? 'Transcript ready' : ''] : ['idle', quiet]);
+        await h.error(second);
+        expect([h.main('data-state'), h.main('data-tone'), h.status()]).toEqual([ordinary ? 'done' : 'idle', 'error', ordinary ? 'Transcript ready' : quiet]);
+        expect(h.spoken).toEqual({ polite, alert });
+        if (end !== 'paste fails') await h.hold();
+      } });
+    if (end === 'paste fails') {
+      await h.deliver(index, { code: 'insertion_failed' });
+      expect([h.main('data-state'), h.main('data-tone'), h.status()]).toEqual([ordinary ? 'done' : 'idle', 'error', ordinary ? 'Transcript ready' : '']);
+      await h.advance(4_000);
+      expect([h.main('data-state'), h.main('data-tone')]).toEqual(['idle', 'idle']);
+      expect(h.spoken).toEqual({ polite, alert: [...alert, 'Transcript could not be pasted.'] });
+    } else {
+      await h.deliver(index, { code: 'insertion_failed' });
+      expect([h.main('data-state'), h.main('data-tone')]).toEqual(['recording', 'active']);
+      expect(h.spoken).toEqual({ polite: [...polite, 'Recording'], alert });
+    }
+    expect(h.target.textContent).not.toContain(tag);
+  } finally { await h.cleanup(); }
+}, 60_000);
+
+// A command can answer long after native sent its result. By then a newer dictation may have finished.
+for (const kind of ['fallback with a notice', 'fallback without a notice', 'ordinary'] as const) test(`the late answer of an older dictation of the other kind leaves the newest result as it is after a History clear (${kind})`, async () => {
+  const h = await fallbackOverlay(true);
+  try {
+    const ordinary = kind === 'ordinary', noticed = kind === 'fallback with a notice';
+    h.holdDelivery();
+    await h.hold();
+    await h.job('transcribing', 6);
+    await h.release();
+    const state = ordinary ? 'done' : 'idle';
+    await h.finish(0, 6, 'Earlier invented words', { ...(!ordinary && { record: ordinaryRecord }), async beforeAnswer() {
+      await h.hold();
+      await h.job('transcribing', 7);
+      if (noticed) await h.job('fallback_pending', 7);
+      await h.release();
+      await h.finish(1, 7, ordinary ? hosted : local, ordinary ? { record: ordinaryRecord } : {});
+      await h.clearHistory();
+      expect(h.main('data-state')).toBe(state);
+    } });
+    const polite = ['Recording', 'Transcribing', 'Recording', noticed ? notice : 'Transcribing', ...(ordinary ? ['Transcript ready'] : [])];
+    expect([h.main('data-state'), h.status()]).toEqual([state, ordinary ? 'Transcript ready' : noticed ? notice : '']);
+    expect(h.spoken).toEqual({ polite, alert: [] });
+    await h.deliver(0);
+    await h.deliver(1, { code: 'insertion_failed' });
+    expect([h.main('data-state'), h.main('data-tone'), h.status()]).toEqual([state, 'error', ordinary ? 'Transcript ready' : '']);
+    await h.advance(4_000);
+    expect([h.main('data-state'), h.main('data-tone')]).toEqual(['idle', 'idle']);
+    expect(h.spoken).toEqual({ polite, alert: ['Transcript could not be pasted.'] });
+    expect(h.target.textContent).not.toContain(tag);
   } finally { await h.cleanup(); }
 }, 60_000);
 
