@@ -29,7 +29,7 @@ async function fallbackOverlay(reducedMotion = false) {
     invoke: async () => undefined
   };
 
-  let sequence = 0, captures = 0, interrupted = false, slowDelivery = false;
+  let sequence = 0, captures = 0, interrupted = false, slowDelivery = false, cleared = false;
   let native: Partial<EchoSnapshot> & Pick<EchoSnapshot, 'state'> = { state: 'idle' };
   const listeners = new Map<string, (payload: unknown) => void>();
   const jobs: Job[] = [];
@@ -71,7 +71,11 @@ async function fallbackOverlay(reducedMotion = false) {
         case 'deliver_transcript':
           value = slowDelivery ? new Promise((resolve, reject) => deliveries.push({ resolve, reject })) : 'pasted';
           break;
-        case 'dismiss_local_dictation': case 'report_transcript_delivery': break;
+        case 'report_transcript_delivery':
+          // The report has no History record to update once the user cleared it.
+          if (cleared) throw { code: 'history_write_failed', stage: 'history', message: 'The transcript could not be saved.', retryable: false };
+          break;
+        case 'dismiss_local_dictation': break;
         default: throw new Error(command);
       }
       return value as T;
@@ -83,7 +87,9 @@ async function fallbackOverlay(reducedMotion = false) {
   };
   function publish(next: typeof native) {
     native = next;
-    listeners.get('echo-desktop-state')?.(snapshot());
+    const envelope = snapshot();
+    listeners.get('echo-desktop-state')?.(envelope);
+    return envelope;
   }
   const runtime = createDesktopRuntime({ boundary, hotkeyOwner: true,
     hotkeyBoundary: { listenFn: async () => () => {}, register: async () => {}, unregister: async () => {}, setFnCaptureEnabled: async () => {} },
@@ -126,6 +132,12 @@ async function fallbackOverlay(reducedMotion = false) {
     /** An error of the runtime that belongs to no dictation. */
     async error(message: string) { send({ type: 'error', code: 'shortcut_conflict', message }); await settle(); },
     async republish() { publish(native); await settle(); },
+    /** The user clears History: the native state stays, its last transcript goes. */
+    async clearHistory() {
+      cleared = true;
+      publish({ ...native, lastTranscript: undefined });
+      await settle();
+    },
     /** The microphone goes away and Echo offers what it heard. */
     async interrupt(state: 'idle' | 'transcribing') {
       interrupted = true;
@@ -176,22 +188,23 @@ async function fallbackOverlay(reducedMotion = false) {
       listeners.get('echo-stt-job')!({ jobSequence, sessionId: 'session-' + captures, intentId, state, error: null, ...identity });
       await settle();
     },
-    // The native order: the snapshot, the job event, then the command's own answer.
+    // The native order: the snapshot, the job event, then the command's own answer with that same snapshot.
     async finish(index: number, jobSequence: number, words: string, { saved = true, state = 'done' as EchoSnapshot['state'],
-      record = {} as Partial<TranscriptRecord>, newest = true, historyOnly = false } = {}) {
+      record = {} as Partial<TranscriptRecord>, newest = true, historyOnly = false, answerAfter = 0 } = {}) {
       const transcript: TranscriptRecord = { id: 'result-' + index, text: words, createdAt: '', durationMs: 300, source: 'desktop',
         providerId: 'local', providerModel: 'parakeet-v3-q8-0', fallbackFrom: defaultSettings.providerId,
         timings: { recordingMs: 300, blobReadyMs: 0, stopToTranscriptMs: 10, uploadMs: 0 },
         audio: { byteSize: 20, mimeType: 'audio/wav' }, insertionMode: 'manual', ...record };
       // The last transcript belongs to the newest recording, and never to a recovered one.
-      publish(!newest || historyOnly ? { state, lastTranscript: native.lastTranscript }
+      const envelope = publish(!newest || historyOnly ? { state, lastTranscript: native.lastTranscript }
         : saved ? { state, lastTranscript: transcript }
         : { state: 'error', lastTranscript: transcript, lastError: 'history_write_failed' });
       jobs[index].settled = true;
       const { proof } = jobs[index];
       listeners.get('echo-stt-job')!({ jobSequence, ...proof, state: 'completed', error: null });
       await settle();
-      jobs[index].resolve({ jobSequence, transcript, snapshot: snapshot(), persistence: { saved },
+      if (answerAfter) await this.advance(answerAfter);
+      jobs[index].resolve({ jobSequence, transcript, snapshot: envelope, persistence: { saved },
         delivery: { pasteAfterTranscription: true, restoreClipboard: true } });
       await settle();
     },
@@ -607,6 +620,102 @@ test('a visible error keeps the overlay when a fallback is delivered, and an exp
       expect(h.spoken.polite).toEqual(['Recording', notice, ...(expired ? [done] : [])]);
     } finally { await h.cleanup(); }
   }
+}, 60_000);
+
+// The error ends while the delivery is open, or between the native result and the command's answer.
+for (const expires of ['during the delivery', 'before the answer']) test(`an unrelated error that expires ${expires} does not discard a fallback that showed no notice`, async () => {
+  const h = await fallbackOverlay(true);
+  try {
+    h.holdDelivery();
+    await h.hold();
+    await h.release();
+    const polite = [...h.spoken.polite];
+    if (expires === 'before the answer') {
+      await h.error('Shortcut is already in use.');
+      await h.advance(2_000);
+      await h.finish(0, 7, local, { answerAfter: 2_500 });
+    } else {
+      await h.finish(0, 7, local);
+      await h.error('Shortcut is already in use.');
+      await h.advance(4_000);
+    }
+    expect([expires, h.deliveries.length, h.pill(), h.main('data-tone')]).toEqual([expires, 1, undefined, 'idle']);
+    expect(h.spoken).toEqual({ polite, alert: ['Shortcut is already in use.'] });
+
+    await h.deliver(0);
+    expect([expires, h.pill(), h.main('data-tone')]).toEqual([expires, `${tag} ${local}`, 'success']);
+    await h.advance(3_900);
+    expect(h.pill()).toBe(`${tag} ${local}`);
+    await h.advance(100);
+    expect([expires, h.pill(), h.main('data-tone')]).toEqual([expires, undefined, 'idle']);
+    expect(h.spoken).toEqual({ polite: [...polite, done], alert: ['Shortcut is already in use.'] });
+  } finally { await h.cleanup(); }
+}, 60_000);
+
+for (const offer of ['stays open', 'expires while the result shows']) test(`an unanswered interruption offer that ${offer} covers the tag of a newer fallback, not its one status`, async () => {
+  const h = await fallbackOverlay(true);
+  try {
+    await h.hold();
+    await h.interrupt('idle');
+    expect(h.pill()).toBe('Interrupted · Open to recover · 60s');
+    if (offer !== 'stays open') await h.advance(58_000);
+    const left = offer === 'stays open' ? '60s' : '2s';
+    await switched(h);
+    expect(h.pill()).toBe(`Interrupted · Open to recover · ${left}`);
+    await h.finish(0, 7, local);
+    const spoken = ['Recording', 'Recording interrupted. Expand Echo to recover to History or discard.', 'Recording', notice];
+    expect(h.spoken).toEqual({ polite: spoken, alert: [] });
+
+    await h.deliver(0);
+    expect([offer, h.pill(), h.main('data-tone')]).toEqual([offer, `Interrupted · Open to recover · ${left}`, 'error']);
+    expect(h.target.querySelector('.recover-history')).not.toBeNull();
+    expect(h.spoken).toEqual({ polite: [...spoken, done], alert: [] });
+    await h.advance(3_000);
+    expect([offer, h.pill()]).toEqual([offer, offer === 'stays open' ? 'Interrupted · Open to recover · 57s' : `${tag} ${local}`]);
+    await h.advance(1_000);
+    expect([offer, h.pill()]).toEqual([offer, offer === 'stays open' ? 'Interrupted · Open to recover · 56s' : undefined]);
+    await h.advance(60_000);
+    expect([offer, h.pill(), h.main('data-tone')]).toEqual([offer, undefined, 'idle']);
+    expect(h.spoken).toEqual({ polite: [...spoken, done], alert: [] });
+  } finally { await h.cleanup(); }
+}, 60_000);
+
+// Either the paste fails, or it lands and its report finds no record.
+for (const noticed of [true, false]) for (const [failing, error, message] of [
+  ['paste', { code: 'insertion_failed' }, 'Transcript could not be pasted.'],
+  ['report', undefined, 'The transcript could not be saved.']
+] as const) test(`a fallback ${noticed ? 'with' : 'without'} a notice claims no success when its record is cleared and its ${failing} fails`, async () => {
+  const h = await fallbackOverlay(true);
+  try {
+    if (noticed) await switched(h);
+    else { h.holdDelivery(); await h.hold(); await h.release(); }
+    const polite = [...h.spoken.polite];
+    await h.finish(0, 7, local);
+    await h.clearHistory();
+    expect(h.spoken).toEqual({ polite, alert: [] });
+    await h.deliver(0, error);
+    expect([noticed, h.pill(), h.main('data-tone')]).toEqual([noticed, undefined, 'error']);
+    expect(h.spoken).toEqual({ polite, alert: [message] });
+    await h.advance(4_000);
+    expect([noticed, h.pill(), h.main('data-tone')]).toEqual([noticed, undefined, 'idle']);
+    expect(h.spoken).toEqual({ polite, alert: [message] });
+  } finally { await h.cleanup(); }
+}, 60_000);
+
+test('an ordinary result keeps its announcement when its History record is cleared', async () => {
+  const h = await fallbackOverlay(true);
+  try {
+    h.holdDelivery();
+    await h.hold();
+    await h.release();
+    await h.finish(0, 7, hosted, { record: { providerId: defaultSettings.providerId, fallbackFrom: undefined } });
+    await h.clearHistory();
+    const status = () => h.target.querySelector('[role="status"]')!.textContent;
+    expect([status(), h.main('data-tone')]).toEqual(['Transcript ready', 'success']);
+    await h.deliver(0, { code: 'insertion_failed' });
+    expect(status()).toBe('Transcript ready');
+    expect(h.spoken).toEqual({ polite: ['Recording', 'Transcribing', 'Transcript ready'], alert: ['Transcript could not be pasted.'] });
+  } finally { await h.cleanup(); }
 }, 60_000);
 
 async function recover(h: Awaited<ReturnType<typeof fallbackOverlay>>) {

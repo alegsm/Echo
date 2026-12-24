@@ -65,16 +65,17 @@
   const haloProps = $derived(resolveTonePose(statusTone));
 
   const ariaStatusText = $derived.by(() => {
+    // An interruption offer can cover the tag of a delivered fallback, never its one status.
+    if (viewState.fallbackText) return 'Transcribed on this Mac.';
     if (viewState.actions.recovery?.interrupted && !isBusy) return '';
     // One status from the switch to the result replaces the generic ones.
-    if (viewState.fallbackText) return 'Transcribed on this Mac.';
     if (viewState.fallbackNotice) return viewState.fallbackNotice;
     if (viewState.fallbackSwitched) return '';
     if (viewState.snapshot.state === 'recording') return 'Recording';
     if (viewState.snapshot.state === 'transcribing') return 'Transcribing';
     // A fallback result has its own status, and only once it is delivered.
     if (viewState.snapshot.state === 'done' && viewState.terminalStateVisible
-      && !viewState.snapshot.lastTranscript?.fallbackFrom) return 'Transcript ready';
+      && viewState.ordinaryResult) return 'Transcript ready';
     return '';
   });
   const ariaAlertText = $derived(hasVisibleError ? (viewState.actionError ?? '') : '');
@@ -278,7 +279,7 @@
       viewState.copyStatus = null;
       viewState.actionError = null;
       // A finished fallback that still waits for its delivery shows its result later.
-      if ((viewState.snapshot.state === 'done' && !viewState.fallbackNotice) || viewState.snapshot.state === 'error') {
+      if ((viewState.snapshot.state === 'done' && !viewState.fallbackOpen) || viewState.snapshot.state === 'error') {
         viewState.snapshot = { ...viewState.snapshot, state: 'idle', lastError: undefined };
       }
     }, TERMINAL_STATE_MS);

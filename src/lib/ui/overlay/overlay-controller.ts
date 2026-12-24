@@ -58,6 +58,10 @@ export function initialOverlayState() {
     fallbackText: '',
     /** Keeps the generic status silent when a switched dictation is cancelled before the native state follows. */
     fallbackSwitched: false,
+    /** A local fallback runs or still waits for its delivery, with or without its notice. */
+    fallbackOpen: false,
+    /** The finished native result came from an ordinary dictation. Clearing its History record does not change that. */
+    ordinaryResult: false,
     compactError: false,
     unsaved: [] as { id: string; text: string }[],
     copyNotice: '', repeatFailed: false,
@@ -204,6 +208,7 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
   let delivered: { id: string; text: string } | undefined;
   function clearFallback() {
     delivered = undefined;
+    state.fallbackOpen = false;
     state.fallbackNotice = '';
     state.fallbackText = '';
   }
@@ -306,6 +311,7 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
         if (projection.fallback) {
           state.fallbackNotice = LOCAL_FALLBACK_NOTICE;
           state.fallbackSwitched = true;
+          state.fallbackOpen = true;
           // The local model hears every piece again, so a gap or a retry no longer applies.
           if (notice) hideNotice();
         } else if (projection.phase === 'cleared') clearFallback();
@@ -340,9 +346,20 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
       state.handsFree = event.active;
     }
     if (event.type === 'state_changed') {
-      if (event.snapshot.state !== 'done') state.fallbackText = '';
+      const { lastTranscript } = event.snapshot;
+      if (event.snapshot.state !== 'done') {
+        state.fallbackText = '';
+        state.ordinaryResult = false;
+      } else if (lastTranscript) {
+        state.ordinaryResult = !lastTranscript.fallbackFrom;
+        // The native result arrives before the runtime starts to deliver it.
+        if (lastTranscript.fallbackFrom && isRuntimeBusyState(state.snapshot.state)) state.fallbackOpen = true;
+      }
       if (event.snapshot.state !== 'stopping' && event.snapshot.state !== 'transcribing') state.fallbackSwitched = false;
-      if (event.snapshot.state === 'idle' || event.snapshot.state === 'error') state.fallbackNotice = '';
+      if (event.snapshot.state === 'idle' || event.snapshot.state === 'error') {
+        state.fallbackNotice = '';
+        state.fallbackOpen = false;
+      }
     }
     if (event.type === 'state_changed' && event.snapshot.state !== 'recording' &&
         event.snapshot.state !== 'requesting_microphone') {
@@ -379,7 +396,10 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
       state.copyStatus = null;
       // A fallback result keeps its notice until it is delivered. A recovered one never is.
       const awaitsDelivery = Boolean(event.transcript.fallbackFrom) && !event.recovered;
-      if (!awaitsDelivery && event.dictationId === state.captureIntentId) state.fallbackNotice = '';
+      if (!awaitsDelivery && event.dictationId === state.captureIntentId) {
+        state.fallbackNotice = '';
+        state.fallbackOpen = false;
+      }
       if (event.recovered) {
         if (!event.recovered.saved) {
           const { id, text } = event.transcript;
