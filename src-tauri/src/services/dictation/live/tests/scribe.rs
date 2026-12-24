@@ -410,6 +410,161 @@ fn the_answer_to_a_stalled_periodic_commit_counts_behind_a_blocked_answer_to_a_p
     });
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Commit {
+    Periodic,
+    Final,
+}
+
+/// A commit that finds no room on a full wire, and behind it the answer to one ping. The final
+/// commit starts `QUIET` after the stop. The clock has not moved since either one started.
+async fn commit_waits_ahead_of_an_answer(commit: Commit) -> (Dictation, Peer, Wire) {
+    let key = Arc::new(KEY.into());
+    let (mut live, mut peer, wire) = wired(Protocol::Scribe, key, STALLS_SOON).await;
+    match commit {
+        Commit::Periodic => {
+            speak(&mut live, &mut peer, PERIOD - 1).await;
+            peer.fill_the_wire().await;
+            live.ingress.push(&speech(0, CHUNK)).unwrap();
+            settle().await;
+            // The last audio leaves and fills the wire again.
+            peer.make_room(STALLS_SOON).await;
+            settle().await;
+            peer.make_room(AUDIO_MESSAGE - STALLS_SOON).await;
+            settle().await;
+        }
+        Commit::Final => {
+            stop(&mut live);
+            settle().await;
+            peer.fill_the_wire().await;
+            tick(QUIET).await;
+        }
+    }
+    assert!(wire.is_stalled(), "the commit has left");
+    peer.long_ping().await;
+    settle().await;
+    (live, peer, wire)
+}
+
+/// Makes room for the commit and a part of the answer behind it. The commit has then reached the
+/// peer, but the session has not run since and still waits for the rest of its output to leave.
+async fn commit_arrives_ahead_of_the_answer(peer: &mut Peer, wire: &Wire) {
+    peer.make_room(LONG_ANSWER).await;
+    settle().await;
+    assert!(wire.is_stalled(), "the answer to the ping has left");
+    peer.make_room(STALLS_SOON - LONG_ANSWER).await;
+    // This does not wait, so all of the commit was there.
+    assert_eq!(peer.arrived(), [Sent::Commit]);
+}
+
+/// Requires that `commit` has no answer yet. An answer to the periodic commit would let the final
+/// one leave, and an answer to the final commit would end the session.
+async fn expect_unanswered(live: &mut Dictation, peer: &mut Peer, commit: Commit) {
+    if commit == Commit::Periodic {
+        stop(live);
+    }
+    peer.expect_nothing_for(QUIET).await;
+}
+
+/// Requires that `commit` is answered now and that the dictation then ends with `expected`.
+async fn expect_answered(live: &mut Dictation, peer: &mut Peer, commit: Commit, expected: &str) {
+    if commit == Commit::Periodic {
+        settle().await;
+        assert_eq!(peer.arrived(), [Sent::Commit]);
+        peer.finalized(9, "").await;
+    }
+    let (finished, _) = ends(&mut live.session, LIVE_DRAIN_TIMEOUT).await;
+    assert_text(finished, expected);
+    assert_eq!(peer.rest().await, [Sent::Close]);
+}
+
+// Keep: these two pin an accepted limit, not a defect. Echo cannot tell this answer from an older
+// segment behind the same ping, and a visible timeout is better than text that ends early without
+// notice. docs/architecture.md explains it where it describes the Scribe v3 Live adapter.
+#[test]
+fn accepted_limit_an_answer_that_waits_behind_a_blocked_pong_leaves_the_final_commit_to_time_out() {
+    run(async {
+        let commit = Commit::Final;
+        let (mut live, mut peer, wire) = commit_waits_ahead_of_an_answer(commit).await;
+        commit_arrives_ahead_of_the_answer(&mut peer, &wire).await;
+        peer.finalized(0, "justo").await;
+        live.shows("justo", "").await;
+        let ended = ends(&mut live.session, LIVE_DRAIN_TIMEOUT).await;
+        let rest = LIVE_DRAIN_TIMEOUT - QUIET;
+        assert_eq!(ended, (Err(LiveFailure::DrainTimeout), rest));
+        live.shows("justo", "").await;
+        assert_eq!(peer.rest().await, []);
+    });
+}
+
+#[test]
+fn accepted_limit_an_answer_that_waits_behind_a_blocked_pong_leaves_a_periodic_commit_to_time_out()
+{
+    run(async {
+        let commit = Commit::Periodic;
+        let (mut live, mut peer, wire) = commit_waits_ahead_of_an_answer(commit).await;
+        let started = Instant::now();
+        commit_arrives_ahead_of_the_answer(&mut peer, &wire).await;
+        peer.committed(0, "a su hora").await;
+        live.shows("a su hora", "").await;
+        // An answered commit would let the final one leave after this stop, whose own limit is
+        // later than the one of the periodic commit.
+        tick(ANSWER_BOUND / 2).await;
+        stop(&mut live);
+        let (finished, _) = ends(&mut live.session, ANSWER_BOUND).await;
+        assert_eq!(finished, Err(LiveFailure::CommitTimeout));
+        assert_eq!(started.elapsed(), ANSWER_BOUND);
+        live.shows("a su hora", "").await;
+        assert_eq!(peer.rest().await, []);
+    });
+}
+
+#[test]
+fn an_older_segment_behind_a_blocked_pong_never_answers_the_commit_that_arrived_before_it() {
+    for commit in [Commit::Periodic, Commit::Final] {
+        run(async {
+            let (mut live, mut peer, wire) = commit_waits_ahead_of_an_answer(commit).await;
+            peer.committed(0, "todavía no").await;
+            commit_arrives_ahead_of_the_answer(&mut peer, &wire).await;
+            live.shows("todavía no", "").await;
+            expect_unanswered(&mut live, &mut peer, commit).await;
+            peer.finalized(1, "ahora sí").await;
+            expect_answered(&mut live, &mut peer, commit, "todavía no ahora sí").await;
+        });
+    }
+}
+
+#[test]
+fn an_answer_sent_after_the_blocked_pong_has_left_and_a_read_found_nothing_counts() {
+    for commit in [Commit::Periodic, Commit::Final] {
+        run(async {
+            let (mut live, mut peer, wire) = commit_waits_ahead_of_an_answer(commit).await;
+            commit_arrives_ahead_of_the_answer(&mut peer, &wire).await;
+            expect_unanswered(&mut live, &mut peer, commit).await;
+            peer.finalized(0, "justo").await;
+            expect_answered(&mut live, &mut peer, commit, "justo").await;
+        });
+    }
+}
+
+// The first segment would end the session without the second if the scan were shorter, and the
+// second would not end it if the scan were longer.
+#[test]
+fn the_scan_after_a_stalled_commit_excludes_exactly_a_thousand_messages() {
+    run(async {
+        let commit = Commit::Final;
+        let (mut live, mut peer, wire) = commit_waits_ahead_of_an_answer(commit).await;
+        // The smallest messages there are, so all of them fit the wire.
+        for _ in 0..999 {
+            peer.send(Message::Pong("".into())).await;
+        }
+        peer.committed(0, "todavía no").await;
+        peer.finalized(1, "ahora sí").await;
+        commit_arrives_ahead_of_the_answer(&mut peer, &wire).await;
+        expect_answered(&mut live, &mut peer, commit, "todavía no ahora sí").await;
+    });
+}
+
 #[test]
 fn a_short_dictation_ends_as_the_provider_answers_it() {
     #[derive(Clone, Copy)]

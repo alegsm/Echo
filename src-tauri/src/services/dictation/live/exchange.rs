@@ -117,16 +117,22 @@ impl<'a, A: LiveAdapter> Exchange<'a, A> {
     /// together. A message that stalls therefore never holds up a read, and a provider that never
     /// stops talking or pinging never holds up a message.
     ///
-    /// A request for committed text is the exception. What arrived before it left must not pass
+    /// A request for committed text is the exception. What arrived before it started must not pass
     /// for its answer, so it starts right after a read that found nothing, and one that stalls is
     /// tried again only after such a read. A provider that never stops talking holds it up for
     /// `BACKLOG` messages at most, and the drain deadline is checked with each of them.
     ///
-    /// A stalled request can also leave without such a read, because the answer to a ping held up
-    /// reads or the messages were too many. Then what can be read at once may be older than the
-    /// request and does not answer it. That holds for `BACKLOG` messages at most and only within
-    /// this call. After a wait nothing tells an old message from the answer, and a lost answer
-    /// would fail the dictation.
+    /// Only an eligible message answers the request. None is before the flush Echo observed, which
+    /// covers the whole output. That is not the moment the request was delivered: it can reach the
+    /// provider while the answer to a ping behind it still waits for room.
+    ///
+    /// The flush of a stalled request can also come without such a read before it, because the
+    /// answer to a ping held up reads or the messages were too many. Then what can be read at once
+    /// may be older than the request and is not eligible. That holds for `BACKLOG` messages at most
+    /// and only within this call. A genuine answer to a request already delivered can be among
+    /// them. It is kept as text, and without another segment the request times out. Nothing tells
+    /// it from an old message, and to take an old one for the answer could cut the text short
+    /// without notice. After a wait whatever comes is eligible, or a late answer would be lost too.
     ///
     /// Only the unsent answer to a ping holds up reads. The socket library would write it during
     /// the read and not tell that the output was empty. Without such an answer a read never writes,
@@ -136,7 +142,7 @@ impl<'a, A: LiveAdapter> Exchange<'a, A> {
     /// Every turn goes through `admit` before it waits: it flushes the answer, or else it reads.
     fn converse(&mut self, context: &mut Context<'_>) -> Poll<Result<(), LiveFailure>> {
         self.task.guard.control.wake_on_signal(context);
-        // How many of the next messages do not answer the request that has just left.
+        // How many of the next messages are not eligible, counted from the flush Echo observed.
         let mut unheard = 0;
         loop {
             // For what is due. A bound is checked and set by the clock of its own `admit`.
@@ -174,7 +180,7 @@ impl<'a, A: LiveAdapter> Exchange<'a, A> {
         self.outbox.is_empty() && self.writing.is_none()
     }
 
-    /// Whether a request for committed text is on its way.
+    /// Whether a request for committed text has started and Echo has not observed its flush.
     fn is_requesting(&self) -> bool {
         matches!(self.writing, Some((Purpose::Request, _)))
     }
@@ -283,7 +289,7 @@ impl<'a, A: LiveAdapter> Exchange<'a, A> {
     }
 
     /// Called only while no answer to a ping is unsent. `too_early` says that a message read now
-    /// may be older than the outstanding request.
+    /// may be older than the outstanding request and is not eligible as its answer.
     fn poll_read(
         &mut self,
         too_early: bool,
@@ -296,7 +302,7 @@ impl<'a, A: LiveAdapter> Exchange<'a, A> {
             Poll::Ready(Some(message)) => message.map_err(TransportError::from)?,
         };
         self.heard += 1;
-        // One that is still on its way has not reached the provider, so nothing answers it yet.
+        // Before the flush Echo observed, nothing shows that the request was delivered.
         let requested = self.request.is_some() && !self.is_requesting() && !too_early;
         let adapter = &mut self.task.adapter;
         let event = match &message {

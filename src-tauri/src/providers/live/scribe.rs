@@ -280,8 +280,9 @@ impl LiveAdapter for ScribeLive {
     }
 
     /// Scribe numbers no segment and does not say what a commit answers. So the order of the
-    /// messages gives the number, and a segment that comes while no commit is outstanding is
-    /// one that Scribe committed on its own.
+    /// messages gives the number, and `requested` says whether a segment is eligible as the answer.
+    /// One that is not counts as unsolicited. Scribe may have committed it on its own, but it can
+    /// also be a genuine answer: a commit can be delivered before the flush Echo observed.
     fn decode(&mut self, message: &str, requested: bool) -> Result<Option<LiveEvent>, Malformed> {
         let message: Value = serde_json::from_str(message).map_err(|_| Malformed)?;
         let required = |field: &str| message[field].as_str().ok_or(Malformed);
@@ -345,7 +346,8 @@ impl LiveAdapter for ScribeLive {
         Some(PeriodicCommit {
             audio: Duration::from_secs(25),
             frame: chunk(&[], true),
-            // Scribe commits on its own after about 36 s. At most 30 s are ever uncommitted.
+            // Scribe documents a commit of its own after about 36 s of audio. At most 30 s are
+            // uncommitted while each answer Echo accepts belongs to the commit it is taken for.
             unanswered: Some(Duration::from_secs(5)),
         })
     }
