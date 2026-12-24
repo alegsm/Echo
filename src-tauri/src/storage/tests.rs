@@ -2493,8 +2493,13 @@ fn hosted_fallback_survives_other_choices_and_leaves_no_key_when_unset() {
         if let Some(debug) = patch.get("debugLoggingEnabled") {
             expected["debugLoggingEnabled"] = debug.clone();
         }
-        save(patch);
+        let saved = save(patch);
         assert_eq!(stored(), expected.to_string());
+        // The row omits the key, but a window always receives it. Indexing would hide its absence.
+        assert_eq!(
+            saved["current"]["settings"].get("hostedFallback"),
+            Some(&json!(null))
+        );
     }
 
     let choices = [
@@ -2665,7 +2670,8 @@ fn fallback_provenance_commits_reads_and_leaves_with_its_transcript() {
         })
     };
     let source = |stored: &StoredTranscript| {
-        serde_json::to_value(&stored.record).unwrap()["fallbackFrom"].clone()
+        let stored = serde_json::to_value(stored).unwrap();
+        stored["record"].get("fallbackFrom").cloned()
     };
     let row = fallback_record("kept", LOCAL_MODEL, None, "groq-whisper-turbo");
 
@@ -2737,7 +2743,7 @@ fn fallback_provenance_commits_reads_and_leaves_with_its_transcript() {
         .unwrap()
         .transcript
         .unwrap();
-    assert_eq!(source(&delivered), "groq-whisper-turbo");
+    assert_eq!(source(&delivered), Some(json!("groq-whisper-turbo")));
     drop(storage);
 
     let storage = initialized(&path);
@@ -2747,14 +2753,14 @@ fn fallback_provenance_commits_reads_and_leaves_with_its_transcript() {
     );
     assert_eq!(storage.list_history(1, None).unwrap().records, [delivered]);
 
-    // A plain Local row next to it carries no source.
+    // A plain Local row next to it carries no source, not even a null one.
     let mut local = serde_json::to_value(&row).unwrap();
     local.as_object_mut().unwrap().remove("fallbackFrom");
     local["id"] = json!("local");
     let local = storage
         .append_with_stages(serde_json::from_value(local).unwrap(), FALLBACK_STAGES)
         .unwrap();
-    assert_eq!(source(&local.transcript.unwrap()), json!(null));
+    assert_eq!(source(&local.transcript.unwrap()), None);
     assert_eq!(counts(), [2, 4, 1]);
 
     storage.delete_transcript("kept", 2).unwrap();
@@ -2774,6 +2780,7 @@ fn fallback_provenance_commits_reads_and_leaves_with_its_transcript() {
 
 // Keep: a window never receives provenance Echo could not have written. Every read that would
 // return the damaged row fails, as it does for damaged timings, and other rows stay readable.
+// Deleting the row returns none of it, so the user can still remove it.
 #[test]
 fn history_reads_refuse_damaged_fallback_provenance() {
     let mut returned = vec![];
@@ -2817,13 +2824,12 @@ fn history_reads_refuse_damaged_fallback_provenance() {
         );
         assert_eq!(later_page().unwrap().records, valid);
 
-        Connection::open(&path)
-            .unwrap()
-            .execute(
-                "INSERT OR REPLACE INTO transcript_fallbacks VALUES(?1,?2)",
-                [id, hosted],
-            )
-            .unwrap();
+        let db = Connection::open(&path).unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO transcript_fallbacks VALUES(?1,?2)",
+            [id, hosted],
+        )
+        .unwrap();
         for (read, refused) in [
             ("get", storage.get_transcript(id).is_err()),
             ("first page", first_page().is_err()),
@@ -2843,6 +2849,36 @@ fn history_reads_refuse_damaged_fallback_provenance() {
             storage.get_transcript("apple").unwrap().as_ref(),
             Some(&valid[2])
         );
+
+        let deletions = [("absent", 1), (id, 2), (id, 1)].map(|(id, revision)| {
+            storage
+                .delete_transcript(id, revision)
+                .map(|deletion| (deletion.record_id, deletion.affected_count))
+        });
+        assert_eq!(
+            deletions,
+            [
+                Err(StorageError::NotFound("transcript")),
+                Err(StorageError::RevisionConflict {
+                    resource: "transcript",
+                    expected: 2,
+                    actual: 1,
+                }),
+                Ok((Some(id.into()), 1)),
+            ]
+        );
+        let left: [u64; 2] = db
+            .query_row(
+                "SELECT (SELECT count(*) FROM transcripts WHERE id=?1),
+                        (SELECT count(*) FROM transcript_fallbacks WHERE transcript_id=?1)",
+                [id],
+                |row| Ok([row.get(0)?, row.get(1)?]),
+            )
+            .unwrap();
+        assert_eq!(left, [0, 0], "{id}");
+        let mut others = valid;
+        others.retain(|row| row.record.id != id);
+        assert_eq!(first_page().unwrap().records, others);
     }
     assert!(returned.is_empty(), "damaged rows returned: {returned:?}");
 }

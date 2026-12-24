@@ -250,8 +250,16 @@ impl EchoStorage {
         validate_record_id(id)?;
         let mut connection = self.lock()?;
         let transaction = connection.transaction()?;
-        let existing = find(&transaction, id)?.ok_or(StorageError::NotFound("transcript"))?;
-        ensure_record_revision(expected, existing.revision)?;
+        // Read only the revision, so a row History refuses to show can still be deleted.
+        let revision = transaction
+            .query_row(
+                "SELECT record_revision FROM transcripts WHERE id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or(StorageError::NotFound("transcript"))?;
+        ensure_record_revision(expected, revision)?;
         transaction.execute("DELETE FROM transcripts WHERE id=?1", [id])?;
         let history_revision = increment_history_revision(&transaction)?;
         transaction.commit()?;
