@@ -461,7 +461,7 @@ A Hosted recording freezes the fallback after microphone permission. A Local rec
 
 Nothing else starts it. An empty answer, silence and low confidence are answers. Cancellation, an interruption, a microphone failure, invalid audio, an unreadable credential store, a removed Hosted model, a full job queue, a History failure and a failed AI Correction do not start the local run.
 
-While a fallback is set, a recording sends each piece at most once, whatever fails. It makes no piece retry, seam repair or whole-recording request, and its HTTP client does not send a request again by itself. It reads the key once, and a read that failed is not repeated. A piece that fails for a reason outside the list above stays a gap, and the other pieces still go to the provider.
+While a fallback is set, a recording sends each piece at most once, whatever fails. It makes no piece retry, seam repair or whole-recording request, and its HTTP client does not send a request again by itself. It reads the key once, and a read that failed is not repeated. A piece that fails for a reason outside the list above stays a gap, and the other pieces still go to the provider, unless Echo could not read the credential store: then every later piece of that recording stays a gap too, without another lookup or upload.
 
 The first listed failure ends the provider's part for that recording. In one step, Echo closes the way to the provider, drops requests that are open or waiting, forgets the key and discards the text, preview state and live corrections it had. Late answers and later failures change nothing. The job and the recording go on. Audio already sent is never sent again, but the provider may still charge for it.
 
@@ -471,7 +471,7 @@ Local text then passes once through Replacements, AI Correction, History and del
 
 If the chosen model or its helper is not installed, the recording ends with `local_failed` and `fallback: "unavailable"`, without a retry. If the engine fails, for example because its helper is busy, the error carries `fallback: "failed"` and one retry token for at most 60 seconds, with `fallback: true` in `recovery`. That retry repeats only the local run and uses the ordinary retry commands. A second failure is final.
 
-`echo-stt-job` reports `fallback_pending` at the first listed failure and `fallback_running` when the local run starts, with the same job, session and intent. The overlay shows neither yet and ignores states it does not know.
+`echo-stt-job` reports `fallback_pending` at the first listed failure and `fallback_running` when the local run starts, with the same job, session and intent. For both states the overlay shows "Using local fallback…", and it still ignores states it does not know.
 
 With **Debug log** on, each automatic run writes one line when it ends: `hosted_fallback mode=regular hosted=<id> local=<id> trigger=<reason> outcome=<result>`. The reason is `missing_key`, `key_rejected`, `request_failed`, `timeout` or `invalid_response`. The result is `completed`, `no_speech`, `unavailable`, `failed` or `canceled`. A retry writes no line.
 

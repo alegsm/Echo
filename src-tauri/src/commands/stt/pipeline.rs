@@ -38,6 +38,9 @@ pub(super) struct DictationCredential {
     /// Runs after a request was allowed and before it starts, so a test can hold it there.
     #[cfg(test)]
     pub(super) before_request: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
+    /// Runs after a request found this cell open and before it uses the kept key or reads one.
+    #[cfg(test)]
+    pub(super) found_open: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
 /// How often one dictation may read the store.
@@ -110,9 +113,11 @@ impl DictationCredential {
         let result = if self.lifetime() == Lifetime::Renewable {
             request(Arc::clone(&key)).await
         } else {
-            self.until_closed(request(Arc::clone(&key)))
-                .await
-                .ok_or_else(missing_key)?
+            let answer = self.until_closed(&key, request(Arc::clone(&key))).await;
+            answer.ok_or_else(|| {
+                self.drop_key(&key);
+                missing_key()
+            })?
         };
         match &result {
             Ok(_) if self.lifetime() != Lifetime::Renewable && !key.is_current() => {
@@ -136,14 +141,22 @@ impl DictationCredential {
     }
 
     /// Runs `request` only while this cell is open. `retire` waits for the same lock, so once it
-    /// has returned no request starts and none goes further.
-    async fn until_closed<T>(&self, request: impl Future<Output = T>) -> Option<T> {
+    /// has returned no request starts and none goes further. The request starts only if `key` is
+    /// still the saved one. `is_current` reads that under the lock every refusal and change of the
+    /// key takes, so one that came first sends nothing, and a later one meets a started request.
+    async fn until_closed<T>(
+        &self,
+        key: &ResolvedKey,
+        request: impl Future<Output = T>,
+    ) -> Option<T> {
         let mut request = std::pin::pin!(request);
+        let mut started = false;
         std::future::poll_fn(|context| {
             let lifetime = self.lifetime.lock().expect("key lifetime lock");
-            if *lifetime == Lifetime::Closed {
+            if *lifetime == Lifetime::Closed || !(started || key.is_current()) {
                 return std::task::Poll::Ready(None);
             }
+            started = true;
             request.as_mut().poll(context).map(Some)
         })
         .await
@@ -160,12 +173,21 @@ impl DictationCredential {
         Fut: Future<Output = Result<ResolvedKey, SttJobError>>,
     {
         let _reading = self.reading.lock().await;
-        match self.lifetime() {
-            Lifetime::Renewable | Lifetime::OneKey => {}
-            Lifetime::Unreadable => return Err(credential_unavailable()),
-            Lifetime::Closed => return Err(missing_key()),
+        let kept = {
+            // A cell that may read one key closes before it drops that key. Seen under this lock,
+            // such a cell is open without a key only until its first read.
+            let lifetime = self.lifetime.lock().expect("key lifetime lock");
+            match *lifetime {
+                Lifetime::Renewable | Lifetime::OneKey => {}
+                Lifetime::Unreadable => return Err(credential_unavailable()),
+                Lifetime::Closed => return Err(missing_key()),
+            }
+            self.kept.lock().expect("kept key lock").clone()
+        };
+        #[cfg(test)]
+        if let Some(hold) = self.found_open.get() {
+            hold();
         }
-        let kept = self.kept.lock().expect("kept key lock").clone();
         if let Some(key) = kept {
             if key.is_current() {
                 return Ok(key);

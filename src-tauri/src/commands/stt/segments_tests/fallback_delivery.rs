@@ -1038,9 +1038,8 @@ fn an_answer_for_a_replaced_key_is_never_shown_and_ends_the_uploads_while_record
         wait_until(|| f.pending("first")).await;
         f.store.reset_calls();
         f.speak();
-        // Only the registry and this test hold the entry once the third piece was taken in.
-        let entry = f.entry("first");
-        wait_until(|| Arc::strong_count(&entry) == 2).await;
+        // The dictation has taken the third piece in when this returns.
+        f.entry("first").snapshot(&f.capture).await;
         assert_eq!(f.preview(), ["hosted replaced"]);
         assert_eq!(f.server.keys(), ["synthetic-1", "synthetic-1"]);
         assert!(f.store.calls().is_empty());
@@ -1077,8 +1076,8 @@ fn a_preview_task_that_runs_late_does_not_cancel_the_correction_of_the_local_tex
         let app = f.app.handle().clone();
         f.server.before_reply(move || {
             let run = &entry(&app, "first").run;
-            assert!(run.polish.set(ready).is_ok());
             *run.preview_hold.lock().unwrap() = Some(hold);
+            assert!(run.polish.set(ready).is_ok());
         });
         let session = f.start("first").await;
         f.speak();

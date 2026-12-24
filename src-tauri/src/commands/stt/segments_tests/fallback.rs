@@ -533,10 +533,45 @@ fn open_requests_are_dropped_and_late_answers_and_failures_are_ignored() {
     });
 }
 
+/// A saved key that every dictation of a test reads.
+struct SavedKey {
+    service: crate::services::credentials::CredentialService,
+    storage: crate::storage::EchoStorage,
+    _folder: tempfile::TempDir,
+}
+
+impl Default for SavedKey {
+    fn default() -> Self {
+        use crate::services::credentials::{tests::CountingStore, CredentialService};
+        let folder = tempfile::tempdir().unwrap();
+        let storage = crate::storage::test_support::initialized(&folder.path().join("db"));
+        let service = CredentialService::new(CountingStore::default());
+        let provider = settings().provider_id.unwrap();
+        service
+            .save(&storage, provider, "synthetic", |_| {})
+            .unwrap();
+        Self {
+            service,
+            storage,
+            _folder: folder,
+        }
+    }
+}
+
+impl SavedKey {
+    fn read(&self) -> crate::services::credentials::polish::ResolvedKey {
+        let provider = settings().provider_id.unwrap();
+        self.service
+            .resolve(&self.storage, provider, |_| {})
+            .unwrap()
+    }
+}
+
 /// The provider path of the app, with a key cell of its own. It counts the requests that start.
 #[derive(Default)]
 struct Wired {
     credential: crate::commands::stt::pipeline::DictationCredential,
+    saved: SavedKey,
     lookups: AtomicUsize,
     started: Mutex<Vec<u16>>,
     /// The first piece fails when the test lets it.
@@ -555,7 +590,7 @@ impl SegmentProvider for Wired {
             self.credential.use_one_key();
             let resolve = || async {
                 self.lookups.fetch_add(1, Ordering::SeqCst);
-                Ok("synthetic".into())
+                Ok(self.saved.read())
             };
             let send = |_| async move {
                 let ordinal = ordinal(&audio);
@@ -631,11 +666,90 @@ fn a_piece_allowed_before_the_switch_starts_no_request_after_it() {
 
         let (_, done) = d.run.release(&audio).await.unwrap();
         assert_eq!(done.provider.transcript, local_text(0..3));
-        // The held piece has ended too.
-        wait_until(|| Arc::strong_count(&d.run) == 1).await;
+        // The release waited for the held piece to end.
         assert_eq!(*paid.started.lock().unwrap(), [0], "a request started late");
         assert_eq!(paid.lookups.load(Ordering::SeqCst), 1);
         assert_eq!(d.helper.counts(), (1, 3, 1));
+    });
+}
+
+// Keep: another dictation can learn that the key is refused after this one was allowed to send
+// and before its request starts. The refused key is not sent, and the local model takes over.
+#[test]
+fn a_key_refused_elsewhere_just_before_the_request_is_not_sent() {
+    tauri::async_runtime::block_on(async {
+        // A request that starts anyway fails at once, so the test ends in both cases.
+        let (_, answer) = oneshot::channel();
+        let paid = Arc::new(Wired {
+            answer: Mutex::new(Some(answer)),
+            ..Default::default()
+        });
+        let elsewhere = paid.saved.read();
+        let refuse = move || assert!(elsewhere.refuse(|_| {}), "the key was refused twice");
+        assert!(paid.credential.before_request.set(Box::new(refuse)).is_ok());
+        let d = Dictation::new(paid.clone(), configured());
+        let audio = pieces(2, 1_000, &[]);
+        d.run.submit(&so_far(&audio, 1)).unwrap();
+        wait_until(|| d.stages() == [Stage::Pending]).await;
+        let (_, done) = d.run.release(&audio).await.unwrap();
+        assert_eq!(done.provider.transcript, local_text(0..2));
+        assert!(
+            paid.started.lock().unwrap().is_empty(),
+            "a refused key was sent"
+        );
+        assert_eq!(paid.lookups.load(Ordering::SeqCst), 1);
+        assert_eq!(d.helper.counts(), (1, 2, 1));
+    });
+}
+
+// Keep: one piece can end the use of the key, or the switch can, while another piece is about to
+// take it. That piece found the way to the provider open, and it still reads no second key.
+#[test]
+fn a_piece_that_found_the_key_in_use_reads_no_other_after_it_is_dropped() {
+    use crate::commands::stt::{errors::provider_error, pipeline::DictationCredential};
+    use crate::providers::{ProviderError, ProviderErrorCode};
+    tauri::async_runtime::block_on(async {
+        let mut seen = Vec::new();
+        for end in ["refused", "switched"] {
+            let cell = Arc::new(DictationCredential::default());
+            cell.use_one_key();
+            let (lookups, sent) = (AtomicUsize::new(0), AtomicUsize::new(0));
+            let resolve = || async {
+                lookups.fetch_add(1, Ordering::SeqCst);
+                Ok("synthetic".into())
+            };
+            let key = cell.resolve_with(resolve).await.unwrap();
+            let first = Arc::downgrade(&cell);
+            let close = move || {
+                let (first, key) = (first.upgrade().unwrap(), key.clone());
+                if end == "switched" {
+                    return first.retire();
+                }
+                // The first piece gets its answer now.
+                let piece = std::thread::spawn(move || {
+                    let refused = |_| async {
+                        let code = ProviderErrorCode::CredentialRejected;
+                        Err(ProviderError::new(code, "Fixture"))
+                    };
+                    tauri::async_runtime::block_on(first.send(key, refused, provider_error))
+                });
+                let code = piece.join().unwrap().unwrap_err().code;
+                assert_eq!(code, SttJobErrorCode::ProviderCredentialRejected);
+            };
+            assert!(cell.found_open.set(Box::new(close)).is_ok());
+            let send = |_| async {
+                sent.fetch_add(1, Ordering::SeqCst);
+                Ok(Paid::result(&configured(), "hosted".into()))
+            };
+            let second = transcribe_segment_with(&cell, Arc::new(|| true), resolve, send).await;
+            assert_eq!(
+                second.unwrap_err().code,
+                SttJobErrorCode::MissingProviderKey
+            );
+            let count = |calls: &AtomicUsize| calls.load(Ordering::SeqCst);
+            seen.push((end, count(&lookups), count(&sent)));
+        }
+        assert_eq!(seen, [("refused", 1, 0), ("switched", 1, 0)]);
     });
 }
 
