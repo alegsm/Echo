@@ -201,11 +201,7 @@ impl TranscriptRecord {
             validate_history_provider(&self.provider_id)?;
             self.language = super::record_validation::validate_language(self.language.take())?;
         }
-        if self.fallback_from.as_deref().is_some_and(|hosted| {
-            self.provider_id != "local" || ProviderId::try_from(hosted).is_err()
-        }) {
-            return Err(StorageError::Validation("transcript.fallbackFrom"));
-        }
+        self.validate_fallback_from()?;
         self.provider_model =
             optional_bounded(self.provider_model.take(), 128, "transcript.providerModel")?;
         self.prompt = optional_bounded(self.prompt.take(), 8_000, "transcript.prompt")?;
@@ -233,6 +229,17 @@ impl TranscriptRecord {
             return Err(StorageError::Validation("transcript.errorCode"));
         }
         Ok(())
+    }
+
+    /// Only a local model can finish for a failed Hosted one, and only for a model Echo offers.
+    /// History applies this to every row it writes and every row it reads.
+    pub(super) fn validate_fallback_from(&self) -> StorageResult<()> {
+        let valid = self.fallback_from.as_deref().is_none_or(|hosted| {
+            self.provider_id == "local" && ProviderId::try_from(hosted).is_ok()
+        });
+        valid
+            .then_some(())
+            .ok_or(StorageError::Validation("transcript.fallbackFrom"))
     }
 }
 

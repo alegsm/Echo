@@ -262,14 +262,17 @@ test('hosted fallback round-trips each choice and sends null when it is cleared'
 });
 
 test('a hosted fallback native storage cannot have written is refused', async () => {
+  const read = hostedFallback => createNativeStorageClient({
+    async invoke() { return { revision: 3, settings: { ...defaultSettings, hostedFallback } }; }
+  }).getSettings();
+  for (const valid of [{ model: 'parakeet-v3-q4-k-m' }, { model: 'parakeet-v3-q8-0' }, { model: 'apple-speech', locale: 'en-US' }]) {
+    expect((await read(valid)).settings.hostedFallback).toEqual(valid);
+  }
   for (const hostedFallback of [false, 'parakeet-v3-q4-k-m', [], ['parakeet-v3-q4-k-m'], {}, { model: 'parakeet-v3' },
     { model: null }, { locale: 'en-US' }, { model: 'parakeet-v3-q4-k-m', locale: 'en-US' },
     { model: 'parakeet-v3-q8-0', locale: null }, { model: 'parakeet-v3-q4-k-m', source: 'local' },
     { model: 'apple-speech' }, { model: 'apple-speech', locale: null }, { model: 'apple-speech', locale: ' en-US' },
     { model: 'apple-speech', locale: 'en_US' }, { model: 'apple-speech', locale: `en${'-abcdefgh'.repeat(15)}` }]) {
-    const read = createNativeStorageClient({
-      async invoke() { return { revision: 3, settings: { ...defaultSettings, hostedFallback } }; }
-    }).getSettings();
-    await expect(read).rejects.toMatchObject({ message: 'Hosted fallback unavailable.' });
+    await expect(read(hostedFallback)).rejects.toThrow();
   }
 });

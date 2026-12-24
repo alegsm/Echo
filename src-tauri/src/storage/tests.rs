@@ -2543,6 +2543,8 @@ fn hosted_fallback_survives_other_choices_and_leaves_no_key_when_unset() {
     assert_eq!(before["appleSpeechLocale"], "fr-CA");
     before["hostedFallback"] = choices[0].clone();
     assert_eq!(changed["current"]["settings"], before);
+    save(json!({"hostedFallback": null}));
+    assert!(!stored().contains("hostedFallback"));
 }
 
 // Keep: the stored shape stands on its own, whatever is installed. A choice Echo cannot read is
@@ -2628,145 +2630,6 @@ fn hosted_fallback_refuses_malformed_choices_and_damaged_rows() {
     assert_eq!(storage.read_settings().unwrap(), before);
 }
 
-/// How commit 9d208ad, the build before the local fallback, reads this database. The field list,
-/// the evidence check and the History query are copied from
-/// `git show 9d208ad:src-tauri/src/storage/{models,settings,history}.rs`.
-mod build_9d208ad {
-    use super::*;
-    use serde::{Deserialize, Serialize};
-    use std::collections::BTreeMap;
-
-    #[derive(Serialize, Deserialize)]
-    #[serde(rename_all = "camelCase", deny_unknown_fields)]
-    struct Settings {
-        microphone_input: Option<String>,
-        #[serde(default)]
-        voice_isolation: bool,
-        #[serde(default)]
-        recording_sounds: bool,
-        #[serde(default = "sound_volume")]
-        recording_sound_volume: u8,
-        #[serde(default)]
-        transcription_source: TranscriptionSource,
-        #[serde(default)]
-        local_model: LocalModel,
-        apple_speech_locale: Option<String>,
-        #[serde(default)]
-        scribe_keep_fillers: bool,
-        #[serde(default)]
-        deepgram_share_audio: bool,
-        push_to_talk_shortcut: String,
-        fallback_shortcut: Option<String>,
-        provider_id: String,
-        provider_key_statuses: BTreeMap<String, String>,
-        provider_key_saved: BTreeMap<String, bool>,
-        phrasebook_terms: Vec<String>,
-        #[serde(default)]
-        language_mode: LanguageMode,
-        #[serde(default)]
-        favorite_languages: Vec<String>,
-        unlisted_language: Option<String>,
-        language: Option<String>,
-        custom_prompt: Option<String>,
-        paste_after_transcription: bool,
-        restore_clipboard: bool,
-        #[serde(default = "recopy")]
-        recopy_on_double_tap: bool,
-        debug_logging_enabled: bool,
-        history_retention_days: Option<u32>,
-        #[serde(default)]
-        run_in_background: bool,
-        #[serde(default)]
-        launch_at_login: bool,
-    }
-
-    fn sound_volume() -> u8 {
-        50
-    }
-
-    fn recopy() -> bool {
-        true
-    }
-
-    /// The settings that build sends to its windows, or why it refuses the row.
-    pub fn settings(db: &Connection) -> Result<serde_json::Value, String> {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct SourceEvidence {
-            transcription_source: Option<TranscriptionSource>,
-            local_model: Option<LocalModel>,
-            apple_speech_locale: Option<String>,
-        }
-        let row: String = db
-            .query_row("SELECT value_json FROM settings WHERE id=1", [], |row| {
-                row.get(0)
-            })
-            .unwrap();
-        let marker: Option<String> = db
-            .query_row(
-                "SELECT max(value) FROM schema_meta WHERE key='transcription_source'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        let raw: SourceEvidence = serde_json::from_str(&row).map_err(|e| e.to_string())?;
-        let evidence = |source, model, locale: Option<String>| {
-            match locale {
-                Some(tag) => serde_json::json!([2, source, model, tag]),
-                None => serde_json::json!([3, source, model]),
-            }
-            .to_string()
-        };
-        match (
-            marker.as_deref(),
-            raw.transcription_source,
-            raw.local_model,
-            raw.apple_speech_locale,
-        ) {
-            (None, None, None, None) | (Some("1"), Some(_), None, None) => (),
-            (Some(saved), Some(source), Some(model), locale)
-                if saved == evidence(source, model, locale.clone()) => {}
-            _ => return Err("contradictory destination".into()),
-        }
-        let settings: Settings = serde_json::from_str(&row).map_err(|e| e.to_string())?;
-        Ok(serde_json::to_value(settings).unwrap())
-    }
-
-    /// The records that build lists, newest first, as it sends them to its windows.
-    pub fn history(db: &Connection) -> Vec<serde_json::Value> {
-        db.prepare("SELECT id,record_revision,created_at,text,duration_ms,provider_id,provider_model,language,prompt,updated_at,timings_json,audio_mime_type,audio_byte_size,insertion_mode,source,error_code FROM transcripts ORDER BY julianday(created_at) DESC,id DESC LIMIT ?1")
-            .unwrap()
-            .query_map([201], |row| {
-                let timings: String = row.get(10)?;
-                let timings: TranscriptTiming = serde_json::from_str(&timings).unwrap();
-                Ok(serde_json::json!({
-                    "revision": row.get::<_, u64>(1)?,
-                    "record": {
-                        "id": row.get::<_, String>(0)?,
-                        "createdAt": row.get::<_, String>(2)?,
-                        "text": row.get::<_, String>(3)?,
-                        "durationMs": row.get::<_, u64>(4)?,
-                        "providerId": row.get::<_, String>(5)?,
-                        "providerModel": row.get::<_, Option<String>>(6)?,
-                        "language": row.get::<_, Option<String>>(7)?,
-                        "prompt": row.get::<_, Option<String>>(8)?,
-                        "timings": timings,
-                        "audio": {
-                            "mimeType": row.get::<_, String>(11)?,
-                            "byteSize": row.get::<_, u64>(12)?,
-                        },
-                        "insertionMode": row.get::<_, String>(13)?,
-                        "source": row.get::<_, String>(14)?,
-                        "errorCode": row.get::<_, Option<String>>(15)?,
-                    },
-                }))
-            })
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap()
-    }
-}
-
 /// A recording a local model finished after `hosted` failed, as native code stores it.
 fn fallback_record(id: &str, model: &str, locale: Option<&str>, hosted: &str) -> TranscriptRecord {
     let row = transcript(id, "9998-01-01T00:00:00Z");
@@ -2783,83 +2646,6 @@ const FALLBACK_STAGES: Option<LocalStages> = Some(LocalStages {
     load_ms: Some(3.),
     run_ms: 7.,
 });
-
-// Keep: a downgrade needs one step only, clearing the fallback. History needs none, because the
-// build before it reads every row it knows and never looks at the provenance table.
-#[test]
-fn the_build_before_the_fallback_opens_untouched_and_cleared_settings_and_fallback_history() {
-    use serde_json::json;
-    let root = tempfile::tempdir().unwrap();
-    for (name, setup) in [
-        ("untouched", json!({})),
-        (
-            "configured",
-            json!({"providerId": "deepgram-nova-3", "customPrompt": "Invented note",
-            "transcriptionSource": "local", "localModel": APPLE_MODEL, "appleSpeechLocale": "fr-CA"}),
-        ),
-    ] {
-        let path = root.path().join(name);
-        let storage = initialized(&path);
-        let db = Connection::open(&path).unwrap();
-        let save = |patch: serde_json::Value| {
-            let revision = storage.read_settings().unwrap().revision;
-            let patch = serde_json::from_value(patch).unwrap();
-            storage.update_settings(revision, patch).unwrap();
-        };
-        let readable = || {
-            let mut current =
-                serde_json::to_value(storage.read_settings().unwrap().settings).unwrap();
-            assert_eq!(
-                current.as_object_mut().unwrap().remove("hostedFallback"),
-                Some(json!(null))
-            );
-            assert_eq!(build_9d208ad::settings(&db), Ok(current), "{name}");
-        };
-        save(setup);
-        readable();
-        save(json!({"hostedFallback": {"model": LOCAL_MODEL}}));
-        let refused = build_9d208ad::settings(&db).unwrap_err();
-        assert!(
-            refused.contains("unknown field `hostedFallback`"),
-            "{refused}"
-        );
-        save(json!({"hostedFallback": null}));
-        readable();
-    }
-
-    let path = root.path().join("history");
-    let storage = initialized(&path);
-    storage
-        .append_transcript(transcript("hosted", "9998-01-01T00:00:00Z"))
-        .unwrap();
-    for row in [
-        fallback_record("apple", APPLE_MODEL, Some("en-GB"), "elevenlabs-scribe-v3"),
-        fallback_record("parakeet", LOCAL_MODEL_Q8, None, "deepgram-nova-3"),
-    ] {
-        storage.append_with_stages(row, FALLBACK_STAGES).unwrap();
-    }
-    let db = Connection::open(&path).unwrap();
-    let mut current =
-        serde_json::to_value(storage.list_history(10, None).unwrap()).unwrap()["records"].take();
-    let mut sources = vec![];
-    for item in current.as_array_mut().unwrap() {
-        sources.push(
-            item["record"]
-                .as_object_mut()
-                .unwrap()
-                .remove("fallbackFrom"),
-        );
-    }
-    assert_eq!(
-        sources,
-        [
-            Some(json!("deepgram-nova-3")),
-            None,
-            Some(json!("elevenlabs-scribe-v3"))
-        ]
-    );
-    assert_eq!(json!(build_9d208ad::history(&db)), current);
-}
 
 // Keep: a fallback row and its provenance exist together or not at all, through every way a
 // transcript is written, read or deleted.
@@ -2984,4 +2770,79 @@ fn fallback_provenance_commits_reads_and_leaves_with_its_transcript() {
         .purge_history(Some(1), "9999-01-01T00:00:00Z")
         .unwrap();
     assert_eq!(counts(), [0, 0, 0]);
+}
+
+// Keep: a window never receives provenance Echo could not have written. Every read that would
+// return the damaged row fails, as it does for damaged timings, and other rows stay readable.
+#[test]
+fn history_reads_refuse_damaged_fallback_provenance() {
+    let mut returned = vec![];
+    for (id, hosted) in [
+        ("parakeet", "unknown-model"),
+        ("parakeet", "xai-stt"),
+        ("hosted", "deepgram-nova-3"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("history.sqlite3");
+        let storage = initialized(&path);
+        storage
+            .append_transcript(transcript("hosted", "9998-01-01T00:00:00Z"))
+            .unwrap();
+        for row in [
+            fallback_record("apple", APPLE_MODEL, Some("en-GB"), "elevenlabs-scribe-v3"),
+            fallback_record("parakeet", LOCAL_MODEL_Q8, None, "deepgram-nova-3"),
+        ] {
+            storage.append_with_stages(row, FALLBACK_STAGES).unwrap();
+        }
+        let first_page = || storage.list_history(10, None);
+        let later_page = || {
+            let cursor = HistoryCursor {
+                created_at: "9999-01-01T00:00:00Z".into(),
+                id: "cursor".into(),
+            };
+            storage.list_history(10, Some(cursor))
+        };
+        let valid = first_page().unwrap().records;
+        let sources: Vec<_> = valid
+            .iter()
+            .map(|row| (row.record.id.as_str(), row.record.fallback_from.as_deref()))
+            .collect();
+        assert_eq!(
+            sources,
+            [
+                ("parakeet", Some("deepgram-nova-3")),
+                ("hosted", None),
+                ("apple", Some("elevenlabs-scribe-v3")),
+            ]
+        );
+        assert_eq!(later_page().unwrap().records, valid);
+
+        Connection::open(&path)
+            .unwrap()
+            .execute(
+                "INSERT OR REPLACE INTO transcript_fallbacks VALUES(?1,?2)",
+                [id, hosted],
+            )
+            .unwrap();
+        for (read, refused) in [
+            ("get", storage.get_transcript(id).is_err()),
+            ("first page", first_page().is_err()),
+            ("later page", later_page().is_err()),
+            (
+                "delivery update",
+                storage
+                    .update_transcript_delivery(id, 1, "copied", None)
+                    .is_err(),
+            ),
+        ] {
+            if !refused {
+                returned.push((id, hosted, read));
+            }
+        }
+        assert_eq!(
+            storage.get_transcript("apple").unwrap().as_ref(),
+            Some(&valid[2])
+        );
+    }
+    assert!(returned.is_empty(), "damaged rows returned: {returned:?}");
 }

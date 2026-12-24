@@ -408,7 +408,7 @@ fn map_transcript(row: &Row<'_>) -> rusqlite::Result<StoredTranscript> {
     let timings: TranscriptTiming = serde_json::from_str(&timings_json).map_err(|error| {
         rusqlite::Error::FromSqlConversionFailure(10, rusqlite::types::Type::Text, Box::new(error))
     })?;
-    Ok(StoredTranscript {
+    let stored = StoredTranscript {
         revision: row.get(1)?,
         record: TranscriptRecord {
             id: row.get(0)?,
@@ -429,7 +429,11 @@ fn map_transcript(row: &Row<'_>) -> rusqlite::Result<StoredTranscript> {
             source: row.get(14)?,
             error_code: row.get(15)?,
         },
-    })
+    };
+    stored.record.validate_fallback_from().map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(16, rusqlite::types::Type::Text, Box::new(error))
+    })?;
+    Ok(stored)
 }
 
 fn select_columns() -> &'static str {
