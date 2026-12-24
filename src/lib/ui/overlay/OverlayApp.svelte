@@ -65,11 +65,11 @@
   const haloProps = $derived(resolveTonePose(statusTone));
 
   const ariaStatusText = $derived.by(() => {
-    // An interruption offer can cover the tag of a delivered fallback, never its one status.
+    // An interruption offer can cover the notice or the tag of a fallback, never the one status of either.
     if (viewState.fallbackText) return 'Transcribed on this Mac.';
-    if (viewState.actions.recovery?.interrupted && !isBusy) return '';
     // One status from the switch to the result replaces the generic ones.
     if (viewState.fallbackNotice) return viewState.fallbackNotice;
+    if (viewState.actions.recovery?.interrupted && !isBusy) return '';
     if (viewState.fallbackSwitched) return '';
     if (viewState.snapshot.state === 'recording') return 'Recording';
     if (viewState.snapshot.state === 'transcribing') return 'Transcribing';

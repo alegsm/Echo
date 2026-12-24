@@ -680,6 +680,57 @@ for (const offer of ['stays open', 'expires while the result shows']) test(`an u
   } finally { await h.cleanup(); }
 }, 60_000);
 
+// The offer belongs to an older recording, so it may cover the notice of a newer switch but not its one status.
+for (const at of ['during the recording', 'after release']) for (const end of ['the offer expires first', 'the offer stays open', 'the fallback is canceled']) test(`a switch ${at} under an interruption offer is announced once when ${end}`, async () => {
+  const h = await fallbackOverlay(true);
+  try {
+    const expires = end === 'the offer expires first';
+    const offer = `Interrupted · Open to recover · ${expires ? 3 : 60}s`;
+    h.holdDelivery();
+    await h.hold();
+    await h.interrupt('idle');
+    if (expires) await h.advance(57_000);
+    const before = ['Recording', 'Recording interrupted. Expand Echo to recover to History or discard.', 'Recording'];
+    await h.hold();
+    await h.job('transcribing', 7);
+    if (at === 'after release') {
+      await h.release();
+      expect(h.spoken).toEqual({ polite: before, alert: [] });
+    }
+    await h.job('fallback_pending', 7);
+    expect(h.spoken).toEqual({ polite: [...before, notice], alert: [] });
+    if (at === 'during the recording') {
+      expect(h.pill()).toBe(notice);
+      await h.release();
+    }
+    await h.job('fallback_running', 7);
+    expect([h.pill(), h.main('data-tone')]).toEqual([offer, 'error']);
+    expect(h.target.querySelector('.recover-history')).not.toBeNull();
+
+    if (expires) {
+      await h.advance(3_000);
+      expect([h.pill(), h.main('data-tone')]).toEqual([notice, 'loading']);
+    }
+    if (end === 'the fallback is canceled') {
+      void h.runtime.cancelRecording();
+      await h.settle();
+      for (const state of ['fallback_running', 'canceled', 'completed']) await h.job(state, 7);
+      expect(h.commands).toContain('cancel_transcription_job');
+    } else await h.finish(0, 7, local);
+    expect(h.spoken).toEqual({ polite: [...before, notice], alert: [] });
+
+    const status = end === 'the fallback is canceled' ? [] : [done];
+    if (status.length) await h.deliver(0);
+    expect(h.pill()).toBe(expires ? `${tag} ${local}` : offer);
+    expect(h.spoken).toEqual({ polite: [...before, notice, ...status], alert: [] });
+    await h.advance(5_000);
+    expect(h.pill()).toBe(expires ? undefined : 'Interrupted · Open to recover · 55s');
+    await h.advance(60_000);
+    expect([h.pill(), h.main('data-tone')]).toEqual([undefined, 'idle']);
+    expect(h.spoken).toEqual({ polite: [...before, notice, ...status], alert: [] });
+  } finally { await h.cleanup(); }
+}, 60_000);
+
 // Either the paste fails, or it lands and its report finds no record.
 for (const noticed of [true, false]) for (const [failing, error, message] of [
   ['paste', { code: 'insertion_failed' }, 'Transcript could not be pasted.'],
