@@ -224,9 +224,12 @@ impl<'a, A: LiveAdapter> Exchange<'a, A> {
         moments.extend(self.bounds().map(|(by, _)| by));
         if self.is_idle() {
             let keep_alive = self.keep_alive.as_ref();
+            // The quiet matters only where `queue_due` asks for the final result after it.
+            let finishes =
+                self.phase == Phase::Speaking && self.audio_ended && self.request.is_none();
             moments.extend([
                 Some(self.next_ping),
-                Some(self.last_audio + self.stop.quiet),
+                finishes.then(|| self.last_audio + self.stop.quiet),
                 keep_alive.map(|keep_alive| self.last_message + keep_alive.idle),
             ]);
         }

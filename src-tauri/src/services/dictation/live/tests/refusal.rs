@@ -228,11 +228,19 @@ fn an_idle_session_looks_at_its_key_ten_times_a_second() {
     for protocol in PROTOCOLS {
         run(async {
             let key = Arc::new(KEY.into());
-            let (live, _peer, _wire) = wired(protocol, key, STALLS_SOON).await;
-            settle().await;
+            let (mut live, mut peer, _wire) = wired(protocol, key, STALLS_SOON).await;
+            // What the provider says moves the wake-ups off the moments at which something of
+            // the session's own could be due. A wake-up for nothing then shows as one more look.
+            let step = Duration::from_millis(25);
+            tick(2 * step).await;
+            peer.interim(0, "hola").await;
+            live.shows("", "hola").await;
+            tick(3 * step).await;
             let looked = || live.session.control.signals().key_checks.get();
             let before = looked();
-            tick(Duration::from_secs(1)).await;
+            for _ in 0..40 {
+                tick(step).await;
+            }
             assert_eq!(looked() - before, 10, "{protocol:?}");
         });
     }
