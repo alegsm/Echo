@@ -20,7 +20,6 @@ main.expanded .detail {
 }
 
 .detail p {
-  color: #f4f4f6;
   font-size: 17px;
   font-weight: 600;
   line-height: 1.15;
@@ -39,7 +38,7 @@ main.expanded .detail {
   resize: none;
   background: transparent;
   border: 0;
-  color: #f4f4f6;
+  color: #fff;
   font: inherit;
   user-select: text;
 }
@@ -49,13 +48,16 @@ main.expanded .detail {
 }
 
 .detail span {
-  color: rgba(255, 255, 255, 0.64);
   display: block;
   font-size: 13px;
   line-height: 1.45;
   margin-top: 7px;
   max-height: 82px;
   overflow: hidden;
+}
+
+.transcript-text {
+  color: #fff;
 }
 
 .idle-grid {
@@ -140,11 +142,6 @@ main.expanded .collapse-button:hover {
 }
 
 @media (prefers-contrast: more) {
-  .detail p {
-    color: #fff;
-  }
-
-  .detail span,
   .idle-grid dt {
     color: rgba(255, 255, 255, 0.8);
   }

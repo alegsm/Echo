@@ -177,6 +177,7 @@ test('repeat shows in the pill and expanded details, independent of manual Copy'
       expect(region?.textContent?.trim()).toBe('Copied');
       expect(h.target.querySelector('[data-preview-pill] [data-transcription-notice]')).toBe(pillNotice);
       expect(pill()).toBe('Copied');
+      expect(pillNotice?.classList.contains('system-message')).toBe(true);
       expect(requests.filter(({ command }) => command === 'position_overlay').at(-1)?.args)
         .toMatchObject({ width: 380, height: 80 });
       h.target.querySelector<HTMLButtonElement>('.matrix-shell')!.click();
@@ -194,6 +195,10 @@ test('repeat shows in the pill and expanded details, independent of manual Copy'
         await settle();
       }
       expect([ending.name, detailButtons()]).toEqual([ending.name, ending.label]);
+      // The notice is a message; a button that reads the same is not.
+      if (ending.copy !== 'fails') {
+        expect([...h.target.querySelectorAll('.system-message')].map((node) => [node.tagName, node.textContent])).toEqual([['P', 'Copied']]);
+      }
       // Runs only the notice's 2-second timer; the harness holds every other timer.
       for (const [id, timer] of [...h.timers]) if (timer.delay === 2_000) { h.timers.delete(id); timer.fn(); }
       await settle();

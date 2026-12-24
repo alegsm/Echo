@@ -298,7 +298,7 @@
     <div role="alert" aria-live="assertive" aria-atomic="true" class="sr-only">{model.ariaAlertText}</div>
     <div data-warning-announcement role="status" aria-live="polite" aria-atomic="true" class="sr-only">{model.warningAnnouncement ?? ''}</div>
     {#if model.warningText}
-      <p data-recording-limit class="recording-limit">{model.warningText}</p>
+      <p data-recording-limit class="recording-limit system-message">{model.warningText}</p>
     {/if}
     <div role="status" aria-live="polite" aria-atomic="true" class="sr-only">{model.transcriptionNotice ?? ''}</div>
     <div class="sr-only" role="status">{recovery?.interrupted
@@ -316,7 +316,7 @@
           {#if (model.previewText || notice) && !model.expanded && (model.shell.phase === 'outward' || model.shell.phase === 'landed')}
             <div data-preview-pill class="preview-pill" class:fading={model.previewFading} aria-hidden="true">
               {#if notice}
-                <p data-transcription-notice class="transcription-notice">{notice}</p>
+                <p data-transcription-notice class="transcription-notice system-message">{notice}</p>
               {/if}
               <div data-preview-clip hidden={Boolean(notice)} class="preview-clip" {@attach measurePreview}>
                 <div data-preview-content class="preview-content" class:literal={model.previewWords[0]?.separator !== undefined}>
@@ -379,33 +379,37 @@
     <div class="detail" aria-hidden={!model.expanded}>
       <div class="detail-content">
         {#if model.copyNotice}
-          <p class="transcription-notice">{model.copyNotice}</p>
+          <p class="transcription-notice system-message">{model.copyNotice}</p>
         {:else if recovery?.interrupted && !model.isBusy}
-          <p>Recording interrupted</p>
-          <span>Recover the captured speech without copying or pasting.</span>
+          <p class="system-message">Recording interrupted</p>
+          <span class="system-message">Recover the captured speech without copying or pasting.</span>
         {:else if unsaved && !model.isBusy}
-          <p>{unsavedCount > 1 ? `${unsavedCount} unsaved` : 'History not saved'}</p>
+          <p class="system-message">{unsavedCount > 1 ? `${unsavedCount} unsaved` : 'History not saved'}</p>
           {#key unsaved.id}
             <textarea readonly aria-label="Unsaved transcript" value={unsaved.text}></textarea>
           {/key}
         {:else if recovery && !model.isBusy && !model.isLoading && pendingJob === undefined}
-          <p>Local transcription failed</p>
-          <span>{#if model.snapshot.transcriptionSource === 'local'}{model.currentModelText}<br />{/if}{recovery.historyOnly ? 'Retry saves to History only.' : 'Audio stays on this device.'}</span>
+          <p class="system-message">Local transcription failed</p>
+          <span class="system-message">{#if model.snapshot.transcriptionSource === 'local'}{model.currentModelText}<br />{/if}{recovery.historyOnly ? 'Retry saves to History only.' : 'Audio stays on this device.'}</span>
         {:else if model.transcriptionNotice}
-          <p class="transcription-notice">{model.transcriptionNotice}</p>
+          <p class="transcription-notice system-message">{model.transcriptionNotice}</p>
         {:else if model.hasVisibleError}
-          <p>Error</p>
-          <span>{model.actionError || model.errorLabel}</span>
+          <p class="system-message">Error</p>
+          <span class="system-message">{model.actionError || model.errorLabel}</span>
         {:else if model.hasVisibleSuccess}
-          <p>Transcript ready</p>
-          <span>{model.snapshot.lastTranscript?.text || 'Last transcript copied.'}</span>
+          <p class="system-message">Transcript ready</p>
+          {#if model.snapshot.lastTranscript?.text}
+            <span class="transcript-text">{model.snapshot.lastTranscript.text}</span>
+          {:else}
+            <span class="system-message">Last transcript copied.</span>
+          {/if}
         {:else if model.isBusy || model.isLoading}
-          <p>{model.activityText}</p>
-          <span>Next recording · {model.currentModelText}</span>
+          <p class="system-message">{model.activityText}</p>
+          <span class="system-message">Next recording · {model.currentModelText}</span>
         {:else if pendingJob !== undefined}
-          <p>Finishing dictation</p>
+          <p class="system-message">Finishing dictation</p>
         {:else}
-          <p>Ready</p>
+          <p class="system-message">Ready</p>
           <dl class="idle-grid" aria-label="Current overlay configuration">
             <div><dt>Model</dt><dd>{model.currentModelText}</dd></div>
             <div><dt>Shortcut</dt><dd>{model.snapshot.activeShortcut}</dd></div>
@@ -436,11 +440,11 @@
           {@const id = recovery.id}
           <div class="detail-actions local-recovery">
             {#if recovery.interrupted}
-              <span>{recovery.count > 1 ? `${recovery.count} left · ` : ''}{recovery.secondsRemaining}s</span>
+              <span class="system-message">{recovery.count > 1 ? `${recovery.count} left · ` : ''}{recovery.secondsRemaining}s</span>
               <button type="button" class="recover-history" onclick={() => onInterruption?.(id, 'recover')}>Recover to History</button>
               <button type="button" class="discard-recording" onclick={() => onInterruption?.(id, 'discard')}>Discard</button>
             {:else}
-              <span>{recovery.count > 1 ? `${recovery.count} failed · ` : 'Local · '}{recovery.secondsRemaining}s</span>
+              <span class="system-message">{recovery.count > 1 ? `${recovery.count} failed · ` : 'Local · '}{recovery.secondsRemaining}s</span>
               <button class="retry-local" type="button" onclick={() => onRetry?.(id)}>Retry locally</button>
               <button class="dismiss-local" type="button" onclick={() => onDismiss?.(id)}>Dismiss</button>
             {/if}

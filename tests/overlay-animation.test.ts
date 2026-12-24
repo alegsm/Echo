@@ -763,6 +763,76 @@ test('replacement motion keeps stable nodes and caret, and stops on notices or r
   } finally { await h.cleanup(); }
 });
 
+// Keep: the real stylesheets on the intact surface show every message Echo writes in one colour and dictated
+// words in white, with and without increased contrast. A signed build proves the painted pixels.
+test.each([['normal', false], ['increased', true]] as const)('%s contrast colours every overlay message and no transcript, correction, setting or control', async (_label, moreContrast) => {
+  const h = await surface();
+  for (const name of ['overlay-shell', 'overlay-details']) {
+    const css = readFileSync(new URL(`../src/lib/ui/overlay/${name}.css`, import.meta.url), 'utf8');
+    const style = h.window.document.createElement('style');
+    // happy-dom never matches prefers-contrast, so apply that block directly.
+    style.textContent = moreContrast ? css.replaceAll('@media (prefers-contrast: more)', '@media all') : css;
+    h.window.document.head.append(style);
+  }
+  const color = (node: Element) => h.window.getComputedStyle(node).color.toLowerCase();
+  const dictated = ['alpha', 'bravo', 'charlie delta', 'echo foxtrot'];
+  const [first, second, transcript, unsaved] = dictated;
+  const preview = reduceOverlayPreview(emptyPreview, { type: 'partial_transcript_changed', projection: {
+    dictationId: 'live', ordinal: 0, text: `${first} ${second}`, changedWords: [], phase: 'active', eligible: true
+  } });
+  const previewWords = preview.words.map((word, index) => ({ ...word, outgoing: index === 1 }));
+  const idle = { ...initialOverlayState().snapshot, activeShortcut: 'Synthetic key' };
+  const rest = {
+    expanded: true, shell: { phase: 'resting', generation: 1 }, isBusy: false, isLoading: false, hasVisibleError: false,
+    hasVisibleSuccess: false, actionError: null, errorLabel: '', activityText: '', actions: {}, unsaved: [], recoveryNotice: '',
+    copyNotice: '', transcriptionNotice: '', warningText: '', copyStatus: null, previewText: '', previewWords: [],
+    currentModelText: 'Synthetic model', snapshot: idle, statusTone: 'idle'
+  };
+  const compact = { expanded: false, shell: { phase: 'landed', generation: 1 }, previewText: preview.text, previewWords };
+  const recovery = { id: 1, count: 2, secondsRemaining: 30 };
+  const done = { ...idle, state: 'done' };
+  // Each state lists how many message elements it shows.
+  const states: [string, object, number][] = [
+    ['countdown over preview', { ...compact, warningText: 'Synthetic countdown' }, 1],
+    ['compact notice', { ...compact, recoveryNotice: 'Synthetic notice' }, 1],
+    ['countdown over repeat notice', { warningText: 'Synthetic countdown', copyNotice: 'Synthetic repeat' }, 2],
+    ['interrupted', { actions: { recovery: { ...recovery, interrupted: true } } }, 3],
+    ['unsaved', { unsaved: [{ id: 'u', text: unsaved }] }, 1],
+    ['local failure', { actions: { recovery }, snapshot: { ...idle, transcriptionSource: 'local' } }, 3],
+    ['transcription notice', { transcriptionNotice: 'Synthetic piece notice' }, 1],
+    ['error', { hasVisibleError: true, actionError: 'Synthetic failure' }, 2],
+    ['transcript', { hasVisibleSuccess: true, copyStatus: 'Synthetic result', snapshot: { ...done, lastTranscript: { id: 't', text: transcript } } }, 1],
+    ['success without text', { hasVisibleSuccess: true, snapshot: done }, 2],
+    ['activity', { isBusy: true, activityText: 'Synthetic activity', snapshot: { ...idle, state: 'recording' } }, 2],
+    ['finishing', { actions: { pendingJob: 1 } }, 1],
+    ['idle', {}, 1]
+  ];
+  try {
+    const seen = new Set<string>();
+    for (const [state, patch, count] of states) {
+      h.update({ ...rest, ...patch });
+      const shown = [...h.target.querySelectorAll('.overlay *')].filter(node =>
+        !node.closest('expanded' in patch ? '.sr-only, .detail' : '.sr-only')
+        && [...node.childNodes].some(child => child.nodeType === 3 && child.textContent?.trim()));
+      const messages = shown.filter(node => !node.closest('button, dl') && !dictated.includes(node.textContent.trim()));
+      expect([state, messages.length]).toEqual([state, count]);
+      seen.add(messages.map(node => node.textContent).join('|'));
+      for (const node of shown) {
+        const words = dictated.includes(node.textContent.trim());
+        const expected = messages.includes(node) ? '#9fd8ff' : node.matches('.preview-outgoing') ? '#ffaaa8' : words ? '#fff' : 'neutral';
+        const actual = color(node);
+        expect([state, node.textContent, Boolean(node.closest('.system-message')), expected === 'neutral' && actual !== '#9fd8ff' ? 'neutral' : actual])
+          .toEqual([state, node.textContent, messages.includes(node), expected]);
+      }
+      const text = h.target.querySelector('textarea');
+      expect([state, text && [text.value, color(text), text.closest('.system-message')]])
+        .toEqual([state, state === 'unsaved' ? [unsaved, '#fff', null] : null]);
+    }
+    // Every state rendered its own messages.
+    expect(seen.size).toBe(states.length);
+  } finally { await h.cleanup(); }
+});
+
 // Keep: warning-only layers mirror the orb canvas shape; host renders and traces verify colour and compositing.
 test('warning layers share geometry and mount only during warnings', async () => {
   const h = await surface();
@@ -1334,6 +1404,8 @@ test('unrecoverable speech stays visible through refresh and unsaved recovery st
     await h.send({ type: 'error', interrupted: true, code: 'empty_audio', message });
     await h.state('idle');
     expect(h.target.querySelector('[data-preview-pill]')?.textContent).toContain(message);
+    expect(h.target.querySelector('[data-preview-pill] .system-message')?.textContent).toBe(message);
+    expect(h.target.querySelector('main')?.getAttribute('data-tone')).toBe('error');
     expect(h.target.querySelector('[role="alert"]')?.textContent).toBe(message);
     expect([...h.target.querySelectorAll('[role="status"]')].some(node => node.textContent.includes(message))).toBeFalse();
     await h.send({ type: 'transcript_completed', recovered: { saved: false },

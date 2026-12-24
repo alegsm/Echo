@@ -120,11 +120,16 @@ test('preview text and expanded details coexist with a silent countdown', async 
     expect(h.target.querySelector('[data-preview-pill]')?.textContent).toContain('The live preview remains readable');
     expect(h.target.querySelector('[data-recording-limit]')?.closest('[aria-live]')).toBeNull();
     expect(Boolean(h.target.querySelector('[data-recording-limit]')?.closest('[aria-hidden="true"]'))).toBe(false);
+    const messages = (root: string) => [...h.target.querySelectorAll(`${root} .system-message`)].map((node) => node.textContent);
+    expect(messages('.overlay >')).toEqual([h.warning()!]);
+    expect(messages('[data-preview-pill]')).toEqual([]);
     h.target.querySelector<HTMLButtonElement>('.matrix-shell')!.click();
     await h.progress(541_000);
     expect(h.target.querySelector('main')?.classList.contains('expanded')).toBe(true);
     expect(h.warning()).toBe('Recording stops in 0:58');
     expect(h.target.querySelector('.detail')?.textContent).toContain('Listening');
+    expect(messages('.overlay >')).toEqual([h.warning()!]);
+    expect(messages('.detail')).toContain('Listening');
     h.target.querySelector<HTMLButtonElement>('.collapse-button')!.click();
     await h.progress(542_000);
     expect(h.target.querySelector('[data-preview-pill]')?.textContent).toContain('The live preview remains readable');
