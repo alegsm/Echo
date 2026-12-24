@@ -3,7 +3,7 @@ use tauri::{AppHandle, Manager};
 use crate::providers::{self, ProviderId, RequestOptions};
 use crate::services::credentials::{
     self,
-    polish::{KeyRef, ResolvedKey},
+    polish::{refused, KeyRef, ResolvedKey},
 };
 use crate::services::dictation::{
     FrozenJobSettings, LanguageContext, SttJobError, SttJobErrorCode, SttJobStage,
@@ -12,7 +12,7 @@ use crate::storage::{
     EchoStorage, KeyStatus, LanguageMode, PersistedSettings, TranscriptionSource,
 };
 
-use super::errors::{credential_error, credential_unavailable, settings_unavailable};
+use super::errors::{credential_error, credential_unavailable, refused_key, settings_unavailable};
 
 pub(super) fn read_persisted_settings(
     app: &AppHandle<impl tauri::Runtime>,
@@ -206,8 +206,15 @@ pub(super) async fn resolve_credential(
     settings: FrozenJobSettings,
 ) -> Result<ResolvedKey, SttJobError> {
     let provider = settings.hosted_provider()?;
+    let skip_refused = settings.has_fallback();
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        if skip_refused {
+            let saved = read_persisted_settings(&app).map_err(|_| credential_unavailable())?;
+            if refused(&saved, provider.key_provider()) {
+                return Err(refused_key());
+            }
+        }
         resolve_credential_with(
             &app.state::<credentials::CredentialService>(),
             &app.state::<EchoStorage>(),
@@ -228,6 +235,26 @@ fn resolve_credential_with(
     service
         .resolve(storage, provider, publish)
         .map_err(credential_error)
+}
+
+/// Starts the local fallback of a recording, or nothing when its model or language is not
+/// installed any more. It reads files and may ask Apple Speech, so it runs off the async threads.
+pub(super) fn open_fallback(
+    choice: &crate::storage::HostedFallback,
+    models: &std::sync::Arc<crate::services::local_models::LocalModels>,
+    speech: Option<&crate::services::apple_speech::AppleSpeech>,
+    live: &crate::services::dictation::DispatchGate,
+) -> Option<std::sync::Arc<crate::services::local_engine::Engine>> {
+    use crate::services::local_engine::Engine;
+    if let Some(id) = choice.model.parakeet() {
+        let reservation = models.reserve(id);
+        reservation.verify(|| live()).ok()?;
+        return Some(Engine::start(reservation));
+    }
+    let (speech, locale) = (speech?, choice.locale.as_deref()?);
+    speech
+        .installed(locale)
+        .then(|| Engine::apple(speech.recognition(locale)))
 }
 
 /// Records what the provider answered for `key`. Only native code writes a key's status, because
@@ -352,6 +379,86 @@ mod tests {
         let local = freeze_settings(settings, &models, None).unwrap();
         assert_eq!(local.fallback, None);
         local.local.unwrap().stop();
+    }
+
+    // Keep: the saved choice can be removed or replaced on disk while a recording runs. Only the
+    // chosen edition or language counts, never another one that happens to be installed.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn the_fallback_opens_only_the_chosen_model_while_it_is_installed() {
+        use crate::services::{apple_speech::AppleSpeech, local_models::LocalModels};
+        use crate::storage::{HostedFallback, LocalModel, LOCAL_MODEL_Q8};
+        let dir = tempfile::tempdir().unwrap();
+        // Two tiny files stand in for the models, and nothing exists at either helper path.
+        let models = LocalModels::fixture(dir.path().into(), None, dir.path().join("absent"));
+        let speech = AppleSpeech::fixture(dir.path().join("absent"), true);
+        let parakeet = HostedFallback {
+            model: LocalModel::ParakeetQ8,
+            locale: None,
+        };
+        let apple = HostedFallback {
+            model: LocalModel::AppleSpeech,
+            locale: Some("en-GB".into()),
+        };
+        let live: crate::services::dictation::DispatchGate = std::sync::Arc::new(|| true);
+        let open = |choice| open_fallback(choice, &models, Some(&speech), &live);
+        let engine = open(&parakeet).expect("the installed model");
+        assert_eq!(engine.model(), LOCAL_MODEL_Q8);
+        engine.stop();
+        assert!(open(&apple).is_none());
+        assert!(open_fallback(&apple, &models, None, &live).is_none());
+        // The other edition stays.
+        std::fs::remove_file(dir.path().join("models/small-q8.gguf")).unwrap();
+        assert!(open(&parakeet).is_none());
+    }
+
+    // Keep: a key the provider already refused is known from saved settings. A recording with a
+    // fallback goes local without unlocking the store. Every other recording asks as before.
+    #[test]
+    fn a_refused_key_is_not_read_again_for_a_recording_with_a_fallback() {
+        use crate::services::credentials::{tests::CountingStore, CredentialService};
+        use crate::storage::{HostedFallback, LocalModel};
+        let provider = ProviderId::DeepgramNova3;
+        let dir = tempfile::tempdir().unwrap();
+        let store = CountingStore::default();
+        let app = tauri::test::mock_builder()
+            .manage(CredentialService::new(store.clone()))
+            .manage(initialized(&dir.path().join("settings.sqlite3")))
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let storage = app.state::<EchoStorage>();
+        let service = app.state::<CredentialService>();
+        service
+            .save(&storage, provider, "synthetic-fixture", |_| {})
+            .unwrap();
+        let settings = storage.read_settings().unwrap().settings;
+        let plain = freeze_provider_settings(&settings, provider).unwrap();
+        let configured = FrozenJobSettings {
+            fallback: Some(HostedFallback {
+                model: LocalModel::ParakeetQ8,
+                locale: None,
+            }),
+            ..plain.clone()
+        };
+        let resolve = |settings: &FrozenJobSettings| {
+            store.reset_calls();
+            let result =
+                tauri::async_runtime::block_on(resolve_credential(app.handle(), settings.clone()));
+            (result, store.calls().len())
+        };
+        let (key, reads) = resolve(&configured);
+        assert_eq!(reads, 2, "construct and read");
+        assert!(record_key_status(
+            app.handle(),
+            key.unwrap().reference(),
+            KeyStatus::Invalid
+        ));
+        let (refused, reads) = resolve(&configured);
+        let code = refused.err().unwrap().code;
+        assert_eq!(code, SttJobErrorCode::ProviderCredentialRejected);
+        assert_eq!(reads, 0);
+        let (asked, reads) = resolve(&plain);
+        assert!(asked.is_ok() && reads == 2);
     }
 
     // Keep: explicit check and transcription share missing-vs-denied reconciliation and public error codes.

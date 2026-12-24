@@ -19,7 +19,9 @@ type SttJobError = {
   code: SttJobErrorCode;
   message: string;
   retryable: boolean;
-  recovery?: { token: string; expiresInMs: number; destinationEpoch: number };
+  /** Why the local fallback of a Hosted recording produced no text. */
+  fallback?: 'unavailable' | 'failed';
+  recovery?: { token: string; expiresInMs: number; destinationEpoch: number; fallback?: boolean };
   stage: 'local' | 'settings' | 'credential' | 'artifact' | 'provider' | 'history';
 };
 

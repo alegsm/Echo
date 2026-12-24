@@ -33,6 +33,9 @@ export function runtimeErrorMessage(error: unknown, code: EchoErrorCode) {
   if (isNativeCaptureError(error) && error.stage === 'interruption') return interruptionMessage(error.code);
   if (code === 'voice_isolation_unavailable') return voiceIsolationError;
   if (code === 'hosted_model_required') return hostedModelRequired;
+  if (code === 'local_failed' && isSttJobError(error) && error.fallback === 'unavailable') {
+    return 'The local fallback is unavailable. Check Transcription > Local models.';
+  }
   if (code === 'local_failed') return 'Local transcription failed. Check Transcription > Local models.';
   if (isSttJobError(error)) return error.message;
   if (code === 'empty_audio') return 'No usable speech was captured.';

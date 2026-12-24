@@ -662,6 +662,13 @@ impl Live {
         }
     }
 
+    /// Drops the worker with its text and corrections. The new generation keeps it from
+    /// publishing or sending anything it had already prepared.
+    pub(super) fn abandon(&mut self) {
+        self.worker = None;
+        self.generation += 1;
+    }
+
     pub(super) fn seal(&mut self) {
         self.sealed = true;
         self.wake();

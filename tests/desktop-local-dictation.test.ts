@@ -97,9 +97,9 @@ async function harness() {
       listeners.get('echo-settings-committed')!({ revision: ++revision, changedFields: ['transcriptionSource'] });
       await settle();
     },
-    async fail(index: number) {
+    async fail(index: number, recovery: object = {}) {
       jobs[index].reject({ code: 'local_failed', stage: 'local', message: 'Local transcription failed.',
-        retryable: false, recovery: { token, destinationEpoch: 0, expiresInMs: 1590 } });
+        retryable: false, recovery: { token, destinationEpoch: 0, expiresInMs: 1590, ...recovery } });
       await settle();
     },
     async complete(index: number, providerId = 'local') {
@@ -136,6 +136,33 @@ test('History recovery and its Local retry bypass the queue while earlier and ne
     await h.complete(0);
     expect(h.deliveries.map(d => d.transcriptId)).toEqual(['result-0', 'result-3']);
     expect(h.leaked()).toBeFalse();
+  } finally { await h.runtime.dispose(); }
+});
+
+// Keep: the retry of a failed fallback is the same single retry as for Local, marked so a view can
+// tell them apart. When it fails too, the reason reaches the message and nothing is offered again.
+test('a failed fallback offers one marked retry and then ends with its reason', async () => {
+  const h = await harness();
+  try {
+    await h.switchHosted();
+    for (const [reason, message] of [
+      ['failed', 'Local transcription failed. Check Transcription > Local models.'],
+      ['unavailable', 'The local fallback is unavailable. Check Transcription > Local models.']
+    ] as const) {
+      const first = h.jobs.length;
+      await h.record();
+      await h.fail(first, { destinationEpoch: 1, fallback: true });
+      expect(h.actions()?.recovery).toMatchObject({ fallback: true, secondsRemaining: 2 });
+      const retry = h.runtime.retryLocal(h.actions()!.recovery!.id);
+      await settle();
+      h.jobs[first + 1].reject({ code: 'local_failed', stage: 'local', message: 'Local transcription failed.',
+        retryable: false, fallback: reason });
+      await retry;
+      expect(h.events.findLast(event => event.type === 'error')).toMatchObject({ code: 'local_failed', message });
+      expect(h.actions()?.recovery).toBeUndefined();
+    }
+    expect(h.deliveries).toEqual([]);
+    expect(h.calls.filter(name => name === 'retry_local_dictation')).toHaveLength(2);
   } finally { await h.runtime.dispose(); }
 });
 

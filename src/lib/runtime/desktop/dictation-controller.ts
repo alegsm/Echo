@@ -23,7 +23,7 @@ type DictationControllerOptions = {
   transcription: NativeTranscriptionClient;
 };
 
-type Recovery = { interrupted?: boolean; historyOnly?: boolean; proof: ArtifactProof; token: string; expiresAt: number };
+type Recovery = { interrupted?: boolean; historyOnly?: boolean; fallback?: boolean; proof: ArtifactProof; token: string; expiresAt: number };
 
 /** Coordinates metadata-only PTT capture, native STT jobs and disposal. */
 export function createDictationController(options: DictationControllerOptions) {
@@ -158,7 +158,8 @@ class DictationController {
     if (secondsRemaining <= 0) return { pendingJob };
     const count = entries.filter(([, other]) => other.interrupted === entry.interrupted).length;
     return { pendingJob, recovery: { id, secondsRemaining, count,
-      ...(entry.interrupted && { interrupted: true }), ...(entry.historyOnly && { historyOnly: true }) } };
+      ...(entry.interrupted && { interrupted: true }), ...(entry.historyOnly && { historyOnly: true }),
+      ...(entry.fallback && { fallback: true }) } };
   }
 
   private publishActions() {
@@ -287,12 +288,13 @@ class DictationController {
       if (this.options.onActions && isSttJobError(error) && error.code === 'local_failed' && error.stage === 'local'
         && typeof error.recovery?.token === 'string' && error.recovery.token
         && Number.isInteger(error.recovery.expiresInMs) && error.recovery.expiresInMs > 0 && error.recovery.expiresInMs <= 60_000) {
-        const { token, expiresInMs, destinationEpoch } = error.recovery;
+        const { token, expiresInMs, destinationEpoch, fallback } = error.recovery;
         if (!Number.isSafeInteger(destinationEpoch) || destinationEpoch < this.destinationEpoch) {
           return this.refreshSnapshot();
         }
         this.advanceEpoch(destinationEpoch);
-        this.recoveries.set(ordinal, { proof, token, historyOnly: retry?.historyOnly, expiresAt: this.options.clock.now() + expiresInMs });
+        this.recoveries.set(ordinal, { proof, token, historyOnly: retry?.historyOnly, fallback: fallback === true,
+          expiresAt: this.options.clock.now() + expiresInMs });
         this.jobs.delete(ordinal);
         this.publishActions();
         return this.refreshSnapshot();
@@ -300,7 +302,8 @@ class DictationController {
       const snapshot = await this.refreshSnapshot();
       if (!live() || (ordinal !== this.latest && !retry?.historyOnly)) return snapshot;
       if (retry && !retry.interrupted && isSttJobError(error) && error.stage !== 'history') {
-        throw { code: 'local_failed', message: 'Local transcription failed.', stage: 'local', retryable: false };
+        throw { code: 'local_failed', message: 'Local transcription failed.', stage: 'local', retryable: false,
+          ...(error.fallback && { fallback: error.fallback }) };
       }
       throw error;
     } finally {

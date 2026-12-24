@@ -31,6 +31,13 @@ fn http_client_builder() -> reqwest::ClientBuilder {
         .timeout(settings.timeout)
 }
 
+/// For a recording with a local fallback. A request that fails goes to the local model, so the
+/// client may not send it again by itself. Connections may still be reused: a kept one that the
+/// provider had already closed is replaced only when no byte of the request was written to it.
+pub(crate) fn single_attempt_builder() -> reqwest::ClientBuilder {
+    http_client_builder().retry(reqwest::retry::never())
+}
+
 struct HttpClientSettings {
     connect_timeout: Duration,
     timeout: Duration,
@@ -387,6 +394,48 @@ pub(crate) async fn transcribe_segment(
     .await
 }
 
+/// Sends one piece of a recording with a local fallback.
+pub(crate) async fn transcribe_once(
+    provider_id: ProviderId,
+    request: &TranscriptionRequest,
+    api_key: &str,
+) -> Result<TranscriptionResult, ProviderError> {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    let client = match CLIENT.get() {
+        Some(client) => client,
+        None => {
+            let built = single_attempt_builder()
+                .build()
+                .map_err(|_| request_failed())?;
+            CLIENT.get_or_init(|| built)
+        }
+    };
+    send_once(client, provider_id, request, api_key, provider_id.origin()).await
+}
+
+/// `client` and `origin` are apart from [`transcribe_once`] so tests can answer on loopback.
+pub(crate) async fn send_once(
+    client: &reqwest::Client,
+    provider_id: ProviderId,
+    request: &TranscriptionRequest,
+    api_key: &str,
+    origin: &str,
+) -> Result<TranscriptionResult, ProviderError> {
+    if api_key.trim().is_empty() {
+        return Err(ProviderError::missing_credential());
+    }
+    let started_at = Instant::now();
+    let provider_request = build_request(provider_id, client, request, api_key, origin)?;
+    let payload = read_payload(send(provider_request).await?).await?;
+    // A reply without a transcript field is unreadable, not silent: the local model could still
+    // hear the piece.
+    if transcript_field(provider_id, &payload).is_none() {
+        return Err(invalid_response());
+    }
+    let verdict = VerdictMode::CaptureSegment;
+    transcription(provider_id, &payload, request, started_at, verdict)
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum VerdictMode {
     Strict,
@@ -470,7 +519,12 @@ pub(super) async fn execute_with_verdict(
     started_at: Instant,
     verdict: VerdictMode,
 ) -> Result<TranscriptionResult, ProviderError> {
-    let response = provider_request.send().await.map_err(|error| {
+    let payload = read_payload(send(provider_request).await?).await?;
+    transcription(provider_id, &payload, input, started_at, verdict)
+}
+
+async fn send(provider_request: RequestBuilder) -> Result<Response, ProviderError> {
+    provider_request.send().await.map_err(|error| {
         if error.is_timeout() {
             ProviderError::new(
                 ProviderErrorCode::Timeout,
@@ -479,26 +533,32 @@ pub(super) async fn execute_with_verdict(
         } else {
             request_failed()
         }
-    })?;
-
-    read_response(provider_id, response, input, started_at, verdict).await
+    })
 }
 
-async fn read_response(
-    provider_id: ProviderId,
-    mut response: Response,
-    input: &TranscriptionRequest,
-    started_at: Instant,
-    verdict: VerdictMode,
-) -> Result<TranscriptionResult, ProviderError> {
+async fn read_payload(mut response: Response) -> Result<serde_json::Value, ProviderError> {
     if !response.status().is_success() {
         return Err(status_error(response.status()));
     }
 
     let body = read_response_body(&mut response).await?;
-    let payload =
-        serde_json::from_slice::<serde_json::Value>(&body).map_err(|_| invalid_response())?;
-    let transcript = parse_transcript(provider_id, &payload, input, verdict)?;
+    serde_json::from_slice(&body).map_err(|_| invalid_response())
+}
+
+fn transcript_field(provider_id: ProviderId, payload: &serde_json::Value) -> Option<&str> {
+    payload
+        .pointer(provider_id.transcript_pointer())
+        .and_then(serde_json::Value::as_str)
+}
+
+fn transcription(
+    provider_id: ProviderId,
+    payload: &serde_json::Value,
+    input: &TranscriptionRequest,
+    started_at: Instant,
+    verdict: VerdictMode,
+) -> Result<TranscriptionResult, ProviderError> {
+    let transcript = parse_transcript(provider_id, payload, input, verdict)?;
 
     Ok(TranscriptionResult {
         transcript,
@@ -506,7 +566,7 @@ async fn read_response(
         provider_model: provider_id.model(),
         provider_ms: started_at.elapsed().as_millis(),
         edges: if provider_id == ProviderId::GroqWhisperTurbo {
-            groq::edge_confidence(&payload)
+            groq::edge_confidence(payload)
         } else {
             None
         },
@@ -578,11 +638,7 @@ fn parse_transcript(
     trailing
         .as_ref()
         .and_then(|trailing| trailing.text.as_deref())
-        .or_else(|| {
-            payload
-                .pointer(provider_id.transcript_pointer())
-                .and_then(serde_json::Value::as_str)
-        })
+        .or_else(|| transcript_field(provider_id, payload))
         .map(str::trim)
         .filter(|transcript| !transcript.is_empty())
         .map(ToOwned::to_owned)

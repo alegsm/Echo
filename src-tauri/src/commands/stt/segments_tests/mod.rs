@@ -2,6 +2,10 @@ mod capture;
 mod deadline;
 mod dispatch;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod fallback;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod fallback_delivery;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod local;
 mod preview;
 mod registry;

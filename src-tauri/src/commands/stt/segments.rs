@@ -13,6 +13,7 @@ use crate::audio::{
 };
 use crate::providers::{self, TranscriptionResult};
 use crate::services::credentials::polish::{KeyMetadata, KeyRef, ResolvedKey};
+use crate::services::dictation::fallback::{Failure, Fallback, Open};
 use crate::services::dictation::{
     ActiveJob, DispatchGate, FrozenJobSettings, JobRequest, LocalRecovery, SegmentProvider,
     SegmentPublisher, SegmentedDictation, StartJob, SttJobError, SttJobErrorCode, SttJobStage,
@@ -24,7 +25,7 @@ use super::errors::{
     artifact_error, artifact_unavailable, history_error, job_canceled, provider_error,
 };
 use super::pipeline::{self, TranscriptionContext};
-use super::settings::{record_key_status, resolve_credential};
+use super::settings::{open_fallback, record_key_status, resolve_credential};
 use super::{TranscribeArtifactRequest, TranscribeArtifactResult};
 
 #[derive(Clone)]
@@ -51,6 +52,8 @@ struct Recovery {
     token: String,
     expires: Instant,
     original: Weak<FrozenJobSettings>,
+    /// The first run was the local fallback of a Hosted recording. It gets no second retry.
+    fallback: bool,
 }
 
 struct Interruption {
@@ -101,6 +104,16 @@ struct NativeProvider<R: tauri::Runtime> {
     app: AppHandle<R>,
     client: reqwest::Client,
     credential: pipeline::DictationCredential,
+    #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+    loopback: Option<Loopback>,
+}
+
+/// Answers the requests of a recording with a local fallback on this machine.
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+#[derive(Clone)]
+struct Loopback {
+    client: reqwest::Client,
+    origin: String,
 }
 
 async fn transcribe_segment_with<R, RFut, T, TFut>(
@@ -155,6 +168,9 @@ impl<R: tauri::Runtime> SegmentProvider for NativeProvider<R> {
     ) -> Pin<Box<dyn Future<Output = Result<TranscriptionResult, SttJobError>> + Send + '_>> {
         Box::pin(async move {
             let provider = settings.hosted_provider()?;
+            if settings.has_fallback() {
+                self.credential.use_one_key();
+            }
             let resolve_settings = settings.clone();
             transcribe_segment_with(
                 &self.credential,
@@ -162,8 +178,22 @@ impl<R: tauri::Runtime> SegmentProvider for NativeProvider<R> {
                 move || resolve_credential(&self.app, resolve_settings),
                 move |key| async move {
                     let request = pipeline::build_wav_request(audio, &settings);
-                    providers::transcribe_segment(&self.client, provider, &request, key.as_str())
-                        .await
+                    let key = key.as_str();
+                    if !settings.has_fallback() {
+                        return providers::transcribe_segment(
+                            &self.client,
+                            provider,
+                            &request,
+                            key,
+                        )
+                        .await;
+                    }
+                    #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+                    if let Some(server) = &self.loopback {
+                        let (client, origin) = (&server.client, &server.origin);
+                        return providers::send_once(client, provider, &request, key, origin).await;
+                    }
+                    providers::transcribe_once(provider, &request, key).await
                 },
             )
             .await
@@ -211,6 +241,55 @@ impl<R: tauri::Runtime> SegmentProvider for NativeProvider<R> {
 
     fn accepted_key(&self) -> Option<KeyRef> {
         self.credential.accepted()
+    }
+
+    fn key_is_current(&self) -> bool {
+        self.credential.is_current()
+    }
+
+    fn retire(&self) {
+        self.credential.retire();
+    }
+}
+
+fn app_fallback(app: &AppHandle<impl tauri::Runtime>) -> Fallback {
+    let (events, models) = (app.clone(), app.clone());
+    let open: Open = Arc::new(move |choice, live| {
+        let app = models.clone();
+        Box::pin(async move {
+            // Checking a model file or Apple Speech waits for the disk or another process.
+            tauri::async_runtime::spawn_blocking(move || {
+                open_fallback(
+                    &choice,
+                    &app.state::<Arc<crate::services::local_models::LocalModels>>(),
+                    app.try_state::<crate::services::apple_speech::AppleSpeech>()
+                        .as_deref(),
+                    &live,
+                )
+            })
+            .await
+            .ok()
+            .flatten()
+        })
+    });
+    #[cfg(test)]
+    let open = app
+        .try_state::<Open>()
+        .map_or(open, |fake| fake.inner().clone());
+    Fallback {
+        open,
+        notify: Arc::new(move |job, stage| {
+            super::events::emit_job(
+                &events,
+                super::events::JobEvent {
+                    job_sequence: Some(job.job_sequence),
+                    session_id: &job.request.session_id,
+                    intent_id: &job.request.intent_id,
+                    state: stage.as_str(),
+                    error: None,
+                },
+            );
+        }),
     }
 }
 
@@ -279,6 +358,8 @@ impl CaptureDictations {
                     record_key_status(&app, key, KeyStatus::Invalid);
                 }
             }),
+            #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+            loopback: app.try_state::<Loopback>().map(|l| l.inner().clone()),
         });
         #[cfg(test)]
         let provider = app
@@ -308,6 +389,10 @@ impl CaptureDictations {
             let markers = Arc::new(AppKeyMetadata(app.clone()));
             let _ = entry.run.polish_markers.set(markers);
             let _ = entry.run.polish.set(ready);
+        }
+        let _ = entry.run.fallback.set(app_fallback(app));
+        if entry.recovery.as_ref().is_some_and(|saved| saved.fallback) {
+            entry.run.retry_fallback();
         }
         entry.capture = Some(app.state::<DesktopAudioCapture>().inner().clone());
         Arc::new(entry)
@@ -1171,6 +1256,7 @@ async fn finish_entry(
                         .expires
                         .saturating_duration_since(Instant::now())
                         .as_millis() as u64,
+                    fallback: recovery.fallback,
                 });
                 let next = dictations.native_entry(app, entry.request.clone(), Some(recovery));
                 entries.insert(entry.request.intent_id.clone(), next);
@@ -1243,13 +1329,16 @@ async fn execute_released(
         }
         Err(error)
             if error.code == SttJobErrorCode::LocalFailed
-                && bundle.route.as_ref().is_some_and(|r| r.local.is_some()) =>
+                && match error.fallback {
+                    Some(reason) => reason == Failure::Failed && entry.recovery.is_none(),
+                    None => bundle.route.as_ref().is_some_and(|r| r.local.is_some()),
+                } =>
         {
             let job = entry.run.job().ok_or_else(SttJobError::invalid)?;
             if let Some(engine) = &job.settings.local {
                 engine.stop();
             }
-            let original = Arc::downgrade(bundle.route.as_ref().unwrap());
+            let original = Arc::downgrade(bundle.route.as_ref().ok_or_else(SttJobError::invalid)?);
             if release_snapshot(
                 capture.clone(),
                 owner.clone(),
@@ -1266,6 +1355,7 @@ async fn execute_released(
                     original,
                     token: uuid::Uuid::new_v4().to_string(),
                     expires: Instant::now() + Duration::from_secs(60),
+                    fallback: error.fallback.is_some(),
                 });
             }
             pipeline::finish_failure(app, &jobs, &job, error)

@@ -10,7 +10,7 @@ use crate::providers::{self, TranscriptionRequest, TranscriptionResult};
 use crate::services::credentials::polish::{KeyRef, ResolvedKey};
 use crate::services::dictation::{
     replacements::Matcher, ActiveJob, DictationCompletion, DispatchGate, FrozenJobSettings,
-    JobRequest, SttJobError,
+    JobRequest, SttJobError, SttJobErrorCode,
 };
 use crate::services::runtime::{EchoErrorCode, EchoRuntime};
 use crate::services::transcription_jobs::TranscriptionJobs;
@@ -34,6 +34,19 @@ pub(super) struct DictationCredential {
     reading: tauri::async_runtime::Mutex<()>,
     accepted: std::sync::Mutex<Option<KeyRef>>,
     record_refusal: Option<RecordRefusal>,
+    lifetime: std::sync::Mutex<Lifetime>,
+}
+
+/// How often one dictation may read the store.
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+enum Lifetime {
+    /// Again after a key was refused or replaced.
+    #[default]
+    Renewable,
+    /// Once, because the local fallback takes over when that key fails.
+    OneKey,
+    /// No more. Every request fails like one without a key.
+    Closed,
 }
 
 impl DictationCredential {
@@ -42,6 +55,30 @@ impl DictationCredential {
             record_refusal: Some(Box::new(refusal)),
             ..Self::default()
         }
+    }
+
+    /// Keeps this dictation to the first key it reads.
+    pub(super) fn use_one_key(&self) {
+        let mut lifetime = self.lifetime.lock().expect("key lifetime lock");
+        if *lifetime == Lifetime::Renewable {
+            *lifetime = Lifetime::OneKey;
+        }
+    }
+
+    /// Drops the key and reads no other.
+    pub(super) fn retire(&self) {
+        *self.lifetime.lock().expect("key lifetime lock") = Lifetime::Closed;
+        self.kept.lock().expect("kept key lock").take();
+    }
+
+    /// Whether the kept key is still the saved one. Without a kept key nothing was answered.
+    pub(super) fn is_current(&self) -> bool {
+        let kept = self.kept.lock().expect("kept key lock").clone();
+        kept.is_none_or(|key| key.is_current())
+    }
+
+    fn lifetime(&self) -> Lifetime {
+        *self.lifetime.lock().expect("key lifetime lock")
     }
 
     pub(super) fn accepted(&self) -> Option<KeyRef> {
@@ -63,6 +100,10 @@ impl DictationCredential {
         }
         let result = request(Arc::clone(&key)).await;
         match &result {
+            Ok(_) if self.lifetime() != Lifetime::Renewable && !key.is_current() => {
+                self.drop_key(&key);
+                return Err(missing_key());
+            }
             Ok(_) => *self.accepted.lock().expect("accepted key lock") = Some(key.reference()),
             Err(error) if error.code == providers::ProviderErrorCode::CredentialRejected => {
                 key.refuse(|refused| {
@@ -90,6 +131,9 @@ impl DictationCredential {
         Fut: Future<Output = Result<ResolvedKey, SttJobError>>,
     {
         let _reading = self.reading.lock().await;
+        if self.lifetime() == Lifetime::Closed {
+            return Err(missing_key());
+        }
         let kept = self.kept.lock().expect("kept key lock").clone();
         if let Some(key) = kept {
             if key.is_current() {
@@ -98,12 +142,30 @@ impl DictationCredential {
             self.drop_key(&key);
             return Err(missing_key());
         }
-        let key = Arc::new(fetch().await?);
+        let key = Arc::new(fetch().await.inspect_err(|error| {
+            // A store that could not be read may answer later. A missing or refused key will not.
+            if error.code != SttJobErrorCode::CredentialUnavailable {
+                self.close_after_one_key();
+            }
+        })?);
         *self.kept.lock().expect("kept key lock") = Some(Arc::clone(&key));
+        if self.lifetime() == Lifetime::Closed {
+            // The fallback took over during the read.
+            self.drop_key(&key);
+            return Err(missing_key());
+        }
         Ok(key)
     }
 
+    fn close_after_one_key(&self) {
+        let mut lifetime = self.lifetime.lock().expect("key lifetime lock");
+        if *lifetime == Lifetime::OneKey {
+            *lifetime = Lifetime::Closed;
+        }
+    }
+
     fn drop_key(&self, stale: &Arc<ResolvedKey>) {
+        self.close_after_one_key();
         self.kept
             .lock()
             .expect("kept key lock")

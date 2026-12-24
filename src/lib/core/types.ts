@@ -96,7 +96,8 @@ export type PartialTranscriptProjection = {
 
 export type DictationActions = {
   pendingJob?: number;
-  recovery?: { id: number; secondsRemaining: number; count: number; interrupted?: boolean; historyOnly?: boolean };
+  /** `fallback` marks the retry of a local model that had replaced a failed provider. */
+  recovery?: { id: number; secondsRemaining: number; count: number; interrupted?: boolean; historyOnly?: boolean; fallback?: boolean };
 };
 
 export const LEVEL_LIFETIME_MS = 150;

@@ -55,6 +55,12 @@ pub(super) const fn missing_key() -> SttJobError {
     )
 }
 
+/// The provider refused the saved key earlier, so nothing was read or sent.
+pub(super) const fn refused_key() -> SttJobError {
+    let code = SttJobErrorCode::ProviderCredentialRejected;
+    SttJobError::new(code, SttJobStage::Credential, false, provider_message(code))
+}
+
 pub(super) fn history_error(_: StorageError) -> SttJobError {
     SttJobError::new(
         SttJobErrorCode::HistoryWriteFailed,
@@ -178,5 +184,27 @@ mod tests {
             public_error(SttJobErrorCode::ProviderTimeout),
             EchoErrorCode::ProviderTimeout
         );
+    }
+    // Keep: what a provider answered decides whether the local model takes over. Silence, low
+    // confidence and an empty answer are answers.
+    #[test]
+    fn five_provider_failures_reach_the_local_fallback_and_five_do_not() {
+        use crate::services::dictation::fallback::{trigger, Trigger};
+        use ProviderErrorCode::*;
+        for (code, expected) in [
+            (MissingCredential, Some(Trigger::MissingKey)),
+            (CredentialRejected, Some(Trigger::KeyRejected)),
+            (RequestFailed, Some(Trigger::RequestFailed)),
+            (Timeout, Some(Trigger::Timeout)),
+            (InvalidResponse, Some(Trigger::InvalidResponse)),
+            (UnsupportedProvider, None),
+            (InvalidAudio, None),
+            (EmptyTranscript, None),
+            (LowConfidence, None),
+            (Silence, None),
+        ] {
+            let error = provider_error(ProviderError::new(code, "sanitized"));
+            assert_eq!(trigger(error.code), expected, "{code:?}");
+        }
     }
 }

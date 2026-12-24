@@ -98,6 +98,11 @@ test('native terminal events clear matching text, including capture failures wit
   for (const terminal of ['failed', 'canceled', 'completed']) {
     state.begin('a');
     send('echo-partial-transcript', { dictationId: 'a', ordinal: 0, text: 'speech' });
+    // A state that no view knows yet, such as a running fallback, leaves the text alone.
+    for (const running of ['fallback_pending', 'fallback_running', 'not_a_state']) {
+      send('echo-stt-job', { intentId: 'a', state: running });
+      expect(state.getProjection()).toMatchObject({ text: 'speech', phase: 'active' });
+    }
     send('echo-stt-job', { intentId: 'old', state: terminal });
     expect(state.get()?.text).toBe('speech');
     send('echo-stt-job', { intentId: 'a', state: terminal });

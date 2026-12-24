@@ -1,4 +1,5 @@
 pub(crate) mod corrections;
+pub(crate) mod fallback;
 mod incremental;
 #[cfg(test)]
 mod live;
@@ -69,6 +70,9 @@ pub struct SttJobError {
     pub message: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recovery: Option<LocalRecovery>,
+    /// Why the local fallback of a Hosted recording produced no text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<fallback::Failure>,
 }
 
 #[derive(Clone, Eq, PartialEq, Serialize)]
@@ -77,6 +81,9 @@ pub struct LocalRecovery {
     pub destination_epoch: u64,
     pub token: String,
     pub expires_in_ms: u64,
+    /// The retry repeats the local fallback of a Hosted recording.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub fallback: bool,
 }
 
 impl std::fmt::Debug for LocalRecovery {
@@ -98,6 +105,7 @@ impl SttJobError {
             retryable,
             message,
             recovery: None,
+            fallback: None,
         }
     }
 
@@ -163,6 +171,11 @@ impl FrozenJobSettings {
         self.provider_id
             .filter(|_| self.local.is_none())
             .ok_or_else(SttJobError::invalid)
+    }
+
+    /// A Hosted job with a saved local fallback sends each piece once and repeats nothing.
+    pub(crate) fn has_fallback(&self) -> bool {
+        self.fallback.is_some() && self.local.is_none()
     }
 
     fn model(&self) -> &'static str {
@@ -313,6 +326,14 @@ pub(crate) trait SegmentProvider: Send + Sync {
     fn accepted_key(&self) -> Option<super::credentials::polish::KeyRef> {
         None
     }
+
+    /// Whether the key behind the replies so far is still the saved one.
+    fn key_is_current(&self) -> bool {
+        true
+    }
+
+    /// The local fallback took over. The key is dropped, and no request may read another.
+    fn retire(&self) {}
 }
 
 pub(crate) type StartJob = Arc<dyn Fn(&JobRequest) -> Result<ActiveJob, SttJobError> + Send + Sync>;
@@ -351,6 +372,9 @@ struct SegmentState {
     next_published_ordinal: u32,
     silent_ordinals: BTreeSet<u32>,
     dispatchers: Vec<std::task::Waker>,
+    /// Set once, when the local model replaces the provider. No provider request starts or
+    /// counts after it.
+    fallback: Option<fallback::Start>,
 }
 
 /// One capture's provider work. Only release may consume its final result.
@@ -358,6 +382,7 @@ pub(crate) struct SegmentedDictation {
     pub(crate) polish_diagnostics: std::sync::OnceLock<super::polish::Diagnostics>,
     pub(crate) polish_markers: std::sync::OnceLock<super::credentials::polish::Markers>,
     pub(crate) polish: std::sync::OnceLock<Arc<super::polish::Ready>>,
+    pub(crate) fallback: std::sync::OnceLock<fallback::Fallback>,
     replacements: std::sync::OnceLock<Arc<Matcher>>,
     resumed_engine: std::sync::OnceLock<Arc<super::local_engine::Engine>>,
     request: JobRequest,
@@ -393,6 +418,7 @@ impl SegmentedDictation {
             polish_diagnostics: Default::default(),
             polish_markers: Default::default(),
             polish: Default::default(),
+            fallback: Default::default(),
             replacements: Default::default(),
             resumed_engine: Default::default(),
             request,
@@ -426,6 +452,7 @@ impl SegmentedDictation {
                 next_published_ordinal: 0,
                 silent_ordinals: BTreeSet::new(),
                 dispatchers: Vec::new(),
+                fallback: None,
             }),
             changed,
             changes: tauri::async_runtime::Mutex::new(changes),
@@ -469,6 +496,10 @@ impl SegmentedDictation {
             return Ok(());
         }
         for segment in &audio.segments[state.seen..] {
+            if state.fallback.is_some() {
+                // The local run reads the kept pieces when the recording is complete.
+                break;
+            }
             if let Some(bytes) = &segment.bytes {
                 state.pending += 1;
                 let run = Arc::clone(self);
@@ -540,7 +571,7 @@ impl SegmentedDictation {
         let blocked = deferred.clone();
         let gate = Arc::new(move || {
             let state = run.state.lock().expect("dictation state lock");
-            if !Self::accepts_chunk(&state)
+            if !Self::accepts_dispatch(&state)
                 || repair.is_some_and(|i| !Self::accepts_repair(&state, i))
                 || run.jobs.is_cancelled(&job).unwrap_or(true)
             {
@@ -565,7 +596,7 @@ impl SegmentedDictation {
         };
         let (job, settings) = {
             let mut state = self.state.lock().expect("dictation state lock");
-            if !Self::accepts_chunk(&state) {
+            if !Self::accepts_dispatch(&state) {
                 state.pending -= 1;
                 self.cleanup_canceled(&state);
                 let _ = self.changed.try_send(());
@@ -617,9 +648,13 @@ impl SegmentedDictation {
             let outcome = match self.resumed_engine.get().or(settings.local.as_ref()) {
                 Some(engine) => local_run(engine, bytes.clone(), gate).await,
                 None => {
-                    self.provider
-                        .transcribe(settings.clone(), bytes.clone(), gate)
-                        .await
+                    let request = self
+                        .provider
+                        .transcribe(settings.clone(), bytes.clone(), gate);
+                    let Some(outcome) = self.until_fallback(request).await else {
+                        break;
+                    };
+                    outcome
                 }
             };
             // A denied preflight did not send audio or consume a retry.
@@ -630,6 +665,9 @@ impl SegmentedDictation {
             result = Some(outcome);
             {
                 let mut state = self.state.lock().expect("dictation state lock");
+                if settings.has_fallback() && self.replace_provider(&job, &mut state, &result) {
+                    break;
+                }
                 // Failed and quiet attempts report no provider timer; count the call's wall time.
                 state.provider_ms += match &result {
                     Some(Ok(result)) => result.provider_ms,
@@ -653,7 +691,7 @@ impl SegmentedDictation {
                     break;
                 }
                 Some(Err(error)) if error.code == SttJobErrorCode::JobCanceled => break,
-                Some(Err(error)) if attempt == 0 && error.retryable => {
+                Some(Err(error)) if attempt == 0 && error.retryable && !settings.has_fallback() => {
                     let state = self.state.lock().expect("dictation state lock");
                     attempt += 1;
                     if !state.interrupted
@@ -673,7 +711,7 @@ impl SegmentedDictation {
                 state.canceled = true;
                 state.results.clear();
                 Self::wake_dispatchers(&mut state);
-            } else if Self::accepts_chunk(&state) {
+            } else if Self::accepts_dispatch(&state) {
                 match result {
                     Some(Ok(result)) => {
                         if retried && !state.interrupted {
@@ -825,7 +863,7 @@ impl SegmentedDictation {
         let mut capacity = None;
         std::future::poll_fn(|context| {
             let mut state = self.state.lock().expect("dictation state lock");
-            if !Self::accepts_chunk(&state) {
+            if !Self::accepts_dispatch(&state) {
                 return std::task::Poll::Ready(None);
             }
             if state.suspended {
@@ -852,6 +890,10 @@ impl SegmentedDictation {
 
     fn accepts_chunk(state: &SegmentState) -> bool {
         !state.canceled && state.error.is_none()
+    }
+
+    fn accepts_dispatch(state: &SegmentState) -> bool {
+        Self::accepts_chunk(state) && state.fallback.is_none()
     }
 
     fn register_dispatcher(state: &mut SegmentState, waker: &std::task::Waker) {
@@ -931,6 +973,7 @@ impl SegmentedDictation {
                     .get()
                     .cloned()
                     .or_else(|| self.job().and_then(|job| job.settings.local))
+                    .filter(|_| !self.fell_back())
                 {
                     engine.finish().await?;
                 }
@@ -941,7 +984,10 @@ impl SegmentedDictation {
         if let Some(engine) = self.resumed_engine.get() {
             job.settings.local = Some(engine.clone());
         }
-        if completion.partial && audio.metadata.duration_ms < REPAIR_DURATION_LIMIT_MS {
+        if completion.partial
+            && !job.settings.has_fallback()
+            && audio.metadata.duration_ms < REPAIR_DURATION_LIMIT_MS
+        {
             let (whole, provider_elapsed) = self
                 .until_canceled(async {
                     let _permit = self.jobs.provider_permit().await;
@@ -1001,7 +1047,8 @@ impl SegmentedDictation {
             }
             completion.provider.provider_ms = state.provider_ms;
         }
-        if let Some(engine) = &job.settings.local {
+        // The fallback has finished its own engine already.
+        if let Some(engine) = job.settings.local.as_ref().filter(|_| !self.fell_back()) {
             engine.finish().await?;
         }
         if let Some(local) = self.local_correction(&job) {
@@ -1098,7 +1145,8 @@ impl SegmentedDictation {
             || state.repairs_closed
             || state.duration_ms >= REPAIR_DURATION_LIMIT_MS
             || state.repairs.len() >= MAX_SEAM_REPAIRS
-            || !Self::accepts_chunk(state)
+            || !Self::accepts_dispatch(state)
+            || (state.job.as_ref()).is_some_and(|job| job.settings.has_fallback())
         {
             return;
         }
@@ -1356,12 +1404,15 @@ impl SegmentedDictation {
             }
             state.finishing = true;
         }
-        self.await_stitch().await
+        self.settle().await?;
+        if self.fell_back() {
+            return self.finish_with_fallback().await;
+        }
+        self.assemble()
     }
 
-    async fn await_stitch(
-        self: &Arc<Self>,
-    ) -> Result<(ActiveJob, DictationCompletion, Vec<Span>), SttJobError> {
+    /// Waits for the provider work that still counts, then for the last word on its key.
+    async fn settle(self: &Arc<Self>) -> Result<(), SttJobError> {
         let mut changes = self.changes.lock().await;
         loop {
             {
@@ -1382,52 +1433,66 @@ impl SegmentedDictation {
                     Self::retire_repairs(&mut state, keep);
                 }
                 if state.pending == 0 && state.repair_tasks == 0 {
-                    let job = state.job.clone().ok_or_else(SttJobError::invalid)?;
-                    let mut result = TranscriptionResult {
-                        transcript: String::new(),
-                        provider_id: job.settings.hosted_provider().ok(),
-                        provider_model: job.settings.model(),
-                        provider_ms: state.provider_ms,
-                        edges: None,
-                    };
-                    let pieces = Self::final_pieces(&state);
-                    let partial = !state.failures.is_empty();
-                    let credential_rejected = state.credential_rejected;
-                    let stopped = state.audio.as_ref().and_then(|audio| audio.stopped_at);
-                    drop(state);
-                    let (mut text, spans) = stitching::assemble(pieces);
-                    let has_speech = !spans.is_empty();
-                    if self.active_matcher().is_none() && self.local_correction(&job).is_none() {
-                        text.gaps.clear();
-                    }
-                    result.transcript = text.text;
-                    if result.transcript.is_empty() {
-                        return Err(SttJobError::new(
-                            SttJobErrorCode::InvalidAudio,
-                            SttJobStage::Provider,
-                            true,
-                            "The recording contained no confident speech.",
-                        ));
-                    }
-                    return Ok((
-                        job,
-                        DictationCompletion {
-                            edit: None,
-                            corrections: Default::default(),
-                            gap_ranges: text.gaps,
-                            provider: result,
-                            partial,
-                            credential_rejected,
-                            credential: self.provider.accepted_key(),
-                            has_speech,
-                            stop_to_transcript_ms: stopped
-                                .map_or(0, |stop| stop.elapsed().as_millis()),
-                        },
-                        spans,
-                    ));
+                    self.check_final_key(&mut state);
+                    return Ok(());
                 }
             }
             changes.recv().await;
         }
+    }
+
+    fn assemble(&self) -> Result<(ActiveJob, DictationCompletion, Vec<Span>), SttJobError> {
+        let state = self.state.lock().map_err(|_| SttJobError::invalid())?;
+        if state.canceled {
+            return Err(job_canceled());
+        }
+        if let Some(error) = &state.error {
+            return Err(error.clone());
+        }
+        let job = state.job.clone().ok_or_else(SttJobError::invalid)?;
+        let mut result = TranscriptionResult {
+            transcript: String::new(),
+            provider_id: job.settings.hosted_provider().ok(),
+            provider_model: job.settings.model(),
+            provider_ms: state.provider_ms,
+            edges: None,
+        };
+        let pieces = Self::final_pieces(&state);
+        let partial = !state.failures.is_empty();
+        let credential_rejected = state.credential_rejected;
+        let fell_back = state.fallback.is_some();
+        let stopped = state.audio.as_ref().and_then(|audio| audio.stopped_at);
+        drop(state);
+        let (mut text, spans) = stitching::assemble(pieces);
+        let has_speech = !spans.is_empty();
+        if self.active_matcher().is_none() && self.local_correction(&job).is_none() {
+            text.gaps.clear();
+        }
+        result.transcript = text.text;
+        if result.transcript.is_empty() {
+            return Err(SttJobError::new(
+                SttJobErrorCode::InvalidAudio,
+                SttJobStage::Provider,
+                true,
+                "The recording contained no confident speech.",
+            ));
+        }
+        // Local text proves nothing about a key the provider accepted before it failed.
+        let accepted = self.provider.accepted_key().filter(|_| !fell_back);
+        Ok((
+            job,
+            DictationCompletion {
+                edit: None,
+                corrections: Default::default(),
+                gap_ranges: text.gaps,
+                provider: result,
+                partial,
+                credential_rejected,
+                credential: accepted,
+                has_speech,
+                stop_to_transcript_ms: stopped.map_or(0, |stop| stop.elapsed().as_millis()),
+            },
+            spans,
+        ))
     }
 }

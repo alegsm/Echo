@@ -960,7 +960,7 @@ pub(crate) fn check_markers(
 }
 
 /// Whether the provider last refused the saved key.
-fn refused(settings: &PersistedSettings, provider: KeyProvider) -> bool {
+pub(crate) fn refused(settings: &PersistedSettings, provider: KeyProvider) -> bool {
     let account = provider.address(None).account();
     settings
         .provider_key_statuses
