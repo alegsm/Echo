@@ -52,7 +52,7 @@ export function initialOverlayState() {
     warningAnnouncement: '',
     captureIntentId: undefined as string | undefined,
     transcriptionNotice: '',
-    /** Shows from the switch to the local model until that dictation ends. */
+    /** Shows from the switch to the local model until its text shows or that dictation ends. */
     fallbackNotice: '',
     /** The finished text of a local fallback, for as long as its success shows. */
     fallbackText: '',
@@ -200,9 +200,22 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
     state.transcriptionNotice = '';
     effects.refreshPreviewWindow();
   }
+  // A delivered fallback result. It waits here while an older job still holds the native state.
+  let delivered: { id: string; text: string } | undefined;
   function clearFallback() {
+    delivered = undefined;
     state.fallbackNotice = '';
     state.fallbackText = '';
+  }
+  function showDelivered() {
+    if (!delivered || isRuntimeBusyState(state.snapshot.state)) return;
+    const { id, text } = delivered;
+    clearFallback();
+    if (state.snapshot.state !== 'done' || state.snapshot.lastTranscript?.id !== id
+      || overlayPresentation(state).hasVisibleError) return;
+    state.actionError = null;
+    state.fallbackText = text;
+    effects.showTerminalStateTemporarily();
   }
   // Idle can arrive on either side of the result. Give each notice its own
   // two seconds and alternate a silent suffix for repeated announcements.
@@ -355,19 +368,26 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
         state.terminalStateVisible = false;
         effects.clearTerminalStateTimer();
       }
+      showDelivered();
+    }
+    if (event.type === 'fallback_delivered' && event.dictationId === state.captureIntentId) {
+      delivered = { id: event.transcript.id, text: event.transcript.text };
+      showDelivered();
     }
 
     if (event.type === 'transcript_completed') {
       state.copyStatus = null;
-      if (event.dictationId === state.captureIntentId) state.fallbackNotice = '';
+      // A fallback result keeps its notice until it is delivered. A recovered one never is.
+      const awaitsDelivery = Boolean(event.transcript.fallbackFrom) && !event.recovered;
+      if (!awaitsDelivery && event.dictationId === state.captureIntentId) state.fallbackNotice = '';
       if (event.recovered) {
         if (!event.recovered.saved) {
           const { id, text } = event.transcript;
           if (!state.unsaved.some(item => item.id === id)) state.unsaved.push({ id, text });
         } else if (!before.isBusy) showResult('Recovered to History');
-      } else if (state.snapshot.state === 'done' && state.snapshot.lastTranscript?.id === event.transcript.id) {
+      } else if (!awaitsDelivery && state.snapshot.state === 'done' &&
+          state.snapshot.lastTranscript?.id === event.transcript.id) {
         state.actionError = null;
-        if (event.transcript.fallbackFrom) state.fallbackText = event.transcript.text;
         effects.showTerminalStateTemporarily();
       }
     }

@@ -17,6 +17,9 @@ type DictationControllerOptions = {
   clock: HotkeyClock;
   onActions?(actions: DictationActions): void;
   onSettled?(intentId: string, phase: 'completed' | 'cleared'): void;
+  /** The user chose to recover this interrupted dictation. */
+  onRecover?(intentId: string): void;
+  onFallbackDelivered?(transcript: TranscriptRecord, dictationId: string): void;
   onPersistenceError(): void;
   onTranscript(transcript: TranscriptRecord, dictationId: string, corrections?: PreviewCorrections, recovered?: { saved: boolean }): void;
   state: ReturnType<typeof createNativeRuntimeState>;
@@ -194,7 +197,10 @@ class DictationController {
       this.publishActions();
       return this.options.state.getSnapshot();
     }
-    if (action === 'recover') return this.runTranscription(entry.proof, ++this.nextOrdinal, entry);
+    if (action === 'recover') {
+      this.options.onRecover?.(entry.proof.intentId);
+      return this.runTranscription(entry.proof, ++this.nextOrdinal, entry);
+    }
     this.publishActions();
     try {
       await this.options.transcription.discardInterrupted(entry.proof, entry.token);
@@ -274,6 +280,9 @@ class DictationController {
       if (!completed.persistence.saved && ordinal === this.latest) this.options.onPersistenceError();
       const deliveryResult = await deliveryOutcome;
       if (!deliveryResult.ok) throw deliveryResult.error;
+      if (completed.transcript.fallbackFrom && live()) {
+        this.options.onFallbackDelivered?.(completed.transcript, proof.intentId);
+      }
       return ordinal === this.latest && live() ? completed.snapshot.snapshot : this.options.state.getSnapshot();
     } catch (error) {
       if (!live()) return this.options.state.getSnapshot();

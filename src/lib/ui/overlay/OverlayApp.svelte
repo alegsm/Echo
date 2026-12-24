@@ -72,7 +72,9 @@
     if (viewState.fallbackSwitched) return '';
     if (viewState.snapshot.state === 'recording') return 'Recording';
     if (viewState.snapshot.state === 'transcribing') return 'Transcribing';
-    if (viewState.snapshot.state === 'done' && viewState.terminalStateVisible) return 'Transcript ready';
+    // A fallback result has its own status, and only once it is delivered.
+    if (viewState.snapshot.state === 'done' && viewState.terminalStateVisible
+      && !viewState.snapshot.lastTranscript?.fallbackFrom) return 'Transcript ready';
     return '';
   });
   const ariaAlertText = $derived(hasVisibleError ? (viewState.actionError ?? '') : '');
@@ -275,7 +277,8 @@
       }
       viewState.copyStatus = null;
       viewState.actionError = null;
-      if (viewState.snapshot.state === 'done' || viewState.snapshot.state === 'error') {
+      // A finished fallback that still waits for its delivery shows its result later.
+      if ((viewState.snapshot.state === 'done' && !viewState.fallbackNotice) || viewState.snapshot.state === 'error') {
         viewState.snapshot = { ...viewState.snapshot, state: 'idle', lastError: undefined };
       }
     }, TERMINAL_STATE_MS);

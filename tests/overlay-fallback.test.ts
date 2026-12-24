@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
-import type { HTMLButtonElement } from 'happy-dom';
+import type { HTMLButtonElement, HTMLTextAreaElement } from 'happy-dom';
 import { defaultSettings } from '../src/lib/core/settings';
-import type { EchoErrorCode, EchoSnapshot } from '../src/lib/core/types';
+import type { EchoErrorCode, EchoRuntimeEvent, EchoSnapshot } from '../src/lib/core/types';
 import type { TranscriptRecord } from '../src/lib/core/transcript';
 import { createDesktopRuntime } from '../src/lib/runtime/desktop/desktop-runtime';
 import type { NativeCaptureBoundary } from '../src/lib/runtime/desktop/native-capture-client';
@@ -14,7 +14,8 @@ const done = 'Transcribed on this Mac.';
 const hosted = 'Rejected provider draft';
 const local = 'Amber kettles whistle on Thursdays';
 
-type Job = { proof: ArtifactProof; resolve(value: NativeTranscriptionResult): void; reject(error: unknown): void };
+type Job = { proof: ArtifactProof; settled?: boolean; resolve(value: NativeTranscriptionResult): void; reject(error: unknown): void };
+type Delivery = { resolve(outcome: 'pasted'): void; reject(error: unknown): void };
 
 // The mounted overlay over the real desktop runtime. Only the native process, the window and the
 // clock are simulated: every timer runs at its due time.
@@ -28,10 +29,11 @@ async function fallbackOverlay(reducedMotion = false) {
     invoke: async () => undefined
   };
 
-  let sequence = 0, captures = 0;
+  let sequence = 0, captures = 0, interrupted = false, slowDelivery = false;
   let native: Partial<EchoSnapshot> & Pick<EchoSnapshot, 'state'> = { state: 'idle' };
   const listeners = new Map<string, (payload: unknown) => void>();
   const jobs: Job[] = [];
+  const deliveries: Delivery[] = [];
   const commands: string[] = [];
   const snapshot = () => ({ sequence: ++sequence, snapshot: { mode: 'desktop' as const, activeShortcut: 'Fn',
     transcriptionSource: 'hosted' as const, activeProviderId: defaultSettings.providerId, ...native } });
@@ -48,16 +50,27 @@ async function fallbackOverlay(reducedMotion = false) {
           value = { ...request, sessionId: 'session-' + ++captures };
           publish({ state: 'recording' });
           break;
-        case 'stop_audio_capture': value = { ...request, artifactId: 'artifact-' + captures }; publish({ state: 'stopping' }); break;
-        case 'transcribe_audio_artifact': case 'retry_local_dictation': {
+        case 'stop_audio_capture':
+          value = { ...request, artifactId: 'artifact-' + captures,
+            ...(interrupted && { interrupted, interruption: { token: 'offer', expiresInMs: 60_000 } }) };
+          if (!interrupted) publish({ state: 'stopping' });
+          interrupted = false;
+          break;
+        case 'transcribe_audio_artifact': case 'retry_local_dictation': case 'recover_interrupted_dictation': {
           const { token: _, ...proof } = request;
           publish({ state: 'transcribing' });
           value = new Promise<NativeTranscriptionResult>((resolve, reject) => jobs.push({ proof, resolve, reject }));
           break;
         }
-        case 'cancel_transcription_job': native = { state: 'idle' }; value = { canceled: true, snapshot: snapshot() }; break;
+        case 'cancel_transcription_job':
+          // A job that already settled leaves the native state as it is.
+          if (jobs.some(job => !job.settled && job.proof.intentId === request.intentId)) native = { state: 'idle' };
+          value = { canceled: true, snapshot: snapshot() };
+          break;
         case 'cancel_audio_capture': publish({ state: 'idle' }); break;
-        case 'deliver_transcript': value = 'pasted'; break;
+        case 'deliver_transcript':
+          value = slowDelivery ? new Promise((resolve, reject) => deliveries.push({ resolve, reject })) : 'pasted';
+          break;
         case 'dismiss_local_dictation': case 'report_transcript_delivery': break;
         default: throw new Error(command);
       }
@@ -76,8 +89,11 @@ async function fallbackOverlay(reducedMotion = false) {
     hotkeyBoundary: { listenFn: async () => () => {}, register: async () => {}, unregister: async () => {}, setFnCaptureEnabled: async () => {} },
     syncDiagnostics: async () => {}
   });
+  let send: (event: EchoRuntimeEvent) => void = () => {};
+  const subscribe = runtime.subscribe.bind(runtime);
+  runtime.subscribe = listener => { send = listener; return subscribe(listener); };
   let intentId = '';
-  runtime.subscribe(event => {
+  subscribe(event => {
     if (event.type === 'partial_transcript_changed') intentId = event.projection.dictationId;
   });
 
@@ -100,7 +116,24 @@ async function fallbackOverlay(reducedMotion = false) {
   h.mount({ createRuntime: () => runtime });
   await settle();
   return {
-    ...h, runtime, commands, jobs, settle, spoken,
+    ...h, runtime, commands, jobs, deliveries, settle, spoken,
+    /** Leaves each delivery open until the test settles it. */
+    holdDelivery() { slowDelivery = true; },
+    async deliver(index: number, error?: object) {
+      if (error) deliveries[index].reject(error); else deliveries[index].resolve('pasted');
+      await settle();
+    },
+    /** An error of the runtime that belongs to no dictation. */
+    async error(message: string) { send({ type: 'error', code: 'shortcut_conflict', message }); await settle(); },
+    async republish() { publish(native); await settle(); },
+    /** The microphone goes away and Echo offers what it heard. */
+    async interrupt(state: 'idle' | 'transcribing') {
+      interrupted = true;
+      publish({ state });
+      listeners.get('echo-audio-capture')!({ sequence: ++sequence, phase: 'idle', intentId, sessionId: 'session-' + captures,
+        artifactId: 'artifact-' + captures, outcome: 'artifact_created', interrupted: true, elapsedMs: 5_000, limitMs: 600_000 });
+      await settle();
+    },
     intent: () => intentId,
     session: () => 'session-' + captures,
     pill: () => text('[data-preview-pill]'),
@@ -144,13 +177,17 @@ async function fallbackOverlay(reducedMotion = false) {
       await settle();
     },
     // The native order: the snapshot, the job event, then the command's own answer.
-    async finish(index: number, jobSequence: number, words: string, { saved = true, state = 'done' as EchoSnapshot['state'], record = {} as Partial<TranscriptRecord> } = {}) {
+    async finish(index: number, jobSequence: number, words: string, { saved = true, state = 'done' as EchoSnapshot['state'],
+      record = {} as Partial<TranscriptRecord>, newest = true, historyOnly = false } = {}) {
       const transcript: TranscriptRecord = { id: 'result-' + index, text: words, createdAt: '', durationMs: 300, source: 'desktop',
         providerId: 'local', providerModel: 'parakeet-v3-q8-0', fallbackFrom: defaultSettings.providerId,
         timings: { recordingMs: 300, blobReadyMs: 0, stopToTranscriptMs: 10, uploadMs: 0 },
         audio: { byteSize: 20, mimeType: 'audio/wav' }, insertionMode: 'manual', ...record };
-      publish(saved ? { state, lastTranscript: transcript }
+      // The last transcript belongs to the newest recording, and never to a recovered one.
+      publish(!newest || historyOnly ? { state, lastTranscript: native.lastTranscript }
+        : saved ? { state, lastTranscript: transcript }
         : { state: 'error', lastTranscript: transcript, lastError: 'history_write_failed' });
+      jobs[index].settled = true;
       const { proof } = jobs[index];
       listeners.get('echo-stt-job')!({ jobSequence, ...proof, state: 'completed', error: null });
       await settle();
@@ -160,6 +197,7 @@ async function fallbackOverlay(reducedMotion = false) {
     },
     async fail(index: number, jobSequence: number, error: object, lastError: EchoErrorCode = 'local_failed') {
       publish({ state: 'error', lastError });
+      jobs[index].settled = true;
       const { proof } = jobs[index];
       listeners.get('echo-stt-job')!({ jobSequence, ...proof, state: 'failed', error: null });
       await settle();
@@ -402,4 +440,292 @@ test('a failed fallback offers its retry by keyboard, alerts once through the co
       }
     } finally { await h.cleanup(); }
   }
+}, 60_000);
+
+// Drives one Hosted recording to its running fallback, with every delivery left open.
+async function switched(h: Awaited<ReturnType<typeof fallbackOverlay>>) {
+  h.holdDelivery();
+  await h.hold();
+  await h.job('transcribing', 7);
+  await h.job('fallback_pending', 7);
+  await h.release();
+  await h.job('fallback_running', 7);
+}
+
+test('a fallback claims success and starts its four seconds only after its delivery succeeded', async () => {
+  for (const noticed of [true, false]) {
+    const h = await fallbackOverlay(true);
+    try {
+      if (noticed) await switched(h);
+      else { h.holdDelivery(); await h.hold(); await h.release(); }
+      const before = structuredClone(h.spoken);
+      await h.finish(0, 7, local);
+      expect(h.deliveries).toHaveLength(1);
+      // A paste that takes longer than the interval must not use it up.
+      await h.advance(5_000);
+      expect([noticed, h.pill()]).toEqual([noticed, noticed ? notice : undefined]);
+      if (noticed) expect(h.main('data-tone')).toBe('loading');
+      expect(h.spoken).toEqual(before);
+
+      await h.deliver(0);
+      expect([h.pill(), h.main('data-tone')]).toEqual([`${tag} ${local}`, 'success']);
+      await h.advance(3_900);
+      expect(h.pill()).toBe(`${tag} ${local}`);
+      await h.advance(100);
+      expect([h.pill(), h.main('data-tone')]).toEqual([undefined, 'idle']);
+      expect(h.spoken).toEqual({ polite: [...before.polite, done], alert: [] });
+    } finally { await h.cleanup(); }
+  }
+}, 60_000);
+
+test('a fallback whose delivery fails shows that error and claims no success', async () => {
+  for (const [code, message] of [
+    ['insertion_failed', 'Transcript could not be pasted.'], ['clipboard_failed', 'Transcript could not be copied.']
+  ]) {
+    const h = await fallbackOverlay(true);
+    try {
+      await switched(h);
+      await h.finish(0, 7, local);
+      await h.deliver(0, { code });
+      expect([h.pill(), h.main('data-tone')]).toEqual([undefined, 'error']);
+      await h.advance(4_000);
+      expect([h.pill(), h.main('data-tone')]).toEqual([undefined, 'idle']);
+      expect(h.spoken).toEqual({ polite: ['Recording', notice], alert: [message] });
+    } finally { await h.cleanup(); }
+  }
+}, 60_000);
+
+test('a fallback canceled while its delivery is open shows and announces nothing more', async () => {
+  for (const by of ['shortcut', 'button']) {
+    const h = await fallbackOverlay(true);
+    try {
+      await switched(h);
+      await h.finish(0, 7, local);
+      if (by === 'button') {
+        await h.click('.matrix-shell');
+        await h.click('.cancel-job');
+        await h.click('.collapse-button');
+      } else {
+        void h.runtime.cancelRecording();
+        await h.settle();
+      }
+      expect(h.commands).toContain('cancel_transcription_job');
+      expect([by, h.pill(), h.main('data-tone')]).toEqual([by, undefined, 'idle']);
+      await h.deliver(0);
+      await h.advance(5_000);
+      expect([by, h.pill(), h.main('data-tone')]).toEqual([by, undefined, 'idle']);
+      expect(h.spoken).toEqual({ polite: ['Recording', notice], alert: [] });
+    } finally { await h.cleanup(); }
+  }
+}, 60_000);
+
+test('an ordinary Hosted result still announces itself before its delivery settles', async () => {
+  const h = await fallbackOverlay(true);
+  try {
+    h.holdDelivery();
+    await h.hold();
+    await h.release();
+    await h.finish(0, 7, hosted, { record: { providerId: defaultSettings.providerId, fallbackFrom: undefined } });
+    expect(h.main('data-tone')).toBe('success');
+    await h.deliver(0, { code: 'insertion_failed' });
+    expect(h.spoken).toEqual({ polite: ['Recording', 'Transcribing', 'Transcript ready'], alert: ['Transcript could not be pasted.'] });
+  } finally { await h.cleanup(); }
+}, 60_000);
+
+// The older job either holds the delivery queue, or is a recovery that the queue does not wait for.
+test('a fallback that finishes before an older job shows its tagged result once when that job settles', async () => {
+  for (const older of ['queued', 'recovery']) for (const between of ['nothing', 'cancel', 'replacement']) {
+    const h = await fallbackOverlay(true);
+    try {
+      await h.hold();
+      if (older === 'recovery') {
+        await h.interrupt('idle');
+        await h.click('.matrix-shell');
+        await h.click('.recover-history');
+        await h.click('.collapse-button');
+      } else await h.release();
+      await h.job('transcribing', 6);
+      h.spoken.polite.length = 0;
+      await h.hold();
+      await h.job('transcribing', 7);
+      await h.job('fallback_pending', 7);
+      await h.release();
+      await h.job('fallback_running', 7);
+      await h.finish(1, 7, local, { state: 'transcribing' });
+      expect(h.commands.filter(command => command === 'deliver_transcript')).toHaveLength(older === 'queued' ? 0 : 1);
+      expect([older, between, h.pill(), h.main('data-tone')]).toEqual([older, between, notice, 'loading']);
+
+      if (between === 'cancel') { void h.runtime.cancelRecording(); await h.settle(); }
+      if (between === 'replacement') await h.hold();
+      const record = { providerId: defaultSettings.providerId, fallbackFrom: undefined };
+      const state = between === 'replacement' ? 'recording' : 'done';
+      await h.finish(0, 6, 'Earlier invented words', { record, state, newest: false, historyOnly: older === 'recovery' });
+      if (older === 'recovery') await h.advance(3_900);
+      const shown = between === 'nothing';
+      if (older === 'queued') expect([between, h.pill()]).toEqual([between, shown ? `${tag} ${local}` : undefined]);
+      await h.advance(5_000);
+      expect([older, between, h.pill()]).toEqual([older, between, undefined]);
+      // Later copies of the same native state repeat nothing.
+      if (between !== 'replacement') await h.republish();
+      const recovered = older === 'recovery' && between !== 'replacement' ? ['Recovered to History'] : [];
+      expect(h.spoken).toEqual({ alert: [], polite: ['Recording', notice,
+        ...(shown ? [done] : []), ...recovered, ...(between === 'replacement' ? ['Recording'] : [])] });
+    } finally { await h.cleanup(); }
+  }
+}, 120_000);
+
+test('a recording that starts while a fallback is being delivered never shows its result', async () => {
+  const h = await fallbackOverlay(true);
+  try {
+    await switched(h);
+    await h.finish(0, 7, local);
+    await h.hold();
+    await h.draft(0, 'Second dictation');
+    await h.deliver(0);
+    expect([h.pill(), h.main('data-tone')]).toEqual(['Second dictation', 'active']);
+    void h.runtime.cancelRecording();
+    await h.settle();
+    expect([h.pill(), h.main('data-tone')]).toEqual([undefined, 'idle']);
+    expect(h.spoken).toEqual({ polite: ['Recording', notice, 'Recording'], alert: [] });
+  } finally { await h.cleanup(); }
+}, 60_000);
+
+test('a visible error keeps the overlay when a fallback is delivered, and an expired one gives it back', async () => {
+  for (const expired of [false, true]) {
+    const h = await fallbackOverlay(true);
+    try {
+      await switched(h);
+      await h.finish(0, 7, local);
+      await h.error('Shortcut is already in use.');
+      if (expired) await h.advance(4_000);
+      await h.deliver(0);
+      expect([expired, h.pill(), h.main('data-tone')])
+        .toEqual([expired, expired ? `${tag} ${local}` : undefined, expired ? 'success' : 'error']);
+      await h.advance(4_000);
+      expect([expired, h.pill(), h.main('data-tone')]).toEqual([expired, undefined, 'idle']);
+      expect(h.spoken.alert).toEqual(['Shortcut is already in use.']);
+      expect(h.spoken.polite).toEqual(['Recording', notice, ...(expired ? [done] : [])]);
+    } finally { await h.cleanup(); }
+  }
+}, 60_000);
+
+async function recover(h: Awaited<ReturnType<typeof fallbackOverlay>>) {
+  await h.click('.matrix-shell');
+  await h.click('.recover-history');
+  await h.click('.collapse-button');
+}
+
+test('recovering an interrupted recording shows its fallback, then keeps the recovery messages', async () => {
+  // The provider had either heard a piece already, so the job goes on, or the recovery starts the first job.
+  for (const started of [true, false]) for (const saved of [true, false]) {
+    const h = await fallbackOverlay(true);
+    try {
+      await h.hold();
+      if (started) await h.job('transcribing', 7);
+      await h.draft(0, hosted);
+      await h.interrupt(started ? 'transcribing' : 'idle');
+      const interrupted = 'Interrupted · Open to recover · 60s';
+      expect(h.pill()).toBe(interrupted);
+      for (const state of ['fallback_pending', 'fallback_running']) await h.job(state, 7);
+      expect(h.pill()).toBe(interrupted);
+      expect(h.spoken.polite).not.toContain(notice);
+
+      await recover(h);
+      await h.job('fallback_running', 6);
+      expect(h.pill()).toBeUndefined();
+      if (!started) await h.job('transcribing', 7);
+      await h.job('fallback_running', 7);
+      expect([started, saved, h.pill(), h.main('data-tone')]).toEqual([started, saved, notice, 'loading']);
+
+      await h.finish(0, 7, local, { saved, state: 'idle', historyOnly: true });
+      expect(h.pill()).toBe(saved ? 'Recovered to History' : 'Not saved · Open to read');
+      if (!saved) {
+        await h.click('.matrix-shell');
+        expect(h.detail()).toContain('History not saved');
+        expect(h.target.querySelector<HTMLTextAreaElement>('.detail textarea')!.value).toBe(local);
+        const dismiss = h.target.querySelector<HTMLButtonElement>('[aria-label="Dismiss unsaved transcript"]')!;
+        expect(h.window.document.activeElement).toBe(dismiss);
+        await h.click('[aria-label="Dismiss unsaved transcript"]');
+        await h.click('.collapse-button');
+      } else await h.advance(4_000);
+      for (const state of ['transcribing', 'fallback_pending', 'fallback_running']) await h.job(state, 7);
+      expect([h.pill(), h.main('data-tone')]).toEqual([undefined, 'idle']);
+      expect(h.spoken.polite.filter(text => text === notice)).toHaveLength(1);
+      expect(h.spoken.polite).not.toContain(done);
+      expect(h.spoken.polite).not.toContain('Transcript ready');
+      expect(h.spoken.alert).toEqual([]);
+      expect(h.target.textContent).not.toContain(tag);
+      expect(h.commands).not.toContain('deliver_transcript');
+    } finally { await h.cleanup(); }
+  }
+}, 120_000);
+
+test('a fallback that fails while an interrupted recording is recovered states its outcome', async () => {
+  const retry = { token: 'claim', expiresInMs: 60_000, destinationEpoch: 0, fallback: true };
+  for (const [error, message] of [
+    [{ fallback: 'unavailable' }, 'Local fallback unavailable. Check Transcription.'],
+    [{ fallback: 'failed', recovery: retry }, 'Local failed · Open to retry · 60s']
+  ] as const) {
+    const h = await fallbackOverlay(true);
+    try {
+      await h.hold();
+      await h.job('transcribing', 7);
+      await h.interrupt('transcribing');
+      await recover(h);
+      await h.job('fallback_running', 7);
+      expect(h.pill()).toBe(notice);
+      await h.fail(0, 7, error);
+      expect(h.pill()).toBe(message);
+      expect(h.spoken.alert).toHaveLength(1);
+      expect(h.spoken.polite).not.toContain(done);
+    } finally { await h.cleanup(); }
+  }
+}, 60_000);
+
+test('cancel or a newer recording ends the fallback notice of a recovery', async () => {
+  for (const end of ['cancel', 'replaced after', 'replaced before']) {
+    const h = await fallbackOverlay(true);
+    try {
+      await h.hold();
+      await h.job('transcribing', 7);
+      await h.interrupt('transcribing');
+      const first = { intentId: h.intent(), sessionId: h.session() };
+      if (end === 'replaced before') {
+        await h.hold();
+        await h.job('transcribing', 8);
+        await h.release();
+      }
+      await recover(h);
+      if (end === 'replaced after') await h.hold();
+      if (end === 'cancel') {
+        await h.job('fallback_running', 7);
+        expect(h.pill()).toBe(notice);
+        await h.click('.matrix-shell');
+        await h.click('.cancel-job');
+        await h.click('.collapse-button');
+      }
+      for (const state of ['fallback_pending', 'fallback_running']) await h.job(state, 7, first);
+      expect([end, h.pill()]).toEqual([end, undefined]);
+      expect(h.spoken.polite.filter(text => text === notice)).toHaveLength(end === 'cancel' ? 1 : 0);
+    } finally { await h.cleanup(); }
+  }
+}, 60_000);
+
+test('a fallback state that arrives before any job started leaves the Hosted words and later partials alone', async () => {
+  const h = await fallbackOverlay(true);
+  try {
+    await h.hold();
+    await h.elapsed(1_000);
+    await h.draft(0, hosted);
+    for (const state of ['fallback_pending', 'fallback_running']) {
+      await h.job(state, 6);
+      expect([state, h.pill()]).toEqual([state, hosted]);
+    }
+    await h.job('transcribing', 7);
+    await h.draft(1, 'keeps going');
+    expect(h.pill()).toBe(`${hosted} keeps going`);
+    expect(h.spoken.polite).toEqual(['Recording']);
+    await h.job('fallback_running', 7);
+    expect(h.pill()).toBe(notice);
+  } finally { await h.cleanup(); }
 }, 60_000);

@@ -36,8 +36,8 @@ export function createPartialTranscriptState(onChanged: (projection: PartialTran
     if (['failed', 'canceled', 'completed'].includes(state)) {
       clear(intentId, state === 'completed' ? 'completed' : 'cleared');
     } else if (state === 'fallback_pending' || state === 'fallback_running') {
-      if (job.ended || !sessionId || sequence === undefined) return;
-      job = { sessionId, sequence };
+      // Native starts a job before it reports that job's fallback.
+      if (job.ended || !sessionId || sequence === undefined || sequence !== job.sequence) return;
       current = undefined;
       publish({ dictationId: intentId, ordinal: projection.ordinal, text: '', eligible: projection.eligible, phase: 'active',
         fallback: state === 'fallback_pending' ? 'pending' : 'running' });
@@ -96,6 +96,10 @@ export function createPartialTranscriptState(onChanged: (projection: PartialTran
       job = {};
       current = { dictationId, ordinal: -1, text: '' };
       publish({ ...current, eligible: false, phase: 'active' });
+    },
+    /** The user recovers this interrupted dictation. Its job may show its fallback until the dictation ends again. */
+    reopen(dictationId: string) {
+      if (projection?.dictationId === dictationId) job.ended = false;
     },
     apply,
     clear,
