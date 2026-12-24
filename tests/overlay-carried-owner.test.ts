@@ -16,7 +16,9 @@ const envelope = (sequence: number, state: EchoSnapshot['state'], named?: Omit<N
 
 // The mounted overlay with the runtime that it creates itself, down to the native calls and events, and with its session
 // storage. Only the native process and the window are simulated. At first native holds a finished state that names no result.
-async function overlay({ stored, failing = [], waits = false, at = 9 }: { stored?: string; failing?: string[]; waits?: boolean; at?: number } = {}) {
+// The first `waits` steps of the runtime state's start each wait for the test: every read of the native state and, with `late`,
+// the registration of its listener before that. An event that native sends while no listener is registered reaches nobody.
+async function overlay({ stored, failing = [], waits = 0, late = false, at = 9 }: { stored?: string; failing?: string[]; waits?: number; late?: boolean; at?: number } = {}) {
   const h = await clientHarness(new URL('../src/lib/ui/overlay/OverlayApp.svelte', import.meta.url));
   const storage = h.window.sessionStorage, fails = new Set(failing);
   if (stored !== undefined) storage.setItem(key, stored);
@@ -29,16 +31,26 @@ async function overlay({ stored, failing = [], waits = false, at = 9 }: { stored
 
   let native = envelope(at, 'done'), dictated = '', now = 0, reloads = 0;
   const handlers: ((event: object) => void)[] = [], listeners = new Map<string, (event: object) => void>();
-  const settings = { ...defaultSettings, pushToTalkShortcut: 'Fn' }, read = Promise.withResolvers<void>();
-  if (!waits) read.resolve();
+  let settings = { ...defaultSettings, pushToTalkShortcut: 'Fn' }, revision = 1;
+  const waiting: PromiseWithResolvers<void>[] = [];
+  const step = async () => {
+    if (!waits) return;
+    waits--;
+    waiting.push(Promise.withResolvers<void>());
+    await waiting.at(-1)!.promise;
+  };
   (h.window as any).__TAURI_INTERNALS__ = {
     metadata: { currentWindow: { label: 'overlay' }, currentWebview: { label: 'overlay' } },
     transformCallback: (handler: (event: object) => void) => handlers.push(handler) - 1, unregisterCallback() {},
     async invoke(command: string, args: any) {
       switch (command) {
-        case 'plugin:event|listen': listeners.set(args.event, handlers[args.handler]); return args.handler;
-        case 'get_desktop_runtime_snapshot': { const value = native; await read.promise; return value; }
-        case 'get_persisted_settings': return { revision: 1, settings };
+        case 'plugin:event|listen':
+          if (late && args.event === 'echo-desktop-state') await step();
+          listeners.set(args.event, handlers[args.handler]);
+          return args.handler;
+        case 'get_desktop_runtime_snapshot': { const value = native; await step(); return value; }
+        case 'get_persisted_settings': return { revision, settings };
+        case 'plugin:global-shortcut|register': throw new Error('taken');
         case 'set_fn_hotkey_capture_enabled': return true;
         case 'start_audio_capture': native = envelope(native.sequence + 1, 'recording'); return { ...args.request, sessionId: 'session' };
         case 'stop_audio_capture': return { ...args.request, artifactId: 'artifact' };
@@ -53,10 +65,14 @@ async function overlay({ stored, failing = [], waits = false, at = 9 }: { stored
   (h.window as any).__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
   h.window.location.reload = () => { reloads++; };
   const settle = async () => { for (let i = 0; i < 80; i++) { await Promise.resolve(); h.flush(); } };
-  const emit = async (event: string, payload?: unknown) => { listeners.get(event)!({ event, id: 0, payload }); await settle(); };
+  const emit = async (event: string, payload?: unknown) => { listeners.get(event)?.({ event, id: 0, payload }); await settle(); };
   const mount = async () => { h.mount(); await settle(); };
   await mount();
   return { ...h, storage, fails, reloads: () => reloads,
+    /** All that the overlay shows and says: the state, the tone, both live regions and whether it offers Copy. */
+    whole: () => ({ state: h.target.querySelector('main')!.getAttribute('data-state'), tone: h.target.querySelector('main')!.getAttribute('data-tone'),
+      status: h.target.querySelector('[role="status"]')!.textContent, alert: h.target.querySelector('[role="alert"]')!.textContent,
+      copy: [...h.target.querySelectorAll('.detail-actions button')].some(button => button.textContent === 'Copy') }),
     look: () => [h.target.querySelector('main')!.getAttribute('data-state'), h.target.querySelector('[role="status"]')!.textContent],
     stored: () => { const value = storage.getItem(key); return value === null ? null : JSON.parse(value); },
     /** Native publishes a state. An older one arrives late and is not what it holds. */
@@ -64,8 +80,16 @@ async function overlay({ stored, failing = [], waits = false, at = 9 }: { stored
       if (next.sequence > native.sequence) native = next;
       await emit('echo-desktop-state', next);
     },
-    /** Lets the first read of the native state answer, if it `waits`. */
-    async read() { read.resolve(); await settle(); },
+    /** Lets the step of the start that waits go on, or fail. */
+    async answer() { waiting.shift()!.resolve(); await settle(); },
+    async fail(message: string) { waiting.shift()!.reject(new Error(message)); await settle(); },
+    /** The user chooses a shortcut in the dashboard that another app holds. The overlay shows that error for four seconds. */
+    async conflict() {
+      settings = { ...settings, pushToTalkShortcut: 'Alt+' + 'ABCDEF'[revision++] };
+      await emit('echo-settings-committed', { revision });
+    },
+    /** The error on screen ends. */
+    async expire() { h.elapse(now += 4_000); await settle(); },
     recycle: () => emit('echo-overlay-recycle'),
     /** The new document of a reload, over the same native process and the same session storage. */
     async remount() { await h.unmount(); listeners.clear(); await mount(); },
@@ -104,28 +128,86 @@ for (const [name, stored, state, again] of [
   } finally { await h.cleanup(); }
 }, 60_000);
 
-// Native's sequence only rises while it runs, so none of these can be true once its first read answers 12.
+// Native's sequence only rises while it runs, so none of these can be true once it answers 12.
 for (const [name, stored] of [
   ['a result', carries([{ ...fallback, sequence: Number.MAX_SAFE_INTEGER }])],
   ['the state', carries([fallback], Number.MAX_SAFE_INTEGER)],
   ['only the state', carries([], 15)],
   ['the last of three results', carries([{ ...ordinary, sequence: 6 }, fallback, { ...ordinary, sequence: 15 }])],
   ['a fallback behind an ordinary result', carries([ordinary, { ...fallback, sequence: 15 }])]
-] as const) test(`a carried value above the first read of the native state is dropped whole, and the next ordinary result shows and announces as usual: ${name}`, async () => {
-  // An event can also overtake the answer of the read.
-  for (const events of [[10], [10, 13]]) {
-    const h = await overlay({ stored, waits: true, at: 12 });
+] as const) test(`a carried value above the state that native holds is dropped whole, and the next ordinary result shows and announces as usual: ${name}`, async () => {
+  // An event can also overtake the answer of the first read.
+  for (const events of [[10], [10, 13]]) for (const heard of [false, true]) {
+    const h = await overlay({ stored, waits: 2, at: 12 });
     try {
       expect([h.look(), h.stored()]).toEqual([['idle', ''], null]);
-      // Until then it counts: a finished state that it hides or refuses does not come up.
+      // Before the check answers nothing listens. From there a finished state counts, whatever the value said of it.
+      if (heard) await h.answer();
       for (const sequence of events) await h.publish(envelope(sequence, 'done'));
-      expect(h.look()).toEqual(['idle', '']);
-      await h.read();
+      expect(h.look()).toEqual([heard ? 'done' : 'idle', '']);
+      if (!heard) await h.answer();
+      await h.answer();
       expect(h.look()).toEqual(['done', '']);
       await h.dictate('result-2');
       expect(h.look()).toEqual(['done', 'Transcript ready']);
     } finally { await h.cleanup(); }
   }
+}, 60_000);
+
+// Events and errors in one order around the check. An overlay that checks a value must go on from there as one that carries
+// nothing and whose runtime state starts at that moment. An event that comes earlier reaches neither. What was carried refuses
+// none of the events here, so that also holds for a value that stays.
+const error = 'error', expiry = 'expiry', check = 'check', recording = 'recording', done = 'done', taken = 'Shortcut is already in use.';
+const orders: [string, string[], string][] = [
+  // The events reach nobody. The first read brings the result, and the error is still there unless it ended.
+  ['an error, then a recording and a result that nobody hears', [error, recording, done, check], taken],
+  ['the same, and the error ends before the check', [error, recording, done, expiry, check], ''],
+  ['the same, and the error ends after it', [error, recording, done, check, expiry], ''],
+  ['a recording that nobody hears, an error, a result', [recording, error, check, done], taken],
+  // The recording ends the error before it, and none after it.
+  ['an error, then a recording and a result', [error, check, recording, done], ''],
+  ['the same, and the time of the error ends', [error, check, recording, done, expiry], ''],
+  ['an error that ends, a recording, a result', [error, check, expiry, recording, done], ''],
+  ['a recording, an error, a result', [check, recording, error, done], taken],
+  ['a recording, a result, an error', [check, recording, done, error], taken],
+  ['an error, a recording, a newer error, a result', [error, check, recording, error, done], taken],
+  ['an error, a recording, a newer error, another recording, a result', [error, check, recording, error, recording, done], ''],
+  ['an error, a recording that nobody hears, another recording, a result', [error, recording, check, recording, done], ''],
+  ['an error, a recording that nobody hears, a newer error', [error, recording, check, error, done], taken]
+];
+/** Every look of the overlay, one after each step, after the first read and after the time of an error. */
+async function looks(steps: string[], options: Parameters<typeof overlay>[0], checkFails = false, readFails = false) {
+  const h = await overlay({ ...options, waits: 2, at: 10 }), seen: [string, ReturnType<typeof h.whole>][] = [];
+  try {
+    let sequence = 8;
+    for (const step of steps) {
+      if (step === error) await h.conflict();
+      else if (step === expiry) await h.expire();
+      else if (step === check) await (checkFails ? h.fail('invented failure of the check') : h.answer());
+      else await h.publish(step === recording ? envelope(sequence++, recording) : envelope(11, done, { id: 'result-1', fallback: false }));
+      seen.push([step, h.whole()]);
+    }
+    await (readFails ? h.fail('invented failure') : h.answer());
+    seen.push(['read', h.whole()]);
+    await h.expire();
+    seen.push(['rest', h.whole()]);
+    return seen;
+  } finally { await h.cleanup(); }
+}
+for (const [outcome, sequence] of [['disproves', 11], ['confirms', 8], ['fails', 8]] as const) for (const readFails of [false, true])
+  test(`an overlay whose check ${outcome}${outcome === 'fails' ? '' : ' the value'} goes on as one that starts then with nothing carried${readFails ? ', also when the first read fails' : ''}`, async () => {
+    for (const [name, steps, alert] of orders) {
+      const checking = await looks(steps, { stored: carries([], sequence) }, outcome === 'fails', readFails);
+      expect([name, checking]).toEqual([name, await looks(steps, { late: true }, false, readFails)]);
+      if (!readFails) expect([name, checking.at(-2)]).toEqual([name, ['read', { state: 'done', tone: alert ? 'error' : 'idle', status: alert ? 'Transcript ready' : '', alert, copy: Boolean(alert) }]]);
+    }
+  }, 60_000);
+
+test('a value that the check does not disprove refuses a recording from before the state it held, and one that it disproves refuses none', async () => {
+  const steps = [error, check, recording, done], left = { state: 'done', tone: 'error', status: 'Transcript ready', alert: taken, copy: true };
+  for (const [name, sequence, checkFails, after] of [
+    ['confirmed', 9, false, left], ['the check failed', 11, true, left], ['disproved', 11, false, { ...left, tone: 'idle', status: '', alert: '', copy: false }]
+  ] as const) expect([name, (await looks(steps, { stored: carries([], sequence) }, checkFails)).at(-2)]).toEqual([name, ['read', after]]);
 }, 60_000);
 
 // Each of these would hide the finished state that native holds, or that of the next ordinary result, if it counted.
@@ -156,12 +238,12 @@ const malformed: [string, string][] = [
 ];
 test('a stored value that is wrong in any part counts as none, and the next ordinary result shows and announces as usual', async () => {
   for (const [name, stored] of [...malformed, ['nothing', undefined] as const]) {
-    const h = await overlay({ stored, waits: true, at: 20 });
+    const h = await overlay({ stored, waits: 1, at: 20 });
     try {
-      // Also before the first read, which would drop a sequence that is too high.
+      // Also before the first read: without a value there is no check, and the overlay listens at once.
       await h.publish(envelope(19, 'done'));
       expect([name, h.look(), h.stored()]).toEqual([name, ['done', ''], null]);
-      await h.read();
+      await h.answer();
       expect([name, h.look()]).toEqual([name, ['done', '']]);
       await h.recycle();
       expect([name, h.reloads(), h.stored()]).toEqual([name, 1, held(20)]);

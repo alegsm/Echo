@@ -11,12 +11,11 @@ export function createNativeRuntimeState(
 ) {
   let current: DesktopStateEnvelope | undefined;
   // The results native named, by rising sequence: the owner of the current state, if one is known, and every later one.
-  // An overlay that reloaded itself starts with the ones it held before.
-  let namings = [...carried?.namings ?? []];
-  // It also takes no state from before the one it held.
-  let floor = carried?.sequence ?? 0;
-  // The events that came before the first read, in case that proves the carried value wrong.
-  let early: DesktopStateEnvelope[] | undefined = carried && [];
+  let namings: NamedResult[] = [];
+  // No state below this sequence counts. An overlay that reloaded itself takes none from before the one it held.
+  let floor = 0;
+  // What the overlay carried over its reload, until an answer of native has decided whether it can be true.
+  let undecided = carried;
   let isDisposed = false;
   let unlisten: (() => void) | undefined;
   const listeners = new Set<(snapshot: EchoSnapshot, owner: NamedResult | undefined) => void>();
@@ -29,8 +28,23 @@ export function createNativeRuntimeState(
   // A state only gives way to a later one, so no result named before its owner can own a state anymore.
   const dropOlder = () => { namings = namings.slice(Math.max(0, ownerIndex())); };
 
-  // Every envelope that names a result counts, also when it is too old to be the current state.
-  function nameResult({ sequence, snapshot: { lastTranscript } }: DesktopStateEnvelope) {
+  // Native's sequence only rises while it runs, so its first answer to this runtime is at or above everything that is true of
+  // the carried value. Without an answer nothing disproves it. The decision is final.
+  function decide(answer?: DesktopStateEnvelope) {
+    if (!undecided) return;
+    const { sequence = 0, namings: held } = undecided;
+    undecided = undefined;
+    if (answer && answer.sequence < Math.max(sequence, held.at(-1)?.sequence ?? 0)) return;
+    floor = sequence;
+    namings = [...held];
+    if (namings.length) onNamed(getNewestResult(), getOwner());
+  }
+
+  // Every envelope that names a result counts, also when it is too old to be the current state. Until the runtime state listens,
+  // each one answers a command of this runtime, so the first one also decides about the carried value.
+  function nameResult(envelope: DesktopStateEnvelope) {
+    decide(envelope);
+    const { sequence, snapshot: { lastTranscript } } = envelope;
     if (isDisposed || !lastTranscript) return;
     const before = namings.findLastIndex(naming => naming.sequence <= sequence);
     if (namings[before]?.sequence === sequence) return;
@@ -43,7 +57,6 @@ export function createNativeRuntimeState(
   }
 
   function apply(envelope: DesktopStateEnvelope) {
-    early?.push(envelope);
     nameResult(envelope);
     if (isDisposed || envelope.sequence < floor || (current && envelope.sequence <= current.sequence)) return false;
     current = envelope;
@@ -52,23 +65,16 @@ export function createNativeRuntimeState(
     return true;
   }
 
-  // Native's sequence only rises while it runs, so its first answer is at or above everything that is true of what was carried.
-  // Otherwise all of that goes, and what native sent meanwhile counts as if nothing had been carried.
-  function applyFirstRead(first: DesktopStateEnvelope) {
-    const events = early ?? [];
-    early = undefined;
-    if (carried && first.sequence < Math.max(floor, carried.namings.at(-1)?.sequence ?? 0)) {
-      floor = 0;
-      namings = [];
-      onNamed(undefined, undefined);
-      events.forEach(apply);
-    }
-    apply(first);
-  }
+  const read = () => boundary.invoke<DesktopStateEnvelope>('get_desktop_runtime_snapshot');
 
   return {
     async start() {
       if (isDisposed || unlisten) return;
+      if (undecided) {
+        // Nothing is heard before this settles, so no state is ever judged by a carried value that is wrong.
+        decide(await read().catch(() => undefined));
+        if (isDisposed) return;
+      }
       const pendingUnlisten = await boundary.listen<DesktopStateEnvelope>(
         'echo-desktop-state',
         (event) => apply(event.payload)
@@ -78,7 +84,7 @@ export function createNativeRuntimeState(
         return;
       }
       unlisten = pendingUnlisten;
-      applyFirstRead(await boundary.invoke<DesktopStateEnvelope>('get_desktop_runtime_snapshot'));
+      apply(await read());
     },
     apply,
     /** Learns only the named result from the answer of a dictation that was canceled meanwhile. */
@@ -87,7 +93,7 @@ export function createNativeRuntimeState(
     getOwner,
     getCarried: (): CarriedState => ({ sequence: current?.sequence, namings }),
     async refresh() {
-      apply(await boundary.invoke<DesktopStateEnvelope>('get_desktop_runtime_snapshot'));
+      apply(await read());
     },
     getSnapshot: () => current?.snapshot,
     subscribe(listener: (snapshot: EchoSnapshot, owner: NamedResult | undefined) => void) {
@@ -99,6 +105,7 @@ export function createNativeRuntimeState(
     dispose() {
       if (isDisposed) return;
       isDisposed = true;
+      undecided = undefined;
       unlisten?.();
       unlisten = undefined;
       listeners.clear();

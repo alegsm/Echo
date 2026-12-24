@@ -103,7 +103,7 @@ async function fallbackOverlay(reducedMotion = false, { mounted = true } = {}) {
   const jobs: Job[] = [];
   const deliveries: Delivery[] = [];
   const commands: string[] = [];
-  const answers = new Map<string, Promise<void>>();
+  const answers = new Map<string, Promise<void>>(), unheld = new Set<string>();
   let lateSnapshots: ReturnType<typeof native.read>[] | undefined;
   const boundary: NativeCaptureBoundary = {
     async invoke<T>(command: string, args?: Record<string, unknown>) {
@@ -167,7 +167,7 @@ async function fallbackOverlay(reducedMotion = false, { mounted = true } = {}) {
         case 'dismiss_local_dictation': break;
         default: throw new Error(command);
       }
-      if (answers.has(command)) await answers.get(command);
+      if (!unheld.delete(command) && answers.has(command)) await answers.get(command);
       return value as T;
     },
     async listen<T>(name: string, receive: (event: { payload: T }) => void) {
@@ -233,11 +233,11 @@ async function fallbackOverlay(reducedMotion = false, { mounted = true } = {}) {
       if (error) deliveries[index].reject(error); else deliveries[index].resolve('pasted');
       await settle();
     },
-    /** Native does the work of this command at once. Its answer waits for the returned function. */
+    /** Native does the work of this command at once. Its answer waits for the returned function, which can make it an error. */
     holdAnswer(command: string) {
-      const { promise, resolve } = Promise.withResolvers<void>();
+      const { promise, resolve, reject } = Promise.withResolvers<void>();
       answers.set(command, promise);
-      return async () => { answers.delete(command); resolve(); await settle(); };
+      return async (error?: object) => { answers.delete(command); if (error) reject(error); else resolve(); await settle(); };
     },
     /** Every snapshot event waits, in its order, for the returned function. The answers of commands do not.
      * With a count, only that many of them arrive, and the others and all new ones go on waiting. */
@@ -252,8 +252,9 @@ async function fallbackOverlay(reducedMotion = false, { mounted = true } = {}) {
     /** An error of the runtime that belongs to no dictation. */
     async error(message: string) { send({ type: 'error', code: 'shortcut_conflict', message }); await settle(); },
     /** Native asks the overlay to reload itself, and it does so only at rest. A reload is a new document with a new runtime, over
-     * the same native process and the same session storage. */
-    async recycle() {
+     * the same native process and the same session storage. With `checked` native answers the check of what the reload carried,
+     * also while its other reads of the state are held. */
+    async recycle({ checked = false } = {}) {
       let reloads = 0;
       h.window.location.reload = () => { reloads++; };
       listeners.get('echo-overlay-recycle')!(undefined);
@@ -262,6 +263,7 @@ async function fallbackOverlay(reducedMotion = false, { mounted = true } = {}) {
       expect(reloads).toBe(1);
       carried = h.window.sessionStorage.getItem('echo-overlay-owner');
       await h.unmount();
+      if (checked) unheld.add('get_desktop_runtime_snapshot');
       h.mount({ createRuntime: (options: Parameters<typeof createRuntime>[0]) => runtime = createRuntime(options) });
       await settle();
       return true;
@@ -1446,9 +1448,9 @@ test('a reload carries the owner of the held state and a newer result that was n
 
 // Two answers can run ahead of the state before the reload, while the read that the last recording started with still waits.
 // An event from between the two results, a History clear, can then reach the new overlay before its first read of the native
-// state answers. By the native order that state belongs to the first of the two.
-for (const [first, second] of [['ordinary', 'fallback'], ['failed fallback', 'ordinary']] as const)
-  test(`a reload carries a result between the owner and the newest one: ${first}, then ${second} and its History clear, then ordinary`, async () => {
+// state settles. By the native order that state belongs to the first of the two, also if that read then fails.
+for (const [first, second] of [['ordinary', 'fallback'], ['failed fallback', 'ordinary']] as const) for (const read of ['answers', 'fails'] as const)
+  test(`a reload carries a result between the owner and the newest one: ${first}, then ${second} and its History clear, then ordinary${read === 'fails' ? ', and the first read fails' : ''}`, async () => {
   const h = await fallbackOverlay(true);
   try {
     const [one, two] = ['Shortcut is already in use.', 'Another shortcut is already in use.'], ready = 'Transcript ready';
@@ -1484,7 +1486,7 @@ for (const [first, second] of [['ordinary', 'fallback'], ['failed fallback', 'or
     h.spoken.polite.length = h.spoken.alert.length = 0;
     expect(finished(h)).toEqual(rest(first === 'ordinary' ? 'done' : 'idle'));
 
-    expect(await h.recycle()).toBeTrue();
+    expect(await h.recycle({ checked: true })).toBeTrue();
     h.spoken.polite.length = h.spoken.alert.length = 0;
     expect(finished(h)).toEqual(rest('idle'));
     await arrive(1);
@@ -1496,8 +1498,8 @@ for (const [first, second] of [['ordinary', 'fallback'], ['failed fallback', 'or
     await fails(one, cleared, false);
 
     // The first read finds the state of the newest result. The events from before it change nothing anymore.
-    await answer();
-    expect(finished(h)).toEqual(rest('done'));
+    await answer(read === 'fails' ? { message: 'invented failure' } : undefined);
+    expect(finished(h)).toEqual(rest(read === 'fails' ? 'idle' : 'done'));
     await arrive();
     expect(finished(h)).toEqual(rest('done'));
     await fails(two, 'done', true);
@@ -1537,7 +1539,7 @@ for (const [first, second] of [['failed fallback', 'ordinary'], ['ordinary', 'fa
     expect(finished(h)).toEqual(rest('idle'));
 
     const answer = h.holdAnswer('get_desktop_runtime_snapshot');
-    expect(await h.recycle()).toBeTrue();
+    expect(await h.recycle({ checked: true })).toBeTrue();
     h.spoken.polite.length = h.spoken.alert.length = 0;
     expect(finished(h)).toEqual(rest('idle'));
     await arrive(1);
