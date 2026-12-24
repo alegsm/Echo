@@ -92,6 +92,8 @@ export type PartialTranscriptProjection = {
   text: string;
   eligible: boolean;
   phase: 'active' | 'completed' | 'cleared';
+  /** A local model took this Hosted dictation over. No Hosted text follows. */
+  fallback?: 'pending' | 'running';
 };
 
 export type DictationActions = {
@@ -104,6 +106,9 @@ export const LEVEL_LIFETIME_MS = 150;
 
 export type RepeatOutcome = 'pasted' | 'copied' | 'empty' | 'history_unavailable' | 'busy'
   | 'target_unavailable' | 'cancelled' | 'clipboard_failed' | 'insertion_failed';
+
+/** Why the local fallback of a Hosted dictation produced no text. */
+export type FallbackFailure = 'unavailable' | 'failed';
 
 export type EchoRuntimeEvent =
   | { type: 'recording_level'; intentId: string; sessionId: string; measuredAtMs: number; level: number | null }
@@ -118,7 +123,7 @@ export type EchoRuntimeEvent =
   | { type: 'settings_changed' }
   | { type: 'repeat_result'; outcome: RepeatOutcome }
   | { type: 'recycle_requested' }
-  | { type: 'error'; code: EchoErrorCode; message: string; interrupted?: boolean };
+  | { type: 'error'; code: EchoErrorCode; message: string; interrupted?: boolean; fallback?: FallbackFailure };
 
 export type DestinationConsent = {
   revision: number;

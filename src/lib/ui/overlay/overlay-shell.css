@@ -875,3 +875,27 @@ main[data-morph-phase='outward'] .preview-pill:not(.fading) {
   display: grid;
   align-items: center;
 }
+
+/* The final text of a local fallback uses the preview's own box: a fixed tag, then the last two lines. */
+.fallback-result {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.35;
+}
+
+.fallback-result .preview-clip {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  margin: 0;
+  text-align: start;
+}
+
+/* Short text centres. Longer text takes no margin and keeps its end in view. */
+.fallback-result .preview-clip span {
+  margin-block: auto;
+}

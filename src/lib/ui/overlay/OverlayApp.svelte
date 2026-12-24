@@ -45,7 +45,7 @@
   const expanded = $derived(overlayWindow.expanded);
 
   const presentation = $derived(overlayPresentation(viewState));
-  const retainedPreview = $derived(Boolean(presentation.recoveryNotice) || Boolean(presentation.warningText) || Boolean(viewState.transcriptionNotice) || Boolean(viewState.copyNotice) || retainsPreviewWindow(viewState.shell, Boolean(viewState.preview.text)));
+  const retainedPreview = $derived(Boolean(presentation.recoveryNotice) || Boolean(presentation.warningText) || Boolean(viewState.transcriptionNotice) || Boolean(viewState.copyNotice) || Boolean(viewState.fallbackNotice || viewState.fallbackText) || retainsPreviewWindow(viewState.shell, Boolean(viewState.preview.text)));
   const isBusy = $derived(presentation.isBusy);
   const isLoading = $derived(presentation.isLoading);
   const hasVisibleError = $derived(presentation.hasVisibleError);
@@ -66,6 +66,10 @@
 
   const ariaStatusText = $derived.by(() => {
     if (viewState.actions.recovery?.interrupted && !isBusy) return '';
+    // One status from the switch to the result replaces the generic ones.
+    if (viewState.fallbackText) return 'Transcribed on this Mac.';
+    if (viewState.fallbackNotice) return viewState.fallbackNotice;
+    if (viewState.fallbackSwitched) return '';
     if (viewState.snapshot.state === 'recording') return 'Recording';
     if (viewState.snapshot.state === 'transcribing') return 'Transcribing';
     if (viewState.snapshot.state === 'done' && viewState.terminalStateVisible) return 'Transcript ready';
@@ -232,7 +236,8 @@
 
   function syncShell() {
     viewState.shell = reduceShell(viewState.shell, {
-      type: 'sync', hasText: Boolean(presentation.recoveryNotice || viewState.preview.text || viewState.transcriptionNotice || viewState.copyNotice), ready: overlayWindow.previewReady, reducedMotion
+      type: 'sync', hasText: Boolean(presentation.recoveryNotice || viewState.preview.text || viewState.transcriptionNotice || viewState.copyNotice
+        || viewState.fallbackNotice || viewState.fallbackText), ready: overlayWindow.previewReady, reducedMotion
     });
   }
 
@@ -263,8 +268,9 @@
       if (!mounted || generation !== terminalGeneration) return;
       terminalStateTimer = undefined;
       viewState.terminalStateVisible = false;
-      if (viewState.compactError) {
+      if (viewState.compactError || viewState.fallbackText) {
         viewState.compactError = false;
+        viewState.fallbackText = '';
         refreshPreviewWindow();
       }
       viewState.copyStatus = null;
@@ -364,6 +370,8 @@
     statusTone,
     warningText: expanded || overlayWindow.warningReady ? presentation.warningText : '',
     transcriptionNotice: expanded || overlayWindow.previewReady ? viewState.transcriptionNotice : '',
+    fallbackNotice: expanded || overlayWindow.previewReady ? viewState.fallbackNotice : '',
+    fallbackText: expanded || overlayWindow.previewReady ? viewState.fallbackText : '',
     copyNotice: expanded || overlayWindow.previewReady ? viewState.copyNotice : '',
     copyAnnouncement: expanded || overlayWindow.previewReady ? viewState.copyAnnouncement : '',
     warningAnnouncement: viewState.warningAnnouncement

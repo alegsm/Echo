@@ -39,6 +39,8 @@
     statusTone: StatusTone;
     warningText?: string;
     transcriptionNotice?: string;
+    fallbackNotice?: string;
+    fallbackText?: string;
     copyNotice?: string;
     copyAnnouncement?: string;
     warningAnnouncement?: string;
@@ -72,10 +74,12 @@
   const reducedMotion = $derived(Boolean(model.reducedMotion));
   // A repeat notice is newer than any transcription notice of the cancelled first tap.
   const recovery = $derived(model.actions?.recovery);
+  const retryMessage = 'Local transcription failed. Expand Echo to retry locally or dismiss.';
   const pendingJob = $derived(model.actions?.pendingJob);
   const unsaved = $derived(model.unsaved?.[0]);
   const unsavedCount = $derived(model.unsaved?.length ?? 0);
-  const notice = $derived(model.copyNotice || model.recoveryNotice || model.transcriptionNotice);
+  const notice = $derived(model.copyNotice || model.recoveryNotice || model.transcriptionNotice || model.fallbackNotice);
+  const compactText = $derived(notice || model.fallbackText || model.previewText);
   const lightEligible = $derived(!expanded && documentVisible && !reducedMotion);
 
   function trackShell(node: HTMLElement) {
@@ -281,6 +285,10 @@
   }
 </script>
 
+{#snippet fallbackTag()}
+  <span class="system-message">On this Mac</span>
+{/snippet}
+
 <main
   {@attach suppressMotion}
   data-state={model.snapshot.state}
@@ -290,7 +298,7 @@
   data-mode="orb"
   data-morph-phase={model.shell.phase}
   class:expanded={model.expanded}
-  class:has-preview={(Boolean(model.warningText) || Boolean(notice) || Boolean(model.previewText) || model.shell.phase !== 'resting') && !model.expanded}
+  class:has-preview={(Boolean(model.warningText) || Boolean(compactText) || model.shell.phase !== 'resting') && !model.expanded}
 >
   <h1 class="sr-only">Echo overlay</h1>
   <section class="overlay" aria-label="Echo overlay">
@@ -303,7 +311,8 @@
     <div role="status" aria-live="polite" aria-atomic="true" class="sr-only">{model.transcriptionNotice ?? ''}</div>
     <div class="sr-only" role="status">{recovery?.interrupted
       ? 'Recording interrupted. Expand Echo to recover to History or discard.'
-      : recovery ? 'Local transcription failed. Expand Echo to retry locally or dismiss.' : ''}</div>
+      : recovery && !recovery.fallback ? retryMessage : ''}</div>
+    <div class="sr-only" role="alert">{recovery?.fallback ? retryMessage : ''}</div>
     <div class="sr-only" role="status">{unsavedCount > 1
       ? `${unsavedCount} unsaved transcripts. Dismiss the current transcript to read the next.`
       : unsaved ? 'History could not be saved. Expand Echo to read the transcript.' : ''}</div>
@@ -313,31 +322,38 @@
         <canvas class="voice-glow" aria-hidden="true" bind:this={glowCanvas}></canvas>
         <div class="shell-clip">
           <OutlineParticles warning={model.statusTone === 'warning'} />
-          {#if (model.previewText || notice) && !model.expanded && (model.shell.phase === 'outward' || model.shell.phase === 'landed')}
+          {#if compactText && !model.expanded && (model.shell.phase === 'outward' || model.shell.phase === 'landed')}
             <div data-preview-pill class="preview-pill" class:fading={model.previewFading} aria-hidden="true">
               {#if notice}
                 <p data-transcription-notice class="transcription-notice system-message">{notice}</p>
-              {/if}
-              <div data-preview-clip hidden={Boolean(notice)} class="preview-clip" {@attach measurePreview}>
-                <div data-preview-content class="preview-content" class:literal={model.previewWords[0]?.separator !== undefined}>
-                  {#each model.previewWords as word, index (word.id)}
-                    {word.separator ?? (index ? ' ' : '')}<span
-                      data-preview-word
-                      data-word-id={word.id}
-                      data-chunk-ordinal={word.chunkOrdinal}
-                      data-reveal-delay-ms={word.revealDelayMs}
-                      data-reveal-at-ms={word.concealed ? Infinity : revealStart(word)}
-                      data-reveal-duration-ms={word.revealDurationMs}
-                      class="preview-word"
-                      class:preview-outgoing={word.outgoing}
-                      class:preview-concealed={word.concealed}
-                      {@attach (node) => revealWord(node, word)}
-                    >{word.text}<span class="preview-reveal" data-text={word.text} aria-hidden="true"></span><span class="preview-trail" data-text={word.text} aria-hidden="true"></span></span>{word.trailing ?? ''}
-                  {/each}{#if !model.reducedMotion && !model.previewFading && !model.previewFrozen}
-                    <span data-preview-caret class="preview-caret"></span>
-                  {/if}
+              {:else if model.fallbackText}
+                <div data-fallback-result class="fallback-result">
+                  {@render fallbackTag()}
+                  <p class="preview-clip"><span>{model.fallbackText}</span></p>
                 </div>
-              </div>
+              {/if}
+              {#if !model.fallbackText}
+                <div data-preview-clip hidden={Boolean(notice)} class="preview-clip" {@attach measurePreview}>
+                  <div data-preview-content class="preview-content" class:literal={model.previewWords[0]?.separator !== undefined}>
+                    {#each model.previewWords as word, index (word.id)}
+                      {word.separator ?? (index ? ' ' : '')}<span
+                        data-preview-word
+                        data-word-id={word.id}
+                        data-chunk-ordinal={word.chunkOrdinal}
+                        data-reveal-delay-ms={word.revealDelayMs}
+                        data-reveal-at-ms={word.concealed ? Infinity : revealStart(word)}
+                        data-reveal-duration-ms={word.revealDurationMs}
+                        class="preview-word"
+                        class:preview-outgoing={word.outgoing}
+                        class:preview-concealed={word.concealed}
+                        {@attach (node) => revealWord(node, word)}
+                      >{word.text}<span class="preview-reveal" data-text={word.text} aria-hidden="true"></span><span class="preview-trail" data-text={word.text} aria-hidden="true"></span></span>{word.trailing ?? ''}
+                    {/each}{#if !model.reducedMotion && !model.previewFading && !model.previewFrozen}
+                      <span data-preview-caret class="preview-caret"></span>
+                    {/if}
+                  </div>
+                </div>
+              {/if}
             </div>
           {/if}
         </div>
@@ -398,13 +414,14 @@
           <span class="system-message">{model.actionError || model.errorLabel}</span>
         {:else if model.hasVisibleSuccess}
           <p class="system-message">Transcript ready</p>
+          {#if model.fallbackText}{@render fallbackTag()}{/if}
           {#if model.snapshot.lastTranscript?.text}
             <span class="transcript-text">{model.snapshot.lastTranscript.text}</span>
           {:else}
             <span class="system-message">Last transcript copied.</span>
           {/if}
-        {:else if model.isBusy || model.isLoading}
-          <p class="system-message">{model.activityText}</p>
+        {:else if model.isBusy || model.isLoading || model.fallbackNotice}
+          <p class="system-message">{model.fallbackNotice || model.activityText}</p>
           <span class="system-message">Next recording · {model.currentModelText}</span>
         {:else if pendingJob !== undefined}
           <p class="system-message">Finishing dictation</p>

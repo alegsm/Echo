@@ -144,7 +144,7 @@ On either session Echo does not consume Control+Super, so the focused app sees t
 
 ### History
 
-History supports Copy, individual deletion, clearing and retention changes. Delete and Clear require confirmation. Cancel or Escape leaves the records intact. Retention offers 7, 30 or 90 days and Forever; a reduction that deletes records also requires confirmation. History and settings updates synchronize across Echo's windows.
+Each transcript names the model that wrote it. “Fallback · Parakeet v3 Q8_0” means that a Hosted recording failed and that local model finished it. History supports Copy, individual deletion, clearing and retention changes. Delete and Clear require confirmation. Cancel or Escape leaves the records intact. Retention offers 7, 30 or 90 days and Forever; a reduction that deletes records also requires confirmation. History and settings updates synchronize across Echo's windows.
 
 ## Transcription providers
 
@@ -228,6 +228,8 @@ Before first choosing Q8_0, quit Echo and back up [the database](#locations). Re
 Finish dictation and delivery before stopping the engine or switching models. Choose **Use model** in Hosted models or **Switch to Hosted** in Local models, even without a saved key. Check the provider and model before confirming. Future recordings upload to that provider and may incur charges. Echo keeps your previous provider, language and prompt. Open **Transcription > Hosted models > Add key** to enter a key or choose **Find saved key** before recording.
 
 If Local fails, expand the overlay and choose **Retry locally** or **Dismiss** before the countdown ends. You can retry once within 60 seconds with the original recording, model, language, Replacements and AI Correction instructions on this device. Stopping the engine preserves the retry. Dismiss discards that recording. Changing the recording destination, including the Apple Speech language, discards all pending retries, even if you immediately switch back. You can cancel a pending transcription or paste in the expanded overlay. Cancellation cannot undo a completed paste.
+
+When a Hosted recording moves to its [local fallback](docs/architecture.md#when-the-fallback-runs), the overlay removes the provider's words and shows “Using local fallback…”. Keep speaking, then finish as usual. The final text appears for four seconds with the tag “On this Mac”. The tag is never part of the pasted or copied text. If the local model fails, the overlay offers the same single local retry. “Local fallback unavailable. Check Transcription.” means that the chosen model is not ready, and that recording cannot be retried.
 
 ## Privacy and local data
 

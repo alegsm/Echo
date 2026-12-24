@@ -2,6 +2,7 @@ import type { CaptureEvent, NativeCaptureBoundary } from '#lib/runtime/desktop/n
 import type { PartialTranscriptProjection } from '#lib/core/types.ts';
 
 type PartialTranscript = Pick<PartialTranscriptProjection, 'dictationId' | 'ordinal' | 'text' | 'status' | 'changedWords' | 'corrections' | 'canCorrect'>;
+type JobEvent = { intentId: string; sessionId?: string; jobSequence?: number; state: string };
 
 /** Retains overlay preview text; final transcript delivery uses a separate path. */
 export function createPartialTranscriptState(onChanged: (projection: PartialTranscriptProjection) => void = () => undefined) {
@@ -10,12 +11,37 @@ export function createPartialTranscriptState(onChanged: (projection: PartialTran
   let isDisposed = false;
   let captureSequence = -1;
   let nativeCaptureId: string | undefined;
+  // The native identity of the projected dictation. An event of another session or job changes nothing.
+  let job: { sessionId?: string; sequence?: number; ended?: boolean } = {};
   const unlisteners: (() => void)[] = [];
 
   function clear(dictationId: string | undefined = projection?.dictationId, phase: 'completed' | 'cleared' = 'cleared') {
-    if (isDisposed || !projection || projection.dictationId !== dictationId || projection.phase === 'cleared' || projection.phase === phase) return;
+    if (isDisposed || !projection || projection.dictationId !== dictationId) return;
+    job.ended = true;
+    if (projection.phase === 'cleared' || projection.phase === phase) return;
     current = undefined;
-    publish({ ...projection, text: '', changedWords: undefined, corrections: undefined, canCorrect: undefined, phase });
+    publish({ ...projection, text: '', changedWords: undefined, corrections: undefined, canCorrect: undefined, fallback: undefined, phase });
+  }
+
+  function applyJob({ intentId, sessionId, jobSequence: sequence, state }: JobEvent) {
+    if (!projection || projection.dictationId !== intentId) return;
+    if (job.sessionId && sessionId && sessionId !== job.sessionId) return;
+    if (state === 'transcribing') {
+      // A retry is a later job of the same dictation. A dictation that ended before its first job has none.
+      if (sequence === undefined || (job.sequence === undefined ? job.ended : sequence <= job.sequence)) return;
+      job = { sessionId, sequence };
+      return;
+    }
+    if (job.sequence !== undefined && sequence !== undefined && sequence !== job.sequence) return;
+    if (['failed', 'canceled', 'completed'].includes(state)) {
+      clear(intentId, state === 'completed' ? 'completed' : 'cleared');
+    } else if (state === 'fallback_pending' || state === 'fallback_running') {
+      if (job.ended || !sessionId || sequence === undefined) return;
+      job = { sessionId, sequence };
+      current = undefined;
+      publish({ dictationId: intentId, ordinal: projection.ordinal, text: '', eligible: projection.eligible, phase: 'active',
+        fallback: state === 'fallback_pending' ? 'pending' : 'running' });
+    }
   }
 
   function publish(next: PartialTranscriptProjection) {
@@ -55,6 +81,7 @@ export function createPartialTranscriptState(onChanged: (projection: PartialTran
         captureSequence = event.sequence;
         onCapture?.(event);
         nativeCaptureId = event.intentId ?? nativeCaptureId;
+        if (event.sessionId && event.intentId === projection?.dictationId) job.sessionId ??= event.sessionId;
         if (event.phase === 'idle' && event.error && nativeCaptureId) clear(nativeCaptureId);
         if (event.outcome === 'segment_closed' && event.intentId === current?.dictationId && projection && !projection.eligible) {
           publish({ ...projection, eligible: true });
@@ -62,14 +89,11 @@ export function createPartialTranscriptState(onChanged: (projection: PartialTran
         if (event.phase === 'idle') nativeCaptureId = undefined;
       });
       if (isDisposed) return;
-      await listen<{ intentId: string; state: string }>(boundary, 'echo-stt-job', (event) => {
-        if (['failed', 'canceled', 'completed'].includes(event.state)) {
-          clear(event.intentId, event.state === 'completed' ? 'completed' : 'cleared');
-        }
-      });
+      await listen<JobEvent>(boundary, 'echo-stt-job', applyJob);
     },
     begin(dictationId: string) {
       if (isDisposed) return;
+      job = {};
       current = { dictationId, ordinal: -1, text: '' };
       publish({ ...current, eligible: false, phase: 'active' });
     },

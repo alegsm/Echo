@@ -7,6 +7,7 @@ import type {
   EchoRuntime,
   EchoRuntimeEvent,
   EchoSnapshot,
+  FallbackFailure,
   PermissionKind,
   PhrasebookFit,
   RepeatOutcome,
@@ -34,7 +35,7 @@ import { createNativeHistoryStore } from '#lib/runtime/desktop/native-history-st
 import { createNativeRuntimeState } from '#lib/runtime/desktop/native-runtime-state.ts';
 import { createNativeSettingsStore } from '#lib/runtime/desktop/native-settings-store.ts';
 import { createNativeStorageClient } from '#lib/runtime/desktop/native-storage-client.ts';
-import { createNativeTranscriptionClient } from '#lib/runtime/desktop/native-transcription-client.ts';
+import { createNativeTranscriptionClient, isSttJobError } from '#lib/runtime/desktop/native-transcription-client.ts';
 import { createPartialTranscriptState } from '#lib/runtime/desktop/partial-transcript-state.ts';
 import { createDesktopTranscriptDelivery } from '#lib/runtime/desktop/transcript-delivery.ts';
 import { createReportedTranscriptDelivery } from '#lib/runtime/desktop/reported-transcript-delivery.ts';
@@ -474,7 +475,8 @@ class DesktopRuntime implements EchoRuntime {
       const code = runtimeErrorCode(error);
       await this.state.refresh().catch(() => undefined);
       if (!dictationId || dictationId === this.partialTranscript.getProjection()?.dictationId) {
-        this.emitError(code, runtimeErrorMessage(error, code), isNativeCaptureError(error) && error.stage === 'interruption');
+        this.emitError(code, runtimeErrorMessage(error, code), isNativeCaptureError(error) && error.stage === 'interruption',
+          isSttJobError(error) ? error.fallback : undefined);
       }
       return { ok: false, snapshot: this.requireSnapshot() };
     }
@@ -496,8 +498,8 @@ class DesktopRuntime implements EchoRuntime {
       ? error.message : 'Shortcut is already in use.');
   }
 
-  private emitError(code: EchoErrorCode, message: string, interrupted = false) {
-    this.emit({ type: 'error', code, message, ...(interrupted && { interrupted }) });
+  private emitError(code: EchoErrorCode, message: string, interrupted = false, fallback?: FallbackFailure) {
+    this.emit({ type: 'error', code, message, ...(interrupted && { interrupted }), ...(fallback && { fallback }) });
   }
 
 }

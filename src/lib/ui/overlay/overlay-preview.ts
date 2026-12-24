@@ -367,6 +367,8 @@ export function reduceOverlayPreview(state: OverlayPreview, event: PreviewEvent,
       if (projection.phase === 'cleared') return clear(state);
       return visible ? release(state, now, visible) : state;
     }
+    // The local model starts over, so nothing of the Hosted draft may survive beside its text.
+    if (projection.fallback) return isNew ? state : clear(state);
     if (isNew && state.dictationId && projection.ordinal !== -1) return state;
     if (!isNew && (state.cleared || state.phase === 'fading' || state.releaseUntil !== undefined ||
       projection.ordinal < state.ordinal || (projection.ordinal === state.ordinal && state.text))) return state;

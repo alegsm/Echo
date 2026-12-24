@@ -1,10 +1,15 @@
 import { hostedModelRequired, LEVEL_LIFETIME_MS } from '#lib/core/types.ts';
 import { defaultSettings } from '#lib/core/settings.ts';
-import type { DictationActions, EchoErrorCode, EchoRuntimeEvent, EchoSnapshot, RepeatOutcome } from '#lib/core/types.ts';
+import type { DictationActions, EchoErrorCode, EchoRuntimeEvent, EchoSnapshot, FallbackFailure, RepeatOutcome } from '#lib/core/types.ts';
 import { emptyShell, reduceShell } from './overlay-shell-phase';
 import { emptyPreview, nextPreviewDeadline, reduceOverlayPreview } from './overlay-preview';
 
 const FALLBACK_NOTICE = 'Using the system default microphone';
+const LOCAL_FALLBACK_NOTICE = 'Using local fallback…';
+const fallbackFailures: Record<FallbackFailure, string> = {
+  unavailable: 'Local fallback unavailable. Check Transcription.',
+  failed: 'Local transcription failed.'
+};
 const COPY_NOTICE_MS = 2_000;
 const repeatNotices: Record<RepeatOutcome, string> = {
   pasted: 'Paste shortcut sent',
@@ -47,6 +52,12 @@ export function initialOverlayState() {
     warningAnnouncement: '',
     captureIntentId: undefined as string | undefined,
     transcriptionNotice: '',
+    /** Shows from the switch to the local model until that dictation ends. */
+    fallbackNotice: '',
+    /** The finished text of a local fallback, for as long as its success shows. */
+    fallbackText: '',
+    /** Keeps the generic status silent when a switched dictation is cancelled before the native state follows. */
+    fallbackSwitched: false,
     compactError: false,
     unsaved: [] as { id: string; text: string }[],
     copyNotice: '', repeatFailed: false,
@@ -94,7 +105,7 @@ export function overlayPresentation(state: OverlayState) {
   const statusTone = hasVisibleError || recoveryNotice || state.repeatFailed ? 'error'
     : state.copyNotice ? 'copied'
     : hasVisibleSuccess ? 'success'
-    : isLoading ? 'loading'
+    : isLoading || (state.fallbackNotice && !isBusy) ? 'loading'
     : finalMinute ? 'warning'
     : isBusy ? recordingTone
     : 'idle';
@@ -189,6 +200,10 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
     state.transcriptionNotice = '';
     effects.refreshPreviewWindow();
   }
+  function clearFallback() {
+    state.fallbackNotice = '';
+    state.fallbackText = '';
+  }
   // Idle can arrive on either side of the result. Give each notice its own
   // two seconds and alternate a silent suffix for repeated announcements.
   let copyNoticeTimer: ReturnType<typeof setTimeout> | undefined;
@@ -248,6 +263,7 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
     if (disposed) return;
     if (event.type === 'recording_level') return handleLevel(event);
     const before = overlayPresentation(state);
+    const hadFallback = Boolean(state.fallbackNotice || state.fallbackText);
     if (event.type === 'dictation_actions_changed') {
       state.actions = { pendingJob: event.pendingJob, recovery: event.recovery };
       if (event.recovery?.interrupted && notice) hideNotice();
@@ -271,6 +287,15 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
         clearTimeout(noticeTimer);
         notice = undefined;
         state.transcriptionNotice = '';
+        clearFallback();
+      }
+      if (projection.dictationId === state.captureIntentId) {
+        if (projection.fallback) {
+          state.fallbackNotice = LOCAL_FALLBACK_NOTICE;
+          state.fallbackSwitched = true;
+          // The local model hears every piece again, so a gap or a retry no longer applies.
+          if (notice) hideNotice();
+        } else if (projection.phase === 'cleared') clearFallback();
       }
       // The live preview keeps the voice pulse; a finished or cleared dictation retires it.
       if (projection.dictationId === state.captureIntentId && projection.phase !== 'active') {
@@ -301,6 +326,11 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
     if (event.type === 'hands_free_changed' && (event.active || state.snapshot.state !== 'recording')) {
       state.handsFree = event.active;
     }
+    if (event.type === 'state_changed') {
+      if (event.snapshot.state !== 'done') state.fallbackText = '';
+      if (event.snapshot.state !== 'stopping' && event.snapshot.state !== 'transcribing') state.fallbackSwitched = false;
+      if (event.snapshot.state === 'idle' || event.snapshot.state === 'error') state.fallbackNotice = '';
+    }
     if (event.type === 'state_changed' && event.snapshot.state !== 'recording' &&
         event.snapshot.state !== 'requesting_microphone') {
       state.handsFree = false;
@@ -311,7 +341,8 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
       }
       state.recordingProgress = null;
       state.warningAnnouncement = '';
-      if (state.preview.phase === 'hidden' && !state.copyNotice && !before.recoveryNotice && !state.transcriptionNotice) {
+      if (state.preview.phase === 'hidden' && !state.copyNotice && !before.recoveryNotice && !state.transcriptionNotice &&
+          !state.fallbackNotice && !state.fallbackText) {
         state.shell = reduceShell(state.shell, { type: 'released', reducedMotion: reducedMotion() });
       }
     }
@@ -328,6 +359,7 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
 
     if (event.type === 'transcript_completed') {
       state.copyStatus = null;
+      if (event.dictationId === state.captureIntentId) state.fallbackNotice = '';
       if (event.recovered) {
         if (!event.recovered.saved) {
           const { id, text } = event.transcript;
@@ -335,20 +367,23 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
         } else if (!before.isBusy) showResult('Recovered to History');
       } else if (state.snapshot.state === 'done' && state.snapshot.lastTranscript?.id === event.transcript.id) {
         state.actionError = null;
+        if (event.transcript.fallbackFrom) state.fallbackText = event.transcript.text;
         effects.showTerminalStateTemporarily();
       }
     }
 
     if (event.type === 'error') {
-      state.actionError = event.message || errorLabels[event.code];
+      state.actionError = event.fallback ? fallbackFailures[event.fallback] : event.message || errorLabels[event.code];
+      state.fallbackText = '';
       // The compact overlay shows these itself, because the user must act or has lost speech.
-      state.compactError = event.interrupted === true || event.code === 'hosted_model_required';
+      state.compactError = event.interrupted === true || event.fallback !== undefined || event.code === 'hosted_model_required';
       state.copyStatus = null;
       effects.showTerminalStateTemporarily();
     }
     const after = overlayPresentation(state);
     if (Boolean(before.warningText) !== Boolean(after.warningText)
-      || Boolean(before.recoveryNotice) !== Boolean(after.recoveryNotice)) effects.refreshPreviewWindow();
+      || Boolean(before.recoveryNotice) !== Boolean(after.recoveryNotice)
+      || hadFallback !== Boolean(state.fallbackNotice || state.fallbackText)) effects.refreshPreviewWindow();
   }
 
   function isRuntimeBusyState(state: EchoSnapshot['state']) {
