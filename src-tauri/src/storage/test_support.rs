@@ -14,6 +14,7 @@ pub fn legacy_settings(settings: &PersistedSettings) -> serde_json::Value {
         "transcriptionSource",
         "localModel",
         "appleSpeechLocale",
+        "hostedFallback",
         "scribeKeepFillers",
         "deepgramShareAudio",
         "movedFromScribeV2",
@@ -68,6 +69,7 @@ pub fn transcript(id: &str, created_at: &str) -> TranscriptRecord {
         duration_ms: 1_000,
         provider_id: "groq-whisper-turbo".into(),
         provider_model: Some("whisper-large-v3-turbo".into()),
+        fallback_from: None,
         language: Some("en".into()),
         prompt: Some("approved prompt".into()),
         timings: TranscriptTiming {

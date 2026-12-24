@@ -2,11 +2,34 @@ use crate::providers::{keys::KeyProvider, retired, ProviderId};
 use crate::services::local_models::ModelId;
 
 use super::models::{
-    LanguageMode, PersistedSettings, SettingsField, SettingsPatch, StorageError, StorageResult,
-    TranscriptRecord, TranscriptTiming, MAX_AUDIO_BYTES,
+    HostedFallback, LanguageMode, LocalModel, PersistedSettings, SettingsField, SettingsPatch,
+    StorageError, StorageResult, TranscriptRecord, TranscriptTiming, MAX_AUDIO_BYTES,
 };
 
 const LANGUAGES: [&str; 10] = ["en", "es", "pt", "fr", "de", "it", "nl", "ja", "ko", "zh"];
+
+impl LocalModel {
+    pub(crate) fn parakeet(self) -> Option<ModelId> {
+        match self {
+            Self::Parakeet => Some(ModelId::Q4),
+            Self::ParakeetQ8 => Some(ModelId::Q8),
+            Self::AppleSpeech => None,
+        }
+    }
+}
+
+impl HostedFallback {
+    /// Whether the choice is well formed. It says nothing about what is installed.
+    fn is_valid(&self) -> bool {
+        match (self.model, &self.locale) {
+            (LocalModel::AppleSpeech, Some(tag)) => {
+                super::record_validation::validate_apple_locale(tag).is_ok()
+            }
+            (LocalModel::AppleSpeech, None) => false,
+            (_, locale) => locale.is_none(),
+        }
+    }
+}
 
 impl PersistedSettings {
     /// Whether the account behind this model has a saved key. Absent metadata means no key.
@@ -42,11 +65,7 @@ impl PersistedSettings {
         if self.transcription_source != super::TranscriptionSource::Local {
             return None;
         }
-        match self.local_model {
-            super::LocalModel::Parakeet => Some(ModelId::Q4),
-            super::LocalModel::ParakeetQ8 => Some(ModelId::Q8),
-            super::LocalModel::AppleSpeech => None,
-        }
+        self.local_model.parakeet()
     }
 
     /// The validated settings after `patch`, and the fields it changed.
@@ -99,6 +118,9 @@ impl PersistedSettings {
             super::record_validation::validate_apple_locale(tag)?;
         } else if self.local_model == super::LocalModel::AppleSpeech {
             return Err(StorageError::Validation("appleSpeechLocale"));
+        }
+        if self.hosted_fallback.as_ref().is_some_and(|f| !f.is_valid()) {
+            return Err(StorageError::Validation("hostedFallback"));
         }
         // `patched` lets no patch name a removed model; one can only come from a stored row.
         if ProviderId::try_from(self.provider_id.as_str()).is_err()
@@ -178,6 +200,11 @@ impl TranscriptRecord {
         } else {
             validate_history_provider(&self.provider_id)?;
             self.language = super::record_validation::validate_language(self.language.take())?;
+        }
+        if self.fallback_from.as_deref().is_some_and(|hosted| {
+            self.provider_id != "local" || ProviderId::try_from(hosted).is_err()
+        }) {
+            return Err(StorageError::Validation("transcript.fallbackFrom"));
         }
         self.provider_model =
             optional_bounded(self.provider_model.take(), 128, "transcript.providerModel")?;
@@ -348,6 +375,12 @@ fn apply_provider_settings(
         &mut next.apple_speech_locale,
         patch.apple_speech_locale.clone().map(Some),
         SettingsField::AppleSpeechLocale,
+        changed,
+    );
+    apply(
+        &mut next.hosted_fallback,
+        patch.hosted_fallback.clone().into_change(),
+        SettingsField::HostedFallback,
         changed,
     );
     apply(

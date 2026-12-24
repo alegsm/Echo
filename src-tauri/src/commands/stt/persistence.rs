@@ -168,6 +168,12 @@ pub(super) fn build_record(
     completion: DictationCompletion,
 ) -> TranscriptRecord {
     let provider = completion.provider;
+    // Local text for a Hosted job came from the fallback, which never saw its language or prompt.
+    let fallback = job
+        .settings
+        .fallback
+        .as_ref()
+        .filter(|_| provider.provider_id.is_none());
     TranscriptRecord {
         id: uuid::Uuid::new_v4().to_string(),
         text: provider.transcript,
@@ -178,8 +184,14 @@ pub(super) fn build_record(
             .map_or("local", |id| id.as_str())
             .to_string(),
         provider_model: Some(provider.provider_model.to_string()),
-        language: job.settings.language.clone(),
-        prompt: job.settings.prompt.clone(),
+        fallback_from: fallback
+            .and(job.settings.provider_id)
+            .map(|hosted| hosted.as_str().to_string()),
+        language: match fallback {
+            Some(choice) => choice.locale.clone(),
+            None => job.settings.language.clone(),
+        },
+        prompt: job.settings.prompt.clone().filter(|_| fallback.is_none()),
         timings: TranscriptTiming {
             recording_ms: audio.duration_ms as f64,
             blob_ready_ms: 0.0,
@@ -201,5 +213,102 @@ pub(super) fn build_record(
         .to_string(),
         source: "desktop".to_string(),
         error_code: completion.partial.then(|| "provider_failed".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::stt::settings::freeze_provider_settings;
+    use crate::providers::{ProviderId, TranscriptionResult};
+    use crate::services::dictation::JobRequest;
+    use crate::storage::{HostedFallback, LanguageMode, LocalModel, PersistedSettings};
+
+    // Keep: History names the model that wrote the words and the Hosted model that failed. The
+    // Hosted language and prompt never reached the local model, so its row carries neither.
+    #[test]
+    fn a_hosted_job_finished_locally_names_both_models_and_a_hosted_result_names_one() {
+        for (model, name, locale) in [
+            (LocalModel::Parakeet, crate::storage::LOCAL_MODEL, None),
+            (LocalModel::ParakeetQ8, crate::storage::LOCAL_MODEL_Q8, None),
+            (
+                LocalModel::AppleSpeech,
+                crate::storage::APPLE_MODEL,
+                Some("en-GB"),
+            ),
+        ] {
+            let hosted = ProviderId::OpenAiTranscribe;
+            let settings = PersistedSettings {
+                language_mode: LanguageMode::Fixed,
+                language: Some("es".into()),
+                custom_prompt: Some("Invented note".into()),
+                ..Default::default()
+            };
+            let mut settings = freeze_provider_settings(&settings, hosted).unwrap();
+            settings.fallback = Some(HostedFallback {
+                model,
+                locale: locale.map(str::to_owned),
+            });
+            let job = ActiveJob {
+                job_sequence: 1,
+                request: JobRequest {
+                    owner: "overlay".into(),
+                    artifact_id: "artifact".into(),
+                    session_id: "session".into(),
+                    intent_id: "intent".into(),
+                    artifact_intent_id: "intent".into(),
+                    created_at: "2026-12-01T00:00:00Z".into(),
+                },
+                settings,
+            };
+            let audio = crate::audio::AudioArtifactMetadata {
+                interrupted: false,
+                artifact_id: "artifact".into(),
+                session_id: "session".into(),
+                intent_id: "intent".into(),
+                purpose: crate::audio::CapturePurpose::PushToTalk,
+                mime_type: "audio/wav",
+                sample_rate: 16_000,
+                channel_count: 1,
+                byte_size: 44,
+                duration_ms: 1_000,
+            };
+            let record = |provider_id: Option<ProviderId>, provider_model| {
+                let completion = DictationCompletion {
+                    edit: None,
+                    corrections: Default::default(),
+                    gap_ranges: vec![],
+                    provider: TranscriptionResult {
+                        transcript: "Invented words".into(),
+                        provider_id,
+                        provider_model,
+                        provider_ms: 5,
+                        edges: None,
+                    },
+                    partial: false,
+                    credential_rejected: false,
+                    credential: None,
+                    has_speech: true,
+                    stop_to_transcript_ms: 9,
+                };
+                let mut record = build_record(&job, &audio, completion);
+                record.validate().unwrap();
+                record
+            };
+            let local = record(None, name);
+            assert_eq!(local.provider_id, "local");
+            assert_eq!(local.provider_model.as_deref(), Some(name));
+            assert_eq!(local.fallback_from.as_deref(), Some(hosted.as_str()));
+            assert_eq!(local.language.as_deref(), locale);
+            assert_eq!(local.prompt, None);
+            assert_eq!(local.source, "desktop");
+            assert_eq!(local.error_code, None);
+
+            let row = record(Some(hosted), hosted.model());
+            assert_eq!(row.provider_id, hosted.as_str());
+            assert_eq!(row.fallback_from, None);
+            assert_eq!(row.language.as_deref(), Some("es"));
+            assert_eq!(row.prompt.as_deref(), Some("Invented note"));
+        }
     }
 }

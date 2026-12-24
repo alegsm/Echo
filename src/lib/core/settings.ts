@@ -87,6 +87,9 @@ export const parakeet = 'parakeet-v3-q4-k-m';
 export const parakeetQ8 = 'parakeet-v3-q8-0';
 export type LocalModel = typeof parakeet | typeof parakeetQ8 | 'apple-speech';
 
+/** The installed model that may finish a Hosted dictation the provider failed. Only Apple Speech has a locale. */
+export type HostedFallback = { model: typeof parakeet | typeof parakeetQ8 } | { model: 'apple-speech'; locale: string };
+
 export function localName(model?: string, locale?: string) {
   if (model === 'apple-speech') return `Apple Speech · ${locale ?? 'Unavailable'}`;
   if (model === parakeetQ8) return 'Parakeet v3 Q8_0';
@@ -111,6 +114,7 @@ export type EchoSettings = {
   recordingSoundVolume: number;
   localModel: LocalModel;
   appleSpeechLocale?: string;
+  hostedFallback?: HostedFallback;
   scribeKeepFillers: boolean;
   deepgramShareAudio: boolean;
   transcriptionSource: TranscriptionSource;

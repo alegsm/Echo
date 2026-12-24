@@ -376,6 +376,7 @@ fn transcript(id: &str) -> TranscriptRecord {
         duration_ms: 800,
         provider_id: "groq-whisper-turbo".to_string(),
         provider_model: Some("whisper-large-v3-turbo".to_string()),
+        fallback_from: None,
         language: Some("en".to_string()),
         prompt: None,
         timings: TranscriptTiming {

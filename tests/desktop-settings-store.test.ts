@@ -231,3 +231,45 @@ test('legacy recording sound defaults and strict volume and switch values', asyn
   for (const invalid of [null, 'false', 0]) await expect(read(invalid, 0)).rejects.toThrow();
   for (const invalid of [null, '50', -1, 101, 0.1, NaN]) await expect(read(true, invalid)).rejects.toThrow();
 });
+
+// Keep: the renderer clears a fallback with an explicit null, and native null reads back as unset.
+test('hosted fallback round-trips each choice and sends null when it is cleared', async () => {
+  let current = { revision: 1, settings: { ...defaultSettings, hostedFallback: null } };
+  const patches = [];
+  const store = createNativeSettingsStore(createNativeStorageClient({
+    listen: async () => () => {},
+    async invoke(command, args) {
+      if (command === 'get_persisted_settings') return current;
+      patches.push(args.patch);
+      const previous = current;
+      current = { revision: previous.revision + 1, settings: { ...previous.settings, ...args.patch } };
+      return { previous, current, changedFields: ['hostedFallback'] };
+    }
+  }));
+  await store.start();
+  expect(store.get().hostedFallback).toBeUndefined();
+  const choices = [{ model: 'parakeet-v3-q4-k-m' }, { model: 'parakeet-v3-q8-0' },
+    { model: 'apple-speech', locale: 'en-GB' }];
+  for (const hostedFallback of choices) {
+    await store.update({ hostedFallback });
+    expect((await store.reload()).hostedFallback).toEqual(hostedFallback);
+  }
+  await store.update({ providerId: 'deepgram-nova-3' });
+  await store.update({ hostedFallback: undefined });
+  expect(store.get().hostedFallback).toBeUndefined();
+  expect(patches).toEqual([...choices.map(hostedFallback => ({ hostedFallback })),
+    { providerId: 'deepgram-nova-3' }, { hostedFallback: null }]);
+});
+
+test('a hosted fallback native storage cannot have written is refused', async () => {
+  for (const hostedFallback of [false, 'parakeet-v3-q4-k-m', [], ['parakeet-v3-q4-k-m'], {}, { model: 'parakeet-v3' },
+    { model: null }, { locale: 'en-US' }, { model: 'parakeet-v3-q4-k-m', locale: 'en-US' },
+    { model: 'parakeet-v3-q8-0', locale: null }, { model: 'parakeet-v3-q4-k-m', source: 'local' },
+    { model: 'apple-speech' }, { model: 'apple-speech', locale: null }, { model: 'apple-speech', locale: ' en-US' },
+    { model: 'apple-speech', locale: 'en_US' }, { model: 'apple-speech', locale: `en${'-abcdefgh'.repeat(15)}` }]) {
+    const read = createNativeStorageClient({
+      async invoke() { return { revision: 3, settings: { ...defaultSettings, hostedFallback } }; }
+    }).getSettings();
+    await expect(read).rejects.toMatchObject({ message: 'Hosted fallback unavailable.' });
+  }
+});

@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use serde::de::{value::MapAccessDeserializer, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::providers::{keys::GroqSlot, ProviderId};
@@ -33,6 +34,42 @@ impl TryFrom<String> for LocalModel {
             APPLE_MODEL => Ok(Self::AppleSpeech),
             _ => Err("invalid local model"),
         }
+    }
+}
+
+/// The installed model that may finish a Hosted dictation the provider failed. It is chosen apart
+/// from Local mode. Only Apple Speech has a locale, and it needs one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HostedFallback {
+    pub model: LocalModel,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub locale: Option<String>,
+}
+
+// A derived struct also accepts an array. The choice is a closed object.
+impl<'de> Deserialize<'de> for HostedFallback {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            model: LocalModel,
+            #[serde(default, deserialize_with = "explicit_value")]
+            locale: Option<String>,
+        }
+        struct Object;
+        impl<'de> Visitor<'de> for Object {
+            type Value = Fields;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a fallback model object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Fields, A::Error> {
+                Fields::deserialize(MapAccessDeserializer::new(map))
+            }
+        }
+        let Fields { model, locale } = deserializer.deserialize_map(Object)?;
+        Ok(Self { model, locale })
     }
 }
 
@@ -151,6 +188,7 @@ pub struct PersistedSettings {
     #[serde(default)]
     pub local_model: LocalModel,
     pub apple_speech_locale: Option<String>,
+    pub hosted_fallback: Option<HostedFallback>,
     /// Off asks Scribe v3 to leave out filler words and false starts.
     #[serde(default)]
     pub scribe_keep_fillers: bool,
@@ -216,6 +254,7 @@ impl Default for PersistedSettings {
             transcription_source: TranscriptionSource::Hosted,
             local_model: LocalModel::default(),
             apple_speech_locale: None,
+            hosted_fallback: None,
             scribe_keep_fillers: false,
             deepgram_share_audio: false,
             push_to_talk_shortcut: if cfg!(any(target_os = "windows", target_os = "linux")) {
@@ -291,6 +330,8 @@ pub struct SettingsPatch {
         skip_serializing_if = "Option::is_none"
     )]
     pub apple_speech_locale: Option<String>,
+    #[serde(default, skip_serializing_if = "PatchValue::is_missing")]
+    pub hosted_fallback: PatchValue<HostedFallback>,
     #[serde(
         default,
         deserialize_with = "explicit_value",
@@ -394,6 +435,7 @@ pub enum SettingsField {
     TranscriptionSource,
     LocalModel,
     AppleSpeechLocale,
+    HostedFallback,
     ScribeKeepFillers,
     DeepgramShareAudio,
     ProviderId,
@@ -451,6 +493,9 @@ pub struct TranscriptRecord {
     pub duration_ms: u64,
     pub provider_id: String,
     pub provider_model: Option<String>,
+    /// The Hosted model that failed before a local one wrote this text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback_from: Option<String>,
     pub language: Option<String>,
     pub prompt: Option<String>,
     pub timings: TranscriptTiming,

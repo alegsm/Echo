@@ -130,6 +130,10 @@ pub fn initialize(connection: &Connection) -> StorageResult<()> {
            name TEXT NOT NULL, ms REAL NOT NULL CHECK(ms>=0),
            PRIMARY KEY(transcript_id, name)
          );
+         CREATE TABLE IF NOT EXISTS transcript_fallbacks(
+           transcript_id TEXT PRIMARY KEY REFERENCES transcripts(id) ON DELETE CASCADE,
+           hosted_provider_id TEXT NOT NULL
+         );
          INSERT OR IGNORE INTO schema_meta(key,value) VALUES('schema_version','1');
          INSERT OR IGNORE INTO history_meta(id,revision) VALUES(1,0);
          COMMIT;",

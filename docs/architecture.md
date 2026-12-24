@@ -376,6 +376,8 @@ Startup reads no renderer localStorage. The retained `legacy_migrations` SQLite 
 
 The optional timing table `transcript_stages` stores one duration per transcript and stage. Deleting a transcript cascades to its samples. Existing History readers still read the original `timings_json` shape. The [report](development.md#history-timing-report) also works before the table exists.
 
+The optional table `transcript_fallbacks` names the Hosted model that failed when a [local fallback](#hosted-fallback) wrote the text. It holds one `hosted_provider_id` per transcript. Echo writes it in the same transaction as the transcript and its stages. Startup creates the table empty and fills in nothing for older rows. Deleting a transcript, clearing History and the retention period all remove its row. An older build ignores the table, shows the transcript as a Local one and still removes the row when it deletes the transcript.
+
 Provider requests use [the shared HTTP client](../src-tauri/src/providers/mod.rs), which ignores system proxy settings, requires HTTPS, refuses redirects and retains 10-second connect and 30-second overall timeouts.
 
 ### Provider key records
@@ -421,6 +423,20 @@ keyring 3.6.3 drops the status macOS returns for a deletion, so Echo attempts an
 - The first Apple selection adds `appleSpeechLocale` and uses `[2,source,model,locale]`. This format and the last exact tag persist across later choices, including Q8_0.
 
 Missing, null, duplicate or contradictory evidence fails validation. Restore a pre-Q8 database backup before downgrading to a build without Q8_0, even after switching back to Hosted or Q4_K_M. For older builds, restore a backup from before the first unsupported Local or Apple selection.
+
+### Hosted fallback
+
+`hostedFallback` names one installed local model that may finish a Hosted dictation after the provider fails. Echo stores and freezes this choice, but no code runs the fallback yet and no screen offers it.
+
+The settings row holds `{model}` for Parakeet or `{model, locale}` for Apple Speech, which needs its exact language. The row has no `hostedFallback` key while no fallback is chosen. Unknown fields, duplicate keys, an explicit null in the row, an unknown model, or a language on Parakeet fail validation. The choice is separate from Local mode: it never changes `transcriptionSource`, `localModel` or `appleSpeechLocale`, and it leaves the `schema_meta` marker alone.
+
+Only the [dashboard settings command](../src-tauri/src/commands/storage/settings.rs) changes it. A new choice must be installed: Echo checks the Parakeet helper and file, or the Apple language, on a worker thread before the commit. It downloads nothing, reads no key and contacts no provider. A saved choice is not checked again, so it stays after its files are removed and can still be cleared. The model manager lets you remove a model that only the fallback names.
+
+A changed fallback advances the destination epoch and discards pending retries, as a changed destination does. It needs no destination consent. Echo also unloads an idle Parakeet model that neither the active Local choice nor the Hosted fallback can use.
+
+A Hosted recording freezes the fallback after microphone permission. A Local recording and a key check carry none. Freezing starts no helper and does not check the files. When a local model finishes a Hosted job, [the record](../src-tauri/src/commands/stt/persistence.rs) stores `local`, the exact local model, the Apple language or none, and no prompt. Its `fallbackFrom` holds the Hosted model ID. Storage accepts `fallbackFrom` only on a Local record and only with a current Hosted ID.
+
+### Local engines
 
 [LocalSettings](../src/lib/ui/dashboard/panels/LocalSettings.svelte) offers Parakeet when `engineAvailable` is true and status is `installed`. Missing weights or an unavailable helper leave a saved Local selection intact. The [engine](../src-tauri/src/services/local_engine.rs) starts only after capture authorization or a valid retry. Its [worker](../src-tauri/src/services/local_engine/process.rs) owns one helper, verified descriptor and private pipes through collection. It checks the helper and model identities and waits for [EIPC v2](../local-engine/IPC.md) RESET before reuse. Only the same model can reuse a warm worker. A switch collects the old worker before loading the next model. Stop checks the resident model and idle generation. Ten-minute expiry checks the idle generation. Only the model survives a recording. A fresh attempt owns its cancellation flag, request queue and timings. If a complete RUN was already sent when the user cancels, the worker waits up to one second for its reply, discards it and requires RESET before reuse. Cancellation during a partial write or an unresponsive RUN closes the helper. The helper receives mono 16 kHz PCM16LE. Parakeet success stores `local` and the exact ID (`parakeet-v3-q4-k-m` or `parakeet-v3-q8-0`) without a language or prompt. [History](../src-tauri/src/storage/history.rs) writes `localTranscribeMs` for each Local transcript and `engineLoadMs` only for a cold start, in the same transaction.
 

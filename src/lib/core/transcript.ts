@@ -24,6 +24,8 @@ export type TranscriptRecord = {
   durationMs: number;
   providerId: string;
   providerModel?: string;
+  /** The Hosted model that failed before a local one wrote this text. */
+  fallbackFrom?: string;
   language?: string;
   prompt?: string;
   timings: TranscriptTiming;

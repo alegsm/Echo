@@ -60,6 +60,23 @@ fn destination(settings: &PersistedSettings) -> Destination<'_> {
     }
 }
 
+/// The local model behind the saved fallback, whichever source is active.
+fn fallback(settings: &PersistedSettings) -> Option<Destination<'_>> {
+    let choice = settings.hosted_fallback.as_ref()?;
+    Some(match choice.model.parakeet() {
+        Some(id) => Destination::Parakeet(id),
+        None => Destination::Apple(choice.locale.as_deref().expect("validated Apple locale")),
+    })
+}
+
+/// The Parakeet model the next recording may need.
+fn usable_parakeet(settings: &PersistedSettings) -> Option<ModelId> {
+    match settings.transcription_source {
+        TranscriptionSource::Local => settings.selected_parakeet(),
+        TranscriptionSource::Hosted => settings.hosted_fallback.as_ref()?.model.parakeet(),
+    }
+}
+
 fn validate_consent(
     current: &SettingsEnvelope,
     next: &PersistedSettings,
@@ -168,10 +185,11 @@ pub(crate) async fn update_settings_with<R: tauri::Runtime>(
         let transition = (patch.transcription_source.is_some()
             || patch.provider_id.is_some()
             || patch.local_model.is_some()
-            || patch.apple_speech_locale.is_some())
+            || patch.apple_speech_locale.is_some()
+            || !patch.hosted_fallback.is_missing())
         .then(|| models.engine.transition())
         .transpose()?;
-        let mut verified = None;
+        let mut verified = Vec::new();
         if transition.is_some() || consent.is_some() {
             let current = app
                 .state::<EchoStorage>()
@@ -188,14 +206,19 @@ pub(crate) async fn update_settings_with<R: tauri::Runtime>(
             let patched = current.settings.patched(patch.clone());
             let (next, _) = patched.map_err(|e| e.to_string())?;
             validate_consent(&current, &next, consent.as_ref())?;
-            if destination(&current.settings) != destination(&next) {
-                match destination(&next) {
+            // Only a new choice must be installed. A saved one stays when its files are gone.
+            let selected =
+                Some(destination(&next)).filter(|to| *to != destination(&current.settings));
+            let replaced = fallback(&next)
+                .filter(|_| next.hosted_fallback != current.settings.hosted_fallback);
+            for choice in selected.into_iter().chain(replaced) {
+                match choice {
                     Destination::Hosted(_) => (),
                     Destination::Parakeet(id) => {
                         if !helper_available() {
                             return Err("local_unavailable".into());
                         }
-                        verified = Some(
+                        verified.push(
                             models
                                 .reserve(id)
                                 .verify(|| true)
@@ -213,7 +236,7 @@ pub(crate) async fn update_settings_with<R: tauri::Runtime>(
                 }
             }
         }
-        if let Some(model) = verified.as_ref() {
+        for model in &verified {
             model.check().map_err(|_| "local_unavailable")?;
         }
         commit_settings(
@@ -225,7 +248,9 @@ pub(crate) async fn update_settings_with<R: tauri::Runtime>(
             |on| login_item::set_registered(app, on),
             |update| {
                 let mut unloaded = Ok(());
-                if destination(&update.previous.settings) != destination(&update.current.settings) {
+                let (previous, current) = (&update.previous.settings, &update.current.settings);
+                let moved = destination(previous) != destination(current);
+                if moved || previous.hosted_fallback != current.hosted_fallback {
                     let epoch = transition
                         .as_ref()
                         .expect("destination transition")
@@ -236,7 +261,11 @@ pub(crate) async fn update_settings_with<R: tauri::Runtime>(
                         entries.revoke_recoveries();
                     }
                     let _ = app.emit_to("overlay", "echo-destination-epoch", epoch);
-                    if update.previous.settings.selected_parakeet().is_some() {
+                    // A worker holds one model, so one that no recording can use must go first.
+                    let resident = models.engine.status().model_id;
+                    if (moved && previous.selected_parakeet().is_some())
+                        || (resident.is_some() && resident != usable_parakeet(current))
+                    {
                         unloaded = models.engine.unload(None).map_err(str::to_owned);
                     }
                 }
@@ -720,6 +749,250 @@ mod tests {
                 assert_eq!(result.unwrap_err(), "local_unavailable");
                 assert_eq!(models.engine.epoch(), 1);
                 assert_eq!(storage.read_settings().unwrap(), saved);
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    mod hosted_fallback {
+        use super::*;
+        use crate::services::apple_speech::AppleSpeech;
+        use crate::storage::{APPLE_MODEL, LOCAL_MODEL, LOCAL_MODEL_Q8};
+        use serde_json::{json, Value};
+        use std::{fs, os::unix::fs::PermissionsExt, path::Path, sync::Mutex};
+        use tauri::test::{mock_builder, mock_context, noop_assets, MockRuntime};
+
+        type App = tauri::App<MockRuntime>;
+
+        fn executable(path: &Path, source: &[u8]) {
+            fs::write(path, source).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        /// Both Parakeet files and Apple Speech in en-US and en-GB, all synthetic.
+        fn app(root: &Path) -> App {
+            let apple = root.canonicalize().unwrap().join("echo-apple-speech");
+            executable(
+                &apple,
+                include_bytes!("../stt/segments_tests/apple_fixture.py"),
+            );
+            fs::write(root.join("mode"), "ok").unwrap();
+            mock_builder()
+                .manage(crate::storage::test_support::initialized(
+                    &root.join("settings.sqlite3"),
+                ))
+                .manage(LocalModels::fixture(
+                    root.into(),
+                    None,
+                    root.join("local-engine"),
+                ))
+                .manage(AppleSpeech::fixture(apple, true))
+                .build(mock_context(noop_assets()))
+                .unwrap()
+        }
+
+        fn window(app: &App, label: &str) -> WebviewWindow<MockRuntime> {
+            app.get_webview_window(label).unwrap_or_else(|| {
+                tauri::WebviewWindowBuilder::new(app, label, Default::default())
+                    .build()
+                    .unwrap()
+            })
+        }
+
+        fn save(
+            app: &App,
+            patch: Value,
+            consent: Value,
+            available: fn() -> bool,
+        ) -> Result<SettingsUpdate, String> {
+            let revision = app.state::<EchoStorage>().read_settings().unwrap().revision;
+            tauri::async_runtime::block_on(update_settings_with(
+                revision,
+                serde_json::from_value(patch).unwrap(),
+                serde_json::from_value(consent).unwrap(),
+                window(app, "dashboard"),
+                available,
+                |_, _| Ok(()),
+            ))
+        }
+
+        fn chosen(app: &App) -> Value {
+            let settings = app.state::<EchoStorage>().read_settings().unwrap().settings;
+            serde_json::to_value(settings).unwrap()["hostedFallback"].clone()
+        }
+
+        // Keep: a new choice must be installed, and a refusal for any reason changes nothing. Once
+        // saved the choice outlives its files, and neither keeping nor clearing it checks them.
+        #[test]
+        fn a_new_choice_is_checked_and_a_saved_one_outlives_its_files() {
+            use crate::commands::local_models::{
+                get_local_model_status, remove_local_model, Confirmation, FileArgs, Target,
+            };
+            let root = tempfile::tempdir().unwrap();
+            let app = app(root.path());
+            let storage = app.state::<EchoStorage>();
+            let models = app.state::<Arc<LocalModels>>();
+            let engine = &models.engine;
+            let probed: fn() -> bool = || panic!("probed the engine");
+            let q8 = json!({"hostedFallback": {"model": LOCAL_MODEL_Q8}});
+            let apple =
+                |tag: &str| json!({"hostedFallback": {"model": APPLE_MODEL, "locale": tag}});
+            save(&app, apple("en-GB"), json!(null), probed).unwrap();
+            assert_eq!(engine.epoch(), 1);
+            let before = storage.read_settings().unwrap();
+
+            let published = Arc::new(Mutex::new(0));
+            let refused = |label: &str,
+                           revision: u64,
+                           patch: &Value,
+                           consent: Value,
+                           available: fn() -> bool,
+                           expected: &str| {
+                let count = published.clone();
+                let result = tauri::async_runtime::block_on(update_settings_with(
+                    revision,
+                    serde_json::from_value(patch.clone()).unwrap(),
+                    serde_json::from_value(consent).unwrap(),
+                    window(&app, label),
+                    available,
+                    move |_, _| {
+                        *count.lock().unwrap() += 1;
+                        Ok(())
+                    },
+                ));
+                assert_eq!(result.unwrap_err(), expected, "{patch}");
+                assert_eq!(storage.read_settings().unwrap(), before, "{patch}");
+                assert_eq!(engine.epoch(), 1, "{patch}");
+                assert_eq!(*published.lock().unwrap(), 0, "{patch}");
+            };
+            let none = || json!(null);
+            let clear = json!({"hostedFallback": null});
+            for patch in [&q8, &clear] {
+                refused("overlay", 1, patch, none(), probed, "window_not_authorized");
+                let stale = "settings revision conflict: expected 0, actual 1";
+                refused("dashboard", 0, patch, none(), probed, stale);
+                let held = engine.admit(None).unwrap();
+                refused("dashboard", 1, patch, none(), probed, "dictation_busy");
+                drop(held);
+            }
+            let unusable = json!({"hostedFallback": {"model": APPLE_MODEL}});
+            let invalid = "invalid storage field: hostedFallback";
+            refused("dashboard", 1, &unusable, none(), probed, invalid);
+            let uninstalled = "apple_speech_unavailable";
+            refused("dashboard", 1, &apple("fr-CA"), none(), probed, uninstalled);
+            refused("dashboard", 1, &q8, none(), || false, "local_unavailable");
+            let file = root.path().join("models/small-q8.gguf");
+            fs::write(&file, b"bad!").unwrap();
+            refused("dashboard", 1, &q8, none(), || true, "local_unavailable");
+            fs::remove_file(&file).unwrap();
+            refused("dashboard", 1, &q8, none(), || true, "local_unavailable");
+            fs::write(&file, b"wxyz").unwrap();
+            // The Hosted destination stays the same, so there is nothing to consent to.
+            let consent = json!({"revision": 1, "from": "hosted", "to": "hosted",
+                "providerId": "groq-whisper-turbo", "discardRetries": true,
+                "fromLocalModel": LOCAL_MODEL});
+            refused("dashboard", 1, &q8, consent, probed, "destination_changed");
+            let db = rusqlite::Connection::open(root.path().join("settings.sqlite3")).unwrap();
+            db.execute_batch("CREATE TRIGGER refuse BEFORE UPDATE ON settings BEGIN SELECT RAISE(ABORT,'fixture'); END;").unwrap();
+            let failed = "storage database operation failed";
+            refused("dashboard", 1, &q8, none(), || true, failed);
+            db.execute_batch("DROP TRIGGER refuse").unwrap();
+
+            // A saved choice fences what the last destination left behind.
+            let update = save(&app, q8.clone(), json!(null), || true).unwrap();
+            assert_eq!(
+                serde_json::to_value(&update.changed_fields).unwrap(),
+                json!(["hostedFallback"])
+            );
+            assert_eq!(chosen(&app), q8["hostedFallback"]);
+            assert_eq!(engine.epoch(), 2);
+            assert!(engine.admit(Some(1)).is_err());
+
+            let target = || {
+                FileArgs(Target {
+                    model_id: ModelId::Q8,
+                })
+            };
+            let dashboard = || window(&app, "dashboard");
+            tauri::async_runtime::block_on(async {
+                let status = get_local_model_status(dashboard(), target()).await.unwrap();
+                let status = serde_json::to_value(status).unwrap();
+                let confirmed = Confirmation {
+                    model_id: ModelId::Q8,
+                    generation: status["status"]["generation"].as_str().unwrap().into(),
+                };
+                remove_local_model(dashboard(), FileArgs(confirmed))
+                    .await
+                    .unwrap();
+            });
+            assert!(!file.exists());
+            for (patch, epoch) in [
+                (json!({"debugLoggingEnabled": true}), 2),
+                (q8.clone(), 2),
+                (json!({"providerId": "deepgram-nova-3"}), 3),
+            ] {
+                save(&app, patch.clone(), json!(null), probed).unwrap();
+                assert_eq!(chosen(&app), q8["hostedFallback"], "{patch}");
+                assert_eq!(engine.epoch(), epoch, "{patch}");
+            }
+            save(&app, clear, json!(null), probed).unwrap();
+            assert_eq!(chosen(&app), json!(null));
+            assert_eq!(engine.epoch(), 4);
+        }
+
+        // Keep: a warm model that no recording can use any more must be gone before the next one
+        // needs the engine, and a change to the fallback never unloads the active Local model.
+        #[test]
+        fn a_change_unloads_only_a_warm_model_that_no_choice_uses() {
+            use crate::services::local_engine::Engine;
+            const Q4: ModelId = ModelId::Q4;
+            let fallback = |model: &str| json!({"hostedFallback": {"model": model}});
+            for (setup, change, kept) in [
+                (json!({}), json!({"hostedFallback": null}), false),
+                (json!({}), fallback(LOCAL_MODEL_Q8), false),
+                (
+                    json!({}),
+                    json!({"transcriptionSource": "local", "localModel": LOCAL_MODEL_Q8}),
+                    false,
+                ),
+                (json!({}), json!({"providerId": "deepgram-nova-3"}), true),
+                (
+                    json!({"transcriptionSource": "local"}),
+                    fallback(LOCAL_MODEL_Q8),
+                    true,
+                ),
+            ] {
+                let root = tempfile::tempdir().unwrap();
+                let app = app(root.path());
+                // Answers OPEN once, then every RESET, in the engine's framing.
+                executable(
+                    &root.path().join("local-engine"),
+                    br#"#!/bin/sh
+frame() {
+    set -- $(/bin/dd bs=1 count=12 2>/dev/null | /usr/bin/od -An -tu4)
+    [ "$#" -eq 3 ] || exit 0
+    [ "$3" = 0 ] || /usr/bin/head -c "$3" >/dev/null
+}
+frame
+printf 'EIPC\002\000\001\200\000\000\000\000'
+while frame; do printf 'EIPC\002\000\004\200\000\000\000\000'; done
+"#,
+                );
+                save(&app, fallback(LOCAL_MODEL), json!(null), || true).unwrap();
+                save(&app, setup, json!(null), || true).unwrap();
+                let models = app.state::<Arc<LocalModels>>().inner().clone();
+                let warm = Engine::start(models.reserve(Q4));
+                tauri::async_runtime::block_on(warm.finish()).unwrap();
+                assert_eq!(models.engine.status().model_id, Some(Q4));
+                save(&app, change.clone(), json!(null), || true).unwrap();
+                let status = models.engine.status();
+                assert_eq!(status.model_id, kept.then_some(Q4), "{change}");
+                assert_eq!(
+                    status.state,
+                    if kept { "idle" } else { "stopped" },
+                    "{change}"
+                );
+                models.shutdown();
             }
         }
     }

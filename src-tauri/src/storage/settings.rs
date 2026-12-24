@@ -72,6 +72,9 @@ fn encode(settings: &PersistedSettings, marker: Option<&str>) -> StorageResult<S
     if settings.apple_speech_locale.is_none() {
         fields.remove("appleSpeechLocale");
     }
+    if settings.hosted_fallback.is_none() {
+        fields.remove("hostedFallback");
+    }
     Ok(value.to_string())
 }
 
@@ -320,6 +323,12 @@ pub(super) fn read(connection: &Connection) -> StorageResult<SettingsEnvelope> {
             deserialize_with = "super::models::explicit_value"
         )]
         locale: Option<String>,
+        #[serde(
+            default,
+            rename = "hostedFallback",
+            deserialize_with = "super::models::explicit_value"
+        )]
+        _hosted_fallback: Option<super::HostedFallback>,
         #[serde(
             default,
             rename = "languageMode",

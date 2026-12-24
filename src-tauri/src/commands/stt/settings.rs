@@ -54,8 +54,11 @@ pub(crate) fn freeze_settings(
                 engine
             }
         });
-    } else if frozen.diagnostics {
-        log_phrasebook_fit(&phrasebook_fit(&settings)?);
+    } else {
+        if frozen.diagnostics {
+            log_phrasebook_fit(&phrasebook_fit(&settings)?);
+        }
+        frozen.fallback = settings.hosted_fallback;
     }
     Ok(frozen)
 }
@@ -105,6 +108,7 @@ fn freeze_with(
         correction: None,
         activity: Default::default(),
         local: None,
+        fallback: None,
         provider_id,
         language_context,
         language: settings.language.clone(),
@@ -317,6 +321,37 @@ mod tests {
             frozen.local.unwrap().stop();
         }
         assert!(store.calls().is_empty());
+    }
+
+    // Keep: a recording keeps the fallback it started with. Only a Hosted recording has one, and
+    // freezing it neither starts an engine nor asks whether the choice is still installed.
+    #[test]
+    fn only_a_hosted_recording_freezes_the_fallback_and_starts_no_engine() {
+        use crate::services::local_models::LocalModels;
+        use crate::storage::{HostedFallback, LocalModel};
+        let dir = tempfile::tempdir().unwrap();
+        let models = std::sync::Arc::new(LocalModels::new(dir.path().into()));
+        let choice = Some(HostedFallback {
+            model: LocalModel::AppleSpeech,
+            locale: Some("en-GB".into()),
+        });
+        let mut settings = PersistedSettings {
+            hosted_fallback: choice.clone(),
+            local_model: LocalModel::ParakeetQ8,
+            ..Default::default()
+        };
+        let hosted = freeze_settings(settings.clone(), &models, None).unwrap();
+        assert_eq!(hosted.fallback, choice);
+        assert_eq!(hosted.provider_id, Some(ProviderId::GroqWhisperTurbo));
+        assert!(hosted.local.is_none());
+        assert_eq!(models.engine.status().sequence, 0);
+        // Check key uses the same settings and must never answer with a local model.
+        let check = freeze_provider_settings(&settings, ProviderId::DeepgramNova3).unwrap();
+        assert_eq!(check.fallback, None);
+        settings.transcription_source = TranscriptionSource::Local;
+        let local = freeze_settings(settings, &models, None).unwrap();
+        assert_eq!(local.fallback, None);
+        local.local.unwrap().stop();
     }
 
     // Keep: explicit check and transcription share missing-vs-denied reconciliation and public error codes.

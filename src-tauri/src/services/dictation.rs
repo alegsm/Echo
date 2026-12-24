@@ -141,6 +141,8 @@ pub struct FrozenJobSettings {
     pub(crate) correction: Option<super::polish::Instructions>,
     pub(crate) activity: super::local_engine::Activity,
     pub(crate) local: Option<Arc<super::local_engine::Engine>>,
+    /// The saved local fallback when the recording started. Only a Hosted recording has one.
+    pub(crate) fallback: Option<crate::storage::HostedFallback>,
     /// The Hosted model, or `None` when a Local engine transcribes.
     pub provider_id: Option<ProviderId>,
     pub language_context: LanguageContext,

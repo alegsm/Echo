@@ -370,6 +370,12 @@ pub(super) fn insert(connection: &Connection, record: &TranscriptRecord) -> Stor
          VALUES(?1,1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
         params![record.id, record.created_at, record.text, record.duration_ms, record.provider_id, record.provider_model, record.language, record.prompt, timings, record.audio.mime_type, record.audio.byte_size, record.insertion_mode, record.source, record.error_code],
     )?;
+    if let Some(hosted) = &record.fallback_from {
+        connection.execute(
+            "INSERT INTO transcript_fallbacks(transcript_id,hosted_provider_id) VALUES(?1,?2)",
+            params![record.id, hosted],
+        )?;
+    }
     Ok(())
 }
 
@@ -411,6 +417,7 @@ fn map_transcript(row: &Row<'_>) -> rusqlite::Result<StoredTranscript> {
             duration_ms: row.get(4)?,
             provider_id: row.get(5)?,
             provider_model: row.get(6)?,
+            fallback_from: row.get(16)?,
             language: row.get(7)?,
             prompt: row.get(8)?,
             timings,
@@ -426,7 +433,7 @@ fn map_transcript(row: &Row<'_>) -> rusqlite::Result<StoredTranscript> {
 }
 
 fn select_columns() -> &'static str {
-    "SELECT id,record_revision,created_at,text,duration_ms,provider_id,provider_model,language,prompt,updated_at,timings_json,audio_mime_type,audio_byte_size,insertion_mode,source,error_code FROM transcripts"
+    "SELECT id,record_revision,created_at,text,duration_ms,provider_id,provider_model,language,prompt,updated_at,timings_json,audio_mime_type,audio_byte_size,insertion_mode,source,error_code,hosted_provider_id FROM transcripts LEFT JOIN transcript_fallbacks ON transcript_id=id"
 }
 
 fn ensure_record_revision(expected: u64, actual: u64) -> StorageResult<()> {
