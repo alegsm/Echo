@@ -128,7 +128,7 @@ fn long_speech_is_committed_every_25_seconds_with_one_commit_outstanding() {
         peer.committed(1, "luego llama a Priya").await;
         live.shows("primero revisa the budget luego llama a Priya", "")
             .await;
-        assert!(heard == speech(0, pushed));
+        assert!(heard == speech(0, pushed), "the audio changed");
 
         live.session.stop(Instant::now());
         live.ingress.finish();

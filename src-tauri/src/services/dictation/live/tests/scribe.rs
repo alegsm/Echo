@@ -82,57 +82,65 @@ fn stop(live: &mut Dictation) {
 
 #[test]
 fn the_provider_receives_the_settings_and_every_sample_as_it_was_captured() {
-    run(async {
-        let favorites = ["es", "en", "pt"].map(String::from);
-        let phrasebook = ["Nébula Uno", "Priya & Co"].map(String::from);
-        let options = ScribeOptions {
-            language: None,
-            favorites: &favorites,
-            phrasebook: &phrasebook,
-            remove_fillers: true,
-        };
-        let mut live = start_scribe(&options, Arc::new(KEY.into()), true);
-        let upgrade = live.listener.accept().await;
-        let mut lines = upgrade.head.trim_end().lines();
-        let expected = "GET /v1/speech-to-text/realtime?model_id=scribe_v3_live\
+    for key in [KEY, "invented-key-next"] {
+        run(async {
+            let keys = Keys::new();
+            keys.save(key);
+            let favorites = ["es", "en", "pt"].map(String::from);
+            let phrasebook = ["Nébula Uno", "Priya & Co"].map(String::from);
+            let options = ScribeOptions {
+                language: None,
+                favorites: &favorites,
+                phrasebook: &phrasebook,
+                remove_fillers: true,
+            };
+            let mut live = start_scribe(&options, keys.current(), true);
+            let upgrade = live.listener.accept().await;
+            let mut lines = upgrade.head.trim_end().lines();
+            let expected = "GET /v1/speech-to-text/realtime?model_id=scribe_v3_live\
              &audio_format=pcm_16000&commit_strategy=manual&language_code=es\
              &secondary_languages=en&secondary_languages=pt&multilang_mode=true\
              &no_verbatim=true&keyterms=N%C3%A9bula+Uno&keyterms=Priya+%26+Co HTTP/1.1";
-        assert!(lines.next() == Some(expected), "the request line is wrong");
-        let mut names = Vec::new();
-        for line in lines {
-            let (name, value) = line.split_once(": ").unwrap();
-            names.push(name.to_ascii_lowercase());
-            assert_eq!(name == "xi-api-key", value.contains(KEY), "{name}");
-        }
-        names.sort();
-        let handshake = [
-            "connection",
-            "host",
-            "sec-websocket-key",
-            "sec-websocket-version",
-            "upgrade",
-            "xi-api-key",
-        ];
-        assert_eq!(names, handshake);
+            assert!(lines.next() == Some(expected), "the request line is wrong");
+            let mut names = Vec::new();
+            for line in lines {
+                let (name, value) = line.split_once(": ").unwrap();
+                names.push(name.to_ascii_lowercase());
+                if name == "xi-api-key" {
+                    assert!(value == key, "the header does not hold the current key");
+                } else {
+                    assert!(!value.contains(key), "another header holds the key");
+                }
+            }
+            names.sort();
+            let handshake = [
+                "connection",
+                "host",
+                "sec-websocket-key",
+                "sec-websocket-version",
+                "upgrade",
+                "xi-api-key",
+            ];
+            assert!(names == handshake, "the upgrade has other headers");
 
-        // Silence is audio like any other. The pieces fit no chunk.
-        let mut captured = speech(0, 3 * CHUNK + 250);
-        captured.extend(vec![0; 40 * CHUNK]);
-        captured.extend(speech(9_000, 5 * CHUNK + 37));
-        for piece in captured.chunks(441) {
-            live.ingress.push(piece).unwrap();
-        }
-        tick(Duration::from_secs(9)).await;
-        stop(&mut live);
-        let mut peer = upgrade.complete(Protocol::Scribe).await;
-        let heard = hear(&mut peer, captured.len()).await;
-        assert!(heard == captured, "the audio changed");
-        settle().await;
-        tick(QUIET).await;
-        peer.finish(0, "toma nota").await;
-        assert_text(live.session.finished().await, "toma nota");
-    });
+            // Silence is audio like any other. The pieces fit no chunk.
+            let mut captured = speech(0, 3 * CHUNK + 250);
+            captured.extend(vec![0; 40 * CHUNK]);
+            captured.extend(speech(9_000, 5 * CHUNK + 37));
+            for piece in captured.chunks(441) {
+                live.ingress.push(piece).unwrap();
+            }
+            tick(Duration::from_secs(9)).await;
+            stop(&mut live);
+            let mut peer = upgrade.complete(Protocol::Scribe).await;
+            let heard = hear(&mut peer, captured.len()).await;
+            assert!(heard == captured, "the audio changed");
+            settle().await;
+            tick(QUIET).await;
+            peer.finish(0, "toma nota").await;
+            assert_text(live.session.finished().await, "toma nota");
+        });
+    }
 }
 
 #[test]
@@ -221,6 +229,89 @@ fn a_segment_nobody_asked_for_never_answers_a_later_commit() {
         live.shows("todavía no", "").await;
         peer.make_room(STALLS_SOON).await;
         peer.finish(1, "ahora sí").await;
+        assert_text(live.session.finished().await, "todavía no ahora sí");
+    });
+}
+
+// Keep: a segment read too late would end the dictation before its last words.
+#[test]
+fn a_segment_unread_when_the_quiet_ends_never_answers_the_final_commit() {
+    // The answer to a ping holds up the segment.
+    run(async {
+        let key = Arc::new(KEY.into());
+        let (mut live, mut peer, wire) = wired(Protocol::Scribe, key, STALLS_SOON).await;
+        stop(&mut live);
+        settle().await;
+        peer.fill_the_wire().await;
+        peer.long_ping().await;
+        settle().await;
+        assert!(wire.is_stalled(), "the answer has left");
+        peer.committed(0, "en la pausa").await;
+        tick(QUIET).await;
+        peer.make_room(STALLS_SOON).await;
+        peer.expect(Sent::Commit).await;
+        settle().await;
+        let finished = live.session.finished().now_or_never();
+        assert!(finished.is_none(), "the earlier segment ended the session");
+        peer.interim(1, "y al").await;
+        live.shows("en la pausa", " y al").await;
+        peer.finalized(1, "y al final").await;
+        assert_eq!(peer.rest().await, [Sent::Close]);
+        assert_text(live.session.finished().await, "en la pausa y al final");
+    });
+}
+
+#[test]
+fn a_segment_unread_when_the_last_audio_leaves_never_answers_the_periodic_commit() {
+    // The answer to a ping holds up a revision and the segment.
+    run(async {
+        let key = Arc::new(KEY.into());
+        let (mut live, mut peer, wire) = wired(Protocol::Scribe, key, STALLS_SOON).await;
+        speak(&mut live, &mut peer, PERIOD - 1).await;
+        peer.fill_the_wire().await;
+        live.ingress.push(&speech(0, CHUNK)).unwrap();
+        settle().await;
+        peer.long_ping().await;
+        settle().await;
+        assert!(wire.is_stalled(), "the audio has left");
+        peer.interim(0, "por su").await;
+        peer.committed(0, "por su cuenta").await;
+        peer.make_room(STALLS_SOON).await;
+        hear(&mut peer, CHUNK).await;
+        peer.expect(Sent::Commit).await;
+        live.shows("por su cuenta", "").await;
+        // The final commit waits for the answer to this one.
+        stop(&mut live);
+        peer.expect_nothing_for(2 * QUIET).await;
+        peer.committed(1, "a su hora").await;
+        live.shows("por su cuenta a su hora", "").await;
+        peer.finish(2, "y el final").await;
+        let expected = "por su cuenta a su hora y el final";
+        assert_text(live.session.finished().await, expected);
+    });
+}
+
+#[test]
+fn a_segment_unread_when_a_stalled_commit_leaves_never_answers_it() {
+    // The ping before the segment stops the session from reading.
+    run(async {
+        let key = Arc::new(KEY.into());
+        let (mut live, mut peer, wire) = wired(Protocol::Scribe, key, STALLS_SOON).await;
+        stop(&mut live);
+        settle().await;
+        peer.fill_the_wire().await;
+        tick(QUIET).await;
+        assert!(wire.is_stalled(), "the commit has left");
+        peer.long_ping().await;
+        peer.committed(0, "todavía no").await;
+        settle().await;
+        peer.make_room(STALLS_SOON).await;
+        peer.expect(Sent::Commit).await;
+        settle().await;
+        let finished = live.session.finished().now_or_never();
+        assert!(finished.is_none(), "the earlier segment ended the session");
+        peer.finalized(1, "ahora sí").await;
+        assert_eq!(peer.rest().await, [Sent::Close]);
         assert_text(live.session.finished().await, "todavía no ahora sí");
     });
 }
@@ -491,8 +582,10 @@ fn each_documented_error_ends_the_session_and_only_a_refused_key_becomes_invalid
         keys.save("invented-key-next");
         let finished = live.session.finished().await;
         assert_eq!(finished, Err(LiveFailure::KeyChanged));
-        assert!(live.refusals.lock().unwrap().is_empty());
-        assert!(keys.current().is_current());
+        let refusals = live.refusals.lock().unwrap().len();
+        assert_eq!(refusals, 0, "the session reported a key");
+        let current = keys.current().is_current();
+        assert!(current, "the new key became invalid");
     });
 }
 

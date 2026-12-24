@@ -1,3 +1,5 @@
+use serde_json::json;
+
 use super::*;
 use crate::providers::live::transport::Endpoint;
 
@@ -25,12 +27,17 @@ fn text(frame: Frame) -> String {
 #[test]
 fn the_compiled_origin_is_the_providers_and_the_key_is_a_sensitive_header() {
     let adapter = ScribeLive::new(&AUTOMATIC);
-    assert_eq!(adapter.origin(), "wss://api.elevenlabs.io");
+    let is_origin = adapter.origin() == "wss://api.elevenlabs.io";
+    assert!(is_origin, "another origin is compiled in");
     let endpoint = Endpoint::new(adapter.origin(), &adapter.path_and_query()).unwrap();
-    assert_eq!(endpoint.destination(), ("api.elevenlabs.io", 443));
-    let (name, value) = adapter.credential("invented-key-41c7").unwrap();
-    assert_eq!(name, "xi-api-key");
-    assert!(value == "invented-key-41c7" && value.is_sensitive());
+    let is_destination = endpoint.destination() == ("api.elevenlabs.io", 443);
+    assert!(is_destination, "the session connects elsewhere");
+    for key in ["invented-key-41c7", "invented-key-next"] {
+        let (name, value) = adapter.credential(key).unwrap();
+        assert!(name == "xi-api-key", "the key is in another header");
+        assert!(value == key, "the header holds something else");
+        assert!(value.is_sensitive(), "the header may be printed");
+    }
 }
 
 #[test]
@@ -108,7 +115,7 @@ fn the_newest_terms_that_fit_are_sent_whole_and_in_saved_order() {
 
     // What only the batch model refuses: long terms, many words and brackets.
     let batch = terms(["uno dos tres cuatro cinco seis siete [ocho] {nueve} diez once doce"]);
-    assert!(kept(&batch) == batch);
+    assert!(kept(&batch) == batch, "a limit of the batch model applies");
 }
 
 #[test]
@@ -129,16 +136,18 @@ fn the_whole_encoded_address_stays_within_its_limit() {
             phrasebook: &phrasebook,
             ..AUTOMATIC
         };
-        assert!(options.keyterms() == phrasebook[2 - sent..]);
-        assert!(length(&options) <= LIMIT);
+        let kept = options.keyterms() == phrasebook[2 - sent..];
+        assert!(kept, "{sent} terms fit");
+        assert!(length(&options) <= LIMIT, "the address is too long");
         if extra == 0 {
-            assert_eq!(length(&options), LIMIT);
+            assert!(length(&options) == LIMIT, "the address could be longer");
             // Every other parameter takes from the same limit.
             let options = ScribeOptions {
                 remove_fillers: true,
                 ..options
             };
-            assert!(options.keyterms() == phrasebook[1..]);
+            let kept = options.keyterms() == phrasebook[1..];
+            assert!(kept, "the filler choice takes no room");
         }
     }
 }
@@ -148,16 +157,15 @@ fn audio_and_commits_are_the_documented_messages() {
     let adapter = ScribeLive::new(&AUTOMATIC);
     // These bytes need both characters that the URL alphabet of base64 replaces.
     let chunk = text(adapter.audio(&[1, -2, -1025]));
-    assert!(
-        chunk
-            == r#"{"message_type":"input_audio_chunk","audio_base_64":"AQD+///7","commit":false,"sample_rate":16000}"#
-    );
+    let documented = r#"{"message_type":"input_audio_chunk","audio_base_64":"AQD+///7","commit":false,"sample_rate":16000}"#;
+    assert!(chunk == documented, "the audio message is another");
     let commit = r#"{"message_type":"input_audio_chunk","audio_base_64":"","commit":true,"sample_rate":16000}"#;
     let stop = adapter.stop();
-    assert!(text(stop.finish) == commit);
+    assert!(text(stop.finish) == commit, "the final commit is another");
     assert!(stop.end.is_none());
     let periodic = adapter.periodic_commit().unwrap();
-    assert!(text(periodic.frame) == commit);
+    let is_commit = text(periodic.frame) == commit;
+    assert!(is_commit, "the periodic commit is another");
     assert!(adapter.keep_alive().is_none());
 
     // The session relies on every frame being far smaller than what the socket library keeps.
@@ -188,6 +196,14 @@ fn a_message_without_what_the_documentation_requires_is_malformed() {
         r#"{"message_type":"warning"}"#,
         r#"{"message_type":"quota_exceeded"}"#,
         r#"{"message_type":"auth_error","error":{"text":"a"}}"#,
+        // An optional field may be absent, and may not have another type.
+        r#"{"message_type":"partial_transcript","text":"a","language_code":7}"#,
+        r#"{"message_type":"committed_transcript","text":"a","segment_index":"4"}"#,
+        r#"{"message_type":"committed_transcript","text":"a","segment_index":4.5}"#,
+        r#"{"message_type":"committed_transcript_with_timestamps","text":"a","words":7}"#,
+        r#"{"message_type":"committed_transcript_with_timestamps","text":"a","words":{}}"#,
+        r#"{"message_type":"committed_transcript_with_timestamps","text":"a","language_code":[]}"#,
+        r#"{"message_type":"session_started","session_id":"a","config":{},"resume_token":7}"#,
     ]
     .into_iter()
     .enumerate()
@@ -195,6 +211,30 @@ fn a_message_without_what_the_documentation_requires_is_malformed() {
         let mut adapter = ScribeLive::new(&AUTOMATIC);
         assert!(adapter.decode(message, true).is_err(), "message {case}");
         assert_eq!(adapter.report(), Some(LiveReport::default()), "{case}");
+    }
+    for (field, wrong) in [
+        ("sample_rate", json!("16000")),
+        ("sample_rate", json!(16_000.5)),
+        ("audio_format", json!(7)),
+        ("language_code", json!(["es"])),
+        ("commit_strategy", json!(true)),
+        ("vad_silence_threshold_secs", json!("1.5")),
+        ("vad_threshold", json!([])),
+        ("min_speech_duration_ms", json!("100")),
+        ("min_silence_duration_ms", json!({})),
+        ("model_id", json!(3)),
+        ("enable_logging", json!("true")),
+        ("include_timestamps", json!(0)),
+        ("include_language_detection", json!("false")),
+        ("keyterms", json!("a")),
+        ("keyterms", json!([7])),
+        ("no_verbatim", json!(1)),
+    ] {
+        let started = json!({
+            "message_type": "session_started", "session_id": "a", "config": { field: wrong },
+        });
+        let read = ScribeLive::new(&AUTOMATIC).decode(&started.to_string(), true);
+        assert!(read.is_err(), "session_started with another {field}");
     }
 }
 
@@ -204,9 +244,17 @@ fn what_the_session_does_not_need_is_ignored_and_only_unknown_types_are_counted(
     for (case, message) in [
         // With the token the documentation's text names and its schema does not.
         r#"{"message_type":"session_started","session_id":"a","config":{},"resume_token":"b"}"#,
-        r#"{"message_type":"session_started","session_id":"a","config":{"model_id":"c"}}"#,
+        r#"{"message_type":"session_started","session_id":"a","config":{
+            "sample_rate":16000,"audio_format":"pcm_16000","language_code":"es",
+            "commit_strategy":"manual","vad_silence_threshold_secs":1.5,"vad_threshold":0.4,
+            "min_speech_duration_ms":100,"min_silence_duration_ms":100,"model_id":"c",
+            "enable_logging":true,"include_timestamps":false,"include_language_detection":false,
+            "keyterms":["d"],"no_verbatim":false,"invented_field":7}}"#,
+        r#"{"message_type":"session_started","session_id":"a","config":{
+            "language_code":null,"keyterms":null},"resume_token":null}"#,
         r#"{"message_type":"committed_transcript_with_timestamps","text":"a"}"#,
         r#"{"message_type":"committed_transcript_with_timestamps","text":"a","language_code":null,"words":null}"#,
+        r#"{"message_type":"committed_transcript_with_timestamps","text":"a","language_code":"es","words":[{}]}"#,
         r#"{"message_type":"warning","warning":"a"}"#,
     ]
     .into_iter()
@@ -216,8 +264,20 @@ fn what_the_session_does_not_need_is_ignored_and_only_unknown_types_are_counted(
     }
     assert_eq!(adapter.report(), Some(LiveReport::default()));
 
+    for language in ["null", r#""es""#] {
+        let partial = format!(
+            r#"{{"message_type":"partial_transcript","text":"a","language_code":{language}}}"#
+        );
+        let read = adapter.decode(&partial, true);
+        assert!(
+            matches!(read, Ok(Some(LiveEvent::Interim(_)))),
+            "a partial was refused"
+        );
+    }
+
     let mut count = |requested, message| {
-        assert!(adapter.decode(message, requested).is_ok());
+        let read = adapter.decode(message, requested);
+        assert!(read.is_ok(), "a message was refused");
         let report = adapter.report().unwrap();
         (report.unknown_messages, report.unsolicited_commits)
     };
@@ -230,7 +290,8 @@ fn what_the_session_does_not_need_is_ignored_and_only_unknown_types_are_counted(
     adapter.report.unknown_messages = u32::MAX;
     adapter.report.unsolicited_commits = u32::MAX;
     for message in [unknown, committed] {
-        assert!(adapter.decode(message, false).is_ok());
+        let read = adapter.decode(message, false);
+        assert!(read.is_ok(), "a message was refused");
     }
     let report = adapter.report().unwrap();
     let counts = (report.unknown_messages, report.unsolicited_commits);

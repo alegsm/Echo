@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use futures_util::{Sink, Stream};
+use tokio::task::coop;
 use tokio::time::{sleep_until, Instant, Sleep};
 use tokio_tungstenite::tungstenite::protocol::Message;
 
@@ -21,6 +22,8 @@ use crate::providers::live::{
 const PING_EVERY: Duration = Duration::from_secs(10);
 /// How long the provider may take to answer a ping or a commit.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
+/// More messages than a provider leaves unread unless it never stops sending.
+const BACKLOG: usize = 1_000;
 
 /// Why a message leaves, which decides what the session does once it has.
 enum Purpose {
@@ -67,6 +70,9 @@ pub(super) struct Exchange<'a, A> {
     ping: Option<(Bytes, Instant)>,
     /// When the outstanding request for committed text must be answered.
     request: Option<Instant>,
+    /// How many of the next messages may have arrived before the request for committed text left.
+    /// They do not answer it. None are left once a read has found nothing.
+    unheard: usize,
     audio_ended: bool,
     last_audio: Instant,
     last_message: Instant,
@@ -90,6 +96,7 @@ impl<'a, A: LiveAdapter> Exchange<'a, A> {
             next_ping: now + PING_EVERY,
             ping: None,
             request: None,
+            unheard: 0,
             audio_ended: false,
             last_audio: now,
             last_message: now,
@@ -107,9 +114,14 @@ impl<'a, A: LiveAdapter> Exchange<'a, A> {
         Poll::Ready(ended)
     }
 
-    /// Writes, reads and takes audio until none of them can go on, then waits for all of them
+    /// Reads, takes audio and writes until none of them can go on, then waits for all of them
     /// together. A message that stalls therefore never holds up a read, and a provider that never
     /// stops talking or pinging never holds up a message.
+    ///
+    /// A request for committed text is the exception. What arrived before it left must not pass
+    /// for its answer, so it starts only right after a read that found nothing. A provider that
+    /// never stops talking holds it up for `BACKLOG` messages at most, and the drain deadline is
+    /// checked with each of them.
     ///
     /// Only the unsent answer to a ping holds up reads. The socket library would write it during
     /// the read and not tell that the output was empty. Without such an answer a read never writes,
@@ -122,12 +134,17 @@ impl<'a, A: LiveAdapter> Exchange<'a, A> {
         loop {
             // For what is due. A bound is checked and set by the clock of its own `admit`.
             let now = Instant::now();
-            let wrote = self.poll_write(context)?;
+            let read = self.pong.is_none() && self.poll_read(context)?;
+            // A turn that has done enough reads nothing either, whatever is there.
+            let silent = !read && self.pong.is_none() && coop::has_budget_remaining();
+            if silent && self.request.is_some() {
+                self.unheard = 0;
+            }
+            let queued = self.poll_queue(now, context)?;
+            let wrote = self.poll_write(silent, context)?;
             if self.phase == Phase::Leaving && self.is_idle() {
                 return Poll::Ready(Ok(()));
             }
-            let read = self.pong.is_none() && self.poll_read(context)?;
-            let queued = self.poll_queue(now, context)?;
             if read || wrote || queued {
                 continue;
             }
@@ -198,15 +215,14 @@ impl<'a, A: LiveAdapter> Exchange<'a, A> {
             let spoken = audio_duration(self.uncommitted_samples);
             let periodic = self.periodic.as_ref();
             if let Some(commit) = periodic.filter(|commit| commit.audio <= spoken) {
-                let commit = message(commit.frame.clone());
+                let commit = commit.frame.clone();
                 self.uncommitted_samples = 0;
-                self.outbox.push_back((Purpose::Request, commit));
+                self.queue_request(commit);
                 return;
             }
             if self.audio_ended && self.last_audio + self.stop.quiet <= now {
-                let finish = message(self.stop.finish.clone());
                 self.phase = Phase::Finishing;
-                self.outbox.push_back((Purpose::Request, finish));
+                self.queue_request(self.stop.finish.clone());
                 return;
             }
         }
@@ -216,6 +232,11 @@ impl<'a, A: LiveAdapter> Exchange<'a, A> {
                 self.outbox.push_back((Purpose::Other, frame));
             }
         }
+    }
+
+    fn queue_request(&mut self, frame: Frame) {
+        self.unheard = BACKLOG;
+        self.outbox.push_back((Purpose::Request, message(frame)));
     }
 
     /// The next moment at which something can be due or late.
@@ -251,7 +272,8 @@ impl<'a, A: LiveAdapter> Exchange<'a, A> {
         };
         // One that is still on its way has not reached the provider, so nothing answers it yet.
         let leaving = matches!(self.writing, Some((Purpose::Request, _)));
-        let requested = self.request.is_some() && !leaving;
+        let requested = self.request.is_some() && !leaving && self.unheard == 0;
+        self.unheard = self.unheard.saturating_sub(1);
         let adapter = &mut self.task.adapter;
         let event = match &message {
             // Too late to change the result.
@@ -310,10 +332,23 @@ impl<'a, A: LiveAdapter> Exchange<'a, A> {
     }
 
     /// Sees out what the socket already holds and then starts the next message, so a provider
-    /// that pings without a pause gets its answers and no message loses its turn to them.
-    fn poll_write(&mut self, context: &mut Context<'_>) -> Result<bool, LiveFailure> {
+    /// that pings without a pause gets its answers and no message loses its turn to them. `silent`
+    /// says that a read has just found nothing.
+    fn poll_write(&mut self, silent: bool, context: &mut Context<'_>) -> Result<bool, LiveFailure> {
+        let requesting = matches!(self.writing, Some((Purpose::Request, _)));
         let flushed = self.poll_flush(context)?;
-        if self.writing.is_some() || self.pong.is_some() || self.outbox.is_empty() {
+        if flushed && requesting {
+            // It had to wait, and what came meanwhile may still be unread.
+            self.unheard = BACKLOG;
+        }
+        let starts = match self.outbox.front() {
+            None => false,
+            Some((Purpose::Request, _)) => {
+                silent || (self.unheard == 0 && coop::has_budget_remaining())
+            }
+            Some(_) => true,
+        };
+        if self.writing.is_some() || self.pong.is_some() || !starts {
             return Ok(flushed);
         }
         let (ready, _) = self.admit(|socket| socket.poll_ready(context))?;
@@ -327,7 +362,10 @@ impl<'a, A: LiveAdapter> Exchange<'a, A> {
         started.map_err(TransportError::from)?;
         match &purpose {
             Purpose::Ping(nonce) => self.ping = Some((nonce.clone(), now + ANSWER_TIMEOUT)),
-            Purpose::Request => self.request = Some(now + ANSWER_TIMEOUT),
+            Purpose::Request => {
+                self.request = Some(now + ANSWER_TIMEOUT);
+                self.unheard = 0;
+            }
             Purpose::Audio { .. } | Purpose::Other => {}
         }
         self.writing = Some((purpose, now + WRITE_TIMEOUT));

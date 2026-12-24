@@ -205,7 +205,8 @@ fn each_session_logs_one_record_without_the_key_or_a_word() {
         "the four sessions wrote {} records, or one with other values",
         records.len()
     );
-    assert!(records.iter().all(|line| is_clean(line)));
+    let clean = records.iter().all(|line| is_clean(line));
+    assert!(clean, "a record holds the key or a word");
 }
 
 /// Ends one Scribe session in every way that leaves another record. Each field a provider can fill
@@ -240,7 +241,8 @@ async fn end_scribe_sessions(debug_log: bool) {
     live.session.stop(Instant::now());
     live.ingress.finish();
     for _ in 0..4 {
-        assert!(matches!(peer.next().await, Some(Sent::Audio(_))));
+        let is_audio = matches!(peer.next().await, Some(Sent::Audio(_)));
+        assert!(is_audio, "the session sent something else");
     }
     settle().await;
     tick(Duration::from_millis(500)).await;

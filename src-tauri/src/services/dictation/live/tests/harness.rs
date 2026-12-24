@@ -157,7 +157,7 @@ impl Sent {
     fn read(protocol: Protocol, message: Message) -> Option<Self> {
         let samples = |bytes: &[u8]| {
             let pairs = bytes.chunks_exact(2);
-            assert!(pairs.remainder().is_empty());
+            assert!(pairs.remainder().is_empty(), "half a sample was sent");
             pairs
                 .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
                 .collect::<Vec<_>>()

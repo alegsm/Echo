@@ -197,6 +197,45 @@ impl ScribeError {
     }
 }
 
+type OptionalField = (&'static str, fn(&Value) -> bool);
+
+/// What the documentation puts into the details of a session. Echo reads none of it.
+const SESSION_CONFIG: [OptionalField; 14] = [
+    ("sample_rate", is_integer),
+    ("audio_format", Value::is_string),
+    ("language_code", Value::is_string),
+    ("commit_strategy", Value::is_string),
+    ("vad_silence_threshold_secs", Value::is_number),
+    ("vad_threshold", Value::is_number),
+    ("min_speech_duration_ms", is_integer),
+    ("min_silence_duration_ms", is_integer),
+    ("model_id", Value::is_string),
+    ("enable_logging", Value::is_boolean),
+    ("include_timestamps", Value::is_boolean),
+    ("include_language_detection", Value::is_boolean),
+    ("keyterms", is_list_of_strings),
+    ("no_verbatim", Value::is_boolean),
+];
+
+fn is_integer(value: &Value) -> bool {
+    value.is_i64() || value.is_u64()
+}
+
+fn is_list_of_strings(value: &Value) -> bool {
+    let items = value.as_array();
+    items.is_some_and(|items| items.iter().all(Value::is_string))
+}
+
+/// Refuses a field of another type than the documented one. Each may be absent or null.
+fn check_optional(object: &Value, fields: &[OptionalField]) -> Result<(), Malformed> {
+    let is_documented = |(name, has_type): &OptionalField| {
+        let value = &object[*name];
+        value.is_null() || has_type(value)
+    };
+    let documented = fields.iter().all(is_documented);
+    documented.then_some(()).ok_or(Malformed)
+}
+
 pub(crate) struct ScribeLive {
     path_and_query: String,
     /// The number of the segment that Scribe is still revising.
@@ -277,10 +316,12 @@ impl LiveAdapter for ScribeLive {
         match required("message_type")? {
             "partial_transcript" => {
                 let span = self.span(required("text")?);
+                check_optional(&message, &[("language_code", Value::is_string)])?;
                 return Ok(Some(LiveEvent::Interim(span)));
             }
             "committed_transcript" => {
                 let span = self.span(required("text")?);
+                check_optional(&message, &[("segment_index", is_integer)])?;
                 self.segment += 1;
                 if !requested {
                     let count = &mut self.report.unsolicited_commits;
@@ -294,10 +335,17 @@ impl LiveAdapter for ScribeLive {
             "session_started" => {
                 required("session_id")?;
                 message["config"].as_object().ok_or(Malformed)?;
+                check_optional(&message["config"], &SESSION_CONFIG)?;
+                check_optional(&message, &[("resume_token", Value::is_string)])?;
             }
             // It repeats the committed text before it.
             "committed_transcript_with_timestamps" => {
                 required("text")?;
+                let fields: [OptionalField; 2] = [
+                    ("language_code", Value::is_string),
+                    ("words", Value::is_array),
+                ];
+                check_optional(&message, &fields)?;
             }
             "warning" => {
                 required("warning")?;
