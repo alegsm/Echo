@@ -70,9 +70,8 @@ pub(super) struct Exchange<'a, A> {
     ping: Option<(Bytes, Instant)>,
     /// When the outstanding request for committed text must be answered.
     request: Option<Instant>,
-    /// How many of the next messages may have arrived before the request for committed text left.
-    /// They do not answer it. None are left once a read has found nothing.
-    unheard: usize,
+    /// How many messages were read since the last request for committed text was queued.
+    heard: usize,
     audio_ended: bool,
     last_audio: Instant,
     last_message: Instant,
@@ -96,7 +95,7 @@ impl<'a, A: LiveAdapter> Exchange<'a, A> {
             next_ping: now + PING_EVERY,
             ping: None,
             request: None,
-            unheard: 0,
+            heard: 0,
             audio_ended: false,
             last_audio: now,
             last_message: now,
@@ -119,9 +118,15 @@ impl<'a, A: LiveAdapter> Exchange<'a, A> {
     /// stops talking or pinging never holds up a message.
     ///
     /// A request for committed text is the exception. What arrived before it left must not pass
-    /// for its answer, so it starts only right after a read that found nothing. A provider that
-    /// never stops talking holds it up for `BACKLOG` messages at most, and the drain deadline is
-    /// checked with each of them.
+    /// for its answer, so it starts right after a read that found nothing, and one that stalls is
+    /// tried again only after such a read. A provider that never stops talking holds it up for
+    /// `BACKLOG` messages at most, and the drain deadline is checked with each of them.
+    ///
+    /// A stalled request can also leave without such a read, because the answer to a ping held up
+    /// reads or the messages were too many. Then what can be read at once may be older than the
+    /// request and does not answer it. That holds for `BACKLOG` messages at most and only within
+    /// this call. After a wait nothing tells an old message from the answer, and a lost answer
+    /// would fail the dictation.
     ///
     /// Only the unsent answer to a ping holds up reads. The socket library would write it during
     /// the read and not tell that the output was empty. Without such an answer a read never writes,
@@ -131,17 +136,27 @@ impl<'a, A: LiveAdapter> Exchange<'a, A> {
     /// Every turn goes through `admit` before it waits: it flushes the answer, or else it reads.
     fn converse(&mut self, context: &mut Context<'_>) -> Poll<Result<(), LiveFailure>> {
         self.task.guard.control.wake_on_signal(context);
+        // How many of the next messages do not answer the request that has just left.
+        let mut unheard = 0;
         loop {
             // For what is due. A bound is checked and set by the clock of its own `admit`.
             let now = Instant::now();
-            let read = self.pong.is_none() && self.poll_read(context)?;
-            // A turn that has done enough reads nothing either, whatever is there.
-            let silent = !read && self.pong.is_none() && coop::has_budget_remaining();
-            if silent && self.request.is_some() {
-                self.unheard = 0;
+            let reads = self.pong.is_none();
+            let too_early = unheard > 0 && reads && coop::has_budget_remaining();
+            let read = reads && self.poll_read(too_early, context)?;
+            unheard = if read && too_early { unheard - 1 } else { 0 };
+            let requesting = self.is_requesting();
+            if read && requesting && self.pong.is_none() && self.heard < BACKLOG {
+                continue;
             }
+            // A turn that has done enough reads nothing either, whatever is there. Tokio then
+            // wakes the task again at once.
+            let silent = !read && reads && coop::has_budget_remaining();
             let queued = self.poll_queue(now, context)?;
             let wrote = self.poll_write(silent, context)?;
+            if requesting && !self.is_requesting() && !silent {
+                unheard = BACKLOG;
+            }
             if self.phase == Phase::Leaving && self.is_idle() {
                 return Poll::Ready(Ok(()));
             }
@@ -157,6 +172,11 @@ impl<'a, A: LiveAdapter> Exchange<'a, A> {
     /// Whether no message waits or is on its way.
     fn is_idle(&self) -> bool {
         self.outbox.is_empty() && self.writing.is_none()
+    }
+
+    /// Whether a request for committed text is on its way.
+    fn is_requesting(&self) -> bool {
+        matches!(self.writing, Some((Purpose::Request, _)))
     }
 
     /// The bounds of everything the session waits for, and how it fails once one has passed.
@@ -235,7 +255,7 @@ impl<'a, A: LiveAdapter> Exchange<'a, A> {
     }
 
     fn queue_request(&mut self, frame: Frame) {
-        self.unheard = BACKLOG;
+        self.heard = 0;
         self.outbox.push_back((Purpose::Request, message(frame)));
     }
 
@@ -262,18 +282,22 @@ impl<'a, A: LiveAdapter> Exchange<'a, A> {
             .fold(now + KEY_CHECK_EVERY, Instant::min)
     }
 
-    /// Called only while no answer to a ping is unsent.
-    fn poll_read(&mut self, context: &mut Context<'_>) -> Result<bool, LiveFailure> {
+    /// Called only while no answer to a ping is unsent. `too_early` says that a message read now
+    /// may be older than the outstanding request.
+    fn poll_read(
+        &mut self,
+        too_early: bool,
+        context: &mut Context<'_>,
+    ) -> Result<bool, LiveFailure> {
         let (next, now) = self.admit(|socket| socket.poll_next(context))?;
         let message = match next {
             Poll::Pending => return Ok(false),
             Poll::Ready(None) => return Err(LiveFailure::Disconnected),
             Poll::Ready(Some(message)) => message.map_err(TransportError::from)?,
         };
+        self.heard += 1;
         // One that is still on its way has not reached the provider, so nothing answers it yet.
-        let leaving = matches!(self.writing, Some((Purpose::Request, _)));
-        let requested = self.request.is_some() && !leaving && self.unheard == 0;
-        self.unheard = self.unheard.saturating_sub(1);
+        let requested = self.request.is_some() && !self.is_requesting() && !too_early;
         let adapter = &mut self.task.adapter;
         let event = match &message {
             // Too late to change the result.
@@ -335,16 +359,11 @@ impl<'a, A: LiveAdapter> Exchange<'a, A> {
     /// that pings without a pause gets its answers and no message loses its turn to them. `silent`
     /// says that a read has just found nothing.
     fn poll_write(&mut self, silent: bool, context: &mut Context<'_>) -> Result<bool, LiveFailure> {
-        let requesting = matches!(self.writing, Some((Purpose::Request, _)));
         let flushed = self.poll_flush(context)?;
-        if flushed && requesting {
-            // It had to wait, and what came meanwhile may still be unread.
-            self.unheard = BACKLOG;
-        }
         let starts = match self.outbox.front() {
             None => false,
             Some((Purpose::Request, _)) => {
-                silent || (self.unheard == 0 && coop::has_budget_remaining())
+                silent || (self.heard >= BACKLOG && coop::has_budget_remaining())
             }
             Some(_) => true,
         };
@@ -362,10 +381,7 @@ impl<'a, A: LiveAdapter> Exchange<'a, A> {
         started.map_err(TransportError::from)?;
         match &purpose {
             Purpose::Ping(nonce) => self.ping = Some((nonce.clone(), now + ANSWER_TIMEOUT)),
-            Purpose::Request => {
-                self.request = Some(now + ANSWER_TIMEOUT);
-                self.unheard = 0;
-            }
+            Purpose::Request => self.request = Some(now + ANSWER_TIMEOUT),
             Purpose::Audio { .. } | Purpose::Other => {}
         }
         self.writing = Some((purpose, now + WRITE_TIMEOUT));

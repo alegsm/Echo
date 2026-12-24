@@ -23,6 +23,8 @@ const ANSWER_BOUND: Duration = Duration::from_secs(5);
 /// How many chunks fill the 25 s between two commits, and the 5 s that may follow one.
 const PERIOD: usize = 250;
 const UNANSWERED: usize = 50;
+/// What the message with one whole chunk takes on the wire. It is longer than `STALLS_SOON`.
+const AUDIO_MESSAGE: usize = 8 + 90 + 4_268;
 /// More than any test here leaves unread.
 const ROOMY: usize = 1024 * 1024;
 
@@ -96,7 +98,9 @@ fn the_provider_receives_the_settings_and_every_sample_as_it_was_captured() {
             };
             let mut live = start_scribe(&options, keys.current(), true);
             let upgrade = live.listener.accept().await;
-            let mut lines = upgrade.head.trim_end().lines();
+            // Nothing but the end of the request is taken off, so an altered value shows.
+            let head = upgrade.head.strip_suffix("\r\n\r\n").unwrap();
+            let mut lines = head.split("\r\n");
             let expected = "GET /v1/speech-to-text/realtime?model_id=scribe_v3_live\
              &audio_format=pcm_16000&commit_strategy=manual&language_code=es\
              &secondary_languages=en&secondary_languages=pt&multilang_mode=true\
@@ -313,6 +317,96 @@ fn a_segment_unread_when_a_stalled_commit_leaves_never_answers_it() {
         peer.finalized(1, "ahora sí").await;
         assert_eq!(peer.rest().await, [Sent::Close]);
         assert_text(live.session.finished().await, "todavía no ahora sí");
+    });
+}
+
+#[test]
+fn a_segment_behind_a_ping_never_answers_the_stalled_commit_that_finds_room() {
+    run(async {
+        let key = Arc::new(KEY.into());
+        let (mut live, mut peer, wire) = wired(Protocol::Scribe, key, STALLS_SOON).await;
+        stop(&mut live);
+        settle().await;
+        peer.fill_the_wire().await;
+        tick(QUIET).await;
+        assert!(wire.is_stalled(), "the commit has left");
+        // All this is there when the session goes on, with room for the commit alone.
+        peer.committed(0, "todavía").await;
+        peer.long_ping().await;
+        peer.committed(1, "no").await;
+        peer.make_room(LONG_ANSWER).await;
+        settle().await;
+        assert!(wire.is_stalled(), "the answer to the ping has left");
+        peer.make_room(STALLS_SOON - LONG_ANSWER).await;
+        peer.expect(Sent::Commit).await;
+        settle().await;
+        let finished = live.session.finished().now_or_never();
+        assert!(finished.is_none(), "an earlier segment ended the session");
+        peer.finalized(2, "ahora sí").await;
+        assert_eq!(peer.rest().await, [Sent::Close]);
+        assert_text(live.session.finished().await, "todavía no ahora sí");
+    });
+}
+
+/// Waits behind a full wire with a commit that has not left. Two pings then arrive, and there is
+/// room for the commit and the first answer only. The peer can answer the commit after this, and
+/// the session has not run since the commit reached the peer.
+async fn commit_leaves_before_a_blocked_answer(peer: &mut Peer, wire: &Wire) {
+    const ROOM: usize = 2 * LONG_ANSWER;
+    assert!(wire.is_stalled(), "the commit has left");
+    peer.long_ping().await;
+    peer.long_ping().await;
+    settle().await;
+    peer.make_room(ROOM).await;
+    settle().await;
+    assert!(wire.is_stalled(), "the second answer has left");
+    peer.make_room(STALLS_SOON - ROOM).await;
+    peer.expect(Sent::Commit).await;
+}
+
+// Keep: the session would wait for an answer it has thrown away.
+#[test]
+fn the_answer_to_a_stalled_final_commit_counts_behind_a_blocked_answer_to_a_ping() {
+    run(async {
+        let key = Arc::new(KEY.into());
+        let (mut live, mut peer, wire) = wired(Protocol::Scribe, key, STALLS_SOON).await;
+        stop(&mut live);
+        settle().await;
+        peer.fill_the_wire().await;
+        tick(QUIET).await;
+        commit_leaves_before_a_blocked_answer(&mut peer, &wire).await;
+        peer.finalized(0, "justo").await;
+        let (finished, _) = ends(&mut live.session, LIVE_DRAIN_TIMEOUT).await;
+        assert_text(finished, "justo");
+        assert_eq!(peer.rest().await, [Sent::Close]);
+    });
+}
+
+#[test]
+fn the_answer_to_a_stalled_periodic_commit_counts_behind_a_blocked_answer_to_a_ping() {
+    run(async {
+        let key = Arc::new(KEY.into());
+        let (mut live, mut peer, wire) = wired(Protocol::Scribe, key, STALLS_SOON).await;
+        speak(&mut live, &mut peer, PERIOD - 1).await;
+        peer.fill_the_wire().await;
+        live.ingress.push(&speech(0, CHUNK)).unwrap();
+        settle().await;
+        // The last audio leaves and fills the wire again.
+        peer.make_room(STALLS_SOON).await;
+        settle().await;
+        peer.make_room(AUDIO_MESSAGE - STALLS_SOON).await;
+        settle().await;
+        commit_leaves_before_a_blocked_answer(&mut peer, &wire).await;
+        peer.committed(0, "a su hora").await;
+        live.shows("a su hora", "").await;
+        // Only an answered commit lets the final one leave.
+        stop(&mut live);
+        settle().await;
+        tick(QUIET).await;
+        assert_eq!(peer.arrived(), [Sent::Commit]);
+        peer.finalized(1, "y el final").await;
+        assert_eq!(peer.rest().await, [Sent::Close]);
+        assert_text(live.session.finished().await, "a su hora y el final");
     });
 }
 

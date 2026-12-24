@@ -117,7 +117,7 @@ pub(crate) struct LiveReport {
     pub provider_error: Option<ScribeError>,
     /// Well-formed messages of a type the adapter does not know. It ignored them.
     pub unknown_messages: u32,
-    /// Final segments that came while no commit was outstanding.
+    /// Final segments that the session did not take as the answer to a commit.
     pub unsolicited_commits: u32,
 }
 
@@ -143,8 +143,8 @@ pub(crate) trait LiveAdapter: Send {
     fn tail(&self) -> Tail;
     /// Reads one complete text message, whose size `transport` limits. `None` means it carries
     /// nothing the session needs. Neither documented protocol answers in binary, so the session
-    /// refuses binary messages itself. `requested` says whether a request for committed text has
-    /// left and is not answered yet.
+    /// refuses binary messages itself. `requested` says whether the message may answer an
+    /// outstanding request for committed text.
     fn decode(&mut self, message: &str, requested: bool) -> Result<Option<LiveEvent>, Malformed>;
     fn keep_alive(&self) -> Option<KeepAlive>;
     fn periodic_commit(&self) -> Option<PeriodicCommit>;

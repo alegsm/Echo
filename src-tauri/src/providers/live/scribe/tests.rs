@@ -196,14 +196,12 @@ fn a_message_without_what_the_documentation_requires_is_malformed() {
         r#"{"message_type":"warning"}"#,
         r#"{"message_type":"quota_exceeded"}"#,
         r#"{"message_type":"auth_error","error":{"text":"a"}}"#,
-        // An optional field may be absent, and may not have another type.
-        r#"{"message_type":"partial_transcript","text":"a","language_code":7}"#,
-        r#"{"message_type":"committed_transcript","text":"a","segment_index":"4"}"#,
-        r#"{"message_type":"committed_transcript","text":"a","segment_index":4.5}"#,
+        // These optional fields have a documented type.
         r#"{"message_type":"committed_transcript_with_timestamps","text":"a","words":7}"#,
         r#"{"message_type":"committed_transcript_with_timestamps","text":"a","words":{}}"#,
         r#"{"message_type":"committed_transcript_with_timestamps","text":"a","language_code":[]}"#,
-        r#"{"message_type":"session_started","session_id":"a","config":{},"resume_token":7}"#,
+        r#"{"message_type":"session_started","session_id":"a","config":{"commit_strategy":true}}"#,
+        r#"{"message_type":"session_started","session_id":"a","config":{"commit_strategy":null}}"#,
     ]
     .into_iter()
     .enumerate()
@@ -212,29 +210,63 @@ fn a_message_without_what_the_documentation_requires_is_malformed() {
         assert!(adapter.decode(message, true).is_err(), "message {case}");
         assert_eq!(adapter.report(), Some(LiveReport::default()), "{case}");
     }
-    for (field, wrong) in [
-        ("sample_rate", json!("16000")),
-        ("sample_rate", json!(16_000.5)),
-        ("audio_format", json!(7)),
-        ("language_code", json!(["es"])),
-        ("commit_strategy", json!(true)),
-        ("vad_silence_threshold_secs", json!("1.5")),
-        ("vad_threshold", json!([])),
-        ("min_speech_duration_ms", json!("100")),
-        ("min_silence_duration_ms", json!({})),
-        ("model_id", json!(3)),
-        ("enable_logging", json!("true")),
-        ("include_timestamps", json!(0)),
-        ("include_language_detection", json!("false")),
-        ("keyterms", json!("a")),
-        ("keyterms", json!([7])),
-        ("no_verbatim", json!(1)),
+}
+
+// Keep: ElevenLabs documents no type for these, so a refusal would end a healthy session.
+#[test]
+fn a_field_without_a_documented_type_is_ignored_whatever_it_holds() {
+    let config = [
+        "sample_rate",
+        "audio_format",
+        "language_code",
+        "vad_silence_threshold_secs",
+        "vad_threshold",
+        "min_speech_duration_ms",
+        "min_silence_duration_ms",
+        "model_id",
+        "enable_logging",
+        "include_timestamps",
+        "include_language_detection",
+        "keyterms",
+        "no_verbatim",
+    ];
+    for value in [
+        json!(7),
+        json!("a"),
+        json!([7]),
+        json!({ "a": 7 }),
+        json!(null),
     ] {
-        let started = json!({
-            "message_type": "session_started", "session_id": "a", "config": { field: wrong },
-        });
-        let read = ScribeLive::new(&AUTOMATIC).decode(&started.to_string(), true);
-        assert!(read.is_err(), "session_started with another {field}");
+        let mut adapter = ScribeLive::new(&AUTOMATIC);
+        let mut decode = |message: Value| adapter.decode(&message.to_string(), true);
+        for field in config {
+            let read = decode(json!({
+                "message_type": "session_started", "session_id": "a", "config": { field: value },
+            }));
+            assert!(matches!(read, Ok(None)), "{field} was read");
+        }
+        let read = decode(json!({
+            "message_type": "session_started", "session_id": "a", "config": {},
+            "resume_token": value,
+        }));
+        assert!(matches!(read, Ok(None)), "resume_token was read");
+        let read = decode(json!({
+            "message_type": "partial_transcript", "text": "a", "language_code": value,
+        }));
+        let is_interim = matches!(read, Ok(Some(LiveEvent::Interim(_))));
+        assert!(is_interim, "the language_code of a partial was read");
+        let read = decode(json!({
+            "message_type": "committed_transcript", "text": "a", "segment_index": value,
+        }));
+        let acknowledges = matches!(
+            read,
+            Ok(Some(LiveEvent::Committed {
+                acknowledges: true,
+                ..
+            }))
+        );
+        assert!(acknowledges, "segment_index was read");
+        assert_eq!(adapter.report(), Some(LiveReport::default()));
     }
 }
 
@@ -250,8 +282,6 @@ fn what_the_session_does_not_need_is_ignored_and_only_unknown_types_are_counted(
             "min_speech_duration_ms":100,"min_silence_duration_ms":100,"model_id":"c",
             "enable_logging":true,"include_timestamps":false,"include_language_detection":false,
             "keyterms":["d"],"no_verbatim":false,"invented_field":7}}"#,
-        r#"{"message_type":"session_started","session_id":"a","config":{
-            "language_code":null,"keyterms":null},"resume_token":null}"#,
         r#"{"message_type":"committed_transcript_with_timestamps","text":"a"}"#,
         r#"{"message_type":"committed_transcript_with_timestamps","text":"a","language_code":null,"words":null}"#,
         r#"{"message_type":"committed_transcript_with_timestamps","text":"a","language_code":"es","words":[{}]}"#,
@@ -263,17 +293,6 @@ fn what_the_session_does_not_need_is_ignored_and_only_unknown_types_are_counted(
         assert!(matches!(adapter.decode(message, true), Ok(None)), "{case}");
     }
     assert_eq!(adapter.report(), Some(LiveReport::default()));
-
-    for language in ["null", r#""es""#] {
-        let partial = format!(
-            r#"{{"message_type":"partial_transcript","text":"a","language_code":{language}}}"#
-        );
-        let read = adapter.decode(&partial, true);
-        assert!(
-            matches!(read, Ok(Some(LiveEvent::Interim(_)))),
-            "a partial was refused"
-        );
-    }
 
     let mut count = |requested, message| {
         let read = adapter.decode(message, requested);
