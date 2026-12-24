@@ -249,11 +249,14 @@ impl<'a, A: LiveAdapter> Exchange<'a, A> {
             Poll::Ready(None) => return Err(LiveFailure::Disconnected),
             Poll::Ready(Some(message)) => message.map_err(TransportError::from)?,
         };
+        // One that is still on its way has not reached the provider, so nothing answers it yet.
+        let leaving = matches!(self.writing, Some((Purpose::Request, _)));
+        let requested = self.request.is_some() && !leaving;
         let adapter = &mut self.task.adapter;
         let event = match &message {
             // Too late to change the result.
             Message::Text(_) if self.phase == Phase::Leaving => return Ok(true),
-            Message::Text(text) => adapter.decode(text.as_str()),
+            Message::Text(text) => adapter.decode(text.as_str(), requested),
             Message::Pong(nonce) => {
                 self.ping.take_if(|(sent, _)| sent == nonce);
                 return Ok(true);
@@ -360,9 +363,17 @@ impl<'a, A: LiveAdapter> Exchange<'a, A> {
         Ok(true)
     }
 
+    /// Whether as much audio as may follow an unanswered commit has left. The answer or its bound
+    /// ends that, so nothing needs to wake the session for the queue.
+    fn holds_audio(&self) -> bool {
+        let limit = self.periodic.as_ref().and_then(|commit| commit.unanswered);
+        let spoken = audio_duration(self.uncommitted_samples);
+        self.request.is_some() && limit.is_some_and(|limit| limit <= spoken)
+    }
+
     /// Takes one chunk from the queue, or notes that there are no more.
     fn poll_audio(&mut self, context: &mut Context<'_>) -> Result<bool, LiveFailure> {
-        if self.audio_ended {
+        if self.audio_ended || self.holds_audio() {
             return Ok(false);
         }
         match self.task.audio.poll_recv(context) {

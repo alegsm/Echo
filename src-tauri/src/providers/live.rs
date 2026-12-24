@@ -11,7 +11,10 @@ use super::ProviderError;
 
 #[cfg(test)]
 pub(crate) mod fixtures;
+pub(crate) mod scribe;
 pub(crate) mod transport;
+
+use scribe::ScribeError;
 
 /// Every live provider receives 16-bit mono audio at this rate.
 pub(crate) const SAMPLE_RATE: u32 = 16_000;
@@ -19,6 +22,7 @@ pub(crate) const SAMPLE_RATE: u32 = 16_000;
 /// The closed name a diagnostic record gives a live provider.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LiveProvider {
+    ScribeV3Live,
     #[cfg(test)]
     JsonFixture,
     #[cfg(test)]
@@ -28,6 +32,7 @@ pub(crate) enum LiveProvider {
 impl LiveProvider {
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
+            Self::ScribeV3Live => "scribe_v3_live",
             #[cfg(test)]
             Self::JsonFixture => "json_fixture",
             #[cfg(test)]
@@ -90,6 +95,30 @@ pub(crate) struct KeepAlive {
 pub(crate) struct PeriodicCommit {
     pub audio: Duration,
     pub frame: Frame,
+    /// How much audio may follow the commit before the answer to it. The rest waits in the queue.
+    pub unanswered: Option<Duration>,
+}
+
+/// What the last chunk of a dictation holds, which is seldom full.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Tail {
+    /// The captured samples and then silence up to a whole chunk.
+    #[cfg(test)]
+    Padded,
+    /// The captured samples alone.
+    Exact,
+}
+
+/// What an adapter noted for the diagnostic record: closed words and numbers, never anything the
+/// provider wrote.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LiveReport {
+    /// The documented error the provider reported.
+    pub provider_error: Option<ScribeError>,
+    /// Well-formed messages of a type the adapter does not know. It ignored them.
+    pub unknown_messages: u32,
+    /// Final segments that came while no commit was outstanding.
+    pub unsolicited_commits: u32,
 }
 
 /// How the provider's protocol ends.
@@ -111,13 +140,17 @@ pub(crate) trait LiveAdapter: Send {
     fn credential(&self, key: &str) -> Result<(HeaderName, HeaderValue), ProviderError>;
     /// Wraps mono samples at `SAMPLE_RATE`. `pcm16le` gives their bytes.
     fn audio(&self, samples: &[i16]) -> Frame;
+    fn tail(&self) -> Tail;
     /// Reads one complete text message, whose size `transport` limits. `None` means it carries
     /// nothing the session needs. Neither documented protocol answers in binary, so the session
-    /// refuses binary messages itself.
-    fn decode(&mut self, message: &str) -> Result<Option<LiveEvent>, Malformed>;
+    /// refuses binary messages itself. `requested` says whether a request for committed text has
+    /// left and is not answered yet.
+    fn decode(&mut self, message: &str, requested: bool) -> Result<Option<LiveEvent>, Malformed>;
     fn keep_alive(&self) -> Option<KeepAlive>;
     fn periodic_commit(&self) -> Option<PeriodicCommit>;
     fn stop(&self) -> StopActions;
+    /// `None` leaves the diagnostic record without the part about the provider.
+    fn report(&self) -> Option<LiveReport>;
     /// A connection the test has opened itself, in place of the name lookup and TCP. The origin
     /// is still checked, and a `wss` one still needs its TLS handshake.
     #[cfg(test)]

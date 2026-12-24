@@ -2,7 +2,6 @@
 //! over TCP. It reads no proxy setting, follows no redirect and connects once.
 
 use std::fmt;
-use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -58,8 +57,16 @@ pub(crate) struct Endpoint {
     uri: Uri,
     host: String,
     port: u16,
-    /// `None` only for plaintext to loopback.
-    tls: Option<ServerName<'static>>,
+    server: Server,
+}
+
+/// Who must be at the other end.
+enum Server {
+    /// The holder of a certificate for this name.
+    Named(ServerName<'static>),
+    /// The test itself, in plaintext.
+    #[cfg(test)]
+    Loopback,
 }
 
 impl fmt::Debug for Endpoint {
@@ -70,14 +77,18 @@ impl fmt::Debug for Endpoint {
 
 impl Endpoint {
     pub(crate) fn new(origin: &'static str, path_and_query: &str) -> Result<Self, TransportError> {
-        Self::parse(origin, path_and_query, cfg!(test))
+        #[cfg(not(test))]
+        let endpoint = Self::parse(origin, path_and_query);
+        #[cfg(test)]
+        let endpoint = Self::parse(origin, path_and_query, true);
+        endpoint
     }
 
-    /// `plaintext` also admits `ws` to a literal loopback address. Only a test build sets it.
+    /// `plaintext` also admits `ws` to a literal loopback address. Only a test build has it.
     pub(super) fn parse(
         origin: &str,
         path_and_query: &str,
-        plaintext: bool,
+        #[cfg(test)] plaintext: bool,
     ) -> Result<Self, TransportError> {
         let refused = TransportError::Endpoint;
         let (scheme, authority) = origin.split_once("://").ok_or(refused)?;
@@ -88,13 +99,18 @@ impl Endpoint {
             .parse()
             .map_err(|_| refused)?;
         let host = uri.host().ok_or(refused)?.to_owned();
-        let (tls, default_port) = match scheme {
+        let (server, default_port) = match scheme {
             "wss" => match ServerName::try_from(host.clone()) {
-                Ok(name @ ServerName::DnsName(_)) => (Some(name), 443),
+                Ok(name @ ServerName::DnsName(_)) => (Server::Named(name), 443),
                 _ => return Err(refused),
             },
-            "ws" if plaintext && host.parse().is_ok_and(|ip: Ipv4Addr| ip.is_loopback()) => {
-                (None, 80)
+            #[cfg(test)]
+            "ws" if plaintext
+                && host
+                    .parse()
+                    .is_ok_and(|ip: std::net::Ipv4Addr| ip.is_loopback()) =>
+            {
+                (Server::Loopback, 80)
             }
             _ => return Err(refused),
         };
@@ -108,8 +124,13 @@ impl Endpoint {
             port,
             uri,
             host,
-            tls,
+            server,
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn destination(&self) -> (&str, u16) {
+        (&self.host, self.port)
     }
 }
 
@@ -161,7 +182,7 @@ pub(crate) async fn connect_over(
 /// Keeps the making of a `Verified` connection in one function. `upgrade`, which sends the key,
 /// takes nothing else, so no way of connecting can carry the key over a `wss` origin without TLS.
 mod verified {
-    use super::{tls_connector, Connection, Endpoint, TransportError};
+    use super::{tls_connector, Connection, Endpoint, Server, TransportError};
 
     /// A connection that `secure` has returned.
     pub(crate) struct Verified(Box<dyn Connection>);
@@ -172,14 +193,17 @@ mod verified {
         }
     }
 
-    /// Verifies the server at the other end of `stream`, unless the endpoint is plaintext.
+    /// Verifies the server at the other end of `stream`. Only a test build has an endpoint
+    /// without a server name.
     pub(super) async fn secure(
         endpoint: &Endpoint,
         stream: Box<dyn Connection>,
     ) -> Result<Verified, TransportError> {
         let failed = TransportError::Connect;
-        let Some(name) = &endpoint.tls else {
-            return Ok(Verified(stream));
+        let name = match &endpoint.server {
+            Server::Named(name) => name,
+            #[cfg(test)]
+            Server::Loopback => return Ok(Verified(stream)),
         };
         let connector = tls_connector().map_err(|_| failed)?;
         let stream = connector
@@ -190,11 +214,30 @@ mod verified {
     }
 }
 
-/// Sends the one request that carries the key. Any answer but the upgrade is an error.
+/// The first digit of an HTTP status, all that Echo keeps of an answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StatusClass(u16);
+
+impl StatusClass {
+    fn of(status: StatusCode) -> Option<Self> {
+        let class = status.as_u16() / 100;
+        (1..=5).contains(&class).then_some(Self(class))
+    }
+}
+
+impl fmt::Display for StatusClass {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}xx", self.0)
+    }
+}
+
+/// Sends the one request that carries the key. Any answer but the upgrade is an error, and
+/// `answered` then tells its class.
 pub(crate) async fn upgrade(
     endpoint: &Endpoint,
     connection: Verified,
     (name, value): (HeaderName, HeaderValue),
+    answered: &mut Option<StatusClass>,
 ) -> Result<Socket, TransportError> {
     let connection = connection.into_connection();
     let mut request = (&endpoint.uri)
@@ -209,8 +252,13 @@ pub(crate) async fn upgrade(
         .max_write_buffer_size(MAX_MESSAGE_BYTES);
     match tokio_tungstenite::client_async_with_config(request, connection, Some(config)).await {
         Ok((socket, _)) => Ok(socket),
-        Err(tungstenite::Error::Http(answer)) if refuses_key(answer.status()) => {
-            Err(TransportError::KeyRefused)
+        Err(tungstenite::Error::Http(answer)) => {
+            *answered = StatusClass::of(answer.status());
+            Err(if refuses_key(answer.status()) {
+                TransportError::KeyRefused
+            } else {
+                TransportError::Upgrade
+            })
         }
         Err(_) => Err(TransportError::Upgrade),
     }

@@ -2,6 +2,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::FutureExt;
+use serde_json::json;
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::frame::CloseFrame;
@@ -207,6 +208,138 @@ fn each_session_logs_one_record_without_the_key_or_a_word() {
     assert!(records.iter().all(|line| is_clean(line)));
 }
 
+/// Ends one Scribe session in every way that leaves another record. Each field a provider can fill
+/// holds words that Echo must not repeat.
+async fn end_scribe_sessions(debug_log: bool) {
+    let start = || start_scribe(&PLAIN, Arc::new(KEY.into()), debug_log);
+    let odd = json!({ "message_type": PROVIDER_WORDS, "error": KEY, PROVIDER_WORDS: SPOKEN });
+
+    let mut live = start();
+    let mut peer = live.listener.accept().await.open(Protocol::Scribe).await;
+    peer.say(json!({
+        "message_type": "session_started",
+        "session_id": PROVIDER_WORDS,
+        "config": { "keyterms": [SPOKEN], "language_code": PROVIDER_WORDS },
+        "resume_token": KEY,
+    }))
+    .await;
+    peer.say(json!({ "message_type": "warning", "warning": PROVIDER_WORDS }))
+        .await;
+    peer.say(odd.clone()).await;
+    peer.say(odd.clone()).await;
+    peer.committed(0, SPOKEN).await;
+    peer.say(json!({
+        "message_type": "committed_transcript_with_timestamps",
+        "text": SPOKEN,
+        "language_code": PROVIDER_WORDS,
+        "words": [{ "text": SPOKEN }],
+    }))
+    .await;
+    live.shows(SPOKEN, "").await;
+    live.ingress.push(&speech(0, 5_600)).unwrap();
+    live.session.stop(Instant::now());
+    live.ingress.finish();
+    for _ in 0..4 {
+        assert!(matches!(peer.next().await, Some(Sent::Audio(_))));
+    }
+    settle().await;
+    tick(Duration::from_millis(500)).await;
+    peer.finish(1, "").await;
+    assert_text(live.session.finished().await, SPOKEN);
+
+    // Before any audio has left, and after.
+    for speaks in [false, true] {
+        let mut live = start();
+        let mut peer = live.listener.accept().await.open(Protocol::Scribe).await;
+        if speaks {
+            live.ingress.push(&speech(0, CHUNK)).unwrap();
+            peer.audio(1).await;
+        }
+        let name = if speaks {
+            "transcriber_error"
+        } else {
+            "quota_exceeded"
+        };
+        peer.failure(name).await;
+        let finished = live.session.finished().await;
+        assert_eq!(finished, Err(LiveFailure::ProviderFailed));
+    }
+
+    for (status, failure) in [
+        (401, LiveFailure::KeyRefused),
+        (302, LiveFailure::UpgradeFailed),
+        (503, LiveFailure::UpgradeFailed),
+    ] {
+        let mut live = start();
+        let mut upgrade = live.listener.accept().await;
+        upgrade
+            .answer(&format!(
+                "HTTP/1.1 {status} {PROVIDER_WORDS}\r\nX-Echo: {KEY}\r\n\r\n{SPOKEN}"
+            ))
+            .await;
+        assert_eq!(live.session.finished().await, Err(failure));
+    }
+
+    let mut live = start();
+    let mut upgrade = live.listener.accept().await;
+    upgrade.answer(&format!("{PROVIDER_WORDS}\r\n\r\n")).await;
+    let finished = live.session.finished().await;
+    assert_eq!(finished, Err(LiveFailure::UpgradeFailed));
+
+    // A type this build does not know, and then the longest reason a close can carry.
+    let mut live = start();
+    let mut peer = live.listener.accept().await.open(Protocol::Scribe).await;
+    live.ingress.push(&speech(0, CHUNK)).unwrap();
+    peer.audio(1).await;
+    peer.say(odd).await;
+    let mut reason = format!("{KEY} {SPOKEN} {PROVIDER_WORDS} ");
+    reason.push_str(&"x".repeat(123 - reason.len()));
+    let (code, reason) = (CloseCode::Policy, reason.into());
+    peer.send(Message::Close(Some(CloseFrame { code, reason })))
+        .await;
+    let finished = live.session.finished().await;
+    assert_eq!(finished, Err(LiveFailure::ClosedByProvider));
+
+    let mut live = start();
+    let _peer = live.listener.accept().await.open(Protocol::Scribe).await;
+    live.session.cancel();
+    assert_eq!(live.session.finished().await, Err(LiveFailure::Canceled));
+}
+
+#[test]
+fn a_scribe_record_holds_closed_evidence_and_exists_only_while_the_debug_log_is_on() {
+    if !is_alone(
+        "diagnostics::a_scribe_record_holds_closed_evidence_and_exists_only_while_the_debug_log_is_on",
+    ) {
+        return;
+    }
+    capture_records();
+    run(end_scribe_sessions(false));
+    let records = std::mem::take(&mut *RECORDS.0.lock().unwrap());
+    assert_eq!(records.len(), 0, "records without the Debug log");
+
+    run(end_scribe_sessions(true));
+    let records = RECORDS.0.lock().unwrap();
+    let expected = [
+        "stage=draining outcome=completed reason=none elapsed_ms=500 audio_ms=350 queue_peak=4 unknown_messages=2 unsolicited_commits=1",
+        "stage=streaming outcome=failed reason=provider_failed elapsed_ms=0 audio_ms=0 queue_peak=0 provider_error=quota_exceeded failed=before_audio unknown_messages=0 unsolicited_commits=0",
+        "stage=streaming outcome=failed reason=provider_failed elapsed_ms=0 audio_ms=100 queue_peak=1 provider_error=transcriber_error failed=after_audio unknown_messages=0 unsolicited_commits=0",
+        "stage=connecting outcome=failed reason=key_refused elapsed_ms=0 audio_ms=0 queue_peak=0 provider_error=unknown failed=before_audio http_status=4xx unknown_messages=0 unsolicited_commits=0",
+        "stage=connecting outcome=failed reason=upgrade_failed elapsed_ms=0 audio_ms=0 queue_peak=0 provider_error=unknown failed=before_audio http_status=3xx unknown_messages=0 unsolicited_commits=0",
+        "stage=connecting outcome=failed reason=upgrade_failed elapsed_ms=0 audio_ms=0 queue_peak=0 provider_error=unknown failed=before_audio http_status=5xx unknown_messages=0 unsolicited_commits=0",
+        "stage=connecting outcome=failed reason=upgrade_failed elapsed_ms=0 audio_ms=0 queue_peak=0 provider_error=unknown failed=before_audio unknown_messages=0 unsolicited_commits=0",
+        "stage=streaming outcome=failed reason=closed_by_provider elapsed_ms=0 audio_ms=100 queue_peak=1 provider_error=unknown failed=after_audio unknown_messages=1 unsolicited_commits=0",
+        "stage=streaming outcome=canceled reason=canceled elapsed_ms=0 audio_ms=0 queue_peak=0 unknown_messages=0 unsolicited_commits=0",
+    ];
+    assert_eq!(records.len(), expected.len(), "one record for each session");
+    for (at, (record, expected)) in records.iter().zip(expected).enumerate() {
+        let expected = format!("live_session provider=scribe_v3_live {expected}");
+        assert!(*record == expected, "record {at} has other values");
+        let clean = is_clean(record) && !record.contains(PROVIDER_WORDS);
+        assert!(clean, "record {at} repeats what it must not");
+    }
+}
+
 #[test]
 fn nothing_the_session_can_print_holds_the_key_or_a_word() {
     let span = || Span {
@@ -266,6 +399,7 @@ fn nothing_the_session_can_print_holds_the_key_or_a_word() {
             elapsed_ms: 12,
             audio_ms: 34,
             queue_peak: 56,
+            evidence: None,
         };
         let line = record.to_string();
         let expected = if failure == LiveFailure::Canceled {

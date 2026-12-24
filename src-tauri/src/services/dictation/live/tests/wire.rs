@@ -15,11 +15,14 @@ use tokio::task::coop;
 pub(super) enum Chatter {
     /// The next message is always there, however many the client has read.
     Text,
+    /// The same, with the revisions of Scribe v3 Live.
+    Revision,
     /// The next ping is there as soon as the client has sent anything since the last one.
     Ping,
 }
 
 const TEXT: &[u8] = b"\x81\x20{\"message_type\":\"fixture_noise\"}";
+const REVISION: &[u8] = b"\x81\x30{\"message_type\":\"partial_transcript\",\"text\":\"y\"}";
 const PING: &[u8] = b"\x89\x00";
 
 #[derive(Default)]
@@ -98,11 +101,14 @@ impl AsyncRead for ClientEnd {
             }
             self.inside_frame = false;
             self.unread = match self.state.chatter.get().copied() {
-                Some(Chatter::Text) => {
+                Some(chatter @ (Chatter::Text | Chatter::Revision)) => {
                     // Like a Tokio socket this lets other tasks run now and then. Without it a
                     // session that reads until nothing is left would never return.
                     ready!(coop::poll_proceed(context)).made_progress();
-                    TEXT
+                    match chatter {
+                        Chatter::Revision => REVISION,
+                        _ => TEXT,
+                    }
                 }
                 Some(Chatter::Ping) if std::mem::take(&mut self.may_ping) => PING,
                 _ => return Poll::Pending,

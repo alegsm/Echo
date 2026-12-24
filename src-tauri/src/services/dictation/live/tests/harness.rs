@@ -1,6 +1,6 @@
 //! Real loopback sockets, or a `wire` in memory, on a clock the test moves. The peer is written
-//! against the two invented protocols of `providers::live::fixtures` and does only what a test
-//! tells it to.
+//! against the two invented protocols of `providers::live::fixtures` and the documented one of
+//! Scribe v3 Live, and does only what a test tells it to.
 
 use std::fmt;
 use std::future::Future;
@@ -23,9 +23,11 @@ use tokio_tungstenite::WebSocketStream;
 use super::super::{session, LiveFailure, LiveIngress, LivePreview, LiveSession, LiveTranscript};
 use super::wire::{wire, Wire};
 use crate::providers::live::fixtures::{BinaryFixture, JsonFixture};
+use crate::providers::live::scribe::{ScribeLive, ScribeOptions};
 use crate::providers::live::transport::{Connection, Socket};
 use crate::providers::live::{
-    Frame, KeepAlive, LiveAdapter, LiveEvent, LiveProvider, Malformed, PeriodicCommit, StopActions,
+    Frame, KeepAlive, LiveAdapter, LiveEvent, LiveProvider, LiveReport, Malformed, PeriodicCommit,
+    StopActions, Tail,
 };
 use crate::providers::{ProviderError, ProviderId};
 use crate::services::credentials::polish::{KeyRef, ResolvedKey};
@@ -35,6 +37,8 @@ use crate::test_support::clear_child_environment;
 
 pub(super) const KEY: &str = "invented-key-41c7";
 pub(super) const CHUNK: usize = 1_600;
+/// What the Scribe peer writes wherever a message has room for words that Echo must not repeat.
+pub(super) const PROVIDER_WORDS: &str = "palabras-del-proveedor-8f2d";
 const STEP: Duration = Duration::from_millis(100);
 /// What a wire holds in each direction when a test wants a write to stall: the upgrade, and then
 /// less than two binary audio messages or 32 answers to the longest ping.
@@ -47,8 +51,11 @@ pub(super) const LONG_ANSWER: usize = 2 + 4 + LONG_PING;
 pub(super) enum Protocol {
     Json,
     Binary,
+    /// The provider's own protocol. `scribe` has its tests.
+    Scribe,
 }
 
+/// The invented ones.
 pub(super) const PROTOCOLS: [Protocol; 2] = [Protocol::Json, Protocol::Binary];
 
 /// Runs a test on a paused clock that only `tick` moves. Tokio would otherwise jump to the next
@@ -160,7 +167,9 @@ impl Sent {
             (_, Message::Close(_)) => Self::Close,
             (_, Message::Pong(_) | Message::Frame(_)) => return None,
             (Protocol::Binary, Message::Binary(bytes)) => Self::Audio(samples(&bytes)),
-            (Protocol::Json, Message::Binary(_)) => panic!("this protocol has no binary message"),
+            (Protocol::Json | Protocol::Scribe, Message::Binary(_)) => {
+                panic!("this protocol has no binary message")
+            }
             (Protocol::Binary, Message::Text(text)) => {
                 let message: Value = serde_json::from_str(&text).unwrap();
                 match message["type"].as_str() {
@@ -178,6 +187,24 @@ impl Sent {
                 let audio = samples(&STANDARD.decode(audio).unwrap());
                 if message["commit"] == true {
                     assert!(audio.is_empty(), "a commit carries no audio");
+                    Self::Commit
+                } else {
+                    Self::Audio(audio)
+                }
+            }
+            (Protocol::Scribe, Message::Text(text)) => {
+                let message: Value = serde_json::from_str(&text).unwrap();
+                let audio = message["audio_base_64"].as_str().unwrap();
+                let audio = samples(&STANDARD.decode(audio).unwrap());
+                let commit = audio.is_empty();
+                let documented = json!({
+                    "message_type": "input_audio_chunk",
+                    "audio_base_64": message["audio_base_64"],
+                    "commit": commit,
+                    "sample_rate": 16_000,
+                });
+                assert!(message == documented, "Scribe has no such message");
+                if commit {
                     Self::Commit
                 } else {
                     Self::Audio(audio)
@@ -390,6 +417,7 @@ impl Peer {
         self.say(match self.protocol {
             Protocol::Json => json!({ "message_type": name }),
             Protocol::Binary => json!({ "type": name }),
+            Protocol::Scribe => json!({ "message_type": name, "error": PROVIDER_WORDS }),
         })
         .await;
     }
@@ -412,6 +440,11 @@ impl Peer {
                 "from_finalize": finalized,
                 "fixture_span": span,
                 "fixture_text": text,
+            }),
+            // Scribe numbers nothing. The order of its messages is all there is.
+            Protocol::Scribe => json!({
+                "message_type": if is_final { "committed_transcript" } else { "partial_transcript" },
+                "text": text,
             }),
         })
         .await;
@@ -437,7 +470,7 @@ impl Peer {
         self.expect(self.last_request()).await;
         self.finalized(span, text).await;
         let end = match self.protocol {
-            Protocol::Json => vec![Sent::Close],
+            Protocol::Json | Protocol::Scribe => vec![Sent::Close],
             Protocol::Binary => vec![Sent::CloseStream, Sent::Close],
         };
         assert_eq!(self.rest().await, end);
@@ -445,7 +478,7 @@ impl Peer {
 
     pub(super) fn last_request(&self) -> Sent {
         match self.protocol {
-            Protocol::Json => Sent::Commit,
+            Protocol::Json | Protocol::Scribe => Sent::Commit,
             Protocol::Binary => Sent::Finalize,
         }
     }
@@ -461,30 +494,68 @@ pub(super) struct Dictation {
     pub refusals: Refusals,
 }
 
-pub(super) fn start_at(
-    protocol: Protocol,
-    origin: &'static str,
+/// Starts `adapter` with the Debug log on or off.
+pub(super) fn begin<A: LiveAdapter + 'static>(
+    adapter: A,
     key: Arc<ResolvedKey>,
-    opened: Option<Box<dyn Connection>>,
+    debug_log: bool,
 ) -> (LiveSession, LiveIngress, Refusals) {
     let refusals = Refusals::default();
     let record = {
         let refusals = Arc::clone(&refusals);
         move |key| refusals.lock().unwrap().push(key)
     };
-    let (session, ingress) = match protocol {
-        Protocol::Json => {
-            let (session, ingress, task) = session(JsonFixture { origin, opened }, key, record);
-            tokio::spawn(task);
-            (session, ingress)
-        }
-        Protocol::Binary => {
-            let (session, ingress, task) = session(BinaryFixture { origin, opened }, key, record);
-            tokio::spawn(task);
-            (session, ingress)
-        }
-    };
+    let (session, ingress, task) = session(adapter, key, debug_log, record);
+    tokio::spawn(task);
     (session, ingress, refusals)
+}
+
+pub(super) fn start_at(
+    protocol: Protocol,
+    origin: &'static str,
+    key: Arc<ResolvedKey>,
+    opened: Option<Box<dyn Connection>>,
+) -> (LiveSession, LiveIngress, Refusals) {
+    match protocol {
+        Protocol::Json => begin(JsonFixture { origin, opened }, key, true),
+        Protocol::Binary => begin(BinaryFixture { origin, opened }, key, true),
+        Protocol::Scribe => begin(scribe_at(&PLAIN, origin, opened), key, true),
+    }
+}
+
+/// Automatic recognition, no Phrasebook, and filler words kept.
+pub(super) const PLAIN: ScribeOptions<'static> = ScribeOptions {
+    language: None,
+    favorites: &[],
+    phrasebook: &[],
+    remove_fillers: false,
+};
+
+fn scribe_at(
+    options: &ScribeOptions,
+    origin: &'static str,
+    opened: Option<Box<dyn Connection>>,
+) -> ScribeLive {
+    let mut adapter = ScribeLive::new(options);
+    adapter.origin = origin;
+    adapter.opened = opened;
+    adapter
+}
+
+pub(super) fn start_scribe(
+    options: &ScribeOptions,
+    key: Arc<ResolvedKey>,
+    debug_log: bool,
+) -> Dictation {
+    let listener = Listener::bind();
+    let adapter = scribe_at(options, listener.origin, None);
+    let (session, ingress, refusals) = begin(adapter, key, debug_log);
+    Dictation {
+        session,
+        ingress,
+        listener,
+        refusals,
+    }
 }
 
 pub(super) fn start_with(protocol: Protocol, key: Arc<ResolvedKey>) -> Dictation {
@@ -596,9 +667,12 @@ impl<A: LiveAdapter, F: FnMut() + Send> LiveAdapter for WhileReading<A, F> {
     fn audio(&self, samples: &[i16]) -> Frame {
         self.adapter.audio(samples)
     }
-    fn decode(&mut self, message: &str) -> Result<Option<LiveEvent>, Malformed> {
+    fn tail(&self) -> Tail {
+        self.adapter.tail()
+    }
+    fn decode(&mut self, message: &str, requested: bool) -> Result<Option<LiveEvent>, Malformed> {
         (self.act)();
-        self.adapter.decode(message)
+        self.adapter.decode(message, requested)
     }
     fn keep_alive(&self) -> Option<KeepAlive> {
         self.adapter.keep_alive()
@@ -608,6 +682,9 @@ impl<A: LiveAdapter, F: FnMut() + Send> LiveAdapter for WhileReading<A, F> {
     }
     fn stop(&self) -> StopActions {
         self.adapter.stop()
+    }
+    fn report(&self) -> Option<LiveReport> {
+        self.adapter.report()
     }
 }
 
@@ -625,13 +702,12 @@ pub(super) fn start_while_reading(
         },
         act,
     };
-    let (session, ingress, task) = session(adapter, key, |_| {});
-    tokio::spawn(task);
+    let (session, ingress, refusals) = begin(adapter, key, true);
     Dictation {
         session,
         ingress,
         listener,
-        refusals: Refusals::default(),
+        refusals,
     }
 }
 

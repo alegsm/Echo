@@ -21,14 +21,16 @@ use tokio::time::{sleep_until, Instant};
 
 pub(crate) use assembler::LivePreview;
 use assembler::{Assembler, SpanError};
-use diagnostics::{LiveRecord, Stage};
+use diagnostics::{Evidence, LiveRecord, Stage};
 use exchange::Exchange;
 use preview::{Previews, Publisher};
 
 use super::SttJobErrorCode;
 use crate::audio::AudioCapturePolicy;
-use crate::providers::live::transport::{self, Endpoint, TransportError, UPGRADE_TIMEOUT};
-use crate::providers::live::{LiveAdapter, SAMPLE_RATE};
+use crate::providers::live::transport::{
+    self, Endpoint, StatusClass, TransportError, UPGRADE_TIMEOUT,
+};
+use crate::providers::live::{LiveAdapter, Tail, SAMPLE_RATE};
 use crate::services::credentials::polish::{KeyRef, ResolvedKey};
 
 /// From the moment the user stopped to the final text. It covers whatever is still open then:
@@ -274,6 +276,7 @@ pub(crate) struct LiveIngress {
     control: Arc<Control>,
     queue: Option<mpsc::Sender<Vec<i16>>>,
     pending: Vec<i16>,
+    tail: Tail,
 }
 
 impl LiveIngress {
@@ -292,11 +295,15 @@ impl LiveIngress {
         Ok(())
     }
 
-    /// The recording is complete. Pads the last chunk with silence and queues it. A session
-    /// that nobody has stopped yet stops now.
+    /// The recording is complete. Queues the last chunk as the provider takes it. A session that
+    /// nobody has stopped yet stops now.
     pub(crate) fn finish(&mut self) {
         if self.queue.is_some() && !self.pending.is_empty() {
-            self.pending.resize(CHUNK_SAMPLES, 0);
+            match self.tail {
+                #[cfg(test)]
+                Tail::Padded => self.pending.resize(CHUNK_SAMPLES, 0),
+                Tail::Exact => {}
+            }
             // A failure here has already reached the session.
             let _ = self.queue_pending();
         }
@@ -328,16 +335,19 @@ impl LiveIngress {
 
 /// Prepares one live dictation. It starts when the returned task is spawned. `refused` runs at
 /// most once, with the reference that admits the "invalid" status, and only when the provider
-/// refused `key` while it was still the saved one.
+/// refused `key` while it was still the saved one. The session writes its diagnostic record only
+/// with `debug_log`, the user's Debug log setting.
 pub(crate) fn session<A: LiveAdapter + 'static>(
     adapter: A,
     key: Arc<ResolvedKey>,
+    debug_log: bool,
     refused: impl FnOnce(KeyRef) + Send + 'static,
 ) -> (LiveSession, LiveIngress, impl Future<Output = ()> + Send) {
     let control = Arc::<Control>::default();
     let (queue, audio) = mpsc::channel(QUEUE_CHUNKS);
     let (preview, previews) = preview::channel();
     let (complete, completion) = oneshot::channel();
+    let tail = adapter.tail();
     let task = Task {
         adapter,
         guard: Guard {
@@ -350,6 +360,7 @@ pub(crate) fn session<A: LiveAdapter + 'static>(
         text: Assembler::default(),
         connected: false,
         samples_sent: 0,
+        upgrade_answered: None,
     };
     (
         LiveSession {
@@ -361,8 +372,9 @@ pub(crate) fn session<A: LiveAdapter + 'static>(
             control,
             queue: Some(queue),
             pending: Vec::with_capacity(CHUNK_SAMPLES),
+            tail,
         },
-        task.run(refused, complete),
+        task.run(debug_log, refused, complete),
     )
 }
 
@@ -448,11 +460,14 @@ struct Task<A> {
     text: Assembler,
     connected: bool,
     samples_sent: usize,
+    /// The class of the answer that refused the upgrade.
+    upgrade_answered: Option<StatusClass>,
 }
 
 impl<A: LiveAdapter> Task<A> {
     async fn run(
         mut self,
+        debug_log: bool,
         refused: impl FnOnce(KeyRef),
         complete: oneshot::Sender<Result<LiveTranscript, LiveFailure>>,
     ) {
@@ -482,7 +497,9 @@ impl<A: LiveAdapter> Task<A> {
             }));
         }
         record.failure = result.err();
-        log::info!("{record}");
+        if debug_log {
+            log::info!("{record}");
+        }
     }
 
     /// The session as it stands, before anything has decided that it failed.
@@ -503,6 +520,11 @@ impl<A: LiveAdapter> Task<A> {
             elapsed_ms: (now - self.guard.started).as_millis(),
             audio_ms: audio_duration(self.samples_sent).as_millis(),
             queue_peak: signals.queue_peak,
+            evidence: self.adapter.report().map(|report| Evidence {
+                report,
+                audio_left: self.samples_sent > 0,
+                upgrade_answered: self.upgrade_answered,
+            }),
         }
     }
 
@@ -523,7 +545,8 @@ impl<A: LiveAdapter> Task<A> {
             .credential(self.guard.key.as_str())
             .map_err(|_| LiveFailure::UpgradeFailed)?;
         // `wait` admits the request that carries the key like any other message.
-        let socket = transport::upgrade(&endpoint, connection, credential);
+        let answered = &mut self.upgrade_answered;
+        let socket = transport::upgrade(&endpoint, connection, credential, answered);
         let socket = self.guard.wait(upgraded_by, socket).await?;
         self.connected = true;
         let mut exchange = Exchange::new(self, socket);

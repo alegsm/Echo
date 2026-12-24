@@ -11,8 +11,8 @@ use serde_json::{json, Value};
 
 use super::transport::Connection;
 use super::{
-    pcm16le, Frame, KeepAlive, LiveAdapter, LiveEvent, LiveProvider, Malformed, PeriodicCommit,
-    Span, StopActions,
+    pcm16le, Frame, KeepAlive, LiveAdapter, LiveEvent, LiveProvider, LiveReport, Malformed,
+    PeriodicCommit, Span, StopActions, Tail,
 };
 use crate::providers::{sensitive_header, ProviderError};
 
@@ -86,7 +86,11 @@ impl LiveAdapter for JsonFixture {
         commit(false, &pcm16le(samples))
     }
 
-    fn decode(&mut self, message: &str) -> Result<Option<LiveEvent>, Malformed> {
+    fn tail(&self) -> Tail {
+        Tail::Padded
+    }
+
+    fn decode(&mut self, message: &str, _requested: bool) -> Result<Option<LiveEvent>, Malformed> {
         let message = parsed(message)?;
         Ok(match message["message_type"].as_str().ok_or(Malformed)? {
             "fixture_partial" => Some(LiveEvent::Interim(span(&message)?)),
@@ -108,6 +112,7 @@ impl LiveAdapter for JsonFixture {
         Some(PeriodicCommit {
             audio: Duration::from_secs(25),
             frame: commit(true, &[]),
+            unanswered: None,
         })
     }
 
@@ -117,6 +122,10 @@ impl LiveAdapter for JsonFixture {
             finish: commit(true, &[]),
             end: None,
         }
+    }
+
+    fn report(&self) -> Option<LiveReport> {
+        None
     }
 }
 
@@ -145,8 +154,12 @@ impl LiveAdapter for BinaryFixture {
         Frame::Binary(pcm16le(samples))
     }
 
+    fn tail(&self) -> Tail {
+        Tail::Padded
+    }
+
     /// `is_final` alone makes text final. `speech_final` says only that the speaker paused.
-    fn decode(&mut self, message: &str) -> Result<Option<LiveEvent>, Malformed> {
+    fn decode(&mut self, message: &str, _requested: bool) -> Result<Option<LiveEvent>, Malformed> {
         let message = parsed(message)?;
         match message["type"].as_str().ok_or(Malformed)? {
             "fixture_refused" => return Ok(Some(LiveEvent::Refused)),
@@ -182,5 +195,9 @@ impl LiveAdapter for BinaryFixture {
             finish: control("Finalize"),
             end: Some(control("CloseStream")),
         }
+    }
+
+    fn report(&self) -> Option<LiveReport> {
+        None
     }
 }
