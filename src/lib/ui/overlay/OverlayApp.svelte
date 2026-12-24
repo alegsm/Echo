@@ -75,7 +75,7 @@
     if (viewState.snapshot.state === 'transcribing') return 'Transcribing';
     // A fallback result has its own status, and only once it is delivered.
     if (viewState.snapshot.state === 'done' && viewState.terminalStateVisible
-      && viewState.ordinaryResult) return 'Transcript ready';
+      && viewState.result?.kind === 'ordinary') return 'Transcript ready';
     return '';
   });
   const ariaAlertText = $derived(hasVisibleError ? (viewState.actionError ?? '') : '');
@@ -278,8 +278,7 @@
       }
       viewState.copyStatus = null;
       viewState.actionError = null;
-      // A finished fallback that still waits for its delivery shows its result later.
-      if ((viewState.snapshot.state === 'done' && !viewState.fallbackOpen) || viewState.snapshot.state === 'error') {
+      if (viewState.snapshot.state === 'done' || viewState.snapshot.state === 'error') {
         viewState.snapshot = { ...viewState.snapshot, state: 'idle', lastError: undefined };
       }
     }, TERMINAL_STATE_MS);

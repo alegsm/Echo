@@ -1,6 +1,7 @@
 import { hostedModelRequired, LEVEL_LIFETIME_MS } from '#lib/core/types.ts';
 import { defaultSettings } from '#lib/core/settings.ts';
 import type { DictationActions, EchoErrorCode, EchoRuntimeEvent, EchoSnapshot, FallbackFailure, RepeatOutcome } from '#lib/core/types.ts';
+import type { TranscriptRecord } from '#lib/core/transcript.ts';
 import { emptyShell, reduceShell } from './overlay-shell-phase';
 import { emptyPreview, nextPreviewDeadline, reduceOverlayPreview } from './overlay-preview';
 
@@ -41,6 +42,15 @@ export const errorLabels: Record<EchoErrorCode, string> = {
   not_implemented: 'Unavailable'
 };
 
+/**
+ * The newest result, by transcript id. It outlives its History record and older work that still runs.
+ * A fallback counts as finished only while it is `shown`. Its own delivery takes it there, and its own cancellation or
+ * failure, or a new recording, makes it `over`. A native snapshot can name a result but never moves its delivery.
+ */
+export type OverlayResult =
+  | { id: string; kind: 'ordinary' }
+  | { id: string; kind: 'fallback'; delivery: 'open' | 'delivered' | 'shown' | 'over' };
+
 export function initialOverlayState() {
   return {
     snapshot: { mode: 'desktop', state: 'idle', activeProviderId: 'groq-whisper-turbo', activeShortcut: defaultSettings.pushToTalkShortcut } as EchoSnapshot,
@@ -58,10 +68,7 @@ export function initialOverlayState() {
     fallbackText: '',
     /** Keeps the generic status silent when a switched dictation is cancelled before the native state follows. */
     fallbackSwitched: false,
-    /** A local fallback runs or still waits for its delivery, with or without its notice. */
-    fallbackOpen: false,
-    /** The finished native result came from an ordinary dictation. Clearing its History record does not change that. */
-    ordinaryResult: false,
+    result: undefined as OverlayResult | undefined,
     compactError: false,
     unsaved: [] as { id: string; text: string }[],
     copyNotice: '', repeatFailed: false,
@@ -204,22 +211,29 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
     state.transcriptionNotice = '';
     effects.refreshPreviewWindow();
   }
-  // A delivered fallback result. It waits here while an older job still holds the native state.
-  let delivered: { id: string; text: string } | undefined;
-  function clearFallback() {
-    delivered = undefined;
-    state.fallbackOpen = false;
+  // The state native last reported. The overlay leaves a finished state earlier than native does.
+  let nativeState: EchoSnapshot['state'] = state.snapshot.state;
+  function identify({ id, fallbackFrom }: TranscriptRecord) {
+    if (state.result?.id === id) return;
+    state.result = fallbackFrom ? { id, kind: 'fallback', delivery: 'open' } : { id, kind: 'ordinary' };
+  }
+  function endFallback() {
     state.fallbackNotice = '';
     state.fallbackText = '';
+    if (state.result?.kind !== 'fallback') return;
+    state.result.delivery = 'over';
+    if (state.snapshot.state === 'done') state.snapshot = { ...state.snapshot, state: 'idle' };
   }
+  // A delivered fallback waits here while an older job still holds the native state.
   function showDelivered() {
-    if (!delivered || isRuntimeBusyState(state.snapshot.state)) return;
-    const { id, text } = delivered;
-    clearFallback();
-    if (state.snapshot.state !== 'done' || state.snapshot.lastTranscript?.id !== id
-      || overlayPresentation(state).hasVisibleError) return;
+    const { result, snapshot: { lastTranscript } } = state;
+    if (result?.kind !== 'fallback' || result.delivery !== 'delivered' || isRuntimeBusyState(nativeState)) return;
+    endFallback();
+    if (nativeState !== 'done' || lastTranscript?.id !== result.id || overlayPresentation(state).hasVisibleError) return;
+    result.delivery = 'shown';
+    state.snapshot = { ...state.snapshot, state: 'done' };
     state.actionError = null;
-    state.fallbackText = text;
+    state.fallbackText = lastTranscript.text;
     effects.showTerminalStateTemporarily();
   }
   // Idle can arrive on either side of the result. Give each notice its own
@@ -305,16 +319,15 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
         clearTimeout(noticeTimer);
         notice = undefined;
         state.transcriptionNotice = '';
-        clearFallback();
+        endFallback();
       }
       if (projection.dictationId === state.captureIntentId) {
         if (projection.fallback) {
           state.fallbackNotice = LOCAL_FALLBACK_NOTICE;
           state.fallbackSwitched = true;
-          state.fallbackOpen = true;
           // The local model hears every piece again, so a gap or a retry no longer applies.
           if (notice) hideNotice();
-        } else if (projection.phase === 'cleared') clearFallback();
+        } else if (projection.phase === 'cleared') endFallback();
       }
       // The live preview keeps the voice pulse; a finished or cleared dictation retires it.
       if (projection.dictationId === state.captureIntentId && projection.phase !== 'active') {
@@ -346,20 +359,15 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
       state.handsFree = event.active;
     }
     if (event.type === 'state_changed') {
-      const { lastTranscript } = event.snapshot;
-      if (event.snapshot.state !== 'done') {
-        state.fallbackText = '';
-        state.ordinaryResult = false;
-      } else if (lastTranscript) {
-        state.ordinaryResult = !lastTranscript.fallbackFrom;
-        // The native result arrives before the runtime starts to deliver it.
-        if (lastTranscript.fallbackFrom && isRuntimeBusyState(state.snapshot.state)) state.fallbackOpen = true;
-      }
+      const { state: next, lastTranscript } = event.snapshot;
+      if (next !== 'done') state.fallbackText = '';
+      // A new recording replaces an ordinary result. A fallback already ended with the new intent.
+      if (isCaptureState(next) && !isCaptureState(nativeState) && state.result?.kind === 'ordinary') state.result = undefined;
+      // Native names a result when it finishes, also behind older work. A copy of an earlier name says nothing new.
+      if (lastTranscript && (next === 'done' || lastTranscript.id !== state.snapshot.lastTranscript?.id)) identify(lastTranscript);
+      nativeState = next;
       if (event.snapshot.state !== 'stopping' && event.snapshot.state !== 'transcribing') state.fallbackSwitched = false;
-      if (event.snapshot.state === 'idle' || event.snapshot.state === 'error') {
-        state.fallbackNotice = '';
-        state.fallbackOpen = false;
-      }
+      if (event.snapshot.state === 'idle' || event.snapshot.state === 'error') state.fallbackNotice = '';
     }
     if (event.type === 'state_changed' && event.snapshot.state !== 'recording' &&
         event.snapshot.state !== 'requesting_microphone') {
@@ -378,7 +386,11 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
     }
     updatePreview(event);
     if (event.type === 'state_changed') {
-      state.snapshot = event.snapshot;
+      const { result } = state;
+      // A fallback that waits for its delivery, or is over, is no finished result, whatever native settles on.
+      const hidden = event.snapshot.state === 'done' && result?.kind === 'fallback'
+        && !(result.delivery === 'shown' && state.snapshot.state === 'done');
+      state.snapshot = hidden ? { ...event.snapshot, state: 'idle' } : event.snapshot;
       if (isRuntimeBusyState(event.snapshot.state)) {
         state.actionError = null;
         state.copyStatus = null;
@@ -388,17 +400,20 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
       showDelivered();
     }
     if (event.type === 'fallback_delivered' && event.dictationId === state.captureIntentId) {
-      delivered = { id: event.transcript.id, text: event.transcript.text };
-      showDelivered();
+      const { result } = state;
+      if (result?.kind === 'fallback' && result.id === event.transcript.id && result.delivery === 'open') {
+        result.delivery = 'delivered';
+        showDelivered();
+      }
     }
 
     if (event.type === 'transcript_completed') {
       state.copyStatus = null;
       // A fallback result keeps its notice until it is delivered. A recovered one never is.
       const awaitsDelivery = Boolean(event.transcript.fallbackFrom) && !event.recovered;
-      if (!awaitsDelivery && event.dictationId === state.captureIntentId) {
-        state.fallbackNotice = '';
-        state.fallbackOpen = false;
+      if (event.dictationId === state.captureIntentId) {
+        if (!awaitsDelivery) state.fallbackNotice = '';
+        if (!event.recovered) identify(event.transcript);
       }
       if (event.recovered) {
         if (!event.recovered.saved) {
@@ -426,10 +441,13 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
       || hadFallback !== Boolean(state.fallbackNotice || state.fallbackText)) effects.refreshPreviewWindow();
   }
 
+  function isCaptureState(state: EchoSnapshot['state']) {
+    return state === 'requesting_microphone' || state === 'recording';
+  }
+
   function isRuntimeBusyState(state: EchoSnapshot['state']) {
     return (
-      state === 'requesting_microphone' ||
-      state === 'recording' ||
+      isCaptureState(state) ||
       state === 'stopping' ||
       state === 'transcribing' ||
       state === 'inserting'

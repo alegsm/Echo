@@ -64,10 +64,10 @@ async function fallbackOverlay(reducedMotion = false) {
         }
         case 'cancel_transcription_job':
           // A job that already settled leaves the native state as it is.
-          if (jobs.some(job => !job.settled && job.proof.intentId === request.intentId)) native = { state: 'idle' };
+          if (jobs.some(job => !job.settled && job.proof.intentId === request.intentId)) native = { ...native, state: 'idle', lastError: undefined };
           value = { canceled: true, snapshot: snapshot() };
           break;
-        case 'cancel_audio_capture': publish({ state: 'idle' }); break;
+        case 'cancel_audio_capture': publish({ state: jobs.some(job => !job.settled) ? 'transcribing' : 'idle' }); break;
         case 'deliver_transcript':
           value = slowDelivery ? new Promise((resolve, reject) => deliveries.push({ resolve, reject })) : 'pasted';
           break;
@@ -85,8 +85,9 @@ async function fallbackOverlay(reducedMotion = false) {
       return () => { listeners.delete(name); };
     }
   };
+  // Native keeps the last transcript through a newer recording, until another result or a clear replaces it.
   function publish(next: typeof native) {
-    native = next;
+    native = { lastTranscript: native.lastTranscript, ...next };
     const envelope = snapshot();
     listeners.get('echo-desktop-state')?.(envelope);
     return envelope;
@@ -889,3 +890,195 @@ test('a fallback state that arrives before any job started leaves the Hosted wor
     expect(h.pill()).toBe(notice);
   } finally { await h.cleanup(); }
 }, 60_000);
+
+test('a fallback canceled while an older recovery runs stays over when that recovery settles and errors come and go', async () => {
+  const h = await fallbackOverlay(true);
+  try {
+    h.holdDelivery();
+    await h.hold();
+    await h.interrupt('idle');
+    await recover(h);
+    await h.job('transcribing', 6);
+    h.spoken.polite.length = 0;
+    await h.hold();
+    await h.job('transcribing', 7);
+    await h.job('fallback_pending', 7);
+    await h.release();
+    await h.finish(1, 7, local, { state: 'transcribing' });
+    void h.runtime.cancelRecording();
+    await h.settle();
+    await h.finish(0, 6, 'Earlier invented words', { newest: false, historyOnly: true, record: { fallbackFrom: undefined } });
+    expect(h.main('data-state')).toBe('idle');
+    await h.advance(4_000);
+    for (const message of ['Shortcut is already in use.', 'Another shortcut is already in use.']) {
+      await h.error(message);
+      expect([message, h.pill(), h.main('data-tone'), h.main('data-state')]).toEqual([message, undefined, 'error', 'idle']);
+      expect(h.target.querySelector('.detail-actions button')).toBeNull();
+      expect(h.target.textContent).not.toContain(local);
+      await h.advance(4_000);
+      expect([message, h.main('data-tone'), h.main('data-state')]).toEqual([message, 'idle', 'idle']);
+    }
+    expect(h.spoken).toEqual({ polite: ['Recording', notice, 'Recovered to History'],
+      alert: ['Shortcut is already in use.', 'Another shortcut is already in use.'] });
+  } finally { await h.cleanup(); }
+}, 60_000);
+
+// Native gives a recording that was canceled before any speech no outcome of its own, so it settles on the earlier result.
+test('a recording canceled at once over older work brings back an ordinary result, never the fallback it replaced', async () => {
+  for (const kind of ['fallback', 'ordinary']) for (const newer of ['starts before the result', 'starts after the result']) {
+    const h = await fallbackOverlay(true);
+    try {
+      h.holdDelivery();
+      await h.hold();
+      await h.interrupt('idle');
+      await recover(h);
+      await h.job('transcribing', 6);
+      await h.hold();
+      await h.release();
+      const finish = (state: EchoSnapshot['state']) => h.finish(1, 7, local, { state,
+        ...(kind === 'ordinary' && { record: { fallbackFrom: undefined } }) });
+      if (newer === 'starts after the result') await finish('transcribing');
+      await h.hold();
+      if (newer === 'starts before the result') await finish('recording');
+      void h.runtime.cancelRecording();
+      await h.settle();
+      await h.finish(0, 6, 'Earlier invented words', { newest: false, historyOnly: true, record: { fallbackFrom: undefined } });
+      await h.deliver(0);
+      await h.advance(4_000);
+      h.spoken.polite.length = 0;
+      await h.error('Shortcut is already in use.');
+      const ordinary = kind === 'ordinary';
+      expect([kind, newer, h.main('data-state'), h.spoken.polite, h.target.querySelector('.detail-actions button')?.textContent])
+        .toEqual([kind, newer, ordinary ? 'done' : 'idle', ordinary ? ['Transcript ready'] : [], ordinary ? 'Copy' : undefined]);
+      expect(h.target.textContent).not.toContain(tag);
+    } finally { await h.cleanup(); }
+  }
+}, 60_000);
+
+// Every order of the events that can decide the result of a dictation, while an older one may still run.
+// The clear sits before, between or after the two other moments: the older work settles, the newer dictation ends.
+const orders = [
+  { older: 'no older work', first: 'the end', clears: ['never', 'before the end', 'after the end'] },
+  { older: 'a queued older job', first: 'the older work', clears: ['never', 'before both', 'in between', 'after both'] },
+  { older: 'a queued older job', first: 'the end', clears: ['never', 'before both', 'in between', 'after both'] },
+  { older: 'an older recovery', first: 'the older work', clears: ['never', 'before both', 'in between', 'after both'] },
+  { older: 'an older recovery', first: 'the end', clears: ['never', 'before both', 'in between', 'after both'] }
+] as const;
+const cells = (['fallback', 'ordinary'] as const).flatMap(kind => orders.flatMap(({ older, first, clears }) =>
+  (['delivered', 'failed', 'canceled', 'replaced'] as const).flatMap(end => clears.flatMap(clear =>
+    (['none', 'expired', 'visible'] as const).map(error => ({ kind, older, first, end, clear, error }))))))
+  // The queue starts no delivery before the older job settled, so none can succeed or fail before that.
+  .filter(({ older, first, end }) => !(older === 'a queued older job' && first === 'the end' && (end === 'delivered' || end === 'failed')));
+
+for (const cell of cells) test(`order: ${cell.kind}, ${cell.older}, ${cell.first} first, ${cell.end}, History cleared ${cell.clear}, unrelated error ${cell.error}`, async () => {
+  const { kind, older, first, end, clear, error } = cell;
+  const fallback = kind === 'fallback', recovery = older === 'an older recovery', running = older !== 'no older work';
+  const words = fallback ? local : hosted, unrelated = 'Shortcut is already in use.', later = 'Another shortcut is already in use.';
+  const h = await fallbackOverlay(true);
+  const copy = () => [...h.target.querySelectorAll('.detail-actions button')].some(button => button.textContent === 'Copy');
+  const look = () => ({ pill: h.pill(), tone: h.main('data-tone'), copy: copy(), ...(fallback && { state: h.main('data-state') }),
+    text: h.target.textContent!.includes(words), tag: h.target.textContent!.includes(tag) });
+  try {
+    h.holdDelivery();
+    if (running) {
+      await h.hold();
+      if (recovery) { await h.interrupt('idle'); await recover(h); } else await h.release();
+      await h.job('transcribing', 6);
+      h.spoken.polite.length = 0;
+    }
+    await h.hold();
+    await h.job('transcribing', 7);
+    if (fallback) await h.job('fallback_pending', 7);
+    await h.release();
+    if (fallback) await h.job('fallback_running', 7);
+    const job = running ? 1 : 0;
+    await h.finish(job, 7, words, { state: running ? 'transcribing' : 'done',
+      ...(!fallback && { record: { providerId: defaultSettings.providerId, fallbackFrom: undefined } }) });
+
+    const delivery = older === 'a queued older job' ? 1 : 0;
+    async function endNewer() {
+      if (error !== 'none') await h.error(unrelated);
+      if (error === 'expired') await h.advance(4_000);
+      if (end === 'delivered') await h.deliver(delivery);
+      if (end === 'failed') await h.deliver(delivery, { code: 'insertion_failed' });
+      if (end === 'canceled') { void h.runtime.cancelRecording(); await h.settle(); }
+      if (end === 'replaced') await h.hold();
+    }
+    async function settleOlder() {
+      if (!running) return;
+      await h.finish(0, 6, 'Earlier invented words', { newest: false, historyOnly: recovery,
+        state: end === 'replaced' && first === 'the end' ? 'recording' : 'done',
+        record: { providerId: defaultSettings.providerId, fallbackFrom: undefined } });
+      if (!recovery) await h.deliver(0);
+      // Its own message would cover the result.
+      else if (first === 'the older work') await h.advance(4_000);
+    }
+    const [one, two] = first === 'the end' ? [endNewer, settleOlder] : [settleOlder, endNewer];
+    if (clear === 'before both' || clear === 'before the end') await h.clearHistory();
+    await one();
+    if (clear === 'in between') await h.clearHistory();
+    await two();
+    if (clear === 'after both' || clear === 'after the end') await h.clearHistory();
+    const atEnd = look();
+
+    // Later moments bring nothing back: time, a delivery that settles late, a copy of the native state, another error.
+    await h.advance(5_000);
+    const atRest = look();
+    if ((end === 'canceled' || end === 'replaced') && h.deliveries[delivery]) await h.deliver(delivery);
+    await h.republish();
+    await h.error(later);
+    const underLaterError = look();
+    await h.advance(4_000);
+    expect({ atEnd, atRest, underLaterError, last: look(), spoken: h.spoken }).toEqual(expectedOrder(cell));
+  } finally { await h.cleanup(); }
+  expect(h.timers.size).toBe(0);
+}, 60_000);
+
+// A fallback counts as finished only once its own delivery succeeded. An ordinary result announces itself as it did
+// before Echo had a fallback: when it completes, and under every error that shows while it is the finished result.
+function expectedOrder({ kind, older, first, end, clear, error }: typeof cells[number]) {
+  const ready = 'Transcript ready', recovered = 'Recovered to History';
+  const fallback = kind === 'fallback', recovery = older === 'an older recovery';
+  const settled = older === 'no older work' || first === 'the older work';
+  const cleared = clear !== 'never', replaced = end === 'replaced';
+  const clearedBeforeEnd = clear === 'before both' || clear === 'before the end' || (clear === 'in between' && settled);
+  // A paste that lands still fails when its report finds no History record.
+  const failed = end === 'failed' || (end === 'delivered' && clearedBeforeEnd);
+  const shown = fallback && end === 'delivered' && error !== 'visible' && (!cleared || clear.startsWith('after'));
+  // While the older work runs, a cancel and a clear each publish a busy state, which ends an error.
+  const errorAtEnd = !replaced && (settled ? failed || error === 'visible'
+    : (failed || (error === 'visible' && end !== 'canceled')) && clear !== 'in between');
+
+  const polite = ['Recording', fallback ? notice : 'Transcribing'];
+  let announced = !fallback && older === 'no older work';
+  if (announced) polite.push(ready);
+  const underError = () => { if (!fallback && !announced) { polite.push(ready); announced = true; } };
+  if (recovery && settled) polite.push(recovered);
+  if (settled && error !== 'none') {
+    underError();
+    if (error === 'expired') announced = false;
+  }
+  if (settled && failed) underError();
+  if (shown) polite.push(done);
+  if (replaced) polite.push('Recording');
+  if (!settled && errorAtEnd) underError();
+  if (recovery && !settled && !replaced) polite.push(recovered);
+  const readyAtEnd = announced && !replaced;
+  if (!fallback && !replaced) polite.push(ready);
+
+  const covered = recovery && !settled && !replaced;
+  const state = (value: string) => fallback ? { state: replaced ? 'recording' : value } : {};
+  const rest = { pill: undefined, tone: replaced ? 'active' : 'idle', copy: false, text: false, tag: false, ...state('idle') };
+  return {
+    atEnd: { ...rest, pill: covered ? recovered : shown ? `${tag} ${local}` : undefined,
+      tone: errorAtEnd ? 'error' : shown || readyAtEnd ? 'success' : rest.tone,
+      copy: (shown || readyAtEnd) && !cleared, text: shown ? !covered : readyAtEnd && !errorAtEnd && !cleared,
+      tag: shown && !covered, ...state(shown ? 'done' : 'idle') },
+    atRest: rest,
+    underLaterError: { ...rest, tone: 'error', copy: !fallback && !replaced && !cleared },
+    last: rest,
+    spoken: { polite, alert: [...(error === 'none' ? [] : ['Shortcut is already in use.']),
+      ...(failed ? [end === 'failed' ? 'Transcript could not be pasted.' : 'The transcript could not be saved.'] : []),
+      'Another shortcut is already in use.'] }
+  };
+}
