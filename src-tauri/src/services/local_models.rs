@@ -249,6 +249,15 @@ impl LocalModels {
         }
     }
 
+    /// Whether the helper that runs both models is there. A fixture has a helper of its own.
+    pub(crate) fn helper_available(&self) -> bool {
+        #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+        if let Some(helper) = &self.helper {
+            return super::local_engine::usable(helper);
+        }
+        super::local_engine::available()
+    }
+
     fn files(&self, id: ModelId) -> &Arc<ModelFiles> {
         match id {
             ModelId::Q4 => &self.q4,

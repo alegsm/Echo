@@ -181,6 +181,9 @@ impl Described {
 struct Item {
     epoch: u64,
     described: Described,
+    /// How often a provider refused the key here, and how many of those are still being saved.
+    refusals: u64,
+    unsaved_refusals: usize,
 }
 
 /// The item an inspection found, and the key it found there.
@@ -433,10 +436,15 @@ pub(crate) struct KeyChange<'a> {
     authority: &'a Authority,
     notify: Vec<Publication>,
     rows: Vec<usize>,
+    /// The item whose key was refused, if that is what changed.
+    refused: Option<KeyAddress>,
 }
 impl Drop for KeyChange<'_> {
     fn drop(&mut self) {
         let mut state = self.authority.state.lock().unwrap();
+        if let Some(address) = self.refused {
+            state.items[address as usize].unsaved_refusals -= 1;
+        }
         let mut idle = false;
         for index in &self.rows {
             let row = &mut state.records[*index];
@@ -595,6 +603,7 @@ impl Authority {
             authority: self,
             notify: Vec::new(),
             rows: rows.into_iter().collect(),
+            refused: None,
         };
         let mut closed = false;
         for index in &change.rows {
@@ -612,6 +621,14 @@ impl Authority {
     /// The reference to whatever `address` holds now.
     fn current(&self, address: KeyAddress) -> KeyRef {
         self.state.lock().unwrap().key(address)
+    }
+    /// How often a provider refused the key at `address`, or nothing while the status of a
+    /// refused key is still being saved. Asked before the saved settings are read, it leaves no
+    /// moment in which a refusal can hide. One that has ended is in those settings, and a later
+    /// one changes the number.
+    pub(super) fn refusals(&self, address: KeyAddress) -> Option<u64> {
+        let item = &self.state.lock().unwrap().items[address as usize];
+        (item.unsaved_refusals == 0).then_some(item.refusals)
     }
     /// Call before anything that may leave another key at `address`, and before saving a status
     /// for it. Only `settle` takes the doubt away, so a failure in between is not forgotten.
@@ -712,7 +729,11 @@ impl Authority {
         }
         state.renew(key.address);
         let rows = state.rows(key.address);
-        let change = self.begin_change(&mut state, rows);
+        let mut change = self.begin_change(&mut state, rows);
+        let item = &mut state.items[key.address as usize];
+        item.refusals += 1;
+        item.unsaved_refusals += 1;
+        change.refused = Some(key.address);
         Some((state.key(key.address), change))
     }
     pub fn begin(
@@ -868,6 +889,11 @@ pub(crate) struct ResolvedKey {
 }
 
 impl ResolvedKey {
+    /// The key without the spaces around it, if its contents can be one.
+    pub(super) fn checked(mut self) -> std::result::Result<Self, String> {
+        self.key = validate_api_key(&self.key)?.to_owned();
+        Ok(self)
+    }
     pub(crate) fn as_str(&self) -> &str {
         &self.key
     }

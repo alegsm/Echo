@@ -730,8 +730,20 @@ impl SegmentedDictation {
             });
             let owner = Arc::downgrade(self);
             let job = job.clone();
+            // Watch now, not when the task first runs. By then the final correction may be
+            // watching, and a later watch would end it.
+            let watch = self.jobs.watch_polish(&job);
+            #[cfg(test)]
+            let held = self.preview_hold.lock().unwrap().take();
             tauri::async_runtime::spawn(async move {
-                if let Some(session) = preview(owner, job, local, changes, handoff).await {
+                #[cfg(test)]
+                let _ended = match held {
+                    Some(held) => held.await.ok(),
+                    None => None,
+                };
+                let Ok(canceled) = watch else { return };
+                if let Some(session) = preview(owner, job, local, canceled, changes, handoff).await
+                {
                     let _ = send.send(session);
                 }
             });
@@ -821,10 +833,10 @@ async fn preview(
     owner: Weak<SegmentedDictation>,
     job: ActiveJob,
     local: Local,
+    mut canceled: oneshot::Receiver<()>,
     mut changes: mpsc::Receiver<()>,
     mut handoff: oneshot::Receiver<()>,
 ) -> Option<Session> {
-    let mut canceled = owner.upgrade()?.jobs.watch_polish(&job).ok()?;
     let mut revoked = local.subscription();
     let mut session = Session::default();
     let mut source: Option<Arc<Source>> = None;

@@ -34,7 +34,11 @@ pub(super) fn executable() -> Result<PathBuf> {
     if !host.is_absolute() || !host.parent().is_some_and(|p| p.ends_with("Contents/MacOS")) {
         return Err(());
     }
-    let path = host.with_file_name("echo-local-engine");
+    usable(host.with_file_name("echo-local-engine"))
+}
+
+/// `path`, if a helper can be started from it.
+pub(super) fn usable(path: PathBuf) -> Result<PathBuf> {
     let m = path.symlink_metadata().map_err(|_| ())?;
     if !m.is_file()
         || m.permissions().mode() & 0o111 == 0

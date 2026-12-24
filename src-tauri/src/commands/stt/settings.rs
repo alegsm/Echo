@@ -3,7 +3,7 @@ use tauri::{AppHandle, Manager};
 use crate::providers::{self, ProviderId, RequestOptions};
 use crate::services::credentials::{
     self,
-    polish::{refused, KeyRef, ResolvedKey},
+    polish::{KeyRef, ResolvedKey},
 };
 use crate::services::dictation::{
     FrozenJobSettings, LanguageContext, SttJobError, SttJobErrorCode, SttJobStage,
@@ -12,7 +12,7 @@ use crate::storage::{
     EchoStorage, KeyStatus, LanguageMode, PersistedSettings, TranscriptionSource,
 };
 
-use super::errors::{credential_error, credential_unavailable, refused_key, settings_unavailable};
+use super::errors::{credential_error, credential_unavailable, no_key, settings_unavailable};
 
 pub(super) fn read_persisted_settings(
     app: &AppHandle<impl tauri::Runtime>,
@@ -201,26 +201,26 @@ fn saved_language_is_english(settings: &PersistedSettings) -> bool {
         .is_some_and(|primary| primary.eq_ignore_ascii_case("en"))
 }
 
+/// Reads the key a request needs. A recording with a local fallback never gets a key that is
+/// known to be refused, and learns why it has none.
 pub(super) async fn resolve_credential(
     app: &AppHandle<impl tauri::Runtime>,
     settings: FrozenJobSettings,
 ) -> Result<ResolvedKey, SttJobError> {
     let provider = settings.hosted_provider()?;
-    let skip_refused = settings.has_fallback();
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        if skip_refused {
-            let saved = read_persisted_settings(&app).map_err(|_| credential_unavailable())?;
-            if refused(&saved, provider.key_provider()) {
-                return Err(refused_key());
-            }
+        let service = app.state::<credentials::CredentialService>();
+        let storage = app.state::<EchoStorage>();
+        let publish = |update: &crate::storage::SettingsUpdate| {
+            crate::commands::storage::events::emit_settings(&app, update)
+        };
+        if settings.has_fallback() {
+            return service
+                .resolve_unrefused(&storage, provider, publish)
+                .map_err(no_key);
         }
-        resolve_credential_with(
-            &app.state::<credentials::CredentialService>(),
-            &app.state::<EchoStorage>(),
-            provider,
-            |update| crate::commands::storage::events::emit_settings(&app, update),
-        )
+        resolve_credential_with(&service, &storage, provider, publish)
     })
     .await
     .map_err(|_| credential_unavailable())?
@@ -237,8 +237,9 @@ fn resolve_credential_with(
         .map_err(credential_error)
 }
 
-/// Starts the local fallback of a recording, or nothing when its model or language is not
-/// installed any more. It reads files and may ask Apple Speech, so it runs off the async threads.
+/// Starts the local fallback of a recording, or nothing when its helper, model or language is not
+/// installed any more. It checks what choosing the model in settings checks. It reads files and
+/// may ask Apple Speech, so it runs off the async threads.
 pub(super) fn open_fallback(
     choice: &crate::storage::HostedFallback,
     models: &std::sync::Arc<crate::services::local_models::LocalModels>,
@@ -247,6 +248,9 @@ pub(super) fn open_fallback(
 ) -> Option<std::sync::Arc<crate::services::local_engine::Engine>> {
     use crate::services::local_engine::Engine;
     if let Some(id) = choice.model.parakeet() {
+        if !models.helper_available() {
+            return None;
+        }
         let reservation = models.reserve(id);
         reservation.verify(|| live()).ok()?;
         return Some(Engine::start(reservation));
@@ -389,8 +393,13 @@ mod tests {
         use crate::services::{apple_speech::AppleSpeech, local_models::LocalModels};
         use crate::storage::{HostedFallback, LocalModel, LOCAL_MODEL_Q8};
         let dir = tempfile::tempdir().unwrap();
-        // Two tiny files stand in for the models, and nothing exists at either helper path.
-        let models = LocalModels::fixture(dir.path().into(), None, dir.path().join("absent"));
+        // Two tiny files stand in for the models. The Parakeet helper only has to be there, and
+        // nothing exists at the path of the Apple one.
+        use std::os::unix::fs::PermissionsExt;
+        let helper = dir.path().canonicalize().unwrap().join("helper");
+        std::fs::write(&helper, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let models = LocalModels::fixture(dir.path().into(), None, helper.clone());
         let speech = AppleSpeech::fixture(dir.path().join("absent"), true);
         let parakeet = HostedFallback {
             model: LocalModel::ParakeetQ8,
@@ -408,8 +417,16 @@ mod tests {
         assert!(open(&apple).is_none());
         assert!(open_fallback(&apple, &models, None, &live).is_none());
         // The other edition stays.
+        let other = HostedFallback {
+            model: LocalModel::Parakeet,
+            locale: None,
+        };
         std::fs::remove_file(dir.path().join("models/small-q8.gguf")).unwrap();
         assert!(open(&parakeet).is_none());
+        open(&other).expect("the other edition").stop();
+        // Its helper goes too.
+        std::fs::remove_file(helper).unwrap();
+        assert!(open(&other).is_none());
     }
 
     // Keep: a key the provider already refused is known from saved settings. A recording with a

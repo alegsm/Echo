@@ -46,6 +46,11 @@ pub(crate) fn available() -> bool {
     }
 }
 
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+pub(crate) fn usable(helper: &std::path::Path) -> bool {
+    process::usable(helper.to_owned()).is_ok()
+}
+
 pub(crate) fn failed() -> SttJobError {
     SttJobError::new(
         SttJobErrorCode::LocalFailed,

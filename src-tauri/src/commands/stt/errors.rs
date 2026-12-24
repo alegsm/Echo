@@ -1,5 +1,6 @@
 use crate::audio::{CaptureError, CaptureErrorCode};
 use crate::providers::{ProviderError, ProviderErrorCode};
+use crate::services::credentials::NoKey;
 use crate::services::dictation::{SttJobError, SttJobErrorCode, SttJobStage};
 use crate::services::runtime::EchoErrorCode;
 use crate::storage::StorageError;
@@ -55,10 +56,16 @@ pub(super) const fn missing_key() -> SttJobError {
     )
 }
 
-/// The provider refused the saved key earlier, so nothing was read or sent.
-pub(super) const fn refused_key() -> SttJobError {
+/// Nothing was sent for a recording with a local fallback.
+pub(super) fn no_key(reason: NoKey) -> SttJobError {
     let code = SttJobErrorCode::ProviderCredentialRejected;
-    SttJobError::new(code, SttJobStage::Credential, false, provider_message(code))
+    match reason {
+        NoKey::Missing => missing_key(),
+        NoKey::Invalid => {
+            SttJobError::new(code, SttJobStage::Credential, false, provider_message(code))
+        }
+        NoKey::Unavailable => credential_unavailable(),
+    }
 }
 
 pub(super) fn history_error(_: StorageError) -> SttJobError {

@@ -247,17 +247,17 @@ fn so_far(audio: &NativeAudioArtifact, count: usize) -> NativeAudioArtifact {
     open
 }
 
-struct Dictation {
+struct Dictation<P = Paid> {
     run: Arc<SegmentedDictation>,
-    paid: Arc<Paid>,
+    paid: Arc<P>,
     helper: Arc<Helper>,
     stages: Arc<Mutex<Vec<Stage>>>,
     /// Every text the preview was told.
     shown: Arc<Mutex<Vec<String>>>,
 }
 
-impl Dictation {
-    fn new(paid: Arc<Paid>, settings: FrozenJobSettings) -> Self {
+impl<P: SegmentProvider + 'static> Dictation<P> {
+    fn new(paid: Arc<P>, settings: FrozenJobSettings) -> Self {
         let jobs = TranscriptionJobs::default();
         let registry = jobs.clone();
         let shown = Arc::<Mutex<Vec<_>>>::default();
@@ -296,7 +296,9 @@ impl Dictation {
         let heard = self.helper.heard.lock().unwrap();
         heard.iter().map(|audio| ordinal(audio)).collect()
     }
+}
 
+impl Dictation {
     fn sent_pieces(&self) -> Vec<u16> {
         let mut sent: Vec<_> = self
             .paid
@@ -528,6 +530,112 @@ fn open_requests_are_dropped_and_late_answers_and_failures_are_ignored() {
         assert_eq!(done.provider.transcript, local_text(0..4));
         assert_eq!(d.helper.counts(), (1, 4, 1));
         assert_eq!(d.stages(), [Stage::Pending, Stage::Running]);
+    });
+}
+
+/// The provider path of the app, with a key cell of its own. It counts the requests that start.
+#[derive(Default)]
+struct Wired {
+    credential: crate::commands::stt::pipeline::DictationCredential,
+    lookups: AtomicUsize,
+    started: Mutex<Vec<u16>>,
+    /// The first piece fails when the test lets it.
+    answer: Mutex<Option<oneshot::Receiver<()>>>,
+}
+
+impl SegmentProvider for Wired {
+    fn transcribe(
+        &self,
+        settings: FrozenJobSettings,
+        audio: Arc<[u8]>,
+        can_dispatch: crate::services::dictation::DispatchGate,
+    ) -> Answer<'_> {
+        Box::pin(async move {
+            assert!(settings.has_fallback());
+            self.credential.use_one_key();
+            let resolve = || async {
+                self.lookups.fetch_add(1, Ordering::SeqCst);
+                Ok("synthetic".into())
+            };
+            let send = |_| async move {
+                let ordinal = ordinal(&audio);
+                self.started.lock().unwrap().push(ordinal);
+                if ordinal > 0 {
+                    return Ok(Paid::result(&settings, format!("hosted-{ordinal}")));
+                }
+                let answer = self.answer.lock().unwrap().take().unwrap();
+                let _ = answer.await;
+                Err(crate::providers::ProviderError::new(
+                    crate::providers::ProviderErrorCode::Timeout,
+                    "Fixture",
+                ))
+            };
+            transcribe_segment_with(&self.credential, can_dispatch, resolve, send).await
+        })
+    }
+
+    fn transcribe_pair(
+        &self,
+        _: FrozenJobSettings,
+        _: Arc<[u8]>,
+        _: crate::services::dictation::DispatchGate,
+    ) -> Answer<'_> {
+        panic!("a configured recording asked for a repair")
+    }
+
+    fn transcribe_whole(
+        &self,
+        _: FrozenJobSettings,
+        _: NativeAudioArtifact,
+        _: crate::services::dictation::DispatchGate,
+    ) -> Answer<'_> {
+        panic!("a configured recording asked for a repair")
+    }
+
+    fn retire(&self) {
+        self.credential.retire();
+    }
+}
+
+// Keep: a piece may already be allowed to send when another one fails. Its request has not
+// started, so it never does, and the provider is not paid for text that nobody uses.
+#[test]
+fn a_piece_allowed_before_the_switch_starts_no_request_after_it() {
+    tauri::async_runtime::block_on(async {
+        let (fail, answer) = oneshot::channel();
+        let paid = Arc::new(Wired {
+            answer: Mutex::new(Some(answer)),
+            ..Default::default()
+        });
+        let d = Dictation::new(paid.clone(), configured());
+        let audio = pieces(3, 1_000, &[]);
+        d.run.submit(&so_far(&audio, 1)).unwrap();
+        wait_until(|| *paid.started.lock().unwrap() == [0]).await;
+
+        // The second piece stops after its permission and before its request.
+        let (allowed, reached) = std::sync::mpsc::channel();
+        let (go, hold) = std::sync::mpsc::channel::<()>();
+        let (allowed, hold) = (Mutex::new(allowed), Mutex::new(hold));
+        let pause = move || {
+            let _ = allowed.lock().unwrap().send(());
+            tokio::task::block_in_place(|| hold.lock().unwrap().recv()).unwrap();
+        };
+        assert!(paid.credential.before_request.set(Box::new(pause)).is_ok());
+        d.run.submit(&so_far(&audio, 2)).unwrap();
+        tauri::async_runtime::spawn_blocking(move || reached.recv().unwrap())
+            .await
+            .unwrap();
+        fail.send(()).unwrap();
+        wait_until(|| d.stages() == [Stage::Pending]).await;
+        go.send(()).unwrap();
+
+        let (_, done) = d.run.release(&audio).await.unwrap();
+        assert_eq!(done.provider.transcript, local_text(0..3));
+        // The held piece has ended too.
+        wait_until(|| Arc::strong_count(&d.run) == 1).await;
+        assert_eq!(*paid.started.lock().unwrap(), [0], "a request started late");
+        assert_eq!(paid.lookups.load(Ordering::SeqCst), 1);
+        assert_eq!(d.helper.counts(), (1, 3, 1));
     });
 }
 

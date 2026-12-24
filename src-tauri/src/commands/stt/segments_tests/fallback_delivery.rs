@@ -12,12 +12,18 @@ use crate::services::credentials::{tests::CountingStore, CredentialService};
 use crate::services::dictation::fallback::{Failure, Open};
 use crate::services::local_engine::FAKE_STAGES;
 use crate::services::{
-    local_models::LocalModels, runtime::EchoRuntime, transcription_jobs::AttemptProof,
+    apple_speech::AppleSpeech,
+    local_models::{LocalModels, ModelId},
+    runtime::EchoRuntime,
+    transcription_jobs::AttemptProof,
 };
-use crate::storage::{EchoStorage, LOCAL_MODEL_Q8};
+use crate::storage::{EchoStorage, HostedFallback, LocalModel, APPLE_MODEL, LOCAL_MODEL_Q8};
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::sync::Weak;
 use tauri::test::{mock_builder, mock_context, noop_assets, MockRuntime};
 use tauri::{Listener, Manager};
 
@@ -39,28 +45,42 @@ type Hook = Box<dyn FnOnce() + Send>;
 
 /// The provider on loopback. It keeps the key of every request.
 struct Server {
-    origin: String,
+    address: std::net::SocketAddr,
     keys: Arc<Mutex<Vec<String>>>,
     reply: Arc<Mutex<Reply>>,
     before_reply: Arc<Mutex<Option<Hook>>>,
+    /// The connection being served, or nothing once the server has stopped.
+    serving: Arc<Mutex<Option<Weak<TcpStream>>>>,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Server {
     fn start(reply: Reply) -> Self {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let server = Self {
-            origin: format!("http://{}", listener.local_addr().unwrap()),
+        let mut server = Self {
+            address: listener.local_addr().unwrap(),
             keys: Arc::default(),
             reply: Arc::new(Mutex::new(reply)),
             before_reply: Arc::default(),
+            serving: Arc::new(Mutex::new(Some(Weak::new()))),
+            thread: None,
         };
         let (keys, reply) = (server.keys.clone(), server.reply.clone());
-        let before = server.before_reply.clone();
-        std::thread::spawn(move || {
+        let (before, serving) = (server.before_reply.clone(), server.serving.clone());
+        server.thread = Some(std::thread::spawn(move || {
             for stream in listener.incoming() {
-                let mut stream = stream.unwrap();
-                keys.lock().unwrap().push(read_key(&mut stream));
-                if let Some(hook) = before.lock().unwrap().take() {
+                let stream = Arc::new(stream.unwrap());
+                match &mut *serving.lock().unwrap() {
+                    Some(current) => *current = Arc::downgrade(&stream),
+                    None => return,
+                }
+                // A request dropped by the switch to the local model may arrive cut off.
+                let Some(key) = read_key(&stream) else {
+                    continue;
+                };
+                keys.lock().unwrap().push(key);
+                let hook = before.lock().unwrap().take();
+                if let Some(hook) = hook {
                     hook();
                 }
                 let (status, length, body) = match reply.lock().unwrap().clone() {
@@ -71,9 +91,9 @@ impl Server {
                 let head = format!(
                     "HTTP/1.1 {status} Fixture\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n"
                 );
-                let _ = stream.write_all((head + &body).as_bytes());
+                let _ = (&*stream).write_all((head + &body).as_bytes());
             }
-        });
+        }));
         server
     }
 
@@ -84,14 +104,34 @@ impl Server {
     fn answer(&self, reply: Reply) {
         *self.reply.lock().unwrap() = reply;
     }
+
+    fn before_reply(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.before_reply.lock().unwrap() = Some(Box::new(hook));
+    }
 }
 
-/// Reads one whole request and returns its bearer key.
-fn read_key(stream: &mut std::net::TcpStream) -> String {
+// The listener goes with its thread, so no fixture leaves one behind.
+impl Drop for Server {
+    fn drop(&mut self) {
+        let serving = self.serving.lock().unwrap().take();
+        if let Some(open) = serving.and_then(|stream| stream.upgrade()) {
+            let _ = open.shutdown(std::net::Shutdown::Both);
+        }
+        // Wakes a thread that waits for the next connection.
+        let _ = TcpStream::connect(self.address);
+        let ended = self.thread.take().unwrap().join();
+        assert!(ended.is_ok() || std::thread::panicking(), "server failed");
+    }
+}
+
+/// Reads one whole request and returns its bearer key, or nothing if the client left first.
+fn read_key(mut stream: &TcpStream) -> Option<String> {
     let (mut request, mut buffer) = (Vec::new(), [0; 4096]);
     loop {
-        let read = stream.read(&mut buffer).unwrap();
-        assert_ne!(read, 0, "the client left before its request was complete");
+        let read = stream.read(&mut buffer).unwrap_or(0);
+        if read == 0 {
+            return None;
+        }
         request.extend_from_slice(&buffer[..read]);
         let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
             continue;
@@ -106,7 +146,7 @@ fn read_key(stream: &mut std::net::TcpStream) -> String {
         let length: usize = field("content-length").unwrap().parse().unwrap();
         if request.len() >= end + 4 + length {
             let key = field("authorization").unwrap();
-            return key.strip_prefix("Bearer ").unwrap().into();
+            return Some(key.strip_prefix("Bearer ").unwrap().into());
         }
     }
 }
@@ -118,7 +158,10 @@ struct Fixture {
     input: FakeInput,
     server: Server,
     helper: Arc<Helper>,
+    models: Arc<LocalModels>,
     store: CountingStore,
+    /// Every preview event, the ones without text included.
+    partials: Arc<Mutex<Vec<PartialTranscriptEvent>>>,
     /// The state of every job event, with the intent it names.
     events: Arc<Mutex<Vec<(String, String)>>>,
     db: PathBuf,
@@ -127,8 +170,29 @@ struct Fixture {
 
 impl Fixture {
     fn new(reply: Reply) -> Self {
+        Self::build(reply, None)
+    }
+
+    /// Opens the fallback the way the app does. Two tiny files stand in for the models, and
+    /// `helpers` puts what should run them into the folder it is given.
+    fn installed(choice: HostedFallback, helpers: impl FnOnce(&Path)) -> Self {
         let root = tempfile::tempdir().unwrap();
-        let db = root.path().join("history.sqlite3");
+        helpers(&root.path().canonicalize().unwrap());
+        let fixture = Self::build(Reply::Http(500, "{}".into()), Some(root));
+        fixture.patch(json!({"hostedFallback": choice}));
+        fixture
+    }
+
+    fn build(reply: Reply, installed: Option<tempfile::TempDir>) -> Self {
+        let real = installed.is_some();
+        let root = installed.unwrap_or_else(|| tempfile::tempdir().unwrap());
+        let folder = root.path().canonicalize().unwrap();
+        let models = if real {
+            LocalModels::fixture(folder.clone(), None, folder.join(PARAKEET_HELPER))
+        } else {
+            Arc::new(LocalModels::new(folder.clone()))
+        };
+        let db = folder.join("history.sqlite3");
         let storage = crate::storage::test_support::initialized(&db);
         storage
             .save_replacement_rules(
@@ -140,14 +204,19 @@ impl Fixture {
         let server = Server::start(reply);
         let helper = Arc::new(Helper::default());
         *helper.words.lock().unwrap() = Some("we all heard sample");
+        let partials = Arc::<Mutex<Vec<_>>>::default();
+        let shown = partials.clone();
         // Anything that does not go to the server above ends at a closed port of this machine.
         let nowhere = reqwest::Proxy::all("http://127.0.0.1:9").unwrap();
         let app = mock_builder()
             .manage(storage)
-            .manage(Arc::new(LocalModels::new(root.path().into())))
+            .manage(models.clone())
+            .manage(AppleSpeech::fixture(folder.join(APPLE_HELPER), true))
             .manage(CredentialService::new(store.clone()))
             .manage(TranscriptionJobs::default())
-            .manage(CaptureDictations::default())
+            .manage(CaptureDictations::with_partial_publisher(Arc::new(
+                move |event| shown.lock().unwrap().push(event),
+            )))
             .manage(EchoRuntime::default())
             .manage(reqwest::Client::builder().proxy(nowhere).build().unwrap())
             .manage(Loopback {
@@ -155,11 +224,13 @@ impl Fixture {
                     .https_only(false)
                     .build()
                     .unwrap(),
-                origin: server.origin.clone(),
+                origin: format!("http://{}", server.address),
             })
-            .manage(helper.open() as Open)
             .build(mock_context(noop_assets()))
             .unwrap();
+        if !real {
+            app.manage(helper.open() as Open);
+        }
         let overlay = tauri::WebviewWindowBuilder::new(&app, "overlay", Default::default())
             .build()
             .unwrap();
@@ -196,7 +267,9 @@ impl Fixture {
             input,
             server,
             helper,
+            models,
             store,
+            partials,
             events,
             db,
             _root: root,
@@ -228,14 +301,75 @@ impl Fixture {
         statuses.get(HOSTED.account()).cloned()
     }
 
-    async fn record(&self, id: &str) -> TranscribeArtifactRequest {
-        let session = crate::commands::audio_capture::start_fixture_capture(&self.overlay, id)
+    async fn start(&self, id: &str) -> String {
+        crate::commands::audio_capture::start_fixture_capture(&self.overlay, id)
             .await
-            .unwrap();
-        for chunk in [0.2; 16_000].chunks(320) {
+            .unwrap()
+            .session_id
+    }
+
+    fn feed(&self, samples: &[f32]) {
+        for chunk in samples.chunks(320) {
             self.input.feed_samples(&self.capture, chunk);
         }
-        self.stop(id, session.session_id)
+    }
+
+    /// Two seconds of speech, and the pause that closes the piece while the recording goes on.
+    fn speak(&self) {
+        self.feed(&[0.2; 32_000]);
+        self.feed(&[0.; 8_000]);
+    }
+
+    async fn record(&self, id: &str) -> TranscribeArtifactRequest {
+        let session = self.start(id).await;
+        self.feed(&[0.2; 16_000]);
+        self.stop(id, session)
+    }
+
+    async fn execute(
+        &self,
+        request: &TranscribeArtifactRequest,
+    ) -> Result<TranscribeArtifactResult, SttJobError> {
+        execute(self.app.handle(), &owner("overlay"), request.clone()).await
+    }
+
+    fn entry(&self, id: &str) -> Arc<CaptureDictation> {
+        entry(self.app.handle(), id)
+    }
+
+    /// The finished recording as the capture keeps it.
+    fn sealed(&self, request: &TranscribeArtifactRequest) -> NativeAudioArtifact {
+        let (overlay, id) = (owner("overlay"), request.artifact_id.clone());
+        let lease = self
+            .capture
+            .lease_artifact(overlay.clone(), id.clone())
+            .unwrap();
+        let lease_id = lease.lease_id;
+        let audio = self
+            .capture
+            .read_artifact(overlay.clone(), id.clone(), lease_id.clone())
+            .unwrap();
+        self.capture
+            .release_artifact(crate::audio::ArtifactReleaseRequest {
+                owner: overlay,
+                artifact_id: id,
+                lease_id,
+                disposition: crate::audio::ArtifactReleaseDisposition::RetainUntilIdleExpiry,
+            })
+            .unwrap();
+        audio
+    }
+
+    /// The text of the preview so far.
+    fn preview(&self) -> Vec<String> {
+        let partials = self.partials.lock().unwrap();
+        let texts = partials.iter().map(|event| event.text.clone());
+        texts.filter(|text| !text.is_empty()).collect()
+    }
+
+    /// Whether the switch to the local model has happened.
+    fn pending(&self, id: &str) -> bool {
+        self.states(id).contains(&"fallback_pending".into())
     }
 
     fn stop(&self, id: &str, session_id: String) -> TranscribeArtifactRequest {
@@ -345,11 +479,46 @@ impl Fixture {
     }
 }
 
+fn entry(app: &tauri::AppHandle<MockRuntime>, id: &str) -> Arc<CaptureDictation> {
+    let dictations = app.state::<CaptureDictations>();
+    let entries = dictations.entries.lock().unwrap();
+    entries.get(id).cloned().unwrap()
+}
+
 fn save_key(app: &tauri::AppHandle<MockRuntime>, key: &str) {
     app.state::<CredentialService>()
         .save(&app.state::<EchoStorage>(), HOSTED, key, |_| {})
         .unwrap();
 }
+
+/// The helper files a fixture looks for in its folder.
+const PARAKEET_HELPER: &str = "echo-local-engine";
+const APPLE_HELPER: &str = "echo-apple-speech";
+
+fn write_helper(path: &Path, source: &[u8]) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, source).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+/// A Parakeet helper that answers every piece with "sample".
+const ANSWERS: &str = r#"#!/bin/sh
+read_frame() {
+    set -- $(/bin/dd bs=1 count=12 2>/dev/null | /usr/bin/od -An -tu4)
+    [ "$#" -eq 3 ] || exit 0
+    frame_op=$2
+    [ "$3" = 0 ] || /usr/bin/head -c "$3" >/dev/null || exit 1
+}
+read_frame
+printf 'EIPC\002\000\001\200\000\000\000\000'
+while read_frame; do
+    if [ "$frame_op" = 196610 ]; then
+        printf 'EIPC\002\000\004\200\000\000\000\000'
+        continue
+    fi
+    printf 'EIPC\002\000\002\200\006\000\000\000sample'
+done
+"#;
 
 const FINISHED: [&str; 4] = [
     "transcribing",
@@ -441,12 +610,10 @@ fn a_missing_or_changed_key_finishes_locally_and_the_new_key_never_carries_the_r
                 "read" => f.store.pause_after_read(move || {
                     std::thread::spawn(replace);
                 }),
-                _ => *f.server.before_reply.lock().unwrap() = Some(Box::new(replace)),
+                _ => f.server.before_reply(replace),
             }
             if case == "read" {
-                *f.server.before_reply.lock().unwrap() = Some(Box::new(move || {
-                    done.recv().unwrap();
-                }));
+                f.server.before_reply(move || done.recv().unwrap());
             }
             f.store.reset_calls();
             let (request, result) = f.dictate("first").await;
@@ -852,5 +1019,407 @@ fn the_audio_lease_is_renewed_through_a_long_local_run_and_released_after_it() {
             "the kept audio was not transcribed locally"
         );
         assert_eq!(f.kept(), 0);
+    });
+}
+
+// Keep: the key can change while the provider answers during the recording. The answer is not
+// shown, the switch happens then and not at the release, and later pieces send nothing.
+#[test]
+fn an_answer_for_a_replaced_key_is_never_shown_and_ends_the_uploads_while_recording() {
+    tauri::async_runtime::block_on(async {
+        let f = Fixture::new(words("hosted sample"));
+        let session = f.start("first").await;
+        f.speak();
+        wait_until(|| f.preview() == ["hosted replaced"]).await;
+        let app = f.app.handle().clone();
+        f.server.before_reply(move || save_key(&app, "synthetic-2"));
+        f.store.reset_calls();
+        f.speak();
+        wait_until(|| f.pending("first")).await;
+        f.store.reset_calls();
+        f.speak();
+        // Only the registry and this test hold the entry once the third piece was taken in.
+        let entry = f.entry("first");
+        wait_until(|| Arc::strong_count(&entry) == 2).await;
+        assert_eq!(f.preview(), ["hosted replaced"]);
+        assert_eq!(f.server.keys(), ["synthetic-1", "synthetic-1"]);
+        assert!(f.store.calls().is_empty());
+        let request = f.stop("first", session);
+        let result = f.execute(&request).await.unwrap();
+        f.check_local(&request, &result, &["we all heard replaced"; 3].join(" "));
+        assert_eq!(f.server.keys().len(), 2);
+        assert!(f.store.calls().is_empty());
+    });
+}
+
+// Keep: the preview of Hosted text runs in a task of its own. After the switch it may run for
+// the first time while the local text is being corrected, and it must leave that alone.
+#[test]
+fn a_preview_task_that_runs_late_does_not_cancel_the_correction_of_the_local_text() {
+    use crate::services::polish::Ready;
+    const EDIT: &str = "We all heard replaced we all heard replaced.";
+    tauri::async_runtime::block_on(async {
+        let f = Fixture::new(words("one two three four five six seven eight nine ten"));
+        let (go, hold) = tokio::sync::oneshot::channel();
+        let go = Mutex::new(Some(go));
+        let ready = Ready::new(move |_| {
+            let go = go.lock().unwrap().take().expect("one correction");
+            Box::pin(async move {
+                let (running, ended) = tokio::sync::oneshot::channel::<()>();
+                go.send(running).unwrap();
+                assert!(ended.await.is_err());
+                let content = json!({"dictation": EDIT}).to_string();
+                let reply = json!({"choices": [{"finish_reason": "stop", "message": {
+                    "role": "assistant", "content": content}}]});
+                Ok(reply.to_string().into_bytes())
+            })
+        });
+        let app = f.app.handle().clone();
+        f.server.before_reply(move || {
+            let run = &entry(&app, "first").run;
+            assert!(run.polish.set(ready).is_ok());
+            *run.preview_hold.lock().unwrap() = Some(hold);
+        });
+        let session = f.start("first").await;
+        f.speak();
+        // The preview task exists now and waits.
+        wait_until(|| f.server.keys().len() == 1).await;
+        let run = f.entry("first");
+        wait_until(|| run.run.polish.get().is_some()).await;
+        wait_until(|| run.run.preview_hold.lock().unwrap().is_none()).await;
+        f.server.answer(Reply::Http(500, "{}".into()));
+        f.speak();
+        wait_until(|| f.pending("first")).await;
+        let request = f.stop("first", session);
+        let result = f.execute(&request).await.unwrap();
+        f.check_local(&request, &result, EDIT);
+        assert_eq!(f.history(), 1);
+    });
+}
+
+/// A dictation whose key another request finds refused. Its status is saved either between the
+/// look at the settings and the end of the read, or only after this dictation has ended.
+async fn dictate_during_a_refusal(saved_first: bool) {
+    use crate::commands::stt::settings::record_key_status;
+    use crate::storage::KeyStatus;
+    use std::sync::mpsc::{channel, Receiver, Sender};
+    let f = Fixture::new(words("hosted sample"));
+    let app = f.app.handle().clone();
+    let key = f
+        .app
+        .state::<CredentialService>()
+        .resolve(&f.app.state::<EchoStorage>(), HOSTED, |_| {})
+        .unwrap();
+    f.store.reset_calls();
+    let refuse = move |hold: Option<(Sender<()>, Receiver<()>)>| {
+        assert!(key.refuse(|refused| {
+            if let Some((refusing, save)) = hold {
+                refusing.send(()).unwrap();
+                save.recv().unwrap();
+            }
+            assert!(record_key_status(&app, refused, KeyStatus::Invalid));
+        }));
+    };
+    let unsaved = if saved_first {
+        f.store.pause_after_read(move || refuse(None));
+        None
+    } else {
+        let ((refusing, refused), (save, saved)) = (channel(), channel());
+        let refusal = std::thread::spawn(move || refuse(Some((refusing, saved))));
+        refused.recv().unwrap();
+        Some((save, refusal))
+    };
+    let (request, result) = f.dictate("first").await;
+    if let Some((save, refusal)) = unsaved {
+        assert_eq!(f.key_status(), None);
+        save.send(()).unwrap();
+        refusal.join().unwrap();
+    }
+    assert!(f.server.keys().is_empty(), "a refused key was sent");
+    let lookups = f.store.read_accounts().len();
+    assert_eq!(lookups, usize::from(saved_first));
+    f.check_local(&request, &result.unwrap(), "we all heard replaced");
+    assert_eq!(f.key_status().as_deref(), Some("invalid"));
+}
+
+// Keep: another request can be refused while this recording looks its key up. The store still
+// holds that key then, and nothing sends it again.
+#[test]
+fn a_refusal_saved_during_the_lookup_keeps_the_refused_key_from_being_sent() {
+    tauri::async_runtime::block_on(dictate_during_a_refusal(true));
+}
+
+// Keep: a refusal counts from the moment it is known, not from the moment its status is saved.
+#[test]
+fn a_refusal_not_saved_yet_already_keeps_the_refused_key_from_being_sent() {
+    tauri::async_runtime::block_on(dictate_during_a_refusal(false));
+}
+
+/// Three pieces of a recording whose key cannot be looked up. With a fallback the store works
+/// again after the first piece and holds a good key. Answers the key status after that piece.
+async fn dictate_without_a_usable_key(
+    fallback: Option<HostedFallback>,
+    eligible: bool,
+    break_store: &dyn Fn(&CountingStore),
+) -> Option<String> {
+    let f = Fixture::new(words("hosted sample"));
+    let configured = fallback.is_some();
+    f.patch(json!({"hostedFallback": fallback}));
+    break_store(&f.store);
+    let local = configured && eligible;
+    let lookups = || f.store.read_accounts().len();
+    let mut status = None;
+    let session = f.start("first").await;
+    for piece in 1..=3 {
+        f.speak();
+        wait_until(|| {
+            if local {
+                return f.pending("first");
+            }
+            // Every piece ends as a gap here. Text would come from a second lookup.
+            let partials = f.partials.lock().unwrap();
+            let ended: BTreeSet<_> = partials.iter().map(|event| event.ordinal).collect();
+            ended.len() == piece
+        })
+        .await;
+        if piece == 1 {
+            status = f.key_status();
+        }
+        if configured {
+            assert_eq!(lookups(), usize::from(piece == 1), "piece {piece}");
+            f.store.deny_reads(false);
+            f.save_key("synthetic-2");
+            f.store.reset_calls();
+        } else {
+            assert_eq!(lookups(), piece);
+        }
+    }
+    let request = f.stop("first", session);
+    let result = f.execute(&request).await.unwrap();
+    assert!(f.server.keys().is_empty(), "a request was sent");
+    if local {
+        f.check_local(&request, &result, &["we all heard replaced"; 3].join(" "));
+    } else {
+        assert_eq!(result.transcript.fallback_from, None);
+        assert_eq!(f.helper.counts(), (0, 0, 0));
+        assert_eq!(f.states("first"), ["transcribing", "completed"]);
+        let gaps = ["[Transcription gap]"; 3].join(" ");
+        assert_eq!(result.transcript.text, gaps);
+    }
+    // The repair of a short recording asks once more, and only without a fallback.
+    assert_eq!(lookups(), if configured { 0 } else { 4 });
+    status
+}
+
+// Keep: a store that cannot be read says nothing about the key, so the pieces stay gaps. With a
+// fallback the first lookup is the only one. Without one every piece asks, as it always has.
+#[test]
+fn an_unreadable_store_is_asked_once_when_a_fallback_is_set() {
+    tauri::async_runtime::block_on(async {
+        for fallback in [None, Some(chosen())] {
+            dictate_without_a_usable_key(fallback, false, &|store| store.deny_reads(true)).await;
+        }
+    });
+}
+
+// Keep: contents that cannot be a key are an invalid key, so the local model takes over without
+// a request. No provider refused them, so the saved status says what it says without a fallback.
+#[test]
+fn a_saved_item_that_cannot_be_a_key_selects_the_local_model() {
+    tauri::async_runtime::block_on(async {
+        for contents in [" ".into(), "x".repeat(64 * 1024)] {
+            let run = |fallback| {
+                let contents = contents.clone();
+                async move {
+                    let store = |store: &CountingStore| store.overwrite_keys(&contents);
+                    dictate_without_a_usable_key(fallback, true, &store).await
+                }
+            };
+            let status = run(None).await;
+            assert_ne!(status.as_deref(), Some("invalid"));
+            assert!(run(Some(chosen())).await == status);
+        }
+    });
+}
+
+// Keep: a model file alone cannot transcribe. Without its helper another try would fail too.
+#[test]
+fn a_fallback_without_its_helper_is_unavailable_and_offers_no_retry() {
+    tauri::async_runtime::block_on(async {
+        let f = Fixture::installed(chosen(), |_| {});
+        let (_, result) = f.dictate("first").await;
+        let error = result.unwrap_err();
+        assert_eq!(error.code, SttJobErrorCode::LocalFailed);
+        assert_eq!(error.fallback, Some(Failure::Unavailable));
+        assert_eq!(error.recovery, None);
+        assert_eq!((f.kept(), f.history()), (0, 0));
+        assert_eq!(f.server.keys().len(), 1);
+    });
+}
+
+// Keep: one helper serves the whole app. A fallback that finds it at work with another model
+// has failed, and its one retry succeeds once the helper is free.
+#[test]
+fn a_busy_helper_fails_the_run_and_the_one_retry_uses_it_when_it_is_free() {
+    use crate::services::local_engine::Engine;
+    tauri::async_runtime::block_on(async {
+        let f = Fixture::installed(chosen(), |folder| {
+            let busy = b"#!/bin/sh\nexec /bin/sleep 30\n";
+            write_helper(&folder.join(PARAKEET_HELPER), busy);
+        });
+        let other = Engine::start(f.models.reserve(ModelId::Q4));
+        let occupied = |f: &Fixture| {
+            let status = f.models.engine.status();
+            (status.model_id, status.state) == (Some(ModelId::Q4), "loading")
+        };
+        assert!(occupied(&f));
+        let (request, result) = f.dictate("first").await;
+        assert!(occupied(&f), "the helper was free during the run");
+        let error = result.unwrap_err();
+        assert_eq!(error.fallback, Some(Failure::Failed));
+        let token = error.recovery.expect("a retry").token;
+        assert_eq!((f.kept(), f.history()), (1, 0));
+
+        f.models.engine.unload(None).unwrap();
+        drop(other);
+        let helper = f.db.with_file_name(PARAKEET_HELPER);
+        write_helper(&helper, ANSWERS.as_bytes());
+        let result = f.retry(&request, &token, false).await.unwrap().unwrap();
+        assert_eq!(result.transcript.text, "replaced");
+        let model = result.transcript.provider_model.as_deref();
+        assert_eq!(model, Some(LOCAL_MODEL_Q8));
+        f.check_one_delivery(&request, &result);
+        let replay = f.retry(&request, &token, false).await.unwrap_err();
+        assert_eq!(replay.code, SttJobErrorCode::InvalidJob);
+        assert_eq!((f.server.keys().len(), f.history()), (1, 1));
+        f.models.shutdown();
+    });
+}
+
+// Keep: Apple Speech installs one language at a time. A helper that works and has another
+// language is not asked to transcribe.
+#[test]
+fn apple_speech_runs_only_with_the_chosen_language_installed() {
+    tauri::async_runtime::block_on(async {
+        for (locale, operations) in [("en-US", "5123"), ("fr-FR", "5")] {
+            let choice = HostedFallback {
+                model: LocalModel::AppleSpeech,
+                locale: Some(locale.into()),
+            };
+            let f = Fixture::installed(choice, |folder| {
+                let source = include_bytes!("apple_fixture.py");
+                write_helper(&folder.join(APPLE_HELPER), source);
+                std::fs::write(folder.join("mode"), "ok").unwrap();
+            });
+            let (request, result) = f.dictate("first").await;
+            if locale == "en-US" {
+                let result = result.unwrap();
+                assert_eq!(result.transcript.text, "replaced segment 1");
+                let model = result.transcript.provider_model.as_deref();
+                assert_eq!(model, Some(APPLE_MODEL));
+                assert_eq!(result.transcript.language.as_deref(), Some(locale));
+                f.check_one_delivery(&request, &result);
+            } else {
+                let error = result.unwrap_err();
+                assert_eq!(error.fallback, Some(Failure::Unavailable));
+                assert_eq!(error.recovery, None);
+                assert_eq!((f.kept(), f.history()), (0, 0));
+            }
+            let trace = std::fs::read_to_string(f.db.with_file_name("trace")).unwrap();
+            let asked: String = trace
+                .lines()
+                .filter_map(|line| line.chars().next())
+                .collect();
+            assert_eq!(asked, operations, "{locale}");
+        }
+    });
+}
+
+// Keep: ten minutes is the longest recording. Isolated sound with pauses is cut into pieces, the
+// capture ends by itself, and the local model gets every piece that holds sound, in order. They
+// are the kept pieces themselves, so the audio exists once. Isolating ten minutes of sound takes
+// most of the ten seconds this test needs.
+#[test]
+fn a_ten_minute_recording_that_ends_by_itself_runs_locally_from_the_kept_pieces() {
+    use crate::audio::{CapturePhase, SegmentCutKind};
+    tauri::async_runtime::block_on(async {
+        let f = Fixture::new(words("hosted sample"));
+        f.patch(json!({"voiceIsolation": true}));
+        let session = f.start("first").await;
+        let sound: Vec<f32> = (0..19_200).map(crate::audio::vowel).collect();
+        let (mut fed, mut middles) = (0, Vec::new());
+        for round in 0.. {
+            // Now and then nobody speaks for some seconds.
+            let pause = if round % 60 == 30 { 76_800 } else { 12_800 };
+            if fed + sound.len() + pause > 598 * 16_000 {
+                break;
+            }
+            if round == 150 {
+                f.server.answer(Reply::Http(500, "{}".into()));
+            }
+            f.feed(&sound);
+            f.feed(&vec![0.; pause]);
+            middles.push(fed + sound.len() / 2);
+            fed += sound.len() + pause;
+        }
+        wait_until(|| f.pending("first")).await;
+        let entry = f.entry("first");
+        {
+            // The jump must not age a snapshot lease that is being read.
+            let _read = entry.reads.lock().await;
+            f.capture.advance_time(Duration::from_secs(600));
+            let ended = f.capture.snapshot().unwrap();
+            assert_eq!(ended.phase, CapturePhase::Idle);
+            assert_eq!(ended.artifact_count, 1);
+        }
+        let request = f.stop("first", session);
+        let kept = f.sealed(&request);
+
+        assert!(kept.is_complete);
+        let pieces = &kept.segments;
+        assert!((250..=301).contains(&pieces.len()), "{}", pieces.len());
+        assert!((0u32..)
+            .zip(pieces.iter())
+            .all(|(n, piece)| piece.ordinal == n));
+        let (last, before) = pieces.split_last().unwrap();
+        assert_eq!(last.cut_kind, SegmentCutKind::ReleaseTail);
+        assert!(before
+            .iter()
+            .all(|piece| piece.cut_kind == SegmentCutKind::QuietWindow));
+        // The pieces follow each other over the whole recording. Each holds its own part of the
+        // sound, and a pause of some seconds leaves pieces that hold nothing.
+        let covered: u64 = pieces.iter().map(|piece| piece.duration_ms).sum();
+        assert_eq!(covered, kept.metadata.duration_ms);
+        assert!(covered.abs_diff(fed as u64 / 16) < 1_000, "{covered}");
+        let spoken: Vec<_> = pieces
+            .iter()
+            .filter_map(|piece| Some((piece.bytes.clone()?, piece.protected_samples.clone()?)))
+            .collect();
+        assert!(spoken.len() < pieces.len());
+        assert!(spoken
+            .windows(2)
+            .all(|next| next[0].1.end <= next[1].1.start));
+        assert!(spoken
+            .iter()
+            .all(|(wav, range)| wav.len() == 44 + 2 * range.len()));
+        assert!(middles
+            .iter()
+            .all(|middle| spoken.iter().any(|(_, range)| range.contains(middle))));
+        let bytes: usize = spoken.iter().map(|(wav, _)| wav.len()).sum();
+        assert!(bytes <= 19_213_846, "{bytes}");
+        assert_eq!(f.capture.snapshot().unwrap().artifact_bytes, bytes);
+
+        let result = f.execute(&request).await.unwrap();
+        assert_eq!(f.helper.counts(), (1, spoken.len(), 1));
+        assert!(f.server.keys().len() < spoken.len());
+        {
+            let heard = f.helper.heard.lock().unwrap();
+            let mut pairs = heard.iter().zip(&spoken);
+            assert!(pairs.all(|(heard, (kept, _))| Arc::ptr_eq(heard, kept)));
+        }
+        assert_eq!(f.states("first"), FINISHED);
+        let text = vec!["we all heard replaced"; spoken.len()].join(" ");
+        f.check_local(&request, &result, &text);
+        assert_eq!(f.history(), 1);
     });
 }

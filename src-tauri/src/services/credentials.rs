@@ -5,7 +5,7 @@ use crate::providers::{
     retired, ProviderId,
 };
 use crate::storage::{EchoStorage, KeyRecord, KeyStatus, PersistedSettings, SettingsUpdate};
-use polish::{fingerprint, service_of, KeyRef, ResolvedKey};
+use polish::{fingerprint, refused, service_of, KeyChange, KeyRef, ResolvedKey};
 
 pub(crate) mod polish;
 
@@ -33,6 +33,16 @@ pub enum FindOutcome {
     Unavailable,
     AlreadySaved,
     SaveFailed,
+}
+
+/// Why a recording with a local fallback has no key to send.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NoKey {
+    Missing,
+    /// The provider refused the saved key, or its contents cannot be a key.
+    Invalid,
+    /// The store or the settings could not be read, which says nothing about the key.
+    Unavailable,
 }
 
 /// Result of an explicit key deletion.
@@ -119,6 +129,8 @@ pub struct CredentialService {
 /// The item a provider's key is in, held until the operation on it ends.
 struct Locked<'a> {
     address: KeyAddress,
+    /// The refusals of its key just before `settings` were read.
+    refusals: Option<u64>,
     settings: PersistedSettings,
     _operation: std::sync::MutexGuard<'a, ()>,
 }
@@ -168,10 +180,12 @@ impl CredentialService {
         let mut address = read()?.0;
         loop {
             let operation = self.lock_item(address)?;
+            let refusals = self.polish.refusals(address);
             let (selected, settings) = read()?;
             if selected == address {
                 return Ok(Locked {
                     address,
+                    refusals,
                     settings,
                     _operation: operation,
                 });
@@ -233,40 +247,86 @@ impl CredentialService {
         self.resolve_key(storage, provider.key_provider(), publish)
     }
 
+    /// Reads the key of a recording with a local fallback. A key the provider refused is not
+    /// read again. One refused during the read is not handed out.
+    pub(crate) fn resolve_unrefused(
+        &self,
+        storage: &EchoStorage,
+        provider: ProviderId,
+        publish: impl FnOnce(&SettingsUpdate),
+    ) -> Result<ResolvedKey, NoKey> {
+        let provider = provider.key_provider();
+        let mut change = None;
+        let item = self
+            .lock_selected(storage, provider, metadata_error)
+            .map_err(|_| NoKey::Unavailable)?;
+        if !item.settings.key_saved_for(provider) {
+            return Err(NoKey::Missing);
+        }
+        if item.refusals.is_none() || refused(&item.settings, provider) {
+            return Err(NoKey::Invalid);
+        }
+        let (key, rotated) = self
+            .read_locked(storage, item.address, &mut change, publish)
+            .map_err(|_| NoKey::Unavailable)?
+            .ok_or(NoKey::Missing)?;
+        // A key that another program put there is not the refused one.
+        if !rotated && self.polish.refusals(item.address) != item.refusals {
+            return Err(NoKey::Invalid);
+        }
+        key.checked().map_err(|_| NoKey::Invalid)
+    }
+
     fn resolve_key(
         &self,
         storage: &EchoStorage,
         provider: KeyProvider,
         publish: impl FnOnce(&SettingsUpdate),
     ) -> Result<ResolvedKey, String> {
-        let _change;
+        let mut change = None;
         let item = self.lock_selected(storage, provider, metadata_error)?;
-        let address = item.address;
         if !item.settings.key_saved_for(provider) {
             return Err(missing_key());
         }
+        let (key, _) = self
+            .read_locked(storage, item.address, &mut change, publish)?
+            .ok_or_else(missing_key)?;
+        key.checked()
+    }
+
+    /// Reads the item at `address`, whose lock the caller holds, and saves what that shows. The
+    /// contents are not checked yet. The second value is true when another program had replaced
+    /// the key. The caller drops `change` after the lock.
+    fn read_locked<'a>(
+        &'a self,
+        storage: &EchoStorage,
+        address: KeyAddress,
+        change: &mut Option<KeyChange<'a>>,
+        publish: impl FnOnce(&SettingsUpdate),
+    ) -> Result<Option<(ResolvedKey, bool)>, String> {
         let found = match self.store.read_item(service_of(address), address.account()) {
             Ok(Some(key)) => key,
             other => {
-                _change = self.polish.change(address);
+                *change = Some(self.polish.change(address));
                 other.map_err(|_| "Keychain read failed.".to_string())?;
                 self.record(storage, address, KeyRecord::item(false), None, publish)?;
-                return Err(missing_key());
+                return Ok(None);
             }
         };
-        let (reference, rotated, change) = self.polish.observe_key(address, &found);
-        _change = change;
+        let (reference, rotated, seen) = self.polish.observe_key(address, &found);
+        *change = Some(seen);
         if rotated {
             // Another program replaced the key, so the last answer was about another one.
             let unchecked = KeyRecord::checked(KeyStatus::Unchecked);
             let found = Some(fingerprint(&found));
             self.record(storage, address, unchecked, found, publish)?;
         }
-        Ok(ResolvedKey {
-            key: validate_api_key(&found)?.to_owned(),
+        let key = ResolvedKey {
+            key: found,
             reference,
             authority: self.polish.clone(),
-        })
+        };
+        Ok(Some((key, rotated)))
     }
 
     /// Adopts a valid OS item already saved under Echo's identity. It never writes or deletes it.
@@ -440,6 +500,15 @@ pub(crate) mod tests {
         }
         pub(crate) fn forget_keys(&self) {
             self.0.lock().unwrap().values.clear();
+        }
+        /// Another program changes what every saved item holds.
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        pub(crate) fn overwrite_keys(&self, contents: &str) {
+            let mut state = self.0.lock().unwrap();
+            state
+                .values
+                .values_mut()
+                .for_each(|key| *key = contents.into());
         }
         pub(crate) fn pause_after_read(&self, hook: impl FnOnce() + Send + 'static) {
             self.0.lock().unwrap().after_read = Some(Box::new(hook));

@@ -393,7 +393,14 @@ pub(crate) struct SegmentedDictation {
     state: Mutex<SegmentState>,
     changed: tauri::async_runtime::Sender<()>,
     changes: tauri::async_runtime::Mutex<tauri::async_runtime::Receiver<()>>,
+    #[cfg(test)]
+    pub(crate) preview_hold: Mutex<Option<PreviewHold>>,
 }
+
+/// Keeps the next preview task from running until a test lets it go. The task drops the sender
+/// it is given when it ends.
+#[cfg(test)]
+pub(crate) type PreviewHold = tokio::sync::oneshot::Receiver<tokio::sync::oneshot::Sender<()>>;
 
 impl SegmentedDictation {
     #[cfg(test)]
@@ -456,6 +463,8 @@ impl SegmentedDictation {
             }),
             changed,
             changes: tauri::async_runtime::Mutex::new(changes),
+            #[cfg(test)]
+            preview_hold: Default::default(),
         })
     }
 
