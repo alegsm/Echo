@@ -436,7 +436,7 @@ test('overlay runtime listens for echo-overlay-recycle, dashboard does not, and 
     expect(listenerSets.get('echo-overlay-recycle')?.size).toBe(1);
 
     eventListeners.get('echo-overlay-recycle')?.({ payload: undefined });
-    expect(overlayEvents).toEqual([{ type: 'recycle_requested' }]);
+    expect(overlayEvents).toEqual([{ type: 'recycle_requested', carried: { sequence: expect.any(Number), namings: [] } }]);
     expect(dashboardEvents).toEqual([]);
 
     await overlay.dispose();

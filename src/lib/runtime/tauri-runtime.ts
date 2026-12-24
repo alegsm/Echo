@@ -2,11 +2,11 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { register, unregister } from '@tauri-apps/plugin-global-shortcut';
 import type { FnEvent } from '#lib/runtime/desktop/hotkey-controller.ts';
-import type { EchoRuntime, NamedResult } from '#lib/core/types.ts';
+import type { CarriedState, EchoRuntime } from '#lib/core/types.ts';
 import { createDesktopRuntime } from '#lib/runtime/desktop/desktop-runtime.ts';
 import { attachTauriFileLogging, detachTauriFileLogging } from '#lib/runtime/tauri-log.ts';
 
-type TauriRuntimeOptions = { hotkeyOwner?: boolean; carriedOwner?: NamedResult };
+type TauriRuntimeOptions = { hotkeyOwner?: boolean; carried?: CarriedState };
 type FnHotkeyPayload = FnEvent;
 
 /** Binds Tauri APIs to the dependency-injected desktop runtime. */
@@ -27,7 +27,7 @@ export function createTauriRuntime(options: TauriRuntimeOptions = {}): EchoRunti
       unregister
     },
     hotkeyOwner: options.hotkeyOwner ?? true,
-    carriedOwner: options.carriedOwner,
+    carried: options.carried,
     syncDiagnostics: async (enabled) => {
       if (enabled) await attachTauriFileLogging();
       else await detachTauriFileLogging();

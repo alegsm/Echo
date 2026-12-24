@@ -1,9 +1,9 @@
 import { voiceIsolationError, type DestinationChange } from '#lib/core/types.ts';
 import type { EchoSettings, ProviderId, RetiredAccount } from '#lib/core/settings.ts';
 import type {
+  CarriedState,
   DesktopPermissions,
   MicrophoneInput,
-  NamedResult,
   EchoErrorCode,
   EchoRuntime,
   EchoRuntimeEvent,
@@ -49,8 +49,8 @@ type DesktopRuntimeOptions = {
   hotkeyBoundary: HotkeyBoundary;
   hotkeyClock?: HotkeyClock;
   hotkeyOwner: boolean;
-  /** The owner of the state that the overlay held when it reloaded itself. */
-  carriedOwner?: NamedResult;
+  /** What the overlay's runtime held when the overlay reloaded itself. */
+  carried?: CarriedState;
   syncDiagnostics(enabled: boolean): Promise<void>;
 };
 
@@ -88,7 +88,8 @@ class DesktopRuntime implements EchoRuntime {
     const captureClient = createNativeCaptureClient(options.boundary);
     const storageClient = createNativeStorageClient(options.boundary);
     this.settings = createNativeSettingsStore(storageClient);
-    this.state = createNativeRuntimeState(options.boundary, (result, owner) => this.emit({ type: 'result_named', result, owner }), options.carriedOwner);
+    this.state = createNativeRuntimeState(options.boundary, (result, owner) => this.emit({ type: 'result_named', result, owner }),
+      options.carried);
     this.history = createNativeHistoryStore({
       client: storageClient,
       onChanged: (event) => this.emit({ type: 'history_changed', recordId: event.recordId })
@@ -460,7 +461,7 @@ class DesktopRuntime implements EchoRuntime {
 
   private async listenForRecycleRequests() {
     const pending = await this.options.boundary.listen('echo-overlay-recycle', () => {
-      this.emit({ type: 'recycle_requested' });
+      this.emit({ type: 'recycle_requested', carried: this.state.getCarried() });
     });
     if (this.isDisposed) pending();
     else this.unlistenRecycle = pending;

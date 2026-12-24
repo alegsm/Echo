@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
 import type { HTMLButtonElement, HTMLTextAreaElement } from 'happy-dom';
 import { defaultSettings } from '../src/lib/core/settings';
-import type { EchoErrorCode, EchoRuntimeEvent, EchoSnapshot, NamedResult } from '../src/lib/core/types';
+import type { EchoErrorCode, EchoRuntimeEvent, EchoSnapshot } from '../src/lib/core/types';
 import type { TranscriptRecord } from '../src/lib/core/transcript';
 import { createDesktopRuntime } from '../src/lib/runtime/desktop/desktop-runtime';
 import type { NativeCaptureBoundary } from '../src/lib/runtime/desktop/native-capture-client';
@@ -192,10 +192,11 @@ async function fallbackOverlay(reducedMotion = false, { mounted = true } = {}) {
   }
   let send: (event: EchoRuntimeEvent) => void = () => {};
   let intentId = '';
-  function createRuntime(carriedOwner?: NamedResult) {
+  // An overlay that reloaded itself adds what it carried.
+  function createRuntime(carried?: Partial<Parameters<typeof createDesktopRuntime>[0]>) {
     const created = createDesktopRuntime({ boundary, hotkeyOwner: true,
       hotkeyBoundary: { listenFn: async () => () => {}, register: async () => {}, unregister: async () => {}, setFnCaptureEnabled: async () => {} },
-      syncDiagnostics: async () => {}, carriedOwner
+      syncDiagnostics: async () => {}, ...carried
     });
     const subscribe = created.subscribe.bind(created);
     created.subscribe = listener => { send = listener; return subscribe(listener); };
@@ -204,7 +205,7 @@ async function fallbackOverlay(reducedMotion = false, { mounted = true } = {}) {
     });
     return created;
   }
-  let runtime = createRuntime();
+  let runtime = createRuntime(), carried: string | null = null;
 
   // Every text a live region takes, in order, also one that a later flush replaces.
   const spoken = { polite: [] as string[], alert: [] as string[] };
@@ -259,11 +260,14 @@ async function fallbackOverlay(reducedMotion = false, { mounted = true } = {}) {
       await settle();
       if (!reloads) return false;
       expect(reloads).toBe(1);
+      carried = h.window.sessionStorage.getItem('echo-overlay-owner');
       await h.unmount();
-      h.mount({ createRuntime: (options: { carriedOwner?: NamedResult }) => runtime = createRuntime(options.carriedOwner) });
+      h.mount({ createRuntime: (options: Parameters<typeof createRuntime>[0]) => runtime = createRuntime(options) });
       await settle();
       return true;
     },
+    /** What the last reload left in the session storage for the next overlay. */
+    carried: () => carried && JSON.parse(carried),
     async republish() { publish(native.touch()); await settle(); },
     /** The user clears History: the native state stays, its last transcript goes. */
     async clearHistory() { clearHistory(); await settle(); },
@@ -1102,18 +1106,20 @@ for (const kind of ['fallback with a notice', 'fallback without a notice', 'ordi
 async function namedAhead(h: Awaited<ReturnType<typeof fallbackOverlay>>, first: string, second: 'ordinary' | 'fallback',
   steps: { cleared?: boolean; reload?: boolean; beforeAnswer?(arrive: (count?: number) => Promise<void>): Promise<void>; afterAnswer(arrive: (count?: number) => Promise<void>): Promise<void> }) {
   h.holdDelivery();
-  await h.hold();
-  await h.release();
-  await h.finish(0, 6, first === 'ordinary' ? 'Earlier invented words' : local, first === 'ordinary' ? { record: ordinaryRecord } : {});
-  await h.deliver(0, first === 'failed fallback' ? { code: 'insertion_failed' } : undefined);
-  if (steps.cleared) await h.clearHistory();
-  await h.advance(4_000);
+  if (first !== 'nothing') {
+    await h.hold();
+    await h.release();
+    await h.finish(0, 6, first === 'ordinary' ? 'Earlier invented words' : local, first === 'ordinary' ? { record: ordinaryRecord } : {});
+    await h.deliver(0, first === 'failed fallback' ? { code: 'insertion_failed' } : undefined);
+    if (steps.cleared) await h.clearHistory();
+    await h.advance(4_000);
+  }
   if (steps.reload) expect(await h.recycle()).toBeTrue();
   h.spoken.polite.length = h.spoken.alert.length = 0;
   await h.hold();
   const arrive = h.delaySnapshots(), canceled = h.holdAnswer('cancel_transcription_job');
   await h.release();
-  await h.finish(1, 7, second === 'ordinary' ? hosted : local, { ...(second === 'ordinary' && { record: ordinaryRecord }), async beforeAnswer() {
+  await h.finish(first === 'nothing' ? 0 : 1, 7, second === 'ordinary' ? hosted : local, { ...(second === 'ordinary' && { record: ordinaryRecord }), async beforeAnswer() {
     void h.runtime.cancelRecording();
     await h.settle();
     await steps.beforeAnswer?.(arrive);
@@ -1284,7 +1290,7 @@ for (const [earlier, kind, error, polite, state] of [
   } finally { await h.cleanup(); }
 }, 60_000);
 
-// The overlay reloads itself at rest. All that the new one learns from the old one is which result owns the state it held.
+// The overlay reloads itself at rest. The new one learns from the old one which result owns the state it held.
 for (const kind of ['failed fallback', 'shown fallback', 'ordinary'] as const) for (const cleared of ['before the reload', 'after the reload', 'never'] as const)
   test(`an overlay that reloads itself says again whose finished state shows: ${kind}, History cleared ${cleared}${kind === 'ordinary' ? ' (ordinary)' : ''}`, async () => {
   const h = await fallbackOverlay(true);
@@ -1385,6 +1391,213 @@ for (const first of ['failed fallback', 'shown fallback', 'ordinary'] as const) 
     } finally { await h.cleanup(); }
   };
   expect(await run(true)).toEqual(await run(false));
+}, 60_000);
+
+// A command's answer can name a result to an overlay that reloads itself before the snapshots behind it arrive, the last of them
+// a History clear. The new overlay reads that cleared state from native, so all it can know of the result is what was carried.
+// Without the answer nothing had named the result: until a late snapshot does, the state belongs to the result before it.
+for (const named of [true, false]) for (const first of ['nothing', 'failed fallback', 'shown fallback', 'ordinary'] as const) for (const second of ['ordinary', 'fallback'] as const)
+  for (const snapshots of ['arrive before an error', 'arrive under an error', 'never arrive'] as const)
+    test(`a reload that overtakes the snapshots of a result ${named ? 'that was named' : 'that nothing had named'}: ${first}, then ${second}, and they ${snapshots}${second === 'ordinary' && (named || !first.endsWith('fallback')) ? ' (ordinary)' : ''}`, async () => {
+  const h = await fallbackOverlay(true);
+  try {
+    const one = 'Shortcut is already in use.', ready = 'Transcript ready', spoken = { polite: [] as string[], alert: [] as string[] };
+    // Whether the finished state on screen may show, as far as the new overlay knows its owner.
+    let done = named ? second === 'ordinary' : !first.endsWith('fallback');
+    const check = () => {
+      const error = spoken.alert.length > 0;
+      if (error && done && !spoken.polite.length) spoken.polite.push(ready);
+      expect(finished(h)).toEqual({ state: done ? 'done' : 'idle', tone: error ? 'error' : 'idle', status: error && done ? ready : '', copy: false, spoken });
+    };
+    const reload = async (arrive: (count?: number) => Promise<void>) => {
+      await arrive(2);
+      await h.clearHistory();
+      expect(await h.recycle()).toBeTrue();
+      h.spoken.polite.length = h.spoken.alert.length = 0;
+      check();
+      const late = async () => { await arrive(); done = second === 'ordinary'; check(); };
+      if (snapshots === 'arrive before an error') await late();
+      await h.error(one);
+      spoken.alert.push(one);
+      check();
+      if (snapshots === 'arrive under an error') await late();
+      await h.advance(4_000);
+      expect([h.main('data-state'), h.main('data-tone'), h.status()]).toEqual(['idle', 'idle', '']);
+      expect(h.target.textContent).not.toContain(tag);
+    };
+    await namedAhead(h, first, second, named ? { afterAnswer: reload } : { beforeAnswer: reload, async afterAnswer() {} });
+  } finally { await h.cleanup(); }
+}, 60_000);
+
+test('a reload carries the owner of the held state and a newer result that was named already', async () => {
+  for (const first of ['failed fallback', 'nothing'] as const) {
+    const h = await fallbackOverlay(true);
+    try {
+      await namedAhead(h, first, 'ordinary', { async afterAnswer(arrive) {
+        await arrive(2);
+        expect(await h.recycle()).toBeTrue();
+        const newest = { sequence: expect.any(Number), id: first === 'nothing' ? 'result-0' : 'result-1', fallback: false };
+        expect(h.carried()).toEqual({ sequence: expect.any(Number), namings: first === 'nothing' ? [newest] : [{ sequence: expect.any(Number), id: 'result-0', fallback: true }, newest] });
+        if (first !== 'nothing') expect(h.carried().namings[0].sequence).toBeLessThan(h.carried().namings[1].sequence);
+      } });
+    } finally { await h.cleanup(); }
+  }
+}, 60_000);
+
+// Two answers can run ahead of the state before the reload, while the read that the last recording started with still waits.
+// An event from between the two results, a History clear, can then reach the new overlay before its first read of the native
+// state answers. By the native order that state belongs to the first of the two.
+for (const [first, second] of [['ordinary', 'fallback'], ['failed fallback', 'ordinary']] as const)
+  test(`a reload carries a result between the owner and the newest one: ${first}, then ${second} and its History clear, then ordinary`, async () => {
+  const h = await fallbackOverlay(true);
+  try {
+    const [one, two] = ['Shortcut is already in use.', 'Another shortcut is already in use.'], ready = 'Transcript ready';
+    const spoken = { polite: [] as string[], alert: [] as string[] };
+    const rest = (state: string) => ({ state, tone: 'idle', status: '', copy: false, spoken });
+    const fails = async (message: string, state: string, copy: boolean) => {
+      await h.error(message);
+      spoken.alert.push(message);
+      if (state === 'done') spoken.polite.push(ready);
+      expect(finished(h)).toEqual({ state, tone: 'error', status: state === 'done' ? ready : '', copy, spoken });
+      await h.advance(4_000);
+      expect(finished(h)).toEqual(rest('idle'));
+    };
+    h.holdDelivery();
+    await h.hold();
+    await h.release();
+    await h.finish(0, 6, first === 'ordinary' ? 'Earlier invented words' : local, first === 'ordinary' ? { record: ordinaryRecord } : {});
+    await h.deliver(0, first === 'failed fallback' ? { code: 'insertion_failed' } : undefined);
+    await h.advance(4_000);
+
+    // The clear overtakes the event of the second result. The overlay stays at the end of the second recording.
+    await h.hold();
+    const arrive = h.delaySnapshots(), canceled = h.holdAnswer('cancel_transcription_job');
+    const cancel = async () => { void h.runtime.cancelRecording(); await h.settle(); };
+    await h.release();
+    await arrive(2);
+    await h.finish(1, 7, second === 'ordinary' ? hosted : local, { ...(second === 'ordinary' && { record: ordinaryRecord }), overtake: () => h.clearHistory(), beforeAnswer: cancel });
+    const answer = h.holdAnswer('get_desktop_runtime_snapshot');
+    void h.runtime.startRecording();
+    await h.settle();
+    await h.release();
+    await h.finish(2, 8, 'Copper lanterns hum', { record: ordinaryRecord, beforeAnswer: cancel });
+    h.spoken.polite.length = h.spoken.alert.length = 0;
+    expect(finished(h)).toEqual(rest(first === 'ordinary' ? 'done' : 'idle'));
+
+    expect(await h.recycle()).toBeTrue();
+    h.spoken.polite.length = h.spoken.alert.length = 0;
+    expect(finished(h)).toEqual(rest('idle'));
+    await arrive(1);
+    spoken.polite.push('Transcribing');
+    expect(finished(h)).toEqual({ ...rest('transcribing'), tone: 'loading', status: 'Transcribing' });
+    await arrive(1);
+    const cleared = second === 'ordinary' ? 'done' : 'idle';
+    expect(finished(h)).toEqual(rest(cleared));
+    await fails(one, cleared, false);
+
+    // The first read finds the state of the newest result. The events from before it change nothing anymore.
+    await answer();
+    expect(finished(h)).toEqual(rest('done'));
+    await arrive();
+    expect(finished(h)).toEqual(rest('done'));
+    await fails(two, 'done', true);
+    expect(h.target.textContent).not.toContain(tag);
+    // Behind that is the list the reload carried: all three results, by rising sequence.
+    expect(h.carried()).toEqual({ sequence: expect.any(Number), namings: [first !== 'ordinary', second !== 'ordinary', false].map((fallback, at) => ({ sequence: expect.any(Number), id: 'result-' + at, fallback })) });
+    await canceled();
+  } finally { await h.cleanup(); }
+}, 60_000);
+
+// The event of a History clear can still be on its way when a newer result has moved the state past it. The old overlay would
+// not go back to that cleared state, and neither does the new one, although its own first read has not answered yet.
+for (const [first, second] of [['failed fallback', 'ordinary'], ['ordinary', 'fallback']] as const)
+  test(`a reload does not go back to a state from before the one it held: the History clear of ${first === 'ordinary' ? 'an ordinary result' : 'a failed fallback'}, then ${second === 'ordinary' ? 'an ordinary result' : 'a canceled fallback'}`, async () => {
+  const h = await fallbackOverlay(true);
+  try {
+    const [one, two] = ['Shortcut is already in use.', 'Another shortcut is already in use.'], ready = 'Transcript ready';
+    const spoken = { polite: [] as string[], alert: [] as string[] }, state = second === 'ordinary' ? 'done' : 'idle';
+    const rest = (state: string) => ({ state, tone: 'idle', status: '', copy: false, spoken });
+    h.holdDelivery();
+    await h.hold();
+    await h.release();
+    await h.finish(0, 6, first === 'ordinary' ? 'Earlier invented words' : local, first === 'ordinary' ? { record: ordinaryRecord } : {});
+    await h.deliver(0, first === 'failed fallback' ? { code: 'insertion_failed' } : undefined);
+    await h.advance(4_000);
+
+    // From here only the answers of commands arrive. The one of the second result, or of its cancel, passes the clear.
+    const arrive = h.delaySnapshots();
+    await h.clearHistory();
+    await h.hold();
+    await h.release();
+    await h.finish(1, 7, second === 'ordinary' ? hosted : local, second === 'ordinary' ? { record: ordinaryRecord }
+      : { async beforeAnswer() { void h.runtime.cancelRecording(); await h.settle(); } });
+    if (second === 'ordinary') await h.deliver(1);
+    await h.advance(4_000);
+    h.spoken.polite.length = h.spoken.alert.length = 0;
+    expect(finished(h)).toEqual(rest('idle'));
+
+    const answer = h.holdAnswer('get_desktop_runtime_snapshot');
+    expect(await h.recycle()).toBeTrue();
+    h.spoken.polite.length = h.spoken.alert.length = 0;
+    expect(finished(h)).toEqual(rest('idle'));
+    await arrive(1);
+    expect(finished(h)).toEqual(rest('idle'));
+    await h.error(one);
+    spoken.alert.push(one);
+    expect(finished(h)).toEqual({ ...rest('idle'), tone: 'error' });
+    await h.advance(4_000);
+    expect(finished(h)).toEqual(rest('idle'));
+
+    // The first read finds the state of the second result again, and the other late events change nothing.
+    await answer();
+    expect(finished(h)).toEqual(rest(state));
+    await arrive();
+    expect(finished(h)).toEqual(rest(state));
+    await h.error(two);
+    spoken.alert.push(two);
+    if (state === 'done') spoken.polite.push(ready);
+    expect(finished(h)).toEqual({ state, tone: 'error', status: state === 'done' ? ready : '', copy: state === 'done', spoken });
+    await h.advance(4_000);
+    expect(finished(h)).toEqual(rest('idle'));
+    expect(h.target.textContent).not.toContain(tag);
+    // Behind that is the sequence of the held state. The results alone hold nothing of the one that was cleared.
+    expect(h.carried()).toEqual({ sequence: expect.any(Number), namings: [{ sequence: expect.any(Number), id: 'result-1', fallback: second === 'fallback' }] });
+  } finally { await h.cleanup(); }
+}, 60_000);
+
+// Sixteen canceled dictations are named ahead of the state, while the read that the first of them started with waits.
+test('of more than 16 results a reload carries the first and the 15 newest, and the next overlay takes them', async () => {
+  const h = await fallbackOverlay(true);
+  try {
+    const cancel = async () => { void h.runtime.cancelRecording(); await h.settle(); };
+    h.holdDelivery();
+    await h.hold();
+    await h.release();
+    await h.finish(0, 6, local);
+    await h.deliver(0, { code: 'insertion_failed' });
+    await h.advance(4_000);
+    const arrive = h.delaySnapshots(), answer = h.holdAnswer('get_desktop_runtime_snapshot');
+    h.holdAnswer('cancel_transcription_job');
+    for (let at = 1; at <= 16; at++) {
+      void h.runtime.startRecording();
+      await h.settle();
+      await h.release();
+      await h.finish(at, 6 + at, 'Invented words ' + at, { record: ordinaryRecord, beforeAnswer: cancel });
+    }
+    expect(await h.recycle()).toBeTrue();
+    const { sequence, namings } = h.carried();
+    expect(namings.map(({ id, fallback }: { id: string; fallback: boolean }) => [id, fallback]))
+      .toEqual([['result-0', true], ...Array.from({ length: 15 }, (_, at) => ['result-' + (at + 2), false])]);
+    expect(namings[0].sequence).toBeLessThanOrEqual(sequence);
+    expect(namings[1].sequence).toBeGreaterThan(sequence);
+    expect(Object.values({ ...h.window.sessionStorage }).join()).not.toContain('Invented');
+    // All of them count in the next overlay, which reads the state of the last one.
+    await answer();
+    await arrive();
+    expect(finished(h).state).toBe('done');
+    expect(await h.recycle()).toBeTrue();
+    expect(h.carried().namings).toEqual(namings.slice(-1));
+  } finally { await h.cleanup(); }
 }, 60_000);
 
 // A command can answer long after native sent its result. By then a newer dictation may have finished.

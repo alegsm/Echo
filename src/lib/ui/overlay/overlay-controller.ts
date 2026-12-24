@@ -226,9 +226,9 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
   let nativeState: EchoSnapshot['state'] = state.snapshot.state;
   // The finished state of this result can be up already, when a History clear overtook the snapshot that names it. A name
   // can also come ahead of its state. Then the snapshot here still belongs to an earlier result, and a fallback stays hidden.
-  function nameResult({ id, fallback }: NamedResult, owner?: NamedResult) {
+  function nameResult(newest?: NamedResult, owner?: NamedResult) {
     // A name that only tells the owner leaves the newest result, and so the delivery of its fallback, as it is.
-    if (state.fallbackResult?.id !== id) state.fallbackResult = fallback ? { id, delivery: 'open' } : undefined;
+    if (state.fallbackResult?.id !== newest?.id) state.fallbackResult = newest?.fallback ? { id: newest.id, delivery: 'open' } : undefined;
     const hidden = state.fallbackResult || owner?.fallback;
     if (hidden && state.snapshot.state === 'done') {
       state.snapshot = { ...state.snapshot, state: 'idle' };

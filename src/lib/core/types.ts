@@ -113,6 +113,10 @@ export type FallbackFailure = 'unavailable' | 'failed';
 /** A finished result as native named it: the sequence of that snapshot, its transcript id, and whether a local fallback produced it. */
 export type NamedResult = { sequence: number; id: string; fallback: boolean };
 
+/** What an overlay that reloads itself hands on, never any text: the sequence of the state it holds, and by rising sequence the
+ * results that can still own a state. */
+export type CarriedState = { sequence?: number; namings: readonly NamedResult[] };
+
 export type EchoRuntimeEvent =
   | { type: 'recording_level'; intentId: string; sessionId: string; measuredAtMs: number; level: number | null }
   | ({ type: 'dictation_actions_changed' } & DictationActions)
@@ -123,15 +127,16 @@ export type EchoRuntimeEvent =
   | { type: 'partial_transcript_changed'; projection: PartialTranscriptProjection }
   | { type: 'transcript_completed'; recovered?: { saved: boolean }; transcript: TranscriptRecord; dictationId?: string; corrections?: PreviewCorrections }
   /** Another result is the newest one native named, or a late name changed the `owner` of the state sent last. The name of the
-   * newest result comes before the state that shows it, or after a newer state overtook that. */
-  | { type: 'result_named'; result: NamedResult; owner?: NamedResult }
+   * newest result comes before the state that shows it, or after a newer state overtook that. Without a `result` the
+   * ones named so far were carried over a reload and proved wrong. */
+  | { type: 'result_named'; result?: NamedResult; owner?: NamedResult }
   /** The text of a local fallback was delivered, and its dictation was not canceled meanwhile. */
   | { type: 'fallback_delivered'; transcript: TranscriptRecord; dictationId: string }
   | { type: 'history_changed'; recordId?: string }
   | { type: 'credentials_updated' }
   | { type: 'settings_changed' }
   | { type: 'repeat_result'; outcome: RepeatOutcome }
-  | { type: 'recycle_requested' }
+  | { type: 'recycle_requested'; carried?: CarriedState }
   | { type: 'error'; code: EchoErrorCode; message: string; interrupted?: boolean; fallback?: FallbackFailure };
 
 export type DestinationConsent = {

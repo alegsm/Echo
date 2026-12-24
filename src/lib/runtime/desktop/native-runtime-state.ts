@@ -1,4 +1,4 @@
-import type { EchoSnapshot, NamedResult } from '#lib/core/types.ts';
+import type { CarriedState, EchoSnapshot, NamedResult } from '#lib/core/types.ts';
 import type { NativeCaptureBoundary } from '#lib/runtime/desktop/native-capture-client.ts';
 
 type DesktopStateEnvelope = { sequence: number; snapshot: EchoSnapshot };
@@ -6,13 +6,17 @@ type DesktopStateEnvelope = { sequence: number; snapshot: EchoSnapshot };
 /** Projects the native desktop snapshot without allowing late reads to roll state back. */
 export function createNativeRuntimeState(
   boundary: NativeCaptureBoundary,
-  onNamed: (newest: NamedResult, owner: NamedResult | undefined) => void = () => undefined,
-  carriedOwner?: NamedResult
+  onNamed: (newest: NamedResult | undefined, owner: NamedResult | undefined) => void = () => undefined,
+  carried?: CarriedState
 ) {
   let current: DesktopStateEnvelope | undefined;
   // The results native named, by rising sequence: the owner of the current state, if one is known, and every later one.
-  // An overlay that reloaded itself starts with the owner of the state it held before.
-  let namings: NamedResult[] = carriedOwner ? [carriedOwner] : [];
+  // An overlay that reloaded itself starts with the ones it held before.
+  let namings = [...carried?.namings ?? []];
+  // It also takes no state from before the one it held.
+  let floor = carried?.sequence ?? 0;
+  // The events that came before the first read, in case that proves the carried value wrong.
+  let early: DesktopStateEnvelope[] | undefined = carried && [];
   let isDisposed = false;
   let unlisten: (() => void) | undefined;
   const listeners = new Set<(snapshot: EchoSnapshot, owner: NamedResult | undefined) => void>();
@@ -39,12 +43,27 @@ export function createNativeRuntimeState(
   }
 
   function apply(envelope: DesktopStateEnvelope) {
+    early?.push(envelope);
     nameResult(envelope);
-    if (isDisposed || (current && envelope.sequence <= current.sequence)) return false;
+    if (isDisposed || envelope.sequence < floor || (current && envelope.sequence <= current.sequence)) return false;
     current = envelope;
     dropOlder();
     for (const listener of listeners) listener(envelope.snapshot, getOwner());
     return true;
+  }
+
+  // Native's sequence only rises while it runs, so its first answer is at or above everything that is true of what was carried.
+  // Otherwise all of that goes, and what native sent meanwhile counts as if nothing had been carried.
+  function applyFirstRead(first: DesktopStateEnvelope) {
+    const events = early ?? [];
+    early = undefined;
+    if (carried && first.sequence < Math.max(floor, carried.namings.at(-1)?.sequence ?? 0)) {
+      floor = 0;
+      namings = [];
+      onNamed(undefined, undefined);
+      events.forEach(apply);
+    }
+    apply(first);
   }
 
   return {
@@ -59,13 +78,14 @@ export function createNativeRuntimeState(
         return;
       }
       unlisten = pendingUnlisten;
-      apply(await boundary.invoke<DesktopStateEnvelope>('get_desktop_runtime_snapshot'));
+      applyFirstRead(await boundary.invoke<DesktopStateEnvelope>('get_desktop_runtime_snapshot'));
     },
     apply,
     /** Learns only the named result from the answer of a dictation that was canceled meanwhile. */
     nameResult,
     getNewestResult,
     getOwner,
+    getCarried: (): CarriedState => ({ sequence: current?.sequence, namings }),
     async refresh() {
       apply(await boundary.invoke<DesktopStateEnvelope>('get_desktop_runtime_snapshot'));
     },
