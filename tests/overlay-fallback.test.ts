@@ -14,8 +14,74 @@ const done = 'Transcribed on this Mac.';
 const hosted = 'Rejected provider draft';
 const local = 'Amber kettles whistle on Thursdays';
 
-type Job = { proof: ArtifactProof; settled?: boolean; resolve(value: NativeTranscriptionResult): void; reject(error: unknown): void };
+type Job = { proof: ArtifactProof; native: number; resolve(value: NativeTranscriptionResult): void; reject(error: unknown): void };
 type Delivery = { resolve(outcome: 'pasted'): void; reject(error: unknown): void };
+
+// `src-tauri/src/services/runtime.rs`: which job or capture owns the settled outcome, what a snapshot reads and what
+// advances the sequence. Only a change does. Every change returns the envelope that native then sends.
+function nativeRuntime() {
+  let sequence = 0, phase: 'idle' | 'recording' | 'stopping' = 'idle', overlapsOlder = false;
+  let capture: string | undefined, newestCapture: string | undefined;
+  let admitted = 0, started = 0, floor = 0, named = 0;
+  let settled: EchoSnapshot['state'] = 'idle', lastError: EchoErrorCode | undefined, lastTranscript: TranscriptRecord | undefined;
+  const active = new Map<number, string>(), superseded = new Set<number>();
+  const read = () => ({ sequence, snapshot: { mode: 'desktop' as const, activeShortcut: 'Fn', transcriptionSource: 'hosted' as const,
+    activeProviderId: defaultSettings.providerId, lastError, lastTranscript,
+    state: phase !== 'idle' ? phase : active.size ? 'transcribing' as const : settled } });
+  const advance = () => { sequence++; return read(); };
+  function claim(intent: string) {
+    if (newestCapture === intent) return;
+    floor = started + 1;
+    newestCapture = intent;
+    for (const job of active.keys()) superseded.add(job);
+  }
+  function settle(job: number, state: EchoSnapshot['state'], error?: EchoErrorCode) {
+    active.delete(job);
+    if (job === started && job >= floor && !superseded.has(job)) { settled = state; lastError = error; }
+    superseded.delete(job);
+    return advance();
+  }
+  return {
+    read,
+    /** A change that touches neither work nor results, such as the availability of the shortcut key. */
+    touch: advance,
+    jobOf: (intent: string) => [...active].find(([, owner]) => owner === intent)?.[0],
+    /** A sealed segment or artifact makes its capture the newest. One that is canceled before that keeps an older job's outcome. */
+    capture(next: typeof phase, intent: string, { sealed = false, canceled = false } = {}) {
+      if (intent !== capture) overlapsOlder = active.size > 0;
+      capture = intent;
+      if (sealed) claim(intent);
+      const keepsOlder = canceled && overlapsOlder && capture !== newestCapture;
+      phase = next;
+      if (next === 'idle') capture = undefined;
+      if (canceled && !keepsOlder) { settled = 'error'; lastError = 'capture_failed'; }
+      else if (!canceled && next !== 'idle') lastError = undefined;
+      return advance();
+    },
+    start(intent: string) {
+      if (capture === intent) claim(intent);
+      else if (capture) overlapsOlder = true;
+      const job = ++admitted;
+      active.set(job, intent);
+      if (newestCapture !== undefined && newestCapture !== intent) superseded.add(job);
+      else { started = job; lastError = undefined; }
+      return { job, envelope: advance() };
+    },
+    complete(job: number, transcript: TranscriptRecord, warning?: EchoErrorCode) {
+      if (job >= named && job >= floor && !superseded.has(job)) { named = job; lastTranscript = transcript; }
+      return settle(job, warning ? 'error' : 'done', warning);
+    },
+    fail: (job: number, error: EchoErrorCode) => settle(job, 'error', error),
+    /** A recovered recording goes to History only, and a canceled job leaves nothing. */
+    end: (job: number) => settle(job, 'idle'),
+    /** Takes the record that a delivery report changed, or none once the user cleared it. */
+    replace(id: string, record?: TranscriptRecord) {
+      if (lastTranscript?.id !== id) return;
+      lastTranscript = record;
+      return advance();
+    }
+  };
+}
 
 // The mounted overlay over the real desktop runtime. Only the native process, the window and the
 // clock are simulated: every timer runs at its due time.
@@ -29,52 +95,66 @@ async function fallbackOverlay(reducedMotion = false) {
     invoke: async () => undefined
   };
 
-  let sequence = 0, captures = 0, interrupted = false, slowDelivery = false, cleared = false;
-  let native: Partial<EchoSnapshot> & Pick<EchoSnapshot, 'state'> = { state: 'idle' };
+  const native = nativeRuntime(), history = new Map<string, TranscriptRecord>(), startedJobs = new Set<number>();
+  let captureEvents = 0, captures = 0, interrupted = false, slowDelivery = false;
   const listeners = new Map<string, (payload: unknown) => void>();
   const jobs: Job[] = [];
   const deliveries: Delivery[] = [];
   const commands: string[] = [];
-  const snapshot = () => ({ sequence: ++sequence, snapshot: { mode: 'desktop' as const, activeShortcut: 'Fn',
-    transcriptionSource: 'hosted' as const, activeProviderId: defaultSettings.providerId, ...native } });
   const boundary: NativeCaptureBoundary = {
     async invoke<T>(command: string, args?: Record<string, unknown>) {
       const request = args?.request as ArtifactProof & { token?: string };
       commands.push(command);
       let value: unknown;
       switch (command) {
-        case 'get_desktop_runtime_snapshot': value = snapshot(); break;
+        case 'get_desktop_runtime_snapshot': value = native.read(); break;
         case 'get_persisted_settings': value = { revision: 1, settings: { ...defaultSettings, transcriptionSource: 'hosted',
           hostedFallback: { model: 'parakeet-v3-q8-0' } } }; break;
         case 'start_audio_capture':
           value = { ...request, sessionId: 'session-' + ++captures };
-          publish({ state: 'recording' });
+          publish(native.capture('recording', request.intentId));
           break;
         case 'stop_audio_capture':
           value = { ...request, artifactId: 'artifact-' + captures,
             ...(interrupted && { interrupted, interruption: { token: 'offer', expiresInMs: 60_000 } }) };
-          if (!interrupted) publish({ state: 'stopping' });
+          if (!interrupted) {
+            publish(native.capture('stopping', request.intentId));
+            publish(native.capture('idle', request.intentId, { sealed: true }));
+          }
           interrupted = false;
           break;
         case 'transcribe_audio_artifact': case 'retry_local_dictation': case 'recover_interrupted_dictation': {
           const { token: _, ...proof } = request;
-          publish({ state: 'transcribing' });
-          value = new Promise<NativeTranscriptionResult>((resolve, reject) => jobs.push({ proof, resolve, reject }));
+          const job = native.jobOf(proof.intentId) ?? start(proof.intentId);
+          value = new Promise<NativeTranscriptionResult>((resolve, reject) => jobs.push({ proof, native: job, resolve, reject }));
           break;
         }
-        case 'cancel_transcription_job':
+        case 'cancel_transcription_job': {
           // A job that already settled leaves the native state as it is.
-          if (jobs.some(job => !job.settled && job.proof.intentId === request.intentId)) native = { ...native, state: 'idle', lastError: undefined };
-          value = { canceled: true, snapshot: snapshot() };
+          const job = native.jobOf(request.intentId);
+          value = { canceled: true, snapshot: publish(job === undefined ? native.read() : native.end(job)) };
           break;
-        case 'cancel_audio_capture': publish({ state: jobs.some(job => !job.settled) ? 'transcribing' : 'idle' }); break;
+        }
+        case 'cancel_audio_capture': {
+          publish(native.capture('idle', request.intentId, { canceled: true }));
+          const job = native.jobOf(request.intentId);
+          if (job !== undefined) publish(native.end(job));
+          break;
+        }
         case 'deliver_transcript':
           value = slowDelivery ? new Promise((resolve, reject) => deliveries.push({ resolve, reject })) : 'pasted';
           break;
-        case 'report_transcript_delivery':
-          // The report has no History record to update once the user cleared it.
-          if (cleared) throw { code: 'history_write_failed', stage: 'history', message: 'The transcript could not be saved.', retryable: false };
+        case 'report_transcript_delivery': {
+          const { transcriptId, insertionMode, errorCode } = args!.request as
+            { transcriptId: string; insertionMode: TranscriptRecord['insertionMode']; errorCode?: TranscriptRecord['errorCode'] };
+          const saved = history.get(transcriptId);
+          // The report has no History record to update once the user cleared it, and native changes nothing.
+          if (!saved) throw { code: 'history_write_failed', stage: 'history', message: 'The transcript could not be saved.', retryable: false };
+          const record = { ...saved, insertionMode, errorCode };
+          history.set(transcriptId, record);
+          publish(native.replace(transcriptId, record));
           break;
+        }
         case 'dismiss_local_dictation': break;
         default: throw new Error(command);
       }
@@ -85,12 +165,14 @@ async function fallbackOverlay(reducedMotion = false) {
       return () => { listeners.delete(name); };
     }
   };
-  // Native keeps the last transcript through a newer recording, until another result or a clear replaces it.
-  function publish(next: typeof native) {
-    native = { lastTranscript: native.lastTranscript, ...next };
-    const envelope = snapshot();
-    listeners.get('echo-desktop-state')?.(envelope);
+  function publish<T extends ReturnType<typeof native.read> | undefined>(envelope: T) {
+    if (envelope) listeners.get('echo-desktop-state')?.(envelope);
     return envelope;
+  }
+  function start(intent: string) {
+    const { job, envelope } = native.start(intent);
+    publish(envelope);
+    return job;
   }
   const runtime = createDesktopRuntime({ boundary, hotkeyOwner: true,
     hotkeyBoundary: { listenFn: async () => () => {}, register: async () => {}, unregister: async () => {}, setFnCaptureEnabled: async () => {} },
@@ -132,18 +214,19 @@ async function fallbackOverlay(reducedMotion = false) {
     },
     /** An error of the runtime that belongs to no dictation. */
     async error(message: string) { send({ type: 'error', code: 'shortcut_conflict', message }); await settle(); },
-    async republish() { publish(native); await settle(); },
+    async republish() { publish(native.touch()); await settle(); },
     /** The user clears History: the native state stays, its last transcript goes. */
     async clearHistory() {
-      cleared = true;
-      publish({ ...native, lastTranscript: undefined });
+      const { lastTranscript } = native.read().snapshot;
+      history.clear();
+      if (lastTranscript) publish(native.replace(lastTranscript.id));
       await settle();
     },
     /** The microphone goes away and Echo offers what it heard. */
-    async interrupt(state: 'idle' | 'transcribing') {
+    async interrupt() {
       interrupted = true;
-      publish({ state });
-      listeners.get('echo-audio-capture')!({ sequence: ++sequence, phase: 'idle', intentId, sessionId: 'session-' + captures,
+      publish(native.capture('idle', intentId, { sealed: true }));
+      listeners.get('echo-audio-capture')!({ sequence: ++captureEvents, phase: 'idle', intentId, sessionId: 'session-' + captures,
         artifactId: 'artifact-' + captures, outcome: 'artifact_created', interrupted: true, elapsedMs: 5_000, limitMs: 600_000 });
       await settle();
     },
@@ -174,34 +257,42 @@ async function fallbackOverlay(reducedMotion = false) {
       listeners.get('echo-partial-transcript')!({ dictationId: intentId, ordinal, text: '', status: 'gap' });
       await settle();
     },
-    async draft(ordinal: number, words: string) {
-      listeners.get('echo-audio-capture')!({ sequence: ++sequence, phase: 'recording', intentId, sessionId: 'session-' + captures,
+    /** Native closes the first piece of speech. From here the recording replaces every earlier result. */
+    async speak() {
+      publish(native.capture('recording', intentId, { sealed: true }));
+      listeners.get('echo-audio-capture')!({ sequence: ++captureEvents, phase: 'recording', intentId, sessionId: 'session-' + captures,
         outcome: 'segment_closed', elapsedMs: 5_000, limitMs: 600_000 });
+      await settle();
+    },
+    async draft(ordinal: number, words: string) {
+      await this.speak();
       listeners.get('echo-partial-transcript')!({ dictationId: intentId, ordinal, text: words });
       await settle();
     },
     async elapsed(elapsedMs: number) {
-      listeners.get('echo-audio-capture')!({ sequence: ++sequence, phase: 'recording', intentId, sessionId: 'session-' + captures,
+      listeners.get('echo-audio-capture')!({ sequence: ++captureEvents, phase: 'recording', intentId, sessionId: 'session-' + captures,
         outcome: 'recording', elapsedMs, limitMs: 600_000 });
       await settle();
     },
     async job(state: string, jobSequence: number, identity: { intentId?: string; sessionId?: string } = {}) {
+      // Native starts a job during the recording or, for a short one, when the overlay asks for its text.
+      if (state === 'transcribing' && !startedJobs.has(jobSequence)) {
+        startedJobs.add(jobSequence);
+        if (native.jobOf(intentId) === undefined) start(intentId);
+      }
       listeners.get('echo-stt-job')!({ jobSequence, sessionId: 'session-' + captures, intentId, state, error: null, ...identity });
       await settle();
     },
     // The native order: the snapshot, the job event, then the command's own answer with that same snapshot.
-    async finish(index: number, jobSequence: number, words: string, { saved = true, state = 'done' as EchoSnapshot['state'],
-      record = {} as Partial<TranscriptRecord>, newest = true, historyOnly = false, answerAfter = 0 } = {}) {
+    async finish(index: number, jobSequence: number, words: string, { saved = true, record = {} as Partial<TranscriptRecord>, historyOnly = false,
+      answerAfter = 0 } = {}) {
       const transcript: TranscriptRecord = { id: 'result-' + index, text: words, createdAt: '', durationMs: 300, source: 'desktop',
         providerId: 'local', providerModel: 'parakeet-v3-q8-0', fallbackFrom: defaultSettings.providerId,
         timings: { recordingMs: 300, blobReadyMs: 0, stopToTranscriptMs: 10, uploadMs: 0 },
         audio: { byteSize: 20, mimeType: 'audio/wav' }, insertionMode: 'manual', ...record };
-      // The last transcript belongs to the newest recording, and never to a recovered one.
-      const envelope = publish(!newest || historyOnly ? { state, lastTranscript: native.lastTranscript }
-        : saved ? { state, lastTranscript: transcript }
-        : { state: 'error', lastTranscript: transcript, lastError: 'history_write_failed' });
-      jobs[index].settled = true;
-      const { proof } = jobs[index];
+      const { proof, native: job } = jobs[index];
+      if (saved) history.set(transcript.id, transcript);
+      const envelope = publish(historyOnly ? native.end(job) : native.complete(job, transcript, saved ? undefined : 'history_write_failed'));
       listeners.get('echo-stt-job')!({ jobSequence, ...proof, state: 'completed', error: null });
       await settle();
       if (answerAfter) await this.advance(answerAfter);
@@ -210,9 +301,8 @@ async function fallbackOverlay(reducedMotion = false) {
       await settle();
     },
     async fail(index: number, jobSequence: number, error: object, lastError: EchoErrorCode = 'local_failed') {
-      publish({ state: 'error', lastError });
-      jobs[index].settled = true;
-      const { proof } = jobs[index];
+      const { proof, native: job } = jobs[index];
+      publish(native.fail(job, lastError));
       listeners.get('echo-stt-job')!({ jobSequence, ...proof, state: 'failed', error: null });
       await settle();
       jobs[index].reject({ code: 'local_failed', stage: 'local', message: 'Local transcription failed.', retryable: false, ...error });
@@ -363,7 +453,7 @@ test('a newer recording owns the overlay while an earlier fallback finishes', as
     expect(h.pill()).toBeUndefined();
     await h.draft(0, 'Second dictation');
     expect(h.pill()).toBe('Second dictation');
-    await h.finish(0, 7, local, { state: 'recording' });
+    await h.finish(0, 7, local);
     expect(h.pill()).toBe('Second dictation');
     expect(h.spoken.polite).not.toContain(done);
   } finally { await h.cleanup(); }
@@ -553,7 +643,7 @@ test('a fallback that finishes before an older job shows its tagged result once 
     try {
       await h.hold();
       if (older === 'recovery') {
-        await h.interrupt('idle');
+        await h.interrupt();
         await h.click('.matrix-shell');
         await h.click('.recover-history');
         await h.click('.collapse-button');
@@ -565,15 +655,14 @@ test('a fallback that finishes before an older job shows its tagged result once 
       await h.job('fallback_pending', 7);
       await h.release();
       await h.job('fallback_running', 7);
-      await h.finish(1, 7, local, { state: 'transcribing' });
+      await h.finish(1, 7, local);
       expect(h.commands.filter(command => command === 'deliver_transcript')).toHaveLength(older === 'queued' ? 0 : 1);
       expect([older, between, h.pill(), h.main('data-tone')]).toEqual([older, between, notice, 'loading']);
 
       if (between === 'cancel') { void h.runtime.cancelRecording(); await h.settle(); }
       if (between === 'replacement') await h.hold();
       const record = { providerId: defaultSettings.providerId, fallbackFrom: undefined };
-      const state = between === 'replacement' ? 'recording' : 'done';
-      await h.finish(0, 6, 'Earlier invented words', { record, state, newest: false, historyOnly: older === 'recovery' });
+      await h.finish(0, 6, 'Earlier invented words', { record, historyOnly: older === 'recovery' });
       if (older === 'recovery') await h.advance(3_900);
       const shown = between === 'nothing';
       if (older === 'queued') expect([between, h.pill()]).toEqual([between, shown ? `${tag} ${local}` : undefined]);
@@ -657,7 +746,7 @@ for (const offer of ['stays open', 'expires while the result shows']) test(`an u
   const h = await fallbackOverlay(true);
   try {
     await h.hold();
-    await h.interrupt('idle');
+    await h.interrupt();
     expect(h.pill()).toBe('Interrupted · Open to recover · 60s');
     if (offer !== 'stays open') await h.advance(58_000);
     const left = offer === 'stays open' ? '60s' : '2s';
@@ -689,7 +778,7 @@ for (const at of ['during the recording', 'after release']) for (const end of ['
     const offer = `Interrupted · Open to recover · ${expires ? 3 : 60}s`;
     h.holdDelivery();
     await h.hold();
-    await h.interrupt('idle');
+    await h.interrupt();
     if (expires) await h.advance(57_000);
     const before = ['Recording', 'Recording interrupted. Expand Echo to recover to History or discard.', 'Recording'];
     await h.hold();
@@ -784,7 +873,7 @@ test('recovering an interrupted recording shows its fallback, then keeps the rec
       await h.hold();
       if (started) await h.job('transcribing', 7);
       await h.draft(0, hosted);
-      await h.interrupt(started ? 'transcribing' : 'idle');
+      await h.interrupt();
       const interrupted = 'Interrupted · Open to recover · 60s';
       expect(h.pill()).toBe(interrupted);
       for (const state of ['fallback_pending', 'fallback_running']) await h.job(state, 7);
@@ -798,7 +887,7 @@ test('recovering an interrupted recording shows its fallback, then keeps the rec
       await h.job('fallback_running', 7);
       expect([started, saved, h.pill(), h.main('data-tone')]).toEqual([started, saved, notice, 'loading']);
 
-      await h.finish(0, 7, local, { saved, state: 'idle', historyOnly: true });
+      await h.finish(0, 7, local, { saved, historyOnly: true });
       expect(h.pill()).toBe(saved ? 'Recovered to History' : 'Not saved · Open to read');
       if (!saved) {
         await h.click('.matrix-shell');
@@ -831,7 +920,7 @@ test('a fallback that fails while an interrupted recording is recovered states i
     try {
       await h.hold();
       await h.job('transcribing', 7);
-      await h.interrupt('transcribing');
+      await h.interrupt();
       await recover(h);
       await h.job('fallback_running', 7);
       expect(h.pill()).toBe(notice);
@@ -849,7 +938,7 @@ test('cancel or a newer recording ends the fallback notice of a recovery', async
     try {
       await h.hold();
       await h.job('transcribing', 7);
-      await h.interrupt('transcribing');
+      await h.interrupt();
       const first = { intentId: h.intent(), sessionId: h.session() };
       if (end === 'replaced before') {
         await h.hold();
@@ -896,7 +985,7 @@ test('a fallback canceled while an older recovery runs stays over when that reco
   try {
     h.holdDelivery();
     await h.hold();
-    await h.interrupt('idle');
+    await h.interrupt();
     await recover(h);
     await h.job('transcribing', 6);
     h.spoken.polite.length = 0;
@@ -904,10 +993,10 @@ test('a fallback canceled while an older recovery runs stays over when that reco
     await h.job('transcribing', 7);
     await h.job('fallback_pending', 7);
     await h.release();
-    await h.finish(1, 7, local, { state: 'transcribing' });
+    await h.finish(1, 7, local);
     void h.runtime.cancelRecording();
     await h.settle();
-    await h.finish(0, 6, 'Earlier invented words', { newest: false, historyOnly: true, record: { fallbackFrom: undefined } });
+    await h.finish(0, 6, 'Earlier invented words', { historyOnly: true, record: { fallbackFrom: undefined } });
     expect(h.main('data-state')).toBe('idle');
     await h.advance(4_000);
     for (const message of ['Shortcut is already in use.', 'Another shortcut is already in use.']) {
@@ -924,25 +1013,24 @@ test('a fallback canceled while an older recovery runs stays over when that reco
 }, 60_000);
 
 // Native gives a recording that was canceled before any speech no outcome of its own, so it settles on the earlier result.
-test('a recording canceled at once over older work brings back an ordinary result, never the fallback it replaced', async () => {
-  for (const kind of ['fallback', 'ordinary']) for (const newer of ['starts before the result', 'starts after the result']) {
+for (const kind of ['fallback', 'ordinary']) test(`a recording canceled at once over older work brings back an ordinary result, never the fallback it replaced (${kind})`, async () => {
+  for (const newer of ['starts before the result', 'starts after the result']) {
     const h = await fallbackOverlay(true);
     try {
       h.holdDelivery();
       await h.hold();
-      await h.interrupt('idle');
+      await h.interrupt();
       await recover(h);
       await h.job('transcribing', 6);
       await h.hold();
       await h.release();
-      const finish = (state: EchoSnapshot['state']) => h.finish(1, 7, local, { state,
-        ...(kind === 'ordinary' && { record: { fallbackFrom: undefined } }) });
-      if (newer === 'starts after the result') await finish('transcribing');
+      const finish = () => h.finish(1, 7, local, kind === 'ordinary' ? { record: { fallbackFrom: undefined } } : {});
+      if (newer === 'starts after the result') await finish();
       await h.hold();
-      if (newer === 'starts before the result') await finish('recording');
+      if (newer === 'starts before the result') await finish();
       void h.runtime.cancelRecording();
       await h.settle();
-      await h.finish(0, 6, 'Earlier invented words', { newest: false, historyOnly: true, record: { fallbackFrom: undefined } });
+      await h.finish(0, 6, 'Earlier invented words', { historyOnly: true, record: { fallbackFrom: undefined } });
       await h.deliver(0);
       await h.advance(4_000);
       h.spoken.polite.length = 0;
@@ -955,7 +1043,39 @@ test('a recording canceled at once over older work brings back an ordinary resul
   }
 }, 60_000);
 
+// The same recording after the result was delivered and its History record cleared: no snapshot names the result anymore.
+for (const kind of ['ordinary', 'fallback'] as const) test(`an error after older work settled announces a delivered result again after a History clear and a recording canceled at once, unless it is a fallback (${kind})`, async () => {
+  const h = await fallbackOverlay(true);
+  try {
+    const ordinary = kind === 'ordinary';
+    h.holdDelivery();
+    await h.hold();
+    await h.interrupt();
+    await recover(h);
+    await h.job('transcribing', 6);
+    await h.hold();
+    await h.job('transcribing', 7);
+    if (!ordinary) await h.job('fallback_pending', 7);
+    await h.release();
+    await h.finish(1, 7, ordinary ? hosted : local, ordinary ? { record: { fallbackFrom: undefined } } : {});
+    await h.deliver(0);
+    await h.clearHistory();
+    await h.hold();
+    void h.runtime.cancelRecording();
+    await h.settle();
+    await h.finish(0, 6, 'Earlier invented words', { historyOnly: true, record: { fallbackFrom: undefined } });
+    await h.advance(4_000);
+    h.spoken.polite.length = 0;
+    await h.error('Shortcut is already in use.');
+    expect([h.main('data-state'), h.main('data-tone'), h.spoken])
+      .toEqual([ordinary ? 'done' : 'idle', 'error', { polite: ordinary ? ['Transcript ready'] : [], alert: ['Shortcut is already in use.'] }]);
+    await h.advance(4_000);
+    expect([h.main('data-state'), h.main('data-tone')]).toEqual(['idle', 'idle']);
+  } finally { await h.cleanup(); }
+}, 60_000);
+
 // Every order of the events that can decide the result of a dictation, while an older one may still run.
+// A replacing recording has speech and goes on. A tapped one is canceled before any speech, which replaces no result.
 // The clear sits before, between or after the two other moments: the older work settles, the newer dictation ends.
 const orders = [
   { older: 'no older work', first: 'the end', clears: ['never', 'before the end', 'after the end'] },
@@ -965,7 +1085,7 @@ const orders = [
   { older: 'an older recovery', first: 'the end', clears: ['never', 'before both', 'in between', 'after both'] }
 ] as const;
 const cells = (['fallback', 'ordinary'] as const).flatMap(kind => orders.flatMap(({ older, first, clears }) =>
-  (['delivered', 'failed', 'canceled', 'replaced'] as const).flatMap(end => clears.flatMap(clear =>
+  (['delivered', 'failed', 'canceled', 'replaced', 'tapped'] as const).flatMap(end => clears.flatMap(clear =>
     (['none', 'expired', 'visible'] as const).map(error => ({ kind, older, first, end, clear, error }))))))
   // The queue starts no delivery before the older job settled, so none can succeed or fail before that.
   .filter(({ older, first, end }) => !(older === 'a queued older job' && first === 'the end' && (end === 'delivered' || end === 'failed')));
@@ -976,13 +1096,13 @@ for (const cell of cells) test(`order: ${cell.kind}, ${cell.older}, ${cell.first
   const words = fallback ? local : hosted, unrelated = 'Shortcut is already in use.', later = 'Another shortcut is already in use.';
   const h = await fallbackOverlay(true);
   const copy = () => [...h.target.querySelectorAll('.detail-actions button')].some(button => button.textContent === 'Copy');
-  const look = () => ({ pill: h.pill(), tone: h.main('data-tone'), copy: copy(), ...(fallback && { state: h.main('data-state') }),
+  const look = () => ({ pill: h.pill(), tone: h.main('data-tone'), copy: copy(), state: h.main('data-state'),
     text: h.target.textContent!.includes(words), tag: h.target.textContent!.includes(tag) });
   try {
     h.holdDelivery();
     if (running) {
       await h.hold();
-      if (recovery) { await h.interrupt('idle'); await recover(h); } else await h.release();
+      if (recovery) { await h.interrupt(); await recover(h); } else await h.release();
       await h.job('transcribing', 6);
       h.spoken.polite.length = 0;
     }
@@ -992,8 +1112,7 @@ for (const cell of cells) test(`order: ${cell.kind}, ${cell.older}, ${cell.first
     await h.release();
     if (fallback) await h.job('fallback_running', 7);
     const job = running ? 1 : 0;
-    await h.finish(job, 7, words, { state: running ? 'transcribing' : 'done',
-      ...(!fallback && { record: { providerId: defaultSettings.providerId, fallbackFrom: undefined } }) });
+    await h.finish(job, 7, words, fallback ? {} : { record: { providerId: defaultSettings.providerId, fallbackFrom: undefined } });
 
     const delivery = older === 'a queued older job' ? 1 : 0;
     async function endNewer() {
@@ -1002,12 +1121,12 @@ for (const cell of cells) test(`order: ${cell.kind}, ${cell.older}, ${cell.first
       if (end === 'delivered') await h.deliver(delivery);
       if (end === 'failed') await h.deliver(delivery, { code: 'insertion_failed' });
       if (end === 'canceled') { void h.runtime.cancelRecording(); await h.settle(); }
-      if (end === 'replaced') await h.hold();
+      if (end === 'replaced') { await h.hold(); await h.speak(); }
+      if (end === 'tapped') { await h.hold(); void h.runtime.cancelRecording(); await h.settle(); }
     }
     async function settleOlder() {
       if (!running) return;
-      await h.finish(0, 6, 'Earlier invented words', { newest: false, historyOnly: recovery,
-        state: end === 'replaced' && first === 'the end' ? 'recording' : 'done',
+      await h.finish(0, 6, 'Earlier invented words', { historyOnly: recovery,
         record: { providerId: defaultSettings.providerId, fallbackFrom: undefined } });
       if (!recovery) await h.deliver(0);
       // Its own message would cover the result.
@@ -1024,7 +1143,7 @@ for (const cell of cells) test(`order: ${cell.kind}, ${cell.older}, ${cell.first
     // Later moments bring nothing back: time, a delivery that settles late, a copy of the native state, another error.
     await h.advance(5_000);
     const atRest = look();
-    if ((end === 'canceled' || end === 'replaced') && h.deliveries[delivery]) await h.deliver(delivery);
+    if (end !== 'delivered' && end !== 'failed' && h.deliveries[delivery]) await h.deliver(delivery);
     await h.republish();
     await h.error(later);
     const underLaterError = look();
@@ -1034,49 +1153,56 @@ for (const cell of cells) test(`order: ${cell.kind}, ${cell.older}, ${cell.first
   expect(h.timers.size).toBe(0);
 }, 60_000);
 
-// A fallback counts as finished only once its own delivery succeeded. An ordinary result announces itself as it did
-// before Echo had a fallback: when it completes, and under every error that shows while it is the finished result.
+// A fallback counts as finished only once its own delivery succeeded. An ordinary result shows and announces itself as it
+// did before Echo had a fallback: these values were read from the overlay of commit 927c645 in the same cells.
 function expectedOrder({ kind, older, first, end, clear, error }: typeof cells[number]) {
   const ready = 'Transcript ready', recovered = 'Recovered to History';
-  const fallback = kind === 'fallback', recovery = older === 'an older recovery';
-  const settled = older === 'no older work' || first === 'the older work';
-  const cleared = clear !== 'never', replaced = end === 'replaced';
-  const clearedBeforeEnd = clear === 'before both' || clear === 'before the end' || (clear === 'in between' && settled);
-  // A paste that lands still fails when its report finds no History record.
+  const fallback = kind === 'fallback', recovery = older === 'an older recovery', running = older !== 'no older work';
+  // Nothing older runs anymore when the dictation ends.
+  const settled = !running || first === 'the older work';
+  const replaced = end === 'replaced', tapped = end === 'tapped', taken = replaced || tapped;
+  const cleared = clear !== 'never', clearedLast = clear.startsWith('after');
+  const clearedBeforeEnd = cleared && !clearedLast && (settled || clear !== 'in between');
+  const pasted = end === 'delivered' || end === 'failed';
+  // Native changes the History record of a paste, unless the user cleared it. Then also a paste that lands fails.
+  const reported = pasted && !clearedBeforeEnd;
   const failed = end === 'failed' || (end === 'delivered' && clearedBeforeEnd);
-  const shown = fallback && end === 'delivered' && error !== 'visible' && (!cleared || clear.startsWith('after'));
-  // While the older work runs, a cancel and a clear each publish a busy state, which ends an error.
-  const errorAtEnd = !replaced && (settled ? failed || error === 'visible'
-    : (failed || (error === 'visible' && end !== 'canceled')) && clear !== 'in between');
+  // Each change that native sends while older work runs ends a visible error.
+  const errorAtEnd = !taken && (settled ? failed || error === 'visible'
+    : clear !== 'in between' && (failed || (error === 'visible' && !reported)));
+  const shown = fallback && end === 'delivered' && !failed && (settled ? error !== 'visible' : clear !== 'in between');
+  const readyAtEnd = !fallback && !running && error === 'none' && !taken && !failed;
+  // An expired error takes a finished result with it, until native sends the state again.
+  const expired = settled && error === 'expired' && !reported && !clearedLast;
 
   const polite = ['Recording', fallback ? notice : 'Transcribing'];
-  let announced = !fallback && older === 'no older work';
+  let announced = !fallback && !running;
   if (announced) polite.push(ready);
-  const underError = () => { if (!fallback && !announced) { polite.push(ready); announced = true; } };
+  const underError = () => { if (!fallback && !announced) polite.push(ready); announced = true; };
   if (recovery && settled) polite.push(recovered);
-  if (settled && error !== 'none') {
-    underError();
-    if (error === 'expired') announced = false;
-  }
-  if (settled && failed) underError();
+  if (settled && error !== 'none') { underError(); announced = error === 'visible'; }
+  if (settled && failed && !expired) underError();
   if (shown) polite.push(done);
-  if (replaced) polite.push('Recording');
+  if (taken) polite.push('Recording');
+  // The older work is what the overlay shows again.
+  if (tapped && !settled) polite.push('Transcribing');
   if (!settled && errorAtEnd) underError();
   if (recovery && !settled && !replaced) polite.push(recovered);
-  const readyAtEnd = announced && !replaced;
-  if (!fallback && !replaced) polite.push(ready);
+  // A canceled recording that never had speech leaves its own error, except over older work.
+  const native = replaced ? 'recording' : tapped && settled ? 'error' : fallback ? 'idle' : 'done';
+  if (native === 'done') polite.push(ready);
 
   const covered = recovery && !settled && !replaced;
-  const state = (value: string) => fallback ? { state: replaced ? 'recording' : value } : {};
-  const rest = { pill: undefined, tone: replaced ? 'active' : 'idle', copy: false, text: false, tag: false, ...state('idle') };
+  const state = shown ? 'done' : !taken && expired ? 'idle' : native;
+  const message = errorAtEnd || readyAtEnd || shown;
+  const rest = { pill: undefined, tone: replaced ? 'active' : 'idle', copy: false, text: false, tag: false };
   return {
-    atEnd: { ...rest, pill: covered ? recovered : shown ? `${tag} ${local}` : undefined,
-      tone: errorAtEnd ? 'error' : shown || readyAtEnd ? 'success' : rest.tone,
-      copy: (shown || readyAtEnd) && !cleared, text: shown ? !covered : readyAtEnd && !errorAtEnd && !cleared,
-      tag: shown && !covered, ...state(shown ? 'done' : 'idle') },
-    atRest: rest,
-    underLaterError: { ...rest, tone: 'error', copy: !fallback && !replaced && !cleared },
-    last: rest,
+    atEnd: { ...rest, state, pill: covered ? recovered : shown ? `${tag} ${local}` : undefined,
+      tone: errorAtEnd ? 'error' : message ? 'success' : rest.tone,
+      copy: message && state === 'done' && !cleared, text: shown ? !covered : readyAtEnd && !cleared, tag: shown && !covered },
+    atRest: { ...rest, state: message ? 'idle' : state },
+    underLaterError: { ...rest, state: native, tone: 'error', copy: native === 'done' && !cleared },
+    last: { ...rest, state: replaced ? 'recording' : 'idle' },
     spoken: { polite, alert: [...(error === 'none' ? [] : ['Shortcut is already in use.']),
       ...(failed ? [end === 'failed' ? 'Transcript could not be pasted.' : 'The transcript could not be saved.'] : []),
       'Another shortcut is already in use.'] }

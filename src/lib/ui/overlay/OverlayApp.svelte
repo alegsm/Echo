@@ -6,7 +6,7 @@
   import { TONE_SPEED, TONE_COLOR, resolveTonePose } from './state-tone';
   import { createOverlayWindowController } from './overlay-window.svelte';
   import { reduceShell, retainsPreviewWindow } from './overlay-shell-phase';
-  import { createOverlayController, initialOverlayState, overlayAtRest, overlayPresentation, errorLabels } from './overlay-controller';
+  import { createOverlayController, initialOverlayState, overlayAtRest, overlayPresentation, errorLabels, fallbackStatus } from './overlay-controller';
   import { cancelStyleCacheFlush, flushStyleCache } from './style-cache-flush';
   import { chooseModel, localLabel, selectedProvider } from '#lib/core/settings.ts';
   import { createEchoRuntime } from '#lib/runtime/runtime.ts';
@@ -65,17 +65,12 @@
   const haloProps = $derived(resolveTonePose(statusTone));
 
   const ariaStatusText = $derived.by(() => {
-    // An interruption offer can cover the notice or the tag of a fallback, never the one status of either.
-    if (viewState.fallbackText) return 'Transcribed on this Mac.';
-    // One status from the switch to the result replaces the generic ones.
-    if (viewState.fallbackNotice) return viewState.fallbackNotice;
+    const fallback = fallbackStatus(viewState);
+    if (fallback !== undefined) return fallback;
     if (viewState.actions.recovery?.interrupted && !isBusy) return '';
-    if (viewState.fallbackSwitched) return '';
     if (viewState.snapshot.state === 'recording') return 'Recording';
     if (viewState.snapshot.state === 'transcribing') return 'Transcribing';
-    // A fallback result has its own status, and only once it is delivered.
-    if (viewState.snapshot.state === 'done' && viewState.terminalStateVisible
-      && viewState.result?.kind === 'ordinary') return 'Transcript ready';
+    if (viewState.snapshot.state === 'done' && viewState.terminalStateVisible) return 'Transcript ready';
     return '';
   });
   const ariaAlertText = $derived(hasVisibleError ? (viewState.actionError ?? '') : '');
