@@ -7,7 +7,11 @@
 mod assembler;
 mod diagnostics;
 mod exchange;
+mod input;
 mod preview;
+mod run;
+mod shown;
+mod start;
 
 use std::fmt;
 use std::future::{poll_fn, Future};
@@ -16,6 +20,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{ready, Context, Poll, Waker};
 use std::time::Duration;
 
+use futures_util::future::{select, Either};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{sleep_until, Instant};
 
@@ -23,7 +28,10 @@ pub(crate) use assembler::LivePreview;
 use assembler::{Assembler, SpanError};
 use diagnostics::{Evidence, LiveRecord, Stage};
 use exchange::Exchange;
+pub(crate) use input::LiveInput;
 use preview::{Previews, Publisher};
+pub(crate) use run::{LivePreviewEvent, LivePublisher, LiveRun, Stream};
+pub(crate) use start::{LiveFactory, LiveStart};
 
 use super::SttJobErrorCode;
 use crate::audio::AudioCapturePolicy;
@@ -188,7 +196,11 @@ struct Control(Mutex<Signals>);
 #[derive(Default)]
 struct Signals {
     canceled: bool,
+    /// The capture itself lost audio.
+    lost: bool,
     overflowed: bool,
+    /// The dictation is over, and nothing else needs the recording.
+    capture_over: bool,
     /// All audio is in the queue.
     audio_ended: bool,
     stop_requested: Option<Instant>,
@@ -196,6 +208,28 @@ struct Signals {
     task: Option<Waker>,
     #[cfg(test)]
     key_checks: std::cell::Cell<usize>,
+}
+
+impl Signals {
+    /// Whether anything but the clock and the key ends the dictation. Cancellation comes first.
+    fn check(&self) -> Result<(), LiveFailure> {
+        if self.canceled {
+            return Err(LiveFailure::Canceled);
+        }
+        if self.lost {
+            return Err(LiveFailure::CaptureLost);
+        }
+        if self.overflowed {
+            return Err(LiveFailure::Overflow);
+        }
+        Ok(())
+    }
+
+    /// The start of the drain: the stop, or the capture limit if nobody stops.
+    fn drains_from(&self, started: Instant) -> Instant {
+        let limit = started + AudioCapturePolicy::default().maximum_capture_duration;
+        self.stop_requested.map_or(limit, |stop| stop.min(limit))
+    }
 }
 
 impl Control {
@@ -225,6 +259,31 @@ impl Control {
     }
 }
 
+/// Reaches a dictation from outside its task, before its session starts as well.
+#[derive(Clone)]
+pub(crate) struct LiveControl(Arc<Control>);
+
+impl LiveControl {
+    pub(crate) fn cancel(&self) {
+        self.0.signal(|signals| signals.canceled = true);
+    }
+
+    /// Tells the capture that nobody waits for more of this recording.
+    pub(crate) fn end_capture(&self) {
+        self.0.signals().capture_over = true;
+    }
+
+    /// Whether the capture itself lost audio.
+    fn lost_audio(&self) -> bool {
+        self.0.signals().lost
+    }
+
+    /// When the user stopped.
+    pub(crate) fn stopped(&self) -> Option<Instant> {
+        self.0.signals().stop_requested
+    }
+}
+
 /// The controls of one live dictation. Dropping it cancels the dictation.
 pub(crate) struct LiveSession {
     control: Arc<Control>,
@@ -234,6 +293,7 @@ pub(crate) struct LiveSession {
 
 impl LiveSession {
     /// The user stopped at `requested`. The drain time runs from the earliest stop.
+    #[cfg(test)]
     pub(crate) fn stop(&self, requested: Instant) {
         self.control.stop(requested);
     }
@@ -243,14 +303,36 @@ impl LiveSession {
     }
 
     /// The text so far, as a copy.
+    #[cfg(test)]
     pub(crate) fn preview(&self) -> LivePreview {
         self.previews.latest()
     }
 
     /// Waits for text that came after the last copy this returned. `None` means that the session
     /// is over and nothing did.
+    #[cfg(test)]
     pub(crate) async fn next_preview(&mut self) -> Option<LivePreview> {
         self.previews.next().await
+    }
+
+    /// Waits for whichever comes first: the result, or text that came after the last copy this
+    /// returned. After the result, call it no more.
+    pub(crate) async fn next(&mut self) -> LiveStep {
+        let previews = &mut self.previews;
+        let completion = &mut self.completion;
+        let preview = pin!(async move {
+            match previews.next().await {
+                Some(preview) => preview,
+                // The session is over, so the result decides.
+                None => std::future::pending().await,
+            }
+        });
+        match select(completion, preview).await {
+            Either::Left((result, _)) => {
+                LiveStep::Finished(result.unwrap_or(Err(LiveFailure::Canceled)))
+            }
+            Either::Right((preview, _)) => LiveStep::Preview(preview),
+        }
     }
 
     /// Waits for the one result. Call it until it answers, and not again.
@@ -259,6 +341,12 @@ impl LiveSession {
             .await
             .unwrap_or(Err(LiveFailure::Canceled))
     }
+}
+
+/// What a live dictation did next.
+pub(crate) enum LiveStep {
+    Preview(LivePreview),
+    Finished(Result<LiveTranscript, LiveFailure>),
 }
 
 impl Drop for LiveSession {
@@ -333,40 +421,23 @@ impl LiveIngress {
     }
 }
 
-/// Prepares one live dictation. It starts when the returned task is spawned. `refused` runs at
-/// most once, with the reference that admits the "invalid" status, and only when the provider
-/// refused `key` while it was still the saved one. The session writes its diagnostic record only
-/// with `debug_log`, the user's Debug log setting.
-pub(crate) fn session<A: LiveAdapter + 'static>(
-    adapter: A,
-    key: Arc<ResolvedKey>,
-    debug_log: bool,
-    refused: impl FnOnce(KeyRef) + Send + 'static,
-) -> (LiveSession, LiveIngress, impl Future<Output = ()> + Send) {
+/// Audio that is already recorded while nothing may be sent yet. It holds the queue the session
+/// will read, so waiting costs no memory beyond it.
+pub(crate) struct LiveQueue {
+    control: Arc<Control>,
+    audio: mpsc::Receiver<Vec<i16>>,
+    opened: Instant,
+}
+
+/// Opens the queue of one live dictation. `tail` is that of the adapter the session will use.
+pub(crate) fn queue(tail: Tail) -> (LiveQueue, LiveIngress) {
     let control = Arc::<Control>::default();
     let (queue, audio) = mpsc::channel(QUEUE_CHUNKS);
-    let (preview, previews) = preview::channel();
-    let (complete, completion) = oneshot::channel();
-    let tail = adapter.tail();
-    let task = Task {
-        adapter,
-        guard: Guard {
-            control: Arc::clone(&control),
-            key,
-            started: Instant::now(),
-        },
-        audio,
-        preview,
-        text: Assembler::default(),
-        connected: false,
-        samples_sent: 0,
-        upgrade_answered: None,
-    };
     (
-        LiveSession {
+        LiveQueue {
             control: Arc::clone(&control),
-            previews,
-            completion,
+            audio,
+            opened: Instant::now(),
         },
         LiveIngress {
             control,
@@ -374,8 +445,76 @@ pub(crate) fn session<A: LiveAdapter + 'static>(
             pending: Vec::with_capacity(CHUNK_SAMPLES),
             tail,
         },
-        task.run(debug_log, refused, complete),
     )
+}
+
+impl LiveQueue {
+    pub(crate) fn control(&self) -> LiveControl {
+        LiveControl(Arc::clone(&self.control))
+    }
+
+    /// Waits for `step`, which must come before the session starts. What ends a session ends this
+    /// wait too: a cancellation, lost audio, a full queue, and the drain time after a stop.
+    pub(crate) async fn until<T>(&self, step: impl Future<Output = T>) -> Result<T, LiveFailure> {
+        let mut step = pin!(step);
+        let mut timer = pin!(sleep_until(self.opened));
+        poll_fn(|context| {
+            self.control.wake_on_signal(context);
+            loop {
+                let drained_by = {
+                    let signals = self.control.signals();
+                    signals.check()?;
+                    signals.drains_from(self.opened) + LIVE_DRAIN_TIMEOUT
+                };
+                if drained_by <= Instant::now() {
+                    return Poll::Ready(Err(LiveFailure::DrainTimeout));
+                }
+                if let Poll::Ready(done) = step.as_mut().poll(context) {
+                    return Poll::Ready(Ok(done));
+                }
+                timer.as_mut().reset(drained_by);
+                ready!(timer.as_mut().poll(context));
+            }
+        })
+        .await
+    }
+
+    /// Prepares the session over this queue. It starts when the returned task is spawned.
+    /// `refused` runs at most once, with the reference that admits the "invalid" status, and only
+    /// when the provider refused `key` while it was still the saved one. The session writes its
+    /// diagnostic record only with `debug_log`, the user's Debug log setting.
+    pub(crate) fn start<A: LiveAdapter + 'static>(
+        self,
+        adapter: A,
+        key: Arc<ResolvedKey>,
+        debug_log: bool,
+        refused: impl FnOnce(KeyRef) + Send + 'static,
+    ) -> (LiveSession, impl Future<Output = ()> + Send) {
+        let (preview, previews) = preview::channel();
+        let (complete, completion) = oneshot::channel();
+        let task = Task {
+            adapter,
+            guard: Guard {
+                control: Arc::clone(&self.control),
+                key,
+                started: Instant::now(),
+            },
+            audio: self.audio,
+            preview,
+            text: Assembler::default(),
+            connected: false,
+            samples_sent: 0,
+            upgrade_answered: None,
+        };
+        (
+            LiveSession {
+                control: self.control,
+                previews,
+                completion,
+            },
+            task.run(debug_log, refused, complete),
+        )
+    }
 }
 
 /// What must hold for the session to go on at all.
@@ -386,15 +525,8 @@ struct Guard {
 }
 
 impl Guard {
-    /// The start of the drain: the stop, or the capture limit if nobody stops.
-    fn drains_from(&self, signals: &Signals) -> Instant {
-        let limit = self.started + AudioCapturePolicy::default().maximum_capture_duration;
-        let stop = signals.stop_requested;
-        stop.map_or(limit, |stop| stop.min(limit))
-    }
-
     fn drained_by(&self) -> Instant {
-        self.drains_from(&self.control.signals()) + LIVE_DRAIN_TIMEOUT
+        self.control.signals().drains_from(self.started) + LIVE_DRAIN_TIMEOUT
     }
 
     /// Does `step` only while the session may go on, and lets no cancellation return between
@@ -403,18 +535,13 @@ impl Guard {
     /// often than `KEY_CHECK_EVERY`.
     fn admit<T>(&self, step: impl FnOnce() -> T) -> Result<T, LiveFailure> {
         let signals = self.control.signals();
-        if signals.canceled {
-            return Err(LiveFailure::Canceled);
-        }
-        if signals.overflowed {
-            return Err(LiveFailure::Overflow);
-        }
+        signals.check()?;
         #[cfg(test)]
         signals.key_checks.set(signals.key_checks.get() + 1);
         if !self.key.is_current() {
             return Err(LiveFailure::KeyChanged);
         }
-        if self.drains_from(&signals) + LIVE_DRAIN_TIMEOUT <= Instant::now() {
+        if signals.drains_from(self.started) + LIVE_DRAIN_TIMEOUT <= Instant::now() {
             return Err(LiveFailure::DrainTimeout);
         }
         Ok(step())
@@ -506,7 +633,7 @@ impl<A: LiveAdapter> Task<A> {
     fn record(&self) -> LiveRecord {
         let now = Instant::now();
         let signals = self.guard.control.signals();
-        let stage = if self.guard.drains_from(&signals) <= now {
+        let stage = if signals.drains_from(self.guard.started) <= now {
             Stage::Draining
         } else if self.connected {
             Stage::Streaming
@@ -563,4 +690,4 @@ fn audio_duration(samples: usize) -> Duration {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

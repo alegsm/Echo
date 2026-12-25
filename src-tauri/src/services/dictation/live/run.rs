@@ -1,0 +1,266 @@
+//! One recording that is sent while the user speaks, as part of its dictation. It is one unit of
+//! provider work: release waits for it like for any piece, and shares everything after it.
+
+use std::ops::Range;
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::Serialize;
+use tokio::runtime::Handle;
+use tokio::time::{timeout_at, Instant};
+
+use super::shown::Shown;
+use super::{LiveControl, LiveFailure, LivePreview, LiveQueue, LiveSession, LiveStart, LiveStep};
+use crate::services::credentials::polish::KeyRef;
+use crate::services::dictation::replacements::Matcher;
+use crate::services::dictation::{
+    ActiveJob, FrozenJobSettings, SegmentedDictation, SttJobError, SttJobErrorCode,
+};
+use crate::services::transcription_jobs::{job_canceled, Newest};
+
+/// The overlay redraws no more often than this.
+const PREVIEW_EVERY: Duration = Duration::from_millis(100);
+
+/// A whole new preview for the overlay. It replaces the one before it.
+#[derive(Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LivePreviewEvent {
+    /// Tells this payload from a finished piece, which has no such field.
+    pub live: bool,
+    pub session_id: String,
+    pub job_sequence: u64,
+    pub dictation_id: String,
+    pub ordinal: u32,
+    pub text: String,
+    /// Half-open UTF-16 ranges of the words Replacements changed.
+    pub changed_words: Vec<Range<usize>>,
+}
+
+pub(crate) type LivePublisher = Arc<dyn Fn(LivePreviewEvent) + Send + Sync>;
+
+pub(crate) struct LiveRun {
+    pub start: LiveStart,
+    pub queue: LiveQueue,
+    /// Frozen when the recording started.
+    pub route: Arc<FrozenJobSettings>,
+    pub replacements: Arc<Matcher>,
+    /// Runs once the key press is known to dictate, before the job is admitted.
+    pub confirmed: Box<dyn FnOnce() + Send>,
+    pub newest: Newest,
+    pub publish: LivePublisher,
+    pub runtime: Handle,
+}
+
+/// What a dictation keeps of its live run.
+pub(crate) struct Stream {
+    control: LiveControl,
+    result: Option<Heard>,
+}
+
+struct Heard {
+    text: String,
+    key: Option<KeyRef>,
+}
+
+impl Stream {
+    pub(crate) fn cancel(&self) {
+        self.control.cancel();
+    }
+
+    /// Tells the capture that nobody waits for more of this recording.
+    pub(crate) fn end_capture(&self) {
+        self.control.end_capture();
+    }
+
+    /// Whether the recording lacks a part of what the user said.
+    pub(crate) fn lost_audio(&self) -> bool {
+        self.control.lost_audio()
+    }
+
+    /// The whole text of the dictation and the key that was accepted for it.
+    pub(crate) fn text(&self) -> Option<(String, Option<KeyRef>)> {
+        let heard = self.result.as_ref()?;
+        Some((heard.text.clone(), heard.key))
+    }
+}
+
+impl SegmentedDictation {
+    /// Sends this dictation live. Call it once, before anything is submitted.
+    pub(crate) fn stream(self: &Arc<Self>, live: LiveRun) {
+        let runtime = live.runtime.clone();
+        let mut state = self.state.lock().expect("dictation state lock");
+        state.stream = Some(Stream {
+            control: live.queue.control(),
+            result: None,
+        });
+        state.pending += 1;
+        drop(state);
+        let run = Arc::clone(self);
+        runtime.spawn(async move {
+            let outcome = run.converse(live).await;
+            run.end_stream(outcome);
+        });
+    }
+
+    /// Whether the provider still has this dictation, so that a newer recording ends it.
+    pub(crate) fn is_streaming(&self) -> bool {
+        let state = self.state.lock().expect("dictation state lock");
+        state.stream.is_some() && state.fallback.is_none()
+    }
+
+    /// The order is fixed: the gesture, the job, capacity, the key, the socket.
+    async fn converse(self: &Arc<Self>, live: LiveRun) -> Result<Heard, SttJobError> {
+        let LiveRun {
+            start,
+            queue,
+            confirmed,
+            newest,
+            publish,
+            ..
+        } = live;
+        let failed = |failure: LiveFailure| self.provider.live_error(failure.code());
+        if !queue.until(start.confirmation).await.map_err(failed)? {
+            return Err(job_canceled());
+        }
+        confirmed();
+        let job = self.admit_live(newest)?;
+        let capacity = self.wait_for_capacity(|| self.jobs.provider_permit());
+        let Some(_permit) = queue.until(capacity).await.map_err(failed)? else {
+            return Err(job_canceled());
+        };
+        let key = self.provider.live_key(job.settings.for_recognition());
+        let key = queue.until(key).await.map_err(failed)??;
+        let provider = Arc::clone(&self.provider);
+        let control = queue.control();
+        let (session, task) =
+            queue.start(start.adapter, key, job.settings.diagnostics, move |key| {
+                provider.refuse_key(key);
+            });
+        Handle::current().spawn(task);
+        self.preview_until_finished(&job, session, &control, publish)
+            .await
+            .or_else(|failure| match failure {
+                // A recording without words ends like one sent in pieces.
+                LiveFailure::Silence => Ok(Heard {
+                    text: String::new(),
+                    key: None,
+                }),
+                failure => Err(failed(failure)),
+            })
+    }
+
+    fn admit_live(&self, newest: Newest) -> Result<ActiveJob, SttJobError> {
+        let mut state = self.state.lock().expect("dictation state lock");
+        if !Self::accepts_dispatch(&state) {
+            return Err(job_canceled());
+        }
+        let job = (self.start_job)(&self.request)?;
+        self.jobs.only_while_newest(&job, newest);
+        state.job = Some(job.clone());
+        Ok(job)
+    }
+
+    async fn preview_until_finished(
+        &self,
+        job: &ActiveJob,
+        mut session: LiveSession,
+        control: &LiveControl,
+        publish: LivePublisher,
+    ) -> Result<Heard, LiveFailure> {
+        let mut shown = Shown::default();
+        let mut next = 0;
+        let mut due = Instant::now();
+        let finished = loop {
+            // The result never waits for a preview.
+            if let Ok(finished) = timeout_at(due, session.finished()).await {
+                break finished;
+            }
+            let preview = match session.next().await {
+                LiveStep::Finished(finished) => break finished,
+                LiveStep::Preview(preview) => preview,
+            };
+            if self.show(job, control, &mut shown, &preview, next, &publish) {
+                next += 1;
+                due = Instant::now() + PREVIEW_EVERY;
+            }
+        }?;
+        Ok(Heard {
+            text: finished.text.trim().to_owned(),
+            key: Some(finished.key),
+        })
+    }
+
+    /// Answers whether it told the overlay. After the stop the preview stays as it is.
+    fn show(
+        &self,
+        job: &ActiveJob,
+        control: &LiveControl,
+        shown: &mut Shown,
+        preview: &LivePreview,
+        ordinal: u32,
+        publish: &LivePublisher,
+    ) -> bool {
+        let (text, changed_words) = shown.snapshot(self.active_matcher(), preview);
+        if ordinal == 0 && text.trim().is_empty() {
+            return false;
+        }
+        let state = self.state.lock().expect("dictation state lock");
+        if !Self::accepts_dispatch(&state) || control.stopped().is_some() {
+            return false;
+        }
+        self.jobs.publish_if_live(job, || {
+            publish(LivePreviewEvent {
+                live: true,
+                session_id: self.request.session_id.clone(),
+                job_sequence: job.job_sequence,
+                dictation_id: self.request.intent_id.clone(),
+                ordinal,
+                text,
+                changed_words,
+            });
+        });
+        true
+    }
+
+    /// Settles the one unit of provider work, once. A failure moves the recording to the local
+    /// model where it has one, and ends it otherwise.
+    fn end_stream(&self, outcome: Result<Heard, SttJobError>) {
+        let mut state = self.state.lock().expect("dictation state lock");
+        state.pending -= 1;
+        let job = state.job.clone();
+        let revoked = job
+            .as_ref()
+            .is_some_and(|job| self.jobs.is_cancelled(job).unwrap_or(true));
+        let canceled = matches!(&outcome, Err(error) if error.code == SttJobErrorCode::JobCanceled);
+        if revoked || canceled {
+            state.canceled = true;
+            self.provider.retire();
+            Self::wake_dispatchers(&mut state);
+        } else if Self::accepts_dispatch(&state) {
+            match outcome {
+                Ok(heard) => {
+                    let stream = state.stream.as_mut().expect("this live run");
+                    let stopped = stream.control.stopped();
+                    stream.result = Some(heard);
+                    state.provider_ms = stopped.map_or(0, |stop| stop.elapsed().as_millis());
+                }
+                Err(error) => {
+                    let failed = Some(Err(error.clone()));
+                    let replaced = job
+                        .filter(|job| job.settings.has_fallback())
+                        .is_some_and(|job| self.replace_provider(&job, &mut state, &failed));
+                    if !replaced {
+                        state.error = Some(error);
+                        self.provider.retire();
+                        Self::wake_dispatchers(&mut state);
+                        if let Some(stream) = &state.stream {
+                            stream.end_capture();
+                        }
+                    }
+                }
+            }
+        }
+        self.cleanup_canceled(&state);
+        let _ = self.changed.try_send(());
+    }
+}

@@ -24,7 +24,9 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
             }
         }
         let artifact_id = active.artifact_id.clone();
-        let closed = active.stored_segment_count > before
+        // The pieces of a live recording wait for its end.
+        let closed = active.live().is_none()
+            && active.stored_segment_count > before
             && self.gate.is_current(active.reservation.generation);
         self.active = Some(active);
         match result {
@@ -217,7 +219,13 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
         let Some(active) = self.active.as_ref() else {
             return;
         };
-        if elapsed >= self.policy.maximum_capture_duration {
+        // A live dictation that failed for good ends its capture, once that can be sealed. The
+        // error then shows where a finished recording would show its text.
+        let is_over = active.live().is_some_and(|live| live.capture_over())
+            && active.phase == CapturePhase::Recording
+            && elapsed >= self.policy.minimum_capture_duration
+            && active.buffer.stats().1 >= self.policy.minimum_sample_count;
+        if is_over || elapsed >= self.policy.maximum_capture_duration {
             let request = StopCapture {
                 owner: active.reservation.owner.clone(),
                 intent_id: active.reservation.intent_id.clone(),
@@ -293,6 +301,9 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
             .artifacts
             .discard(&active.reservation.owner, &active.artifact_id)
             .is_ok();
+        if let Some(live) = active.live() {
+            live.cancel();
+        }
         self.gate.release(active.reservation.generation);
         self.last_error = Some(code);
         self.emit_terminal(&active, outcome, Some(code), CapturePhase::Idle);

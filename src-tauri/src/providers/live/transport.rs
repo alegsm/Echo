@@ -200,9 +200,11 @@ mod verified {
         stream: Box<dyn Connection>,
     ) -> Result<Verified, TransportError> {
         let failed = TransportError::Connect;
+        #[cfg(not(test))]
+        let Server::Named(name) = &endpoint.server;
+        #[cfg(test)]
         let name = match &endpoint.server {
             Server::Named(name) => name,
-            #[cfg(test)]
             Server::Loopback => return Ok(Verified(stream)),
         };
         let connector = tls_connector().map_err(|_| failed)?;

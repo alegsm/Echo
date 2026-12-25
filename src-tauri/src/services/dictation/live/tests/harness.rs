@@ -20,7 +20,9 @@ use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::{Message, Role};
 use tokio_tungstenite::WebSocketStream;
 
-use super::super::{session, LiveFailure, LiveIngress, LivePreview, LiveSession, LiveTranscript};
+use super::super::{
+    queue, LiveFailure, LiveIngress, LivePreview, LiveQueue, LiveSession, LiveTranscript,
+};
 use super::wire::{wire, Wire};
 use crate::providers::live::fixtures::{BinaryFixture, JsonFixture};
 use crate::providers::live::scribe::{ScribeLive, ScribeOptions};
@@ -35,20 +37,20 @@ use crate::services::credentials::{tests::CountingStore, CredentialService};
 use crate::storage::{test_support, EchoStorage};
 use crate::test_support::clear_child_environment;
 
-pub(super) const KEY: &str = "invented-key-41c7";
-pub(super) const CHUNK: usize = 1_600;
+pub(crate) const KEY: &str = "invented-key-41c7";
+pub(crate) const CHUNK: usize = 1_600;
 /// What the Scribe peer writes wherever a message has room for words that Echo must not repeat.
-pub(super) const PROVIDER_WORDS: &str = "palabras-del-proveedor-8f2d";
+pub(crate) const PROVIDER_WORDS: &str = "palabras-del-proveedor-8f2d";
 const STEP: Duration = Duration::from_millis(100);
 /// What a wire holds in each direction when a test wants a write to stall: the upgrade, and then
 /// less than two binary audio messages or 32 answers to the longest ping.
-pub(super) const STALLS_SOON: usize = 4_096;
+pub(crate) const STALLS_SOON: usize = 4_096;
 const LONG_PING: usize = 125;
 /// What the client's answer to a long ping takes: two bytes of header, the mask and the payload.
-pub(super) const LONG_ANSWER: usize = 2 + 4 + LONG_PING;
+pub(crate) const LONG_ANSWER: usize = 2 + 4 + LONG_PING;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Protocol {
+pub(crate) enum Protocol {
     Json,
     Binary,
     /// The provider's own protocol. `scribe` has its tests.
@@ -56,12 +58,12 @@ pub(super) enum Protocol {
 }
 
 /// The invented ones.
-pub(super) const PROTOCOLS: [Protocol; 2] = [Protocol::Json, Protocol::Binary];
+pub(crate) const PROTOCOLS: [Protocol; 2] = [Protocol::Json, Protocol::Binary];
 
 /// Runs a test on a paused clock that only `tick` moves. Tokio would otherwise jump to the next
 /// timer whenever every task waits, even for a socket. It does not while a blocking task runs,
 /// so one is held for the whole test. It also ends a test that hangs.
-pub(super) fn run<F: Future<Output = ()>>(test: F) {
+pub(crate) fn run<F: Future<Output = ()>>(test: F) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .start_paused(true)
@@ -84,7 +86,7 @@ pub(super) fn run<F: Future<Output = ()>>(test: F) {
 
 /// Runs `test`, a path below this module, once more in a process of its own, for tests that
 /// install the one logger a process can have. Answers whether this already is that process.
-pub(super) fn is_alone(test: &str) -> bool {
+pub(crate) fn is_alone(test: &str) -> bool {
     const CHILD: &str = "ECHO_TEST_LIVE_CHILD";
     if std::env::var_os(CHILD).is_some() {
         return true;
@@ -101,13 +103,13 @@ pub(super) fn is_alone(test: &str) -> bool {
 }
 
 /// Lets every task that can go on do so, without moving the clock.
-pub(super) async fn settle() {
+pub(crate) async fn settle() {
     for _ in 0..4 {
         tokio::task::yield_now().await;
     }
 }
 
-pub(super) async fn tick(duration: Duration) {
+pub(crate) async fn tick(duration: Duration) {
     let until = Instant::now() + duration;
     while Instant::now() < until {
         time::advance(STEP.min(until - Instant::now())).await;
@@ -117,7 +119,7 @@ pub(super) async fn tick(duration: Duration) {
 
 /// Speech-like PCM in which every sample tells its place and none is zero, so lost, repeated,
 /// reordered and padded audio all show.
-pub(super) fn speech(from: usize, samples: usize) -> Vec<i16> {
+pub(crate) fn speech(from: usize, samples: usize) -> Vec<i16> {
     (from..from + samples)
         .map(|index| i16::try_from(index % 32_000).unwrap() - 16_000)
         .map(|sample| if sample >= 0 { sample + 1 } else { sample })
@@ -126,7 +128,7 @@ pub(super) fn speech(from: usize, samples: usize) -> Vec<i16> {
 
 /// What the peer received, whichever protocol it speaks.
 #[derive(PartialEq, Eq)]
-pub(super) enum Sent {
+pub(crate) enum Sent {
     Audio(Vec<i16>),
     Commit,
     KeepAlive,
@@ -214,13 +216,13 @@ impl Sent {
     }
 }
 
-pub(super) struct Listener {
+pub(crate) struct Listener {
     inner: TcpListener,
     pub origin: &'static str,
 }
 
 impl Listener {
-    pub(super) fn bind() -> Self {
+    pub(crate) fn bind() -> Self {
         let socket = TcpSocket::new_v4().unwrap();
         socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let inner = socket.listen(8).unwrap();
@@ -237,22 +239,22 @@ impl Listener {
     }
 
     /// Both ends of a connection to this listener, which no name lookup is needed for.
-    pub(super) async fn opened(&self) -> (TcpStream, TcpStream) {
+    pub(crate) async fn opened(&self) -> (TcpStream, TcpStream) {
         let client = TcpStream::connect(self.inner.local_addr().unwrap()).await;
         (client.unwrap(), self.connection().await)
     }
 
     /// The next connection, with its complete upgrade request and no answer yet.
-    pub(super) async fn accept(&self) -> Upgrade {
+    pub(crate) async fn accept(&self) -> Upgrade {
         Upgrade::read(Box::new(self.connection().await)).await
     }
 
-    pub(super) fn has_connection(&self) -> bool {
+    pub(crate) fn has_connection(&self) -> bool {
         self.inner.accept().now_or_never().is_some()
     }
 }
 
-pub(super) struct Upgrade {
+pub(crate) struct Upgrade {
     stream: Box<dyn Connection>,
     pub head: String,
 }
@@ -269,11 +271,11 @@ impl Upgrade {
         Self { stream, head }
     }
 
-    pub(super) async fn answer(&mut self, response: &str) {
+    pub(crate) async fn answer(&mut self, response: &str) {
         self.stream.write_all(response.as_bytes()).await.unwrap();
     }
 
-    pub(super) async fn complete(mut self, protocol: Protocol) -> Peer {
+    pub(crate) async fn complete(mut self, protocol: Protocol) -> Peer {
         let key = self
             .head
             .lines()
@@ -293,7 +295,7 @@ impl Upgrade {
 
     /// Completes the upgrade and waits until the client answers a ping. From then on it reads,
     /// and its timers run from this moment.
-    pub(super) async fn open(self, protocol: Protocol) -> Peer {
+    pub(crate) async fn open(self, protocol: Protocol) -> Peer {
         let mut peer = self.complete(protocol).await;
         peer.send(Message::Ping("open".into())).await;
         let answer = peer.socket.next().await.unwrap().unwrap();
@@ -303,13 +305,13 @@ impl Upgrade {
     }
 
     /// Waits for the client to close, and fails if it sends anything more.
-    pub(super) async fn closed(&mut self) {
+    pub(crate) async fn closed(&mut self) {
         let read = self.stream.read(&mut [0; 64]).await;
         assert!(matches!(read, Ok(0) | Err(_)), "the client sent more");
     }
 }
 
-pub(super) struct Peer {
+pub(crate) struct Peer {
     pub socket: Socket,
     protocol: Protocol,
 }
@@ -317,7 +319,7 @@ pub(super) struct Peer {
 impl Peer {
     /// The next message, or `None` when the client is gone. Reading a ping queues its answer,
     /// which leaves only with the next read or `flush`.
-    pub(super) async fn next(&mut self) -> Option<Sent> {
+    pub(crate) async fn next(&mut self) -> Option<Sent> {
         loop {
             let message = self.socket.next().await?.ok()?;
             if let Some(sent) = Sent::read(self.protocol, message) {
@@ -326,22 +328,22 @@ impl Peer {
         }
     }
 
-    pub(super) async fn expect(&mut self, expected: Sent) {
+    pub(crate) async fn expect(&mut self, expected: Sent) {
         assert_eq!(self.next().await, Some(expected));
     }
 
     /// Sends the answers that reading pings queued.
-    pub(super) async fn flush(&mut self) {
+    pub(crate) async fn flush(&mut self) {
         self.socket.flush().await.unwrap();
     }
 
-    pub(super) async fn expect_nothing_for(&mut self, duration: Duration) {
+    pub(crate) async fn expect_nothing_for(&mut self, duration: Duration) {
         tick(duration).await;
         assert_eq!(self.next().now_or_never(), None);
     }
 
     /// The samples of exactly `chunks` audio messages, with nothing else between them.
-    pub(super) async fn audio(&mut self, chunks: usize) -> Vec<i16> {
+    pub(crate) async fn audio(&mut self, chunks: usize) -> Vec<i16> {
         let mut heard = Vec::new();
         for _ in 0..chunks {
             match self.next().await {
@@ -356,7 +358,7 @@ impl Peer {
     }
 
     /// Everything until the client is gone.
-    pub(super) async fn rest(&mut self) -> Vec<Sent> {
+    pub(crate) async fn rest(&mut self) -> Vec<Sent> {
         let mut rest = Vec::new();
         while let Some(sent) = self.next().await {
             rest.push(sent);
@@ -364,23 +366,23 @@ impl Peer {
         rest
     }
 
-    pub(super) async fn send(&mut self, message: Message) {
+    pub(crate) async fn send(&mut self, message: Message) {
         self.socket.send(message).await.unwrap();
     }
 
     /// Sends to a client that may already have left.
-    pub(super) async fn feed(&mut self, message: Message) {
+    pub(crate) async fn feed(&mut self, message: Message) {
         let _ = self.socket.send(message).await;
     }
 
     /// What has arrived by now, without waiting for more.
-    pub(super) fn arrived(&mut self) -> Vec<Sent> {
+    pub(crate) fn arrived(&mut self) -> Vec<Sent> {
         std::iter::from_fn(|| self.next().now_or_never().flatten()).collect()
     }
 
     /// Reads nothing more and pings until an answer of the client no longer fits `wire`. The
     /// client hears this peer again once that answer has left. Returns the number of answers.
-    pub(super) async fn block_the_client(&mut self, wire: &Wire) -> usize {
+    pub(crate) async fn block_the_client(&mut self, wire: &Wire) -> usize {
         let pings = STALLS_SOON / LONG_PING;
         for _ in 0..pings {
             self.long_ping().await;
@@ -392,7 +394,7 @@ impl Peer {
 
     /// Reads nothing more and pings until the client's answers fill a wire of `STALLS_SOON` to the
     /// last byte. They have all left, so the client still hears this peer but can say no more.
-    pub(super) async fn fill_the_wire(&mut self) {
+    pub(crate) async fn fill_the_wire(&mut self) {
         for _ in 0..STALLS_SOON / LONG_ANSWER {
             self.long_ping().await;
             settle().await;
@@ -402,18 +404,18 @@ impl Peer {
         settle().await;
     }
 
-    pub(super) async fn long_ping(&mut self) {
+    pub(crate) async fn long_ping(&mut self) {
         self.send(Message::Ping("p".repeat(LONG_PING).into())).await;
     }
 
     /// Takes `bytes` from what the client sent, unread. The peer understands the client again
     /// once whole messages are gone.
-    pub(super) async fn make_room(&mut self, bytes: usize) {
+    pub(crate) async fn make_room(&mut self, bytes: usize) {
         let connection = self.socket.get_mut();
         connection.read_exact(&mut vec![0; bytes]).await.unwrap();
     }
 
-    pub(super) async fn failure(&mut self, name: &str) {
+    pub(crate) async fn failure(&mut self, name: &str) {
         self.say(match self.protocol {
             Protocol::Json => json!({ "message_type": name }),
             Protocol::Binary => json!({ "type": name }),
@@ -422,7 +424,7 @@ impl Peer {
         .await;
     }
 
-    pub(super) async fn say(&mut self, message: Value) {
+    pub(crate) async fn say(&mut self, message: Value) {
         self.send(Message::text(message.to_string())).await;
     }
 
@@ -451,22 +453,22 @@ impl Peer {
     }
 
     /// In the binary protocol this also says `speech_final`, which must make nothing final.
-    pub(super) async fn interim(&mut self, span: usize, text: &str) {
+    pub(crate) async fn interim(&mut self, span: usize, text: &str) {
         self.result(span, text, false, false).await;
     }
 
-    pub(super) async fn committed(&mut self, span: usize, text: &str) {
+    pub(crate) async fn committed(&mut self, span: usize, text: &str) {
         self.result(span, text, true, false).await;
     }
 
     /// The answer to the last request of the client.
-    pub(super) async fn finalized(&mut self, span: usize, text: &str) {
+    pub(crate) async fn finalized(&mut self, span: usize, text: &str) {
         self.result(span, text, true, true).await;
     }
 
     /// Plays the end of the protocol after the last audio: receives the request for the final
     /// result, sends it, and receives what the client says before it leaves.
-    pub(super) async fn finish(&mut self, span: usize, text: &str) {
+    pub(crate) async fn finish(&mut self, span: usize, text: &str) {
         self.expect(self.last_request()).await;
         self.finalized(span, text).await;
         let end = match self.protocol {
@@ -476,7 +478,7 @@ impl Peer {
         assert_eq!(self.rest().await, end);
     }
 
-    pub(super) fn last_request(&self) -> Sent {
+    pub(crate) fn last_request(&self) -> Sent {
         match self.protocol {
             Protocol::Json | Protocol::Scribe => Sent::Commit,
             Protocol::Binary => Sent::Finalize,
@@ -486,7 +488,7 @@ impl Peer {
 
 type Refusals = Arc<Mutex<Vec<KeyRef>>>;
 
-pub(super) struct Dictation {
+pub(crate) struct Dictation {
     pub session: LiveSession,
     pub ingress: LiveIngress,
     pub listener: Listener,
@@ -495,7 +497,7 @@ pub(super) struct Dictation {
 }
 
 /// Starts `adapter` with the Debug log on or off.
-pub(super) fn begin<A: LiveAdapter + 'static>(
+pub(crate) fn begin<A: LiveAdapter + 'static>(
     adapter: A,
     key: Arc<ResolvedKey>,
     debug_log: bool,
@@ -505,12 +507,13 @@ pub(super) fn begin<A: LiveAdapter + 'static>(
         let refusals = Arc::clone(&refusals);
         move |key| refusals.lock().unwrap().push(key)
     };
-    let (session, ingress, task) = session(adapter, key, debug_log, record);
+    let (queue, ingress) = queue(adapter.tail());
+    let (session, task) = queue.start(adapter, key, debug_log, record);
     tokio::spawn(task);
     (session, ingress, refusals)
 }
 
-pub(super) fn start_at(
+pub(crate) fn start_at(
     protocol: Protocol,
     origin: &'static str,
     key: Arc<ResolvedKey>,
@@ -524,7 +527,7 @@ pub(super) fn start_at(
 }
 
 /// Automatic recognition, no Phrasebook, and filler words kept.
-pub(super) const PLAIN: ScribeOptions<'static> = ScribeOptions {
+pub(crate) const PLAIN: ScribeOptions<'static> = ScribeOptions {
     language: None,
     favorites: &[],
     phrasebook: &[],
@@ -542,7 +545,7 @@ fn scribe_at(
     adapter
 }
 
-pub(super) fn start_scribe(
+pub(crate) fn start_scribe(
     options: &ScribeOptions,
     key: Arc<ResolvedKey>,
     debug_log: bool,
@@ -558,7 +561,7 @@ pub(super) fn start_scribe(
     }
 }
 
-pub(super) fn start_with(protocol: Protocol, key: Arc<ResolvedKey>) -> Dictation {
+pub(crate) fn start_with(protocol: Protocol, key: Arc<ResolvedKey>) -> Dictation {
     start_over(protocol, key, None)
 }
 
@@ -579,18 +582,18 @@ fn start_over(
     }
 }
 
-pub(super) fn start(protocol: Protocol) -> Dictation {
+pub(crate) fn start(protocol: Protocol) -> Dictation {
     start_with(protocol, Arc::new(KEY.into()))
 }
 
-pub(super) async fn connected(protocol: Protocol) -> (Dictation, Peer) {
+pub(crate) async fn connected(protocol: Protocol) -> (Dictation, Peer) {
     let dictation = start(protocol);
     let peer = dictation.listener.accept().await.open(protocol).await;
     (dictation, peer)
 }
 
 /// A connected session over a wire that holds `room` bytes in each direction.
-pub(super) async fn wired(
+pub(crate) async fn wired(
     protocol: Protocol,
     key: Arc<ResolvedKey>,
     room: usize,
@@ -604,7 +607,7 @@ pub(super) async fn wired(
 impl Dictation {
     /// Waits until the preview shows `text`, of which the first `committed` bytes are final.
     /// A peer that speaks and then waits here knows that everything it sent before was read.
-    pub(super) async fn shows(&mut self, committed: &str, interim: &str) {
+    pub(crate) async fn shows(&mut self, committed: &str, interim: &str) {
         let shown =
             |preview: LivePreview| preview.committed() == committed && preview.interim() == interim;
         while !shown(self.session.preview()) {
@@ -614,11 +617,11 @@ impl Dictation {
     }
 
     /// Takes note of every preview so far, so that `assert_no_new_preview` sees only later ones.
-    pub(super) fn note_previews(&mut self) {
+    pub(crate) fn note_previews(&mut self) {
         while self.new_preview() {}
     }
 
-    pub(super) fn assert_no_new_preview(&mut self) {
+    pub(crate) fn assert_no_new_preview(&mut self) {
         assert!(!self.new_preview(), "a preview came later");
     }
 
@@ -627,7 +630,7 @@ impl Dictation {
     }
 
     /// Speaks to a peer that has stopped reading until a message no longer finds room.
-    pub(super) async fn stall(&mut self, wire: &Wire) {
+    pub(crate) async fn stall(&mut self, wire: &Wire) {
         for chunk in 0..STALLS_SOON.div_ceil(2 * CHUNK) {
             self.ingress.push(&speech(chunk * CHUNK, CHUNK)).unwrap();
             settle().await;
@@ -636,17 +639,17 @@ impl Dictation {
     }
 }
 
-pub(super) type Finished = Result<LiveTranscript, LiveFailure>;
+pub(crate) type Finished = Result<LiveTranscript, LiveFailure>;
 
 /// A failing test must not print the transcript.
-pub(super) fn assert_text(finished: Finished, expected: &str) {
+pub(crate) fn assert_text(finished: Finished, expected: &str) {
     let text = finished.expect("the dictation should succeed").text;
     assert!(text == expected, "the transcript is not the expected one");
 }
 
 /// An adapter that lets a test act while the session reads a message: after it has left the
 /// socket and before the session does anything about it.
-pub(super) struct WhileReading<A, F> {
+pub(crate) struct WhileReading<A, F> {
     pub adapter: A,
     pub act: F,
 }
@@ -689,7 +692,7 @@ impl<A: LiveAdapter, F: FnMut() + Send> LiveAdapter for WhileReading<A, F> {
 }
 
 /// A JSON dictation in which `act` runs whenever the session reads a message.
-pub(super) fn start_while_reading(
+pub(crate) fn start_while_reading(
     key: Arc<ResolvedKey>,
     act: impl FnMut() + Send + 'static,
 ) -> Dictation {
@@ -712,7 +715,7 @@ pub(super) fn start_while_reading(
 }
 
 /// Moves the clock until the session ends. Returns how it ended and how long that took.
-pub(super) async fn ends(session: &mut LiveSession, within: Duration) -> (Finished, Duration) {
+pub(crate) async fn ends(session: &mut LiveSession, within: Duration) -> (Finished, Duration) {
     let started = Instant::now();
     loop {
         settle().await;
@@ -725,7 +728,7 @@ pub(super) async fn ends(session: &mut LiveSession, within: Duration) -> (Finish
 }
 
 /// The real key authority over an in-memory credential store and a temporary database.
-pub(super) struct Keys {
+pub(crate) struct Keys {
     service: CredentialService,
     storage: EchoStorage,
     // Dropped after the database above, because Windows keeps the files of an open one.
@@ -743,7 +746,7 @@ impl Drop for Directory {
 const SAVED_FOR: ProviderId = ProviderId::DeepgramNova3;
 
 impl Keys {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let path = test_support::test_database("echo-live-session");
         let keys = Self {
             service: CredentialService::new(CountingStore::default()),
@@ -754,20 +757,30 @@ impl Keys {
         keys
     }
 
-    pub(super) fn save(&self, key: &str) {
+    pub(crate) fn save(&self, key: &str) {
         self.service
             .save(&self.storage, SAVED_FOR, key, |_| {})
             .unwrap();
     }
 
-    pub(super) fn remove(&self) {
+    pub(crate) fn remove(&self) {
         self.service
             .remove(&self.storage, SAVED_FOR, |_| {})
             .unwrap();
     }
 
-    pub(super) fn current(&self) -> Arc<ResolvedKey> {
+    pub(crate) fn current(&self) -> Arc<ResolvedKey> {
         let key = self.service.resolve(&self.storage, SAVED_FOR, |_| {});
         Arc::new(key.unwrap())
     }
+}
+
+/// The chunks that wait for the session, oldest first.
+pub(crate) fn waiting(queue: &mut LiveQueue) -> Vec<Vec<i16>> {
+    std::iter::from_fn(|| queue.audio.try_recv().ok()).collect()
+}
+
+/// What ends the dictation of this queue already, if anything does.
+pub(crate) fn ended(queue: &LiveQueue) -> Option<LiveFailure> {
+    queue.control.signals().check().err()
 }

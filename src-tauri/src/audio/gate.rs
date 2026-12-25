@@ -90,6 +90,7 @@ impl CaptureGate {
             intent_id: intent.intent_id,
             purpose: intent.purpose,
             diagnostics_token,
+            live: None,
             generation,
         })
     }

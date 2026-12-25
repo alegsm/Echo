@@ -73,6 +73,13 @@ impl DictationCredential {
         }
     }
 
+    /// Records that the provider refused `key` during a live dictation.
+    pub(super) fn refused(&self, key: KeyRef) {
+        if let Some(record) = &self.record_refusal {
+            record(key);
+        }
+    }
+
     /// Drops the key and reads no other.
     pub(super) fn retire(&self) {
         *self.lifetime.lock().expect("key lifetime lock") = Lifetime::Closed;

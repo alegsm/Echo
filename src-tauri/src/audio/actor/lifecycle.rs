@@ -207,12 +207,13 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
         if !self.gate.is_current(reservation.generation) {
             return self.drop_late_stream(reservation, preparation, Some(opened.stream), "open");
         }
-        let enabled = reservation
-            .route
-            .as_ref()
-            .is_some_and(|route| route.voice_isolation);
+        let route = reservation.route.as_ref();
         let processing = crate::audio::processing::Processing::new(
-            enabled,
+            crate::audio::processing::Wanted {
+                isolated: route.is_some_and(|route| route.voice_isolation),
+                live: reservation.live.as_ref(),
+                keep: route.is_some_and(|route| route.has_fallback()),
+            },
             opened.sample_rate,
             opened.channel_count,
             &self.policy,
@@ -399,7 +400,13 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
                 sample_format: active.sample_format,
             }
         };
-        self.emit_active("first_callback", None, None);
+        // A live dictation starts here. A recorded one starts with its first finished piece.
+        let live = self
+            .active
+            .as_ref()
+            .filter(|active| active.live().is_some());
+        let artifact_id = live.map(|active| active.artifact_id.clone());
+        self.emit_active("first_callback", None, artifact_id.as_deref());
         if let Some(observer) = self
             .active
             .as_ref()
@@ -429,6 +436,10 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
             active.buffer.latched_event(),
             Some(BackendEvent::StreamError(..))
         );
+        if let Some(live) = active.live() {
+            // The drain time runs from here, whatever closing the stream still takes.
+            live.stop();
+        }
         self.emit_terminal(&active, "stop_requested", None, CapturePhase::Stopping);
         let duration = self.now().duration_since(active.capture_started_at);
         finish_stream(&mut active);
@@ -492,6 +503,9 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
                 Ok(metadata)
             }
             Err(mut error) => {
+                if let Some(live) = active.live() {
+                    live.cancel();
+                }
                 if active.interrupted && error.code != CaptureErrorCode::CaptureCancelled {
                     error.stage = "interruption";
                 }
@@ -511,6 +525,14 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
         duration: Duration,
         stopped_at: std::time::Instant,
     ) -> Result<AudioArtifactMetadata, CaptureError> {
+        if active.interrupted && active.live().is_some() {
+            // The provider heard only a part, so there is nothing to offer for a recovery.
+            let code = match active.buffer.latched_event() {
+                Some(BackendEvent::StreamError(_, code)) => code,
+                _ => CaptureErrorCode::DeviceUnavailable,
+            };
+            return Err(CaptureError::new(code, "interruption"));
+        }
         let samples = active.buffer.stats().1;
         if duration < self.policy.minimum_capture_duration
             || samples < self.policy.minimum_sample_count
@@ -531,11 +553,13 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
         self.check_generation(active)?;
         self.store_segments(active)?;
         self.check_generation(active)?;
-        if active
-            .segmenter
-            .segments()
-            .iter()
-            .all(|segment| segment.bytes.is_none())
+        // Only the provider can say whether a live recording held speech.
+        if active.live().is_none()
+            && active
+                .segmenter
+                .segments()
+                .iter()
+                .all(|segment| segment.bytes.is_none())
         {
             return Err(CaptureError::new(CaptureErrorCode::LowSignal, "stop"));
         }
@@ -559,6 +583,9 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
             Some(pending) => pending,
             None => {
                 let blocks = active.buffer.take()?;
+                if let Some(live) = active.live().filter(|_| active.buffer.stats().2 > 0) {
+                    live.lose();
+                }
                 if let Some(meter) = &mut active.meter {
                     meter.measure(&blocks, self.now());
                 }

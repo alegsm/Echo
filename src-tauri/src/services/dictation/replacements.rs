@@ -157,6 +157,24 @@ impl Matcher {
         Ok(out)
     }
 
+    /// Shows one stretch of live text by itself, with the byte ranges of its changed words. Text
+    /// that cannot be shown changed stays as it is.
+    pub(super) fn shown(&self, raw: &str) -> (String, VecDeque<Range<usize>>) {
+        let preview = Some(Preview::default());
+        let output = Output {
+            preview,
+            ..Default::default()
+        };
+        match self.render(raw, &[], output) {
+            Ok(Output {
+                text,
+                preview: Some(preview),
+                ..
+            }) if preview.discarded == 0 => (text, preview.ranges),
+            _ => (raw.to_owned(), VecDeque::new()),
+        }
+    }
+
     pub(super) fn mapped(
         &self,
         raw: &str,
@@ -423,17 +441,24 @@ impl Preview {
             .into_iter()
             .filter(|range| range.start >= offset)
             .collect();
-        let mut cursor = 0;
-        let mut units = 0;
         for range in &mut ranges {
-            for pos in [&mut range.start, &mut range.end] {
-                *pos -= offset;
-                units += text[cursor..*pos].encode_utf16().count();
-                cursor = *pos;
-                *pos = units;
-            }
+            *range = range.start - offset..range.end - offset;
         }
+        to_utf16(&text, &mut ranges);
         Some((text, ranges))
+    }
+}
+
+/// Turns ordered byte ranges of `text` into the UTF-16 ranges a window counts in.
+pub(super) fn to_utf16(text: &str, ranges: &mut [Range<usize>]) {
+    let mut cursor = 0;
+    let mut units = 0;
+    for range in ranges {
+        for pos in [&mut range.start, &mut range.end] {
+            units += text[cursor..*pos].encode_utf16().count();
+            cursor = *pos;
+            *pos = units;
+        }
     }
 }
 

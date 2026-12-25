@@ -198,7 +198,8 @@ fn initialize_runtime(
     let levels = Arc::new(LevelDispatch::default());
     app.manage(levels.clone());
     let partial = commands::stt::events::overlay_partial_publisher(app.handle().clone());
-    app.manage(CaptureDictations::with_partial_publisher(partial));
+    let live = commands::stt::events::overlay_live_publisher(app.handle().clone());
+    app.manage(CaptureDictations::with_partial_publisher(partial).with_live_previews(live));
     let level_handle = app.handle().clone();
     let event_handle = app.handle().clone();
     let runtime = app.state::<EchoRuntime>().inner().clone();

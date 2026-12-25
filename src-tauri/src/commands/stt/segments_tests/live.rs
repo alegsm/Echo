@@ -1,0 +1,1097 @@
+//! The app around a live dictation: a capture that the test feeds, a provider on loopback, saved
+//! keys in memory, a temporary History and one delivery. Only the injected factory makes it live.
+use super::super::{execute, TranscribeArtifactRequest};
+use super::*;
+use crate::audio::{
+    tests::fixtures::{observe_capture, owner, FakeBackend, FakeInput},
+    AudioCapturePolicy, CancelCapture, CaptureError, CapturePhase, DesktopAudioCapture,
+    StopCapture,
+};
+use crate::commands::audio_capture::start_fixture_capture;
+use crate::commands::stt::TranscribeArtifactResult;
+use crate::providers::live::fixtures::{BinaryFixture, JsonFixture};
+use crate::providers::live::LiveAdapter;
+use crate::services::credentials::{tests::CountingStore, CredentialService};
+use crate::services::dictation::live::tests::harness::{
+    run, settle, tick, Listener as Provider, Peer, Protocol, Sent, CHUNK, PROTOCOLS,
+};
+use crate::services::dictation::live::{
+    LiveFactory, LivePreviewEvent, LiveStart, LIVE_DRAIN_TIMEOUT,
+};
+use crate::services::transcript_delivery::{deliver_authorized, DeliveryError, DeliveryPlatform};
+use crate::services::transcription_jobs::AttemptProof;
+use crate::services::{local_models::LocalModels, runtime::EchoRuntime};
+use crate::storage::EchoStorage;
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use tauri::test::{mock_builder, mock_context, noop_assets, MockRuntime};
+use tauri::{Listener, Manager};
+use tokio::sync::oneshot;
+
+pub(super) const HOSTED: ProviderId = ProviderId::DeepgramNova3;
+pub(super) const KEY: &str = "invented-key-93ab";
+pub(super) const SECOND: usize = 16_000;
+/// How long the JSON protocol waits after the last audio before it asks for the final result.
+pub(super) const QUIET: Duration = Duration::from_millis(500);
+
+pub(super) type Outcome = Result<TranscribeArtifactResult, SttJobError>;
+
+pub(super) struct Fixture {
+    pub app: tauri::App<MockRuntime>,
+    pub overlay: tauri::WebviewWindow<MockRuntime>,
+    pub capture: DesktopAudioCapture,
+    pub input: FakeInput,
+    pub provider: Provider,
+    pub protocol: Protocol,
+    pub store: CountingStore,
+    pub previews: Arc<Mutex<Vec<LivePreviewEvent>>>,
+    /// The answer the next recording waits for before anything is sent. Without one it dictates.
+    pub gesture: Arc<Mutex<Option<oneshot::Receiver<bool>>>>,
+    /// The state of every job event, with the intent it names.
+    events: Arc<Mutex<Vec<(String, String)>>>,
+    db: PathBuf,
+    _root: tempfile::TempDir,
+}
+
+impl Fixture {
+    pub fn new(protocol: Protocol) -> Self {
+        Self::with(protocol, true, |_| {})
+    }
+
+    /// `prepare` adds to the app before its first recording. Only `live` gives it a factory.
+    pub fn with(
+        protocol: Protocol,
+        live: bool,
+        prepare: impl FnOnce(&tauri::App<MockRuntime>),
+    ) -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().canonicalize().unwrap();
+        let db = folder.join("history.sqlite3");
+        let storage = crate::storage::test_support::initialized(&db);
+        storage
+            .save_replacement_rules(
+                0,
+                &json!([{"heardAs":"muestra","write":"sustituto","enabled":true}]),
+            )
+            .unwrap();
+        let store = CountingStore::default();
+        let provider = Provider::bind();
+        let previews = Arc::<Mutex<Vec<_>>>::default();
+        let shown = previews.clone();
+        let gesture = Arc::<Mutex<Option<oneshot::Receiver<bool>>>>::default();
+        let (next, origin) = (gesture.clone(), provider.origin);
+        // A recorded upload would end at a closed port of this machine.
+        let nowhere = reqwest::Proxy::all("http://127.0.0.1:9").unwrap();
+        let app = mock_builder()
+            .manage(storage)
+            .manage(Arc::new(LocalModels::new(folder)))
+            .manage(CredentialService::new(store.clone()))
+            .manage(TranscriptionJobs::default())
+            .manage(
+                CaptureDictations::default()
+                    .with_live_previews(Arc::new(move |event| shown.lock().unwrap().push(event))),
+            )
+            .manage(EchoRuntime::default())
+            .manage(reqwest::Client::builder().proxy(nowhere).build().unwrap())
+            .build(mock_context(noop_assets()))
+            .unwrap();
+        if live {
+            app.manage(LiveFactory::new(move |settings, _| {
+                assert_eq!(settings.provider_id, Some(HOSTED));
+                let opened = None;
+                let adapter: Box<dyn LiveAdapter> = match protocol {
+                    Protocol::Binary => Box::new(BinaryFixture { origin, opened }),
+                    _ => Box::new(JsonFixture { origin, opened }),
+                };
+                let gesture = next.lock().unwrap().take();
+                Some(LiveStart {
+                    adapter,
+                    confirmation: Box::pin(async {
+                        match gesture {
+                            Some(gesture) => gesture.await.unwrap_or(false),
+                            None => true,
+                        }
+                    }),
+                })
+            }));
+        }
+        prepare(&app);
+        let overlay = tauri::WebviewWindowBuilder::new(&app, "overlay", Default::default())
+            .build()
+            .unwrap();
+        let events = Arc::<Mutex<Vec<_>>>::default();
+        let seen = events.clone();
+        app.listen_any("echo-stt-job", move |event| {
+            let event: Value = serde_json::from_str(event.payload()).unwrap();
+            let field = |name: &str| event[name].as_str().unwrap().to_owned();
+            seen.lock()
+                .unwrap()
+                .push((field("intentId"), field("state")));
+        });
+        let handle = app.handle().clone();
+        let (backend, input) = FakeBackend::continuous();
+        let capture = observe_capture(
+            backend.with_format(16_000, 1),
+            AudioCapturePolicy {
+                minimum_capture_duration: Duration::ZERO,
+                minimum_sample_count: 0,
+                ..Default::default()
+            },
+            Arc::new(move |event| {
+                super::super::capture_event(&handle, &event);
+                let runtime = handle.state::<EchoRuntime>();
+                let _ = runtime.apply_capture_event(&event);
+            }),
+        );
+        capture.freeze_time();
+        app.manage(capture.clone());
+        let fixture = Self {
+            app,
+            overlay,
+            capture,
+            input,
+            provider,
+            protocol,
+            store,
+            previews,
+            gesture,
+            events,
+            db,
+            _root: root,
+        };
+        fixture.patch(json!({
+            "transcriptionSource": "hosted", "providerId": HOSTED.as_str(),
+        }));
+        fixture.save_key(KEY);
+        fixture.store.reset_calls();
+        fixture
+    }
+
+    pub fn patch(&self, patch: Value) {
+        let storage = self.app.state::<EchoStorage>();
+        let revision = storage.read_settings().unwrap().revision;
+        storage
+            .update_settings(revision, serde_json::from_value(patch).unwrap())
+            .unwrap();
+    }
+
+    pub fn save_key(&self, key: &str) {
+        self.app
+            .state::<CredentialService>()
+            .save(&self.app.state::<EchoStorage>(), HOSTED, key, |_| {})
+            .unwrap();
+    }
+
+    /// Makes the next recording wait for the returned answer.
+    pub fn hold_gesture(&self) -> oneshot::Sender<bool> {
+        let (decide, decided) = oneshot::channel();
+        *self.gesture.lock().unwrap() = Some(decided);
+        decide
+    }
+
+    pub async fn start(&self, id: &str) -> Result<String, CaptureError> {
+        let started = start_fixture_capture(&self.overlay, id).await;
+        started.map(|session| session.session_id)
+    }
+
+    pub fn speak(&self, samples: usize) {
+        for chunk in speech(samples).chunks(1_237) {
+            self.input.feed_samples(&self.capture, chunk);
+        }
+    }
+
+    /// Completes the upgrade of the next connection. The recorded audio follows at once.
+    pub async fn connect(&self) -> Peer {
+        self.provider.accept().await.complete(self.protocol).await
+    }
+
+    pub fn stop(&self, id: &str, session: &str) -> TranscribeArtifactRequest {
+        let meta = self
+            .capture
+            .stop(StopCapture {
+                owner: owner("overlay"),
+                intent_id: id.into(),
+                session_id: session.into(),
+            })
+            .unwrap();
+        TranscribeArtifactRequest {
+            artifact_id: meta.artifact_id,
+            intent_id: meta.intent_id,
+            session_id: meta.session_id,
+        }
+    }
+
+    /// The renderer's release of a finished recording.
+    pub fn release(&self, request: &TranscribeArtifactRequest) -> tokio::task::JoinHandle<Outcome> {
+        let (app, request) = (self.app.handle().clone(), request.clone());
+        tokio::spawn(async move { execute(&app, &owner("overlay"), request).await })
+    }
+
+    pub fn dictations(&self) -> tauri::State<'_, CaptureDictations> {
+        self.app.state()
+    }
+
+    pub fn jobs(&self) -> tauri::State<'_, TranscriptionJobs> {
+        self.app.state()
+    }
+
+    pub fn states(&self, id: &str) -> Vec<String> {
+        let events = self.events.lock().unwrap();
+        let own = events.iter().filter(|(intent, _)| intent == id);
+        own.map(|(_, state)| state.clone()).collect()
+    }
+
+    pub fn history(&self) -> u64 {
+        let reopened = crate::storage::test_support::initialized(&self.db);
+        reopened.list_history(10, None).unwrap().total_count
+    }
+
+    /// The text of every preview so far.
+    pub fn shown(&self) -> Vec<String> {
+        let previews = self.previews.lock().unwrap();
+        previews.iter().map(|event| event.text.clone()).collect()
+    }
+
+    /// Moves the clock until the overlay shows `text`, and past the pause after a preview.
+    pub async fn shows(&self, text: &str) {
+        while self.shown().last().is_none_or(|shown| shown != text) {
+            next(Duration::from_millis(50)).await;
+        }
+        tick(Duration::from_millis(100)).await;
+    }
+
+    pub fn key_status(&self) -> Option<String> {
+        let settings = self.app.state::<EchoStorage>().read_settings().unwrap();
+        let statuses = settings.settings.provider_key_statuses;
+        statuses.get(HOSTED.account()).cloned()
+    }
+
+    pub fn proof(
+        request: &TranscribeArtifactRequest,
+        result: &TranscribeArtifactResult,
+    ) -> AttemptProof {
+        AttemptProof {
+            intent_id: request.intent_id.clone(),
+            session_id: request.session_id.clone(),
+            artifact_id: request.artifact_id.clone(),
+            transcript_id: result.transcript.id.clone(),
+        }
+    }
+
+    /// One saved Hosted text that can be delivered once, and no audio left behind.
+    pub fn check_saved(
+        &self,
+        request: &TranscribeArtifactRequest,
+        result: &TranscribeArtifactResult,
+        text: &str,
+    ) {
+        let record = &result.transcript;
+        assert!(record.text == text, "the text is not the expected one");
+        assert_eq!(record.provider_id, HOSTED.as_str());
+        assert_eq!(record.provider_model.as_deref(), Some(HOSTED.model()));
+        assert_eq!((&record.fallback_from, &record.error_code), (&None, &None));
+        assert!(record.duration_ms > 0 && result.persistence.saved);
+        assert_eq!(self.history(), 1);
+        let proof = Self::proof(request, result);
+        let claims = (0..3)
+            .filter_map(|_| {
+                self.jobs()
+                    .claim_delivery("overlay", &proof, text, (true, true))
+            })
+            .count();
+        assert_eq!(claims, 1);
+        self.check_ended();
+    }
+
+    /// Neither audio nor a registered dictation is left.
+    pub fn check_ended(&self) {
+        assert_eq!(self.capture.snapshot().unwrap().artifact_count, 0);
+        assert!(self.dictations().entries.lock().unwrap().is_empty());
+        assert!(!self.provider.has_connection(), "a second socket opened");
+    }
+
+    /// A finished dictation whose text waits for its paste.
+    pub async fn dictate(
+        &self,
+        id: &str,
+        text: &str,
+    ) -> (TranscribeArtifactRequest, TranscribeArtifactResult) {
+        let session = self.start(id).await.unwrap();
+        let mut peer = self.connect().await;
+        self.speak(SECOND);
+        let request = self.stop(id, &session);
+        let release = self.release(&request);
+        peer.audio(10).await;
+        finish(&mut peer, 0, text).await;
+        let result = release.await.unwrap().unwrap();
+        (request, result)
+    }
+
+    /// No audio left this device for the recording so far, and no key was read for it.
+    pub fn assert_untouched(&self) {
+        assert!(self.store.calls().is_empty(), "a key was read");
+        assert!(!self.provider.has_connection(), "a socket was opened");
+        assert!(self.previews.lock().unwrap().is_empty());
+    }
+}
+
+/// Everything the user says. It starts at 0.2 and is never silent.
+pub(super) fn speech(samples: usize) -> Vec<f32> {
+    let level = |i| 0.2 + 0.1 * (i as f32 * 0.031).sin();
+    (0..samples).map(level).collect()
+}
+
+/// Lets the tasks of this runtime and the threads beside it go on until `done`.
+pub(super) async fn until(mut done: impl FnMut() -> bool) {
+    while !done() {
+        next(Duration::ZERO).await;
+    }
+}
+
+/// One turn for the tasks and the other threads, and `time` for the clock.
+pub(super) async fn next(time: Duration) {
+    tick(time).await;
+    tokio::task::spawn_blocking(std::thread::yield_now)
+        .await
+        .unwrap();
+}
+
+/// Plays the end of the protocol. One of them asks for its last result only after a pause.
+pub(super) async fn finish(peer: &mut Peer, span: usize, text: &str) {
+    settle().await;
+    tick(QUIET).await;
+    peer.finish(span, text).await;
+}
+
+// Keep: until the key press is known to dictate, the recording stays on this device. Then the
+// provider hears it from its first sample.
+#[test]
+fn a_live_recording_waits_for_its_gesture_and_then_loses_nothing() {
+    for protocol in PROTOCOLS {
+        run(async {
+            let f = Fixture::new(protocol);
+            let dictates = f.hold_gesture();
+            f.start("one").await.unwrap();
+            f.speak(SECOND);
+            settle().await;
+            f.assert_untouched();
+            assert!(f.states("one").is_empty(), "a job was admitted");
+            dictates.send(true).unwrap();
+            let upgrade = f.provider.accept().await;
+            assert_eq!(f.states("one"), ["transcribing"]);
+            assert_eq!(f.store.calls(), ["construct", "read"]);
+            assert!(upgrade.head.contains(KEY), "another key was sent");
+            let mut peer = upgrade.complete(protocol).await;
+            let heard = peer.audio(9).await;
+            assert!((6_553..=6_554).contains(&heard[0]));
+            assert!(!heard.contains(&0));
+        });
+    }
+}
+
+#[test]
+fn a_gesture_that_does_not_dictate_drops_the_recording_unsent() {
+    for case in ["repeat", "blocked", "canceled"] {
+        run(async {
+            let f = Fixture::new(Protocol::Json);
+            let work = || f.dictations().idle_epoch(&f.jobs());
+            let before = work();
+            assert!(before.is_some());
+            let dictates = f.hold_gesture();
+            let session = f.start("one").await.unwrap();
+            f.speak(SECOND);
+            let cancel = |reason| CancelCapture {
+                owner: owner("overlay"),
+                intent_id: "one".into(),
+                session_id: Some(session.clone()),
+                reason,
+            };
+            match case {
+                "repeat" => f
+                    .capture
+                    .cancel_recopy(cancel("recopy_gesture"), || {})
+                    .unwrap(),
+                "blocked" => {
+                    dictates.send(false).unwrap();
+                    settle().await;
+                    f.capture.cancel(cancel("user_cancelled")).unwrap();
+                }
+                _ => f.capture.cancel(cancel("user_cancelled")).unwrap(),
+            }
+            // The reply follows the cancellation that this thread asked for first.
+            assert_eq!(f.capture.snapshot().unwrap().artifact_count, 0);
+            settle().await;
+            f.assert_untouched();
+            assert!(f.states("one").is_empty(), "{case}");
+            assert_eq!(work(), before, "{case} counts as work");
+        });
+    }
+}
+
+// Keep: the order of the start is fixed, so a recording that waits for capacity holds no key.
+#[test]
+fn a_live_recording_reads_its_key_only_with_a_job_and_a_free_place() {
+    run(async {
+        let f = Fixture::new(Protocol::Json);
+        let mut places = Vec::new();
+        for _ in 0..crate::services::transcription_jobs::MAX_ACTIVE_JOBS {
+            places.push(f.jobs().provider_permit().await);
+        }
+        f.start("one").await.unwrap();
+        f.speak(SECOND);
+        until(|| f.states("one") == ["transcribing"]).await;
+        settle().await;
+        f.assert_untouched();
+        places.pop();
+        f.connect().await;
+        assert_eq!(f.store.calls(), ["construct", "read"]);
+    });
+}
+
+#[test]
+fn a_live_recording_without_room_in_the_registry_is_never_sent() {
+    run(async {
+        let f = Fixture::new(Protocol::Json);
+        let (dictations, jobs) = (f.dictations(), f.jobs());
+        let provider = Arc::new(FakeProvider::default());
+        for id in 0..crate::services::transcription_jobs::MAX_ACTIVE_JOBS {
+            let mut request = request();
+            request.intent_id = format!("held-{id}");
+            let start: crate::services::dictation::StartJob = Arc::new(|_| unreachable!());
+            dictations
+                .get_with(request, jobs.inner().clone(), provider.clone(), start)
+                .unwrap();
+        }
+        let session = f.start("one").await.unwrap();
+        f.speak(SECOND);
+        // Room that comes later does not turn it into a recorded upload.
+        dictations.cancel("held-0");
+        let request = f.stop("one", &session);
+        let error = f.release(&request).await.unwrap().unwrap_err();
+        assert_eq!(error.code, SttJobErrorCode::TooManyJobs);
+        f.assert_untouched();
+        assert!(f.states("one").is_empty());
+        assert_eq!(f.capture.snapshot().unwrap().artifact_count, 0);
+    });
+}
+
+// Keep: the app manages no factory, so its recordings never become live.
+#[test]
+fn without_a_factory_a_recording_is_not_live() {
+    run(async {
+        let f = Fixture::with(Protocol::Json, false, |_| {});
+        f.start("one").await.unwrap();
+        f.speak(SECOND);
+        settle().await;
+        assert!(f.dictations().entries.lock().unwrap().is_empty());
+        f.assert_untouched();
+    });
+}
+
+// Keep: one recording ends as one saved text and one paste, in both ways to stop a provider. Its
+// Replacements come from what the provider wrote, not from what the preview showed.
+#[test]
+fn a_live_dictation_is_shown_finished_saved_and_delivered_once() {
+    for protocol in PROTOCOLS {
+        run(async {
+            let f = Fixture::new(protocol);
+            let session = f.start("one").await.unwrap();
+            let mut peer = f.connect().await;
+            f.speak(2 * SECOND);
+            let mut heard = peer.audio(19).await;
+            peer.interim(0, "una").await;
+            f.shows("una").await;
+            peer.interim(0, "una muestra").await;
+            f.shows("una sustituto").await;
+            // Only the binary protocol settles words by itself.
+            let settled = protocol == Protocol::Binary;
+            if settled {
+                peer.committed(0, "una muestra").await;
+                peer.interim(1, "de").await;
+            } else {
+                peer.interim(0, "una muestra de").await;
+            }
+            f.shows("una sustituto de").await;
+            f.speak(SECOND / 2);
+            let request = f.stop("one", &session);
+            let release = f.release(&request);
+            until(|| {
+                f.dictations().entries.lock().unwrap()["one"]
+                    .released
+                    .load(Ordering::Acquire)
+            })
+            .await;
+            let twice = f.release(&request).await.unwrap().unwrap_err();
+            assert_eq!(twice.code, SttJobErrorCode::InvalidJob);
+            heard.extend(peer.audio(6).await);
+            assert_eq!(heard.len(), 25 * CHUNK);
+            assert!(!heard.contains(&0), "a part of the recording is missing");
+            if settled {
+                finish(&mut peer, 1, "de prueba").await;
+            } else {
+                finish(&mut peer, 0, "una muestra de prueba").await;
+            }
+            let result = release.await.unwrap().unwrap();
+            f.check_saved(&request, &result, "una sustituto de prueba");
+            assert_eq!(result.transcript.duration_ms, 2_500);
+            assert_eq!(f.states("one"), ["transcribing", "completed"]);
+            assert_eq!(f.store.calls(), ["construct", "read"]);
+            assert_eq!(f.key_status().as_deref(), Some("valid"));
+            let again = f.release(&request).await.unwrap().unwrap_err();
+            assert_eq!(again.code, SttJobErrorCode::InvalidJob);
+        });
+    }
+}
+
+#[test]
+fn previews_name_their_recording_and_the_words_replacements_changed() {
+    run(async {
+        let f = Fixture::new(Protocol::Binary);
+        let session = f.start("one").await.unwrap();
+        let mut peer = f.connect().await;
+        peer.interim(0, "").await;
+        peer.interim(0, "una").await;
+        f.shows("una").await;
+        // Of revisions that come together only the newest is shown.
+        for text in ["una", "una mues", "una muestra"] {
+            peer.interim(0, text).await;
+        }
+        f.shows("una sustituto").await;
+        peer.committed(0, "una mu\u{f1}eca").await;
+        f.shows("una mu\u{f1}eca").await;
+        let previews = f.previews.lock().unwrap().clone();
+        let job = f.dictations().entries.lock().unwrap()["one"].run.job();
+        let sequence = job.unwrap().job_sequence;
+        for (preview, ordinal) in previews.iter().zip(0..) {
+            assert!(preview.live);
+            assert_eq!(preview.ordinal, ordinal);
+            assert_eq!(preview.dictation_id, "one");
+            assert_eq!(preview.session_id, session);
+            assert_eq!(preview.job_sequence, sequence);
+        }
+        let changed: Vec<_> = previews.iter().map(|p| p.changed_words.clone()).collect();
+        assert_eq!(changed.first(), Some(&vec![]));
+        assert_eq!(changed.last(), Some(&vec![]));
+        assert!(changed
+            .iter()
+            .any(|words| words.len() == 1 && words[0] == (4..13)));
+        // The pause between two previews holds back what comes during it.
+        let before = f.shown().len();
+        peer.interim(1, "a").await;
+        until(|| f.shown().len() == before + 1).await;
+        peer.interim(1, "a b").await;
+        settle().await;
+        tick(Duration::from_millis(90)).await;
+        assert_eq!(f.shown().len(), before + 1);
+        tick(Duration::from_millis(10)).await;
+        until(|| f.shown().len() == before + 2).await;
+        // The stop freezes the preview.
+        f.stop("one", &session);
+        peer.interim(1, "a b c").await;
+        tick(Duration::from_millis(300)).await;
+        assert_eq!(f.shown().len(), before + 2);
+    });
+}
+
+// Keep: a press that ends before the provider wrote or even accepted anything is a dictation
+// like any other, and it is there within the three seconds a stop may take.
+#[test]
+fn a_quick_stop_without_any_preview_is_transcribed_and_delivered() {
+    for protocol in PROTOCOLS {
+        for connected in [false, true] {
+            run(async {
+                let f = Fixture::new(protocol);
+                let session = f.start("one").await.unwrap();
+                let early = if connected {
+                    Some(f.connect().await)
+                } else {
+                    None
+                };
+                f.speak(SECOND / 5 + 7);
+                let started = tokio::time::Instant::now();
+                let request = f.stop("one", &session);
+                let release = f.release(&request);
+                let mut peer = match early {
+                    Some(peer) => peer,
+                    None => f.connect().await,
+                };
+                // The last chunk of these protocols is filled with silence.
+                let heard = peer.audio(3).await;
+                let spoken = heard.iter().filter(|sample| **sample != 0).count();
+                assert_eq!(spoken, SECOND / 5 + 7);
+                finish(&mut peer, 0, "breve muestra").await;
+                let result = release.await.unwrap().unwrap();
+                assert!(started.elapsed() < LIVE_DRAIN_TIMEOUT);
+                f.check_saved(&request, &result, "breve sustituto");
+                assert!(f.shown().is_empty());
+            });
+        }
+    }
+}
+
+// Keep: a correction sees the text after Replacements, once, and its answer is what is saved.
+#[test]
+fn ai_correction_receives_the_live_text_once_after_replacements() {
+    use crate::services::polish::Ready;
+    const EDIT: &str = "Todos o\u{ed}mos el sustituto.";
+    run(async {
+        let f = Fixture::new(Protocol::Json);
+        f.patch(json!({"languageMode": "dynamic", "favoriteLanguages": ["es", "en"]}));
+        let session = f.start("one").await.unwrap();
+        let mut peer = f.connect().await;
+        f.speak(SECOND);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let ready = Ready::new(move |body| {
+            count.fetch_add(1, Ordering::SeqCst);
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            let expected = json!({"dictation": "todos o\u{ed}mos el sustituto"}).to_string();
+            assert!(body["messages"][1]["content"] == expected, "another text");
+            let content = json!({"dictation": EDIT}).to_string();
+            let reply = json!({"choices": [{"finish_reason": "stop", "message": {
+                "role": "assistant", "content": content}}]});
+            Box::pin(async move { Ok(reply.to_string().into_bytes()) })
+        });
+        let entry = f.dictations().entries.lock().unwrap()["one"].clone();
+        assert!(entry.run.polish.set(ready).is_ok());
+        drop(entry);
+        let request = f.stop("one", &session);
+        let release = f.release(&request);
+        peer.audio(10).await;
+        finish(&mut peer, 0, "todos o\u{ed}mos el muestra").await;
+        let result = release.await.unwrap().unwrap();
+        f.check_saved(&request, &result, EDIT);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    });
+}
+
+#[test]
+fn a_recording_that_reaches_its_limit_ends_like_one_the_user_stops() {
+    run(async {
+        let f = Fixture::new(Protocol::Binary);
+        let session = f.start("one").await.unwrap();
+        let mut peer = f.connect().await;
+        f.speak(SECOND);
+        f.capture.advance_time(Duration::from_secs(600));
+        assert_eq!(f.capture.snapshot().unwrap().phase, CapturePhase::Idle);
+        peer.audio(10).await;
+        finish(&mut peer, 0, "una muestra").await;
+        // The renderer asks for the text after the provider has already answered.
+        let request = f.stop("one", &session);
+        let result = f.release(&request).await.unwrap().unwrap();
+        f.check_saved(&request, &result, "una sustituto");
+    });
+}
+
+// Keep: words the provider had already settled are not a transcript. Without its last answer the
+// dictation fails, and nothing of it is saved, pasted, kept or offered again.
+#[test]
+fn a_provider_that_does_not_finish_within_three_seconds_fails_the_dictation() {
+    for protocol in PROTOCOLS {
+        run(async {
+            let f = Fixture::new(protocol);
+            let session = f.start("one").await.unwrap();
+            let mut peer = f.connect().await;
+            f.speak(SECOND);
+            if protocol == Protocol::Binary {
+                peer.committed(0, "una muestra").await;
+            } else {
+                peer.interim(0, "una muestra").await;
+            }
+            f.shows("una sustituto").await;
+            let request = f.stop("one", &session);
+            let release = f.release(&request);
+            peer.audio(10).await;
+            tick(QUIET).await;
+            peer.expect(peer.last_request()).await;
+            tick(LIVE_DRAIN_TIMEOUT - QUIET - Duration::from_millis(100)).await;
+            assert_eq!(f.states("one"), ["transcribing"]);
+            tick(Duration::from_millis(100)).await;
+            let error = release.await.unwrap().unwrap_err();
+            assert_eq!(error.code, SttJobErrorCode::ProviderTimeout);
+            assert!(!error.retryable && error.recovery.is_none() && error.fallback.is_none());
+            assert_eq!(f.states("one"), ["transcribing", "failed"]);
+            assert_eq!(f.history(), 0);
+            f.check_ended();
+            assert!(!peer.rest().await.contains(&Sent::Commit));
+        });
+    }
+}
+
+// Keep: a provider that hears nothing in the recording says so, and that is not a failure of it.
+#[test]
+fn a_recording_without_words_ends_like_a_silent_one() {
+    run(async {
+        let f = Fixture::new(Protocol::Json);
+        let session = f.start("one").await.unwrap();
+        let mut peer = f.connect().await;
+        f.speak(SECOND);
+        let request = f.stop("one", &session);
+        let release = f.release(&request);
+        peer.audio(10).await;
+        finish(&mut peer, 0, "").await;
+        let error = release.await.unwrap().unwrap_err();
+        assert_eq!(error.code, SttJobErrorCode::InvalidAudio);
+        assert_eq!(f.history(), 0);
+        assert_eq!(f.key_status(), None);
+        f.check_ended();
+    });
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum End {
+    User,
+    /// The overlay window goes away.
+    Overlay,
+    Quit,
+    /// The user starts the next recording.
+    Next,
+}
+
+impl Fixture {
+    pub async fn end(&self, how: End, session: &str) {
+        match how {
+            End::User => {
+                self.jobs().cancel("overlay", session, "one").unwrap();
+                self.dictations().cancel_session("one", Some(session));
+            }
+            End::Overlay => {
+                let _ = self.jobs().cancel_owner("overlay");
+                self.dictations().cancel_all();
+                let _ = self.capture.cleanup_owner(owner("overlay"));
+            }
+            End::Quit => crate::app_setup::shutdown_application(self.app.handle()),
+            End::Next => {
+                self.start("two").await.unwrap();
+            }
+        }
+    }
+}
+
+// Keep: once a dictation is canceled, the provider hears no more of it, and whatever it still
+// answers is neither shown, saved nor pasted.
+#[test]
+fn a_canceled_live_dictation_leaves_nothing_behind() {
+    for how in [End::User, End::Overlay, End::Quit] {
+        run(async {
+            let f = Fixture::new(Protocol::Binary);
+            let session = f.start("one").await.unwrap();
+            let mut peer = f.connect().await;
+            f.speak(SECOND);
+            peer.audio(9).await;
+            peer.interim(0, "una").await;
+            f.shows("una").await;
+            f.end(how, &session).await;
+            if how == End::User {
+                f.speak(SECOND);
+                let request = f.stop("one", &session);
+                let error = f.release(&request).await.unwrap().unwrap_err();
+                assert_ne!(error.code, SttJobErrorCode::ProviderFailed);
+            }
+            peer.feed(tokio_tungstenite::tungstenite::Message::text("{}"))
+                .await;
+            assert!(peer.rest().await.iter().all(|sent| *sent == Sent::Close));
+            tick(Duration::from_secs(1)).await;
+            assert_eq!(f.shown(), ["una"], "{how:?}");
+            assert_eq!(f.history(), 0);
+            until(|| f.dictations().entries.lock().unwrap().is_empty()).await;
+            if how != End::Quit {
+                until(|| f.capture.snapshot().unwrap().artifact_count == 0).await;
+            }
+            assert!(!f.provider.has_connection(), "a second socket opened");
+        });
+    }
+}
+
+#[test]
+fn an_end_during_the_drain_saves_nothing_and_ends_the_release() {
+    for protocol in PROTOCOLS {
+        for how in [End::User, End::Overlay, End::Quit, End::Next] {
+            run(async {
+                let f = Fixture::new(protocol);
+                let session = f.start("one").await.unwrap();
+                let mut peer = f.connect().await;
+                f.speak(SECOND);
+                let request = f.stop("one", &session);
+                let release = f.release(&request);
+                peer.audio(10).await;
+                tick(QUIET).await;
+                peer.expect(peer.last_request()).await;
+                f.end(how, &session).await;
+                // The answer arrives in the same moment.
+                peer.finalized(0, "una muestra").await;
+                let error = release.await.unwrap().unwrap_err();
+                assert_eq!(error.code, SttJobErrorCode::JobCanceled, "{how:?}");
+                assert!(error.recovery.is_none());
+                assert_eq!(f.history(), 0);
+                assert!(f.shown().is_empty());
+                assert_eq!(f.states("one"), ["transcribing", "canceled"]);
+                if how == End::Next {
+                    f.speak(SECOND);
+                    let session = f.capture.snapshot().unwrap().session_id.unwrap();
+                    let mut peer = f.connect().await;
+                    let request = f.stop("two", &session);
+                    let release = f.release(&request);
+                    peer.audio(10).await;
+                    finish(&mut peer, 0, "otra").await;
+                    let result = release.await.unwrap().unwrap();
+                    f.check_saved(&request, &result, "otra");
+                }
+            });
+        }
+    }
+}
+
+/// What the late paste would have done to the user's document.
+#[derive(Clone, Default)]
+struct Desk(Arc<Mutex<Vec<&'static str>>>);
+
+impl Desk {
+    fn log(&self, call: &'static str) {
+        self.0.lock().unwrap().push(call);
+    }
+}
+
+impl DeliveryPlatform for Desk {
+    fn snapshot(&self) -> Result<String, ()> {
+        self.log("snapshot");
+        Ok("before".into())
+    }
+    fn publish_protected(&self, _: &str) -> Result<u64, ()> {
+        self.log("publish");
+        Ok(1)
+    }
+    fn paste(&self) -> Result<(), ()> {
+        self.log("paste");
+        Ok(())
+    }
+    fn restore_if_owned(&self, _: &str, _: &str, _: u64) -> Result<(), ()> {
+        self.log("restore");
+        Ok(())
+    }
+}
+
+/// Delivers the text the way the app does. `ended` happens while the paste waits for the
+/// clipboard.
+async fn deliver(
+    claim: crate::services::transcription_jobs::DeliveryClaim,
+    text: String,
+    ended: impl Future<Output = ()>,
+) -> (Result<bool, DeliveryError>, Vec<&'static str>) {
+    let (waits, waiting) = oneshot::channel();
+    let (go, going) = std::sync::mpsc::channel::<()>();
+    let (desk, waits) = (Desk::default(), Mutex::new(Some(waits)));
+    let platform = desk.clone();
+    let delivery = tokio::task::spawn_blocking(move || {
+        let sleep = |time| {
+            if time == Duration::from_millis(250) {
+                waits.lock().unwrap().take().unwrap().send(()).unwrap();
+                going.recv().unwrap();
+            }
+        };
+        deliver_authorized(|| claim.live(), &platform, sleep, &text, true, true)
+            .map(|outcome| outcome == crate::services::transcript_delivery::DeliveryOutcome::Pasted)
+    });
+    waiting.await.unwrap();
+    ended.await;
+    go.send(()).unwrap();
+    let outcome = delivery.await.unwrap();
+    let calls = desk.0.lock().unwrap().clone();
+    (outcome, calls)
+}
+
+// Keep: this is the guard against a late paste. The text of an older live dictation must not
+// land in the document while the user already dictates the next one, not even when its paste has
+// been claimed and waits for the clipboard.
+#[test]
+fn a_late_paste_of_an_older_live_dictation_never_happens() {
+    for how in [None, Some(End::Next), Some(End::Overlay)] {
+        run(async {
+            let f = Fixture::new(Protocol::Json);
+            let (request, result) = f.dictate("one", "una muestra").await;
+            let text = result.transcript.text.clone();
+            let proof = Fixture::proof(&request, &result);
+            let claim = f
+                .jobs()
+                .claim_delivery("overlay", &proof, &text, (true, true))
+                .expect("a finished dictation can be delivered");
+            let (outcome, calls) = deliver(claim, text, async {
+                if let Some(how) = how {
+                    f.end(how, &request.session_id).await;
+                }
+            })
+            .await;
+            if how.is_some() {
+                assert_eq!(outcome, Err(DeliveryError::InsertionFailed), "{how:?}");
+                assert_eq!(calls, ["snapshot", "publish", "restore"], "{how:?}");
+            } else {
+                assert_eq!(outcome, Ok(true));
+                assert_eq!(calls, ["snapshot", "publish", "paste", "restore"]);
+            }
+        });
+    }
+}
+
+#[test]
+fn a_newer_recording_withdraws_a_live_delivery_that_still_waits() {
+    run(async {
+        let f = Fixture::new(Protocol::Json);
+        let (request, result) = f.dictate("one", "una muestra").await;
+        // A recorded dictation that finished before keeps its delivery.
+        let mut recorded = super::request();
+        recorded.intent_id = "recorded".into();
+        let job = f
+            .jobs()
+            .admit_initial(recorded.clone(), settings())
+            .unwrap();
+        f.jobs().authorize_delivery(&job, "transcript", 1).unwrap();
+        let revision = |request: &JobRequest, id: &str| {
+            f.jobs()
+                .delivery_revision("overlay", &request.session_id, &request.intent_id, id)
+        };
+        assert!(revision(&recorded, "transcript").is_ok());
+        f.start("two").await.unwrap();
+        let proof = Fixture::proof(&request, &result);
+        assert!(f
+            .jobs()
+            .claim_delivery("overlay", &proof, &result.transcript.text, (true, true))
+            .is_none());
+        assert!(revision(&recorded, "transcript").is_ok());
+        assert_eq!(f.history(), 1, "its text stays in History");
+    });
+}
+
+// Keep: the older dictation gives its provider up at once, whether or not that still answers.
+#[test]
+fn a_newer_recording_ends_an_older_live_dictation_at_once() {
+    run(async {
+        let f = Fixture::new(Protocol::Json);
+        let session = f.start("one").await.unwrap();
+        let mut peer = f.connect().await;
+        f.speak(SECOND);
+        let request = f.stop("one", &session);
+        let release = f.release(&request);
+        peer.audio(10).await;
+        f.start("two").await.unwrap();
+        // Neither an answer nor the clock helps.
+        let error = release.await.unwrap().unwrap_err();
+        assert_eq!(error.code, SttJobErrorCode::JobCanceled);
+        assert_eq!(f.states("one"), ["transcribing", "canceled"]);
+        assert!(peer.rest().await.iter().all(|sent| *sent == Sent::Close));
+    });
+}
+
+// Keep: a live dictation that fails has nothing to paste, to retry or to recover, and the
+// recording ends with it. The provider never hears it a second time.
+#[test]
+fn every_failure_ends_the_capture_with_an_error_and_no_second_attempt() {
+    use SttJobErrorCode::*;
+    for (case, code) in [
+        ("refused", ProviderCredentialRejected),
+        ("failed", ProviderFailed),
+        ("closed", ProviderFailed),
+        ("key changed", MissingProviderKey),
+        ("unreadable", ProviderInvalidResponse),
+        ("overflow", ProviderFailed),
+        ("lost audio", InvalidAudio),
+    ] {
+        run(async {
+            let f = Fixture::new(Protocol::Json);
+            let session = f.start("one").await.unwrap();
+            f.speak(SECOND);
+            let upgrade = f.provider.accept().await;
+            let mut held = None;
+            if case == "overflow" {
+                // The provider does not answer the upgrade while the user goes on speaking.
+                f.speak(13 * SECOND);
+            } else {
+                let mut peer = upgrade.complete(Protocol::Json).await;
+                peer.audio(9).await;
+                peer.interim(0, "una muestra").await;
+                f.shows("una sustituto").await;
+                match case {
+                    "refused" => peer.failure("fixture_refused").await,
+                    "failed" => peer.failure("fixture_failed").await,
+                    "unreadable" => peer.say(json!({"no": "type"})).await,
+                    "key changed" => f.save_key("invented-key-other"),
+                    "lost audio" => f.input.feed_samples(&f.capture, &vec![0.2; 12 * SECOND]),
+                    _ => {}
+                }
+                held = Some(peer).filter(|_| case != "closed");
+            }
+            f.store.reset_calls();
+            // The recording stops by itself.
+            while f.capture.snapshot().unwrap().phase != CapturePhase::Idle {
+                next(Duration::from_millis(50)).await;
+            }
+            if let Some(mut peer) = held {
+                assert!(!peer.rest().await.contains(&Sent::Commit), "{case}");
+            }
+            let shown = f.shown().len();
+            let stop = f.capture.stop(StopCapture {
+                owner: owner("overlay"),
+                intent_id: "one".into(),
+                session_id: session.clone(),
+            });
+            let meta = stop.unwrap();
+            assert!(f.dictations().offer(&meta).is_none(), "{case}");
+            let request = TranscribeArtifactRequest {
+                artifact_id: meta.artifact_id,
+                intent_id: meta.intent_id,
+                session_id: meta.session_id,
+            };
+            let error = f.release(&request).await.unwrap().unwrap_err();
+            assert_eq!(error.code, code, "{case}");
+            assert!(!error.retryable && error.recovery.is_none() && error.fallback.is_none());
+            assert_eq!(f.states("one"), ["transcribing", "failed"], "{case}");
+            assert_eq!((f.history(), f.shown().len()), (0, shown), "{case}");
+            assert!(f.store.calls().is_empty(), "{case} read the key again");
+            let status = (case == "refused").then_some("invalid");
+            assert_eq!(f.key_status().as_deref(), status, "{case}");
+            f.check_ended();
+        });
+    }
+}
+
+// Keep: a microphone that goes away ends a live dictation. Its audio is not kept, so nothing may
+// offer to recover it.
+#[test]
+fn an_interrupted_live_recording_is_canceled_without_a_recovery() {
+    run(async {
+        let f = Fixture::new(Protocol::Json);
+        let session = f.start("one").await.unwrap();
+        let mut peer = f.connect().await;
+        f.speak(SECOND);
+        peer.audio(9).await;
+        f.input
+            .notify(&f.capture, [cpal::ErrorKind::DeviceNotAvailable]);
+        assert_eq!(f.capture.snapshot().unwrap().phase, CapturePhase::Idle);
+        assert!(peer.rest().await.iter().all(|sent| *sent == Sent::Close));
+        let stop = StopCapture {
+            owner: owner("overlay"),
+            intent_id: "one".into(),
+            session_id: session,
+        };
+        assert!(f.capture.stop(stop).is_err());
+        assert_eq!(f.history(), 0);
+        f.check_ended();
+    });
+}
+
+// Keep: opening the app, its settings and its key list is no dictation, whatever is selected.
+#[test]
+fn opening_the_settings_of_a_live_selection_opens_no_socket_and_reads_no_key() {
+    run(async {
+        let f = Fixture::new(Protocol::Json);
+        let dashboard = tauri::WebviewWindowBuilder::new(&f.app, "dashboard", Default::default())
+            .build()
+            .unwrap();
+        crate::commands::stt::get_phrasebook_fit(dashboard)
+            .await
+            .unwrap();
+        f.patch(json!({"debugLoggingEnabled": true}));
+        settle().await;
+        f.assert_untouched();
+        assert!(f.gesture.lock().unwrap().is_none());
+    });
+}

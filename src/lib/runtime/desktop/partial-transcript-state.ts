@@ -2,6 +2,9 @@ import type { CaptureEvent, NativeCaptureBoundary } from '#lib/runtime/desktop/n
 import type { PartialTranscriptProjection } from '#lib/core/types.ts';
 
 type PartialTranscript = Pick<PartialTranscriptProjection, 'dictationId' | 'ordinal' | 'text' | 'status' | 'changedWords' | 'corrections' | 'canCorrect'>;
+/** The words of a recording that is sent while the user speaks. Each one replaces all of the text before it. */
+type LivePreview = Required<Pick<PartialTranscript, 'dictationId' | 'ordinal' | 'text' | 'changedWords'>>
+  & { live: true; sessionId: string; jobSequence: number };
 type JobEvent = { intentId: string; sessionId?: string; jobSequence?: number; state: string };
 
 /** Retains overlay preview text; final transcript delivery uses a separate path. */
@@ -13,6 +16,8 @@ export function createPartialTranscriptState(onChanged: (projection: PartialTran
   let nativeCaptureId: string | undefined;
   // The native identity of the projected dictation. An event of another session or job changes nothing.
   let job: { sessionId?: string; sequence?: number; ended?: boolean } = {};
+  // Live words may still arrive after the user stopped, and the preview no longer follows them.
+  let hasStopped = false;
   const unlisteners: (() => void)[] = [];
 
   function clear(dictationId: string | undefined = projection?.dictationId, phase: 'completed' | 'cleared' = 'cleared') {
@@ -66,6 +71,14 @@ export function createPartialTranscriptState(onChanged: (projection: PartialTran
     publish({ ...current, eligible: projection!.eligible, phase: 'active' });
   }
 
+  function applyLive({ dictationId, sessionId, jobSequence, ordinal, text, changedWords }: LivePreview) {
+    if (isDisposed || hasStopped || !current || dictationId !== current.dictationId || ordinal <= current.ordinal) return;
+    // Native starts the job before it sends the first words of it.
+    if (job.sequence === undefined || jobSequence !== job.sequence || sessionId !== job.sessionId) return;
+    current = { dictationId, ordinal, text, changedWords };
+    publish({ ...current, eligible: true, phase: 'active' });
+  }
+
   async function listen<T>(boundary: NativeCaptureBoundary, name: string, listener: (event: T) => void) {
     const unlisten = await boundary.listen<T>(name, (event) => listener(event.payload));
     if (isDisposed) unlisten();
@@ -74,7 +87,8 @@ export function createPartialTranscriptState(onChanged: (projection: PartialTran
 
   return {
     async start(boundary: NativeCaptureBoundary, onCapture?: (event: CaptureEvent) => void) {
-      await listen<PartialTranscript>(boundary, 'echo-partial-transcript', apply);
+      await listen<PartialTranscript | LivePreview>(boundary, 'echo-partial-transcript',
+        (event) => 'live' in event ? applyLive(event) : apply(event));
       if (isDisposed) return;
       await listen<CaptureEvent>(boundary, 'echo-audio-capture', (event) => {
         if (event.sequence <= captureSequence) return;
@@ -82,6 +96,7 @@ export function createPartialTranscriptState(onChanged: (projection: PartialTran
         onCapture?.(event);
         nativeCaptureId = event.intentId ?? nativeCaptureId;
         if (event.sessionId && event.intentId === projection?.dictationId) job.sessionId ??= event.sessionId;
+        if ((event.phase === 'stopping' || event.phase === 'idle') && nativeCaptureId === projection?.dictationId) hasStopped = true;
         if (event.phase === 'idle' && event.error && nativeCaptureId) clear(nativeCaptureId);
         if (event.outcome === 'segment_closed' && event.intentId === current?.dictationId && projection && !projection.eligible) {
           publish({ ...projection, eligible: true });
@@ -94,6 +109,7 @@ export function createPartialTranscriptState(onChanged: (projection: PartialTran
     begin(dictationId: string) {
       if (isDisposed) return;
       job = {};
+      hasStopped = false;
       current = { dictationId, ordinal: -1, text: '' };
       publish({ ...current, eligible: false, phase: 'active' });
     },

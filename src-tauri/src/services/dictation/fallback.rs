@@ -119,6 +119,7 @@ const fn model_id(model: crate::storage::LocalModel) -> &'static str {
 /// Writes one line about an automatic attempt when it ends, also when it is abandoned. Every
 /// word in it comes from a closed list.
 struct Record {
+    mode: &'static str,
     hosted: &'static str,
     local: &'static str,
     trigger: Trigger,
@@ -126,7 +127,7 @@ struct Record {
 }
 
 impl Record {
-    fn new(job: &ActiveJob, start: Start) -> Option<Self> {
+    fn new(job: &ActiveJob, start: Start, live: bool) -> Option<Self> {
         let Start::Automatic(trigger) = start else {
             return None;
         };
@@ -135,6 +136,7 @@ impl Record {
             return None;
         }
         Some(Self {
+            mode: if live { "live" } else { "regular" },
             hosted: settings.provider_id?.as_str(),
             local: model_id(settings.fallback.as_ref()?.model),
             trigger,
@@ -158,7 +160,8 @@ impl Record {
 impl Drop for Record {
     fn drop(&mut self) {
         log::info!(
-            "hosted_fallback mode=regular hosted={} local={} trigger={} outcome={}",
+            "hosted_fallback mode={} hosted={} local={} trigger={} outcome={}",
+            self.mode,
             self.hosted,
             self.local,
             self.trigger.as_str(),
@@ -216,6 +219,7 @@ impl SegmentedDictation {
     /// Capture goes on, and the job stays the same.
     fn latch(&self, job: &ActiveJob, state: &mut SegmentState, trigger: Trigger) {
         state.fallback = Some(Start::Automatic(trigger));
+        self.jobs.outlive_newer(job);
         state.results.clear();
         state.failures.clear();
         state.repairs.clear();
@@ -258,7 +262,7 @@ impl SegmentedDictation {
     pub(super) async fn finish_with_fallback(
         self: &Arc<Self>,
     ) -> Result<(ActiveJob, DictationCompletion, Vec<Span>), SttJobError> {
-        let (job, start, audio) = {
+        let (job, start, live, audio) = {
             let state = self.state.lock().map_err(|_| SttJobError::invalid())?;
             if state.canceled {
                 return Err(job_canceled());
@@ -266,10 +270,11 @@ impl SegmentedDictation {
             (
                 state.job.clone().ok_or_else(SttJobError::invalid)?,
                 state.fallback.ok_or_else(SttJobError::invalid)?,
+                state.stream.is_some(),
                 state.audio.clone().ok_or_else(SttJobError::invalid)?,
             )
         };
-        let mut record = Record::new(&job, start);
+        let mut record = Record::new(&job, start, live);
         let result = match self.run_locally(job, &audio).await {
             Ok(()) => self.assemble(),
             Err(error) => Err(error),
@@ -287,6 +292,9 @@ impl SegmentedDictation {
         mut job: ActiveJob,
         audio: &NativeAudioArtifact,
     ) -> Result<(), SttJobError> {
+        if audio.segments.iter().all(|piece| piece.bytes.is_none()) {
+            return Err(no_speech());
+        }
         self.notify(&job, Stage::Running);
         let gate: DispatchGate = {
             let (run, job) = (self.clone(), job.clone());

@@ -17,16 +17,20 @@ pub(crate) struct AttemptProof {
 pub(crate) struct DeliveryClaim {
     _activity: crate::services::local_engine::Activity,
     live: Arc<AtomicBool>,
+    newest: Option<Newest>,
     expires: Instant,
 }
 impl DeliveryClaim {
     pub(crate) fn live(&self) -> bool {
-        self.live.load(Ordering::Acquire) && self.expires > Instant::now()
+        self.live.load(Ordering::Acquire)
+            && is_newest(self.newest.as_ref())
+            && self.expires > Instant::now()
     }
 }
 
 use std::time::{Duration, Instant};
 
+use super::Newest;
 use crate::services::dictation::ActiveJob;
 
 const MAX_DELIVERY_PROOFS: usize = 32;
@@ -46,7 +50,12 @@ struct DeliveryProof {
     digest: [u8; 32],
     policy: (bool, bool),
     live: Arc<AtomicBool>,
+    newest: Option<Newest>,
     expires_at: Instant,
+}
+
+fn is_newest(newest: Option<&Newest>) -> bool {
+    newest.is_none_or(|newest| newest())
 }
 
 #[derive(Clone, Eq, Hash, PartialEq)]
@@ -95,12 +104,14 @@ impl DeliveryRegistry {
             || proof.transcript_id != id.transcript_id
             || proof.policy != policy
             || proof.digest != <[u8; 32]>::from(Sha256::digest(text))
+            || !is_newest(proof.newest.as_ref())
         {
             return None;
         }
         Some(DeliveryClaim {
             _activity: proof.activity.take()?,
             live: proof.live.clone(),
+            newest: proof.newest.clone(),
             expires: proof.expires_at,
         })
     }
@@ -111,6 +122,7 @@ impl DeliveryRegistry {
         transcript_id: &str,
         text: &str,
         record_revision: Option<u64>,
+        newest: Option<Newest>,
     ) {
         if self.proofs.len() >= MAX_DELIVERY_PROOFS {
             if let Some(oldest) = self
@@ -136,6 +148,7 @@ impl DeliveryRegistry {
                     job.settings.restore_clipboard,
                 ),
                 live: Arc::new(AtomicBool::new(true)),
+                newest,
                 expires_at,
                 activity: Some(job.settings.activity.delivery(expires_at)),
             },
@@ -164,7 +177,8 @@ impl DeliveryRegistry {
     }
 
     pub(super) fn reap(&mut self, now: Instant) {
-        self.proofs.retain(|_, proof| proof.expires_at > now);
+        self.proofs
+            .retain(|_, proof| proof.expires_at > now && is_newest(proof.newest.as_ref()));
     }
 }
 

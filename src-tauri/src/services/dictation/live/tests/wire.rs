@@ -12,7 +12,7 @@ use tokio::task::coop;
 
 /// What a provider that never stops talking says whenever it has nothing else to say.
 #[derive(Clone, Copy, Debug)]
-pub(super) enum Chatter {
+pub(crate) enum Chatter {
     /// The next message is always there, however many the client has read.
     Text,
     /// The same, with the revisions of Scribe v3 Live.
@@ -33,9 +33,9 @@ struct State {
 }
 
 /// What the test sees and decides while the session holds the client's end.
-pub(super) struct Wire(Arc<State>);
+pub(crate) struct Wire(Arc<State>);
 
-pub(super) struct ClientEnd {
+pub(crate) struct ClientEnd {
     pipe: DuplexStream,
     state: Arc<State>,
     /// The part of the last chatter that the client has not read yet.
@@ -46,7 +46,7 @@ pub(super) struct ClientEnd {
 }
 
 /// Each direction holds `room` bytes. A write that finds no room waits.
-pub(super) fn wire(room: usize) -> (Wire, ClientEnd, DuplexStream) {
+pub(crate) fn wire(room: usize) -> (Wire, ClientEnd, DuplexStream) {
     let (pipe, server) = duplex(room);
     let state = Arc::<State>::default();
     let client = ClientEnd {
@@ -61,23 +61,23 @@ pub(super) fn wire(room: usize) -> (Wire, ClientEnd, DuplexStream) {
 
 impl Wire {
     /// Whether the client's last write is waiting because the pipe is full.
-    pub(super) fn is_stalled(&self) -> bool {
+    pub(crate) fn is_stalled(&self) -> bool {
         self.0.stalled.load(Ordering::Relaxed)
     }
 
     /// Makes the client's next write wait although there may be room, and wakes it at once. So the
     /// output becomes writable right after the session has found that it is not.
-    pub(super) fn refuse_one_write(&self) {
+    pub(crate) fn refuse_one_write(&self) {
         self.0.refuses.store(true, Ordering::Relaxed);
     }
 
     /// Whether the session has dropped its end.
-    pub(super) fn is_closed(&self) -> bool {
+    pub(crate) fn is_closed(&self) -> bool {
         Arc::strong_count(&self.0) == 1
     }
 
     /// Call it once the connection is open. The client notices with its next read.
-    pub(super) fn never_stop(&self, chatter: Chatter) {
+    pub(crate) fn never_stop(&self, chatter: Chatter) {
         assert!(self.0.chatter.set(chatter).is_ok());
     }
 }

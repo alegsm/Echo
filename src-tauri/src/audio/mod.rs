@@ -7,6 +7,7 @@
 mod actor;
 mod artifacts;
 mod backend;
+mod converter;
 mod device_observation;
 mod gate;
 pub(crate) mod inputs;
@@ -15,7 +16,6 @@ mod isolation;
 #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
 pub(crate) use isolation::tests::vowel;
 mod processing;
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod protected;
 mod resample;
 mod segmenter;
@@ -199,6 +199,15 @@ impl DesktopAudioCapture {
 
     pub(crate) fn last_generation(&self) -> u64 {
         self.inner.gate.last_generation()
+    }
+
+    /// A question that can be asked later: whether nobody has reserved a capture since.
+    pub(crate) fn newest(
+        &self,
+        reservation: &CaptureReservation,
+    ) -> impl Fn() -> bool + Send + Sync + 'static {
+        let (gate, generation) = (Arc::clone(&self.inner.gate), reservation.generation);
+        move || gate.last_generation() == generation
     }
 
     pub(crate) fn is_current(&self, reservation: &CaptureReservation) -> bool {

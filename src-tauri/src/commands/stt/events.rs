@@ -3,6 +3,7 @@ use std::sync::Arc;
 use tauri::{AppHandle, Emitter};
 
 use crate::commands::events::HistoryCommittedEvent;
+use crate::services::dictation::live::{LivePreviewEvent, LivePublisher};
 use crate::services::dictation::{PartialTranscriptEvent, SegmentPublisher, SttJobErrorCode};
 use crate::services::runtime::DesktopStateEnvelope;
 
@@ -17,6 +18,13 @@ pub(crate) fn overlay_partial_publisher(app: AppHandle) -> SegmentPublisher {
             |target, name, payload| app.emit_to(target, name, payload),
             event,
         );
+    })
+}
+
+/// The words of a live dictation go to the overlay alone, like finished pieces.
+pub(crate) fn overlay_live_publisher(app: AppHandle<impl tauri::Runtime>) -> LivePublisher {
+    Arc::new(move |event: LivePreviewEvent| {
+        let _ = app.emit_to("overlay", PARTIAL_TRANSCRIPT_EVENT, event);
     })
 }
 
@@ -139,6 +147,78 @@ mod tests {
                     text: "segment text".into(),
                 },
             )]
+        );
+    }
+
+    // Keep: the overlay reads these names, and the words of a dictation go to no other window.
+    #[test]
+    fn live_words_reach_the_overlay_alone_with_every_field_the_overlay_reads() {
+        use tauri::Listener;
+        let app = tauri::test::mock_app();
+        let heard = Arc::<std::sync::Mutex<Vec<_>>>::default();
+        for label in ["overlay", "dashboard"] {
+            let window = tauri::WebviewWindowBuilder::new(&app, label, Default::default())
+                .build()
+                .unwrap();
+            let heard = heard.clone();
+            window.listen(PARTIAL_TRANSCRIPT_EVENT, move |event| {
+                let payload = event.payload().to_owned();
+                heard.lock().unwrap().push((label, payload));
+            });
+        }
+        let publish = overlay_live_publisher(app.handle().clone());
+        let mut event = LivePreviewEvent {
+            live: true,
+            session_id: "session".into(),
+            job_sequence: 4,
+            dictation_id: "intent".into(),
+            ordinal: 2,
+            text: "una muestra".into(),
+            changed_words: std::iter::once(4..11).collect(),
+        };
+        publish(event.clone());
+        event.ordinal = 3;
+        event.changed_words.clear();
+        publish(event);
+        let payload = |ordinal: u32, changed: &str| {
+            format!(
+                r#"{{"live":true,"sessionId":"session","jobSequence":4,"dictationId":"intent","ordinal":{ordinal},"text":"una muestra","changedWords":[{changed}]}}"#
+            )
+        };
+        assert_eq!(
+            *heard.lock().unwrap(),
+            [
+                ("overlay", payload(2, r#"{"start":4,"end":11}"#)),
+                ("overlay", payload(3, ""))
+            ]
+        );
+    }
+
+    // Keep: live dictation added its own payload and left these bytes as they were.
+    #[test]
+    fn a_finished_piece_is_written_as_before() {
+        let mut event = PartialTranscriptEvent {
+            session_id: "session".into(),
+            job_sequence: 4,
+            dictation_id: "intent".into(),
+            ordinal: 2,
+            text: "una muestra".into(),
+            can_correct: None,
+            corrections: None,
+            changed_words: None,
+            status: None,
+        };
+        let written = |event: &PartialTranscriptEvent| serde_json::to_string(event).unwrap();
+        assert_eq!(
+            written(&event),
+            r#"{"sessionId":"session","jobSequence":4,"dictationId":"intent","ordinal":2,"text":"una muestra"}"#
+        );
+        event.can_correct = Some(true);
+        event.changed_words = Some(std::iter::once(4..11).collect());
+        event.status = Some(crate::services::dictation::PartialTranscriptStatus::Gap);
+        assert_eq!(
+            written(&event),
+            r#"{"sessionId":"session","jobSequence":4,"dictationId":"intent","ordinal":2,"text":"una muestra","canCorrect":true,"changedWords":[{"start":4,"end":11}],"status":"gap"}"#
         );
     }
 }

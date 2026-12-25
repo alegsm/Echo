@@ -1,4 +1,4 @@
-use crate::audio::resample::{sanitized, sinc_kernel, sinc_shape, SAMPLE_RATE};
+use super::resample::{sanitized, sinc_kernel, sinc_shape, SAMPLE_RATE};
 
 /// Absolute positions preserve rational phase across arbitrary interleaved
 /// chunks. Only the filter's history and lookahead survive a push.

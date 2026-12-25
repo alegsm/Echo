@@ -73,6 +73,8 @@ pub struct CaptureReservation {
     pub(crate) intent_id: String,
     pub(crate) purpose: CapturePurpose,
     pub(crate) diagnostics_token: Option<crate::microphone_diagnostic_event::DiagnosticToken>,
+    /// Where the audio goes while the user speaks, when this recording is live.
+    pub(crate) live: Option<crate::services::dictation::live::LiveInput>,
     pub(crate) generation: u64,
 }
 

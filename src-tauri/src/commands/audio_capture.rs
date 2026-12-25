@@ -2,7 +2,7 @@ use crate::services::repeat_paste::{Epoch, Outcome, RepeatPaste};
 use serde::Deserialize;
 use tauri::{State, WebviewWindow};
 
-use super::stt::segments::CaptureDictations;
+use super::stt::segments::{abandon_live, prepare_live, revoke_superseded, CaptureDictations};
 use crate::audio::{
     AudioArtifactMetadata, CancelCapture, CaptureError, CaptureErrorCode, CaptureIntent,
     CapturePhase, CapturePurpose, CaptureReservation, CaptureSessionMetadata, DesktopAudioCapture,
@@ -141,6 +141,7 @@ async fn start_capture_with<R: tauri::Runtime>(
     require_chosen_model(&app)?;
     let epoch = request.arm_repeat.then(|| Epoch::read(&app)).flatten();
     let mut pending = prepare_capture(request, window, capture)?;
+    revoke_superseded(&app);
     if request.arm_repeat {
         RepeatPaste::arm(
             &app,
@@ -163,7 +164,9 @@ async fn start_capture_with<R: tauri::Runtime>(
             dictations.yield_parakeet(capture).await;
         }
     }
+    let handle = app.clone();
     let frozen = tauri::async_runtime::spawn_blocking(move || {
+        let app = handle;
         let storage = app.state::<crate::storage::EchoStorage>();
         let mut settings = storage
             .read_settings()
@@ -210,10 +213,15 @@ async fn start_capture_with<R: tauri::Runtime>(
     pending.reservation.microphone_input = microphone_input;
     pending.reservation.route = Some(route);
     pending.reservation.replacements = matcher;
-    begin_capture(pending, capture).await
+    pending.reservation.live = prepare_live(&app, &pending.reservation);
+    let begun = begin_capture(pending, capture).await;
+    if begun.is_err() {
+        abandon_live(&app, &request.intent_id);
+    }
+    begun
 }
 
-#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+#[cfg(test)]
 pub(super) async fn start_fixture_capture(
     window: &WebviewWindow<tauri::test::MockRuntime>,
     intent_id: &str,

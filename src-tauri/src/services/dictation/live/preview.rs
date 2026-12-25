@@ -25,6 +25,7 @@ impl Publisher {
 }
 
 impl Previews {
+    #[cfg(test)]
     pub(super) fn latest(&self) -> LivePreview {
         self.0.borrow().clone()
     }

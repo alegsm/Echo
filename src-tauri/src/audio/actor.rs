@@ -98,6 +98,10 @@ struct ActiveCapture<Stream> {
 }
 
 impl<Stream> ActiveCapture<Stream> {
+    fn live(&self) -> Option<&crate::services::dictation::live::LiveInput> {
+        self.reservation.live.as_ref()
+    }
+
     fn duration_ms(&self) -> u64 {
         (self.buffer.stats().1 / usize::from(self.channel_count)) as u64 * 1_000
             / u64::from(self.sample_rate)

@@ -1,28 +1,20 @@
 //! One processor per protected recording, owned by the capture actor. Push
 //! bounded device blocks after metering. Finish once on release, drop on
 //! cancellation or any error. Never replay input after an error.
-mod converter;
 #[cfg(test)]
 pub(super) mod tests;
 
 use std::collections::VecDeque;
 
-use converter::Converter;
 use rustvani_vad::SileroVad;
 
+use super::converter::Converter;
+use super::protected::Window;
 use crate::platform::{VoiceIsolation, ISOLATION_SLICE};
 
 const WINDOW: usize = 512;
 const PREROLL: usize = 8; // 256 ms
 const HANGOVER: usize = 6_400; // 400 ms
-
-/// Every sample advances the protected timeline. Use active for quiet cuts
-/// and keep only the first 'keep' samples, masking the remainder with zeros.
-pub(super) struct Window<'a> {
-    pub samples: &'a [f32],
-    pub active: bool,
-    pub keep: usize,
-}
 
 pub(super) struct Isolation {
     converter: Converter,

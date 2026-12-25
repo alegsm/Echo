@@ -1,8 +1,7 @@
 pub(crate) mod corrections;
 pub(crate) mod fallback;
 mod incremental;
-#[cfg(test)]
-mod live;
+pub(crate) mod live;
 pub(crate) mod replacements;
 mod stitching;
 use corrections::{Choices, Corrections, Published};
@@ -249,6 +248,15 @@ async fn local_run(
     })
 }
 
+const fn no_speech() -> SttJobError {
+    SttJobError::new(
+        SttJobErrorCode::InvalidAudio,
+        SttJobStage::Provider,
+        true,
+        "The recording contained no confident speech.",
+    )
+}
+
 pub(crate) const TRANSCRIPTION_GAP: &str = "[Transcription gap]";
 const MAX_SEGMENTS: usize = crate::audio::MAXIMUM_SEGMENTS;
 const MAX_SEAM_REPAIRS: usize = 3;
@@ -256,6 +264,14 @@ const REPAIR_DURATION_LIMIT_MS: u64 = 60_000;
 
 type ProviderFuture<'a> =
     Pin<Box<dyn Future<Output = Result<TranscriptionResult, SttJobError>> + Send + 'a>>;
+/// The key of a live dictation. It is read once.
+pub(crate) type KeyFuture<'a> = Pin<
+    Box<
+        dyn Future<Output = Result<Arc<super::credentials::polish::ResolvedKey>, SttJobError>>
+            + Send
+            + 'a,
+    >,
+>;
 pub(crate) type DispatchGate = Arc<dyn Fn() -> bool + Send + Sync>;
 pub(crate) type SegmentPublisher = Arc<dyn Fn(PartialTranscriptEvent) + Send + Sync>;
 
@@ -334,6 +350,24 @@ pub(crate) trait SegmentProvider: Send + Sync {
 
     /// The local fallback took over. The key is dropped, and no request may read another.
     fn retire(&self) {}
+
+    /// Reads the key of a live dictation, which has no other request.
+    fn live_key(&self, _settings: FrozenJobSettings) -> KeyFuture<'_> {
+        Box::pin(async { Err(SttJobError::invalid()) })
+    }
+
+    /// The provider refused the key during a live dictation.
+    fn refuse_key(&self, _key: super::credentials::polish::KeyRef) {}
+
+    /// What the user is told about a live dictation that ended with `code`.
+    fn live_error(&self, code: SttJobErrorCode) -> SttJobError {
+        SttJobError::new(
+            code,
+            SttJobStage::Provider,
+            false,
+            "The transcription provider failed.",
+        )
+    }
 }
 
 pub(crate) type StartJob = Arc<dyn Fn(&JobRequest) -> Result<ActiveJob, SttJobError> + Send + Sync>;
@@ -344,6 +378,8 @@ struct PairRepair {
 }
 
 struct SegmentState {
+    /// Present when this dictation is sent while the user speaks.
+    stream: Option<live::Stream>,
     live: incremental::Live,
     preview: Transcript,
     published: Published,
@@ -434,6 +470,7 @@ impl SegmentedDictation {
             start_job,
             publish_segment,
             state: Mutex::new(SegmentState {
+                stream: None,
                 live: Default::default(),
                 preview: Transcript::default(),
                 published: Default::default(),
@@ -487,6 +524,21 @@ impl SegmentedDictation {
         }
         if state.error.is_some() {
             state.sealed = audio.is_complete;
+            return Ok(());
+        }
+        if let Some(stream) = &state.stream {
+            // The provider hears it another way. What is kept here is for the local model, which
+            // gets the whole recording or nothing.
+            if state.fallback.is_some() && stream.lost_audio() {
+                stream.end_capture();
+                state.error = Some(self.provider.live_error(SttJobErrorCode::InvalidAudio));
+                state.sealed = audio.is_complete;
+                return Ok(());
+            }
+            state.seen = audio.segments.len();
+            state.audio = Some(audio.clone());
+            state.sealed = audio.is_complete;
+            let _ = self.changed.try_send(());
             return Ok(());
         }
         if audio.is_complete && state.job.is_none() {
@@ -932,6 +984,9 @@ impl SegmentedDictation {
             state.error = Some(error);
             state.audio = None;
             state.results.clear();
+            if let Some(stream) = &state.stream {
+                stream.cancel();
+            }
             Self::wake_dispatchers(&mut state);
         }
         let _ = self.changed.try_send(());
@@ -940,6 +995,9 @@ impl SegmentedDictation {
     pub(crate) fn cancel(&self) {
         let mut state = self.state.lock().expect("dictation state lock");
         state.canceled = true;
+        if let Some(stream) = &state.stream {
+            stream.cancel();
+        }
         if let Some(engine) = self.resumed_engine.get() {
             engine.stop();
         }
@@ -1466,28 +1524,35 @@ impl SegmentedDictation {
             provider_ms: state.provider_ms,
             edges: None,
         };
+        let fell_back = state.fallback.is_some();
+        let stream = state.stream.as_ref().filter(|_| !fell_back);
+        let heard = stream.map(|stream| stream.text().ok_or_else(SttJobError::invalid));
+        let heard = heard.transpose()?;
         let pieces = Self::final_pieces(&state);
         let partial = !state.failures.is_empty();
         let credential_rejected = state.credential_rejected;
-        let fell_back = state.fallback.is_some();
         let stopped = state.audio.as_ref().and_then(|audio| audio.stopped_at);
         drop(state);
-        let (mut text, spans) = stitching::assemble(pieces);
+        // Local text proves nothing about a key the provider accepted before it failed.
+        let mut accepted = self.provider.accepted_key().filter(|_| !fell_back);
+        let (mut text, spans) = match heard {
+            Some((words, key)) => {
+                accepted = key;
+                let mut text = Transcript::default();
+                text.append(&words, false);
+                let spans = (!words.is_empty()).then(|| Span::whole(words.len()));
+                (text, Vec::from_iter(spans))
+            }
+            None => stitching::assemble(pieces),
+        };
         let has_speech = !spans.is_empty();
         if self.active_matcher().is_none() && self.local_correction(&job).is_none() {
             text.gaps.clear();
         }
         result.transcript = text.text;
         if result.transcript.is_empty() {
-            return Err(SttJobError::new(
-                SttJobErrorCode::InvalidAudio,
-                SttJobStage::Provider,
-                true,
-                "The recording contained no confident speech.",
-            ));
+            return Err(no_speech());
         }
-        // Local text proves nothing about a key the provider accepted before it failed.
-        let accepted = self.provider.accepted_key().filter(|_| !fell_back);
         Ok((
             job,
             DictationCompletion {

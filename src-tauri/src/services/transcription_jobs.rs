@@ -15,6 +15,9 @@ pub(crate) use delivery::{AttemptProof, DeliveryClaim};
 
 mod delivery;
 
+/// Answers whether nobody has started a newer recording since. It takes no lock.
+pub(crate) type Newest = Arc<dyn Fn() -> bool + Send + Sync>;
+
 #[derive(Clone)]
 pub struct TranscriptionJobs {
     inner: Arc<Mutex<JobRegistry>>,
@@ -78,7 +81,15 @@ struct JobKey {
 struct JobEntry {
     active: ActiveJob,
     canceled: bool,
+    /// Set while a newer recording ends this one.
+    newest: Option<Newest>,
     polish: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl JobEntry {
+    fn is_canceled(&self) -> bool {
+        self.canceled || self.newest.as_ref().is_some_and(|newest| !newest())
+    }
 }
 
 impl TranscriptionJobs {
@@ -174,7 +185,36 @@ impl TranscriptionJobs {
         Ok(registry
             .active
             .get(&JobKey::from_request(&job.request))
-            .is_none_or(|entry| entry.canceled || entry.active.job_sequence != job.job_sequence))
+            .is_none_or(|entry| {
+                entry.is_canceled() || entry.active.job_sequence != job.job_sequence
+            }))
+    }
+
+    /// Ends this job and its delivery once `newest` answers false.
+    pub(crate) fn only_while_newest(&self, job: &ActiveJob, newest: Newest) {
+        self.set_newest(job, Some(newest));
+    }
+
+    /// The local model finishes this job, so a newer recording leaves it alone.
+    pub(crate) fn outlive_newer(&self, job: &ActiveJob) {
+        self.set_newest(job, None);
+    }
+
+    fn set_newest(&self, job: &ActiveJob, newest: Option<Newest>) {
+        let Ok(mut registry) = self.lock() else {
+            return;
+        };
+        let entry = registry.active.get_mut(&JobKey::from_request(&job.request));
+        if let Some(entry) = entry.filter(|e| e.active.job_sequence == job.job_sequence) {
+            entry.newest = newest;
+        }
+    }
+
+    /// Withdraws every delivery, a claimed one too, that a newer recording has ended.
+    pub(crate) fn revoke_superseded(&self) {
+        if let Ok(mut registry) = self.lock() {
+            registry.reap();
+        }
     }
 
     // Owner cancellation can arrive without a segment notification. Dropping
@@ -187,7 +227,7 @@ impl TranscriptionJobs {
         let entry = registry
             .active
             .get_mut(&JobKey::from_request(&job.request))
-            .filter(|entry| !entry.canceled && entry.active.job_sequence == job.job_sequence)
+            .filter(|entry| !entry.is_canceled() && entry.active.job_sequence == job.job_sequence)
             .ok_or_else(job_canceled)?;
         let (tx, rx) = tokio::sync::oneshot::channel();
         entry.polish = Some(tx);
@@ -204,7 +244,7 @@ impl TranscriptionJobs {
             .active
             .get(&JobKey::from_request(&job.request))
             .is_some_and(|entry| {
-                !entry.canceled && entry.active.job_sequence == job.job_sequence && check()
+                !entry.is_canceled() && entry.active.job_sequence == job.job_sequence && check()
             })
     }
 
@@ -223,7 +263,7 @@ impl TranscriptionJobs {
         if removed.is_some() {
             registry.add_tombstone(key);
         }
-        Ok(removed.is_some_and(|entry| !entry.canceled))
+        Ok(removed.is_some_and(|entry| !entry.is_canceled()))
     }
 
     pub fn complete_failure(&self, job: &ActiveJob) -> Result<bool, SttJobError> {
@@ -233,7 +273,7 @@ impl TranscriptionJobs {
             return Ok(false);
         };
         registry.add_tombstone(key);
-        if entry.canceled {
+        if entry.is_canceled() {
             return Ok(false);
         }
         Ok(true)
@@ -290,7 +330,7 @@ impl TranscriptionJobs {
             .get(&key)
             .filter(|e| e.active.job_sequence == job.job_sequence)
             .ok_or_else(job_canceled)?;
-        if entry.canceled {
+        if entry.is_canceled() {
             registry.active.remove(&key);
             registry.add_tombstone(key);
             return Err(job_canceled());
@@ -310,7 +350,7 @@ impl TranscriptionJobs {
             .remove_matching(&key, job)
             .ok_or_else(job_canceled)?;
         registry.add_tombstone(key);
-        if allow_delivery && !entry.canceled {
+        if allow_delivery && !entry.is_canceled() {
             let revision = result
                 .as_ref()
                 .ok()
@@ -318,7 +358,7 @@ impl TranscriptionJobs {
                 .map(|t| t.revision);
             registry
                 .deliveries
-                .authorize(job, &record.id, &record.text, revision);
+                .authorize(job, &record.id, &record.text, revision, entry.newest);
         }
         Ok((result, corrections))
     }
@@ -335,7 +375,7 @@ impl TranscriptionJobs {
         registry.reap();
         registry
             .deliveries
-            .authorize(job, transcript_id, "", Some(record_revision));
+            .authorize(job, transcript_id, "", Some(record_revision), None);
         Ok(())
     }
 
@@ -404,6 +444,7 @@ impl JobRegistry {
             JobEntry {
                 active: active.clone(),
                 canceled: false,
+                newest: None,
                 polish: None,
             },
         );
