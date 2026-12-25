@@ -155,6 +155,7 @@ Setup and **Transcription > Hosted models** offer four current models. Audio is 
 | Groq | Whisper Large v3 Turbo, `whisper-large-v3-turbo` | Custom prompt | $0.04 per hour, with a 10-second minimum per request |
 | OpenAI | GPT-Transcribe, `gpt-transcribe` | Custom prompt, Dynamic favorites | $0.27 per hour ($0.0045 per minute) |
 | ElevenLabs | Scribe v3, `scribe_v3` | Dynamic favorites | $0.20 per hour. Key terms add 20% |
+| ElevenLabs | Scribe v3 Live, `scribe_v3_live`, a [mode of Scribe v3](#scribe-v3-live) on Macs | Dynamic favorites | $0.22 per hour, billed per second. Phrasebook terms cost extra |
 | Deepgram | Nova-3, `nova-3` | Dynamic favorites | $0.26 per hour in one language ($0.0043 per minute) or $0.31 multilingual ($0.0052 per minute). Key terms add $0.0013 per minute |
 
 Rates are US dollars per hour of audio, read from the providers’ published prices on 2026-12-22. Check your provider for current prices.
@@ -165,13 +166,29 @@ Echo sends your Phrasebook terms as key terms, or inside the prompt on Groq. Whe
 | --- | --- |
 | Groq | Terms and custom prompt share 224 tokens. A custom prompt that is too long keeps its beginning |
 | OpenAI | 50 terms |
-| ElevenLabs | 100 terms, each up to 50 characters and five words |
+| ElevenLabs | 100 terms, each up to 50 characters and five words. Scribe v3 Live also stops at 1,000 characters in total |
 | Deepgram | 500 tokens, about 45 terms of ten letters |
 
 Two models have a switch on their card in **Transcription > Hosted models**. Both switches start off, and a change applies from your next recording.
 
 - **Keep filler words** (Scribe v3): while it is off, Scribe v3 leaves out filler words, false starts and non-speech sounds, and can drop a repeat you meant.
 - **Share audio for training** (Deepgram): while it is off, every Deepgram request, **Check key** included, opts out of model training. While it is on, your requests join Deepgram’s Model Improvement Program and Deepgram keeps the audio. Turning it off cannot recall audio already shared.
+
+### Scribe v3 Live
+
+On a Mac, Scribe v3 can transcribe while you speak. The overlay shows the words as ElevenLabs hears them and revises them until you stop. You still get one final text, one History entry and one paste.
+
+1. Open **Transcription > Hosted models**. On the Scribe v3 card, set **Scribe mode** to **Live**. The card shows the Live price and a notice about what is sent and billed.
+2. If Scribe v3 isn’t the active model, choose **Use model**. The mode alone changes neither the model nor the source.
+3. Dictate as usual. **Next recording** names ElevenLabs Scribe v3 Live.
+
+To go back, set **Scribe mode** to **Regular**, which is also the default. Echo keeps your choice when you use another model. A change applies from your next recording, and you can’t change the mode during a dictation. **Keep filler words** applies to both modes. On Windows and Linux, Scribe v3 always works as Regular.
+
+Scribe v3 Live sends audio to ElevenLabs as you speak. ElevenLabs bills every second, including silence. Phrasebook terms cost extra. Canceling can’t recall audio that was already sent or its cost.
+
+Zero retention requires an ElevenLabs enterprise account. Echo doesn't request it. This holds for both modes.
+
+### Removed models
 
 Echo no longer offers Scribe v2, xAI Grok Voice 2.0 or Mistral Voxtral Mini 3. History keeps their names. What changes depends on the Hosted model you had selected:
 
@@ -255,7 +272,7 @@ When a Hosted recording moves to its [local fallback](docs/architecture.md#when-
 - **Parakeet downloads:** only Download, Resume or Retry for a download can contact `huggingface.co` and `us.aws.cdn.hf.co` over HTTPS. The hosts see your IP address, the requested model and any requested byte range. Echo sends no audio, transcript, API key or settings. Opening Transcription, inspecting languages and verifying a file are offline model operations.
 - Local AI Correction runs offline. Only explicit Download or Resume can request weights from `huggingface.co` or `us.aws.cdn.hf.co`, and the runtime from `github.com` or `release-assets.githubusercontent.com`. These hosts see your IP address, requested file and byte range. Echo sends no audio, text, settings or credentials to them.
 - Hosted AI Correction runs only after you choose **Allow** and **Use**. Each activation requires a model and consent to send final text and incur possible charges. Groq (GPT-OSS 20B) or Anthropic (Haiku 5.5) receives the current text after Replacements with the effective language and selected instructions, including active Custom text. This includes text from local transcription. In Dynamic mode, instructions identify your English and Spanish favorites. AI Correction sends no audio, partial results, speech prompts or previous transcripts. Turning it off cannot recall a request or reverse a charge. **Check key** sends only a fixed test sentence and the English Low instructions, and turns nothing on.
-- **Provider uploads:** in Hosted mode, recorded audio and the selected language, prompt and Phrasebook terms can leave the device for provider processing. Only OpenAI, Deepgram and ElevenLabs Scribe v3 receive Dynamic favorites for recognition. Every Deepgram request asks Deepgram to keep the audio out of model training, unless you turn on **Share audio for training**. Some chunks upload while recording continues. Echo can also send a Scribe v3 recording to ElevenLabs over one live connection while you speak, silence included, but no setting offers this yet. Cancellation suppresses results but cannot recall a request already sent. Provider retention and account policies apply.
+- **Provider uploads:** in Hosted mode, recorded audio and the selected language, prompt and Phrasebook terms can leave the device for provider processing. Only OpenAI, Deepgram and ElevenLabs Scribe v3 receive Dynamic favorites for recognition. Every Deepgram request asks Deepgram to keep the audio out of model training, unless you turn on **Share audio for training**. Some chunks upload while recording continues. With [Scribe v3 Live](#scribe-v3-live), Echo sends the whole recording to ElevenLabs over one connection while you speak, silence included. Cancellation suppresses results but cannot recall a request already sent. Provider retention and account policies apply. Zero retention requires an ElevenLabs enterprise account. Echo doesn't request it.
 - **Local fallback:** while you have [one chosen](#local-fallback), Echo sends each part of a Hosted recording to the provider at most once. After any failure it neither retries that part nor sends the whole recording. If the request fails because of its key, the connection, a timeout or an unreadable reply, Echo sends nothing more to the provider for that recording, and the chosen local model transcribes all of it on this computer. Other failures do not start the local model. The provider may charge for audio it already received. Hosted AI Correction can still receive the final text if you allowed it. Silence, cancellation and microphone problems never start the fallback. If the local model fails, Echo keeps the audio in native memory for up to 60 seconds for one retry.
 - **Renderer text:** the webviews receive transcript text and metadata. The overlay can show partial text during recording. Ordinary transcripts reach History and clipboard delivery. Recovered transcripts go to History only.
 - **Credentials:** keys entered in dashboard drafts pass to native code for OS credential storage. Capture and transcription responses do not return saved keys to the renderer. Keys are not stored in SQLite or logs.

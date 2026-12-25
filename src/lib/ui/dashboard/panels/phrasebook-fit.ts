@@ -1,4 +1,4 @@
-import { selectedProvider } from '#lib/core/settings.ts';
+import { scribeLive, selectedProvider } from '#lib/core/settings.ts';
 import type { PhrasebookFit } from '#lib/core/types.ts';
 import type { DashboardContext } from '../context';
 import { modelLabel } from './provider-selection';
@@ -37,10 +37,12 @@ export function phrasebookLine(fit?: PhrasebookFit) {
   return [termsLine(fit), promptLine(fit)].filter(Boolean).join(' ');
 }
 
-function termsLine({ providerId, saved, sent }: PhrasebookFit) {
+function termsLine({ providerId, saved, sent, live }: PhrasebookFit) {
   if (providerId === null) return 'Local models don’t use terms. Replacements still apply.';
-  if (!saved || !selectedProvider({ providerId })) return '';
-  const model = modelLabel(providerId);
+  const provider = selectedProvider({ providerId });
+  if (!saved || !provider) return '';
+  // Native counted for the mode it would record with, so its answer names the model.
+  const model = modelLabel(live ? scribeLive : provider);
   if (sent < saved) {
     return `${model} uses ${sent} of ${saved} ${saved === 1 ? 'term' : 'terms'}. Echo leaves out terms the model can’t take and, if space runs out, keeps the newest.`;
   }

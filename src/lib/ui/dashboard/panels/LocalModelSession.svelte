@@ -8,9 +8,9 @@
   import { createLocalModelClient } from '#lib/runtime/desktop/local-model-client.ts';
   import { getDashboardContext } from '../context';
   import { createLocalModelSession, type EngineView, type LocalModelView, type LocalModelController } from './local-model-controller';
-  import { localName, parakeet, parakeetQ8, providerOptions } from '#lib/core/settings.ts';
+  import { localName, parakeet, parakeetQ8 } from '#lib/core/settings.ts';
   import type { DestinationConsent } from '#lib/core/types.ts';
-  import { names, operationFor, recording, sharingNotice, type ProviderOperation } from './provider-selection';
+  import { hostedModel, names, operationFor, recording, switchNotice, type ProviderOperation } from './provider-selection';
 
   let { children }: { children: Snippet<[LocalModelController[], AppleController]> } = $props();
   const ctx = getDashboardContext();
@@ -26,7 +26,7 @@
   let pending = $state<DestinationConsent>();
   let resolve: ((approved: boolean) => void) | undefined;
   let trigger: HTMLElement | null;
-  const target = $derived(providerOptions.find(option => pending?.to === 'hosted' && option.id === pending.providerId));
+  const target = $derived(pending?.to === 'hosted' ? hostedModel(ctx, pending.providerId) : undefined);
   const destination = $derived(pending?.to === 'local'
     ? localName(pending.toLocalModel, pending.toAppleSpeechLocale) : 'Hosted');
 
@@ -108,7 +108,7 @@
     <div id="switch-detail">
       {#if target}
         <p>Echo will upload future recordings to {target.label} for {names[target.model]}. {target.label} may charge for transcription.</p>
-        {#if sharingNotice(ctx.settings(), target.id)}<p>{sharingNotice(ctx.settings(), target.id)}</p>{/if}
+        {#if switchNotice(ctx, target.id)}<p>{switchNotice(ctx, target.id)}</p>{/if}
         {#if acceptsFavorites(target.id)}<p>{hostedLanguageNotice}</p>{/if}
         {#if pending?.to === 'hosted' && !pending.keySaved}<p>No API key is saved for {target.label}. {ctx.settings().hostedFallback ? 'Add a key to use Hosted.' : 'Add one before recording.'}</p>{/if}
       {/if}

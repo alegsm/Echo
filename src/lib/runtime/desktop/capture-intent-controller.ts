@@ -17,6 +17,8 @@ type CaptureAttempt = {
   /** The key press dictates. Until then a live recording is not confirmed. */
   decided: boolean;
   confirmation?: Promise<void>;
+  /** Native said that this recording is over, so no reason is still on its way. */
+  ended?: boolean;
   /** Why native ended the recording itself, while its confirmation was on the way. */
   nativeError?: unknown;
   /** Ends the wait for that reason. */
@@ -138,6 +140,7 @@ class CaptureIntentController {
       attempt.nativeError = { code: event.error, stage: event.interrupted ? 'interruption' : 'stop',
         phase: 'idle', retryable: false, activePurpose: null };
     }
+    attempt.ended = true;
     attempt.stopWaiting?.();
   }
 
@@ -247,7 +250,7 @@ class CaptureIntentController {
    * A cancel before that would make it forget the reason. */
   private async waitForNativeEnd(candidate: CaptureAttempt) {
     const { clock, isRecording } = this.options;
-    const isOpen = () => this.confirming === candidate && !candidate.nativeError;
+    const isOpen = () => this.confirming === candidate && !candidate.ended;
     if (!clock || !isRecording || !isOpen() || await isRecording().catch(() => true) || !isOpen()) return;
     await new Promise<void>(resolve => {
       const stopTimer = clock.schedule(resolve, NATIVE_END_LIMIT_MS);

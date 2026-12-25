@@ -13,7 +13,7 @@ const JOB = 7;
 
 // The mounted overlay over the real desktop runtime. Only the native process, the window and the
 // clock are simulated: every timer runs at its due time. Live words come as native sends them.
-async function liveOverlay(reducedMotion = false) {
+async function liveOverlay(reducedMotion = false, route: Partial<EchoSnapshot> = { activeProviderId: defaultSettings.providerId }) {
   const h = await clientHarness(new URL('../src/lib/ui/overlay/OverlayApp.svelte', import.meta.url));
   h.reduced(reducedMotion);
   let now = 0;
@@ -32,7 +32,7 @@ async function liveOverlay(reducedMotion = false) {
   let sequence = 0, captureEvents = 0, captures = 0, intent = '';
   let snapshot: Partial<EchoSnapshot> = { state: 'idle' };
   const read = () => ({ sequence, snapshot: { mode: 'desktop', activeShortcut: 'Fn', transcriptionSource: 'hosted',
-    activeProviderId: defaultSettings.providerId, ...snapshot } });
+    ...route, ...snapshot } });
   function change(next: Partial<EchoSnapshot>) {
     snapshot = next;
     sequence++;
@@ -303,5 +303,49 @@ test('a local fallback replaces the live words, and none of them come back', asy
     await h.finish(local, { providerId: 'local', providerModel: 'parakeet-v3-q8-0', fallbackFrom: defaultSettings.providerId });
     expect(h.pill()).toBe(`On this Mac ${local}`);
     expect(h.spoken).toEqual({ polite: ['Recording', notice, 'Transcribed on this Mac.'], alert: [] });
+  } finally { await h.cleanup(); }
+}, 60_000);
+
+// Keep: what native reports as Scribe v3 Live streams and costs more, so the overlay must not name Regular.
+test('the overlay names the mode that native reports, and a live Scribe dictation shows the states it has', async () => {
+  const scribe = { activeProviderId: 'elevenlabs-scribe-v3' };
+  for (const [route, name] of [[{ ...scribe, live: true }, 'ElevenLabs / scribe_v3_live'], [scribe, 'ElevenLabs / scribe_v3']] as const) {
+    const h = await liveOverlay(false, route);
+    try {
+      await h.click('.matrix-shell');
+      expect(h.target.querySelector('.idle-grid dd')!.textContent).toBe(name);
+      await h.hold();
+      // Connecting and the first seconds of audio look like any recording.
+      await h.advance(2_000);
+      expect(h.detail()).toStartWith('Listening');
+      expect(h.detail()).toEndWith(`Next recording · ${name}`);
+      expect(h.spoken).toEqual({ polite: ['Recording'], alert: [] });
+    } finally { await h.cleanup(); }
+  }
+  const h = await liveOverlay(false, { ...scribe, live: true });
+  try {
+    await h.hold();
+    await h.advance(2_000);
+    expect([h.pill(), h.tone(), h.spoken.polite]).toEqual([undefined, 'active', ['Recording']]);
+    await h.live(0, '');
+    await h.advance(500);
+    expect([h.pill(), h.tone()]).toEqual([undefined, 'active']);
+    await h.live(1, 'Amber kettle');
+    await h.advance(1_000);
+    const [amber] = h.words();
+    await h.live(2, 'Amber lanterns drift', { changedWords: [{ start: 1, end: 2 }] });
+    await h.advance(1_000);
+    expect(h.pill()).toBe('Amber lanterns drift');
+    expect(h.words()[0]).toBe(amber);
+    await h.live(3, 'Stale words', { dictationId: 'another' });
+    expect(h.pill()).toBe('Amber lanterns drift');
+    await h.release();
+    await h.seal();
+    expect(h.tone()).toBe('loading');
+    await h.finish('Amber lanterns drift on', { providerId: scribe.activeProviderId, providerModel: 'scribe_v3_live' });
+    await h.advance(6_000);
+    expect([h.pill(), h.tone()]).toEqual([undefined, 'idle']);
+    expect(h.spoken).toEqual({ polite: ['Recording', 'Transcribing', 'Transcript ready'], alert: [] });
+    expect(h.commands.filter(command => ['deliver_transcript', 'transcribe_audio_artifact'].includes(command))).toHaveLength(2);
   } finally { await h.cleanup(); }
 }, 60_000);

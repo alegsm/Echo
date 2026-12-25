@@ -10,7 +10,7 @@
   import EchoMark from '#lib/ui/brand/EchoMark.svelte';
   import { getDashboardContext } from '../context.js';
   import { createSetupController } from './setup-controller';
-  import { modelLabel, sharingNotice } from './provider-selection';
+  import { hostedModel, modelLabel, switchNotice } from './provider-selection';
   import { desktopPlatform } from './permissions-controller';
   import PermissionsPanel from './PermissionsPanel.svelte';
   import DashboardCard from '../layout/DashboardCard.svelte';
@@ -23,7 +23,7 @@
   const initial = untrack(() => initialState);
   const ctx = getDashboardContext();
   const local = $derived(ctx.settings().transcriptionSource === 'local');
-  const provider = $derived(modelLabel(ctx.settings().providerId));
+  const provider = $derived(modelLabel(hostedModel(ctx, ctx.settings().providerId)));
   const selected = $derived(selectedProvider(ctx.settings()));
   let permissionIntro = $derived({
     windows: 'Give Echo access to your microphone.',
@@ -75,7 +75,7 @@
           </div>
           <p class="hint" role="status">{saving ? 'Saving source…' : local
             ? `${localLabel(ctx.settings().localModel, ctx.settings().appleSpeechLocale)} selected. New recordings stay on this device.`
-            : selected ? `Hosted selected. New recordings go to ${provider}. ${sharingNotice(ctx.settings(), selected.id)}`.trim()
+            : selected ? `Hosted selected. New recordings go to ${provider}. ${switchNotice(ctx, selected.id)}`.trim()
             : 'Hosted selected. Choose a model before recording.'}</p>
         </DashboardCard>
         <h2>On this device · {models.length + Number(apple.visible())} models</h2>

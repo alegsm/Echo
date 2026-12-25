@@ -4,7 +4,7 @@
   import PageHeader from '../layout/PageHeader.svelte';
   import { keySaved } from './provider-controller';
   import { localSummary } from './local-model-controller';
-  import { modelLabel, recording } from './provider-selection';
+  import { hostedModel, modelLabel, recording } from './provider-selection';
   import ProviderEntry from './ProviderEntry.svelte';
   import LocalModelSession from './LocalModelSession.svelte';
   import AppleSpeechCard from './AppleSpeechCard.svelte';
@@ -21,7 +21,7 @@
   const fallbackName = $derived(fallback ? localName(fallback.model, fallback.model === 'apple-speech' ? fallback.locale : undefined) : 'None');
   const destination = $derived(local
     ? localLabel(ctx.settings().localModel, ctx.settings().appleSpeechLocale)
-    : modelLabel(ctx.settings().providerId));
+    : modelLabel(hostedModel(ctx, ctx.settings().providerId)));
   const current = $derived(ctx.modelSection?.());
   const open = (section?: TranscriptionSource) => ctx.openModels?.(section);
 </script>

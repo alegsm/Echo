@@ -248,6 +248,6 @@ test('the fit of a live model counts what the live request holds', async () => {
   const m = await mountFit();
   try {
     await m.answer(m.reads.splice(0), { ...fit('elevenlabs-scribe-v3', 30, 20), live: true });
-    expect(m.lines().phrasebook).toStartWith('ElevenLabs Scribe v3 uses 20 of 30 terms.');
+    expect(m.lines().phrasebook).toStartWith('ElevenLabs Scribe v3 Live uses 20 of 30 terms.');
   } finally { await m.h.cleanup(); }
 });

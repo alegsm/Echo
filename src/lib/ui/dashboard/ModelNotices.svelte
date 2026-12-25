@@ -1,17 +1,18 @@
 <script lang="ts">
   import { tick } from 'svelte';
   import {
-    needsHostedModel, providerOptions, retiredAccounts, retiredModels, retiredProviders, savedKey,
+    needsHostedModel, retiredAccounts, retiredModels, retiredProviders, savedKey,
     type RetiredAccount
   } from '#lib/core/settings.ts';
   import { getDashboardContext } from './context';
   import { keyGone } from './dashboard-controller';
   import DashboardCard from './layout/DashboardCard.svelte';
+  import { hostedModel, names, switchNotice } from './panels/provider-selection';
 
   let { focusHeading }: { focusHeading: () => void } = $props();
   const ctx = getDashboardContext();
   const settings = $derived(ctx.settings());
-  const rate = providerOptions.find(({ id }) => id === 'elevenlabs-scribe-v3')!.rate;
+  const scribe = $derived(hostedModel(ctx, 'elevenlabs-scribe-v3')!);
   const unchosen = $derived(needsHostedModel(settings) ? retiredAccounts.find((id) => id === settings.providerId) : undefined);
   const saved = (account: RetiredAccount) => settings.providerKeySaved?.[account] === true;
   const keyState = (account: RetiredAccount) => ctx.retiredKey?.(account) ?? {};
@@ -58,10 +59,10 @@
     <section aria-labelledby="notice-scribe">
       <DashboardCard padding="var(--card-pad)">
         <h2 id="notice-scribe">Scribe v3 update</h2>
-        <p>Scribe v2 is no longer available, so Echo changed your Hosted model to Scribe v3.
+        <p>Scribe v2 is no longer available, so Echo changed your Hosted model to {names[scribe.model]}.
           {#if savedKey(settings, 'elevenlabs-scribe-v3')}It uses your saved ElevenLabs key.
           {:else}Add an ElevenLabs key in Transcription &gt; Hosted models before you record with it.{/if}
-          {rate}</p>
+          {scribe.rate} {switchNotice(ctx, scribe.id)}</p>
         <div class="actions">
           <button type="button" aria-disabled={accepting} onclick={() => void accept()}>Got it</button>
         </div>

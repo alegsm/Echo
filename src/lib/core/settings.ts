@@ -35,6 +35,16 @@ export const providerOptions = [
 
 export type ProviderId = (typeof providerOptions)[number]['id'];
 
+/** Scribe v3 while its audio streams. It is a mode of that model, so it shares the ID and the key. */
+export const scribeLive = {
+  id: 'elevenlabs-scribe-v3',
+  company: 'elevenlabs',
+  label: 'ElevenLabs',
+  model: 'scribe_v3_live',
+  name: 'Scribe v3 Live',
+  rate: '$0.22 per audio hour, billed per second.'
+} as const;
+
 /** A company with one saved key for all its models. Anthropic has no transcription model. */
 export type KeyProvider = (typeof providerOptions)[number]['company'] | 'anthropic';
 

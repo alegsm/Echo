@@ -7,7 +7,7 @@
   import DashboardCard from '../layout/DashboardCard.svelte';
   import KeyEditor from './KeyEditor.svelte';
   import { createProviderController } from './provider-controller';
-  import { modelFacts, modelLabel, names, sharingNotice, type ProviderOperation } from './provider-selection';
+  import { hostedModel, modelFacts, modelLabel, names, switchNotice, type ProviderOperation } from './provider-selection';
 
   type Provider = typeof providerOptions[number];
   const ctx = getDashboardContext();
@@ -21,9 +21,11 @@
 
 {#snippet modelTile(option: Provider)}
   {@const selected = provider?.id === option.id}
+  {@const model = hostedModel(ctx, option.id) ?? option}
+  {@const notice = switchNotice(ctx, option.id)}
   <!-- A pending save uses aria-disabled so the chosen tile keeps keyboard focus. selectProvider guards the lock. -->
-  <button {@attach dashboardGlow} id="provider-{option.id}" type="button" class="provider" aria-label={modelLabel(option.id)} aria-describedby="provider-facts-{option.id}{warning(option.id) ? ` provider-warning-${option.id}` : ''}" class:echo-lit={selected} aria-pressed={selected} aria-disabled={providerLocked() && !selected} onclick={() => void selectProvider(option.id)}>
-    <span><b>{option.label}</b><small>{names[option.model]}</small><span id="provider-facts-{option.id}">{#each modelFacts(option) as fact (fact)}<small>{fact}</small>{/each}{#if sharingNotice(ctx.settings(), option.id)}<small>{sharingNotice(ctx.settings(), option.id)}</small>{/if}{#if configured(option.id)}<small>Configured</small>{/if}</span></span>
+  <button {@attach dashboardGlow} id="provider-{option.id}" type="button" class="provider" aria-label={modelLabel(model)} aria-describedby="provider-facts-{option.id}{warning(option.id) ? ` provider-warning-${option.id}` : ''}" class:echo-lit={selected} aria-pressed={selected} aria-disabled={providerLocked() && !selected} onclick={() => void selectProvider(option.id)}>
+    <span><b>{option.label}</b><small>{names[model.model]}</small><span id="provider-facts-{option.id}">{#each modelFacts(model) as fact (fact)}<small>{fact}</small>{/each}{#if notice}<small>{notice}</small>{/if}{#if configured(option.id)}<small>Configured</small>{/if}</span></span>
     {#if warning(option.id)}<span id="provider-warning-{option.id}" class="warning" role="img" aria-label="Credential needs attention">⚠</span>
     {:else if selected}<svg class="selected-mark" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="m5 12 4 4L19 6" /></svg>{/if}
   </button>

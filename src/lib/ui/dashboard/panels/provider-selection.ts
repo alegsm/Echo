@@ -1,28 +1,46 @@
 import {
-  chooseModel, needsHostedModel, providerOptions, retiredAccounts, savedKey, selectedProvider,
-  type EchoSettings, type ProviderId
+  chooseModel, needsHostedModel, providerOptions, retiredAccounts, savedKey, scribeLive, selectedProvider,
+  type EchoSettings, type HostedMode, type ProviderId
 } from '#lib/core/settings.ts';
 import type { DestinationConsent, EchoSnapshot } from '#lib/core/types.ts';
 import type { DashboardContext } from '../context';
 import { acceptsFavorites } from './languages-controller';
 
+/** A Hosted model as it is named and priced. Live is one of its own here, not in the catalog. */
+export type HostedModel = typeof providerOptions[number] | typeof scribeLive;
+
 export const names = {
     'whisper-large-v3-turbo': 'Whisper Large v3 Turbo',
     'gpt-transcribe': 'GPT-Transcribe',
     'scribe_v3': 'Scribe v3',
-    'nova-3': 'Nova-3'
-  } satisfies Record<typeof providerOptions[number]['model'], string>;
+    'nova-3': 'Nova-3',
+    [scribeLive.model]: scribeLive.name
+  } satisfies Record<HostedModel['model'], string>;
 
 export const chooseAnotherModel = 'Choose another model in Transcription > Hosted models.';
 
+type ModeContext = Pick<DashboardContext, 'settings' | 'permissions' | 'snapshot'>;
+
+/** Live runs only on a Mac. Native says so with the platform, or with a snapshot in which Live is in force.
+ * Without either, this is not a Mac. */
+export function offersLive(ctx: Pick<ModeContext, 'permissions' | 'snapshot'>) {
+  return ctx.permissions()?.platform === 'macos' || ctx.snapshot().live === true;
+}
+
+/** What a Hosted selection records with. This alone decides whether Scribe v3 is Live, as `runs_live` in
+ * src-tauri does for a recording. */
+export function hostedModel(ctx: ModeContext, providerId: EchoSettings['providerId']): HostedModel | undefined {
+  return providerId === scribeLive.id && ctx.settings().scribeMode === 'live' && offersLive(ctx)
+    ? scribeLive : selectedProvider({ providerId });
+}
+
 /** A model's full name, or the request to choose one when Echo no longer offers it. */
-export function modelLabel(providerId: EchoSettings['providerId']) {
-  const option = selectedProvider({ providerId });
-  return option ? `${option.label} ${names[option.model]}` : chooseModel;
+export function modelLabel(model?: HostedModel) {
+  return model ? `${model.label} ${names[model.model]}` : chooseModel;
 }
 
 /** Where a model runs, what it accepts and what its provider charges. */
-export function modelFacts({ id, label, rate }: typeof providerOptions[number]) {
+export function modelFacts({ id, label, rate }: HostedModel) {
   const accepts = ['Phrasebook terms'];
   if (id === 'groq-whisper-turbo' || id === 'openai-gpt-4o-mini-transcribe') accepts.push('custom prompt');
   if (acceptsFavorites(id)) accepts.push('favorite languages in Dynamic mode');
@@ -45,10 +63,14 @@ export const modelOptions: Partial<Record<ProviderId, ModelOption>> = {
   }
 };
 
-/** Shown wherever recordings can start going to a provider that would train on them. */
-export function sharingNotice(settings: EchoSettings, id: ProviderId) {
+export const liveNotice = 'Scribe v3 Live sends audio to ElevenLabs as you speak. ElevenLabs bills every second, including silence. Phrasebook terms cost extra.';
+export const scribeRetention = "Zero retention requires an ElevenLabs enterprise account. Echo doesn't request it.";
+
+/** Shown wherever recordings can start going to a provider that would train on them, or that hears them live. */
+export function switchNotice(ctx: ModeContext, id: ProviderId) {
+  if (hostedModel(ctx, id) === scribeLive) return liveNotice;
   const option = modelOptions[id];
-  return option?.key === 'deepgramShareAudio' && settings.deepgramShareAudio ? `${option.label} is on for Deepgram.` : '';
+  return option?.key === 'deepgramShareAudio' && ctx.settings().deepgramShareAudio ? `${option.label} is on for Deepgram.` : '';
 }
 
 /** What the last status read says about a local model or language. `unsupported` means this device or build cannot run it. */
@@ -82,6 +104,8 @@ export function selectionLocked(ctx: SelectionContext, operation: ProviderOperat
   return operation.busy || !!operation.appleInstalling || recording(ctx);
 }
 
+const optionFailed = 'Setting could not be saved. Try again.';
+
 /** Flips one model setting and returns an error message if the committed value did not change. */
 export async function saveModelOption(ctx: SelectionContext, operation: ProviderOperation, key: ModelOption['key']) {
   if (operation.busy) return;
@@ -91,7 +115,22 @@ export async function saveModelOption(ctx: SelectionContext, operation: Provider
     await ctx.updateSettings({ [key]: next });
   } catch {
     // The store reloads before rejecting, so a commit whose reply was lost already shows.
-    if (ctx.settings()[key] !== next) return 'Setting could not be saved. Try again.';
+    if (ctx.settings()[key] !== next) return optionFailed;
+  } finally {
+    operation.busy = false;
+  }
+}
+
+/** Saves the mode, and nothing else, against the revision on screen. Returns a message if it was not committed. */
+export async function saveScribeMode(ctx: SelectionContext, operation: ProviderOperation, mode: HostedMode) {
+  if (selectionLocked(ctx, operation)) return;
+  const revision = ctx.settingsRevision?.();
+  operation.busy = true;
+  try {
+    await ctx.updateSettings({ scribeMode: mode }, revision === undefined ? undefined : { revision });
+  } catch {
+    // The store reloads before rejecting, so a commit whose reply was lost already shows.
+    if (ctx.settings().scribeMode !== mode) return optionFailed;
   } finally {
     operation.busy = false;
   }

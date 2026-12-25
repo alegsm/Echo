@@ -1,18 +1,22 @@
 <script lang="ts">
   import { hostedLanguageNotice } from './languages-controller';
   import { onDestroy, onMount, tick } from 'svelte';
-  import { needsHostedModel, providerOptions, ratesCheckedOn, type ProviderId } from '#lib/core/settings.ts';
+  import { needsHostedModel, providerOptions, ratesCheckedOn, scribeLive, type ProviderId } from '#lib/core/settings.ts';
   import { getDashboardContext, getKeys } from '../context';
   import DashboardCard from '../layout/DashboardCard.svelte';
   import ModelHeading from './ModelHeading.svelte';
   import ModelOption from './ModelOption.svelte';
+  import ScribeMode from './ScribeMode.svelte';
   import KeyEditor from './KeyEditor.svelte';
   import { keyStates } from './key-controller';
   import { keyInvalid, keySaved } from './provider-controller';
   import type { AppleController } from './apple-speech-controller';
   import type { LocalModelController } from './local-model-controller';
   import { fallbackView, needsAttention, saveFallback, watchRecentFallbacks, type RecentFallbacks } from './fallback-controller';
-  import { modelFacts, modelLabel, modelOptions, names, operationFor, selectionLocked, saveDestination, type ProviderOperation } from './provider-selection';
+  import {
+    hostedModel, modelFacts, modelLabel, modelOptions, names, offersLive, operationFor, selectionLocked, saveDestination, scribeRetention,
+    type ProviderOperation
+  } from './provider-selection';
 
   let { models, apple }: { models: LocalModelController[]; apple: AppleController } = $props();
   const ctx = getDashboardContext();
@@ -98,15 +102,22 @@
 <p class="catalog-note" id="hosted-notice">Hosted recordings go to the provider you choose. Each provider requires an API key and may charge for use. Rates are US dollars, checked {ratesCheckedOn}. {hostedLanguageNotice}</p>
 {#each providerOptions as option, index (option.id)}
   {@const id = option.id}
+  {@const scribe = id === scribeLive.id}
+  {@const model = hostedModel(ctx, id) ?? option}
   {@const saved = keySaved(ctx, id)}
   {@const active = ctx.settings().transcriptionSource === 'hosted' && ctx.settings().providerId === id}
   {@const setting = modelOptions[id]}
   {@const action = saved ? 'Manage key' : 'Add key'}
   {@const attention = active && needsAttention(recent, id)}
-  <article id="provider-{id}" class="model-card" class:active aria-label={modelLabel(id)} aria-describedby={attention ? 'hosted-attention' : undefined}>
+  {@const keyWarning = saved && keyInvalid(ctx, id)
+    ? ctx.settings().hostedFallback ? 'Check or replace this key to use Hosted.' : 'Key needs attention. Check or replace it before recording.'
+    : active && !saved
+      ? ctx.settings().hostedFallback ? 'Add a key to use Hosted.' : 'A key is required. Select Add key to paste one or find a saved key.'
+      : undefined}
+  <article id="provider-{id}" class="model-card" class:active aria-label={modelLabel(model)} aria-describedby={attention ? 'hosted-attention' : undefined}>
     <DashboardCard padding="14px 15px">
       <div class="model-row">
-        <ModelHeading index={index + 1} name={names[option.model]} detail={option.label} />
+        <ModelHeading index={index + 1} name={names[model.model]} detail={option.label} />
         <div class="actions">
           {#if active}<span class="active-tag"><span aria-hidden="true">✓</span> Active</span>{/if}
           <button type="button" class="manage" aria-label="{action} for {option.label}" aria-expanded={editor === id}
@@ -117,22 +128,22 @@
           </button>
           {#if (saved || unchosen) && !active}
             <!-- Keep the trigger focusable when the dialog closes. activate guards the lock. -->
-            <button type="button" class="use-model" aria-describedby="hosted-notice" aria-label="Use model {names[option.model]}" aria-disabled={locked}
+            <button type="button" class="use-model" aria-describedby="hosted-notice{model === scribeLive ? ' scribe-live-notice' : ''}" aria-label="Use model {names[model.model]}" aria-disabled={locked}
               onclick={(event) => activate(id, event.currentTarget)}>Use model</button>
           {/if}
         </div>
       </div>
       {#if attention}<p class="warning" id="hosted-attention">Hosted needs attention</p>{/if}
-      <ul class="model-facts" aria-label="{names[option.model]} details">
-        {#each modelFacts(option) as fact (fact)}<li>{fact}</li>{/each}
+      <ul class="model-facts" aria-label="{names[model.model]} details">
+        {#each modelFacts(model) as fact (fact)}<li id={fact === model.rate ? `rate-${id}` : undefined}>{fact}</li>{/each}
       </ul>
       {#if editor !== id}<p class="key-state">Key: {keyStates[keys.keyState({ kind: 'speech', id })]}</p>{/if}
-      {#if setting}<ModelOption option={setting} {operation} />{/if}
-      {#if saved && keyInvalid(ctx, id)}
-        <p class="warning">{ctx.settings().hostedFallback ? 'Check or replace this key to use Hosted.' : 'Key needs attention. Check or replace it before recording.'}</p>
-      {:else if active && !saved}
-        <p class="warning">{ctx.settings().hostedFallback ? 'Add a key to use Hosted.' : 'A key is required. Select Add key to paste one or find a saved key.'}</p>
+      {#if scribe && offersLive(ctx)}
+        <ScribeMode {operation} rate="rate-{id}" warning={keyWarning && `key-warning-${id}`} />
       {/if}
+      {#if setting}<ModelOption option={setting} {operation} />{/if}
+      {#if scribe}<p class="retention">{scribeRetention}</p>{/if}
+      {#if keyWarning}<p class="warning" id="key-warning-{id}">{keyWarning}</p>{/if}
       {#if active}{@render localFallback()}{/if}
       {#if error?.id === id && !active}<p role="alert">{error.message}</p>{/if}
       {#if editor === id}<KeyEditor use={{ kind: 'speech', id }} />{/if}
@@ -152,7 +163,7 @@
   .fallback button { min-height: 24px; padding: 0; background: transparent; box-shadow: none; color: var(--tone-record); font: inherit; }
   label { font: var(--t-label); color: var(--echo-fg); }
   .recommended { color: var(--tone-record); }
-  .key-state { font: var(--t-meta); color: var(--echo-fg-2); margin: 0; }
+  .key-state, .retention { font: var(--t-meta); color: var(--echo-fg-2); margin: 0; }
   .warning, [role=alert] { font: var(--t-meta); color: var(--tone-handsfree); margin: 0; }
   [role=alert] { color: var(--tone-error-text); }
 </style>

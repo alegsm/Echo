@@ -184,6 +184,18 @@ async function harness({ source = 'Fn', repeat = true, recorded = false, grainMs
       } });
       await settle();
     },
+    /** Native has already ended the recording and says so, with a cancel or with nothing wrong. */
+    async hasEnded(error: 'capture_cancelled' | null) {
+      const { intentId, sessionId } = recording!;
+      recording = undefined;
+      publish('stopping');
+      listeners.get('echo-audio-capture')!({ payload: {
+        elapsedMs: 200, limitMs: 600_000, artifactBytes: 0, artifactCount: 0, artifactId: null, callbackCount: 1, error,
+        hasObservedCallback: true, intentId, lastError: error, outcome: error ? 'cancelled' : 'artifact_created',
+        phase: 'idle', purpose: 'push_to_talk', sampleCount: 1, sequence: 1, sessionId
+      } });
+      await settle();
+    },
     /** The microphone goes away. Native refuses everything for the recording from now on. */
     async losesMicrophone() {
       ending = { ...recording!, error: 'device_unavailable' };
@@ -597,5 +609,28 @@ test.each(['held', 'released'])('the user can cancel a %s recording while its re
     await h.advance(5_000);
     expect(h.errors()).toEqual([]);
     expect(h.log.at(-1)![0]).toBe('sends');
+  } finally { await h.dispose(); }
+});
+
+// Keep: an end that names no fault has nothing more to say, so the next press must not wait for a reason.
+test.each([null, 'capture_cancelled'] as const)('a refusal after native ended the recording with %p does not hold up the next press', async (error) => {
+  const h = await harness();
+  try {
+    await h.press();
+    await h.advance(350);
+    h.hold('confirm_live_dictation');
+    h.refuse('confirm_live_dictation');
+    await h.release();
+    await h.advance(151);
+    expect(h.requests('confirm_live_dictation')).toHaveLength(1);
+    await h.hasEnded(error);
+    await h.reply('confirm_live_dictation');
+    expect([h.errors(), canceled(h)]).toEqual([['capture_failed'], ['confirmation_failed']]);
+    h.accept('confirm_live_dictation');
+    await h.press();
+    expect(h.log.at(-1)).toEqual(['records', 501]);
+    await h.advance(1_000);
+    expect(h.log.at(-1)![0]).toBe('sends');
+    expect(h.errors()).toEqual(['capture_failed']);
   } finally { await h.dispose(); }
 });
