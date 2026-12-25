@@ -9,8 +9,12 @@
   import KeyEditor from './KeyEditor.svelte';
   import { keyStates } from './key-controller';
   import { keyInvalid, keySaved } from './provider-controller';
-  import { modelFacts, modelOptions, names, operationFor, selectionLocked, saveDestination, type ProviderOperation } from './provider-selection';
+  import type { AppleController } from './apple-speech-controller';
+  import type { LocalModelController } from './local-model-controller';
+  import { fallbackView, needsAttention, saveFallback, watchRecentFallbacks, type RecentFallbacks } from './fallback-controller';
+  import { modelFacts, modelLabel, modelOptions, names, operationFor, selectionLocked, saveDestination, type ProviderOperation } from './provider-selection';
 
+  let { models, apple }: { models: LocalModelController[]; apple: AppleController } = $props();
   const ctx = getDashboardContext();
   const keys = getKeys();
   const initial = $state<ProviderOperation>({ busy: false });
@@ -20,6 +24,10 @@
   const unchosen = $derived(needsHostedModel(ctx.settings()));
   let editor = $state<ProviderId>();
   let error = $state<{ id: ProviderId; message: string }>();
+  const fallback = $derived(fallbackView(ctx.settings().hostedFallback, models, apple));
+  let fallbackError = $state<string>();
+  const recent = $state<RecentFallbacks>({ models: [] });
+  $effect(watchRecentFallbacks(ctx, recent));
   let mounted = true;
   onMount(() => void keys.refresh());
   onDestroy(() => { mounted = false; });
@@ -36,6 +44,7 @@
   async function activate(id: ProviderId, trigger: HTMLButtonElement) {
     if (!mounted || locked || (!unchosen && !keySaved(ctx, id))) return;
     error = undefined;
+    fallbackError = undefined;
     const message = await saveDestination(ctx, operation, { providerId: id, transcriptionSource: 'hosted' });
     if (!mounted) return;
     if (message) error = { id, message };
@@ -45,7 +54,46 @@
       (next ?? document.querySelector<HTMLElement>('.providers-page .section-heading h2'))?.focus();
     }
   }
+
+  async function chooseFallback(field: HTMLSelectElement) {
+    const choice = fallback.options.find(({ id }) => id === field.value);
+    // The select shows only what is saved, also while a save runs.
+    field.value = fallback.selected;
+    const focused = document.activeElement === field;
+    fallbackError = undefined;
+    const message = await saveFallback(ctx, operation, choice);
+    if (!mounted) return;
+    fallbackError = message;
+    if (message) {
+      // The message sends the user to Local models, which must not show an old status.
+      for (const model of models) void model.refresh();
+      void apple.read();
+    }
+    // The lock disables the select, which can drop its focus.
+    await tick();
+    if (focused && document.activeElement === document.body) field.focus();
+  }
 </script>
+
+{#snippet localFallback()}
+  <div class="fallback">
+    <div class="fallback-choice">
+      <label for="hosted-fallback">Local fallback</label>
+      {#if fallback.recommended}<span class="recommended" id="hosted-fallback-recommended">Recommended</span>{/if}
+      <select id="hosted-fallback" class="language-picker" value={fallback.selected} disabled={locked}
+        aria-describedby="{fallback.recommended ? 'hosted-fallback-recommended' : 'hosted-fallback-status'} hosted-fallback-help{fallbackError ? ' hosted-fallback-error' : ''}"
+        onchange={(event) => void chooseFallback(event.currentTarget)}>
+        {#each fallback.options as { id, label, disabled } (id)}<option value={id} {disabled}>{label}</option>{/each}
+      </select>
+    </div>
+    {#if fallback.status}
+      <p><span id="hosted-fallback-status">{fallback.status}</span>
+        {#if fallback.link}<button type="button" onclick={() => ctx.openModels?.('local')}>Local models</button>{/if}</p>
+    {/if}
+    <p id="hosted-fallback-help">Applies to all Hosted models.</p>
+    {#if fallbackError}<p id="hosted-fallback-error" role="alert">{fallbackError}</p>{/if}
+  </div>
+{/snippet}
 
 <p class="catalog-note" id="hosted-notice">Hosted recordings go to the provider you choose. Each provider requires an API key and may charge for use. Rates are US dollars, checked {ratesCheckedOn}. {hostedLanguageNotice}</p>
 {#each providerOptions as option, index (option.id)}
@@ -54,7 +102,8 @@
   {@const active = ctx.settings().transcriptionSource === 'hosted' && ctx.settings().providerId === id}
   {@const setting = modelOptions[id]}
   {@const action = saved ? 'Manage key' : 'Add key'}
-  <article id="provider-{id}" class="model-card" class:active>
+  {@const attention = active && needsAttention(recent, id)}
+  <article id="provider-{id}" class="model-card" class:active aria-label={modelLabel(id)} aria-describedby={attention ? 'hosted-attention' : undefined}>
     <DashboardCard padding="14px 15px">
       <div class="model-row">
         <ModelHeading index={index + 1} name={names[option.model]} detail={option.label} />
@@ -73,16 +122,18 @@
           {/if}
         </div>
       </div>
+      {#if attention}<p class="warning" id="hosted-attention">Hosted needs attention</p>{/if}
       <ul class="model-facts" aria-label="{names[option.model]} details">
         {#each modelFacts(option) as fact (fact)}<li>{fact}</li>{/each}
       </ul>
       {#if editor !== id}<p class="key-state">Key: {keyStates[keys.keyState({ kind: 'speech', id })]}</p>{/if}
       {#if setting}<ModelOption option={setting} {operation} />{/if}
       {#if saved && keyInvalid(ctx, id)}
-        <p class="warning">Key needs attention. Check or replace it before recording.</p>
+        <p class="warning">{ctx.settings().hostedFallback ? 'Check or replace this key to use Hosted.' : 'Key needs attention. Check or replace it before recording.'}</p>
       {:else if active && !saved}
-        <p class="warning">A key is required. Select Add key to paste one or find a saved key.</p>
+        <p class="warning">{ctx.settings().hostedFallback ? 'Add a key to use Hosted.' : 'A key is required. Select Add key to paste one or find a saved key.'}</p>
       {/if}
+      {#if active}{@render localFallback()}{/if}
       {#if error?.id === id && !active}<p role="alert">{error.message}</p>{/if}
       {#if editor === id}<KeyEditor use={{ kind: 'speech', id }} />{/if}
     </DashboardCard>
@@ -94,6 +145,13 @@
   button { display: inline-flex; gap: 6px; align-items: center; border: 0; border-radius: var(--r-bar); background: var(--echo-fill-1); box-shadow: inset 0 0 0 1px var(--echo-fill-3); padding: 7px 13px; min-height: 34px; color: var(--echo-fg); font: 500 13px/1.3 var(--font); cursor: pointer; }
   .manage:enabled:hover, button[aria-expanded=true] { background: var(--echo-fill-3); }
   button:disabled, button[aria-disabled=true] { opacity: .55; cursor: default; }
+  .fallback { display: grid; gap: 4px; font: var(--t-meta); color: var(--echo-fg-2); }
+  .fallback p { margin: 0; }
+  .fallback-choice { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; }
+  .fallback-choice select { flex: 1 1 220px; }
+  .fallback button { min-height: 24px; padding: 0; background: transparent; box-shadow: none; color: var(--tone-record); font: inherit; }
+  label { font: var(--t-label); color: var(--echo-fg); }
+  .recommended { color: var(--tone-record); }
   .key-state { font: var(--t-meta); color: var(--echo-fg-2); margin: 0; }
   .warning, [role=alert] { font: var(--t-meta); color: var(--tone-handsfree); margin: 0; }
   [role=alert] { color: var(--tone-error-text); }

@@ -51,6 +51,9 @@ export function sharingNotice(settings: EchoSettings, id: ProviderId) {
   return option?.key === 'deepgramShareAudio' && settings.deepgramShareAudio ? `${option.label} is on for Deepgram.` : '';
 }
 
+/** What the last status read says about a local model or language. `unsupported` means this device or build cannot run it. */
+export type Readiness = 'checking' | 'ready' | 'missing' | 'not_ready' | 'unsupported';
+
 export type ProviderOperation = {
   busy: boolean;
   appleInstalling?: boolean;

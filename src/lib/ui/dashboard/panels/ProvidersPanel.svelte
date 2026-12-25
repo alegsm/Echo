@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { localLabel, providerOptions, selectedProvider, type TranscriptionSource } from '#lib/core/settings.ts';
+  import { localLabel, localName, providerOptions, selectedProvider, type TranscriptionSource } from '#lib/core/settings.ts';
   import { getDashboardContext } from '../context';
   import PageHeader from '../layout/PageHeader.svelte';
   import { keySaved } from './provider-controller';
@@ -17,6 +17,8 @@
   const local = $derived(ctx.settings().transcriptionSource === 'local');
   const selected = $derived(selectedProvider(ctx.settings()));
   const needsKey = $derived(!local && !!selected && !keySaved(ctx, selected.id));
+  const fallback = $derived(ctx.settings().hostedFallback);
+  const fallbackName = $derived(fallback ? localName(fallback.model, fallback.model === 'apple-speech' ? fallback.locale : undefined) : 'None');
   const destination = $derived(local
     ? localLabel(ctx.settings().localModel, ctx.settings().appleSpeechLocale)
     : modelLabel(ctx.settings().providerId));
@@ -27,7 +29,13 @@
 <div class="providers-page">
   <PageHeader title="Transcription">
     {#snippet actions()}
-      <span class="destination" role="status">Next recording · <strong>{destination}</strong>{#if needsKey} · Key required{/if}</span>
+      <span class="destination" role="status">Next recording ·
+        {#if !local && selected}
+          <strong><span class="sr-only">Hosted model</span> {destination}</strong>
+          <span aria-hidden="true">→</span>
+          <strong><span class="sr-only">Local fallback</span> {fallbackName}</strong>
+          {#if needsKey}· {fallback ? 'Add a key to use Hosted.' : 'Key required'}{/if}
+        {:else}<strong>{destination}</strong>{/if}</span>
     {/snippet}
   </PageHeader>
   <LocalModelSession>
@@ -56,7 +64,7 @@
               <AppleSpeechCard {apple} noHostedKeys={saved === 0} />
             {/if}
           {:else}
-            <HostedModels />
+            <HostedModels {models} {apple} />
           {/if}
         </div>
       {/if}
@@ -68,7 +76,10 @@
   .providers-page { display: flex; flex-direction: column; flex: 1; min-height: 0; }
   .destination { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 0 0 3px; font: var(--t-meta); color: var(--echo-fg-2); text-shadow: var(--echo-field-halo); }
   .destination::before { content: ''; background: var(--tone-record); width: 6px; height: 6px; border-radius: 50%; margin-right: 2px; }
-  strong { color: var(--echo-fg); font-weight: 550; }
+  /* Keeps the page title clear of a long pair until the header wraps. */
+  @media (min-width: 768px) { .destination { max-width: min(460px, 100vw - 468px); } }
+  .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  strong { min-width: 0; overflow-wrap: anywhere; color: var(--echo-fg); font-weight: 550; }
   .sections { display: grid; flex: none; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--card-gap); margin: 10px 4px 0; }
   .compact { gap: 10px; }
   .section-heading { display: flex; flex: none; align-items: center; justify-content: space-between; gap: 8px; margin: 12px 4px 6px; text-shadow: var(--echo-field-halo); }

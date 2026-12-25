@@ -469,7 +469,7 @@ Missing, null, duplicate or contradictory evidence fails validation. Restore a p
 
 ### Hosted fallback
 
-`hostedFallback` names one installed local model that may finish a Hosted dictation after the provider fails. No screen offers this choice yet.
+`hostedFallback` names one installed local model that may finish a Hosted dictation after the provider fails. The dashboard offers the choice in **Transcription > Hosted models**, on the card of the active Hosted model. Changing or clearing it drops a failed dictation that still waits for its local retry.
 
 The settings row holds `{model}` for Parakeet or `{model, locale}` for Apple Speech, which needs its exact language. The row has no `hostedFallback` key while no fallback is chosen. Unknown fields, duplicate keys, an explicit null in the row, an unknown model, or a language on Parakeet fail validation. The choice is separate from Local mode: it never changes `transcriptionSource`, `localModel` or `appleSpeechLocale`, and it leaves the `schema_meta` marker alone.
 

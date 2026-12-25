@@ -1,5 +1,6 @@
 //! The app around a local fallback: a real request to a server on this machine, saved keys in
 //! memory, a temporary History and one delivery. The local engine answers in this process.
+mod settings_change;
 use super::super::{execute, interrupted_action, recover, Loopback, TranscribeArtifactRequest};
 use super::fallback::{chosen, Helper};
 use super::*;

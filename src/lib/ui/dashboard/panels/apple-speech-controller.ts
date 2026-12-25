@@ -1,6 +1,6 @@
 import type { AppleApproval, AppleAsset, AppleSnapshot, AppleSpeechClient } from '#lib/runtime/desktop/apple-speech-client.ts';
 import type { DashboardContext } from '../context';
-import { recording, saveDestination, selectionLocked, type ProviderOperation } from './provider-selection';
+import { recording, saveDestination, selectionLocked, type ProviderOperation, type Readiness } from './provider-selection';
 
 export type AppleView = {
   status?: AppleSnapshot;
@@ -53,6 +53,16 @@ export function createAppleController(
   function visible() {
     return !!ctx.settings().appleSpeechLocale || view.readFailed ||
       (!!view.status && view.status.availability !== 'unsupported');
+  }
+
+  /** Reports one exact language, or without a tag whether any language is installed. */
+  function readiness(tag?: string): Readiness {
+    const { status, readFailed } = view;
+    if (readFailed) return 'not_ready';
+    if (!status) return 'checking';
+    if (status.availability !== 'available') return status.availability === 'unsupported' ? 'unsupported' : 'not_ready';
+    const installed = tag === undefined ? Object.values(status.locales).includes('installed') : status.locales[tag] === 'installed';
+    return installed ? 'ready' : 'missing';
   }
 
   function attach(node: HTMLElement) {
@@ -222,7 +232,7 @@ export function createAppleController(
     return () => { disposed = true; unlisten?.(); };
   }
 
-  return { view, mount, attach, visible, active, locale, locked, install, cancel, read, syncRevision, focusLanguage,
+  return { view, mount, attach, visible, readiness, active, locale, locked, install, cancel, read, syncRevision, focusLanguage,
     activate: () => switchWithFocus(activate), hosted: () => switchWithFocus(hosted),
     savedLocale: () => ctx.settings().appleSpeechLocale };
 }
