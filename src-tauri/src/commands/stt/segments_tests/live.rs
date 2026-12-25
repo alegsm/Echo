@@ -4,7 +4,7 @@ use super::super::{execute, TranscribeArtifactRequest};
 use super::*;
 use crate::audio::{
     tests::fixtures::{observe_capture, owner, FakeBackend, FakeInput},
-    AudioCapturePolicy, CancelCapture, CaptureError, CaptureErrorCode, CapturePhase,
+    AudioCapturePolicy, CancelCapture, CaptureError, CaptureErrorCode, CaptureEvent, CapturePhase,
     DesktopAudioCapture, StopCapture,
 };
 use crate::commands::audio_capture::start_fixture_capture;
@@ -46,6 +46,9 @@ pub(super) type Outcome = Result<TranscribeArtifactResult, SttJobError>;
 
 type Act = Box<dyn FnOnce() + Send>;
 
+/// Runs in the capture event of this name.
+type During = (&'static str, Box<dyn FnOnce(&CaptureEvent) + Send>);
+
 /// Belongs to one adapter and counts it once that is dropped.
 struct Held(Arc<AtomicUsize>);
 
@@ -74,6 +77,8 @@ pub(super) struct Fixture {
     claims: Arc<Mutex<Vec<AttemptProof>>>,
     /// Runs once, after the next stop was announced and before its recording is complete.
     stopping: Arc<Mutex<Option<Act>>>,
+    /// Runs once, on the thread of the capture and right after the app saw the event.
+    during: Arc<Mutex<Option<During>>>,
     /// The state of every job event, with the intent it names.
     events: Arc<Mutex<Vec<(String, String)>>>,
     db: PathBuf,
@@ -141,6 +146,7 @@ impl Fixture {
             .manage(EchoRuntime::default())
             .manage(reqwest::Client::builder().proxy(nowhere).build().unwrap())
             .invoke_handler(tauri::generate_handler![
+                crate::commands::audio_capture::confirm_live_dictation,
                 crate::commands::apple_speech::get_apple_speech_status,
                 crate::commands::credentials::provider_api_key_presence,
                 crate::commands::local_models::get_local_engine_status,
@@ -198,11 +204,18 @@ impl Fixture {
         let claims = Arc::<Mutex<Vec<_>>>::default();
         let stopping = Arc::<Mutex<Option<Act>>>::default();
         let (named, stops) = (claims.clone(), stopping.clone());
+        let during = Arc::<Mutex<Option<During>>>::default();
+        let held = during.clone();
         let capture = observe_capture(
             backend.with_format(16_000, 1),
             limits,
             Arc::new(move |event| {
                 super::super::capture_event(&handle, &event);
+                let own = |(outcome, _): &mut During| *outcome == event.outcome;
+                let act = held.lock().unwrap().take_if(own);
+                if let Some((_, act)) = act {
+                    act(&event);
+                }
                 let runtime = handle.state::<EchoRuntime>();
                 let _ = runtime.apply_capture_event(&event);
                 match event.outcome {
@@ -239,6 +252,7 @@ impl Fixture {
             dropped,
             claims,
             stopping,
+            during,
             events,
             db,
             _root: root,
@@ -271,6 +285,23 @@ impl Fixture {
         let (decide, decided) = oneshot::channel();
         *self.gesture.lock().unwrap() = Some(decided);
         decide
+    }
+
+    /// Stops the thread of the capture in its next `outcome` event, which the app has seen. `act`
+    /// runs there first and its answer comes back. The thread goes on once the sender is dropped.
+    pub fn hold_capture<T: Send + 'static>(
+        &self,
+        outcome: &'static str,
+        act: impl FnOnce(&CaptureEvent) -> T + Send + 'static,
+    ) -> (std::sync::mpsc::Receiver<T>, std::sync::mpsc::Sender<()>) {
+        let (answer, answered) = std::sync::mpsc::channel();
+        let (go_on, waits) = std::sync::mpsc::channel();
+        let act = move |event: &CaptureEvent| {
+            let _ = answer.send(act(event));
+            let _ = waits.recv();
+        };
+        *self.during.lock().unwrap() = Some((outcome, Box::new(act)));
+        (answered, go_on)
     }
 
     pub async fn start(&self, id: &str) -> Result<String, CaptureError> {

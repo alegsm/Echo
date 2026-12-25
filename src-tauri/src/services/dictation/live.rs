@@ -31,7 +31,9 @@ use exchange::Exchange;
 pub(crate) use input::LiveInput;
 use preview::{Previews, Publisher};
 pub(crate) use run::{LivePreviewEvent, LivePublisher, LiveRun, Stream};
-pub(crate) use start::{LiveFactory, LiveStart};
+#[cfg(test)]
+pub(crate) use start::LiveStart;
+pub(crate) use start::{Confirmation, LiveFactory};
 
 use super::SttJobErrorCode;
 use crate::audio::AudioCapturePolicy;

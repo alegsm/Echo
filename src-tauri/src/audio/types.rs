@@ -106,6 +106,9 @@ pub struct CancelCapture {
 pub struct CaptureSessionMetadata {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub microphone_fallback: bool,
+    /// The recording is live, so nothing of it leaves this device before the overlay confirms it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub live_confirmation_required: bool,
     pub session_id: String,
     pub intent_id: String,
     pub purpose: CapturePurpose,

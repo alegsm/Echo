@@ -99,6 +99,8 @@ type HotkeyControllerOptions<Binding extends object> = {
   bindRepeat?(pressedAt: number): Binding | undefined;
   clock?: HotkeyClock;
   onCancel(binding?: Binding): void | boolean | Promise<void | boolean>;
+  /** The press that got this binding can no longer be repeated, so it dictates. Never said after a stop, a cancel or a repeat. */
+  onDecided?(binding: Binding): void;
   onRevoke?(binding: Binding): void;
   onHandsFreeChanged?(active: boolean): void;
   onError?(error: unknown): void;
@@ -129,6 +131,9 @@ class HotkeyController<Binding extends object> {
   private suppressUntilRelease = false;
   private repeating?: Binding;
   private cancelTimer: (() => void) | undefined;
+  /** The first press that a second one can still repeat. */
+  private undecided?: { binding: Binding; pressedAt: number };
+  private cancelDecision?: () => void;
   private readonly clock: HotkeyClock;
   private unlistenFn: (() => void) | undefined;
 
@@ -237,6 +242,8 @@ class HotkeyController<Binding extends object> {
     this.generation += 1;
     this.cancelTimer?.();
     this.cancelTimer = undefined;
+    this.cancelDecision?.();
+    this.undecided = undefined;
     this.state = { phase: 'idle' };
     this.options.onHandsFreeChanged?.(false);
   }
@@ -270,8 +277,29 @@ class HotkeyController<Binding extends object> {
       this.suppressUntilRelease = type === 'press';
       return;
     }
+    this.decide(at);
     this.dispatch({ type: 'debounce', at });
     this.dispatch(type === 'press' ? this.pressInput(at) : { type, at });
+  }
+
+  /** Resolves the first press once `at` is too late for a second one to repeat. */
+  private decide(at: number) {
+    if (!this.undecided || at - this.undecided.pressedAt <= DOUBLE_TAP_MAX_MS) return;
+    const { binding } = this.undecided;
+    this.cancelDecision?.();
+    this.undecided = undefined;
+    this.options.onDecided?.(binding);
+  }
+
+  private scheduleDecision(decision: { binding: Binding; pressedAt: number }, elapsed = 0) {
+    this.undecided = decision;
+    this.cancelDecision = this.clock.schedule(() => {
+      if (this.undecided !== decision) return;
+      // Timer delivery can precede the deadline on the coarsened monotonic clock.
+      const at = this.clock.now();
+      this.decide(at);
+      if (this.undecided === decision) this.scheduleDecision(decision, at - decision.pressedAt);
+    }, DOUBLE_TAP_MAX_MS - elapsed + 1);
   }
 
   private pressInput(at: number): HotkeyInput<Binding> {
@@ -297,6 +325,9 @@ class HotkeyController<Binding extends object> {
     }
     if (effect === 'start') {
       const generation = ++this.generation;
+      if (input.type === 'press' && input.repeat) {
+        this.scheduleDecision({ binding: input.repeat, pressedAt: input.at });
+      }
       let starting: void | boolean | Promise<void | boolean>;
       try {
         starting = this.options.onPress(input.type === 'press' ? input.repeat : undefined);

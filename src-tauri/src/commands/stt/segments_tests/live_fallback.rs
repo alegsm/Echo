@@ -3,6 +3,7 @@
 use super::super::{recover, TranscribeArtifactRequest};
 use super::fallback::{chosen, Helper};
 use super::live::{finish, next, speech, until, End, Fixture, Outcome, HOSTED, KEY, QUIET, SECOND};
+use super::live_confirmation::end_unconfirmed;
 use super::*;
 use crate::audio::{tests::fixtures::owner, CapturePhase, StopCapture};
 use crate::commands::stt::TranscribeArtifactResult;
@@ -588,6 +589,31 @@ fn the_fallback_record_of_a_live_dictation_says_live() {
             );
             let expected = debug.then_some(&expected);
             assert_eq!(fallback.collect::<Vec<_>>(), Vec::from_iter(expected));
+        });
+    }
+}
+
+// Keep: the local model stands in for a provider that failed. A recording that nobody confirmed
+// never had one, so it may not become a dictation that way either.
+#[test]
+fn a_recording_that_nobody_confirms_never_reaches_the_local_model() {
+    for end in ["repeat", "overflow", "drain"] {
+        run(async {
+            let f = Local::new(Protocol::Json);
+            f.store.reset_calls();
+            if end == "repeat" {
+                let session = f.press("one").await;
+                f.speak(SECOND);
+                f.assert_withheld("one").await;
+                f.retire("one", &session).unwrap();
+                tick(Duration::from_secs(20)).await;
+                f.assert_withheld("one").await;
+            } else {
+                end_unconfirmed(&f, end == "overflow").await;
+            }
+            assert_eq!(f.helper.counts(), (0, 0, 0), "{end}");
+            assert_eq!(f.history(), 0);
+            f.check_ended();
         });
     }
 }

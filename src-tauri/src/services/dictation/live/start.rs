@@ -4,12 +4,16 @@ use std::pin::Pin;
 use crate::providers::live::LiveAdapter;
 use crate::services::dictation::FrozenJobSettings;
 
+/// Resolves once it is known whether the key press dictates. Until then the audio stays on this
+/// device: no job is admitted, no key is read and no socket opens. `false` drops it.
+pub(crate) type Confirmation = Pin<Box<dyn Future<Output = bool> + Send>>;
+
 /// What one recording needs to be sent while the user speaks.
 pub(crate) struct LiveStart {
     pub adapter: Box<dyn LiveAdapter>,
-    /// Resolves once it is known whether the key press dictates. Until then the audio stays on
-    /// this device: no job is admitted, no key is read and no socket opens. `false` drops it.
-    pub confirmation: Pin<Box<dyn Future<Output = bool> + Send>>,
+    /// Holds a recording back that the overlay has confirmed. The app has only that one answer.
+    #[cfg(test)]
+    pub confirmation: Confirmation,
 }
 
 type Make = dyn Fn(&FrozenJobSettings, &str) -> Option<LiveStart> + Send + Sync;

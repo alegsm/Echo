@@ -455,6 +455,29 @@ for (const [secondPressAt, repeats] of [[300, true], [500, true], [501, false]])
   });
 }
 
+// Keep: the first press dictates once no second press can repeat, which is strictly after 500 ms on a
+// clock that may lag behind its timers, and on the next press if the timer is late. It is told once,
+// with the binding of that press.
+for (const source of ['Fn', 'Control+Windows', 'Global', 'Fallback']) {
+  test.each([[499, false], [500, false], [501, true]])(`${source}: a second press at %d ms finds the first decided: %p`, async (at, decided) => {
+    for (const late of [false, true]) {
+      const h = createHarness({ nativeAvailable: source === 'Fallback' ? false : undefined, repeatArmed: true, timerSkewMs: 0.9 });
+      const controller = createHotkeyController(h.options);
+      await controller.start();
+      await controller.configure(source === 'Fallback' ? 'Control+Windows' : source, 'Fallback');
+      const edge = await doubleTap({ ...h, clock: late ? { advance: h.clock.elapse } : h.clock }, { secondPressAt: at, source });
+      // The toggle has stopped by now, and a stop decides by itself.
+      const told = decided && !(late && source === 'Fallback');
+      expect(h.decided).toEqual(told ? [h.bindings[0]] : []);
+      expect(h.actions.includes('repeat')).toBe(!decided);
+      edge(false);
+      h.clock.advance(5_000);
+      expect(h.decided).toHaveLength(told ? 1 : 0);
+      await controller.dispose();
+    }
+  });
+}
+
 // Keep: the fallback toggle takes one clock reading per press, and its double-tap check and the press
 // transition both use it. With a clock that moves on every read, a second reading would push this
 // press past 500 ms and into finishing-held.
@@ -682,6 +705,7 @@ function createHarness(config = {}) {
     repeatArmed: config.repeatArmed ?? false,
     bindings: [],
     repeated: [],
+    decided: [],
     fnEnabled: [],
     fnListener: undefined,
     shortcutListener: undefined,
@@ -721,6 +745,7 @@ function createHarness(config = {}) {
       harness.bindings.push(binding);
       return binding;
     },
+    onDecided: (binding) => { harness.decided.push(binding); },
     onRepeatSettled: (binding) => { harness.actions.push('repeat'); harness.repeated.push(binding); },
     onCancel: () => { harness.actions.push('cancel'); harness.actionTimes.push(harness.clock.now()); },
     onHandsFreeChanged: (active) => harness.modes.push(active),

@@ -51,7 +51,7 @@ class DictationController {
     return this.nextOrdinal + 1;
   }
 
-  async start(intentId?: string, repeatOrdinal?: number) {
+  async start(intentId?: string, repeatOrdinal?: number, undecided = false) {
     if (this.options.capture.isHeld()) {
       await this.options.capture.press();
       return this.refreshSnapshot();
@@ -61,7 +61,7 @@ class DictationController {
     this.capture = capture;
     this.publishActions();
     try {
-      const outcome = await this.options.capture.press(intentId, repeatOrdinal === capture.ordinal);
+      const outcome = await this.options.capture.press(intentId, repeatOrdinal === capture.ordinal, undecided);
       if (capture.cancelled) return this.options.state.getSnapshot();
       if (outcome.status !== 'recording' && this.capture === capture) this.capture = undefined;
     } catch (error) {

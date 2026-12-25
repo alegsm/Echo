@@ -42,7 +42,7 @@ import { createDesktopTranscriptDelivery } from '#lib/runtime/desktop/transcript
 import { createReportedTranscriptDelivery } from '#lib/runtime/desktop/reported-transcript-delivery.ts';
 import { setNativeDebugLoggingEnabled } from '#lib/runtime/debug-logging.ts';
 
-type RepeatGesture = { intentId: string; ordinal?: number; claimed: boolean; outcome: RepeatOutcome };
+type RepeatGesture = { intentId: string; ordinal?: number; claimed: boolean; decided: boolean; outcome: RepeatOutcome };
 
 type DesktopRuntimeOptions = {
   boundary: NativeCaptureBoundary;
@@ -105,7 +105,8 @@ class DesktopRuntime implements EchoRuntime {
     this.capture = createCaptureIntentController({
       client: captureClient,
       purpose: 'push_to_talk',
-      onIntent: (id) => this.partialTranscript.begin(id)
+      onIntent: (id) => this.partialTranscript.begin(id),
+      onConfirmationFailed: (error) => void this.failConfirmation(error)
     });
     this.dictation = createDictationController({
       capture: this.capture,
@@ -130,8 +131,13 @@ class DesktopRuntime implements EchoRuntime {
     this.hotkeys = createHotkeyController<RepeatGesture>({
       boundary: options.hotkeyBoundary,
       bindRepeat: () => this.recopyOnDoubleTap ? {
-        intentId: crypto.randomUUID(), ordinal: this.dictation.repeatOrdinal(), claimed: false, outcome: 'cancelled'
+        intentId: crypto.randomUUID(), ordinal: this.dictation.repeatOrdinal(), claimed: false, decided: false,
+        outcome: 'cancelled'
       } : undefined,
+      onDecided: (gesture) => {
+        gesture.decided = true;
+        this.capture.decide(gesture.intentId);
+      },
       onRevoke: ({ intentId }) => {
         void captureClient.cancel(intentId, undefined, 'repeat_revoked').catch(() => undefined);
       },
@@ -146,7 +152,8 @@ class DesktopRuntime implements EchoRuntime {
       onPress: async (gesture) => {
         await this.ready;
         if (gesture?.claimed || this.isDisposed) return false;
-        return (await this.settle(() => this.dictation.start(gesture?.intentId, gesture?.ordinal))).state === 'recording';
+        return (await this.settle(() => this.dictation.start(gesture?.intentId, gesture?.ordinal,
+          gesture?.decided === false))).state === 'recording';
       },
       onRepeatSettled: ({ outcome }) => this.emit({ type: 'repeat_result', outcome }),
       onRelease: async () => { await this.stopRecording(); }
@@ -416,6 +423,15 @@ class DesktopRuntime implements EchoRuntime {
       }
       void this.settle(() => this.dictation.cancel());
     }
+  }
+
+  private async failConfirmation(error: unknown) {
+    this.hotkeys.reset(true);
+    this.retireLevels();
+    await this.settle(async () => {
+      await this.dictation.cancel('confirmation_failed').catch(() => undefined);
+      throw error;
+    });
   }
 
   private async applySettings(settings: EchoSettings) {

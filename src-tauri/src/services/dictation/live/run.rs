@@ -10,7 +10,10 @@ use tokio::runtime::Handle;
 use tokio::time::{timeout_at, Instant};
 
 use super::shown::Shown;
-use super::{LiveControl, LiveFailure, LivePreview, LiveQueue, LiveSession, LiveStart, LiveStep};
+use super::{
+    Confirmation, LiveControl, LiveFailure, LivePreview, LiveQueue, LiveSession, LiveStep,
+};
+use crate::providers::live::LiveAdapter;
 use crate::services::credentials::polish::KeyRef;
 use crate::services::dictation::replacements::Matcher;
 use crate::services::dictation::{
@@ -39,7 +42,8 @@ pub(crate) struct LivePreviewEvent {
 pub(crate) type LivePublisher = Arc<dyn Fn(LivePreviewEvent) + Send + Sync>;
 
 pub(crate) struct LiveRun {
-    pub start: LiveStart,
+    pub adapter: Box<dyn LiveAdapter>,
+    pub confirmation: Confirmation,
     pub queue: LiveQueue,
     /// Frozen when the recording started.
     pub route: Arc<FrozenJobSettings>,
@@ -117,7 +121,8 @@ impl SegmentedDictation {
     /// The order is fixed: the gesture, the job, capacity, the key, the socket.
     async fn converse(self: &Arc<Self>, live: LiveRun) -> Result<Heard, SttJobError> {
         let LiveRun {
-            start,
+            adapter,
+            confirmation,
             queue,
             confirmed,
             newest,
@@ -125,7 +130,7 @@ impl SegmentedDictation {
             ..
         } = live;
         let failed = |failure: LiveFailure| self.provider.live_error(failure.code());
-        if !queue.until(start.confirmation).await.map_err(failed)? {
+        if !queue.until(confirmation).await.map_err(failed)? {
             return Err(job_canceled());
         }
         confirmed();
@@ -138,10 +143,9 @@ impl SegmentedDictation {
         let key = queue.until(key).await.map_err(failed)??;
         let provider = Arc::clone(&self.provider);
         let control = queue.control();
-        let (session, task) =
-            queue.start(start.adapter, key, job.settings.diagnostics, move |key| {
-                provider.refuse_key(key);
-            });
+        let (session, task) = queue.start(adapter, key, job.settings.diagnostics, move |key| {
+            provider.refuse_key(key);
+        });
         Handle::current().spawn(task);
         self.preview_until_finished(&job, session, &control, publish)
             .await

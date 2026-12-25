@@ -15,11 +15,13 @@ test('native client sends metadata-only capture commands', async () => {
   boundary.responses.set('stop_audio_capture', artifact('session-a'));
 
   await client.start('push_to_talk', 'intent-a');
+  await client.confirmLive('intent-a', 'session-a');
   await client.stop('session-a', 'intent-a');
   await client.cancel('intent-a', 'session-a', 'test');
 
   expect(boundary.calls).toEqual([
     ['start_audio_capture', { request: { purpose: 'push_to_talk', intentId: 'intent-a' } }],
+    ['confirm_live_dictation', { request: { intentId: 'intent-a', sessionId: 'session-a' } }],
     ['stop_audio_capture', { request: { sessionId: 'session-a', intentId: 'intent-a' } }],
     ['cancel_audio_capture', { request: { intentId: 'intent-a', sessionId: 'session-a', reason: 'test' } }]
   ]);

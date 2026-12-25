@@ -13,6 +13,7 @@ macro_rules! for_each_echo_command {
             get_fn_key_preference => crate::commands::permissions::get_fn_key_preference,
             list_microphone_inputs => crate::commands::audio_capture::list_microphone_inputs,
             start_audio_capture => crate::commands::audio_capture::start_audio_capture,
+            confirm_live_dictation => crate::commands::audio_capture::confirm_live_dictation,
             stop_audio_capture => crate::commands::audio_capture::stop_audio_capture,
             cancel_audio_capture => crate::commands::audio_capture::cancel_audio_capture,
             get_desktop_runtime_snapshot => crate::commands::stt::get_desktop_runtime_snapshot,
@@ -176,6 +177,31 @@ mod tests {
         ($( $name:ident => $handler:path, )*) => {
             vec![$(stringify!($name)),*]
         };
+    }
+
+    // Keep: whoever may call this command decides that a recording leaves this device.
+    #[test]
+    fn confirm_live_dictation_is_overlay_only() {
+        let names = for_each_echo_command!(collect_command_names);
+        assert!(names.contains(&"confirm_live_dictation"));
+        let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("capabilities");
+        let sources = std::fs::read_dir(directory).unwrap().map(|entry| {
+            let source = std::fs::read(entry.unwrap().path()).unwrap();
+            serde_json::from_slice::<serde_json::Value>(&source).unwrap()
+        });
+        let compiled: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(include_str!("../gen/schemas/capabilities.json")).unwrap();
+        let mut overlays = 0;
+        for capability in sources.chain(compiled.into_values()) {
+            let surface = capability["identifier"].as_str().unwrap();
+            let grants = capability["permissions"].as_array().unwrap();
+            let grant = "allow-confirm-live-dictation";
+            let count = grants.iter().filter(|p| **p == grant).count();
+            let is_overlay = surface == "overlay";
+            assert_eq!(count, usize::from(is_overlay), "{surface} grant");
+            overlays += usize::from(is_overlay);
+        }
+        assert_eq!(overlays, 2, "the source and the compiled grants");
     }
 
     // Keep: only the dashboard may search the OS store, and only after native authorization.
@@ -359,6 +385,7 @@ mod tests {
                 "allow-position-overlay",
                 "allow-set-fn-hotkey-capture-enabled",
                 "allow-start-audio-capture",
+                "allow-confirm-live-dictation",
                 "allow-stop-audio-capture",
                 "allow-cancel-audio-capture",
                 "allow-get-desktop-runtime-snapshot",
@@ -710,6 +737,7 @@ mod tests {
             "allow-compare-audio-artifact",
             "allow-get-audio-capture-snapshot",
             "allow-start-audio-capture",
+            "allow-confirm-live-dictation",
             "allow-stop-audio-capture",
             "allow-cancel-audio-capture",
             "allow-discard-audio-artifact",

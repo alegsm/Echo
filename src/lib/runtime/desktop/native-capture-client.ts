@@ -65,6 +65,8 @@ type NativeCaptureError = {
 
 export type CaptureSession = {
   microphoneFallback?: boolean;
+  /** The recording is live, and native holds all of it back until `confirmLive`. */
+  liveConfirmationRequired?: true;
   channelCount: number;
   intentId: string;
   phase: 'recording';
@@ -121,6 +123,9 @@ export function createNativeCaptureClient(boundary: NativeCaptureBoundary) {
       boundary.invoke<CaptureSession>('start_audio_capture', { request: { purpose, intentId, ...(armRepeat && { armRepeat }) } }),
     repeat: (intentId: string, sessionId?: string) =>
       boundary.invoke<RepeatOutcome>('repeat_paste', { request: { intentId, sessionId } }),
+    /** Lets a live recording go. Native accepts it once, and only for the recording that runs. */
+    confirmLive: (intentId: string, sessionId: string) =>
+      boundary.invoke<void>('confirm_live_dictation', { request: { intentId, sessionId } }),
     stop: (sessionId: string, intentId: string) =>
       boundary.invoke<AudioArtifact>('stop_audio_capture', { request: { sessionId, intentId } }),
     cancel: (intentId: string, sessionId: string | undefined, reason: string) =>

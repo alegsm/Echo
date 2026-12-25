@@ -391,6 +391,7 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
                 .set_phase(active.reservation.generation, CapturePhase::Recording);
             CaptureSessionMetadata {
                 microphone_fallback: active.microphone_fallback,
+                live_confirmation_required: active.live().is_some(),
                 session_id: active.session_id.clone(),
                 intent_id: active.reservation.intent_id.clone(),
                 purpose: active.reservation.purpose,

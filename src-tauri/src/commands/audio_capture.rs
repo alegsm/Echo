@@ -2,7 +2,9 @@ use crate::services::repeat_paste::{Epoch, Outcome, RepeatPaste};
 use serde::Deserialize;
 use tauri::{State, WebviewWindow};
 
-use super::stt::segments::{abandon_live, prepare_live, revoke_superseded, CaptureDictations};
+use super::stt::segments::{
+    abandon_live, confirm_live, prepare_live, revoke_superseded, CaptureDictations,
+};
 use crate::audio::{
     AudioArtifactMetadata, CancelCapture, CaptureError, CaptureErrorCode, CaptureIntent,
     CapturePhase, CapturePurpose, CaptureReservation, CaptureSessionMetadata, DesktopAudioCapture,
@@ -36,10 +38,17 @@ pub struct CancelAudioCaptureRequest {
     reason: String,
 }
 
-struct PendingCapture {
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ConfirmLiveDictationRequest {
+    intent_id: String,
+    session_id: String,
+}
+
+pub(super) struct PendingCapture {
     intent_id: String,
     purpose: CapturePurpose,
-    reservation: CaptureReservation,
+    pub(super) reservation: CaptureReservation,
 }
 
 #[tauri::command]
@@ -221,10 +230,27 @@ async fn start_capture_with<R: tauri::Runtime>(
     begun
 }
 
+/// Starts a capture for an overlay that knows at once that its key press dictates.
 #[cfg(test)]
 pub(super) async fn start_fixture_capture(
     window: &WebviewWindow<tauri::test::MockRuntime>,
     intent_id: &str,
+) -> Result<CaptureSessionMetadata, CaptureError> {
+    use tauri::Manager;
+    let session = start_undecided_capture(window, intent_id, async |_, _| Ok(())).await?;
+    if session.live_confirmation_required {
+        confirm_live(window.app_handle(), intent_id, &session.session_id)?;
+    }
+    Ok(session)
+}
+
+/// Starts a capture and leaves the key press undecided. `authorize` stands for the microphone
+/// permission.
+#[cfg(test)]
+pub(super) async fn start_undecided_capture(
+    window: &WebviewWindow<tauri::test::MockRuntime>,
+    intent_id: &str,
+    authorize: impl AsyncFnOnce(&PendingCapture, &DesktopAudioCapture) -> Result<(), CaptureError>,
 ) -> Result<CaptureSessionMetadata, CaptureError> {
     use tauri::Manager;
     start_capture_with(
@@ -236,7 +262,7 @@ pub(super) async fn start_fixture_capture(
         window,
         &window.state::<DesktopAudioCapture>(),
         window.app_handle().clone(),
-        async |_, _| Ok(()),
+        authorize,
     )
     .await
 }
@@ -333,6 +359,22 @@ async fn begin_capture(
             Err(unavailable("begin_task"))
         }
     }
+}
+
+/// The overlay decided that the key press of this live recording dictates. Until then its audio
+/// waits on this device.
+#[tauri::command]
+pub(crate) async fn confirm_live_dictation<R: tauri::Runtime>(
+    request: ConfirmLiveDictationRequest,
+    window: WebviewWindow<R>,
+) -> Result<(), CaptureError> {
+    use tauri::Manager;
+    if trusted_owner(&window).as_str() != "overlay" {
+        return Err(CaptureError::new(CaptureErrorCode::InvalidOwner, "confirm"));
+    }
+    validate_identifier(&request.intent_id, "intent_id")?;
+    validate_identifier(&request.session_id, "session_id")?;
+    confirm_live(window.app_handle(), &request.intent_id, &request.session_id)
 }
 
 #[derive(serde::Serialize)]
@@ -497,7 +539,7 @@ pub(crate) async fn repeat_paste(
     .unwrap_or(Outcome::Cancelled))
 }
 
-fn cancel_marking_recopy(
+pub(super) fn cancel_marking_recopy(
     runtime: &EchoRuntime,
     capture: &DesktopAudioCapture,
     request: CancelCapture,

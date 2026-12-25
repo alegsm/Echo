@@ -6,20 +6,24 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Manager};
+use tokio::sync::oneshot;
 
 use crate::audio::{
-    ArtifactReleaseDisposition, ArtifactReleaseRequest, CaptureEvent, CapturePhase,
-    DesktopAudioCapture, TrustedCaptureOwner,
+    ArtifactReleaseDisposition, ArtifactReleaseRequest, CaptureError, CaptureErrorCode,
+    CaptureEvent, CapturePhase, CaptureReservation, DesktopAudioCapture, TrustedCaptureOwner,
 };
 use crate::providers::{self, TranscriptionResult};
 use crate::services::credentials::polish::{KeyMetadata, KeyRef, ResolvedKey};
 use crate::services::dictation::fallback::{Failure, Fallback, Open};
-use crate::services::dictation::live::{self, LiveFactory, LiveInput, LivePublisher, LiveRun};
+use crate::services::dictation::live::{
+    self, LiveControl, LiveFactory, LiveInput, LivePublisher, LiveRun,
+};
 use crate::services::dictation::{
     ActiveJob, DispatchGate, FrozenJobSettings, JobRequest, KeyFuture, LocalRecovery,
     SegmentProvider, SegmentPublisher, SegmentedDictation, StartJob, SttJobError, SttJobErrorCode,
     SttJobStage,
 };
+use crate::services::repeat_paste::RepeatPaste;
 use crate::services::transcription_jobs::{too_many_jobs, TranscriptionJobs, MAX_ACTIVE_JOBS};
 use crate::storage::{EchoStorage, KeyStatus, SettingsUpdate};
 
@@ -50,9 +54,16 @@ impl Default for CaptureDictations {
     }
 }
 
-/// The last recording that starts live. It waits here for its first callback.
+/// The last recording that starts live. It waits here for its first callback, and then for the
+/// overlay to confirm that its key press dictates.
 struct PendingLive {
-    intent_id: String,
+    /// Names the capture. It holds neither its settings nor its audio.
+    reservation: CaptureReservation,
+    control: LiveControl,
+    /// `None` until the recording has begun.
+    session_id: Option<String>,
+    /// Lets the audio go. The one confirmation takes it.
+    release: Option<oneshot::Sender<()>>,
     /// `None` once the recording has begun.
     run: Option<LiveRun>,
     /// There was no room for it, so its finished audio must not become a recorded dictation.
@@ -379,7 +390,7 @@ impl CaptureDictations {
         let start = self.live_start();
         start
             .as_ref()
-            .is_some_and(|start| start.refused && start.intent_id == intent_id)
+            .is_some_and(|start| start.refused && start.reservation.intent_id == intent_id)
     }
 
     /// Ends every live dictation that the provider still has. One the local model finishes stays.
@@ -951,10 +962,10 @@ pub(crate) fn revoke_superseded(app: &AppHandle<impl tauri::Runtime>) {
 }
 
 /// Makes a Hosted recording live if the app's factory says so. The app has none yet. The audio
-/// waits in memory until `capture_event` sees the first callback.
+/// waits in memory until `capture_event` sees the first callback and `confirm_live` lets it go.
 pub(crate) fn prepare_live(
     app: &AppHandle<impl tauri::Runtime>,
-    reservation: &crate::audio::CaptureReservation,
+    reservation: &CaptureReservation,
 ) -> Option<LiveInput> {
     if reservation.purpose != crate::audio::CapturePurpose::PushToTalk {
         return None;
@@ -967,12 +978,35 @@ pub(crate) fn prepare_live(
     let dictations = app.state::<CaptureDictations>();
     let runtime = tokio::runtime::Handle::current();
     let (queue, ingress) = live::queue(start.adapter.tail());
-    let input = LiveInput::new(queue.control(), ingress, runtime.clone());
+    let control = queue.control();
+    let input = LiveInput::new(control.clone(), ingress, runtime.clone());
+    let named = CaptureReservation {
+        route: None,
+        replacements: Default::default(),
+        ..reservation.clone()
+    };
+    let (release, released) = oneshot::channel();
+    let confirmed = {
+        let (app, reservation, control) = (app.clone(), named.clone(), control.clone());
+        async move {
+            // The capture may have been canceled since. A stop ends it as well, but marks the
+            // control first.
+            released.await.is_ok()
+                && (app.state::<DesktopAudioCapture>().is_current(&reservation)
+                    || control.stopped().is_some())
+        }
+    };
+    #[cfg(test)]
+    let confirmed = async { confirmed.await && start.confirmation.await };
     let work_epoch = dictations.work_epoch.clone();
     *dictations.live_start() = Some(PendingLive {
-        intent_id: reservation.intent_id.clone(),
+        reservation: named,
+        control,
+        session_id: None,
+        release: Some(release),
         run: Some(LiveRun {
-            start,
+            adapter: start.adapter,
+            confirmation: Box::pin(confirmed),
             queue,
             route: route.clone(),
             replacements: reservation.replacements.clone(),
@@ -993,8 +1027,47 @@ pub(crate) fn abandon_live(app: &AppHandle<impl tauri::Runtime>, intent_id: &str
     if let Some(dictations) = app.try_state::<CaptureDictations>() {
         dictations
             .live_start()
-            .take_if(|start| start.intent_id == intent_id);
+            .take_if(|start| start.reservation.intent_id == intent_id);
     }
+}
+
+/// Lets the audio of the running live recording go, once, because the overlay decided that its
+/// key press dictates.
+pub(crate) fn confirm_live(
+    app: &AppHandle<impl tauri::Runtime>,
+    intent_id: &str,
+    session_id: &str,
+) -> Result<(), CaptureError> {
+    let dictations = app.state::<CaptureDictations>();
+    // The overlay confirms only after the start reply, and `begin_live` has always run by then: the
+    // capture thread calls it inside its first-callback event and sends the reply afterwards.
+    let is_registered = || {
+        let entries = dictations.entries.lock().expect("dictation registry");
+        let entry = entries.get(intent_id);
+        entry.is_some_and(|entry| entry.request.session_id == session_id)
+    };
+    let release = dictations
+        .live_start()
+        .as_mut()
+        .filter(|start| {
+            start.reservation.intent_id == intent_id
+                && start.session_id.as_deref() == Some(session_id)
+        })
+        .filter(|start| {
+            let capture = app.state::<DesktopAudioCapture>();
+            let is_running =
+                capture.is_current(&start.reservation) && start.control.stopped().is_none();
+            // One that found no room ends by itself, and its release reports that.
+            start.refused || is_running && is_registered()
+        })
+        .and_then(|start| start.release.take())
+        .ok_or_else(|| CaptureError::new(CaptureErrorCode::InvalidReservation, "confirm"))?;
+    if let Some(repeat) = app.try_state::<RepeatPaste>() {
+        repeat.revoke(Some(intent_id));
+    }
+    // Nobody receives it when the recording has already failed. Its release reports why.
+    let _ = release.send(());
+    Ok(())
 }
 
 /// Registers a live recording before anything of it is sent.
@@ -1006,8 +1079,11 @@ fn begin_live(
     let run = dictations
         .live_start()
         .as_mut()
-        .filter(|start| start.intent_id == request.intent_id)
-        .and_then(|start| start.run.take());
+        .filter(|start| start.reservation.intent_id == request.intent_id)
+        .and_then(|start| {
+            start.session_id = Some(request.session_id.clone());
+            start.run.take()
+        });
     let Some(run) = run else { return };
     let entry = dictations.register_as(request, false, |request| {
         dictations.native_entry(app, request, None)

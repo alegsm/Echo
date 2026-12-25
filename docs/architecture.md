@@ -193,18 +193,18 @@ The sealed native artifact carries the `Instant` from stop entry through final a
 
 Live dictation sends a Hosted recording while the user speaks. No Live mode is selectable yet: Echo has no live provider and registers no `LiveFactory`, so every recording takes the paths above and none opens a socket. The code below runs in tests, against a provider on loopback.
 
-`prepare_live` in [the capture registry](../src-tauri/src/commands/stt/segments.rs) asks the factory once per push-to-talk recording, with the settings frozen for that recording. Settings and startup never ask. Each key press of the repeat gesture starts a recording and asks once. That recording waits until the gesture is known, so it opens no socket and reads no key. [run.rs](../src-tauri/src/services/dictation/live/run.rs) then follows one order:
+`prepare_live` in [the capture registry](../src-tauri/src/commands/stt/segments.rs) asks the factory once per push-to-talk recording, with the settings frozen for that recording. Settings and startup never ask. Each key press of the repeat gesture starts a recording and asks once. Every live recording then waits for [its confirmation](#confirming-a-live-recording). [run.rs](../src-tauri/src/services/dictation/live/run.rs) then follows one order:
 
 ```text
 first microphone callback -> the dictation is registered
-  -> the gesture is known to dictate
+  -> the overlay confirms that the key press dictates
   -> the job is admitted, and `transcribing` is reported
   -> a provider permit is free
   -> the key is read, once
   -> the socket opens, once
 ```
 
-A gesture that does not dictate drops the audio before the job. The whole recording is one unit of provider work and holds one permit. Echo sends each sample once and never opens a second socket for a recording.
+The whole recording is one unit of provider work and holds one permit. Echo sends each sample once and never opens a second socket for a recording.
 
 [processing.rs](../src-tauri/src/audio/processing.rs) converts the microphone signal to mono 16 kHz PCM16 in windows of 32 ms, through [the shared converter](../src-tauri/src/audio/converter.rs) or voice isolation, and hands it to the session in chunks of 100 ms.
 
@@ -215,6 +215,26 @@ A live job starts before its recording is complete. If the capture ends with an 
 A cancellation, the exit of the overlay, quitting or an interrupted microphone ends the session. An interrupted live recording offers no recovery. A newer recording also ends an older live dictation at once and withdraws its delivery, also when the paste has been claimed but not sent. Text that was already saved stays in History. Without a local fallback a failure ends the recording with an error, and there is no retry. With one, the user keeps speaking and [the local model](#when-the-fallback-runs) transcribes the whole recording. From that moment a newer recording no longer ends it.
 
 While it records, a live dictation keeps at most 390,400 bytes of PCM: twelve seconds of waiting chunks, one chunk being filled and one being sent. If the queue is full, the session fails and Echo does not drop audio silently. Without a local fallback Echo keeps nothing else of the recording. With one, it also keeps the ordinary pieces of at most about twelve seconds, within the [budget of one bundle](#resource-limits).
+
+### Confirming a live recording
+
+The microphone opens with the key press, but a press can still be the first half of [the repeat gesture](#transcript-delivery). Native code therefore holds the audio of every live recording back. Until the overlay confirms the recording, Echo admits no job, takes no provider permit, reads no key, opens no socket and starts no local model.
+
+`prepare_live` closes this gate for every live start, whatever the start request says. The reply to `start_audio_capture` then holds `liveConfirmationRequired: true`. A recording sent in pieces has no such field and waits for nothing.
+
+The overlay decides, in the [hotkey controller](../src/lib/runtime/desktop/hotkey-controller.ts), by whichever comes first:
+
+- More than 500 ms have passed since the first press without a second press. At exactly 500 ms a second press still repeats, so the controller waits for a clock reading above that. If its timer is late, the next press or release decides.
+- The user stops the recording. The overlay confirms it first and then stops it. The three seconds of the drain start at the stop.
+- The start cannot become a repeat, because the setting was off at the press or the recording did not start with the shortcut. The overlay confirms it as soon as native replies.
+
+[The capture controller](../src/lib/runtime/desktop/capture-intent-controller.ts) waits for both the decision and the reply to the start, in either order, and then calls `confirm_live_dictation` with the intent and the session. Native accepts the call once, only from the overlay, and only for the recording that runs. It refuses a recording that was canceled, stopped or replaced. Accepting it also revokes the repeat grant of that press. Before the audio leaves, native checks once more that the recording was not canceled in the meantime.
+
+A repeat gesture, a blocked repeat included, drops the decision before the overlay asks native to cancel the recording. A cancellation, a changed shortcut, a failed start, the end of the recording by native and the exit of the overlay drop it as well. The recording is then never sent. Neither the expiry of the repeat grant nor a cancellation that fails confirms anything. If the confirmation itself fails, the overlay cancels the recording and shows the capture error.
+
+A recording that nobody confirms fills its queue after about twelve seconds, or times out three seconds after it stops. Both end it with an error. The local model does not take it over, because no provider ever had it.
+
+### Where the audio and the words go
 
 The audio goes only to the provider the recording was started with. The words shown while speaking go only to the overlay, in `echo-partial-transcript`, and are never saved or pasted. With **Debug log** on, a session writes one `live_session` line of closed words and numbers. It holds no audio, transcript text, prompt, Phrasebook term, key or URL.
 
@@ -350,7 +370,7 @@ With automatic paste and restoration enabled, the service snapshots text, publis
 
 [Repeat delivery](../src-tauri/src/services/repeat_paste.rs) arms a single-use grant during capture reservation. It starts a read-only History query and a short-lived focus observer alongside microphone startup. Unclaimed evidence expires after 1.25 seconds, allowing IPC slack. The grant has a three-second deadline. Disposal, reconfiguration and owner exit revoke it. Native code checks the capture generation, segment and recovery activity, job sequence, active jobs, pending delivery proofs and clipboard admissions. A completed overlap still invalidates the gesture. Dormant recovery offers and spent unsaved proofs do not count.
 
-[History](../src-tauri/src/storage/history.rs) reads a separate SQLite WAL snapshot without purging. It compares the committed revision and repeat settings, applies the current retention cutoff inclusively, then orders by `julianday(created_at) DESC, id DESC`. There is no page or age limit beyond retention. Eligible text is nonblank, bounded and free of NUL. Manual, copied and pasted entries require no error. Failed delivery qualifies only for `clipboard_failed` or `insertion_failed`. Provider failures with partial speech are skipped. Before publication and again before paste, the grant rechecks the same ID, record revision and exact text. Repeat does no transcription, corrections, Replacements, History mutation or delivery report.
+[History](../src-tauri/src/storage/history.rs) reads a separate SQLite WAL snapshot without purging. It compares the committed revision and repeat settings, applies the current retention cutoff inclusively, then orders by `julianday(created_at) DESC, id DESC`. There is no page or age limit beyond retention. Eligible text is nonblank, bounded and free of NUL. Manual, copied and pasted entries require no error. Failed delivery qualifies only for `clipboard_failed` or `insertion_failed`. Provider failures with partial speech are skipped. Before publication and again before paste, the grant rechecks the same ID, record revision and exact text. Repeat does no transcription, corrections, Replacements, History mutation or delivery report. A live recording made by its first press is [never sent](#confirming-a-live-recording).
 
 The [macOS observer](../src-tauri/src/platform/macos/focus.rs) watches app activation and AX window and field changes. It checks Accessibility without prompting and binds the frontmost process by PID and launch date. It checks the type and owner of the focused window and field, drains queued notifications and confirms the process. Any observed change invalidates the gesture, even if focus returns.
 
@@ -541,7 +561,7 @@ Each variant has its own writer, paths, verification state and leases. Both down
 
 ## IPC and events
 
-[Capabilities](../src-tauri/capabilities/) grant operations per window, and [window_authorization.rs](../src-tauri/src/commands/window_authorization.rs) checks native identity. Capture ownership binds window, session, original intent and purpose. The dashboard has no capture grant; credential entry and settings mutation require dashboard authorization. OS microphone consent and provider authentication are additional independent boundaries.
+[Capabilities](../src-tauri/capabilities/) grant operations per window, and [window_authorization.rs](../src-tauri/src/commands/window_authorization.rs) checks native identity. Capture ownership binds window, session, original intent and purpose. The dashboard has no capture grant and cannot confirm a live recording; credential entry and settings mutation require dashboard authorization. OS microphone consent and provider authentication are additional independent boundaries.
 
 Capture and STT use nested `{request: {...}}` payloads; credential commands retain small flat payloads. The dashboard-only saved-key search takes `{providerId}` and returns only `{outcome}` (`found`, `not_found`, `invalid`, `unavailable`, `already_saved` or `save_failed`); an adoption publishes only its settings revision, with no credential notification. Responses expose identifiers, transcript text and metadata, never raw capture bytes or resolved keys. The dashboard-only `get_launch_at_login_status` command takes no payload and returns `{registered}`; see [background mode](#background-mode). The dashboard-only `get_update_status` and `install_update` commands take no payload and return the `{sequence, status}` envelope that `echo-update-status` carries; see [updates](#updates). `save_provider_credential` is the only command that receives a key. `delete_provider_api_key` deletes only [retired accounts](#retired-speech-models). Neither capability grants generic event emit, clipboard read/write or generic log calls. Rust publishes fixed event names after authorized operations.
 
@@ -722,6 +742,7 @@ The [contribution guide](../CONTRIBUTING.md#tests-and-evidence) owns test conven
 - [Local model tests](../src-tauri/src/services/local_models/tests.rs) cover verification, restart, cancellation and safe removal. [Download tests](../src-tauri/src/services/local_models/tests/loopback.rs) bind a local listener to test redirects, interrupted transfers and resume without contacting Hugging Face.
 - [commands/stt/segments_tests/](../src-tauri/src/commands/stt/segments_tests/): [dispatch.rs](../src-tauri/src/commands/stt/segments_tests/dispatch.rs), [release.rs](../src-tauri/src/commands/stt/segments_tests/release.rs), [capture.rs](../src-tauri/src/commands/stt/segments_tests/capture.rs), [preview.rs](../src-tauri/src/commands/stt/segments_tests/preview.rs), [seam.rs](../src-tauri/src/commands/stt/segments_tests/seam.rs), [repair_lifecycle.rs](../src-tauri/src/commands/stt/segments_tests/repair_lifecycle.rs), [registry.rs](../src-tauri/src/commands/stt/segments_tests/registry.rs) and [deadline.rs](../src-tauri/src/commands/stt/segments_tests/deadline.rs), with fixtures in [mod.rs](../src-tauri/src/commands/stt/segments_tests/mod.rs). These cover ordered completion, silence, cancellation, repair selection, capacity and automatic inactivity retirement.
 - [fallback.rs](../src-tauri/src/commands/stt/segments_tests/fallback.rs) and [fallback_delivery.rs](../src-tauri/src/commands/stt/segments_tests/fallback_delivery.rs): which failures start the local fallback, request and key counts, and one saved and delivered transcript. The provider is a loopback server. The engine answers in the test process or is a small script.
+- [live_confirmation.rs](../src-tauri/src/commands/stt/segments_tests/live_confirmation.rs): which confirmations native accepts, and that a repeat gesture reads no key and opens no socket. [desktop-live-confirmation.test.ts](../tests/desktop-live-confirmation.test.ts) runs the intact renderer around the 500 ms limit against a simulated native side.
 - [services/runtime_tests.rs](../src-tauri/src/services/runtime_tests.rs): newer-capture authority and older completions. [storage/tests.rs](../src-tauri/src/storage/tests.rs): temporary SQLite, validation, cleanup and destination protection.
 
 [Replacement storage tests](../src-tauri/src/storage/replacements_tests.rs) cover saved revisions, reopen and unreadable rules. [Preview tests](../src-tauri/src/commands/stt/segments_tests/preview.rs) exercise overlapping dictations, phrase growth across segments, accepted repairs, continued publication past word and byte limits and full delivery after preview trimming. [The overlay reducer tests](../tests/overlay-preview.test.ts) and [mounted overlay tests](../tests/overlay-animation.test.ts) use a controlled clock to check word identity, caret timing and reduced motion.

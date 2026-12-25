@@ -237,6 +237,12 @@
           "markdownDescription": "Enables the compare_groq_keys command without any pre-configured scope."
         },
         {
+          "description": "Enables the confirm_live_dictation command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-confirm-live-dictation",
+          "markdownDescription": "Enables the confirm_live_dictation command without any pre-configured scope."
+        },
+        {
           "description": "Enables the copy_transcript command without any pre-configured scope.",
           "type": "string",
           "const": "allow-copy-transcript",
@@ -691,6 +697,12 @@
           "type": "string",
           "const": "deny-compare-groq-keys",
           "markdownDescription": "Denies the compare_groq_keys command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the confirm_live_dictation command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-confirm-live-dictation",
+          "markdownDescription": "Denies the confirm_live_dictation command without any pre-configured scope."
         },
         {
           "description": "Denies the copy_transcript command without any pre-configured scope.",

@@ -6,6 +6,7 @@ mod fallback;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod fallback_delivery;
 mod live;
+mod live_confirmation;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod live_fallback;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

@@ -10,6 +10,9 @@ import {
 
 type CaptureAttempt = {
   automaticSessionId?: string;
+  /** The key press dictates. Until then a live recording is not confirmed. */
+  decided: boolean;
+  confirmation?: Promise<void>;
   finalization?: Promise<CaptureStopOutcome>;
   intentId: string;
   isHeld: boolean;
@@ -36,6 +39,8 @@ type CaptureIntentControllerOptions = {
   client: NativeCaptureClient;
   createIntentId?: () => string;
   onIntent?(intentId: string): void;
+  /** The running recording cannot be sent. One that is being stopped reports it with its stop. */
+  onConfirmationFailed?(error: unknown): void;
   purpose: CapturePurpose;
 };
 
@@ -54,7 +59,8 @@ class CaptureIntentController {
     this.createIntentId = options.createIntentId ?? (() => crypto.randomUUID());
   }
 
-  press(intentId?: string, armRepeat = false): Promise<CaptureStartOutcome> {
+  /** `undecided`: the press may still become a repeat gesture, and `decide` tells when it cannot. */
+  press(intentId?: string, armRepeat = false, undecided = false): Promise<CaptureStartOutcome> {
     if (this.isDisposed) {
       return Promise.resolve({ status: 'cancelled', intentId: this.attempt?.intentId });
     }
@@ -64,6 +70,7 @@ class CaptureIntentController {
     const candidate = {
       intentId: intentId ?? this.createIntentId(),
       isHeld: true,
+      decided: !undecided,
       start: undefined as unknown as Promise<CaptureStartOutcome>
     };
     this.attempt = candidate;
@@ -71,6 +78,14 @@ class CaptureIntentController {
     candidate.start = this.captureBarrier.then(() => this.begin(candidate, armRepeat));
     this.setBarrier(candidate.start);
     return candidate.start;
+  }
+
+  /** The press of `intentId` dictates. Native may not have replied to its start yet. */
+  decide(intentId: string) {
+    const attempt = this.attempt;
+    if (!attempt?.isHeld || attempt.intentId !== intentId) return;
+    attempt.decided = true;
+    this.confirmHeld(attempt);
   }
 
   acceptLevel(event: AudioLevel) {
@@ -173,6 +188,7 @@ class CaptureIntentController {
         return { status: 'cancelled', intentId: candidate.intentId };
       }
       candidate.session = session;
+      if (candidate.decided) this.confirmHeld(candidate);
       return { status: 'recording', session };
     } catch (error) {
       candidate.startIssued = false;
@@ -183,12 +199,33 @@ class CaptureIntentController {
     }
   }
 
+  private confirm(candidate: CaptureAttempt, session: CaptureSession) {
+    candidate.confirmation ??= this.options.client.confirmLive(candidate.intentId, session.sessionId);
+    return candidate.confirmation;
+  }
+
+  private confirmHeld(candidate: CaptureAttempt) {
+    if (!candidate.session?.liveConfirmationRequired) return;
+    void this.confirm(candidate, candidate.session).catch((error: unknown) => {
+      if (this.isCurrent(candidate) && candidate.isHeld) this.options.onConfirmationFailed?.(error);
+    });
+  }
+
   private async finalize(candidate: CaptureAttempt, automaticSessionId?: string): Promise<CaptureStopOutcome> {
     const sessionId = candidate.session?.sessionId ?? automaticSessionId;
     if (!sessionId) {
       await this.options.client.cancel(candidate.intentId, undefined, 'released_before_start');
       await candidate.start;
       return { status: 'cancelled', intentId: candidate.intentId };
+    }
+    // A manual stop decides as well. Native ending the recording does not.
+    if (candidate.session?.liveConfirmationRequired && !automaticSessionId) {
+      try {
+        await this.confirm(candidate, candidate.session);
+      } catch (error) {
+        await this.options.client.cancel(candidate.intentId, sessionId, 'confirmation_failed').catch(() => undefined);
+        throw error;
+      }
     }
     const artifact = await this.options.client.stop(sessionId, candidate.intentId);
     return { status: 'captured', artifact, intentId: candidate.intentId };

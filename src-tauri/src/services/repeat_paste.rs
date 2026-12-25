@@ -139,10 +139,15 @@ impl RepeatPaste {
         let handle = app.clone();
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(ARM_TTL).await;
-            if let Ok(mut slot) = handle.state::<Self>().current.lock() {
-                slot.take_if(|arm| Arc::ptr_eq(&live, &arm.live) && arm.grant.is_some());
-            }
+            handle.state::<Self>().expire(&live);
         });
+    }
+
+    /// Ends the arm that `live` belongs to, unless it was claimed.
+    pub(crate) fn expire(&self, live: &Arc<AtomicBool>) {
+        if let Ok(mut slot) = self.current.lock() {
+            slot.take_if(|arm| Arc::ptr_eq(live, &arm.live) && arm.grant.is_some());
+        }
     }
 
     pub(crate) fn claim(&self, intent: &str) -> Result<Grant, Outcome> {
