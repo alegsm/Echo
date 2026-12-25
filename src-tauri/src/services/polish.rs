@@ -548,10 +548,7 @@ impl<'a> Evaluation<'a> {
 
     pub(crate) fn include(&mut self, Report(status, stage): Report) {
         self.response_framing |= status == Status::ResponseFraming;
-        if matches!(
-            stage,
-            Stage::TransportInvoked | Stage::Refused(_) | Stage::Denied(_)
-        ) {
+        if matches!(stage, Stage::TransportInvoked) {
             self.stage = stage;
         }
         if !matches!(self.status, Status::Accepted)

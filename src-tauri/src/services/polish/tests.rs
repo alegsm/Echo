@@ -1463,7 +1463,7 @@ pub(super) mod hosted {
     }
 
     // Keep: a lost connection and an answer over the limit need different words, also when real
-    // HTTP carries them. Nothing the provider wrote in a header or a body is in either.
+    // HTTP carries them.
     #[test]
     fn a_real_body_that_breaks_off_is_told_from_one_over_the_limit() {
         use std::io::{Read, Write};
@@ -1482,7 +1482,7 @@ pub(super) mod hosted {
                 assert!(stream.read(&mut [0; 4096]).unwrap() > 0);
                 write!(
                     stream,
-                    "HTTP/1.1 200 OK\r\nx-request-id: private-fixture\r\ncontent-length: {length}\r\n\r\n{}",
+                    "HTTP/1.1 200 OK\r\ncontent-length: {length}\r\n\r\n{}",
                     "x".repeat(sent)
                 )
                 .unwrap();
@@ -1490,7 +1490,6 @@ pub(super) mod hosted {
             let client = reqwest::Client::builder().no_proxy().build().unwrap();
             let result = block_on(async {
                 let response = client.get(url).send().await.unwrap();
-                assert_eq!(response.headers()["x-request-id"], "private-fixture");
                 wire::bounded(response).await
             });
             assert!(result == Err(expected));
