@@ -843,7 +843,24 @@ fn hesitation_offsets_keep_the_retained_middle_occurrence_and_rebase_the_release
 fn hosted_polish_cancellation_during_lookup_or_response_never_replays_work() {
     use crate::services::polish::HostedFixture;
     tauri::async_runtime::block_on(async {
-        for mode in ["lookup", "owner", "response", "switch", "partial"] {
+        let hosts = Arc::new(Mutex::new(Vec::new()));
+        // OpenAI says "not found" for a model the key may not use, so the permission ends.
+        let fixtures = [
+            (HostedFixture::gpt as fn() -> _, ("failed", "backend")),
+            (HostedFixture::luna, ("revoked", "none")),
+        ];
+        let modes = [
+            "lookup",
+            "owner",
+            "response",
+            "switch",
+            "partial",
+            "not found",
+        ];
+        for ((fixture, (outcome, reason)), mode) in fixtures
+            .into_iter()
+            .flat_map(|fixture| modes.map(|mode| (fixture, mode)))
+        {
             let jobs = TranscriptionJobs::default();
             let provider = Arc::new(FakeProvider {
                 wav_ordinals: true,
@@ -861,7 +878,7 @@ fn hosted_polish_cancellation_during_lookup_or_response_never_replays_work() {
                 })),
             );
             let (_, records) = observe_polish(&run, true);
-            let f = HostedFixture::gpt();
+            let f = fixture();
             assert!(run.polish.set(f.polish.ready().unwrap()).is_ok());
             assert!(run.polish_markers.set(f.markers()).is_ok());
             let calls = Arc::new(AtomicUsize::new(0));
@@ -876,12 +893,19 @@ fn hosted_polish_cancellation_during_lookup_or_response_never_replays_work() {
             }
             let (answer, pending) = tokio::sync::oneshot::channel::<()>();
             let pending = Mutex::new(Some(pending));
-            f.polish.mock_transport(Arc::new(move |_| {
+            let called = hosts.clone();
+            f.polish.mock_transport(Arc::new(move |request| {
+                let host = request.url().host_str().unwrap().to_owned();
+                called.lock().unwrap().push(host);
                 let pending = pending.lock().unwrap().take().unwrap();
                 count.fetch_add(1, Ordering::SeqCst);
                 Box::pin(async move {
                     let _ = pending.await;
-                    Ok((reqwest::StatusCode::UNAUTHORIZED, vec![]))
+                    let status = match mode {
+                        "not found" => reqwest::StatusCode::NOT_FOUND,
+                        _ => reqwest::StatusCode::UNAUTHORIZED,
+                    };
+                    Ok((status, vec![]))
                 })
             }));
             let worker = run.clone();
@@ -905,6 +929,18 @@ fn hosted_polish_cancellation_during_lookup_or_response_never_replays_work() {
                 wait.recv_timeout(Duration::from_secs(3)).unwrap();
             } else {
                 wait_until(|| calls.load(Ordering::SeqCst) > 0).await;
+            }
+            if mode == "not found" {
+                // A refused request leaves the exact text, once, whichever model was asked.
+                answer.send(()).unwrap();
+                let (_, result) = task.await.unwrap().unwrap();
+                let kept = result.provider.transcript;
+                assert_eq!(kept, "we  visit privateSentinel station");
+                assert!(result.edit.is_none());
+                records.expect("hosted", "transport_invoked", outcome, reason);
+                assert_eq!(f.polish.ready().is_none(), outcome == "revoked");
+                assert_eq!(calls.load(Ordering::SeqCst), 1);
+                continue;
             }
             if mode == "switch" {
                 f.switch();
@@ -947,6 +983,9 @@ fn hosted_polish_cancellation_during_lookup_or_response_never_replays_work() {
             }
             assert_eq!(calls.load(Ordering::SeqCst), usize::from(mode != "lookup"));
         }
+        // Owner, response, switch and not found each sent one request to the model's own company.
+        let expected = [["api.groq.com"; 4], ["api.openai.com"; 4]].concat();
+        assert_eq!(*hosts.lock().unwrap(), expected);
     })
 }
 

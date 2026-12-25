@@ -229,12 +229,26 @@ fn polish_commit_selects_one_record_after_storage_and_allows_cancel_during_write
     let jobs = TranscriptionJobs::default();
     let original = "we  walk to the station";
     let accepted = " \t🎧 Mañana\nSur_42\u{2028}¡Ana!\u{2029} \r\n";
-    for phase in ["live", "revoked", "canceled", "writing", "hosted", "off"] {
+    use crate::services::polish::HostedFixture;
+    for phase in [
+        "live",
+        "revoked",
+        "canceled",
+        "writing",
+        "hosted",
+        "off",
+        "luna",
+        "luna canceled",
+    ] {
+        let canceled = matches!(phase, "canceled" | "luna canceled");
         let job = jobs
             .admit_initial(request(phase, "s", "a"), settings())
             .unwrap();
-        let hosted =
-            matches!(phase, "hosted" | "off").then(super::super::polish::HostedFixture::gpt);
+        let hosted = match phase {
+            "hosted" | "off" => Some(HostedFixture::gpt()),
+            "luna" | "luna canceled" => Some(HostedFixture::luna()),
+            _ => None,
+        };
         let engine = if let Some(f) = &hosted {
             f.reply(original, accepted, Arc::default());
             f.polish.ready().unwrap()
@@ -276,7 +290,7 @@ fn polish_commit_selects_one_record_after_storage_and_allows_cancel_during_write
                 )
             });
             attempting.recv().unwrap();
-            if phase == "canceled" {
+            if canceled {
                 cancel();
             }
             if phase == "revoked" {
@@ -298,7 +312,7 @@ fn polish_commit_selects_one_record_after_storage_and_allows_cancel_during_write
             transcript_id: phase.into(),
         };
         let claim = |text: &str| jobs.claim_delivery("dashboard", &proof, text, (true, true));
-        if phase == "canceled" {
+        if canceled {
             assert!(result.is_err());
             assert!(storage.get_transcript(phase).unwrap().is_none());
             assert!(claim(accepted).is_none());

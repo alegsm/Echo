@@ -62,6 +62,11 @@ impl Transport {
                 reqwest::header::HeaderName::from_static("x-api-key"),
                 HeaderValue::from_str(key).map_err(|_| ())?,
             ),
+            HostedModel::Luna => (
+                "https://api.openai.com/v1/responses",
+                AUTHORIZATION,
+                HeaderValue::from_str(&format!("Bearer {key}")).map_err(|_| ())?,
+            ),
         };
         value.set_sensitive(true);
         let mut post = self
@@ -189,15 +194,16 @@ impl Sender {
             .execute(request)
             .await
             .map_err(|()| Status::Failed)?;
-        match status {
-            StatusCode::OK => wire::bounded(response).await.map_err(|()| Status::Failed),
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
-                if authorized() {
-                    self.reader.deny(&self.grant);
-                }
-                Err(Status::Failed)
-            }
-            _ => Err(Status::Failed),
+        let denied = match status {
+            StatusCode::OK => return wire::bounded(response).await.map_err(|()| Status::Failed),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => true,
+            // OpenAI documents 404 as a model it does not find for this key.
+            StatusCode::NOT_FOUND => self.grant.model_id == HostedModel::Luna,
+            _ => false,
+        };
+        if denied && authorized() {
+            self.reader.deny(&self.grant);
         }
+        Err(Status::Failed)
     }
 }

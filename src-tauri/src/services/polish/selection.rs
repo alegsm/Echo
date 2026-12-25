@@ -5,6 +5,7 @@ use crate::providers::keys::KeyProvider;
 pub(crate) enum HostedModel {
     Gpt,
     Haiku,
+    Luna,
 }
 
 impl HostedModel {
@@ -12,6 +13,7 @@ impl HostedModel {
         match self {
             Self::Gpt => KeyProvider::Groq,
             Self::Haiku => KeyProvider::Anthropic,
+            Self::Luna => KeyProvider::OpenAi,
         }
     }
 }
@@ -40,6 +42,7 @@ impl Route {
             Self::S1 => "s1-mini",
             Self::Hosted(HostedModel::Gpt) => "openai/gpt-oss-20b",
             Self::Hosted(HostedModel::Haiku) => "claude-haiku-5-5",
+            Self::Hosted(HostedModel::Luna) => "gpt-6-luna",
         }
     }
 }

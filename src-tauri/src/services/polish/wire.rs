@@ -20,6 +20,14 @@ pub(super) fn request(
     (bytes.len() <= BUDGET).then_some(bytes)
 }
 
+/// The only shape a schema-bound answer may have.
+fn schema() -> Value {
+    json!({
+        "type": "object", "properties": {"dictation": {"type": "string"}},
+        "required": ["dictation"], "additionalProperties": false
+    })
+}
+
 pub(super) fn serialize(
     route: Route,
     text: &str,
@@ -34,10 +42,7 @@ pub(super) fn serialize(
             "min_p": 0.0, "presence_penalty": 0.0, "repeat_penalty": 1.0,
             "seed": 42, "temperature": 0.0, "top_k": 20, "top_p": 1.0,
             "response_format": {"type": "json_schema", "json_schema": {
-                "name": "dictation", "strict": true, "schema": {
-                    "type": "object", "properties": {"dictation": {"type": "string"}},
-                    "required": ["dictation"], "additionalProperties": false
-                }
+                "name": "dictation", "strict": true, "schema": schema()
             }}
         }),
         Route::Hosted(HostedModel::Gpt) => {
@@ -47,19 +52,35 @@ pub(super) fn serialize(
         Route::Hosted(HostedModel::Haiku) => {
             json!({"output_config":{"effort":"low"}})
         }
+        // OpenAI reasons, keeps the request and may pick a dearer tier unless told otherwise.
+        Route::Hosted(HostedModel::Luna) => json!({
+            "reasoning": {"effort": "none"}, "store": false, "service_tier": "default",
+            "text": {"format": {
+                "type": "json_schema", "name": "dictation", "strict": true, "schema": schema()
+            }}
+        }),
     };
     payload["model"] = json!(route.id());
-    let user = json!({"role":"user","content":user});
-    if matches!(route, Route::Hosted(HostedModel::Haiku)) {
-        payload["system"] = json!(system);
-        payload["messages"] = json!([user]);
-    } else {
-        payload["messages"] = json!([{"role":"system", "content":system}, user]);
+    match route {
+        Route::Onivo | Route::S1 | Route::Hosted(HostedModel::Gpt) => {
+            payload["messages"] = json!([
+                {"role":"system", "content":system}, {"role":"user", "content":user}
+            ]);
+        }
+        Route::Hosted(HostedModel::Haiku) => {
+            payload["system"] = json!(system);
+            payload["messages"] = json!([{"role":"user", "content":user}]);
+        }
+        Route::Hosted(HostedModel::Luna) => {
+            payload["instructions"] = json!(system);
+            payload["input"] = json!(user);
+        }
     }
     payload["stream"] = json!(false);
     let limit = match route {
         Route::Hosted(HostedModel::Gpt) => "max_completion_tokens",
-        _ => "max_tokens",
+        Route::Hosted(HostedModel::Luna) => "max_output_tokens",
+        Route::Onivo | Route::S1 | Route::Hosted(HostedModel::Haiku) => "max_tokens",
     };
     payload[limit] = json!(MAX_TOKENS);
     payload.to_string().into_bytes()
@@ -94,7 +115,8 @@ pub(super) fn reply(route: Route, bytes: &[u8]) -> Option<String> {
     }
     let content = match route {
         Route::Hosted(HostedModel::Haiku) => anthropic(&outer)?,
-        _ => chat(&outer)?,
+        Route::Hosted(HostedModel::Luna) => responses(&outer)?,
+        Route::Onivo | Route::S1 | Route::Hosted(HostedModel::Gpt) => chat(&outer)?,
     };
     let inner;
     let text = if route == Route::S1 {
@@ -144,6 +166,45 @@ fn anthropic(outer: &Value) -> Option<&str> {
         }
     }
     text
+}
+
+/// OpenAI may put reasoning and commentary around the answer, so the first item proves nothing.
+/// The answer is the one finished final message, holding one text and nothing else.
+fn responses(outer: &Value) -> Option<&str> {
+    if outer.get("object")? != "response"
+        || outer.get("status")? != "completed"
+        || outer
+            .get("incomplete_details")
+            .is_some_and(|v| !v.is_null())
+        || outer.get("choices").is_some()
+        || outer.get("content").is_some()
+    {
+        return None;
+    }
+    let mut answer = None;
+    for item in outer.get("output")?.as_array()? {
+        match (item.get("type")?.as_str()?, item.get("phase")) {
+            ("reasoning", _) => continue,
+            ("message", Some(phase)) if phase == "commentary" => continue,
+            ("message", None | Some(Value::Null)) => (),
+            ("message", Some(phase)) if phase == "final_answer" => (),
+            _ => return None,
+        }
+        if answer.is_some()
+            || item.get("role")? != "assistant"
+            || item.get("status")? != "completed"
+        {
+            return None;
+        }
+        let [part] = item.get("content")?.as_array()?.as_slice() else {
+            return None;
+        };
+        if part.get("type")? != "output_text" {
+            return None;
+        }
+        answer = Some(part.get("text")?.as_str()?);
+    }
+    answer
 }
 
 fn chat(outer: &Value) -> Option<&str> {

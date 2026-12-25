@@ -474,6 +474,7 @@ mod tests {
                 (CHECK, altered(&check, "modelId", json!("haiku"))),
                 (CHECK, altered(&check, "provider", json!("anthropic"))),
                 (CHECK, altered(&check, "modelId", json!("qwen"))),
+                (CHECK, altered(&check, "modelId", json!("luna"))),
                 (CHECK, altered(&check, "provider", json!("openai"))),
                 (CHECK, altered(&check, "endpoint", json!("foreign"))),
                 (CHECK, altered(&check, "text", json!("foreign"))),
@@ -649,6 +650,7 @@ mod tests {
     fn a_correction_check_sends_one_fixed_sentence_per_press_and_turns_nothing_on() {
         const GROQ: &str = "https://api.groq.com/openai/v1/chat/completions";
         const ANTHROPIC: &str = "https://api.anthropic.com/v1/messages";
+        const OPENAI: &str = "https://api.openai.com/v1/responses";
         for (provider, model, wire, url, address) in [
             (
                 "groq",
@@ -671,6 +673,7 @@ mod tests {
                 ANTHROPIC,
                 KeyAddress::Anthropic,
             ),
+            ("openai", "luna", "gpt-6-luna", OPENAI, KeyAddress::OpenAi),
         ] {
             for (status, access, error) in [
                 (200, "confirmed", Value::Null),
@@ -711,8 +714,18 @@ mod tests {
                         (url, &json!(wire))
                     );
                     let text = json!({"dictation":"This is a test."}).to_string();
-                    let messages = sent[0].1["messages"].as_array().unwrap();
-                    assert_eq!(messages.last().unwrap()["content"], json!(text));
+                    if model == "luna" {
+                        assert_eq!(sent[0].1["input"], json!(text));
+                        let format = &sent[0].1["text"]["format"];
+                        assert_eq!(
+                            (&format["type"], &format["strict"]),
+                            (&json!("json_schema"), &json!(true))
+                        );
+                        assert_eq!(format["schema"]["required"], json!(["dictation"]));
+                    } else {
+                        let messages = sent[0].1["messages"].as_array().unwrap();
+                        assert_eq!(messages.last().unwrap()["content"], json!(text));
+                    }
                     let whole = sent[0].1.to_string();
                     assert!(whole.contains("Language: English."));
                 }
@@ -749,7 +762,7 @@ mod tests {
     // Keep: without a choice of Groq item, or without a key, there is nothing to check.
     #[test]
     fn a_correction_check_without_a_chosen_saved_key_sends_nothing() {
-        for (provider, model) in [("groq", "gpt"), ("anthropic", "haiku")] {
+        for (provider, model) in [("groq", "gpt"), ("anthropic", "haiku"), ("openai", "luna")] {
             let desktop = Desktop::new();
             let sent = desktop.answer(200);
             let window = desktop.window("dashboard");

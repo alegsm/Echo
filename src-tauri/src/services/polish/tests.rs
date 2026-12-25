@@ -51,17 +51,44 @@ fn envelope(content: &str) -> Value {
         "message": {"role": "assistant", "content": content}}]})
 }
 
+/// A finished answer of OpenAI's Responses API, with fields around the text that Echo ignores.
+fn responses(content: &str) -> Value {
+    json!({
+        "id":"resp_fixture", "object":"response", "status":"completed",
+        "error":null, "incomplete_details":null, "service_tier":"default",
+        "output":[{
+            "id":"msg_fixture", "type":"message", "role":"assistant", "status":"completed",
+            "content":[{"type":"output_text","text":content,"annotations":[],"logprobs":[]}]
+        }],
+        "usage":{"input_tokens":36,"output_tokens":16,"total_tokens":52}
+    })
+}
+
+/// The system and user text of a request, wherever its API puts them.
+fn parts(body: &Value) -> (&str, &str) {
+    if let Some(system) = body["instructions"].as_str() {
+        return (system, body["input"].as_str().unwrap());
+    }
+    let messages = body["messages"].as_array().unwrap();
+    let system = body["system"]
+        .as_str()
+        .or_else(|| messages[0]["content"].as_str());
+    let user = messages.last().unwrap()["content"].as_str();
+    (system.unwrap(), user.unwrap())
+}
+
 fn answer(edit: &str) -> Vec<u8> {
     envelope(&json!({"dictation": edit}).to_string())
         .to_string()
         .into_bytes()
 }
 
-const ROUTES: [Route; 4] = [
+const ROUTES: [Route; 5] = [
     Route::Onivo,
     Route::S1,
     Route::Hosted(HostedModel::Gpt),
     Route::Hosted(HostedModel::Haiku),
+    Route::Hosted(HostedModel::Luna),
 ];
 
 fn route_answer(route: Route, proposed: &str) -> Vec<u8> {
@@ -73,7 +100,10 @@ fn route_answer(route: Route, proposed: &str) -> Vec<u8> {
         })
         .to_string()
         .into_bytes(),
-        _ => answer(proposed),
+        Route::Hosted(HostedModel::Luna) => responses(&json!({"dictation": proposed}).to_string())
+            .to_string()
+            .into_bytes(),
+        Route::Onivo | Route::Hosted(HostedModel::Gpt) => answer(proposed),
     }
 }
 
@@ -350,6 +380,8 @@ fn instructions_and_escaped_capacity_hold_for_each_language_mode() {
     const BUDGET: usize = 2048 - 512 - 144;
     let prefix = "sí, mañana we go ";
     let text = format!("{prefix}{}", "x".repeat(384 - prefix.len()));
+    let pins = [990, 715, 727, 636, 848];
+    assert_eq!(pins.len(), ROUTES.len());
     for (context, locale) in [
         (Automatic, None),
         (Automatic, Some("en-US")),
@@ -364,17 +396,14 @@ fn instructions_and_escaped_capacity_hold_for_each_language_mode() {
         // These pins stop Low from growing unnoticed: every byte it gains is one byte less for
         // dictation in the fixed request budget. `most` is the serialized size with empty
         // dictation, in ROUTES order. The long-dash sentence raised every pin by its 49 bytes.
-        for (route, most) in ROUTES.into_iter().zip([990, 715, 727, 636]) {
+        for (route, most) in ROUTES.into_iter().zip(pins) {
             if route == Route::S1 && language != Language::English {
                 continue;
             }
             let request = |text: &str| wire::request(route, text, language, &Instructions::Low);
             let bytes = request(&text).unwrap();
             let body: Value = serde_json::from_slice(&bytes).unwrap();
-            let system = body["system"]
-                .as_str()
-                .or_else(|| body["messages"][0]["content"].as_str())
-                .unwrap();
+            let (system, _) = parts(&body);
             let expected = expected_low(language, route == Route::S1);
             let (suffix, cap) = if route == Route::S1 {
                 ("Follow the control line. Return only cleaned text.", 414)
@@ -803,7 +832,7 @@ pub(super) mod hosted {
     use super::super::HostedModel::*;
     use super::*;
     use crate::providers::keys::{
-        KeyAddress::{self, Anthropic, GroqLegacy, GroqSpeech},
+        KeyAddress::{self, Anthropic, GroqLegacy, GroqSpeech, OpenAi},
         KeyProvider,
     };
     use crate::services::credentials::{
@@ -835,11 +864,11 @@ pub(super) mod hosted {
                 calls.fetch_add(1, SeqCst);
                 let body: Value =
                     serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
-                assert_eq!(
-                    body["messages"][1]["content"],
-                    json!({"dictation":input}).to_string()
-                );
-                Box::pin(async move { Ok((StatusCode::OK, vec![answer(output).into()])) })
+                assert_eq!(parts(&body).1, json!({"dictation":input}).to_string());
+                let mut routes = ROUTES.into_iter();
+                let route = routes.find(|route| body["model"] == route.id()).unwrap();
+                let reply = route_answer(route, output);
+                Box::pin(async move { Ok((StatusCode::OK, vec![reply.into()])) })
             }));
         }
 
@@ -850,6 +879,12 @@ pub(super) mod hosted {
         pub fn gpt() -> Self {
             let f = Self::new(GroqSpeech);
             f.activate(Gpt);
+            f
+        }
+
+        pub fn luna() -> Self {
+            let f = Self::new(OpenAi);
+            f.activate(Luna);
             f
         }
 
@@ -945,10 +980,12 @@ pub(super) mod hosted {
 
     #[test]
     fn each_explicit_route_builds_one_exact_post_and_reads_only_its_source() {
+        let hosts = Arc::new(Mutex::new(Vec::new()));
         for (model, id, address) in [
             (Gpt, "openai/gpt-oss-20b", GroqSpeech),
             (Gpt, "openai/gpt-oss-20b", GroqLegacy),
             (Haiku, "claude-haiku-5-5", Anthropic),
+            (Luna, "gpt-6-luna", OpenAi),
         ] {
             for language in [Language::English, Language::Bilingual] {
                 let system = expected_low(language, false);
@@ -972,14 +1009,18 @@ pub(super) mod hosted {
                 let before = f.db.read_settings().unwrap();
                 let calls = Arc::new(AtomicUsize::new(0));
                 let count = calls.clone();
+                let called = hosts.clone();
                 f.polish.mock_transport(Arc::new(move |request| {
                     count.fetch_add(1, SeqCst);
+                    let host = request.url().host_str().unwrap().to_owned();
+                    called.lock().unwrap().push(host);
                     assert_eq!(request.method(), "POST");
                     assert_eq!(
                         request.url().as_str(),
                         match model {
                             Gpt => "https://api.groq.com/openai/v1/chat/completions",
                             Haiku => "https://api.anthropic.com/v1/messages",
+                            Luna => "https://api.openai.com/v1/responses",
                         }
                     );
                     let h = request.headers();
@@ -997,6 +1038,30 @@ pub(super) mod hosted {
                         expected["max_tokens"] = json!(144);
                         expected["output_config"] = json!({"effort":"low"});
                         claude().to_string().into_bytes()
+                    } else if model == Luna {
+                        assert_eq!(h.len(), 2);
+                        assert!(
+                            h["authorization"].is_sensitive()
+                                && h["authorization"] == format!("Bearer {key}")
+                        );
+                        expected["instructions"] = json!(system);
+                        expected["input"] = user["content"].clone();
+                        expected["reasoning"] = json!({"effort":"none"});
+                        expected["store"] = json!(false);
+                        expected["max_output_tokens"] = json!(144);
+                        expected["service_tier"] = json!("default");
+                        expected["text"] = json!({"format":{
+                            "type":"json_schema", "name":"dictation", "strict":true,
+                            "schema":{
+                                "type":"object",
+                                "properties":{"dictation":{"type":"string"}},
+                                "required":["dictation"],
+                                "additionalProperties":false
+                            }
+                        }});
+                        let body = request.body().unwrap().as_bytes().unwrap();
+                        assert_luna_fields(&serde_json::from_slice(body).unwrap(), &expected);
+                        route_answer(Route::Hosted(Luna), EDIT)
                     } else {
                         assert_eq!(h.len(), 2);
                         assert!(
@@ -1044,6 +1109,260 @@ pub(super) mod hosted {
                 }
             }
         }
+        // Every row reached its own company, once per language.
+        let [groq, anthropic, openai] = ["api.groq.com", "api.anthropic.com", "api.openai.com"];
+        let expected = [groq, groq, groq, groq, anthropic, anthropic, openai, openai];
+        assert_eq!(*hosts.lock().unwrap(), expected);
+    }
+
+    /// Compares field by field, so that a failure names the field without printing the prompt.
+    fn assert_luna_fields(sent: &Value, expected: &Value) {
+        for (field, value) in expected.as_object().unwrap() {
+            assert!(sent[field] == *value, "{field}");
+        }
+        for absent in [
+            "temperature",
+            "top_p",
+            "tools",
+            "tool_choice",
+            "parallel_tool_calls",
+            "previous_response_id",
+            "metadata",
+            "user",
+            "safety_identifier",
+            "truncation",
+            "include",
+            "messages",
+            "max_tokens",
+            "max_completion_tokens",
+        ] {
+            assert!(sent.get(absent).is_none(), "{absent}");
+        }
+        assert!(sent["text"].get("verbosity").is_none(), "verbosity");
+    }
+
+    // Keep: OpenAI can put reasoning and commentary around the answer. Only one finished final
+    // message is the answer. Anything unclear keeps the user's own text.
+    #[test]
+    fn a_luna_reply_is_used_only_when_it_holds_one_finished_final_message() {
+        const FINAL: &str = "We visit the studio every week.";
+        let input = CASES[0].input();
+        let run = |reply: Vec<u8>| {
+            let mut calls = 0;
+            let outcome = block_on(pass(
+                &input,
+                Some(Route::Hosted(Luna)),
+                &Cancellation::default(),
+                || true,
+                async |_, _, _| {
+                    calls += 1;
+                    Ok(reply)
+                },
+            ));
+            assert_eq!(calls, 1);
+            (outcome.status, outcome.text.unwrap().into_owned())
+        };
+        let content = |text: &str| json!({"dictation":text}).to_string();
+        let plain = responses(&content(FINAL));
+        let message = plain["output"][0].clone();
+        let said = |phase: Value, text: &str| {
+            let mut message = message.clone();
+            message["phase"] = phase;
+            message["content"][0]["text"] = json!(content(text));
+            message
+        };
+        let reasoning = json!({
+            "id":"rs_fixture", "type":"reasoning", "summary":[], "status":"completed",
+            "encrypted_content":"x".repeat(12 * 1024)
+        });
+        let with = |output: Value| {
+            let mut reply = plain.clone();
+            reply["output"] = output;
+            reply
+        };
+        let mut other_fields = plain.clone();
+        other_fields["output_text"] = json!(content("Another text."));
+        let bare = json!({"object":"response","status":"completed","output":[{
+            "type":"message","role":"assistant","status":"completed",
+            "content":[{"type":"output_text","text":content(FINAL)}]
+        }]});
+        let commented = json!([
+            reasoning,
+            said(json!("commentary"), "Thinking aloud."),
+            said(json!("final_answer"), FINAL)
+        ]);
+        let valid = with(commented);
+        // Commentary is skipped unread, whatever it holds.
+        let odd = json!({"type":"message","phase":"commentary","content":42});
+        let accepted = [
+            ("plain", plain.clone()),
+            ("bare", bare),
+            ("null phase", with(json!([said(Value::Null, FINAL)]))),
+            ("reasoning first", with(json!([reasoning, message]))),
+            ("commentary first", valid.clone()),
+            ("commentary last", with(json!([message, odd]))),
+            ("other fields", other_fields),
+        ];
+        for (name, reply) in &accepted {
+            let reply = reply.to_string().into_bytes();
+            assert!(reply.len() < wire::MAX_REPLY, "{name}");
+            let (status, text) = run(reply);
+            assert!(status == Status::Accepted, "{name}");
+            assert_eq!(text, FINAL, "{name}");
+        }
+
+        // Each row changes one thing in the accepted reply with reasoning and commentary.
+        let mut rejected: Vec<(String, Vec<u8>)> = Vec::new();
+        for (parent, field) in [
+            ("", "object"),
+            ("", "status"),
+            ("", "output"),
+            ("/output/0", "type"),
+            ("/output/2", "type"),
+            ("/output/2", "role"),
+            ("/output/2", "status"),
+            ("/output/2", "content"),
+            ("/output/2/content/0", "type"),
+            ("/output/2/content/0", "text"),
+        ] {
+            let mut reply = valid.clone();
+            let object = reply.pointer_mut(parent).unwrap().as_object_mut().unwrap();
+            assert!(object.remove(field).is_some());
+            let name = format!("{parent}/{field} removed");
+            rejected.push((name, reply.to_string().into_bytes()));
+        }
+        let text = &message["content"][0];
+        let refusal = json!({"type":"refusal","refusal":"private-fixture"});
+        for (pointer, value) in [
+            ("/object", json!("chat.completion")),
+            ("/status", json!("incomplete")),
+            ("/status", json!("failed")),
+            ("/status", json!("in_progress")),
+            ("/status", json!("cancelled")),
+            ("/status", json!("queued")),
+            ("/error", json!({"code":"server_error"})),
+            ("/incomplete_details", json!({"reason":"content_filter"})),
+            ("/choices", json!([])),
+            ("/content", json!([])),
+            ("/output", Value::Null),
+            ("/output", json!({})),
+            ("/output", json!([])),
+            ("/output/0/type", json!("function_call")),
+            ("/output/0/type", json!("unknown")),
+            ("/output/1/phase", json!("final_answer")),
+            ("/output/1/phase", Value::Null),
+            ("/output/1/phase", json!("unknown")),
+            ("/output/2/phase", json!("commentary")),
+            ("/output/2/phase", json!("unknown")),
+            ("/output/2/phase", json!(1)),
+            ("/output/2/role", json!("user")),
+            ("/output/2/status", json!("incomplete")),
+            ("/output/2/status", json!("in_progress")),
+            ("/output/2/content", Value::Null),
+            ("/output/2/content", json!(content(FINAL))),
+            ("/output/2/content", json!([])),
+            ("/output/2/content", json!([refusal])),
+            ("/output/2/content", json!([text, refusal])),
+            ("/output/2/content", json!([refusal, text])),
+            ("/output/2/content", json!([text, text])),
+            ("/output/2/content/0/type", json!("text")),
+            ("/output/2/content/0/text", json!({"dictation":FINAL})),
+            ("/output/2/content/0/text", json!(FINAL)),
+            ("/output/2/content/0/text", json!(content(" "))),
+            ("/output/2/content/0/text", json!(content("one\0two"))),
+            (
+                "/output/2/content/0/text",
+                json!(r#"{"dictation":"one","dictation":"two"}"#),
+            ),
+            (
+                "/output/2/content/0/text",
+                json!(r#"{"dictation":"one","extra":true}"#),
+            ),
+        ] {
+            let mut reply = valid.clone();
+            let (parent, field) = pointer.rsplit_once('/').unwrap();
+            let parent = reply.pointer_mut(parent).unwrap();
+            match field.parse::<usize>() {
+                Ok(index) => parent[index] = value,
+                Err(_) => parent[field] = value,
+            }
+            assert_ne!(reply, valid, "{pointer}");
+            rejected.push((pointer.into(), reply.to_string().into_bytes()));
+        }
+        // A field given twice, at the top and inside the answer, and text after the reply.
+        let whole = valid.to_string();
+        let twice = |field: &str| whole.replacen(field, &format!("{field},{field}"), 1);
+        for (name, reply) in [
+            ("top field twice", twice(r#""object":"response""#)),
+            ("inner field twice", twice(r#""role":"assistant""#)),
+            ("trailing text", format!("{whole} {{}}")),
+        ] {
+            assert_ne!(reply, whole, "{name}");
+            rejected.push((name.into(), reply.into_bytes()));
+        }
+        assert_eq!(rejected.len(), 10 + 38 + 3);
+        for (name, reply) in rejected {
+            assert!(reply.len() < wire::MAX_REPLY, "{name}");
+            let (status, text) = run(reply);
+            assert!(status == Status::Malformed, "{name}");
+            assert_eq!(text, input.text, "{name}");
+        }
+    }
+
+    // Keep: a dictation full of quotes grows past the request budget. It is then left alone
+    // before the key is read. The last count that fits follows from the size of the empty body.
+    #[test]
+    fn a_luna_request_over_the_budget_sends_nothing_and_reads_no_key() {
+        const WORDS: &str = "one two three four ";
+        let route = Route::Hosted(Luna);
+        let quoted = |quotes: usize| {
+            let plain = "x".repeat(MAX_BYTES - WORDS.len() - quotes);
+            format!("{WORDS}{}{plain}", "\"".repeat(quotes))
+        };
+        let mut limits = Vec::new();
+        for instructions in [Instructions::Low, Instructions::Medium] {
+            for language in [
+                Language::English,
+                Language::Spanish,
+                Language::Mixed,
+                Language::Bilingual,
+            ] {
+                let empty = wire::serialize(route, "", language, &instructions).len();
+                let fits = (wire::BUDGET - empty - MAX_BYTES) / 3;
+                let request = |quotes| {
+                    let text = quoted(quotes);
+                    assert_eq!(text.len(), MAX_BYTES);
+                    wire::request(route, &text, language, &instructions)
+                };
+                let bytes = request(fits).unwrap();
+                assert_eq!(bytes.len(), empty + MAX_BYTES + 3 * fits);
+                assert!(request(fits + 1).is_none());
+                limits.push((empty, fits));
+
+                let f = Fixture::luna();
+                f.polish
+                    .mock_transport(Arc::new(|_| panic!("unauthorized dispatch")));
+                let ready = f.polish.ready().unwrap();
+                let (sink, records) = diagnostic_sink();
+                let mut evaluation = Evaluation::new(Some(&ready), Some(&sink));
+                let edit = block_on(ready.evaluate_for(
+                    &quoted(fits + 1),
+                    vec![],
+                    language,
+                    &instructions,
+                    f.job(),
+                    &mut evaluation,
+                ));
+                assert!(edit.is_none());
+                drop(evaluation);
+                records.expect("hosted", "not_started", "skipped", "request_budget");
+                assert!(f.store.calls().is_empty());
+                assert!(f.polish.ready().is_some());
+            }
+        }
+        // The largest empty body of each strength, and the quotes it leaves room for.
+        assert_eq!(limits[..4].iter().max(), Some(&(834, 58)));
+        assert_eq!(limits[4..].iter().max(), Some(&(847, 53)));
     }
 
     #[test]
@@ -1073,56 +1392,111 @@ pub(super) mod hosted {
 
     #[test]
     fn provider_failures_never_retry_or_publish_diagnostics() {
-        for mode in [
-            "transport",
-            "redirect",
-            "busy",
-            "auth",
-            "forbidden",
-            "json",
-            "duplicate",
-            "overflow",
-            "nul",
-            "stall",
+        use crate::providers::ProviderId;
+        use crate::services::credentials::AccountStore;
+        use crate::storage::KeyStatus;
+        let models = Arc::new(Mutex::new(std::collections::BTreeSet::new()));
+        for (model, address, id) in [
+            (Gpt, GroqSpeech, ProviderId::GroqWhisperTurbo),
+            (Luna, OpenAi, ProviderId::OpenAiTranscribe),
         ] {
-            let f = Fixture::new(GroqSpeech);
-            let calls = Arc::new(AtomicUsize::new(0));
-            let count = calls.clone();
-            f.polish.mock_transport(Arc::new(move |_| {
-                count.fetch_add(1, SeqCst);
-                Box::pin(async move {
-                    let status = match mode {
-                        "transport" => return Err(()),
-                        "redirect" => StatusCode::TEMPORARY_REDIRECT,
-                        "busy" => StatusCode::TOO_MANY_REQUESTS,
-                        "auth" => StatusCode::UNAUTHORIZED,
-                        "forbidden" => StatusCode::FORBIDDEN,
-                        "stall" => return pending().await,
-                        _ => StatusCode::OK,
-                    };
-                    let chunks = match mode {
-                        "overflow" => vec![answer(EDIT).into(), vec![b' '; wire::MAX_REPLY].into()],
-                        "json" => vec![Bytes::from_static(b"private-fixture")],
-                        "duplicate" => vec![Bytes::from_static(br#"{"choices":[],"choices":[]}"#)],
-                        "nul" => vec![answer("We delete North\0Studio every week.").into()],
-                        _ => vec![answer(EDIT).into()],
-                    };
-                    Ok((status, chunks))
-                })
-            }));
-            let ready = f.activate(Gpt);
-            let before = f.db.read_settings().unwrap();
-            assert!(block_on(ready.correct_for(TEXT, vec![], Some("en"), f.job())).is_none());
-            assert_eq!(calls.load(SeqCst), 1);
-            let rejected = matches!(mode, "auth" | "forbidden");
-            assert_eq!(f.polish.ready().is_none(), rejected);
-            assert_eq!(json!(f.status())["hosted"].is_null(), rejected);
-            assert_eq!(before, f.db.read_settings().unwrap());
-            let events = json!(*f.events.lock().unwrap()).to_string();
-            for secret in ["fixture-", "private-fixture", "North", "Sur_42"] {
-                assert!(!events.contains(secret));
+            let route = Route::Hosted(model);
+            for mode in [
+                "transport",
+                "redirect",
+                "bad request",
+                "not found",
+                "busy",
+                "server",
+                "auth",
+                "forbidden",
+                "json",
+                "duplicate",
+                "overflow",
+                "too long",
+                "nul",
+                "stall",
+            ] {
+                let case = format!("{model:?} {mode}");
+                let f = Fixture::new(address);
+                let calls = Arc::new(AtomicUsize::new(0));
+                let count = calls.clone();
+                let called = models.clone();
+                f.polish.mock_transport(Arc::new(move |request| {
+                    count.fetch_add(1, SeqCst);
+                    let body = request.body().unwrap().as_bytes().unwrap();
+                    let body: Value = serde_json::from_slice(body).unwrap();
+                    let id = body["model"].as_str().unwrap().to_owned();
+                    called.lock().unwrap().insert(id);
+                    Box::pin(async move {
+                        let status = match mode {
+                            "transport" => return Err(()),
+                            "redirect" => StatusCode::TEMPORARY_REDIRECT,
+                            "bad request" => StatusCode::BAD_REQUEST,
+                            "not found" => StatusCode::NOT_FOUND,
+                            "busy" => StatusCode::TOO_MANY_REQUESTS,
+                            "server" => StatusCode::INTERNAL_SERVER_ERROR,
+                            "auth" => StatusCode::UNAUTHORIZED,
+                            "forbidden" => StatusCode::FORBIDDEN,
+                            "stall" => return pending().await,
+                            _ => StatusCode::OK,
+                        };
+                        let valid = route_answer(route, EDIT);
+                        let chunks = match mode {
+                            "overflow" => vec![valid.into(), vec![b' '; wire::MAX_REPLY].into()],
+                            // Only the size is wrong: one chunk with a long field Echo ignores.
+                            "too long" => {
+                                let mut long: Value = serde_json::from_slice(&valid).unwrap();
+                                long["id"] = json!("x".repeat(wire::MAX_REPLY));
+                                vec![long.to_string().into_bytes().into()]
+                            }
+                            "json" => vec![Bytes::from_static(b"private-fixture")],
+                            "duplicate" if model == Gpt => {
+                                vec![Bytes::from_static(br#"{"choices":[],"choices":[]}"#)]
+                            }
+                            "duplicate" => {
+                                let valid = String::from_utf8(valid).unwrap();
+                                let twice = format!(r#"{{"object":"response",{}"#, &valid[1..]);
+                                vec![twice.into_bytes().into()]
+                            }
+                            "nul" => {
+                                let edit = "We delete North\0Studio every week.";
+                                vec![route_answer(route, edit).into()]
+                            }
+                            _ => vec![valid.into()],
+                        };
+                        Ok((status, chunks))
+                    })
+                }));
+                // Transcription uses the same key and has found it valid.
+                let key = f.credentials.resolve(&f.db, id, |_| {}).unwrap();
+                f.credentials
+                    .record_status(&f.db, key.reference(), KeyStatus::Valid, |_| {})
+                    .unwrap();
+                let ready = f.activate(model);
+                let before = f.db.read_settings().unwrap();
+                assert!(block_on(ready.correct_for(TEXT, vec![], Some("en"), f.job())).is_none());
+                assert_eq!(calls.load(SeqCst), 1, "{case}");
+                // OpenAI says "not found" for a model the key may not use. Groq's 404 keeps the
+                // permission.
+                let rejected =
+                    matches!(mode, "auth" | "forbidden") || (mode == "not found" && model == Luna);
+                assert_eq!(f.polish.ready().is_none(), rejected, "{case}");
+                assert_eq!(json!(f.status())["hosted"].is_null(), rejected, "{case}");
+                assert_eq!(before, f.db.read_settings().unwrap());
+                let status = &before.settings.provider_key_statuses[id.account()];
+                assert_eq!(status, "valid", "{case}");
+                assert!(f.credentials.polish.is_current(key.reference()), "{case}");
+                let saved = f.store.read_item(SPEECH, address.account()).unwrap();
+                assert!(saved.is_some_and(|saved| key == saved.as_str()), "{case}");
+                let events = json!(*f.events.lock().unwrap()).to_string();
+                for secret in ["fixture-", "private-fixture", "North", "Sur_42"] {
+                    assert!(!events.contains(secret));
+                }
             }
         }
+        let called: Vec<_> = models.lock().unwrap().iter().cloned().collect();
+        assert_eq!(called, ["gpt-6-luna", "openai/gpt-oss-20b"]);
     }
 
     #[test]
@@ -1183,6 +1557,13 @@ pub(super) mod hosted {
 
     const SPEECH: &str = "app.echostt.desktop";
     const CORRECTION: &str = "app.echostt.desktop.polish";
+    /// Every item a correction key can be in, and a model that uses it.
+    const ITEMS: [(KeyAddress, HostedModel); 4] = [
+        (GroqSpeech, Gpt),
+        (GroqLegacy, Gpt),
+        (Anthropic, Haiku),
+        (OpenAi, Luna),
+    ];
 
     // Keep: saving and checking a speech key is consent to transcribe. Correction sends text to
     // another endpoint, so it starts only after its own inspection and its own choice.
@@ -1234,6 +1615,55 @@ pub(super) mod hosted {
         assert!(json!(f.status())["hosted"].is_null());
     }
 
+    // Keep: OpenAI has one key for both features. Saving it, checking it for transcription and
+    // inspecting it allow no correction, and no other company's key or permission stands in.
+    #[test]
+    fn an_openai_speech_key_or_another_grant_never_authorizes_luna() {
+        use crate::providers::ProviderId;
+        use crate::storage::KeyStatus;
+        let id = ProviderId::OpenAiTranscribe;
+        let f = Fixture::new(GroqSpeech);
+        f.polish
+            .mock_transport(Arc::new(|_| panic!("unauthorized dispatch")));
+        let openai = || {
+            let snapshot = json!(f.credentials.polish.snapshot().unwrap());
+            let mut rows = snapshot["entries"].as_array().unwrap().iter();
+            let row = rows.find(|row| row["provider"] == "openai").unwrap();
+            row["generation"].as_str().unwrap().to_owned()
+        };
+        let allow = |credential: String| {
+            let generation = f.status().generation;
+            f.polish
+                .use_hosted(&f.credentials, &f.db, Luna, &generation, credential)
+                .map(|status| json!(status)["hosted"]["modelId"].clone())
+        };
+        // With a Groq key alone, neither row can serve Luna.
+        assert_eq!(allow(f.generation.clone()), Err("stale_generation"));
+        assert_eq!(allow(openai()), Err("stale_generation"));
+
+        f.credentials
+            .save(&f.db, id, "fixture-speech", |_| {})
+            .unwrap();
+        let key = f.credentials.resolve(&f.db, id, |_| {}).unwrap();
+        let checked = f
+            .credentials
+            .record_status(&f.db, key.reference(), KeyStatus::Valid, |_| {});
+        assert_eq!(checked, Ok(true));
+        assert!(f.db.read_settings().unwrap().settings.key_saved(id));
+        assert!(f.polish.ready().is_none());
+        assert!(json!(f.status())["hosted"].is_null());
+
+        // Another model's permission stays that model's, with an inspected OpenAI key beside it.
+        let inspected = fixture_saved(&f.credentials, &f.db, &f.gate, OpenAi);
+        assert!(f.polish.ready().is_none());
+        f.activate(Gpt);
+        assert_eq!(json!(f.status())["hosted"]["modelId"], "gpt");
+        assert_eq!(allow(f.generation.clone()), Err("stale_generation"));
+        assert_eq!(json!(f.status())["hosted"]["modelId"], "gpt");
+        // The user's own choice for this very key is what starts it.
+        assert_eq!(allow(inspected), Ok(json!("luna")));
+    }
+
     // Keep: whatever happens to a key, every permission given for it ends at once, in either
     // feature and before the next dictation. What a provider says about the old key later may
     // not touch the key saved since.
@@ -1242,8 +1672,11 @@ pub(super) mod hosted {
         use crate::providers::ProviderId;
         use crate::services::credentials::AccountStore;
         use crate::storage::KeyStatus;
-        let id = ProviderId::GroqWhisperTurbo;
-        for address in [GroqSpeech, GroqLegacy] {
+        for (address, id, model) in [
+            (GroqSpeech, ProviderId::GroqWhisperTurbo, Gpt),
+            (GroqLegacy, ProviderId::GroqWhisperTurbo, Gpt),
+            (OpenAi, ProviderId::OpenAiTranscribe, Luna),
+        ] {
             for event in [
                 "replaced", "removed", "lost", "rotated", "denied", "refused",
             ] {
@@ -1258,7 +1691,8 @@ pub(super) mod hosted {
                 };
                 let account = address.account();
                 let saved = || fixture_saved(&f.credentials, &f.db, &f.gate, address);
-                f.activate_with(Gpt, &saved());
+                f.activate_with(model, &saved());
+                assert_eq!(json!(f.status())["hosted"]["modelId"], json!(model));
                 let key = f.credentials.resolve(&f.db, id, |_| {}).unwrap();
                 let reference = key.reference();
                 assert!(f.polish.ready().is_some(), "{case}");
@@ -1302,7 +1736,7 @@ pub(super) mod hosted {
 
                 // The user removes what is left, saves a new key and allows it again.
                 f.credentials.remove(&f.db, id, |_| {}).unwrap();
-                f.activate_with(Gpt, &saved());
+                f.activate_with(model, &saved());
                 let before = f.db.read_settings().unwrap();
                 assert!(!key.refuse(|_| panic!("a late refusal was recorded")));
                 for status in [KeyStatus::Valid, KeyStatus::Invalid] {
@@ -1322,8 +1756,7 @@ pub(super) mod hosted {
     #[test]
     fn a_confirmed_change_ends_a_permission_given_since_the_inspection() {
         use crate::services::credentials::polish::Action::{self, Delete, Inspect, Replace};
-        for address in [GroqSpeech, GroqLegacy, Anthropic] {
-            let model = if address == Anthropic { Haiku } else { Gpt };
+        for (address, model) in ITEMS {
             let provider = model.provider();
             for replace in [true, false] {
                 let case = format!("{address:?} replace {replace}");
@@ -1344,6 +1777,7 @@ pub(super) mod hosted {
                 let run = |job| f.credentials.run_polish(&f.db, &f.gate, job, |_| {});
                 run(begin(Inspect)).unwrap();
                 f.activate_with(model, &generation());
+                assert_eq!(json!(f.status())["hosted"]["modelId"], json!(model));
 
                 let change = begin(if replace {
                     Replace("fixture-next".into())
@@ -1364,12 +1798,12 @@ pub(super) mod hosted {
     // permission, and a dictation left over from the last session sends nothing.
     #[test]
     fn a_restart_keeps_the_saved_key_and_ends_every_permission_for_it() {
-        for address in [GroqSpeech, GroqLegacy, Anthropic] {
-            let model = if address == Anthropic { Haiku } else { Gpt };
+        for (address, model) in ITEMS {
             let mut f = Fixture::new(address);
             f.polish
                 .mock_transport(Arc::new(|_| panic!("unauthorized dispatch")));
             let late = f.activate(model);
+            assert_eq!(json!(f.status())["hosted"]["modelId"], json!(model));
             let settings = f.db.read_settings().unwrap().settings;
             assert!(settings.key_saved_for(model.provider()));
 
@@ -1658,10 +2092,7 @@ fn language_context_respects_apple_evidence_and_dynamic_never_uses_s1() {
                     wire::request(route, &text, input.language, &Instructions::Low).unwrap();
                 assert!(bytes.len() + 512 + 144 <= 2048);
                 let body: Value = serde_json::from_slice(&bytes).unwrap();
-                let instructions = body["system"]
-                    .as_str()
-                    .or_else(|| body["messages"][0]["content"].as_str())
-                    .unwrap();
+                let (instructions, user) = parts(&body);
                 assert!(instructions.contains("English") && instructions.contains("Spanish"));
                 assert!(
                     instructions.contains("mid-sentence")
@@ -1669,8 +2100,7 @@ fn language_context_respects_apple_evidence_and_dynamic_never_uses_s1() {
                 );
                 assert!(!instructions.contains("English hesitations"));
                 assert!(!instructions.contains(&text));
-                let user = body["messages"].as_array().unwrap().last().unwrap();
-                assert_eq!(user["content"], json!({"dictation":text}).to_string());
+                assert_eq!(user, json!({"dictation":text}).to_string());
                 assert!(wire::request(
                     route,
                     &"\"".repeat(384),
@@ -1738,7 +2168,9 @@ fn previews_match_every_dispatch_and_custom_limit_reserves_a_full_plain_target()
     let exact = format!("{}{}", "x".repeat(capacity - 6), "\"\\é");
     assert_eq!(custom_size(&exact), capacity);
     let mut reached_limit = false;
-    for (route, id) in ROUTES.into_iter().zip(["onivo", "s1", "gpt", "haiku"]) {
+    let ids = ["onivo", "s1", "gpt", "haiku", "luna"];
+    assert_eq!(ids.len(), ROUTES.len());
+    for (route, id) in ROUTES.into_iter().zip(ids) {
         for language in [
             Language::English,
             Language::Spanish,
@@ -1792,13 +2224,7 @@ fn previews_match_every_dispatch_and_custom_limit_reserves_a_full_plain_target()
                             reached_limit = true;
                         }
                         let body: Value = serde_json::from_slice(&bytes).unwrap();
-                        let system = body["system"]
-                            .as_str()
-                            .or_else(|| body["messages"][0]["content"].as_str())
-                            .unwrap();
-                        let user = body["messages"].as_array().unwrap().last().unwrap()["content"]
-                            .as_str()
-                            .unwrap();
+                        let (system, user) = parts(&body);
                         assert!(system == shown["system"]);
                         assert_eq!(
                             user,

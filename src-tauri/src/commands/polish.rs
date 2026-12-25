@@ -385,6 +385,8 @@ mod tests {
         service.polish.bind(&polish);
         let address = crate::providers::keys::KeyAddress::GroqLegacy;
         let credential = fixture_saved(&service, &db, &gate, address);
+        let openai = crate::providers::keys::KeyAddress::OpenAi;
+        let openai = fixture_saved(&service, &db, &gate, openai);
         store.reset_calls();
         let app = mock_builder()
             .manage(db)
@@ -598,6 +600,12 @@ mod tests {
                     request["modelId"] = json!(id);
                     assert_eq!(use_hosted(request), Err(json!(error)));
                 }
+                for (provider, id) in [("openai", "gpt-6-luna"), ("groq", "luna")] {
+                    let mut request = intent.clone();
+                    request["provider"] = json!(provider);
+                    request["modelId"] = json!(id);
+                    assert_eq!(use_hosted(request), Err(json!("invalid_request")));
+                }
                 let mut bad = intent.clone();
                 bad.as_object_mut().unwrap().remove("consent");
                 assert_eq!(use_hosted(bad), Err(json!("invalid_request")));
@@ -708,6 +716,15 @@ mod tests {
                 );
                 assert!(store.calls().is_empty());
                 drop(capture);
+                // Both keys are saved. Luna starts only with the OpenAI key's own generation.
+                let mut luna = json!({"generation":read()["generation"], "provider":"openai",
+                    "modelId":"luna", "credentialGeneration":credential, "consent":true});
+                assert_eq!(use_hosted(luna.clone()), Err(json!("stale_generation")));
+                assert_eq!(read()["hosted"], Value::Null);
+                luna["credentialGeneration"] = json!(openai);
+                let active = use_hosted(luna).unwrap();
+                assert_eq!(active["hosted"]["modelId"], "luna");
+                assert_eq!(active["hosted"]["provider"], "openai");
                 let proof = json!({"generation":uuid::Uuid::new_v4().to_string()});
                 assert_eq!(
                     invoke("use_onivo", InvokeBody::Json(proof)),
