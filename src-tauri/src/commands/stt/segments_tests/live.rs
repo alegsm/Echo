@@ -4,27 +4,35 @@ use super::super::{execute, TranscribeArtifactRequest};
 use super::*;
 use crate::audio::{
     tests::fixtures::{observe_capture, owner, FakeBackend, FakeInput},
-    AudioCapturePolicy, CancelCapture, CaptureError, CapturePhase, DesktopAudioCapture,
-    StopCapture,
+    AudioCapturePolicy, CancelCapture, CaptureError, CaptureErrorCode, CapturePhase,
+    DesktopAudioCapture, StopCapture,
 };
 use crate::commands::audio_capture::start_fixture_capture;
-use crate::commands::stt::TranscribeArtifactResult;
+use crate::commands::stt::{pipeline, TranscribeArtifactResult};
 use crate::providers::live::fixtures::{BinaryFixture, JsonFixture};
 use crate::providers::live::LiveAdapter;
+use crate::services::apple_speech::AppleSpeech;
 use crate::services::credentials::{tests::CountingStore, CredentialService};
+use crate::services::dictation::fallback::Open;
 use crate::services::dictation::live::tests::harness::{
     run, settle, tick, Listener as Provider, Peer, Protocol, Sent, CHUNK, PROTOCOLS,
 };
 use crate::services::dictation::live::{
     LiveFactory, LivePreviewEvent, LiveStart, LIVE_DRAIN_TIMEOUT,
 };
+use crate::services::dictation::ActiveJob;
+use crate::services::local_models::LocalModels;
+use crate::services::polish::Polish;
+use crate::services::runtime::{Activity, EchoErrorCode, EchoRuntime, EchoState};
 use crate::services::transcript_delivery::{deliver_authorized, DeliveryError, DeliveryPlatform};
-use crate::services::transcription_jobs::AttemptProof;
-use crate::services::{local_models::LocalModels, runtime::EchoRuntime};
-use crate::storage::EchoStorage;
+use crate::services::transcription_jobs::{AttemptProof, MAX_ACTIVE_JOBS};
+use crate::services::updater::{self, UpdaterService};
+use crate::storage::{EchoStorage, HostedFallback, LocalModel};
+use futures_util::{future::join, FutureExt};
 use serde_json::{json, Value};
 use std::path::PathBuf;
-use tauri::test::{mock_builder, mock_context, noop_assets, MockRuntime};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use tauri::test::{get_ipc_response, mock_builder, mock_context, noop_assets, MockRuntime};
 use tauri::{Listener, Manager};
 use tokio::sync::oneshot;
 
@@ -47,6 +55,8 @@ pub(super) struct Fixture {
     pub previews: Arc<Mutex<Vec<LivePreviewEvent>>>,
     /// The answer the next recording waits for before anything is sent. Without one it dictates.
     pub gesture: Arc<Mutex<Option<oneshot::Receiver<bool>>>>,
+    /// How often the factory was asked for a live session.
+    asked: Arc<AtomicUsize>,
     /// The state of every job event, with the intent it names.
     events: Arc<Mutex<Vec<(String, String)>>>,
     db: PathBuf,
@@ -60,6 +70,22 @@ impl Fixture {
 
     /// `prepare` adds to the app before its first recording. Only `live` gives it a factory.
     pub fn with(
+        protocol: Protocol,
+        live: bool,
+        prepare: impl FnOnce(&tauri::App<MockRuntime>),
+    ) -> Self {
+        let limits = AudioCapturePolicy {
+            minimum_capture_duration: Duration::ZERO,
+            minimum_sample_count: 0,
+            ..Default::default()
+        };
+        Self::within(limits, FakeBackend::continuous(), protocol, live, prepare)
+    }
+
+    /// `with` allows a recording of any length. Here the limits of the capture are given.
+    fn within(
+        limits: AudioCapturePolicy,
+        (backend, input): (FakeBackend, FakeInput),
         protocol: Protocol,
         live: bool,
         prepare: impl FnOnce(&tauri::App<MockRuntime>),
@@ -80,6 +106,8 @@ impl Fixture {
         let shown = previews.clone();
         let gesture = Arc::<Mutex<Option<oneshot::Receiver<bool>>>>::default();
         let (next, origin) = (gesture.clone(), provider.origin);
+        let asked = Arc::<AtomicUsize>::default();
+        let count = asked.clone();
         // A recorded upload would end at a closed port of this machine.
         let nowhere = reqwest::Proxy::all("http://127.0.0.1:9").unwrap();
         let app = mock_builder()
@@ -93,10 +121,24 @@ impl Fixture {
             )
             .manage(EchoRuntime::default())
             .manage(reqwest::Client::builder().proxy(nowhere).build().unwrap())
+            .invoke_handler(tauri::generate_handler![
+                crate::commands::apple_speech::get_apple_speech_status,
+                crate::commands::credentials::provider_api_key_presence,
+                crate::commands::local_models::get_local_engine_status,
+                crate::commands::local_models::get_local_model_status,
+                crate::commands::polish::get_polish_preferences,
+                crate::commands::polish::get_polish_status,
+                crate::commands::polish::preview_polish_prompt,
+                crate::commands::provider_credentials::get_provider_credentials,
+                crate::commands::storage::replacements::get_replacement_rules,
+                crate::commands::stt::get_phrasebook_fit,
+                crate::commands::update::get_update_status,
+            ])
             .build(mock_context(noop_assets()))
             .unwrap();
         if live {
             app.manage(LiveFactory::new(move |settings, _| {
+                count.fetch_add(1, Ordering::Relaxed);
                 assert_eq!(settings.provider_id, Some(HOSTED));
                 let opened = None;
                 let adapter: Box<dyn LiveAdapter> = match protocol {
@@ -129,14 +171,9 @@ impl Fixture {
                 .push((field("intentId"), field("state")));
         });
         let handle = app.handle().clone();
-        let (backend, input) = FakeBackend::continuous();
         let capture = observe_capture(
             backend.with_format(16_000, 1),
-            AudioCapturePolicy {
-                minimum_capture_duration: Duration::ZERO,
-                minimum_sample_count: 0,
-                ..Default::default()
-            },
+            limits,
             Arc::new(move |event| {
                 super::super::capture_event(&handle, &event);
                 let runtime = handle.state::<EchoRuntime>();
@@ -155,6 +192,7 @@ impl Fixture {
             store,
             previews,
             gesture,
+            asked,
             events,
             db,
             _root: root,
@@ -1078,20 +1116,468 @@ fn an_interrupted_live_recording_is_canceled_without_a_recovery() {
     });
 }
 
+/// Where a capture ends with an error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Place {
+    Connected,
+    Upgrading,
+    /// The job waits for a free place, so there is no key and no socket.
+    Waiting,
+    /// The provider has failed and the local model is to finish the recording.
+    Switched,
+    /// The provider has failed and there is no local model.
+    Failed,
+    /// The renderer cancels a recording that has just ended with its error.
+    CanceledAfter,
+    /// The user cancels instead of stopping.
+    Canceled,
+    /// The audio kept for the local model reaches its limit.
+    TooLarge,
+}
+
+/// The limits of the app, or a small one for the audio it keeps.
+fn limits(place: Place) -> AudioCapturePolicy {
+    let limits = AudioCapturePolicy::default();
+    AudioCapturePolicy {
+        maximum_artifact_bytes: match place {
+            Place::TooLarge => 100_000,
+            _ => limits.maximum_artifact_bytes,
+        },
+        ..limits
+    }
+}
+
+impl Fixture {
+    /// The state, the error and whether something runs.
+    fn status(&self) -> (EchoState, Option<EchoErrorCode>, bool) {
+        let runtime = self.app.state::<EchoRuntime>();
+        let now = runtime.desktop_snapshot().unwrap().snapshot;
+        let busy = runtime.activity().unwrap() == Activity::Running;
+        (now.state, now.last_error, busy)
+    }
+
+    /// Another recording whose text is still on its way.
+    fn older_job(&self, id: &str) -> ActiveJob {
+        let mut request = request();
+        request.intent_id = id.into();
+        request.artifact_intent_id = id.into();
+        let job = self.jobs().admit_initial(request, settings()).unwrap();
+        pipeline::emit_started(self.app.handle(), &job).unwrap();
+        job
+    }
+
+    /// Speaks for longer than the limit of `Place::TooLarge` allows.
+    fn speak_too_much(&self) {
+        while self.capture.snapshot().unwrap().phase == CapturePhase::Recording {
+            self.speak(2 * SECOND);
+            self.input
+                .feed_samples(&self.capture, &vec![0.0; SECOND * 3 / 4]);
+        }
+    }
+
+    fn stop_too_early(&self, session: &str) -> CaptureErrorCode {
+        self.capture.advance_time(Duration::from_millis(299));
+        let stop = StopCapture {
+            owner: owner("overlay"),
+            intent_id: "one".into(),
+            session_id: session.into(),
+        };
+        self.capture.stop(stop).unwrap_err().code
+    }
+
+    /// No job, no audio, no place in use, nothing saved and nothing to paste.
+    async fn check_nothing_left(&self) {
+        self.check_ended();
+        assert_eq!(self.history(), 0);
+        until(|| self.dictations().idle_epoch(&self.jobs()).is_some()).await;
+        let mut places = Vec::new();
+        for _ in 0..MAX_ACTIVE_JOBS {
+            let place = self.jobs().inner().provider_permit().now_or_never();
+            places.push(place.expect("a provider permit is still held"));
+        }
+    }
+}
+
+/// Ends a recording at `place` with an error and checks that nothing of it is left. What the user
+/// sees does not depend on whether the recording was `live`.
+fn ends_with_an_error(live: bool, place: Place, overlaps: bool) {
+    let case = format!("{place:?}, live: {live}, overlaps: {overlaps}");
+    run(async {
+        let opens = Arc::<AtomicUsize>::default();
+        let count = opens.clone();
+        let open: Open = Arc::new(move |_, _| {
+            count.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async { None })
+        });
+        let microphone = FakeBackend::continuous();
+        let f = Fixture::within(limits(place), microphone, Protocol::Json, live, |app| {
+            app.manage(open);
+        });
+        if place != Place::Failed {
+            let model = LocalModel::ParakeetQ8;
+            f.patch(json!({"hostedFallback": HostedFallback { model, locale: None }}));
+        }
+        if matches!(place, Place::Switched | Place::Failed) {
+            let keys = f.app.state::<CredentialService>();
+            keys.remove(&f.app.state::<EchoStorage>(), HOSTED, |_| {})
+                .unwrap();
+        }
+        let mut places = Vec::new();
+        if place == Place::Waiting {
+            for _ in 0..MAX_ACTIVE_JOBS {
+                places.push(f.jobs().provider_permit().await);
+            }
+        }
+        let older = overlaps.then(|| f.older_job("older"));
+        let session = f.start("one").await.unwrap();
+        f.speak(SECOND / 5);
+        let reported: &[_] = match place {
+            _ if !live => &[],
+            Place::Switched => &["transcribing", "fallback_pending"],
+            _ => &["transcribing"],
+        };
+        until(|| f.states("one") == reported).await;
+        // The audio, the queue and the key belong to this run.
+        let run = |id| {
+            let dictations = f.dictations();
+            let entries = dictations.entries.lock().unwrap();
+            Arc::downgrade(&entries[id].run)
+        };
+        let kept = live.then(|| run("one"));
+        let (mut peer, mut upgrade) = (None, None);
+        if let Some(run) = &kept {
+            match place {
+                Place::Waiting | Place::Switched => {}
+                // Only the registry still holds it once its task has ended.
+                Place::Failed => until(|| run.strong_count() == 1).await,
+                Place::Upgrading => upgrade = Some(f.provider.accept().await),
+                _ => peer = Some(f.connect().await),
+            }
+        }
+        let cancel = || {
+            f.capture
+                .cancel(CancelCapture {
+                    owner: owner("overlay"),
+                    intent_id: "one".into(),
+                    session_id: Some(session.clone()),
+                    reason: "user_cancelled",
+                })
+                .unwrap();
+            // The reply follows the cancellation that this thread asked for first.
+            f.capture.snapshot().unwrap().last_error.unwrap()
+        };
+        let error = match place {
+            Place::Canceled => cancel(),
+            Place::TooLarge => {
+                f.speak_too_much();
+                f.capture.snapshot().unwrap().last_error.unwrap()
+            }
+            _ => f.stop_too_early(&session),
+        };
+        let expected = match place {
+            Place::Canceled => CaptureErrorCode::CaptureCancelled,
+            Place::TooLarge => CaptureErrorCode::ArtifactSizeLimit,
+            _ => CaptureErrorCode::RecordingTooShort,
+        };
+        assert_eq!(error, expected, "{case}");
+        if place == Place::CanceledAfter {
+            cancel();
+            let job = f.jobs().cancel("overlay", &session, "one").unwrap();
+            let again = f.dictations().cancel_session("one", Some(&session));
+            assert!(again.is_none(), "{case}: retired twice");
+            if let Some(job) = job {
+                f.app.state::<EchoRuntime>().job_cancelled(job).unwrap();
+            }
+        }
+        let failed = (EchoState::Error, Some(EchoErrorCode::CaptureFailed), false);
+        let waits = (EchoState::Transcribing, None, true);
+        let now = if overlaps { waits } else { failed };
+        assert_eq!(f.status(), now, "{case}");
+        // What the recording waited for comes too late.
+        places.clear();
+        if let Some(mut peer) = peer {
+            assert!(!peer.rest().await.contains(&Sent::Commit), "{case}");
+        }
+        if let Some(mut upgrade) = upgrade {
+            upgrade.closed().await;
+        }
+        until(|| kept.as_ref().is_none_or(|run| run.strong_count() == 0)).await;
+        tick(LIVE_DRAIN_TIMEOUT).await;
+        assert_eq!(f.status(), now, "{case}");
+        if let Some(job) = older {
+            // The older recording still decides what the user sees.
+            let (code, stage) = (SttJobErrorCode::ProviderFailed, SttJobStage::Provider);
+            let error = SttJobError::new(code, stage, false, "Fixture failed.");
+            pipeline::finish_failure::<()>(f.app.handle(), &f.jobs(), &job, error).unwrap_err();
+            let failed = (EchoState::Error, Some(EchoErrorCode::ProviderFailed), false);
+            assert_eq!(f.status(), failed, "{case}");
+        }
+        f.check_nothing_left().await;
+        assert_eq!(f.states("one"), reported, "{case}");
+        assert_eq!(f.asked.load(Ordering::Relaxed), usize::from(live), "{case}");
+        assert_eq!(opens.load(Ordering::Relaxed), 0, "{case} ran locally");
+    });
+}
+
+// Keep: a capture error is no failure of the provider. Whatever the recording waits for by then,
+// the user sees what a recorded one shows, and an older recording keeps its outcome.
+#[test]
+fn a_live_recording_that_ends_with_a_capture_error_leaves_nothing_behind() {
+    use Place::*;
+    for place in [
+        Connected,
+        Upgrading,
+        Waiting,
+        Switched,
+        Failed,
+        CanceledAfter,
+        Canceled,
+        TooLarge,
+    ] {
+        ends_with_an_error(true, place, false);
+    }
+    for place in [Connected, Switched, CanceledAfter, Canceled] {
+        ends_with_an_error(true, place, true);
+    }
+}
+
+#[test]
+fn a_recorded_one_that_is_too_short_or_canceled_shows_the_same() {
+    for overlaps in [false, true] {
+        for place in [Place::Connected, Place::Canceled] {
+            ends_with_an_error(false, place, overlaps);
+        }
+    }
+}
+
+// A known defect that is older than live dictation, to be fixed by a change of its own: the job
+// of this recording is never retired. This test only pins that live dictation did not touch it.
+#[test]
+fn a_recorded_one_that_is_too_large_stays_busy_a_known_defect() {
+    run(async {
+        let provider = Arc::new(FakeProvider {
+            delay_ms: Some(0),
+            ..Default::default()
+        });
+        let (limits, microphone) = (limits(Place::TooLarge), FakeBackend::continuous());
+        let f = Fixture::within(limits, microphone, Protocol::Json, false, |app| {
+            app.manage(provider as Arc<dyn SegmentProvider>);
+        });
+        f.start("one").await.unwrap();
+        f.speak(2 * SECOND);
+        f.input.feed_samples(&f.capture, &vec![0.0; SECOND / 2]);
+        until(|| f.states("one") == ["transcribing"]).await;
+        f.speak_too_much();
+        let error = f.capture.snapshot().unwrap().last_error;
+        assert_eq!(error, Some(CaptureErrorCode::ArtifactSizeLimit));
+        let stuck = (
+            EchoState::Transcribing,
+            Some(EchoErrorCode::CaptureFailed),
+            true,
+        );
+        assert_eq!(f.status(), stuck);
+        f.check_nothing_left().await;
+        assert_eq!(f.status(), stuck);
+    });
+}
+
+// Keep: before the first callback there is no dictation yet, only a start that waits for one.
+#[test]
+fn a_live_recording_canceled_before_its_first_callback_leaves_nothing_behind() {
+    run(async {
+        let (microphone, opening, open, _) = FakeBackend::blocked();
+        let input = FakeBackend::continuous().1;
+        let limits = AudioCapturePolicy::default();
+        let f = Fixture::within(limits, (microphone, input), Protocol::Json, true, |_| {});
+        let cancel = async {
+            until(|| opening.try_recv().is_ok()).await;
+            assert!(f.dictations().live_start().is_some());
+            let cancel = CancelCapture {
+                owner: owner("overlay"),
+                intent_id: "one".into(),
+                session_id: None,
+                reason: "user_cancelled",
+            };
+            f.capture.cancel(cancel).unwrap();
+            open.send(()).unwrap();
+        };
+        let (started, ()) = join(f.start("one"), cancel).await;
+        assert_eq!(
+            started.unwrap_err().code,
+            CaptureErrorCode::CaptureCancelled
+        );
+        assert!(f.dictations().live_start().is_none());
+        let failed = (EchoState::Error, Some(EchoErrorCode::CaptureFailed), false);
+        assert_eq!(f.status(), failed);
+        f.assert_untouched();
+        f.check_nothing_left().await;
+        assert!(f.states("one").is_empty());
+        assert_eq!(f.asked.load(Ordering::Relaxed), 1);
+    });
+}
+
+// Keep: until a recording is complete, the last text is that of an older one, and then its own,
+// although the jobs of older ones may start and end later.
+#[test]
+fn an_older_text_that_arrives_during_a_live_recording_is_the_last_one_until_that_ends() {
+    run(async {
+        let f = Fixture::new(Protocol::Json);
+        let last = || {
+            let runtime = f.app.state::<EchoRuntime>();
+            let now = runtime.desktop_snapshot().unwrap().snapshot;
+            now.last_transcript.map(|last| last.id)
+        };
+        let other = Fixture::new(Protocol::Json);
+        let mut text = other.dictate("older", "una").await.1.transcript;
+        let session = f.start("one").await.unwrap();
+        let mut peer = f.connect().await;
+        f.speak(SECOND);
+        let mut arrives = |job: ActiveJob, id: &str| {
+            text.id = id.into();
+            assert!(f.jobs().complete_success(&job).unwrap());
+            let runtime = f.app.state::<EchoRuntime>();
+            let text = text.clone();
+            runtime.job_completed(job.job_sequence, text, None).unwrap();
+        };
+        arrives(f.older_job("older"), "older");
+        assert_eq!(last().as_deref(), Some("older"));
+        let late = f.older_job("late");
+        assert_eq!(f.status(), (EchoState::Recording, None, true));
+        let request = f.stop("one", &session);
+        assert_eq!(f.status(), (EchoState::Transcribing, None, true));
+        let release = f.release(&request);
+        peer.audio(10).await;
+        finish(&mut peer, 0, "otra").await;
+        let result = release.await.unwrap().unwrap();
+        assert_eq!(last().as_ref(), Some(&result.transcript.id));
+        arrives(late, "late");
+        assert_eq!(last(), Some(result.transcript.id));
+        assert_eq!(f.status(), (EchoState::Done, None, false));
+    });
+}
+
+/// What startup, Settings, Transcription and AI Correction ask for, with an answer that shows the
+/// command ran. Their other commands take the window of the real app and cannot run here.
+fn screens() -> Vec<(&'static str, Value, &'static str)> {
+    let model = |id| json!({ "modelId": id });
+    let prompt = json!({
+        "modelId": "haiku", "strength": "low", "custom": null,
+        "transcriptionSource": "hosted", "localModel": "parakeet-v3-q8-0",
+        "languageMode": "fixed", "language": "es", "favoriteLanguages": ["en", "es"],
+        "appleSpeechLocale": null,
+    });
+    vec![
+        ("provider_api_key_presence", json!({}), HOSTED.as_str()),
+        ("get_update_status", json!({}), "status"),
+        ("get_phrasebook_fit", json!({}), ""),
+        ("get_replacement_rules", json!({}), "revision"),
+        ("get_local_engine_status", json!({}), ""),
+        (
+            "get_local_model_status",
+            model("parakeet-v3-q4-k-m"),
+            "catalog",
+        ),
+        (
+            "get_local_model_status",
+            model("parakeet-v3-q8-0"),
+            "catalog",
+        ),
+        ("get_apple_speech_status", json!({}), "availability"),
+        ("get_provider_credentials", json!({}), "entries"),
+        ("get_polish_status", json!({}), "generation"),
+        ("get_polish_preferences", json!({}), "strength"),
+        ("preview_polish_prompt", prompt, "system"),
+    ]
+}
+
+/// Calls `command` like the dashboard does.
+async fn invoke(window: &tauri::WebviewWindow<MockRuntime>, command: &str, body: Value) -> Value {
+    let request = tauri::webview::InvokeRequest {
+        cmd: command.into(),
+        callback: tauri::ipc::CallbackFn(0),
+        error: tauri::ipc::CallbackFn(1),
+        url: if cfg!(windows) {
+            "http://tauri.localhost"
+        } else {
+            "tauri://localhost"
+        }
+        .parse()
+        .unwrap(),
+        body: tauri::ipc::InvokeBody::Json(body),
+        headers: Default::default(),
+        invoke_key: tauri::test::INVOKE_KEY.into(),
+    };
+    let window = window.clone();
+    let answer = tokio::task::spawn_blocking(move || get_ipc_response(&window, request));
+    match answer.await.unwrap() {
+        Ok(answer) => answer.deserialize().unwrap(),
+        Err(error) => panic!("{command}: {error}"),
+    }
+}
+
 // Keep: opening the app, its settings and its key list is no dictation, whatever is selected.
 #[test]
 fn opening_the_settings_of_a_live_selection_opens_no_socket_and_reads_no_key() {
-    run(async {
-        let f = Fixture::new(Protocol::Json);
-        let dashboard = tauri::WebviewWindowBuilder::new(&f.app, "dashboard", Default::default())
-            .build()
-            .unwrap();
-        crate::commands::stt::get_phrasebook_fit(dashboard)
-            .await
-            .unwrap();
-        f.patch(json!({"debugLoggingEnabled": true}));
-        settle().await;
-        f.assert_untouched();
-        assert!(f.gesture.lock().unwrap().is_none());
-    });
+    // A permit that is taken shows only while none is free, and a live session goes on to its key
+    // and its socket only while one is.
+    for busy in [true, false] {
+        run(async {
+            let folder = tempfile::tempdir().unwrap();
+            let f = Fixture::with(Protocol::Json, true, |app| {
+                let models = app.state::<Arc<LocalModels>>();
+                let polish = Polish::new(folder.path().into(), models.engine.clone(), |_| {});
+                app.state::<CredentialService>().polish.bind(&polish);
+                app.manage(polish);
+                app.manage(UpdaterService::<updater::ProductionPending>::new(|_| {}));
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                app.manage(AppleSpeech::fixture(folder.path().join("absent"), false));
+                #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+                app.manage(AppleSpeech::default());
+            });
+            let mut places = Vec::new();
+            for _ in 0..MAX_ACTIVE_JOBS {
+                places.push(f.jobs().provider_permit().await);
+            }
+            if !busy {
+                places.clear();
+            }
+            let dashboard =
+                tauri::WebviewWindowBuilder::new(&f.app, "dashboard", Default::default())
+                    .build()
+                    .unwrap();
+            for (command, body, field) in screens() {
+                let answer = invoke(&dashboard, command, body).await;
+                assert!(field.is_empty() || answer.get(field).is_some(), "{command}");
+                settle().await;
+                assert_eq!(f.asked.load(Ordering::Relaxed), 0, "{command} went live");
+                f.assert_untouched();
+            }
+            f.patch(json!({"debugLoggingEnabled": true}));
+            settle().await;
+            assert_eq!(f.asked.load(Ordering::Relaxed), 0);
+            f.assert_untouched();
+            // Each key press of a repeat gesture records, and waits to know what it means.
+            let _undecided = f.hold_gesture();
+            let session = f.start("one").await.unwrap();
+            assert_eq!(f.asked.load(Ordering::Relaxed), 1);
+            f.speak(SECOND);
+            let repeat = CancelCapture {
+                owner: owner("overlay"),
+                intent_id: "one".into(),
+                session_id: Some(session),
+                reason: "recopy_gesture",
+            };
+            f.capture.cancel_recopy(repeat, || {}).unwrap();
+            settle().await;
+            assert_eq!(f.asked.load(Ordering::Relaxed), 1, "it asked once more");
+            f.assert_untouched();
+            assert!(f.events.lock().unwrap().is_empty(), "a job was admitted");
+            // Whoever waited for a permit is first in line for these.
+            places.clear();
+            for _ in 0..MAX_ACTIVE_JOBS {
+                let place = f.jobs().inner().provider_permit().now_or_never();
+                places.push(place.expect("a provider permit was taken"));
+            }
+        });
+    }
 }

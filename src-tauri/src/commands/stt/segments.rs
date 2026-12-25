@@ -786,9 +786,15 @@ impl CaptureDictations {
                 return;
             }
             if let Some(intent_id) = &event.intent_id {
+                // The job of a live recording runs before its capture is known to succeed, so
+                // every error of that capture retires it.
+                let entry = self.entries.lock().ok();
+                let entry = entry.and_then(|entries| entries.get(intent_id).cloned());
+                let began_live = entry.is_some_and(|entry| entry.run.began_live());
                 let job = self.cancel_session(intent_id, event.session_id.as_deref());
                 if let Some(job) = job.filter(|_| {
-                    event.interrupted
+                    began_live
+                        || event.interrupted
                         || matches!(
                             event.error,
                             Some(
@@ -1010,6 +1016,9 @@ fn begin_live(
         Ok(entry) => {
             let _ = entry.route.set((*run.route).clone());
             entry.run.bind_replacements(run.replacements.clone());
+            let _ = app
+                .state::<crate::services::runtime::EchoRuntime>()
+                .live_capture_began(&entry.request.intent_id);
             entry.run.stream(run);
         }
         Err(_) => {

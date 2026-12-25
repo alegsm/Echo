@@ -108,6 +108,12 @@ impl SegmentedDictation {
         state.stream.is_some() && state.fallback.is_none()
     }
 
+    /// Whether it was sent while the user spoke. That stays so when the local model finishes it.
+    pub(crate) fn began_live(&self) -> bool {
+        let state = self.state.lock().expect("dictation state lock");
+        state.stream.is_some()
+    }
+
     /// The order is fixed: the gesture, the job, capacity, the key, the socket.
     async fn converse(self: &Arc<Self>, live: LiveRun) -> Result<Heard, SttJobError> {
         let LiveRun {
