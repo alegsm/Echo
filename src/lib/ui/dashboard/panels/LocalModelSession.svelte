@@ -110,7 +110,7 @@
         <p>Echo will upload future recordings to {target.label} for {names[target.model]}. {target.label} may charge for transcription.</p>
         {#if sharingNotice(ctx.settings(), target.id)}<p>{sharingNotice(ctx.settings(), target.id)}</p>{/if}
         {#if acceptsFavorites(target.id)}<p>{hostedLanguageNotice}</p>{/if}
-        {#if pending?.to === 'hosted' && !pending.keySaved}<p>No API key is saved for {target.label}. Add one before recording.</p>{/if}
+        {#if pending?.to === 'hosted' && !pending.keySaved}<p>No API key is saved for {target.label}. {ctx.settings().hostedFallback ? 'Add a key to use Hosted.' : 'Add one before recording.'}</p>{/if}
       {/if}
       {#if pending?.fromAppleSpeechLocale}
         <p>Switching from Apple Speech · {pending.fromAppleSpeechLocale} discards audio for every pending Local retry.</p>

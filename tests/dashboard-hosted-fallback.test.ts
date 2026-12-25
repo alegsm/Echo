@@ -17,7 +17,9 @@ const notReady = 'Not ready. Check Local models.';
 const checking = 'Checking local models…';
 const unsupported = 'Local fallback isn’t available on this device.';
 const install = 'Install a local model to use fallback.';
+// Native says "unsupported" before macOS 26 and off Apple silicon, and "unavailable" when the helper is missing or fails.
 const none = { availability: 'unsupported', generation: null, locales: {} } as const;
+const noHelper = { ...none, availability: 'unavailable' } as const;
 
 type State = ModelStatus['state'];
 type Options = {
@@ -43,6 +45,7 @@ async function mount(options: Options = {}) {
   let history = options.history ?? [];
   let revision = 7, sequence = 1, callbackId = 0;
   let barrier: Promise<void> | undefined;
+  let historyBarrier: Promise<void> | undefined;
   let failure: 'refused' | 'after commit' | undefined;
   let settings: EchoSettings = { ...defaultSettings, providerKeySaved: { [groq]: true }, ...options.settings };
   const emit = (event: string, payload: unknown) => callbacks.get(listeners.get(event)!)?.({ payload });
@@ -96,7 +99,13 @@ async function mount(options: Options = {}) {
         case 'get_desktop_runtime_snapshot': return { sequence: 1, snapshot: desktop };
         case 'get_desktop_permissions': return { platform: options.platform ?? 'macos' };
         case 'get_persisted_settings': return { revision, settings };
-        case 'list_persisted_history': return { records: page().slice(0, args.limit), totalCount: history.length, revision: 1, cleanupStatus: 'complete' };
+        case 'list_persisted_history': {
+          const answer = { records: page().slice(0, args.limit), totalCount: history.length, revision: 1, cleanupStatus: 'complete' };
+          const held = historyBarrier;
+          historyBarrier = undefined;
+          await held;
+          return answer;
+        }
         case 'update_persisted_settings': {
           writes.push(args);
           await barrier;
@@ -150,6 +159,8 @@ async function mount(options: Options = {}) {
       await settle();
     },
     hold() { let release!: () => void; barrier = new Promise(resolve => { release = () => { barrier = undefined; resolve(); }; }); return release; },
+    /** Keeps the answer of the next History read until it is released. Later reads answer at once. */
+    holdHistory() { const held = Promise.withResolvers<void>(); historyBarrier = held.promise; return held.resolve; },
     fail(next?: typeof failure) { failure = next; },
     /** Another window saves. Without its event this window still shows the older revision. */
     async external(patch: Record<string, unknown>, told = true) { commit(patch); if (told) announce(); await settle(); },
@@ -157,6 +168,8 @@ async function mount(options: Options = {}) {
     async model(modelId: ModelId, state: State) { models[modelId] = state; emit('echo-local-model-status', modelStatus(modelId)); await settle(); },
     /** The file changes on disk before Echo reports it. */
     replaceFile(modelId: ModelId, state: State) { models[modelId] = state; },
+    /** The next read of the Apple Speech status fails. */
+    failSpeech() { speech = 'failed'; },
     async speech(next: Partial<AppleSnapshot>) { speech = next; emit('echo-apple-speech-status', speechStatus()); await settle(); },
     async saved(...rows: (string | undefined)[]) {
       history = [...rows, ...history];
@@ -296,6 +309,33 @@ test('a device is called unsupported only once both helpers have answered', asyn
   } finally { await m.h.cleanup(); }
 }, 60_000);
 
+test('with the Parakeet engine, an unavailable Apple Speech still leaves a local model to install', async () => {
+  const m = await mount({ models: { [q4]: 'missing', [q8]: 'missing' }, speech: noHelper });
+  try {
+    await m.hosted();
+    expect([m.options(), m.description()[0], m.text('.fallback button')]).toEqual([['None'], install, 'Local models']);
+  } finally { await m.h.cleanup(); }
+}, 60_000);
+
+test('without the Parakeet engine, only an answered Apple Speech status calls the device unsupported', async () => {
+  const m = await mount({ settings: { hostedFallback: apple('en-GB') }, engine: false, speech: 'failed' });
+  try {
+    await m.hosted();
+    expect(m.description()[0]).toBe(notReady);
+    await m.speech(noHelper);
+    expect([m.shown(), m.options(), m.description()[0]]).toEqual([british, ['None', `${british} (disabled)`], unsupported]);
+    // A refused save reads the status again, and that read fails.
+    m.failSpeech();
+    m.fail('refused');
+    await m.pick('None');
+    expect([m.shown(), m.description()[0]]).toEqual([british, notReady]);
+    m.fail();
+    await m.speech(noHelper);
+    await m.pick('None');
+    expect([m.shown(), m.options(), m.description()[0], 'hostedFallback' in m.read()]).toEqual(['None', ['None'], unsupported, false]);
+  } finally { await m.h.cleanup(); }
+}, 60_000);
+
 test('without an installed model the card links to Local models by keyboard', async () => {
   const m = await mount({ models: { [q4]: 'missing', [q8]: 'partial' }, speech: { locales: { 'en-GB': 'supported' } } });
   try {
@@ -318,7 +358,8 @@ test.each<[string, Options, string[], string]>([
   ['Apple silicon with both helpers', {}, ['None', 'Parakeet v3 Q4_K_M', 'Parakeet v3 Q8_0', british, american], 'Recommended'],
   ['Apple silicon before macOS 26', { speech: none }, ['None', 'Parakeet v3 Q4_K_M', 'Parakeet v3 Q8_0'], 'Recommended'],
   ['Apple silicon without the Parakeet helper', { engine: false }, ['None', british, american], 'Recommended'],
-  ['Apple silicon without helpers', { engine: false, speech: none }, ['None'], unsupported],
+  ['Apple silicon without helpers', { engine: false, speech: noHelper }, ['None'], unsupported],
+  ['Apple silicon without the Parakeet helper before macOS 26', { engine: false, speech: none }, ['None'], unsupported],
   ['an Intel Mac', { engine: false, speech: none, models: { [q4]: 'missing', [q8]: 'missing' } }, ['None'], unsupported],
   ['Windows', { engine: false, speech: none, platform: 'windows' }, ['None'], unsupported],
   ['Linux', { engine: false, speech: none, platform: 'linux' }, ['None'], unsupported]
@@ -455,6 +496,64 @@ test.each<[ProviderId, 'invalid' | 'missing']>([[groq, 'invalid'], [scribe, 'inv
   } finally { await m.h.cleanup(); }
 }, 60_000);
 
+// Keep: a missing key starts the fallback, so with one saved nothing may call the key a condition for recording.
+test.each<[string, Partial<EchoSettings>, string, string, string]>([
+  ['with a fallback', { hostedFallback: { model: q8 } }, 'Add a key to use Hosted.', 'Add a key to use Hosted.', 'Parakeet v3 Q8_0 · Add a key to use Hosted.'],
+  ['without a fallback', {}, 'Add one before recording.', 'Hosted needs an API key to transcribe.', 'None · Key required']
+])('switching from Local to Hosted %s describes a missing key truthfully', async (_, fallback, dialog, help, pair) => {
+  const m = await mount({ settings: { ...fallback, transcriptionSource: 'local', providerKeySaved: {} } });
+  const asked = () => [...m.h.target.querySelectorAll('dialog[open] #switch-detail p')].map(node => node.textContent.trim()).filter(line => /key/i.test(line));
+  const warned = [[help], [`No API key is saved for Groq. ${dialog}`]];
+  try {
+    await m.click('nav [aria-label="Transcription"]');
+    await m.click('[data-section="local"]');
+    await m.click(`#${q4}-hosted`);
+    expect([m.description(`#${q4}-hosted`), asked()]).toEqual(warned);
+    await m.click('dialog[open] .actions button:first-child');
+    expect([asked(), m.writes]).toEqual([[], []]);
+    await m.external({ localModel: 'apple-speech', appleSpeechLocale: 'en-GB' });
+    await m.click('#apple-speech [data-action="hosted"]');
+    expect([m.description('#apple-speech [data-action="hosted"]'), asked()]).toEqual(warned);
+    await m.click('dialog[open] .actions button:last-child');
+    expect(m.read().transcriptionSource).toBe('hosted');
+    expect(m.pair()).toEndWith(pair);
+  } finally { await m.h.cleanup(); }
+}, 60_000);
+
+test('the setup entry stops calling setup a condition for transcribing while a fallback is saved, and still opens Setup', async () => {
+  const m = await mount({ settings: { hostedFallback: { model: q8 }, providerKeySaved: {} } });
+  const entry = async (page: string): Promise<string | undefined> => { await m.click(`nav [aria-label="${page}"]`); return m.text('.setup-entry'); };
+  try {
+    for (const page of ['History', 'Settings']) {
+      expect(await entry(page)).toBe('Add a key to use Hosted.');
+      await m.click('.setup-entry');
+      expect(m.text('h1')).toBe('Welcome to Echo');
+      await m.external({ hostedFallback: null });
+      expect(await entry(page)).toBe('Finish setup to start transcribing');
+      await m.external({ hostedFallback: { model: q8 } });
+    }
+    // With a key, or in Local mode, nothing is left to set up.
+    await m.external({ providerKeySaved: { [groq]: true } });
+    expect([await entry('History'), await entry('Settings')]).toEqual([undefined, 'Run setup again']);
+    await m.external({ transcriptionSource: 'local', providerKeySaved: {} });
+    expect([await entry('History'), await entry('Settings')]).toEqual([undefined, 'Run setup again']);
+  } finally { await m.h.cleanup(); }
+}, 60_000);
+
+// Keep: the fallback does not cover a removed Hosted model, so recording stays blocked until the user chooses one.
+test('the setup entry still calls setup a condition for transcribing while the saved Hosted model is removed', async () => {
+  const m = await mount({ settings: { hostedFallback: { model: q8 }, providerId: 'xai-stt', providerKeySaved: {} } });
+  try {
+    for (const page of ['History', 'Settings']) {
+      await m.click(`nav [aria-label="${page}"]`);
+      expect(m.text('.setup-entry')).toBe('Finish setup to start transcribing');
+      await m.external({ providerId: groq });
+      expect(m.text('.setup-entry')).toBe('Add a key to use Hosted.');
+      await m.external({ providerId: 'xai-stt' });
+    }
+  } finally { await m.h.cleanup(); }
+}, 60_000);
+
 // Keep: the notice comes from saved History alone, so one ordinary Hosted dictation ends it.
 test('three consecutive saved fallbacks of the active model show the notice until a Hosted row follows', async () => {
   const m = await mount({ settings: { hostedFallback: { model: q8 }, providerKeySaved: { [groq]: true, [openai]: true } },
@@ -484,5 +583,14 @@ test('three consecutive saved fallbacks of the active model show the notice unti
     expect(notice()).toBeUndefined();
     await m.saved(groq);
     expect(notice()).toBe('Hosted needs attention');
+
+    // An older read that answers last must not bring the notice back.
+    const release = m.holdHistory();
+    await m.saved(groq);
+    await m.saved(undefined);
+    expect(notice()).toBeUndefined();
+    release();
+    await m.settle();
+    expect(notice()).toBeUndefined();
   } finally { await m.h.cleanup(); }
 }, 60_000);

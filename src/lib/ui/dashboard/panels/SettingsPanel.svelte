@@ -8,12 +8,13 @@
   import BackgroundPanel from './BackgroundPanel.svelte';
   import DebugLogRow from './DebugLogRow.svelte';
   import { getDashboardContext } from '../context.js';
+  import { needsHostedModel } from '#lib/core/settings.ts';
   const ctx = getDashboardContext();
 </script>
 
 <div class="settings-page">
   <PageHeader title="Settings" />
-  <button type="button" class="setup-entry" onclick={() => ctx.setActiveTab('setup')}>{ctx.setupRequired() ? 'Finish setup to start transcribing' : 'Run setup again'}</button>
+  <button type="button" class="setup-entry" onclick={() => ctx.setActiveTab('setup')}>{!ctx.setupRequired() ? 'Run setup again' : ctx.settings().hostedFallback && !needsHostedModel(ctx.settings()) ? 'Add a key to use Hosted.' : 'Finish setup to start transcribing'}</button>
   <div class="settings-grid">
     <KeybindsPanel />
     <MicrophonePanel />

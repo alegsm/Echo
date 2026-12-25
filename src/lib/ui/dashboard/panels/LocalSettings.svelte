@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { getDashboardContext } from '../context';
   import DashboardCard from '../layout/DashboardCard.svelte';
   import ModelHeading from './ModelHeading.svelte';
   import { modelActions, modelError, phaseLabels, type LocalModelController } from './local-model-controller';
@@ -8,6 +9,7 @@
     noHostedKeys?: boolean;
     controller: LocalModelController;
   } = $props();
+  const ctx = getDashboardContext();
   const modelId = $derived(controller.modelId);
   const name = $derived('Parakeet ' + controller.variant);
   const view = $derived(controller.view);
@@ -60,7 +62,7 @@
         </div>
       </div>
       {#if offerHosted && noHostedKeys}
-        <p class="hosted-help" id="hosted-help-{modelId}">Hosted needs an API key to transcribe.</p>
+        <p class="hosted-help" id="hosted-help-{modelId}">{ctx.settings().hostedFallback ? 'Add a key to use Hosted.' : 'Hosted needs an API key to transcribe.'}</p>
       {/if}
       <div class="facts">
         {#if catalog}

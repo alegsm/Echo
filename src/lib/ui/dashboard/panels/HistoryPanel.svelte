@@ -13,7 +13,7 @@
   import { createHistoryController, initialHistoryState, dayLabel, timeLabel } from './history-controller';
   import './history-panel.css';
   import { getDashboardContext } from '../context.js';
-  import { localLabel, localName, providerOptions, retiredModels } from '#lib/core/settings.ts';
+  import { localLabel, localName, needsHostedModel, providerOptions, retiredModels } from '#lib/core/settings.ts';
   import type { TranscriptRecord } from '#lib/core/transcript.ts';
   import AlertBanner from '../AlertBanner.svelte';
   import HistoryConfirmations from './HistoryConfirmations.svelte';
@@ -84,7 +84,7 @@
 
   <div class="history-panel__body">
     {#if ctx.setupRequired()}
-      <button type="button" class="setup-entry" onclick={() => ctx.setActiveTab('setup')}>Finish setup to start transcribing</button>
+      <button type="button" class="setup-entry" onclick={() => ctx.setActiveTab('setup')}>{ctx.settings().hostedFallback && !needsHostedModel(ctx.settings()) ? 'Add a key to use Hosted.' : 'Finish setup to start transcribing'}</button>
     {/if}
     <span class="sr-only" role="status" aria-live="polite">{viewState.outcome}</span>
     {#if viewState.historyError || viewState.historyLoadError}
