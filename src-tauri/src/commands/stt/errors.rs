@@ -56,7 +56,7 @@ pub(super) const fn missing_key() -> SttJobError {
     )
 }
 
-/// Nothing was sent for a recording with a local fallback.
+/// Nothing was sent for a live recording, or for one with a local fallback.
 pub(super) fn no_key(reason: NoKey) -> SttJobError {
     let code = SttJobErrorCode::ProviderCredentialRejected;
     match reason {
