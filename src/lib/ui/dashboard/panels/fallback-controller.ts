@@ -39,7 +39,7 @@ export function fallbackView(saved: HostedFallback | undefined, models: LocalMod
     .map(({ id, label, fallback, readiness }) => ({ id, label, fallback, disabled: readiness !== 'ready' }))];
 
   const sources = [...models.map(model => model.readiness()), apple.readiness()];
-  // Native reports a missing Apple Speech helper and a passing failure alike, so without the Parakeet engine both mean unsupported.
+  // Native reports a missing Apple Speech helper and some failures alike, as "unavailable", so without the Parakeet engine both mean unsupported.
   const noApple = apple.readiness() === 'unsupported' || (!apple.view.readFailed && apple.view.status?.availability === 'unavailable');
   const supported = !noApple || models.some(model => model.readiness() !== 'unsupported');
   const recommended = !saved && options.length > 1;

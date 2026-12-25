@@ -17,7 +17,7 @@ const notReady = 'Not ready. Check Local models.';
 const checking = 'Checking local models…';
 const unsupported = 'Local fallback isn’t available on this device.';
 const install = 'Install a local model to use fallback.';
-// Native says "unsupported" before macOS 26 and off Apple silicon, and "unavailable" when the helper is missing or fails.
+// Native says "unsupported" before macOS 26 and off Apple silicon, "unavailable" for a missing helper and some failures, and "failed" for the rest, such as a timeout.
 const none = { availability: 'unsupported', generation: null, locales: {} } as const;
 const noHelper = { ...none, availability: 'unavailable' } as const;
 
@@ -254,7 +254,8 @@ test.each<[string, HostedFallback, Options, string, string]>([
   ['a language macOS removed', apple('es-ES'), {}, 'Apple Speech · Spanish (Spain) · es-ES', notInstalled],
   ['a language macOS no longer lists', apple('de-DE'), {}, 'Apple Speech · German (Germany) · de-DE', notInstalled],
   ['a failed language read', apple('en-GB'), { speech: 'failed' }, british, notReady],
-  ['an unavailable language service', apple('en-GB'), { speech: { availability: 'unavailable', locales: {} } }, british, notReady]
+  ['an unavailable language service', apple('en-GB'), { speech: { availability: 'unavailable', locales: {} } }, british, notReady],
+  ['a failed language service without the Parakeet engine', apple('en-GB'), { engine: false, speech: { ...none, availability: 'failed' } }, british, notReady]
 ])('%s keeps the saved fallback visible, disabled and removable', async (_, hostedFallback, options, label, status) => {
   const m = await mount({ ...options, settings: { hostedFallback } });
   try {
