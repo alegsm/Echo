@@ -524,6 +524,32 @@ test.each([
   } finally { await m.h.cleanup(); }
 }, 30_000);
 
+// Keep: a full account says nothing about the permission. A user who presses Check key during a session
+// must not find the correction off, or see it off while Rust still sends text.
+test('a limited check leaves GPT-6 Luna in use after exactly one request', async () => {
+  const m = await open({ items: { openai: 'openai-key' }, allowed: 'luna', providerKeySaved: { [openai]: true } });
+  const inUse = () => m.h.target.querySelector('.active-label')!.closest('button')!.id;
+  const shown = () => m.h.target.querySelector('.page-header [role=status]')!.textContent;
+  try {
+    await m.correction('luna');
+    expect([inUse(), shown()]).toEqual(['polish-luna', 'On · GPT-6 Luna']);
+    await m.press('Manage key for OpenAI');
+    m.native.fail('check', 'check_limited');
+    await m.press('Check key');
+    expect(m.status()).toBe(limited);
+    const checks = m.commands.filter(([name]) => name.startsWith('probe_'));
+    expect(checks.map(([name, args]) => [name, args.provider, args.modelId])).toEqual([['probe_correction_model', 'openai', 'luna']]);
+    expect([inUse(), shown()]).toEqual(['polish-luna', 'On · GPT-6 Luna']);
+    expect(m.text()).toContain('GPT-6 Luna · OpenAI · Active');
+    expect(m.permission()).toBe('openai');
+    // Coming back reads the same permission again.
+    await m.correction('haiku');
+    await m.correction('luna');
+    expect(inUse()).toBe('polish-luna');
+    expect(m.names().filter(name => /use_hosted|turn_off|revoke/.test(name))).toEqual([]);
+  } finally { await m.h.cleanup(); }
+}, 30_000);
+
 // Keep: dictated text goes to OpenAI only after Allow and Use on Luna. Everything a user does with the
 // same key for speech, and a permission for another company, must leave AI Correction as it was.
 test.each([

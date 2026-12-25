@@ -233,6 +233,7 @@ mod tests {
         tests::{CountingStore, ITEM_SERVICES},
         AccountStore,
     };
+    use crate::services::polish::{Action::Read, Dispatch};
     use crate::storage::test_support::initialized;
     use serde_json::{json, Value};
     use std::sync::Mutex;
@@ -344,6 +345,12 @@ mod tests {
             };
             self.app.state::<Polish>().mock_transport(Arc::new(send));
             sent
+        }
+
+        /// The correction permission that Settings shows.
+        fn permission(&self) -> Value {
+            let status = self.app.state::<Polish>().request(Read, "").unwrap();
+            json!(status)["hosted"].clone()
         }
     }
 
@@ -787,6 +794,115 @@ mod tests {
                 assert!(!checked.to_string().contains("private"));
             }
         }
+    }
+
+    const CORRECTIONS: [(&str, HostedModel, KeyAddress); 3] = [
+        ("groq", HostedModel::Gpt, KeyAddress::GroqSpeech),
+        ("anthropic", HostedModel::Haiku, KeyAddress::Anthropic),
+        ("openai", HostedModel::Luna, KeyAddress::OpenAi),
+    ];
+
+    /// What a check left of the correction that was in use.
+    struct Checked {
+        /// The permission before and after the check.
+        grants: [Value; 2],
+        /// Whether the next dictation takes the handle from before the check.
+        same_handle: bool,
+        /// How many requests the next final text sent through that handle.
+        requests: usize,
+    }
+
+    /// Allows `model`, presses Check key, lets the provider answer it with `status` and then
+    /// corrects one final text with the handle from before the check.
+    fn check_in_use(
+        desktop: &Desktop,
+        (provider, model, address): (&str, HostedModel, KeyAddress),
+        status: u16,
+    ) -> Checked {
+        let sent = desktop.answer(status);
+        let window = desktop.window("dashboard");
+        let app = &desktop.app;
+        let engine = app.state::<Arc<LocalModels>>().engine.clone();
+        let (service, db) = (app.state::<CredentialService>(), app.state::<EchoStorage>());
+        let polish = app.state::<Polish>();
+        let key = fixture_saved(&service, &db, &engine, address);
+        let before = json!(polish.request(Read, "").unwrap());
+        let generation = before["generation"].as_str().unwrap();
+        polish
+            .use_hosted(&service, &db, model, generation, key)
+            .unwrap();
+        let grant = desktop.permission();
+        assert_eq!(grant["modelId"], json!(model));
+        let ready = polish.ready().unwrap();
+        desktop.store.reset_calls();
+
+        let current = call(&window, GET, json!({})).unwrap();
+        let generation = &row(&current, provider)["generation"];
+        let body = json!({"provider":provider,"modelId":model,"generation":generation});
+        call(&window, CHECK, body).unwrap();
+        assert_eq!(sent.lock().unwrap().len(), 1, "{model:?} {status}");
+        assert_eq!(desktop.store.read_accounts(), [address.account()]);
+        sent.lock().unwrap().clear();
+        desktop.store.reset_calls();
+        let after = desktop.permission();
+        let next = polish.ready();
+        let same_handle = next.is_some_and(|next| Arc::ptr_eq(&next, &ready));
+        let markers = Arc::new(initialized(&desktop.dir.path().join("db")));
+        let job = Dispatch {
+            markers: Some(markers),
+            ..Dispatch::fixture()
+        };
+        let text = "we visit North Studio every week";
+        let next = ready.correct_for(text, vec![], Some("en"), job);
+        // The fake provider never writes an edit, so only what was sent counts.
+        assert!(tauri::async_runtime::block_on(next).is_none());
+        let requests = sent.lock().unwrap().len();
+        assert_eq!(requests, desktop.store.read_accounts().len());
+        Checked {
+            grants: [grant, after],
+            same_handle,
+            requests,
+        }
+    }
+
+    // Keep: a check that learned nothing against the key may not turn the correction off behind
+    // the user's back. The same permission and the same handle serve the next dictation.
+    #[test]
+    fn a_check_that_does_not_refuse_the_key_keeps_the_correction_in_use() {
+        let mut rows = 0;
+        for correction in CORRECTIONS {
+            for status in [200, 400, 429, 500] {
+                let case = format!("{:?} after {status}", correction.1);
+                let checked = check_in_use(&Desktop::new(), correction, status);
+                let [before, after] = checked.grants;
+                assert_eq!(before, after, "{case}");
+                assert!(checked.same_handle, "{case}");
+                assert_eq!(checked.requests, 1, "{case}");
+                rows += 1;
+            }
+        }
+        assert_eq!(rows, 12);
+    }
+
+    // Keep: when the provider refuses the key for the model in use, the permission ends with the
+    // check. The next final text stays on this computer.
+    #[test]
+    fn a_check_that_refuses_the_key_ends_the_correction_in_use() {
+        let mut rows = 0;
+        for correction in CORRECTIONS {
+            // Only for GPT-6 Luna is a 404 known to be about the key.
+            let luna = (correction.1 == HostedModel::Luna).then_some(404);
+            for status in [401, 403].into_iter().chain(luna) {
+                let case = format!("{:?} after {status}", correction.1);
+                let desktop = Desktop::new();
+                let checked = check_in_use(&desktop, correction, status);
+                assert!(checked.grants[1].is_null(), "{case}");
+                assert!(desktop.app.state::<Polish>().ready().is_none(), "{case}");
+                assert_eq!(checked.requests, 0, "{case}");
+                rows += 1;
+            }
+        }
+        assert_eq!(rows, 7);
     }
 
     // Keep: a check that dies while it reads the key must not hold every later key operation.

@@ -1408,6 +1408,53 @@ test('shared drafts clear and one inspection permits one mutation', async () => 
   } finally { await m.h.cleanup(); }
 });
 
+// Keep: a switch is one Use on the new model. Dictated text goes to the company that Settings names at
+// that moment, so nothing about the model in use may slip into what the button sends or shows.
+const switches = hostedModels.flatMap(from => hostedModels.filter(to => to !== from).map(to => ({ from, to })));
+for (const { from: [oldId, oldProvider, oldName, oldModel], to: [modelId, provider, name, model] } of switches) {
+  test(`Use on ${model} while ${oldModel} is in use sends one command, for ${model} at ${name}`, async () => {
+    expect(new Set(switches.map(({ from, to }) => from[0] + to[0])).size).toBe(6);
+    const old = { ...grant, modelId: oldId, provider: oldProvider };
+    const credentialGeneration = uuid(2, '9');
+    const hosted = { ...grant, modelId, provider, credentialGeneration, grantId: uuid(2, 'a') };
+    const m = await mount({
+      keys: async command => command === keyRead ? keys(1, { provider: oldProvider, presence: 'saved' })
+        : keys(2, { provider, presence: 'saved' }),
+      reply: async command => command === 'use_hosted_polish' ? { ...status(2, 'unavailable'), hosted }
+        : { ...status(1, 'unavailable'), hosted: old }
+    }, { providerKeySaved: { [groq]: true, [openai]: true } });
+    try {
+      await m.open();
+      expect(m.active()).toBe('polish-' + oldId);
+      expect(m.summary()).toBe('On · ' + oldModel);
+      await m.inspect(modelId);
+      expect(m.detail()).toContain(`${oldModel} · ${oldName} · Active`);
+      const before = m.calls.length;
+      await m.press('Allow ' + model);
+      expect(m.active()).toBe('polish-' + oldId);
+      expect(m.calls.slice(before)).toEqual([]);
+      await m.press('Use ' + model);
+      expect(m.calls.slice(before)).toEqual([['use_hosted_polish', {
+        modelId, provider, generation: uuid(1), credentialGeneration, consent: true
+      }]]);
+      // Looking for the saved key is the only other command, and it names the new company alone.
+      expect(m.keyCalls.slice(2).map(([command, args]) => [command, (args as { provider: string }).provider]))
+        .toEqual([['inspect_provider_credential', provider]]);
+
+      expect(m.active()).toBe('polish-' + modelId);
+      expect(m.summary()).toBe('On · ' + model);
+      expect(m.button('#polish-' + modelId).textContent).toContain(model + name);
+      expect(m.detail()).toContain(`${model} · ${name} · Active`);
+      expect(m.detail()).not.toContain(oldName);
+      expect(m.button('#polish-' + oldId).querySelector('.active-label')).toBeNull();
+      await m.inspect(oldId);
+      expect(m.detail()).not.toContain(oldModel + ' · ' + oldName + ' · Active');
+      expect(m.action('Allow ' + oldModel)).toBeTruthy();
+      expect(m.calls).toHaveLength(before + 1);
+    } finally { await m.h.cleanup(); }
+  });
+}
+
 test('hosted Off and revoke bypass recording, downloads and failed credential reads, and bind the displayed grant', async () => {
   const active = { ...transfer(1, 5, operationId), hosted: grant };
   const inactive = { ...transfer(2, 10, operationId), hosted: { ...grant, active: false } };

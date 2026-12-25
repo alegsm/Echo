@@ -1682,6 +1682,88 @@ fn hosted_receives_only_final_replacements_even_when_preview_is_eligible() {
     });
 }
 
+// Keep: Echo itself removes no restart and no repeat. The provider gets both as they were said, also
+// where two pieces meet, and its reply is delivered once and unchanged. The replies are invented, so
+// this cannot show what a real model does with a restart or a repeat.
+#[test]
+fn every_hosted_model_gets_restarts_and_repeats_intact_and_its_reply_is_delivered_once() {
+    use crate::services::{
+        polish::{Action, HostedFixture},
+        transcription_jobs::AttemptProof,
+    };
+    let mut models = Vec::new();
+    tauri::async_runtime::block_on(async {
+        for fixture in [
+            HostedFixture::gpt,
+            HostedFixture::haiku,
+            HostedFixture::luna,
+        ] {
+            for (pieces, sent, reply) in [
+                (
+                    ["we can leave now but I want to", "I want to start tomorrow"],
+                    "we can leave now but I want to I want to start tomorrow",
+                    "We can leave now, but I want to start tomorrow.",
+                ),
+                (
+                    ["pero no no no that is really", "really not what I said"],
+                    "pero no no no that is really really not what I said",
+                    "Pero no, no, no, that is really, really not what I said.",
+                ),
+            ] {
+                let jobs = TranscriptionJobs::default();
+                let provider = Arc::new(FakeProvider {
+                    wav_ordinals: true,
+                    delay_ms: Some(1),
+                    outcomes: vec![(0, Ok(pieces[0].into())), (1, Ok(pieces[1].into()))],
+                    ..Default::default()
+                });
+                let run = dictation(&jobs, provider, Arc::new(Mutex::new(settings())));
+                let hosted = fixture();
+                let calls = Arc::new(AtomicUsize::new(0));
+                hosted.reply(sent, reply, calls.clone());
+                assert!(run.polish.set(hosted.polish.ready().unwrap()).is_ok());
+                assert!(run.polish_markers.set(hosted.markers()).is_ok());
+                let (job, result) = run.release(&release_audio(60_000, 2)).await.unwrap();
+                assert_eq!(result.provider.transcript, sent);
+                assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+                let mut row =
+                    crate::storage::test_support::transcript("id", "2026-01-01T00:00:00Z");
+                row.text = result.provider.transcript;
+                let mut stored = Vec::new();
+                let _ = jobs
+                    .commit_transcript(
+                        &job,
+                        &mut row,
+                        result.edit,
+                        result.corrections,
+                        true,
+                        |record| {
+                            stored.push(record.text);
+                            Err(crate::storage::StorageError::Database)
+                        },
+                    )
+                    .unwrap();
+                assert_eq!((row.text.as_str(), stored), (reply, vec![reply.to_owned()]));
+                let proof = AttemptProof {
+                    intent_id: job.request.intent_id.clone(),
+                    session_id: job.request.session_id.clone(),
+                    artifact_id: job.request.artifact_id.clone(),
+                    transcript_id: row.id.clone(),
+                };
+                let claim = || jobs.claim_delivery("overlay", &proof, reply, (true, true));
+                assert_eq!((0..3).filter_map(|_| claim()).count(), 1);
+                assert_eq!(calls.load(Ordering::SeqCst), 1);
+                let status = hosted.polish.request(Action::Read, "").unwrap();
+                let status = serde_json::to_value(status).unwrap();
+                models.push(status["hosted"]["modelId"].as_str().unwrap().to_owned());
+            }
+        }
+    });
+    // Both dictations reached each of the three models.
+    assert_eq!(models, ["gpt", "gpt", "haiku", "haiku", "luna", "luna"]);
+}
+
 #[test]
 fn repeated_words_outside_the_rolling_preview_survive_one_aggregate_commit() {
     use crate::services::dictation::LanguageContext;

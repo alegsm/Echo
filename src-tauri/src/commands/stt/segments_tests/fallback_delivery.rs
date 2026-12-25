@@ -887,6 +887,88 @@ fn local_text_passes_once_through_the_correction_that_is_still_allowed() {
     });
 }
 
+// Keep: one OpenAI key can serve speech and GPT-6 Luna. When OpenAI refuses it for speech, the
+// permission for correction ends before the local text is there, so the refused key is not sent
+// again and the text stays on this computer. Another failure says nothing about the key.
+#[test]
+fn a_key_refused_for_speech_ends_its_correction_before_the_local_text() {
+    use crate::providers::keys::KeyAddress::OpenAi;
+    use crate::services::{
+        credentials::polish::fixture_saved,
+        polish::{Action, HostedModel, Polish},
+    };
+    const EDIT: &str = "We all heard replaced.";
+    tauri::async_runtime::block_on(async {
+        for (status, corrected) in [(401, false), (500, true)] {
+            let f = failing();
+            f.server.answer(Reply::Http(status, "{}".into()));
+            f.patch(json!({"languageMode": "dynamic", "favoriteLanguages": ["es", "en"]}));
+            // The service that transcribes also holds the permission, as in the app.
+            let folder = f._root.path().to_owned();
+            let polish = Polish::new(folder, f.models.engine.clone(), |_| {});
+            let credentials = f.app.state::<CredentialService>();
+            credentials.polish.bind(&polish);
+            f.app.manage(polish.clone());
+            let sent = Arc::<Mutex<Vec<_>>>::default();
+            let log = sent.clone();
+            polish.mock_transport(Arc::new(move |request| {
+                let header = request.headers()["authorization"].to_str().unwrap();
+                let body = request.body().unwrap().as_bytes().unwrap();
+                let body: Value = serde_json::from_slice(body).unwrap();
+                log.lock().unwrap().push((
+                    request.url().host_str().unwrap().to_owned(),
+                    header.strip_prefix("Bearer ").unwrap().to_owned(),
+                    body["input"].as_str().unwrap().to_owned(),
+                ));
+                let reply = json!({
+                    "object": "response", "status": "completed", "output": [{
+                        "type": "message", "role": "assistant", "status": "completed",
+                        "content": [{"type": "output_text",
+                            "text": json!({"dictation": EDIT}).to_string()}]
+                    }]
+                });
+                let reply = vec![reply.to_string().into_bytes().into()];
+                Box::pin(async move { Ok((reqwest::StatusCode::OK, reply)) })
+            }));
+            let storage = f.app.state::<EchoStorage>();
+            let row = fixture_saved(&credentials, &storage, &f.models.engine, OpenAi);
+            let now = || json!(polish.request(Action::Read, "").unwrap());
+            let generation = now()["generation"].as_str().unwrap().to_owned();
+            polish
+                .use_hosted(&credentials, &storage, HostedModel::Luna, &generation, row)
+                .unwrap();
+
+            // The local run waits, so the permission is seen before the correction looks at its key.
+            let (resume, wait) = std::sync::mpsc::channel();
+            *f.helper.hold.lock().unwrap() = Some(wait);
+            let request = f.record("first").await;
+            let (app, own) = (f.app.handle().clone(), request.clone());
+            let run =
+                tauri::async_runtime::spawn(
+                    async move { execute(&app, &owner("overlay"), own).await },
+                );
+            wait_until(|| f.helper.counts().1 == 1).await;
+            assert_eq!(polish.ready().is_some(), corrected, "{status}");
+            resume.send(()).unwrap();
+            let result = run.await.unwrap();
+            let text = if corrected {
+                EDIT
+            } else {
+                "we all heard replaced"
+            };
+            f.check_local(&request, &result.unwrap(), text);
+            let key = f.server.keys();
+            assert_eq!(key.len(), 1, "{status}");
+            let input = json!({"dictation": "we all heard replaced"}).to_string();
+            let expected = corrected.then(|| ("api.openai.com".into(), key[0].clone(), input));
+            assert_eq!(*sent.lock().unwrap(), Vec::from_iter(expected), "{status}");
+            assert_eq!(polish.ready().is_some(), corrected, "{status}");
+            assert_eq!(now()["hosted"].is_null(), !corrected, "{status}");
+            assert_eq!(f.key_status().as_deref() == Some("invalid"), !corrected);
+        }
+    });
+}
+
 // Keep: with Debug log on, each automatic attempt leaves one line of closed words, and a retry
 // leaves none. The log facade accepts one logger per process, so this runs in a child process.
 #[test]

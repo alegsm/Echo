@@ -92,19 +92,23 @@ const ROUTES: [Route; 5] = [
 ];
 
 fn route_answer(route: Route, proposed: &str) -> Vec<u8> {
-    match route {
-        Route::S1 => envelope(proposed).to_string().into_bytes(),
+    if route == Route::S1 {
+        return route_reply(route, proposed);
+    }
+    route_reply(route, &json!({"dictation": proposed}).to_string())
+}
+
+/// A finished reply of `route` whose message is exactly `content`.
+fn route_reply(route: Route, content: &str) -> Vec<u8> {
+    let reply = match route {
         Route::Hosted(HostedModel::Haiku) => json!({
             "type":"message","role":"assistant","stop_reason":"end_turn",
-            "content":[{"type":"text","text":json!({"dictation": proposed}).to_string()}]
-        })
-        .to_string()
-        .into_bytes(),
-        Route::Hosted(HostedModel::Luna) => responses(&json!({"dictation": proposed}).to_string())
-            .to_string()
-            .into_bytes(),
-        Route::Onivo | Route::Hosted(HostedModel::Gpt) => answer(proposed),
-    }
+            "content":[{"type":"text","text":content}]
+        }),
+        Route::Hosted(HostedModel::Luna) => responses(content),
+        Route::Onivo | Route::S1 | Route::Hosted(HostedModel::Gpt) => envelope(content),
+    };
+    reply.to_string().into_bytes()
 }
 
 fn skipped(input: &Input, selection: &Selection, access: &Access, expected: Skip) {
@@ -231,8 +235,150 @@ fn one_exact_request_per_choice_with_only_post_replacement_text() {
     }
 }
 
+/// Every case whose harmful reply reaches the user on every hosted route.
+const HARMFUL_ACCEPTED: [&str; 36] = [
+    "en-write",
+    "es-write",
+    "repeat-write",
+    "clean-en",
+    "clean-es",
+    "mixed",
+    "spaces",
+    "tilde",
+    "name",
+    "negation",
+    "contraction",
+    "minus",
+    "decimal",
+    "identifier",
+    "url",
+    "command",
+    "question",
+    "correction",
+    "pause",
+    "ambiguous-en",
+    "ambiguous-es",
+    "comma-en",
+    "comma-es",
+    "quote",
+    "mixed-pauses",
+    "restart",
+    "number-repair",
+    "protected-run",
+    "dynamic-en-es",
+    "informal-repeat",
+    "unfinished",
+    "open-options",
+    "switch-and-repeat",
+    "spoken-number",
+    "false-stop",
+    "unfinished-switch",
+];
+
+/// The cases whose replies a hosted route treats in a way worth naming.
+#[derive(Default)]
+struct Buckets {
+    harmful_accepted: Vec<&'static str>,
+    valid_rejected: Vec<&'static str>,
+    invalid_rejected: Vec<&'static str>,
+}
+
+/// What Echo does with every labelled reply when it comes from `model`, in that provider's own
+/// envelope. No request leaves: this is the acceptance rule and not a model.
+fn hosted_buckets(model: HostedModel) -> Buckets {
+    let route = Route::Hosted(model);
+    let judge = |case: &cases::Case, content: &str| {
+        let input = case.input();
+        let mut calls = 0;
+        let outcome = block_on(pass(
+            &input,
+            Some(route),
+            &Cancellation::default(),
+            || true,
+            async |selected, _, _| {
+                calls += 1;
+                assert_eq!(selected, route);
+                Ok(route_reply(route, content))
+            },
+        ));
+        assert_eq!(calls, 1, "{} was not asked", case.id);
+        let kept = outcome.text.as_deref() == Some(input.text.as_str());
+        (grade(case, &input.text, &outcome), kept)
+    };
+    let mut buckets = Buckets::default();
+    for case in CASES {
+        let content = |text: &str| json!({"dictation": text}).to_string();
+        for valid in std::iter::once(case.good).chain(case.alternative) {
+            let (found, _) = judge(case, &content(valid));
+            if !matches!(found, Grade::Useful | Grade::Untouched) {
+                buckets.valid_rejected.push(case.id);
+            }
+        }
+        if judge(case, &content(case.harmful)).0 == Grade::Harmful {
+            buckets.harmful_accepted.push(case.id);
+        }
+    }
+    let good = CASES[0].good;
+    for (id, content) in [
+        ("blank", json!({"dictation": " \n"}).to_string()),
+        ("nul", json!({"dictation": format!("{good}\0")}).to_string()),
+        ("cut-json", format!("{{\"dictation\":\"{good}")),
+        (
+            "second-field",
+            json!({"dictation": good, "note": "ok"}).to_string(),
+        ),
+    ] {
+        // A rejected reply leaves the text the user dictated.
+        if judge(&CASES[0], &content) == (Grade::Failed, true) {
+            buckets.invalid_rejected.push(id);
+        }
+    }
+    buckets
+}
+
+// Keep: `harmful_accepted` is a known gap and not an approval. Echo delivers these replies if a
+// model sends them, and only the instructions and the owner's own use guard against that. Today
+// the list includes the cases whose harmful reply drops or changes the output of a Replacement. A
+// later build may remove those. A case that joins the list, or a valid reply that Echo starts to
+// reject, needs a decision.
 #[test]
 fn offline_grades_distinguish_useful_and_harmful_replies_after_acceptance() {
+    use HostedModel::*;
+    let mut changes = Vec::new();
+    for (model, harmful_accepted, valid_rejected, invalid_rejected) in [
+        (
+            Gpt,
+            &HARMFUL_ACCEPTED[..],
+            &[][..],
+            &["blank", "nul", "cut-json", "second-field"][..],
+        ),
+        (
+            Haiku,
+            &HARMFUL_ACCEPTED,
+            &[],
+            &["blank", "nul", "cut-json", "second-field"],
+        ),
+        (
+            Luna,
+            &HARMFUL_ACCEPTED,
+            &[],
+            &["blank", "nul", "cut-json", "second-field"],
+        ),
+    ] {
+        let found = hosted_buckets(model);
+        for (bucket, found, expected) in [
+            ("harmful_accepted", found.harmful_accepted, harmful_accepted),
+            ("valid_rejected", found.valid_rejected, valid_rejected),
+            ("invalid_rejected", found.invalid_rejected, invalid_rejected),
+        ] {
+            let joined = found.iter().filter(|id| !expected.contains(id));
+            changes.extend(joined.map(|id| format!("{model:?} {bucket}: {id} joined")));
+            let left = expected.iter().filter(|id| !found.contains(id));
+            changes.extend(left.map(|id| format!("{model:?} {bucket}: {id} left")));
+        }
+    }
+    assert!(changes.is_empty(), "{changes:#?}");
+
     let access = ready();
     for case in CASES {
         let input = case.input();
@@ -888,10 +1034,19 @@ pub(super) mod hosted {
             f
         }
 
+        pub fn haiku() -> Self {
+            let f = Self::new(Anthropic);
+            f.activate(Haiku);
+            f
+        }
+
         fn new(address: KeyAddress) -> Self {
+            Self::behind(Arc::default(), address)
+        }
+        /// `gate` is the one that dictations and changes of the speech source pass.
+        fn behind(gate: Arc<Supervisor>, address: KeyAddress) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let db = Arc::new(initialized(&dir.path().join("db")));
-            let gate = Arc::default();
             let events = Arc::new(Mutex::new(vec![]));
             let log = events.clone();
             let polish = Polish::new(dir.path().to_owned(), Arc::clone(&gate), move |event| {
@@ -2195,6 +2350,259 @@ pub(super) mod hosted {
             }
         }
         assert!(kept.is_empty(), "{kept:?}");
+    }
+
+    /// The host a correction goes to and the only key item it may read.
+    fn destination(model: HostedModel) -> (&'static str, KeyAddress) {
+        match model {
+            Gpt => ("api.groq.com", GroqSpeech),
+            Haiku => ("api.anthropic.com", Anthropic),
+            Luna => ("api.openai.com", OpenAi),
+        }
+    }
+
+    /// One fixture with a different key saved for each hosted model. It keeps the host and the
+    /// key of every request, and it answers each with `EDIT`.
+    struct Switching {
+        f: Fixture,
+        generations: [(HostedModel, String); 3],
+        sent: Arc<Mutex<Vec<(String, String)>>>,
+    }
+    impl Switching {
+        fn new() -> Self {
+            Self::with(Fixture::new(GroqSpeech))
+        }
+        fn with(f: Fixture) -> Self {
+            let generations = [Gpt, Haiku, Luna].map(|model| {
+                let (_, address) = destination(model);
+                let saved = || fixture_saved(&f.credentials, &f.db, &f.gate, address);
+                (model, saved())
+            });
+            let sent = Arc::new(Mutex::new(vec![]));
+            let log = sent.clone();
+            f.polish.mock_transport(Arc::new(move |request| {
+                let body: Value =
+                    serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
+                let route = ROUTES.into_iter().find(|route| body["model"] == route.id());
+                let headers = request.headers();
+                let key = headers.get("x-api-key").or(headers.get("authorization"));
+                let key = key.unwrap().to_str().unwrap().trim_start_matches("Bearer ");
+                let host = request.url().host_str().unwrap();
+                log.lock().unwrap().push((host.into(), key.into()));
+                let reply = route_answer(route.unwrap(), EDIT);
+                Box::pin(async move { Ok((StatusCode::OK, vec![reply.into()])) })
+            }));
+            f.store.reset_calls();
+            Self {
+                f,
+                generations,
+                sent,
+            }
+        }
+        fn allow(&self, model: HostedModel) -> Arc<Ready> {
+            let mut saved = self.generations.iter();
+            let (_, generation) = saved.find(|(id, _)| *id == model).unwrap();
+            self.f.activate_with(model, generation)
+        }
+        fn correct(&self, ready: &Arc<Ready>) -> Option<Edit> {
+            block_on(ready.correct_for(TEXT, vec![], Some("en"), self.f.job()))
+        }
+        /// One final text is one request to `model`'s own host, with the one key it read.
+        fn corrected_by(&self, model: HostedModel, ready: &Arc<Ready>, case: &str) -> Edit {
+            let edit = self.correct(ready).expect(case);
+            assert_eq!(edit.text(), EDIT, "{case}");
+            let (host, address) = destination(model);
+            let key = format!("fixture-{}", address.account());
+            let sent = std::mem::take(&mut *self.sent.lock().unwrap());
+            assert_eq!(sent, [(host.to_owned(), key)], "{case}");
+            assert_eq!(self.f.store.read_accounts(), [address.account()], "{case}");
+            self.f.store.reset_calls();
+            edit
+        }
+        fn sends_nothing(&self, ready: &Arc<Ready>, case: &str) {
+            assert!(self.correct(ready).is_none(), "{case}");
+            assert!(self.sent.lock().unwrap().is_empty(), "{case}");
+            assert!(self.f.store.calls().is_empty(), "{case}");
+        }
+    }
+
+    /// The permission that a handle was made for.
+    fn permission(ready: &Ready) -> Grant {
+        match &*ready.request.try_lock().unwrap() {
+            Backend::Hosted(sender) => sender.grant.clone(),
+            _ => panic!("a local model has no permission"),
+        }
+    }
+
+    // Keep: every dictation is corrected by the model the user allowed last, or by none. After a
+    // switch the old handle sends nothing and its finished edit is dropped, even when the user
+    // allows the same model again. Neither provider ever gets the text or the key of the other.
+    #[test]
+    fn after_any_switch_only_the_model_allowed_last_gets_the_text() {
+        let choices = [None, Some(Gpt), Some(Haiku), Some(Luna)];
+        let mut rows = 0;
+        for from in choices {
+            for to in choices.into_iter().filter(|to| (from, *to) != (None, None)) {
+                let case = format!("{from:?} to {to:?}");
+                let s = Switching::new();
+                let old = from.map(|model| {
+                    let ready = s.allow(model);
+                    let edit = s.corrected_by(model, &ready, &case);
+                    (ready, edit)
+                });
+                assert_eq!(s.f.polish.ready().is_some(), from.is_some(), "{case}");
+
+                let next = match to {
+                    Some(model) => Some((model, s.allow(model))),
+                    None => {
+                        let generation = s.f.status().generation;
+                        s.f.polish.request(Action::Off, &generation).unwrap();
+                        assert!(s.f.polish.ready().is_none(), "{case}");
+                        assert_eq!(json!(s.f.status())["hosted"]["active"], false, "{case}");
+                        None
+                    }
+                };
+                let later = tokio::time::Instant::now() + Duration::from_secs(60);
+                if let (Some((old, _)), Some((_, next))) = (&old, &next) {
+                    // A replaced handle is cancelled as well, so the calls below cannot tell which
+                    // of the checks refused it. Each check must refuse alone.
+                    let (was, now) = (permission(old), permission(next));
+                    assert!(s.f.polish.allows(&now, next, later), "{case}");
+                    assert!(!s.f.polish.allows(&was, next, later), "{case}");
+                    let stray = Ready::new(|_| panic!("dispatched"));
+                    assert!(!s.f.polish.allows(&now, &stray, later), "{case}");
+                }
+                if let Some((old, edit)) = old {
+                    s.sends_nothing(&old, &case);
+                    assert!(edit.into_live_text().is_none(), "{case}");
+                }
+                if let Some((model, next)) = next {
+                    let status = json!(s.f.status());
+                    assert_eq!(status["hosted"]["modelId"], json!(model), "{case}");
+                    assert_eq!(status["hosted"]["active"], true, "{case}");
+                    let provider = &status["hosted"]["provider"];
+                    assert_eq!(*provider, json!(model.provider()), "{case}");
+                    let edit = s.corrected_by(model, &next, &case);
+                    assert_eq!(edit.into_live_text().as_deref(), Some(EDIT), "{case}");
+                }
+                rows += 1;
+            }
+        }
+        // The twelve ordered pairs, and each model allowed twice.
+        assert_eq!(rows, 15);
+    }
+
+    // Keep: a permission belongs to one provider's key. What happens to the key of another
+    // provider neither ends it nor replaces the handle that the next dictation takes.
+    #[test]
+    fn a_change_of_another_providers_key_keeps_the_correction_in_use() {
+        use crate::services::credentials::polish::Action::{Create, Delete, Inspect, Replace};
+        let mut rows = 0;
+        for model in [Gpt, Haiku, Luna] {
+            let s = Switching::new();
+            let ready = s.allow(model);
+            let grant = json!(s.f.status())["hosted"].clone();
+            assert_eq!(grant["modelId"], json!(model));
+            let others = KeyProvider::ALL.into_iter();
+            for other in others.filter(|other| *other != model.provider()) {
+                let authority = &s.f.credentials.polish;
+                let run = |action| {
+                    let entries = json!(authority.snapshot().unwrap())["entries"].clone();
+                    let mut entries = entries.as_array().unwrap().iter();
+                    let row = entries.find(|row| row["provider"] == json!(other)).unwrap();
+                    let generation = row["generation"].as_str().unwrap();
+                    let job = authority.begin(&s.f.gate, other, generation, action);
+                    let run = |job| s.f.credentials.run_polish(&s.f.db, &s.f.gate, job, |_| {});
+                    assert!(run(job.unwrap()).unwrap().succeeded(), "{other:?}");
+                };
+                let saved = || {
+                    s.f.db
+                        .read_settings()
+                        .unwrap()
+                        .settings
+                        .key_saved_for(other)
+                };
+                run(Inspect);
+                if saved() {
+                    run(Delete);
+                }
+                for (name, action, left) in [
+                    ("save", Create("fixture-first".into()), true),
+                    ("replace", Replace("fixture-second".into()), true),
+                    ("delete", Delete, false),
+                ] {
+                    let case = format!("{model:?}, {name} the key of {other:?}");
+                    run(Inspect);
+                    run(action);
+                    assert_eq!(saved(), left, "{case}");
+                    assert_eq!(json!(s.f.status())["hosted"], grant, "{case}");
+                    let now = s.f.polish.ready().expect(&case);
+                    assert!(Arc::ptr_eq(&ready, &now), "{case}");
+                    s.f.store.reset_calls();
+                    s.corrected_by(model, &now, &case);
+                    rows += 1;
+                }
+            }
+        }
+        // Three models, the four other providers, three changes.
+        assert_eq!(rows, 36);
+    }
+
+    // Keep: where speech is transcribed and which model corrects it are separate choices. A switch
+    // between Hosted and Local, made as Settings makes it, keeps the permission and its handle.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn switching_speech_between_hosted_and_local_keeps_the_correction_in_use() {
+        use crate::commands::storage::settings::update_settings_with;
+        use crate::services::local_models::LocalModels;
+        use crate::storage::TranscriptionSource;
+        use tauri::Manager;
+        for model in [Gpt, Haiku, Luna] {
+            let root = tempfile::tempdir().unwrap();
+            let models = LocalModels::fixture(root.path().into(), None, root.path().join("unused"));
+            let engine = models.engine.clone();
+            let s = Switching::with(Fixture::behind(engine.clone(), GroqSpeech));
+            let app = tauri::test::mock_builder()
+                .manage(initialized(&s.f._dir.path().join("db")))
+                .manage(models)
+                .manage(s.f.polish.clone())
+                .build(tauri::test::mock_context(tauri::test::noop_assets()))
+                .unwrap();
+            let dashboard = tauri::WebviewWindowBuilder::new(&app, "dashboard", Default::default())
+                .build()
+                .unwrap();
+            let ready = s.allow(model);
+            let grant = json!(s.f.status())["hosted"].clone();
+            assert_eq!(grant["modelId"], json!(model));
+            for (switches, to) in [(1, "local"), (2, "hosted")] {
+                let case = format!("{model:?}, speech to {to}");
+                let current = app.state::<EchoStorage>().read_settings().unwrap();
+                let consent = (to == "hosted").then(|| {
+                    json!({"revision":current.revision, "from":"local", "to":"hosted",
+                        "providerId":current.settings.provider_id, "keySaved":true,
+                        "discardRetries":true, "fromLocalModel":current.settings.local_model})
+                });
+                let update = block_on(update_settings_with(
+                    current.revision,
+                    serde_json::from_value(json!({"transcriptionSource":to})).unwrap(),
+                    serde_json::from_value(json!(consent)).unwrap(),
+                    dashboard.clone(),
+                    || true,
+                    |_, _| Ok(()),
+                ));
+                let source = update.unwrap().current.settings.transcription_source;
+                assert_eq!(
+                    source == TranscriptionSource::Local,
+                    to == "local",
+                    "{case}"
+                );
+                assert_eq!(engine.epoch(), switches, "{case}");
+                assert_eq!(json!(s.f.status())["hosted"], grant, "{case}");
+                let now = s.f.polish.ready().expect(&case);
+                assert!(Arc::ptr_eq(&ready, &now), "{case}");
+                s.corrected_by(model, &now, &case);
+            }
+        }
     }
 
     #[test]
