@@ -32,6 +32,8 @@ async function harness({ source = 'Fn', repeat = true, recorded = false, grainMs
   };
   let now = 0, revision = 1, sequence = 1, sessions = 0;
   let recording: { intentId: string; sessionId: string; confirmed: boolean } | undefined;
+  /** The recording that native has begun to end itself, and what its end will report. */
+  let ending: { intentId: string; sessionId: string; error: string } | undefined;
   let fn: ((event: FnEvent) => void) | undefined;
   let shortcut: ((event: Shortcut) => void) | undefined;
   let snapshot: EchoSnapshot = {
@@ -72,6 +74,8 @@ async function harness({ source = 'Fn', repeat = true, recorded = false, grainMs
       case 'repeat_paste':
         if (request.reason === 'repeat_revoked') return null;
         if (own) recording = undefined;
+        // A cancel that comes before that end replaces what it reports.
+        if (ending?.intentId === request.intentId) ending.error = 'capture_cancelled';
         log.push([command === 'repeat_paste' ? 'repeats' : 'cancels', now]);
         publish('idle');
         return command === 'repeat_paste' ? 'pasted' : null;
@@ -92,7 +96,11 @@ async function harness({ source = 'Fn', repeat = true, recorded = false, grainMs
     async invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
       const request = args?.request as Request;
       calls.push([command, request]);
-      if (refuses.has(command)) throw refusal(command);
+      if (refuses.has(command)) {
+        const late = held.get(command);
+        if (late) await new Promise<void>(resolve => late.push(resolve));
+        throw refusal(command);
+      }
       // Native does its work when it is asked. Only its reply can come late.
       const result = JSON.parse(JSON.stringify(respond(command, request)));
       const waiting = held.get(command);
@@ -176,6 +184,25 @@ async function harness({ source = 'Fn', repeat = true, recorded = false, grainMs
       } });
       await settle();
     },
+    /** The microphone goes away. Native refuses everything for the recording from now on. */
+    async losesMicrophone() {
+      ending = { ...recording!, error: 'device_unavailable' };
+      recording = undefined;
+      publish('stopping');
+      await settle();
+    },
+    /** The stream is closed, and native says why the recording ended. */
+    async reportsLoss(sessionId = ending!.sessionId) {
+      const { intentId, error } = ending!;
+      publish('error');
+      listeners.get('echo-audio-capture')!({ payload: {
+        elapsedMs: 200, limitMs: 600_000, artifactBytes: 0, artifactCount: 0, artifactId: null, callbackCount: 1, error,
+        hasObservedCallback: true, intentId, interrupted: true, lastError: error, outcome: 'stop_failed', phase: 'idle',
+        purpose: 'push_to_talk', sampleCount: 1, sequence: 2, sessionId
+      } });
+      await settle();
+    },
+    messages: () => events.filter(event => event.type === 'error').map(event => event.message),
     requests: (command: string) => calls.filter(([name]) => name === command).map(([, request]) => request!),
     errors: () => events.filter(event => event.type === 'error').map(event => event.code),
     repeats: () => events.filter(event => event.type === 'repeat_result').map(event => event.outcome),
@@ -493,5 +520,82 @@ test('a recording that is sent in finished pieces is never confirmed', async () 
     expect(h.requests('confirm_live_dictation')).toEqual([]);
     expect(h.delivered()).toBe(2);
     expect(h.errors()).toEqual([]);
+  } finally { await h.dispose(); }
+});
+
+const canceled = (h: Awaited<ReturnType<typeof harness>>) =>
+  h.requests('cancel_audio_capture').filter(({ reason }) => reason !== 'repeat_revoked').map(({ reason }) => reason);
+
+/** Asks for the confirmation of a recording that native is already ending, and leaves the key as `how` says. */
+async function confirmLost(h: Awaited<ReturnType<typeof harness>>, how: string) {
+  await h.press();
+  await h.advance(350);
+  await h.losesMicrophone();
+  h.refuse('confirm_live_dictation');
+  if (how === 'released') await h.release();
+  await h.advance(151);
+  expect(h.requests('confirm_live_dictation')).toHaveLength(1);
+}
+
+// Keep: a lost microphone is what the user can do something about. The refusal it causes only hides it.
+test.each(['held', 'released'])('a %s recording that loses the microphone says so, whichever answer comes first', async (how) => {
+  const recorded = await harness({ recorded: true });
+  await recorded.press();
+  await recorded.losesMicrophone();
+  await recorded.reportsLoss();
+  const [reason] = recorded.messages();
+  await recorded.dispose();
+  expect(reason).toStartWith('Recording interrupted.');
+  for (const first of ['refusal', 'loss']) {
+    const h = await harness();
+    try {
+      if (first === 'loss') h.hold('confirm_live_dictation');
+      await confirmLost(h, how);
+      expect(h.messages()).toEqual([]);
+      // To cancel now would make native forget the reason.
+      expect(canceled(h)).toEqual([]);
+      await h.reportsLoss();
+      if (first === 'loss') await h.reply('confirm_live_dictation');
+      expect(h.messages()).toEqual([reason]);
+      await h.release();
+      await h.advance(5_000);
+      expect(h.messages()).toEqual([reason]);
+      expect(h.requests('stop_audio_capture')).toEqual([]);
+      h.accept('confirm_live_dictation');
+      await h.press();
+      await h.advance(1_000);
+      expect(h.log.slice(-2).map(([what]) => what)).toEqual(['records', 'sends']);
+    } finally { await h.dispose(); }
+  }
+});
+
+// Keep: a reason that never comes must not leave the overlay waiting, and another recording cannot give it.
+test.each(['held', 'released'])('a %s recording whose end native never explains fails like any refused one', async (how) => {
+  const h = await harness();
+  try {
+    await confirmLost(h, how);
+    await h.reportsLoss('session-other');
+    await h.advance(1_000);
+    expect([h.errors(), canceled(h)]).toEqual([[], []]);
+    await h.advance(1_000);
+    expect(h.errors()).toEqual(['capture_failed']);
+    expect(h.messages()[0]).not.toStartWith('Recording interrupted.');
+    expect(canceled(h)).toEqual(['confirmation_failed']);
+  } finally { await h.dispose(); }
+});
+
+test.each(['held', 'released'])('the user can cancel a %s recording while its reason is awaited', async (how) => {
+  const h = await harness();
+  try {
+    await confirmLost(h, how);
+    await h.runtime.cancelRecording();
+    await h.release();
+    await h.reportsLoss();
+    h.accept('confirm_live_dictation');
+    await h.press();
+    expect(h.log.at(-1)![0]).toBe('records');
+    await h.advance(5_000);
+    expect(h.errors()).toEqual([]);
+    expect(h.log.at(-1)![0]).toBe('sends');
   } finally { await h.dispose(); }
 });

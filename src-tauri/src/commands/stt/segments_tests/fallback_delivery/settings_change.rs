@@ -67,3 +67,36 @@ fn changing_or_clearing_the_fallback_drops_the_recording_that_waits_for_its_retr
         }
     });
 }
+
+// Keep: the mode of Scribe v3 decides where the next recording goes, so a change drops the
+// recording that waits for its retry, whichever Hosted model failed.
+#[test]
+fn changing_the_scribe_mode_drops_the_recording_that_waits_for_its_retry() {
+    tauri::async_runtime::block_on(async {
+        for (before, after) in [("regular", "live"), ("live", "regular")] {
+            let f = Fixture::installed(chosen(), |_| {});
+            f.app.manage(f.helper.open() as Open);
+            f.patch(json!({"scribeMode": before}));
+            let dictations = f.app.state::<CaptureDictations>();
+            *dictations.test_deadlines.lock().unwrap() = Some(TestDeadlines::default());
+            *f.helper.fail_run.lock().unwrap() = Some(0);
+            let (request, result) = f.dictate("first").await;
+            let offer = result.unwrap_err().recovery.expect("a retry");
+            let dashboard =
+                tauri::WebviewWindowBuilder::new(&f.app, "dashboard", Default::default())
+                    .build()
+                    .unwrap();
+            save(&f, &dashboard, &json!({"scribeMode": before})).await;
+            assert_eq!(f.kept(), 1, "{before}");
+            save(&f, &dashboard, &json!({"scribeMode": after})).await;
+            let kept = f.kept();
+            let retry = f.retry(&request, &offer.token, false).await;
+            assert_eq!(
+                (kept, retry.err().map(|error| error.code)),
+                (0, Some(SttJobErrorCode::InvalidJob)),
+                "{after}"
+            );
+            assert_eq!((f.helper.counts(), f.history()), ((1, 1, 0), 0));
+        }
+    });
+}

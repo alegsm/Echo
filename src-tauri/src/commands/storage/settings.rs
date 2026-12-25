@@ -2,7 +2,7 @@
 
 use crate::providers::ProviderId;
 use crate::services::local_models::{LocalModels, ModelId};
-use crate::storage::{LocalModel, PersistedSettings, TranscriptionSource};
+use crate::storage::{HostedMode, LocalModel, PersistedSettings, TranscriptionSource, PLATFORM};
 use std::sync::Arc;
 use tauri::{Emitter, Manager, WebviewWindow};
 
@@ -178,7 +178,32 @@ pub(crate) async fn update_settings_with<R: tauri::Runtime>(
     helper_available: fn() -> bool,
     publish: impl FnOnce(&WebviewWindow<R>, &SettingsUpdate) -> Result<(), String> + Send + 'static,
 ) -> Result<SettingsUpdate, String> {
+    update_settings_on(
+        PLATFORM,
+        expected_revision,
+        patch,
+        consent,
+        window,
+        helper_available,
+        publish,
+    )
+    .await
+}
+
+/// `os` is the platform whose limits apply.
+async fn update_settings_on<R: tauri::Runtime>(
+    os: &str,
+    expected_revision: u64,
+    patch: SettingsPatch,
+    consent: Option<DestinationConsent>,
+    window: WebviewWindow<R>,
+    helper_available: fn() -> bool,
+    publish: impl FnOnce(&WebviewWindow<R>, &SettingsUpdate) -> Result<(), String> + Send + 'static,
+) -> Result<SettingsUpdate, String> {
     require_dashboard(&window)?;
+    if patch.scribe_mode == Some(HostedMode::Live) && !HostedMode::live_runs_on(os) {
+        return Err("scribe_live_unavailable".into());
+    }
     tauri::async_runtime::spawn_blocking(move || {
         let app = window.app_handle();
         let models = app.state::<std::sync::Arc<crate::services::local_models::LocalModels>>();
@@ -186,6 +211,7 @@ pub(crate) async fn update_settings_with<R: tauri::Runtime>(
             || patch.provider_id.is_some()
             || patch.local_model.is_some()
             || patch.apple_speech_locale.is_some()
+            || patch.scribe_mode.is_some()
             || !patch.hosted_fallback.is_missing())
         .then(|| models.engine.transition())
         .transpose()?;
@@ -250,7 +276,10 @@ pub(crate) async fn update_settings_with<R: tauri::Runtime>(
                 let mut unloaded = Ok(());
                 let (previous, current) = (&update.previous.settings, &update.current.settings);
                 let moved = destination(previous) != destination(current);
-                if moved || previous.hosted_fallback != current.hosted_fallback {
+                if moved
+                    || previous.scribe_mode != current.scribe_mode
+                    || previous.hosted_fallback != current.hosted_fallback
+                {
                     let epoch = transition
                         .as_ref()
                         .expect("destination transition")
@@ -1296,6 +1325,171 @@ while frame; do printf 'EIPC\002\000\004\200\000\000\000\000'; done
             );
             drop(reopened);
             std::fs::remove_dir_all(directory).unwrap();
+        }
+    }
+
+    /// The app a dashboard saves the mode in, with a key store that counts every use.
+    struct ModeApp {
+        app: tauri::App<tauri::test::MockRuntime>,
+        store: crate::services::credentials::tests::CountingStore,
+        published: Arc<std::sync::Mutex<Vec<Vec<SettingsField>>>>,
+        root: tempfile::TempDir,
+    }
+
+    impl ModeApp {
+        fn new() -> Self {
+            use crate::services::credentials::{tests::CountingStore, CredentialService};
+            let root = tempfile::tempdir().unwrap();
+            let store = CountingStore::default();
+            let path = root.path().join("settings.sqlite3");
+            let app = tauri::test::mock_builder()
+                .manage(crate::storage::test_support::initialized(&path))
+                .manage(CredentialService::new(store.clone()))
+                .manage(Arc::new(LocalModels::new(root.path().into())))
+                .build(tauri::test::mock_context(tauri::test::noop_assets()))
+                .unwrap();
+            for label in ["dashboard", "overlay"] {
+                tauri::WebviewWindowBuilder::new(&app, label, Default::default())
+                    .build()
+                    .unwrap();
+            }
+            Self {
+                app,
+                store,
+                published: Default::default(),
+                root,
+            }
+        }
+
+        fn saved(&self) -> SettingsEnvelope {
+            self.app.state::<EchoStorage>().read_settings().unwrap()
+        }
+
+        fn mode(&self) -> serde_json::Value {
+            serde_json::to_value(self.saved()).unwrap()["settings"]["scribeMode"].clone()
+        }
+
+        fn epoch(&self) -> u64 {
+            self.app.state::<Arc<LocalModels>>().engine.epoch()
+        }
+
+        /// Saves as the window `label` does on the platform `os`.
+        fn save(
+            &self,
+            os: &str,
+            label: &str,
+            revision: u64,
+            patch: serde_json::Value,
+        ) -> Result<SettingsUpdate, String> {
+            let published = self.published.clone();
+            tauri::async_runtime::block_on(update_settings_on(
+                os,
+                revision,
+                serde_json::from_value(patch).unwrap(),
+                None,
+                self.app.get_webview_window(label).unwrap(),
+                || panic!("helper probe"),
+                move |_, update| {
+                    let fields = update.changed_fields.clone();
+                    published.lock().unwrap().push(fields);
+                    Ok(())
+                },
+            ))
+        }
+    }
+
+    // Keep: a changed mode is a changed destination of the next recording. It fences what waits
+    // for the old one, and it neither chooses a model nor asks for a key.
+    #[test]
+    fn a_changed_scribe_mode_advances_the_destination_and_touches_no_key() {
+        use serde_json::json;
+        let f = ModeApp::new();
+        let epochs = Arc::<std::sync::Mutex<Vec<String>>>::default();
+        let told = epochs.clone();
+        let overlay = f.app.get_webview_window("overlay").unwrap();
+        tauri::Listener::listen(&overlay, "echo-destination-epoch", move |event| {
+            told.lock().unwrap().push(event.payload().to_owned());
+        });
+        let before = f.saved();
+        let live = json!({"scribeMode": "live"});
+        let stale = "settings revision conflict: expected 1, actual 0";
+        for (label, revision, expected) in [
+            ("overlay", 0, "window_not_authorized"),
+            ("dashboard", 1, stale),
+        ] {
+            let refused = f.save("macos", label, revision, live.clone());
+            assert_eq!(refused.unwrap_err(), expected);
+        }
+        let models = f.app.state::<Arc<LocalModels>>();
+        let dictation = models.engine.admit(None).unwrap();
+        let busy = f.save("macos", "dashboard", 0, live.clone());
+        assert_eq!(busy.unwrap_err(), "dictation_busy");
+        drop(dictation);
+        assert_eq!((f.saved(), f.epoch()), (before.clone(), 0));
+
+        for (patch, epoch, changed) in [
+            (live.clone(), 1, vec![SettingsField::ScribeMode]),
+            (live, 1, vec![]),
+            (
+                json!({"debugLoggingEnabled": true}),
+                1,
+                vec![SettingsField::DebugLoggingEnabled],
+            ),
+            (
+                json!({"scribeMode": "regular"}),
+                2,
+                vec![SettingsField::ScribeMode],
+            ),
+        ] {
+            let revision = f.saved().revision;
+            let update = f.save("macos", "dashboard", revision, patch.clone());
+            let update = update.unwrap();
+            assert_eq!(update.changed_fields, changed, "{patch}");
+            assert_eq!(update.current.settings.provider_id, "groq-whisper-turbo");
+            assert_eq!(f.epoch(), epoch, "{patch}");
+            assert_eq!(f.published.lock().unwrap().pop(), Some(changed));
+        }
+        assert_eq!(*epochs.lock().unwrap(), ["1", "2"]);
+        assert!(f.store.calls().is_empty(), "a key was read");
+    }
+
+    // Keep: only a Mac can choose Live. Elsewhere a row that came from a Mac keeps its choice
+    // through every other save, and can go back to Regular.
+    #[test]
+    fn live_can_be_chosen_only_on_a_mac_and_is_kept_elsewhere() {
+        use serde_json::json;
+        for os in ["windows", "linux"] {
+            let f = ModeApp::new();
+            let before = f.saved();
+            let live = json!({"scribeMode": "live", "debugLoggingEnabled": true});
+            let refused = f.save(os, "dashboard", 0, live.clone());
+            assert_eq!(refused.unwrap_err(), "scribe_live_unavailable", "{os}");
+            assert_eq!((f.saved(), f.epoch()), (before, 0), "{os}");
+            assert!(f.published.lock().unwrap().is_empty());
+
+            // The row of a Mac, as a restored backup brings it.
+            rusqlite::Connection::open(f.root.path().join("settings.sqlite3"))
+                .unwrap()
+                .execute(
+                    "UPDATE settings SET value_json=json_set(value_json,'$.scribeMode','live')",
+                    [],
+                )
+                .unwrap();
+            for patch in [
+                json!({"debugLoggingEnabled": true}),
+                json!({"providerId": "elevenlabs-scribe-v3"}),
+                json!({"providerId": "groq-whisper-turbo", "scribeKeepFillers": true}),
+            ] {
+                let revision = f.saved().revision;
+                f.save(os, "dashboard", revision, patch.clone()).unwrap();
+                assert_eq!(f.mode(), "live", "{os} {patch}");
+            }
+            let revision = f.saved().revision;
+            assert!(f.save(os, "dashboard", revision, live).is_err());
+            let regular = json!({"scribeMode": "regular"});
+            f.save(os, "dashboard", revision, regular).unwrap();
+            assert_eq!(f.mode(), "regular", "{os}");
+            assert!(f.store.calls().is_empty(), "a key was read");
         }
     }
 }

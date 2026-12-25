@@ -20,6 +20,8 @@ use crate::providers::{sensitive_header, two_letter_code, ProviderError};
 
 const ORIGIN: &str = "wss://api.elevenlabs.io";
 const PATH: &str = "/v1/speech-to-text/realtime";
+/// What Echo asks for, and what History names as the model of the text.
+pub(crate) const MODEL: &str = "scribe_v3_live";
 const KEYTERMS: &str = "keyterms";
 const MAX_KEYTERMS: usize = 100;
 /// Unicode characters of all terms together.
@@ -83,7 +85,7 @@ impl<'a> ScribeOptions<'a> {
         let mut url = endpoint();
         let mut query = url.query_pairs_mut();
         query
-            .append_pair("model_id", "scribe_v3_live")
+            .append_pair("model_id", MODEL)
             .append_pair("audio_format", "pcm_16000")
             .append_pair("commit_strategy", "manual");
         // Without a language Scribe detects it.

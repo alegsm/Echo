@@ -528,6 +528,7 @@ impl RuntimeInner {
             local_model: self.settings.local_model,
             apple_speech_locale: self.settings.apple_speech_locale.clone(),
             active_provider_id: self.settings.provider_id.clone(),
+            live: self.settings.runs_live(crate::storage::PLATFORM),
             active_shortcut: self.settings.push_to_talk_shortcut.clone(),
             last_error: self.last_error,
             last_transcript: self.last_transcript.clone(),

@@ -455,6 +455,7 @@ impl<'a, A: LiveAdapter> Exchange<'a, A> {
 fn message(frame: Frame) -> Message {
     match frame {
         Frame::Text(text) => Message::text(text),
+        #[cfg(test)]
         Frame::Binary(bytes) => Message::binary(bytes),
     }
 }

@@ -152,6 +152,8 @@ pub struct FrozenJobSettings {
     pub(crate) fallback: Option<crate::storage::HostedFallback>,
     /// The Hosted model, or `None` when a Local engine transcribes.
     pub provider_id: Option<ProviderId>,
+    /// Whether Scribe v3 Live receives the recording while the user speaks.
+    pub live: bool,
     pub language_context: LanguageContext,
     /// Recognition and History evidence, independent of Polish preferences.
     pub language: Option<String>,
@@ -180,6 +182,7 @@ impl FrozenJobSettings {
     fn model(&self) -> &'static str {
         match (&self.local, self.provider_id) {
             (Some(engine), _) => engine.model(),
+            (None, Some(_)) if self.live => crate::providers::live::scribe::MODEL,
             (None, Some(provider)) => provider.model(),
             (None, None) => "",
         }

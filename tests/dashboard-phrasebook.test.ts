@@ -243,3 +243,11 @@ test('a prompt save rereads the fit, and only the newest reply replaces the line
     expect(m.lines()).toEqual({ phrasebook: `${single} ${cut}`, prompt: cut, described: 'prompt-help prompt-fit' });
   } finally { await m.h.cleanup(); }
 });
+
+test('the fit of a live model counts what the live request holds', async () => {
+  const m = await mountFit();
+  try {
+    await m.answer(m.reads.splice(0), { ...fit('elevenlabs-scribe-v3', 30, 20), live: true });
+    expect(m.lines().phrasebook).toStartWith('ElevenLabs Scribe v3 uses 20 of 30 terms.');
+  } finally { await m.h.cleanup(); }
+});

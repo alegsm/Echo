@@ -39,6 +39,8 @@ tokio = { version = "1.53.3", features = ["rt", "time", "net", "sync"] }
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
 tokio-rustls = { version = "0.26.5", default-features = false, features = ["ring", "tls12"] }
 webpki-roots = "1.0.11"
+# Scribe v3 Live takes its audio as base64 text.
+base64 = "0.22.1"
 futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
 unicode-segmentation = "1.13.3"
 
@@ -95,7 +97,6 @@ strip = "symbols"
 strip = "none"
 
 [dev-dependencies]
-base64 = "0.22.1"
 tempfile = "3.27.0"
 tauri = { version = "2.12.5", features = ["test"] }
 tokio = { version = "1.53.3", features = ["io-util", "test-util"] }

@@ -89,3 +89,12 @@ test('History names the local model of a fallback in every row, and Copy and Del
       .toEqual({ id: 't1', expectedRecordRevision: 1 });
   } finally { await h.cleanup(); }
 }, 60_000);
+
+test('History names the provider of a live dictation, whose record names another model', async () => {
+  const live = { providerId: 'elevenlabs-scribe-v3', providerModel: 'scribe_v3_live' };
+  const h = await historyScreen([record(0, live), record(1, live), record(2, { ...live, providerModel: 'scribe_v3' })]);
+  try {
+    expect(h.sources()).toEqual(['Hosted · ElevenLabs', 'Hosted · ElevenLabs']);
+    expect(h.target.querySelector('#latest-heading')!.textContent).toEndWith(' · Hosted · ElevenLabs');
+  } finally { await h.cleanup(); }
+});

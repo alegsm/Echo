@@ -56,6 +56,8 @@ export type EchoSnapshot = {
   localModel?: EchoSettings['localModel'];
   appleSpeechLocale?: string;
   activeProviderId: string;
+  /** Present when the next recording goes to the live version of that model. */
+  live?: true;
   activeShortcut: string;
   lastError?: EchoErrorCode;
   lastTranscript?: TranscriptRecord;
@@ -68,7 +70,7 @@ export type ProviderKeySearchOutcome = 'found' | 'not_found' | 'invalid' | 'unav
 export type ProviderKeyDeletion = 'deleted' | 'not_found' | 'unconfirmed';
 
 /** What the selected model receives of the Phrasebook and custom prompt. Local has no provider. */
-export type PhrasebookFit = { providerId: ProviderId | null; saved: number; sent: number; promptCut: boolean };
+export type PhrasebookFit = { providerId: ProviderId | null; live?: true; saved: number; sent: number; promptCut: boolean };
 
 export type PartialTranscriptStatus = 'retrying' | 'gap' | 'recovered';
 

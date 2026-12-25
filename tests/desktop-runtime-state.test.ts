@@ -304,3 +304,14 @@ test('a long run keeps no names that can own no state anymore', async () => {
   const last = { sequence: 10 * runs - 1, id: `result-${3 * runs - 2}`, fallback: false };
   for (const result of [state.getOwner(), state.getNewestResult()]) expect({ ...result, id: String(result?.id) }).toEqual(last);
 });
+
+test('a state says that the next recording is live only when native said so', () => {
+  const { state } = runtimeState();
+  const seen: unknown[] = [];
+  state.subscribe(snapshot => seen.push(snapshot.live));
+  const live = envelope(2);
+  live.snapshot.live = true;
+  state.apply(live);
+  state.apply(envelope(3));
+  expect(seen).toEqual([true, undefined]);
+});

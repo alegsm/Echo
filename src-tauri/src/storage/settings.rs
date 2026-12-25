@@ -4,7 +4,7 @@ use super::models::{
     PersistedSettings, SettingsEnvelope, SettingsField, SettingsPatch, SettingsUpdate,
     StorageError, StorageResult, SETTINGS_SCHEMA_VERSION,
 };
-use super::{EchoStorage, LanguageMode, LocalModel, TranscriptionSource};
+use super::{EchoStorage, HostedMode, LanguageMode, LocalModel, TranscriptionSource};
 use crate::providers::{retired, ProviderId};
 use rusqlite::OptionalExtension;
 
@@ -50,6 +50,9 @@ fn encode(settings: &PersistedSettings, marker: Option<&str>) -> StorageResult<S
     }
     if !settings.scribe_keep_fillers {
         fields.remove("scribeKeepFillers");
+    }
+    if settings.scribe_mode == HostedMode::Regular {
+        fields.remove("scribeMode");
     }
     if !settings.deepgram_share_audio {
         fields.remove("deepgramShareAudio");
@@ -299,6 +302,12 @@ pub(super) fn read(connection: &Connection) -> StorageResult<SettingsEnvelope> {
         _voice_isolation: bool,
         #[serde(default, rename = "scribeKeepFillers")]
         _scribe_keep_fillers: bool,
+        #[serde(
+            default,
+            rename = "scribeMode",
+            deserialize_with = "super::models::explicit_value"
+        )]
+        _scribe_mode: Option<HostedMode>,
         #[serde(default, rename = "deepgramShareAudio")]
         _deepgram_share_audio: bool,
         #[serde(default, rename = "recordingSounds")]

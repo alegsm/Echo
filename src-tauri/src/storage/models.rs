@@ -137,6 +137,44 @@ impl TryFrom<String> for TranscriptionSource {
     }
 }
 
+/// How a Hosted model that can do both receives a recording.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase", try_from = "String")]
+pub enum HostedMode {
+    /// In finished pieces.
+    #[default]
+    Regular,
+    /// While the user speaks, over one connection.
+    Live,
+}
+
+impl TryFrom<String> for HostedMode {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        match value.as_str() {
+            "regular" => Ok(Self::Regular),
+            "live" => Ok(Self::Live),
+            _ => Err("invalid hosted mode"),
+        }
+    }
+}
+
+impl HostedMode {
+    /// Whether Echo offers Live on the platform `os`, as `std::env::consts::OS` names it.
+    pub(crate) fn live_runs_on(os: &str) -> bool {
+        os == "macos"
+    }
+}
+
+/// The platform this build runs on. A test build is a Mac everywhere, so that every platform
+/// tests Live, and names another one where that matters.
+pub(crate) const PLATFORM: &str = if cfg!(test) {
+    "macos"
+} else {
+    std::env::consts::OS
+};
+
 pub(super) fn explicit_value<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
     d: D,
 ) -> Result<Option<T>, D::Error> {
@@ -192,6 +230,9 @@ pub struct PersistedSettings {
     /// Off asks Scribe v3 to leave out filler words and false starts.
     #[serde(default)]
     pub scribe_keep_fillers: bool,
+    /// Off a Mac a stored Live is kept and has no effect.
+    #[serde(default)]
+    pub scribe_mode: HostedMode,
     /// Off opts every Deepgram request out of model training.
     #[serde(default)]
     pub deepgram_share_audio: bool,
@@ -256,6 +297,7 @@ impl Default for PersistedSettings {
             apple_speech_locale: None,
             hosted_fallback: None,
             scribe_keep_fillers: false,
+            scribe_mode: HostedMode::Regular,
             deepgram_share_audio: false,
             push_to_talk_shortcut: if cfg!(any(target_os = "windows", target_os = "linux")) {
                 "Control+Windows"
@@ -338,6 +380,12 @@ pub struct SettingsPatch {
         skip_serializing_if = "Option::is_none"
     )]
     pub scribe_keep_fillers: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "explicit_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub scribe_mode: Option<HostedMode>,
     #[serde(
         default,
         deserialize_with = "explicit_value",
@@ -437,6 +485,7 @@ pub enum SettingsField {
     AppleSpeechLocale,
     HostedFallback,
     ScribeKeepFillers,
+    ScribeMode,
     DeepgramShareAudio,
     ProviderId,
     ProviderKeyStatuses,

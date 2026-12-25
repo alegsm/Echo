@@ -121,6 +121,8 @@ function normalizeSettingsEnvelope(envelope: PersistedSettings): PersistedSettin
     if (settings[field] === undefined) settings[field] = false;
     if (typeof settings[field] !== 'boolean') throw new Error('Invalid model setting.');
   }
+  if (settings.scribeMode === undefined) settings.scribeMode = 'regular';
+  if (settings.scribeMode !== 'regular' && settings.scribeMode !== 'live') throw new Error('Invalid model setting.');
   if (settings.languageMode === undefined) settings.languageMode = settings.language ? 'fixed' : 'automatic';
   if (settings.favoriteLanguages === undefined) settings.favoriteLanguages = [];
   const { localModel, appleSpeechLocale } = settings;

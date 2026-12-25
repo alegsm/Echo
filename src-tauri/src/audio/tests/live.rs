@@ -32,6 +32,7 @@ fn route(fallback: bool, voice_isolation: bool) -> FrozenJobSettings {
             locale: None,
         }),
         provider_id: Some(crate::providers::ProviderId::DeepgramNova3),
+        live: false,
         language_context: crate::services::dictation::LanguageContext::Automatic,
         language: None,
         prompt: None,

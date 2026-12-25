@@ -106,6 +106,8 @@ export const languageNames = {
 } as const;
 export type LanguageId = keyof typeof languageNames;
 export type LanguageMode = 'automatic' | 'dynamic' | 'fixed';
+/** How a Hosted model gets a recording: in finished pieces, or while the user speaks. */
+export type HostedMode = 'regular' | 'live';
 
 export type EchoSettings = {
   microphoneInput?: string;
@@ -116,6 +118,8 @@ export type EchoSettings = {
   appleSpeechLocale?: string;
   hostedFallback?: HostedFallback;
   scribeKeepFillers: boolean;
+  /** Only counts for Scribe v3 on a Mac. */
+  scribeMode: HostedMode;
   deepgramShareAudio: boolean;
   transcriptionSource: TranscriptionSource;
   pushToTalkShortcut: string;
@@ -162,6 +166,7 @@ export const defaultSettings: EchoSettings & { providerId: ProviderId } = {
   favoriteLanguages: [],
   localModel: parakeet,
   scribeKeepFillers: false,
+  scribeMode: 'regular',
   deepgramShareAudio: false,
   pushToTalkShortcut: defaultPushToTalkShortcut(),
   fallbackShortcut: 'CommandOrControl+Shift+Space',

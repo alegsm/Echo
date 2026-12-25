@@ -106,7 +106,12 @@ class DesktopRuntime implements EchoRuntime {
       client: captureClient,
       purpose: 'push_to_talk',
       onIntent: (id) => this.partialTranscript.begin(id),
-      onConfirmationFailed: (error) => void this.failConfirmation(error)
+      onConfirmationFailed: (error) => void this.failConfirmation(error),
+      clock: this.clock,
+      isRecording: async () => {
+        await this.state.refresh();
+        return this.state.getSnapshot()?.state === 'recording';
+      }
     });
     this.dictation = createDictationController({
       capture: this.capture,
@@ -398,6 +403,7 @@ class DesktopRuntime implements EchoRuntime {
   }
 
   private onCapture(event: CaptureEvent) {
+    this.capture.noteEnd(event);
     if (!this.dictation.matchesCapture(event)) return;
     if (event.phase === 'stopping' || event.phase === 'idle') this.retireLevels();
     if (event.phase === 'recording') {

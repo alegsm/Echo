@@ -11,11 +11,9 @@ use super::ProviderError;
 
 #[cfg(test)]
 pub(crate) mod fixtures;
-#[cfg(test)]
 pub(crate) mod scribe;
 pub(crate) mod transport;
 
-#[cfg(test)]
 use scribe::ScribeError;
 
 /// Every live provider receives 16-bit mono audio at this rate.
@@ -24,7 +22,6 @@ pub(crate) const SAMPLE_RATE: u32 = 16_000;
 /// The closed name a diagnostic record gives a live provider.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LiveProvider {
-    #[cfg_attr(not(test), allow(dead_code, reason = "awaiting Scribe Live adapter"))]
     ScribeV3Live,
     #[cfg(test)]
     JsonFixture,
@@ -35,7 +32,7 @@ pub(crate) enum LiveProvider {
 impl LiveProvider {
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
-            Self::ScribeV3Live => "scribe_v3_live",
+            Self::ScribeV3Live => scribe::MODEL,
             #[cfg(test)]
             Self::JsonFixture => "json_fixture",
             #[cfg(test)]
@@ -47,9 +44,8 @@ impl LiveProvider {
 /// One application message to the provider. It can hold audio, so it has no `Debug`.
 #[derive(Clone)]
 pub(crate) enum Frame {
-    #[cfg_attr(not(test), allow(dead_code, reason = "awaiting Scribe Live adapter"))]
     Text(String),
-    #[cfg_attr(not(test), allow(dead_code, reason = "awaiting Scribe Live adapter"))]
+    #[cfg(test)]
     Binary(Vec<u8>),
 }
 
@@ -73,20 +69,16 @@ impl fmt::Debug for Span {
 #[derive(Debug)]
 pub(crate) enum LiveEvent {
     /// Text the provider may still change. It replaces the interim text before it.
-    #[cfg_attr(not(test), allow(dead_code, reason = "awaiting Scribe Live adapter"))]
     Interim(Span),
     /// Text the provider will not change.
-    #[cfg_attr(not(test), allow(dead_code, reason = "awaiting Scribe Live adapter"))]
     Committed {
         span: Span,
         /// Whether this answers the outstanding commit, or the last request of the session.
         acknowledges: bool,
     },
     /// The provider refused the key after it had accepted the connection.
-    #[cfg_attr(not(test), allow(dead_code, reason = "awaiting Scribe Live adapter"))]
     Refused,
     /// The provider reported any other error.
-    #[cfg_attr(not(test), allow(dead_code, reason = "awaiting Scribe Live adapter"))]
     Failed,
 }
 
@@ -115,7 +107,6 @@ pub(crate) enum Tail {
     #[cfg(test)]
     Padded,
     /// The captured samples alone.
-    #[cfg_attr(not(test), allow(dead_code, reason = "awaiting Scribe Live adapter"))]
     Exact,
 }
 
@@ -124,7 +115,6 @@ pub(crate) enum Tail {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct LiveReport {
     /// The documented error the provider reported.
-    #[cfg(test)]
     pub provider_error: Option<ScribeError>,
     /// Well-formed messages of a type the adapter does not know. It ignored them.
     pub unknown_messages: u32,
@@ -211,7 +201,6 @@ impl LiveAdapter for Box<dyn LiveAdapter> {
     }
 }
 
-#[cfg(test)]
 pub(crate) fn pcm16le(samples: &[i16]) -> Vec<u8> {
     samples
         .iter()

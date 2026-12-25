@@ -7,12 +7,20 @@ import {
   type CaptureSession,
   type NativeCaptureClient
 } from '#lib/runtime/desktop/native-capture-client.ts';
+import type { HotkeyClock } from './hotkey-controller';
+
+/** How long native may still take to close the microphone and say why the recording ended. */
+const NATIVE_END_LIMIT_MS = 2_000;
 
 type CaptureAttempt = {
   automaticSessionId?: string;
   /** The key press dictates. Until then a live recording is not confirmed. */
   decided: boolean;
   confirmation?: Promise<void>;
+  /** Why native ended the recording itself, while its confirmation was on the way. */
+  nativeError?: unknown;
+  /** Ends the wait for that reason. */
+  stopWaiting?: () => void;
   finalization?: Promise<CaptureStopOutcome>;
   intentId: string;
   isHeld: boolean;
@@ -41,6 +49,9 @@ type CaptureIntentControllerOptions = {
   onIntent?(intentId: string): void;
   /** The running recording cannot be sent. One that is being stopped reports it with its stop. */
   onConfirmationFailed?(error: unknown): void;
+  clock?: HotkeyClock;
+  /** Whether native still records. If not, the reason of a refused confirmation is on its way. */
+  isRecording?(): Promise<boolean>;
   purpose: CapturePurpose;
 };
 
@@ -51,6 +62,8 @@ export function createCaptureIntentController(options: CaptureIntentControllerOp
 
 class CaptureIntentController {
   private attempt: CaptureAttempt | undefined;
+  /** The newest attempt that asked for its confirmation, also after a next press. */
+  private confirming: CaptureAttempt | undefined;
   private captureBarrier = Promise.resolve();
   private isDisposed = false;
   private readonly createIntentId: () => string;
@@ -116,6 +129,18 @@ class CaptureIntentController {
       && (!this.attempt.session || event.sessionId === this.attempt.session.sessionId);
   }
 
+  /** Native ended a recording. The reason counts for its confirmation too, which native refuses then. */
+  noteEnd(event: CaptureEvent) {
+    const attempt = this.confirming;
+    if (event.phase !== 'idle' || !attempt || event.intentId !== attempt.intentId
+      || event.sessionId !== attempt.session?.sessionId) return;
+    if (event.error && event.error !== 'capture_cancelled') {
+      attempt.nativeError = { code: event.error, stage: event.interrupted ? 'interruption' : 'stop',
+        phase: 'idle', retryable: false, activePurpose: null };
+    }
+    attempt.stopWaiting?.();
+  }
+
   release(event?: CaptureEvent): Promise<CaptureStopOutcome> {
     const candidate = this.attempt;
     if (!candidate?.isHeld || (event && !this.matches(event))) {
@@ -150,6 +175,7 @@ class CaptureIntentController {
     if (!candidate) return;
     candidate.isHeld = false;
     this.attempt = undefined;
+    this.stopConfirming(candidate);
     await this.options.client.cancel(candidate.intentId, candidate.session?.sessionId, reason);
     await candidate.start.catch(() => undefined);
   }
@@ -165,6 +191,7 @@ class CaptureIntentController {
     this.attempt = undefined;
     if (!candidate) return;
     candidate.isHeld = false;
+    this.stopConfirming(candidate);
     const cancellation = this.options.client
       .cancel(candidate.intentId, candidate.session?.sessionId, 'renderer_disposed')
       .catch(() => undefined);
@@ -200,8 +227,32 @@ class CaptureIntentController {
   }
 
   private confirm(candidate: CaptureAttempt, session: CaptureSession) {
-    candidate.confirmation ??= this.options.client.confirmLive(candidate.intentId, session.sessionId);
+    if (!candidate.confirmation) {
+      this.confirming = candidate;
+      candidate.confirmation = this.options.client.confirmLive(candidate.intentId, session.sessionId)
+        .catch(async (refusal: unknown) => {
+          await this.waitForNativeEnd(candidate);
+          throw candidate.nativeError ?? refusal;
+        });
+    }
     return candidate.confirmation;
+  }
+
+  private stopConfirming(candidate: CaptureAttempt) {
+    if (this.confirming === candidate) this.confirming = undefined;
+    candidate.stopWaiting?.();
+  }
+
+  /** Native refuses a recording that it is ending itself, and says why only once the microphone is closed.
+   * A cancel before that would make it forget the reason. */
+  private async waitForNativeEnd(candidate: CaptureAttempt) {
+    const { clock, isRecording } = this.options;
+    const isOpen = () => this.confirming === candidate && !candidate.nativeError;
+    if (!clock || !isRecording || !isOpen() || await isRecording().catch(() => true) || !isOpen()) return;
+    await new Promise<void>(resolve => {
+      const stopTimer = clock.schedule(resolve, NATIVE_END_LIMIT_MS);
+      candidate.stopWaiting = () => { stopTimer(); resolve(); };
+    });
   }
 
   private confirmHeld(candidate: CaptureAttempt) {

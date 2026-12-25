@@ -1769,3 +1769,5 @@ fn opening_the_settings_of_a_live_selection_opens_no_socket_and_reads_no_key() {
         });
     }
 }
+
+mod scribe;

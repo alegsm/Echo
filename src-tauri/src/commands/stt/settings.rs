@@ -1,5 +1,6 @@
 use tauri::{AppHandle, Manager};
 
+use crate::providers::live::scribe::ScribeOptions;
 use crate::providers::{self, ProviderId, RequestOptions};
 use crate::services::credentials::{
     self,
@@ -9,7 +10,7 @@ use crate::services::dictation::{
     FrozenJobSettings, LanguageContext, SttJobError, SttJobErrorCode, SttJobStage,
 };
 use crate::storage::{
-    EchoStorage, KeyStatus, LanguageMode, PersistedSettings, TranscriptionSource,
+    EchoStorage, KeyStatus, LanguageMode, PersistedSettings, TranscriptionSource, PLATFORM,
 };
 
 use super::errors::{credential_error, credential_unavailable, no_key, settings_unavailable};
@@ -25,6 +26,16 @@ pub(super) fn read_persisted_settings(
 }
 
 pub(crate) fn freeze_settings(
+    settings: PersistedSettings,
+    models: &std::sync::Arc<crate::services::local_models::LocalModels>,
+    speech: Option<&crate::services::apple_speech::AppleSpeech>,
+) -> Result<FrozenJobSettings, SttJobError> {
+    freeze_settings_on(PLATFORM, settings, models, speech)
+}
+
+/// `os` is the platform the recording runs on.
+fn freeze_settings_on(
+    os: &str,
     settings: PersistedSettings,
     models: &std::sync::Arc<crate::services::local_models::LocalModels>,
     speech: Option<&crate::services::apple_speech::AppleSpeech>,
@@ -56,8 +67,9 @@ pub(crate) fn freeze_settings(
         });
     } else {
         if frozen.diagnostics {
-            log_phrasebook_fit(&phrasebook_fit(&settings)?);
+            log_phrasebook_fit(&phrasebook_fit_on(os, &settings)?);
         }
+        frozen.live = settings.runs_live(os);
         frozen.fallback = settings.hosted_fallback;
     }
     Ok(frozen)
@@ -110,6 +122,7 @@ fn freeze_with(
         local: None,
         fallback: None,
         provider_id,
+        live: false,
         language_context,
         language: settings.language.clone(),
         prompt,
@@ -150,9 +163,17 @@ pub struct PhrasebookFit {
     saved: usize,
     sent: usize,
     prompt_cut: bool,
+    /// The counts are those of Scribe v3 Live.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    live: bool,
 }
 
 pub(super) fn phrasebook_fit(settings: &PersistedSettings) -> Result<PhrasebookFit, SttJobError> {
+    phrasebook_fit_on(PLATFORM, settings)
+}
+
+/// `os` is the platform the next recording runs on.
+fn phrasebook_fit_on(os: &str, settings: &PersistedSettings) -> Result<PhrasebookFit, SttJobError> {
     let saved = settings.phrasebook_terms.len();
     if settings.transcription_source == TranscriptionSource::Local {
         return Ok(PhrasebookFit {
@@ -160,9 +181,20 @@ pub(super) fn phrasebook_fit(settings: &PersistedSettings) -> Result<PhrasebookF
             saved,
             sent: 0,
             prompt_cut: false,
+            live: false,
         });
     }
     let provider_id = saved_provider(settings)?;
+    if settings.runs_live(os) {
+        let route = freeze_with(settings, Some(provider_id))?;
+        return Ok(PhrasebookFit {
+            provider_id: Some(provider_id.as_str()),
+            saved,
+            sent: scribe_options(&route).keyterms().len(),
+            prompt_cut: false,
+            live: true,
+        });
+    }
     let fit = providers::vocabulary_fit(
         provider_id,
         settings.custom_prompt.as_deref(),
@@ -173,7 +205,23 @@ pub(super) fn phrasebook_fit(settings: &PersistedSettings) -> Result<PhrasebookF
         saved,
         sent: fit.sent,
         prompt_cut: fit.prompt_cut,
+        live: false,
     })
+}
+
+/// What Scribe v3 Live is asked for in a recording with these settings.
+pub(super) fn scribe_options(route: &FrozenJobSettings) -> ScribeOptions<'_> {
+    let (language, favorites) = match &route.language_context {
+        LanguageContext::Automatic => (None, [].as_slice()),
+        LanguageContext::Dynamic(favorites) => (None, favorites.as_slice()),
+        LanguageContext::Fixed(tag) => (Some(tag.as_str()), [].as_slice()),
+    };
+    ScribeOptions {
+        language,
+        favorites,
+        phrasebook: &route.keyterms,
+        remove_fillers: route.options.remove_fillers,
+    }
 }
 
 /// One record per recording whose model does not receive the whole Phrasebook or custom
@@ -201,8 +249,8 @@ fn saved_language_is_english(settings: &PersistedSettings) -> bool {
         .is_some_and(|primary| primary.eq_ignore_ascii_case("en"))
 }
 
-/// Reads the key a request needs. A recording with a local fallback never gets a key that is
-/// known to be refused, and learns why it has none.
+/// Reads the key a request needs. A live recording and one with a local fallback never get a key
+/// that is known to be refused, and learn why they have none.
 pub(super) async fn resolve_credential(
     app: &AppHandle<impl tauri::Runtime>,
     settings: FrozenJobSettings,
@@ -215,7 +263,7 @@ pub(super) async fn resolve_credential(
         let publish = |update: &crate::storage::SettingsUpdate| {
             crate::commands::storage::events::emit_settings(&app, update)
         };
-        if settings.has_fallback() {
+        if settings.live || settings.has_fallback() {
             return service
                 .resolve_unrefused(&storage, provider, publish)
                 .map_err(no_key);
@@ -282,6 +330,7 @@ pub(super) fn record_key_status(
 mod tests {
     use super::*;
     use crate::storage::test_support::{cleanup, initialized, test_database};
+    use crate::storage::HostedMode;
 
     // Keep: a removed model blocks Hosted work and the key check that would contact a provider,
     // while Local keeps recording with the same saved id.
@@ -1004,5 +1053,169 @@ mod tests {
             assert_eq!(Language::for_job(&frozen), expected);
             frozen.local.unwrap().stop();
         }
+    }
+
+    /// The Hosted choice under which Scribe v3 Live hears the user.
+    fn live_choice() -> PersistedSettings {
+        PersistedSettings {
+            provider_id: ProviderId::ElevenLabsScribeV3.as_str().into(),
+            scribe_mode: HostedMode::Live,
+            ..Default::default()
+        }
+    }
+
+    // Keep: one place decides that a recording is live, and each of its four conditions counts.
+    // Without one of them the recording is the one Regular makes.
+    #[test]
+    fn a_recording_is_live_only_with_scribe_v3_in_live_mode_on_a_mac() {
+        use crate::services::local_models::LocalModels;
+        let dir = tempfile::tempdir().unwrap();
+        let models = std::sync::Arc::new(LocalModels::new(dir.path().into()));
+        let mut lives = 0;
+        for os in ["macos", "windows", "linux"] {
+            for source in [TranscriptionSource::Hosted, TranscriptionSource::Local] {
+                for provider in ProviderId::ALL {
+                    for scribe_mode in [HostedMode::Regular, HostedMode::Live] {
+                        let case = format!("{os} {source:?} {provider:?} {scribe_mode:?}");
+                        let settings = PersistedSettings {
+                            transcription_source: source,
+                            provider_id: provider.as_str().into(),
+                            scribe_mode,
+                            ..Default::default()
+                        };
+                        let regular = PersistedSettings {
+                            scribe_mode: HostedMode::Regular,
+                            ..settings.clone()
+                        };
+                        let expected = os == "macos"
+                            && source == TranscriptionSource::Hosted
+                            && provider == ProviderId::ElevenLabsScribeV3
+                            && scribe_mode == HostedMode::Live;
+                        lives += usize::from(expected);
+                        assert_eq!(settings.runs_live(os), expected, "{case}");
+                        let frozen = freeze_settings_on(os, settings.clone(), &models, None);
+                        let frozen = frozen.unwrap();
+                        assert_eq!(frozen.live, expected, "{case}");
+                        assert_eq!(frozen.provider_id, regular_provider(&regular), "{case}");
+                        if let Some(engine) = frozen.local {
+                            engine.stop();
+                        }
+                        let fit = |settings: &PersistedSettings| {
+                            let fit = phrasebook_fit_on(os, settings).unwrap();
+                            serde_json::to_value(fit).unwrap()
+                        };
+                        let mut same = fit(&regular);
+                        if expected {
+                            same["live"] = true.into();
+                        }
+                        assert_eq!(fit(&settings), same, "{case}");
+                    }
+                }
+            }
+        }
+        assert_eq!(lives, 1);
+    }
+
+    fn regular_provider(settings: &PersistedSettings) -> Option<ProviderId> {
+        (settings.transcription_source == TranscriptionSource::Hosted)
+            .then(|| ProviderId::try_from(settings.provider_id.as_str()).unwrap())
+    }
+
+    // Keep: Check key sends its short silence as one request, whatever the mode is, so it can
+    // never open a live session.
+    #[test]
+    fn check_key_stays_a_recorded_request_while_live_is_selected() {
+        let settings = live_choice();
+        assert!(settings.runs_live(PLATFORM));
+        for provider in ProviderId::ALL {
+            let check = freeze_provider_settings(&settings, provider).unwrap();
+            assert!(!check.live, "{provider:?}");
+            assert_eq!(check.provider_id, Some(provider));
+        }
+    }
+
+    // Keep: Scribe v3 Live takes fewer terms than Scribe v3. Settings and the Debug log report
+    // what the live request really holds.
+    #[test]
+    fn the_phrasebook_fit_of_a_live_selection_counts_what_the_live_request_holds() {
+        // Twenty terms of 49 characters use 980 of its 1,000, and Scribe v3 takes them all.
+        let terms: Vec<_> = (0..30)
+            .map(|i| format!("{i:02}{}", "x".repeat(47)))
+            .collect();
+        let live = PersistedSettings {
+            phrasebook_terms: terms.clone(),
+            ..live_choice()
+        };
+        let fit = |os: &str| serde_json::to_value(phrasebook_fit_on(os, &live).unwrap()).unwrap();
+        assert_eq!(
+            fit("macos"),
+            serde_json::json!({
+                "providerId": "elevenlabs-scribe-v3", "saved": 30, "sent": 20,
+                "promptCut": false, "live": true
+            })
+        );
+        assert_eq!(
+            fit("windows"),
+            serde_json::json!({
+                "providerId": "elevenlabs-scribe-v3", "saved": 30, "sent": 30, "promptCut": false
+            })
+        );
+        let models = std::sync::Arc::new(crate::services::local_models::LocalModels::new(
+            tempfile::tempdir().unwrap().path().into(),
+        ));
+        let route = freeze_settings(live, &models, None).unwrap();
+        assert!(
+            scribe_options(&route).keyterms() == terms[10..],
+            "other terms"
+        );
+    }
+
+    // Keep: a live recording asks the network only with a key that may still work, with a
+    // fallback or without one. One known to be refused is not even read.
+    #[test]
+    fn a_live_recording_never_gets_a_missing_or_refused_key() {
+        use crate::services::credentials::{tests::CountingStore, CredentialService};
+        let provider = ProviderId::ElevenLabsScribeV3;
+        let dir = tempfile::tempdir().unwrap();
+        let store = CountingStore::default();
+        let app = tauri::test::mock_builder()
+            .manage(CredentialService::new(store.clone()))
+            .manage(initialized(&dir.path().join("settings.sqlite3")))
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let storage = app.state::<EchoStorage>();
+        let service = app.state::<CredentialService>();
+        let models = std::sync::Arc::new(crate::services::local_models::LocalModels::new(
+            dir.path().into(),
+        ));
+        let live = freeze_settings(live_choice(), &models, None).unwrap();
+        assert!(live.live && !live.has_fallback());
+        let resolve = |settings: &FrozenJobSettings| {
+            store.reset_calls();
+            let result =
+                tauri::async_runtime::block_on(resolve_credential(app.handle(), settings.clone()));
+            (result, store.calls().len())
+        };
+        let refusal = |result: Result<ResolvedKey, SttJobError>| result.err().unwrap().code;
+        let (missing, reads) = resolve(&live);
+        assert_eq!(refusal(missing), SttJobErrorCode::MissingProviderKey);
+        assert_eq!(reads, 0);
+        service
+            .save(&storage, provider, "synthetic-fixture", |_| {})
+            .unwrap();
+        let (key, reads) = resolve(&live);
+        assert_eq!(reads, 2, "construct and read");
+        let key = key.unwrap().reference();
+        assert!(record_key_status(app.handle(), key, KeyStatus::Invalid));
+        let (refused, reads) = resolve(&live);
+        assert_eq!(
+            refusal(refused),
+            SttJobErrorCode::ProviderCredentialRejected
+        );
+        assert_eq!(reads, 0);
+        service
+            .save(&storage, provider, "synthetic-other", |_| {})
+            .unwrap();
+        assert!(resolve(&live).0.is_ok(), "a new key works again");
     }
 }

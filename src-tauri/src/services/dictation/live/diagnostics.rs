@@ -3,7 +3,6 @@
 use std::fmt;
 
 use super::LiveFailure;
-#[cfg(test)]
 use crate::providers::live::scribe::ScribeError;
 use crate::providers::live::transport::StatusClass;
 use crate::providers::live::{LiveProvider, LiveReport};
@@ -63,10 +62,7 @@ impl fmt::Display for LiveRecord {
         };
         let report = &evidence.report;
         if outcome == "failed" {
-            #[cfg(test)]
             let error = report.provider_error.map_or("unknown", ScribeError::as_str);
-            #[cfg(not(test))]
-            let error = "unknown";
             let audio = if evidence.audio_left {
                 "after_audio"
             } else {

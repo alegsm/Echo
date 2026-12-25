@@ -12,12 +12,12 @@ use crate::audio::{
     ArtifactReleaseDisposition, ArtifactReleaseRequest, CaptureError, CaptureErrorCode,
     CaptureEvent, CapturePhase, CaptureReservation, DesktopAudioCapture, TrustedCaptureOwner,
 };
+use crate::providers::live::scribe::ScribeLive;
+use crate::providers::live::LiveAdapter;
 use crate::providers::{self, TranscriptionResult};
 use crate::services::credentials::polish::{KeyMetadata, KeyRef, ResolvedKey};
 use crate::services::dictation::fallback::{Failure, Fallback, Open};
-use crate::services::dictation::live::{
-    self, LiveControl, LiveFactory, LiveInput, LivePublisher, LiveRun,
-};
+use crate::services::dictation::live::{self, LiveControl, LiveInput, LivePublisher, LiveRun};
 use crate::services::dictation::{
     ActiveJob, DispatchGate, FrozenJobSettings, JobRequest, KeyFuture, LocalRecovery,
     SegmentProvider, SegmentPublisher, SegmentedDictation, StartJob, SttJobError, SttJobErrorCode,
@@ -32,7 +32,7 @@ use super::errors::{
     missing_key, provider_error, provider_message,
 };
 use super::pipeline::{self, TranscriptionContext};
-use super::settings::{open_fallback, record_key_status, resolve_credential};
+use super::settings::{open_fallback, record_key_status, resolve_credential, scribe_options};
 use super::{TranscribeArtifactRequest, TranscribeArtifactResult};
 
 #[derive(Clone)]
@@ -962,8 +962,13 @@ pub(crate) fn revoke_superseded(app: &AppHandle<impl tauri::Runtime>) {
     jobs.revoke_superseded();
 }
 
-/// Makes a Hosted recording live if the app's factory says so. The app has none yet. The audio
-/// waits in memory until `capture_event` sees the first callback and `confirm_live` lets it go.
+/// The adapter of a recording that is live by its frozen settings.
+fn scribe_live(route: &FrozenJobSettings) -> Option<ScribeLive> {
+    route.live.then(|| ScribeLive::new(&scribe_options(route)))
+}
+
+/// Makes a recording live if its frozen settings say so. The audio waits in memory until
+/// `capture_event` sees the first callback and `confirm_live` lets it go.
 pub(crate) fn prepare_live(
     app: &AppHandle<impl tauri::Runtime>,
     reservation: &CaptureReservation,
@@ -973,12 +978,25 @@ pub(crate) fn prepare_live(
     }
     let route = reservation.route.as_ref()?;
     route.hosted_provider().ok()?;
-    let start = app
-        .try_state::<LiveFactory>()?
-        .start(route, &reservation.intent_id)?;
+    #[cfg(not(test))]
+    let adapter: Box<dyn LiveAdapter> = Box::new(scribe_live(route)?);
+    #[cfg(test)]
+    let live::LiveStart {
+        adapter,
+        confirmation,
+    } = match app.try_state::<live::LiveFactory>() {
+        Some(factory) => factory.start(route, &reservation.intent_id)?,
+        None => {
+            assert!(
+                !route.live,
+                "a test must give its live recording an address"
+            );
+            return None;
+        }
+    };
     let dictations = app.state::<CaptureDictations>();
     let runtime = tokio::runtime::Handle::current();
-    let (queue, ingress) = live::queue(start.adapter.tail());
+    let (queue, ingress) = live::queue(adapter.tail());
     let control = queue.control();
     let input = LiveInput::new(control.clone(), ingress, runtime.clone());
     let named = CaptureReservation {
@@ -998,7 +1016,7 @@ pub(crate) fn prepare_live(
         }
     };
     #[cfg(test)]
-    let confirmed = async { confirmed.await && start.confirmation.await };
+    let confirmed = async { confirmed.await && confirmation.await };
     let work_epoch = dictations.work_epoch.clone();
     *dictations.live_start() = Some(PendingLive {
         reservation: named,
@@ -1006,7 +1024,7 @@ pub(crate) fn prepare_live(
         session_id: None,
         release: Some(release),
         run: Some(LiveRun {
-            adapter: start.adapter,
+            adapter,
             confirmation: Box::pin(confirmed),
             queue,
             route: route.clone(),

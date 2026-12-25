@@ -2,8 +2,9 @@ use crate::providers::{keys::KeyProvider, retired, ProviderId};
 use crate::services::local_models::ModelId;
 
 use super::models::{
-    HostedFallback, LanguageMode, LocalModel, PersistedSettings, SettingsField, SettingsPatch,
-    StorageError, StorageResult, TranscriptRecord, TranscriptTiming, MAX_AUDIO_BYTES,
+    HostedFallback, HostedMode, LanguageMode, LocalModel, PersistedSettings, SettingsField,
+    SettingsPatch, StorageError, StorageResult, TranscriptRecord, TranscriptTiming,
+    MAX_AUDIO_BYTES,
 };
 
 const LANGUAGES: [&str; 10] = ["en", "es", "pt", "fr", "de", "it", "nl", "ja", "ko", "zh"];
@@ -51,6 +52,15 @@ impl PersistedSettings {
     pub(crate) fn needs_hosted_model(&self) -> bool {
         self.transcription_source == super::TranscriptionSource::Hosted
             && retired::account(&self.provider_id).is_some()
+    }
+
+    /// Whether a recording that starts now on the platform `os` goes to Scribe v3 Live while the
+    /// user speaks. Nothing else decides it.
+    pub(crate) fn runs_live(&self, os: &str) -> bool {
+        HostedMode::live_runs_on(os)
+            && self.transcription_source == super::TranscriptionSource::Hosted
+            && self.provider_id == ProviderId::ElevenLabsScribeV3.as_str()
+            && self.scribe_mode == HostedMode::Live
     }
 
     /// The source and Local model, with the Apple Speech language while that model is active.
@@ -394,6 +404,12 @@ fn apply_provider_settings(
         &mut next.scribe_keep_fillers,
         patch.scribe_keep_fillers,
         SettingsField::ScribeKeepFillers,
+        changed,
+    );
+    apply(
+        &mut next.scribe_mode,
+        patch.scribe_mode,
+        SettingsField::ScribeMode,
         changed,
     );
     apply(
