@@ -1271,7 +1271,8 @@ impl Fixture {
     }
 
     /// No dictation, no audio, no job, no delivery that waits and no place in use. History is
-    /// empty, and the delivery of each recording is refused and pastes nothing.
+    /// empty, and the delivery of each recording that reached its first callback is refused and
+    /// pastes nothing.
     async fn check_nothing_left(&self) {
         self.check_ended();
         assert_eq!(self.history(), 0);
@@ -1421,7 +1422,7 @@ fn a_live_recording_that_ends_with_a_capture_error_leaves_nothing_behind() {
     ] {
         ends_with_an_error(true, place, false);
     }
-    // Note 44 of the spec accepts that a recorded one differs in the last place: a canceled
+    // A recorded one differs in the last place, and that is accepted: a canceled
     // recording is no failure of the older one. The recorded one has a test of its own below.
     for place in [Connected, Switched, CanceledAfter, Canceled, CanceledLater] {
         ends_with_an_error(true, place, true);
@@ -1437,7 +1438,7 @@ fn a_recorded_one_that_is_too_short_or_canceled_shows_the_same() {
     }
 }
 
-// Note 44 of the spec keeps this as it is: with its first piece a recorded one takes over what the
+// This stays as it is: with its first piece a recorded one takes over what the
 // user sees, so its cancellation shows although an older recording still runs. A live one takes
 // over only when it is complete.
 #[test]
