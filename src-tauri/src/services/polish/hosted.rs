@@ -1,7 +1,7 @@
 //! An activation contains no key. Only the final dictation future owns a send.
 use super::{
-    selection::Route, wire, Dispatch, Grant, HostedModel, Instructions, Language, Ready, Skip,
-    Stage, Status,
+    selection::Route, wire, Dispatch, Grant, HostedModel, Instructions, Language, Ready, Refusal,
+    Skip, Stage, Status,
 };
 use crate::services::credentials::polish::{Presence, Reader, ResolvedKey};
 use reqwest::{
@@ -19,6 +19,10 @@ type Pending = std::pin::Pin<Box<dyn std::future::Future<Output = Response> + Se
 pub(crate) type SendRequest = Arc<dyn Fn(Request) -> Pending + Send + Sync>;
 #[cfg(test)]
 pub(super) type Mock = Arc<std::sync::OnceLock<SendRequest>>;
+
+/// The mock chunk that stands for a connection lost while Echo reads the body.
+#[cfg(test)]
+pub(super) const BROKEN: &[u8] = b"private-fixture: the connection broke";
 
 /// How long a key check waits for the provider. Nobody's text depends on it, so it may take
 /// longer than a correction.
@@ -92,7 +96,10 @@ impl Transport {
         struct Chunks(std::vec::IntoIter<bytes::Bytes>);
         impl wire::Reader for Chunks {
             async fn chunk(&mut self) -> Result<Option<bytes::Bytes>, ()> {
-                Ok(self.0.next())
+                match self.0.next() {
+                    Some(chunk) if chunk == BROKEN => Err(()),
+                    chunk => Ok(chunk),
+                }
             }
         }
         let (status, chunks) = self.mock.get().ok_or(())?(request).await?;
@@ -121,6 +128,19 @@ pub(super) async fn check_key(
         // A company also answers "not found" for a model this key may not use.
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND => Some(false),
         _ => None,
+    }
+}
+
+/// The class of an answer that is not 200. Nothing else the provider sent is kept.
+fn classify(status: StatusCode) -> Refusal {
+    match status {
+        StatusCode::BAD_REQUEST => Refusal::Http400,
+        StatusCode::UNAUTHORIZED => Refusal::Http401,
+        StatusCode::FORBIDDEN => Refusal::Http403,
+        StatusCode::NOT_FOUND => Refusal::Http404,
+        StatusCode::TOO_MANY_REQUESTS => Refusal::Http429,
+        status if status.is_server_error() => Refusal::Http5xx,
+        _ => Refusal::HttpOther,
     }
 }
 
@@ -189,21 +209,32 @@ impl Sender {
             return Err(Status::Revoked);
         }
         *stage = Stage::TransportInvoked;
+        let mut refused = |refusal| {
+            *stage = Stage::Refused(refusal);
+            Status::Failed
+        };
         let (status, response) = self
             .transport
             .execute(request)
             .await
-            .map_err(|()| Status::Failed)?;
+            .map_err(|()| refused(Refusal::Transport))?;
         let denied = match status {
-            StatusCode::OK => return wire::bounded(response).await.map_err(|()| Status::Failed),
+            StatusCode::OK => return wire::bounded(response).await.map_err(refused),
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => true,
             // OpenAI documents 404 as a model it does not find for this key.
             StatusCode::NOT_FOUND => self.grant.model_id == HostedModel::Luna,
             _ => false,
         };
+        let class = classify(status);
+        let failed = refused(class);
         if denied && authorized() {
+            // Whoever ends the permission first names the reason. The user may have ended it since
+            // that check.
+            if ready.cancel.cancel() {
+                *stage = Stage::Denied(class);
+            }
             self.reader.deny(&self.grant);
         }
-        Err(Status::Failed)
+        Err(failed)
     }
 }

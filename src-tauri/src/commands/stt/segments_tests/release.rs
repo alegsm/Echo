@@ -846,8 +846,8 @@ fn hosted_polish_cancellation_during_lookup_or_response_never_replays_work() {
         let hosts = Arc::new(Mutex::new(Vec::new()));
         // OpenAI says "not found" for a model the key may not use, so the permission ends.
         let fixtures = [
-            (HostedFixture::gpt as fn() -> _, ("failed", "backend")),
-            (HostedFixture::luna, ("revoked", "none")),
+            (HostedFixture::gpt as fn() -> _, ("failed", "http_404")),
+            (HostedFixture::luna, ("revoked", "http_404")),
         ];
         let modes = [
             "lookup",

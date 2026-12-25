@@ -633,9 +633,20 @@ File operations reject linked and nonregular log files. Replacement uses exclusi
 
 [Final release](../src-tauri/src/services/dictation.rs) owns one evaluation after Replacements, including when the engine is inactive. It includes reused local corrections even when release makes no request. Preview requests do not log individually. [AI Correction](../src-tauri/src/services/polish.rs) emits one `polish route=R stage=S outcome=O reason=C elapsed_ms=N` line only when the frozen job and the latest initialized [runtime settings](../src-tauri/src/services/runtime.rs) both allow detailed logging. The same check applies to recovery and dropped futures. Elapsed time uses a monotonic clock and saturates at the largest unsigned 32-bit millisecond count. No text, identifiers, error strings or credential details enter the event.
 
-Routes are `none`, `onivo`, `s1` and `hosted`. The stage starts at `not_started`. Hosted lookup reaches `backend_attempted`. Only invoking the transport sets `transport_invoked`, which cannot confirm receipt. Outcomes are `accepted` (changed text before the commit fence), `unchanged`, `skipped`, `timeout`, `cancelled`, `revoked` and `failed`. A fixed reason identifies the eligibility check, malformed reply, backend failure or cancellation-watch failure. Otherwise the reason defaults to `none`.
+Routes are `none`, `onivo`, `s1` and `hosted`. The stage starts at `not_started`. Hosted lookup reaches `backend_attempted`. Only invoking the transport sets `transport_invoked`, which cannot confirm receipt. Outcomes are `accepted` (changed text before the commit fence), `unchanged`, `skipped`, `timeout`, `cancelled`, `revoked` and `failed`. A fixed reason identifies the eligibility check, malformed reply, backend failure or cancellation-watch failure. A hosted request that got no usable answer has a reason from the list below. Otherwise the reason defaults to `none`.
 
-If any retained span fell back because ONIVO added response framing, the reason is `response_framing`. That span alone yields `failed`. A neighboring accepted edit still yields `accepted` with the same reason. Cancellation and revocation take precedence and keep `reason=none`.
+| Reason | What happened to the hosted request |
+| --- | --- |
+| `http_400`, `http_401`, `http_403`, `http_404` | The provider answered with that status. |
+| `http_429` | The provider answered 429: a rate limit or a used-up quota. Telling them apart needs the provider’s message, which Echo does not read. |
+| `http_5xx` | The provider answered with a status from 500 to 599. |
+| `http_other` | The provider answered with any other status except 200. This includes redirects. |
+| `transport` | No HTTP answer came, or the connection broke while Echo read the answer. |
+| `reply_too_large` | The answer was over 16 KiB. |
+
+These reasons are the same for every hosted model. They come only from the status, the connection and the size, never from the provider’s text or headers. With `outcome=failed` the permission continues. With `outcome=revoked` the reason names the status only when that answer ended the permission: `http_401`, `http_403` or, for GPT-6 Luna, `http_404`. If the user or a key change ended it first, the reason stays `none`, even when an answer arrives afterwards. A 200 answer that Echo cannot use is `failed` with `malformed_reply`. A request that passes the deadline is `timeout` with `none`. Local models report every failed request as `backend`.
+
+If any retained span fell back because ONIVO added response framing, the reason is `response_framing`. That span alone yields `failed`. A neighboring accepted edit still yields `accepted` with the same reason. Cancellation and revocation take precedence over it. Cancellation keeps `reason=none`, and so does every revocation that a provider’s answer did not cause.
 
 ## Dashboard and overlay
 

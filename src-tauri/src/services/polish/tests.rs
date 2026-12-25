@@ -829,7 +829,7 @@ fn cancellation_and_revocation_take_precedence_over_framing() {
 }
 
 pub(super) mod hosted {
-    use super::super::HostedModel::*;
+    use super::super::{hosted as hosted_transport, HostedModel::*};
     use super::*;
     use crate::providers::keys::{
         KeyAddress::{self, Anthropic, GroqLegacy, GroqSpeech, OpenAi},
@@ -1390,6 +1390,201 @@ pub(super) mod hosted {
         }
     }
 
+    /// One correction of `TEXT` that must leave it alone, and what it logs. `before_line` runs
+    /// between the end of the correction and its record.
+    fn logged(
+        ready: &Arc<Ready>,
+        job: Dispatch<'_>,
+        (sink, records): (Diagnostics, Records),
+        before_line: impl FnOnce(),
+    ) -> Records {
+        let mut evaluation = Evaluation::new(Some(ready), Some(&sink));
+        let edit = block_on(ready.evaluate_for(
+            TEXT,
+            vec![],
+            Language::English,
+            &Instructions::Low,
+            job,
+            &mut evaluation,
+        ));
+        assert!(edit.is_none());
+        before_line();
+        drop(evaluation);
+        records
+    }
+
+    // Keep: the class is all a user can read about a refusal, so each status needs the right one.
+    // Anthropic's 404 keeps the permission, and its "overloaded" is 529.
+    #[test]
+    fn a_refused_request_logs_the_exact_class_of_its_status() {
+        for (status, outcome, reason) in [
+            (204, "failed", "http_other"),
+            (206, "failed", "http_other"),
+            (307, "failed", "http_other"),
+            (400, "failed", "http_400"),
+            (401, "revoked", "http_401"),
+            (402, "failed", "http_other"),
+            (403, "revoked", "http_403"),
+            (404, "failed", "http_404"),
+            (408, "failed", "http_other"),
+            (429, "failed", "http_429"),
+            (499, "failed", "http_other"),
+            (500, "failed", "http_5xx"),
+            (529, "failed", "http_5xx"),
+            (599, "failed", "http_5xx"),
+            (600, "failed", "http_other"),
+        ] {
+            for logging in [true, false] {
+                let f = Fixture::new(Anthropic);
+                let calls = Arc::new(AtomicUsize::new(0));
+                let count = calls.clone();
+                f.polish.mock_transport(Arc::new(move |_| {
+                    count.fetch_add(1, SeqCst);
+                    let status = StatusCode::from_u16(status).unwrap();
+                    Box::pin(async move { Ok((status, vec!["private-fixture".into()])) })
+                }));
+                let (sink, records) = diagnostic_sink();
+                if !logging {
+                    sink.runtime
+                        .replace_persisted_settings(1, &Default::default())
+                        .unwrap();
+                }
+                let ready = f.activate(Haiku);
+                let records = logged(&ready, f.job(), (sink, records), || ());
+                if logging {
+                    records.expect("hosted", "transport_invoked", outcome, reason);
+                } else {
+                    records.expect_empty();
+                }
+                assert_eq!(calls.load(SeqCst), 1);
+                assert_eq!(f.polish.ready().is_none(), outcome == "revoked");
+            }
+        }
+    }
+
+    // Keep: a lost connection and an answer over the limit need different words, also when real
+    // HTTP carries them. Nothing the provider wrote in a header or a body is in either.
+    #[test]
+    fn a_real_body_that_breaks_off_is_told_from_one_over_the_limit() {
+        use std::io::{Read, Write};
+        for (sent, length, expected) in [
+            (64, 65, Refusal::Transport),
+            (
+                wire::MAX_REPLY + 1,
+                wire::MAX_REPLY + 1,
+                Refusal::ReplyTooLarge,
+            ),
+        ] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                assert!(stream.read(&mut [0; 4096]).unwrap() > 0);
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nx-request-id: private-fixture\r\ncontent-length: {length}\r\n\r\n{}",
+                    "x".repeat(sent)
+                )
+                .unwrap();
+            });
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let result = block_on(async {
+                let response = client.get(url).send().await.unwrap();
+                assert_eq!(response.headers()["x-request-id"], "private-fixture");
+                wire::bounded(response).await
+            });
+            assert!(result == Err(expected));
+            server.join().unwrap();
+        }
+    }
+
+    // Keep: "revoked" with a class says the provider ended the permission. Whoever ends it first
+    // names the reason, also when the user acts in the instant between the answer and the denial.
+    #[test]
+    fn an_ended_permission_names_the_provider_only_when_its_answer_ended_it() {
+        use crate::providers::ProviderId;
+        const LATE: usize = 2;
+        for (model, address, id) in [
+            (Gpt, GroqSpeech, ProviderId::GroqWhisperTurbo),
+            (Luna, OpenAi, ProviderId::OpenAiTranscribe),
+        ] {
+            for (status, reason, denied) in [
+                (Some(400), "http_400", false),
+                (Some(401), "http_401", true),
+                (Some(403), "http_403", true),
+                (Some(404), "http_404", model == Luna),
+                (None, "", false),
+            ] {
+                for end in ["revoke", "off", "key"] {
+                    // Just before the answer arrives, just after it arrives, or once the
+                    // correction is over. A request nobody answers ends only in the first way.
+                    for moment in 0..if status.is_some() { LATE + 1 } else { 1 } {
+                        let case = format!("{model:?} {status:?} {end} {moment}");
+                        let f = Fixture::new(address);
+                        let calls = Arc::new(AtomicUsize::new(0));
+                        let count = calls.clone();
+                        f.polish.mock_transport(Arc::new(move |_| {
+                            count.fetch_add(1, SeqCst);
+                            Box::pin(async move {
+                                tokio::task::yield_now().await;
+                                let Some(status) = status else {
+                                    return pending().await;
+                                };
+                                let status = StatusCode::from_u16(status).unwrap();
+                                Ok((status, vec!["private-fixture".into()]))
+                            })
+                        }));
+                        let ready = f.activate(model);
+                        let shown = json!(f.status());
+                        let acted = AtomicUsize::new(0);
+                        let act = || {
+                            let generation = shown["generation"].as_str().unwrap();
+                            let grant = shown["hosted"]["grantId"].as_str().unwrap();
+                            let done = match end {
+                                "revoke" => f.polish.revoke_hosted(generation, grant).is_ok(),
+                                "off" => f.polish.request(Action::Off, generation).is_ok(),
+                                _ => f
+                                    .credentials
+                                    .save(&f.db, id, "fixture-next", |_| {})
+                                    .is_ok(),
+                            };
+                            acted.fetch_add(usize::from(done), SeqCst);
+                        };
+                        // Echo asks the fence once more before it reads the answer, and once after.
+                        let asked = AtomicUsize::new(0);
+                        let fence = |check: &dyn Fn() -> bool| {
+                            let live = check();
+                            if calls.load(SeqCst) == 1 && asked.fetch_add(1, SeqCst) == moment {
+                                act();
+                            }
+                            live
+                        };
+                        let job = Dispatch {
+                            markers: Some(f.markers()),
+                            fence: &fence,
+                        };
+                        let records = logged(&ready, job, diagnostic_sink(), || {
+                            if moment == LATE {
+                                act();
+                            }
+                        });
+                        // A permission the provider has ended cannot be ended again.
+                        let ended = moment == LATE && denied && end != "key";
+                        assert_eq!(acted.load(SeqCst), usize::from(!ended), "{case}");
+                        let (outcome, reason) = match (moment, denied) {
+                            (LATE, true) => ("revoked", reason),
+                            (LATE, false) => ("failed", reason),
+                            _ => ("revoked", "none"),
+                        };
+                        records.expect("hosted", "transport_invoked", outcome, reason);
+                        assert!(f.polish.ready().is_none(), "{case}");
+                        assert_eq!(calls.load(SeqCst), 1, "{case}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn provider_failures_never_retry_or_publish_diagnostics() {
         use crate::providers::ProviderId;
@@ -1403,6 +1598,7 @@ pub(super) mod hosted {
             let route = Route::Hosted(model);
             for mode in [
                 "transport",
+                "broken",
                 "redirect",
                 "bad request",
                 "not found",
@@ -1450,6 +1646,7 @@ pub(super) mod hosted {
                                 long["id"] = json!("x".repeat(wire::MAX_REPLY));
                                 vec![long.to_string().into_bytes().into()]
                             }
+                            "broken" => vec![valid.into(), hosted_transport::BROKEN.into()],
                             "json" => vec![Bytes::from_static(b"private-fixture")],
                             "duplicate" if model == Gpt => {
                                 vec![Bytes::from_static(br#"{"choices":[],"choices":[]}"#)]
@@ -1475,12 +1672,31 @@ pub(super) mod hosted {
                     .unwrap();
                 let ready = f.activate(model);
                 let before = f.db.read_settings().unwrap();
-                assert!(block_on(ready.correct_for(TEXT, vec![], Some("en"), f.job())).is_none());
+                let records = logged(&ready, f.job(), diagnostic_sink(), || ());
                 assert_eq!(calls.load(SeqCst), 1, "{case}");
                 // OpenAI says "not found" for a model the key may not use. Groq's 404 keeps the
                 // permission.
                 let rejected =
                     matches!(mode, "auth" | "forbidden") || (mode == "not found" && model == Luna);
+                let reason = match mode {
+                    "transport" | "broken" => "transport",
+                    "redirect" => "http_other",
+                    "bad request" => "http_400",
+                    "auth" => "http_401",
+                    "forbidden" => "http_403",
+                    "not found" => "http_404",
+                    "busy" => "http_429",
+                    "server" => "http_5xx",
+                    "overflow" | "too long" => "reply_too_large",
+                    "stall" => "none",
+                    _ => "malformed_reply",
+                };
+                let outcome = match mode {
+                    _ if rejected => "revoked",
+                    "stall" => "timeout",
+                    _ => "failed",
+                };
+                records.expect("hosted", "transport_invoked", outcome, reason);
                 assert_eq!(f.polish.ready().is_none(), rejected, "{case}");
                 assert_eq!(json!(f.status())["hosted"].is_null(), rejected, "{case}");
                 assert_eq!(before, f.db.read_settings().unwrap());

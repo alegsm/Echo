@@ -85,8 +85,9 @@ struct Outcome<'a> {
 struct Cancellation(watch::Sender<bool>);
 
 impl Cancellation {
-    fn cancel(&self) {
-        self.0.send_replace(true);
+    /// Answers whether this call is the one that ended it.
+    fn cancel(&self) -> bool {
+        !self.0.send_replace(true)
     }
 
     fn cancelled(&self) -> bool {
@@ -474,11 +475,48 @@ impl Diagnostics {
     }
 }
 
+/// Why a hosted request brought no answer to read. The Debug log prints these words and nothing
+/// the provider sent.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Refusal {
+    Http400,
+    Http401,
+    Http403,
+    Http404,
+    Http429,
+    Http5xx,
+    /// Every other status except 200, redirects included.
+    HttpOther,
+    /// No HTTP answer came, or its body broke off.
+    Transport,
+    ReplyTooLarge,
+}
+
+impl Refusal {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Http400 => "http_400",
+            Self::Http401 => "http_401",
+            Self::Http403 => "http_403",
+            Self::Http404 => "http_404",
+            Self::Http429 => "http_429",
+            Self::Http5xx => "http_5xx",
+            Self::HttpOther => "http_other",
+            Self::Transport => "transport",
+            Self::ReplyTooLarge => "reply_too_large",
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Stage {
     NotStarted,
     BackendAttempted,
     TransportInvoked,
+    /// The hosted request failed. It lives here because a revocation replaces the status.
+    Refused(Refusal),
+    /// The same, and this answer is what ended the permission.
+    Denied(Refusal),
 }
 
 /// Owned by final release. A dropped pass leaves the default cancelled outcome.
@@ -510,7 +548,10 @@ impl<'a> Evaluation<'a> {
 
     pub(crate) fn include(&mut self, Report(status, stage): Report) {
         self.response_framing |= status == Status::ResponseFraming;
-        if matches!(stage, Stage::TransportInvoked) {
+        if matches!(
+            stage,
+            Stage::TransportInvoked | Stage::Refused(_) | Stage::Denied(_)
+        ) {
             self.stage = stage;
         }
         if !matches!(self.status, Status::Accepted)
@@ -547,15 +588,21 @@ impl Drop for Evaluation<'_> {
         let stage = match self.stage {
             Stage::NotStarted => "not_started",
             Stage::BackendAttempted => "backend_attempted",
-            Stage::TransportInvoked => "transport_invoked",
+            Stage::TransportInvoked | Stage::Refused(_) | Stage::Denied(_) => "transport_invoked",
         };
         let (outcome, reason) = match self.status {
             Status::Accepted => ("accepted", "none"),
             Status::Unchanged => ("unchanged", "none"),
             Status::Cancelled => ("cancelled", "none"),
             Status::Timeout => ("timeout", "none"),
-            Status::Revoked => ("revoked", "none"),
-            Status::Failed => ("failed", "backend"),
+            Status::Revoked => match self.stage {
+                Stage::Denied(refusal) => ("revoked", refusal.reason()),
+                _ => ("revoked", "none"),
+            },
+            Status::Failed => match self.stage {
+                Stage::Refused(refusal) => ("failed", refusal.reason()),
+                _ => ("failed", "backend"),
+            },
             Status::WatchFailed => ("failed", "watch"),
             Status::Malformed => ("failed", "malformed_reply"),
             Status::ResponseFraming => ("failed", "response_framing"),

@@ -3,7 +3,7 @@ use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{json, Value};
 
 use super::selection::{HostedModel, Route};
-use super::{Instructions, Language};
+use super::{Instructions, Language, Refusal};
 
 pub(super) const BUDGET: usize = 2048 - 512 - MAX_TOKENS;
 const MAX_TOKENS: usize = 144;
@@ -94,11 +94,11 @@ impl Reader for reqwest::Response {
         self.chunk().await.map_err(|_| ())
     }
 }
-pub(super) async fn bounded(mut reader: impl Reader) -> Result<Vec<u8>, ()> {
+pub(super) async fn bounded(mut reader: impl Reader) -> Result<Vec<u8>, Refusal> {
     let mut bytes = Vec::new();
-    while let Some(chunk) = reader.chunk().await? {
+    while let Some(chunk) = reader.chunk().await.map_err(|()| Refusal::Transport)? {
         if chunk.len() > MAX_REPLY - bytes.len() {
-            return Err(());
+            return Err(Refusal::ReplyTooLarge);
         }
         bytes.extend_from_slice(&chunk);
     }
@@ -317,7 +317,7 @@ pub(super) async fn send(
     if response.status() != reqwest::StatusCode::OK {
         return Err(());
     }
-    bounded(response).await
+    bounded(response).await.map_err(|_| ())
 }
 
 #[cfg(any(all(test, unix), all(target_os = "macos", target_arch = "aarch64")))]
