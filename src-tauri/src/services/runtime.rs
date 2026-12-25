@@ -495,6 +495,8 @@ impl RuntimeInner {
                 self.newest_started_job_sequence = job;
                 self.capture_job_floor = job;
                 self.last_transcript_job_sequence = self.last_transcript_job_sequence.min(job);
+                // As where the job of a recorded one starts: an older job may just have failed.
+                self.last_error = None;
             }
         }
     }

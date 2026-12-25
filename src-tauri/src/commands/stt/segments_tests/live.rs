@@ -15,7 +15,7 @@ use crate::services::apple_speech::AppleSpeech;
 use crate::services::credentials::{tests::CountingStore, CredentialService};
 use crate::services::dictation::fallback::Open;
 use crate::services::dictation::live::tests::harness::{
-    run, settle, tick, Listener as Provider, Peer, Protocol, Sent, CHUNK, PROTOCOLS,
+    run, settle, tick, Listener as Provider, Peer, Protocol, Sent, WhileReading, CHUNK, PROTOCOLS,
 };
 use crate::services::dictation::live::{
     LiveFactory, LivePreviewEvent, LiveStart, LIVE_DRAIN_TIMEOUT,
@@ -44,6 +44,17 @@ pub(super) const QUIET: Duration = Duration::from_millis(500);
 
 pub(super) type Outcome = Result<TranscribeArtifactResult, SttJobError>;
 
+type Act = Box<dyn FnOnce() + Send>;
+
+/// Belongs to one adapter and counts it once that is dropped.
+struct Held(Arc<AtomicUsize>);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 pub(super) struct Fixture {
     pub app: tauri::App<MockRuntime>,
     pub overlay: tauri::WebviewWindow<MockRuntime>,
@@ -57,6 +68,12 @@ pub(super) struct Fixture {
     pub gesture: Arc<Mutex<Option<oneshot::Receiver<bool>>>>,
     /// How often the factory was asked for a live session.
     asked: Arc<AtomicUsize>,
+    /// How many of the adapters it gave have been dropped.
+    dropped: Arc<AtomicUsize>,
+    /// What a claim for each recording could name, as far as its events told. No text has the id.
+    claims: Arc<Mutex<Vec<AttemptProof>>>,
+    /// Runs once, after the next stop was announced and before its recording is complete.
+    stopping: Arc<Mutex<Option<Act>>>,
     /// The state of every job event, with the intent it names.
     events: Arc<Mutex<Vec<(String, String)>>>,
     db: PathBuf,
@@ -108,6 +125,8 @@ impl Fixture {
         let (next, origin) = (gesture.clone(), provider.origin);
         let asked = Arc::<AtomicUsize>::default();
         let count = asked.clone();
+        let dropped = Arc::<AtomicUsize>::default();
+        let drops = dropped.clone();
         // A recorded upload would end at a closed port of this machine.
         let nowhere = reqwest::Proxy::all("http://127.0.0.1:9").unwrap();
         let app = mock_builder()
@@ -145,6 +164,11 @@ impl Fixture {
                     Protocol::Binary => Box::new(BinaryFixture { origin, opened }),
                     _ => Box::new(JsonFixture { origin, opened }),
                 };
+                let held = Held(drops.clone());
+                let act = move || {
+                    let _ = &held;
+                };
+                let adapter = Box::new(WhileReading { adapter, act });
                 let gesture = next.lock().unwrap().take();
                 Some(LiveStart {
                     adapter,
@@ -171,6 +195,9 @@ impl Fixture {
                 .push((field("intentId"), field("state")));
         });
         let handle = app.handle().clone();
+        let claims = Arc::<Mutex<Vec<_>>>::default();
+        let stopping = Arc::<Mutex<Option<Act>>>::default();
+        let (named, stops) = (claims.clone(), stopping.clone());
         let capture = observe_capture(
             backend.with_format(16_000, 1),
             limits,
@@ -178,6 +205,22 @@ impl Fixture {
                 super::super::capture_event(&handle, &event);
                 let runtime = handle.state::<EchoRuntime>();
                 let _ = runtime.apply_capture_event(&event);
+                match event.outcome {
+                    "first_callback" | "segment_closed" => {
+                        named.lock().unwrap().push(AttemptProof {
+                            intent_id: event.intent_id.unwrap(),
+                            session_id: event.session_id.unwrap(),
+                            artifact_id: event.artifact_id.unwrap_or_default(),
+                            transcript_id: "none".into(),
+                        })
+                    }
+                    "stop_requested" => {
+                        if let Some(act) = stops.lock().unwrap().take() {
+                            act();
+                        }
+                    }
+                    _ => {}
+                }
             }),
         );
         capture.freeze_time();
@@ -193,6 +236,9 @@ impl Fixture {
             previews,
             gesture,
             asked,
+            dropped,
+            claims,
+            stopping,
             events,
             db,
             _root: root,
@@ -1131,8 +1177,18 @@ enum Place {
     CanceledAfter,
     /// The user cancels instead of stopping.
     Canceled,
+    /// The same, when a recorded one would have closed its first piece.
+    CanceledLater,
     /// The audio kept for the local model reaches its limit.
     TooLarge,
+}
+
+/// Another recording ends without a text.
+fn fail(app: &tauri::AppHandle<MockRuntime>, job: &ActiveJob) {
+    let (code, stage) = (SttJobErrorCode::ProviderFailed, SttJobStage::Provider);
+    let error = SttJobError::new(code, stage, false, "Fixture failed.");
+    let jobs = app.state::<TranscriptionJobs>();
+    pipeline::finish_failure::<()>(app, &jobs, job, error).unwrap_err();
 }
 
 /// The limits of the app, or a small one for the audio it keeps.
@@ -1166,6 +1222,22 @@ impl Fixture {
         job
     }
 
+    /// Speaks until the first piece is closed, which only a recorded dictation announces. It
+    /// closes the piece in the pause, and a live one when the user goes on.
+    fn speak_a_piece(&self) {
+        self.speak(2 * SECOND);
+        self.input
+            .feed_samples(&self.capture, &vec![0.0; SECOND * 3 / 4]);
+        self.speak(SECOND / 5);
+    }
+
+    /// Whether nobody holds a provider permit.
+    fn all_places_free(&self) -> bool {
+        let place = |_| self.jobs().inner().provider_permit().now_or_never();
+        let places: Option<Vec<_>> = (0..MAX_ACTIVE_JOBS).map(place).collect();
+        places.is_some()
+    }
+
     /// Speaks for longer than the limit of `Place::TooLarge` allows.
     fn speak_too_much(&self) {
         while self.capture.snapshot().unwrap().phase == CapturePhase::Recording {
@@ -1185,16 +1257,29 @@ impl Fixture {
         self.capture.stop(stop).unwrap_err().code
     }
 
-    /// No job, no audio, no place in use, nothing saved and nothing to paste.
+    /// Claims a delivery and pastes with the claim, like the app does.
+    fn check_not_pasted(&self, proof: &AttemptProof) {
+        let claim = self
+            .jobs()
+            .claim_delivery("overlay", proof, "", (true, true));
+        let desk = Desk::default();
+        let outcome =
+            claim.map(|claim| deliver_authorized(|| claim.live(), &desk, |_| {}, "", true, true));
+        let calls = desk.0.lock().unwrap();
+        assert!(calls.is_empty(), "it was delivered: {calls:?}");
+        assert!(outcome.is_none(), "its delivery was claimed");
+    }
+
+    /// No dictation, no audio, no job, no delivery that waits and no place in use. History is
+    /// empty, and the delivery of each recording is refused and pastes nothing.
     async fn check_nothing_left(&self) {
         self.check_ended();
         assert_eq!(self.history(), 0);
         until(|| self.dictations().idle_epoch(&self.jobs()).is_some()).await;
-        let mut places = Vec::new();
-        for _ in 0..MAX_ACTIVE_JOBS {
-            let place = self.jobs().inner().provider_permit().now_or_never();
-            places.push(place.expect("a provider permit is still held"));
+        for proof in &*self.claims.lock().unwrap() {
+            self.check_not_pasted(proof);
         }
+        assert!(self.all_places_free(), "a provider permit is still held");
     }
 }
 
@@ -1237,22 +1322,19 @@ fn ends_with_an_error(live: bool, place: Place, overlaps: bool) {
             _ => &["transcribing"],
         };
         until(|| f.states("one") == reported).await;
-        // The audio, the queue and the key belong to this run.
-        let run = |id| {
-            let dictations = f.dictations();
-            let entries = dictations.entries.lock().unwrap();
-            Arc::downgrade(&entries[id].run)
-        };
-        let kept = live.then(|| run("one"));
         let (mut peer, mut upgrade) = (None, None);
-        if let Some(run) = &kept {
+        if live {
             match place {
                 Place::Waiting | Place::Switched => {}
-                // Only the registry still holds it once its task has ended.
-                Place::Failed => until(|| run.strong_count() == 1).await,
+                // It took its permit in the step that reported the job, and gives it back in the
+                // step that settles the failure.
+                Place::Failed => until(|| f.all_places_free()).await,
                 Place::Upgrading => upgrade = Some(f.provider.accept().await),
                 _ => peer = Some(f.connect().await),
             }
+        }
+        if place == Place::CanceledLater {
+            f.speak_a_piece();
         }
         let cancel = || {
             f.capture
@@ -1267,7 +1349,7 @@ fn ends_with_an_error(live: bool, place: Place, overlaps: bool) {
             f.capture.snapshot().unwrap().last_error.unwrap()
         };
         let error = match place {
-            Place::Canceled => cancel(),
+            Place::Canceled | Place::CanceledLater => cancel(),
             Place::TooLarge => {
                 f.speak_too_much();
                 f.capture.snapshot().unwrap().last_error.unwrap()
@@ -1275,7 +1357,7 @@ fn ends_with_an_error(live: bool, place: Place, overlaps: bool) {
             _ => f.stop_too_early(&session),
         };
         let expected = match place {
-            Place::Canceled => CaptureErrorCode::CaptureCancelled,
+            Place::Canceled | Place::CanceledLater => CaptureErrorCode::CaptureCancelled,
             Place::TooLarge => CaptureErrorCode::ArtifactSizeLimit,
             _ => CaptureErrorCode::RecordingTooShort,
         };
@@ -1301,14 +1383,17 @@ fn ends_with_an_error(live: bool, place: Place, overlaps: bool) {
         if let Some(mut upgrade) = upgrade {
             upgrade.closed().await;
         }
-        until(|| kept.as_ref().is_none_or(|run| run.strong_count() == 0)).await;
+        // A session drops its adapter in the same step as the audio it still had and its key.
+        until(|| f.dropped.load(Ordering::Relaxed) == f.asked.load(Ordering::Relaxed)).await;
+        // The run keeps the key it read and, with its job, the reservation of the recording. The
+        // user can choose another destination only when every reservation is gone.
+        let models = f.app.state::<Arc<LocalModels>>();
+        until(|| models.engine.transition().is_ok()).await;
         tick(LIVE_DRAIN_TIMEOUT).await;
         assert_eq!(f.status(), now, "{case}");
         if let Some(job) = older {
             // The older recording still decides what the user sees.
-            let (code, stage) = (SttJobErrorCode::ProviderFailed, SttJobStage::Provider);
-            let error = SttJobError::new(code, stage, false, "Fixture failed.");
-            pipeline::finish_failure::<()>(f.app.handle(), &f.jobs(), &job, error).unwrap_err();
+            fail(f.app.handle(), &job);
             let failed = (EchoState::Error, Some(EchoErrorCode::ProviderFailed), false);
             assert_eq!(f.status(), failed, "{case}");
         }
@@ -1336,7 +1421,9 @@ fn a_live_recording_that_ends_with_a_capture_error_leaves_nothing_behind() {
     ] {
         ends_with_an_error(true, place, false);
     }
-    for place in [Connected, Switched, CanceledAfter, Canceled] {
+    // Note 44 of the spec accepts that a recorded one differs in the last place: a canceled
+    // recording is no failure of the older one. The recorded one has a test of its own below.
+    for place in [Connected, Switched, CanceledAfter, Canceled, CanceledLater] {
         ends_with_an_error(true, place, true);
     }
 }
@@ -1348,6 +1435,42 @@ fn a_recorded_one_that_is_too_short_or_canceled_shows_the_same() {
             ends_with_an_error(false, place, overlaps);
         }
     }
+}
+
+// Note 44 of the spec keeps this as it is: with its first piece a recorded one takes over what the
+// user sees, so its cancellation shows although an older recording still runs. A live one takes
+// over only when it is complete.
+#[test]
+fn a_recorded_one_canceled_after_its_first_piece_shows_that_despite_an_older_one() {
+    run(async {
+        let provider = Arc::new(FakeProvider {
+            delay_ms: Some(0),
+            ..Default::default()
+        });
+        let (limits, microphone) = (AudioCapturePolicy::default(), FakeBackend::continuous());
+        let f = Fixture::within(limits, microphone, Protocol::Json, false, |app| {
+            app.manage(provider as Arc<dyn SegmentProvider>);
+        });
+        let older = f.older_job("older");
+        let session = f.start("one").await.unwrap();
+        f.speak_a_piece();
+        until(|| f.states("one") == ["transcribing"]).await;
+        let cancel = CancelCapture {
+            owner: owner("overlay"),
+            intent_id: "one".into(),
+            session_id: Some(session),
+            reason: "user_cancelled",
+        };
+        f.capture.cancel(cancel).unwrap();
+        // The reply follows the cancellation that this thread asked for first.
+        let error = f.capture.snapshot().unwrap().last_error;
+        assert_eq!(error, Some(CaptureErrorCode::CaptureCancelled));
+        let shown = Some(EchoErrorCode::CaptureFailed);
+        assert_eq!(f.status(), (EchoState::Transcribing, shown, true));
+        fail(f.app.handle(), &older);
+        assert_eq!(f.status(), (EchoState::Error, shown, false));
+        f.check_nothing_left().await;
+    });
 }
 
 // A known defect that is older than live dictation, to be fixed by a change of its own: the job
@@ -1454,6 +1577,39 @@ fn an_older_text_that_arrives_during_a_live_recording_is_the_last_one_until_that
         assert_eq!(last(), Some(result.transcript.id));
         assert_eq!(f.status(), (EchoState::Done, None, false));
     });
+}
+
+// Keep: while a live recording is transcribed, no alert of an older one is shown. A recorded one
+// clears it when its job starts, and a live one, whose job already runs, when it is complete.
+#[test]
+fn an_older_failure_during_the_stop_is_no_alert_of_the_recording_that_is_transcribed() {
+    for live in [true, false] {
+        run(async {
+            let f = Fixture::with(Protocol::Json, live, |_| {});
+            // The job of either recording starts and then waits.
+            let mut places = Vec::new();
+            for _ in 0..MAX_ACTIVE_JOBS {
+                places.push(f.jobs().provider_permit().await);
+            }
+            let older = f.older_job("older");
+            let session = f.start("one").await.unwrap();
+            f.speak(SECOND);
+            if live {
+                until(|| f.states("one") == ["transcribing"]).await;
+            }
+            let app = f.app.handle().clone();
+            *f.stopping.lock().unwrap() = Some(Box::new(move || fail(&app, &older)));
+            let request = f.stop("one", &session);
+            if !live {
+                let failed = (EchoState::Error, Some(EchoErrorCode::ProviderFailed), false);
+                assert_eq!(f.status(), failed, "its job has not started");
+                f.release(&request);
+                until(|| f.states("one") == ["transcribing"]).await;
+            }
+            let waits = (EchoState::Transcribing, None, true);
+            assert_eq!(f.status(), waits, "live: {live}");
+        });
+    }
 }
 
 /// What startup, Settings, Transcription and AI Correction ask for, with an answer that shows the
