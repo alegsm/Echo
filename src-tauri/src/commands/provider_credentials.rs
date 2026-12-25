@@ -233,7 +233,7 @@ mod tests {
         tests::{CountingStore, ITEM_SERVICES},
         AccountStore,
     };
-    use crate::services::polish::{Action::Read, Dispatch};
+    use crate::services::polish::{preview, Action::Read, Dispatch, Instructions, Language};
     use crate::storage::test_support::initialized;
     use serde_json::{json, Value};
     use std::sync::Mutex;
@@ -252,6 +252,9 @@ mod tests {
     const COMPARE: &str = "compare_groq_keys";
     const CHOOSE: &str = "choose_groq_key";
     const CHECK: &str = "probe_correction_model";
+
+    /// The address, body and headers of each request, in order.
+    type Sent = Arc<Mutex<Vec<(String, Value, reqwest::header::HeaderMap)>>>;
 
     /// The real commands, permissions, settings and services over a store in memory.
     struct Desktop {
@@ -325,20 +328,20 @@ mod tests {
         }
 
         /// Answers every correction request with `status` and keeps what was sent.
-        fn answer(&self, status: u16) -> Arc<Mutex<Vec<(String, Value)>>> {
+        fn answer(&self, status: u16) -> Sent {
             self.answer_each(vec![status])
         }
 
         /// Answers the first request with the first status. The last status answers every later one.
-        fn answer_each(&self, statuses: Vec<u16>) -> Arc<Mutex<Vec<(String, Value)>>> {
-            let sent = Arc::new(Mutex::new(Vec::new()));
+        fn answer_each(&self, statuses: Vec<u16>) -> Sent {
+            let sent = Sent::default();
             let log = sent.clone();
             let send = move |request: reqwest::Request| {
                 let body = request.body().unwrap().as_bytes().unwrap();
                 let body = serde_json::from_slice(body).unwrap();
                 let mut log = log.lock().unwrap();
                 let status = statuses[log.len().min(statuses.len() - 1)];
-                log.push((request.url().to_string(), body));
+                log.push((request.url().to_string(), body, request.headers().clone()));
                 let status = reqwest::StatusCode::from_u16(status).unwrap();
                 let pending = async move { Ok((status, vec!["private-reply".into()])) };
                 Box::pin(pending) as std::pin::Pin<Box<_>>
@@ -665,6 +668,10 @@ mod tests {
         const GROQ: &str = "https://api.groq.com/openai/v1/chat/completions";
         const ANTHROPIC: &str = "https://api.anthropic.com/v1/messages";
         const OPENAI: &str = "https://api.openai.com/v1/responses";
+        let schema = json!({
+            "type":"object", "properties":{"dictation":{"type":"string"}},
+            "required":["dictation"], "additionalProperties":false
+        });
         let mut rows = 0;
         for (provider, model, wire, url, address) in [
             (
@@ -754,6 +761,62 @@ mod tests {
                     }
                     let whole = sent[0].1.to_string();
                     assert!(whole.contains("Language: English."));
+                    // A check with another shape than a correction would prove nothing about it.
+                    let system = preview(model, Language::English, Instructions::Low).unwrap();
+                    let system = &json!(system)["system"];
+                    let user = json!({"role":"user","content":text});
+                    let key = format!("fixture-{}", address.account());
+                    let bearer = ("authorization", format!("Bearer {key}"));
+                    let kind = ("content-type", "application/json".to_owned());
+                    let (body, headers) = match model {
+                        "gpt" => (
+                            json!({
+                                "model":wire, "stream":false, "max_completion_tokens":512,
+                                "messages":[{"role":"system","content":system},user],
+                                "reasoning_effort":"low", "include_reasoning":false,
+                                "response_format":{"type":"json_schema","json_schema":{
+                                    "name":"dictation", "strict":true, "schema":schema
+                                }}
+                            }),
+                            vec![bearer, kind],
+                        ),
+                        "haiku" => (
+                            json!({
+                                "model":wire, "stream":false, "max_tokens":256,
+                                "system":system, "messages":[user],
+                                "thinking":{"type":"disabled"},
+                                "output_config":{"effort":"low","format":{
+                                    "type":"json_schema", "schema":schema
+                                }}
+                            }),
+                            vec![
+                                ("anthropic-version", "2026-10-21".to_owned()),
+                                kind,
+                                ("x-api-key", key),
+                            ],
+                        ),
+                        _ => (
+                            json!({
+                                "model":wire, "stream":false, "max_output_tokens":144,
+                                "instructions":system, "input":text,
+                                "reasoning":{"effort":"none"}, "store":false,
+                                "service_tier":"default",
+                                "text":{"format":{
+                                    "type":"json_schema", "name":"dictation", "strict":true,
+                                    "schema":schema
+                                }}
+                            }),
+                            vec![bearer, kind],
+                        ),
+                    };
+                    assert!(sent[0].1 == body, "{model} body");
+                    let mut found: Vec<_> = sent[0]
+                        .2
+                        .iter()
+                        .map(|(name, value)| (name.as_str(), value.to_str().unwrap().to_owned()))
+                        .collect();
+                    found.sort();
+                    assert!(found == headers, "{model} headers");
                 }
                 assert!(polish.ready().is_none());
                 let status_now = json!(polish.request(crate::services::polish::Action::Read, ""));

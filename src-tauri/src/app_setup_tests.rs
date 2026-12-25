@@ -498,7 +498,7 @@ fn polish_credential_events_target_dashboard_and_shutdown_closes_observation() {
 fn hosted_polish_status_is_dashboard_only_and_shutdown_revokes_frozen_authority() {
     use crate::services::{
         credentials::polish::fixture_saved,
-        polish::{Action, HostedModel},
+        polish::{Action, Dispatch, HostedModel},
     };
     use tauri::Listener;
     let dir = tempfile::tempdir().unwrap();
@@ -548,11 +548,22 @@ fn hosted_polish_status_is_dashboard_only_and_shutdown_revokes_frozen_authority(
     );
     assert!(events.try_recv().is_err());
     let frozen = polish.ready().unwrap();
+    let markers = std::sync::Arc::new(initialized(&dir.path().join("echo.sqlite3")));
+    let dictate = || {
+        let job = Dispatch {
+            markers: Some(markers.clone()),
+            ..Dispatch::fixture()
+        };
+        let next = frozen.correct_for("we visit a friend", vec![], None, job);
+        assert!(tauri::async_runtime::block_on(next).is_none());
+    };
+    // Before shutdown the same dictation reads the key. No fake provider is set, so it ends there.
+    dictate();
+    assert_eq!(store.calls(), ["construct", "read"]);
+    store.reset_calls();
     shutdown_application(app.handle());
     assert!(polish.ready().is_none());
-    assert!(
-        tauri::async_runtime::block_on(frozen.correct("we visit a friend", vec![], None)).is_none()
-    );
+    dictate();
     assert!(store.calls().is_empty());
     drop(windows);
 }

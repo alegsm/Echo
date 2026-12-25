@@ -688,6 +688,15 @@ mod tests {
                 assert!(!active.to_string().contains("sentinel"));
                 assert_eq!(get(), confirmed);
                 let capture = gate.admit(None).unwrap();
+                // A recording is running, so the model cannot change under it. Every proof is
+                // current: the same kind of request succeeds below, after the recording.
+                let held = app.state::<Polish>().ready().unwrap();
+                let switch = json!({"generation":active["generation"], "provider":"openai",
+                    "modelId":"luna", "credentialGeneration":openai, "consent":true});
+                assert_eq!(use_hosted(switch), Err(json!("busy")));
+                assert_eq!(read(), active);
+                let ready = app.state::<Polish>().ready().unwrap();
+                assert!(Arc::ptr_eq(&ready, &held));
                 let off = invoke(
                     "turn_off_polish",
                     InvokeBody::Json(json!({"generation":active["generation"]})),

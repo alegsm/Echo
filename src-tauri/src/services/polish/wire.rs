@@ -6,6 +6,7 @@ use super::selection::{HostedModel, Route};
 use super::{Instructions, Language, Refusal, Status};
 
 pub(super) const BUDGET: usize = 2048 - 512 - MAX_TOKENS;
+/// The output cap of the local models, which share their context with the request, and of Luna.
 const MAX_TOKENS: usize = 144;
 pub(super) const MAX_REPLY: usize = 16 * 1024;
 
@@ -45,13 +46,19 @@ pub(super) fn serialize(
                 "name": "dictation", "strict": true, "schema": schema()
             }}
         }),
-        Route::Hosted(HostedModel::Gpt) => {
-            json!({"reasoning_effort":"low", "include_reasoning":false,
-                "response_format":{"type":"json_object"}})
-        }
-        Route::Hosted(HostedModel::Haiku) => {
-            json!({"output_config":{"effort":"low"}})
-        }
+        Route::Hosted(HostedModel::Gpt) => json!({
+            "reasoning_effort": "low", "include_reasoning": false,
+            "response_format": {"type": "json_schema", "json_schema": {
+                "name": "dictation", "strict": true, "schema": schema()
+            }}
+        }),
+        // Haiku thinks unless told otherwise. Anthropic rejects any other field in `thinking`.
+        Route::Hosted(HostedModel::Haiku) => json!({
+            "thinking": {"type": "disabled"},
+            "output_config": {
+                "effort": "low", "format": {"type": "json_schema", "schema": schema()}
+            }
+        }),
         // OpenAI reasons, keeps the request and may pick a dearer tier unless told otherwise.
         Route::Hosted(HostedModel::Luna) => json!({
             "reasoning": {"effort": "none"}, "store": false, "service_tier": "default",
@@ -77,12 +84,14 @@ pub(super) fn serialize(
         }
     }
     payload["stream"] = json!(false);
-    let limit = match route {
-        Route::Hosted(HostedModel::Gpt) => "max_completion_tokens",
-        Route::Hosted(HostedModel::Luna) => "max_output_tokens",
-        Route::Onivo | Route::S1 | Route::Hosted(HostedModel::Haiku) => "max_tokens",
+    let (limit, tokens) = match route {
+        Route::Onivo | Route::S1 => ("max_tokens", MAX_TOKENS),
+        Route::Hosted(HostedModel::Luna) => ("max_output_tokens", MAX_TOKENS),
+        Route::Hosted(HostedModel::Haiku) => ("max_tokens", 256),
+        // Groq does not say whether hidden reasoning uses the cap, so this leaves room for it.
+        Route::Hosted(HostedModel::Gpt) => ("max_completion_tokens", 512),
     };
-    payload[limit] = json!(MAX_TOKENS);
+    payload[limit] = json!(tokens);
     payload.to_string().into_bytes()
 }
 

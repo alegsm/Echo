@@ -903,8 +903,10 @@ fn interrupted_transfer_relaunch_inspects_without_truncating_then_resumes_or_rem
 
 #[test]
 fn hosted_use_requires_a_reaped_runner_and_never_resumes_after_local_use() {
+    use super::super::Dispatch;
     use crate::providers::keys::KeyAddress::{Anthropic, GroqLegacy, OpenAi};
     use crate::services::credentials::{polish::fixture_saved, tests::CountingStore};
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
     let mut rows = 0;
     for (id, valid) in [
         (ModelId::Onivo, false),
@@ -924,13 +926,27 @@ fn hosted_use_requires_a_reaped_runner_and_never_resumes_after_local_use() {
             } else {
                 f.download(id)
             };
-            let db = crate::storage::test_support::initialized(&f.path("db"));
+            let db = Arc::new(crate::storage::test_support::initialized(&f.path("db")));
             let store = CountingStore::default();
             let credentials = CredentialService::new(store.clone());
             credentials.polish.bind(&f.service);
             let proof = fixture_saved(&credentials, &db, &f.engine, address);
             store.reset_calls();
-            f.service.mock_transport(Arc::new(|_| panic!("sent")));
+            let sent = Arc::new(AtomicUsize::new(0));
+            let count = sent.clone();
+            f.service.mock_transport(Arc::new(move |_| {
+                count.fetch_add(1, SeqCst);
+                Box::pin(async { Err(()) })
+            }));
+            // Both runs of the frozen handle use this job, so only the permission differs.
+            let dictate = |ready: &Arc<Ready>| {
+                let job = Dispatch {
+                    markers: Some(db.clone()),
+                    ..Dispatch::fixture()
+                };
+                let next = ready.correct_for("we open the green door", vec![], Some("en"), job);
+                assert!(tauri::async_runtime::block_on(next).is_none(), "{case}");
+            };
             let hosted = |status: &Envelope| {
                 f.service
                     .use_hosted(&credentials, &db, model, &status.generation, proof.clone())
@@ -946,6 +962,10 @@ fn hosted_use_requires_a_reaped_runner_and_never_resumes_after_local_use() {
             assert!(selected.active_model_id.is_none() && selected.selected_model_id.is_none());
             assert_eq!(selected.hosted.as_ref().unwrap().model_id, model, "{case}");
             let frozen = f.service.ready().unwrap();
+            dictate(&frozen);
+            assert_eq!(store.read_accounts(), [address.account()], "{case}");
+            assert_eq!(sent.load(SeqCst), 1, "{case}");
+            store.reset_calls();
             fs::remove_file(f.path("started")).unwrap();
             let local = f.activate(id, &selected, valid);
             assert!(frozen.cancel.cancelled(), "{case}");
@@ -961,9 +981,9 @@ fn hosted_use_requires_a_reaped_runner_and_never_resumes_after_local_use() {
             assert!(revoked.hosted.is_none(), "{case}");
             assert_eq!(revoked.selected_model_id, kept, "{case}");
             assert_eq!(f.service.ready().is_some(), valid, "{case}");
-            let late = frozen.correct("we open the green door", vec![], Some("en"));
-            assert!(tauri::async_runtime::block_on(late).is_none(), "{case}");
+            dictate(&frozen);
             assert!(store.calls().is_empty(), "{case}");
+            assert_eq!(sent.load(SeqCst), 1, "{case}");
             rows += 1;
         }
     }

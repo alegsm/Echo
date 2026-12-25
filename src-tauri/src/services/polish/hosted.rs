@@ -80,7 +80,7 @@ impl Transport {
             .header(CONTENT_TYPE, "application/json")
             .body(body);
         if model == HostedModel::Haiku {
-            post = post.header("anthropic-version", "2023-06-01");
+            post = post.header("anthropic-version", "2026-10-21");
         }
         post.build().map_err(|_| ())
     }
