@@ -166,7 +166,7 @@ Echo sends your Phrasebook terms as key terms, or inside the prompt on Groq. Whe
 | --- | --- |
 | Groq | Terms and custom prompt share 224 tokens. A custom prompt that is too long keeps its beginning |
 | OpenAI | 50 terms |
-| ElevenLabs | 100 terms, each up to 50 characters and five words. Scribe v3 Live also stops at 1,000 characters in total |
+| ElevenLabs | 100 terms, each up to 50 characters and five words. Scribe v3 Live has no limit per term and takes 100 terms and 1,000 characters in total |
 | Deepgram | 500 tokens, about 45 terms of ten letters |
 
 Two models have a switch on their card in **Transcription > Hosted models**. Both switches start off, and a change applies from your next recording.
