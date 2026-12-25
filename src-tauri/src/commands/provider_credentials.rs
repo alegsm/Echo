@@ -665,6 +665,7 @@ mod tests {
         const GROQ: &str = "https://api.groq.com/openai/v1/chat/completions";
         const ANTHROPIC: &str = "https://api.anthropic.com/v1/messages";
         const OPENAI: &str = "https://api.openai.com/v1/responses";
+        let mut rows = 0;
         for (provider, model, wire, url, address) in [
             (
                 "groq",
@@ -694,11 +695,16 @@ mod tests {
                 "luna" => "check_limited",
                 _ => "check_failed",
             };
+            // Groq refuses a model with 403, so its 404 says nothing about the key.
+            let missing = match model {
+                "gpt" => (404, "unchecked", json!("check_failed")),
+                _ => (404, "denied", Value::Null),
+            };
             for (status, access, error) in [
                 (200, "confirmed", Value::Null),
                 (401, "denied", Value::Null),
                 (403, "denied", Value::Null),
-                (404, "denied", Value::Null),
+                missing,
                 (400, "unchecked", json!("check_failed")),
                 (429, "unchecked", json!(limited)),
                 (500, "unchecked", json!("check_failed")),
@@ -756,22 +762,36 @@ mod tests {
                 assert_eq!(desktop.settings(), before);
                 assert!(!checked.to_string().contains("private"));
                 assert!(!checked.to_string().contains("fixture-"));
+                rows += 1;
             }
         }
+        // Three models, one of them with either Groq key, and seven answers.
+        assert_eq!(rows, 28);
     }
 
     // Keep: a rate limit or an empty account says nothing about the key, so the last answer stands.
+    // The same holds for a 404 from Groq.
     #[test]
     fn a_limited_correction_check_keeps_the_last_answer_and_the_speech_status() {
+        let mut rows = 0;
         for (provider, model, address, error) in [
             ("groq", "gpt", KeyAddress::GroqSpeech, "check_failed"),
             ("anthropic", "haiku", KeyAddress::Anthropic, "check_failed"),
             ("openai", "luna", KeyAddress::OpenAi, "check_limited"),
         ] {
-            for (status, access) in [(200, "confirmed"), (404, "denied")] {
-                let case = format!("{model} after {status}");
+            let groq = provider == "groq";
+            let missing = if groq { "unchecked" } else { "denied" };
+            let after_429 = [(200, "confirmed"), (401, "denied"), (404, missing)];
+            let after_404 = [(200, "confirmed"), (401, "denied")];
+            let after_404 = after_404.into_iter().filter(|_| groq);
+            for (status, access, next) in after_429
+                .map(|(status, access)| (status, access, 429))
+                .into_iter()
+                .chain(after_404.map(|(status, access)| (status, access, 404)))
+            {
+                let case = format!("{model}, {next} after {status}");
                 let desktop = Desktop::new();
-                let sent = desktop.answer_each(vec![status, 429]);
+                let sent = desktop.answer_each(vec![status, next]);
                 let window = desktop.window("dashboard");
                 let app = &desktop.app;
                 let engine = app.state::<Arc<LocalModels>>().engine.clone();
@@ -792,8 +812,10 @@ mod tests {
                 assert_eq!(desktop.settings(), before, "{case}");
                 assert!(app.state::<Polish>().ready().is_none());
                 assert!(!checked.to_string().contains("private"));
+                rows += 1;
             }
         }
+        assert_eq!(rows, 3 * 3 + 2);
     }
 
     const CORRECTIONS: [(&str, HostedModel, KeyAddress); 3] = [
@@ -871,7 +893,9 @@ mod tests {
     fn a_check_that_does_not_refuse_the_key_keeps_the_correction_in_use() {
         let mut rows = 0;
         for correction in CORRECTIONS {
-            for status in [200, 400, 429, 500] {
+            // Groq refuses a model with 403, so its 404 says nothing about the key.
+            let groq = (correction.1 == HostedModel::Gpt).then_some(404);
+            for status in [200, 400, 429, 500].into_iter().chain(groq) {
                 let case = format!("{:?} after {status}", correction.1);
                 let checked = check_in_use(&Desktop::new(), correction, status);
                 let [before, after] = checked.grants;
@@ -881,7 +905,7 @@ mod tests {
                 rows += 1;
             }
         }
-        assert_eq!(rows, 12);
+        assert_eq!(rows, 13);
     }
 
     // Keep: when the provider refuses the key for the model in use, the permission ends with the
@@ -890,9 +914,9 @@ mod tests {
     fn a_check_that_refuses_the_key_ends_the_correction_in_use() {
         let mut rows = 0;
         for correction in CORRECTIONS {
-            // Only for GPT-6 Luna is a 404 known to be about the key.
-            let luna = (correction.1 == HostedModel::Luna).then_some(404);
-            for status in [401, 403].into_iter().chain(luna) {
+            // Anthropic and OpenAI answer 404 for a model this key may not use.
+            let missing = (correction.1 != HostedModel::Gpt).then_some(404);
+            for status in [401, 403].into_iter().chain(missing) {
                 let case = format!("{:?} after {status}", correction.1);
                 let desktop = Desktop::new();
                 let checked = check_in_use(&desktop, correction, status);
@@ -902,7 +926,7 @@ mod tests {
                 rows += 1;
             }
         }
-        assert_eq!(rows, 7);
+        assert_eq!(rows, 8);
     }
 
     // Keep: a check that dies while it reads the key must not hold every later key operation.

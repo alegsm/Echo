@@ -111,6 +111,31 @@ fn route_reply(route: Route, content: &str) -> Vec<u8> {
     reply.to_string().into_bytes()
 }
 
+/// A reply of `model` that holds `content` and says that it stopped at the output cap.
+fn cut_reply(model: HostedModel, content: &str) -> Value {
+    let reply = route_reply(Route::Hosted(model), content);
+    let mut reply: Value = serde_json::from_slice(&reply).unwrap();
+    match model {
+        HostedModel::Gpt => reply["choices"][0]["finish_reason"] = json!("length"),
+        HostedModel::Haiku => reply["stop_reason"] = json!("max_tokens"),
+        HostedModel::Luna => {
+            reply["status"] = json!("incomplete");
+            reply["incomplete_details"] = json!({"reason":"max_output_tokens"});
+            reply["output"][0]["status"] = json!("incomplete");
+        }
+    }
+    reply
+}
+
+/// The route of a hosted correction as its log line prints it.
+fn printed(model: HostedModel) -> &'static str {
+    match model {
+        HostedModel::Gpt => "hosted model=gpt",
+        HostedModel::Haiku => "hosted model=haiku",
+        HostedModel::Luna => "hosted model=luna",
+    }
+}
+
 fn skipped(input: &Input, selection: &Selection, access: &Access, expected: Skip) {
     let result = block_on(correct(
         input,
@@ -683,9 +708,13 @@ fn failures_and_malformed_replies_fall_back_once() {
         invalid["choices"][0]["message"][field] = json!([{}]);
         failures.push(Ok(invalid.to_string().into_bytes()));
     }
+    // Of these, only the reply that names the output cap is a cut one.
+    let cut = cut_reply(HostedModel::Gpt, &content).to_string();
     for failure in failures {
         let expected = if failure.is_err() {
             Status::Failed
+        } else if failure == Ok(cut.clone().into_bytes()) {
+            Status::Cut
         } else {
             Status::Malformed
         };
@@ -884,7 +913,7 @@ fn s1_requires_frozen_english_and_honors_revocation() {
 fn plain_s1_replies_still_require_one_complete_assistant_message() {
     let edit = "We open the green door.";
     let valid = envelope(edit);
-    let parse = |value: Value| wire::reply(Route::S1, value.to_string().as_bytes());
+    let parse = |value: Value| wire::reply(Route::S1, value.to_string().as_bytes()).ok();
     assert_eq!(parse(valid.clone()).as_deref(), Some(edit));
     assert!(parse(envelope(" ")).is_none());
     for formatted in [
@@ -931,6 +960,58 @@ fn diagnostic_sink() -> (Diagnostics, Records) {
         .unwrap();
     let records = Records::default();
     (Diagnostics::new(runtime, Some(records.clone())), records)
+}
+
+/// The variants named, all of them: a missing one does not compile.
+macro_rules! all {
+    ($type:ident: $($name:ident),+ $(; $other:ident(_))?) => {{
+        let _ = |value: $type| match value {
+            $($type::$name => (),)+
+            $($type::$other(_) => (),)?
+        };
+        [$($type::$name),+]
+    }};
+}
+
+/// Every reason that a line can carry, as the app prints it.
+fn printed_reasons() -> std::collections::BTreeSet<String> {
+    let refusals = all!(Refusal: Http400, Http401, Http403, Http404, Http429, Http5xx, HttpOther,
+        Transport, ReplyTooLarge);
+    let skips = all!(Skip: Inactive, Busy, MissingSpeech, Partial, Gaps, ProtectionUnavailable,
+        UnsupportedLanguage, TooLong, Controls, TooShort, InvalidRange, RequestBudget);
+    let statuses = all!(Status: Revoked, Malformed, Cut, ResponseFraming, WatchFailed, Cancelled,
+        Timeout, Failed, Accepted, Unchanged; Skipped(_));
+    let stages = refusals.map(|refusal| [Stage::Refused(refusal), Stage::Denied(refusal)]);
+    let mut reasons = std::collections::BTreeSet::new();
+    for stage in [Stage::TransportInvoked].into_iter().chain(stages.concat()) {
+        for status in statuses.into_iter().chain(skips.map(Status::Skipped)) {
+            let (sink, records) = diagnostic_sink();
+            let mut evaluation = Evaluation::new(None, Some(&sink));
+            (evaluation.stage, evaluation.status) = (stage, status);
+            drop(evaluation);
+            let line = records.0.lock().unwrap().pop().unwrap();
+            let (_, reason) = line.split_once(" reason=").unwrap();
+            reasons.insert(reason.split(' ').next().unwrap().to_owned());
+        }
+    }
+    reasons
+}
+
+// Keep: a reason in the log is one word, and the table in the architecture reference is the only
+// place that says what it means.
+#[test]
+fn the_architecture_reference_lists_exactly_the_reasons_a_line_can_carry() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/architecture.md");
+    let docs = std::fs::read_to_string(path).unwrap();
+    let (_, section) = docs.split_once("### AI Correction diagnostics").unwrap();
+    let section = section.split("\n#").next().unwrap();
+    let listed: std::collections::BTreeSet<_> = section
+        .lines()
+        .filter_map(|line| line.strip_prefix("| `")?.split(" |").next())
+        .flat_map(|cell| cell.split(", "))
+        .map(|word| word.trim_matches('`').to_owned())
+        .collect();
+    assert_eq!(listed, printed_reasons());
 }
 
 #[test]
@@ -1014,6 +1095,22 @@ pub(super) mod hosted {
                 let mut routes = ROUTES.into_iter();
                 let route = routes.find(|route| body["model"] == route.id()).unwrap();
                 let reply = route_answer(route, output);
+                Box::pin(async move { Ok((StatusCode::OK, vec![reply.into()])) })
+            }));
+        }
+
+        /// Every reply holds `output` whole, and says that it stopped at the output cap.
+        pub fn cut_reply(&self, output: &str, calls: Arc<AtomicUsize>) {
+            let content = json!({"dictation":output}).to_string();
+            self.polish.mock_transport(Arc::new(move |request| {
+                calls.fetch_add(1, SeqCst);
+                let model = match request.url().host_str().unwrap() {
+                    "api.groq.com" => Gpt,
+                    "api.anthropic.com" => Haiku,
+                    "api.openai.com" => Luna,
+                    _ => panic!("another host"),
+                };
+                let reply = cut_reply(model, &content).to_string().into_bytes();
                 Box::pin(async move { Ok((StatusCode::OK, vec![reply.into()])) })
             }));
         }
@@ -1510,7 +1607,7 @@ pub(super) mod hosted {
                 ));
                 assert!(edit.is_none());
                 drop(evaluation);
-                records.expect("hosted", "not_started", "skipped", "request_budget");
+                records.expect(printed(Luna), "not_started", "skipped", "request_budget");
                 assert!(f.store.calls().is_empty());
                 assert!(f.polish.ready().is_some());
             }
@@ -1541,7 +1638,7 @@ pub(super) mod hosted {
         ] {
             let mut invalid = valid.clone();
             *invalid.pointer_mut(path).unwrap() = value;
-            assert!(wire::reply(Route::Hosted(Haiku), invalid.to_string().as_bytes()).is_none());
+            assert!(wire::reply(Route::Hosted(Haiku), invalid.to_string().as_bytes()).is_err());
         }
     }
 
@@ -1569,7 +1666,7 @@ pub(super) mod hosted {
     }
 
     // Keep: the class is all a user can read about a refusal, so each status needs the right one.
-    // Anthropic's 404 keeps the permission, and its "overloaded" is 529.
+    // Anthropic's 404 ends the permission, and its "overloaded" is 529.
     #[test]
     fn a_refused_request_logs_the_exact_class_of_its_status() {
         for (status, outcome, reason) in [
@@ -1580,7 +1677,7 @@ pub(super) mod hosted {
             (401, "revoked", "http_401"),
             (402, "failed", "http_other"),
             (403, "revoked", "http_403"),
-            (404, "failed", "http_404"),
+            (404, "revoked", "http_404"),
             (408, "failed", "http_other"),
             (429, "failed", "http_429"),
             (499, "failed", "http_other"),
@@ -1607,7 +1704,7 @@ pub(super) mod hosted {
                 let ready = f.activate(Haiku);
                 let records = logged(&ready, f.job(), (sink, records), || ());
                 if logging {
-                    records.expect("hosted", "transport_invoked", outcome, reason);
+                    records.expect(printed(Haiku), "transport_invoked", outcome, reason);
                 } else {
                     records.expect_empty();
                 }
@@ -1615,6 +1712,135 @@ pub(super) mod hosted {
                 assert_eq!(f.polish.ready().is_none(), outcome == "revoked");
             }
         }
+    }
+
+    // Keep: a reply that stopped at the output cap may miss the end of the dictation, so none of it
+    // is used. Only the one signal of the model's own provider counts, because the reason tells the
+    // user that the text was too long and not that the model answered badly.
+    #[test]
+    fn a_reply_cut_at_the_cap_is_never_used_and_only_its_own_signal_names_it() {
+        const CUT: &str = "reply_cut";
+        const BAD: &str = "malformed_reply";
+        const GROQ: &str = "/choices/0/finish_reason";
+        const OPENAI: &str = "/incomplete_details/reason";
+        let whole = json!({"dictation":EDIT}).to_string();
+        let mut rows = Vec::new();
+        for model in [Gpt, Haiku, Luna] {
+            let cut = |content| cut_reply(model, content);
+            rows.push((model, "whole text", cut(&whole), CUT));
+            rows.push((model, "half a text", cut(r#"{"dictation":"We visit"#), CUT));
+            let mut error = cut(&whole);
+            error["error"] = json!({"code":"private-fixture"});
+            rows.push((model, "error", error, BAD));
+        }
+        // Reasoning can use up the cap before any text.
+        let thinking = json!([{"type":"thinking","thinking":"","signature":"private-fixture"}]);
+        for (model, name, pointer, value, reason) in [
+            (
+                Gpt,
+                "no text",
+                "/choices/0/message/content",
+                json!(null),
+                CUT,
+            ),
+            (Haiku, "no text", "/content", thinking, CUT),
+            (Luna, "no text", "/output", json!([]), CUT),
+            (Gpt, "filter", GROQ, json!("content_filter"), BAD),
+            (Gpt, "Haiku's word", GROQ, json!("max_tokens"), BAD),
+            (Haiku, "refusal", "/stop_reason", json!("refusal"), BAD),
+            (
+                Haiku,
+                "window",
+                "/stop_reason",
+                json!("model_context_window_exceeded"),
+                BAD,
+            ),
+            (Haiku, "Groq's word", "/stop_reason", json!("length"), BAD),
+            (Luna, "filter", OPENAI, json!("content_filter"), BAD),
+            (Luna, "messages", OPENAI, json!("max_messages"), BAD),
+            (Luna, "no reason", "/incomplete_details", json!(null), BAD),
+            (Luna, "completed", "/status", json!("completed"), BAD),
+            (Luna, "failed", "/status", json!("failed"), BAD),
+        ] {
+            let mut reply = cut_reply(model, &whole);
+            *reply.pointer_mut(pointer).unwrap() = value;
+            rows.push((model, name, reply, reason));
+        }
+        assert_eq!(rows.len(), 3 * 3 + 13);
+        for (model, name, reply, reason) in rows {
+            let case = format!("{model:?} {name}");
+            let f = Fixture::new(destination(model).1);
+            let calls = Arc::new(AtomicUsize::new(0));
+            let count = calls.clone();
+            f.polish.mock_transport(Arc::new(move |_| {
+                count.fetch_add(1, SeqCst);
+                let reply = reply.to_string().into_bytes();
+                Box::pin(async move { Ok((StatusCode::OK, vec![reply.into()])) })
+            }));
+            let ready = f.activate(model);
+            let before = json!(f.status());
+            let records = logged(&ready, f.job(), diagnostic_sink(), || ());
+            records.expect(printed(model), "transport_invoked", "failed", reason);
+            assert_eq!(calls.load(SeqCst), 1, "{case}");
+            assert_eq!(json!(f.status()), before, "{case}");
+            assert!(Arc::ptr_eq(&f.polish.ready().unwrap(), &ready), "{case}");
+        }
+        // A local model that stops at the cap keeps the reason it always had.
+        for (local, route) in [
+            (Ready::new as fn(_) -> _, "onivo"),
+            (Ready::s1_fixture, "s1"),
+        ] {
+            let content = if route == "s1" { EDIT } else { &whole };
+            let reply = cut_reply(Gpt, content).to_string().into_bytes();
+            let send = move |_| -> Reply {
+                let reply = reply.clone();
+                Box::pin(async move { Ok(reply) })
+            };
+            let records = logged(&local(send), Dispatch::fixture(), diagnostic_sink(), || ());
+            records.expect(route, "transport_invoked", "failed", BAD);
+        }
+    }
+
+    // Keep: Anthropic may add fields to a reply at any time, and it documents more than Echo reads.
+    // A correction may not fail because of them.
+    #[test]
+    fn a_haiku_reply_with_every_documented_field_is_accepted() {
+        let reply = json!({
+            "id":"msg_fixture", "type":"message", "role":"assistant", "model":"claude-haiku-5-5",
+            "container":{"id":"container_fixture","expires_at":"2026-01-01T00:00:00Z"},
+            "diagnostics":null, "stop_reason":"end_turn", "stop_sequence":null,
+            "stop_details":null,
+            "content":[{
+                "type":"text", "text":json!({"dictation":EDIT}).to_string(), "citations":null
+            }],
+            "usage":{
+                "input_tokens":36, "output_tokens":16,
+                "cache_creation_input_tokens":0, "cache_read_input_tokens":0,
+                "cache_creation":{"ephemeral_1h_input_tokens":0,"ephemeral_5m_input_tokens":0},
+                "inference_geo":"global", "output_tokens_details":{"thinking_tokens":0},
+                "server_tool_use":{"web_fetch_requests":0,"web_search_requests":0},
+                "service_tier":"standard", "speed":"standard"
+            }
+        });
+        let f = Fixture::new(Anthropic);
+        f.polish.mock_transport(Arc::new(move |_| {
+            let reply = reply.to_string().into_bytes();
+            Box::pin(async move { Ok((StatusCode::OK, vec![reply.into()])) })
+        }));
+        let ready = f.activate(Haiku);
+        let (sink, records) = diagnostic_sink();
+        let mut evaluation = Evaluation::new(Some(&ready), Some(&sink));
+        let edit = block_on(ready.evaluate_for(
+            TEXT,
+            vec![],
+            Language::English,
+            &Instructions::Low,
+            f.job(),
+            &mut evaluation,
+        ));
+        assert_eq!(edit.unwrap().text(), EDIT);
+        drop(evaluation);
+        records.expect(printed(Haiku), "transport_invoked", "accepted", "none");
     }
 
     // Keep: a lost connection and an answer over the limit need different words, also when real
@@ -1730,7 +1956,7 @@ pub(super) mod hosted {
                             (LATE, false) => ("failed", reason),
                             _ => ("revoked", "none"),
                         };
-                        records.expect("hosted", "transport_invoked", outcome, reason);
+                        records.expect(printed(model), "transport_invoked", outcome, reason);
                         assert!(f.polish.ready().is_none(), "{case}");
                         assert_eq!(calls.load(SeqCst), 1, "{case}");
                     }
@@ -1850,7 +2076,7 @@ pub(super) mod hosted {
                     "stall" => "timeout",
                     _ => "failed",
                 };
-                records.expect("hosted", "transport_invoked", outcome, reason);
+                records.expect(printed(model), "transport_invoked", outcome, reason);
                 assert_eq!(f.polish.ready().is_none(), rejected, "{case}");
                 assert_eq!(json!(f.status())["hosted"].is_null(), rejected, "{case}");
                 assert_eq!(before, f.db.read_settings().unwrap());
@@ -2664,7 +2890,7 @@ pub(super) mod hosted {
                 .is_none());
                 assert!(evaluation.status == Status::Skipped(Skip::Busy));
                 drop(evaluation);
-                records.expect("hosted", "not_started", "skipped", "busy");
+                records.expect(printed(Haiku), "not_started", "skipped", "busy");
             }
             assert_eq!(f.store.calls(), ["construct", "read"]);
             release.send(()).unwrap();

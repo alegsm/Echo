@@ -67,6 +67,8 @@ enum Status {
     Skipped(Skip),
     Revoked,
     Malformed,
+    /// The provider says that the reply stopped at the output cap.
+    Cut,
     ResponseFraming,
     WatchFailed,
     Cancelled,
@@ -161,8 +163,9 @@ async fn pass<'a>(
                 Ok(bytes) => bytes,
                 Err(status) => return Some(fallback(status)),
             };
-            let Some(edit) = wire::reply(route, &bytes) else {
-                return Some(fallback(Status::Malformed));
+            let edit = match wire::reply(route, &bytes) {
+                Ok(edit) => edit,
+                Err(status) => return Some(fallback(status)),
             };
             if route == Route::Onivo
                 && wire::response_frames(&edit) > wire::response_frames(&input.text)
@@ -580,7 +583,9 @@ impl Drop for Evaluation<'_> {
             None => "none",
             Some(Route::Onivo) => "onivo",
             Some(Route::S1) => "s1",
-            Some(Route::Hosted(_)) => "hosted",
+            Some(Route::Hosted(HostedModel::Gpt)) => "hosted model=gpt",
+            Some(Route::Hosted(HostedModel::Haiku)) => "hosted model=haiku",
+            Some(Route::Hosted(HostedModel::Luna)) => "hosted model=luna",
         };
         let stage = match self.stage {
             Stage::NotStarted => "not_started",
@@ -602,6 +607,7 @@ impl Drop for Evaluation<'_> {
             },
             Status::WatchFailed => ("failed", "watch"),
             Status::Malformed => ("failed", "malformed_reply"),
+            Status::Cut => ("failed", "reply_cut"),
             Status::ResponseFraming => ("failed", "response_framing"),
             Status::Skipped(reason) => (
                 "skipped",
@@ -651,7 +657,13 @@ pub(crate) struct Records(Arc<std::sync::Mutex<Vec<String>>>);
 
 #[cfg(test)]
 impl Records {
+    /// A hosted `route` names its model too, as in "hosted model=luna". Alone, "hosted" stands for
+    /// GPT-OSS 20B, the only hosted model of the recovery test.
     pub(crate) fn expect(&self, route: &str, stage: &str, outcome: &str, reason: &str) {
+        let route = match route {
+            "hosted" => "hosted model=gpt",
+            route => route,
+        };
         let records = self.0.lock().unwrap();
         assert_eq!(records.len(), 1);
         let (fields, millis) = records[0].split_once(" elapsed_ms=").unwrap();

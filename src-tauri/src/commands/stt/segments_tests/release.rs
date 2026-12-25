@@ -844,10 +844,21 @@ fn hosted_polish_cancellation_during_lookup_or_response_never_replays_work() {
     use crate::services::polish::HostedFixture;
     tauri::async_runtime::block_on(async {
         let hosts = Arc::new(Mutex::new(Vec::new()));
-        // OpenAI says "not found" for a model the key may not use, so the permission ends.
+        // Anthropic and OpenAI say "not found" for a model the key may not use, so the permission
+        // ends. Groq says 403 for that.
         let fixtures = [
-            (HostedFixture::gpt as fn() -> _, ("failed", "http_404")),
-            (HostedFixture::luna, ("revoked", "http_404")),
+            (
+                HostedFixture::gpt as fn() -> _,
+                ("hosted model=gpt", "failed", "http_404"),
+            ),
+            (
+                HostedFixture::haiku,
+                ("hosted model=haiku", "revoked", "http_404"),
+            ),
+            (
+                HostedFixture::luna,
+                ("hosted model=luna", "revoked", "http_404"),
+            ),
         ];
         let modes = [
             "lookup",
@@ -857,7 +868,7 @@ fn hosted_polish_cancellation_during_lookup_or_response_never_replays_work() {
             "partial",
             "not found",
         ];
-        for ((fixture, (outcome, reason)), mode) in fixtures
+        for ((fixture, (route, outcome, reason)), mode) in fixtures
             .into_iter()
             .flat_map(|fixture| modes.map(|mode| (fixture, mode)))
         {
@@ -922,7 +933,7 @@ fn hosted_polish_cancellation_during_lookup_or_response_never_replays_work() {
                 assert!(result.partial && result.edit.is_none());
                 assert!(f.store.calls().is_empty());
                 assert_eq!(calls.load(Ordering::SeqCst), 0);
-                records.expect("hosted", "not_started", "skipped", "partial");
+                records.expect(route, "not_started", "skipped", "partial");
                 continue;
             }
             if mode == "lookup" {
@@ -937,7 +948,7 @@ fn hosted_polish_cancellation_during_lookup_or_response_never_replays_work() {
                 let kept = result.provider.transcript;
                 assert_eq!(kept, "we  visit privateSentinel station");
                 assert!(result.edit.is_none());
-                records.expect("hosted", "transport_invoked", outcome, reason);
+                records.expect(route, "transport_invoked", outcome, reason);
                 assert_eq!(f.polish.ready().is_none(), outcome == "revoked");
                 assert_eq!(calls.load(Ordering::SeqCst), 1);
                 continue;
@@ -963,7 +974,7 @@ fn hosted_polish_cancellation_during_lookup_or_response_never_replays_work() {
                 );
             }
             records.expect(
-                "hosted",
+                route,
                 if mode == "lookup" {
                     "backend_attempted"
                 } else {
@@ -984,7 +995,8 @@ fn hosted_polish_cancellation_during_lookup_or_response_never_replays_work() {
             assert_eq!(calls.load(Ordering::SeqCst), usize::from(mode != "lookup"));
         }
         // Owner, response, switch and not found each sent one request to the model's own company.
-        let expected = [["api.groq.com"; 4], ["api.openai.com"; 4]].concat();
+        let hosts_of = ["api.groq.com", "api.anthropic.com", "api.openai.com"];
+        let expected = hosts_of.map(|host| [host; 4]).concat();
         assert_eq!(*hosts.lock().unwrap(), expected);
     })
 }
@@ -1040,9 +1052,95 @@ fn a_rate_limited_luna_correction_delivers_the_replaced_text_once_and_keeps_the_
         );
         assert!(result.edit.is_none());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        records.expect("hosted", "transport_invoked", "failed", "http_429");
+        records.expect(
+            "hosted model=luna",
+            "transport_invoked",
+            "failed",
+            "http_429",
+        );
         assert!(Arc::ptr_eq(&f.polish.ready().unwrap(), &permitted));
     })
+}
+
+// Keep: a reply that stopped at the output cap may miss the end of what the user said, even when it
+// parses. History and the paste get the exact text Echo had after Replacements, once.
+#[test]
+fn a_cut_polish_reply_delivers_the_replaced_text_once_and_keeps_the_permission() {
+    use crate::services::{
+        dictation::replacements::Matcher, polish::HostedFixture, transcription_jobs::AttemptProof,
+    };
+    const REPLACED: &str = "we visit North  Studio every week";
+    const CUT: &str = "We visit North  Studio every";
+    let mut rows = 0;
+    tauri::async_runtime::block_on(async {
+        for (fixture, route) in [
+            (HostedFixture::gpt as fn() -> _, "hosted model=gpt"),
+            (HostedFixture::haiku, "hosted model=haiku"),
+            (HostedFixture::luna, "hosted model=luna"),
+        ] {
+            let jobs = TranscriptionJobs::default();
+            let provider = Arc::new(FakeProvider {
+                wav_ordinals: true,
+                delay_ms: Some(1),
+                outcomes: vec![(0, Ok("we visit studio every week".into()))],
+                ..Default::default()
+            });
+            let run = dictation(
+                &jobs,
+                provider,
+                Arc::new(Mutex::new(FrozenJobSettings {
+                    diagnostics: true,
+                    ..settings()
+                })),
+            );
+            run.bind_replacements(Arc::new(Matcher::compile([("studio", "North  Studio")])));
+            let (_, records) = observe_polish(&run, true);
+            let f = fixture();
+            let permitted = f.polish.ready().unwrap();
+            assert!(run.polish.set(permitted.clone()).is_ok());
+            assert!(run.polish_markers.set(f.markers()).is_ok());
+            let calls = Arc::new(AtomicUsize::new(0));
+            f.cut_reply(CUT, calls.clone());
+            let (job, result) = run.release(&release_audio(3000, 1)).await.unwrap();
+            assert_eq!(result.provider.transcript, REPLACED);
+            assert!(result.edit.is_none(), "{route}");
+            records.expect(route, "transport_invoked", "failed", "reply_cut");
+
+            let mut row = crate::storage::test_support::transcript("id", "2026-01-01T00:00:00Z");
+            row.text = result.provider.transcript;
+            let mut stored = Vec::new();
+            let _ = jobs
+                .commit_transcript(
+                    &job,
+                    &mut row,
+                    result.edit,
+                    result.corrections,
+                    true,
+                    |record| {
+                        stored.push(record.text);
+                        Err(crate::storage::StorageError::Database)
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                (row.text.as_str(), stored),
+                (REPLACED, vec![REPLACED.to_owned()])
+            );
+            let proof = AttemptProof {
+                intent_id: job.request.intent_id.clone(),
+                session_id: job.request.session_id.clone(),
+                artifact_id: job.request.artifact_id.clone(),
+                transcript_id: row.id.clone(),
+            };
+            let claim = |text| jobs.claim_delivery("overlay", &proof, text, (true, true));
+            assert!(claim(CUT).is_none(), "{route}");
+            assert_eq!((0..3).filter_map(|_| claim(REPLACED)).count(), 1);
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "{route}");
+            assert!(Arc::ptr_eq(&f.polish.ready().unwrap(), &permitted));
+            rows += 1;
+        }
+    });
+    assert_eq!(rows, 3);
 }
 
 fn observe_polish(

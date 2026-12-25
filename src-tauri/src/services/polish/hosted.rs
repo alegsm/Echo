@@ -129,12 +129,21 @@ pub(super) async fn check_key(
     };
     match status.await {
         Some(StatusCode::OK) => Ok(Some(true)),
-        // A company also answers "not found" for a model this key may not use.
-        Some(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND) => {
-            Ok(Some(false))
-        }
+        Some(status) if refuses_key(model, status) => Ok(Some(false)),
         Some(StatusCode::TOO_MANY_REQUESTS) if model == HostedModel::Luna => Err("check_limited"),
         _ => Ok(None),
+    }
+}
+
+/// Whether `status` means that this key may not use `model`. A correction and a key check both end
+/// the permission for exactly these answers.
+fn refuses_key(model: HostedModel, status: StatusCode) -> bool {
+    match status {
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => true,
+        // OpenAI and Anthropic document 404 for a model this key may not use. Groq documents 403
+        // for that, so its 404 says nothing about the key.
+        StatusCode::NOT_FOUND => matches!(model, HostedModel::Luna | HostedModel::Haiku),
+        _ => false,
     }
 }
 
@@ -225,16 +234,12 @@ impl Sender {
             .execute(request)
             .await
             .map_err(|()| refused(Refusal::Transport))?;
-        let denied = match status {
-            StatusCode::OK => return wire::bounded(response).await.map_err(refused),
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => true,
-            // OpenAI documents 404 as a model it does not find for this key.
-            StatusCode::NOT_FOUND => self.grant.model_id == HostedModel::Luna,
-            _ => false,
-        };
+        if status == StatusCode::OK {
+            return wire::bounded(response).await.map_err(refused);
+        }
         let class = classify(status);
         let failed = refused(class);
-        if denied && authorized() {
+        if refuses_key(self.grant.model_id, status) && authorized() {
             // Whoever ends the permission first names the reason. The user may have ended it since
             // that check.
             if ready.cancel.cancel() {

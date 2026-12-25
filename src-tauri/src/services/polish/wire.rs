@@ -3,7 +3,7 @@ use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{json, Value};
 
 use super::selection::{HostedModel, Route};
-use super::{Instructions, Language, Refusal};
+use super::{Instructions, Language, Refusal, Status};
 
 pub(super) const BUDGET: usize = 2048 - 512 - MAX_TOKENS;
 const MAX_TOKENS: usize = 144;
@@ -105,18 +105,40 @@ pub(super) async fn bounded(mut reader: impl Reader) -> Result<Vec<u8>, Refusal>
     Ok(bytes)
 }
 
-pub(super) fn reply(route: Route, bytes: &[u8]) -> Option<String> {
+/// The text of a finished reply. Any other reply is `Malformed`, or `Cut` when the provider of a
+/// hosted model says that it stopped at the output cap.
+pub(super) fn reply(route: Route, bytes: &[u8]) -> Result<String, Status> {
     if bytes.len() > MAX_REPLY {
-        return None;
+        return Err(Status::Malformed);
     }
-    let Json(outer) = serde_json::from_slice(bytes).ok()?;
+    let Json(outer) = serde_json::from_slice(bytes).map_err(|_| Status::Malformed)?;
     if outer.get("error").is_some_and(|v| !v.is_null()) || outer.get("delta").is_some() {
-        return None;
+        return Err(Status::Malformed);
     }
+    if cut(route, &outer) {
+        return Err(Status::Cut);
+    }
+    finished(route, &outer).ok_or(Status::Malformed)
+}
+
+fn cut(route: Route, outer: &Value) -> bool {
+    match route {
+        Route::Hosted(HostedModel::Haiku) => outer["stop_reason"] == "max_tokens",
+        Route::Hosted(HostedModel::Luna) => {
+            outer["status"] == "incomplete"
+                && outer["incomplete_details"]["reason"] == "max_output_tokens"
+        }
+        // Groq does not document this value. It is assumed from the OpenAI-compatible shape.
+        Route::Hosted(HostedModel::Gpt) => outer["choices"][0]["finish_reason"] == "length",
+        Route::Onivo | Route::S1 => false,
+    }
+}
+
+fn finished(route: Route, outer: &Value) -> Option<String> {
     let content = match route {
-        Route::Hosted(HostedModel::Haiku) => anthropic(&outer)?,
-        Route::Hosted(HostedModel::Luna) => responses(&outer)?,
-        Route::Onivo | Route::S1 | Route::Hosted(HostedModel::Gpt) => chat(&outer)?,
+        Route::Hosted(HostedModel::Haiku) => anthropic(outer)?,
+        Route::Hosted(HostedModel::Luna) => responses(outer)?,
+        Route::Onivo | Route::S1 | Route::Hosted(HostedModel::Gpt) => chat(outer)?,
     };
     let inner;
     let text = if route == Route::S1 {
@@ -330,7 +352,7 @@ pub(super) async fn warmup_route(client: &reqwest::Client, route: Route) -> Resu
     )
     .ok_or(())?;
     let bytes = send(client.clone(), body).await?;
-    reply(route, &bytes).ok_or(())?;
+    reply(route, &bytes).map_err(|_| ())?;
     Ok(())
 }
 
