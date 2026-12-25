@@ -57,7 +57,8 @@ impl Default for CaptureDictations {
 /// The last recording that starts live. It waits here for its first callback, and then for the
 /// overlay to confirm that its key press dictates.
 struct PendingLive {
-    /// Names the capture. It holds neither its settings nor its audio.
+    /// Names the capture. Its route and replacements are cleared and it holds no audio; the
+    /// microphone choice and sound volume stay.
     reservation: CaptureReservation,
     control: LiveControl,
     /// `None` until the recording has begun.
