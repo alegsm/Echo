@@ -18,8 +18,7 @@
   const blocked = $derived(controller.blocked());
   const allowed = $derived(controller.allowed());
   const usable = $derived(controller.usable(id));
-  const provider = $derived(hostedProviders[id]);
-  const name = $derived(companyName(provider));
+  const name = $derived(companyName(hostedProviders[id]));
   const use = $derived<KeyUse>({ kind: 'correction', id });
   const keyState = $derived(keys.keyState(use));
   const locked = $derived(keys.locked() || polish.locked());
@@ -109,7 +108,7 @@
         <button type="button" data-operation={operation.operationId} disabled={!!keys.state.cancelling || polish.locked()}
           onclick={e => keys.cancel(e.currentTarget.dataset.operation)}>Cancel</button>
       {/if}
-      {#if provider === 'groq'}
+      {#if keys.shared(use)}
         <button class="link" type="button" onclick={() => ctx.setActiveTab('providers')}>Open Transcription →</button>
       {/if}
     </div>

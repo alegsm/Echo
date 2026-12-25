@@ -325,12 +325,19 @@ mod tests {
 
         /// Answers every correction request with `status` and keeps what was sent.
         fn answer(&self, status: u16) -> Arc<Mutex<Vec<(String, Value)>>> {
+            self.answer_each(vec![status])
+        }
+
+        /// Answers the first request with the first status. The last status answers every later one.
+        fn answer_each(&self, statuses: Vec<u16>) -> Arc<Mutex<Vec<(String, Value)>>> {
             let sent = Arc::new(Mutex::new(Vec::new()));
             let log = sent.clone();
             let send = move |request: reqwest::Request| {
                 let body = request.body().unwrap().as_bytes().unwrap();
                 let body = serde_json::from_slice(body).unwrap();
-                log.lock().unwrap().push((request.url().to_string(), body));
+                let mut log = log.lock().unwrap();
+                let status = statuses[log.len().min(statuses.len() - 1)];
+                log.push((request.url().to_string(), body));
                 let status = reqwest::StatusCode::from_u16(status).unwrap();
                 let pending = async move { Ok((status, vec!["private-reply".into()])) };
                 Box::pin(pending) as std::pin::Pin<Box<_>>
@@ -675,12 +682,18 @@ mod tests {
             ),
             ("openai", "luna", "gpt-6-luna", OPENAI, KeyAddress::OpenAi),
         ] {
+            // Only GPT-6 Luna's check says that the provider limits the account.
+            let limited = match model {
+                "luna" => "check_limited",
+                _ => "check_failed",
+            };
             for (status, access, error) in [
                 (200, "confirmed", Value::Null),
                 (401, "denied", Value::Null),
                 (403, "denied", Value::Null),
                 (404, "denied", Value::Null),
-                (429, "unchecked", json!("check_failed")),
+                (400, "unchecked", json!("check_failed")),
+                (429, "unchecked", json!(limited)),
                 (500, "unchecked", json!("check_failed")),
             ] {
                 let desktop = Desktop::new();
@@ -736,6 +749,42 @@ mod tests {
                 assert_eq!(desktop.settings(), before);
                 assert!(!checked.to_string().contains("private"));
                 assert!(!checked.to_string().contains("fixture-"));
+            }
+        }
+    }
+
+    // Keep: a rate limit or an empty account says nothing about the key, so the last answer stands.
+    #[test]
+    fn a_limited_correction_check_keeps_the_last_answer_and_the_speech_status() {
+        for (provider, model, address, error) in [
+            ("groq", "gpt", KeyAddress::GroqSpeech, "check_failed"),
+            ("anthropic", "haiku", KeyAddress::Anthropic, "check_failed"),
+            ("openai", "luna", KeyAddress::OpenAi, "check_limited"),
+        ] {
+            for (status, access) in [(200, "confirmed"), (404, "denied")] {
+                let case = format!("{model} after {status}");
+                let desktop = Desktop::new();
+                let sent = desktop.answer_each(vec![status, 429]);
+                let window = desktop.window("dashboard");
+                let app = &desktop.app;
+                let engine = app.state::<Arc<LocalModels>>().engine.clone();
+                let service = app.state::<CredentialService>();
+                fixture_saved(&service, &app.state::<EchoStorage>(), &engine, address);
+                let before = desktop.settings();
+                let press = || {
+                    let current = call(&window, GET, json!({})).unwrap();
+                    let generation = &row(&current, provider)["generation"];
+                    let body = json!({"provider":provider,"modelId":model,"generation":generation});
+                    call(&window, CHECK, body).unwrap()
+                };
+                assert_eq!(row(&press(), provider)["access"], access, "{case}");
+                let checked = press();
+                assert_eq!(checked["errorCode"], error, "{case}");
+                assert_eq!(row(&checked, provider)["access"], access, "{case}");
+                assert_eq!(sent.lock().unwrap().len(), 2, "{case} was sent again");
+                assert_eq!(desktop.settings(), before, "{case}");
+                assert!(app.state::<Polish>().ready().is_none());
+                assert!(!checked.to_string().contains("private"));
             }
         }
     }

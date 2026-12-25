@@ -110,7 +110,7 @@
   <h4>{name} API key</h4>
   <p class="key-state">Key: {keyStates[keyState]}</p>
   {#if chosen}
-    {#if use.kind === 'correction' && provider === 'groq'}
+    {#if use.kind === 'correction' && keys.shared(use)}
       <p class="key-access">{model} access: {accessStates[keys.access(use)]}</p>
     {/if}
     <p class="disclosure">

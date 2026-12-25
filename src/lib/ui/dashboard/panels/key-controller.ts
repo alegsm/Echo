@@ -56,6 +56,7 @@ const phases = { checking: 'Checking', committing: 'Updating', verifying: 'Verif
 const chooseFirst = 'Choose a model before you check a key.';
 const compareFailed = 'Echo couldn’t compare the Groq keys. Check access and try again.';
 const checkFailed = 'Key check failed. Try again.';
+const checkLimited = 'OpenAI refused the check. The account may be out of credit, over a spending limit, or sending too many requests.';
 const keyRejected = 'Key unavailable or rejected. Update it and try again.';
 const cancelled: Outcome = { message: 'Cancelled. The key didn’t change.' };
 const failed = (message: string, focus?: KeyControl): Outcome => ({ message, tone: 'error', focus });
@@ -110,6 +111,9 @@ export function createKeyController(ctx: KeyContext, state: KeyState, client: Pr
   function speechModel(provider: KeyProvider) {
     return providerOptions.find(({ company }) => company === provider)?.id;
   }
+
+  /** The key's company also has a Transcription model, so the key has two uses and two answers. */
+  const shared = (use: KeyUse) => !!speechModel(keyCompany(use));
 
   function saved(use: KeyUse) {
     const provider = keyCompany(use);
@@ -359,6 +363,8 @@ export function createKeyController(ctx: KeyContext, state: KeyState, client: Pr
     const code = typeof reply === 'string' ? reply : reply.errorCode;
     if (code === 'cancelled') return cancelled;
     if (code === 'missing_key') return failed(keyRejected);
+    // Rust gives this code only for GPT-6 Luna.
+    if (code === 'check_limited') return failed(checkLimited);
     const answer = !code && typeof reply !== 'string' && reply.entries.find(item => item.provider === provider)?.access;
     if (answer === 'denied') return failed(`${companyName(provider)} refused this key for ${models[id].name}.`);
     return answer === 'confirmed' ? works() : failed(checkFailed);
@@ -397,7 +403,7 @@ export function createKeyController(ctx: KeyContext, state: KeyState, client: Pr
   }
 
   return {
-    state, entry, saved, chosen, keyState, refusedForSpeech, access, removable, busy, locked, accept, refresh,
+    state, entry, shared, saved, chosen, keyState, refusedForSpeech, access, removable, busy, locked, accept, refresh,
     /** The last result. Choosing a model answers the request to choose one. */
     result(): Result | undefined {
       if (state.result?.message === chooseFirst && !needsHostedModel(ctx.settings())) return;

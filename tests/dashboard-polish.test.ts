@@ -3,10 +3,13 @@ import type { Element, HTMLButtonElement, HTMLInputElement } from 'happy-dom';
 import { defaultSettings, type EchoSettings } from '../src/lib/core/settings';
 import type { LocalModelId, PolishEnvelope, PolishRow } from '../src/lib/runtime/desktop/polish-client';
 import type { CredentialSnapshot, CredentialEntry } from '../src/lib/runtime/desktop/provider-credentials-client';
+import { hostedProviders } from '../src/lib/ui/dashboard/panels/polish-catalog';
 import { clientHarness } from './helpers/mount-svelte';
 import { companies } from './helpers/native-keys';
 
 const groq = 'groq-whisper-turbo';
+const openai = 'openai-gpt-4o-mini-transcribe';
+const storage = 'Echo asks OpenAI not to store the request. OpenAI may still keep it in abuse-monitoring logs for up to 30 days.';
 const event = 'echo-polish-status';
 const read = 'get_polish_status';
 const importLocation = '~/Library/Application Support/app.echostt.desktop/polish/import';
@@ -249,9 +252,9 @@ test('AI Correction has its own destination and passive catalog with keyboard ac
     expect(m.button('nav [aria-current="page"]').getAttribute('aria-label')).toBe('AI Correction');
     expect(m.h.target.querySelector('main h1')?.textContent).toBe('AI Correction');
     expect(m.h.target.querySelector('main')?.textContent).not.toContain('Back to Settings');
-    const models = ['Off', 'ONIVO v2', 'S1-mini by Superwhisper', 'GPT-OSS 20B', 'Haiku 5.5'];
+    const models = ['Off', 'ONIVO v2', 'S1-mini by Superwhisper', 'GPT-OSS 20B', 'Haiku 5.5', 'GPT-6 Luna'];
     const rows = [...m.h.target.querySelectorAll<HTMLButtonElement>('button[aria-controls="polish-details"]')];
-    expect(rows).toHaveLength(5);
+    expect(rows).toHaveLength(6);
     expect(rows.filter(row => row.textContent.includes('Later'))).toHaveLength(0);
     expect(m.h.target.querySelector('.intro')?.textContent).toMatch(/after Replacements.*local.*live preview.*hosted.*final text/i);
     for (const [index, row] of rows.entries()) {
@@ -263,9 +266,10 @@ test('AI Correction has its own destination and passive catalog with keyboard ac
       expect(m.detail()).toContain(models[index]);
       if (index >= 1 && index <= 2) expect(m.detail()).toContain('unavailable');
       if (index < 3) expect(m.detail()).toContain('$0');
-      if (index >= 3) expect(m.action('Manage key')).toBeTruthy();
+      if (index >= 3) expect(m.action(row.id === 'polish-luna' ? 'Add key' : 'Manage key')).toBeTruthy();
       expect(m.detail()).not.toMatch(/Download|Use ONIVO|Set up ONIVO|Allow Groq|Use GPT-OSS|Revoke consent/);
     }
+    await m.inspect('haiku');
     await m.click('#polish-haiku + button');
     expect(m.focus()?.id).toBe('polish-title');
     await m.press('↑ Back');
@@ -335,10 +339,16 @@ test('sample estimates share edits, preserve fractional cents and reject unsafe 
   try {
     await m.open();
     const before = [...m.commands];
-    for (const [model, usd] of Object.entries({ gpt: '0.087', haiku: '0.08' })) {
+    const prices = {
+      gpt: ['0.087', 'Groq pricing · Dec 19, 2026 USD per 1M tokens · $0.17 in / $0.36 out'],
+      haiku: ['0.08', 'Anthropic pricing · Dec 19, 2026 · Short prompts USD per 1M tokens · $0.10 in / $0.50 out'],
+      luna: ['0.08', 'OpenAI pricing · Dec 22, 2026 USD per 1M tokens · $0.10 in / $0.50 out']
+    };
+    expect(Object.keys(prices)).toEqual(Object.keys(hostedProviders));
+    for (const [model, [usd, note]] of Object.entries(prices)) {
       await m.inspect(model);
       expect(amount()).toBe('$' + usd);
-      expect(m.detail()).toContain('Dec 19, 2026');
+      expect(m.h.target.querySelector('.cost > p:last-child')!.textContent.replace(/\s+/g, ' ')).toBe(note);
     }
     await edit(0, '1');
     await edit(1, '1');
@@ -1244,10 +1254,13 @@ test('a rejected model command stays scoped to its row and newer observations su
   } finally { await m.h.cleanup(); }
 });
 
-for (const [modelId, provider, name, model] of [
-  ['gpt', 'groq', 'Groq', 'GPT-OSS 20B'], ['haiku', 'anthropic', 'Anthropic', 'Haiku 5.5']
-] as const) for (const transcriptionSource of ['hosted', 'local'] as const) {
+const hostedModels = [
+  ['gpt', 'groq', 'Groq', 'GPT-OSS 20B'], ['haiku', 'anthropic', 'Anthropic', 'Haiku 5.5'],
+  ['luna', 'openai', 'OpenAI', 'GPT-6 Luna']
+] as const;
+for (const [modelId, provider, name, model] of hostedModels) for (const transcriptionSource of ['hosted', 'local'] as const) {
   test(`each hosted model requires its selected provider key, Allow and Use: ${model} with ${transcriptionSource} speech`, async () => {
+    expect(Object.keys(hostedProviders)).toEqual(hostedModels.map(([id]) => id));
     const entry = keys().entries.find(e => e.provider === provider)!;
     const credentialGeneration = uuid(2, '9');
     const hosted = { ...grant, modelId, provider, credentialGeneration };
@@ -1264,11 +1277,19 @@ for (const [modelId, provider, name, model] of [
       expect(m.action('Allow') ?? m.action('Use')).toBeUndefined();
       m.emitKeys({ ...keys(1), entries: keys().entries });
       await m.settle();
+      if (modelId === 'luna') {
+        // A Groq key that is saved and chosen is no key for OpenAI.
+        expect(m.detail()).toContain('Key: Missing');
+        expect(m.action('Add key')).toBeTruthy();
+        expect(m.action('Allow')).toBeUndefined();
+        await m.commit({ providerKeySaved: { [groq]: true, [openai]: true } });
+      }
       expect(m.action('Use')).toBeUndefined();
       expect(m.h.target.querySelector('#disclosure p')?.textContent).toBe(`${name} · ${model}`);
       expect(m.h.target.querySelector('#disclosure')?.textContent.replace(/\s+/g, ' ')).toContain(
         `For this session, ${name} receives final text after Replacements for ${model}, even when transcription is local. `
         + 'Echo sends the recording language (Spanish) and Low instructions. AI Correction sends no audio or previews. The provider may charge for tokens.');
+      expect(m.h.target.querySelector('#disclosure')!.textContent.includes(storage)).toBe(modelId === 'luna');
       expect(m.action('Allow')?.getAttribute('aria-describedby')).toBe('disclosure');
       await m.press('Allow ' + model);
       expect(m.keyCalls.at(-1)).toEqual(['inspect_provider_credential', { provider, generation: entry.generation }]);
@@ -1289,9 +1310,10 @@ for (const [modelId, provider, name, model] of [
 }
 
 test.each([
-  ['gpt', 'groq', 'Groq'], ['haiku', 'anthropic', 'Anthropic']
+  ['gpt', 'groq', 'Groq'], ['haiku', 'anthropic', 'Anthropic'], ['luna', 'openai', 'OpenAI']
 ] as const)('%s names the %s key before replacing or removing it', async (modelId, provider, name) => {
-  const m = await mount({ keys: async command => command === keyRead ? keys() : keys(1, { provider, presence: 'saved' }) });
+  const m = await mount({ keys: async command => command === keyRead ? keys() : keys(1, { provider, presence: 'saved' }) },
+    { providerKeySaved: { [groq]: true, [openai]: true } });
   const item = provider === 'groq' ? ' This is the Groq key from Transcription.' : '';
   try {
     await m.open();
@@ -1434,6 +1456,106 @@ test('a refused Groq key stops new consent and names the check that can clear it
     await m.settle();
     expect(m.detail()).toContain('Check or replace the Groq key before you allow access.');
     expect(m.action('Allow')).toBeUndefined();
+  } finally { await m.h.cleanup(); }
+});
+
+// Keep: OpenAI's refusal must not lead to an Allow that is refused again, and the way back is one the
+// user takes. A check only answers a question, and Luna's permission is its own.
+test('a refused GPT-6 Luna goes Off, names the OpenAI key, and comes back only through Check key, Allow and Use', async () => {
+  const provider = 'openai';
+  const hosted = { ...grant, modelId: 'luna', provider } as const;
+  let seq = 1, access: CredentialEntry['access'] = 'unchecked', turn = 1;
+  const native: Native = {
+    keys: async command => {
+      if (command === 'probe_correction_model') access = 'confirmed';
+      return keys(command === keyRead ? seq : ++seq, { provider, presence: 'saved', saved: true, access });
+    },
+    reply: async command => command === read ? { ...status(1, 'unavailable'), hosted }
+      : { ...status(++turn, 'unavailable'), hosted: command === 'revoke_hosted_polish' ? null
+        : { ...hosted, active: command !== 'turn_off_polish', credentialGeneration: uuid(seq, '9') } }
+  };
+  const m = await mount(native, { providerKeySaved: { [groq]: true, [openai]: true }, providerKeyStatuses: { [openai]: 'valid' } });
+  const sent = (command: string) => m.commands.filter(name => name === command).length;
+  const described = (label: string) => {
+    const id = m.action(label)?.getAttribute('aria-describedby');
+    return id ? m.h.target.querySelector('#' + id)?.textContent : undefined;
+  };
+  try {
+    await m.open();
+    const row = m.button('#polish-luna');
+    expect(row.getAttribute('aria-pressed')).toBe('false');
+    await m.inspect('luna');
+    expect(row.getAttribute('aria-pressed')).toBe('true');
+    expect(row.textContent).toContain('GPT-6 LunaOpenAI');
+    await m.click('#polish-luna + button');
+    expect(m.focus()?.id).toBe('polish-title');
+    expect(m.focus()?.textContent).toBe('GPT-6 Luna');
+    await m.press('↑ Back');
+    expect(m.focus() === row).toBeTrue();
+    expect(m.summary()).toBe('On · GPT-6 Luna');
+    expect(m.detail()).toContain('GPT-6 Luna · OpenAI · Active');
+    expect(m.action('Allow') ?? m.action('Use')).toBeUndefined();
+
+    // Custom instructions go to the same company, so their confirmation says the same.
+    await m.click('#strength-custom');
+    await m.click('#seed-low');
+    await m.click('#save-strength');
+    expect(m.button('#confirm-strength').getAttribute('aria-describedby')).toBe('confirm-transfer');
+    expect(m.h.target.querySelector('#confirm-transfer')!.textContent).toContain(storage);
+    await m.click('#confirm-transfer + div button');
+    await m.click('#cancel-strength');
+
+    // OpenAI refused a correction. Rust ended the permission and marked the key's access.
+    access = 'denied';
+    m.emitKeys(keys(++seq, { provider, presence: 'saved', saved: true, access }));
+    await m.publish(status(++turn, 'unavailable'));
+    expect(m.active()).toBe('polish-off');
+    expect(m.summary()).toBe('Off');
+    expect(m.detail()).toContain('Check or replace the OpenAI key before you allow access.');
+    expect(m.detail()).toContain('Key: Valid');
+    expect(m.action('Allow') ?? m.action('Use')).toBeUndefined();
+
+    await m.press('Manage key');
+    expect(m.detail()).toContain('GPT-6 Luna access: Denied');
+    await m.press('Check key');
+    expect(m.keyCalls.filter(([command]) => command === 'probe_correction_model')).toEqual([
+      ['probe_correction_model', { provider, modelId: 'luna', generation: uuid(2, '9') }]
+    ]);
+    expect(m.detail()).toContain('GPT-6 Luna access: Confirmed');
+    expect(m.detail()).toContain('Key: Valid');
+    expect(m.active()).toBe('polish-off');
+    expect(sent('use_hosted_polish')).toBe(0);
+
+    expect(described('Allow GPT-6 Luna')).toContain(storage);
+    await m.press('Allow GPT-6 Luna');
+    expect(described('Use GPT-6 Luna')).toContain(storage);
+    // A replaced key takes back an Allow that was given for the key before it.
+    access = 'unchecked';
+    m.emitKeys(keys(++seq, { provider, presence: 'saved', saved: true }));
+    m.action('Use')?.click();
+    await m.settle();
+    expect(m.action('Use')).toBeUndefined();
+    expect(sent('use_hosted_polish')).toBe(0);
+
+    const before = m.calls.length;
+    await m.press('Allow GPT-6 Luna');
+    await m.press('Use GPT-6 Luna');
+    expect(m.calls.slice(before)).toEqual([['use_hosted_polish', {
+      modelId: 'luna', provider, generation: uuid(2), credentialGeneration: uuid(seq, '9'), consent: true
+    }]]);
+    expect(m.active()).toBe('polish-luna');
+
+    await m.press('Turn off');
+    expect(m.summary()).toBe('Off');
+    expect(m.detail()).toContain('GPT-6 Luna · OpenAI · Inactive');
+    await m.press('Revoke');
+    expect(m.calls.slice(before + 1)).toEqual([
+      ['turn_off_polish', { generation: uuid(3) }], ['revoke_hosted_polish', { generation: uuid(4), grantId: grant.grantId }]
+    ]);
+    expect(m.action('Revoke')).toBeUndefined();
+    expect(m.action('Allow')).toBeTruthy();
+    expect(sent('use_hosted_polish')).toBe(1);
+    expect(sent('probe_correction_model')).toBe(1);
   } finally { await m.h.cleanup(); }
 });
 
@@ -1989,6 +2111,7 @@ test('an unreadable preference or stale confirmation cannot grant a Custom trans
     expect(warning.textContent).toMatch(/Groq/);
     expect(warning.textContent).toContain('GPT-OSS 20B');
     expect(warning.textContent).toContain('Keep all names.');
+    expect(warning.textContent).not.toContain(storage);
     const confirm = m.button('#confirm-strength');
     active = { ...status(1, 'unavailable'), hosted: { ...grant, grantId: uuid(2, 'a') } };
     m.emitStatus(active);

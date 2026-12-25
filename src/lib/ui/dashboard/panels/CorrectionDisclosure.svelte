@@ -19,6 +19,7 @@
     Echo sends the recording language ({languages[language]}) and {strengths[instructions.strength]} instructions.
     {#if language === 'bilingual'}Dynamic instructions identify your English and Spanish favorites.{/if}
     AI Correction sends no audio or previews. The provider may charge for tokens.</p>
+  {#if model === 'luna'}<p>Echo asks OpenAI not to store the request. OpenAI may still keep it in abuse-monitoring logs for up to 30 days.</p>{/if}
   {#if language === 'unsupported'}<p>Echo skips correction until you choose supported languages.</p>{/if}
   {#if instructions.strength === 'custom'}
     <p>Custom instructions sent with each request</p>

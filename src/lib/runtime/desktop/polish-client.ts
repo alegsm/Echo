@@ -1,7 +1,7 @@
 import type { EchoSettings, KeyProvider } from '#lib/core/settings.ts';
 import type { NativeCaptureBoundary } from './native-capture-client';
 
-export type HostedModelId = 'gpt' | 'haiku';
+export type HostedModelId = 'gpt' | 'haiku' | 'luna';
 export type HostedGrant = {
   modelId: HostedModelId;
   provider: KeyProvider;

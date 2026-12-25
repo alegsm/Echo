@@ -536,7 +536,7 @@ mod shared {
                 #[cfg(test)]
                 self.0.transport.clone(),
             )?;
-            Ok(hosted::check_key(transport, model, key).await)
+            hosted::check_key(transport, model, key).await
         }
 
         pub fn allows(&self, grant: &Grant, ready: &Ready, deadline: tokio::time::Instant) -> bool {

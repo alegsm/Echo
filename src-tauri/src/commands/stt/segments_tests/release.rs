@@ -989,6 +989,62 @@ fn hosted_polish_cancellation_during_lookup_or_response_never_replays_work() {
     })
 }
 
+// Keep: a provider that limits the account keeps the user's permission, and the user gets the exact
+// text Echo had after Replacements, also when the refusal carries text of its own.
+#[test]
+fn a_rate_limited_luna_correction_delivers_the_replaced_text_once_and_keeps_the_permission() {
+    use crate::services::{dictation::replacements::Matcher, polish::HostedFixture};
+    use serde_json::json;
+    tauri::async_runtime::block_on(async {
+        let jobs = TranscriptionJobs::default();
+        let provider = Arc::new(FakeProvider {
+            wav_ordinals: true,
+            delay_ms: Some(1),
+            outcomes: vec![(0, Ok("we visit studio every week".into()))],
+            ..Default::default()
+        });
+        let run = dictation(
+            &jobs,
+            provider,
+            Arc::new(Mutex::new(FrozenJobSettings {
+                diagnostics: true,
+                ..settings()
+            })),
+        );
+        run.bind_replacements(Arc::new(Matcher::compile([("studio", "North  Studio")])));
+        let (_, records) = observe_polish(&run, true);
+        let f = HostedFixture::luna();
+        let permitted = f.polish.ready().unwrap();
+        assert!(run.polish.set(permitted.clone()).is_ok());
+        assert!(run.polish_markers.set(f.markers()).is_ok());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        f.polish.mock_transport(Arc::new(move |_| {
+            count.fetch_add(1, Ordering::SeqCst);
+            // A reply Echo would accept if it came with 200.
+            let reply = json!({
+                "object":"response", "status":"completed", "output":[{
+                    "type":"message", "role":"assistant", "status":"completed", "content":[{
+                        "type":"output_text",
+                        "text":json!({"dictation":"We visit North  Studio every week."}).to_string()
+                    }]
+                }]
+            });
+            let body = vec![reply.to_string().into_bytes().into()];
+            Box::pin(async move { Ok((reqwest::StatusCode::TOO_MANY_REQUESTS, body)) })
+        }));
+        let (_, result) = run.release(&release_audio(3000, 1)).await.unwrap();
+        assert_eq!(
+            result.provider.transcript,
+            "we visit North  Studio every week"
+        );
+        assert!(result.edit.is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        records.expect("hosted", "transport_invoked", "failed", "http_429");
+        assert!(Arc::ptr_eq(&f.polish.ready().unwrap(), &permitted));
+    })
+}
+
 fn observe_polish(
     run: &SegmentedDictation,
     initialized: bool,

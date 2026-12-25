@@ -221,7 +221,7 @@
               {#if amount === null}
                 <p id="sample-error" class="error" role="alert">Enter whole numbers of zero or more. Reduce large counts.</p>
               {/if}
-              <p>{companyName(hostedProviders[hosted])} pricing · Dec 19, 2026{view.inspected === 'haiku' ? ' · Short prompts' : ''}<br />
+              <p>{companyName(hostedProviders[hosted])} pricing · {rates.asOf}{view.inspected === 'haiku' ? ' · Short prompts' : ''}<br />
                 USD per 1M tokens · ${(rates.input / 100).toFixed(2)} in / ${(rates.output / 100).toFixed(2)} out</p>
             {:else}
               <div class="total"><h3>30-day API fees</h3><output>$0</output></div>

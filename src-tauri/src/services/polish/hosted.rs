@@ -108,26 +108,33 @@ impl Transport {
 }
 
 /// Sends one fixed sentence to `model` and answers whether the provider let this key use it.
-/// `None` means the provider did not answer that. Nothing from the user is sent, and nothing is
-/// sent again.
+/// `None` means the provider did not answer that. `check_limited` means OpenAI refused the request
+/// for a limit of the account, which also says nothing about the key. Nothing from the user is sent,
+/// and nothing is sent again.
 pub(super) async fn check_key(
     transport: Transport,
     model: HostedModel,
     key: &ResolvedKey,
-) -> Option<bool> {
-    let body = wire::request(
-        Route::Hosted(model),
-        "This is a test.",
-        Language::English,
-        &Instructions::Low,
-    )?;
-    let request = transport.request(model, key.as_str(), body).ok()?;
-    let answer = tokio::time::timeout(CHECK_LIMIT, transport.execute(request)).await;
-    match answer.ok()?.ok()?.0 {
-        StatusCode::OK => Some(true),
+) -> Result<Option<bool>, &'static str> {
+    let status = async {
+        let body = wire::request(
+            Route::Hosted(model),
+            "This is a test.",
+            Language::English,
+            &Instructions::Low,
+        )?;
+        let request = transport.request(model, key.as_str(), body).ok()?;
+        let answer = tokio::time::timeout(CHECK_LIMIT, transport.execute(request)).await;
+        Some(answer.ok()?.ok()?.0)
+    };
+    match status.await {
+        Some(StatusCode::OK) => Ok(Some(true)),
         // A company also answers "not found" for a model this key may not use.
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND => Some(false),
-        _ => None,
+        Some(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND) => {
+            Ok(Some(false))
+        }
+        Some(StatusCode::TOO_MANY_REQUESTS) if model == HostedModel::Luna => Err("check_limited"),
+        _ => Ok(None),
     }
 }
 

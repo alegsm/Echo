@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
 import type { HTMLButtonElement, HTMLElement, HTMLInputElement } from 'happy-dom';
 import { defaultSettings, keyAccount, providerOptions, type EchoSettings } from '../src/lib/core/settings';
-import type { PolishEnvelope } from '../src/lib/runtime/desktop/polish-client';
+import type { HostedModelId, PolishEnvelope } from '../src/lib/runtime/desktop/polish-client';
 import type { GroqItem } from '../src/lib/runtime/desktop/provider-credentials-client';
 import { hostedProviders } from '../src/lib/ui/dashboard/panels/polish-catalog';
 import { clientHarness } from './helpers/mount-svelte';
@@ -19,7 +19,7 @@ const legacyOf = { speech: 'groq', legacy: 'polish-groq' } as const satisfies Re
 
 /** The mounted dashboard, client and runtime over key commands in memory. */
 async function open({ items, item, allowed, ...saved }: Partial<EchoSettings> & {
-  items?: Partial<Record<Item, string>>; item?: GroqItem; allowed?: 'gpt' | 'haiku';
+  items?: Partial<Record<Item, string>>; item?: GroqItem; allowed?: HostedModelId;
 } = {}) {
   const h = await clientHarness(new URL('../src/lib/ui/dashboard/DashboardApp.svelte', import.meta.url));
   const callbacks = new Map<number, (value: unknown) => void>();
@@ -69,6 +69,11 @@ async function open({ items, item, allowed, ...saved }: Partial<EchoSettings> & 
           case 'get_polish_preferences': return { revision: 0, strength: 'low', custom: null };
           case 'preview_polish_prompt': return { low: 'Low', medium: 'Medium', customCapacity: 300, language: 'english',
             eligible: true, system: 'Low', userTemplate: '<dictation>' };
+          case 'update_persisted_settings': {
+            const previous = { revision, settings };
+            settings = { ...settings, ...args.patch };
+            return { previous, current: { revision: ++revision, settings }, changedFields: Object.keys(args.patch), cleanupStatus: 'complete' };
+          }
           default: throw new Error('Unavailable');
         }
       }
@@ -121,7 +126,7 @@ async function open({ items, item, allowed, ...saved }: Partial<EchoSettings> & 
       await at('nav [aria-label="Transcription"]');
       await at('[data-section="hosted"]');
     },
-    async correction(model: 'gpt' | 'haiku') {
+    async correction(model: HostedModelId) {
       await at('nav [aria-label="AI Correction"]');
       await at(`#polish-${model}`);
     },
@@ -428,6 +433,133 @@ test('each feature sends one disclosed check per press, and a refused correction
     expect(m.key()).toBe('Key: Saved · unchecked');
     expect(m.names()).not.toContain('use_hosted_polish');
     expect(m.h.target.querySelector('.active-label')!.closest('button')!.id).toBe('polish-off');
+  } finally { await m.h.cleanup(); }
+}, 30_000);
+
+const openai = keyAccount('openai-gpt-4o-mini-transcribe');
+test('the OpenAI key says what each feature found, and a refused GPT-6 Luna says nothing about speech', async () => {
+  const m = await open({ items: { openai: 'openai-key' }, providerKeySaved: { [openai]: true } });
+  const access = () => m.editor().querySelector('.key-access')?.textContent;
+  const checks = () => m.commands.filter(([name]) => name === 'probe_correction_model');
+  try {
+    await m.transcription();
+    await m.press('Manage key for OpenAI');
+    expect(access()).toBeUndefined();
+    await m.press('Check key');
+    expect(m.key()).toBe('Key: Valid');
+
+    await m.correction('luna');
+    await m.press('Manage key for OpenAI');
+    expect(m.editor().textContent).toContain('Check key sends one fixed test sentence to OpenAI for GPT-6 Luna. Provider charges may apply. This won’t turn on AI Correction.');
+    expect(access()).toBe('GPT-6 Luna access: Unchecked');
+    expect(m.button('Compare Groq keys')).toBeUndefined();
+    m.native.denyCorrection();
+    const gate = m.native.gate('check');
+    const check = m.button('Check key')!;
+    check.click();
+    check.click();
+    await m.settle();
+    expect(m.status()).toBe('Checking key with OpenAI');
+    gate.release();
+    await m.settle();
+    expect(checks()).toHaveLength(1);
+    expect(checks()[0][1]).toMatchObject({ provider: 'openai', modelId: 'luna' });
+    expect(m.native.requests).toEqual(['speech openai-gpt-4o-mini-transcribe openai', 'correction luna openai']);
+    expect(access()).toBe('GPT-6 Luna access: Denied');
+    expect(m.status()).toBe('OpenAI refused this key for GPT-6 Luna.');
+    expect(m.key()).toBe('Key: Valid');
+    expect(m.text()).toContain('Check or replace the OpenAI key before you allow access.');
+    expect(m.button('Allow GPT-6 Luna')).toBeUndefined();
+
+    // Speech has its own answer, so its check does not clear this one.
+    await m.press('Open Transcription →');
+    await m.at('[data-section="hosted"]');
+    await m.press('Manage key for OpenAI');
+    await m.press('Check key');
+    await m.correction('haiku');
+    await m.correction('luna');
+    await m.press('Manage key for OpenAI');
+    expect(access()).toBe('GPT-6 Luna access: Denied');
+    m.native.denyCorrection(false);
+    await m.press('Check key');
+    expect(access()).toBe('GPT-6 Luna access: Confirmed');
+    expect(m.button('Allow GPT-6 Luna')).toBeDefined();
+    expect(checks()).toHaveLength(2);
+    expect(m.names()).not.toContain('use_hosted_polish');
+    expect(m.h.target.querySelector('.active-label')!.closest('button')!.id).toBe('polish-off');
+  } finally { await m.h.cleanup(); }
+}, 30_000);
+
+const generic = 'Key check failed. Try again.';
+const limited = 'OpenAI refused the check. The account may be out of credit, over a spending limit, or sending too many requests.';
+test.each([
+  { model: 'gpt', name: 'Groq', code: 'check_failed', says: generic },
+  { model: 'haiku', name: 'Anthropic', code: 'check_failed', says: generic },
+  { model: 'luna', name: 'OpenAI', code: 'check_failed', says: generic },
+  { model: 'luna', name: 'OpenAI', code: 'check_limited', says: limited }
+] as const)('a $model check that ends as $code keeps the last answer and turns nothing on', async ({ model, name, code, says }) => {
+  const m = await open({ items: { groq: 'speech-key', openai: 'openai-key', anthropic: 'anthropic-key' }, item: 'speech',
+    providerKeySaved: { 'groq-whisper-turbo': true, [openai]: true },
+    providerKeyStatuses: { 'groq-whisper-turbo': 'valid', [openai]: 'valid' } });
+  const access = () => m.editor().querySelector('.key-access')?.textContent.split(': ')[1];
+  try {
+    await m.correction(model);
+    await m.at(`[aria-label$="key for ${name}"]`);
+    if (model === 'haiku') await m.press('Find saved key');
+    await m.press('Check key');
+    expect(m.status()).toMatch(/^Key works, checked at /);
+    const saved = m.settings();
+    m.native.fail('check', code);
+    await m.press('Check key');
+    expect(m.names().filter(command => command === 'probe_correction_model')).toHaveLength(2);
+    expect(m.status()).toBe(says);
+    // One live region says it, and says it once.
+    expect(m.text().split(says)).toHaveLength(2);
+    expect(m.h.target.querySelector('.check-result')!.getAttribute('role')).toBe('status');
+    expect(m.key()).toBe('Key: Valid');
+    expect(access()).toBe(model === 'haiku' ? undefined : 'Confirmed');
+    expect(m.settings()).toEqual(saved);
+    expect(m.names()).not.toContain('use_hosted_polish');
+    expect(m.h.target.querySelector('.active-label')!.closest('button')!.id).toBe('polish-off');
+  } finally { await m.h.cleanup(); }
+}, 30_000);
+
+// Keep: dictated text goes to OpenAI only after Allow and Use on Luna. Everything a user does with the
+// same key for speech, and a permission for another company, must leave AI Correction as it was.
+test.each([
+  ['nothing', undefined], ['GPT-OSS 20B', 'gpt'], ['Haiku 5.5', 'haiku']
+] as const)('only Allow and Use turn GPT-6 Luna on, with %s allowed', async (_, allowed) => {
+  const m = await open({ items: { groq: 'speech-key', anthropic: 'anthropic-key' }, item: 'speech', allowed,
+    providerKeySaved: { 'groq-whisper-turbo': true } });
+  const expectUnchanged = () => {
+    expect(m.names().filter(name => /use_hosted|turn_off|revoke/.test(name))).toEqual([]);
+    expect(m.permission()).toBe(allowed && hostedProviders[allowed]);
+  };
+  const row = () => m.h.target.querySelector('.active-label')!.closest('button')!.id;
+  try {
+    await m.transcription();
+    await m.press('Add key for OpenAI');
+    await add(m, 'openai-key');
+    await m.press('Check key');
+    await m.press('Use model GPT-Transcribe');
+    expect(m.settings().providerId).toBe('openai-gpt-4o-mini-transcribe');
+    expectUnchanged();
+    await m.correction('luna');
+    expect(m.button('Allow GPT-6 Luna')).toBeDefined();
+    expect(m.button('Use GPT-6 Luna')).toBeUndefined();
+    await m.press('Manage key for OpenAI');
+    await m.press('Check key');
+    expect(m.native.requests).toEqual(['speech openai-gpt-4o-mini-transcribe openai', 'correction luna openai']);
+    expect(row()).toBe(`polish-${allowed ?? 'off'}`);
+    expectUnchanged();
+    await m.h.unmount();
+    m.h.mount({ initialState: { tab: 'settings' } });
+    await m.settle();
+    await m.correction('luna');
+    expect(m.button('Use GPT-6 Luna')).toBeUndefined();
+    expect(row()).toBe(`polish-${allowed ?? 'off'}`);
+    expect(m.native.requests).toHaveLength(2);
+    expectUnchanged();
   } finally { await m.h.cleanup(); }
 }, 30_000);
 
