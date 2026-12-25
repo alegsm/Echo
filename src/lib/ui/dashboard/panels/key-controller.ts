@@ -6,7 +6,7 @@ import type {
 } from '#lib/runtime/desktop/provider-credentials-client.ts';
 import type { DashboardContext } from '../context';
 import { credentialStoreName, desktopPlatform } from './permissions-controller';
-import { hostedProviders, models } from './polish-catalog';
+import { hostedNotices, hostedProviders, models } from './polish-catalog';
 import { keySaved } from './provider-controller';
 import { chooseAnotherModel, operationFor, recording, selectionLocked, type ProviderOperation } from './provider-selection';
 
@@ -56,7 +56,6 @@ const phases = { checking: 'Checking', committing: 'Updating', verifying: 'Verif
 const chooseFirst = 'Choose a model before you check a key.';
 const compareFailed = 'Echo couldn’t compare the Groq keys. Check access and try again.';
 const checkFailed = 'Key check failed. Try again.';
-const checkLimited = 'OpenAI refused the check. The account may be out of credit, over a spending limit, or sending too many requests.';
 const keyRejected = 'Key unavailable or rejected. Update it and try again.';
 const cancelled: Outcome = { message: 'Cancelled. The key didn’t change.' };
 const failed = (message: string, focus?: KeyControl): Outcome => ({ message, tone: 'error', focus });
@@ -363,8 +362,7 @@ export function createKeyController(ctx: KeyContext, state: KeyState, client: Pr
     const code = typeof reply === 'string' ? reply : reply.errorCode;
     if (code === 'cancelled') return cancelled;
     if (code === 'missing_key') return failed(keyRejected);
-    // Rust gives this code only for GPT-6 Luna.
-    if (code === 'check_limited') return failed(checkLimited);
+    if (code === 'check_limited') return failed(hostedNotices[id].limited);
     const answer = !code && typeof reply !== 'string' && reply.entries.find(item => item.provider === provider)?.access;
     if (answer === 'denied') return failed(`${companyName(provider)} refused this key for ${models[id].name}.`);
     return answer === 'confirmed' ? works() : failed(checkFailed);

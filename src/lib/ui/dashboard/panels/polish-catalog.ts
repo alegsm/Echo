@@ -5,6 +5,22 @@ export const hostedProviders = {
   gpt: 'groq', haiku: 'anthropic', luna: 'openai'
 } as const satisfies Record<HostedModelId, KeyProvider>;
 
+/** What Settings says about each model's provider: what it may keep, and what a `check_limited` key check can mean. */
+export const hostedNotices = {
+  gpt: {
+    storage: 'Groq says it does not keep this text by default, but may log it for up to 30 days to fix errors or investigate abuse.',
+    limited: 'Groq refused the check. The account may have reached its rate limit.'
+  },
+  haiku: {
+    storage: 'Anthropic says it deletes this text within 30 days, but may keep it for up to 2 years to enforce its usage policy.',
+    limited: 'Anthropic refused the check. The account may have a billing problem, have reached the spending cap of its usage tier, or be sending too many requests.'
+  },
+  luna: {
+    storage: 'Echo asks OpenAI not to store the request. OpenAI may still keep it in abuse-monitoring logs for up to 30 days.',
+    limited: 'OpenAI refused the check. The account may be out of credit, over a spending limit, or sending too many requests.'
+  }
+} as const satisfies Record<HostedModelId, { storage: string; limited: string }>;
+
 /** USD cents per million input and billable output tokens. */
 type Rates = { input: number; output: number };
 /** `asOf` is the day the provider's price page was read. */

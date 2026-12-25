@@ -108,9 +108,9 @@ impl Transport {
 }
 
 /// Sends one fixed sentence to `model` and answers whether the provider let this key use it.
-/// `None` means the provider did not answer that. `check_limited` means OpenAI refused the request
-/// for a limit of the account, which also says nothing about the key. Nothing from the user is sent,
-/// and nothing is sent again.
+/// `None` means the provider did not answer that. `check_limited` means the provider refused the
+/// request for a limit or a billing problem of the account, which also says nothing about the key.
+/// Nothing from the user is sent, and nothing is sent again.
 pub(super) async fn check_key(
     transport: Transport,
     model: HostedModel,
@@ -130,7 +130,9 @@ pub(super) async fn check_key(
     match status.await {
         Some(StatusCode::OK) => Ok(Some(true)),
         Some(status) if refuses_key(model, status) => Ok(Some(false)),
-        Some(StatusCode::TOO_MANY_REQUESTS) if model == HostedModel::Luna => Err("check_limited"),
+        Some(StatusCode::TOO_MANY_REQUESTS) => Err("check_limited"),
+        // Of the three providers, only Anthropic documents a 402. It means a billing problem.
+        Some(StatusCode::PAYMENT_REQUIRED) if model == HostedModel::Haiku => Err("check_limited"),
         _ => Ok(None),
     }
 }

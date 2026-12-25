@@ -492,10 +492,19 @@ test('the OpenAI key says what each feature found, and a refused GPT-6 Luna says
 
 const generic = 'Key check failed. Try again.';
 const limited = 'OpenAI refused the check. The account may be out of credit, over a spending limit, or sending too many requests.';
+/** What a limited check of each hosted model says. */
+const limits = {
+  gpt: 'Groq refused the check. The account may have reached its rate limit.',
+  haiku: 'Anthropic refused the check. The account may have a billing problem, have reached the spending cap of its usage tier, or be sending too many requests.',
+  luna: limited
+} as const;
+const shownLimits = (m: Dashboard) => Object.values(limits).filter(sentence => m.h.window.document.body.textContent.includes(sentence));
 test.each([
   { model: 'gpt', name: 'Groq', code: 'check_failed', says: generic },
   { model: 'haiku', name: 'Anthropic', code: 'check_failed', says: generic },
   { model: 'luna', name: 'OpenAI', code: 'check_failed', says: generic },
+  { model: 'gpt', name: 'Groq', code: 'check_limited', says: limits.gpt },
+  { model: 'haiku', name: 'Anthropic', code: 'check_limited', says: limits.haiku },
   { model: 'luna', name: 'OpenAI', code: 'check_limited', says: limited }
 ] as const)('a $model check that ends as $code keeps the last answer and turns nothing on', async ({ model, name, code, says }) => {
   const m = await open({ items: { groq: 'speech-key', openai: 'openai-key', anthropic: 'anthropic-key' }, item: 'speech',
@@ -515,6 +524,7 @@ test.each([
     expect(m.status()).toBe(says);
     // One live region says it, and says it once.
     expect(m.text().split(says)).toHaveLength(2);
+    expect(shownLimits(m)).toEqual(code === 'check_limited' ? [says] : []);
     expect(m.h.target.querySelector('.check-result')!.getAttribute('role')).toBe('status');
     expect(m.key()).toBe('Key: Valid');
     expect(access()).toBe(model === 'haiku' ? undefined : 'Confirmed');
@@ -546,6 +556,53 @@ test('a limited check leaves GPT-6 Luna in use after exactly one request', async
     await m.correction('haiku');
     await m.correction('luna');
     expect(inUse()).toBe('polish-luna');
+    expect(m.names().filter(name => /use_hosted|turn_off|revoke/.test(name))).toEqual([]);
+  } finally { await m.h.cleanup(); }
+}, 30_000);
+
+// Keep: the sentence sends the user to one company's account page, so it names the company that was
+// asked. Another model in use, or another model opened meanwhile, may not change it.
+test.each([
+  ['gpt', 'gpt'], ['gpt', 'haiku'], ['gpt', 'luna'], ['haiku', 'gpt'], ['haiku', 'haiku'], ['haiku', 'luna'],
+  ['luna', 'gpt'], ['luna', 'haiku']
+] as const)('a limited %s check names its own company and leaves %s in use', async (model, allowed) => {
+  const m = await open({ items: { groq: 'speech-key', openai: 'openai-key', anthropic: 'anthropic-key' }, item: 'speech', allowed,
+    providerKeySaved: { 'groq-whisper-turbo': true, [openai]: true } });
+  const inUse = () => m.h.target.querySelector('.active-label')!.closest('button')!.id;
+  const access = () => m.native.snapshot().entries.map(entry => entry.access);
+  const edit = () => m.at(`[aria-label$="key for ${{ gpt: 'Groq', haiku: 'Anthropic', luna: 'OpenAI' }[model]}"]`);
+  try {
+    // An Anthropic key has no marker in settings, so the native side has to report it as saved.
+    m.native.rotate('anthropic', 'anthropic-key');
+    await m.correction(model);
+    await edit();
+    await m.press('Check key');
+    const before = access();
+    expect(before).toContain('confirmed');
+    m.native.fail('check', 'check_limited');
+    await m.press('Check key');
+    expect(m.status()).toBe(limits[model]);
+    expect(shownLimits(m)).toEqual([limits[model]]);
+
+    // An answer that comes back after the user opened another model belongs to neither page.
+    const gate = m.native.gate('check');
+    m.button('Check key')!.click();
+    await gate.entered;
+    const other = model === 'gpt' ? 'haiku' : 'gpt';
+    await m.correction(other);
+    gate.release();
+    await m.settle();
+    expect(shownLimits(m)).toEqual([]);
+    await m.correction(model);
+    await edit();
+    expect(shownLimits(m)).toEqual([]);
+
+    const checks = m.commands.filter(([name]) => name.startsWith('probe_'));
+    expect(checks.map(([name, args]) => [name, args.provider, args.modelId]))
+      .toEqual(Array(3).fill(['probe_correction_model', hostedProviders[model], model]));
+    expect(access()).toEqual(before);
+    expect(inUse()).toBe(`polish-${allowed}`);
+    expect(m.permission()).toBe(hostedProviders[allowed]);
     expect(m.names().filter(name => /use_hosted|turn_off|revoke/.test(name))).toEqual([]);
   } finally { await m.h.cleanup(); }
 }, 30_000);

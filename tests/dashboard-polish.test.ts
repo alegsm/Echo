@@ -10,6 +10,12 @@ import { companies } from './helpers/native-keys';
 const groq = 'groq-whisper-turbo';
 const openai = 'openai-gpt-4o-mini-transcribe';
 const storage = 'Echo asks OpenAI not to store the request. OpenAI may still keep it in abuse-monitoring logs for up to 30 days.';
+/** What each hosted model's disclosure says its provider may keep. */
+const kept = {
+  gpt: 'Groq says it does not keep this text by default, but may log it for up to 30 days to fix errors or investigate abuse.',
+  haiku: 'Anthropic says it deletes this text within 30 days, but may keep it for up to 2 years to enforce its usage policy.',
+  luna: storage
+} as const;
 const event = 'echo-polish-status';
 const read = 'get_polish_status';
 const importLocation = '~/Library/Application Support/app.echostt.desktop/polish/import';
@@ -1291,7 +1297,16 @@ for (const [modelId, provider, name, model] of hostedModels) for (const transcri
         + 'Echo sends the recording language (Spanish) and Low instructions. AI Correction sends no audio or previews. The provider may charge for tokens.');
       expect(m.h.target.querySelector('#disclosure')!.textContent.includes(storage)).toBe(modelId === 'luna');
       expect(m.action('Allow')?.getAttribute('aria-describedby')).toBe('disclosure');
+      const expectKept = (button: string) => {
+        // The button names the disclosure, and a whole paragraph of it is this model's sentence.
+        const described = m.h.target.querySelector('#' + m.action(button)!.getAttribute('aria-describedby'))!;
+        expect([...described.querySelectorAll('p')].filter(line => line.textContent === kept[modelId])).toHaveLength(1);
+        const page = m.h.target.ownerDocument.body.textContent;
+        expect(Object.values(kept).filter(sentence => page.includes(sentence))).toEqual([kept[modelId]]);
+      };
+      expectKept('Allow');
       await m.press('Allow ' + model);
+      expectKept('Use');
       expect(m.keyCalls.at(-1)).toEqual(['inspect_provider_credential', { provider, generation: entry.generation }]);
       expect(m.active()).toBe('polish-off');
       expect(m.commands).not.toContain('use_hosted_polish');
@@ -2159,6 +2174,7 @@ test('an unreadable preference or stale confirmation cannot grant a Custom trans
     expect(warning.textContent).toContain('GPT-OSS 20B');
     expect(warning.textContent).toContain('Keep all names.');
     expect(warning.textContent).not.toContain(storage);
+    expect(warning.textContent).toContain(kept.gpt);
     const confirm = m.button('#confirm-strength');
     active = { ...status(1, 'unavailable'), hosted: { ...grant, grantId: uuid(2, 'a') } };
     m.emitStatus(active);

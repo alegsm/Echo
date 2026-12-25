@@ -1,7 +1,7 @@
 <script lang="ts">
   import type { HostedModelId, PolishPreferences, PromptPreview } from '#lib/runtime/desktop/polish-client.ts';
   import { companyName } from '#lib/core/settings.ts';
-  import { models, hostedProviders } from './polish-catalog';
+  import { models, hostedNotices, hostedProviders } from './polish-catalog';
   import { languages, strengths } from './correction-controller';
 
   let { id, model, instructions, language }: {
@@ -19,7 +19,7 @@
     Echo sends the recording language ({languages[language]}) and {strengths[instructions.strength]} instructions.
     {#if language === 'bilingual'}Dynamic instructions identify your English and Spanish favorites.{/if}
     AI Correction sends no audio or previews. The provider may charge for tokens.</p>
-  {#if model === 'luna'}<p>Echo asks OpenAI not to store the request. OpenAI may still keep it in abuse-monitoring logs for up to 30 days.</p>{/if}
+  <p>{hostedNotices[model].storage}</p>
   {#if language === 'unsupported'}<p>Echo skips correction until you choose supported languages.</p>{/if}
   {#if instructions.strength === 'custom'}
     <p>Custom instructions sent with each request</p>

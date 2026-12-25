@@ -697,9 +697,9 @@ mod tests {
             ),
             ("openai", "luna", "gpt-6-luna", OPENAI, KeyAddress::OpenAi),
         ] {
-            // Only GPT-6 Luna's check says that the provider limits the account.
-            let limited = match model {
-                "luna" => "check_limited",
+            // Only Anthropic documents a 402, for a billing problem.
+            let unpaid = match model {
+                "haiku" => "check_limited",
                 _ => "check_failed",
             };
             // Groq refuses a model with 403, so its 404 says nothing about the key.
@@ -713,7 +713,8 @@ mod tests {
                 (403, "denied", Value::Null),
                 missing,
                 (400, "unchecked", json!("check_failed")),
-                (429, "unchecked", json!(limited)),
+                (402, "unchecked", json!(unpaid)),
+                (429, "unchecked", json!("check_limited")),
                 (500, "unchecked", json!("check_failed")),
             ] {
                 let desktop = Desktop::new();
@@ -828,29 +829,30 @@ mod tests {
                 rows += 1;
             }
         }
-        // Three models, one of them with either Groq key, and seven answers.
-        assert_eq!(rows, 28);
+        // Three models, one of them with either Groq key, and eight answers.
+        assert_eq!(rows, 32);
     }
 
     // Keep: a rate limit or an empty account says nothing about the key, so the last answer stands.
-    // The same holds for a 404 from Groq.
+    // The same holds for a 402 and for a 404 from Groq.
     #[test]
     fn a_limited_correction_check_keeps_the_last_answer_and_the_speech_status() {
         let mut rows = 0;
-        for (provider, model, address, error) in [
+        for (provider, model, address, unpaid) in [
             ("groq", "gpt", KeyAddress::GroqSpeech, "check_failed"),
-            ("anthropic", "haiku", KeyAddress::Anthropic, "check_failed"),
-            ("openai", "luna", KeyAddress::OpenAi, "check_limited"),
+            ("anthropic", "haiku", KeyAddress::Anthropic, "check_limited"),
+            ("openai", "luna", KeyAddress::OpenAi, "check_failed"),
         ] {
             let groq = provider == "groq";
             let missing = if groq { "unchecked" } else { "denied" };
-            let after_429 = [(200, "confirmed"), (401, "denied"), (404, missing)];
+            let after_limit = [(200, "confirmed"), (401, "denied"), (404, missing)];
             let after_404 = [(200, "confirmed"), (401, "denied")];
             let after_404 = after_404.into_iter().filter(|_| groq);
-            for (status, access, next) in after_429
-                .map(|(status, access)| (status, access, 429))
+            for (status, access, next, error) in after_limit
+                .map(|(status, access)| (status, access, 429, "check_limited"))
                 .into_iter()
-                .chain(after_404.map(|(status, access)| (status, access, 404)))
+                .chain(after_limit.map(|(status, access)| (status, access, 402, unpaid)))
+                .chain(after_404.map(|(status, access)| (status, access, 404, "check_failed")))
             {
                 let case = format!("{model}, {next} after {status}");
                 let desktop = Desktop::new();
@@ -878,7 +880,7 @@ mod tests {
                 rows += 1;
             }
         }
-        assert_eq!(rows, 3 * 3 + 2);
+        assert_eq!(rows, 3 * 3 * 2 + 2);
     }
 
     const CORRECTIONS: [(&str, HostedModel, KeyAddress); 3] = [
@@ -889,6 +891,8 @@ mod tests {
 
     /// What a check left of the correction that was in use.
     struct Checked {
+        /// The error code and the access result that the check returned.
+        answer: [Value; 2],
         /// The permission before and after the check.
         grants: [Value; 2],
         /// Whether the next dictation takes the handle from before the check.
@@ -924,7 +928,7 @@ mod tests {
         let current = call(&window, GET, json!({})).unwrap();
         let generation = &row(&current, provider)["generation"];
         let body = json!({"provider":provider,"modelId":model,"generation":generation});
-        call(&window, CHECK, body).unwrap();
+        let checked = call(&window, CHECK, body).unwrap();
         assert_eq!(sent.lock().unwrap().len(), 1, "{model:?} {status}");
         assert_eq!(desktop.store.read_accounts(), [address.account()]);
         sent.lock().unwrap().clear();
@@ -944,6 +948,10 @@ mod tests {
         let requests = sent.lock().unwrap().len();
         assert_eq!(requests, desktop.store.read_accounts().len());
         Checked {
+            answer: [
+                checked["errorCode"].clone(),
+                row(&checked, provider)["access"].clone(),
+            ],
             grants: [grant, after],
             same_handle,
             requests,
@@ -958,17 +966,25 @@ mod tests {
         for correction in CORRECTIONS {
             // Groq refuses a model with 403, so its 404 says nothing about the key.
             let groq = (correction.1 == HostedModel::Gpt).then_some(404);
-            for status in [200, 400, 429, 500].into_iter().chain(groq) {
+            for status in [200, 400, 402, 429, 500].into_iter().chain(groq) {
                 let case = format!("{:?} after {status}", correction.1);
                 let checked = check_in_use(&Desktop::new(), correction, status);
                 let [before, after] = checked.grants;
                 assert_eq!(before, after, "{case}");
                 assert!(checked.same_handle, "{case}");
                 assert_eq!(checked.requests, 1, "{case}");
+                let answer = match (status, correction.1) {
+                    (200, _) => [Value::Null, json!("confirmed")],
+                    (429, _) | (402, HostedModel::Haiku) => {
+                        [json!("check_limited"), json!("unchecked")]
+                    }
+                    _ => [json!("check_failed"), json!("unchecked")],
+                };
+                assert_eq!(checked.answer, answer, "{case}");
                 rows += 1;
             }
         }
-        assert_eq!(rows, 13);
+        assert_eq!(rows, 16);
     }
 
     // Keep: when the provider refuses the key for the model in use, the permission ends with the
