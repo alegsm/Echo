@@ -977,7 +977,7 @@ mod tests {
     fn a_check_that_refuses_the_key_ends_the_correction_in_use() {
         let mut rows = 0;
         for correction in CORRECTIONS {
-            // Anthropic and OpenAI answer 404 for a model this key may not use.
+            // OpenAI documents 404 as "model not found". Anthropic says it can mean no access.
             let missing = (correction.1 != HostedModel::Gpt).then_some(404);
             for status in [401, 403].into_iter().chain(missing) {
                 let case = format!("{:?} after {status}", correction.1);

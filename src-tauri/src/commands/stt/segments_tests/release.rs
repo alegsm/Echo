@@ -844,8 +844,8 @@ fn hosted_polish_cancellation_during_lookup_or_response_never_replays_work() {
     use crate::services::polish::HostedFixture;
     tauri::async_runtime::block_on(async {
         let hosts = Arc::new(Mutex::new(Vec::new()));
-        // Anthropic and OpenAI say "not found" for a model the key may not use, so the permission
-        // ends. Groq says 403 for that.
+        // OpenAI documents 404 as "model not found", and Anthropic says a 404 can mean that the
+        // key has no access to the model, so the permission ends. Groq says 403 for that.
         let fixtures = [
             (
                 HostedFixture::gpt as fn() -> _,

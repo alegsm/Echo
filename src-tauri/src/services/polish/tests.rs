@@ -2092,8 +2092,7 @@ pub(super) mod hosted {
                 let before = f.db.read_settings().unwrap();
                 let records = logged(&ready, f.job(), diagnostic_sink(), || ());
                 assert_eq!(calls.load(SeqCst), 1, "{case}");
-                // OpenAI says "not found" for a model the key may not use. Groq's 404 keeps the
-                // permission.
+                // OpenAI documents 404 as "model not found". Groq's 404 keeps the permission.
                 let rejected =
                     matches!(mode, "auth" | "forbidden") || (mode == "not found" && model == Luna);
                 let reason = match mode {

@@ -140,8 +140,9 @@ pub(super) async fn check_key(
 fn refuses_key(model: HostedModel, status: StatusCode) -> bool {
     match status {
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => true,
-        // OpenAI and Anthropic document 404 for a model this key may not use. Groq documents 403
-        // for that, so its 404 says nothing about the key.
+        // OpenAI documents 404 as "model not found". Anthropic says a 404 can also mean that the
+        // key has no access to the model. Groq documents 403 for that, so its 404 says nothing
+        // about the key.
         StatusCode::NOT_FOUND => matches!(model, HostedModel::Luna | HostedModel::Haiku),
         _ => false,
     }
