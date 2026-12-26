@@ -748,13 +748,18 @@ fn voice_isolation_is_active_only_for_the_recording_and_reports_failure() {
     );
 }
 
-// Keep: the snapshot says Live only for the one choice that makes a recording live.
+// Keep: the snapshot says Live only for the two choices that make a recording live.
 #[test]
 fn the_snapshot_says_live_only_for_the_model_that_runs_live() {
     use crate::storage::{HostedMode, PersistedSettings, TranscriptionSource};
     let live = PersistedSettings {
         provider_id: "elevenlabs-scribe-v3".into(),
         scribe_mode: HostedMode::Live,
+        ..Default::default()
+    };
+    let nova_3 = PersistedSettings {
+        provider_id: "deepgram-nova-3".into(),
+        deepgram_mode: HostedMode::Live,
         ..Default::default()
     };
     let says = |settings: &PersistedSettings| {
@@ -765,7 +770,20 @@ fn the_snapshot_says_live_only_for_the_model_that_runs_live() {
             .cloned()
     };
     assert_eq!(says(&live), Some(true.into()));
+    assert_eq!(says(&nova_3), Some(true.into()));
     for other in [
+        PersistedSettings {
+            deepgram_mode: HostedMode::Regular,
+            ..nova_3.clone()
+        },
+        PersistedSettings {
+            provider_id: "elevenlabs-scribe-v3".into(),
+            ..nova_3.clone()
+        },
+        PersistedSettings {
+            transcription_source: TranscriptionSource::Local,
+            ..nova_3
+        },
         PersistedSettings {
             scribe_mode: HostedMode::Regular,
             ..live.clone()

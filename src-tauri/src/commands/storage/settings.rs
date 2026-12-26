@@ -204,6 +204,9 @@ async fn update_settings_on<R: tauri::Runtime>(
     if patch.scribe_mode == Some(HostedMode::Live) && !HostedMode::live_runs_on(os) {
         return Err("scribe_live_unavailable".into());
     }
+    if patch.deepgram_mode == Some(HostedMode::Live) && !HostedMode::live_runs_on(os) {
+        return Err("deepgram_live_unavailable".into());
+    }
     tauri::async_runtime::spawn_blocking(move || {
         let app = window.app_handle();
         let models = app.state::<std::sync::Arc<crate::services::local_models::LocalModels>>();
@@ -212,6 +215,7 @@ async fn update_settings_on<R: tauri::Runtime>(
             || patch.local_model.is_some()
             || patch.apple_speech_locale.is_some()
             || patch.scribe_mode.is_some()
+            || patch.deepgram_mode.is_some()
             || !patch.hosted_fallback.is_missing())
         .then(|| models.engine.transition())
         .transpose()?;
@@ -278,6 +282,7 @@ async fn update_settings_on<R: tauri::Runtime>(
                 let moved = destination(previous) != destination(current);
                 if moved
                     || previous.scribe_mode != current.scribe_mode
+                    || previous.deepgram_mode != current.deepgram_mode
                     || previous.hosted_fallback != current.hosted_fallback
                 {
                     let epoch = transition
@@ -1365,8 +1370,8 @@ while frame; do printf 'EIPC\002\000\004\200\000\000\000\000'; done
             self.app.state::<EchoStorage>().read_settings().unwrap()
         }
 
-        fn mode(&self) -> serde_json::Value {
-            serde_json::to_value(self.saved()).unwrap()["settings"]["scribeMode"].clone()
+        fn mode(&self, key: &str) -> serde_json::Value {
+            serde_json::to_value(self.saved()).unwrap()["settings"][key].clone()
         }
 
         fn epoch(&self) -> u64 {
@@ -1402,7 +1407,17 @@ while frame; do printf 'EIPC\002\000\004\200\000\000\000\000'; done
     // for the old one, and it neither chooses a model nor asks for a key.
     #[test]
     fn a_changed_scribe_mode_advances_the_destination_and_touches_no_key() {
+        a_changed_mode_advances_the_destination("scribeMode");
+    }
+
+    #[test]
+    fn a_changed_deepgram_mode_advances_the_destination_and_touches_no_key() {
+        a_changed_mode_advances_the_destination("deepgramMode");
+    }
+
+    fn a_changed_mode_advances_the_destination(key: &str) {
         use serde_json::json;
+        let field: SettingsField = serde_json::from_value(json!(key)).unwrap();
         let f = ModeApp::new();
         let epochs = Arc::<std::sync::Mutex<Vec<String>>>::default();
         let told = epochs.clone();
@@ -1411,7 +1426,7 @@ while frame; do printf 'EIPC\002\000\004\200\000\000\000\000'; done
             told.lock().unwrap().push(event.payload().to_owned());
         });
         let before = f.saved();
-        let live = json!({"scribeMode": "live"});
+        let live = json!({ key: "live" });
         let stale = "settings revision conflict: expected 1, actual 0";
         for (label, revision, expected) in [
             ("overlay", 0, "window_not_authorized"),
@@ -1428,18 +1443,14 @@ while frame; do printf 'EIPC\002\000\004\200\000\000\000\000'; done
         assert_eq!((f.saved(), f.epoch()), (before.clone(), 0));
 
         for (patch, epoch, changed) in [
-            (live.clone(), 1, vec![SettingsField::ScribeMode]),
+            (live.clone(), 1, vec![field.clone()]),
             (live, 1, vec![]),
             (
                 json!({"debugLoggingEnabled": true}),
                 1,
                 vec![SettingsField::DebugLoggingEnabled],
             ),
-            (
-                json!({"scribeMode": "regular"}),
-                2,
-                vec![SettingsField::ScribeMode],
-            ),
+            (json!({ key: "regular" }), 2, vec![field]),
         ] {
             let revision = f.saved().revision;
             let update = f.save("macos", "dashboard", revision, patch.clone());
@@ -1458,12 +1469,17 @@ while frame; do printf 'EIPC\002\000\004\200\000\000\000\000'; done
     #[test]
     fn live_can_be_chosen_only_on_a_mac_and_is_kept_elsewhere() {
         use serde_json::json;
-        for os in ["windows", "linux"] {
+        for (os, key, refusal) in [
+            ("windows", "scribeMode", "scribe_live_unavailable"),
+            ("linux", "scribeMode", "scribe_live_unavailable"),
+            ("windows", "deepgramMode", "deepgram_live_unavailable"),
+            ("linux", "deepgramMode", "deepgram_live_unavailable"),
+        ] {
             let f = ModeApp::new();
             let before = f.saved();
-            let live = json!({"scribeMode": "live", "debugLoggingEnabled": true});
+            let live = json!({ key: "live", "debugLoggingEnabled": true });
             let refused = f.save(os, "dashboard", 0, live.clone());
-            assert_eq!(refused.unwrap_err(), "scribe_live_unavailable", "{os}");
+            assert_eq!(refused.unwrap_err(), refusal, "{os}");
             assert_eq!((f.saved(), f.epoch()), (before, 0), "{os}");
             assert!(f.published.lock().unwrap().is_empty());
 
@@ -1471,24 +1487,25 @@ while frame; do printf 'EIPC\002\000\004\200\000\000\000\000'; done
             rusqlite::Connection::open(f.root.path().join("settings.sqlite3"))
                 .unwrap()
                 .execute(
-                    "UPDATE settings SET value_json=json_set(value_json,'$.scribeMode','live')",
-                    [],
+                    "UPDATE settings SET value_json=json_set(value_json,'$.'||?1,'live')",
+                    [key],
                 )
                 .unwrap();
             for patch in [
                 json!({"debugLoggingEnabled": true}),
                 json!({"providerId": "elevenlabs-scribe-v3"}),
+                json!({"providerId": "deepgram-nova-3"}),
                 json!({"providerId": "groq-whisper-turbo", "scribeKeepFillers": true}),
             ] {
                 let revision = f.saved().revision;
                 f.save(os, "dashboard", revision, patch.clone()).unwrap();
-                assert_eq!(f.mode(), "live", "{os} {patch}");
+                assert_eq!(f.mode(key), "live", "{os} {key} {patch}");
             }
             let revision = f.saved().revision;
             assert!(f.save(os, "dashboard", revision, live).is_err());
-            let regular = json!({"scribeMode": "regular"});
+            let regular = json!({ key: "regular" });
             f.save(os, "dashboard", revision, regular).unwrap();
-            assert_eq!(f.mode(), "regular", "{os}");
+            assert_eq!(f.mode(key), "regular", "{os}");
             assert!(f.store.calls().is_empty(), "a key was read");
         }
     }

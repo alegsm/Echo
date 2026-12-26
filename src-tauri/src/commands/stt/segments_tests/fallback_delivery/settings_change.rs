@@ -68,15 +68,24 @@ fn changing_or_clearing_the_fallback_drops_the_recording_that_waits_for_its_retr
     });
 }
 
-// Keep: the mode of Scribe v3 decides where the next recording goes, so a change drops the
-// recording that waits for its retry, whichever Hosted model failed.
+// Keep: the mode of Scribe v3 and that of Nova-3 decide where the next recording goes, so a change
+// drops the recording that waits for its retry, whichever Hosted model failed.
 #[test]
 fn changing_the_scribe_mode_drops_the_recording_that_waits_for_its_retry() {
+    changing_a_mode_drops_the_recording_that_waits_for_its_retry("scribeMode");
+}
+
+#[test]
+fn changing_the_deepgram_mode_drops_the_recording_that_waits_for_its_retry() {
+    changing_a_mode_drops_the_recording_that_waits_for_its_retry("deepgramMode");
+}
+
+fn changing_a_mode_drops_the_recording_that_waits_for_its_retry(key: &str) {
     tauri::async_runtime::block_on(async {
         for (before, after) in [("regular", "live"), ("live", "regular")] {
             let f = Fixture::installed(chosen(), |_| {});
             f.app.manage(f.helper.open() as Open);
-            f.patch(json!({"scribeMode": before}));
+            f.patch(json!({ key: before }));
             let dictations = f.app.state::<CaptureDictations>();
             *dictations.test_deadlines.lock().unwrap() = Some(TestDeadlines::default());
             *f.helper.fail_run.lock().unwrap() = Some(0);
@@ -86,9 +95,9 @@ fn changing_the_scribe_mode_drops_the_recording_that_waits_for_its_retry() {
                 tauri::WebviewWindowBuilder::new(&f.app, "dashboard", Default::default())
                     .build()
                     .unwrap();
-            save(&f, &dashboard, &json!({"scribeMode": before})).await;
+            save(&f, &dashboard, &json!({ key: before })).await;
             assert_eq!(f.kept(), 1, "{before}");
-            save(&f, &dashboard, &json!({"scribeMode": after})).await;
+            save(&f, &dashboard, &json!({ key: after })).await;
             let kept = f.kept();
             let retry = f.retry(&request, &offer.token, false).await;
             assert_eq!(

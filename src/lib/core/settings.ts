@@ -130,6 +130,8 @@ export type EchoSettings = {
   scribeKeepFillers: boolean;
   /** Only counts for Scribe v3 on a Mac. */
   scribeMode: HostedMode;
+  /** Only counts for Nova-3 on a Mac. */
+  deepgramMode: HostedMode;
   deepgramShareAudio: boolean;
   transcriptionSource: TranscriptionSource;
   pushToTalkShortcut: string;
@@ -177,6 +179,7 @@ export const defaultSettings: EchoSettings & { providerId: ProviderId } = {
   localModel: parakeet,
   scribeKeepFillers: false,
   scribeMode: 'regular',
+  deepgramMode: 'regular',
   deepgramShareAudio: false,
   pushToTalkShortcut: defaultPushToTalkShortcut(),
   fallbackShortcut: 'CommandOrControl+Shift+Space',

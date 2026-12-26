@@ -21,7 +21,7 @@ use serde::Serialize;
 
 use super::transcription_jobs::{job_canceled, TranscriptionJobs};
 use crate::audio::{NativeAudioArtifact, SegmentCutKind};
-use crate::providers::{ProviderId, TranscriptionResult};
+use crate::providers::{live as live_providers, ProviderId, TranscriptionResult};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -152,7 +152,7 @@ pub struct FrozenJobSettings {
     pub(crate) fallback: Option<crate::storage::HostedFallback>,
     /// The Hosted model, or `None` when a Local engine transcribes.
     pub provider_id: Option<ProviderId>,
-    /// Whether Scribe v3 Live receives the recording while the user speaks.
+    /// Whether the live version of that model receives the recording while the user speaks.
     pub live: bool,
     pub language_context: LanguageContext,
     /// Recognition and History evidence, independent of Polish preferences.
@@ -182,8 +182,11 @@ impl FrozenJobSettings {
     fn model(&self) -> &'static str {
         match (&self.local, self.provider_id) {
             (Some(engine), _) => engine.model(),
-            (None, Some(_)) if self.live => crate::providers::live::scribe::MODEL,
-            (None, Some(provider)) => provider.model(),
+            (None, Some(provider)) => match provider {
+                ProviderId::ElevenLabsScribeV3 if self.live => live_providers::scribe::MODEL,
+                ProviderId::DeepgramNova3 if self.live => live_providers::deepgram::MODEL,
+                provider => provider.model(),
+            },
             (None, None) => "",
         }
     }

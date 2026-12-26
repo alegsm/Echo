@@ -54,13 +54,23 @@ impl PersistedSettings {
             && retired::account(&self.provider_id).is_some()
     }
 
-    /// Whether a recording that starts now on the platform `os` goes to Scribe v3 Live while the
-    /// user speaks. Nothing else decides it.
+    /// Whether a recording that starts now on the platform `os` goes to the live version of the
+    /// chosen model while the user speaks. Nothing else decides it.
     pub(crate) fn runs_live(&self, os: &str) -> bool {
         HostedMode::live_runs_on(os)
             && self.transcription_source == super::TranscriptionSource::Hosted
-            && self.provider_id == ProviderId::ElevenLabsScribeV3.as_str()
-            && self.scribe_mode == HostedMode::Live
+            && self.chosen_mode() == HostedMode::Live
+    }
+
+    /// The mode saved for the chosen model. One without a live version has only Regular.
+    fn chosen_mode(&self) -> HostedMode {
+        match ProviderId::try_from(self.provider_id.as_str()) {
+            Ok(ProviderId::ElevenLabsScribeV3) => self.scribe_mode,
+            Ok(ProviderId::DeepgramNova3) => self.deepgram_mode,
+            Ok(ProviderId::GroqWhisperTurbo | ProviderId::OpenAiTranscribe) | Err(_) => {
+                HostedMode::Regular
+            }
+        }
     }
 
     /// The source and Local model, with the Apple Speech language while that model is active.
@@ -415,6 +425,12 @@ fn apply_provider_settings(
         &mut next.scribe_mode,
         patch.scribe_mode,
         SettingsField::ScribeMode,
+        changed,
+    );
+    apply(
+        &mut next.deepgram_mode,
+        patch.deepgram_mode,
+        SettingsField::DeepgramMode,
         changed,
     );
     apply(

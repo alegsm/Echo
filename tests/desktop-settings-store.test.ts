@@ -73,23 +73,23 @@ test.each([['recopyOnDoubleTap', true], ['voiceIsolation', false], ['recordingSo
 });
 
 // Keep: a screen may only say Live when native stored Live, so an unknown mode is refused, not guessed.
-test('a Scribe mode is regular unless native says live, and round-trips as its name', async () => {
-  let revision = 1, settings = { ...defaultSettings, scribeMode: undefined };
+test.each(['scribeMode', 'deepgramMode'] as const)('%s is regular unless native says live, and round-trips as its name', async (mode) => {
+  let revision = 1, settings = { ...defaultSettings, [mode]: undefined };
   const patches = [];
   const client = createNativeStorageClient({ async invoke(command, args) {
     if (command === 'get_persisted_settings') return { revision, settings };
     patches.push(args.patch);
     const previous = { revision, settings };
     settings = { ...settings, ...args.patch };
-    return { cleanupStatus: 'complete', previous, current: { revision: ++revision, settings }, changedFields: ['scribeMode'] };
+    return { cleanupStatus: 'complete', previous, current: { revision: ++revision, settings }, changedFields: [mode] };
   } });
-  expect(defaultSettings.scribeMode).toBe('regular');
-  expect((await client.getSettings()).settings.scribeMode).toBe('regular');
-  expect((await client.updateSettings(1, { scribeMode: 'live' })).current.settings.scribeMode).toBe('live');
-  expect((await client.getSettings()).settings.scribeMode).toBe('live');
-  expect(patches).toEqual([{ scribeMode: 'live' }]);
+  expect(defaultSettings[mode]).toBe('regular');
+  expect((await client.getSettings()).settings[mode]).toBe('regular');
+  expect((await client.updateSettings(1, { [mode]: 'live' })).current.settings[mode]).toBe('live');
+  expect((await client.getSettings()).settings[mode]).toBe('live');
+  expect(patches).toEqual([{ [mode]: 'live' }]);
   for (const malformed of [null, 'Live', '', true]) {
-    settings.scribeMode = malformed;
+    settings[mode] = malformed;
     await expect(client.getSettings()).rejects.toMatchObject({ message: 'Invalid model setting.' });
   }
 });

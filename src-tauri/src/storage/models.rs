@@ -233,6 +233,9 @@ pub struct PersistedSettings {
     /// Off a Mac a stored Live is kept and has no effect.
     #[serde(default)]
     pub scribe_mode: HostedMode,
+    /// The same for Nova-3, so that each provider keeps its own choice.
+    #[serde(default)]
+    pub deepgram_mode: HostedMode,
     /// Off opts every Deepgram request out of model training.
     #[serde(default)]
     pub deepgram_share_audio: bool,
@@ -298,6 +301,7 @@ impl Default for PersistedSettings {
             hosted_fallback: None,
             scribe_keep_fillers: false,
             scribe_mode: HostedMode::Regular,
+            deepgram_mode: HostedMode::Regular,
             deepgram_share_audio: false,
             push_to_talk_shortcut: if cfg!(any(target_os = "windows", target_os = "linux")) {
                 "Control+Windows"
@@ -386,6 +390,12 @@ pub struct SettingsPatch {
         skip_serializing_if = "Option::is_none"
     )]
     pub scribe_mode: Option<HostedMode>,
+    #[serde(
+        default,
+        deserialize_with = "explicit_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub deepgram_mode: Option<HostedMode>,
     #[serde(
         default,
         deserialize_with = "explicit_value",
@@ -486,6 +496,7 @@ pub enum SettingsField {
     HostedFallback,
     ScribeKeepFillers,
     ScribeMode,
+    DeepgramMode,
     DeepgramShareAudio,
     ProviderId,
     ProviderKeyStatuses,

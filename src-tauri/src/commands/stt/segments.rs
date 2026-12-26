@@ -12,9 +12,10 @@ use crate::audio::{
     ArtifactReleaseDisposition, ArtifactReleaseRequest, CaptureError, CaptureErrorCode,
     CaptureEvent, CapturePhase, CaptureReservation, DesktopAudioCapture, TrustedCaptureOwner,
 };
+use crate::providers::live::deepgram::Nova3Live;
 use crate::providers::live::scribe::ScribeLive;
 use crate::providers::live::LiveAdapter;
-use crate::providers::{self, TranscriptionResult};
+use crate::providers::{self, ProviderId, TranscriptionResult};
 use crate::services::credentials::polish::{KeyMetadata, KeyRef, ResolvedKey};
 use crate::services::dictation::fallback::{Failure, Fallback, Open};
 use crate::services::dictation::live::{self, LiveControl, LiveInput, LivePublisher, LiveRun};
@@ -32,7 +33,9 @@ use super::errors::{
     missing_key, provider_error, provider_message,
 };
 use super::pipeline::{self, TranscriptionContext};
-use super::settings::{open_fallback, record_key_status, resolve_credential, scribe_options};
+use super::settings::{
+    nova_3_options, open_fallback, record_key_status, resolve_credential, scribe_options,
+};
 use super::{TranscribeArtifactRequest, TranscribeArtifactResult};
 
 #[derive(Clone)]
@@ -962,7 +965,20 @@ pub(crate) fn revoke_superseded(app: &AppHandle<impl tauri::Runtime>) {
     jobs.revoke_superseded();
 }
 
-/// The adapter of a recording that is live by its frozen settings.
+/// The adapter of a recording that is live by its frozen settings. Every provider is named, so a
+/// new one must say what it does here.
+fn live_adapter(route: &FrozenJobSettings) -> Option<Box<dyn LiveAdapter>> {
+    if !route.live {
+        return None;
+    }
+    match route.hosted_provider().ok()? {
+        ProviderId::ElevenLabsScribeV3 => Some(Box::new(scribe_live(route)?)),
+        ProviderId::DeepgramNova3 => Some(Box::new(Nova3Live::new(&nova_3_options(route)))),
+        ProviderId::GroqWhisperTurbo | ProviderId::OpenAiTranscribe => None,
+    }
+}
+
+/// The adapter for Scribe v3 Live.
 fn scribe_live(route: &FrozenJobSettings) -> Option<ScribeLive> {
     route.live.then(|| ScribeLive::new(&scribe_options(route)))
 }
@@ -979,7 +995,7 @@ pub(crate) fn prepare_live(
     let route = reservation.route.as_ref()?;
     route.hosted_provider().ok()?;
     #[cfg(not(test))]
-    let adapter: Box<dyn LiveAdapter> = Box::new(scribe_live(route)?);
+    let adapter = live_adapter(route)?;
     #[cfg(test)]
     let live::LiveStart {
         adapter,

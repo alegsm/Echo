@@ -162,13 +162,6 @@ pub(crate) struct Nova3Live {
 }
 
 impl Nova3Live {
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "block 12b selects this adapter and removes this line"
-        )
-    )]
     pub(crate) fn new(options: &Nova3Options) -> Self {
         let mut url =
             Url::parse(&format!("{ORIGIN}{PATH}")).expect("the compiled address is a URL");

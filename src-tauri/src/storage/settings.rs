@@ -54,6 +54,9 @@ fn encode(settings: &PersistedSettings, marker: Option<&str>) -> StorageResult<S
     if settings.scribe_mode == HostedMode::Regular {
         fields.remove("scribeMode");
     }
+    if settings.deepgram_mode == HostedMode::Regular {
+        fields.remove("deepgramMode");
+    }
     if !settings.deepgram_share_audio {
         fields.remove("deepgramShareAudio");
     }
@@ -308,6 +311,12 @@ pub(super) fn read(connection: &Connection) -> StorageResult<SettingsEnvelope> {
             deserialize_with = "super::models::explicit_value"
         )]
         _scribe_mode: Option<HostedMode>,
+        #[serde(
+            default,
+            rename = "deepgramMode",
+            deserialize_with = "super::models::explicit_value"
+        )]
+        _deepgram_mode: Option<HostedMode>,
         #[serde(default, rename = "deepgramShareAudio")]
         _deepgram_share_audio: bool,
         #[serde(default, rename = "recordingSounds")]

@@ -1,5 +1,6 @@
 use tauri::{AppHandle, Manager};
 
+use crate::providers::deepgram::Nova3Options;
 use crate::providers::live::scribe::ScribeOptions;
 use crate::providers::{self, ProviderId, RequestOptions};
 use crate::services::credentials::{
@@ -163,7 +164,7 @@ pub struct PhrasebookFit {
     saved: usize,
     sent: usize,
     prompt_cut: bool,
-    /// The counts are those of Scribe v3 Live.
+    /// The counts are those of the live version of that model.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     live: bool,
 }
@@ -185,42 +186,56 @@ fn phrasebook_fit_on(os: &str, settings: &PersistedSettings) -> Result<Phraseboo
         });
     }
     let provider_id = saved_provider(settings)?;
-    if settings.runs_live(os) {
-        let route = freeze_with(settings, Some(provider_id))?;
-        return Ok(PhrasebookFit {
-            provider_id: Some(provider_id.as_str()),
-            saved,
-            sent: scribe_options(&route).keyterms().len(),
-            prompt_cut: false,
-            live: true,
-        });
-    }
+    let live = settings.runs_live(os);
     let fit = providers::vocabulary_fit(
         provider_id,
         settings.custom_prompt.as_deref(),
         &settings.phrasebook_terms,
     );
+    // Scribe v3 takes fewer terms in Live. Nova-3 takes the same in both modes.
+    let sent = if live && provider_id == ProviderId::ElevenLabsScribeV3 {
+        let route = freeze_with(settings, Some(provider_id))?;
+        scribe_options(&route).keyterms().len()
+    } else {
+        fit.sent
+    };
     Ok(PhrasebookFit {
         provider_id: Some(provider_id.as_str()),
         saved,
-        sent: fit.sent,
+        sent,
         prompt_cut: fit.prompt_cut,
-        live: false,
+        live,
     })
+}
+
+/// The tag of Fixed recognition and the favorites of Dynamic recognition.
+fn asked_languages(route: &FrozenJobSettings) -> (Option<&str>, &[String]) {
+    match &route.language_context {
+        LanguageContext::Automatic => (None, &[]),
+        LanguageContext::Dynamic(favorites) => (None, favorites),
+        LanguageContext::Fixed(tag) => (Some(tag), &[]),
+    }
 }
 
 /// What Scribe v3 Live is asked for in a recording with these settings.
 pub(super) fn scribe_options(route: &FrozenJobSettings) -> ScribeOptions<'_> {
-    let (language, favorites) = match &route.language_context {
-        LanguageContext::Automatic => (None, [].as_slice()),
-        LanguageContext::Dynamic(favorites) => (None, favorites.as_slice()),
-        LanguageContext::Fixed(tag) => (Some(tag.as_str()), [].as_slice()),
-    };
+    let (language, favorites) = asked_languages(route);
     ScribeOptions {
         language,
         favorites,
         phrasebook: &route.keyterms,
         remove_fillers: route.options.remove_fillers,
+    }
+}
+
+/// What Nova-3 Live is asked for in a recording with these settings.
+pub(super) fn nova_3_options(route: &FrozenJobSettings) -> Nova3Options<'_> {
+    let (language, favorites) = asked_languages(route);
+    Nova3Options {
+        language,
+        favorites,
+        phrasebook: &route.keyterms,
+        training_opt_out: route.options.training_opt_out,
     }
 }
 
@@ -1064,34 +1079,60 @@ mod tests {
         }
     }
 
+    /// The Hosted choice under which Nova-3 Live hears the user.
+    fn live_nova_3() -> PersistedSettings {
+        PersistedSettings {
+            provider_id: ProviderId::DeepgramNova3.as_str().into(),
+            deepgram_mode: HostedMode::Live,
+            ..Default::default()
+        }
+    }
+
     // Keep: one place decides that a recording is live, and each of its four conditions counts.
-    // Without one of them the recording is the one Regular makes.
+    // Without one of them the recording is the one Regular makes. The mode of another model
+    // changes nothing.
     #[test]
-    fn a_recording_is_live_only_with_scribe_v3_in_live_mode_on_a_mac() {
+    fn a_recording_is_live_only_in_the_live_mode_of_its_own_model_on_a_mac() {
         use crate::services::local_models::LocalModels;
+        use HostedMode::{Live, Regular};
         let dir = tempfile::tempdir().unwrap();
         let models = std::sync::Arc::new(LocalModels::new(dir.path().into()));
-        let mut lives = 0;
+        let mut lives = Vec::new();
         for os in ["macos", "windows", "linux"] {
             for source in [TranscriptionSource::Hosted, TranscriptionSource::Local] {
                 for provider in ProviderId::ALL {
-                    for scribe_mode in [HostedMode::Regular, HostedMode::Live] {
-                        let case = format!("{os} {source:?} {provider:?} {scribe_mode:?}");
+                    for (scribe_mode, deepgram_mode) in [
+                        (Regular, Regular),
+                        (Regular, Live),
+                        (Live, Regular),
+                        (Live, Live),
+                    ] {
+                        let case = format!(
+                            "{os} {source:?} {provider:?} Scribe {scribe_mode:?} \
+                             Nova-3 {deepgram_mode:?}"
+                        );
                         let settings = PersistedSettings {
                             transcription_source: source,
                             provider_id: provider.as_str().into(),
                             scribe_mode,
+                            deepgram_mode,
                             ..Default::default()
                         };
                         let regular = PersistedSettings {
-                            scribe_mode: HostedMode::Regular,
+                            scribe_mode: Regular,
+                            deepgram_mode: Regular,
                             ..settings.clone()
                         };
                         let expected = os == "macos"
                             && source == TranscriptionSource::Hosted
-                            && provider == ProviderId::ElevenLabsScribeV3
-                            && scribe_mode == HostedMode::Live;
-                        lives += usize::from(expected);
+                            && match provider {
+                                ProviderId::ElevenLabsScribeV3 => scribe_mode == Live,
+                                ProviderId::DeepgramNova3 => deepgram_mode == Live,
+                                _ => false,
+                            };
+                        if expected {
+                            lives.push((provider, scribe_mode, deepgram_mode));
+                        }
                         assert_eq!(settings.runs_live(os), expected, "{case}");
                         let frozen = freeze_settings_on(os, settings.clone(), &models, None);
                         let frozen = frozen.unwrap();
@@ -1113,7 +1154,16 @@ mod tests {
                 }
             }
         }
-        assert_eq!(lives, 1);
+        // Two choices of a model and its mode, each with either mode of the other model.
+        assert_eq!(
+            lives,
+            [
+                (ProviderId::ElevenLabsScribeV3, Live, Regular),
+                (ProviderId::ElevenLabsScribeV3, Live, Live),
+                (ProviderId::DeepgramNova3, Regular, Live),
+                (ProviderId::DeepgramNova3, Live, Live),
+            ]
+        );
     }
 
     fn regular_provider(settings: &PersistedSettings) -> Option<ProviderId> {
@@ -1125,12 +1175,13 @@ mod tests {
     // never open a live session.
     #[test]
     fn check_key_stays_a_recorded_request_while_live_is_selected() {
-        let settings = live_choice();
-        assert!(settings.runs_live(PLATFORM));
-        for provider in ProviderId::ALL {
-            let check = freeze_provider_settings(&settings, provider).unwrap();
-            assert!(!check.live, "{provider:?}");
-            assert_eq!(check.provider_id, Some(provider));
+        for settings in [live_choice(), live_nova_3()] {
+            assert!(settings.runs_live(PLATFORM));
+            for provider in ProviderId::ALL {
+                let check = freeze_provider_settings(&settings, provider).unwrap();
+                assert!(!check.live, "{provider:?}");
+                assert_eq!(check.provider_id, Some(provider));
+            }
         }
     }
 
@@ -1168,6 +1219,30 @@ mod tests {
             scribe_options(&route).keyterms() == terms[10..],
             "other terms"
         );
+    }
+
+    // Keep: Nova-3 takes the same terms in both modes, and never the count of Scribe v3 Live.
+    #[test]
+    fn the_phrasebook_fit_of_a_live_nova_3_selection_is_that_of_regular() {
+        // A term costs twelve of the 500 tokens. Scribe v3 Live would take ninety of them.
+        let live = PersistedSettings {
+            phrasebook_terms: (0..100).map(|i| format!("Fixture {i:03}")).collect(),
+            ..live_nova_3()
+        };
+        let regular = PersistedSettings {
+            deepgram_mode: HostedMode::Regular,
+            ..live.clone()
+        };
+        let fit = |os: &str, settings: &PersistedSettings| {
+            serde_json::to_value(phrasebook_fit_on(os, settings).unwrap()).unwrap()
+        };
+        let mut counts = serde_json::json!({
+            "providerId": "deepgram-nova-3", "saved": 100, "sent": 41, "promptCut": false
+        });
+        assert_eq!(fit("macos", &regular), counts);
+        assert_eq!(fit("windows", &live), counts);
+        counts["live"] = true.into();
+        assert_eq!(fit("macos", &live), counts);
     }
 
     // Keep: a live recording asks the network only with a key that may still work, with a

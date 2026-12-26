@@ -2883,9 +2883,10 @@ fn history_reads_refuse_damaged_fallback_provenance() {
     assert!(returned.is_empty(), "damaged rows returned: {returned:?}");
 }
 
-/// Whether commit 87c1798, the last build without `scribeMode`, opens `row`. Its
-/// `PersistedSettings` refuses a key that neither 0.5.2 nor the list below names.
-fn read_by_0_6_before_live(row: &str) -> Result<(), String> {
+/// Whether the last build without the key `mode` opens `row`: commit 87c1798 for `scribeMode`, and
+/// commit 911c434, which knows that one, for `deepgramMode`. Their `PersistedSettings` refuse a
+/// key that neither 0.5.2 nor the list below names.
+fn read_by_the_build_before(mode: &str, row: &str) -> Result<(), String> {
     const NEWER: [&str; 13] = [
         "microphoneInput",
         "voiceIsolation",
@@ -2904,7 +2905,11 @@ fn read_by_0_6_before_live(row: &str) -> Result<(), String> {
     let row: serde_json::Value = serde_json::from_str(row).unwrap();
     let old: serde_json::Value =
         serde_json::from_str(&row_0_5_2("groq-whisper-turbo", serde_json::json!({}), &[])).unwrap();
-    let known = |key: &str| old.get(key).is_some() || NEWER.contains(&key);
+    let known = |key: &str| {
+        old.get(key).is_some()
+            || NEWER.contains(&key)
+            || (key == "scribeMode" && mode == "deepgramMode")
+    };
     match row.as_object().unwrap().keys().find(|key| !known(key)) {
         Some(key) => Err(format!("unknown field {key}")),
         None => Ok(()),
@@ -2915,6 +2920,16 @@ fn read_by_0_6_before_live(row: &str) -> Result<(), String> {
 // survives a restart and every other choice, and changes none of them.
 #[test]
 fn scribe_mode_survives_other_choices_and_leaves_no_key_when_regular() {
+    a_mode_survives_other_choices_and_leaves_no_key_when_regular("scribeMode", "deepgramMode");
+}
+
+#[test]
+fn deepgram_mode_survives_other_choices_and_leaves_no_key_when_regular() {
+    a_mode_survives_other_choices_and_leaves_no_key_when_regular("deepgramMode", "scribeMode");
+}
+
+/// `mode` and `other` are the keys of the two modes.
+fn a_mode_survives_other_choices_and_leaves_no_key_when_regular(mode: &str, other: &str) {
     use serde_json::json;
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("settings.sqlite3");
@@ -2935,26 +2950,26 @@ fn scribe_mode_survives_other_choices_and_leaves_no_key_when_regular() {
         serde_json::to_value(update).unwrap()
     };
     let untouched = stored();
-    assert!(!untouched.contains("scribeMode"));
+    assert!(!untouched.contains(mode));
     for debug in [true, false] {
-        let saved = save(json!({"debugLoggingEnabled": debug, "scribeMode": "regular"}));
+        let saved = save(json!({"debugLoggingEnabled": debug, mode: "regular"}));
         assert_eq!(saved["changedFields"], json!(["debugLoggingEnabled"]));
         // The row omits the key, but a window always receives it.
-        assert_eq!(saved["current"]["settings"]["scribeMode"], "regular");
+        assert_eq!(saved["current"]["settings"][mode], "regular");
     }
     assert_eq!(stored(), untouched);
-    assert_eq!(read_by_0_6_before_live(&stored()), Ok(()));
+    assert_eq!(read_by_the_build_before(mode, &stored()), Ok(()));
 
-    let live = save(json!({"scribeMode": "live"}));
-    assert_eq!(live["changedFields"], json!(["scribeMode"]));
+    let live = save(json!({ mode: "live" }));
+    assert_eq!(live["changedFields"], json!([mode]));
     let mut expected = live["previous"]["settings"].clone();
-    expected["scribeMode"] = json!("live");
+    expected[mode] = json!("live");
     assert_eq!(live["current"]["settings"], expected);
     let mut row: serde_json::Value = serde_json::from_str(&untouched).unwrap();
-    row["scribeMode"] = json!("live");
+    row[mode] = json!("live");
     assert_eq!(stored(), row.to_string());
-    let refused = Err("unknown field scribeMode".to_string());
-    assert_eq!(read_by_0_6_before_live(&stored()), refused);
+    let refused = Err(format!("unknown field {mode}"));
+    assert_eq!(read_by_the_build_before(mode, &stored()), refused);
     let marker: Option<String> = db
         .query_row(
             "SELECT max(value) FROM schema_meta WHERE key='transcription_source'",
@@ -2965,7 +2980,7 @@ fn scribe_mode_survives_other_choices_and_leaves_no_key_when_regular() {
     assert_eq!(marker, None, "a mode is no evidence of a destination");
 
     for patch in [
-        json!({"scribeMode": "live"}),
+        json!({ mode: "live" }),
         json!({"providerId": "elevenlabs-scribe-v3"}),
         json!({"providerId": "deepgram-nova-3"}),
         json!({"hostedFallback": {"model": LOCAL_MODEL}}),
@@ -2973,25 +2988,24 @@ fn scribe_mode_survives_other_choices_and_leaves_no_key_when_regular() {
         json!({"localModel": APPLE_MODEL, "appleSpeechLocale": "fr-CA"}),
         json!({"transcriptionSource": "hosted", "scribeKeepFillers": true}),
         json!({"providerId": "groq-whisper-turbo", "language": "es"}),
+        json!({ other: "live" }),
+        json!({ other: "regular" }),
     ] {
         let saved = save(patch.clone());
-        assert_eq!(
-            saved["current"]["settings"]["scribeMode"], "live",
-            "{patch}"
-        );
+        assert_eq!(saved["current"]["settings"][mode], "live", "{patch}");
         let changed = saved["changedFields"].as_array().unwrap();
-        assert!(!changed.contains(&json!("scribeMode")), "{patch}");
+        assert!(!changed.contains(&json!(mode)), "{patch}");
     }
-    let regular = save(json!({"scribeMode": "regular"}));
+    let regular = save(json!({ mode: "regular" }));
     let mut before = regular["previous"]["settings"].clone();
-    before["scribeMode"] = json!("regular");
+    before[mode] = json!("regular");
     assert_eq!(regular["current"]["settings"], before);
-    assert_eq!(read_by_0_6_before_live(&stored()), Ok(()));
+    assert_eq!(read_by_the_build_before(mode, &stored()), Ok(()));
 }
 
 // Keep: the mode is no model choice. A row that still names Scribe v2 keeps that name.
 #[test]
-fn a_scribe_mode_does_not_accept_the_move_from_scribe_v2() {
+fn a_mode_does_not_accept_the_move_from_scribe_v2() {
     use serde_json::json;
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("settings.sqlite3");
@@ -3000,34 +3014,48 @@ fn a_scribe_mode_does_not_accept_the_move_from_scribe_v2() {
     let row = row_0_5_2("elevenlabs-scribe-v2", json!({}), &["elevenlabs-scribe-v2"]);
     db.execute("UPDATE settings SET value_json=?1", [&row])
         .unwrap();
-    for (mode, revision) in [("live", 0), ("regular", 1)] {
-        let patch = serde_json::from_value(json!({"scribeMode": mode})).unwrap();
+    for (key, mode, revision) in [
+        ("scribeMode", "live", 0),
+        ("scribeMode", "regular", 1),
+        ("deepgramMode", "live", 2),
+        ("deepgramMode", "regular", 3),
+    ] {
+        let patch = serde_json::from_value(json!({ key: mode })).unwrap();
         let update = storage.update_settings(revision, patch).unwrap();
         let settings = serde_json::to_value(&update.current.settings).unwrap();
-        assert_eq!(settings["scribeMode"], mode);
+        assert_eq!(settings[key], mode);
         assert_eq!(settings["movedFromScribeV2"], true);
         assert!(update.current.settings.provider_key_saved["elevenlabs-scribe-v2"]);
         assert_eq!(
             serde_json::to_value(&update.changed_fields).unwrap(),
-            json!(["scribeMode"])
+            json!([key])
         );
         let stored: String = db
             .query_row("SELECT value_json FROM settings", [], |row| row.get(0))
             .unwrap();
         let stored: serde_json::Value = serde_json::from_str(&stored).unwrap();
-        assert_eq!(stored["providerId"], "elevenlabs-scribe-v2", "{mode}");
-        assert_eq!(stored.get("scribeMode").is_some(), mode == "live");
+        assert_eq!(stored["providerId"], "elevenlabs-scribe-v2", "{key} {mode}");
+        assert_eq!(stored.get(key).is_some(), mode == "live");
     }
 }
 
 // Keep: a mode Echo cannot read is never guessed, because one of the two opens a connection.
 #[test]
 fn scribe_mode_refuses_unknown_empty_and_repeated_values() {
+    a_mode_refuses_unknown_empty_and_repeated_values("scribeMode");
+}
+
+#[test]
+fn deepgram_mode_refuses_unknown_empty_and_repeated_values() {
+    a_mode_refuses_unknown_empty_and_repeated_values("deepgramMode");
+}
+
+fn a_mode_refuses_unknown_empty_and_repeated_values(key: &str) {
     use serde_json::json;
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("settings.sqlite3");
     let storage = initialized(&path);
-    let live = serde_json::from_value(json!({"scribeMode": "live"})).unwrap();
+    let live = serde_json::from_value(json!({ key: "live" })).unwrap();
     storage.update_settings(0, live).unwrap();
     let before = storage.read_settings().unwrap();
     let db = Connection::open(&path).unwrap();
@@ -3038,23 +3066,24 @@ fn scribe_mode_refuses_unknown_empty_and_repeated_values() {
         db.execute("UPDATE settings SET value_json=?1", [raw])
             .unwrap();
     };
-    const LIVE: &str = r#""scribeMode":"live""#;
+    let live = format!(r#""{key}":"live""#);
     for invalid in [
-        r#""scribeMode":null"#,
-        r#""scribeMode":"""#,
-        r#""scribeMode":"Live""#,
-        r#""scribeMode":" live""#,
-        r#""scribeMode":"streaming""#,
-        r#""scribeMode":true"#,
-        r#""scribeMode":["live"]"#,
-        r#""scribeMode":{"live":null}"#,
-        r#""scribeMode":"regular","scribeMode":"live""#,
-        r#""scribeMode":"live","scribeMode":"regular""#,
-        r#""scribeMode":"live","scribeMode":"live""#,
+        r#""mode":null"#,
+        r#""mode":"""#,
+        r#""mode":"Live""#,
+        r#""mode":" live""#,
+        r#""mode":"streaming""#,
+        r#""mode":true"#,
+        r#""mode":["live"]"#,
+        r#""mode":{"live":null}"#,
+        r#""mode":"regular","mode":"live""#,
+        r#""mode":"live","mode":"regular""#,
+        r#""mode":"live","mode":"live""#,
     ] {
+        let invalid = invalid.replace("mode", key);
         let patch = serde_json::from_str::<SettingsPatch>(&format!("{{{invalid}}}"));
         assert!(patch.is_err(), "{invalid}");
-        let damaged = original.replace(LIVE, invalid);
+        let damaged = original.replace(&live, &invalid);
         assert_ne!(damaged, original);
         store(&damaged);
         assert!(storage.read_settings().is_err(), "{invalid}");
@@ -3064,7 +3093,7 @@ fn scribe_mode_refuses_unknown_empty_and_repeated_values() {
         assert!(EchoStorage::open(&path).unwrap().initialize().is_err());
         store(&original);
     }
-    let regular: SettingsPatch = serde_json::from_value(json!({"scribeMode": "regular"})).unwrap();
+    let regular: SettingsPatch = serde_json::from_value(json!({ key: "regular" })).unwrap();
     assert!(storage.update_settings(0, regular).is_err(), "stale");
     assert_eq!(storage.read_settings().unwrap(), before);
 }
