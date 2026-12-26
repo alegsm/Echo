@@ -55,6 +55,9 @@ impl LiveAdapter for Here {
     fn tail(&self) -> Tail {
         self.adapter.tail()
     }
+    fn audio_gap(&self) -> Option<Duration> {
+        self.adapter.audio_gap()
+    }
     fn decode(&mut self, message: &str, requested: bool) -> Result<Option<LiveEvent>, Malformed> {
         self.adapter.decode(message, requested)
     }
@@ -384,6 +387,18 @@ async fn hear(peer: &mut Peer, samples: usize) -> Vec<i16> {
     heard
 }
 
+/// The same while the user still speaks and all of it is already recorded. Echo then sends 100 ms
+/// every 80 ms, so the clock moves by that much for each chunk after the first and by no more.
+async fn hear_while_speaking(peer: &mut Peer, samples: usize) -> Vec<i16> {
+    let mut heard = hear(peer, CHUNK).await;
+    while heard.len() < samples {
+        tick(Duration::from_millis(80)).await;
+        heard.extend(hear(peer, CHUNK).await);
+    }
+    assert_eq!(heard.len(), samples);
+    heard
+}
+
 fn closes(code: CloseCode) -> Message {
     let reason = PROVIDER_WORDS.into();
     Message::Close(Some(CloseFrame { code, reason }))
@@ -502,7 +517,7 @@ fn a_nova_3_live_dictation_is_shown_corrected_saved_and_delivered_once() {
         let words = speech(18 * SECOND + 777);
         let (first, rest) = words.split_at(10 * SECOND);
         f.say(first);
-        let mut heard = hear(&mut peer, 10 * SECOND - CHUNK).await;
+        let mut heard = hear_while_speaking(&mut peer, 10 * SECOND - CHUNK).await;
         peer.interim(0, "todos").await;
         f.shows("todos").await;
         peer.interim(0, "todos o\u{ed}mos el muestra").await;
@@ -949,7 +964,7 @@ fn a_nova_3_session_that_breaks_never_asks_deepgram_again() {
                     }
                     _ => {
                         let mut peer = upgrade.complete(Protocol::Deepgram).await;
-                        hear(&mut peer, SECOND - CHUNK).await;
+                        hear_while_speaking(&mut peer, SECOND - CHUNK).await;
                         peer.interim(0, "una muestra").await;
                         f.shows("una sustituto").await;
                         match case {
@@ -1030,7 +1045,7 @@ fn an_ended_nova_3_dictation_leaves_nothing_behind() {
                 let session = f.start("one").await.unwrap();
                 let mut peer = f.connect().await;
                 f.say(&speech(SECOND));
-                hear(&mut peer, SECOND - CHUNK).await;
+                hear_while_speaking(&mut peer, SECOND - CHUNK).await;
                 peer.interim(0, "una").await;
                 f.shows("una").await;
                 let release = stopped.then(|| f.release(&f.stop("one", &session)));
@@ -1069,7 +1084,7 @@ fn a_nova_3_dictation_right_after_a_stop_shows_and_pastes_nothing_stale() {
         let session = f.start("one").await.unwrap();
         let mut old = f.connect().await;
         f.say(&speech(SECOND));
-        hear(&mut old, SECOND - CHUNK).await;
+        hear_while_speaking(&mut old, SECOND - CHUNK).await;
         old.interim(0, "una").await;
         f.shows("una").await;
         let release = f.release(&f.stop("one", &session));
@@ -1089,7 +1104,7 @@ fn a_nova_3_dictation_right_after_a_stop_shows_and_pastes_nothing_stale() {
         let mut peer = f.connect().await;
         let words = speech(2 * SECOND);
         f.say(&words);
-        let mut heard = hear(&mut peer, 2 * SECOND - CHUNK).await;
+        let mut heard = hear_while_speaking(&mut peer, 2 * SECOND - CHUNK).await;
         peer.interim(0, "otra").await;
         f.shows("otra").await;
         {

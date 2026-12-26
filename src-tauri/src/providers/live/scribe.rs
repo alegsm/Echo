@@ -281,6 +281,10 @@ impl LiveAdapter for ScribeLive {
         Tail::Exact
     }
 
+    fn audio_gap(&self) -> Option<Duration> {
+        None
+    }
+
     /// Scribe numbers no segment and does not say what a commit answers. So the order of the
     /// messages gives the number, and `requested` says whether a segment is eligible as the answer.
     /// One that is not counts as unsolicited. Scribe may have committed it on its own, but it can

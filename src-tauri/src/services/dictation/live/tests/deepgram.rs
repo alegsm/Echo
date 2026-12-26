@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 use tokio::io::AsyncReadExt;
-use tokio::time::Instant;
+use tokio::time::{self, Instant};
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::frame::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::Message;
@@ -15,6 +15,7 @@ use tokio_tungstenite::tungstenite::protocol::Message;
 use super::super::{LiveFailure, LIVE_DRAIN_TIMEOUT};
 use super::harness::*;
 use super::wire::Wire;
+use crate::audio::AudioCapturePolicy;
 use crate::providers::deepgram::Nova3Options;
 use crate::providers::live::deepgram::Nova3Live;
 
@@ -766,6 +767,245 @@ fn errors_that_leave_the_stream_open_change_nothing() {
         peer.finish(0, "sigue aquí").await;
         assert_text(live.session.finished().await, "sigue aquí");
     });
+}
+
+/// What Deepgram allows while the user speaks: 100 ms of audio every 80 ms, 1.25 times its speed.
+const GAP: Duration = Duration::from_millis(80);
+const MOMENT: Duration = Duration::from_millis(1);
+
+/// The samples of the audio that has arrived by now, one entry for each message.
+fn audio_so_far(peer: &mut Peer) -> Vec<Vec<i16>> {
+    let messages = peer.arrived().into_iter();
+    messages
+        .map(|sent| match sent {
+            Sent::Audio(samples) => samples,
+            other => panic!("expected audio, received {other:?}"),
+        })
+        .collect()
+}
+
+/// The audio messages of a whole recording. Only the last one may be short.
+fn messages(spoken: &[i16]) -> Vec<Sent> {
+    let chunks = spoken.chunks(CHUNK);
+    chunks.map(|chunk| Sent::Audio(chunk.to_vec())).collect()
+}
+
+/// Requires that one whole chunk leaves now, and adds it to `heard`.
+async fn one_leaves(peer: &mut Peer, heard: &mut Vec<i16>) {
+    settle().await;
+    let chunks = audio_so_far(peer);
+    let sizes: Vec<_> = chunks.iter().map(Vec::len).collect();
+    assert_eq!(sizes, [CHUNK]);
+    heard.extend(chunks.concat());
+}
+
+/// Requires that the next chunk leaves `GAP` from now and not a moment before.
+async fn one_leaves_after_the_gap(peer: &mut Peer, heard: &mut Vec<i16>) {
+    peer.expect_nothing_for(GAP - MOMENT).await;
+    time::advance(MOMENT).await;
+    one_leaves(peer, heard).await;
+}
+
+// Keep: Deepgram documents that it takes audio at 1.25 times the speed of speech and may slow
+// down what comes faster. Audio that waited for the connection must not leave in one burst.
+#[test]
+fn audio_that_waited_leaves_no_faster_than_deepgram_allows_while_the_user_speaks() {
+    run(async {
+        let key = Arc::new(KEY.into());
+        let (mut live, upgrade, _wire) = wired_upgrade(Protocol::Deepgram, key, ROOMY).await;
+        let spoken = speech(0, 12 * CHUNK);
+        let mut heard = Vec::new();
+        live.ingress.push(&spoken[..8 * CHUNK]).unwrap();
+        tick(Duration::from_millis(1_500)).await;
+        let mut peer = upgrade.open(Protocol::Deepgram).await;
+        one_leaves(&mut peer, &mut heard).await;
+        for _ in 0..3 {
+            one_leaves_after_the_gap(&mut peer, &mut heard).await;
+        }
+        // The session wakes late. That time is lost, and the next gap is a whole one.
+        time::advance(GAP + Duration::from_millis(200)).await;
+        one_leaves(&mut peer, &mut heard).await;
+        for _ in 0..3 {
+            one_leaves_after_the_gap(&mut peer, &mut heard).await;
+        }
+        // Speech that has caught up waits for nothing but the gap after the chunk before it.
+        for chunk in spoken[8 * CHUNK..11 * CHUNK].chunks(CHUNK) {
+            tick(Duration::from_millis(100)).await;
+            live.ingress.push(chunk).unwrap();
+            one_leaves(&mut peer, &mut heard).await;
+        }
+        tick(GAP / 2).await;
+        live.ingress.push(&spoken[11 * CHUNK..]).unwrap();
+        peer.expect_nothing_for(GAP / 2 - MOMENT).await;
+        time::advance(MOMENT).await;
+        one_leaves(&mut peer, &mut heard).await;
+        assert!(heard == spoken, "the audio changed");
+        // A gap that is over wakes nobody. What is left are the ten looks at the key in a second.
+        tick(GAP).await;
+        let looked = || live.session.control.signals().key_checks.get();
+        let before = looked();
+        for _ in 0..40 {
+            tick(Duration::from_millis(25)).await;
+        }
+        assert_eq!(looked() - before, 10);
+        peer.committed(0, "listo").await;
+        live.shows("listo", "").await;
+        completes(live, peer, "listo").await;
+    });
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stop {
+    /// The user stops, and the end of the recording follows.
+    Signal,
+    /// The recording ends, and nobody has stopped it.
+    Finish,
+    /// The recording is as long as one can be.
+    Limit,
+}
+
+// Keep: the pace is for the time while the user speaks. After the stop it would only delay the
+// text. The clock stands still from the stop to the result, so a chunk that still waited for a gap
+// would never arrive. The first two stops come over a real connection.
+#[test]
+fn a_stop_ends_the_gap_and_the_rest_leaves_at_once() {
+    for stop in [Stop::Signal, Stop::Finish, Stop::Limit] {
+        run(async {
+            let into_the_gap = GAP / 2;
+            let limit = Instant::now() + AudioCapturePolicy::default().maximum_capture_duration;
+            let (mut live, mut peer) = if stop == Stop::Limit {
+                let key = Arc::new(KEY.into());
+                let (live, upgrade, _) = wired_upgrade(Protocol::Deepgram, key, ROOMY).await;
+                // So that no ping is due at the limit itself.
+                tick(Duration::from_secs(1)).await;
+                let mut peer = upgrade.open(Protocol::Deepgram).await;
+                while Instant::now() < limit - into_the_gap {
+                    let left = limit - into_the_gap - Instant::now();
+                    tick(left.min(Duration::from_secs(2))).await;
+                    let idle = |sent: &Sent| matches!(sent, Sent::Ping | Sent::KeepAlive);
+                    assert!(peer.arrived().iter().all(idle), "more than an idle session");
+                    peer.flush().await;
+                }
+                (live, peer)
+            } else {
+                connected(Protocol::Deepgram).await
+            };
+            let spoken = speech(0, 7 * CHUNK + 37);
+            let (before, after) = spoken.split_at(5 * CHUNK + 700);
+            live.ingress.push(before).unwrap();
+            let mut heard = peer.audio(1).await;
+            peer.expect_nothing_for(into_the_gap - MOMENT).await;
+            time::advance(MOMENT).await;
+            let stopped = Instant::now();
+            match stop {
+                Stop::Signal => live.session.stop(stopped),
+                Stop::Limit => assert_eq!(stopped, limit),
+                Stop::Finish => {
+                    live.ingress.push(after).unwrap();
+                    live.ingress.finish();
+                }
+            }
+            if stop != Stop::Finish {
+                heard.extend(peer.audio(4).await);
+                // The microphone has not ended yet, so neither does the stream.
+                settle().await;
+                assert_eq!(peer.arrived(), [], "{stop:?}");
+                live.ingress.push(after).unwrap();
+                live.ingress.finish();
+            }
+            heard.extend(peer.audio(7 - heard.len() / CHUNK).await);
+            let Some(Sent::Audio(tail)) = peer.next().await else {
+                panic!("{stop:?}: the last samples are missing");
+            };
+            heard.extend(tail);
+            assert!(heard == spoken, "{stop:?}: the audio changed");
+            peer.finish(0, "toma nota").await;
+            assert_text(live.session.finished().await, "toma nota");
+            assert_eq!(Instant::now(), stopped, "{stop:?} took time");
+        });
+    }
+}
+
+// Keep: the three seconds run from the stop, whatever is still open then. Here that is the
+// connection, all of the audio and the answer.
+#[test]
+fn a_stop_before_the_connection_leaves_no_gap_and_no_more_time() {
+    run(async {
+        let key = Arc::new(KEY.into());
+        let (mut live, upgrade, _wire) = wired_upgrade(Protocol::Deepgram, key, ROOMY).await;
+        let spoken = speech(0, 9 * CHUNK + 37);
+        live.ingress.push(&spoken).unwrap();
+        let stopped = Instant::now();
+        stop(&mut live);
+        tick(Duration::from_millis(1_500)).await;
+        let mut peer = upgrade.open(Protocol::Deepgram).await;
+        settle().await;
+        let mut sent = peer.arrived();
+        assert_eq!(sent.pop(), Some(Sent::CloseStream));
+        assert!(sent == messages(&spoken), "the audio changed");
+        // Some of the text is final, but the last of it never comes.
+        peer.committed(0, "incompleto").await;
+        live.shows("incompleto", "").await;
+        let (finished, _) = ends(&mut live.session, LIVE_DRAIN_TIMEOUT).await;
+        assert_eq!(finished, Err(LiveFailure::DrainTimeout));
+        assert_eq!(stopped.elapsed(), LIVE_DRAIN_TIMEOUT);
+        assert_eq!(peer.rest().await, []);
+    });
+}
+
+// Keep: Deepgram holds a number or a date back until it knows how to write it, and may say it only
+// after `CloseStream`. To leave before that would lose the last words.
+#[test]
+fn the_last_words_may_come_only_after_the_request() {
+    let displaced = [
+        between(1_000, 3_000, "nos vemos el tres", false),
+        // It settles only the first half of what is open and takes the rest back.
+        between(1_000, 2_000, "nos vemos", true),
+    ];
+    let held = [
+        between(1_000, 2_000, "nos vemos", true),
+        between(2_000, 3_000, "el tres", false),
+    ];
+    let last = between(2_000, 3_200, "el 3 de mayo.", true);
+    let whole = "La cita: nos vemos el 3 de mayo.";
+    for end in ENDS {
+        for (case, before, last, expected) in [
+            ("held", &held, Some(&last), Ok(whole)),
+            ("displaced", &displaced, Some(&last), Ok(whole)),
+            ("held for ever", &held, None, Err(LiveFailure::Unfinished)),
+            // A known limit: nothing says that the words taken back are still owed.
+            ("never again", &displaced, None, Ok("La cita: nos vemos")),
+        ] {
+            run(async {
+                let (mut live, mut peer, _wire) = roomy().await;
+                let spoken = speech(0, 2 * CHUNK + 37);
+                live.ingress.push(&spoken).unwrap();
+                peer.say(between(0, 1_000, "La cita:", true)).await;
+                for message in before {
+                    peer.say(message.clone()).await;
+                }
+                stop(&mut live);
+                settle().await;
+                let mut sent = peer.arrived();
+                assert_eq!(sent.pop(), Some(Sent::CloseStream), "{case}");
+                assert!(sent == messages(&spoken), "{case}: the audio changed");
+                // Echo neither leaves nor asks again while Deepgram thinks.
+                let nearly = LIVE_DRAIN_TIMEOUT - Duration::from_millis(100);
+                peer.expect_nothing_for(nearly).await;
+                if let Some(last) = last {
+                    peer.say(last.clone()).await;
+                    settle().await;
+                    assert_eq!(peer.arrived(), [], "{case}: gone before the end");
+                }
+                peer.send(end.message()).await;
+                let finished = live.session.finished().await;
+                match expected {
+                    Ok(text) => assert_text(finished, text),
+                    Err(failure) => assert_eq!(finished, Err(failure), "{case}"),
+                }
+            });
+        }
+    }
 }
 
 // Keep: Deepgram closes a connection that hears nothing for about 12 s.

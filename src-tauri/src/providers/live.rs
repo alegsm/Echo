@@ -162,6 +162,9 @@ pub(crate) trait LiveAdapter: Send {
     /// Wraps mono samples at `SAMPLE_RATE`. `pcm16le` gives their bytes.
     fn audio(&self, samples: &[i16]) -> Frame;
     fn tail(&self) -> Tail;
+    /// The least time from one chunk of audio leaving to the next while the user speaks. After the
+    /// stop nothing holds audio back. `None` sets no pace.
+    fn audio_gap(&self) -> Option<Duration>;
     /// Reads one complete text message, whose size `transport` limits. `None` means it carries
     /// nothing the session needs. Neither documented protocol answers in binary, so the session
     /// refuses binary messages itself. `requested` says whether the message may answer an
@@ -199,6 +202,9 @@ impl LiveAdapter for Box<dyn LiveAdapter> {
     }
     fn tail(&self) -> Tail {
         (**self).tail()
+    }
+    fn audio_gap(&self) -> Option<Duration> {
+        (**self).audio_gap()
     }
     fn decode(&mut self, message: &str, requested: bool) -> Result<Option<LiveEvent>, Malformed> {
         (**self).decode(message, requested)

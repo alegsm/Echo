@@ -53,6 +53,7 @@ pub(super) struct Exchange<'a, A> {
     socket: Socket,
     keep_alive: Option<KeepAlive>,
     periodic: Option<PeriodicCommit>,
+    audio_gap: Option<Duration>,
     stop: StopActions,
     phase: Phase,
     timer: Pin<Box<Sleep>>,
@@ -86,6 +87,7 @@ impl<'a, A: LiveAdapter> Exchange<'a, A> {
         Self {
             keep_alive: task.adapter.keep_alive(),
             periodic: task.adapter.periodic_commit(),
+            audio_gap: task.adapter.audio_gap(),
             stop: task.adapter.stop(),
             task,
             socket,
@@ -225,7 +227,7 @@ impl<'a, A: LiveAdapter> Exchange<'a, A> {
             return Ok(false);
         }
         self.queue_due(now);
-        Ok(!self.outbox.is_empty() || self.poll_audio(context)?)
+        Ok(!self.outbox.is_empty() || self.poll_audio(now, context)?)
     }
 
     /// Called only while idle and before the final result.
@@ -280,6 +282,7 @@ impl<'a, A: LiveAdapter> Exchange<'a, A> {
                 Some(self.next_ping),
                 finishes.then(|| self.last_audio + self.stop.quiet),
                 keep_alive.map(|keep_alive| self.last_message + keep_alive.idle),
+                self.paced_until(now),
             ]);
         }
         moments
@@ -458,9 +461,20 @@ impl<'a, A: LiveAdapter> Exchange<'a, A> {
         self.request.is_some() && limit.is_some_and(|limit| limit <= spoken)
     }
 
+    /// Until when the gap after the last chunk holds back the next one, if it does. The gap runs
+    /// from the flush Echo observed, so a late wake-up is never made up for. The end of the
+    /// recording ends it at once: a stop wakes the session itself, and the capture limit is a
+    /// moment to wake up at.
+    fn paced_until(&self, now: Instant) -> Option<Instant> {
+        // The first chunk follows nothing.
+        let gap = self.audio_gap.filter(|_| self.task.samples_sent > 0)?;
+        let until = self.task.guard.records_until()?.min(self.last_audio + gap);
+        (now < until).then_some(until)
+    }
+
     /// Takes one chunk from the queue, or notes that there are no more.
-    fn poll_audio(&mut self, context: &mut Context<'_>) -> Result<bool, LiveFailure> {
-        if self.audio_ended || self.holds_audio() {
+    fn poll_audio(&mut self, now: Instant, context: &mut Context<'_>) -> Result<bool, LiveFailure> {
+        if self.audio_ended || self.holds_audio() || self.paced_until(now).is_some() {
             return Ok(false);
         }
         match self.task.audio.poll_recv(context) {

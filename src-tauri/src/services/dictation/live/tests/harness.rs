@@ -589,7 +589,11 @@ pub(crate) fn start_at(
         Protocol::Json => begin(JsonFixture { origin, opened }, key, true),
         Protocol::Binary => begin(BinaryFixture { origin, opened }, key, true),
         Protocol::Scribe => begin(scribe_at(&PLAIN, origin, opened), key, true),
-        Protocol::Deepgram => begin(deepgram_at(&MULTILINGUAL, origin, opened), key, true),
+        Protocol::Deepgram => {
+            // The app knows its adapter only behind this type, so what the box loses shows here.
+            let adapter = deepgram_at(&MULTILINGUAL, origin, opened);
+            begin(Box::new(adapter) as Box<dyn LiveAdapter>, key, true)
+        }
     }
 }
 
@@ -700,10 +704,20 @@ pub(crate) async fn wired(
     key: Arc<ResolvedKey>,
     room: usize,
 ) -> (Dictation, Peer, Wire) {
+    let (dictation, upgrade, wire) = wired_upgrade(protocol, key, room).await;
+    (dictation, upgrade.open(protocol).await, wire)
+}
+
+/// The same before the peer has answered the upgrade.
+pub(crate) async fn wired_upgrade(
+    protocol: Protocol,
+    key: Arc<ResolvedKey>,
+    room: usize,
+) -> (Dictation, Upgrade, Wire) {
     let (wire, client, server) = wire(room);
     let dictation = start_over(protocol, key, Some(Box::new(client)));
-    let peer = Upgrade::read(Box::new(server)).await.open(protocol).await;
-    (dictation, peer, wire)
+    let upgrade = Upgrade::read(Box::new(server)).await;
+    (dictation, upgrade, wire)
 }
 
 impl Dictation {
@@ -774,6 +788,9 @@ impl<A: LiveAdapter, F: FnMut() + Send> LiveAdapter for WhileReading<A, F> {
     }
     fn tail(&self) -> Tail {
         self.adapter.tail()
+    }
+    fn audio_gap(&self) -> Option<Duration> {
+        self.adapter.audio_gap()
     }
     fn decode(&mut self, message: &str, requested: bool) -> Result<Option<LiveEvent>, Malformed> {
         (self.act)();

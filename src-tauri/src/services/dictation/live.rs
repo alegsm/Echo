@@ -540,6 +540,13 @@ impl Guard {
         self.control.signals().drains_from(self.started) + LIVE_DRAIN_TIMEOUT
     }
 
+    /// When the recording ends at the latest, or `None` once the user has stopped or it has ended.
+    fn records_until(&self) -> Option<Instant> {
+        let signals = self.control.signals();
+        let stopped = signals.stop_requested.is_some();
+        (!stopped).then(|| signals.drains_from(self.started))
+    }
+
     /// Does `step` only while the session may go on, and lets no cancellation return between
     /// the check and the step. Cancellation comes first. `step` must not touch the signals.
     /// Every turn of a wait goes through here once, so a waiting session looks at its key no more

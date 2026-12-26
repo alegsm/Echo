@@ -90,6 +90,10 @@ impl LiveAdapter for JsonFixture {
         Tail::Padded
     }
 
+    fn audio_gap(&self) -> Option<Duration> {
+        None
+    }
+
     fn decode(&mut self, message: &str, _requested: bool) -> Result<Option<LiveEvent>, Malformed> {
         let message = parsed(message)?;
         Ok(match message["message_type"].as_str().ok_or(Malformed)? {
@@ -157,6 +161,10 @@ impl LiveAdapter for BinaryFixture {
 
     fn tail(&self) -> Tail {
         Tail::Padded
+    }
+
+    fn audio_gap(&self) -> Option<Duration> {
+        None
     }
 
     /// `is_final` alone makes text final. `speech_final` says only that the speaker paused.
