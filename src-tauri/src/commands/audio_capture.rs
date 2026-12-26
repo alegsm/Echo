@@ -177,11 +177,12 @@ async fn start_capture_with<R: tauri::Runtime>(
     let frozen = tauri::async_runtime::spawn_blocking(move || {
         let app = handle;
         let storage = app.state::<crate::storage::EchoStorage>();
-        let mut settings = storage
-            .read_settings()
-            .map_err(|_| CaptureErrorCode::CoordinatorUnavailable)?
-            .settings;
-        let saved_key = key_at_start(&app, &settings);
+        // Noted under the storage lock, so a key that is removed and found again in between cannot
+        // pass for the one these settings name.
+        let (current, saved_key) = storage
+            .read_settings_with(|settings| key_at_start(&app, settings))
+            .map_err(|_| CaptureErrorCode::CoordinatorUnavailable)?;
+        let mut settings = current.settings;
         let microphone_input = settings.microphone_input.take();
         let sound_volume = if settings.recording_sounds {
             settings.recording_sound_volume
@@ -203,6 +204,8 @@ async fn start_capture_with<R: tauri::Runtime>(
             .ok()
             .and_then(crate::services::polish::Instructions::selected);
         route.activity = activity;
+        // A live recording carries its key in `prepare_live` and never sends pieces.
+        route.saved_key = saved_key.filter(|_| !route.live);
         Ok((
             std::sync::Arc::new(route),
             saved_key,

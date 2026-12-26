@@ -14,7 +14,9 @@ use crate::storage::{
     EchoStorage, KeyStatus, LanguageMode, PersistedSettings, TranscriptionSource, PLATFORM,
 };
 
-use super::errors::{credential_error, credential_unavailable, no_key, settings_unavailable};
+use super::errors::{
+    credential_error, credential_unavailable, missing_key, no_key, settings_unavailable,
+};
 
 pub(super) fn read_persisted_settings(
     app: &AppHandle<impl tauri::Runtime>,
@@ -124,6 +126,7 @@ fn freeze_with(
         fallback: None,
         provider_id,
         live: false,
+        saved_key: None,
         language_context,
         language: settings.language.clone(),
         prompt,
@@ -264,29 +267,82 @@ fn saved_language_is_english(settings: &PersistedSettings) -> bool {
         .is_some_and(|primary| primary.eq_ignore_ascii_case("en"))
 }
 
-/// Reads the key a request needs. A live recording and one with a local fallback never get a key
+/// Reads the key that is saved now. A live recording and one with a local fallback never get a key
 /// that is known to be refused, and learn why they have none.
 pub(super) async fn resolve_credential(
     app: &AppHandle<impl tauri::Runtime>,
     settings: FrozenJobSettings,
 ) -> Result<ResolvedKey, SttJobError> {
-    let provider = settings.hosted_provider()?;
+    read_blocking(app, settings, resolve_for).await
+}
+
+/// Reads the key for one upload of a recording that is sent in pieces. Only the key that was
+/// saved when the recording started may carry it.
+pub(super) async fn resolve_key_at_start(
+    app: &AppHandle<impl tauri::Runtime>,
+    settings: FrozenJobSettings,
+) -> Result<ResolvedKey, SttJobError> {
+    read_blocking(app, settings, resolve_key_at_start_with).await
+}
+
+type Publish<'a> = &'a dyn Fn(&crate::storage::SettingsUpdate);
+type ReadKey = fn(
+    &credentials::CredentialService,
+    &EchoStorage,
+    &FrozenJobSettings,
+    Publish<'_>,
+) -> Result<ResolvedKey, SttJobError>;
+
+async fn read_blocking(
+    app: &AppHandle<impl tauri::Runtime>,
+    settings: FrozenJobSettings,
+    read: ReadKey,
+) -> Result<ResolvedKey, SttJobError> {
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let service = app.state::<credentials::CredentialService>();
-        let storage = app.state::<EchoStorage>();
-        let publish = |update: &crate::storage::SettingsUpdate| {
-            crate::commands::storage::events::emit_settings(&app, update)
-        };
-        if settings.live || settings.has_fallback() {
-            return service
-                .resolve_unrefused(&storage, provider, publish)
-                .map_err(no_key);
-        }
-        resolve_credential_with(&service, &storage, provider, publish)
+        read(
+            &app.state::<credentials::CredentialService>(),
+            &app.state::<EchoStorage>(),
+            &settings,
+            &|update| crate::commands::storage::events::emit_settings(&app, update),
+        )
     })
     .await
     .map_err(|_| credential_unavailable())?
+}
+
+fn resolve_for(
+    service: &credentials::CredentialService,
+    storage: &EchoStorage,
+    settings: &FrozenJobSettings,
+    publish: Publish<'_>,
+) -> Result<ResolvedKey, SttJobError> {
+    let provider = settings.hosted_provider()?;
+    if settings.live || settings.has_fallback() {
+        return service
+            .resolve_unrefused(storage, provider, publish)
+            .map_err(no_key);
+    }
+    resolve_credential_with(service, storage, provider, publish)
+}
+
+/// A key that changed since the start is not read. One that changes during the read, or that the
+/// read shows to be another one, is not handed out. A failed read keeps its own error.
+pub(super) fn resolve_key_at_start_with(
+    service: &credentials::CredentialService,
+    storage: &EchoStorage,
+    settings: &FrozenJobSettings,
+    publish: Publish<'_>,
+) -> Result<ResolvedKey, SttJobError> {
+    let saved = settings
+        .saved_key
+        .filter(|key| service.polish.is_current(*key))
+        .ok_or_else(missing_key)?;
+    let key = resolve_for(service, storage, settings, publish)?;
+    if key.reference() != saved || !key.is_current() {
+        return Err(missing_key());
+    }
+    Ok(key)
 }
 
 fn resolve_credential_with(

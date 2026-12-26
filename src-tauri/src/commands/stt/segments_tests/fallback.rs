@@ -590,7 +590,7 @@ impl SegmentProvider for Wired {
     ) -> Answer<'_> {
         Box::pin(async move {
             assert!(settings.has_fallback());
-            self.credential.use_one_key();
+            self.credential.yield_to_local();
             let resolve = || async {
                 self.lookups.fetch_add(1, Ordering::SeqCst);
                 Ok(self.saved.read())
@@ -715,7 +715,7 @@ fn a_piece_that_found_the_key_in_use_reads_no_other_after_it_is_dropped() {
         let mut seen = Vec::new();
         for end in ["refused", "switched"] {
             let cell = Arc::new(DictationCredential::default());
-            cell.use_one_key();
+            cell.yield_to_local();
             let (lookups, sent) = (AtomicUsize::new(0), AtomicUsize::new(0));
             let resolve = || async {
                 lookups.fetch_add(1, Ordering::SeqCst);

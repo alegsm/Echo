@@ -33,6 +33,7 @@ fn route(fallback: bool, voice_isolation: bool) -> FrozenJobSettings {
         }),
         provider_id: Some(crate::providers::ProviderId::DeepgramNova3),
         live: false,
+        saved_key: None,
         language_context: crate::services::dictation::LanguageContext::Automatic,
         language: None,
         prompt: None,

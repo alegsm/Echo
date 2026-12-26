@@ -154,6 +154,9 @@ pub struct FrozenJobSettings {
     pub provider_id: Option<ProviderId>,
     /// Whether the live version of that model receives the recording while the user speaks.
     pub live: bool,
+    /// The key that was saved when a recording sent in pieces started. No other key may carry it,
+    /// and without one nothing of it is uploaded.
+    pub(crate) saved_key: Option<super::credentials::polish::KeyRef>,
     pub language_context: LanguageContext,
     /// Recognition and History evidence, independent of Polish preferences.
     pub language: Option<String>,
@@ -351,6 +354,12 @@ pub(crate) trait SegmentProvider: Send + Sync {
 
     /// Whether the key behind the replies so far is still the saved one.
     fn key_is_current(&self) -> bool {
+        true
+    }
+
+    /// Whether any request of this recording has started. A provider that does not say counts as one
+    /// that has.
+    fn has_sent(&self) -> bool {
         true
     }
 
@@ -798,7 +807,7 @@ impl SegmentedDictation {
                         if error.code == SttJobErrorCode::JobCanceled {
                             state.canceled = true;
                             Self::wake_dispatchers(&mut state);
-                        } else if settings.local.is_some() {
+                        } else if settings.local.is_some() || self.never_had_a_key(&error) {
                             state.error = Some(error);
                             state.results.clear();
                             Self::wake_dispatchers(&mut state);
@@ -822,6 +831,14 @@ impl SegmentedDictation {
             self.cleanup_canceled(&state);
             let _ = self.changed.try_send(());
         }
+    }
+
+    /// Whether `error` says that this recording has no key and nothing of it was sent. No request
+    /// can follow then, so it ends with that error and not with a gap.
+    fn never_had_a_key(&self, error: &SttJobError) -> bool {
+        error.code == SttJobErrorCode::MissingProviderKey
+            && error.stage == SttJobStage::Credential
+            && !self.provider.has_sent()
     }
 
     fn publish_status(&self, job: &ActiveJob, ordinal: u32, status: PartialTranscriptStatus) {

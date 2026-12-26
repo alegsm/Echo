@@ -106,6 +106,7 @@ fn settings() -> FrozenJobSettings {
         fallback: None,
         provider_id: Some(ProviderId::GroqWhisperTurbo),
         live: false,
+        saved_key: None,
         language_context: crate::services::dictation::LanguageContext::Fixed("en".into()),
         language: Some("en".to_string()),
         prompt: Some("Echo, Sample".to_string()),

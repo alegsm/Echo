@@ -37,7 +37,8 @@ use super::errors::{
 };
 use super::pipeline::{self, TranscriptionContext};
 use super::settings::{
-    nova_3_options, open_fallback, record_key_status, resolve_credential, scribe_options,
+    nova_3_options, open_fallback, record_key_status, resolve_credential, resolve_key_at_start,
+    scribe_options,
 };
 use super::{TranscribeArtifactRequest, TranscribeArtifactResult};
 
@@ -140,7 +141,7 @@ struct NativeProvider<R: tauri::Runtime> {
     loopback: Option<Loopback>,
 }
 
-/// Answers the requests of a recording with a local fallback on this machine.
+/// Answers the pieces of a recording on this machine.
 #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
 #[derive(Clone)]
 struct Loopback {
@@ -205,16 +206,21 @@ impl<R: tauri::Runtime> SegmentProvider for NativeProvider<R> {
         Box::pin(async move {
             let provider = settings.hosted_provider()?;
             if settings.has_fallback() {
-                self.credential.use_one_key();
+                self.credential.yield_to_local();
             }
             let resolve_settings = settings.clone();
             transcribe_segment_with(
                 &self.credential,
                 can_dispatch,
-                move || resolve_credential(&self.app, resolve_settings),
+                move || resolve_key_at_start(&self.app, resolve_settings),
                 move |key| async move {
                     let request = pipeline::build_wav_request(audio, &settings);
                     let key = key.as_str();
+                    #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+                    if let Some(server) = &self.loopback {
+                        let (client, origin) = (&server.client, &server.origin);
+                        return providers::send_once(client, provider, &request, key, origin).await;
+                    }
                     if !settings.has_fallback() {
                         return providers::transcribe_segment(
                             &self.client,
@@ -223,11 +229,6 @@ impl<R: tauri::Runtime> SegmentProvider for NativeProvider<R> {
                             key,
                         )
                         .await;
-                    }
-                    #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
-                    if let Some(server) = &self.loopback {
-                        let (client, origin) = (&server.client, &server.origin);
-                        return providers::send_once(client, provider, &request, key, origin).await;
                     }
                     providers::transcribe_once(provider, &request, key).await
                 },
@@ -283,13 +284,16 @@ impl<R: tauri::Runtime> SegmentProvider for NativeProvider<R> {
         self.credential.is_current()
     }
 
+    fn has_sent(&self) -> bool {
+        self.credential.has_sent()
+    }
+
     fn retire(&self) {
         self.credential.retire();
     }
 
     fn live_key(&self, settings: FrozenJobSettings, saved: Option<KeyRef>) -> KeyFuture<'_> {
         Box::pin(async move {
-            self.credential.use_one_key();
             let service = self.app.state::<CredentialService>();
             let saved = saved
                 .filter(|key| service.polish.is_current(*key))
@@ -1005,9 +1009,9 @@ fn scribe_live(route: &FrozenJobSettings) -> Option<ScribeLive> {
     route.live.then(|| ScribeLive::new(&scribe_options(route)))
 }
 
-/// The saved key of the Hosted model in `settings`, for `prepare_live`. Call it with the settings
-/// that the recording is frozen from, right after they were read. It looks only into Echo's
-/// memory. A recording that is not live ignores the answer.
+/// The saved key of the Hosted model in `settings`, which is the only one that may carry the
+/// recording frozen from them. Call it inside the read of those settings, before another write can
+/// land. It looks only into Echo's memory.
 pub(crate) fn key_at_start(
     app: &AppHandle<impl tauri::Runtime>,
     settings: &PersistedSettings,

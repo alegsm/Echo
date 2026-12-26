@@ -138,8 +138,20 @@ impl EchoStorage {
 
     /// The settings the app uses. Groq's key metadata describes the selected item.
     pub fn read_settings(&self) -> StorageResult<SettingsEnvelope> {
+        let (settings, ()) = self.read_settings_with(|_| ())?;
+        Ok(settings)
+    }
+
+    /// The same settings, and what `note` answers about them before any other write can land.
+    /// `note` must be short and must not re-enter storage.
+    pub(crate) fn read_settings_with<T>(
+        &self,
+        note: impl FnOnce(&PersistedSettings) -> T,
+    ) -> StorageResult<(SettingsEnvelope, T)> {
         let connection = self.lock()?;
-        super::credentials::project(&connection, read(&connection)?)
+        let current = super::credentials::project(&connection, read(&connection)?)?;
+        let noted = note(&current.settings);
+        Ok((current, noted))
     }
 
     /// Keep the validated revision stable through one short, nonblocking action.

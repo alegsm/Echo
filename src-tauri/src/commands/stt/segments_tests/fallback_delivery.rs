@@ -1,6 +1,7 @@
 //! The app around a local fallback: a real request to a server on this machine, saved keys in
 //! memory, a temporary History and one delivery. The local engine answers in this process.
 mod settings_change;
+mod start_key;
 use super::super::{execute, interrupted_action, recover, Loopback, TranscribeArtifactRequest};
 use super::fallback::{chosen, Helper};
 use super::*;
@@ -1394,8 +1395,8 @@ fn a_refusal_not_saved_yet_already_keeps_the_refused_key_from_being_sent() {
     tauri::async_runtime::block_on(dictate_during_a_refusal(false));
 }
 
-/// Three pieces of a recording whose key cannot be looked up. With a fallback the store works
-/// again after the first piece and holds a good key. Answers the key status after that piece.
+/// Three pieces of a recording whose key cannot be looked up. The store works again after the
+/// first piece and holds a good key. Answers the key status after that piece.
 async fn dictate_without_a_usable_key(
     fallback: Option<HostedFallback>,
     eligible: bool,
@@ -1424,14 +1425,10 @@ async fn dictate_without_a_usable_key(
         if piece == 1 {
             status = f.key_status();
         }
-        if configured {
-            assert_eq!(lookups(), usize::from(piece == 1), "piece {piece}");
-            f.store.deny_reads(false);
-            f.save_key("synthetic-2");
-            f.store.reset_calls();
-        } else {
-            assert_eq!(lookups(), piece);
-        }
+        assert_eq!(lookups(), usize::from(piece == 1), "piece {piece}");
+        f.store.deny_reads(false);
+        f.save_key("synthetic-2");
+        f.store.reset_calls();
     }
     let request = f.stop("first", session);
     let result = f.execute(&request).await.unwrap();
@@ -1445,15 +1442,14 @@ async fn dictate_without_a_usable_key(
         let gaps = ["[Transcription gap]"; 3].join(" ");
         assert_eq!(result.transcript.text, gaps);
     }
-    // The repair of a short recording asks once more, and only without a fallback.
-    assert_eq!(lookups(), if configured { 0 } else { 4 });
+    assert_eq!(lookups(), 0, "the store was asked again");
     status
 }
 
-// Keep: a store that cannot be read says nothing about the key, so the pieces stay gaps. With a
-// fallback the first lookup is the only one. Without one every piece asks, as it always has.
+// Keep: a store that cannot be read says nothing about the key, so the pieces stay gaps, with a
+// fallback and without one. The first lookup of a recording is the only one.
 #[test]
-fn an_unreadable_store_is_asked_once_when_a_fallback_is_set() {
+fn an_unreadable_store_is_asked_once_and_leaves_gaps() {
     tauri::async_runtime::block_on(async {
         for fallback in [None, Some(chosen())] {
             dictate_without_a_usable_key(fallback, false, &|store| store.deny_reads(true)).await;
