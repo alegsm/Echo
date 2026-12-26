@@ -887,6 +887,151 @@ fn local_text_passes_once_through_the_correction_that_is_still_allowed() {
     });
 }
 
+// Keep: History keeps the words a correction changed, and nothing else that leaves native code
+// carries them. The log facade accepts one logger per process, so this runs in a child process.
+#[test]
+fn the_text_before_a_correction_reaches_the_dashboard_list_and_nothing_else() {
+    use crate::services::polish::{HostedFixture, Ready};
+    const CHILD: &str = "ECHO_TEST_ORIGINAL_TEXT_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        let status = crate::test_support::clear_child_environment(&mut command)
+            .env(CHILD, "1")
+            .args([
+                "--exact",
+                "commands::stt::segments::tests::fallback_delivery::the_text_before_a_correction_reaches_the_dashboard_list_and_nothing_else",
+                "--nocapture",
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    struct Lines(Mutex<Vec<String>>);
+    static LINES: Lines = Lines(Mutex::new(Vec::new()));
+    impl log::Log for Lines {
+        fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+            true
+        }
+        fn log(&self, record: &log::Record<'_>) {
+            self.0.lock().unwrap().push(record.args().to_string());
+        }
+        fn flush(&self) {}
+    }
+    log::set_logger(&LINES).unwrap();
+    log::set_max_level(log::LevelFilter::Trace);
+
+    const SPOKEN: &str = "we heard quibble about sample today";
+    const REPLACED: &str = "we heard quibble about replaced today";
+    const EDIT: &str = "We heard about replaced today.";
+    // Only the text before the correction holds this word.
+    const MARKER: &str = "quibble";
+    tauri::async_runtime::block_on(async {
+        for (case, reply, saved, original) in [
+            ("hosted speech", Some(EDIT), EDIT, Some(REPLACED)),
+            ("local fallback", Some(EDIT), EDIT, Some(REPLACED)),
+            ("hosted correction", Some(EDIT), EDIT, Some(REPLACED)),
+            ("same text", Some(REPLACED), REPLACED, None),
+            ("failed", None, REPLACED, None),
+            ("off", None, REPLACED, None),
+            ("refused by the database", Some(EDIT), EDIT, None),
+        ] {
+            let f = if case == "local fallback" {
+                failing()
+            } else {
+                Fixture::new(words(SPOKEN))
+            };
+            *f.helper.words.lock().unwrap() = Some(SPOKEN);
+            f.patch(json!({"debugLoggingEnabled": true}));
+            let storage = f.app.state::<EchoStorage>();
+            let settings = storage.read_settings().unwrap();
+            let runtime = f.app.state::<EchoRuntime>();
+            runtime
+                .replace_persisted_settings(settings.revision, &settings.settings)
+                .unwrap();
+            let connection = rusqlite::Connection::open(&f.db).unwrap();
+            if case == "refused by the database" {
+                connection
+                    .execute_batch("CREATE TRIGGER refuse BEFORE INSERT ON transcript_originals BEGIN SELECT RAISE(ABORT,'fixture'); END;")
+                    .unwrap();
+            }
+            let events = Arc::<Mutex<Vec<String>>>::default();
+            for name in [
+                "echo-desktop-state",
+                "echo-stt-job",
+                "echo-history-committed",
+            ] {
+                let events = events.clone();
+                f.app.listen_any(name, move |event| {
+                    events.lock().unwrap().push(event.payload().to_owned());
+                });
+            }
+
+            let request = f.record("first").await;
+            let entry = f.entry("first");
+            let hosted = (case == "hosted correction").then(HostedFixture::gpt);
+            if let Some(hosted) = &hosted {
+                hosted.reply(REPLACED, EDIT, Arc::default());
+                let ready = hosted.polish.ready().unwrap();
+                assert!(entry.run.polish.set(ready).is_ok());
+                assert!(entry.run.polish_markers.set(hosted.markers()).is_ok());
+            } else if case != "off" {
+                let ready = Ready::new(move |_| {
+                    let reply = reply.map(|text| {
+                        let content = json!({"dictation": text}).to_string();
+                        let message = json!({"role": "assistant", "content": content});
+                        let reply = json!({"choices": [
+                            {"finish_reason": "stop", "message": message}
+                        ]});
+                        reply.to_string().into_bytes()
+                    });
+                    Box::pin(async move { reply.ok_or(()) })
+                });
+                assert!(entry.run.polish.set(ready).is_ok());
+            }
+            LINES.0.lock().unwrap().clear();
+            events.lock().unwrap().clear();
+            let result = f.execute(&request).await.unwrap();
+
+            let id = result.transcript.id.as_str();
+            let written = result.persistence.saved;
+            assert_eq!(result.transcript.text, saved, "{case}");
+            assert_eq!(written, case != "refused by the database", "{case}");
+            let page = storage.list_history(10, None).unwrap();
+            let mut page = serde_json::to_value(page).unwrap();
+            assert_eq!(page["totalCount"], u64::from(written), "{case}");
+            let listed = page.as_object_mut().unwrap().remove("originals");
+            assert_eq!(listed, original.map(|text| json!({ id: text })), "{case}");
+            let snapshot = serde_json::to_value(runtime.desktop_snapshot().unwrap()).unwrap();
+            if !written {
+                let warning = "history_write_failed";
+                assert_eq!(result.persistence.error_code, Some(warning));
+                assert_eq!(snapshot["snapshot"]["lastError"], warning);
+            }
+
+            // What the overlay may read of the entry on screen.
+            let read = storage.get_transcript(id).unwrap();
+            if saved == EDIT {
+                for (carrier, text, holds_entry) in [
+                    ("job result", json!(result).to_string(), true),
+                    ("runtime state", snapshot.to_string(), true),
+                    ("events", events.lock().unwrap().join("\n"), true),
+                    ("overlay read", json!(read).to_string(), written),
+                    ("rest of the page", page.to_string(), written),
+                ] {
+                    assert_eq!(text.contains(EDIT), holds_entry, "{case}: {carrier}");
+                    assert!(!text.contains(MARKER), "{case}: {carrier}");
+                }
+                let lines = LINES.0.lock().unwrap().join("\n");
+                assert!(lines.contains("outcome=accepted"), "{case}: {lines}");
+                assert!(!lines.contains(MARKER), "{case}: log");
+            }
+            // The user still gets the final text once, saved or not.
+            f.check_one_delivery(&request, &result);
+        }
+    });
+}
+
 // Keep: one OpenAI key can serve speech and GPT-6 Luna. When OpenAI refuses it for speech, the
 // permission for correction ends before the local text is there, so the refused key is not sent
 // again and the text stays on this computer. Another failure says nothing about the key.

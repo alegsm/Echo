@@ -14,7 +14,7 @@
   import './history-panel.css';
   import { getDashboardContext } from '../context.js';
   import { localLabel, localName, needsHostedModel, providerOptions, retiredModels, scribeLive } from '#lib/core/settings.ts';
-  import type { TranscriptRecord } from '#lib/core/transcript.ts';
+  import type { HistoryEntry, TranscriptRecord } from '#lib/core/transcript.ts';
   import AlertBanner from '../AlertBanner.svelte';
   import HistoryConfirmations from './HistoryConfirmations.svelte';
   import PageHeader from '../layout/PageHeader.svelte';
@@ -32,7 +32,7 @@
   let latest = $derived(records[0]);
   let days = $derived([...new Set(records.slice(1).map((record) => dayLabel(record.createdAt)))]);
 
-  const { mount, dispose, loadHistory, refreshTotalCount, loadMore, copyTranscript, deleteTranscript, clearHistory,
+  const { mount, dispose, loadHistory, refreshTotalCount, loadMore, copyTranscript, copyOriginal, deleteTranscript, clearHistory,
     selectRetention, applyRetention, retentionLabel } = createHistoryController(ctx, viewState, {
     tick, deleteButtons: () => [...document.querySelectorAll<HTMLButtonElement>('[data-history-delete]')],
     focusHeading: () => document.querySelector<HTMLElement>('.history-panel h1')?.focus(),
@@ -104,6 +104,7 @@
             {@render transcriptActions(latest, true)}
           </header>
           <p class="transcript">{latest.text}</p>
+          {@render original(latest)}
         </article>
       {/if}
       {#each days as day}
@@ -116,6 +117,7 @@
                 <div>
                   <div class="history-source">{sourceLabel(record)}</div>
                   <p class="transcript">{record.text}</p>
+                  {@render original(record)}
                 </div>
                 {@render transcriptActions(record)}
               </li>
@@ -134,15 +136,31 @@
   </div>
 </div>
 
+{#snippet copyButton(what: string, record: TranscriptRecord, copied: boolean, labelled: boolean, onclick: () => void)}
+  <button type="button" aria-label={`${copied ? 'Copied' : 'Copy'} ${what} from ${dayLabel(record.createdAt)} ${timeLabel(record.createdAt)}`} title={copied ? 'Copied' : 'Copy'} {onclick}>
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+      {#if copied}<path d="m5 12 4 4L19 6" />
+      {:else}<rect x="8" y="8" width="12" height="12" rx="2" /><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3" />{/if}
+    </svg>
+    {#if labelled}<span>{copied ? 'Copied' : 'Copy'}</span>{/if}
+  </button>
+{/snippet}
+
+{#snippet original(entry: HistoryEntry)}
+  {#if entry.originalText !== undefined}
+    <details bind:open={viewState.openOriginals[entry.id]}>
+      <summary>Before AI Correction</summary>
+      <p class="transcript">{entry.originalText}</p>
+      <div class="history-row-actions labelled">
+        {@render copyButton('text before AI Correction', entry, viewState.copiedOriginalId === entry.id, true, () => copyOriginal(entry))}
+      </div>
+    </details>
+  {/if}
+{/snippet}
+
 {#snippet transcriptActions(record: TranscriptRecord, labelled = false)}
   <div class="history-row-actions" class:labelled>
-    <button type="button" aria-label={`${viewState.copiedId === record.id ? 'Copied' : 'Copy'} transcript from ${dayLabel(record.createdAt)} ${timeLabel(record.createdAt)}`} title={viewState.copiedId === record.id ? 'Copied' : 'Copy'} onclick={() => copyTranscript(record)}>
-      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
-        {#if viewState.copiedId === record.id}<path d="m5 12 4 4L19 6" />
-        {:else}<rect x="8" y="8" width="12" height="12" rx="2" /><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3" />{/if}
-      </svg>
-      {#if labelled}<span>{viewState.copiedId === record.id ? 'Copied' : 'Copy'}</span>{/if}
-    </button>
+    {@render copyButton('transcript', record, viewState.copiedId === record.id, labelled, () => copyTranscript(record))}
     <button type="button" class="danger" aria-label={`Delete transcript from ${dayLabel(record.createdAt)} ${timeLabel(record.createdAt)}`} title="Delete" data-history-delete={record.id} onclick={() => (viewState.pendingDelete = record)}>
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7M14 10v7" /></svg>
       {#if labelled}<span>Delete</span>{/if}
@@ -165,5 +183,7 @@
 
 <style>
   .history-source { font: var(--t-meta); color: var(--echo-fg-2); margin-bottom: 4px; overflow-wrap: anywhere; }
+  details { margin-top: 4px; }
+  summary { padding: 6px 0; color: var(--echo-fg); font: var(--t-meta); cursor: pointer; }
   .setup-entry { align-self: flex-start; padding: 6px 4px; border: 0; background: transparent; color: var(--echo-fg-2); font: var(--t-meta); cursor: pointer; }
 </style>

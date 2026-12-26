@@ -24,6 +24,8 @@ type HistoryPage = {
   cleanupStatus: CleanupStatus;
   nextCursor?: HistoryCursor;
   records: RevisedTranscript[];
+  /** By transcript ID, the text before the AI Correction that changed it. Absent when no record on the page has one. */
+  originals?: Record<string, string>;
   revision: number;
   totalCount: number;
 };

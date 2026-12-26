@@ -134,6 +134,10 @@ pub fn initialize(connection: &Connection) -> StorageResult<()> {
            transcript_id TEXT PRIMARY KEY REFERENCES transcripts(id) ON DELETE CASCADE,
            hosted_provider_id TEXT NOT NULL
          );
+         CREATE TABLE IF NOT EXISTS transcript_originals(
+           transcript_id TEXT PRIMARY KEY REFERENCES transcripts(id) ON DELETE CASCADE,
+           text TEXT NOT NULL
+         );
          INSERT OR IGNORE INTO schema_meta(key,value) VALUES('schema_version','1');
          INSERT OR IGNORE INTO history_meta(id,revision) VALUES(1,0);
          COMMIT;",

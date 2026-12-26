@@ -576,6 +576,10 @@ pub struct HistoryPage {
     pub purged: bool,
     pub revision: u64,
     pub records: Vec<StoredTranscript>,
+    /// By transcript ID, the text before the AI Correction that changed it. It stays out of
+    /// `TranscriptRecord`, which job results, the runtime state and the overlay also receive.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub originals: BTreeMap<String, String>,
     pub next_cursor: Option<HistoryCursor>,
     pub total_count: u64,
 }

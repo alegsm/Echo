@@ -35,3 +35,9 @@ export type TranscriptRecord = {
   source: 'web' | 'desktop';
   errorCode?: EchoErrorCode;
 };
+
+/** A transcript as the dashboard's History list shows it. */
+export type HistoryEntry = TranscriptRecord & {
+  /** The text before the AI Correction that changed it. Only the list carries it, never a result, state or event. */
+  originalText?: string;
+};

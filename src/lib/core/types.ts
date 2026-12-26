@@ -1,6 +1,6 @@
 import type { EchoSettings, TranscriptionSource } from './settings';
 import type { ProviderId, RetiredAccount } from './settings';
-import type { TranscriptRecord } from './transcript';
+import type { HistoryEntry, TranscriptRecord } from './transcript';
 
 export type MicrophoneInput = { id: string | null; label: string; selectable: boolean };
 
@@ -165,7 +165,9 @@ export interface EchoRuntime {
   retryLocal(id: number): Promise<void>;
   dismissLocal(id: number): Promise<void>;
   copyTranscript(id: string): Promise<void>;
-  listHistory(limit: number): Promise<TranscriptRecord[]>;
+  /** Copies the entry's text before AI Correction, as the list gave it. */
+  copyOriginalText(entry: HistoryEntry): Promise<void>;
+  listHistory(limit: number): Promise<HistoryEntry[]>;
   getHistoryCount(): Promise<number>;
   deleteTranscript(id: string): Promise<number>;
   clearHistory(): Promise<number>;

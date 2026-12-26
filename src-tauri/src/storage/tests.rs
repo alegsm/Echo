@@ -3068,3 +3068,230 @@ fn scribe_mode_refuses_unknown_empty_and_repeated_values() {
     assert!(storage.update_settings(0, regular).is_err(), "stale");
     assert_eq!(storage.read_settings().unwrap(), before);
 }
+
+/// Saves `record` as a dictation whose text was `original` before AI Correction.
+fn append_corrected(
+    storage: &EchoStorage,
+    record: TranscriptRecord,
+    original: &str,
+) -> StorageResult<HistoryMutation> {
+    storage.corrected_transcript_writer(original.into(), None)(record)
+}
+
+/// The transcripts and the earlier texts in the database, orphans included.
+fn saved_ids(db: &Connection) -> [Vec<String>; 2] {
+    [
+        "SELECT id FROM transcripts ORDER BY id",
+        "SELECT transcript_id FROM transcript_originals ORDER BY transcript_id",
+    ]
+    .map(|sql| {
+        let mut statement = db.prepare(sql).unwrap();
+        let ids = statement.query_map([], |row| row.get(0)).unwrap();
+        ids.map(Result::unwrap).collect()
+    })
+}
+
+// Keep: the text before AI Correction and its entry are written together or not at all, under
+// the same limits, and only the History page returns it.
+#[test]
+fn an_earlier_text_is_written_with_its_entry_or_not_at_all() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("history.sqlite3");
+    let storage = initialized(&path);
+    let db = Connection::open(&path).unwrap();
+    let row = |id: &str, hour: u32| transcript(id, &format!("9998-01-01T{hour:02}:00:00Z"));
+    let none: [Vec<String>; 2] = Default::default();
+
+    for refuse in [
+        "BEFORE INSERT ON transcript_originals",
+        "BEFORE INSERT ON transcripts",
+        "BEFORE UPDATE ON history_meta",
+    ] {
+        db.execute_batch(&format!(
+            "CREATE TRIGGER refuse {refuse} BEGIN SELECT RAISE(ABORT,'fixture'); END;"
+        ))
+        .unwrap();
+        let refused = append_corrected(&storage, row("a", 1), "um hello");
+        assert_eq!(refused.unwrap_err(), StorageError::Database, "{refuse}");
+        db.execute_batch("DROP TRIGGER refuse").unwrap();
+        assert_eq!(saved_ids(&db), none, "{refuse}");
+    }
+    let limit = "x".repeat(MAX_TRANSCRIPT_BYTES);
+    let refused = append_corrected(&storage, row("a", 1), &format!("{limit}x"));
+    assert_eq!(
+        refused.unwrap_err(),
+        StorageError::Validation("transcript.text")
+    );
+    assert_eq!(saved_ids(&db), none);
+    let empty = storage.list_history(10, None).unwrap();
+    assert_eq!((empty.revision, empty.total_count), (0, 0));
+
+    append_corrected(&storage, row("largest", 1), &limit).unwrap();
+    append_corrected(&storage, row("same", 2), "hello").unwrap();
+    let saved = append_corrected(&storage, row("changed", 3), "um  hello\n").unwrap();
+    append_corrected(&storage, row("spaces", 4), "hello ").unwrap();
+    storage.append_transcript(row("plain", 5)).unwrap();
+    assert_eq!(saved_ids(&db)[1], ["changed", "largest", "spaces"]);
+
+    // Each page names the earlier texts of its own entries and of no others.
+    let originals = |page: &HistoryPage| serde_json::to_value(page).unwrap()["originals"].clone();
+    let first = storage.list_history(3, None).unwrap();
+    assert_eq!(
+        originals(&first),
+        serde_json::json!({"changed": "um  hello\n", "spaces": "hello "})
+    );
+    let last = storage.list_history(3, first.next_cursor.clone()).unwrap();
+    assert_eq!(originals(&last), serde_json::json!({ "largest": limit }));
+    let newest = storage.list_history(1, None).unwrap();
+    assert_eq!(newest.records[0].record.id, "plain");
+    assert!(serde_json::to_value(newest)
+        .unwrap()
+        .get("originals")
+        .is_none());
+
+    // A delivery report changes the entry, not the earlier text, and returns none of it.
+    let delivered = storage
+        .update_transcript_delivery("changed", 1, "copied", None)
+        .unwrap();
+    let read = storage.get_transcript("changed").unwrap();
+    assert_eq!(read, delivered.transcript);
+    for reply in [
+        serde_json::to_string(&saved).unwrap(),
+        serde_json::to_string(&delivered).unwrap(),
+        serde_json::to_string(&read).unwrap(),
+        serde_json::to_string(&first.records).unwrap(),
+    ] {
+        assert!(reply.contains("hello") && !reply.contains("um "), "{reply}");
+    }
+    assert_eq!(
+        originals(&storage.list_history(3, None).unwrap()),
+        originals(&first)
+    );
+}
+
+// Keep: no way to remove an entry leaves the user's earlier words behind, in a row or in the
+// freed pages of the file. A damaged entry counts too, and so does an older build, which knows
+// nothing of the table and deletes with foreign keys on, as 0.3.2, 0.4.0 and 0.5.2 do.
+#[test]
+fn an_earlier_text_leaves_the_database_with_its_entry() {
+    const EARLIER: &str = "quibble before the correction";
+    for removal in [
+        "delete",
+        "damaged delete",
+        "clear",
+        "retention purge",
+        "retention at launch",
+        "retention on list",
+        "shorter retention",
+        "older build",
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("history.sqlite3");
+        let storage = initialized(&path);
+        let db = Connection::open(&path).unwrap();
+        for id in ["gone", "kept"] {
+            let row = transcript(id, "9998-01-01T00:00:00Z");
+            append_corrected(&storage, row, &format!("{EARLIER} {id}")).unwrap();
+        }
+        assert_eq!(saved_ids(&db), [["gone", "kept"], ["gone", "kept"]]);
+        let expire = |date: &str| {
+            db.execute(
+                "UPDATE transcripts SET created_at=?1 WHERE id='gone'",
+                [date],
+            )
+            .unwrap();
+        };
+        let mut left = vec!["kept"];
+        match removal {
+            "delete" => drop(storage.delete_transcript("gone", 1).unwrap()),
+            "damaged delete" => {
+                db.execute_batch("UPDATE transcripts SET timings_json='{' WHERE id='gone'")
+                    .unwrap();
+                assert!(storage.list_history(10, None).is_err());
+                storage.delete_transcript("gone", 1).unwrap();
+            }
+            "clear" => {
+                storage.clear_history(2).unwrap();
+                left.clear();
+            }
+            "retention purge" => {
+                expire("9997-01-01T00:00:00Z");
+                storage
+                    .purge_history(Some(1), "9998-01-01T00:00:00Z")
+                    .unwrap();
+            }
+            "retention at launch" => {
+                expire("2000-01-01T00:00:00Z");
+                initialized(&path);
+            }
+            "retention on list" => {
+                expire("2000-01-01T00:00:00Z");
+                assert!(storage.list_history(10, None).unwrap().purged);
+            }
+            "shorter retention" => {
+                expire("2000-01-01T00:00:00Z");
+                let days = PatchValue::Value(Some(7));
+                let patch = SettingsPatch {
+                    history_retention_days: days,
+                    ..Default::default()
+                };
+                storage.update_settings(0, patch).unwrap();
+            }
+            "older build" => {
+                let old = Connection::open(&path).unwrap();
+                super::database::enable_secure_delete(&old).unwrap();
+                old.pragma_update(None, "foreign_keys", true).unwrap();
+                old.execute("DELETE FROM transcripts WHERE id='gone'", [])
+                    .unwrap();
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(saved_ids(&db), [left.clone(), left.clone()], "{removal}");
+        let page = storage.list_history(10, None).unwrap();
+        assert_eq!(Vec::from_iter(page.originals.keys()), left, "{removal}");
+
+        // The last connection folds the write-ahead log into the file.
+        drop((db, storage));
+        let bytes = std::fs::read(&path).unwrap();
+        let holds = |id: &str| {
+            let text = format!("{EARLIER} {id}");
+            bytes
+                .windows(text.len())
+                .any(|part| part == text.as_bytes())
+        };
+        assert!(!holds("gone"), "{removal}");
+        assert_eq!(holds("kept"), !left.is_empty(), "{removal}");
+    }
+}
+
+// Keep: a database from before the table opens with every entry, gains the table and stays at
+// schema version 1, which is the only version an older build opens.
+#[test]
+fn a_database_without_earlier_texts_opens_and_keeps_its_entries() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("history.sqlite3");
+    let storage = initialized(&path);
+    let old = transcript("old", "9998-01-01T00:00:00Z");
+    storage.append_transcript(old.clone()).unwrap();
+    drop(storage);
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch("DROP TABLE transcript_originals").unwrap();
+
+    let storage = initialized(&path);
+    let page = storage.list_history(10, None).unwrap();
+    assert_eq!(page.records[0].record, old);
+    assert!(page.originals.is_empty());
+    append_corrected(&storage, transcript("new", "9998-01-02T00:00:00Z"), "um").unwrap();
+    assert_eq!(saved_ids(&db), [vec!["new", "old"], vec!["new"]]);
+    drop(storage);
+    let page = initialized(&path).list_history(10, None).unwrap();
+    assert_eq!(page.originals, [("new".into(), "um".into())].into());
+    let version: String = db
+        .query_row(
+            "SELECT value FROM schema_meta WHERE key='schema_version'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(version, "1");
+}

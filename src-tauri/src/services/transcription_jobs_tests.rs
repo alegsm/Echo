@@ -345,3 +345,82 @@ fn polish_commit_selects_one_record_after_storage_and_allows_cancel_during_write
         assert!(claim(expected).is_none());
     }
 }
+
+// Keep: the entry keeps the text before AI Correction only when a correction changed the text
+// that is saved. A permission that ended after the reply changes nothing, so it keeps nothing.
+#[test]
+fn commit_keeps_the_earlier_text_only_of_a_correction_that_changed_the_saved_text() {
+    use crate::{
+        services::polish::{Dispatch, HostedFixture, Ready},
+        storage::test_support::{initialized, transcript},
+    };
+    const EARLIER: &str = "um we walk to the station";
+    const EDIT: &str = "We walk to the station.";
+    let temp = tempfile::tempdir().unwrap();
+    let storage = initialized(&temp.path().join("history.sqlite3"));
+    let jobs = TranscriptionJobs::default();
+    let mut kept = vec![];
+    for (phase, saved) in [
+        ("hosted", Some(EDIT)),
+        ("local", Some(EDIT)),
+        ("local, same text", Some(EARLIER)),
+        ("local, revoked after the reply", Some(EARLIER)),
+        ("hosted, switched after the reply", Some(EARLIER)),
+        ("no correction", Some(EARLIER)),
+        ("canceled", None),
+    ] {
+        let hosted = phase.starts_with("hosted").then(HostedFixture::gpt);
+        let engine = match &hosted {
+            Some(hosted) => {
+                hosted.reply(EARLIER, EDIT, Arc::default());
+                hosted.polish.ready().unwrap()
+            }
+            None => Ready::new(|_| panic!("the local edit is made here")),
+        };
+        let local = |text: &str| {
+            let local = engine.local(&Default::default()).unwrap();
+            Some(local.edit(text.into()))
+        };
+        let edit = match (&hosted, phase) {
+            (Some(hosted), _) => {
+                let work = Dispatch {
+                    markers: Some(hosted.markers()),
+                    ..Dispatch::fixture()
+                };
+                let edit = engine.correct_for(EARLIER, vec![], Some("en"), work);
+                tauri::async_runtime::block_on(edit)
+            }
+            (None, "no correction") => None,
+            (None, "local, same text") => local(EARLIER),
+            (None, _) => local(EDIT),
+        };
+        assert_eq!(edit.is_none(), phase == "no correction", "{phase}");
+        match phase {
+            "local, revoked after the reply" => engine.revoke(),
+            "hosted, switched after the reply" => hosted.as_ref().unwrap().switch(),
+            _ => {}
+        }
+        let job = jobs
+            .admit_initial(request(phase, "s", "a"), settings())
+            .unwrap();
+        if phase == "canceled" {
+            jobs.cancel("dashboard", "s", phase).unwrap();
+        }
+        let mut row = transcript(phase, "9998-01-01T00:00:00Z");
+        row.text = EARLIER.into();
+        let write = storage.corrected_transcript_writer(row.text.clone(), None);
+        let result = jobs.commit_transcript(&job, &mut row, edit, Default::default(), true, write);
+        assert_eq!(result.is_ok(), saved.is_some(), "{phase}");
+        let stored = storage.get_transcript(phase).unwrap();
+        let stored = stored.map(|stored| stored.record.text);
+        assert_eq!(stored.as_deref(), saved, "{phase}");
+        let page = storage.list_history(200, None).unwrap();
+        if let Some(text) = page.originals.get(phase) {
+            kept.push((phase, text.clone()));
+        }
+    }
+    assert_eq!(
+        kept,
+        ["hosted", "local"].map(|phase| (phase, EARLIER.to_owned()))
+    );
+}

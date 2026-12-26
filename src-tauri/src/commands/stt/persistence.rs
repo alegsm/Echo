@@ -35,8 +35,11 @@ pub(super) fn persist_success(
     // After acquiring storage, fence the transaction and delivery grant together.
     let (persistence, corrections) = {
         let storage = app.state::<EchoStorage>();
-        let write =
-            storage.transcript_writer(job.settings.local.as_ref().map(|engine| engine.stages()));
+        // `commit_transcript` replaces the text only with a correction that is still allowed.
+        let write = storage.corrected_transcript_writer(
+            record.text.clone(),
+            job.settings.local.as_ref().map(|engine| engine.stages()),
+        );
         jobs.commit_transcript(&job, &mut record, edit, choices, allow_delivery, write)?
     };
     let saved = persistence.is_ok();

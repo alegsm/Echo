@@ -1,5 +1,6 @@
 import { voiceIsolationError, type DestinationChange } from '#lib/core/types.ts';
 import type { EchoSettings, ProviderId, RetiredAccount } from '#lib/core/settings.ts';
+import type { HistoryEntry } from '#lib/core/transcript.ts';
 import type {
   CarriedState,
   DesktopPermissions,
@@ -215,6 +216,12 @@ class DesktopRuntime implements EchoRuntime {
     const transcript = await this.history.findRecord(id);
     if (!transcript) return;
     await this.transcriptDelivery.copy(transcript);
+  }
+
+  async copyOriginalText(entry: HistoryEntry) {
+    await this.ready;
+    if (entry.originalText === undefined) return;
+    await this.transcriptDelivery.copy({ ...entry, text: entry.originalText });
   }
 
   async listHistory(limit: number) {

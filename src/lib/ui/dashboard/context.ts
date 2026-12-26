@@ -1,6 +1,6 @@
 import type { DestinationChange } from '#lib/core/types.ts';
 import { getContext, setContext } from 'svelte';
-import type { TranscriptRecord } from '#lib/core/transcript.ts';
+import type { HistoryEntry } from '#lib/core/transcript.ts';
 import type { EchoRuntime, EchoSnapshot, DesktopPermissions, ProviderKeyDeletion } from '#lib/core/types.ts';
 import type { EchoSettings, ProviderId, RetiredAccount, TranscriptionSource } from '#lib/core/settings.ts';
 import type { KeyController } from './panels/key-controller';
@@ -18,7 +18,7 @@ export type DashboardContext = {
   runtime: () => EchoRuntime | undefined;
   snapshot: () => EchoSnapshot;
   settings: () => EchoSettings;
-  history: () => TranscriptRecord[];
+  history: () => HistoryEntry[];
   permissions: () => DesktopPermissions | undefined;
   permissionCheckState: () => 'checking' | 'ready' | 'unknown';
   loadHistory: (limit?: number) => Promise<void>;

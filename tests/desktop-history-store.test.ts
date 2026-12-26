@@ -54,6 +54,28 @@ test('large history requests follow bounded native cursors until every row is re
   expect(calls.map(([limit]) => limit)).toEqual([200, 200, 108]);
 });
 
+test('the list joins the text before AI Correction from every page to its entry and to no other reply', async () => {
+  const pages = [
+    { revision: 1, records: ['a', 'b'], originals: { a: 'stale text' }, nextCursor: { id: 'b' } },
+    { revision: 2, records: ['c'] },
+    { revision: 2, records: ['a', 'b'], originals: { b: 'earlier b' }, nextCursor: { id: 'b' } },
+    { revision: 2, records: ['c'], originals: { c: '' } }
+  ];
+  const client = {
+    async listHistory() {
+      const { records, ...page } = pages.shift();
+      return { ...page, totalCount: 3, records: records.map((id) => ({ revision: 1, record: transcript(id) })) };
+    }
+  };
+  const store = createNativeHistoryStore({ client, onChanged() {} });
+
+  // History changed between the first two pages, so the store reads both again.
+  expect(await store.list(3)).toEqual([
+    transcript('a'), { ...transcript('b'), originalText: 'earlier b' }, { ...transcript('c'), originalText: '' }
+  ]);
+  expect(await store.findRecord('b')).toEqual(transcript('b'));
+});
+
 function transcript(id) {
   return {
     id,

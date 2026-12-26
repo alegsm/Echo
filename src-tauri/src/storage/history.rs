@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
 use super::models::{
@@ -147,6 +149,7 @@ impl EchoStorage {
         if has_more {
             records.pop();
         }
+        let originals = read_originals(&transaction, &records)?;
         let next_cursor = has_more
             .then(|| records.last())
             .flatten()
@@ -169,6 +172,7 @@ impl EchoStorage {
             purged,
             revision,
             records,
+            originals,
             next_cursor,
             total_count,
         })
@@ -188,22 +192,39 @@ impl EchoStorage {
         self.transcript_writer(stages)(record)
     }
 
-    // Acquire the connection before entering the job registry's commit fence.
+    #[cfg(test)]
     pub(crate) fn transcript_writer(
         &self,
         stages: Option<super::LocalStages>,
     ) -> impl FnOnce(TranscriptRecord) -> StorageResult<HistoryMutation> + '_ {
         let connection = self.lock();
-        move |record| self.append_locked(&mut *connection?, record, stages)
+        move |record| self.append_locked(&mut *connection?, record, None, stages)
+    }
+
+    /// `original` is the text before AI Correction. The entry keeps it only if the record that
+    /// is written holds another text. Acquire the connection, by calling this, before entering
+    /// the job registry's commit fence.
+    pub(crate) fn corrected_transcript_writer(
+        &self,
+        original: String,
+        stages: Option<super::LocalStages>,
+    ) -> impl FnOnce(TranscriptRecord) -> StorageResult<HistoryMutation> + '_ {
+        let connection = self.lock();
+        move |record| {
+            let original = Some(original).filter(|text| *text != record.text);
+            self.append_locked(&mut *connection?, record, original.as_deref(), stages)
+        }
     }
 
     fn append_locked(
         &self,
         connection: &mut Connection,
         mut record: TranscriptRecord,
+        original: Option<&str>,
         stages: Option<super::LocalStages>,
     ) -> StorageResult<HistoryMutation> {
         record.validate()?;
+        original.map_or(Ok(()), super::validation::validate_transcript_text)?;
         if (record.provider_id == "local") != stages.is_some() {
             return Err(StorageError::Validation("transcript.stages"));
         }
@@ -222,6 +243,12 @@ impl EchoStorage {
             return Err(StorageError::TranscriptConflict);
         }
         insert(&transaction, &record)?;
+        if let Some(original) = original {
+            transaction.execute(
+                "INSERT INTO transcript_originals(transcript_id,text) VALUES(?1,?2)",
+                params![record.id, original],
+            )?;
+        }
         if let Some(stages) = stages {
             let mut stage = transaction
                 .prepare("INSERT INTO transcript_stages(transcript_id,name,ms) VALUES(?1,?2,?3)")?;
@@ -409,6 +436,24 @@ fn read_page(
         None => statement.query_map(params![limit], map_transcript)?,
     };
     rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+}
+
+fn read_originals(
+    connection: &Connection,
+    records: &[StoredTranscript],
+) -> StorageResult<BTreeMap<String, String>> {
+    let mut statement =
+        connection.prepare("SELECT text FROM transcript_originals WHERE transcript_id=?1")?;
+    let mut originals = BTreeMap::new();
+    for StoredTranscript { record, .. } in records {
+        if let Some(text) = statement
+            .query_row([&record.id], |row| row.get(0))
+            .optional()?
+        {
+            originals.insert(record.id.clone(), text);
+        }
+    }
+    Ok(originals)
 }
 
 fn map_transcript(row: &Row<'_>) -> rusqlite::Result<StoredTranscript> {

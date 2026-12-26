@@ -4,7 +4,7 @@ import {
   type EchoSettings, type ProviderId, type RetiredAccount, type TranscriptionSource
 } from '#lib/core/settings.ts';
 import type { EchoErrorCode, EchoRuntime, EchoRuntimeEvent, EchoSnapshot, DesktopPermissions } from '#lib/core/types.ts';
-import type { TranscriptRecord } from '#lib/core/transcript.ts';
+import type { HistoryEntry } from '#lib/core/transcript.ts';
 import type { DashboardContext, RetiredKeyState, SettingsTab } from './context';
 import { chooseAnotherModel } from './panels/provider-selection';
 
@@ -13,7 +13,7 @@ const permissionCheckError = 'Permission check failed. Re-check to try again.';
 export type DashboardSeed = {
   tab?: SettingsTab;
   settings?: Partial<EchoSettings>;
-  history?: TranscriptRecord[];
+  history?: HistoryEntry[];
   permissions?: DesktopPermissions;
   permissionCheckState?: 'checking' | 'ready' | 'unknown';
   actionError?: string | null;
@@ -29,7 +29,7 @@ export type DashboardState = {
   settingsTab: SettingsTab;
   modelSection: TranscriptionSource | undefined;
   retiredKeys: Partial<Record<RetiredAccount, RetiredKeyState>>;
-  history: TranscriptRecord[];
+  history: HistoryEntry[];
   historyLimit: number;
   permissions: DesktopPermissions | undefined;
   permissionCheckState: 'checking' | 'ready' | 'unknown';
