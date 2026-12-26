@@ -55,9 +55,13 @@
   .mode-choice { display: grid; gap: 4px; }
   fieldset { display: flex; align-items: center; flex-wrap: wrap; gap: 0 16px; min-width: 0; margin: 0; padding: 0; border: 0; }
   legend { padding: 0; font: var(--t-label); color: var(--echo-fg); }
-  label { display: flex; align-items: center; gap: 6px; min-height: 32px; font: var(--t-body); color: var(--echo-fg); cursor: pointer; }
+  label { position: relative; display: flex; align-items: center; gap: 6px; min-height: 32px; font: var(--t-body); color: var(--echo-fg); cursor: pointer; }
   label:has(:disabled) { opacity: .45; cursor: default; }
   input { margin: 0; border-radius: 50%; accent-color: var(--tone-record); }
+  /* WebKit draws no shadow on a native radio, and can drop :focus-visible when a save gives the focus back.
+     So the label shows the focus, inside its own height, and the radio leaves out the shared shadow. */
+  label:focus-within::before { content: ''; position: absolute; inset: 2px -6px; border-radius: var(--r-control); outline: 2px solid var(--tone-record); pointer-events: none; }
+  .mode-choice label input:focus { box-shadow: none; }
   p { margin: 0; font: var(--t-meta); color: var(--echo-fg-2); }
   p:empty { display: contents; }
   .error { color: var(--tone-error-text); overflow-wrap: anywhere; }
