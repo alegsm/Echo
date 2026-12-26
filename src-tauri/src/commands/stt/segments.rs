@@ -17,6 +17,7 @@ use crate::providers::live::scribe::ScribeLive;
 use crate::providers::live::LiveAdapter;
 use crate::providers::{self, ProviderId, TranscriptionResult};
 use crate::services::credentials::polish::{KeyMetadata, KeyRef, ResolvedKey};
+use crate::services::credentials::CredentialService;
 use crate::services::dictation::fallback::{Failure, Fallback, Open};
 use crate::services::dictation::live::{self, LiveControl, LiveInput, LivePublisher, LiveRun};
 use crate::services::dictation::{
@@ -144,6 +145,10 @@ struct Loopback {
     client: reqwest::Client,
     origin: String,
 }
+
+/// Lets a test watch the key cell of every recording.
+#[cfg(test)]
+struct OnCredential(Box<dyn Fn(&pipeline::DictationCredential) + Send + Sync>);
 
 async fn transcribe_segment_with<R, RFut, T, TFut>(
     credential: &pipeline::DictationCredential,
@@ -280,12 +285,23 @@ impl<R: tauri::Runtime> SegmentProvider for NativeProvider<R> {
         self.credential.retire();
     }
 
-    fn live_key(&self, settings: FrozenJobSettings) -> KeyFuture<'_> {
+    fn live_key(&self, settings: FrozenJobSettings, saved: Option<KeyRef>) -> KeyFuture<'_> {
         Box::pin(async move {
             self.credential.use_one_key();
-            self.credential
+            let service = self.app.state::<CredentialService>();
+            let saved = saved
+                .filter(|key| service.polish.is_current(*key))
+                .ok_or_else(missing_key)?;
+            let key = self
+                .credential
                 .resolve_with(|| resolve_credential(&self.app, settings))
-                .await
+                .await?;
+            // The key may have changed before the read or shown itself changed in it. From here
+            // on the session looks at this key itself, until the upgrade is sent and after it.
+            if key.reference() != saved {
+                return Err(missing_key());
+            }
+            Ok(key)
         })
     }
 
@@ -454,6 +470,10 @@ impl CaptureDictations {
             #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
             loopback: app.try_state::<Loopback>().map(|l| l.inner().clone()),
         });
+        #[cfg(test)]
+        if let Some(watch) = app.try_state::<OnCredential>() {
+            (watch.0)(&provider.credential);
+        }
         #[cfg(test)]
         let provider = app
             .try_state::<Arc<dyn SegmentProvider>>()
@@ -993,7 +1013,7 @@ pub(crate) fn prepare_live(
         return None;
     }
     let route = reservation.route.as_ref()?;
-    route.hosted_provider().ok()?;
+    let provider = route.hosted_provider().ok()?;
     #[cfg(not(test))]
     let adapter = live_adapter(route)?;
     #[cfg(test)]
@@ -1010,6 +1030,9 @@ pub(crate) fn prepare_live(
             return None;
         }
     };
+    let saved_key = app
+        .state::<CredentialService>()
+        .saved_key(&app.state::<EchoStorage>(), provider);
     let dictations = app.state::<CaptureDictations>();
     let runtime = tokio::runtime::Handle::current();
     let (queue, ingress) = live::queue(adapter.tail());
@@ -1044,6 +1067,7 @@ pub(crate) fn prepare_live(
             confirmation: Box::pin(confirmed),
             queue,
             route: route.clone(),
+            saved_key,
             replacements: reservation.replacements.clone(),
             confirmed: Box::new(move || {
                 work_epoch.fetch_add(1, Ordering::Release);

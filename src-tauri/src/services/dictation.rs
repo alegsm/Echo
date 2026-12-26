@@ -357,8 +357,13 @@ pub(crate) trait SegmentProvider: Send + Sync {
     /// The local fallback took over. The key is dropped, and no request may read another.
     fn retire(&self) {}
 
-    /// Reads the key of a live dictation, which has no other request.
-    fn live_key(&self, _settings: FrozenJobSettings) -> KeyFuture<'_> {
+    /// Reads the key of a live dictation, which has no other request. `saved` is the key that was
+    /// saved when the recording started. No other key is read or returned.
+    fn live_key(
+        &self,
+        _settings: FrozenJobSettings,
+        _saved: Option<super::credentials::polish::KeyRef>,
+    ) -> KeyFuture<'_> {
         Box::pin(async { Err(SttJobError::invalid()) })
     }
 

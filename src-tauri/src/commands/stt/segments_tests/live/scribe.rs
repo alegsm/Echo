@@ -1,9 +1,8 @@
 //! The app around the real Scribe v3 Live adapter. Only its address is one of this machine. The
 //! saved settings alone make a recording live, as in the app.
 use super::super::super::scribe_live;
-use super::super::fallback::{chosen, Helper};
+use super::super::fallback::{chosen, Helper, FALLBACKS};
 use super::*;
-use crate::commands::stt::segments::recover;
 use crate::providers::live::scribe::MODEL;
 use crate::services::dictation::live::tests::harness::PROVIDER_WORDS;
 use crate::storage::LOCAL_MODEL_Q8;
@@ -412,7 +411,7 @@ enum Answer {
 #[test]
 fn a_short_scribe_dictation_ends_as_the_provider_answers_it() {
     for samples in [SECOND * 35 / 100, SECOND] {
-        for fallback in [false, true] {
+        for fallback in FALLBACKS {
             for answer in [
                 Answer::Words,
                 Answer::Nothing,
@@ -512,7 +511,7 @@ fn each_documented_error_of_scribe_ends_the_dictation_or_moves_it_to_the_local_m
         ("insufficient_audio_activity", ProviderFailed),
         ("transcriber_error", ProviderFailed),
     ] {
-        for fallback in [false, true] {
+        for fallback in FALLBACKS {
             run(async {
                 let f = Scribe::new(fallback);
                 let session = f.start("one").await.unwrap();
@@ -556,7 +555,7 @@ fn a_scribe_key_that_cannot_work_opens_no_socket() {
         ("missing", MissingProviderKey),
         ("refused", ProviderCredentialRejected),
     ] {
-        for fallback in [false, true] {
+        for fallback in FALLBACKS {
             run(async {
                 let f = Scribe::new(fallback);
                 let service = f.app.state::<CredentialService>();
@@ -605,7 +604,7 @@ fn a_scribe_session_that_breaks_never_asks_the_provider_again() {
         ("overflow", ProviderFailed),
         ("lost audio", InvalidAudio),
     ] {
-        for fallback in [false, true] {
+        for fallback in FALLBACKS {
             run(async {
                 let f = Scribe::new(fallback);
                 let session = f.start("one").await.unwrap();
@@ -734,9 +733,12 @@ fn a_scribe_dictation_whose_microphone_goes_away_is_canceled() {
     });
 }
 
-// Keep: a failed local run offers one retry. It uses the kept audio, never the provider.
+// Keep: a failed local run offers one retry. It uses the kept audio, never the provider. Both runs
+// need the fake local engine, which exists only on Apple silicon.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[test]
 fn the_retry_of_a_scribe_dictation_is_local() {
+    use crate::commands::stt::segments::recover;
     run(async {
         let f = Scribe::new(true);
         *f.helper.fail_run.lock().unwrap() = Some(0);
@@ -766,7 +768,8 @@ fn the_retry_of_a_scribe_dictation_is_local() {
 // hears every sample once and in order, and so does the local model when Scribe never answers.
 #[test]
 fn the_longest_scribe_dictation_is_complete_for_the_provider_and_the_local_model() {
-    for answers in [true, false] {
+    // The recording that is never answered needs the local model.
+    for answers in FALLBACKS.map(|local| !local) {
         run(async {
             let f = Scribe::new(true);
             let session = f.start("one").await.unwrap();

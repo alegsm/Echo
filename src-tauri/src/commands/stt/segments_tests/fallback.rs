@@ -74,6 +74,9 @@ impl Helper {
     }
 }
 
+/// Without a local model that finishes a failed recording, and with one.
+pub(super) const FALLBACKS: [bool; 2] = [false, true];
+
 pub(super) fn chosen() -> HostedFallback {
     HostedFallback {
         model: LocalModel::ParakeetQ8,

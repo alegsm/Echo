@@ -3,6 +3,10 @@ mod deadline;
 mod dispatch;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod fallback;
+// The fake local engine exists only where a local model can run. The live tests also run elsewhere.
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+#[path = "fallback_elsewhere.rs"]
+mod fallback;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod fallback_delivery;
 mod live;

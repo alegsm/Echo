@@ -238,6 +238,8 @@ first microphone callback -> the dictation is registered
 
 A missing key, or one that the provider is known to refuse, ends this order before the socket. Without a local fallback the recording then ends with the error, and with one the local model takes it over.
 
+A live recording is sent only with the key that was saved when it started. `prepare_live` notes whether a key is saved and which [epoch](#provider-key-records) it has, from Echo's own records and without a keychain read. `live_key` compares that note before it reads the key and again with the key it read. The session then compares the key at every step until the upgrade request leaves, and after it. A key that Echo finds or saves in the meantime, and a key that is replaced, removed or refused, therefore never carries the recording. The recording ends with `missing_provider_key`, or the local model takes it over once. A new key serves the next recording.
+
 The whole recording is one unit of provider work and holds one permit. Echo sends each sample once and never opens a second socket for a recording.
 
 [processing.rs](../src-tauri/src/audio/processing.rs) converts the microphone signal to mono 16 kHz PCM16 in windows of 32 ms, through [the shared converter](../src-tauri/src/audio/converter.rs) or voice isolation, and hands it to the session in chunks of 100 ms.

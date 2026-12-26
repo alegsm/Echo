@@ -47,6 +47,8 @@ pub(crate) struct LiveRun {
     pub queue: LiveQueue,
     /// Frozen when the recording started.
     pub route: Arc<FrozenJobSettings>,
+    /// The key that was saved when the recording started, if there was one. Only it may be sent.
+    pub saved_key: Option<KeyRef>,
     pub replacements: Arc<Matcher>,
     /// Runs once the key press is known to dictate, before the job is admitted.
     pub confirmed: Box<dyn FnOnce() + Send>,
@@ -124,6 +126,7 @@ impl SegmentedDictation {
             adapter,
             confirmation,
             queue,
+            saved_key,
             confirmed,
             newest,
             publish,
@@ -139,7 +142,8 @@ impl SegmentedDictation {
         let Some(_permit) = queue.until(capacity).await.map_err(failed)? else {
             return Err(job_canceled());
         };
-        let key = self.provider.live_key(job.settings.for_recognition());
+        let settings = job.settings.for_recognition();
+        let key = self.provider.live_key(settings, saved_key);
         let key = queue.until(key).await.map_err(failed)??;
         let provider = Arc::clone(&self.provider);
         let control = queue.control();

@@ -619,7 +619,7 @@ impl Authority {
         change
     }
     /// The reference to whatever `address` holds now.
-    fn current(&self, address: KeyAddress) -> KeyRef {
+    pub(super) fn current(&self, address: KeyAddress) -> KeyRef {
         self.state.lock().unwrap().key(address)
     }
     /// How often a provider refused the key at `address`, or nothing while the status of a

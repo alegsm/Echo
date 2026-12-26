@@ -237,6 +237,17 @@ impl CredentialService {
         })
     }
 
+    /// The saved key of `provider` as Echo knows it now, or nothing when none is saved. It reads
+    /// only Echo's own settings and never the store. The settings are read first, so a key that is
+    /// adopted in between counts as not saved.
+    pub(crate) fn saved_key(&self, storage: &EchoStorage, provider: ProviderId) -> Option<KeyRef> {
+        let settings = storage.read_settings().ok()?.settings;
+        let address = provider.key_provider().address(settings.groq_slot);
+        settings
+            .key_saved(provider)
+            .then(|| self.polish.current(address))
+    }
+
     /// Reads the selected key for one job. Its reference ties every later result to this key.
     pub fn resolve(
         &self,

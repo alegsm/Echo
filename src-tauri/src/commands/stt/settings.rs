@@ -35,7 +35,7 @@ pub(crate) fn freeze_settings(
 }
 
 /// `os` is the platform the recording runs on.
-fn freeze_settings_on(
+pub(super) fn freeze_settings_on(
     os: &str,
     settings: PersistedSettings,
     models: &std::sync::Arc<crate::services::local_models::LocalModels>,

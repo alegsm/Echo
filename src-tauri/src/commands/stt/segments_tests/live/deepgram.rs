@@ -1,10 +1,10 @@
 //! The app around the Nova-3 Live adapter that the app itself chooses for the frozen settings.
 //! Only its address is one of this machine. The saved settings alone make a recording live.
-use super::super::super::live_adapter;
-use super::super::fallback::{chosen, Helper};
+use super::super::super::{confirm_live, live_adapter, prepare_live, OnCredential};
+use super::super::fallback::{chosen, Helper, FALLBACKS};
 use super::*;
 use crate::commands::storage::settings::update_settings_with;
-use crate::commands::stt::settings::{freeze_settings, phrasebook_fit};
+use crate::commands::stt::settings::{freeze_settings, freeze_settings_on, phrasebook_fit};
 use crate::providers::live::{
     Frame, KeepAlive, LiveEvent, LiveProvider, LiveReport, Malformed, PeriodicCommit, StopActions,
     Tail,
@@ -19,6 +19,9 @@ use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFr
 
 const SCRIBE: ProviderId = ProviderId::ElevenLabsScribeV3;
 const DEEPGRAM: &str = "wss://api.deepgram.com";
+const ELEVENLABS: &str = "wss://api.elevenlabs.io";
+/// Another key than `KEY`, which the fixture saves for Deepgram.
+const SCRIBE_KEY: &str = "invented-scribe-7e21";
 const LOCAL: [&str; 4] = [
     "transcribing",
     "fallback_pending",
@@ -68,11 +71,24 @@ impl LiveAdapter for Here {
     }
 }
 
+/// The recorded requests that were about to leave: past the check of their key, whether that was
+/// read or kept, and before the client that a recording with or without a local model sends with.
+#[derive(Default)]
+struct Recorded {
+    count: AtomicUsize,
+    sent: tokio::sync::Notify,
+}
+
 /// The app of a Mac whose user chose Nova-3 Live, with the limits of the real capture. The fixture
 /// has chosen Nova-3 and saved its key.
 struct Nova3 {
     f: Fixture,
     helper: Arc<Helper>,
+    /// What the user chose. Only a test about both providers takes another one than Nova-3.
+    model: ProviderId,
+    recorded: Arc<Recorded>,
+    /// Runs once, after a recording looked at its key and before it reads one.
+    before_read: Arc<Mutex<Option<Act>>>,
 }
 
 impl std::ops::Deref for Nova3 {
@@ -88,12 +104,24 @@ impl Nova3 {
     }
 
     fn with(fallback: bool, prepare: impl FnOnce(&tauri::App<MockRuntime>)) -> Self {
+        Self::choosing(HOSTED, fallback, prepare)
+    }
+
+    fn choosing(
+        model: ProviderId,
+        fallback: bool,
+        prepare: impl FnOnce(&tauri::App<MockRuntime>),
+    ) -> Self {
+        let (protocol, address) = match model {
+            SCRIBE => (Protocol::Scribe, ELEVENLABS),
+            _ => (Protocol::Deepgram, DEEPGRAM),
+        };
         let helper = Arc::new(Helper::default());
         let open = helper.open() as Open;
         let f = Fixture::within(
             AudioCapturePolicy::default(),
             FakeBackend::continuous(),
-            Protocol::Deepgram,
+            protocol,
             false,
             |app| {
                 app.manage(open);
@@ -103,7 +131,7 @@ impl Nova3 {
         let (next, origin) = (f.gesture.clone(), f.provider.origin);
         f.app.manage(LiveFactory::new(move |route, _| {
             let adapter = live_adapter(route)?;
-            assert_eq!(adapter.origin(), DEEPGRAM);
+            assert_eq!(adapter.origin(), address);
             let gesture = next.lock().unwrap().take();
             Some(LiveStart {
                 adapter: Box::new(Here { adapter, origin }),
@@ -124,11 +152,59 @@ impl Nova3 {
                 .unwrap(),
             origin: origin.replacen("ws", "http", 1),
         });
-        f.patch(json!({"deepgramMode": "live"}));
+        let recorded = Arc::<Recorded>::default();
+        let before_read = Arc::<Mutex<Option<Act>>>::default();
+        let (counted, next) = (recorded.clone(), before_read.clone());
+        f.app.manage(OnCredential(Box::new(move |credential| {
+            let (counted, next) = (counted.clone(), next.clone());
+            let count = move || {
+                counted.count.fetch_add(1, Ordering::SeqCst);
+                counted.sent.notify_one();
+            };
+            assert!(credential.before_request.set(Box::new(count)).is_ok());
+            let act = move || {
+                let act = next.lock().unwrap().take();
+                if let Some(act) = act {
+                    act();
+                }
+            };
+            assert!(credential.found_open.set(Box::new(act)).is_ok());
+        })));
+        if model == SCRIBE {
+            f.patch(json!({"providerId": SCRIBE.as_str(), "scribeMode": "live"}));
+            save_key(&f, SCRIBE, SCRIBE_KEY);
+            f.store.reset_calls();
+        } else {
+            f.patch(json!({"deepgramMode": "live"}));
+        }
         if fallback {
             f.patch(json!({"hostedFallback": chosen()}));
         }
-        Self { f, helper }
+        Self {
+            f,
+            helper,
+            model,
+            recorded,
+            before_read,
+        }
+    }
+
+    /// Regular never gets a part of a live recording, whatever became of it.
+    fn assert_never_recorded(&self, case: &str) {
+        let count = self.recorded.count.load(Ordering::SeqCst);
+        assert_eq!(count, 0, "{case}: requests of Regular");
+    }
+
+    /// Waits for the end of a release. A request of Regular ends the wait, because it may be what
+    /// the release waits for.
+    async fn outcome(&self, release: tokio::task::JoinHandle<Outcome>, case: &str) -> Outcome {
+        let sent = std::pin::pin!(self.recorded.sent.notified());
+        let ended = futures_util::future::select(release, sent).await;
+        self.assert_never_recorded(case);
+        match ended {
+            futures_util::future::Either::Left((outcome, _)) => outcome.unwrap(),
+            futures_util::future::Either::Right(_) => unreachable!("a request was counted"),
+        }
     }
 
     /// Saves the way the dashboard does. Only the app-wide publication is left out.
@@ -197,6 +273,7 @@ impl Nova3 {
     }
 
     fn check_live(&self, request: &TranscribeArtifactRequest, result: &TranscribeArtifactResult) {
+        self.assert_never_recorded("a live text");
         self.check_row(request, result, (HOSTED.as_str(), "nova-3-live", None));
         assert_eq!(self.helper.counts(), (0, 0, 0));
         assert_eq!(
@@ -218,13 +295,15 @@ impl Nova3 {
         );
         let (opened, _, finished) = self.helper.counts();
         assert_eq!((opened, finished), (1, 1));
-        let failed = Some(HOSTED.as_str());
+        self.assert_never_recorded("a local text");
+        let failed = Some(self.model.as_str());
         self.check_row(request, result, ("local", LOCAL_MODEL_Q8, failed));
         assert_eq!(self.states("one"), LOCAL);
     }
 
     /// The error a dictation without a local model ends with, after which nothing is left.
     async fn check_failed(&self, outcome: Outcome, code: SttJobErrorCode, case: &str) {
+        self.assert_never_recorded(case);
         let Err(error) = outcome else {
             panic!("{case}: a text");
         };
@@ -244,6 +323,7 @@ impl Nova3 {
     /// Lets the clock run until the local model is to finish the recording.
     async fn switches(&self) {
         while self.states("one") != LOCAL[..2] {
+            self.assert_never_recorded("before the local model");
             next(Duration::from_millis(50)).await;
         }
     }
@@ -251,10 +331,25 @@ impl Nova3 {
     /// The recording ends by itself, and the renderer asks for it like for any other.
     async fn ends_by_itself(&self, session: &str) -> TranscribeArtifactRequest {
         while self.capture.snapshot().unwrap().phase != CapturePhase::Idle {
+            self.assert_never_recorded("before the end");
             next(Duration::from_millis(50)).await;
         }
         self.f.stop("one", session)
     }
+}
+
+/// Why a dictation has no text. One that has a text after all must not print it.
+fn failure(outcome: Outcome) -> SttJobErrorCode {
+    let Err(error) = outcome else {
+        panic!("a text instead of an error");
+    };
+    error.code
+}
+
+fn save_key(f: &Fixture, model: ProviderId, key: &str) {
+    let service = f.app.state::<CredentialService>();
+    let storage = f.app.state::<EchoStorage>();
+    service.save(&storage, model, key, |_| {}).unwrap();
 }
 
 fn pcm(samples: &[f32]) -> Vec<i16> {
@@ -518,6 +613,130 @@ fn no_other_selection_opens_a_socket_to_deepgram() {
     }
 }
 
+/// Both live providers, each at an address of its own, and a saved key for each.
+struct Both {
+    f: Fixture,
+    scribe: Provider,
+}
+
+impl Both {
+    fn new() -> Self {
+        let f = Fixture::with(Protocol::Deepgram, false, |_| {});
+        let scribe = Provider::bind();
+        let (to_scribe, to_deepgram) = (scribe.origin, f.provider.origin);
+        f.app.manage(LiveFactory::new(move |route, _| {
+            let adapter = live_adapter(route)?;
+            let origin = match adapter.origin() {
+                ELEVENLABS => to_scribe,
+                DEEPGRAM => to_deepgram,
+                other => panic!("an unknown address: {other}"),
+            };
+            Some(LiveStart {
+                adapter: Box::new(Here { adapter, origin }),
+                confirmation: Box::pin(async { true }),
+            })
+        }));
+        save_key(&f, SCRIBE, SCRIBE_KEY);
+        f.store.reset_calls();
+        Self { f, scribe }
+    }
+
+    /// Records one second on `os` with the saved settings, the way `start_capture_with` goes on
+    /// once it has read them, and confirms the key press if the recording waits for that.
+    async fn records_on(&self, os: &str) {
+        let f = &self.f;
+        let app = f.app.handle();
+        let settings = f.app.state::<EchoStorage>().read_settings().unwrap();
+        let models = f.app.state::<Arc<LocalModels>>();
+        let route = freeze_settings_on(os, settings.settings, &models, None).unwrap();
+        let intent = crate::audio::CaptureIntent {
+            intent_id: "one".into(),
+            purpose: CapturePurpose::PushToTalk,
+        };
+        let mut reservation = f.capture.reserve(owner("overlay"), intent).unwrap();
+        reservation.route = Some(Arc::new(route));
+        reservation.live = prepare_live(app, &reservation);
+        let waits = reservation.live.is_some();
+        let capture = f.capture.clone();
+        let begun = tokio::task::spawn_blocking(move || capture.begin(reservation));
+        let session = begun.await.unwrap().unwrap().session_id;
+        f.speak(SECOND);
+        settle().await;
+        f.assert_untouched();
+        if waits {
+            confirm_live(app, "one", &session).unwrap();
+        }
+    }
+
+    /// The connections that Scribe and Deepgram got within a second, and then the accounts whose
+    /// keys were read. A provider that is `awaited` has any time for its first one.
+    async fn asked(&self, awaited: bool) -> ([usize; 2], Vec<String>) {
+        let mut opened = [0; 2];
+        let mut turns = 0;
+        while turns < 20 || (awaited && opened == [0; 2]) {
+            next(Duration::from_millis(50)).await;
+            for (count, provider) in opened.iter_mut().zip([&self.scribe, &self.f.provider]) {
+                while provider.has_connection() {
+                    *count += 1;
+                }
+            }
+            turns += 1;
+        }
+        (opened, self.f.store.read_accounts())
+    }
+}
+
+// Keep: of every system, source, model and mode, only Live of the chosen model on a Mac opens a
+// socket and reads a key: one socket to that provider and one read of its key. The system is the
+// one that the settings are frozen for, so each of them is asked here, whatever runs the test.
+#[test]
+fn only_live_of_the_chosen_model_on_a_mac_opens_a_socket_or_reads_a_key() {
+    let mut wrong = Vec::new();
+    let mut lives = 0;
+    for os in ["macos", "windows", "linux"] {
+        for source in ["hosted", "local"] {
+            for model in ProviderId::ALL {
+                for (scribe, deepgram) in [
+                    ("regular", "regular"),
+                    ("regular", "live"),
+                    ("live", "regular"),
+                    ("live", "live"),
+                ] {
+                    run(async {
+                        let both = Both::new();
+                        both.f.patch(json!({
+                            "transcriptionSource": source, "providerId": model.as_str(),
+                            "scribeMode": scribe, "deepgramMode": deepgram,
+                        }));
+                        let sockets = match (os, source, model) {
+                            ("macos", "hosted", SCRIBE) if scribe == "live" => [1, 0],
+                            ("macos", "hosted", HOSTED) if deepgram == "live" => [0, 1],
+                            _ => [0, 0],
+                        };
+                        let live = sockets != [0, 0];
+                        lives += usize::from(live);
+                        both.records_on(os).await;
+                        let asked = both.asked(live).await;
+                        let keys = Vec::from_iter(live.then(|| model.account().to_owned()));
+                        if asked != (sockets, keys) {
+                            wrong.push(format!(
+                                "{os} {source} {model:?} Scribe {scribe} Nova-3 {deepgram}: \
+                                 {asked:?}"
+                            ));
+                        }
+                    });
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "[Scribe, Nova-3] and key reads: {wrong:#?}"
+    );
+    // Each of the two choices, with either mode of the other model.
+    assert_eq!(lives, 4);
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Answer {
     Words,
@@ -537,7 +756,7 @@ enum Answer {
 fn a_nova_3_dictation_ends_as_deepgram_answers_its_stop() {
     use SttJobErrorCode::*;
     for samples in [SECOND * 35 / 100, SECOND] {
-        for fallback in [false, true] {
+        for fallback in FALLBACKS {
             for (answer, code) in [
                 (Answer::Words, None),
                 (Answer::Nothing, Some(InvalidAudio)),
@@ -586,7 +805,7 @@ fn a_nova_3_dictation_ends_as_deepgram_answers_its_stop() {
                             tick(Duration::from_millis(100)).await;
                         }
                     }
-                    let outcome = release.await.unwrap();
+                    let outcome = f.outcome(release, &case).await;
                     assert!(stopped.elapsed() <= LIVE_DRAIN_TIMEOUT, "{case}");
                     let rest = peer.rest().await;
                     let ended = rest.iter().all(|sent| *sent == Sent::Close);
@@ -594,7 +813,8 @@ fn a_nova_3_dictation_ends_as_deepgram_answers_its_stop() {
                     match code {
                         None => {
                             let result = outcome.unwrap();
-                            assert_eq!(result.transcript.text, "una sustituto");
+                            let text = &result.transcript.text;
+                            assert!(text == "una sustituto", "{case}: another text");
                             f.check_live(&request, &result);
                         }
                         Some(_) if fallback && answer != Answer::Nothing => {
@@ -602,7 +822,7 @@ fn a_nova_3_dictation_ends_as_deepgram_answers_its_stop() {
                         }
                         Some(code) => f.check_failed(outcome, code, &case).await,
                     }
-                    // A second upload in any form would read the key again.
+                    f.assert_never_recorded(&case);
                     assert_eq!(f.store.calls(), ["construct", "read"], "{case}");
                     assert!(!f.provider.has_connection(), "{case} connected again");
                 });
@@ -620,7 +840,7 @@ fn a_deepgram_key_that_cannot_work_opens_no_socket() {
         ("missing", MissingProviderKey),
         ("refused", ProviderCredentialRejected),
     ] {
-        for fallback in [false, true] {
+        for fallback in FALLBACKS {
             run(async {
                 let f = Nova3::new(fallback);
                 let service = f.app.state::<CredentialService>();
@@ -641,11 +861,11 @@ fn a_deepgram_key_that_cannot_work_opens_no_socket() {
                 if fallback {
                     f.switches().await;
                     let request = f.stop("one", &session);
-                    let result = f.release(&request).await.unwrap().unwrap();
+                    let result = f.outcome(f.release(&request), case).await.unwrap();
                     f.check_local(&request, &result, &words);
                 } else {
                     let request = f.ends_by_itself(&session).await;
-                    let outcome = f.release(&request).await.unwrap();
+                    let outcome = f.outcome(f.release(&request), case).await;
                     f.check_failed(outcome, code, case).await;
                 }
                 f.assert_untouched();
@@ -677,7 +897,7 @@ fn a_nova_3_session_that_breaks_never_asks_deepgram_again() {
         ("overflow", ProviderFailed),
         ("lost audio", InvalidAudio),
     ] {
-        for fallback in [false, true] {
+        for fallback in FALLBACKS {
             run(async {
                 let f = Nova3::new(fallback);
                 let session = f.start("one").await.unwrap();
@@ -749,11 +969,11 @@ fn a_nova_3_session_that_breaks_never_asks_deepgram_again() {
                     f.say(&more);
                     words.extend(more);
                     let request = f.stop("one", &session);
-                    let result = f.release(&request).await.unwrap().unwrap();
+                    let result = f.outcome(f.release(&request), case).await.unwrap();
                     f.check_local(&request, &result, &words);
                 } else {
                     let request = f.ends_by_itself(&session).await;
-                    let outcome = f.release(&request).await.unwrap();
+                    let outcome = f.outcome(f.release(&request), case).await;
                     f.check_failed(outcome, code, case).await;
                 }
                 drop(held);
@@ -761,6 +981,8 @@ fn a_nova_3_session_that_breaks_never_asks_deepgram_again() {
                 assert_eq!(f.key_status().as_deref(), status, "{case}");
                 tick(Duration::from_secs(20)).await;
                 assert!(!f.provider.has_connection(), "{case} connected again");
+                // One with the kept key would not read the key again.
+                f.assert_never_recorded(case);
                 let calls = f.store.calls();
                 let reads = calls.iter().filter(|call| **call == "read").count();
                 let expected = usize::from(case != "key replaced");
@@ -793,11 +1015,13 @@ fn an_ended_nova_3_dictation_leaves_nothing_behind() {
                     .await;
                 peer.rest().await;
                 if let Some(release) = release {
-                    let error = release.await.unwrap().unwrap_err();
-                    assert_eq!(error.code, SttJobErrorCode::JobCanceled, "{how:?}");
+                    let code = failure(release.await.unwrap());
+                    assert_eq!(code, SttJobErrorCode::JobCanceled, "{how:?}");
                 }
                 tick(Duration::from_secs(1)).await;
-                assert_eq!((f.history(), f.shown()), (0, vec!["una".into()]), "{how:?}");
+                f.assert_never_recorded("an ended dictation");
+                assert_eq!(f.history(), 0, "{how:?}");
+                assert!(f.shown() == ["una"], "{how:?}: other previews");
                 assert_eq!(f.helper.counts(), (0, 0, 0), "{how:?}");
                 assert!(!f.states("one").contains(&"completed".into()));
                 assert!(!f.provider.has_connection(), "{how:?} connected again");
@@ -831,8 +1055,8 @@ fn a_nova_3_dictation_right_after_a_stop_shows_and_pastes_nothing_stale() {
         ] {
             old.feed(Message::text(late.to_string())).await;
         }
-        let error = release.await.unwrap().unwrap_err();
-        assert_eq!(error.code, SttJobErrorCode::JobCanceled);
+        let code = failure(f.outcome(release, "the older dictation").await);
+        assert_eq!(code, SttJobErrorCode::JobCanceled);
         assert!(old.rest().await.iter().all(|sent| *sent == Sent::Close));
 
         let mut peer = f.connect().await;
@@ -858,8 +1082,8 @@ fn a_nova_3_dictation_right_after_a_stop_shows_and_pastes_nothing_stale() {
         assert!(heard == pcm(&words), "it heard the older dictation");
         finish(&mut peer, 0, "otra").await;
         let result = release.await.unwrap().unwrap();
-        assert_eq!(result.transcript.text, "otra");
-        assert_eq!(f.shown(), ["una", "otra"]);
+        assert!(result.transcript.text == "otra", "another text");
+        assert!(f.shown() == ["una", "otra"], "other previews");
         f.check_live(&request, &result);
     });
 }
@@ -868,7 +1092,8 @@ fn a_nova_3_dictation_right_after_a_stop_shows_and_pastes_nothing_stale() {
 // hears every sample once and in order, and so does the local model when Deepgram never answers.
 #[test]
 fn the_longest_nova_3_dictation_is_complete_for_deepgram_and_the_local_model() {
-    for answers in [true, false] {
+    // The recording that is never answered needs the local model.
+    for answers in FALLBACKS.map(|local| !local) {
         run(async {
             let f = Nova3::new(true);
             let session = f.start("one").await.unwrap();
@@ -910,7 +1135,7 @@ fn the_longest_nova_3_dictation_is_complete_for_deepgram_and_the_local_model() {
                 f.check_live(&request, &result);
             } else {
                 tick(LIVE_DRAIN_TIMEOUT).await;
-                let result = release.await.unwrap().unwrap();
+                let result = f.outcome(release, "no answer").await.unwrap();
                 f.check_local(&request, &result, &words);
             }
         });
@@ -1006,4 +1231,135 @@ fn a_saved_nova_3_live_choice_opens_no_socket_and_reads_no_key_by_itself() {
         assert!(!f.provider.has_connection(), "Check key opened a socket");
         assert!(f.events.lock().unwrap().is_empty(), "a job was admitted");
     });
+}
+
+/// What happens to the saved key after a live recording has started and before its key is read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyChange {
+    /// No key was saved. The dashboard finds the one that is there.
+    Found,
+    /// No key was saved. The user saves the first one.
+    First,
+    Replaced,
+    /// The same key is removed and saved again.
+    Restored,
+    /// The provider refuses it in another request.
+    Refused,
+    /// Replaced after the recording was confirmed and had looked at its key.
+    ReplacedLate,
+}
+
+impl KeyChange {
+    fn starts_without_a_key(self) -> bool {
+        matches!(self, Self::Found | Self::First)
+    }
+
+    fn happen(self, app: &tauri::AppHandle<MockRuntime>, model: ProviderId) {
+        use crate::services::credentials::FindOutcome;
+        const OTHER: &str = "invented-key-other";
+        let service = app.state::<CredentialService>();
+        let storage = app.state::<EchoStorage>();
+        let save = |key| service.save(&storage, model, key, |_| {}).unwrap();
+        match self {
+            Self::Found => {
+                let found = service.find(&storage, model, |_| {}).unwrap();
+                assert_eq!(found, FindOutcome::Found);
+            }
+            Self::First | Self::Replaced | Self::ReplacedLate => save(OTHER),
+            Self::Restored => {
+                service.remove(&storage, model, |_| {}).unwrap();
+                save(if model == SCRIBE { SCRIBE_KEY } else { KEY });
+            }
+            Self::Refused => {
+                let key = service.resolve(&storage, model, |_| {}).unwrap();
+                let invalid = crate::storage::KeyStatus::Invalid;
+                let record = crate::commands::stt::settings::record_key_status;
+                assert!(key.refuse(|key| assert!(record(app, key, invalid))));
+            }
+        }
+    }
+}
+
+// Keep: a live recording is sent with the key that was the saved one when it started, or not at
+// all. A key that Echo finds, saves or replaces while the recording waits belongs to the next one.
+#[test]
+fn a_key_that_changes_before_a_live_recording_is_sent_never_carries_it() {
+    use KeyChange::*;
+    let mut wrong = Vec::new();
+    for model in [HOSTED, SCRIBE] {
+        for fallback in FALLBACKS {
+            for change in [Found, First, Replaced, Restored, Refused, ReplacedLate] {
+                run(async {
+                    let case = format!("{model:?} {change:?}, fallback: {fallback}");
+                    let f = Nova3::choosing(model, fallback, |_| {});
+                    if change.starts_without_a_key() {
+                        let storage = f.app.state::<EchoStorage>();
+                        storage
+                            .set_provider_key_saved(model.account(), false)
+                            .unwrap();
+                    }
+                    if change == First {
+                        f.store.forget_keys();
+                    }
+                    let session = f.press("one").await;
+                    let mut words = speech(SECOND);
+                    f.say(&words);
+                    settle().await;
+                    f.assert_untouched();
+                    let (app, store) = (f.app.handle().clone(), f.store.clone());
+                    let act = move || {
+                        change.happen(&app, model);
+                        store.reset_calls();
+                    };
+                    if change == ReplacedLate {
+                        *f.before_read.lock().unwrap() = Some(Box::new(act));
+                    } else {
+                        act();
+                    }
+                    f.confirm("one", &session).await.unwrap();
+                    for _ in 0..20 {
+                        next(Duration::from_millis(50)).await;
+                    }
+                    if f.provider.has_connection() {
+                        wrong.push(format!("{case}: a socket opened"));
+                        return;
+                    }
+                    let outcome = if fallback {
+                        f.switches().await;
+                        let more = speech(SECOND / 2);
+                        f.say(&more);
+                        words.extend(more);
+                        let request = f.stop("one", &session);
+                        let outcome = f.outcome(f.release(&request), &case).await;
+                        f.check_local(&request, &outcome.unwrap(), &words);
+                        None
+                    } else {
+                        let request = f.ends_by_itself(&session).await;
+                        Some(f.outcome(f.release(&request), &case).await)
+                    };
+                    if let Some(outcome) = outcome {
+                        let code = SttJobErrorCode::MissingProviderKey;
+                        if let Some(error) = outcome.as_ref().err().filter(|e| e.code != code) {
+                            wrong.push(format!("{case}: {:?}", error.code));
+                            return;
+                        }
+                        f.check_failed(outcome, code, &case).await;
+                    }
+                    let reads = f.store.calls().iter().filter(|c| **c == "read").count();
+                    assert_eq!(
+                        reads,
+                        usize::from(change == ReplacedLate),
+                        "{case}: key reads"
+                    );
+                    assert!(f.before_read.lock().unwrap().is_none(), "{case}");
+                    let status = (change == Refused).then_some("invalid");
+                    let saved = f.app.state::<EchoStorage>().read_settings().unwrap();
+                    let saved = saved.settings.provider_key_statuses;
+                    let saved = saved.get(model.account()).map(String::as_str);
+                    assert_eq!(saved, status, "{case}");
+                });
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
