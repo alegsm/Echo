@@ -513,12 +513,20 @@ Look first. Don't dictate in this part, and don't press **Check key**, which sen
 6. Optional: with Live still selected, turn on **Share audio for training** and repeat step 4 or 5, whichever applies. It must show the Live and the training notice together. The switch alone sends nothing. Turn it off again before you go on.
 7. To stop here, set **Nova-3 mode** to **Regular** and check that **Share audio for training** is off. The walk is then complete without a dictation. If you leave Live selected, your next dictation with Nova-3 is live and paid.
 
-The paid trial is optional. **Every dictation in it sends audio to Deepgram and can cost money**, also when you cancel it. Speak short, invented text and stop whenever you have seen enough, then go to the finish below. First note your active model and your current choices for **Local fallback**, **Languages**, **Paste after transcription**, **Double tap to paste** and **Debug log**, so that you can put them back. Then set this state:
+The paid trial is optional. **Every dictation in it sends audio to Deepgram and can cost money**, also when you cancel it. Speak short, invented text and stop whenever you have seen enough, then go to the finish below.
 
-- Every Phrasebook term is invented or approved for Deepgram. Echo can send the terms with any dictation, whatever you say. If a term is neither, don't start the trial.
-- A working Deepgram key is saved, and the Nova-3 card says **Active**. If it doesn't, choose **Use model** and confirm the switch if Echo asks.
+Prepare in this order. To skip the trial in one of these three steps, choose your starting model again if you changed it, then do step 7 above.
+
+1. Skip the trial if **Next recording** reads **Choose a model**. Echo no longer offers your saved Hosted model, and choosing another one can delete its saved key. Also skip it unless every Phrasebook term is invented or approved for Deepgram. Echo can send the terms with any dictation, whatever you say.
+2. Note your starting model, and its language for Apple Speech. If it isn't Nova-3, check that you can choose it again. A Hosted model must show **Manage key**, Parakeet must read “Installed and verified”, and your Apple Speech language must read “Installed”. If yours doesn't, skip the trial. If you start on a Local model, the trial also makes Nova-3 your saved Hosted model, and this walk can't bring back an earlier one. Then choose **Use model** on the Nova-3 card, which needs a saved key, and confirm the switch if Echo asks.
+3. Note **Local fallback** on the active Nova-3 card before you change it. Only the active Hosted card shows it. If it says “Checking local models…”, wait. If your saved choice is greyed out in the list, leave it as it is and skip the trial, because you can't choose it again once it is cleared.
+
+Then note your current choices for **Languages**, **Paste after transcription**, **Double tap to paste** and **Debug log**, so that you can put them back, and set this state:
+
+- A working Deepgram key is saved, and the Nova-3 card says **Active**.
 - **Nova-3 mode** is **Live**, **Share audio for training** is off and **Local fallback** is **None**.
 - **Paste after transcription** is on in Settings. With it off, Echo only copies the text and logs `copy_us` in place of `paste_us`.
+- **Double tap to paste** is off in **Settings > Paste**. With it on, two quick presses paste the latest successful transcript in History, which can be private text from before the trial.
 - **Debug log** is on in Settings, and the network works.
 - An empty scratch document is open that may receive the text.
 - **Next recording** reads Deepgram Nova-3 Live → None. If it names anything else, don't dictate.
@@ -529,8 +537,8 @@ Check that line again after every restart and every change of model, key, mode o
 2. End one dictation with a phone number and one with a date, and stop at once. Both must be complete and formatted.
 3. With English and Spanish as favorites in **Dynamic** mode, switch between them, with pauses inside sentences. No word may be lost or doubled. Record the counts `stale_results`, `unknown_messages` and `schema_errors`. `reason=overlap` means that a final reached back into words that were final already.
 4. Speak right up to the stop. `last_final_ms` far below `audio_ms` can mean missing last words. Record `drain_ms`, `ended_by` and [`paste_us - stop_us`](#macos-performance-log-lines). `reason=unfinished` or `reason=drain_timeout` means that the stop needs work.
-5. Cancel a dictation while you speak. Nothing is pasted, and the line reads `outcome=canceled`. To test **Double tap to paste**, turn it on in Settings. It pastes the latest successful transcript in History again, so check first that this is text from the trial. The double tap must write no line for its two presses.
-6. Turn the network off while you speak. Expect one error, no paste and `failed=after_audio`. Turn the network on again. If a local model is installed, choose it under **Local fallback**, check that **Next recording** names both models and repeat. Expect one local text and the same field. Turn the network on again. If the overlay offers **Retry locally**, finish or dismiss that retry. Then set **Local fallback** back to **None**.
+5. Cancel a dictation while you speak. Nothing is pasted, and the line reads `outcome=canceled`. To test **Double tap to paste**, first check that the latest successful transcript in History is invented text from the trial. If you aren't sure, skip this test. Turn the setting on and double tap once. Echo must paste that transcript again and write no line for the two presses. Turn the setting off before you go on.
+6. Turn the network off while you speak. Expect one error, no paste and `failed=after_audio`. Turn the network on again. If **Local fallback** offers a local model, choose it, check that **Next recording** names both models and repeat. Expect one local text and the same field. Turn the network on again. If the overlay offers **Retry locally**, finish or dismiss that retry. Then set **Local fallback** back to **None**.
 
 These extra checks are optional too. They need the same state, so do them before you return to Regular:
 
@@ -539,19 +547,19 @@ These extra checks are optional too. They need the same state, so do them before
 - Say one of the Phrasebook terms. The dictation must complete. Repeat with **Share audio for training** on only if Deepgram may keep that recording, because Echo cannot recall it. Turn sharing off again afterwards.
 - Compare the billed seconds and key terms in Deepgram's console with `audio_ms`, for the dictation with the long pause too. This needs no further dictation.
 
-Testing a refused key is optional and separate. **Never replace a key you need**, because Echo can't restore it. Another Deepgram account doesn't protect the saved key. Use a separate macOS user, which has its own Echo settings and Keychain, or skip this check. Do it after the checks above:
+Testing a refused key is optional and separate. **Never replace a key you need**, because Echo can't restore it. Another Deepgram account doesn't protect the saved key. Use a separate macOS user that has no saved Echo keys, or skip this check. Each macOS user has its own Echo settings and Keychain. Do this test after the checks above:
 
 1. Quit Echo in your usual macOS user and sign in to the separate one. Open the same signed build there and grant the permissions it asks for.
 2. Save an invented key on the Nova-3 card and choose **Use model**. Don't press **Check key**, because Echo opens no live connection with a key it knows is refused.
-3. Set **Nova-3 mode** to **Live** and turn on **Debug log**. Check that **Share audio for training** is off, **Local fallback** is **None**, the Phrasebook is empty, the network works and **Next recording** reads Deepgram Nova-3 Live → None.
+3. Set **Nova-3 mode** to **Live**, turn on **Debug log** and turn off **Double tap to paste**. Check that **Share audio for training** is off, **Local fallback** is **None**, the Phrasebook is empty, the network works and **Next recording** reads Deepgram Nova-3 Live → None.
 4. Dictate one invented word, once. Expect no text, `reason=key_refused`, `failed=before_audio` and the key notice on the card. Then choose **Manage key > Remove key** and quit Echo.
 5. Go back to your usual macOS user and open Echo. Check that the Nova-3 card says **Active** and **Key: Valid**, as after check 1, and that no key notice shows. If you skipped check 1, the key line can read **Saved · unchecked**, and the key is then unproven. **Active** and **Next recording** don't show that a key works. Then check the rest of the state above again. Don't dictate or press **Check key** only to test the key.
 
 Finish in your usual macOS user:
 
 1. Set **Nova-3 mode** to **Regular** and check that **Share audio for training** is off. Restart Echo and check that **Next recording** names Deepgram Nova-3 without Live.
-2. Optional and paid: with **Debug log** still on and the scratch document focused, dictate once more. Check the Regular name in History and that no new `live_session` line appears.
-3. Put back the settings you noted and choose your earlier model again if it was another one. Leave **Nova-3 mode** on **Regular**.
+2. Optional and paid: with **Debug log** still on, **Double tap to paste** still off and the scratch document focused, dictate once more. Check the Regular name in History and that no new `live_session` line appears.
+3. Put **Local fallback** back first, while Nova-3 is still active. Then choose your starting model again if it was another one, and check **Next recording**. Put back the other settings you noted. Leave **Nova-3 mode** on **Regular**.
 
 Enable Debug log in Settings before reproducing capture failures. Use the [canonical locations and deletion guidance](../README.md#privacy-and-local-data). Logs must contain lifecycle evidence without audio, transcripts, prompts, keys, clipboard contents or device names and IDs. Enabling diagnostics during an existing capture starts full observation on the next recording.
 
