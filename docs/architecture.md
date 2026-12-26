@@ -200,7 +200,7 @@ For a final, the first rule that fits decides:
 3. A final that starts more than 100 ms before the settled end, or ends at or before it, ends the session with an error. It can hold old and new words, so neither adding nor ignoring it is safe.
 4. Any other final settles its words, also after a gap. The settled end therefore only moves forward.
 
-Known limit: a final with words also takes back open words that lie after it, and they are lost without an error if Deepgram never sends them again.
+A newly accepted final with words clears any open words that come after it. If Deepgram never sends those words again, Echo loses them without reporting an error.
 
 A revision is old in any of these cases, and Echo then ignores it, with or without words:
 
