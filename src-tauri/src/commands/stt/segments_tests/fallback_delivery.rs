@@ -1,5 +1,6 @@
 //! The app around a local fallback: a real request to a server on this machine, saved keys in
 //! memory, a temporary History and one delivery. The local engine answers in this process.
+mod correction;
 mod settings_change;
 mod start_key;
 use super::super::{execute, interrupted_action, recover, Loopback, TranscribeArtifactRequest};
@@ -295,6 +296,18 @@ impl Fixture {
 
     fn save_key(&self, key: &str) {
         save_key(self.app.handle(), key);
+    }
+
+    /// The app with a permitted hosted correction, whose key has another account than speech.
+    fn allow_groq_correction(&self, hosted: &crate::services::polish::HostedFixture) {
+        let storage = self.app.state::<EchoStorage>();
+        storage
+            .set_provider_key_saved("groq-whisper-turbo", true)
+            .unwrap();
+        let revision = storage.read_settings().unwrap().revision;
+        let slot = crate::providers::keys::GroqSlot::Speech;
+        storage.select_groq(revision, slot, None).unwrap();
+        assert!(self.app.manage(hosted.polish.clone()));
     }
 
     fn key_status(&self) -> Option<String> {
@@ -856,16 +869,8 @@ fn local_text_passes_once_through_the_correction_that_is_still_allowed() {
             let hosted = (case != "local").then(HostedFixture::gpt);
             if let Some(hosted) = &hosted {
                 hosted.reply("we all heard replaced", EDIT, calls.clone());
-                let storage = f.app.state::<EchoStorage>();
-                let groq = "groq-whisper-turbo";
-                storage.set_provider_key_saved(groq, true).unwrap();
-                let revision = storage.read_settings().unwrap().revision;
-                let slot = crate::providers::keys::GroqSlot::Speech;
-                storage.select_groq(revision, slot, None).unwrap();
-                f.app.manage(hosted.polish.clone());
+                f.allow_groq_correction(hosted);
             }
-            let request = f.record("first").await;
-            let app = f.app.handle();
             if case == "local" {
                 let count = calls.clone();
                 let ready = Ready::new(move |body| {
@@ -880,16 +885,13 @@ fn local_text_passes_once_through_the_correction_that_is_still_allowed() {
                         "role": "assistant", "content": content}}]});
                     Box::pin(async move { Ok(reply.to_string().into_bytes()) })
                 });
-                let entries = app.state::<CaptureDictations>();
-                let entry = entries.lookup(&owner("overlay"), &request, None).unwrap();
-                assert!(entry.run.polish.set(ready).is_ok());
+                turn_on(&f.app, ready);
             }
+            let request = f.record("first").await;
             if case == "revoked" {
                 hosted.as_ref().unwrap().switch();
             }
-            let result = execute(app, &owner("overlay"), request.clone())
-                .await
-                .unwrap();
+            let result = f.execute(&request).await.unwrap();
             let (text, sent) = match case {
                 "revoked" => ("we all heard replaced", 0),
                 _ => (EDIT, 1),
@@ -980,14 +982,10 @@ fn the_text_before_a_correction_reaches_the_dashboard_list_and_nothing_else() {
                 });
             }
 
-            let request = f.record("first").await;
-            let entry = f.entry("first");
             let hosted = (case == "hosted correction").then(HostedFixture::gpt);
             if let Some(hosted) = &hosted {
                 hosted.reply(REPLACED, EDIT, Arc::default());
-                let ready = hosted.polish.ready().unwrap();
-                assert!(entry.run.polish.set(ready).is_ok());
-                assert!(entry.run.polish_markers.set(hosted.markers()).is_ok());
+                f.allow_groq_correction(hosted);
             } else if case != "off" {
                 let ready = Ready::new(move |_| {
                     let reply = reply.map(|text| {
@@ -1000,8 +998,9 @@ fn the_text_before_a_correction_reaches_the_dashboard_list_and_nothing_else() {
                     });
                     Box::pin(async move { reply.ok_or(()) })
                 });
-                assert!(entry.run.polish.set(ready).is_ok());
+                turn_on(&f.app, ready);
             }
+            let request = f.record("first").await;
             LINES.0.lock().unwrap().clear();
             events.lock().unwrap().clear();
             let result = f.execute(&request).await.unwrap();
@@ -1318,14 +1317,13 @@ fn a_preview_task_that_runs_late_does_not_cancel_the_correction_of_the_local_tex
         f.server.before_reply(move || {
             let run = &entry(&app, "first").run;
             *run.preview_hold.lock().unwrap() = Some(hold);
-            assert!(run.polish.set(ready).is_ok());
         });
+        turn_on(&f.app, ready);
         let session = f.start("first").await;
         f.speak();
         // The preview task exists now and waits.
         wait_until(|| f.server.keys().len() == 1).await;
         let run = f.entry("first");
-        wait_until(|| run.run.polish.get().is_some()).await;
         wait_until(|| run.run.preview_hold.lock().unwrap().is_none()).await;
         f.server.answer(Reply::Http(500, "{}".into()));
         f.speak();

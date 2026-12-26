@@ -752,9 +752,6 @@ fn ai_correction_receives_the_live_text_once_after_replacements() {
     run(async {
         let f = Fixture::new(Protocol::Json);
         f.patch(json!({"languageMode": "dynamic", "favoriteLanguages": ["es", "en"]}));
-        let session = f.start("one").await.unwrap();
-        let mut peer = f.connect().await;
-        f.speak(SECOND);
         let calls = Arc::new(AtomicUsize::new(0));
         let count = calls.clone();
         let ready = Ready::new(move |body| {
@@ -767,9 +764,10 @@ fn ai_correction_receives_the_live_text_once_after_replacements() {
                 "role": "assistant", "content": content}}]});
             Box::pin(async move { Ok(reply.to_string().into_bytes()) })
         });
-        let entry = f.dictations().entries.lock().unwrap()["one"].clone();
-        assert!(entry.run.polish.set(ready).is_ok());
-        drop(entry);
+        turn_on(&f.app, ready);
+        let session = f.start("one").await.unwrap();
+        let mut peer = f.connect().await;
+        f.speak(SECOND);
         let request = f.stop("one", &session);
         let release = f.release(&request);
         peer.audio(10).await;

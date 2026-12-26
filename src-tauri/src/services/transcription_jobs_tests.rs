@@ -100,7 +100,7 @@ fn request(intent_id: &str, session_id: &str, artifact_id: &str) -> JobRequest {
 fn settings() -> FrozenJobSettings {
     FrozenJobSettings {
         voice_isolation: false,
-        correction: Some(Default::default()),
+        correction: None,
         activity: Default::default(),
         local: None,
         fallback: None,
@@ -379,7 +379,9 @@ fn commit_keeps_the_earlier_text_only_of_a_correction_that_changed_the_saved_tex
             None => Ready::new(|_| panic!("the local edit is made here")),
         };
         let local = |text: &str| {
-            let local = engine.local(&Default::default()).unwrap();
+            let local = crate::services::polish::Correction::fixture(engine.clone())
+                .local()
+                .unwrap();
             Some(local.edit(text.into()))
         };
         let edit = match (&hosted, phase) {

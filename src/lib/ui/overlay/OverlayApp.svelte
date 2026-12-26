@@ -278,6 +278,7 @@
       if (viewState.snapshot.state === 'done' || viewState.snapshot.state === 'error') {
         viewState.snapshot = { ...viewState.snapshot, state: 'idle', lastError: undefined };
       }
+      controller.terminalStateEnded();
     }, TERMINAL_STATE_MS);
   }
 
@@ -296,8 +297,7 @@
       await runtime.copyTranscript(transcript.id);
       viewState.copyStatus = 'Copied';
     } catch (error: unknown) {
-      // A failed manual Copy replaces any repeat notice with its own error.
-      controller.hideCopyNotice();
+      controller.yieldToError();
       viewState.actionError = error instanceof Error ? error.message : errorLabels.clipboard_failed;
       viewState.terminalStateVisible = true;
       viewState.copyStatus = null;

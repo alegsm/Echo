@@ -32,13 +32,13 @@ use std::{
     ops::Range,
     sync::Arc,
     task::Poll,
-    time::Duration,
 };
 use tokio::{sync::watch, time::Instant};
 
 use policy::Input;
 pub(crate) use policy::{words, Language, Skip, MIN_WORDS};
-pub(crate) const MAX_BYTES: usize = policy::MAX_BYTES;
+/// The longest text a local model takes at once, in bytes.
+pub(crate) const MAX_BYTES: usize = selection::LOCAL.text;
 use super::credentials::polish::Markers;
 #[cfg(test)]
 use selection::experiment::{Access, Selection};
@@ -59,8 +59,6 @@ impl Dispatch<'_> {
         }
     }
 }
-
-const LIMIT: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Status {
@@ -108,9 +106,11 @@ async fn correct<'a>(
     send: impl AsyncFnOnce(Route, Vec<u8>) -> Result<Vec<u8>, ()>,
 ) -> Outcome<'a> {
     let permit = access.permit(selection);
+    let route = permit.map(|p| p.route);
     pass(
         input,
-        permit.map(|p| p.route),
+        route,
+        Instant::now() + route.unwrap_or(Route::Onivo).limits().time,
         cancel,
         || access.permit(selection) == permit,
         async |route, body, _| send(route, body).await.map_err(|()| Status::Failed),
@@ -121,11 +121,11 @@ async fn correct<'a>(
 async fn pass<'a>(
     input: &'a Input,
     route: Option<Route>,
+    deadline: Instant,
     cancel: &Cancellation,
     live: impl Fn() -> bool,
     send: impl AsyncFnOnce(Route, Vec<u8>, Instant) -> Result<Vec<u8>, Status>,
 ) -> Outcome<'a> {
-    let deadline = Instant::now() + LIMIT;
     let fallback = |status| {
         if cancel.cancelled() {
             Outcome {
@@ -148,7 +148,7 @@ async fn pass<'a>(
     if !instructions::supports(route, input.language) {
         return fallback(Status::Skipped(Skip::UnsupportedLanguage));
     }
-    if let Err(reason) = input.eligible() {
+    if let Err(reason) = input.eligible(route.limits().text) {
         return fallback(Status::Skipped(reason));
     }
     let Some(body) = wire::request(route, &input.text, input.language, &input.instructions) else {
@@ -217,8 +217,64 @@ enum Backend {
 
 pub(crate) struct Ready {
     route: Route,
+    /// The place of a hosted model in the order of activations. It names no key, model or grant, so
+    /// the overlay may know it.
+    activation: Option<u64>,
     cancel: Cancellation,
     request: tokio::sync::Mutex<Backend>,
+}
+
+/// The model and the instructions that one recording keeps from its start, also through a retry or a
+/// recovery. It lives in memory only.
+#[derive(Clone)]
+pub(crate) struct Correction {
+    pub ready: Arc<Ready>,
+    pub instructions: Instructions,
+}
+
+impl std::fmt::Debug for Correction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Correction")
+    }
+}
+
+impl Correction {
+    /// What a recording that starts now may use. While AI Correction is off, this reads no
+    /// preferences and waits for nothing.
+    pub(crate) fn at_start(
+        polish: &Polish,
+        preferences: impl FnOnce() -> Option<Instructions>,
+    ) -> Option<Self> {
+        let ready = polish.ready()?;
+        let instructions = preferences()?;
+        // The model can be switched off while the preferences are read.
+        (!ready.revoked()).then_some(Self {
+            ready,
+            instructions,
+        })
+    }
+
+    pub(crate) fn local(&self) -> Option<Local> {
+        matches!(self.ready.route, Route::Onivo | Route::S1)
+            .then(|| Local(self.ready.clone(), self.instructions.clone()))
+    }
+
+    /// `ready` on Low, which is what a new installation starts with.
+    #[cfg(test)]
+    pub(crate) fn fixture(ready: Arc<Ready>) -> Self {
+        Self {
+            ready,
+            instructions: Instructions::Low,
+        }
+    }
+}
+
+/// What the user is told when a hosted correction gave their text back for a reason of Echo's own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Notice {
+    Timeout,
+    Skipped,
 }
 
 #[derive(Clone)]
@@ -257,7 +313,7 @@ impl Local {
 
     pub(crate) fn fits(&self, text: &str, language: Language) -> bool {
         // Let the pass report unsupported languages without serializing them.
-        text.len() <= MAX_BYTES
+        text.len() <= self.0.route.limits().text
             && (!instructions::supports(self.0.route, language)
                 || wire::request(self.0.route, text, language, &self.1).is_some())
     }
@@ -312,11 +368,6 @@ impl Report {
 }
 
 impl Ready {
-    pub(crate) fn local(self: &Arc<Self>, instructions: &Instructions) -> Option<Local> {
-        matches!(self.route, Route::Onivo | Route::S1)
-            .then(|| Local(self.clone(), instructions.clone()))
-    }
-
     #[cfg(test)]
     pub(crate) fn new(send: impl Fn(Vec<u8>) -> Reply + Send + Sync + 'static) -> Arc<Self> {
         Self::with_route(Route::Onivo, send)
@@ -334,14 +385,16 @@ impl Ready {
     ) -> Arc<Self> {
         Arc::new(Self {
             route,
+            activation: None,
             cancel: Cancellation::default(),
             request: tokio::sync::Mutex::new(Backend::Local(Box::new(send))),
         })
     }
 
-    fn hosted(sender: hosted::Sender) -> Arc<Self> {
+    fn hosted(sender: hosted::Sender, activation: u64) -> Arc<Self> {
         Arc::new(Self {
             route: Route::Hosted(sender.grant.model_id),
+            activation: Some(activation),
             cancel: Cancellation::default(),
             request: tokio::sync::Mutex::new(Backend::Hosted(sender)),
         })
@@ -351,15 +404,30 @@ impl Ready {
         self.cancel.cancel();
     }
 
+    pub(crate) fn revoked(&self) -> bool {
+        self.cancel.cancelled()
+    }
+
+    pub(crate) fn activation(&self) -> Option<u64> {
+        self.activation
+    }
+
     #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
     async fn run<'a>(&self, input: &'a Input) -> Outcome<'a> {
-        self.run_for(input, &Dispatch::fixture(), &mut Stage::NotStarted)
-            .await
+        let deadline = Instant::now() + self.route.limits().time;
+        self.run_for(
+            input,
+            deadline,
+            &Dispatch::fixture(),
+            &mut Stage::NotStarted,
+        )
+        .await
     }
 
     async fn run_for<'a>(
         &self,
         input: &'a Input,
+        deadline: Instant,
         job: &Dispatch<'_>,
         stage: &mut Stage,
     ) -> Outcome<'a> {
@@ -372,6 +440,7 @@ impl Ready {
         pass(
             input,
             Some(self.route),
+            deadline,
             &self.cancel,
             || (job.fence)(&|| true),
             async |_, body, deadline| match &*request {
@@ -425,11 +494,14 @@ impl Ready {
         job: Dispatch<'_>,
         evaluation: &mut Evaluation<'_>,
     ) -> Option<Edit> {
+        let limits = self.route.limits();
+        // One limit for the checks, the key, the request and the reply together.
+        let deadline = Instant::now() + limits.time;
         if self.cancel.cancelled() {
             evaluation.status = Status::Revoked;
             return None;
         }
-        if text.len() > MAX_BYTES {
+        if text.len() > limits.text {
             evaluation.skip(Skip::TooLong);
             return None;
         }
@@ -440,7 +512,9 @@ impl Ready {
             partial: false,
             language,
         };
-        let outcome = self.run_for(&input, &job, &mut evaluation.stage).await;
+        let outcome = self
+            .run_for(&input, deadline, &job, &mut evaluation.stage)
+            .await;
         evaluation.status = if self.cancel.cancelled() {
             Status::Revoked
         } else if outcome.status == Status::Revoked && !(job.fence)(&|| true) {
@@ -576,6 +650,18 @@ impl<'a> Evaluation<'a> {
 
     pub(crate) fn watch_failed(&mut self) {
         self.status = Status::WatchFailed;
+    }
+
+    /// Only a permitted hosted model that ran out of time or was not asked gives one. It does not
+    /// depend on the Debug log.
+    pub(crate) fn notice(&self) -> Option<Notice> {
+        match (self.route?, self.status) {
+            (Route::Hosted(_), Status::Timeout) => Some(Notice::Timeout),
+            (Route::Hosted(_), Status::Skipped(reason)) if reason != Skip::Inactive => {
+                Some(Notice::Skipped)
+            }
+            _ => None,
+        }
     }
 }
 

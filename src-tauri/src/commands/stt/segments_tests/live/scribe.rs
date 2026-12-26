@@ -258,6 +258,20 @@ fn a_scribe_live_dictation_is_shown_corrected_saved_and_delivered_once() {
         let settings = f.app.state::<EchoStorage>().read_settings().unwrap();
         let fit = crate::commands::stt::settings::phrasebook_fit(&settings.settings);
         let fit = json!(fit.unwrap());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let ready = Ready::new(move |body| {
+            count.fetch_add(1, Ordering::SeqCst);
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            let words = "todos o\u{ed}mos el sustituto el sustituto";
+            let expected = json!({ "dictation": words }).to_string();
+            assert!(body["messages"][1]["content"] == expected, "another text");
+            let content = json!({ "dictation": EDIT }).to_string();
+            let reply = json!({"choices": [{"finish_reason": "stop", "message": {
+                "role": "assistant", "content": content}}]});
+            Box::pin(async move { Ok(reply.to_string().into_bytes()) })
+        });
+        turn_on(&f.app, ready);
         let session = f.start("one").await.unwrap();
         let upgrade = f.provider.accept().await;
 
@@ -297,22 +311,6 @@ fn a_scribe_live_dictation_is_shown_corrected_saved_and_delivered_once() {
         peer.interim(1, "el").await;
         f.shows("todos o\u{ed}mos el sustituto el").await;
 
-        let calls = Arc::new(AtomicUsize::new(0));
-        let count = calls.clone();
-        let ready = Ready::new(move |body| {
-            count.fetch_add(1, Ordering::SeqCst);
-            let body: Value = serde_json::from_slice(&body).unwrap();
-            let words = "todos o\u{ed}mos el sustituto el sustituto";
-            let expected = json!({ "dictation": words }).to_string();
-            assert!(body["messages"][1]["content"] == expected, "another text");
-            let content = json!({ "dictation": EDIT }).to_string();
-            let reply = json!({"choices": [{"finish_reason": "stop", "message": {
-                "role": "assistant", "content": content}}]});
-            Box::pin(async move { Ok(reply.to_string().into_bytes()) })
-        });
-        let entry = f.dictations().entries.lock().unwrap()["one"].clone();
-        assert!(entry.run.polish.set(ready).is_ok());
-        drop(entry);
         let request = f.stop("one", &session);
         let release = f.release(&request);
         heard.extend(hear(&mut peer, words.len() - heard.len()).await);

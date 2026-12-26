@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
 import type { HTMLButtonElement, HTMLTextAreaElement } from 'happy-dom';
 import { defaultSettings } from '../src/lib/core/settings';
-import type { EchoErrorCode, EchoRuntimeEvent, EchoSnapshot } from '../src/lib/core/types';
+import type { CorrectionNotice, EchoErrorCode, EchoRuntimeEvent, EchoSnapshot } from '../src/lib/core/types';
 import type { TranscriptRecord } from '../src/lib/core/transcript';
 import { createDesktopRuntime } from '../src/lib/runtime/desktop/desktop-runtime';
 import type { NativeCaptureBoundary } from '../src/lib/runtime/desktop/native-capture-client';
@@ -102,7 +102,7 @@ async function fallbackOverlay(reducedMotion = false, { mounted = true } = {}) {
   const listeners = new Map<string, (payload: unknown) => void>();
   const jobs: Job[] = [];
   const deliveries: Delivery[] = [];
-  const commands: string[] = [];
+  const commands: string[] = [], copies: string[] = [];
   const answers = new Map<string, Promise<void>>(), unheld = new Set<string>();
   let lateSnapshots: ReturnType<typeof native.read>[] | undefined;
   const boundary: NativeCaptureBoundary = {
@@ -165,6 +165,12 @@ async function fallbackOverlay(reducedMotion = false, { mounted = true } = {}) {
           break;
         }
         case 'dismiss_local_dictation': break;
+        case 'get_persisted_transcript': {
+          const { id } = args as { id: string };
+          value = history.has(id) ? { record: history.get(id), revision: 1 } : null;
+          break;
+        }
+        case 'copy_transcript': copies.push((args!.request as { text: string }).text); break;
         default: throw new Error(command);
       }
       if (!unheld.delete(command) && answers.has(command)) await answers.get(command);
@@ -226,7 +232,7 @@ async function fallbackOverlay(reducedMotion = false, { mounted = true } = {}) {
   async function mountOverlay() { h.mount({ createRuntime: () => runtime }); await settle(); }
   if (mounted) await mountOverlay(); else await settle();
   return {
-    ...h, get runtime() { return runtime; }, commands, jobs, deliveries, settle, spoken, mountOverlay,
+    ...h, get runtime() { return runtime; }, commands, copies, jobs, deliveries, settle, spoken, mountOverlay,
     /** Leaves each delivery open until the test settles it. */
     holdDelivery() { slowDelivery = true; },
     async deliver(index: number, error?: object) {
@@ -270,6 +276,8 @@ async function fallbackOverlay(reducedMotion = false, { mounted = true } = {}) {
     },
     /** What the last reload left in the session storage for the next overlay. */
     carried: () => carried && JSON.parse(carried),
+    /** Native ended this activation of a hosted AI Correction and every one before it. */
+    async endCorrection(activation: number) { listeners.get('echo-correction-ended')?.(activation); await settle(); },
     async republish() { publish(native.touch()); await settle(); },
     /** The user clears History: the native state stays, its last transcript goes. */
     async clearHistory() { clearHistory(); await settle(); },
@@ -341,7 +349,7 @@ async function fallbackOverlay(reducedMotion = false, { mounted = true } = {}) {
     // snapshot after it released its state, so a change made by `overtake` meanwhile can reach the overlay first. With
     // `beforeSnapshot` the answer overtakes the snapshot too, and that runs between the two.
     async finish(index: number, jobSequence: number, words: string, { saved = true, record = {} as Partial<TranscriptRecord>, historyOnly = false,
-      answerAfter = 0, overtake = undefined as (() => Promise<void> | void) | undefined, beforeAnswer = undefined as (() => Promise<void>) | undefined,
+      correctionNotice = undefined as CorrectionNotice | undefined, correctionActivation = 1, answerAfter = 0, overtake = undefined as (() => Promise<void> | void) | undefined, beforeAnswer = undefined as (() => Promise<void>) | undefined,
       beforeSnapshot = undefined as (() => Promise<void>) | undefined } = {}) {
       const transcript: TranscriptRecord = { id: 'result-' + index, text: words, createdAt: '', durationMs: 300, source: 'desktop',
         providerId: 'local', providerModel: 'parakeet-v3-q8-0', fallbackFrom: defaultSettings.providerId,
@@ -361,7 +369,7 @@ async function fallbackOverlay(reducedMotion = false, { mounted = true } = {}) {
       if (answerAfter) await this.advance(answerAfter);
       await beforeAnswer?.();
       jobs[index].resolve({ jobSequence, transcript, snapshot: envelope, persistence: { saved },
-        delivery: { pasteAfterTranscription: true, restoreClipboard: true } });
+        delivery: { pasteAfterTranscription: true, restoreClipboard: true }, ...(correctionNotice && { correctionNotice, correctionActivation }) });
       await settle();
       await beforeSnapshot?.();
       if (beforeSnapshot) await announce();
@@ -2009,3 +2017,285 @@ function expectedOrder({ kind, older, first, end, clear, error }: typeof cells[n
       'Another shortcut is already in use.'] }
   };
 }
+
+const correctionTexts = { timeout: 'AI Correction timed out', skipped: 'AI Correction skipped' } as const;
+
+// Keep: the user can read for four seconds why the text was not corrected. A screen reader hears it once and politely, and the
+// focus stays where it was.
+test('a correction notice shows for four seconds', async () => {
+  for (const reducedMotion of [false, true]) {
+    for (const kind of ['timeout', 'skipped'] as const) {
+      const h = await fallbackOverlay(reducedMotion);
+      const shown = correctionTexts[kind];
+      try {
+        await h.hold();
+        await h.job('transcribing', 7);
+        await h.draft(0, hosted);
+        await h.advance(1_000);
+        await h.release();
+        const focus = h.window.document.activeElement;
+        await h.finish(0, 7, hosted, { record: ordinaryRecord, correctionNotice: kind });
+        expect(h.pill()).toBe(shown);
+        expect(h.target.querySelector('[data-transcription-notice]')?.classList.contains('system-message')).toBeTrue();
+        await h.advance(3_800);
+        expect(h.pill()).toBe(shown);
+        expect(h.spoken.polite.filter(text => text === shown)).toEqual([shown]);
+        expect(h.window.document.activeElement === focus).toBeTrue();
+        await h.click('.matrix-shell');
+        expect(h.detail()).toBe(shown);
+        await h.click('.collapse-button');
+        await h.advance(1_000);
+        expect([h.pill(), h.main('data-tone'), h.main('data-morph-phase')]).toEqual([undefined, 'idle', 'resting']);
+        expect(h.spoken.alert).toEqual([]);
+      } finally { await h.cleanup(); }
+      expect(h.timers.size).toBe(0);
+    }
+  }
+}, 60_000);
+
+// Keep: where the text came from and that it was not saved both matter more. Each keeps its own time.
+test('a correction notice waits for the fallback tag and for the History error', async () => {
+  for (const saved of [true, false]) {
+    const h = await fallbackOverlay(true);
+    try {
+      await h.hold();
+      await h.release();
+      await h.finish(0, 7, local, { saved, correctionNotice: 'timeout', ...(!saved && { record: ordinaryRecord }) });
+      const first = h.pill();
+      if (saved) expect(first).toBe(`${tag} ${local}`);
+      else expect([h.main('data-tone'), h.spoken.alert.length]).toEqual(['error', 1]);
+      await h.advance(3_900);
+      expect(h.pill()).toBe(first!);
+      await h.advance(200);
+      expect(h.pill()).toBe(correctionTexts.timeout);
+      await h.advance(4_000);
+      expect(h.pill()).toBeUndefined();
+      expect(h.spoken.polite.filter(text => text === correctionTexts.timeout)).toHaveLength(1);
+    } finally { await h.cleanup(); }
+  }
+}, 60_000);
+
+// Keep: a delivered fallback cannot show its tag while an older recovery runs. The correction notice waits for it even when no
+// switch was announced, and has its turn also when History was cleared and the tag never shows.
+test('a correction notice waits for a fallback tag that an older recovery holds back', async () => {
+  const shown = correctionTexts.timeout;
+  for (const cleared of [false, true]) {
+    const h = await fallbackOverlay(true);
+    try {
+      await h.hold();
+      await h.interrupt();
+      await recover(h);
+      await h.hold();
+      await h.release();
+      h.spoken.polite.length = 0;
+      await h.finish(1, 7, local, { correctionNotice: 'timeout' });
+      await h.advance(5_000);
+      expect([cleared, h.pill(), h.spoken.polite]).toEqual([cleared, undefined, []]);
+      if (cleared) await h.clearHistory();
+      await h.finish(0, 6, 'Earlier invented words', { record: ordinaryRecord, historyOnly: true });
+      // Without a tag to wait for, the notice starts as the older job settles. The recovery message then takes its place.
+      const before = [cleared ? shown : done, 'Recovered to History'];
+      expect([cleared, h.pill(), h.spoken.polite]).toEqual([cleared, 'Recovered to History', before]);
+      await h.advance(4_000);
+      expect([cleared, h.pill(), h.spoken.polite]).toEqual([cleared, shown, [...before, shown]]);
+      await h.advance(9_000);
+      expect([cleared, h.pill(), h.spoken.polite]).toEqual([cleared, undefined, [...before, shown]]);
+    } finally { await h.cleanup(); }
+    expect(h.timers.size).toBe(0);
+  }
+}, 60_000);
+
+// Keep: the notice says that a text arrived without its correction, so there is none before the text has arrived, and none
+// when it never does.
+test('a correction notice needs a finished delivery', async () => {
+  for (const outcome of ['pasted', 'failed', 'canceled', 'superseded'] as const) {
+    const h = await fallbackOverlay(true);
+    try {
+      h.holdDelivery();
+      await h.hold();
+      await h.release();
+      await h.finish(0, 7, local, { record: ordinaryRecord, correctionNotice: 'skipped' });
+      await h.advance(5_000);
+      expect(h.pill()).toBeUndefined();
+      if (outcome === 'canceled') { void h.runtime.cancelRecording(); await h.settle(); }
+      if (outcome === 'superseded') await h.hold();
+      await h.deliver(0, outcome === 'failed' ? { code: 'insertion_failed' } : undefined);
+      expect([outcome, h.pill()]).toEqual([outcome, outcome === 'pasted' ? correctionTexts.skipped : undefined]);
+      await h.advance(9_000);
+      const spoken = h.spoken.polite.filter(text => text === correctionTexts.skipped);
+      expect([outcome, spoken.length]).toEqual([outcome, outcome === 'pasted' ? 1 : 0]);
+    } finally { await h.cleanup(); }
+  }
+}, 60_000);
+
+// Keep: jobs overlap, so an older one can finish after the newest. Neither its text nor its recovery takes the notice of the
+// newest text away, and its own notice is about a text the user has moved on from.
+test('an older job that finishes last leaves the notice of the newest dictation', async () => {
+  const shown = correctionTexts.timeout;
+  for (const older of ['queued', 'recovery'] as const) {
+    const h = await fallbackOverlay(true);
+    try {
+      await h.hold();
+      if (older === 'recovery') {
+        await h.interrupt();
+        await h.click('.matrix-shell');
+        await h.click('.recover-history');
+        await h.click('.collapse-button');
+      } else await h.release();
+      await h.hold();
+      await h.release();
+      await h.finish(1, 7, hosted, { record: ordinaryRecord, correctionNotice: 'timeout' });
+      expect([older, h.pill()]).toEqual([older, older === 'queued' ? undefined : shown]);
+      await h.advance(1_000);
+      await h.finish(0, 6, 'Earlier invented words', { record: ordinaryRecord, correctionNotice: 'skipped', historyOnly: older === 'recovery' });
+      if (older === 'recovery') {
+        expect(h.pill()).toBe('Recovered to History');
+        await h.advance(4_000);
+      }
+      expect([older, h.pill()]).toEqual([older, shown]);
+      await h.advance(4_000);
+      expect([older, h.pill()]).toEqual([older, undefined]);
+      // A notice that had its time does not come back.
+      await h.advance(9_000);
+      expect(h.spoken.polite.filter(text => text === shown)).toHaveLength(older === 'queued' ? 1 : 2);
+      expect(h.spoken.polite).not.toContain(correctionTexts.skipped);
+    } finally { await h.cleanup(); }
+  }
+}, 60_000);
+
+// Keep: whoever turned the model off, switched it or lost its key does not hear about it anymore, whether that happens before
+// native answers, before the paste, behind another message or on screen. A later activation keeps its own notices.
+test('a correction notice ends with the activation of its model', async () => {
+  const shown = correctionTexts.timeout;
+  for (const moment of ['before the answer', 'before the paste', 'behind an error', 'on screen'] as const) {
+    const h = await fallbackOverlay(true);
+    const spoken = () => h.spoken.polite.filter(text => text === shown).length;
+    try {
+      if (moment === 'before the paste') h.holdDelivery();
+      await h.hold();
+      await h.release();
+      if (moment === 'before the answer') await h.endCorrection(4);
+      await h.finish(0, 7, hosted, { saved: moment !== 'behind an error', record: ordinaryRecord, correctionNotice: 'timeout', correctionActivation: 4 });
+      if (moment !== 'before the answer') {
+        // The end of an earlier activation says nothing about this one.
+        await h.endCorrection(3);
+        expect([moment, h.pill() === shown]).toEqual([moment, moment === 'on screen']);
+        await h.endCorrection(4);
+      }
+      if (moment === 'before the paste') await h.deliver(0);
+      expect([moment, h.pill() === shown]).toEqual([moment, false]);
+      await h.advance(9_000);
+      expect([moment, spoken()]).toEqual([moment, moment === 'on screen' ? 1 : 0]);
+
+      await h.hold();
+      await h.release();
+      await h.finish(1, 8, hosted, { record: ordinaryRecord, correctionNotice: 'timeout', correctionActivation: 5 });
+      if (moment === 'before the paste') await h.deliver(1);
+      // A late report of the earlier end leaves it alone too.
+      await h.endCorrection(4);
+      expect([moment, h.pill()]).toEqual([moment, shown]);
+    } finally { await h.cleanup(); }
+  }
+}, 60_000);
+
+// Keep: the user has the text although History could not note how it arrived. They hear of that error first and then why the
+// text was not corrected. Neither is pasted, reported or said again.
+test('a correction notice follows the error of a delivery that History could not note', async () => {
+  const shown = correctionTexts.timeout;
+  for (const next of ['nothing', 'a recording'] as const) {
+    const h = await fallbackOverlay(true);
+    try {
+      h.holdDelivery();
+      await h.hold();
+      await h.release();
+      await h.finish(0, 7, hosted, { record: ordinaryRecord, correctionNotice: 'timeout' });
+      await h.clearHistory();
+      await h.deliver(0);
+      expect([h.main('data-tone'), h.pill()]).toEqual(['error', undefined]);
+      expect(h.spoken.alert).toEqual(['The transcript could not be saved.']);
+      if (next === 'a recording') await h.hold();
+      await h.advance(3_900);
+      expect(h.pill()).toBeUndefined();
+      await h.advance(200);
+      expect([next, h.pill()]).toEqual([next, next === 'nothing' ? shown : undefined]);
+      await h.advance(9_000);
+      expect(h.spoken.polite.filter(text => text === shown)).toHaveLength(next === 'nothing' ? 1 : 0);
+      expect(h.spoken.alert).toHaveLength(1);
+      for (const command of ['deliver_transcript', 'report_transcript_delivery']) {
+        expect([command, h.commands.filter(name => name === command).length]).toEqual([command, 1]);
+      }
+    } finally { await h.cleanup(); }
+  }
+}, 60_000);
+
+// Keep: the user pressed Copy and has nothing to paste, so they see that and not the older notice, also when it still waited.
+test('a failed manual Copy replaces the correction notice', async () => {
+  for (const waiting of [false, true]) {
+    const h = await fallbackOverlay(true);
+    try {
+      const answerCopy = h.holdAnswer('copy_transcript');
+      await h.hold();
+      await h.release();
+      await h.finish(0, 7, local, { ...(!waiting && { record: ordinaryRecord }), correctionNotice: 'timeout' });
+      await h.click('.matrix-shell');
+      expect(h.detail()).toBe(waiting ? `Transcript ready ${tag} ${local}` : correctionTexts.timeout);
+      await h.click('.detail-actions button');
+      expect([waiting, h.commands.slice(-2), h.copies]).toEqual([waiting, ['get_persisted_transcript', 'copy_transcript'], [local]]);
+      expect(h.spoken.alert).toEqual([]);
+      await answerCopy({ code: 'clipboard_failed' });
+      const failure = 'Transcript could not be copied.';
+      expect([waiting, h.detail(), h.spoken.alert]).toEqual([waiting, `Error ${failure}`, [failure]]);
+      await h.advance(9_000);
+      expect(h.spoken.polite.filter(text => text === correctionTexts.timeout)).toHaveLength(waiting ? 0 : 1);
+    } finally { await h.cleanup(); }
+  }
+}, 60_000);
+
+// Keep: a new recording ends the notice of the one before it, waiting or shown. The same notice is announced again when it is
+// true again.
+test('a rapid restart drops the correction notice and a repeated one is announced again', async () => {
+  const h = await fallbackOverlay();
+  const shown = correctionTexts.timeout;
+  const announced = () => h.spoken.polite.filter(text => text === shown).length;
+  try {
+    await h.hold();
+    await h.release();
+    // The History error holds the notice back.
+    await h.finish(0, 7, hosted, { saved: false, record: ordinaryRecord, correctionNotice: 'timeout' });
+    expect(h.main('data-tone')).toBe('error');
+    await h.hold();
+    await h.advance(9_000);
+    expect(announced()).toBe(0);
+    await h.release();
+    await h.finish(1, 8, hosted, { record: ordinaryRecord, correctionNotice: 'timeout' });
+    expect([h.pill(), announced()]).toEqual([shown, 1]);
+    await h.hold();
+    expect(h.pill()).toBeUndefined();
+    await h.release();
+    await h.finish(2, 9, hosted, { record: ordinaryRecord, correctionNotice: 'timeout' });
+    expect([h.pill(), announced()]).toEqual([shown, 2]);
+    // An error is newer than the notice.
+    await h.error('Another problem.');
+    expect(h.pill()).toBeUndefined();
+    // A result without a notice adds none.
+    await h.hold();
+    await h.release();
+    await h.finish(3, 10, hosted, { record: ordinaryRecord });
+    await h.advance(9_000);
+    expect(announced()).toBe(2);
+  } finally { await h.cleanup(); }
+  expect(h.timers.size).toBe(0);
+}, 60_000);
+
+// Keep: an overlay that goes away takes a waiting notice with it.
+test('disposal drops a correction notice that still waits', async () => {
+  const h = await fallbackOverlay();
+  try {
+    await h.hold();
+    await h.release();
+    await h.finish(0, 7, hosted, { saved: false, record: ordinaryRecord, correctionNotice: 'timeout' });
+    expect(h.main('data-tone')).toBe('error');
+  } finally { await h.cleanup(); }
+  expect(h.timers.size).toBe(0);
+  expect(h.spoken.polite).not.toContain(correctionTexts.timeout);
+}, 60_000);

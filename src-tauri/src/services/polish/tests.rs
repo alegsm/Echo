@@ -1,12 +1,13 @@
 use super::{
     cases::CASES,
     policy::Language,
+    selection::{HOSTED, LOCAL},
     trial::{grade, Grade},
     *,
 };
 use bytes::Bytes;
 use serde_json::{json, Value};
-use std::{cell::Cell, future::pending};
+use std::{cell::Cell, future::pending, time::Duration};
 use tauri::async_runtime::block_on;
 
 const LOW_BODY: &str = "Keep wording, openings, voice, repeats, doubts, options, fragments, facts, order, names, IDs, numbers, quotes. Fix case, spacing, punctuation. Replace — or – between words with one space. Join false breaks. Drop clear fillers/restarts. Never smooth, extend, finish or invent signoffs. If unsure, copy.";
@@ -194,14 +195,15 @@ fn eligibility_precedes_dispatch_even_for_escaped_json() {
             ("   ", Skip::TooShort),
             ("one two three", Skip::TooShort),
             ("one two three four\u{0}", Skip::Controls),
-            (&"word ".repeat(100), Skip::TooLong),
-            (
-                &format!("one two three four {}", "\"".repeat(350)),
-                Skip::RequestBudget,
-            ),
+            (&"word ".repeat(route.limits().text / 5 + 1), Skip::TooLong),
         ] {
             input.text = text.into();
             skipped(&input, &selection, &access, reason);
+        }
+        // A hosted request has room for every eligible text.
+        if route == Route::Onivo {
+            input.text = format!("one two three four {}", "\"".repeat(350));
+            skipped(&input, &selection, &access, Skip::RequestBudget);
         }
         input.text = "más de cuatro palabras aquí".into();
         input.protected.push(2..3);
@@ -350,6 +352,7 @@ fn buckets(route: Route, instructions: &Instructions) -> Buckets {
         let outcome = block_on(pass(
             &input,
             Some(route),
+            Instant::now() + route.limits().time,
             &Cancellation::default(),
             || true,
             async |selected, _, _| {
@@ -778,6 +781,7 @@ fn a_hosted_correction_on_low_or_medium_keeps_every_replacement_in_order_or_is_d
                 let outcome = block_on(pass(
                     &input,
                     Some(route),
+                    Instant::now() + route.limits().time,
                     &Cancellation::default(),
                     || true,
                     async |_, _, _| {
@@ -836,6 +840,7 @@ fn exact_model_text_survives_all_routes() {
             let result = block_on(pass(
                 &input,
                 Some(route),
+                Instant::now() + route.limits().time,
                 &Cancellation::default(),
                 || true,
                 async |selected, _, _| {
@@ -905,6 +910,7 @@ fn onivo_rejects_only_new_response_framing() {
             let result = block_on(pass(
                 &input,
                 Some(route),
+                Instant::now() + route.limits().time,
                 &Cancellation::default(),
                 || true,
                 async |_, _, _| {
@@ -947,7 +953,7 @@ fn instructions_and_escaped_capacity_hold_for_each_language_mode() {
         let language = Language::resolve(&context, locale);
         let bilingual = matches!(context, Dynamic(_));
         // These pins stop Low from growing unnoticed: every byte it gains is one byte less for
-        // dictation in the fixed request budget. `most` is the serialized size with empty
+        // dictation in the fixed request budget of the local models. `most` is the serialized size with empty
         // dictation, in ROUTES order. The long-dash sentence raised every pin by its 49 bytes.
         for (route, most) in ROUTES.into_iter().zip(pins) {
             if route == Route::S1 && language != Language::English {
@@ -970,6 +976,9 @@ fn instructions_and_escaped_capacity_hold_for_each_language_mode() {
             assert!(system.strip_suffix(suffix).unwrap().len() <= cap);
             let overhead = bytes.len() - 384;
             assert!(overhead <= most - (414 - cap));
+            if matches!(route, Route::Hosted(_)) {
+                continue;
+            }
             // Quotes and backslashes occupy four bytes through two JSON layers, two in S1.
             let width = if route == Route::S1 { 2 } else { 4 };
             let room = BUDGET - overhead - prefix.len();
@@ -1002,11 +1011,12 @@ fn long_speech_uses_one_bounded_request() {
             let result = block_on(pass(
                 &input,
                 Some(route),
+                Instant::now() + route.limits().time,
                 &Cancellation::default(),
                 || true,
                 async |_, body, _| {
                     calls += 1;
-                    assert!(body.len() + 512 + 144 <= 2048);
+                    assert!(body.len() <= route.limits().request);
                     Ok(route_answer(route, &proposed))
                 },
             ));
@@ -1053,7 +1063,7 @@ fn failures_and_malformed_replies_fall_back_once() {
         Err(()),
         Ok(vec![]),
         Ok(vec![0xff]),
-        Ok(vec![b' '; wire::MAX_REPLY + 1]),
+        Ok(vec![b' '; HOSTED.reply + 1]),
         Ok(format!("{valid} trailing").into_bytes()),
         Ok(format!(r#"{{"choices":[],"choices":{}}}"#, valid["choices"]).into_bytes()),
         Ok(
@@ -1120,18 +1130,20 @@ fn failures_and_malformed_replies_fall_back_once() {
 
 #[test]
 fn chunk_limit_stops_reading_on_first_overflow() {
+    for limit in [LOCAL.reply, HOSTED.reply] {
+        stops_after(limit);
+    }
+}
+
+fn stops_after(limit: usize) {
     struct Chunks(std::array::IntoIter<Bytes, 2>);
     impl wire::Reader for Chunks {
         async fn chunk(&mut self) -> Result<Option<Bytes>, ()> {
             Ok(Some(self.0.next().unwrap()))
         }
     }
-    let chunks = [
-        Bytes::from(vec![0; wire::MAX_REPLY]),
-        Bytes::from_static(b"!"),
-    ]
-    .into_iter();
-    let result = block_on(wire::bounded(Chunks(chunks)));
+    let chunks = [Bytes::from(vec![0; limit]), Bytes::from_static(b"!")].into_iter();
+    let result = block_on(wire::bounded(Chunks(chunks), limit));
     assert!(result.is_err());
 }
 
@@ -1419,12 +1431,14 @@ fn cancellation_and_revocation_take_precedence_over_framing() {
     for outcome in ["cancelled", "revoked"] {
         let (sink, records) = diagnostic_sink();
         let ready = Ready::new(|_| Box::pin(async { Ok(answer("'}-->}{dictation= extra")) }));
-        let (_, report) = block_on(ready.local(&Instructions::Low).unwrap().evaluate(
-            "we visit the studio",
-            vec![],
-            Language::English,
-            &|check| check(),
-        ));
+        let (_, report) = block_on(
+            Correction::fixture(ready.clone())
+                .local()
+                .unwrap()
+                .evaluate("we visit the studio", vec![], Language::English, &|check| {
+                    check()
+                }),
+        );
         let mut evaluation = Evaluation::new(Some(&ready), Some(&sink));
         evaluation.include(report);
         if outcome == "revoked" {
@@ -1438,6 +1452,7 @@ fn cancellation_and_revocation_take_precedence_over_framing() {
 }
 
 pub(super) mod hosted {
+    mod limits;
     use super::super::{hosted as hosted_transport, HostedModel::*};
     use super::*;
     use crate::providers::keys::{
@@ -1469,6 +1484,16 @@ pub(super) mod hosted {
     }
     impl Fixture {
         pub fn reply(&self, input: &'static str, output: &'static str, calls: Arc<AtomicUsize>) {
+            self.reply_after(Duration::ZERO, input, output, calls);
+        }
+
+        pub fn reply_after(
+            &self,
+            delay: Duration,
+            input: &'static str,
+            output: &'static str,
+            calls: Arc<AtomicUsize>,
+        ) {
             self.polish.mock_transport(Arc::new(move |request| {
                 calls.fetch_add(1, SeqCst);
                 let body: Value =
@@ -1477,7 +1502,12 @@ pub(super) mod hosted {
                 let mut routes = ROUTES.into_iter();
                 let route = routes.find(|route| body["model"] == route.id()).unwrap();
                 let reply = route_answer(route, output);
-                Box::pin(async move { Ok((StatusCode::OK, vec![reply.into()])) })
+                Box::pin(async move {
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    Ok((StatusCode::OK, vec![reply.into()]))
+                })
             }));
         }
 
@@ -1495,6 +1525,11 @@ pub(super) mod hosted {
                 let reply = cut_reply(model, &content).to_string().into_bytes();
                 Box::pin(async move { Ok((StatusCode::OK, vec![reply.into()])) })
             }));
+        }
+
+        pub fn off(&self) {
+            let generation = self.status().generation;
+            self.polish.request(Action::Off, &generation).unwrap();
         }
 
         pub fn switch(&self) {
@@ -1794,6 +1829,7 @@ pub(super) mod hosted {
             let outcome = block_on(pass(
                 &input,
                 Some(Route::Hosted(Luna)),
+                Instant::now() + Route::Hosted(Luna).limits().time,
                 &Cancellation::default(),
                 || true,
                 async |_, _, _| {
@@ -1847,7 +1883,7 @@ pub(super) mod hosted {
         ];
         for (name, reply) in &accepted {
             let reply = reply.to_string().into_bytes();
-            assert!(reply.len() < wire::MAX_REPLY, "{name}");
+            assert!(reply.len() < HOSTED.reply, "{name}");
             let (status, text) = run(reply);
             assert!(status == Status::Accepted, "{name}");
             assert_eq!(text, FINAL, "{name}");
@@ -1944,67 +1980,11 @@ pub(super) mod hosted {
         }
         assert_eq!(rejected.len(), 10 + 38 + 3);
         for (name, reply) in rejected {
-            assert!(reply.len() < wire::MAX_REPLY, "{name}");
+            assert!(reply.len() < HOSTED.reply, "{name}");
             let (status, text) = run(reply);
             assert!(status == Status::Malformed, "{name}");
             assert_eq!(text, input.text, "{name}");
         }
-    }
-
-    // Keep: a dictation full of quotes grows past the request budget. It is then left alone
-    // before the key is read. The last count that fits follows from the size of the empty body.
-    #[test]
-    fn a_luna_request_over_the_budget_sends_nothing_and_reads_no_key() {
-        const WORDS: &str = "one two three four ";
-        let route = Route::Hosted(Luna);
-        let quoted = |quotes: usize| {
-            let plain = "x".repeat(MAX_BYTES - WORDS.len() - quotes);
-            format!("{WORDS}{}{plain}", "\"".repeat(quotes))
-        };
-        let mut limits = Vec::new();
-        for instructions in [Instructions::Low, Instructions::Medium] {
-            for language in [
-                Language::English,
-                Language::Spanish,
-                Language::Mixed,
-                Language::Bilingual,
-            ] {
-                let empty = wire::serialize(route, "", language, &instructions).len();
-                let fits = (wire::BUDGET - empty - MAX_BYTES) / 3;
-                let request = |quotes| {
-                    let text = quoted(quotes);
-                    assert_eq!(text.len(), MAX_BYTES);
-                    wire::request(route, &text, language, &instructions)
-                };
-                let bytes = request(fits).unwrap();
-                assert_eq!(bytes.len(), empty + MAX_BYTES + 3 * fits);
-                assert!(request(fits + 1).is_none());
-                limits.push((empty, fits));
-
-                let f = Fixture::luna();
-                f.polish
-                    .mock_transport(Arc::new(|_| panic!("unauthorized dispatch")));
-                let ready = f.polish.ready().unwrap();
-                let (sink, records) = diagnostic_sink();
-                let mut evaluation = Evaluation::new(Some(&ready), Some(&sink));
-                let edit = block_on(ready.evaluate_for(
-                    &quoted(fits + 1),
-                    vec![],
-                    language,
-                    &instructions,
-                    f.job(),
-                    &mut evaluation,
-                ));
-                assert!(edit.is_none());
-                drop(evaluation);
-                records.expect(printed(Luna), "not_started", "skipped", "request_budget");
-                assert!(f.store.calls().is_empty());
-                assert!(f.polish.ready().is_some());
-            }
-        }
-        // The largest empty body of each strength, and the quotes it leaves room for.
-        assert_eq!(limits[..4].iter().max(), Some(&(834, 58)));
-        assert_eq!(limits[4..].iter().max(), Some(&(847, 53)));
     }
 
     #[test]
@@ -2315,11 +2295,7 @@ pub(super) mod hosted {
         use std::io::{Read, Write};
         for (sent, length, expected) in [
             (64, 65, Refusal::Transport),
-            (
-                wire::MAX_REPLY + 1,
-                wire::MAX_REPLY + 1,
-                Refusal::ReplyTooLarge,
-            ),
+            (HOSTED.reply + 1, HOSTED.reply + 1, Refusal::ReplyTooLarge),
         ] {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let url = format!("http://{}", listener.local_addr().unwrap());
@@ -2336,7 +2312,7 @@ pub(super) mod hosted {
             let client = reqwest::Client::builder().no_proxy().build().unwrap();
             let result = block_on(async {
                 let response = client.get(url).send().await.unwrap();
-                wire::bounded(response).await
+                wire::bounded(response, HOSTED.reply).await
             });
             assert!(result == Err(expected));
             server.join().unwrap();
@@ -2484,11 +2460,11 @@ pub(super) mod hosted {
                         };
                         let valid = route_answer(route, EDIT);
                         let chunks = match mode {
-                            "overflow" => vec![valid.into(), vec![b' '; wire::MAX_REPLY].into()],
+                            "overflow" => vec![valid.into(), vec![b' '; HOSTED.reply].into()],
                             // Only the size is wrong: one chunk with a long field Echo ignores.
                             "too long" => {
                                 let mut long: Value = serde_json::from_slice(&valid).unwrap();
-                                long["id"] = json!("x".repeat(wire::MAX_REPLY));
+                                long["id"] = json!("x".repeat(HOSTED.reply));
                                 vec![long.to_string().into_bytes().into()]
                             }
                             "broken" => vec![valid.into(), hosted_transport::BROKEN.into()],
@@ -3393,6 +3369,7 @@ fn language_context_respects_apple_evidence_and_dynamic_never_uses_s1() {
             let skipped = block_on(pass(
                 &input,
                 Some(Route::S1),
+                Instant::now() + Route::S1.limits().time,
                 &Cancellation::default(),
                 || true,
                 async |_, _, _| panic!("unexpected S1 request"),
@@ -3414,13 +3391,10 @@ fn language_context_respects_apple_evidence_and_dynamic_never_uses_s1() {
                 assert!(!instructions.contains("English hesitations"));
                 assert!(!instructions.contains(&text));
                 assert_eq!(user, json!({"dictation":text}).to_string());
-                assert!(wire::request(
-                    route,
-                    &"\"".repeat(384),
-                    input.language,
-                    &Instructions::Low
-                )
-                .is_none());
+                let escaped = "\"".repeat(384);
+                let low = Instructions::Low;
+                let request = wire::request(route, &escaped, input.language, &low);
+                assert_eq!(request.is_some(), matches!(route, Route::Hosted(_)));
             }
         }
     }
@@ -3457,6 +3431,7 @@ fn valid_content_is_verbatim_except_for_new_onivo_response_frames() {
             let result = block_on(pass(
                 &input,
                 Some(route),
+                Instant::now() + route.limits().time,
                 &Cancellation::default(),
                 || true,
                 async |_, _, _| Ok(route_answer(route, &edit)),
@@ -3528,12 +3503,13 @@ fn previews_match_every_dispatch_and_custom_limit_reserves_a_full_plain_target()
                 let outcome = block_on(pass(
                     &input,
                     Some(route),
+                    Instant::now() + route.limits().time,
                     &Cancellation::default(),
                     || true,
                     async |_, bytes, _| {
                         calls.set(calls.get() + 1);
-                        assert!(bytes.len() <= wire::BUDGET);
-                        if custom == exact && bytes.len() == wire::BUDGET {
+                        assert!(bytes.len() <= LOCAL.request);
+                        if custom == exact && bytes.len() == LOCAL.request {
                             reached_limit = true;
                         }
                         let body: Value = serde_json::from_slice(&bytes).unwrap();

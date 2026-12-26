@@ -11,6 +11,7 @@ use crate::audio::{
     StopCapture, TrustedCaptureOwner,
 };
 use crate::services::dictation::SttJobErrorCode;
+use crate::services::polish::{Correction, Instructions, Polish};
 use crate::services::runtime::EchoRuntime;
 use crate::services::transcription_jobs::TranscriptionJobs;
 
@@ -199,10 +200,11 @@ async fn start_capture_with<R: tauri::Runtime>(
             SttJobErrorCode::HostedModelRequired => CaptureErrorCode::HostedModelRequired,
             _ => CaptureErrorCode::CoordinatorUnavailable,
         })?;
-        route.correction = storage
-            .polish_preferences()
-            .ok()
-            .and_then(crate::services::polish::Instructions::selected);
+        route.correction = app.try_state::<Polish>().and_then(|polish| {
+            Correction::at_start(&polish, || {
+                Instructions::selected(storage.polish_preferences().ok()?)
+            })
+        });
         route.activity = activity;
         // A live recording carries its key in `prepare_live` and never sends pieces.
         route.saved_key = saved_key.filter(|_| !route.live);

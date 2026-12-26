@@ -145,7 +145,9 @@ pub enum LanguageContext {
 #[derive(Clone, Debug)]
 pub struct FrozenJobSettings {
     pub(crate) voice_isolation: bool,
-    pub(crate) correction: Option<super::polish::Instructions>,
+    /// The permitted model and its instructions when the recording started, or `None` while AI
+    /// Correction was off. A later choice changes nothing for this recording.
+    pub(crate) correction: Option<super::polish::Correction>,
     pub(crate) activity: super::local_engine::Activity,
     pub(crate) local: Option<Arc<super::local_engine::Engine>>,
     /// The saved local fallback when the recording started. Only a Hosted recording has one.
@@ -192,6 +194,10 @@ impl FrozenJobSettings {
             },
             (None, None) => "",
         }
+    }
+
+    fn local_correction(&self) -> Option<super::polish::Local> {
+        self.correction.as_ref()?.local()
     }
 
     fn for_recognition(&self) -> Self {
@@ -314,6 +320,7 @@ pub(crate) enum PartialTranscriptStatus {
 #[derive(Clone, Debug)]
 pub(crate) struct DictationCompletion {
     pub edit: Option<super::polish::Edit>,
+    pub correction_notice: Option<super::polish::Notice>,
     pub corrections: Choices,
     pub gap_ranges: Vec<std::ops::Range<usize>>,
     pub provider: TranscriptionResult,
@@ -439,7 +446,6 @@ struct SegmentState {
 pub(crate) struct SegmentedDictation {
     pub(crate) polish_diagnostics: std::sync::OnceLock<super::polish::Diagnostics>,
     pub(crate) polish_markers: std::sync::OnceLock<super::credentials::polish::Markers>,
-    pub(crate) polish: std::sync::OnceLock<Arc<super::polish::Ready>>,
     pub(crate) fallback: std::sync::OnceLock<fallback::Fallback>,
     replacements: std::sync::OnceLock<Arc<Matcher>>,
     resumed_engine: std::sync::OnceLock<Arc<super::local_engine::Engine>>,
@@ -482,7 +488,6 @@ impl SegmentedDictation {
         Arc::new(Self {
             polish_diagnostics: Default::default(),
             polish_markers: Default::default(),
-            polish: Default::default(),
             fallback: Default::default(),
             replacements: Default::default(),
             resumed_engine: Default::default(),
@@ -864,26 +869,11 @@ impl SegmentedDictation {
             .filter(|matcher| matcher.enabled())
     }
 
-    fn correction<'a>(
-        &'a self,
-        job: &'a ActiveJob,
-    ) -> Option<(
-        &'a Arc<super::polish::Ready>,
-        &'a super::polish::Instructions,
-    )> {
-        self.polish.get().zip(job.settings.correction.as_ref())
-    }
-
-    fn local_correction(&self, job: &ActiveJob) -> Option<super::polish::Local> {
-        let (ready, instructions) = self.correction(job)?;
-        ready.local(instructions)
-    }
-
     fn publish_contiguous_results(self: &Arc<Self>, job: &ActiveJob, state: &mut SegmentState) {
         if state.interrupted {
             return;
         }
-        if let Some(local) = self.local_correction(job) {
+        if let Some(local) = job.settings.local_correction() {
             self.notify_local(job, state, local);
             return;
         }
@@ -930,7 +920,7 @@ impl SegmentedDictation {
                 (TRANSCRIPTION_GAP.to_string(), None)
             };
             if !text.is_empty() {
-                if matcher.is_none() && self.correction(job).is_some() {
+                if matcher.is_none() && job.settings.correction.is_some() {
                     state.published.append(ordinal, &text);
                 }
                 self.jobs.publish_if_live(job, || {
@@ -942,7 +932,7 @@ impl SegmentedDictation {
                         text,
                         changed_words,
                         corrections,
-                        can_correct: Some(matcher.is_some() || self.correction(job).is_some()),
+                        can_correct: Some(matcher.is_some() || job.settings.correction.is_some()),
                         status: None,
                     })
                 });
@@ -1148,7 +1138,7 @@ impl SegmentedDictation {
         if let Some(engine) = job.settings.local.as_ref().filter(|_| !self.fell_back()) {
             engine.finish().await?;
         }
-        if let Some(local) = self.local_correction(&job) {
+        if let Some(local) = job.settings.local_correction() {
             self.finish_local(&job, local, spans, &mut completion)
                 .await?;
             completion.stop_to_transcript_ms = audio
@@ -1174,9 +1164,9 @@ impl SegmentedDictation {
         };
         {
             use super::polish::{Evaluation, Skip};
-            let ready = self.correction(&job);
+            let correction = job.settings.correction.as_ref();
             let mut evaluation = Evaluation::new(
-                ready.map(|(ready, _)| ready.as_ref()),
+                correction.map(|correction| correction.ready.as_ref()),
                 self.polish_diagnostics
                     .get()
                     .filter(|_| job.settings.diagnostics),
@@ -1187,9 +1177,9 @@ impl SegmentedDictation {
                 evaluation.skip(Skip::Partial);
             } else if !completion.gap_ranges.is_empty() {
                 evaluation.skip(Skip::Gaps);
-            } else if ready.is_none() {
+            } else if correction.is_none() {
                 evaluation.skip(Skip::Inactive);
-            } else if let (Some((ready, instructions)), Some(writes)) = (ready, protected) {
+            } else if let (Some(correction), Some(writes)) = (correction, protected) {
                 let fence = |check: &dyn Fn() -> bool| {
                     let Ok(state) = self.state.lock() else {
                         return false;
@@ -1201,11 +1191,11 @@ impl SegmentedDictation {
                         evaluation.watch_failed();
                     }
                 })?;
-                let mut pass = std::pin::pin!(ready.evaluate_for(
+                let mut pass = std::pin::pin!(correction.ready.evaluate_for(
                     &completion.provider.transcript,
                     writes,
                     super::polish::Language::for_job(&job.settings),
-                    instructions,
+                    &correction.instructions,
                     super::polish::Dispatch {
                         markers: self.polish_markers.get().cloned(),
                         fence: &fence,
@@ -1223,6 +1213,7 @@ impl SegmentedDictation {
             } else {
                 evaluation.skip(Skip::ProtectionUnavailable);
             }
+            completion.correction_notice = evaluation.notice();
         }
         if let Some(edit) = &completion.edit {
             completion.corrections.polished = published.compose(
@@ -1576,7 +1567,7 @@ impl SegmentedDictation {
             None => stitching::assemble(pieces),
         };
         let has_speech = !spans.is_empty();
-        if self.active_matcher().is_none() && self.local_correction(&job).is_none() {
+        if self.active_matcher().is_none() && job.settings.local_correction().is_none() {
             text.gaps.clear();
         }
         result.transcript = text.text;
@@ -1587,6 +1578,7 @@ impl SegmentedDictation {
             job,
             DictationCompletion {
                 edit: None,
+                correction_notice: None,
                 corrections: Default::default(),
                 gap_ranges: text.gaps,
                 provider: result,

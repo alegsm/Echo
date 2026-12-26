@@ -1,4 +1,4 @@
-import type { DictationActions, EchoSnapshot, PreviewCorrections } from '#lib/core/types.ts';
+import type { CorrectionNotice, DictationActions, EchoSnapshot, PreviewCorrections } from '#lib/core/types.ts';
 import type { TranscriptRecord } from '#lib/core/transcript.ts';
 import type { createCaptureIntentController } from '#lib/runtime/desktop/capture-intent-controller.ts';
 import type { HotkeyClock } from './hotkey-controller';
@@ -9,7 +9,7 @@ import {
   type ArtifactProof,
   type NativeTranscriptionClient
 } from '#lib/runtime/desktop/native-transcription-client.ts';
-import type { createTranscriptDeliveryQueue } from '#lib/runtime/desktop/transcript-delivery-queue.ts';
+import { DeliveryReportError, type createTranscriptDeliveryQueue } from '#lib/runtime/desktop/transcript-delivery-queue.ts';
 
 type DictationControllerOptions = {
   capture: ReturnType<typeof createCaptureIntentController>;
@@ -20,6 +20,10 @@ type DictationControllerOptions = {
   /** The user chose to recover this interrupted dictation. */
   onRecover?(intentId: string): void;
   onFallbackDelivered?(transcript: TranscriptRecord, dictationId: string): void;
+  /** Follows the delivery of the newest dictation, after `onFallbackDelivered`. */
+  onCorrectionNotice?(notice: CorrectionNotice, transcriptId: string, dictationId: string, activation?: number): void;
+  /** The newest text was delivered, but History could not note how. */
+  onDeliveryReportError(error: unknown): void;
   onPersistenceError(): void;
   onTranscript(transcript: TranscriptRecord, dictationId: string, corrections?: PreviewCorrections, recovered?: { saved: boolean }): void;
   state: ReturnType<typeof createNativeRuntimeState>;
@@ -266,8 +270,10 @@ class DictationController {
         delivery: value.delivery, persistence: value.persistence, proof, transcript: value.transcript
       })), live
     ).then(
-      () => ({ ok: true as const }),
-      (error: unknown) => ({ error, ok: false as const })
+      (deliveredAs) => ({ deliveredAs, ok: true as const, unreported: undefined }),
+      (error: unknown) => error instanceof DeliveryReportError
+        ? { deliveredAs: error.deliveredAs, ok: true as const, unreported: error }
+        : { error, ok: false as const }
     ).finally(() => { this.deliveries--; });
     this.publishActions();
     try {
@@ -284,8 +290,14 @@ class DictationController {
       if (!completed.persistence.saved && ordinal === this.latest) this.options.onPersistenceError();
       const deliveryResult = await deliveryOutcome;
       if (!deliveryResult.ok) throw deliveryResult.error;
-      if (completed.transcript.fallbackFrom && live()) {
+      if (deliveryResult.unreported) {
+        if (live()) await this.reportFailed(proof.intentId, () => ordinal === this.latest && live(), deliveryResult.unreported.cause);
+      } else if (completed.transcript.fallbackFrom && live()) {
         this.options.onFallbackDelivered?.(completed.transcript, proof.intentId);
+      }
+      if (completed.correctionNotice && deliveryResult.deliveredAs && ordinal === this.latest && live()) {
+        this.options.onCorrectionNotice?.(completed.correctionNotice, completed.transcript.id, proof.intentId,
+          completed.correctionActivation);
       }
       return ordinal === this.latest && live() ? completed.snapshot.snapshot : this.options.state.getSnapshot();
     } catch (error) {
@@ -322,6 +334,13 @@ class DictationController {
     } finally {
       if (this.jobs.delete(ordinal)) this.publishActions();
     }
+  }
+
+  /** Settles a delivered dictation as a failed one, so that its error comes before anything else about it. */
+  private async reportFailed(intentId: string, current: () => boolean, error: unknown) {
+    this.options.onSettled?.(intentId, 'cleared');
+    await this.options.state.refresh().catch(() => undefined);
+    if (current()) this.options.onDeliveryReportError(error);
   }
 
   private async refreshSnapshot() {

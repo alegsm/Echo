@@ -29,6 +29,7 @@ pub(super) fn persist_success(
     }
     let allow_delivery = completion.provider.has_speech && !completion.audio.interrupted;
     let edit = completion.provider.edit.take();
+    let correction_notice = completion.provider.correction_notice;
     let choices = std::mem::take(&mut completion.provider.corrections);
     let mut record = build_record(&job, &completion.audio, completion.provider);
     // Do not block cancellation on an unrelated settings or history operation.
@@ -71,10 +72,17 @@ pub(super) fn persist_success(
             snapshot: &snapshot,
         },
     );
+    // Whoever switched the model off since the pass does not need to hear about it. The overlay is
+    // told of an end after this check, which can reach it before this result does.
+    let correction = job.settings.correction.as_ref();
+    let permitted = correction.filter(|c| allow_delivery && !c.ready.revoked());
+    let notice = correction_notice.zip(permitted.and_then(|c| c.ready.activation()));
     Ok(TranscribeArtifactResult {
         job_sequence: job.job_sequence,
         transcript: record,
         corrections,
+        correction_notice: notice.map(|(notice, _)| notice),
+        correction_activation: notice.map(|(_, activation)| activation),
         snapshot,
         delivery: DeliveryPlan {
             paste_after_transcription: job.settings.paste_after_transcription,
@@ -279,6 +287,7 @@ mod tests {
             let record = |provider_id: Option<ProviderId>, provider_model| {
                 let completion = DictationCompletion {
                     edit: None,
+                    correction_notice: None,
                     corrections: Default::default(),
                     gap_ranges: vec![],
                     provider: TranscriptionResult {

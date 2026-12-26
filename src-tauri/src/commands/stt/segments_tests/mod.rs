@@ -37,6 +37,7 @@ use crate::services::dictation::{
     FrozenJobSettings, JobRequest, PartialTranscriptEvent, SegmentProvider, SegmentedDictation,
     SttJobError, SttJobErrorCode, SttJobStage,
 };
+use crate::services::polish::{Correction, Instructions, Polish, Ready};
 use crate::services::transcription_jobs::TranscriptionJobs;
 
 /// Without a saved local fallback, and with one.
@@ -283,7 +284,7 @@ impl SegmentProvider for FakeProvider {
 fn settings() -> FrozenJobSettings {
     FrozenJobSettings {
         voice_isolation: false,
-        correction: Some(Default::default()),
+        correction: None,
         activity: Default::default(),
         local: None,
         fallback: None,
@@ -362,14 +363,38 @@ fn dictation_with_publisher(
     provider: Arc<FakeProvider>,
     published: Arc<Mutex<Vec<PartialTranscriptEvent>>>,
 ) -> Arc<SegmentedDictation> {
+    dictation_from(jobs, provider, published, Arc::new(Mutex::new(settings())))
+}
+
+/// The same, with settings that a test can still change before the first piece.
+fn dictation_from(
+    jobs: &TranscriptionJobs,
+    provider: Arc<FakeProvider>,
+    published: Arc<Mutex<Vec<PartialTranscriptEvent>>>,
+    current: Arc<Mutex<FrozenJobSettings>>,
+) -> Arc<SegmentedDictation> {
     let registry = jobs.clone();
     SegmentedDictation::new_with_publisher(
         request(),
         jobs.clone(),
         provider,
-        Arc::new(move |request| registry.admit_initial(request.clone(), settings())),
+        Arc::new(move |request| {
+            registry.admit_initial(request.clone(), current.lock().unwrap().clone())
+        }),
         Arc::new(move |event| published.lock().unwrap().push(event)),
     )
+}
+
+/// Turns AI Correction on with `ready`, for every recording of `app` that starts after this.
+fn turn_on(app: &impl tauri::Manager<tauri::test::MockRuntime>, ready: Arc<Ready>) {
+    let polish = Polish::new(Default::default(), Arc::default(), |_| {});
+    polish.permit_fixture(ready);
+    assert!(app.manage(polish));
+}
+
+/// The recording that starts with these settings may use `ready`, on Low.
+fn permit(current: &Mutex<FrozenJobSettings>, ready: Arc<Ready>) {
+    current.lock().unwrap().correction = Some(Correction::fixture(ready));
 }
 
 async fn wait_until(mut condition: impl FnMut() -> bool) {

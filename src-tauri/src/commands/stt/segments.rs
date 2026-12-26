@@ -79,7 +79,6 @@ struct PendingLive {
 }
 
 struct Recovery {
-    polish: Option<Arc<crate::services::polish::Ready>>,
     epoch: u64,
     claim: OnceLock<crate::services::local_engine::Activity>,
     token: String,
@@ -498,17 +497,8 @@ impl CaptureDictations {
                         .map(|r| r.inner().clone()),
                 ));
         }
-        let ready = match &entry.recovery {
-            Some(saved) => saved.polish.clone(),
-            None => app
-                .try_state::<crate::services::polish::Polish>()
-                .and_then(|p| p.ready()),
-        };
-        if let Some(ready) = ready {
-            let markers = Arc::new(AppKeyMetadata(app.clone()));
-            let _ = entry.run.polish_markers.set(markers);
-            let _ = entry.run.polish.set(ready);
-        }
+        let markers = Arc::new(AppKeyMetadata(app.clone()));
+        let _ = entry.run.polish_markers.set(markers);
         let _ = entry.run.fallback.set(app_fallback(app));
         if entry.recovery.as_ref().is_some_and(|saved| saved.fallback) {
             entry.run.retry_fallback();
@@ -1704,7 +1694,6 @@ async fn execute_released(
             .is_ok()
             {
                 *pending = Some(Recovery {
-                    polish: entry.run.polish.get().cloned(),
                     epoch: job.settings.activity.epoch,
                     claim: OnceLock::new(),
                     original,

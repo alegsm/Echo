@@ -982,7 +982,10 @@ impl SegmentedDictation {
     ) -> Result<(), SttJobError> {
         let deadline = time::Instant::now() + Duration::from_secs(1);
         let mut evaluation = Evaluation::new(
-            self.polish.get().map(Arc::as_ref),
+            job.settings
+                .correction
+                .as_ref()
+                .map(|correction| correction.ready.as_ref()),
             self.polish_diagnostics
                 .get()
                 .filter(|_| job.settings.diagnostics),
@@ -1112,7 +1115,7 @@ impl SegmentedDictation {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::polish::Ready;
+    use crate::services::polish::{Correction, Ready};
 
     fn source(text: &str, quiet: bool) -> Source {
         let mut span = Span::whole(text.len());
@@ -1121,9 +1124,8 @@ mod tests {
     }
 
     fn groups(source: &Source, final_pass: bool) -> Vec<&str> {
-        let local = Ready::new(|_| panic!("planner dispatched"))
-            .local(&Default::default())
-            .unwrap();
+        let ready = Ready::new(|_| panic!("planner dispatched"));
+        let local = Correction::fixture(ready).local().unwrap();
         source
             .plan(&local, Language::English, &[], final_pass)
             .into_iter()
@@ -1175,7 +1177,7 @@ mod tests {
                 Language::English,
             ),
         ] {
-            let local = ready.local(&Default::default()).unwrap();
+            let local = Correction::fixture(ready).local().unwrap();
             for (kind, sample) in [
                 ("bilingual", "mañana salimos before the rain starts "),
                 ("escaped", r#"ella dijo "yes" en la ruta C:\work\test "#),
@@ -1210,9 +1212,8 @@ mod tests {
         assert_eq!(planned.join(" "), text);
         let text = "go ".repeat((MAX_SEGMENTS + 2) * GROUP_WORDS);
         let s = source(&text, true);
-        let local = Ready::new(|_| panic!("dispatch"))
-            .local(&Default::default())
-            .unwrap();
+        let ready = Ready::new(|_| panic!("dispatch"));
+        let local = Correction::fixture(ready).local().unwrap();
         for final_pass in [false, true] {
             let queue = s.plan(&local, Language::English, &[], final_pass);
             assert_eq!(queue.len(), MAX_SEGMENTS);
@@ -1245,9 +1246,8 @@ mod tests {
             ];
             Source::new(text, spans, vec![], matcher)
         };
-        let local = Ready::s1_fixture(|_| Box::pin(async { Err(()) }))
-            .local(&Default::default())
-            .unwrap();
+        let ready = Ready::s1_fixture(|_| Box::pin(async { Err(()) }));
+        let local = Correction::fixture(ready).local().unwrap();
         let original = make(left, Origin::Original(1), " ", None);
         let range = left.len() + 1..original.text.len();
         let request = Arc::new(original.anchor(range).unwrap());

@@ -2168,9 +2168,6 @@ fn polish_recovery_retains_the_original_handle_through_history_and_delivery() {
                     .unwrap();
             }
             let overlay = owner("overlay");
-            let req = fixture
-                .record("polish-recovery", &vec![0.2; 16000], false)
-                .await;
             if matches!(mode, "local" | "framing") {
                 let count = calls.clone();
                 let ready = Ready::new(move |body| {
@@ -2200,15 +2197,11 @@ fn polish_recovery_retains_the_original_handle_through_history_and_delivery() {
                         Ok(json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":json!({"dictation":edit}).to_string()}}]}).to_string().into_bytes())
                     })
                 });
-                assert!(app
-                    .state::<CaptureDictations>()
-                    .lookup(&overlay, &req, None)
-                    .unwrap()
-                    .run
-                    .polish
-                    .set(ready)
-                    .is_ok());
+                turn_on(app, ready);
             }
+            let req = fixture
+                .record("polish-recovery", &vec![0.2; 16000], false)
+                .await;
             let error = execute(app, &overlay, req.clone()).await.unwrap_err();
             let token = error.recovery.unwrap().token;
             if mode == "local" {

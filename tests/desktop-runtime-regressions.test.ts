@@ -422,8 +422,8 @@ test.each(['missing-fallback', 'unregister'])('shortcut %s failure has distinct 
   }
 });
 
-// Keep: only the overlay (hotkeyOwner) listens for host recycle requests and unlistens on dispose.
-test('overlay runtime listens for echo-overlay-recycle, dashboard does not, and dispose unlistens', async () => {
+// Keep: only the overlay (hotkeyOwner) listens for host recycle requests and ended corrections, and unlistens on dispose.
+test('overlay runtime listens for echo-overlay-recycle and echo-correction-ended, dashboard does not, and dispose unlistens', async () => {
   const dashboard = createRuntime({ hotkeyOwner: false });
   const overlay = createRuntime({ hotkeyOwner: true });
   const dashboardEvents = [];
@@ -434,6 +434,7 @@ test('overlay runtime listens for echo-overlay-recycle, dashboard does not, and 
     await dashboard.getSnapshot();
     await overlay.getSnapshot();
     expect(listenerSets.get('echo-overlay-recycle')?.size).toBe(1);
+    expect(listenerSets.get('echo-correction-ended')?.size).toBe(1);
 
     eventListeners.get('echo-overlay-recycle')?.({ payload: undefined });
     expect(overlayEvents).toEqual([{ type: 'recycle_requested', carried: { sequence: expect.any(Number), namings: [] } }]);
@@ -441,6 +442,7 @@ test('overlay runtime listens for echo-overlay-recycle, dashboard does not, and 
 
     await overlay.dispose();
     expect(listenerSets.has('echo-overlay-recycle')).toBe(false);
+    expect(listenerSets.has('echo-correction-ended')).toBe(false);
     eventListeners.get('echo-overlay-recycle')?.({ payload: undefined });
     expect(overlayEvents).toHaveLength(1);
   } finally {

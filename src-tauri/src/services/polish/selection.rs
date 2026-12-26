@@ -1,4 +1,5 @@
 use crate::providers::keys::KeyProvider;
+use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -35,7 +36,40 @@ pub(super) enum Route {
     Hosted(HostedModel),
 }
 
+/// What one correction may take and spend. Sizes are in bytes.
+pub(super) struct Limits {
+    /// From the check of the text to the decoded reply.
+    pub time: Duration,
+    pub text: usize,
+    /// The serialized request, both layers of escaping included.
+    pub request: usize,
+    pub reply: usize,
+}
+
+/// The local models share a context of 2,048 tokens between the runtime, the request and the reply.
+pub(super) const LOCAL: Limits = Limits {
+    time: Duration::from_secs(1),
+    text: 384,
+    request: 2048 - 512 - super::wire::LOCAL_TOKENS,
+    reply: 16 * 1024,
+};
+
+/// Limits of Echo, not of any provider.
+pub(super) const HOSTED: Limits = Limits {
+    time: Duration::from_secs(3),
+    text: 4 * 1024,
+    request: 32 * 1024,
+    reply: 64 * 1024,
+};
+
 impl Route {
+    pub(super) const fn limits(self) -> &'static Limits {
+        match self {
+            Self::Onivo | Self::S1 => &LOCAL,
+            Self::Hosted(_) => &HOSTED,
+        }
+    }
+
     pub(super) fn id(self) -> &'static str {
         match self {
             Self::Onivo => "cleanup.fast",

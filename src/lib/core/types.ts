@@ -119,6 +119,9 @@ export type NamedResult = { sequence: number; id: string; fallback: boolean };
  * results that can still own a state. */
 export type CarriedState = { sequence?: number; namings: readonly NamedResult[] };
 
+/** Why a hosted AI Correction left a delivered text as it was. */
+export type CorrectionNotice = 'timeout' | 'skipped';
+
 export type EchoRuntimeEvent =
   | { type: 'recording_level'; intentId: string; sessionId: string; measuredAtMs: number; level: number | null }
   | ({ type: 'dictation_actions_changed' } & DictationActions)
@@ -134,6 +137,12 @@ export type EchoRuntimeEvent =
   | { type: 'result_named'; result?: NamedResult; owner?: NamedResult }
   /** The text of a local fallback was delivered, and its dictation was not canceled meanwhile. */
   | { type: 'fallback_delivered'; transcript: TranscriptRecord; dictationId: string }
+  /** The text was pasted or copied without its AI Correction. Only the overlay hears of it. `activation` numbers the time
+   * that the model was on, by rising order. */
+  | { type: 'correction_notice'; notice: CorrectionNotice; transcriptId: string; dictationId: string; activation?: number }
+  /** The model was turned off or switched, or lost its key. This activation and every earlier one ended. It can come before
+   * the notice of a dictation that used it. */
+  | { type: 'correction_ended'; activation: number }
   | { type: 'history_changed'; recordId?: string }
   | { type: 'credentials_updated' }
   | { type: 'settings_changed' }

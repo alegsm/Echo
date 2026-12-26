@@ -1,6 +1,9 @@
 //! Editable wording is separate from the language and response contract.
 //! Only the selected instructions travel with a capture.
-use super::{selection::Route, wire, HostedModel, Language, MAX_BYTES};
+use super::{
+    selection::{Route, LOCAL},
+    wire, HostedModel, Language,
+};
 use crate::storage::{PolishPreferences, Strength};
 use serde_json::json;
 use std::sync::{Arc, LazyLock};
@@ -79,12 +82,14 @@ pub(crate) fn custom_size(text: &str) -> usize {
     json!(text).to_string().len() - 2
 }
 
+/// One limit for every model, so that a change of the model never invalidates the saved text. It is
+/// what the local request leaves free beside a text of the full local length.
 pub(crate) fn custom_capacity() -> usize {
     static CAPACITY: LazyLock<usize> = LazyLock::new(|| {
         use HostedModel::*;
         use Route::*;
-        let mut limit = wire::BUDGET;
-        let transcript = "x".repeat(MAX_BYTES);
+        let mut limit = LOCAL.request;
+        let transcript = "x".repeat(LOCAL.text);
         let empty = Instructions::Custom("".into());
         for route in [Onivo, S1, Hosted(Gpt), Hosted(Haiku), Hosted(Luna)] {
             for lang in [
@@ -95,7 +100,7 @@ pub(crate) fn custom_capacity() -> usize {
             ] {
                 if supports(route, lang) {
                     let used = wire::serialize(route, &transcript, lang, &empty).len();
-                    limit = limit.min(wire::BUDGET.saturating_sub(used));
+                    limit = limit.min(LOCAL.request.saturating_sub(used));
                 }
             }
         }

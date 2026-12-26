@@ -1,5 +1,5 @@
 import type { TranscriptRecord } from '#lib/core/transcript.ts';
-import type { EchoSnapshot, PreviewCorrections } from '#lib/core/types.ts';
+import type { CorrectionNotice, EchoSnapshot, PreviewCorrections } from '#lib/core/types.ts';
 import type { NativeCaptureBoundary } from '#lib/runtime/desktop/native-capture-client.ts';
 
 export type ArtifactProof = {
@@ -27,6 +27,9 @@ type SttJobError = {
 
 export type NativeTranscriptionResult = {
   corrections?: PreviewCorrections;
+  correctionNotice?: CorrectionNotice;
+  /** Comes with the notice, which is void once native reports the end of this activation. */
+  correctionActivation?: number;
   delivery: { pasteAfterTranscription: boolean; restoreClipboard: boolean };
   jobSequence: number;
   persistence: { errorCode?: 'history_write_failed'; saved: boolean };

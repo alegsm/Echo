@@ -82,6 +82,7 @@ class DesktopRuntime implements EchoRuntime {
   private unlistenEpoch?: () => void;
   private unlistenCredentials: (() => void) | undefined;
   private unlistenRecycle: (() => void) | undefined;
+  private unlistenCorrection: (() => void) | undefined;
   private readonly clock: HotkeyClock;
   private recopyOnDoubleTap = false;
   constructor(private readonly options: DesktopRuntimeOptions) {
@@ -122,6 +123,12 @@ class DesktopRuntime implements EchoRuntime {
       onSettled: (id, phase) => this.partialTranscript.clear(id, phase),
       onRecover: (id) => this.partialTranscript.reopen(id),
       onFallbackDelivered: (transcript, dictationId) => this.emit({ type: 'fallback_delivered', transcript, dictationId }),
+      onCorrectionNotice: options.hotkeyOwner ? (notice, transcriptId, dictationId, activation) =>
+        this.emit({ type: 'correction_notice', notice, transcriptId, dictationId, activation }) : undefined,
+      onDeliveryReportError: (error) => {
+        const code = runtimeErrorCode(error);
+        this.emitError(code, runtimeErrorMessage(error, code));
+      },
       onPersistenceError: () => this.emitError(
         'history_write_failed',
         'Transcript completed, but history could not be saved.'
@@ -362,6 +369,8 @@ class DesktopRuntime implements EchoRuntime {
     this.unlistenCredentials = undefined;
     this.unlistenRecycle?.();
     this.unlistenRecycle = undefined;
+    this.unlistenCorrection?.();
+    this.unlistenCorrection = undefined;
     this.settings.dispose();
     this.history.dispose();
     this.state.dispose();
@@ -385,6 +394,8 @@ class DesktopRuntime implements EchoRuntime {
     if (this.isDisposed) return;
     if (this.options.hotkeyOwner) {
       await this.listenForRecycleRequests();
+      if (this.isDisposed) return;
+      await this.listenForCorrectionEnds();
       if (this.isDisposed) return;
       // The optional meter must never hold up shortcut registration or teardown.
       void captureClient.listenLevels(event => {
@@ -494,6 +505,14 @@ class DesktopRuntime implements EchoRuntime {
     });
     if (this.isDisposed) pending();
     else this.unlistenRecycle = pending;
+  }
+
+  private async listenForCorrectionEnds() {
+    const pending = await this.options.boundary.listen<number>('echo-correction-ended', ({ payload: activation }) => {
+      this.emit({ type: 'correction_ended', activation });
+    });
+    if (this.isDisposed) pending();
+    else this.unlistenCorrection = pending;
   }
 
   private async settle(action: () => Promise<EchoSnapshot | undefined>) {

@@ -1,6 +1,6 @@
 import { hostedModelRequired, LEVEL_LIFETIME_MS } from '#lib/core/types.ts';
 import { defaultSettings } from '#lib/core/settings.ts';
-import type { DictationActions, EchoErrorCode, EchoRuntimeEvent, EchoSnapshot, FallbackFailure, NamedResult, RepeatOutcome } from '#lib/core/types.ts';
+import type { CorrectionNotice, DictationActions, EchoErrorCode, EchoRuntimeEvent, EchoSnapshot, FallbackFailure, NamedResult, RepeatOutcome } from '#lib/core/types.ts';
 import { emptyShell, reduceShell } from './overlay-shell-phase';
 import { emptyPreview, nextPreviewDeadline, reduceOverlayPreview } from './overlay-preview';
 
@@ -9,6 +9,10 @@ const LOCAL_FALLBACK_NOTICE = 'Using local fallback…';
 const fallbackFailures: Record<FallbackFailure, string> = {
   unavailable: 'Local fallback unavailable. Check Transcription.',
   failed: 'Local transcription failed.'
+};
+const correctionNotices: Record<CorrectionNotice, string> = {
+  timeout: 'AI Correction timed out',
+  skipped: 'AI Correction skipped'
 };
 const COPY_NOTICE_MS = 2_000;
 const repeatNotices: Record<RepeatOutcome, string> = {
@@ -209,6 +213,8 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
     noticeTimer = setTimeout(hideNotice, 4_000);
   }
   function showResult(message: string) {
+    // This message replaces a correction notice on screen, which has its own time after it.
+    if (correction?.shown && state.transcriptionNotice === correction.text) correction.shown = false;
     clearTimeout(noticeTimer);
     notice = undefined;
     state.transcriptionNotice = message;
@@ -221,6 +227,43 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
     notice = undefined;
     state.transcriptionNotice = '';
     effects.refreshPreviewWindow();
+    showCorrection();
+  }
+  // What to say about the correction of the newest delivered text. It waits until the preview and every message that
+  // matters more are gone, and it ends with that dictation. `shown` follows it to its end on screen.
+  let correction: { transcriptId: string; activation?: number; text: string; shown: boolean } | undefined;
+  // The finished text of the current dictation. An older one can finish after it and is never the newest.
+  let completedId: string | undefined;
+  // The last activation of a hosted model that native ended. The end can overtake the notice it makes void.
+  let endedActivation = 0;
+  function showCorrection() {
+    if (disposed || !correction || correction.shown || state.preview.phase !== 'hidden' || state.copyNotice
+      || state.transcriptionNotice || state.fallbackNotice || state.fallbackText
+      // Its tag is still to come, or `showDelivered` finds that it has none.
+      || state.fallbackResult?.delivery === 'delivered') return;
+    const { isBusy, hasVisibleError, recoveryNotice } = overlayPresentation(state);
+    if (isBusy || hasVisibleError || recoveryNotice) return;
+    correction.shown = true;
+    showResult(correction.text);
+  }
+  function endCorrection() {
+    const ended = correction;
+    correction = undefined;
+    if (ended?.shown && state.transcriptionNotice === ended.text) hideNotice();
+  }
+  function endsCorrection(event: EchoRuntimeEvent) {
+    switch (event.type) {
+      case 'error': return true;
+      case 'state_changed': return event.snapshot.state === 'recording' || event.snapshot.state === 'requesting_microphone';
+      case 'correction_ended': return (correction?.activation ?? Infinity) <= event.activation;
+      case 'transcript_completed': return event.dictationId === state.captureIntentId && event.transcript.id !== correction?.transcriptId;
+      case 'result_named': return Boolean(event.result) && event.result?.id !== correction?.transcriptId;
+      case 'partial_transcript_changed': {
+        const { dictationId, phase, ordinal } = event.projection;
+        return dictationId === state.captureIntentId ? phase === 'cleared' : phase === 'active' && ordinal === -1;
+      }
+      default: return false;
+    }
   }
   // The state native last reported. The overlay leaves a finished state earlier than native does.
   let nativeState: EchoSnapshot['state'] = state.snapshot.state;
@@ -278,6 +321,7 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
     state.copyAnnouncement = '';
     state.copyStatus = null;
     effects.refreshPreviewWindow();
+    showCorrection();
   }
   let previewTimer: ReturnType<typeof setTimeout> | undefined;
   function suppressed() {
@@ -305,7 +349,10 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
         if (disposed || generation !== timerGeneration) return;
         const remaining = deadline - performance.now();
         if (remaining > 0) previewTimer = setTimeout(wake, Math.ceil(remaining));
-        else updatePreview({ type: 'preview_tick' });
+        else {
+          updatePreview({ type: 'preview_tick' });
+          showCorrection();
+        }
       };
       previewTimer = setTimeout(wake, Math.ceil(Math.max(0, deadline - now)));
     }
@@ -315,6 +362,7 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
   function handleRuntimeEvent(event: EchoRuntimeEvent) {
     if (disposed) return;
     if (event.type === 'recording_level') return handleLevel(event);
+    if (correction && endsCorrection(event)) endCorrection();
     const before = overlayPresentation(state);
     const hadFallback = Boolean(state.fallbackNotice || state.fallbackText);
     if (event.type === 'dictation_actions_changed') {
@@ -427,7 +475,14 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
       }
     }
 
+    if (event.type === 'correction_ended') endedActivation = Math.max(endedActivation, event.activation);
+    if (event.type === 'correction_notice' && event.dictationId === state.captureIntentId && event.transcriptId === completedId
+      && (event.activation ?? Infinity) > endedActivation) {
+      correction = { transcriptId: event.transcriptId, activation: event.activation, text: correctionNotices[event.notice], shown: false };
+    }
+
     if (event.type === 'transcript_completed') {
+      if (event.dictationId === state.captureIntentId) completedId = event.transcript.id;
       state.copyStatus = null;
       // A fallback result keeps its notice until it is delivered. A recovered one never is.
       const awaitsDelivery = Boolean(event.transcript.fallbackFrom) && !event.recovered;
@@ -456,6 +511,7 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
     if (Boolean(before.warningText) !== Boolean(after.warningText)
       || Boolean(before.recoveryNotice) !== Boolean(after.recoveryNotice)
       || hadFallback !== Boolean(state.fallbackNotice || state.fallbackText)) effects.refreshPreviewWindow();
+    showCorrection();
   }
 
   function isRuntimeBusyState(state: EchoSnapshot['state']) {
@@ -474,20 +530,31 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
       if (state.unsaved[0]?.id !== id) return;
       state.unsaved.shift();
       effects.refreshPreviewWindow();
+      showCorrection();
     },
+    /** The finished or failed state has left the screen. */
+    terminalStateEnded: showCorrection,
     syncLevelVisibility,
-    hideCopyNotice,
+    /** The overlay shows an error of its own, such as a failed manual Copy. It replaces these notices, as a runtime error does. */
+    yieldToError() {
+      endCorrection();
+      hideCopyNotice();
+    },
     previewMeasured(ids: string[]) {
       if (disposed || !visible) return;
       visible.clear();
       for (const id of ids) visible.add(id);
       updatePreview({ type: 'preview_measured' });
+      showCorrection();
     },
     motionChanged() {
-      if (!disposed && suppressed()) updatePreview({ type: 'preview_suppressed' });
+      if (disposed || !suppressed()) return;
+      updatePreview({ type: 'preview_suppressed' });
+      showCorrection();
     },
     dispose() {
       disposed = true;
+      correction = undefined;
       clearLevel();
       visible?.clear();
       clearTimeout(previewTimer); clearTimeout(noticeTimer); clearTimeout(copyNoticeTimer);

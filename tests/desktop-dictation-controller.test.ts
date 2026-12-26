@@ -63,6 +63,7 @@ function createHarness(overrides = {}) {
   const completionIdentities = [];
   const cancelledJobs = [];
   const delivered = [];
+  const notices = [];
   let deliveryDisposed = false;
   let transcribeCalls = 0;
   const state = {
@@ -78,7 +79,8 @@ function createHarness(overrides = {}) {
         ? overrides.transcribe(proof, transcribeCalls)
         : { ...completion(proof.intentId, 7), ...overrides.completion };
     },
-    async cancel(sessionId, intentId) { cancelledJobs.push([sessionId, intentId]); }
+    async cancel(sessionId, intentId) { cancelledJobs.push([sessionId, intentId]); },
+    ...overrides.transcription
   };
   const controller = createDictationController({
     capture: {
@@ -94,11 +96,13 @@ function createHarness(overrides = {}) {
     delivery: {
       enqueue: (request) => request.then((value) => {
         if (!deliveryDisposed) delivered.push(value.transcript.id);
-        return value;
+        return 'deliveredAs' in overrides ? overrides.deliveredAs : 'pasted';
       }),
       dispose() { deliveryDisposed = true; }
     },
     onPersistenceError: overrides.onPersistenceError ?? (() => undefined),
+    onFallbackDelivered: () => notices.push('fallback'),
+    onCorrectionNotice: (...notice) => notices.push(notice),
     onTranscript: (transcript, dictationId) => {
       transcripts.push(transcript.id);
       completionIdentities.push(dictationId);
@@ -106,7 +110,7 @@ function createHarness(overrides = {}) {
     state,
     transcription
   });
-  return { applied, cancelledJobs, completionIdentities, controller, delivered, proofs, transcripts };
+  return { applied, cancelledJobs, completionIdentities, controller, delivered, notices, proofs, transcripts };
 }
 
 function completion(intentId, sequence) {
@@ -173,4 +177,34 @@ test('cancel during capture prevents final STT and delivery', async () => {
   expect(harness.proofs).toEqual([]);
   expect(harness.transcripts).toEqual([]);
   expect(harness.delivered).toEqual([]);
+});
+
+// Keep: the notice is about a text that arrived, so it comes after the delivery and after the fallback's own message, once.
+// Without a delivery, or for a dictation that is no longer the newest, there is nothing to say.
+test('a correction notice follows the delivery of the newest dictation only', async () => {
+  const notice = ['timeout', 'transcript-capture-intent', 'capture-intent'];
+  for (const deliveredAs of ['pasted', 'copied', undefined]) {
+    const harness = createHarness({ deliveredAs, completion: { correctionNotice: 'timeout' } });
+    await harness.controller.stop();
+    expect(harness.notices).toEqual(deliveredAs ? [notice] : []);
+  }
+
+  const fallback = completion('capture-intent', 7);
+  fallback.transcript.fallbackFrom = 'groq-whisper-turbo';
+  const local = createHarness({ transcribe: () => ({ ...fallback, correctionNotice: 'timeout' }) });
+  await local.controller.stop();
+  expect(local.notices).toEqual(['fallback', notice]);
+
+  const plain = createHarness();
+  await plain.controller.stop();
+  expect(plain.notices).toEqual([]);
+
+  const pending = deferred();
+  const older = createHarness({ transcribe: () => pending.promise });
+  const stopping = older.controller.stop();
+  await waitFor(() => older.proofs.length === 1);
+  await older.controller.start();
+  pending.resolve({ ...completion('capture-intent', 7), correctionNotice: 'skipped' });
+  await stopping;
+  expect([older.delivered, older.notices]).toEqual([['transcript-capture-intent'], []]);
 });

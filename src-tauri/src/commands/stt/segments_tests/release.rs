@@ -493,7 +493,8 @@ fn local_polish_runs_once_after_writes_and_cancel_drops_the_request() {
                 )],
                 ..Default::default()
             });
-            let run = dictation_with_publisher(&jobs, provider, published.clone());
+            let current = Arc::new(Mutex::new(settings()));
+            let run = dictation_from(&jobs, provider, published.clone(), current.clone());
             run.bind_replacements(Arc::new(Matcher::compile([("studio", "North  Studio")])));
             let calls = Arc::new(AtomicUsize::new(0));
             let count = calls.clone();
@@ -510,7 +511,7 @@ fn local_polish_runs_once_after_writes_and_cancel_drops_the_request() {
                     Ok(json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":r#"{"dictation":"We visit North  Studio every week on our way to the local market."}"#}}]}).to_string().into_bytes())
                 })
             });
-            assert!(run.polish.set(ready.clone()).is_ok());
+            permit(&current, ready.clone());
             let mut audio = release_audio(3000, 1);
             audio.is_complete = false;
             run.submit(&audio).unwrap();
@@ -572,7 +573,8 @@ fn final_offsets_follow_the_committed_text_even_after_a_release_tail_or_revocati
                 ],
                 ..Default::default()
             });
-            let run = dictation_with_publisher(&jobs, provider, published.clone());
+            let current = Arc::new(Mutex::new(settings()));
+            let run = dictation_from(&jobs, provider, published.clone(), current.clone());
             run.bind_replacements(Arc::new(Matcher::compile([
                 ("git hub", "GitHub"),
                 ("visit", "visit"),
@@ -600,7 +602,7 @@ fn final_offsets_follow_the_committed_text_even_after_a_release_tail_or_revocati
                     })
                 })
             };
-            assert!(run.polish.set(ready.clone()).is_ok());
+            permit(&current, ready.clone());
             if let Some(f) = &hosted {
                 assert!(run.polish_markers.set(f.markers()).is_ok());
             }
@@ -705,7 +707,8 @@ fn hesitation_offsets_keep_the_retained_middle_occurrence_and_rebase_the_release
                 outcomes: vec![(0, Ok(partial.into())), (1, Ok("hub now".into()))],
                 ..Default::default()
             });
-            let run = dictation_with_publisher(&jobs, provider, published.clone());
+            let current = Arc::new(Mutex::new(settings()));
+            let run = dictation_from(&jobs, provider, published.clone(), current.clone());
             run.bind_replacements(Arc::new(Matcher::compile([
                 ("studio", "Studio"),
                 ("github", "GitHub"),
@@ -739,7 +742,7 @@ fn hesitation_offsets_keep_the_retained_middle_occurrence_and_rebase_the_release
                     Ok(json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":json!({"dictation":text}).to_string()}}]}).to_string().into_bytes())
                 })
             });
-            assert!(run.polish.set(ready.clone()).is_ok());
+            permit(&current, ready.clone());
             let bundle = release_audio(60000, 2);
             let mut first = bundle.clone();
             first.is_complete = false;
@@ -880,17 +883,14 @@ fn hosted_polish_cancellation_during_lookup_or_response_never_replays_work() {
                 fail: (mode == "partial").then_some(1),
                 ..Default::default()
             });
-            let run = dictation(
-                &jobs,
-                provider,
-                Arc::new(Mutex::new(FrozenJobSettings {
-                    diagnostics: true,
-                    ..settings()
-                })),
-            );
+            let current = Arc::new(Mutex::new(FrozenJobSettings {
+                diagnostics: true,
+                ..settings()
+            }));
+            let run = dictation(&jobs, provider, current.clone());
             let (_, records) = observe_polish(&run, true);
             let f = fixture();
-            assert!(run.polish.set(f.polish.ready().unwrap()).is_ok());
+            permit(&current, f.polish.ready().unwrap());
             assert!(run.polish_markers.set(f.markers()).is_ok());
             let calls = Arc::new(AtomicUsize::new(0));
             let count = calls.clone();
@@ -1015,19 +1015,16 @@ fn a_rate_limited_luna_correction_delivers_the_replaced_text_once_and_keeps_the_
             outcomes: vec![(0, Ok("we visit studio every week".into()))],
             ..Default::default()
         });
-        let run = dictation(
-            &jobs,
-            provider,
-            Arc::new(Mutex::new(FrozenJobSettings {
-                diagnostics: true,
-                ..settings()
-            })),
-        );
+        let current = Arc::new(Mutex::new(FrozenJobSettings {
+            diagnostics: true,
+            ..settings()
+        }));
+        let run = dictation(&jobs, provider, current.clone());
         run.bind_replacements(Arc::new(Matcher::compile([("studio", "North  Studio")])));
         let (_, records) = observe_polish(&run, true);
         let f = HostedFixture::luna();
         let permitted = f.polish.ready().unwrap();
-        assert!(run.polish.set(permitted.clone()).is_ok());
+        permit(&current, permitted.clone());
         assert!(run.polish_markers.set(f.markers()).is_ok());
         let calls = Arc::new(AtomicUsize::new(0));
         let count = calls.clone();
@@ -1085,19 +1082,16 @@ fn a_cut_polish_reply_delivers_the_replaced_text_once_and_keeps_the_permission()
                 outcomes: vec![(0, Ok("we visit studio every week".into()))],
                 ..Default::default()
             });
-            let run = dictation(
-                &jobs,
-                provider,
-                Arc::new(Mutex::new(FrozenJobSettings {
-                    diagnostics: true,
-                    ..settings()
-                })),
-            );
+            let current = Arc::new(Mutex::new(FrozenJobSettings {
+                diagnostics: true,
+                ..settings()
+            }));
+            let run = dictation(&jobs, provider, current.clone());
             run.bind_replacements(Arc::new(Matcher::compile([("studio", "North  Studio")])));
             let (_, records) = observe_polish(&run, true);
             let f = fixture();
             let permitted = f.polish.ready().unwrap();
-            assert!(run.polish.set(permitted.clone()).is_ok());
+            permit(&current, permitted.clone());
             assert!(run.polish_markers.set(f.markers()).is_ok());
             let calls = Arc::new(AtomicUsize::new(0));
             f.cut_reply(CUT, calls.clone());
@@ -1210,14 +1204,11 @@ fn polish_final_records_explain_fallback_and_require_both_settings() {
                 outcomes: vec![(0, Ok(text.into()))],
                 ..Default::default()
             });
-            let run = dictation(
-                &jobs,
-                provider,
-                Arc::new(Mutex::new(FrozenJobSettings {
-                    diagnostics: !mode.ends_with("off_at_start"),
-                    ..settings()
-                })),
-            );
+            let current = Arc::new(Mutex::new(FrozenJobSettings {
+                diagnostics: !mode.ends_with("off_at_start"),
+                ..settings()
+            }));
+            let run = dictation(&jobs, provider, current.clone());
             let (runtime, records) = observe_polish(&run, !mode.ends_with("uninitialized"));
             if mode == "unprotected" {
                 run.bind_replacements(Arc::new(
@@ -1245,7 +1236,7 @@ fn polish_final_records_explain_fallback_and_require_both_settings() {
                     Ok(json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":json!({"dictation":edit}).to_string()}}]}).to_string().into_bytes())
                 })
             });
-            assert!(run.polish.set(ready).is_ok());
+            permit(&current, ready);
             let (_, result) = run.release(&release_audio(3000, 1)).await.unwrap();
             assert_eq!(result.provider.transcript, text);
             assert_eq!(result.edit.is_some(), outcome == "accepted");
@@ -1285,7 +1276,8 @@ fn quiet_window_revises_before_more_speech_and_keeps_the_tail() {
             ],
             ..Default::default()
         });
-        let run = dictation_with_publisher(&jobs, provider, events.clone());
+        let current = Arc::new(Mutex::new(settings()));
+        let run = dictation_from(&jobs, provider, events.clone(), current.clone());
         let calls = Arc::new(AtomicUsize::new(0));
         let count = calls.clone();
         let signal = Arc::new(tokio::sync::Notify::new());
@@ -1300,7 +1292,7 @@ fn quiet_window_revises_before_more_speech_and_keeps_the_tail() {
                 ))
             })
         });
-        assert!(run.polish.set(ready).is_ok());
+        permit(&current, ready);
         let mut first = release_audio(60000, 1);
         first.is_complete = false;
         run.submit(&first).unwrap();
@@ -1372,9 +1364,6 @@ fn valley_requests_fit_escaped_bilingual_wire_and_preserve_unprocessable_runs() 
             ..Default::default()
         });
         let current = Arc::new(Mutex::new(FrozenJobSettings {
-            correction: Some(crate::services::polish::Instructions::Custom(
-                "private-sentinel".into(),
-            )),
             language_context: LanguageContext::Dynamic(vec!["es".into(), "en".into()]),
             language: None,
             diagnostics: true,
@@ -1404,7 +1393,7 @@ fn valley_requests_fit_escaped_bilingual_wire_and_preserve_unprocessable_runs() 
                 ))
             })
         });
-        assert!(run.polish.set(ready).is_ok());
+        permit(&current, ready);
         let bundle = |count, complete| {
             let mut audio = release_audio(60000, count);
             audio.is_complete = complete;
@@ -1413,6 +1402,13 @@ fn valley_requests_fit_escaped_bilingual_wire_and_preserve_unprocessable_runs() 
             }
             audio
         };
+        current
+            .lock()
+            .unwrap()
+            .correction
+            .as_mut()
+            .unwrap()
+            .instructions = Instructions::Custom("private-sentinel".into());
         run.submit(&bundle(1, false)).unwrap();
         wait_until(|| calls.lock().unwrap().len() >= 2).await;
         current.lock().unwrap().language_context = LanguageContext::Automatic;
@@ -1465,7 +1461,8 @@ fn late_preview_cannot_replace_new_speech_or_a_longer_winner() {
                 ],
                 ..Default::default()
             });
-            let run = dictation_with_publisher(&jobs, provider, events.clone());
+            let current = Arc::new(Mutex::new(settings()));
+            let run = dictation_from(&jobs, provider, events.clone(), current.clone());
             if longer {
                 run.bind_replacements(Arc::new(Matcher::compile([
                     ("git", "git"),
@@ -1487,7 +1484,7 @@ fn late_preview_cannot_replace_new_speech_or_a_longer_winner() {
                     Ok(local_answer(&format!("  {text}!\n")))
                 })
             });
-            assert!(run.polish.set(ready.clone()).is_ok());
+            permit(&current, ready.clone());
             let mut audio = release_audio(60000, 1);
             audio.is_complete = false;
             run.submit(&audio).unwrap();
@@ -1561,14 +1558,15 @@ fn seal_transfers_one_inflight_request_and_release_uses_one_deadline() {
             ],
             ..Default::default()
         });
-        let run = dictation_with_publisher(&jobs, provider, events.clone());
+        let current = Arc::new(Mutex::new(settings()));
+        let run = dictation_from(&jobs, provider, events.clone(), current.clone());
         let calls = Arc::new(AtomicUsize::new(0));
         let count = calls.clone();
         let ready = crate::services::polish::Ready::new(move |_| {
             count.fetch_add(1, Ordering::SeqCst);
             Box::pin(std::future::pending())
         });
-        assert!(run.polish.set(ready).is_ok());
+        permit(&current, ready);
         let mut first = release_audio(60000, 1);
         first.is_complete = false;
         run.submit(&first).unwrap();
@@ -1611,18 +1609,17 @@ fn failed_and_unchanged_phrases_do_not_spin_or_repeat_at_release() {
                 outcomes: vec![(0, Ok(raw))],
                 ..Default::default()
             });
+            let current = Arc::new(Mutex::new(FrozenJobSettings {
+                diagnostics: true,
+                ..settings()
+            }));
+            let frozen = current.clone();
             let run = SegmentedDictation::new_with_publisher(
                 request(),
                 jobs.clone(),
                 provider,
                 Arc::new(move |r| {
-                    registry.admit_initial(
-                        r.clone(),
-                        FrozenJobSettings {
-                            diagnostics: true,
-                            ..settings()
-                        },
-                    )
+                    registry.admit_initial(r.clone(), frozen.lock().unwrap().clone())
                 }),
                 Arc::new(move |event| published.lock().unwrap().push(event)),
             );
@@ -1648,7 +1645,7 @@ fn failed_and_unchanged_phrases_do_not_spin_or_repeat_at_release() {
                 };
                 Box::pin(async move { result })
             });
-            assert!(run.polish.set(ready).is_ok());
+            permit(&current, ready);
             let mut audio = release_audio(60000, 1);
             audio.is_complete = false;
             run.submit(&audio).unwrap();
@@ -1686,7 +1683,8 @@ fn repaired_and_recovered_occurrences_do_not_inherit_preview_edits() {
                 whole_outcome: Some(Ok(phrase.into())),
                 ..Default::default()
             });
-            let run = dictation_with_publisher(&jobs, provider, events.clone());
+            let current = Arc::new(Mutex::new(settings()));
+            let run = dictation_from(&jobs, provider, events.clone(), current.clone());
             let calls = Arc::new(AtomicUsize::new(0));
             let count = calls.clone();
             let ready = crate::services::polish::Ready::new(move |body| {
@@ -1698,7 +1696,7 @@ fn repaired_and_recovered_occurrences_do_not_inherit_preview_edits() {
                 };
                 Box::pin(async move { Ok(local_answer(output)) })
             });
-            assert!(run.polish.set(ready).is_ok());
+            permit(&current, ready);
             let mut first = release_audio(10000, 1);
             first.is_complete = false;
             Arc::make_mut(&mut first.segments)[0].cut_kind = crate::audio::SegmentCutKind::Valley;
@@ -1750,7 +1748,8 @@ fn hosted_receives_only_final_replacements_even_when_preview_is_eligible() {
             ],
             ..Default::default()
         });
-        let run = dictation_with_publisher(&jobs, provider, events.clone());
+        let current = Arc::new(Mutex::new(settings()));
+        let run = dictation_from(&jobs, provider, events.clone(), current.clone());
         run.bind_replacements(Arc::new(Matcher::compile([("git hub", "GitHub")])));
         let hosted = HostedFixture::gpt();
         let calls = Arc::new(AtomicUsize::new(0));
@@ -1759,7 +1758,7 @@ fn hosted_receives_only_final_replacements_even_when_preview_is_eligible() {
             "When we finish our work for the day we go to GitHub every day.",
             calls.clone(),
         );
-        assert!(run.polish.set(hosted.polish.ready().unwrap()).is_ok());
+        permit(&current, hosted.polish.ready().unwrap());
         assert!(run.polish_markers.set(hosted.markers()).is_ok());
         let mut first = release_audio(60000, 1);
         first.is_complete = false;
@@ -1815,11 +1814,12 @@ fn every_hosted_model_gets_restarts_and_repeats_intact_and_its_reply_is_delivere
                     outcomes: vec![(0, Ok(pieces[0].into())), (1, Ok(pieces[1].into()))],
                     ..Default::default()
                 });
-                let run = dictation(&jobs, provider, Arc::new(Mutex::new(settings())));
+                let current = Arc::new(Mutex::new(settings()));
+                let run = dictation(&jobs, provider, current.clone());
                 let hosted = fixture();
                 let calls = Arc::new(AtomicUsize::new(0));
                 hosted.reply(sent, reply, calls.clone());
-                assert!(run.polish.set(hosted.polish.ready().unwrap()).is_ok());
+                permit(&current, hosted.polish.ready().unwrap());
                 assert!(run.polish_markers.set(hosted.markers()).is_ok());
                 let (job, result) = run.release(&release_audio(60_000, 2)).await.unwrap();
                 assert_eq!(result.provider.transcript, sent);
@@ -1880,21 +1880,18 @@ fn repeated_words_outside_the_rolling_preview_survive_one_aggregate_commit() {
             outcomes: vec![(0, Ok(text.clone()))],
             ..Default::default()
         });
+        let current = Arc::new(Mutex::new(FrozenJobSettings {
+            language_context: LanguageContext::Automatic,
+            language: None,
+            diagnostics: true,
+            ..settings()
+        }));
+        let frozen = current.clone();
         let run = SegmentedDictation::new_with_publisher(
             request(),
             jobs.clone(),
             provider,
-            Arc::new(move |r| {
-                registry.admit_initial(
-                    r.clone(),
-                    FrozenJobSettings {
-                        language_context: LanguageContext::Automatic,
-                        language: None,
-                        diagnostics: true,
-                        ..settings()
-                    },
-                )
-            }),
+            Arc::new(move |r| registry.admit_initial(r.clone(), frozen.lock().unwrap().clone())),
             Arc::new(move |event| published.lock().unwrap().push(event)),
         );
         let (_, records) = observe_polish(&run, true);
@@ -1916,7 +1913,7 @@ fn repeated_words_outside_the_rolling_preview_survive_one_aggregate_commit() {
                 ))
             })
         });
-        assert!(run.polish.set(ready).is_ok());
+        permit(&current, ready);
         let mut audio = release_audio(60000, 1);
         audio.is_complete = false;
         run.submit(&audio).unwrap();
@@ -1987,7 +1984,8 @@ fn local_winners_after_polish_use_the_previous_and_current_utf16_windows() {
                 ],
                 ..Default::default()
             });
-            let run = dictation_with_publisher(&jobs, provider, events.clone());
+            let current = Arc::new(Mutex::new(settings()));
+            let run = dictation_from(&jobs, provider, events.clone(), current.clone());
             run.bind_replacements(Arc::new(Matcher::compile([
                 ("echo studio", "Echo Studio"),
                 ("git", "Git"),
@@ -2007,7 +2005,7 @@ fn local_winners_after_polish_use_the_previous_and_current_utf16_windows() {
                     }))
                 })
             });
-            assert!(run.polish.set(ready).is_ok());
+            permit(&current, ready);
             for pieces in 1..=2 {
                 let mut audio = release_audio(60000, pieces);
                 audio.is_complete = false;
@@ -2096,14 +2094,13 @@ fn local_winners_past_the_request_limit_keep_only_the_newest_changes() {
             outcomes: vec![(0, Ok("🎧 ".repeat(100))), (1, Ok("echo ".repeat(300)))],
             ..Default::default()
         });
-        let run = dictation_with_publisher(&jobs, provider, events.clone());
+        let current = Arc::new(Mutex::new(settings()));
+        let run = dictation_from(&jobs, provider, events.clone(), current.clone());
         run.bind_replacements(Arc::new(Matcher::compile([("echo", "Echo")])));
-        assert!(run
-            .polish
-            .set(Ready::new(|body| {
-                Box::pin(async move { Ok(local_answer(&local_input(&body))) })
-            }))
-            .is_ok());
+        permit(
+            &current,
+            Ready::new(|body| Box::pin(async move { Ok(local_answer(&local_input(&body))) })),
+        );
         for pieces in 1..=2 {
             let mut audio = release_audio(60000, pieces);
             audio.is_complete = false;
@@ -2136,23 +2133,19 @@ fn dynamic_correction_keeps_trailing_speech_and_skips_s1() {
                 ],
                 ..Default::default()
             });
+            let current = Arc::new(Mutex::new(FrozenJobSettings {
+                language_context: LanguageContext::Dynamic(vec!["en".into(), "es".into()]),
+                language: None,
+                diagnostics: true,
+                ..settings()
+            }));
+            let frozen = current.clone();
             let run = SegmentedDictation::new_with_publisher(
                 request(),
                 jobs.clone(),
                 provider,
                 Arc::new(move |r| {
-                    registry.admit_initial(
-                        r.clone(),
-                        FrozenJobSettings {
-                            language_context: LanguageContext::Dynamic(vec![
-                                "en".into(),
-                                "es".into(),
-                            ]),
-                            language: None,
-                            diagnostics: true,
-                            ..settings()
-                        },
-                    )
+                    registry.admit_initial(r.clone(), frozen.lock().unwrap().clone())
                 }),
                 Arc::new(move |event| published.lock().unwrap().push(event)),
             );
@@ -2177,7 +2170,7 @@ fn dynamic_correction_keeps_trailing_speech_and_skips_s1() {
                     })
                 })
             };
-            assert!(run.polish.set(ready).is_ok());
+            permit(&current, ready);
             let raw = "when we visit the library with our friends we speak two languages. seguimos con otra frase mientras nos preparamos para volver a casa mañana";
             let corrected = "when we visit the library with our friends we speak two languages. Seguimos con otra frase mientras nos preparamos para volver a casa mañana.";
             let middle = if s1 { raw } else { corrected };
@@ -2247,7 +2240,8 @@ fn consecutive_local_groups_send_only_the_current_target_and_never_reopen_a_tail
                 ],
                 ..Default::default()
             });
-            let run = dictation_with_publisher(&jobs, provider, events.clone());
+            let current = Arc::new(Mutex::new(settings()));
+            let run = dictation_from(&jobs, provider, events.clone(), current.clone());
             run.bind_replacements(Arc::new(Matcher::compile([("studio", "North  Studio")])));
             let calls = Arc::new(AtomicUsize::new(0));
             let count = calls.clone();
@@ -2287,7 +2281,7 @@ fn consecutive_local_groups_send_only_the_current_target_and_never_reopen_a_tail
             } else {
                 Ready::new(send)
             };
-            assert!(run.polish.set(ready).is_ok());
+            permit(&current, ready);
             for (pieces, expected) in [
                 (1, FIRST.trim_end_matches(" music").to_string()),
                 (2, format!("{FIRST}!")),

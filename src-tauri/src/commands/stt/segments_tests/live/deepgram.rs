@@ -486,6 +486,20 @@ fn a_nova_3_live_dictation_is_shown_corrected_saved_and_delivered_once() {
         }));
         let settings = f.app.state::<EchoStorage>().read_settings().unwrap();
         let fit = json!(phrasebook_fit(&settings.settings).unwrap());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let ready = Ready::new(move |body| {
+            count.fetch_add(1, Ordering::SeqCst);
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            let words = "todos o\u{ed}mos el sustituto el sustituto";
+            let expected = json!({ "dictation": words }).to_string();
+            assert!(body["messages"][1]["content"] == expected, "another text");
+            let content = json!({ "dictation": EDIT }).to_string();
+            let reply = json!({"choices": [{"finish_reason": "stop", "message": {
+                "role": "assistant", "content": content}}]});
+            Box::pin(async move { Ok(reply.to_string().into_bytes()) })
+        });
+        turn_on(&f.app, ready);
         let session = f.start("one").await.unwrap();
         let upgrade = f.provider.accept().await;
 
@@ -528,22 +542,6 @@ fn a_nova_3_live_dictation_is_shown_corrected_saved_and_delivered_once() {
         f.shows("todos o\u{ed}mos el sustituto el").await;
         f.say(rest);
 
-        let calls = Arc::new(AtomicUsize::new(0));
-        let count = calls.clone();
-        let ready = Ready::new(move |body| {
-            count.fetch_add(1, Ordering::SeqCst);
-            let body: Value = serde_json::from_slice(&body).unwrap();
-            let words = "todos o\u{ed}mos el sustituto el sustituto";
-            let expected = json!({ "dictation": words }).to_string();
-            assert!(body["messages"][1]["content"] == expected, "another text");
-            let content = json!({ "dictation": EDIT }).to_string();
-            let reply = json!({"choices": [{"finish_reason": "stop", "message": {
-                "role": "assistant", "content": content}}]});
-            Box::pin(async move { Ok(reply.to_string().into_bytes()) })
-        });
-        let entry = f.dictations().entries.lock().unwrap()["one"].clone();
-        assert!(entry.run.polish.set(ready).is_ok());
-        drop(entry);
         let request = f.stop("one", &session);
         let release = f.release(&request);
         heard.extend(hear(&mut peer, words.len() - heard.len()).await);
@@ -567,6 +565,41 @@ fn a_nova_3_live_dictation_is_shown_corrected_saved_and_delivered_once() {
         let last = last.snapshot.last_transcript.unwrap();
         assert_eq!(last.provider_model.as_deref(), Some("nova-3-live"));
     });
+}
+
+// Keep: turning AI Correction on while a live recording runs does not reach that recording. It ends
+// as one that never had a model.
+#[test]
+fn a_nova_3_live_recording_that_starts_with_correction_off_stays_uncorrected() {
+    use crate::services::polish::HostedFixture;
+    for spoken in [
+        "todos o\u{ed}mos el muestra hoy",
+        "todos o\u{ed}mos la casa hoy",
+    ] {
+        with_each_fallback(async |fallback| {
+            let f = Nova3::new(fallback);
+            f.patch(json!({"languageMode": "dynamic", "favoriteLanguages": ["es", "en"]}));
+            let hosted = HostedFixture::gpt();
+            hosted.polish.mock_transport(Arc::new(|_| panic!("sent")));
+            hosted.off();
+            assert!(f.app.manage(hosted.polish.clone()));
+            let session = f.start("one").await.unwrap();
+            hosted.switch();
+            hosted.store.reset_calls();
+            let mut peer = f.connect().await;
+            f.say(&speech(SECOND));
+            let request = f.stop("one", &session);
+            let release = f.release(&request);
+            hear(&mut peer, SECOND).await;
+            finish(&mut peer, 0, spoken).await;
+            let result = release.await.unwrap().unwrap();
+            let text = spoken.replace("muestra", "sustituto");
+            assert!(result.transcript.text == text, "another text");
+            assert!(json!(result).get("correctionNotice").is_none());
+            f.check_live(&request, &result);
+            assert!(hosted.store.calls().is_empty());
+        });
+    }
 }
 
 // Keep: what the user chose when the key went down counts for the whole recording: the model, its

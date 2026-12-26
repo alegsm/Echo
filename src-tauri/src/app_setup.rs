@@ -159,6 +159,14 @@ fn initialize_polish<R: tauri::Runtime>(
     let polish = Polish::new(directory, models.engine.clone(), move |event| {
         let _ = dashboard.emit_to("dashboard", "echo-polish-status", event);
     });
+    // The overlay may still hold a notice about the activation that ends. It learns only the number.
+    let (overlay, mut ended) = (app.app_handle().clone(), polish.ended());
+    tauri::async_runtime::spawn(async move {
+        while ended.changed().await.is_ok() {
+            let activation = *ended.borrow_and_update();
+            let _ = overlay.emit_to("overlay", "echo-correction-ended", activation);
+        }
+    });
     app.state::<crate::services::credentials::CredentialService>()
         .polish
         .bind(&polish);

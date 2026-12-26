@@ -2,13 +2,13 @@ use bytes::Bytes;
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{json, Value};
 
-use super::selection::{HostedModel, Route};
+use super::selection::{HostedModel, Route, LOCAL};
 use super::{Instructions, Language, Refusal, Status};
 
-pub(super) const BUDGET: usize = 2048 - 512 - MAX_TOKENS;
-/// The output cap of the local models, which share their context with the request, and of Luna.
-const MAX_TOKENS: usize = 144;
-pub(super) const MAX_REPLY: usize = 16 * 1024;
+/// The output cap of the local models, which share their context with the request.
+pub(super) const LOCAL_TOKENS: usize = 144;
+/// The largest output cap for an answer of a hosted model.
+const HOSTED_TOKENS: usize = 9 * 1024;
 
 pub(super) fn request(
     route: Route,
@@ -18,7 +18,25 @@ pub(super) fn request(
 ) -> Option<Vec<u8>> {
     // Bound both layers of escaping and even non-prompt fields before dispatch.
     let bytes = serialize(route, text, language, instructions);
-    (bytes.len() <= BUDGET).then_some(bytes)
+    (bytes.len() <= route.limits().request).then_some(bytes)
+}
+
+/// The output cap of `route` for an answer to `user`, which holds the text as the answer has to
+/// write it. A token stands for at least one byte, so the bytes of the text and an eighth more
+/// leave room for an edit. A cap that is too small would cut the answer.
+fn output_cap(route: Route, user: &str) -> usize {
+    let answer = |least| (user.len() + user.len() / 8).clamp(least, HOSTED_TOKENS);
+    match route {
+        Route::Onivo | Route::S1 => LOCAL_TOKENS,
+        Route::Hosted(HostedModel::Luna) => answer(144),
+        Route::Hosted(HostedModel::Haiku) => answer(256),
+        // Groq does not say whether hidden reasoning uses the cap, so this leaves room for it. The
+        // whole cap is between 512 and 10,240.
+        Route::Hosted(HostedModel::Gpt) => {
+            let answer = answer(144);
+            answer + (answer / 9).max(368)
+        }
+    }
 }
 
 /// The only shape a schema-bound answer may have.
@@ -36,6 +54,7 @@ pub(super) fn serialize(
     instructions: &Instructions,
 ) -> Vec<u8> {
     let (system, user) = instructions.compose(route, language, text);
+    let tokens = output_cap(route, &user);
     let mut payload = match route {
         Route::S1 => json!({"chat_template_kwargs":{"enable_thinking":false},"temperature":0}),
         Route::Onivo => json!({
@@ -84,14 +103,12 @@ pub(super) fn serialize(
         }
     }
     payload["stream"] = json!(false);
-    let (limit, tokens) = match route {
-        Route::Onivo | Route::S1 => ("max_tokens", MAX_TOKENS),
-        Route::Hosted(HostedModel::Luna) => ("max_output_tokens", MAX_TOKENS),
-        Route::Hosted(HostedModel::Haiku) => ("max_tokens", 256),
-        // Groq does not say whether hidden reasoning uses the cap, so this leaves room for it.
-        Route::Hosted(HostedModel::Gpt) => ("max_completion_tokens", 512),
+    let cap = match route {
+        Route::Onivo | Route::S1 | Route::Hosted(HostedModel::Haiku) => "max_tokens",
+        Route::Hosted(HostedModel::Luna) => "max_output_tokens",
+        Route::Hosted(HostedModel::Gpt) => "max_completion_tokens",
     };
-    payload[limit] = json!(tokens);
+    payload[cap] = json!(tokens);
     payload.to_string().into_bytes()
 }
 
@@ -103,10 +120,11 @@ impl Reader for reqwest::Response {
         self.chunk().await.map_err(|_| ())
     }
 }
-pub(super) async fn bounded(mut reader: impl Reader) -> Result<Vec<u8>, Refusal> {
+/// The whole body, unless it is longer than `limit` bytes.
+pub(super) async fn bounded(mut reader: impl Reader, limit: usize) -> Result<Vec<u8>, Refusal> {
     let mut bytes = Vec::new();
     while let Some(chunk) = reader.chunk().await.map_err(|()| Refusal::Transport)? {
-        if chunk.len() > MAX_REPLY - bytes.len() {
+        if chunk.len() > limit - bytes.len() {
             return Err(Refusal::ReplyTooLarge);
         }
         bytes.extend_from_slice(&chunk);
@@ -117,7 +135,7 @@ pub(super) async fn bounded(mut reader: impl Reader) -> Result<Vec<u8>, Refusal>
 /// The text of a finished reply. Any other reply is `Malformed`, or `Cut` when the provider of a
 /// hosted model says that it stopped at the output cap.
 pub(super) fn reply(route: Route, bytes: &[u8]) -> Result<String, Status> {
-    if bytes.len() > MAX_REPLY {
+    if bytes.len() > route.limits().reply {
         return Err(Status::Malformed);
     }
     let Json(outer) = serde_json::from_slice(bytes).map_err(|_| Status::Malformed)?;
@@ -348,7 +366,7 @@ pub(super) async fn send(
     if response.status() != reqwest::StatusCode::OK {
         return Err(());
     }
-    bounded(response).await.map_err(|_| ())
+    bounded(response, LOCAL.reply).await.map_err(|_| ())
 }
 
 #[cfg(any(all(test, unix), all(target_os = "macos", target_arch = "aarch64")))]

@@ -891,7 +891,6 @@ fn a_running_correction_of_hosted_text_is_dropped_with_it() {
             ..Default::default()
         });
         let second = paid.gate(1);
-        let d = Dictation::new(paid, configured());
         let asked = Arc::<Mutex<Vec<String>>>::default();
         let open = Arc::new(());
         let (seen, held) = (asked.clone(), open.clone());
@@ -911,7 +910,13 @@ fn a_running_correction_of_hosted_text_is_dropped_with_it() {
                 Ok(reply.to_string().into_bytes())
             })
         });
-        assert!(d.run.polish.set(ready).is_ok());
+        let d = Dictation::new(
+            paid,
+            FrozenJobSettings {
+                correction: Some(Correction::fixture(ready)),
+                ..configured()
+            },
+        );
         let audio = pieces(5, 1_000, &[]);
         d.run.submit(&so_far(&audio, 2)).unwrap();
         wait_until(|| asked.lock().unwrap().len() == 1).await;

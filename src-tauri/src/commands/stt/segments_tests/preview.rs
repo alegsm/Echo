@@ -13,6 +13,7 @@ fn segments_dispatch_uses_frozen_prompt_without_predecessor_text() {
         )
         .unwrap()
         .prompt;
+        let hosted = crate::services::polish::HostedFixture::gpt();
         for base_prompt in [None, composed, Some("b".repeat(1_000))] {
             let jobs = TranscriptionJobs::default();
             let provider = Arc::new(FakeProvider {
@@ -20,9 +21,10 @@ fn segments_dispatch_uses_frozen_prompt_without_predecessor_text() {
                 ..Default::default()
             });
             let current = Arc::new(Mutex::new(FrozenJobSettings {
-                correction: Some(crate::services::polish::Instructions::Custom(
-                    "private-sentinel".into(),
-                )),
+                correction: Some(Correction {
+                    ready: hosted.polish.ready().unwrap(),
+                    instructions: Instructions::Custom("private-sentinel".into()),
+                }),
                 prompt: base_prompt.clone(),
                 ..settings()
             }));

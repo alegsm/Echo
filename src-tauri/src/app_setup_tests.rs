@@ -500,6 +500,7 @@ fn hosted_polish_status_is_dashboard_only_and_shutdown_revokes_frozen_authority(
         credentials::polish::fixture_saved,
         polish::{Action, Dispatch, HostedModel},
     };
+    use crate::storage::Strength;
     use tauri::Listener;
     let dir = tempfile::tempdir().unwrap();
     let store = CountingStore::default();
@@ -521,24 +522,45 @@ fn hosted_polish_status_is_dashboard_only_and_shutdown_revokes_frozen_authority(
         });
         window
     });
+    let (tx, ends) = std::sync::mpsc::channel();
+    for window in &windows {
+        let (tx, label) = (tx.clone(), window.label().to_owned());
+        window.listen("echo-correction-ended", move |event| {
+            // An event that comes late finds no reader once this test has ended.
+            let _ = tx.send((label.clone(), event.payload().to_owned()));
+        });
+    }
+    let mut ended = polish.ended();
+    // One event per end. An event for the dashboard too would be read as the next end.
+    let mut told_overlay = |activation: u64| {
+        let end = ends.recv_timeout(std::time::Duration::from_secs(10));
+        assert_eq!(end.unwrap(), ("overlay".into(), activation.to_string()));
+        assert_eq!(*ended.borrow_and_update(), activation);
+    };
     let credentials = app.state::<CredentialService>();
-    let generation = fixture_saved(
-        &credentials,
-        &app.state::<EchoStorage>(),
-        &models.engine,
-        crate::providers::keys::KeyAddress::GroqLegacy,
-    );
-    assert!(polish.ready().is_none());
-    store.reset_calls();
-    let active = polish
-        .use_hosted(
+    let saved_key = || {
+        fixture_saved(
             &credentials,
             &app.state::<EchoStorage>(),
-            HostedModel::Gpt,
-            &initial.generation,
-            generation,
+            &models.engine,
+            crate::providers::keys::KeyAddress::GroqLegacy,
         )
-        .unwrap();
+    };
+    let generation = saved_key();
+    assert!(polish.ready().is_none());
+    store.reset_calls();
+    let activate = |status: &str, key: &str| {
+        polish
+            .use_hosted(
+                &credentials,
+                &app.state::<EchoStorage>(),
+                HostedModel::Gpt,
+                status,
+                key.into(),
+            )
+            .unwrap()
+    };
+    let active = activate(&initial.generation, &generation);
     let (label, payload) = events.try_recv().unwrap();
     assert_eq!(label, "dashboard");
     assert!(!payload.contains("fixture"));
@@ -547,6 +569,37 @@ fn hosted_polish_status_is_dashboard_only_and_shutdown_revokes_frozen_authority(
         serde_json::json!(active)
     );
     assert!(events.try_recv().is_err());
+    // The overlay learns the number of each activation that ended and nothing else. Saved
+    // instructions end nothing. A key that is about to change ends the activation before the
+    // change itself, and Off and a switch end one each. Those two also send the dashboard a status
+    // from this thread, and Tauri forgets the target of an event for a Rust listener when another
+    // thread emits meanwhile. The status was checked above and stays silent from here.
+    polish.silence_status();
+    let storage = app.state::<EchoStorage>();
+    let ready = polish.ready().unwrap();
+    let mut next = storage.polish_preferences().unwrap();
+    assert_ne!(next.strength, Strength::Medium);
+    next.strength = Strength::Medium;
+    polish
+        .save_preferences(&storage, next, &active.generation, None)
+        .unwrap();
+    assert!(std::sync::Arc::ptr_eq(&ready, &polish.ready().unwrap()));
+    assert!(!ready.revoked());
+    assert_eq!(*polish.ended().borrow(), 0);
+    let change = credentials
+        .polish
+        .change(crate::providers::keys::KeyAddress::GroqLegacy);
+    told_overlay(1);
+    drop(change);
+    let generation = saved_key();
+    let status = || polish.request(Action::Read, "").unwrap().generation;
+    activate(&status(), &generation);
+    polish.request(Action::Off, &status()).unwrap();
+    told_overlay(2);
+    activate(&status(), &generation);
+    activate(&status(), &generation);
+    told_overlay(3);
+    store.reset_calls();
     let frozen = polish.ready().unwrap();
     let markers = std::sync::Arc::new(initialized(&dir.path().join("echo.sqlite3")));
     let dictate = || {
@@ -565,6 +618,10 @@ fn hosted_polish_status_is_dashboard_only_and_shutdown_revokes_frozen_authority(
     assert!(polish.ready().is_none());
     dictate();
     assert!(store.calls().is_empty());
+    // The overlay still learns of the activation that shutdown ended. Nothing can end after it, so
+    // the task that tells the overlay stops and lets go of the application.
+    told_overlay(4);
+    assert!(ended.has_changed().is_err(), "the task still waits");
     drop(windows);
 }
 

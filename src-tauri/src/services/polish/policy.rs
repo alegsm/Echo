@@ -89,11 +89,12 @@ pub(crate) enum Skip {
 }
 
 impl Input {
-    pub(super) fn eligible(&self) -> Result<(), Skip> {
+    /// `limit` is the longest text the chosen route takes, in bytes.
+    pub(super) fn eligible(&self, limit: usize) -> Result<(), Skip> {
         if self.partial {
             return Err(Skip::Partial);
         }
-        if self.text.len() > MAX_BYTES {
+        if self.text.len() > limit {
             return Err(Skip::TooLong);
         }
         if unsafe_text(&self.text) {
@@ -138,8 +139,6 @@ impl Input {
             .is_some()
     }
 }
-
-pub(super) const MAX_BYTES: usize = 384;
 
 pub(crate) const MIN_WORDS: usize = 4;
 

@@ -424,6 +424,8 @@ fn inactive_owner_and_expiry_release_a_blocked_preview_immediately() {
             *registry.test_deadlines.lock().unwrap() = Some(TestDeadlines::default());
             let jobs = TranscriptionJobs::default();
             let admission = jobs.clone();
+            let current = Arc::new(Mutex::new(settings()));
+            let frozen = current.clone();
             let entry = registry
                 .get_with(
                     request(),
@@ -433,7 +435,7 @@ fn inactive_owner_and_expiry_release_a_blocked_preview_immediately() {
                         delay_ms: Some(1),
                         ..Default::default()
                     }),
-                    Arc::new(move |r| admission.admit_initial(r.clone(), settings())),
+                    Arc::new(move |r| admission.admit_initial(r.clone(), frozen.lock().unwrap().clone())),
                 )
                 .unwrap();
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -445,7 +447,7 @@ fn inactive_owner_and_expiry_release_a_blocked_preview_immediately() {
                     Err(())
                 })
             });
-            assert!(entry.run.polish.set(ready).is_ok());
+            permit(&current, ready);
             entry.run.submit(&audio(1, false, None)).unwrap();
             let mut active = tokio::time::timeout(Duration::from_secs(2), rx.recv())
                 .await

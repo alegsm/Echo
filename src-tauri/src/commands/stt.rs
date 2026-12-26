@@ -36,6 +36,11 @@ pub struct TranscribeArtifactResult {
     pub(super) transcript: TranscriptRecord,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) corrections: Option<crate::services::dictation::corrections::Corrections>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) correction_notice: Option<crate::services::polish::Notice>,
+    /// Comes with the notice, which is void once this activation has ended.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) correction_activation: Option<u64>,
     pub(super) snapshot: DesktopStateEnvelope,
     pub(super) delivery: DeliveryPlan,
     pub(super) persistence: PersistenceStatus,

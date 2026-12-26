@@ -411,6 +411,16 @@ The test serializes bilingual and escape-heavy targets of 384, 512, 640 and 768 
 
 The [prompt tests](../src-tauri/src/services/polish/tests.rs) also check that both presets fit Custom and that the longest allowed instructions leave room for 384 ordinary transcript bytes on every eligible route. Escaping can push a shorter target over budget. These measurements cover request size and grouping only. They cannot establish model quality, response length or inference time.
 
+## Hosted AI Correction limits
+
+The [limit tests](../src-tauri/src/services/polish/tests/hosted/limits.rs) cover the [hosted limits](architecture.md#final-ai-correction-pass) for all three models with a mock transport and virtual time. They need no key, network or account.
+
+```sh
+cargo test --offline --manifest-path src-tauri/Cargo.toml --locked --lib hosted::limits
+```
+
+They check bilingual, quote-heavy and backslash-heavy texts at 4,096 and 4,097 bytes, the output caps, the reply limit, and a lookup, request or reply that stalls until three seconds have passed. The [dictation tests](../src-tauri/src/commands/stt/segments_tests/fallback_delivery/correction.rs) check History, the one delivery and the notice with a real clock. These tests use synthetic replies. They cannot show how long a provider takes, what it charges, or that it accepts these output caps.
+
 ## Required checks
 
 Run all six from the repository root before submitting a change:

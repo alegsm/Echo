@@ -1,7 +1,8 @@
 //! An activation contains no key. Only the final dictation future owns a send.
 use super::{
-    selection::Route, wire, Dispatch, Grant, HostedModel, Instructions, Language, Ready, Refusal,
-    Skip, Stage, Status,
+    selection::{Route, HOSTED},
+    wire, Dispatch, Grant, HostedModel, Instructions, Language, Ready, Refusal, Skip, Stage,
+    Status,
 };
 use crate::services::credentials::polish::{Presence, Reader, ResolvedKey};
 use reqwest::{
@@ -23,6 +24,10 @@ pub(super) type Mock = Arc<std::sync::OnceLock<SendRequest>>;
 /// The mock chunk that stands for a connection lost while Echo reads the body.
 #[cfg(test)]
 pub(super) const BROKEN: &[u8] = b"private-fixture: the connection broke";
+
+/// The mock chunk that never comes, while the connection stays open.
+#[cfg(test)]
+pub(super) const STALLED: &[u8] = b"private-fixture: the body stalled";
 
 /// How long a key check waits for the provider. Nobody's text depends on it, so it may take
 /// longer than a correction.
@@ -98,6 +103,7 @@ impl Transport {
             async fn chunk(&mut self) -> Result<Option<bytes::Bytes>, ()> {
                 match self.0.next() {
                     Some(chunk) if chunk == BROKEN => Err(()),
+                    Some(chunk) if chunk == STALLED => std::future::pending().await,
                     chunk => Ok(chunk),
                 }
             }
@@ -238,7 +244,7 @@ impl Sender {
             .await
             .map_err(|()| refused(Refusal::Transport))?;
         if status == StatusCode::OK {
-            return wire::bounded(response).await.map_err(refused);
+            return wire::bounded(response, HOSTED.reply).await.map_err(refused);
         }
         let class = classify(status);
         let failed = refused(class);

@@ -1,0 +1,169 @@
+//! One dictation through the app with a hosted correction that is slow, stalled, skipped or off.
+//! The model is a mock, and the user must get their text once whatever it does.
+use super::*;
+use crate::services::polish::HostedFixture;
+
+const SPOKEN: &str = "we all heard sample today";
+const REPLACED: &str = "we all heard replaced today";
+const EDIT: &str = "We all heard replaced today.";
+
+/// The text in History and in the one delivery, and what the overlay is told about the correction.
+fn check(
+    f: &Fixture,
+    request: &TranscribeArtifactRequest,
+    result: &TranscribeArtifactResult,
+    text: &str,
+    notice: Option<&str>,
+) {
+    assert_eq!(result.transcript.text, text);
+    let storage = f.app.state::<EchoStorage>();
+    let saved = storage.get_transcript(&result.transcript.id).unwrap();
+    assert_eq!(saved.unwrap().record.text, text);
+    assert_eq!(f.history(), 1);
+    // The field is absent, not null, when there is nothing to tell.
+    let told = json!(result).get("correctionNotice").cloned();
+    assert_eq!(told, notice.map(|notice| json!(notice)));
+    // With a notice comes the activation that can still end it. Each case here has it as its first.
+    let activation = json!(result).get("correctionActivation").cloned();
+    assert_eq!(activation, notice.map(|_| json!(1)));
+    f.check_one_delivery(request, result);
+}
+
+// Keep: a model may need seconds for its answer, and that answer still replaces the text in History
+// and in the one paste.
+#[test]
+fn an_edit_that_takes_more_than_a_second_is_saved_and_delivered_once() {
+    tauri::async_runtime::block_on(async {
+        let f = Fixture::new(words(SPOKEN));
+        let hosted = HostedFixture::gpt();
+        let calls = Arc::new(AtomicUsize::new(0));
+        hosted.reply_after(Duration::from_millis(1_200), REPLACED, EDIT, calls.clone());
+        f.allow_groq_correction(&hosted);
+        let (request, result) = f.dictate("first").await;
+        check(&f, &request, &result.unwrap(), EDIT, None);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    });
+}
+
+// Keep: a stalled correction holds the text for three seconds at most, and turning it off ends the
+// wait at once. The stalled work is still blocked when the user has their text, and a cancelled
+// dictation has no text to give.
+#[test]
+fn a_stalled_correction_gives_the_replaced_text_once_or_nothing_after_a_cancel() {
+    tauri::async_runtime::block_on(async {
+        for stall in ["lookup", "transport"] {
+            for end in ["timeout", "off", "cancel"] {
+                let case = format!("{stall}, {end}");
+                let f = Fixture::new(words(SPOKEN));
+                let hosted = HostedFixture::gpt();
+                let (entered, looking) = std::sync::mpsc::channel();
+                let (release, paused) = std::sync::mpsc::channel::<()>();
+                if stall == "lookup" {
+                    hosted.store.pause_after_read(move || {
+                        entered.send(()).unwrap();
+                        let _ = paused.recv_timeout(Duration::from_secs(10));
+                    });
+                }
+                let calls = Arc::new(AtomicUsize::new(0));
+                let count = calls.clone();
+                hosted.polish.mock_transport(Arc::new(move |_| {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    Box::pin(std::future::pending())
+                }));
+                f.allow_groq_correction(&hosted);
+                let request = f.record("first").await;
+                let (app, sent) = (f.app.handle().clone(), request.clone());
+                let running = tauri::async_runtime::spawn(async move {
+                    execute(&app, &owner("overlay"), sent).await
+                });
+                if stall == "lookup" {
+                    wait_until(|| looking.try_recv().is_ok()).await;
+                } else {
+                    wait_until(|| calls.load(Ordering::SeqCst) == 1).await;
+                }
+                let stalled = Instant::now();
+                if end == "off" {
+                    hosted.off();
+                } else if end == "cancel" {
+                    let dictations = f.app.state::<CaptureDictations>();
+                    assert!(dictations.cancel_session("first", None).is_some());
+                }
+                let result = running.await.unwrap();
+                let waited = stalled.elapsed();
+                if end == "timeout" {
+                    // The limit started a little before the stall was seen.
+                    assert!(waited > Duration::from_secs(2), "{case}: {waited:?}");
+                } else {
+                    assert!(waited < Duration::from_secs(2), "{case}: {waited:?}");
+                }
+                // An unclaimed delivery keeps the registry busy, whatever transcript it is for.
+                let idle = f.app.state::<TranscriptionJobs>().idle_sequence(&[]);
+                assert_eq!(idle.is_some(), end == "cancel", "{case}");
+                if end == "cancel" {
+                    assert_eq!(result.unwrap_err().code, SttJobErrorCode::JobCanceled);
+                    assert_eq!(f.history(), 0);
+                } else {
+                    let notice = (end == "timeout").then_some("timeout");
+                    check(&f, &request, &result.unwrap(), REPLACED, notice);
+                }
+                let _ = release.send(());
+                let expected = usize::from(stall == "transport");
+                assert_eq!(calls.load(Ordering::SeqCst), expected, "{case}");
+            }
+        }
+    });
+}
+
+// Keep: a text over the limit is delivered whole and at once, and the user hears why it was not
+// corrected.
+#[test]
+fn a_text_that_is_too_long_is_delivered_unchanged_with_a_notice() {
+    tauri::async_runtime::block_on(async {
+        let long = "we all heard them ".repeat(228).trim_end().to_owned();
+        assert!(long.len() > 4096);
+        let f = Fixture::new(words(&long));
+        let hosted = HostedFixture::gpt();
+        hosted.polish.mock_transport(Arc::new(|_| panic!("sent")));
+        f.allow_groq_correction(&hosted);
+        let (request, result) = f.dictate("first").await;
+        check(&f, &request, &result.unwrap(), &long, Some("skipped"));
+        assert!(hosted.store.calls().is_empty());
+    });
+}
+
+// Keep: a dictation with AI Correction off owes it nothing. It ends while the correction service
+// is blocked, although a slow model was in use just before, and turning a model on again during the
+// recording does not reach it.
+#[test]
+fn a_dictation_that_starts_with_correction_off_never_waits_for_it() {
+    for (spoken, text) in [
+        (SPOKEN, REPLACED),
+        ("we all heard them today", "we all heard them today"),
+    ] {
+        for reactivated in [false, true] {
+            let f = Fixture::new(words(spoken));
+            let hosted = HostedFixture::gpt();
+            hosted.polish.mock_transport(Arc::new(|_| panic!("sent")));
+            f.allow_groq_correction(&hosted);
+            hosted.off();
+            hosted.store.reset_calls();
+            let mut finished = None;
+            if reactivated {
+                let request = tauri::async_runtime::block_on(f.record("first"));
+                hosted.switch();
+                hosted.store.reset_calls();
+                hosted.polish.while_locked(|| {
+                    let result = tauri::async_runtime::block_on(f.execute(&request));
+                    finished = Some((request, result));
+                });
+            } else {
+                hosted.polish.while_locked(|| {
+                    finished = Some(tauri::async_runtime::block_on(f.dictate("first")));
+                });
+            }
+            let (request, result) = finished.unwrap();
+            check(&f, &request, &result.unwrap(), text, None);
+            assert!(hosted.store.calls().is_empty());
+        }
+    }
+}

@@ -134,7 +134,10 @@ pub(crate) use shared::{Polish, WeakPolish};
 mod shared {
     use super::super::Cancellation;
     use crate::storage::{EchoStorage, PolishPreferences, StorageError, Strength};
-    use std::sync::{Mutex, Weak};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex, Weak,
+    };
     type Result<T> = std::result::Result<T, &'static str>;
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     use super::super::{
@@ -176,6 +179,10 @@ mod shared {
         store: Store,
         admission: Arc<Supervisor>,
         state: Mutex<State>,
+        /// Whether `State::ready` holds a permitted model. A recording that starts while AI
+        /// Correction is off reads only this, because another task can hold the lock for as long as
+        /// a database write takes.
+        active: Arc<AtomicBool>,
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         idle: Condvar,
         emit: Mutex<Option<Emitter>>,
@@ -225,7 +232,13 @@ mod shared {
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         sealed: bool,
         runner: Option<Arc<Cancellation>>,
+        /// Changes only through `set_ready`.
         ready: Option<Arc<Ready>>,
+        active: Arc<AtomicBool>,
+        /// How many hosted models were activated.
+        activations: u64,
+        /// The last of them that ended. Every earlier one ended before it.
+        ended: tokio::sync::watch::Sender<u64>,
         closed: bool,
         inspecting: bool,
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -265,9 +278,17 @@ mod shared {
             self.status.models.s1.generation = uuid();
             self.changed()
         }
+        /// Answers what it replaced.
+        fn set_ready(&mut self, ready: Option<Arc<Ready>>) -> Option<Arc<Ready>> {
+            self.active.store(ready.is_some(), Ordering::Release);
+            std::mem::replace(&mut self.ready, ready)
+        }
         fn revoke(&mut self) {
-            if let Some(ready) = self.ready.take() {
+            if let Some(ready) = self.set_ready(None) {
                 ready.revoke();
+                if let Some(activation) = ready.activation {
+                    self.ended.send_replace(activation);
+                }
             }
             if let Some(grant) = &mut self.status.hosted {
                 grant.active = false;
@@ -418,11 +439,16 @@ mod shared {
         ) -> Self {
             #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
             let _ = root;
+            let active = Arc::new(AtomicBool::default());
             Self(Arc::new(Manager {
                 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
                 store: Store::new(root),
                 admission,
-                state: Mutex::default(),
+                state: Mutex::new(State {
+                    active: active.clone(),
+                    ..Default::default()
+                }),
+                active,
                 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
                 idle: Condvar::new(),
                 emit: Mutex::new(Some(Arc::new(emit))),
@@ -436,6 +462,12 @@ mod shared {
             if let Some(emit) = emit {
                 emit(event);
             }
+        }
+
+        /// Follows the last hosted activation that ended, whatever ended it, until `close`. A reader
+        /// waits outside the locks of whoever ends one.
+        pub fn ended(&self) -> tokio::sync::watch::Receiver<u64> {
+            self.lock().ended.subscribe()
         }
 
         pub fn downgrade(&self) -> WeakPolish {
@@ -517,7 +549,9 @@ mod shared {
                 s.revoke();
                 s.status.selected_model_id = None;
                 s.status.hosted = Some(grant.clone());
-                s.ready = Some(Ready::hosted(sender));
+                s.activations += 1;
+                let ready = Ready::hosted(sender, s.activations);
+                s.set_ready(Some(ready));
                 Ok(s.rotate())
             })?;
             drop(transition);
@@ -612,8 +646,30 @@ mod shared {
         fn lock(&self) -> std::sync::MutexGuard<'_, State> {
             self.0.state.lock().unwrap()
         }
+        /// The permitted model. While AI Correction is off this waits for nothing.
         pub fn ready(&self) -> Option<Arc<Ready>> {
+            if !self.0.active.load(Ordering::Acquire) {
+                return None;
+            }
             self.lock().ready.clone()
+        }
+        /// Runs `act` while another task holds the lock.
+        #[cfg(test)]
+        pub fn while_locked(&self, act: impl FnOnce()) {
+            let _held = self.lock();
+            act();
+        }
+        /// Sends no status from here, as after `close`, so a test can follow another event alone.
+        #[cfg(test)]
+        pub fn silence_status(&self) {
+            self.0.emit.lock().unwrap().take();
+        }
+        /// Permits `ready` as a started local model does, and ends the model before it.
+        #[cfg(test)]
+        pub fn permit_fixture(&self, ready: Arc<Ready>) {
+            let mut s = self.lock();
+            s.revoke();
+            s.set_ready(Some(ready));
         }
         pub fn close(&self) {
             let mut s = self.lock();
@@ -623,6 +679,8 @@ mod shared {
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             self.0.idle.notify_all();
             s.revoke();
+            // Nothing is activated from here. Who follows `ended` reads the last end and stops.
+            drop(std::mem::take(&mut s.ended));
             if let Some((_, worker)) = &s.worker {
                 worker.cancel();
             }
@@ -1001,7 +1059,7 @@ mod shared {
                     store.check(expected)?;
                     let mut event = None;
                     self.fence(job, |s| {
-                        s.ready = Some(ready.clone());
+                        s.set_ready(Some(ready.clone()));
                         s.runner = Some(job.cancel.clone());
                         s.status.active_model_id = Some(job.id);
                         s.status.selected_model_id = Some(job.id);
@@ -1035,7 +1093,7 @@ mod shared {
                 return;
             }
             s.runner = None;
-            s.ready = None;
+            s.set_ready(None);
             s.status.active_model_id = None;
             #[cfg(test)]
             {
