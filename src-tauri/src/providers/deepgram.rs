@@ -7,7 +7,7 @@ use super::{
 use std::sync::Arc;
 
 pub(super) const ORIGIN: &str = "https://api.deepgram.com";
-const PATH: &str = "/v1/listen";
+pub(super) const PATH: &str = "/v1/listen";
 pub(super) const VOCABULARY_RULES: VocabularyRules = VocabularyRules {
     max_terms: 100,
     max_chars: usize::MAX,
@@ -35,7 +35,7 @@ const SINGLE_LANGUAGE_CODES: &[&str] = &[
 ];
 /// The codes of its multilingual model, the only list Deepgram gives for a language hint.
 #[rustfmt::skip]
-const MULTILINGUAL_CODES: &[&str] = &[
+pub(super) const MULTILINGUAL_CODES: &[&str] = &[
     "af", "ar", "be", "bn", "bs", "bg", "ca", "zh-HK", "zh", "zh-CN", "zh-Hans", "hr", "cs",
     "da", "nl", "en", "en-US", "en-GB", "en-AU", "en-NZ", "en-IN", "en-CA", "et", "fi", "nl-BE",
     "fr", "gl", "de", "el", "gu", "he", "hi", "hu", "id", "it", "ja", "kn", "ko", "lv", "lt",
@@ -48,40 +48,62 @@ pub(super) fn keyterms(terms: &[String]) -> Vec<&str> {
     newest_that_fit(&terms, KEYTERM_BUDGET, |term| term.len() + 1)
 }
 
-pub(super) fn build_request(
-    client: &reqwest::Client,
-    request: &TranscriptionRequest,
-    api_key: &str,
-    origin: &str,
-) -> Result<reqwest::RequestBuilder, ProviderError> {
+/// What the settings ask of Nova-3, for a whole recording and for a live one. It can hold
+/// Phrasebook terms, so it has no `Debug`.
+pub(crate) struct Nova3Options<'a> {
+    /// The saved tag of Fixed recognition.
+    pub language: Option<&'a str>,
+    /// The favorites of Dynamic recognition in order.
+    pub favorites: &'a [String],
+    /// The normalized Phrasebook in saved order.
+    pub phrasebook: &'a [String],
+    pub training_opt_out: bool,
+}
+
+/// The parameters that every request to Nova-3 carries, in the order they are sent.
+pub(super) fn query<'a>(options: &Nova3Options<'a>) -> Vec<(&'static str, &'a str)> {
     let mut query = vec![
         ("model", ProviderId::DeepgramNova3.model()),
         ("smart_format", "true"),
         // Deepgram assumes English when `language` is omitted; `multi` makes it detect.
         (
             "language",
-            request
+            options
                 .language
-                .as_deref()
                 .and_then(|tag| documented_code(tag, SINGLE_LANGUAGE_CODES))
                 .unwrap_or("multi"),
         ),
     ];
-    if request.options.training_opt_out {
+    if options.training_opt_out {
         query.push(("mip_opt_out", "true"));
     }
     query.extend(
-        request
-            .dynamic_languages
+        options
+            .favorites
             .iter()
             .filter_map(|tag| documented_code(tag, MULTILINGUAL_CODES))
             .map(|code| ("language_hint", code)),
     );
     query.extend(
-        keyterms(&request.keyterms)
+        keyterms(options.phrasebook)
             .into_iter()
             .map(|term| ("keyterm", term)),
     );
+    query
+}
+
+pub(super) fn build_request(
+    client: &reqwest::Client,
+    request: &TranscriptionRequest,
+    api_key: &str,
+    origin: &str,
+) -> Result<reqwest::RequestBuilder, ProviderError> {
+    let query = query(&Nova3Options {
+        language: request.language.as_deref(),
+        favorites: &request.dynamic_languages,
+        phrasebook: &request.keyterms,
+        training_opt_out: request.options.training_opt_out,
+    });
     Ok(client
         .post(format!("{origin}{PATH}"))
         .query(&query)

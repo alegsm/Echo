@@ -121,6 +121,7 @@ impl LiveAdapter for JsonFixture {
             quiet: Duration::from_millis(500),
             finish: commit(true, &[]),
             end: None,
+            clean_close_ends: false,
         }
     }
 
@@ -194,6 +195,7 @@ impl LiveAdapter for BinaryFixture {
             quiet: Duration::ZERO,
             finish: control("Finalize"),
             end: Some(control("CloseStream")),
+            clean_close_ends: false,
         }
     }
 

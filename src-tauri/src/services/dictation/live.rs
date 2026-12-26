@@ -26,7 +26,7 @@ use tokio::time::{sleep_until, Instant};
 
 pub(crate) use assembler::LivePreview;
 use assembler::{Assembler, SpanError};
-use diagnostics::{Evidence, LiveRecord, Stage};
+use diagnostics::{CloseCode, Ending, Evidence, LiveRecord, Stage};
 use exchange::Exchange;
 pub(crate) use input::LiveInput;
 use preview::{Previews, Publisher};
@@ -81,7 +81,11 @@ pub(crate) enum LiveFailure {
     Malformed,
     /// Final text arrived out of order, changed, or without a request it could answer.
     SpanOrder,
+    /// Final text arrived for audio whose words were final already.
+    Overlap,
     ProviderFailed,
+    /// The provider said it was done while words on show were not final.
+    Unfinished,
     /// The provider answered, and there were no words.
     Silence,
 }
@@ -104,8 +108,9 @@ impl LiveFailure {
             | Self::Disconnected
             | Self::ClosedByProvider
             | Self::Overflow
-            | Self::ProviderFailed => SttJobErrorCode::ProviderFailed,
-            Self::Oversized | Self::Malformed | Self::SpanOrder => {
+            | Self::ProviderFailed
+            | Self::Unfinished => SttJobErrorCode::ProviderFailed,
+            Self::Oversized | Self::Malformed | Self::SpanOrder | Self::Overlap => {
                 SttJobErrorCode::ProviderInvalidResponse
             }
             Self::CaptureLost => SttJobErrorCode::InvalidAudio,
@@ -134,7 +139,9 @@ impl LiveFailure {
             Self::Oversized => "oversized",
             Self::Malformed => "malformed",
             Self::SpanOrder => "span_order",
+            Self::Overlap => "overlap",
             Self::ProviderFailed => "provider_failed",
+            Self::Unfinished => "unfinished",
             Self::Silence => "silence",
         }
     }
@@ -507,6 +514,8 @@ impl LiveQueue {
             connected: false,
             samples_sent: 0,
             upgrade_answered: None,
+            ended_by: None,
+            closed_with: None,
         };
         (
             LiveSession {
@@ -591,6 +600,10 @@ struct Task<A> {
     samples_sent: usize,
     /// The class of the answer that refused the upgrade.
     upgrade_answered: Option<StatusClass>,
+    /// What said that the provider was done.
+    ended_by: Option<Ending>,
+    /// The code of a close that was not a normal end.
+    closed_with: Option<CloseCode>,
 }
 
 impl<A: LiveAdapter> Task<A> {
@@ -635,7 +648,8 @@ impl<A: LiveAdapter> Task<A> {
     fn record(&self) -> LiveRecord {
         let now = Instant::now();
         let signals = self.guard.control.signals();
-        let stage = if signals.drains_from(self.guard.started) <= now {
+        let drains_from = signals.drains_from(self.guard.started);
+        let stage = if drains_from <= now {
             Stage::Draining
         } else if self.connected {
             Stage::Streaming
@@ -653,6 +667,9 @@ impl<A: LiveAdapter> Task<A> {
                 report,
                 audio_left: self.samples_sent > 0,
                 upgrade_answered: self.upgrade_answered,
+                ended_by: self.ended_by,
+                closed_with: self.closed_with,
+                drain_ms: now.saturating_duration_since(drains_from).as_millis(),
             }),
         }
     }

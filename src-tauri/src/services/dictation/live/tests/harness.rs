@@ -1,6 +1,6 @@
 //! Real loopback sockets, or a `wire` in memory, on a clock the test moves. The peer is written
-//! against the two invented protocols of `providers::live::fixtures` and the documented one of
-//! Scribe v3 Live, and does only what a test tells it to.
+//! against the two invented protocols of `providers::live::fixtures` and the documented ones of
+//! Scribe v3 Live and Deepgram Nova-3, and does only what a test tells it to.
 
 use std::fmt;
 use std::future::Future;
@@ -24,6 +24,8 @@ use super::super::{
     queue, LiveFailure, LiveIngress, LivePreview, LiveQueue, LiveSession, LiveTranscript,
 };
 use super::wire::{wire, Wire};
+use crate::providers::deepgram::Nova3Options;
+use crate::providers::live::deepgram::Nova3Live;
 use crate::providers::live::fixtures::{BinaryFixture, JsonFixture};
 use crate::providers::live::scribe::{ScribeLive, ScribeOptions};
 use crate::providers::live::transport::{Connection, Socket};
@@ -39,7 +41,7 @@ use crate::test_support::clear_child_environment;
 
 pub(crate) const KEY: &str = "invented-key-41c7";
 pub(crate) const CHUNK: usize = 1_600;
-/// What the Scribe peer writes wherever a message has room for words that Echo must not repeat.
+/// What a provider's peer writes wherever a message has room for words that Echo must not repeat.
 pub(crate) const PROVIDER_WORDS: &str = "palabras-del-proveedor-8f2d";
 const STEP: Duration = Duration::from_millis(100);
 /// What a wire holds in each direction when a test wants a write to stall: the upgrade, and then
@@ -55,6 +57,8 @@ pub(crate) enum Protocol {
     Binary,
     /// The provider's own protocol. `scribe` has its tests.
     Scribe,
+    /// The provider's own protocol. `deepgram` has its tests.
+    Deepgram,
 }
 
 /// The invented ones.
@@ -169,6 +173,16 @@ impl Sent {
             (_, Message::Close(_)) => Self::Close,
             (_, Message::Pong(_) | Message::Frame(_)) => return None,
             (Protocol::Binary, Message::Binary(bytes)) => Self::Audio(samples(&bytes)),
+            (Protocol::Deepgram, Message::Binary(bytes)) => {
+                // Deepgram documents that an empty one closes the connection.
+                assert!(!bytes.is_empty(), "an empty audio message was sent");
+                Self::Audio(samples(&bytes))
+            }
+            (Protocol::Deepgram, Message::Text(text)) => match text.as_str() {
+                r#"{"type":"KeepAlive"}"# => Self::KeepAlive,
+                r#"{"type":"CloseStream"}"# => Self::CloseStream,
+                _ => panic!("Echo sends Deepgram no such text message"),
+            },
             (Protocol::Json | Protocol::Scribe, Message::Binary(_)) => {
                 panic!("this protocol has no binary message")
             }
@@ -420,6 +434,10 @@ impl Peer {
             Protocol::Json => json!({ "message_type": name }),
             Protocol::Binary => json!({ "type": name }),
             Protocol::Scribe => json!({ "message_type": name, "error": PROVIDER_WORDS }),
+            Protocol::Deepgram => json!({
+                "type": "Error", "variant": name, "description": PROVIDER_WORDS,
+                "message": PROVIDER_WORDS,
+            }),
         })
         .await;
     }
@@ -448,6 +466,8 @@ impl Peer {
                 "message_type": if is_final { "committed_transcript" } else { "partial_transcript" },
                 "text": text,
             }),
+            // Deepgram gives a time range and no number. Here each span takes one second.
+            Protocol::Deepgram => deepgram_results(span as f64, 1.0, text, is_final),
         })
         .await;
     }
@@ -471,8 +491,11 @@ impl Peer {
     pub(crate) async fn finish(&mut self, span: usize, text: &str) {
         self.expect(self.last_request()).await;
         self.finalized(span, text).await;
+        if self.protocol == Protocol::Deepgram {
+            self.say(deepgram_summary()).await;
+        }
         let end = match self.protocol {
-            Protocol::Json | Protocol::Scribe => vec![Sent::Close],
+            Protocol::Json | Protocol::Scribe | Protocol::Deepgram => vec![Sent::Close],
             Protocol::Binary => vec![Sent::CloseStream, Sent::Close],
         };
         assert_eq!(self.rest().await, end);
@@ -482,8 +505,51 @@ impl Peer {
         match self.protocol {
             Protocol::Json | Protocol::Scribe => Sent::Commit,
             Protocol::Binary => Sent::Finalize,
+            Protocol::Deepgram => Sent::CloseStream,
         }
     }
+}
+
+/// A `Results` message with every field Deepgram's reference requires, and the two that say what
+/// is final. `speech_final` is the opposite of `is_final`, because it must decide nothing.
+pub(crate) fn deepgram_results(start: f64, duration: f64, text: &str, is_final: bool) -> Value {
+    json!({
+        "type": "Results",
+        "channel_index": [0, 1],
+        "duration": duration,
+        "start": start,
+        "is_final": is_final,
+        "speech_final": !is_final,
+        "channel": { "alternatives": [{
+            "transcript": text,
+            "confidence": 0.98,
+            "languages": ["es", "en"],
+            "languages_hinted": [],
+            "words": [{
+                "word": PROVIDER_WORDS, "start": start, "end": start, "confidence": 0.98,
+                "language": "es", "punctuated_word": PROVIDER_WORDS,
+            }],
+        }] },
+        "metadata": {
+            "request_id": PROVIDER_WORDS,
+            "model_info": { "name": PROVIDER_WORDS, "version": "1", "arch": "nova-3" },
+            "model_uuid": PROVIDER_WORDS,
+        },
+        "from_finalize": false,
+    })
+}
+
+/// The `Metadata` that Deepgram sends once it has answered `CloseStream`.
+pub(crate) fn deepgram_summary() -> Value {
+    json!({
+        "type": "Metadata",
+        "transaction_key": "deprecated",
+        "request_id": PROVIDER_WORDS,
+        "sha256": PROVIDER_WORDS,
+        "created": "2026-12-25T00:00:00.000Z",
+        "duration": 1.5,
+        "channels": 1,
+    })
 }
 
 type Refusals = Arc<Mutex<Vec<KeyRef>>>;
@@ -523,6 +589,7 @@ pub(crate) fn start_at(
         Protocol::Json => begin(JsonFixture { origin, opened }, key, true),
         Protocol::Binary => begin(BinaryFixture { origin, opened }, key, true),
         Protocol::Scribe => begin(scribe_at(&PLAIN, origin, opened), key, true),
+        Protocol::Deepgram => begin(deepgram_at(&MULTILINGUAL, origin, opened), key, true),
     }
 }
 
@@ -543,6 +610,41 @@ fn scribe_at(
     adapter.origin = origin;
     adapter.opened = opened;
     adapter
+}
+
+/// Automatic recognition, no Phrasebook, and no audio for training.
+pub(crate) const MULTILINGUAL: Nova3Options<'static> = Nova3Options {
+    language: None,
+    favorites: &[],
+    phrasebook: &[],
+    training_opt_out: true,
+};
+
+fn deepgram_at(
+    options: &Nova3Options,
+    origin: &'static str,
+    opened: Option<Box<dyn Connection>>,
+) -> Nova3Live {
+    let mut adapter = Nova3Live::new(options);
+    adapter.origin = origin;
+    adapter.opened = opened;
+    adapter
+}
+
+pub(crate) fn start_deepgram(
+    options: &Nova3Options,
+    key: Arc<ResolvedKey>,
+    debug_log: bool,
+) -> Dictation {
+    let listener = Listener::bind();
+    let adapter = deepgram_at(options, listener.origin, None);
+    let (session, ingress, refusals) = begin(adapter, key, debug_log);
+    Dictation {
+        session,
+        ingress,
+        listener,
+        refusals,
+    }
 }
 
 pub(crate) fn start_scribe(

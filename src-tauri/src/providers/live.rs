@@ -9,6 +9,7 @@ use reqwest::header::{HeaderName, HeaderValue};
 
 use super::ProviderError;
 
+pub(crate) mod deepgram;
 #[cfg(test)]
 pub(crate) mod fixtures;
 pub(crate) mod scribe;
@@ -23,6 +24,7 @@ pub(crate) const SAMPLE_RATE: u32 = 16_000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LiveProvider {
     ScribeV3Live,
+    Nova3Live,
     #[cfg(test)]
     JsonFixture,
     #[cfg(test)]
@@ -33,6 +35,7 @@ impl LiveProvider {
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::ScribeV3Live => scribe::MODEL,
+            Self::Nova3Live => deepgram::MODEL,
             #[cfg(test)]
             Self::JsonFixture => "json_fixture",
             #[cfg(test)]
@@ -45,7 +48,6 @@ impl LiveProvider {
 #[derive(Clone)]
 pub(crate) enum Frame {
     Text(String),
-    #[cfg(test)]
     Binary(Vec<u8>),
 }
 
@@ -76,6 +78,10 @@ pub(crate) enum LiveEvent {
         /// Whether this answers the outstanding commit, or the last request of the session.
         acknowledges: bool,
     },
+    /// The provider has answered the last request and says no more. It brings no text.
+    Finished,
+    /// Final text for audio whose words are final already. It can hold old and new words.
+    Overlap,
     /// The provider refused the key after it had accepted the connection.
     Refused,
     /// The provider reported any other error.
@@ -120,6 +126,18 @@ pub(crate) struct LiveReport {
     pub unknown_messages: u32,
     /// Final segments that the session did not take as the answer to a commit.
     pub unsolicited_commits: u32,
+    /// What only Nova-3 has to say. It takes the place of the errors and the segments above.
+    pub nova3: Option<Nova3Report>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Nova3Report {
+    /// Messages of Echo's that Deepgram could not read. The stream went on.
+    pub schema_errors: u32,
+    /// Results that came again, or that were older than the text in their place.
+    pub stale_results: u32,
+    /// Where the last final with words ended, counted from the start of the audio.
+    pub last_final_ms: u64,
 }
 
 /// How the provider's protocol ends.
@@ -130,6 +148,8 @@ pub(crate) struct StopActions {
     pub finish: Frame,
     /// Sent after the final result, before the socket closes.
     pub end: Option<Frame>,
+    /// Whether a normal close after `finish` has left also is the final result.
+    pub clean_close_ends: bool,
 }
 
 pub(crate) trait LiveAdapter: Send {

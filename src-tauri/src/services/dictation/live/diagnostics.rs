@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use tokio_tungstenite::tungstenite::protocol::frame::coding;
+
 use super::LiveFailure;
 use crate::providers::live::scribe::ScribeError;
 use crate::providers::live::transport::StatusClass;
@@ -29,12 +31,41 @@ pub(super) struct LiveRecord {
     pub evidence: Option<Evidence>,
 }
 
+/// What said that the provider was done.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Ending {
+    Summary,
+    Close,
+}
+
+/// The code of a close: one of the two that Deepgram documents for a fault, or any other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CloseCode {
+    Policy,
+    Error,
+    Other,
+}
+
+impl From<Option<coding::CloseCode>> for CloseCode {
+    fn from(code: Option<coding::CloseCode>) -> Self {
+        match code {
+            Some(coding::CloseCode::Policy) => Self::Policy,
+            Some(coding::CloseCode::Error) => Self::Error,
+            _ => Self::Other,
+        }
+    }
+}
+
 /// What the provider did, for a failure that its reason alone does not explain.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Evidence {
     pub report: LiveReport,
     pub audio_left: bool,
     pub upgrade_answered: Option<StatusClass>,
+    pub ended_by: Option<Ending>,
+    pub closed_with: Option<CloseCode>,
+    /// From the stop to the end.
+    pub drain_ms: u128,
 }
 
 impl fmt::Display for LiveRecord {
@@ -62,21 +93,48 @@ impl fmt::Display for LiveRecord {
         };
         let report = &evidence.report;
         if outcome == "failed" {
-            let error = report.provider_error.map_or("unknown", ScribeError::as_str);
+            if report.nova3.is_none() {
+                let error = report.provider_error.map_or("unknown", ScribeError::as_str);
+                write!(formatter, " provider_error={error}")?;
+            }
             let audio = if evidence.audio_left {
                 "after_audio"
             } else {
                 "before_audio"
             };
-            write!(formatter, " provider_error={error} failed={audio}")?;
+            write!(formatter, " failed={audio}")?;
             if let Some(class) = evidence.upgrade_answered {
                 write!(formatter, " http_status={class}")?;
             }
+            if let (Some(_), Some(code)) = (&report.nova3, evidence.closed_with) {
+                let code = match code {
+                    CloseCode::Policy => "1008",
+                    CloseCode::Error => "1011",
+                    CloseCode::Other => "other",
+                };
+                write!(formatter, " close_code={code}")?;
+            }
         }
+        let Some(nova3) = &report.nova3 else {
+            return write!(
+                formatter,
+                " unknown_messages={} unsolicited_commits={}",
+                report.unknown_messages, report.unsolicited_commits,
+            );
+        };
+        let ended_by = match evidence.ended_by {
+            None => "none",
+            Some(Ending::Summary) => "summary",
+            Some(Ending::Close) => "close",
+        };
         write!(
             formatter,
-            " unknown_messages={} unsolicited_commits={}",
-            report.unknown_messages, report.unsolicited_commits,
+            " ended_by={ended_by} unknown_messages={} schema_errors={} stale_results={} last_final_ms={} drain_ms={}",
+            report.unknown_messages,
+            nova3.schema_errors,
+            nova3.stale_results,
+            nova3.last_final_ms,
+            evidence.drain_ms,
         )
     }
 }

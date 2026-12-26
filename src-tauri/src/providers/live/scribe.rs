@@ -359,6 +359,7 @@ impl LiveAdapter for ScribeLive {
             quiet: Duration::from_millis(500),
             finish: chunk(&[], true),
             end: None,
+            clean_close_ends: false,
         }
     }
 

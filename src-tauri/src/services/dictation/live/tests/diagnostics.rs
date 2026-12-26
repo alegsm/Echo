@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -13,6 +14,7 @@ use super::super::{
     IngressClosed, LiveFailure, LivePreview, LiveSession, LiveTranscript, SpanError,
 };
 use super::harness::*;
+use crate::providers::deepgram::Nova3Options;
 use crate::providers::live::transport::{Endpoint, TransportError};
 use crate::providers::live::{LiveEvent, LiveProvider, Malformed, Span};
 use crate::services::credentials::polish::ResolvedKey;
@@ -20,7 +22,7 @@ use crate::services::credentials::polish::ResolvedKey;
 const SPOKEN: &str = "la clave es nebulosa";
 
 /// Every way a session can fail, with the word its record gives for it.
-const REASONS: [(LiveFailure, &str); 21] = [
+const REASONS: [(LiveFailure, &str); 23] = [
     (LiveFailure::Canceled, "canceled"),
     (LiveFailure::MissingKey, "missing_key"),
     (LiveFailure::KeyChanged, "key_changed"),
@@ -40,7 +42,9 @@ const REASONS: [(LiveFailure, &str); 21] = [
     (LiveFailure::Oversized, "oversized"),
     (LiveFailure::Malformed, "malformed"),
     (LiveFailure::SpanOrder, "span_order"),
+    (LiveFailure::Overlap, "overlap"),
     (LiveFailure::ProviderFailed, "provider_failed"),
+    (LiveFailure::Unfinished, "unfinished"),
     (LiveFailure::Silence, "silence"),
 ];
 
@@ -342,6 +346,269 @@ fn a_scribe_record_holds_closed_evidence_and_exists_only_while_the_debug_log_is_
     }
 }
 
+/// The longest reason a close can carry, with everything in it that Echo must not repeat.
+fn close(code: CloseCode) -> Message {
+    let mut reason = format!("{KEY} {SPOKEN} {PROVIDER_WORDS} ");
+    reason.push_str(&"x".repeat(123 - reason.len()));
+    let reason = reason.into();
+    Message::Close(Some(CloseFrame { code, reason }))
+}
+
+/// Ends one Nova-3 session in every way that leaves another record. Each field a provider can
+/// fill holds words that Echo must not repeat.
+async fn end_deepgram_sessions() {
+    let phrasebook = [SPOKEN.to_owned()];
+    let options = Nova3Options {
+        phrasebook: &phrasebook,
+        ..MULTILINGUAL
+    };
+    let start = || start_deepgram(&options, Arc::new(KEY.into()), true);
+    let odd = json!({ "type": PROVIDER_WORDS, "error": KEY, PROVIDER_WORDS: SPOKEN });
+
+    // Ended by the summary, with everything on the way that Echo counts.
+    let mut live = start();
+    let mut peer = live.listener.accept().await.open(Protocol::Deepgram).await;
+    peer.failure("SchemaError").await;
+    peer.say(odd.clone()).await;
+    peer.say(json!({ "type": "ConfigureFailure", "description": SPOKEN }))
+        .await;
+    for start in [0.25, 0.25] {
+        let result = deepgram_results(start, 0.984, SPOKEN, true);
+        peer.say(result).await;
+    }
+    peer.say(deepgram_results(0.0, 0.5, SPOKEN, false)).await;
+    peer.say(deepgram_results(1.234, 5.0, "", true)).await;
+    peer.interim(2, SPOKEN).await;
+    live.shows(SPOKEN, &format!(" {SPOKEN}")).await;
+    live.ingress.push(&speech(0, 5_600)).unwrap();
+    tick(Duration::from_millis(300)).await;
+    stop_now(&mut live);
+    for _ in 0..4 {
+        let is_audio = matches!(peer.next().await, Some(Sent::Audio(_)));
+        assert!(is_audio, "the session sent something else");
+    }
+    peer.expect(Sent::CloseStream).await;
+    settle().await;
+    tick(Duration::from_millis(200)).await;
+    peer.say(deepgram_results(2.0, 1.0, "", true)).await;
+    peer.say(deepgram_summary()).await;
+    assert_text(live.session.finished().await, SPOKEN);
+
+    // Ended by a normal close, without and with open words.
+    for open in [false, true] {
+        let mut live = start();
+        let mut peer = live.listener.accept().await.open(Protocol::Deepgram).await;
+        peer.committed(0, SPOKEN).await;
+        if open {
+            peer.interim(1, SPOKEN).await;
+        }
+        stop_now(&mut live);
+        peer.expect(Sent::CloseStream).await;
+        settle().await;
+        peer.send(close(CloseCode::Normal)).await;
+        let finished = live.session.finished().await;
+        if open {
+            assert_eq!(finished, Err(LiveFailure::Unfinished));
+        } else {
+            assert_text(finished, SPOKEN);
+        }
+    }
+
+    // A final that covers settled words.
+    let mut live = start();
+    let mut peer = live.listener.accept().await.open(Protocol::Deepgram).await;
+    peer.committed(1, SPOKEN).await;
+    peer.committed(0, SPOKEN).await;
+    let finished = live.session.finished().await;
+    assert_eq!(finished, Err(LiveFailure::Overlap));
+
+    for (status, failure) in [
+        (402, LiveFailure::UpgradeFailed),
+        (403, LiveFailure::KeyRefused),
+    ] {
+        let mut live = start();
+        let mut upgrade = live.listener.accept().await;
+        upgrade
+            .answer(&format!(
+                "HTTP/1.1 {status} {PROVIDER_WORDS}\r\ndg-error: {KEY} nebulosa {PROVIDER_WORDS}\r\n\r\n{SPOKEN}"
+            ))
+            .await;
+        assert_eq!(live.session.finished().await, Err(failure));
+    }
+
+    // The last code is a normal one, before the user has stopped.
+    for code in [CloseCode::Policy, CloseCode::Error, CloseCode::Normal] {
+        let mut live = start();
+        let mut peer = live.listener.accept().await.open(Protocol::Deepgram).await;
+        live.ingress.push(&speech(0, CHUNK)).unwrap();
+        peer.audio(1).await;
+        peer.send(close(code)).await;
+        let finished = live.session.finished().await;
+        assert_eq!(finished, Err(LiveFailure::ClosedByProvider));
+    }
+
+    let live = start();
+    let _peer = live.listener.accept().await.open(Protocol::Deepgram).await;
+    live.session.cancel();
+    settle().await;
+}
+
+fn stop_now(live: &mut Dictation) {
+    live.session.stop(Instant::now());
+    live.ingress.finish();
+}
+
+#[test]
+fn a_nova_3_record_has_fields_of_its_own_and_repeats_nothing() {
+    if !is_alone("diagnostics::a_nova_3_record_has_fields_of_its_own_and_repeats_nothing") {
+        return;
+    }
+    capture_records();
+    run(end_deepgram_sessions());
+    let records = RECORDS.0.lock().unwrap();
+    let expected = [
+        "stage=draining outcome=completed reason=none elapsed_ms=500 audio_ms=350 queue_peak=3 ended_by=summary unknown_messages=2 schema_errors=1 stale_results=2 last_final_ms=1234 drain_ms=200",
+        "stage=draining outcome=completed reason=none elapsed_ms=0 audio_ms=0 queue_peak=0 ended_by=close unknown_messages=0 schema_errors=0 stale_results=0 last_final_ms=1000 drain_ms=0",
+        "stage=draining outcome=failed reason=unfinished elapsed_ms=0 audio_ms=0 queue_peak=0 failed=before_audio ended_by=close unknown_messages=0 schema_errors=0 stale_results=0 last_final_ms=1000 drain_ms=0",
+        "stage=streaming outcome=failed reason=overlap elapsed_ms=0 audio_ms=0 queue_peak=0 failed=before_audio ended_by=none unknown_messages=0 schema_errors=0 stale_results=0 last_final_ms=2000 drain_ms=0",
+        "stage=connecting outcome=failed reason=upgrade_failed elapsed_ms=0 audio_ms=0 queue_peak=0 failed=before_audio http_status=4xx ended_by=none unknown_messages=0 schema_errors=0 stale_results=0 last_final_ms=0 drain_ms=0",
+        "stage=connecting outcome=failed reason=key_refused elapsed_ms=0 audio_ms=0 queue_peak=0 failed=before_audio http_status=4xx ended_by=none unknown_messages=0 schema_errors=0 stale_results=0 last_final_ms=0 drain_ms=0",
+        "stage=streaming outcome=failed reason=closed_by_provider elapsed_ms=0 audio_ms=100 queue_peak=1 failed=after_audio close_code=1008 ended_by=none unknown_messages=0 schema_errors=0 stale_results=0 last_final_ms=0 drain_ms=0",
+        "stage=streaming outcome=failed reason=closed_by_provider elapsed_ms=0 audio_ms=100 queue_peak=1 failed=after_audio close_code=1011 ended_by=none unknown_messages=0 schema_errors=0 stale_results=0 last_final_ms=0 drain_ms=0",
+        "stage=streaming outcome=failed reason=closed_by_provider elapsed_ms=0 audio_ms=100 queue_peak=1 failed=after_audio close_code=other ended_by=none unknown_messages=0 schema_errors=0 stale_results=0 last_final_ms=0 drain_ms=0",
+        "stage=streaming outcome=canceled reason=canceled elapsed_ms=0 audio_ms=0 queue_peak=0 ended_by=none unknown_messages=0 schema_errors=0 stale_results=0 last_final_ms=0 drain_ms=0",
+    ];
+    assert_eq!(records.len(), expected.len(), "one record for each session");
+    for (at, (record, expected)) in records.iter().zip(expected).enumerate() {
+        let expected = format!("live_session provider=nova-3-live {expected}");
+        assert!(*record == expected, "record {at} has other values");
+        let clean = is_clean(record) && !record.contains(PROVIDER_WORDS);
+        assert!(clean, "record {at} repeats what it must not");
+    }
+}
+
+/// The variants named, all of them: a missing one does not compile.
+macro_rules! all {
+    ($type:ident: $($name:ident),+ $(,)?) => {{
+        let _ = |value: $type| match value {
+            $($type::$name => (),)+
+        };
+        [$($type::$name),+]
+    }};
+}
+
+/// The rows of a table in the architecture reference whose first cell is code, cell by cell.
+fn table_rows(section: &str, heading: &str) -> Vec<Vec<String>> {
+    let (_, table) = section.split_once(heading).unwrap();
+    let rows = table
+        .lines()
+        .skip(1)
+        .take_while(|line| line.starts_with('|'));
+    let cells = |row: &str| {
+        let cells = row.trim_matches('|').split('|');
+        cells
+            .map(|cell| cell.trim().trim_matches('`').to_owned())
+            .collect()
+    };
+    rows.filter(|row| row.starts_with("| `"))
+        .map(cells)
+        .collect()
+}
+
+// Keep: the log line is closed words and numbers, and the tables in the architecture reference
+// are the only place that says what they mean.
+#[test]
+fn the_architecture_reference_lists_exactly_the_fields_and_reasons_of_a_record() {
+    if !is_alone(
+        "diagnostics::the_architecture_reference_lists_exactly_the_fields_and_reasons_of_a_record",
+    ) {
+        return;
+    }
+    capture_records();
+    run(end_scribe_sessions(true));
+    run(end_deepgram_sessions());
+    // Field to kind and to the providers whose line has it.
+    let mut printed = BTreeMap::<String, (&str, BTreeSet<&str>)>::new();
+    for record in RECORDS.0.lock().unwrap().iter() {
+        let fields = record.strip_prefix("live_session ").unwrap();
+        let provider = if fields.starts_with("provider=scribe_v3_live ") {
+            "Scribe v3"
+        } else {
+            "Nova-3"
+        };
+        for field in fields.split(' ') {
+            let (name, value) = field.split_once('=').unwrap();
+            // The one closed word that is all digits is a code, not a quantity.
+            let kind = if value.parse::<u64>().is_err() || name == "close_code" {
+                "closed word"
+            } else if name.ends_with("_ms") {
+                "duration"
+            } else {
+                "count"
+            };
+            let entry = printed
+                .entry(name.to_owned())
+                .or_insert((kind, BTreeSet::new()));
+            assert_eq!(entry.0, kind, "{name} is of two kinds");
+            entry.1.insert(provider);
+        }
+    }
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/architecture.md");
+    // Windows can check the file out with its own line ends.
+    let docs = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+    let (_, section) = docs.split_once("### Live session diagnostics\n").unwrap();
+    let section = section.split("\n#").next().unwrap();
+    let listed: BTreeSet<_> = table_rows(section, "| Field | Kind | Line | Meaning |")
+        .into_iter()
+        .map(|row| (row[0].clone(), row[1].clone(), row[2].clone()))
+        .collect();
+    let printed: BTreeSet<_> = printed
+        .into_iter()
+        .map(|(name, (kind, providers))| {
+            let line = match providers.len() {
+                2 => "both",
+                _ => providers.first().unwrap(),
+            };
+            (name, kind.to_owned(), line.to_owned())
+        })
+        .collect();
+    assert_eq!(listed, printed);
+
+    let failures = all!(LiveFailure: Canceled, MissingKey, KeyChanged, KeyRefused, InvalidEndpoint,
+        ConnectFailed, UpgradeFailed, UpgradeTimeout, Disconnected, ClosedByProvider, PongTimeout,
+        CommitTimeout, WriteTimeout, DrainTimeout, Overflow, CaptureLost, Oversized, Malformed,
+        SpanOrder, Overlap, ProviderFailed, Unfinished, Silence);
+    let reasons: BTreeSet<_> = failures
+        .into_iter()
+        .map(Some)
+        .chain([None])
+        .map(|failure| {
+            let record = LiveRecord {
+                provider: LiveProvider::Nova3Live,
+                stage: Stage::Draining,
+                failure,
+                elapsed_ms: 0,
+                audio_ms: 0,
+                queue_peak: 0,
+                evidence: None,
+            };
+            let line = record.to_string();
+            let (_, reason) = line.split_once(" reason=").unwrap();
+            reason.split(' ').next().unwrap().to_owned()
+        })
+        .collect();
+    let listed: BTreeSet<_> = table_rows(section, "| Reason | What happened |")
+        .into_iter()
+        .flat_map(|row| {
+            let words = row[0]
+                .split(", ")
+                .map(|word| word.trim_matches('`').to_owned());
+            words.collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(listed, reasons);
+}
+
 #[test]
 fn nothing_the_session_can_print_holds_the_key_or_a_word() {
     let span = || Span {
@@ -362,6 +629,7 @@ fn nothing_the_session_can_print_holds_the_key_or_a_word() {
             }
         ),
         format!("{:?} {:?}", LiveEvent::Refused, LiveEvent::Failed),
+        format!("{:?} {:?}", LiveEvent::Finished, LiveEvent::Overlap),
         format!(
             "{:?}",
             LivePreview {

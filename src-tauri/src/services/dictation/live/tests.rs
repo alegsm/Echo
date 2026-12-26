@@ -1,4 +1,5 @@
 mod assembler;
+mod deepgram;
 mod delivery;
 mod diagnostics;
 mod goodbye;

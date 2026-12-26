@@ -11,8 +11,10 @@ use bytes::Bytes;
 use futures_util::{Sink, Stream};
 use tokio::task::coop;
 use tokio::time::{sleep_until, Instant, Sleep};
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::Message;
 
+use super::diagnostics::Ending;
 use super::{audio_duration, LiveFailure, Task, KEY_CHECK_EVERY};
 use crate::providers::live::transport::{Socket, TransportError, WRITE_TIMEOUT};
 use crate::providers::live::{
@@ -319,7 +321,16 @@ impl<'a, A: LiveAdapter> Exchange<'a, A> {
                 self.pong = Some(now + WRITE_TIMEOUT);
                 return Ok(true);
             }
-            Message::Close(_) => return Err(LiveFailure::ClosedByProvider),
+            Message::Close(frame) => {
+                let code = frame.as_ref().map(|frame| frame.code);
+                let normal = matches!(code, None | Some(CloseCode::Normal));
+                if self.stop.clean_close_ends && requested && normal {
+                    self.complete(Ending::Close)?;
+                    return Ok(true);
+                }
+                self.task.closed_with = Some(code.into());
+                return Err(LiveFailure::ClosedByProvider);
+            }
             Message::Binary(_) | Message::Frame(_) => return Err(LiveFailure::Malformed),
         };
         if let Some(event) = event.map_err(|_| LiveFailure::Malformed)? {
@@ -342,6 +353,11 @@ impl<'a, A: LiveAdapter> Exchange<'a, A> {
                 }
                 added
             }
+            LiveEvent::Finished => {
+                self.complete(Ending::Summary)?;
+                false
+            }
+            LiveEvent::Overlap => return Err(LiveFailure::Overlap),
             LiveEvent::Refused => return Err(LiveFailure::KeyRefused),
             LiveEvent::Failed => return Err(LiveFailure::ProviderFailed),
         };
@@ -350,6 +366,17 @@ impl<'a, A: LiveAdapter> Exchange<'a, A> {
             let publish = || self.task.preview.publish(preview);
             self.task.guard.admit(publish)?;
         }
+        Ok(())
+    }
+
+    /// The provider is done, so what it has not made final by now never will be.
+    fn complete(&mut self, by: Ending) -> Result<(), LiveFailure> {
+        self.task.ended_by = Some(by);
+        if !self.task.text.preview().interim().is_empty() {
+            return Err(LiveFailure::Unfinished);
+        }
+        self.request = None;
+        self.leave();
         Ok(())
     }
 
@@ -455,7 +482,6 @@ impl<'a, A: LiveAdapter> Exchange<'a, A> {
 fn message(frame: Frame) -> Message {
     match frame {
         Frame::Text(text) => Message::text(text),
-        #[cfg(test)]
         Frame::Binary(bytes) => Message::binary(bytes),
     }
 }

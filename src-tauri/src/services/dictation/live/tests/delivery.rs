@@ -89,7 +89,9 @@ fn interim_text_is_replaced_in_place_and_committed_text_stays() {
                     "by Friday, please",
                     "mándale el reporte by Friday, please",
                 ),
-                Protocol::Scribe => unreachable!("this test runs over `PROTOCOLS`"),
+                Protocol::Scribe | Protocol::Deepgram => {
+                    unreachable!("this test runs over `PROTOCOLS`")
+                }
             };
             peer.finish(span, last).await;
             let finished = live.session.finished().await;

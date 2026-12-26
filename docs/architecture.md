@@ -185,7 +185,23 @@ This also happens to an answer that was there before the scan began. A commit ca
 
 A segment that ElevenLabs commits on its own is also taken as the answer when it is the first segment that counts under the rules above, because no documented field tells the two apart. Echo does not expect this: it uses manual commits and aims to keep at most 30 s of audio uncommitted, and ElevenLabs documents its automatic commit after about 36 s of audio. The documentation does not say that a segment follows that commit. That the limit keeps such segments away is an assumption. The count of unrequested commits in the `live_session` line has not been measured either, and is checked in the [owner's signed build](development.md#physical-acceptance). That count shows segments that Echo did not take as an answer, and a genuine answer from the second scan is among them. It cannot prove that the segments it did take belonged to their commits.
 
-A revision replaces the open segment, and a committed segment is final. A segment that Echo reads while no commit waits for an answer, or that cannot count yet, is kept and counted as unrequested. The adapter ignores session details, warnings, timestamp copies and message types it does not know. A required field that is missing or has the wrong type makes a message malformed. Of the fields Echo does not use, it checks the three whose type ElevenLabs documents: the language and the words of a timestamp copy, and the commit strategy in the session details. It ignores the others whatever they hold. A documented error, a malformed message, a disconnect or a missed deadline ends the session with one error, no text and no second connection. Only a refused key becomes invalid. With **Debug log** on, each session writes one `live_session` line: provider, stage, outcome, reason, elapsed and audio milliseconds, the longest queue, and the counts of unknown messages and unrequested commits. A failure adds the documented error type or `unknown`, whether audio had left, and the class of a refused upgrade's HTTP status, such as `4xx`. The line never holds text, terms, the key, the address or anything ElevenLabs wrote.
+A revision replaces the open segment, and a committed segment is final. A segment that Echo reads while no commit waits for an answer, or that cannot count yet, is kept and counted as unrequested. The adapter ignores session details, warnings, timestamp copies and message types it does not know. A required field that is missing or has the wrong type makes a message malformed. Of the fields Echo does not use, it checks the three whose type ElevenLabs documents: the language and the words of a timestamp copy, and the commit strategy in the session details. It ignores the others whatever they hold. A documented error, a malformed message, a disconnect or a missed deadline ends the session with one error, no text and no second connection. Only a refused key becomes invalid. With **Debug log** on, each session writes one `live_session` line: provider, stage, outcome, reason, elapsed and audio milliseconds, the longest queue, and the counts of unknown messages and unrequested commits. A failure adds the documented error type or `unknown`, whether audio had left, and the class of a refused upgrade's HTTP status, such as `4xx`. The line never holds text, terms, the key, the address or anything ElevenLabs wrote. [Live session diagnostics](#live-session-diagnostics) lists every field.
+
+The [Deepgram Nova-3 Live adapter](../src-tauri/src/providers/live/deepgram.rs) plugs into the same live session. It is not selectable yet: only tests build it, no setting names it, and Echo has sent nothing to Deepgram through it. It follows the documentation Deepgram published on 2026-12-25, and nothing in it has been measured against the provider. The session connects once to `wss://api.deepgram.com` with the key in the `Authorization` header. One function in [deepgram.rs](../src-tauri/src/providers/deepgram.rs) writes the model, formatting, language, training choice and Phrasebook terms for recordings sent in pieces and for live ones. A live address adds the audio format, revisions while the user speaks, and `endpointing=100`, so a pause of 100 ms can settle a span in every language. The longest address is 3,371 bytes.
+
+Audio leaves as binary PCM messages of 100 ms, silence included. The last one is not padded, and Echo never sends an empty one. Echo commits nothing, because Deepgram settles spans on its own. When no message has left for 4 s, for example because the microphone stalls, Echo sends `KeepAlive`. After a stop, Echo sends the remaining audio and then `CloseStream`.
+
+Each `Results` message replaces the words that are still open, until one with `is_final` settles them. `speech_final` decides nothing. Deepgram gives a result a time range and no number, so Echo numbers the settled spans in the order they arrive and compares the ranges in whole milliseconds. The documentation does not say whether a result can come late, twice or empty. These rules are Echo's:
+
+- A final that starts more than 100 ms before the end of the last final with words ends the session with an error. It can hold old and new words, so neither adding nor ignoring it is safe. The 100 ms are Echo's figure too.
+- A final with the time range of an earlier one is a repeat and changes nothing. If its text differs, the session ends with an error.
+- A revision that starts more than 100 ms before that end is ignored. So is one with the start of the words on show and an earlier end.
+- A final without words takes the open words back. It settles no text and no time.
+- A gap between two spans is accepted.
+
+Spans join with one space. They join without one when the characters on both sides are Thai, Hiragana, Katakana, Han, CJK punctuation or fullwidth forms. The text decides this, not the language setting. Korean takes a space.
+
+A dictation is complete when Deepgram sends its summary, a `Metadata` message, or closes the connection normally, with code 1000 or without one. Either counts only after Echo has seen `CloseStream` leave, under the same bounded scans that decide about an answer from ElevenLabs. If words on show are still open at that moment, the session ends with an error, because they would otherwise be missing without notice. Deepgram documents the summary but not the code of the close after it. A close with another code, a close before `CloseStream` has left, a lost connection, a binary message, a malformed message and three seconds without an ending are errors, also when settled text is there. An error gives no text and no second connection. Only an upgrade refused with 401 or 403 makes the key invalid. Echo ignores `SpeechStarted`, `UtteranceEnd` and an earlier `Metadata`. It counts messages of a type it does not expect and `SchemaError`, after which Deepgram keeps the stream open. It checks only the type, the transcript, the time range and `is_final`, and ignores every other field.
 
 The sealed native artifact carries the `Instant` from stop entry through final assembly. Typed dictation completion carries that wall duration and partial/speech status into persistence. Stored timing keys and old rows stay readable without rewriting: `recording_ms` is captured duration, `stop_to_transcript_ms` is wall time from native stop entry to final assembly, and `provider_ms` is aggregate provider request time across pieces, retries, repairs and fallback. A successful attempt contributes the provider's own request timer; a failed or quiet attempt contributes the wall time measured around the call, so a loaded machine can raise it. Parallel requests can make the aggregate larger than wall time; work completed during recording contributes only to the aggregate. For a [live dictation](#live-dictation) that the provider finished, `provider_ms` is instead the time from the stop to the provider's final result. `backend_ms` retains the aggregate value for compatibility, and `blob_ready_ms` and `upload_ms` remain zero. Historical `stop_to_transcript_ms` values keep their earlier aggregate meaning.
 
@@ -245,6 +261,57 @@ A recording that nobody confirms fills its queue after about twelve seconds, or 
 ### Where the audio and the words go
 
 The audio goes only to the provider the recording was started with, over one TLS connection. For Scribe v3 the address of that connection holds the language settings, the filler choice and the Phrasebook terms that fit. The key travels only in a header. The words shown while speaking go only to the overlay, in `echo-partial-transcript`, and are never saved or pasted. With **Debug log** on, a session writes one `live_session` line of closed words and numbers. It holds no audio, transcript text, prompt, Phrasebook term, key or URL.
+
+### Live session diagnostics
+
+With **Debug log** on, each live session writes one line that starts with `live_session`. Every field is a closed word, a count or a duration in milliseconds. The column **Line** says whether both providers have the field or only one. The words of a closed word are fixed in [diagnostics.rs](../src-tauri/src/services/dictation/live/diagnostics.rs) and never come from a provider. Nova-3 is [not selectable yet](#ordered-jobs-and-repairs).
+
+| Field | Kind | Line | Meaning |
+| --- | --- | --- | --- |
+| `provider` | closed word | both | `scribe_v3_live` or `nova-3-live`. |
+| `stage` | closed word | both | Where the session was when it ended: `connecting`, `streaming`, or `draining` after the stop. |
+| `outcome` | closed word | both | `completed`, `canceled` or `failed`. |
+| `reason` | closed word | both | Why it was canceled or failed, from the next table. |
+| `elapsed_ms` | duration | both | From the start of the session to its end. |
+| `audio_ms` | duration | both | The audio that left. |
+| `queue_peak` | count | both | The most chunks of 100 ms that waited at once. |
+| `provider_error` | closed word | Scribe v3 | The error type that ElevenLabs documents and sent, or `unknown`. Only after a failure. |
+| `failed` | closed word | both | `before_audio` or `after_audio`: whether audio had left. Only after a failure. |
+| `http_status` | closed word | both | The class of the answer that refused the upgrade, such as `4xx`. So 400, 402 and 429 look alike. |
+| `close_code` | closed word | Nova-3 | `1008`, `1011` or `other`, after a failure in which Deepgram closed the connection too early or with a fault. `other` includes 1000 and a close without a code. |
+| `ended_by` | closed word | Nova-3 | What said that Deepgram was done: `summary` or `close`. `none` when neither did. |
+| `unknown_messages` | count | both | Messages of a type that Echo does not expect. |
+| `unsolicited_commits` | count | Scribe v3 | Final segments that Echo did not take as the answer to a commit. |
+| `schema_errors` | count | Nova-3 | Messages from Echo that Deepgram said it could not read. |
+| `stale_results` | count | Nova-3 | Results with the range of an earlier final, and revisions older than the text in their place. |
+| `last_final_ms` | duration | Nova-3 | Where the last final with words ended, from the start of the audio. Compare it with `audio_ms`. 0 without one. |
+| `drain_ms` | duration | Nova-3 | From the stop to the end of the session. 0 before a stop. |
+
+| Reason | What happened |
+| --- | --- |
+| `none` | The dictation completed. |
+| `canceled` | The user or Echo canceled the dictation. |
+| `missing_key` | There was no usable key when the session started. |
+| `key_changed` | The key was replaced, removed or refused elsewhere during the session. |
+| `key_refused` | The provider refused the key. |
+| `invalid_endpoint` | Echo could not form the address. |
+| `connect_failed` | The name lookup, TCP or TLS failed. |
+| `upgrade_failed`, `upgrade_timeout` | The provider did not grant the live connection, or not within ten seconds. |
+| `disconnected` | The connection broke without a close. |
+| `closed_by_provider` | The provider closed the connection before the dictation was complete. |
+| `pong_timeout` | The provider did not answer a ping within five seconds. |
+| `commit_timeout` | The provider did not answer a request for final text within five seconds. |
+| `write_timeout` | Output waited for more than two seconds. |
+| `drain_timeout` | The final result was not there three seconds after the stop. |
+| `overflow` | The queue was full. |
+| `capture_lost` | The recording lost audio or broke off. |
+| `oversized` | A message, or the whole text, was over its limit. |
+| `malformed` | A message lacked what Echo needs, or was of a kind the protocol does not have. |
+| `span_order` | Final text came back changed, out of order or as an answer to nothing. |
+| `overlap` | Only Nova-3: a final reached back into words that were final already. |
+| `provider_failed` | The provider reported an error. |
+| `unfinished` | Only Nova-3: Deepgram was done while words on show were still open. |
+| `silence` | The provider answered, and there were no words. |
 
 ## Provider keys
 
