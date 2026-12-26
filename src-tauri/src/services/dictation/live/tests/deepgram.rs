@@ -188,6 +188,116 @@ fn an_old_or_repeated_result_changes_nothing() {
     }
 }
 
+// Keep: an old revision in place of newer words would lose them without an error. Each of these
+// ends where the settled words end, and starts up to and over the 100 ms before that.
+#[test]
+fn a_revision_of_settled_audio_changes_neither_the_open_words_nor_the_end() {
+    for start in [901, 900, 899] {
+        for text in ["", "vieja"] {
+            for (open, settles, expected) in [
+                ("dos", true, Ok("uno dos")),
+                ("dos", false, Err(LiveFailure::Unfinished)),
+                // With nothing open, only the old revision could leave the dictation unfinished.
+                ("", false, Ok("uno")),
+            ] {
+                run(async {
+                    let (mut live, mut peer, _wire) = roomy().await;
+                    peer.say(between(0, 1_000, "uno", true)).await;
+                    let mut shown = String::new();
+                    if !open.is_empty() {
+                        peer.say(between(1_000, 2_000, open, false)).await;
+                        shown = format!(" {open}");
+                    }
+                    live.shows("uno", &shown).await;
+                    live.note_previews();
+                    peer.say(between(start, 1_000, text, false)).await;
+                    settle().await;
+                    live.assert_no_new_preview();
+                    if settles {
+                        peer.say(between(1_000, 2_000, open, true)).await;
+                    }
+                    match expected {
+                        Ok(expected) => completes(live, peer, expected).await,
+                        Err(failure) => {
+                            stop(&mut live);
+                            peer.expect(Sent::CloseStream).await;
+                            peer.say(deepgram_summary()).await;
+                            assert_eq!(live.session.finished().await, Err(failure));
+                        }
+                    }
+                });
+            }
+        }
+    }
+}
+
+#[test]
+fn a_revision_may_start_a_tenth_of_a_second_early_and_no_more() {
+    for (start, replaces) in [(901, true), (900, true), (899, false)] {
+        run(async {
+            let (mut live, mut peer, _wire) = roomy().await;
+            peer.say(between(0, 1_000, "uno", true)).await;
+            peer.say(between(1_000, 2_000, "dos", false)).await;
+            live.shows("uno", " dos").await;
+            live.note_previews();
+            peer.say(between(start, 2_100, "dos o tres", false)).await;
+            if replaces {
+                live.shows("uno", " dos o tres").await;
+            } else {
+                settle().await;
+                live.assert_no_new_preview();
+            }
+            peer.say(between(1_000, 2_200, "dos o tres", true)).await;
+            completes(live, peer, "uno dos o tres").await;
+        });
+    }
+}
+
+#[test]
+fn a_revision_that_ends_before_the_open_words_start_is_old() {
+    for settled in ["uno", ""] {
+        let space = if settled.is_empty() { "" } else { " " };
+        for (end, text, is_old) in [
+            (2_000, "", true),
+            (2_000, "vieja", true),
+            (2_001, "nueva", false),
+        ] {
+            run(async {
+                let (mut live, mut peer, _wire) = roomy().await;
+                peer.say(between(0, 1_000, settled, true)).await;
+                peer.say(between(2_000, 3_000, "dos", false)).await;
+                live.shows(settled, &format!("{space}dos")).await;
+                live.note_previews();
+                peer.say(between(1_200, end, text, false)).await;
+                if is_old {
+                    settle().await;
+                    live.assert_no_new_preview();
+                } else {
+                    live.shows(settled, &format!("{space}{text}")).await;
+                }
+                peer.say(between(2_000, 3_000, "dos", true)).await;
+                completes(live, peer, &format!("{settled}{space}dos")).await;
+            });
+        }
+    }
+    // Once a revision has taken the words back, there are none that another could be older than.
+    // To ignore its words would lose them without an error.
+    for (start, end) in [(2_000, 2_900), (1_200, 2_000)] {
+        run(async {
+            let (mut live, mut peer, _wire) = roomy().await;
+            peer.say(between(0, 1_000, "uno", true)).await;
+            peer.say(between(2_000, 3_000, "", false)).await;
+            peer.say(between(start, end, "dos", false)).await;
+            live.shows("uno", " dos").await;
+            stop(&mut live);
+            peer.expect(Sent::CloseStream).await;
+            peer.say(deepgram_summary()).await;
+            let finished = live.session.finished().await;
+            assert_eq!(finished, Err(LiveFailure::Unfinished));
+        });
+    }
+}
+
 /// The result of a dictation of these finals, each a start, a duration and a text.
 async fn dictates(finals: &[(f64, f64, &str)]) -> Finished {
     let (mut live, mut peer, _wire) = roomy().await;
@@ -210,6 +320,7 @@ fn a_final_may_start_a_tenth_of_a_second_early_and_no_more() {
     let (first, later) = ((0.0, 3.26, "uno"), 1.84);
     for (case, finals, joined) in [
         ("no overlap", [first, (3.26, later, "dos")], true),
+        ("99 ms", [first, (3.161, later, "dos")], true),
         ("100 ms", [first, (3.16, later, "dos")], true),
         ("101 ms", [first, (3.159, later, "dos")], false),
         ("rounded to 100 ms", [first, (3.1596, later, "dos")], true),
@@ -234,6 +345,34 @@ fn a_final_may_start_a_tenth_of_a_second_early_and_no_more() {
                 assert_eq!(finished, Err(LiveFailure::Overlap), "{case}");
             }
         });
+    }
+}
+
+// Keep: such a final would say settled words twice, and the next one would be held to its end.
+#[test]
+fn a_final_inside_settled_audio_ends_the_dictation_without_text() {
+    for start in [901, 900, 899] {
+        for end in [950, 1_000] {
+            run(async {
+                let (mut live, mut peer, _wire) = roomy().await;
+                peer.say(between(0, 1_000, "uno", true)).await;
+                peer.say(between(1_000, 2_000, "dos", false)).await;
+                live.shows("uno", " dos").await;
+                stop(&mut live);
+                peer.expect(Sent::CloseStream).await;
+                // Early for the settled end, not for an end that has moved back.
+                let next = (end < 1_000).then(|| between(850, 1_200, "no dos", true));
+                // Nobody hears what follows once the first one has ended the dictation.
+                let mut rest = vec![between(start, end, "no", true)];
+                rest.extend(next);
+                rest.push(deepgram_summary());
+                for message in rest {
+                    peer.feed(Message::text(message.to_string())).await;
+                }
+                let finished = live.session.finished().await;
+                assert_eq!(finished, Err(LiveFailure::Overlap), "{start} to {end}");
+            });
+        }
     }
 }
 
@@ -293,6 +432,8 @@ fn only_scripts_without_spaces_join_without_one() {
             ("今天开会，", "请准备", false),
             ("วันนี้", "ประชุม", false),
             ("ＡＢＣ", "漢字", false),
+            // Katakana and Hiragana outside the first plane.
+            ("\u{1B000}", "\u{1B001}", false),
             ("오늘", "회의", true),
             ("資料を", "budget", true),
             ("budget", "を送って", true),
@@ -548,6 +689,32 @@ fn whatever_else_ends_the_connection_gives_one_error_and_no_text() {
         assert_eq!(ended, (Err(DrainTimeout), LIVE_DRAIN_TIMEOUT));
         assert_eq!(peer.rest().await, [Sent::CloseStream]);
     });
+}
+
+// Keep: a derived struct also takes its fields from an array, and what is no result would be text.
+#[test]
+fn an_array_in_place_of_an_object_gives_one_error_and_no_text() {
+    let heard = json!({ "transcript": "dos" });
+    for (case, channel) in [
+        ("the channel", json!([[heard]])),
+        ("the alternative", json!({ "alternatives": [["dos"]] })),
+        ("another one", json!({ "alternatives": [heard, ["dos"]] })),
+    ] {
+        run(async {
+            let (mut live, mut peer, _wire) = roomy().await;
+            peer.say(between(0, 1_000, "uno", true)).await;
+            live.shows("uno", "").await;
+            stop(&mut live);
+            peer.expect(Sent::CloseStream).await;
+            let mut message = between(1_000, 2_000, "dos", true);
+            message["channel"] = channel;
+            for last in [message, deepgram_summary()] {
+                peer.feed(Message::text(last.to_string())).await;
+            }
+            let finished = live.session.finished().await;
+            assert_eq!(finished, Err(LiveFailure::Malformed), "{case}");
+        });
+    }
 }
 
 #[test]

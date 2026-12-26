@@ -9,14 +9,14 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::frame::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::Message;
 
-use super::super::diagnostics::{LiveRecord, Stage};
+use super::super::diagnostics::{self, Ending, Evidence, LiveRecord, Stage};
 use super::super::{
     IngressClosed, LiveFailure, LivePreview, LiveSession, LiveTranscript, SpanError,
 };
 use super::harness::*;
 use crate::providers::deepgram::Nova3Options;
 use crate::providers::live::transport::{Endpoint, TransportError};
-use crate::providers::live::{LiveEvent, LiveProvider, Malformed, Span};
+use crate::providers::live::{LiveEvent, LiveProvider, LiveReport, Malformed, Nova3Report, Span};
 use crate::services::credentials::polish::ResolvedKey;
 
 const SPOKEN: &str = "la clave es nebulosa";
@@ -422,6 +422,14 @@ async fn end_deepgram_sessions() {
     let finished = live.session.finished().await;
     assert_eq!(finished, Err(LiveFailure::Overlap));
 
+    // A final that came again with other words.
+    let mut live = start();
+    let mut peer = live.listener.accept().await.open(Protocol::Deepgram).await;
+    peer.committed(0, SPOKEN).await;
+    peer.committed(0, "otra").await;
+    let finished = live.session.finished().await;
+    assert_eq!(finished, Err(LiveFailure::SpanOrder));
+
     for (status, failure) in [
         (402, LiveFailure::UpgradeFailed),
         (403, LiveFailure::KeyRefused),
@@ -471,6 +479,7 @@ fn a_nova_3_record_has_fields_of_its_own_and_repeats_nothing() {
         "stage=draining outcome=completed reason=none elapsed_ms=0 audio_ms=0 queue_peak=0 ended_by=close unknown_messages=0 schema_errors=0 stale_results=0 last_final_ms=1000 drain_ms=0",
         "stage=draining outcome=failed reason=unfinished elapsed_ms=0 audio_ms=0 queue_peak=0 failed=before_audio ended_by=close unknown_messages=0 schema_errors=0 stale_results=0 last_final_ms=1000 drain_ms=0",
         "stage=streaming outcome=failed reason=overlap elapsed_ms=0 audio_ms=0 queue_peak=0 failed=before_audio ended_by=none unknown_messages=0 schema_errors=0 stale_results=0 last_final_ms=2000 drain_ms=0",
+        "stage=streaming outcome=failed reason=span_order elapsed_ms=0 audio_ms=0 queue_peak=0 failed=before_audio ended_by=none unknown_messages=0 schema_errors=0 stale_results=1 last_final_ms=1000 drain_ms=0",
         "stage=connecting outcome=failed reason=upgrade_failed elapsed_ms=0 audio_ms=0 queue_peak=0 failed=before_audio http_status=4xx ended_by=none unknown_messages=0 schema_errors=0 stale_results=0 last_final_ms=0 drain_ms=0",
         "stage=connecting outcome=failed reason=key_refused elapsed_ms=0 audio_ms=0 queue_peak=0 failed=before_audio http_status=4xx ended_by=none unknown_messages=0 schema_errors=0 stale_results=0 last_final_ms=0 drain_ms=0",
         "stage=streaming outcome=failed reason=closed_by_provider elapsed_ms=0 audio_ms=100 queue_peak=1 failed=after_audio close_code=1008 ended_by=none unknown_messages=0 schema_errors=0 stale_results=0 last_final_ms=0 drain_ms=0",
@@ -515,21 +524,10 @@ fn table_rows(section: &str, heading: &str) -> Vec<Vec<String>> {
         .collect()
 }
 
-// Keep: the log line is closed words and numbers, and the tables in the architecture reference
-// are the only place that says what they mean.
-#[test]
-fn the_architecture_reference_lists_exactly_the_fields_and_reasons_of_a_record() {
-    if !is_alone(
-        "diagnostics::the_architecture_reference_lists_exactly_the_fields_and_reasons_of_a_record",
-    ) {
-        return;
-    }
-    capture_records();
-    run(end_scribe_sessions(true));
-    run(end_deepgram_sessions());
-    // Field to kind and to the providers whose line has it.
+/// The fields of these records, each with its kind and the providers whose line has it.
+fn fields_of(records: &[String]) -> BTreeSet<(String, String, String)> {
     let mut printed = BTreeMap::<String, (&str, BTreeSet<&str>)>::new();
-    for record in RECORDS.0.lock().unwrap().iter() {
+    for record in records {
         let fields = record.strip_prefix("live_session ").unwrap();
         let provider = if fields.starts_with("provider=scribe_v3_live ") {
             "Scribe v3"
@@ -553,6 +551,31 @@ fn the_architecture_reference_lists_exactly_the_fields_and_reasons_of_a_record()
             entry.1.insert(provider);
         }
     }
+    printed
+        .into_iter()
+        .map(|(name, (kind, providers))| {
+            let line = match providers.len() {
+                2 => "both",
+                _ => providers.first().unwrap(),
+            };
+            (name, kind.to_owned(), line.to_owned())
+        })
+        .collect()
+}
+
+// Keep: the log line is closed words and numbers, and the tables in the architecture reference
+// are the only place that says what they mean.
+#[test]
+fn the_architecture_reference_lists_exactly_the_fields_and_reasons_of_a_record() {
+    if !is_alone(
+        "diagnostics::the_architecture_reference_lists_exactly_the_fields_and_reasons_of_a_record",
+    ) {
+        return;
+    }
+    capture_records();
+    run(end_scribe_sessions(true));
+    run(end_deepgram_sessions());
+    let mut records = std::mem::take(&mut *RECORDS.0.lock().unwrap());
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/architecture.md");
     // Windows can check the file out with its own line ends.
     let docs = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
@@ -562,23 +585,14 @@ fn the_architecture_reference_lists_exactly_the_fields_and_reasons_of_a_record()
         .into_iter()
         .map(|row| (row[0].clone(), row[1].clone(), row[2].clone()))
         .collect();
-    let printed: BTreeSet<_> = printed
-        .into_iter()
-        .map(|(name, (kind, providers))| {
-            let line = match providers.len() {
-                2 => "both",
-                _ => providers.first().unwrap(),
-            };
-            (name, kind.to_owned(), line.to_owned())
-        })
-        .collect();
-    assert_eq!(listed, printed);
+    assert_eq!(listed, fields_of(&records));
 
     let failures = all!(LiveFailure: Canceled, MissingKey, KeyChanged, KeyRefused, InvalidEndpoint,
         ConnectFailed, UpgradeFailed, UpgradeTimeout, Disconnected, ClosedByProvider, PongTimeout,
         CommitTimeout, WriteTimeout, DrainTimeout, Overflow, CaptureLost, Oversized, Malformed,
         SpanOrder, Overlap, ProviderFailed, Unfinished, Silence);
-    let reasons: BTreeSet<_> = failures
+    // No session above ends in most of these ways, and a field may belong to one of them alone.
+    let lines: Vec<_> = failures
         .into_iter()
         .map(Some)
         .chain([None])
@@ -590,13 +604,30 @@ fn the_architecture_reference_lists_exactly_the_fields_and_reasons_of_a_record()
                 elapsed_ms: 0,
                 audio_ms: 0,
                 queue_peak: 0,
-                evidence: None,
+                evidence: Some(Evidence {
+                    report: LiveReport {
+                        nova3: Some(Nova3Report::default()),
+                        ..LiveReport::default()
+                    },
+                    audio_left: true,
+                    upgrade_answered: None,
+                    ended_by: Some(Ending::Summary),
+                    closed_with: Some(diagnostics::CloseCode::Other),
+                    drain_ms: 0,
+                }),
             };
-            let line = record.to_string();
+            record.to_string()
+        })
+        .collect();
+    let reasons: BTreeSet<_> = lines
+        .iter()
+        .map(|line| {
             let (_, reason) = line.split_once(" reason=").unwrap();
             reason.split(' ').next().unwrap().to_owned()
         })
         .collect();
+    records.extend(lines);
+    assert_eq!(listed, fields_of(&records));
     let listed: BTreeSet<_> = table_rows(section, "| Reason | What happened |")
         .into_iter()
         .flat_map(|row| {

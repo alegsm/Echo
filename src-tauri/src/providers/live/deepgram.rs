@@ -1,13 +1,17 @@
 //! Deepgram Nova-3 while the user speaks: binary audio, and results that Deepgram finalizes on
-//! its own. The messages are the ones Deepgram documented on 2026-12-25. Where that
+//! its own. The messages are those of Deepgram's documentation as read on 2026-12-25. Where that
 //! documentation is silent, a comment here says that the rule is Echo's.
 
 use std::borrow::Cow;
+use std::fmt;
+use std::marker::PhantomData;
 use std::time::Duration;
 
 use reqwest::header::{HeaderName, HeaderValue, AUTHORIZATION};
 use reqwest::Url;
-use serde::Deserialize;
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{MapAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 
 #[cfg(test)]
 use super::transport::Connection;
@@ -54,17 +58,41 @@ struct Results {
     /// Not among the fields that the reference requires.
     #[serde(default)]
     is_final: bool,
-    channel: Channel,
+    channel: Object<Channel>,
 }
 
 #[derive(Deserialize)]
 struct Channel {
-    alternatives: Vec<Alternative>,
+    alternatives: Vec<Object<Alternative>>,
 }
 
 #[derive(Deserialize)]
 struct Alternative {
     transcript: String,
+}
+
+/// A `T` that stands in the message as an object. A derived struct also accepts its fields as an
+/// array.
+struct Object<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Fields<T>(PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for Fields<T> {
+            type Value = T;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("an object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, fields: A) -> Result<T, A::Error> {
+                T::deserialize(MapAccessDeserializer::new(fields))
+            }
+        }
+
+        deserializer.deserialize_map(Fields(PhantomData)).map(Self)
+    }
 }
 
 /// The audio a result covers, in whole milliseconds, so that a final to 3.260 s and a result from
@@ -99,7 +127,7 @@ struct Final {
 
 /// Whether text in the script of `character` puts no space between its sentences: Thai, Hiragana,
 /// Katakana, Han, CJK punctuation and the fullwidth forms. Hangul is not among them, so its
-/// halfwidth letters from U+FFA0 are left out.
+/// halfwidth letters from U+FFA0 are left out. The kana from U+1AFF0 fill four blocks in a row.
 const fn is_unspaced(character: char) -> bool {
     matches!(
         character,
@@ -111,6 +139,7 @@ const fn is_unspaced(character: char) -> bool {
             | '\u{F900}'..='\u{FAFF}'
             | '\u{FF01}'..='\u{FF9F}'
             | '\u{FFE0}'..='\u{FFE6}'
+            | '\u{1AFF0}'..='\u{1B16F}'
             | '\u{20000}'..='\u{3FFFF}'
     )
 }
@@ -120,7 +149,7 @@ pub(crate) struct Nova3Live {
     finals: Vec<Final>,
     /// The last character of the final text.
     last: Option<char>,
-    /// What the words cover that Deepgram is still revising.
+    /// What the words cover that Deepgram is still revising. `None` when there are none.
     open: Option<Stretch>,
     unknown_messages: u32,
     schema_errors: u32,
@@ -182,20 +211,25 @@ impl Nova3Live {
     }
 
     /// Deepgram gives a result a time range and no number, so the order of arrival numbers the
-    /// finals. What an early, old or empty result means is Echo's rule.
+    /// finals. What an early, old or empty result means is Echo's rule, and so is the order of the
+    /// checks. A final that is accepted ends after the one before it.
     fn read(&mut self, results: &Results) -> Result<Option<LiveEvent>, Malformed> {
         let stretch = Stretch::of(results)?;
-        let heard = results.channel.alternatives.first().ok_or(Malformed)?;
-        let text = heard.transcript.trim();
-        let settled = self.finals.last().map_or(0, |last| last.stretch.end);
-        let overlaps = settled.saturating_sub(stretch.start) > OVERLAP_TOLERANCE_MS;
+        let alternatives = &results.channel.0.alternatives;
+        let text = alternatives.first().ok_or(Malformed)?.0.transcript.trim();
+        let overlaps = self.finals.last().is_some_and(|last| {
+            let settled = last.stretch.end;
+            stretch.end <= settled || settled.saturating_sub(stretch.start) > OVERLAP_TOLERANCE_MS
+        });
         if !results.is_final {
-            let is_older = |open: Stretch| open.start == stretch.start && stretch.end < open.end;
+            let is_older = |open: Stretch| {
+                stretch.end <= open.start || (stretch.start == open.start && stretch.end < open.end)
+            };
             if overlaps || self.open.is_some_and(is_older) {
                 count(&mut self.stale_results);
                 return Ok(None);
             }
-            self.open = Some(stretch);
+            self.open = (!text.is_empty()).then_some(stretch);
             return Ok(Some(LiveEvent::Interim(self.next_span(text))));
         }
         if text.is_empty() {

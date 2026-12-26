@@ -280,6 +280,52 @@ fn what_brings_no_text_is_ignored_and_the_unexpected_is_counted() {
     assert_eq!(count(json!({ "type": "invented_type" }), true), (4, 1));
 }
 
+// The order of the rules is Echo's. Deepgram documents no late, repeated or empty result.
+#[test]
+fn the_settled_end_only_moves_forward_and_every_old_result_is_counted() {
+    let mut adapter = Nova3Live::new(&MULTILINGUAL);
+    for (step, (start, end, text, is_final, expected)) in [
+        // Nothing is settled yet, so even a result without a duration is taken.
+        (0, 0, "a", false, ("open", 0, 0)),
+        (0, 0, "a", true, ("final", 0, 0)),
+        (0, 0, "a", false, ("ignored", 1, 0)),
+        (0, 1_000, "b", true, ("final", 1, 1_000)),
+        (950, 1_000, "", false, ("ignored", 2, 1_000)),
+        (1_000, 1_000, "c", false, ("ignored", 3, 1_000)),
+        (1_000, 1_000, "c", true, ("overlap", 3, 1_000)),
+        (900, 950, "c", true, ("overlap", 3, 1_000)),
+        // Early for the end at 1000, not for one at 950.
+        (850, 1_200, "c", true, ("overlap", 3, 1_000)),
+        (850, 1_200, "c", false, ("ignored", 4, 1_000)),
+        // A repeat, although it lies inside settled audio.
+        (0, 1_000, "b", true, ("final", 5, 1_000)),
+        // No words, although it lies inside settled audio.
+        (900, 950, "", true, ("open", 5, 1_000)),
+        (2_000, 3_000, "c", false, ("open", 5, 1_000)),
+        (2_000, 2_900, "c", false, ("ignored", 6, 1_000)),
+        (1_000, 2_000, "c", false, ("ignored", 7, 1_000)),
+        (900, 1_001, "c", true, ("final", 7, 1_001)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut message = result(0.0, text);
+        message["start"] = json!(f64::from(start) / 1_000.0);
+        message["duration"] = json!(f64::from(end - start) / 1_000.0);
+        message["is_final"] = json!(is_final);
+        let read = match adapter.decode(&message.to_string(), false) {
+            Ok(None) => "ignored",
+            Ok(Some(LiveEvent::Interim(_))) => "open",
+            Ok(Some(LiveEvent::Committed { .. })) => "final",
+            Ok(Some(LiveEvent::Overlap)) => "overlap",
+            _ => "something else",
+        };
+        let report = adapter.report().unwrap().nova3.unwrap();
+        let seen = (read, report.stale_results, report.last_final_ms);
+        assert_eq!(seen, expected, "step {step}");
+    }
+}
+
 /// Whether a space goes between two finals that end and start with these characters.
 fn is_spaced(before: char, after: char) -> bool {
     let mut adapter = Nova3Live::new(&MULTILINGUAL);
@@ -310,6 +356,7 @@ fn the_scripts_without_spaces_are_exactly_these_ranges() {
         ('\u{F900}', '\u{FAFF}'),   // Han, compatibility
         ('\u{FF01}', '\u{FF9F}'),   // Fullwidth forms and halfwidth Katakana
         ('\u{FFE0}', '\u{FFE6}'),   // Fullwidth signs
+        ('\u{1AFF0}', '\u{1B16F}'), // Kana outside the first plane, four blocks in a row
         ('\u{20000}', '\u{3FFFF}'), // Han, the two planes kept for it
     ] {
         for edge in [first, last] {
