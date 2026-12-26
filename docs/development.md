@@ -515,11 +515,13 @@ Look first. Don't dictate in this part, and don't press **Check key**, which sen
 
 The paid trial is optional. **Every dictation in it sends audio to Deepgram and can cost money**, also when you cancel it. Speak short, invented text and stop whenever you have seen enough, then go to the finish below.
 
+Some steps below ask for the **Parakeet check**, because after a restart Echo can treat a complete file as unverified. Open **Transcription > Local models** and find the card of the version you need. If it offers **Verify**, choose it and wait. The check passes when the card reads “Installed and verified” and doesn't say “Engine unavailable”. The engine doesn't need to be running. If the check fails, don't download, remove or record anything to make it pass.
+
 Prepare in this order. To skip the trial in one of these three steps, choose your starting model again if you changed it, then do step 7 above.
 
 1. Skip the trial if **Next recording** reads **Choose a model**. Echo no longer offers your saved Hosted model, and choosing another one can delete its saved key. Also skip it unless every Phrasebook term is invented or approved for Deepgram. Echo can send the terms with any dictation, whatever you say.
-2. Note your starting model, and its language for Apple Speech. If it isn't Nova-3, check that you can choose it again. A Hosted model must show **Manage key**, Parakeet must read “Installed and verified”, and your Apple Speech language must read “Installed”. If yours doesn't, skip the trial. If you start on a Local model, the trial also makes Nova-3 your saved Hosted model, and this walk can't bring back an earlier one. Then choose **Use model** on the Nova-3 card, which needs a saved key, and confirm the switch if Echo asks.
-3. Note **Local fallback** on the active Nova-3 card before you change it. Only the active Hosted card shows it. If it says “Checking local models…”, wait. If your saved choice is greyed out in the list, leave it as it is and skip the trial, because you can't choose it again once it is cleared.
+2. Note your starting model, and its language for Apple Speech. If it isn't Nova-3, check that you can choose it again. A Hosted model must show **Manage key**, a Parakeet version must pass the Parakeet check, and your Apple Speech language must read “Installed”. If yours doesn't, or if no Deepgram key is saved, skip the trial. If you start on a Local model, the trial also makes Nova-3 your saved Hosted model, and this walk can't bring back an earlier one. If the Nova-3 card already says **Active**, go on to the next step. Otherwise choose **Use model** on it and confirm the switch if Echo asks.
+3. Note **Local fallback** on the active Nova-3 card before you change it. Only the active Hosted card shows it. If it says “Checking local models…”, wait. If your saved choice is a Parakeet version, do the Parakeet check for it and come back. If the choice is still greyed out in the list, leave it as it is and skip the trial, because you can't choose it again once it is cleared.
 
 Then note your current choices for **Languages**, **Paste after transcription**, **Double tap to paste** and **Debug log**, so that you can put them back, and set this state:
 
@@ -559,7 +561,7 @@ Finish in your usual macOS user:
 
 1. Set **Nova-3 mode** to **Regular** and check that **Share audio for training** is off. Restart Echo and check that **Next recording** names Deepgram Nova-3 without Live.
 2. Optional and paid: with **Debug log** still on, **Double tap to paste** still off and the scratch document focused, dictate once more. Check the Regular name in History and that no new `live_session` line appears.
-3. Put **Local fallback** back first, while Nova-3 is still active. Then choose your starting model again if it was another one, and check **Next recording**. Put back the other settings you noted. Leave **Nova-3 mode** on **Regular**.
+3. After that restart, do the Parakeet check for each version you noted as your fallback or starting model. They can be different versions. Put **Local fallback** back first, while Nova-3 is still active. Then choose your starting model again if it was another one, and check **Next recording**. If you can't choose one of them, stop there and note that it isn't restored. Nova-3 then stays active, and dictating with it costs money. In both cases, put back the other settings you noted. Leave **Nova-3 mode** on **Regular**.
 
 Enable Debug log in Settings before reproducing capture failures. Use the [canonical locations and deletion guidance](../README.md#privacy-and-local-data). Logs must contain lifecycle evidence without audio, transcripts, prompts, keys, clipboard contents or device names and IDs. Enabling diagnostics during an existing capture starts full observation on the next recording.
 
