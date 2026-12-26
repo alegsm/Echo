@@ -305,6 +305,11 @@ fn the_settled_end_only_moves_forward_and_every_old_result_is_counted() {
         (2_000, 2_900, "c", false, ("ignored", 6, 1_000)),
         (1_000, 2_000, "c", false, ("ignored", 7, 1_000)),
         (900, 1_001, "c", true, ("final", 7, 1_001)),
+        // Open words that cover no time: what ends where they start is old, although it does not
+        // end before they do.
+        (2_000, 2_000, "d", false, ("open", 7, 1_001)),
+        (1_200, 2_000, "d", false, ("ignored", 8, 1_001)),
+        (1_200, 2_001, "d", false, ("open", 8, 1_001)),
     ]
     .into_iter()
     .enumerate()

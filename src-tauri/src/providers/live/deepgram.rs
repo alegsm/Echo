@@ -215,9 +215,8 @@ impl Nova3Live {
             stretch.end <= settled || settled.saturating_sub(stretch.start) > OVERLAP_TOLERANCE_MS
         });
         if !results.is_final {
-            let is_older = |open: Stretch| {
-                stretch.end <= open.start || (stretch.start == open.start && stretch.end < open.end)
-            };
+            // The second case is that of open words that cover no time.
+            let is_older = |open: Stretch| stretch.end < open.end || stretch.end <= open.start;
             if overlaps || self.open.is_some_and(is_older) {
                 count(&mut self.stale_results);
                 return Ok(None);

@@ -488,6 +488,13 @@ fn a_nova_3_record_has_fields_of_its_own_and_repeats_nothing() {
         "stage=streaming outcome=canceled reason=canceled elapsed_ms=0 audio_ms=0 queue_peak=0 ended_by=none unknown_messages=0 schema_errors=0 stale_results=0 last_final_ms=0 drain_ms=0",
     ];
     assert_eq!(records.len(), expected.len(), "one record for each session");
+    // The adapter counts a repeat and a changed final in one place, and the first record holds a
+    // repeat. The changed final is checked before it, so that a failure here is about that alone.
+    let is_changed = |line: &&str| line.contains(" reason=span_order ");
+    let changed = expected.iter().position(is_changed).unwrap();
+    let line = format!("live_session provider=nova-3-live {}", expected[changed]);
+    let holds = records[changed] == line;
+    assert!(holds, "the record of the changed final has other values");
     for (at, (record, expected)) in records.iter().zip(expected).enumerate() {
         let expected = format!("live_session provider=nova-3-live {expected}");
         assert!(*record == expected, "record {at} has other values");

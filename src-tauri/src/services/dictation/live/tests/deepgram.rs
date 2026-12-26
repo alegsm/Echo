@@ -253,6 +253,39 @@ fn a_revision_may_start_a_tenth_of_a_second_early_and_no_more() {
     }
 }
 
+// Keep: an old revision without words would take newer ones back, and the dictation would then
+// complete without them.
+#[test]
+fn a_revision_that_ends_before_the_open_words_end_is_old() {
+    // It starts before the open words, with them and after them.
+    for (start, end) in [(900, 1_001), (900, 1_999), (1_000, 1_999), (1_500, 1_999)] {
+        for text in ["", "vieja"] {
+            for settles in [true, false] {
+                run(async {
+                    let (mut live, mut peer, _wire) = roomy().await;
+                    peer.say(between(0, 1_000, "uno", true)).await;
+                    peer.say(between(1_000, 2_000, "dos", false)).await;
+                    live.shows("uno", " dos").await;
+                    live.note_previews();
+                    peer.say(between(start, end, text, false)).await;
+                    settle().await;
+                    live.assert_no_new_preview();
+                    if settles {
+                        peer.say(between(1_000, 2_000, "dos", true)).await;
+                        completes(live, peer, "uno dos").await;
+                        return;
+                    }
+                    stop(&mut live);
+                    peer.expect(Sent::CloseStream).await;
+                    peer.say(deepgram_summary()).await;
+                    let finished = live.session.finished().await;
+                    assert_eq!(finished, Err(LiveFailure::Unfinished));
+                });
+            }
+        }
+    }
+}
+
 #[test]
 fn a_revision_that_ends_before_the_open_words_start_is_old() {
     for settled in ["uno", ""] {
@@ -260,7 +293,8 @@ fn a_revision_that_ends_before_the_open_words_start_is_old() {
         for (end, text, is_old) in [
             (2_000, "", true),
             (2_000, "vieja", true),
-            (2_001, "nueva", false),
+            (2_001, "vieja", true),
+            (3_000, "nueva", false),
         ] {
             run(async {
                 let (mut live, mut peer, _wire) = roomy().await;

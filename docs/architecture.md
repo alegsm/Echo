@@ -187,7 +187,7 @@ A segment that ElevenLabs commits on its own is also taken as the answer when it
 
 A revision replaces the open segment, and a committed segment is final. A segment that Echo reads while no commit waits for an answer, or that cannot count yet, is kept and counted as unrequested. The adapter ignores session details, warnings, timestamp copies and message types it does not know. A required field that is missing or has the wrong type makes a message malformed. Of the fields Echo does not use, it checks the three whose type ElevenLabs documents: the language and the words of a timestamp copy, and the commit strategy in the session details. It ignores the others whatever they hold. A documented error, a malformed message, a disconnect or a missed deadline ends the session with one error, no text and no second connection. Only a refused key becomes invalid. With **Debug log** on, each session writes one `live_session` line: provider, stage, outcome, reason, elapsed and audio milliseconds, the longest queue, and the counts of unknown messages and unrequested commits. A failure adds the documented error type or `unknown`, whether audio had left, and the class of a refused upgrade's HTTP status, such as `4xx`. The line never holds text, terms, the key, the address or anything ElevenLabs wrote. [Live session diagnostics](#live-session-diagnostics) lists every field.
 
-The [Deepgram Nova-3 Live adapter](../src-tauri/src/providers/live/deepgram.rs) plugs into the same live session. The saved setting `deepgramMode` selects it for a [live dictation](#live-dictation), but no screen offers that setting yet. Only tests on a loopback connection have run it. It follows Deepgram's documentation as Echo's research read it on 2026-12-25, and nothing in it has been measured against the provider. The session connects once to `wss://api.deepgram.com` with the key in the `Authorization` header. One function in [deepgram.rs](../src-tauri/src/providers/deepgram.rs) writes the model, formatting, language, training choice and Phrasebook terms for recordings sent in pieces and for live ones. A live address adds the audio format, revisions while the user speaks, and `endpointing=100`, so a pause of 100 ms can settle a span in every language. The address takes 3,371 bytes with a hint for each of Deepgram's 63 multilingual codes and 100 Phrasebook terms of one four-byte character each, which use up the key term budget. Settings allow ten favorite languages, so an address from settings is shorter.
+The [Deepgram Nova-3 Live adapter](../src-tauri/src/providers/live/deepgram.rs) plugs into the same live session. The saved setting `deepgramMode` selects it for a [live dictation](#live-dictation), but no screen offers that setting yet. Only tests on a loopback connection have run it. It follows Deepgram's documentation as Echo's research read it on 2026-12-25, and nothing in it has been measured against the provider. The session connects once to `wss://api.deepgram.com` with the key in the `Authorization` header. One function in [deepgram.rs](../src-tauri/src/providers/deepgram.rs) writes the model, formatting, language, training choice and Phrasebook terms for recordings sent in pieces and for live ones. A live address adds the audio format, revisions while the user speaks, and `endpointing=100`, so a pause of 100 ms can settle a span in every language. The address takes 3,371 bytes with the training opt-out, a hint for each of Deepgram's 63 multilingual codes and 100 Phrasebook terms of one four-byte character each, which use up the key term budget. Settings allow ten favorite languages, so an address from settings is shorter.
 
 Audio leaves as binary PCM messages of 100 ms, silence included. The last one is not padded, and Echo never sends an empty one. Echo commits nothing, because Deepgram settles spans on its own. When no message has left for 4 s, for example because the microphone stalls, Echo sends `KeepAlive`. After a stop, Echo sends the remaining audio and then `CloseStream`.
 
@@ -200,12 +200,16 @@ For a final, the first rule that fits decides:
 3. A final that starts more than 100 ms before the settled end, or ends at or before it, ends the session with an error. It can hold old and new words, so neither adding nor ignoring it is safe.
 4. Any other final settles its words, also after a gap. The settled end therefore only moves forward.
 
+Known limit: a final with words also takes back open words that lie after it, and they are lost without an error if Deepgram never sends them again.
+
 A revision is old in any of these cases, and Echo then ignores it, with or without words:
 
 - It ends at or before the settled end.
 - It starts more than 100 ms before the settled end.
-- It has the start of the open words and an earlier end.
-- It ends at or before the start of the open words.
+- It ends before the open words end.
+- The open words cover no time, and it ends where they start.
+
+Any other revision replaces the open words, and one without words takes them back. No words are open then, so Echo compares the next revision only with the settled end and shows its words, even when it is older than the one without words.
 
 Spans join with one space. They join without one when the characters on both sides are Thai, Hiragana, Katakana, Han, CJK punctuation or fullwidth forms. The text decides this, not the language setting. Korean takes a space.
 
