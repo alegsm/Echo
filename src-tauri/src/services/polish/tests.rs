@@ -544,7 +544,7 @@ fn a_hosted_correction_on_low_or_medium_keeps_every_replacement_in_order_or_is_d
     const TWICE: &str = "[the mill] and [the mill] open today";
     const SIGNS: &str = "we meet [7th mill] near [🎧 pier] today";
     const ACCENTED: &str = "hoy [ñandú azul] corre aquí mismo";
-    const KEPT: [(&str, &str, &str); 20] = [
+    const KEPT: [(&str, &str, &str); 21] = [
         ("all else", TWO, " ¿Solvane?\n7 no—Brixa  Kote\u{2028}🎵 "),
         (
             "extra copy",
@@ -567,6 +567,13 @@ fn a_hosted_correction_on_low_or_medium_keeps_every_replacement_in_order_or_is_d
             "joined mark and emoji",
             "we saw [Sol] with [👩] near there",
             "We saw Sol\u{301} with 👩\u{200d}🔬 near there.",
+        ),
+        // Another known miss: the user also spoke the same text. The search accepts that first copy,
+        // so the reply can change the copy that the Replacement wrote.
+        (
+            "same text spoken too",
+            "we like Solvane and [Solvane] today",
+            "We like Solvane and Solvain today.",
         ),
         (
             "capital at the start",
@@ -640,7 +647,7 @@ fn a_hosted_correction_on_low_or_medium_keeps_every_replacement_in_order_or_is_d
             "We meet Brixa near here today.",
         ),
     ];
-    const LOST: [(&str, &str, &str); 25] = [
+    const LOST: [(&str, &str, &str); 29] = [
         (
             "first changed",
             TWO,
@@ -732,6 +739,28 @@ fn a_hosted_correction_on_low_or_medium_keeps_every_replacement_in_order_or_is_d
             "Hoy Pen\u{303}a Ñandú lleva 🎧 aquí mismo.",
         ),
         ("beside a dash", DASH, "We meet Solvane — Kote today."),
+        // Only the long dashes — and – free a text from the check. A plain hyphen does not.
+        (
+            "plain hyphen",
+            "we meet [Sol-Vane] near here today",
+            "We meet Sol Vane near here today.",
+        ),
+        (
+            "third changed",
+            "we meet [Solvane] then [Brixa] near [Kote] today",
+            "We meet Solvane, then Brixa near Kota today.",
+        ),
+        // Echo stores the text of a rule with the spaces at its ends, so they count too.
+        (
+            "space at the start",
+            "[ Solvane] meets us near here",
+            "Solvane meets us near here.",
+        ),
+        (
+            "space at the end",
+            "we meet today near [Solvane ]",
+            "We meet today near Solvane.",
+        ),
         ("nothing left", TWO, "?!"),
     ];
     let mut reached = 0;
@@ -769,7 +798,7 @@ fn a_hosted_correction_on_low_or_medium_keeps_every_replacement_in_order_or_is_d
             }
         }
     }
-    assert_eq!(reached, 5 * 3 * (20 + 25));
+    assert_eq!(reached, 5 * 3 * (21 + 29));
     let mut expected = Vec::new();
     for (model, strength) in [
         (HostedModel::Gpt, "low"),
