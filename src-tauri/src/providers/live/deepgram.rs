@@ -36,8 +36,8 @@ const LIVE_QUERY: [(&str, &str); 4] = [
 /// How far a result may reach back into audio whose words are final. The figure is Echo's.
 /// Deepgram documents only that the next result starts where a final ended.
 const OVERLAP_TOLERANCE_MS: u64 = 100;
-/// Deepgram documents that it takes audio at up to 1.25 times the speed of speech, and that it may
-/// slow down what comes faster. A chunk holds 100 ms.
+/// Deepgram's streaming guide allows audio at up to 1.25 times the speed of speech. How the hosted
+/// service treats a faster burst is unknown. It may slow it down. A chunk holds 100 ms.
 const AUDIO_GAP: Duration = Duration::from_millis(80);
 
 #[derive(Deserialize)]

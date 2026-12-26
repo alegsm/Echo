@@ -806,8 +806,9 @@ async fn one_leaves_after_the_gap(peer: &mut Peer, heard: &mut Vec<i16>) {
     one_leaves(peer, heard).await;
 }
 
-// Keep: Deepgram documents that it takes audio at 1.25 times the speed of speech and may slow
-// down what comes faster. Audio that waited for the connection must not leave in one burst.
+// Keep: Deepgram's streaming guide allows audio at up to 1.25 times the speed of speech. How the
+// hosted service treats a faster burst is unknown, so audio that waited for the connection must
+// not leave in one.
 #[test]
 fn audio_that_waited_leaves_no_faster_than_deepgram_allows_while_the_user_speaks() {
     run(async {
@@ -848,6 +849,45 @@ fn audio_that_waited_leaves_no_faster_than_deepgram_allows_while_the_user_speaks
             tick(Duration::from_millis(25)).await;
         }
         assert_eq!(looked() - before, 10);
+        peer.committed(0, "listo").await;
+        live.shows("listo", "").await;
+        completes(live, peer, "listo").await;
+    });
+}
+
+// Keep: a flush can take longer than the gap within one poll, when the system lets other threads
+// run first. A gap counted from before it would be over already, and the next chunk would follow
+// at once. Only audio that has left begins a gap.
+#[test]
+fn the_gap_begins_when_the_audio_has_left() {
+    run(async {
+        let (mut live, mut peer, wire, slow) =
+            slowly_flushed(Protocol::Deepgram, STALLS_SOON).await;
+        let spoken = speech(0, 6 * CHUNK);
+        let mut heard = Vec::new();
+        let began = Instant::now();
+        slow.takes(GAP + Duration::from_millis(10));
+        live.ingress.push(&spoken).unwrap();
+        one_leaves(&mut peer, &mut heard).await;
+        assert_eq!(began.elapsed(), Duration::from_millis(90));
+        assert!(!wire.is_stalled(), "the next chunk left without a gap");
+        one_leaves_after_the_gap(&mut peer, &mut heard).await;
+        // The answer to a ping is no audio.
+        tick(GAP / 2).await;
+        peer.send(Message::Ping("half".into())).await;
+        peer.expect_nothing_for(GAP / 2 - MOMENT).await;
+        time::advance(MOMENT).await;
+        settle().await;
+        // That chunk stays unread, so the one after it finds too little room and waits for it.
+        tick(GAP).await;
+        assert!(wire.is_stalled(), "the audio still leaves");
+        tick(GAP / 2).await;
+        one_leaves(&mut peer, &mut heard).await;
+        one_leaves(&mut peer, &mut heard).await;
+        assert!(!wire.is_stalled(), "the audio still waits");
+        one_leaves_after_the_gap(&mut peer, &mut heard).await;
+        one_leaves_after_the_gap(&mut peer, &mut heard).await;
+        assert!(heard == spoken, "the audio changed");
         peer.committed(0, "listo").await;
         live.shows("listo", "").await;
         completes(live, peer, "listo").await;

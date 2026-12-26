@@ -77,6 +77,9 @@ pub(super) struct Exchange<'a, A> {
     heard: usize,
     audio_ended: bool,
     last_audio: Instant,
+    /// When Echo saw the last chunk gone. `last_audio` is the check before that flush, and time
+    /// can pass between the two.
+    last_audio_left: Option<Instant>,
     last_message: Instant,
     uncommitted_samples: usize,
 }
@@ -102,6 +105,7 @@ impl<'a, A: LiveAdapter> Exchange<'a, A> {
             heard: 0,
             audio_ended: false,
             last_audio: now,
+            last_audio_left: None,
             last_message: now,
             uncommitted_samples: 0,
         }
@@ -443,6 +447,7 @@ impl<'a, A: LiveAdapter> Exchange<'a, A> {
         };
         if let Purpose::Audio { samples } = purpose {
             self.last_audio = now;
+            self.last_audio_left = Some(Instant::now());
             self.uncommitted_samples += samples;
             self.task.samples_sent += samples;
         }
@@ -467,8 +472,8 @@ impl<'a, A: LiveAdapter> Exchange<'a, A> {
     /// moment to wake up at.
     fn paced_until(&self, now: Instant) -> Option<Instant> {
         // The first chunk follows nothing.
-        let gap = self.audio_gap.filter(|_| self.task.samples_sent > 0)?;
-        let until = self.task.guard.records_until()?.min(self.last_audio + gap);
+        let gap_ends = self.last_audio_left? + self.audio_gap?;
+        let until = self.task.guard.records_until()?.min(gap_ends);
         (now < until).then_some(until)
     }
 

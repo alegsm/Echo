@@ -4,8 +4,10 @@
 
 use std::fmt;
 use std::future::Future;
-use std::pin::pin;
+use std::io;
+use std::pin::{pin, Pin};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -13,7 +15,7 @@ use futures_util::future::{select, Either};
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use reqwest::header::{HeaderName, HeaderValue};
 use serde_json::{json, Value};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::time::{self, Instant};
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
@@ -718,6 +720,74 @@ pub(crate) async fn wired_upgrade(
     let dictation = start_over(protocol, key, Some(Box::new(client)));
     let upgrade = Upgrade::read(Box::new(server)).await;
     (dictation, upgrade, wire)
+}
+
+/// How long the client's next flush takes. Only that one, and only once it succeeds.
+#[derive(Clone, Default)]
+pub(crate) struct SlowFlush(Arc<Mutex<Duration>>);
+
+impl SlowFlush {
+    pub(crate) fn takes(&self, duration: Duration) {
+        *self.0.lock().unwrap() = duration;
+    }
+}
+
+/// Lets the clock of the test go on inside a poll, as it does when the system suspends a thread.
+struct SlowlyFlushed<C> {
+    connection: C,
+    slow: SlowFlush,
+}
+
+impl<C: AsyncRead + Unpin> AsyncRead for SlowlyFlushed<C> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.connection).poll_read(context, buffer)
+    }
+}
+
+impl<C: AsyncWrite + Unpin> AsyncWrite for SlowlyFlushed<C> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.connection).poll_write(context, bytes)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let flushed = Pin::new(&mut self.connection).poll_flush(context);
+        if matches!(flushed, Poll::Ready(Ok(()))) {
+            let duration = std::mem::take(&mut *self.slow.0.lock().unwrap());
+            if !duration.is_zero() {
+                // Its first poll moves the clock. The rest of it only lets other tasks run.
+                let _ = time::advance(duration).now_or_never();
+            }
+        }
+        flushed
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.connection).poll_shutdown(context)
+    }
+}
+
+/// `wired`, with a client whose next flush can be made to take time.
+pub(crate) async fn slowly_flushed(
+    protocol: Protocol,
+    room: usize,
+) -> (Dictation, Peer, Wire, SlowFlush) {
+    let (wire, connection, server) = wire(room);
+    let slow = SlowFlush::default();
+    let client = SlowlyFlushed {
+        connection,
+        slow: slow.clone(),
+    };
+    let dictation = start_over(protocol, Arc::new(KEY.into()), Some(Box::new(client)));
+    let upgrade = Upgrade::read(Box::new(server)).await;
+    (dictation, upgrade.open(protocol).await, wire, slow)
 }
 
 impl Dictation {
