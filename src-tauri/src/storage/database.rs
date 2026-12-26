@@ -138,6 +138,74 @@ pub fn initialize(connection: &Connection) -> StorageResult<()> {
            transcript_id TEXT PRIMARY KEY REFERENCES transcripts(id) ON DELETE CASCADE,
            text TEXT NOT NULL
          );
+         CREATE TABLE IF NOT EXISTS transcript_usage(
+           transcript_id TEXT PRIMARY KEY NOT NULL REFERENCES transcripts(id) ON DELETE CASCADE,
+           speech_coverage TEXT NOT NULL, correction_coverage TEXT NOT NULL,
+           correction_state TEXT NOT NULL,
+           CONSTRAINT usage_transcript_id CHECK(typeof(transcript_id)='text'
+             AND length(CAST(transcript_id AS BLOB)) BETWEEN 1 AND 128),
+           CONSTRAINT usage_speech_coverage
+             CHECK(speech_coverage IN ('complete','incomplete','unmeasured')),
+           CONSTRAINT usage_correction_coverage
+             CHECK(correction_coverage IN ('complete','incomplete','unmeasured')),
+           CONSTRAINT usage_correction_state
+             CHECK(correction_state IN ('disabled','skipped','attempted','unknown'))
+         );
+         -- Columns without a type keep the storage class they are given, so the
+         -- typeof checks see text and floats before SQLite can convert them.
+         CREATE TABLE IF NOT EXISTS transcript_usage_attempts(
+           transcript_id TEXT NOT NULL REFERENCES transcript_usage(transcript_id) ON DELETE CASCADE,
+           attempt_id TEXT NOT NULL, stage TEXT NOT NULL, provider TEXT NOT NULL,
+           model TEXT NOT NULL, mode TEXT NOT NULL, purpose TEXT NOT NULL,
+           outcome TEXT NOT NULL, charge_state TEXT NOT NULL,
+           multilingual, training_opt_out, remove_fillers,
+           PRIMARY KEY(transcript_id, attempt_id),
+           CONSTRAINT usage_attempt_id CHECK(typeof(attempt_id)='text'
+             AND length(CAST(attempt_id AS BLOB))=36
+             AND attempt_id GLOB '????????-????-4???-[89ab]???-????????????'
+             AND attempt_id NOT GLOB '*[^-0-9a-f]*'
+             AND length(replace(attempt_id,'-',''))=32),
+           CONSTRAINT usage_attempt_provider CHECK(typeof(provider)='text'
+             AND length(CAST(provider AS BLOB)) BETWEEN 1 AND 128),
+           CONSTRAINT usage_attempt_model CHECK(typeof(model)='text'
+             AND length(CAST(model AS BLOB)) BETWEEN 1 AND 128),
+           CONSTRAINT usage_attempt_dispatch CHECK(
+             (stage='speech' AND mode IN ('regular','local')
+               AND purpose IN ('segment','repair','whole','fallback'))
+             OR (stage='speech' AND mode='live' AND purpose='stream')
+             OR (stage='correction' AND mode IN ('live','final') AND purpose='final')
+             OR (stage='correction' AND mode='live' AND purpose='preview')),
+           CONSTRAINT usage_attempt_speech_provider
+             CHECK(stage<>'speech' OR (provider='local')=(mode='local')),
+           CONSTRAINT usage_attempt_outcome
+             CHECK(outcome IN ('pending','succeeded','failed','timeout','canceled')),
+           CONSTRAINT usage_attempt_charge
+             CHECK(charge_state IN ('free','possible','confirmed','unknown')
+               AND (provider='local')=(charge_state='free')),
+           CONSTRAINT usage_attempt_multilingual CHECK(multilingual IS NULL
+             OR (typeof(multilingual)='integer' AND multilingual IN (0,1))),
+           CONSTRAINT usage_attempt_training_opt_out CHECK(training_opt_out IS NULL
+             OR (typeof(training_opt_out)='integer' AND training_opt_out IN (0,1))),
+           CONSTRAINT usage_attempt_remove_fillers CHECK(remove_fillers IS NULL
+             OR (typeof(remove_fillers)='integer' AND remove_fillers IN (0,1)))
+         );
+         CREATE TABLE IF NOT EXISTS transcript_usage_units(
+           transcript_id TEXT NOT NULL, attempt_id TEXT NOT NULL, kind TEXT NOT NULL,
+           value, source TEXT NOT NULL,
+           PRIMARY KEY(transcript_id, attempt_id, kind),
+           FOREIGN KEY(transcript_id, attempt_id)
+             REFERENCES transcript_usage_attempts(transcript_id, attempt_id) ON DELETE CASCADE,
+           CONSTRAINT usage_unit_kind CHECK(kind IN (
+             'submitted_samples_16khz','submitted_ms','reported_ms','billable_ms','minimum_ms',
+             'increment_ms','stream_minimum_ms','stream_elapsed_ms','effective_terms',
+             'input_tokens','cached_input_tokens','cache_write_tokens','output_tokens',
+             'billable_output_tokens','audio_input_tokens','text_input_tokens',
+             'text_output_tokens')),
+           CONSTRAINT usage_unit_quantity CHECK(
+             (source IN ('reported','measured','inferred')
+               AND typeof(value)='integer' AND value>=0)
+             OR (source='unavailable' AND value IS NULL))
+         );
          INSERT OR IGNORE INTO schema_meta(key,value) VALUES('schema_version','1');
          INSERT OR IGNORE INTO history_meta(id,revision) VALUES(1,0);
          COMMIT;",

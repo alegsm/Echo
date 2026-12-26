@@ -1,4 +1,5 @@
 use super::test_support::{cleanup, initialized, test_database, transcript};
+use super::usage_tests::{insert_usage, usage, usage_tables, DROP_USAGE, NO_USAGE, USAGE_TABLES};
 use super::*;
 
 // Keep: opening current storage must not follow redirected live artifacts.
@@ -552,12 +553,14 @@ fn initialization_rejects_unknown_schema_versions() {
             [],
         )
         .unwrap();
-    drop(connection);
+    connection.execute_batch(DROP_USAGE).unwrap();
     let reopened = EchoStorage::open(&path).unwrap();
     assert_eq!(
         reopened.initialize().unwrap_err(),
         StorageError::Validation("schemaVersion")
     );
+    assert!(usage_tables(&connection).is_empty());
+    drop(connection);
     cleanup(&path);
 }
 
@@ -1209,7 +1212,7 @@ fn failed_commit_undoes_the_login_item_change() {
     }
 }
 
-// Existing v1 databases gain the sort index and stage table without losing old rows,
+// Existing v1 databases gain the sort index, stage and usage tables without losing old rows,
 // stage samples, schema version 1, the original index or full CRUD.
 #[test]
 fn initialize_upgrades_v1_history_idempotently_and_keeps_crud_working() {
@@ -1263,6 +1266,7 @@ fn initialize_upgrades_v1_history_idempotently_and_keeps_crud_working() {
             )
             .unwrap();
         assert!(!has_instant);
+        assert!(usage_tables(&connection).is_empty());
     }
 
     let storage = EchoStorage::open(&path).unwrap();
@@ -1279,6 +1283,8 @@ fn initialize_upgrades_v1_history_idempotently_and_keeps_crud_working() {
                 .unwrap();
             assert!(exists, "expected index {index_name} to exist");
         }
+        assert_eq!(usage_tables(&connection), USAGE_TABLES);
+        assert_eq!(usage(&connection, "pre-upgrade"), NO_USAGE);
         let version: String = connection
             .query_row(
                 "SELECT value FROM schema_meta WHERE key='schema_version'",
@@ -3198,9 +3204,10 @@ fn an_earlier_text_is_written_with_its_entry_or_not_at_all() {
     );
 }
 
-// Keep: no way to remove an entry leaves the user's earlier words behind, in a row or in the
-// freed pages of the file. A damaged entry counts too, and so does an older build, which knows
-// nothing of the table and deletes with foreign keys on, as 0.3.2, 0.4.0 and 0.5.2 do.
+// Keep: no way to remove an entry leaves its usage or the user's earlier words behind, in a row
+// or in the freed pages of the file. A damaged entry counts too, and so does an older build,
+// which knows nothing of the tables and deletes with foreign keys on, as 0.3.2, 0.4.0 and 0.5.2
+// do.
 #[test]
 fn an_earlier_text_leaves_the_database_with_its_entry() {
     const EARLIER: &str = "quibble before the correction";
@@ -3221,8 +3228,11 @@ fn an_earlier_text_leaves_the_database_with_its_entry() {
         for id in ["gone", "kept"] {
             let row = transcript(id, "9998-01-01T00:00:00Z");
             append_corrected(&storage, row, &format!("{EARLIER} {id}")).unwrap();
+            insert_usage(&db, id);
         }
         assert_eq!(saved_ids(&db), [["gone", "kept"], ["gone", "kept"]]);
+        let kept_usage = usage(&db, "kept");
+        assert!(usage(&db, "gone").iter().all(|rows| !rows.is_empty()));
         let expire = |date: &str| {
             db.execute(
                 "UPDATE transcripts SET created_at=?1 WHERE id='gone'",
@@ -3278,6 +3288,18 @@ fn an_earlier_text_leaves_the_database_with_its_entry() {
         assert_eq!(saved_ids(&db), [left.clone(), left.clone()], "{removal}");
         let page = storage.list_history(10, None).unwrap();
         assert_eq!(Vec::from_iter(page.originals.keys()), left, "{removal}");
+        let kept_usage = if left.is_empty() {
+            NO_USAGE
+        } else {
+            kept_usage
+        };
+        let assert_usage_left = |db: &Connection| {
+            assert_eq!(usage(db, "gone"), NO_USAGE, "{removal}");
+            assert_eq!(usage(db, "kept"), kept_usage, "{removal}");
+            let mut orphans = db.prepare("PRAGMA foreign_key_check").unwrap();
+            assert!(!orphans.exists([]).unwrap(), "{removal}");
+        };
+        assert_usage_left(&db);
 
         // The last connection folds the write-ahead log into the file.
         drop((db, storage));
@@ -3290,6 +3312,14 @@ fn an_earlier_text_leaves_the_database_with_its_entry() {
         };
         assert!(!holds("gone"), "{removal}");
         assert_eq!(holds("kept"), !left.is_empty(), "{removal}");
+
+        // A new entry under the deleted ID starts without the old one's usage.
+        let storage = initialized(&path);
+        let db = Connection::open(&path).unwrap();
+        assert_usage_left(&db);
+        let reused = transcript("gone", "9998-01-01T00:00:00Z");
+        storage.append_transcript(reused).unwrap();
+        assert_usage_left(&db);
     }
 }
 

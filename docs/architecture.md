@@ -591,6 +591,34 @@ Startup creates the table empty, and the schema version stays 1. Deleting a tran
 
 Provider requests use [the shared HTTP client](../src-tauri/src/providers/mod.rs), which ignores system proxy settings, requires HTTPS, refuses redirects and retains 10-second connect and 30-second overall timeouts.
 
+### Usage of a saved entry
+
+Three optional tables in [database.rs](../src-tauri/src/storage/database.rs) can hold what one saved entry used for speech and AI Correction. Echo creates them empty and nothing writes to them yet, so every entry is unmeasured. No command returns them.
+
+| Table | One row for each | Holds |
+| --- | --- | --- |
+| `transcript_usage` | measured entry | How complete the speech and correction evidence is, and whether correction was `disabled`, `skipped`, `attempted` or `unknown`. |
+| `transcript_usage_attempts` | request sent to a provider or local engine | Stage, provider, model, mode, purpose, outcome, charge state and up to three request options. |
+| `transcript_usage_units` | kind of quantity of an attempt | A whole number and its source. |
+
+History owns these rows. Each attempt has its own random UUID, separate from the transcript, job, delivery and provider IDs, so a retry, a repair, a local fallback and each correction draft count once. The tables have no column for prices, audio, prompts, transcript text, credentials or provider response IDs. The length of the recording stays in `transcripts.duration_ms`.
+
+**Coverage.** `complete`, `incomplete` and `unmeasured` describe the evidence, not the amount used. An entry without a `transcript_usage` row is unmeasured. Neither a missing row nor `unknown` means zero.
+
+**Units.** Each kind names its unit: 16 kHz samples, milliseconds, terms or tokens. Kinds can overlap, such as `input_tokens` and `cached_input_tokens`, so adding them together can count the same usage twice. A quantity is `reported` by the provider, `measured` by Echo or `inferred` from a known rule. `unavailable` stores no number. A missing kind does not apply to the attempt, and a stored zero is a real zero.
+
+**Charges.** An attempt is `free` only when its provider is `local`. A hosted request is `possible`, `confirmed` or `unknown`, also after a timeout or a cancellation. Only billing evidence makes it `confirmed`.
+
+**Dispatch.** A speech attempt uses the provider `local` exactly when its mode is `local`, and the purpose `stream` exactly when its mode is `live`. Correction can run on a local or hosted provider in either of its modes, `live` or `final`.
+
+SQLite refuses an unknown value, a dispatch or charge that breaks these rules, a quantity that contradicts its source, a second row for the same attempt or quantity, and a row without its parent. It does not compare a correction state with the attempts below it; the code that writes usage must do that.
+
+**Deletion.** Every way to remove an entry also removes its usage through foreign keys. A new entry that reuses the ID starts unmeasured. An older build ignores the tables and still removes the rows, because it opens the database with foreign keys on.
+
+**Compatibility.** The schema version stays 1. Startup adds the tables to an existing database, fills in nothing for older entries and changes no settings, entry or revision. Reverting the feature can leave the empty tables in place. To remove them, drop units, then attempts, then usage.
+
+**Limits.** Usage exists only for entries in History. A dictation that was never saved, or whose entry was deleted, has none, so totals from these tables can be lower than what a provider bills. Echo has no separate estimate for that activity.
+
 ### Provider key records
 
 [storage/credentials.rs](../src-tauri/src/storage/credentials.rs) records what native code knows about each saved key. The settings row always describes the four speech accounts. The additive `provider_credentials` table names the one Groq item that Transcription and AI Correction share: `speech` is `groq-whisper-turbo` in the original service, and `legacy` is `polish-groq` in the `.polish` service, with its own saved marker and status. No row means no choice: Transcription uses the original account and AI Correction has no Groq key. Only [`choose_groq_key`](#provider-keys) writes this row. The table also holds the Anthropic key’s marker and status. That key starts without a marker, so **Find saved key** adopts one an older build saved. A row Echo doesn’t understand stops startup with a message that names `providerCredentials`; Echo never guesses an account.
@@ -922,7 +950,7 @@ The [contribution guide](../CONTRIBUTING.md#tests-and-evidence) owns test conven
 - [fallback.rs](../src-tauri/src/commands/stt/segments_tests/fallback.rs) and [fallback_delivery.rs](../src-tauri/src/commands/stt/segments_tests/fallback_delivery.rs): which failures start the local fallback, request and key counts, and one saved and delivered transcript. The provider is a loopback server. The engine answers in the test process or is a small script.
 - [live_confirmation.rs](../src-tauri/src/commands/stt/segments_tests/live_confirmation.rs): which confirmations native accepts, and that a repeat gesture reads no key and opens no socket. [desktop-live-confirmation.test.ts](../tests/desktop-live-confirmation.test.ts) runs the intact renderer around the 500 ms limit against a simulated native side.
 - [live/scribe.rs](../src-tauri/src/commands/stt/segments_tests/live/scribe.rs): the Scribe v3 Live adapter from capture to History and one delivery, its failures, its keys and the local fallback, against a provider on loopback. [live/deepgram.rs](../src-tauri/src/commands/stt/segments_tests/live/deepgram.rs) does the same for Nova-3 Live, and checks that each saved choice gets the adapter of its own model.
-- [services/runtime_tests.rs](../src-tauri/src/services/runtime_tests.rs): newer-capture authority and older completions. [storage/tests.rs](../src-tauri/src/storage/tests.rs): temporary SQLite, validation, cleanup and destination protection.
+- [services/runtime_tests.rs](../src-tauri/src/services/runtime_tests.rs): newer-capture authority and older completions. [storage/tests.rs](../src-tauri/src/storage/tests.rs): temporary SQLite, validation, cleanup and destination protection. [storage/usage_tests.rs](../src-tauri/src/storage/usage_tests.rs): the [usage tables](#usage-of-a-saved-entry), their constraints, upgrade and restart, with synthetic rows.
 
 [Replacement storage tests](../src-tauri/src/storage/replacements_tests.rs) cover saved revisions, reopen and unreadable rules. [Preview tests](../src-tauri/src/commands/stt/segments_tests/preview.rs) exercise overlapping dictations, phrase growth across segments, accepted repairs, continued publication past word and byte limits and full delivery after preview trimming. [The overlay reducer tests](../tests/overlay-preview.test.ts) and [mounted overlay tests](../tests/overlay-animation.test.ts) use a controlled clock to check word identity, caret timing and reduced motion.
 

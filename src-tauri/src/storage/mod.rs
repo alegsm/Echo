@@ -112,3 +112,6 @@ mod timestamp_tests;
 
 #[cfg(test)]
 mod replacements_tests;
+
+#[cfg(test)]
+mod usage_tests;
