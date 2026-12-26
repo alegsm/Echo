@@ -3,7 +3,7 @@
 use super::super::super::{confirm_live, key_at_start, live_adapter, prepare_live, OnCredential};
 use super::super::fallback::{chosen, Helper, RUNS_LOCALLY};
 use super::*;
-use crate::commands::audio_capture::start_undecided_capture;
+use crate::commands::audio_capture::{start_undecided_capture, OnceFrozen};
 use crate::commands::storage::settings::update_settings_with;
 use crate::commands::stt::settings::{freeze_settings, freeze_settings_on, phrasebook_fit};
 use crate::providers::live::{
@@ -90,9 +90,6 @@ struct Nova3 {
     recorded: Arc<Recorded>,
     /// Runs once, after a recording looked at its key and before it reads one.
     before_read: Arc<Mutex<Option<Act>>>,
-    /// Runs once, after the settings of a recording were read and before it is prepared as a live
-    /// one. The app asks the factory for its adapter in between.
-    while_starting: Arc<Mutex<Option<Act>>>,
 }
 
 impl std::ops::Deref for Nova3 {
@@ -133,15 +130,10 @@ impl Nova3 {
             },
         );
         let (next, origin) = (f.gesture.clone(), f.provider.origin);
-        let while_starting = Arc::<Mutex<Option<Act>>>::default();
-        let starts = while_starting.clone();
+        f.app.manage(OnceFrozen::default());
         f.app.manage(LiveFactory::new(move |route, _| {
             let adapter = live_adapter(route)?;
             assert_eq!(adapter.origin(), address);
-            let act = starts.lock().unwrap().take();
-            if let Some(act) = act {
-                act();
-            }
             let gesture = next.lock().unwrap().take();
             Some(LiveStart {
                 adapter: Box::new(Here { adapter, origin }),
@@ -196,8 +188,17 @@ impl Nova3 {
             model,
             recorded,
             before_read,
-            while_starting,
         }
+    }
+
+    /// Runs once, after the settings and the key of the next recording were frozen and before the
+    /// app prepares it as a live one.
+    fn once_frozen(&self, act: Act) {
+        *self.app.state::<OnceFrozen>().0.lock().unwrap() = Some(act);
+    }
+
+    fn waits_to_freeze(&self) -> bool {
+        self.app.state::<OnceFrozen>().0.lock().unwrap().is_some()
     }
 
     /// Regular never gets a part of a live recording, whatever became of it.
@@ -558,8 +559,8 @@ fn a_nova_3_live_dictation_is_shown_corrected_saved_and_delivered_once() {
 #[test]
 fn the_settings_of_a_nova_3_live_recording_are_those_of_its_start() {
     for shares in [true, false] {
-        run(async {
-            let f = Nova3::new(false);
+        with_each_fallback(async |fallback| {
+            let f = Nova3::new(fallback);
             f.patch(json!({
                 "deepgramShareAudio": shares, "languageMode": "fixed", "language": "es",
                 "phrasebookTerms": ["Quellin"],
@@ -573,7 +574,8 @@ fn the_settings_of_a_nova_3_live_recording_are_those_of_its_start() {
             f.patch(json!({
                 "deepgramMode": "regular", "deepgramShareAudio": !shares,
                 "languageMode": "fixed", "language": "en", "phrasebookTerms": ["Zorvex"],
-                "providerId": SCRIBE.as_str(), "scribeMode": "live", "hostedFallback": chosen(),
+                "providerId": SCRIBE.as_str(), "scribeMode": "live",
+                "hostedFallback": (!fallback).then(chosen),
             }));
             dictates.send(true).unwrap();
             let upgrade = f.provider.accept().await;
@@ -1117,13 +1119,13 @@ fn a_nova_3_dictation_right_after_a_stop_shows_and_pastes_nothing_stale() {
 // hears every sample once and in order, and so does the local model when Deepgram never answers.
 #[test]
 fn the_longest_nova_3_dictation_is_complete_for_deepgram_and_the_local_model() {
-    for answers in [true, false] {
+    for (answers, fallback) in [(true, false), (true, true), (false, true)] {
         if !answers && !RUNS_LOCALLY {
             // The local model finishes the recording that is never answered.
             continue;
         }
         run(async {
-            let f = Nova3::new(true);
+            let f = Nova3::new(fallback);
             let session = f.start("one").await.unwrap();
             let mut peer = f.connect().await;
             let mut words = speech(600 * SECOND);
@@ -1265,15 +1267,16 @@ fn a_saved_nova_3_live_choice_opens_no_socket_and_reads_no_key_by_itself() {
 /// When the saved key changes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Moment {
-    /// Right after Echo read the settings of the recording, before the microphone opens.
+    /// After Echo froze the settings and the key of the recording, before it prepares it as a
+    /// live one and the microphone opens.
     Starting,
     /// While the recording waits for its confirmation.
     Waiting,
-    /// After the recording was confirmed and had looked at its key.
+    /// After the recording was confirmed and its key was compared, before the store is read.
     Reading,
 }
 
-/// What happens to the saved key after a live recording has started and before its key is read.
+/// What happens to the saved key after a live recording froze it and before it is read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum KeyChange {
     /// No key was saved. The dashboard finds the one that is there.
@@ -1321,8 +1324,8 @@ impl KeyChange {
     }
 }
 
-// Keep: a live recording is sent with the key that was the saved one when it started, or not at
-// all. A key that Echo finds, saves or replaces while the recording waits belongs to the next one.
+// Keep: a live recording is not sent with a key that Echo has found, saved or replaced since the
+// settings and the key of that recording were frozen. Such a key belongs to the next one.
 #[test]
 fn a_key_that_changes_before_a_live_recording_is_sent_never_carries_it() {
     use KeyChange::*;
@@ -1357,10 +1360,10 @@ fn a_key_that_changes_before_a_live_recording_is_sent_never_carries_it() {
                         store.reset_calls();
                     }));
                     if moment == Starting {
-                        *f.while_starting.lock().unwrap() = act.take();
+                        f.once_frozen(act.take().unwrap());
                     }
                     let session = f.press("one").await;
-                    assert!(f.while_starting.lock().unwrap().is_none(), "{case}");
+                    assert!(!f.waits_to_freeze(), "{case}");
                     let mut words = speech(SECOND);
                     f.say(&words);
                     settle().await;
@@ -1449,10 +1452,9 @@ fn a_live_recording_takes_its_key_from_the_settings_that_chose_it() {
             settings_readable(&f.db, true);
 
             let db = f.db.clone();
-            let act = move || settings_readable(&db, false);
-            *f.while_starting.lock().unwrap() = Some(Box::new(act));
+            f.once_frozen(Box::new(move || settings_readable(&db, false)));
             let session = f.press("one").await;
-            assert!(f.while_starting.lock().unwrap().is_none());
+            assert!(!f.waits_to_freeze(), "{model:?}");
             settings_readable(&f.db, true);
             f.say(&speech(SECOND));
             settle().await;

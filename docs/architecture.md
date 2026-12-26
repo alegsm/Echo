@@ -240,7 +240,14 @@ A missing key, or one that the provider is known to refuse, ends this order befo
 
 A live recording is bound to the key that Echo knew when it started. `key_at_start` runs right after the one settings read that chooses the route of the recording. It notes whether those settings name a saved key and which [epoch](#provider-key-records) that key has in memory. It does not read the keychain. `prepare_live` gets this note and looks nothing up again. If the settings cannot be read, the recording does not start and fails with `coordinator_unavailable`.
 
-After the confirmation, `live_key` compares the note with the current epoch before it reads the key, and then with the key it read. The session compares the key again at every step until the upgrade request leaves, and after it. A recording therefore does not go out with a key that Echo has seen change since the note, whether Echo found, saved, replaced or removed it or the provider refused it in another request. If another program replaced a key that Echo had already read, the read after the confirmation shows it. Echo then drops the new key before it sends anything. In each of these cases the recording ends with `missing_provider_key`, or the local model takes it over once. A new key serves the next recording.
+After the confirmation, `live_key` compares the note with the current epoch before it reads the key, and then with the key it read. The session compares the key again at every step until the upgrade request leaves, and after it. A recording therefore does not go out with a key that Echo has seen change since the note, whether Echo found, saved, replaced or removed it or the provider refused it in another request. If another program replaced a key that Echo had already read, the read after the confirmation shows it. Echo then drops the new key before it sends anything. A new key serves the next recording.
+
+Without a local fallback, the job error depends on when Echo notices:
+
+- `missing_provider_key`: no key was marked as saved at the start, a comparison found another epoch, or the read found no key. A refusal in another request changes the epoch too.
+- `provider_credential_rejected`: the read found that the provider refuses the key, and failed before the second comparison. That is so if another request reported the refusal after the first comparison, or if Echo knew of it before the recording started.
+
+With a local fallback, the local model takes the recording over once in both cases.
 
 This covers only changes that Echo can see. After a restart Echo has the saved marker, but it does not know which key belongs to it until it first reads that key, because it [stores nothing derived from a key](#provider-key-records). If another program replaces the key before that first read, Echo does not notice, and the new key can carry the recording.
 

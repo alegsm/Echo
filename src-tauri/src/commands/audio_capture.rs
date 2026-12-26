@@ -224,6 +224,13 @@ async fn start_capture_with<R: tauri::Runtime>(
     pending.reservation.microphone_input = microphone_input;
     pending.reservation.route = Some(route);
     pending.reservation.replacements = matcher;
+    #[cfg(test)]
+    if let Some(once) = app.try_state::<OnceFrozen>() {
+        let act = once.0.lock().unwrap().take();
+        if let Some(act) = act {
+            act();
+        }
+    }
     pending.reservation.live = prepare_live(&app, &pending.reservation, saved_key);
     let begun = begin_capture(pending, capture).await;
     if begun.is_err() {
@@ -231,6 +238,12 @@ async fn start_capture_with<R: tauri::Runtime>(
     }
     begun
 }
+
+/// What the app of one test does once, after the settings and the key of a recording were frozen
+/// and before `prepare_live` is called.
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct OnceFrozen(pub std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>);
 
 /// Starts a capture for an overlay that knows at once that its key press dictates.
 #[cfg(test)]

@@ -47,7 +47,9 @@ pub(crate) struct LiveRun {
     pub queue: LiveQueue,
     /// Frozen when the recording started.
     pub route: Arc<FrozenJobSettings>,
-    /// The key that was saved when the recording started, if there was one. Only it may be sent.
+    /// The address and the epoch in memory of the key that was marked as saved when the recording
+    /// started, if one was. Only a key that still has both may be sent. This does not say which
+    /// key it is: Echo cannot see that another program replaced one it had not read yet.
     pub saved_key: Option<KeyRef>,
     pub replacements: Arc<Matcher>,
     /// Runs once the key press is known to dictate, before the job is admitted.

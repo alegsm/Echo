@@ -345,8 +345,8 @@ fn a_scribe_live_dictation_is_shown_corrected_saved_and_delivered_once() {
 #[test]
 fn the_mode_and_the_filler_choice_of_a_recording_are_those_of_its_start() {
     for keep in [true, false] {
-        run(async {
-            let f = Scribe::new(false);
+        with_each_fallback(async |fallback| {
+            let f = Scribe::new(fallback);
             f.patch(json!({ "scribeKeepFillers": keep }));
             let dictates = f.hold_gesture();
             let session = f.start("one").await.unwrap();
@@ -456,7 +456,8 @@ fn a_short_scribe_dictation_ends_as_the_provider_answers_it() {
                     match answer {
                         Answer::Words => {
                             let result = outcome.unwrap();
-                            assert_eq!(result.transcript.text, "una sustituto");
+                            let text = &result.transcript.text;
+                            assert!(text == "una sustituto", "{case}: another text");
                             f.check_live(&request, &result);
                         }
                         Answer::Nothing => {
@@ -714,11 +715,14 @@ fn an_ended_scribe_dictation_leaves_nothing_behind() {
                     .await;
                 assert!(!peer.rest().await.contains(&Sent::Commit), "{how:?}");
                 if let Some(release) = release {
-                    let error = release.await.unwrap().unwrap_err();
+                    let Err(error) = release.await.unwrap() else {
+                        panic!("{how:?}: a text instead of an error");
+                    };
                     assert_eq!(error.code, SttJobErrorCode::JobCanceled, "{how:?}");
                 }
                 tick(Duration::from_secs(1)).await;
-                assert_eq!((f.history(), f.shown()), (0, vec!["una".into()]), "{how:?}");
+                assert_eq!(f.history(), 0, "{how:?}");
+                assert!(f.shown() == ["una"], "{how:?}: other previews");
                 assert_eq!(f.helper.counts(), (0, 0, 0), "{how:?}");
                 assert!(!f.states("one").contains(&"completed".into()));
                 if how != End::Next {
@@ -785,13 +789,13 @@ fn the_retry_of_a_scribe_dictation_is_local() {
 // hears every sample once and in order, and so does the local model when Scribe never answers.
 #[test]
 fn the_longest_scribe_dictation_is_complete_for_the_provider_and_the_local_model() {
-    for answers in [true, false] {
+    for (answers, fallback) in [(true, false), (true, true), (false, true)] {
         if !answers && !RUNS_LOCALLY {
             // The local model finishes the recording that is never answered.
             continue;
         }
         run(async {
-            let f = Scribe::new(true);
+            let f = Scribe::new(fallback);
             let session = f.start("one").await.unwrap();
             let mut peer = f.connect().await;
             let mut words = speech(600 * SECOND);
