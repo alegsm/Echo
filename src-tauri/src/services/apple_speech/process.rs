@@ -505,7 +505,13 @@ impl Recognition {
                         .filter(|pcm| (2..=1_952_000).contains(&pcm.len()))
                         .ok_or(FAILED)?;
                     child.send(&frame(2, pcm))?;
-                    let text = match child.receive(|_| Ok(()))? {
+                    let sent = run.usage.sent(run.model, run.purpose, pcm);
+                    let reply = child.receive(|_| Ok(()));
+                    if reply.is_err() && child.cancelled() {
+                        sent.canceled();
+                        return Err(FAILED);
+                    }
+                    let text = match reply? {
                         (0x8002, bytes)
                             if !bytes.contains(&0)
                                 && bytes.iter().any(|b| !matches!(b, 9..=13 | 32)) =>
@@ -516,7 +522,12 @@ impl Recognition {
                         _ => return Err(FAILED),
                     };
                     stages.lock().unwrap().run_ms += start.elapsed().as_secs_f64() * 1000.;
-                    child.check()?;
+                    let checked = child.check();
+                    // The answer was complete. Closing the recording now does not undo it.
+                    if checked.is_ok() || child.cancelled() {
+                        sent.succeeded();
+                    }
+                    checked?;
                     if (run.live)() {
                         let _ = run.reply.send(text);
                     }

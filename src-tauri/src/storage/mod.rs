@@ -16,6 +16,7 @@ mod record_validation;
 mod replacements;
 mod retention;
 mod settings;
+mod usage;
 mod validation;
 
 use std::path::Path;
@@ -32,6 +33,7 @@ pub(crate) use history::{RepeatCandidate, RepeatRevision};
 pub use models::*;
 pub(crate) use polish_preferences::{PolishPreferences, Strength, MAX_REVISION};
 pub use replacements::ReplacementSnapshot;
+pub(crate) use usage::{UsageAttempt, UsageCorrection, UsageCoverage, UsagePurpose, UsageSnapshot};
 pub(crate) use validation::MAX_TRANSCRIPT_BYTES;
 
 pub struct EchoStorage {

@@ -593,7 +593,7 @@ Provider requests use [the shared HTTP client](../src-tauri/src/providers/mod.rs
 
 ### Usage of a saved entry
 
-Three optional tables in [database.rs](../src-tauri/src/storage/database.rs) can hold what one saved entry used for speech and AI Correction. Echo creates them empty and nothing writes to them yet, so every entry is unmeasured. No command returns them.
+Three optional tables in [database.rs](../src-tauri/src/storage/database.rs) hold what one saved entry used for speech and AI Correction. Echo measures local speech and records when correction was off or skipped. It does not measure requests to a provider yet, nor correction that may have run. No command returns these rows.
 
 | Table | One row for each | Holds |
 | --- | --- | --- |
@@ -604,6 +604,21 @@ Three optional tables in [database.rs](../src-tauri/src/storage/database.rs) can
 History owns these rows. Each attempt has its own random UUID, separate from the transcript, job, delivery and provider IDs, so a retry, a repair, a local fallback and each correction draft count once. The tables have no column for prices, audio, prompts, transcript text, credentials or provider response IDs. The length of the recording stays in `transcripts.duration_ms`.
 
 **Coverage.** `complete`, `incomplete` and `unmeasured` describe the evidence, not the amount used. An entry without a `transcript_usage` row is unmeasured. Neither a missing row nor `unknown` means zero.
+
+| Entry | Speech coverage |
+| --- | --- |
+| Local, and every RUN it sent is noted and has ended | `complete` |
+| Local, with a RUN that was lost or has not ended | `incomplete` |
+| Finished by the local fallback of a hosted model | `incomplete`, because the hosted requests are missing |
+| Hosted only | `unmeasured` |
+
+Correction coverage is `complete` for `disabled` and `skipped`, which mean that no request was made, and `unmeasured` for `unknown`. `disabled` means that AI Correction was off when the recording started, whatever the settings say later. `skipped` means that the instructions or the model could not be used at the start, or that Echo held the final request back and told the user. Everything else is `unknown`. Nothing writes `attempted` yet.
+
+**Local speech.** [dictation/usage.rs](../src-tauri/src/services/dictation/usage.rs) keeps one list for each recording. Its retry, its recovery after an interruption and its local fallback share that list. The engine’s worker adds an attempt once a complete RUN is on the helper’s pipe, with the engine’s model, the purpose and the number of 16 kHz samples. A RUN that was refused or only partly written, a piece without sound, OPEN, RESET and FINISH add none. The worker also sets the outcome, before the caller gets an answer: `succeeded` for valid text or an empty answer, `canceled` when it saw the cancellation before the answer, and `failed` otherwise. A dictation that is canceled, fails to finish or is not delivered later does not change the outcome of a RUN that ended.
+
+The list holds at most 606 attempts: two for each of 301 pieces, three repairs and one for the whole recording. Measuring never waits. An attempt that does not fit or meets a busy list is lost, and the coverage is then `incomplete`.
+
+**Saving.** [storage/usage.rs](../src-tauri/src/storage/usage.rs) writes the rows in a savepoint of the transaction that adds the entry. Usage that contradicts itself or its entry is not written. If SQLite refuses the rows, only the savepoint is undone. If that also fails, or SQLite has ended the transaction, Echo confirms that nothing of it is left and saves the entry once more without usage. Either way History gets one entry and one new revision, and the entry is unmeasured. A failed History save writes neither. Saving the same entry again changes nothing.
 
 **Units.** Each kind names its unit: 16 kHz samples, milliseconds, terms or tokens. Kinds can overlap, such as `input_tokens` and `cached_input_tokens`, so adding them together can count the same usage twice. A quantity is `reported` by the provider, `measured` by Echo or `inferred` from a known rule. `unavailable` stores no number. A missing kind does not apply to the attempt, and a stored zero is a real zero.
 
@@ -617,7 +632,9 @@ SQLite refuses an unknown value, a dispatch or charge that breaks these rules, a
 
 **Compatibility.** The schema version stays 1. Startup adds the tables to an existing database, fills in nothing for older entries and changes no settings, entry or revision. Reverting the feature can leave the empty tables in place. To remove them, drop units, then attempts, then usage.
 
-**Limits.** Usage exists only for entries in History. A dictation that was never saved, or whose entry was deleted, has none, so totals from these tables can be lower than what a provider bills. Echo has no separate estimate for that activity.
+**Cancellation.** Echo checks for a cancellation once more just before it writes the entry. A dictation canceled before that check saves neither an entry nor usage. A cancellation during the write comes too late to stop it: History keeps the entry with its usage, but Echo does not deliver the text.
+
+**Limits.** Usage exists only for entries in History. A dictation that was canceled before the write or never saved, or whose entry was deleted, has none, so totals from these tables can be lower than what a provider bills. Echo has no separate estimate for that activity.
 
 ### Provider key records
 
@@ -950,7 +967,7 @@ The [contribution guide](../CONTRIBUTING.md#tests-and-evidence) owns test conven
 - [fallback.rs](../src-tauri/src/commands/stt/segments_tests/fallback.rs) and [fallback_delivery.rs](../src-tauri/src/commands/stt/segments_tests/fallback_delivery.rs): which failures start the local fallback, request and key counts, and one saved and delivered transcript. The provider is a loopback server. The engine answers in the test process or is a small script.
 - [live_confirmation.rs](../src-tauri/src/commands/stt/segments_tests/live_confirmation.rs): which confirmations native accepts, and that a repeat gesture reads no key and opens no socket. [desktop-live-confirmation.test.ts](../tests/desktop-live-confirmation.test.ts) runs the intact renderer around the 500 ms limit against a simulated native side.
 - [live/scribe.rs](../src-tauri/src/commands/stt/segments_tests/live/scribe.rs): the Scribe v3 Live adapter from capture to History and one delivery, its failures, its keys and the local fallback, against a provider on loopback. [live/deepgram.rs](../src-tauri/src/commands/stt/segments_tests/live/deepgram.rs) does the same for Nova-3 Live, and checks that each saved choice gets the adapter of its own model.
-- [services/runtime_tests.rs](../src-tauri/src/services/runtime_tests.rs): newer-capture authority and older completions. [storage/tests.rs](../src-tauri/src/storage/tests.rs): temporary SQLite, validation, cleanup and destination protection. [storage/usage_tests.rs](../src-tauri/src/storage/usage_tests.rs): the [usage tables](#usage-of-a-saved-entry), their constraints, upgrade and restart, with synthetic rows.
+- [services/runtime_tests.rs](../src-tauri/src/services/runtime_tests.rs): newer-capture authority and older completions. [storage/tests.rs](../src-tauri/src/storage/tests.rs): temporary SQLite, validation, cleanup and destination protection. [storage/usage_tests.rs](../src-tauri/src/storage/usage_tests.rs): the [usage tables](#usage-of-a-saved-entry), their constraints, upgrade and restart, and that an entry is saved when its usage cannot be.
 
 [Replacement storage tests](../src-tauri/src/storage/replacements_tests.rs) cover saved revisions, reopen and unreadable rules. [Preview tests](../src-tauri/src/commands/stt/segments_tests/preview.rs) exercise overlapping dictations, phrase growth across segments, accepted repairs, continued publication past word and byte limits and full delivery after preview trimming. [The overlay reducer tests](../tests/overlay-preview.test.ts) and [mounted overlay tests](../tests/overlay-animation.test.ts) use a controlled clock to check word identity, caret timing and reduced motion.
 

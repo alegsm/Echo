@@ -32,6 +32,8 @@ pub(super) fn persist_success(
     let correction_notice = completion.provider.correction_notice;
     let choices = std::mem::take(&mut completion.provider.corrections);
     let mut record = build_record(&job, &completion.audio, completion.provider);
+    let usage = job.settings.usage.snapshot(&record, correction_notice);
+    let usage = Some(usage).filter(|usage| usage.is_valid(&record));
     // Do not block cancellation on an unrelated settings or history operation.
     // After acquiring storage, fence the transaction and delivery grant together.
     let (persistence, corrections) = {
@@ -40,6 +42,7 @@ pub(super) fn persist_success(
         let write = storage.corrected_transcript_writer(
             record.text.clone(),
             job.settings.local.as_ref().map(|engine| engine.stages()),
+            usage,
         );
         jobs.commit_transcript(&job, &mut record, edit, choices, allow_delivery, write)?
     };

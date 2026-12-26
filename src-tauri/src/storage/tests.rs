@@ -3110,7 +3110,7 @@ fn append_corrected(
     record: TranscriptRecord,
     original: &str,
 ) -> StorageResult<HistoryMutation> {
-    storage.corrected_transcript_writer(original.into(), None)(record)
+    storage.corrected_transcript_writer(original.into(), None, None)(record)
 }
 
 /// The transcripts and the earlier texts in the database, orphans included.

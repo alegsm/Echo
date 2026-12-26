@@ -7,13 +7,15 @@ use crate::audio::{
 use crate::commands::local_models::{stop_local_engine, FileArgs, StopProof};
 use crate::commands::storage::settings::update_settings_with;
 use crate::services::apple_speech::AppleSpeech;
+use crate::services::dictation::usage::RecordingUsage;
 use crate::services::{
     local_models::{LocalModels, ModelId},
     runtime::EchoRuntime,
     transcription_jobs::AttemptProof,
 };
 use crate::storage::{
-    EchoStorage, SettingsPatch, TranscriptionSource, LOCAL_MODEL, LOCAL_MODEL_Q8,
+    EchoStorage, SettingsPatch, TranscriptionSource, UsagePurpose, APPLE_MODEL, LOCAL_MODEL,
+    LOCAL_MODEL_Q8,
 };
 use serde_json::json;
 use std::{
@@ -533,6 +535,17 @@ fn interrupted_parakeet_yields_to_a_new_recording_then_resumes_the_same_run() {
             result.snapshot.snapshot.last_transcript.unwrap().id,
             ordinary.transcript.id
         );
+        // The interrupted recording counts each of its pieces once, and the recording made meanwhile
+        // on the same helper has only its own.
+        let run = |samples| format!("{LOCAL_MODEL} segment succeeded {samples}");
+        assert_eq!(
+            [&ordinary.transcript, &result.transcript]
+                .map(|saved| saved_usage(&fixture.db, &saved.id)),
+            [
+                ("complete unknown".into(), vec![run(16_000)]),
+                ("complete unknown".into(), vec![run(40_000), run(16_000)]),
+            ]
+        );
         assert_eq!(
             app.state::<EchoStorage>()
                 .list_history(10, None)
@@ -554,7 +567,12 @@ fn interrupted_local_retry_and_apple_persist_without_delivery() {
             let fixture = if apple {
                 Fixture::synthetic_apple(root.path(), "ok")
             } else {
-                script(&helper, "printf 'broken-frame'");
+                script(
+                    &helper,
+                    r"printf 'EIPC\002\000\001\200\000\000\000\000'
+read_frame
+printf 'broken-frame'",
+                );
                 let fixture = Fixture::new(root.path(), helper.clone(), None);
                 fixture.select(TranscriptionSource::Local);
                 fixture
@@ -583,6 +601,19 @@ fn interrupted_local_retry_and_apple_persist_without_delivery() {
                     .unwrap()
             };
             fixture.check_history_only(&req, &result);
+            // The RUN that failed before the retry stays with the recording.
+            let run = |outcome| {
+                let model = if apple { APPLE_MODEL } else { LOCAL_MODEL };
+                format!("{model} segment {outcome} 16000")
+            };
+            let mut runs = vec![run("succeeded")];
+            if !apple {
+                runs.insert(0, run("failed"));
+            }
+            assert_eq!(
+                saved_usage(&fixture.db, &result.transcript.id),
+                ("complete unknown".into(), runs)
+            );
         }
     });
 }
@@ -610,6 +641,15 @@ impl Drop for Fixture {
                 .is_empty());
         }
     }
+}
+
+/// The outcome and samples of every RUN noted so far.
+fn runs(usage: &RecordingUsage) -> Vec<String> {
+    let record = crate::storage::test_support::transcript("any", "2026-01-01T00:00:00Z");
+    let attempts = usage.snapshot(&record, None).attempts;
+    (attempts.iter())
+        .map(|run| format!("{} {}", run.outcome, run.samples))
+        .collect()
 }
 
 fn script(path: &Path, body: &str) {
@@ -652,7 +692,9 @@ fn q8_retry_and_warm_captures_keep_frozen_provenance_through_delivery() {
         let app = fixture.app.handle();
         let overlay = owner("overlay");
         let short = vec![0.2; 16000];
-        let long = [vec![0.2; 32000], vec![0.; 8000]].concat().repeat(25);
+        // Every piece is longer than the one before it.
+        let piece = |n: usize| [vec![0.2; 32000 + 320 * n], vec![0.; 8000]].concat();
+        let long: Vec<f32> = (0..25).flat_map(piece).collect();
         fixture.guard_hosted();
         fixture.switch_parakeet(LOCAL_MODEL_Q8).await.unwrap();
         let req = fixture.record_selected("short", &short, false).await;
@@ -664,7 +706,13 @@ fn q8_retry_and_warm_captures_keep_frozen_provenance_through_delivery() {
         assert_eq!(fixture.models.engine.status().state, "failed");
         assert!(fixture.models.engine.status().model_id.is_none());
         assert!(fixture.partials.lock().unwrap().is_empty());
-        script(&helper, SUCCESS);
+        // The helper writes down the operation and size of every frame it reads after OPEN.
+        let trace = root.path().join("trace");
+        let note = format!(
+            "while read_frame; do\n    echo \"$frame_op $frame_size\" >> '{}'",
+            trace.display()
+        );
+        script(&helper, &SUCCESS.replace("while read_frame; do", &note));
 
         // Stopping a different resident must not release the pending Q8 retry pin.
         use crate::services::local_models::{Action, Error};
@@ -694,13 +742,39 @@ fn q8_retry_and_warm_captures_keep_frozen_provenance_through_delivery() {
             .unwrap()
             .unwrap();
         fixture.check_local(&req, &result, true, LOCAL_MODEL_Q8, None);
+        // The first helper ended before it opened the model, so only the retry sent audio.
+        assert_eq!(
+            saved_usage(&fixture.db, &result.transcript.id),
+            (
+                "complete unknown".into(),
+                vec![format!("{LOCAL_MODEL_Q8} segment succeeded 16000")]
+            )
+        );
         assert!(result.transcript.text.contains("replaced"));
         assert!(recover(app, &overlay, req, &token, false).await.is_err());
-        for (id, automatic) in [("long", false), ("automatic", true)] {
+        for (id, audio, automatic) in [
+            ("long", &long[..], false),
+            ("automatic", &long[40_000..], true),
+        ] {
             fixture.partials.lock().unwrap().clear();
-            let req = fixture.record_selected(id, &long, automatic).await;
+            fs::remove_file(&trace).unwrap();
+            let req = fixture.record_selected(id, audio, automatic).await;
             let result = execute(app, &overlay, req.clone()).await.unwrap();
             fixture.check_local(&req, &result, false, LOCAL_MODEL_Q8, None);
+            // The entry has one attempt for each RUN of its own recording, in the order the helper
+            // read them. A RUN holds only 16-bit samples, and RESET ends the recording.
+            let trace = fs::read_to_string(&trace).unwrap();
+            assert_ne!(trace.lines().next(), trace.lines().nth(1));
+            let (sent, reset) = trace.trim_end().rsplit_once('\n').unwrap();
+            assert_eq!(reset, "196610 0");
+            let sent = sent.lines().map(|frame| {
+                let bytes: usize = frame.strip_prefix("131074 ").unwrap().parse().unwrap();
+                format!("{LOCAL_MODEL_Q8} segment succeeded {}", bytes / 2)
+            });
+            assert_eq!(
+                saved_usage(&fixture.db, &result.transcript.id),
+                ("complete unknown".into(), sent.collect())
+            );
             assert!(result.transcript.duration_ms > 60000);
             assert!(result.transcript.text.contains("replaced"));
             let events = fixture.partials.lock().unwrap();
@@ -855,6 +929,10 @@ printf 'EIPC\002\000\002\200\001\000\001\000'"#,
         ).unwrap();
         let completed = execute(app, &overlay, req.clone()).await.unwrap();
         assert!(!completed.persistence.saved && !completed.transcript.text.is_empty());
+        assert_eq!(
+            saved_usage(&fixture.db, &completed.transcript.id),
+            Default::default()
+        );
         let proof = AttemptProof {
             intent_id: req.intent_id,
             session_id: req.session_id,
@@ -1273,9 +1351,13 @@ fn cancelled_run_discards_its_reply_and_reuses_the_reset_helper() {
         let engine = &fixture.models.engine;
         let attempt = Engine::start(fixture.models.reserve(ModelId::Q4));
         let client = attempt.clone();
+        let usage = RecordingUsage::default();
+        let sent = usage.clone();
         let pending = tauri::async_runtime::spawn(async move {
             let audio = crate::audio::encode_wav(&[0.2; 320], 16000, 1);
-            client.run(audio.into(), Arc::new(|| true)).await
+            let live = Arc::new(|| true);
+            let run = client.transcribe(audio.into(), live, sent, UsagePurpose::Segment);
+            run.await
         });
         wait_until(|| ready.exists()).await;
         attempt.stop();
@@ -1294,6 +1376,8 @@ fn cancelled_run_discards_its_reply_and_reuses_the_reset_helper() {
         );
         next.finish().await.unwrap();
         assert_eq!(fs::read_to_string(opens).unwrap().lines().count(), 1);
+        // The helper answered the whole RUN. That nobody wanted the answer does not change it.
+        assert_eq!(runs(&usage), ["succeeded 320"]);
     });
 }
 
@@ -1320,9 +1404,13 @@ read_frame"
             let engine = &fixture.models.engine;
             let attempt = Engine::start(fixture.models.reserve(ModelId::Q4));
             let client = attempt.clone();
+            let usage = RecordingUsage::default();
+            let sent = usage.clone();
             let pending = tauri::async_runtime::spawn(async move {
                 let audio = crate::audio::encode_wav(&[0.2; 320], 16000, 1);
-                client.run(audio.into(), Arc::new(|| true)).await
+                let live = Arc::new(|| true);
+                let run = client.transcribe(audio.into(), live, sent, UsagePurpose::Segment);
+                run.await
             });
             wait_until(|| fs::read_to_string(&pid).is_ok_and(|s| !s.is_empty())).await;
             let child = fs::read_to_string(pid).unwrap().trim().parse().unwrap();
@@ -1333,6 +1421,8 @@ read_frame"
                 pending.await.unwrap().unwrap_err().code,
                 crate::services::transcription_jobs::job_canceled().code
             );
+            let expected: &[&str] = if block_run { &["canceled 320"] } else { &[] };
+            assert_eq!(runs(&usage), expected);
             assert_eq!(
                 // SAFETY: inspect only this test's blocked helper after collection.
                 unsafe { libc::waitpid(child, std::ptr::null_mut(), libc::WNOHANG) },
@@ -1416,6 +1506,10 @@ fn warm_recordings_share_one_open_and_keep_independent_stages() {
             previous = Some(generation);
             assert_eq!(fs::read_to_string(&opens).unwrap().lines().count(), 1);
             let db = rusqlite::Connection::open(&fixture.db).unwrap();
+            assert_eq!(
+                saved_usage(&fixture.db, &result.transcript.id).1,
+                [format!("{LOCAL_MODEL} segment succeeded 16000")]
+            );
             let stages: i64 = db
                 .query_row(
                     "SELECT count(*) FROM transcript_stages WHERE transcript_id=?1 AND ms>0",
@@ -1665,19 +1759,23 @@ fn failed_run_releases_the_q4_slot_before_notifying_the_caller() {
         let fixture = Fixture::new(root.path(), helper.clone(), None);
         let attempt = Engine::start(fixture.models.reserve(ModelId::Q4));
         let wav = crate::audio::encode_wav(&[0.2; 320], 16000, 1);
-        let error = attempt
-            .run(wav.clone().into(), Arc::new(|| true))
-            .await
-            .unwrap_err();
+        let usage = RecordingUsage::default();
+        let run = |engine: Arc<Engine>| {
+            let (audio, usage) = (wav.clone().into(), usage.clone());
+            async move {
+                let live = Arc::new(|| true);
+                let run = engine.transcribe(audio, live, usage, UsagePurpose::Segment);
+                run.await
+            }
+        };
+        let error = run(attempt.clone()).await.unwrap_err();
         assert_eq!(error.code, SttJobErrorCode::LocalFailed);
         assert_eq!(fixture.models.engine.status().state, "failed");
 
         script(&helper, SUCCESS);
         let retry = attempt.restart();
-        assert_eq!(
-            retry.run(wav.into(), Arc::new(|| true)).await.unwrap(),
-            "sample"
-        );
+        assert_eq!(run(retry.clone()).await.unwrap(), "sample");
+        assert_eq!(runs(&usage), ["failed 320", "succeeded 320"]);
         retry.finish().await.unwrap();
         assert_eq!(fixture.models.engine.status().state, "idle");
     });
@@ -1745,6 +1843,14 @@ fn failed_reset_and_stalled_close_never_authorize_stale_results() {
         fs::write(release, b"").unwrap();
         let result = retry.await.unwrap().unwrap().unwrap();
         assert!(result.transcript.text.contains("replaced"));
+        // The first helper answered its RUN and then failed to finish. Both RUNs count.
+        assert_eq!(
+            saved_usage(&fixture.db, &result.transcript.id),
+            (
+                "complete unknown".into(),
+                vec![format!("{LOCAL_MODEL} segment succeeded 16000"); 2]
+            )
+        );
         let jobs = app.state::<TranscriptionJobs>();
         assert!(engine.transition().is_err());
         jobs.complete_delivery("overlay", "reset").unwrap();

@@ -440,8 +440,34 @@ impl Fixture {
         reopened.list_history(10, None).unwrap().total_count
     }
 
-    /// One local row that names both models, with its stage timings, and one delivery.
+    /// The rows of RUNs that all succeeded, from what the helper was given after its first `skip`
+    /// RUNs. It keeps whole WAV files, whose header is 44 bytes.
+    fn heard_runs(&self, skip: usize) -> Vec<String> {
+        let heard = self.helper.heard.lock().unwrap();
+        let samples = heard[skip..].iter().map(|wav| (wav.len() - 44) / 2);
+        samples
+            .map(|samples| format!("{LOCAL_MODEL_Q8} fallback succeeded {samples}"))
+            .collect()
+    }
+
+    /// One local entry with its usage and one delivery.
     fn check_local(
+        &self,
+        request: &TranscribeArtifactRequest,
+        result: &TranscribeArtifactResult,
+        text: &str,
+    ) {
+        // The provider's requests are not measured, so what the local model ran is not all.
+        let (coverage, runs) = saved_usage(&self.db, &result.transcript.id);
+        assert!(coverage.starts_with("incomplete "), "{coverage}");
+        assert!(!runs.is_empty());
+        let run = format!("{LOCAL_MODEL_Q8} fallback ");
+        assert!(runs.iter().all(|saved| saved.starts_with(&run)), "{runs:?}");
+        self.check_entry(request, result, text);
+    }
+
+    /// One local row that names both models, with its stage timings, and one delivery.
+    fn check_entry(
         &self,
         request: &TranscribeArtifactRequest,
         result: &TranscribeArtifactResult,
@@ -593,6 +619,10 @@ fn a_failed_answer_is_replaced_by_one_saved_and_delivered_local_transcript() {
             } else {
                 assert_eq!(result.transcript.text, "hosted replaced");
                 assert_eq!(result.transcript.fallback_from, None);
+                assert_eq!(
+                    saved_usage(&f.db, &result.transcript.id),
+                    ("unmeasured unknown".into(), vec![])
+                );
                 f.check_one_delivery(&request, &result);
                 assert_eq!(f.states("second"), ["transcribing", "completed"]);
                 assert_eq!(f.helper.counts(), (1, 1, 1));
@@ -730,8 +760,14 @@ fn a_failed_run_offers_one_retry_and_nothing_after_it() {
             match case {
                 "success" => {
                     let result = f.retry(&request, &offer.token, false).await.unwrap();
-                    f.check_local(&request, &result.unwrap(), "we all heard replaced");
+                    let result = result.unwrap();
+                    f.check_local(&request, &result, "we all heard replaced");
                     assert_eq!(f.helper.counts(), (2, 2, 1));
+                    let run = |outcome| format!("{LOCAL_MODEL_Q8} fallback {outcome} 16000");
+                    assert_eq!(
+                        saved_usage(&f.db, &result.transcript.id).1,
+                        [run("failed"), run("succeeded")]
+                    );
                 }
                 "failure" | "missing" => {
                     let reason = if case == "missing" {
@@ -855,20 +891,32 @@ fn an_interrupted_recording_runs_locally_only_after_the_user_recovers_it() {
 }
 
 // Keep: local text is corrected once like any other, after Replacements. A Hosted correction the
-// user allowed still receives it, and one they ended since does not.
+// user allowed still receives it, and one they ended since does not. If SQLite refuses the usage of
+// such an entry, by undoing the statement or the whole transaction, only the usage is missing.
 #[test]
 fn local_text_passes_once_through_the_correction_that_is_still_allowed() {
     use crate::services::polish::{HostedFixture, Ready};
     const EDIT: &str = "We all heard replaced.";
+    const REPLACED: &str = "we all heard replaced";
     tauri::async_runtime::block_on(async {
-        for case in ["local", "hosted", "revoked"] {
+        for case in ["local", "hosted", "revoked", "ABORT", "ROLLBACK"] {
             let f = failing();
+            let db = rusqlite::Connection::open(&f.db).unwrap();
+            let refused = matches!(case, "ABORT" | "ROLLBACK");
+            if refused {
+                // The rows of the entry and of its attempt are already written then.
+                db.execute_batch(&format!(
+                    "CREATE TRIGGER refuse BEFORE INSERT ON transcript_usage_units
+                     BEGIN SELECT RAISE({case},'fixture'); END;"
+                ))
+                .unwrap();
+            }
             // The correction key lives in another account than the failing speech key.
             f.patch(json!({"languageMode": "dynamic", "favoriteLanguages": ["es", "en"]}));
             let calls = Arc::new(AtomicUsize::new(0));
             let hosted = (case != "local").then(HostedFixture::gpt);
             if let Some(hosted) = &hosted {
-                hosted.reply("we all heard replaced", EDIT, calls.clone());
+                hosted.reply(REPLACED, EDIT, calls.clone());
                 f.allow_groq_correction(hosted);
             }
             if case == "local" {
@@ -878,7 +926,7 @@ fn local_text_passes_once_through_the_correction_that_is_still_allowed() {
                     let body: Value = serde_json::from_slice(&body).unwrap();
                     assert_eq!(
                         body["messages"][1]["content"],
-                        json!({"dictation": "we all heard replaced"}).to_string()
+                        json!({"dictation": REPLACED}).to_string()
                     );
                     let content = json!({"dictation": EDIT}).to_string();
                     let reply = json!({"choices": [{"finish_reason": "stop", "message": {
@@ -891,13 +939,32 @@ fn local_text_passes_once_through_the_correction_that_is_still_allowed() {
             if case == "revoked" {
                 hosted.as_ref().unwrap().switch();
             }
+            let storage = f.app.state::<EchoStorage>();
+            let before = storage.list_history(10, None).unwrap().revision;
             let result = f.execute(&request).await.unwrap();
             let (text, sent) = match case {
-                "revoked" => ("we all heard replaced", 0),
+                "revoked" => (REPLACED, 0),
                 _ => (EDIT, 1),
             };
-            f.check_local(&request, &result, text);
+            let id = &result.transcript.id;
+            if refused {
+                for table in ["", "_attempts", "_units"] {
+                    let count = format!("SELECT count(*) FROM transcript_usage{table}");
+                    let rows: u64 = db.query_row(&count, [], |row| row.get(0)).unwrap();
+                    assert_eq!(rows, 0, "{case}: transcript_usage{table}");
+                }
+                f.check_entry(&request, &result, text);
+            } else {
+                assert_eq!(saved_usage(&f.db, id).1, f.heard_runs(0), "{case}");
+                f.check_local(&request, &result, text);
+            }
+            let page = storage.list_history(10, None).unwrap();
+            assert_eq!((page.revision, page.total_count), (before + 1, 1), "{case}");
+            let original = (text == EDIT).then(|| (id.clone(), REPLACED.to_owned()));
+            assert_eq!(page.originals, original.into_iter().collect(), "{case}");
             assert_eq!(calls.load(Ordering::SeqCst), sent, "{case}");
+            assert_eq!(f.server.keys(), ["synthetic-1"], "{case}");
+            assert_eq!(f.helper.counts(), (1, 1, 1), "{case}");
         }
     });
 }
@@ -1570,8 +1637,9 @@ fn apple_speech_runs_only_with_the_chosen_language_installed() {
 
 // Keep: ten minutes is the longest recording. Isolated sound with pauses is cut into pieces, the
 // capture ends by itself, and the local model gets every piece that holds sound, in order. They
-// are the kept pieces themselves, so the audio exists once. Isolating ten minutes of sound takes
-// most of the ten seconds this test needs.
+// are the kept pieces themselves, so the audio exists once. The entry counts each of them once and
+// the next recording counts only its own. Isolating ten minutes of sound takes most of the ten
+// seconds this test needs.
 #[test]
 fn a_ten_minute_recording_that_ends_by_itself_runs_locally_from_the_kept_pieces() {
     use crate::audio::{CapturePhase, SegmentCutKind};
@@ -1654,5 +1722,20 @@ fn a_ten_minute_recording_that_ends_by_itself_runs_locally_from_the_kept_pieces(
         let text = vec!["we all heard replaced"; spoken.len()].join(" ");
         f.check_local(&request, &result, &text);
         assert_eq!(f.history(), 1);
+        let first = f.heard_runs(0);
+        assert_eq!(saved_usage(&f.db, &result.transcript.id).1, first);
+
+        // Three pieces of different lengths show the order.
+        let session = f.start("second").await;
+        for samples in [19_200, 28_800, 38_400] {
+            f.feed(&Vec::from_iter((0..samples).map(crate::audio::vowel)));
+            f.feed(&[0.; 12_800]);
+        }
+        let request = f.stop("second", session);
+        let result = f.execute(&request).await.unwrap();
+        f.check_local(&request, &result, &["we all heard replaced"; 3].join(" "));
+        let second = f.heard_runs(first.len());
+        assert_eq!(BTreeSet::from_iter(&second).len(), 3, "{second:?}");
+        assert_eq!(saved_usage(&f.db, &result.transcript.id).1, second);
     });
 }

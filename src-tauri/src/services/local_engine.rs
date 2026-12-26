@@ -1,8 +1,10 @@
 //! One bounded worker owns the descriptor, child and both pipe ends.
 //! Dropping or cancelling a session only signals it. Reaping is off the actor.
-use super::dictation::{DispatchGate, SttJobError, SttJobErrorCode, SttJobStage};
+use super::dictation::{
+    usage::RecordingUsage, DispatchGate, SttJobError, SttJobErrorCode, SttJobStage,
+};
 use super::local_models::{ModelId, Reservation};
-use crate::storage::LocalStages;
+use crate::storage::{LocalStages, UsagePurpose};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -71,6 +73,9 @@ pub(super) struct Run {
     pub(super) audio: Arc<[u8]>,
     pub(super) live: DispatchGate,
     pub(super) reply: tokio::sync::oneshot::Sender<String>,
+    pub(super) usage: RecordingUsage,
+    pub(super) model: &'static str,
+    pub(super) purpose: UsagePurpose,
 }
 
 #[derive(Clone)]
@@ -199,10 +204,24 @@ impl Engine {
             self.request(Request::Finish).await
         }
     }
+    /// `transcribe` for a test that measures nothing.
+    #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
     pub(crate) async fn run(
         &self,
         audio: Arc<[u8]>,
         live: DispatchGate,
+    ) -> Result<String, SttJobError> {
+        self.transcribe(audio, live, Default::default(), UsagePurpose::Segment)
+            .await
+    }
+
+    /// The worker notes in `usage` what it sends to the engine.
+    pub(crate) async fn transcribe(
+        &self,
+        audio: Arc<[u8]>,
+        live: DispatchGate,
+        usage: RecordingUsage,
+        purpose: UsagePurpose,
     ) -> Result<String, SttJobError> {
         if !live() {
             return Err(super::transcription_jobs::job_canceled());
@@ -210,13 +229,23 @@ impl Engine {
 
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         {
-            drop(audio);
+            drop((audio, usage, purpose));
             Err(failed())
         }
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
-            self.request(|reply| Request::Run(Run { audio, live, reply }))
-                .await
+            let model = self.model();
+            self.request(|reply| {
+                Request::Run(Run {
+                    audio,
+                    live,
+                    reply,
+                    usage,
+                    model,
+                    purpose,
+                })
+            })
+            .await
         }
     }
 }
@@ -237,8 +266,11 @@ fn serve_fake(
         while let Ok(request) = requests.recv() {
             match request {
                 Request::Run(run) if (run.live)() => {
+                    let pcm = crate::audio::wav::pcm16_mono_data(&run.audio);
+                    let sent = (run.usage).sent(run.model, run.purpose, pcm.unwrap_or_default());
                     if let Some(text) = answer(Call::Run(&run.audio)) {
                         *stages.lock().unwrap() = FAKE_STAGES;
+                        sent.succeeded();
                         let _ = run.reply.send(text);
                     }
                 }

@@ -14,12 +14,17 @@ fn check(
     result: &TranscribeArtifactResult,
     text: &str,
     notice: Option<&str>,
+    correction: &str,
 ) {
     assert_eq!(result.transcript.text, text);
     let storage = f.app.state::<EchoStorage>();
     let saved = storage.get_transcript(&result.transcript.id).unwrap();
     assert_eq!(saved.unwrap().record.text, text);
     assert_eq!(f.history(), 1);
+    assert_eq!(
+        saved_usage(&f.db, &result.transcript.id),
+        (format!("unmeasured {correction}"), vec![])
+    );
     // The field is absent, not null, when there is nothing to tell.
     let told = json!(result).get("correctionNotice").cloned();
     assert_eq!(told, notice.map(|notice| json!(notice)));
@@ -40,7 +45,7 @@ fn an_edit_that_takes_more_than_a_second_is_saved_and_delivered_once() {
         hosted.reply_after(Duration::from_millis(1_200), REPLACED, EDIT, calls.clone());
         f.allow_groq_correction(&hosted);
         let (request, result) = f.dictate("first").await;
-        check(&f, &request, &result.unwrap(), EDIT, None);
+        check(&f, &request, &result.unwrap(), EDIT, None, "unknown");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     });
 }
@@ -104,7 +109,7 @@ fn a_stalled_correction_gives_the_replaced_text_once_or_nothing_after_a_cancel()
                     assert_eq!(f.history(), 0);
                 } else {
                     let notice = (end == "timeout").then_some("timeout");
-                    check(&f, &request, &result.unwrap(), REPLACED, notice);
+                    check(&f, &request, &result.unwrap(), REPLACED, notice, "unknown");
                 }
                 let _ = release.send(());
                 let expected = usize::from(stall == "transport");
@@ -115,19 +120,28 @@ fn a_stalled_correction_gives_the_replaced_text_once_or_nothing_after_a_cancel()
 }
 
 // Keep: a text over the limit is delivered whole and at once, and the user hears why it was not
-// corrected.
+// corrected. A recording that starts while the instructions cannot be read is not corrected either.
 #[test]
 fn a_text_that_is_too_long_is_delivered_unchanged_with_a_notice() {
     tauri::async_runtime::block_on(async {
         let long = "we all heard them ".repeat(228).trim_end().to_owned();
         assert!(long.len() > 4096);
-        let f = Fixture::new(words(&long));
-        let hosted = HostedFixture::gpt();
-        hosted.polish.mock_transport(Arc::new(|_| panic!("sent")));
-        f.allow_groq_correction(&hosted);
-        let (request, result) = f.dictate("first").await;
-        check(&f, &request, &result.unwrap(), &long, Some("skipped"));
-        assert!(hosted.store.calls().is_empty());
+        for (spoken, text, notice) in [
+            (long.as_str(), long.as_str(), Some("skipped")),
+            (SPOKEN, REPLACED, None),
+        ] {
+            let f = Fixture::new(words(spoken));
+            let hosted = HostedFixture::gpt();
+            hosted.polish.mock_transport(Arc::new(|_| panic!("sent")));
+            f.allow_groq_correction(&hosted);
+            if notice.is_none() {
+                let db = rusqlite::Connection::open(&f.db).unwrap();
+                db.execute_batch("DELETE FROM polish_preferences").unwrap();
+            }
+            let (request, result) = f.dictate("first").await;
+            check(&f, &request, &result.unwrap(), text, notice, "skipped");
+            assert!(hosted.store.calls().is_empty());
+        }
     });
 }
 
@@ -162,7 +176,7 @@ fn a_dictation_that_starts_with_correction_off_never_waits_for_it() {
                 });
             }
             let (request, result) = finished.unwrap();
-            check(&f, &request, &result.unwrap(), text, None);
+            check(&f, &request, &result.unwrap(), text, None, "disabled");
             assert!(hosted.store.calls().is_empty());
         }
     }

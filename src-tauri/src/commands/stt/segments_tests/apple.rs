@@ -36,6 +36,7 @@ impl Fixture {
         let storage = app.state::<EchoStorage>();
         assert!(app.state::<AppleSpeech>().installed("en-US"));
         let mut baseline = Vec::new();
+        let mut counted = 0;
         for (intent, audio, automatic) in [
             ("short", samples.to_vec(), false),
             ("long", samples.repeat(5), false),
@@ -52,6 +53,26 @@ impl Fixture {
                 crate::storage::APPLE_MODEL,
                 Some("en-US"),
             );
+            let (coverage, runs) = saved_usage(&self.db, &result.transcript.id);
+            assert_eq!(coverage, "complete unknown");
+            if synthetic {
+                // One attempt for each RUN the helper read, and none for OPEN or FINISH.
+                let trace = fs::read_to_string(self.db.with_file_name("trace")).unwrap();
+                let read = trace.lines().filter(|line| line.starts_with("2 ")).count();
+                assert_eq!(runs.len(), read - counted);
+                counted = read;
+                if intent == "short" {
+                    let run = |run| format!("{} {run}", crate::storage::APPLE_MODEL);
+                    assert_eq!(
+                        runs,
+                        [
+                            run("segment succeeded 177600"),
+                            run("segment succeeded 46400"),
+                            run("repair succeeded 224000"),
+                        ]
+                    );
+                }
+            }
             let long = intent != "short";
             assert_eq!(result.transcript.duration_ms > 60_000, long);
             let words: Vec<_> = result
@@ -186,6 +207,12 @@ fn apple_retry_keeps_locale_replacements_and_audio_until_expiry() {
                     Some("en-US"),
                 );
                 assert!(result.transcript.text.contains("replaced"));
+                // The first helper answered its RUN and then failed to finish. Both RUNs count.
+                let run = format!("{} segment succeeded 16000", crate::storage::APPLE_MODEL);
+                assert_eq!(
+                    saved_usage(&fixture.db, &result.transcript.id),
+                    ("complete unknown".into(), vec![run; 2])
+                );
             } else {
                 fixture.capture.advance_time(Duration::from_secs(61));
                 assert_eq!(fixture.capture.snapshot().unwrap().artifact_count, 0);
@@ -241,6 +268,42 @@ fn apple_cancel_reaps_delayed_open_run_and_finish() {
                     .total_count,
                 0
             );
+        }
+    });
+}
+
+// Keep: usage says how each RUN ended for the helper, whatever its recording does with the answer.
+#[test]
+fn apple_runs_are_noted_with_the_outcome_their_worker_saw() {
+    use crate::services::local_engine::Engine;
+    tauri::async_runtime::block_on(async {
+        for (mode, outcome) in [
+            ("ok", "succeeded"),
+            ("silent", "succeeded"),
+            ("malformed", "failed"),
+            ("hang-2", "canceled"),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let fixture = Fixture::synthetic_apple(root.path(), mode);
+            let speech = fixture.app.state::<AppleSpeech>();
+            assert!(speech.installed("en-US"));
+            let engine = Arc::new(Engine::apple(speech.recognition("en-US")));
+            let usage = RecordingUsage::default();
+            let (client, sent) = (engine.clone(), usage.clone());
+            let running = tauri::async_runtime::spawn(async move {
+                let audio = crate::audio::encode_wav(&[0.2; 320], 16000, 1);
+                let live = Arc::new(|| true);
+                let run = client.transcribe(audio.into(), live, sent, UsagePurpose::Segment);
+                run.await
+            });
+            if mode == "hang-2" {
+                let trace = || fs::read_to_string(root.path().join("trace")).unwrap_or_default();
+                wait_until(|| trace().lines().any(|line| line.starts_with("2 "))).await;
+                engine.stop();
+            }
+            let answered = running.await.unwrap().is_ok();
+            assert_eq!(answered, outcome == "succeeded", "{mode}");
+            wait_until(|| runs(&usage) == [format!("{outcome} 320")]).await;
         }
     });
 }

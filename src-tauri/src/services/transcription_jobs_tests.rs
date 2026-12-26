@@ -115,6 +115,7 @@ fn settings() -> FrozenJobSettings {
         paste_after_transcription: true,
         restore_clipboard: true,
         diagnostics: false,
+        usage: Default::default(),
     }
 }
 
@@ -223,10 +224,15 @@ fn cancellation_and_disposal_fence_history_and_unsaved_delivery() {
 fn polish_commit_selects_one_record_after_storage_and_allows_cancel_during_write() {
     use crate::{
         services::polish::Ready,
-        storage::test_support::{initialized, transcript},
+        storage::{
+            test_support::{initialized, transcript},
+            UsageCorrection, UsageCoverage, UsageSnapshot,
+        },
     };
     let temp = tempfile::tempdir().unwrap();
-    let storage = initialized(&temp.path().join("history.sqlite3"));
+    let path = temp.path().join("history.sqlite3");
+    let storage = initialized(&path);
+    let db = rusqlite::Connection::open(&path).unwrap();
     let jobs = TranscriptionJobs::default();
     let original = "we  walk to the station";
     let accepted = " \t🎧 Mañana\nSur_42\u{2028}¡Ana!\u{2029} \r\n";
@@ -275,7 +281,12 @@ fn polish_commit_selects_one_record_after_storage_and_allows_cancel_during_write
             let held = storage.transcript_writer(None);
             let pending = scope.spawn(|| {
                 started.send(()).unwrap();
-                let write = storage.transcript_writer(None);
+                let usage = UsageSnapshot {
+                    speech: UsageCoverage::Unmeasured,
+                    correction: UsageCorrection::Unknown,
+                    attempts: vec![],
+                };
+                let write = storage.corrected_transcript_writer(original.into(), None, Some(usage));
                 jobs.commit_transcript(
                     &job,
                     &mut row,
@@ -313,6 +324,14 @@ fn polish_commit_selects_one_record_after_storage_and_allows_cancel_during_write
             transcript_id: phase.into(),
         };
         let claim = |text: &str| jobs.claim_delivery("dashboard", &proof, text, (true, true));
+        let usage: usize = db
+            .query_row(
+                "SELECT count(*) FROM transcript_usage WHERE transcript_id=?1",
+                [phase],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(usage, usize::from(!canceled), "{phase}");
         if canceled {
             assert!(result.is_err());
             assert!(storage.get_transcript(phase).unwrap().is_none());
@@ -411,7 +430,7 @@ fn commit_keeps_the_earlier_text_only_of_a_correction_that_changed_the_saved_tex
         }
         let mut row = transcript(phase, "9998-01-01T00:00:00Z");
         row.text = EARLIER.into();
-        let write = storage.corrected_transcript_writer(row.text.clone(), None);
+        let write = storage.corrected_transcript_writer(row.text.clone(), None, None);
         let result = jobs.commit_transcript(&job, &mut row, edit, Default::default(), true, write);
         assert_eq!(result.is_ok(), saved.is_some(), "{phase}");
         let stored = storage.get_transcript(phase).unwrap();

@@ -42,6 +42,7 @@ fn route(fallback: bool, voice_isolation: bool) -> FrozenJobSettings {
         paste_after_transcription: true,
         restore_clipboard: true,
         diagnostics: false,
+        usage: Default::default(),
     }
 }
 

@@ -1,6 +1,7 @@
 use super::test_support::{initialized, transcript};
 use super::*;
 use rusqlite::{ffi, types::Value};
+use std::ffi::{c_char, c_int, c_void, CStr};
 
 type Rows = Vec<Vec<Value>>;
 
@@ -111,7 +112,7 @@ fn a_database_without_usage_opens_unchanged_and_unmeasured() {
         load_ms: Some(3.),
         run_ms: 7.,
     };
-    storage.corrected_transcript_writer("um hello".into(), Some(stages))(fallback).unwrap();
+    storage.corrected_transcript_writer("um hello".into(), Some(stages), None)(fallback).unwrap();
     storage
         .append_transcript(transcript("hosted", "9998-01-02T00:00:00Z"))
         .unwrap();
@@ -579,4 +580,206 @@ fn a_failed_usage_transaction_leaves_nothing_behind() {
         (all_but_usage(&connection), usage(&connection, "saved")),
         before
     );
+}
+
+/// An entry with its stages and the usage its engine measured.
+type Measured = (TranscriptRecord, LocalStages, UsageSnapshot);
+
+/// A dictation that `model` transcribed, with a RUN for each way one can end. It ran as the
+/// fallback of `hosted` if there is one.
+fn measured(id: &str, model: &'static str, hosted: Option<&str>) -> Measured {
+    let mut record = transcript(id, "9998-01-01T00:00:00Z");
+    record.provider_id = "local".into();
+    record.provider_model = Some(model.into());
+    record.fallback_from = hosted.map(str::to_owned);
+    record.language = (model == APPLE_MODEL).then(|| "en-US".into());
+    record.prompt = None;
+    let stages = LocalStages {
+        load_ms: Some(3.),
+        run_ms: 7.,
+    };
+    let runs = [
+        (UsagePurpose::Segment, "failed", 1),
+        (UsagePurpose::Segment, "pending", 16_000),
+        (UsagePurpose::Repair, "canceled", 320),
+        (UsagePurpose::Whole, "succeeded", 976_000),
+    ];
+    let usage = UsageSnapshot {
+        speech: UsageCoverage::Incomplete,
+        correction: UsageCorrection::Disabled,
+        attempts: runs
+            .map(|(purpose, outcome, samples)| UsageAttempt {
+                id: uuid::Uuid::new_v4(),
+                model,
+                purpose: hosted.map_or(purpose, |_| UsagePurpose::Fallback),
+                outcome,
+                samples,
+            })
+            .into(),
+    };
+    assert!(usage.is_valid(&record));
+    (record, stages, usage)
+}
+
+/// Saves an entry whose text was "um hello" before AI Correction.
+fn append_measured(storage: &EchoStorage, measured: Measured) -> StorageResult<HistoryMutation> {
+    let (record, stages, usage) = measured;
+    storage.corrected_transcript_writer("um hello".into(), Some(stages), Some(usage))(record)
+}
+
+// Keep: History saves what was measured with the new entry, and the same save again, a save of
+// another entry under its ID, both delivery outcomes and a restart leave it as it was.
+#[test]
+fn measured_usage_is_saved_once_with_its_entry() {
+    let local = ["segment", "segment", "repair", "whole"];
+    for (model, hosted, purposes) in [
+        (LOCAL_MODEL, None, local),
+        (APPLE_MODEL, None, local),
+        (LOCAL_MODEL_Q8, Some("groq-whisper-turbo"), ["fallback"; 4]),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("history.sqlite3");
+        let storage = initialized(&path);
+        let db = Connection::open(&path).unwrap();
+        let new = measured("entry", model, hosted);
+        let ids: Vec<_> = (new.2.attempts.iter())
+            .map(|attempt| attempt.id.to_string())
+            .collect();
+        append_measured(&storage, new).unwrap();
+
+        let text = |value: &str| Value::Text(value.into());
+        let row = |values: &[&str]| -> Vec<Value> {
+            let entry = std::iter::once(text("entry"));
+            entry
+                .chain(values.iter().map(|value| text(value)))
+                .collect()
+        };
+        let attempt = |n: usize, outcome: &str| {
+            let (id, purpose) = (&ids[n], purposes[n]);
+            let mut row = row(&[
+                id, "speech", "local", model, "local", purpose, outcome, "free",
+            ]);
+            row.extend([Value::Null, Value::Null, Value::Null]);
+            row
+        };
+        let unit = |n: usize, samples: i64| {
+            let mut row = row(&[&ids[n], "submitted_samples_16khz"]);
+            row.extend([Value::Integer(samples), text("measured")]);
+            row
+        };
+        let saved = [
+            vec![row(&["incomplete", "complete", "disabled"])],
+            vec![
+                attempt(0, "failed"),
+                attempt(1, "pending"),
+                attempt(2, "canceled"),
+                attempt(3, "succeeded"),
+            ],
+            vec![unit(0, 1), unit(1, 16_000), unit(2, 320), unit(3, 976_000)],
+        ];
+        assert_eq!(usage(&db, "entry"), saved);
+
+        // Neither of these saves gets to write the usage it brings.
+        let again = append_measured(&storage, measured("entry", model, hosted));
+        assert_eq!(again.unwrap().affected_count, 0);
+        let mut other = measured("entry", model, hosted);
+        other.0.text = "another text".into();
+        let conflict = append_measured(&storage, other).unwrap_err();
+        assert_eq!(conflict, StorageError::TranscriptConflict);
+        assert_eq!(usage(&db, "entry"), saved);
+        storage
+            .update_transcript_delivery("entry", 1, "failed", Some("insertion_failed"))
+            .unwrap();
+        storage
+            .update_transcript_delivery("entry", 2, "copied", None)
+            .unwrap();
+        drop(storage);
+        let storage = initialized(&path);
+        assert_eq!(usage(&db, "entry"), saved);
+        assert_eq!(storage.list_history(10, None).unwrap().revision, 3);
+    }
+}
+
+/// Refuses the savepoint operations that `data`, a `Vec<&str>`, names.
+unsafe extern "C" fn refuse_savepoint(
+    data: *mut c_void,
+    action: c_int,
+    operation: *const c_char,
+    _: *const c_char,
+    _: *const c_char,
+    _: *const c_char,
+) -> c_int {
+    if action == ffi::SQLITE_SAVEPOINT {
+        // SAFETY: SQLite names the operation with a NUL-terminated string that is valid during
+        // the callback, and the test keeps the list alive until it removes the callback.
+        let (operation, refused) =
+            unsafe { (CStr::from_ptr(operation), &*data.cast::<Vec<&str>>()) };
+        if refused.contains(&operation.to_str().unwrap()) {
+            return ffi::SQLITE_DENY;
+        }
+    }
+    ffi::SQLITE_OK
+}
+
+// Keep: usage that cannot be written costs only itself. Its entry, the text before AI Correction
+// and the timings are saved once with one new revision, also when SQLite ends the whole
+// transaction, skips a row or cannot undo the savepoint. When History itself fails, nothing is saved.
+#[test]
+fn an_entry_is_saved_once_without_the_usage_that_failed() {
+    let [parents, attempts, units] = USAGE_TABLES;
+    let refuse = |table: &str, action: &str| {
+        // IGNORE skips the row and reports no error. The others take a message.
+        let message = if action == "IGNORE" { "" } else { ",'fixture'" };
+        let raise = format!("SELECT RAISE({action}{message}); END;");
+        format!("CREATE TRIGGER refuse BEFORE INSERT ON {table} BEGIN {raise}")
+    };
+    let history = "CREATE TRIGGER refuse BEFORE UPDATE ON history_meta
+        BEGIN SELECT RAISE(ABORT,'fixture'); END;";
+    for (trigger, mut savepoint, saved) in [
+        (refuse(parents, "ABORT"), vec![], true),
+        (refuse(attempts, "FAIL"), vec![], true),
+        (refuse(units, "ABORT"), vec![], true),
+        (refuse(units, "ROLLBACK"), vec![], true),
+        (refuse(parents, "IGNORE"), vec![], true),
+        (refuse(attempts, "IGNORE"), vec![], true),
+        (refuse(units, "IGNORE"), vec![], true),
+        (String::new(), vec!["BEGIN"], true),
+        (String::new(), vec!["RELEASE"], true),
+        (refuse(units, "ABORT"), vec!["ROLLBACK"], true),
+        (history.into(), vec![], false),
+    ] {
+        let case = format!("{trigger} {savepoint:?}");
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("history.sqlite3");
+        let storage = initialized(&path);
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(&trigger).unwrap();
+        // SAFETY: the connection and the list outlive the callback, which is removed below, and
+        // nothing else touches the list until then.
+        let set = |callback, data| unsafe {
+            let connection = storage.lock().unwrap();
+            ffi::sqlite3_set_authorizer(connection.handle(), callback, data)
+        };
+        let refused = (&mut savepoint as *mut Vec<&str>).cast();
+        assert_eq!(set(Some(refuse_savepoint), refused), ffi::SQLITE_OK);
+        let result = append_measured(&storage, measured("entry", LOCAL_MODEL, None));
+        assert_eq!(set(None, std::ptr::null_mut()), ffi::SQLITE_OK);
+
+        assert_eq!(result.is_ok(), saved, "{case}");
+        assert_eq!(usage(&db, "entry"), NO_USAGE, "{case}");
+        let page = storage.list_history(10, None).unwrap();
+        let count = u64::from(saved);
+        assert_eq!((page.revision, page.total_count), (count, count), "{case}");
+        assert_eq!(page.originals.len(), usize::from(saved), "{case}");
+        let stages = rows(&db, "SELECT * FROM transcript_stages").len();
+        assert_eq!(stages, if saved { 2 } else { 0 }, "{case}");
+        if let Ok(result) = result {
+            assert_eq!((result.history_revision, result.affected_count), (1, 1));
+        }
+
+        // The connection is left as it was, so the next dictation is saved with its usage.
+        db.execute_batch("DROP TRIGGER IF EXISTS refuse").unwrap();
+        append_measured(&storage, measured("next", LOCAL_MODEL, None)).unwrap();
+        assert_eq!(usage(&db, "next")[2].len(), 4, "{case}");
+    }
 }

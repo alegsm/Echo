@@ -40,6 +40,27 @@ use crate::services::dictation::{
 use crate::services::polish::{Correction, Instructions, Polish, Ready};
 use crate::services::transcription_jobs::TranscriptionJobs;
 
+/// The usage saved with an entry: how complete its speech is and what is known of its correction,
+/// then the model, purpose, outcome and samples of each RUN.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn saved_usage(db: &std::path::Path, id: &str) -> (String, Vec<String>) {
+    let db = rusqlite::Connection::open(db).unwrap();
+    let read = |sql: &str| -> Vec<String> {
+        let mut query = db.prepare(sql).unwrap();
+        let rows = query.query_map([id], |row| row.get(0)).unwrap();
+        rows.map(Result::unwrap).collect()
+    };
+    let entry = read(
+        "SELECT speech_coverage||' '||correction_state FROM transcript_usage WHERE transcript_id=?1",
+    );
+    let runs = read(
+        "SELECT model||' '||purpose||' '||outcome||' '||value FROM transcript_usage_attempts
+         LEFT JOIN transcript_usage_units USING(transcript_id,attempt_id)
+         WHERE transcript_id=?1 ORDER BY transcript_usage_attempts.rowid",
+    );
+    (entry.concat(), runs)
+}
+
 /// Without a saved local fallback, and with one.
 const FALLBACKS: [bool; 2] = [false, true];
 
@@ -299,6 +320,7 @@ fn settings() -> FrozenJobSettings {
         paste_after_transcription: true,
         restore_clipboard: true,
         diagnostics: false,
+        usage: Default::default(),
     }
 }
 

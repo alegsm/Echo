@@ -4,6 +4,7 @@ mod incremental;
 pub(crate) mod live;
 pub(crate) mod replacements;
 mod stitching;
+pub(crate) mod usage;
 use corrections::{Choices, Corrections, Published};
 use stitching::{Origin, Piece, Span};
 
@@ -22,6 +23,7 @@ use serde::Serialize;
 use super::transcription_jobs::{job_canceled, TranscriptionJobs};
 use crate::audio::{NativeAudioArtifact, SegmentCutKind};
 use crate::providers::{live as live_providers, ProviderId, TranscriptionResult};
+use crate::storage::UsagePurpose;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -169,6 +171,8 @@ pub struct FrozenJobSettings {
     pub restore_clipboard: bool,
     /// Frozen from the Debug log setting; lets the provider layer write level records.
     pub diagnostics: bool,
+    /// Shared by everything that still belongs to this recording, whichever engine runs it.
+    pub(crate) usage: usage::RecordingUsage,
 }
 
 impl FrozenJobSettings {
@@ -229,15 +233,17 @@ async fn local_run(
     engine: &super::local_engine::Engine,
     audio: Arc<[u8]>,
     gate: DispatchGate,
+    usage: &usage::RecordingUsage,
+    purpose: UsagePurpose,
 ) -> Result<TranscriptionResult, SttJobError> {
-    // Engine::run checks admission before enqueue, the worker checks again
+    // Engine::transcribe checks admission before enqueue, the worker checks again
     // before writing PCM and then checks liveness when returning its reply.
     // Once dispatched, preserve the reply across a pause. Cancellation still
     // stops the engine and fences result acceptance in SegmentState.
     let queued = std::sync::atomic::AtomicBool::new(false);
     let sent = std::sync::atomic::AtomicBool::new(false);
     let transcript = engine
-        .run(
+        .transcribe(
             audio,
             Arc::new(move || {
                 use std::sync::atomic::Ordering;
@@ -252,6 +258,8 @@ async fn local_run(
                 }
                 true
             }),
+            usage.clone(),
+            purpose,
         )
         .await?;
     Ok(TranscriptionResult {
@@ -734,7 +742,10 @@ impl SegmentedDictation {
                 break;
             }
             let outcome = match self.resumed_engine.get().or(settings.local.as_ref()) {
-                Some(engine) => local_run(engine, bytes.clone(), gate).await,
+                Some(engine) => {
+                    let (usage, purpose) = (&settings.usage, UsagePurpose::Segment);
+                    local_run(engine, bytes.clone(), gate, usage, purpose).await
+                }
                 None => {
                     let request = self
                         .provider
@@ -1090,7 +1101,11 @@ impl SegmentedDictation {
                     }
                     let started = Instant::now();
                     let result = match &job.settings.local {
-                        Some(engine) => local_run(engine, audio.whole_wav(), can_dispatch).await,
+                        Some(engine) => {
+                            let usage = &job.settings.usage;
+                            let audio = audio.whole_wav();
+                            local_run(engine, audio, can_dispatch, usage, UsagePurpose::Whole).await
+                        }
                         None => {
                             self.provider
                                 .transcribe_whole(
@@ -1344,7 +1359,10 @@ impl SegmentedDictation {
                         return (Err(job_canceled()), 0);
                     }
                     let outcome = match self.resumed_engine.get().or(job.settings.local.as_ref()) {
-                        Some(engine) => local_run(engine, bytes.clone(), gate).await,
+                        Some(engine) => {
+                            let (usage, purpose) = (&job.settings.usage, UsagePurpose::Repair);
+                            local_run(engine, bytes.clone(), gate, usage, purpose).await
+                        }
                         None => {
                             self.provider
                                 .transcribe_pair(

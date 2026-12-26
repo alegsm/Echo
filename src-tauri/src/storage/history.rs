@@ -198,21 +198,29 @@ impl EchoStorage {
         stages: Option<super::LocalStages>,
     ) -> impl FnOnce(TranscriptRecord) -> StorageResult<HistoryMutation> + '_ {
         let connection = self.lock();
-        move |record| self.append_locked(&mut *connection?, record, None, stages)
+        move |record| self.append_locked(&mut *connection?, record, None, stages, None)
     }
 
     /// `original` is the text before AI Correction. The entry keeps it only if the record that
-    /// is written holds another text. Acquire the connection, by calling this, before entering
+    /// is written holds another text. `usage` is saved with a new entry if it can be, and never
+    /// keeps the entry from being saved. Acquire the connection, by calling this, before entering
     /// the job registry's commit fence.
     pub(crate) fn corrected_transcript_writer(
         &self,
         original: String,
         stages: Option<super::LocalStages>,
+        usage: Option<super::UsageSnapshot>,
     ) -> impl FnOnce(TranscriptRecord) -> StorageResult<HistoryMutation> + '_ {
         let connection = self.lock();
         move |record| {
             let original = Some(original).filter(|text| *text != record.text);
-            self.append_locked(&mut *connection?, record, original.as_deref(), stages)
+            self.append_locked(
+                &mut *connection?,
+                record,
+                original.as_deref(),
+                stages,
+                usage.as_ref(),
+            )
         }
     }
 
@@ -222,6 +230,7 @@ impl EchoStorage {
         mut record: TranscriptRecord,
         original: Option<&str>,
         stages: Option<super::LocalStages>,
+        usage: Option<&super::UsageSnapshot>,
     ) -> StorageResult<HistoryMutation> {
         record.validate()?;
         original.map_or(Ok(()), super::validation::validate_transcript_text)?;
@@ -256,6 +265,18 @@ impl EchoStorage {
                 stage.execute(params![record.id, "engineLoadMs", load])?;
             }
             stage.execute(params![record.id, "localTranscribeMs", stages.run_ms])?;
+        }
+        if usage.is_some_and(|usage| !super::usage::attach(&transaction, &record.id, usage)) {
+            // The entry is written again only once nothing of the first try can be left.
+            if transaction.is_autocommit() {
+                drop(transaction);
+            } else {
+                transaction.rollback()?;
+            }
+            if !connection.is_autocommit() {
+                return Err(StorageError::Database);
+            }
+            return self.append_locked(connection, record, original, stages, None);
         }
         let history_revision = increment_history_revision(&transaction)?;
         transaction.commit()?;

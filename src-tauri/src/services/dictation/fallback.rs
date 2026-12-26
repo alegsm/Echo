@@ -311,6 +311,7 @@ impl SegmentedDictation {
         let Some(engine) = self.until_canceled(opening).await? else {
             return Err(failed(Failure::Unavailable));
         };
+        let usage = job.settings.usage.clone();
         let settings = &mut job.settings;
         settings.local = Some(engine.clone());
         settings.language = choice.locale;
@@ -332,7 +333,8 @@ impl SegmentedDictation {
             let Some(bytes) = &piece.bytes else {
                 continue;
             };
-            let run = local_run(&engine, bytes.clone(), gate.clone());
+            let (gate, purpose) = (gate.clone(), UsagePurpose::Fallback);
+            let run = local_run(&engine, bytes.clone(), gate, &usage, purpose);
             let result = self.until_canceled(run).await?.map_err(reason)?;
             let mut state = self.state.lock().map_err(|_| SttJobError::invalid())?;
             state.results.insert(piece.ordinal, Arc::new(result));

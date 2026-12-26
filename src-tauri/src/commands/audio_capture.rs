@@ -14,6 +14,7 @@ use crate::services::dictation::SttJobErrorCode;
 use crate::services::polish::{Correction, Instructions, Polish};
 use crate::services::runtime::EchoRuntime;
 use crate::services::transcription_jobs::TranscriptionJobs;
+use crate::storage::UsageCorrection;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -200,11 +201,19 @@ async fn start_capture_with<R: tauri::Runtime>(
             SttJobErrorCode::HostedModelRequired => CaptureErrorCode::HostedModelRequired,
             _ => CaptureErrorCode::CoordinatorUnavailable,
         })?;
-        route.correction = app.try_state::<Polish>().and_then(|polish| {
-            Correction::at_start(&polish, || {
+        let polish = app.try_state::<Polish>();
+        let mut active = false;
+        route.correction = polish.as_ref().and_then(|polish| {
+            Correction::at_start(polish, || {
+                active = true;
                 Instructions::selected(storage.polish_preferences().ok()?)
             })
         });
+        route.usage.correction = match (&polish, &route.correction) {
+            (Some(_), None) if active => UsageCorrection::Skipped,
+            (Some(_), None) => UsageCorrection::Disabled,
+            _ => UsageCorrection::Unknown,
+        };
         route.activity = activity;
         // A live recording carries its key in `prepare_live` and never sends pieces.
         route.saved_key = saved_key.filter(|_| !route.live);

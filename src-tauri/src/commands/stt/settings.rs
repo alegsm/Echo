@@ -138,6 +138,7 @@ fn freeze_with(
         paste_after_transcription: settings.paste_after_transcription,
         restore_clipboard: settings.restore_clipboard,
         diagnostics: settings.debug_logging_enabled,
+        usage: Default::default(),
     })
 }
 
