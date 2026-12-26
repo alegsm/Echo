@@ -27,8 +27,9 @@ impl Helper {
     }
 }
 
-/// Only without a local model, because one that finishes a failed recording needs Apple silicon.
-pub(super) const FALLBACKS: [bool; 1] = [false];
+/// No failed recording can finish here. Only a case that needs the text of a local model may ask
+/// this. One in which the saved choice must stay unused runs here too.
+pub(super) const RUNS_LOCALLY: bool = false;
 
 pub(super) fn chosen() -> HostedFallback {
     HostedFallback {

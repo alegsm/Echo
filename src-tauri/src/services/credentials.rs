@@ -237,11 +237,14 @@ impl CredentialService {
         })
     }
 
-    /// The saved key of `provider` as Echo knows it now, or nothing when none is saved. It reads
-    /// only Echo's own settings and never the store. The settings are read first, so a key that is
-    /// adopted in between counts as not saved.
-    pub(crate) fn saved_key(&self, storage: &EchoStorage, provider: ProviderId) -> Option<KeyRef> {
-        let settings = storage.read_settings().ok()?.settings;
+    /// The key that `settings` name as saved for `provider`, as Echo knows it now, or nothing when
+    /// they name none. It reads neither storage nor the store. Call it right after the settings
+    /// were read. A key adopted since then counts as not saved.
+    pub(crate) fn saved_key(
+        &self,
+        settings: &PersistedSettings,
+        provider: ProviderId,
+    ) -> Option<KeyRef> {
         let address = provider.key_provider().address(settings.groq_slot);
         settings
             .key_saved(provider)
@@ -513,7 +516,6 @@ pub(crate) mod tests {
             self.0.lock().unwrap().values.clear();
         }
         /// Another program changes what every saved item holds.
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         pub(crate) fn overwrite_keys(&self, contents: &str) {
             let mut state = self.0.lock().unwrap();
             state

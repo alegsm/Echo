@@ -74,8 +74,8 @@ impl Helper {
     }
 }
 
-/// Without a local model that finishes a failed recording, and with one.
-pub(super) const FALLBACKS: [bool; 2] = [false, true];
+/// A failed recording can finish here, because the local model of `Helper` answers.
+pub(super) const RUNS_LOCALLY: bool = true;
 
 pub(super) fn chosen() -> HostedFallback {
     HostedFallback {

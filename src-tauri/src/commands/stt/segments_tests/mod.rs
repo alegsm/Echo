@@ -39,6 +39,18 @@ use crate::services::dictation::{
 };
 use crate::services::transcription_jobs::TranscriptionJobs;
 
+/// Without a saved local fallback, and with one.
+const FALLBACKS: [bool; 2] = [false, true];
+
+/// Runs a live test with both saved choices.
+fn with_each_fallback(test: impl AsyncFn(bool)) {
+    for fallback in FALLBACKS {
+        // Shown only when the test fails.
+        println!("saved fallback: {fallback}");
+        crate::services::dictation::live::tests::harness::run(test(fallback));
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum UploadKind {
     Piece(u8),

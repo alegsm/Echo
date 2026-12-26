@@ -1,8 +1,9 @@
 //! The app around the Nova-3 Live adapter that the app itself chooses for the frozen settings.
 //! Only its address is one of this machine. The saved settings alone make a recording live.
-use super::super::super::{confirm_live, live_adapter, prepare_live, OnCredential};
-use super::super::fallback::{chosen, Helper, FALLBACKS};
+use super::super::super::{confirm_live, key_at_start, live_adapter, prepare_live, OnCredential};
+use super::super::fallback::{chosen, Helper, RUNS_LOCALLY};
 use super::*;
+use crate::commands::audio_capture::start_undecided_capture;
 use crate::commands::storage::settings::update_settings_with;
 use crate::commands::stt::settings::{freeze_settings, freeze_settings_on, phrasebook_fit};
 use crate::providers::live::{
@@ -89,6 +90,9 @@ struct Nova3 {
     recorded: Arc<Recorded>,
     /// Runs once, after a recording looked at its key and before it reads one.
     before_read: Arc<Mutex<Option<Act>>>,
+    /// Runs once, after the settings of a recording were read and before it is prepared as a live
+    /// one. The app asks the factory for its adapter in between.
+    while_starting: Arc<Mutex<Option<Act>>>,
 }
 
 impl std::ops::Deref for Nova3 {
@@ -129,9 +133,15 @@ impl Nova3 {
             },
         );
         let (next, origin) = (f.gesture.clone(), f.provider.origin);
+        let while_starting = Arc::<Mutex<Option<Act>>>::default();
+        let starts = while_starting.clone();
         f.app.manage(LiveFactory::new(move |route, _| {
             let adapter = live_adapter(route)?;
             assert_eq!(adapter.origin(), address);
+            let act = starts.lock().unwrap().take();
+            if let Some(act) = act {
+                act();
+            }
             let gesture = next.lock().unwrap().take();
             Some(LiveStart {
                 adapter: Box::new(Here { adapter, origin }),
@@ -186,6 +196,7 @@ impl Nova3 {
             model,
             recorded,
             before_read,
+            while_starting,
         }
     }
 
@@ -447,8 +458,8 @@ fn each_live_choice_gets_the_adapter_of_its_own_model() {
 fn a_nova_3_live_dictation_is_shown_corrected_saved_and_delivered_once() {
     use crate::services::polish::Ready;
     const EDIT: &str = "Todos o\u{ed}mos el sustituto, el sustituto.";
-    run(async {
-        let f = Nova3::new(false);
+    with_each_fallback(async |fallback| {
+        let f = Nova3::new(fallback);
         // Each of the first terms costs 50 of the 500 tokens, and the last one 8.
         let mut terms: Vec<_> = (0..25)
             .map(|i| format!("Zorvex {i:02} {}", "x".repeat(39)))
@@ -596,8 +607,8 @@ fn no_other_selection_opens_a_socket_to_deepgram() {
         json!({"providerId": SCRIBE.as_str()}),
         json!({"transcriptionSource": "local"}),
     ] {
-        run(async {
-            let f = Nova3::new(true);
+        with_each_fallback(async |fallback| {
+            let f = Nova3::new(fallback);
             f.patch(patch.clone());
             f.start("one").await.unwrap();
             f.patch(json!({
@@ -609,6 +620,7 @@ fn no_other_selection_opens_a_socket_to_deepgram() {
             assert!(f.dictations().entries.lock().unwrap().is_empty(), "{patch}");
             tick(Duration::from_secs(1)).await;
             f.assert_untouched();
+            assert_eq!(f.helper.counts(), (0, 0, 0), "{patch}");
         });
     }
 }
@@ -647,6 +659,7 @@ impl Both {
         let f = &self.f;
         let app = f.app.handle();
         let settings = f.app.state::<EchoStorage>().read_settings().unwrap();
+        let saved_key = key_at_start(app, &settings.settings);
         let models = f.app.state::<Arc<LocalModels>>();
         let route = freeze_settings_on(os, settings.settings, &models, None).unwrap();
         let intent = crate::audio::CaptureIntent {
@@ -655,7 +668,7 @@ impl Both {
         };
         let mut reservation = f.capture.reserve(owner("overlay"), intent).unwrap();
         reservation.route = Some(Arc::new(route));
-        reservation.live = prepare_live(app, &reservation);
+        reservation.live = prepare_live(app, &reservation, saved_key);
         let waits = reservation.live.is_some();
         let capture = f.capture.clone();
         let begun = tokio::task::spawn_blocking(move || capture.begin(reservation));
@@ -766,6 +779,10 @@ fn a_nova_3_dictation_ends_as_deepgram_answers_its_stop() {
                 (Answer::Fault, Some(ProviderFailed)),
                 (Answer::Never, Some(ProviderTimeout)),
             ] {
+                if fallback && !RUNS_LOCALLY && !matches!(answer, Answer::Words | Answer::Nothing) {
+                    // The local model finishes this one.
+                    continue;
+                }
                 run(async {
                     let case = format!("{answer:?} after {samples}, fallback: {fallback}");
                     let f = Nova3::new(fallback);
@@ -841,6 +858,10 @@ fn a_deepgram_key_that_cannot_work_opens_no_socket() {
         ("refused", ProviderCredentialRejected),
     ] {
         for fallback in FALLBACKS {
+            if fallback && !RUNS_LOCALLY {
+                // The local model finishes this one.
+                continue;
+            }
             run(async {
                 let f = Nova3::new(fallback);
                 let service = f.app.state::<CredentialService>();
@@ -898,6 +919,10 @@ fn a_nova_3_session_that_breaks_never_asks_deepgram_again() {
         ("lost audio", InvalidAudio),
     ] {
         for fallback in FALLBACKS {
+            if fallback && !RUNS_LOCALLY && case != "lost audio" {
+                // The local model finishes this one.
+                continue;
+            }
             run(async {
                 let f = Nova3::new(fallback);
                 let session = f.start("one").await.unwrap();
@@ -998,8 +1023,8 @@ fn a_nova_3_session_that_breaks_never_asks_deepgram_again() {
 fn an_ended_nova_3_dictation_leaves_nothing_behind() {
     for how in [End::User, End::Overlay, End::Quit] {
         for stopped in [false, true] {
-            run(async {
-                let f = Nova3::new(true);
+            with_each_fallback(async |fallback| {
+                let f = Nova3::new(fallback);
                 let session = f.start("one").await.unwrap();
                 let mut peer = f.connect().await;
                 f.say(&speech(SECOND));
@@ -1037,8 +1062,8 @@ fn an_ended_nova_3_dictation_leaves_nothing_behind() {
 // when Deepgram answers the older one in that moment.
 #[test]
 fn a_nova_3_dictation_right_after_a_stop_shows_and_pastes_nothing_stale() {
-    run(async {
-        let f = Nova3::new(true);
+    with_each_fallback(async |fallback| {
+        let f = Nova3::new(fallback);
         let session = f.start("one").await.unwrap();
         let mut old = f.connect().await;
         f.say(&speech(SECOND));
@@ -1092,8 +1117,11 @@ fn a_nova_3_dictation_right_after_a_stop_shows_and_pastes_nothing_stale() {
 // hears every sample once and in order, and so does the local model when Deepgram never answers.
 #[test]
 fn the_longest_nova_3_dictation_is_complete_for_deepgram_and_the_local_model() {
-    // The recording that is never answered needs the local model.
-    for answers in FALLBACKS.map(|local| !local) {
+    for answers in [true, false] {
+        if !answers && !RUNS_LOCALLY {
+            // The local model finishes the recording that is never answered.
+            continue;
+        }
         run(async {
             let f = Nova3::new(true);
             let session = f.start("one").await.unwrap();
@@ -1145,8 +1173,8 @@ fn the_longest_nova_3_dictation_is_complete_for_deepgram_and_the_local_model() {
 // Keep: a repeat gesture records from its first press, and Deepgram never hears of it.
 #[test]
 fn a_repeat_gesture_opens_no_nova_3_session() {
-    run(async {
-        let f = Nova3::with(true, |app| {
+    with_each_fallback(async |fallback| {
+        let f = Nova3::with(fallback, |app| {
             app.manage(crate::services::repeat_paste::RepeatPaste::default());
         });
         let session = f.press("one").await;
@@ -1165,6 +1193,7 @@ fn a_repeat_gesture_opens_no_nova_3_session() {
         f.connect().await;
         f.end(End::Overlay, &session).await;
         assert_eq!(f.history(), 0);
+        assert_eq!(f.helper.counts(), (0, 0, 0));
     });
 }
 
@@ -1233,6 +1262,17 @@ fn a_saved_nova_3_live_choice_opens_no_socket_and_reads_no_key_by_itself() {
     });
 }
 
+/// When the saved key changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Moment {
+    /// Right after Echo read the settings of the recording, before the microphone opens.
+    Starting,
+    /// While the recording waits for its confirmation.
+    Waiting,
+    /// After the recording was confirmed and had looked at its key.
+    Reading,
+}
+
 /// What happens to the saved key after a live recording has started and before its key is read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum KeyChange {
@@ -1245,8 +1285,8 @@ enum KeyChange {
     Restored,
     /// The provider refuses it in another request.
     Refused,
-    /// Replaced after the recording was confirmed and had looked at its key.
-    ReplacedLate,
+    /// Another program replaces it. Echo saved the old one, so its next read shows the change.
+    Outside,
 }
 
 impl KeyChange {
@@ -1254,7 +1294,7 @@ impl KeyChange {
         matches!(self, Self::Found | Self::First)
     }
 
-    fn happen(self, app: &tauri::AppHandle<MockRuntime>, model: ProviderId) {
+    fn happen(self, app: &tauri::AppHandle<MockRuntime>, store: &CountingStore, model: ProviderId) {
         use crate::services::credentials::FindOutcome;
         const OTHER: &str = "invented-key-other";
         let service = app.state::<CredentialService>();
@@ -1265,7 +1305,7 @@ impl KeyChange {
                 let found = service.find(&storage, model, |_| {}).unwrap();
                 assert_eq!(found, FindOutcome::Found);
             }
-            Self::First | Self::Replaced | Self::ReplacedLate => save(OTHER),
+            Self::First | Self::Replaced => save(OTHER),
             Self::Restored => {
                 service.remove(&storage, model, |_| {}).unwrap();
                 save(if model == SCRIBE { SCRIBE_KEY } else { KEY });
@@ -1276,6 +1316,7 @@ impl KeyChange {
                 let record = crate::commands::stt::settings::record_key_status;
                 assert!(key.refuse(|key| assert!(record(app, key, invalid))));
             }
+            Self::Outside => store.overwrite_keys(OTHER),
         }
     }
 }
@@ -1285,12 +1326,21 @@ impl KeyChange {
 #[test]
 fn a_key_that_changes_before_a_live_recording_is_sent_never_carries_it() {
     use KeyChange::*;
+    use Moment::*;
+    let before_the_read = [Found, First, Replaced, Restored, Refused, Outside]
+        .into_iter()
+        .flat_map(|change| [(change, Starting), (change, Waiting)]);
+    let changes: Vec<_> = before_the_read.chain([(Replaced, Reading)]).collect();
     let mut wrong = Vec::new();
     for model in [HOSTED, SCRIBE] {
         for fallback in FALLBACKS {
-            for change in [Found, First, Replaced, Restored, Refused, ReplacedLate] {
+            if fallback && !RUNS_LOCALLY {
+                // The local model finishes all of these.
+                continue;
+            }
+            for &(change, moment) in &changes {
                 run(async {
-                    let case = format!("{model:?} {change:?}, fallback: {fallback}");
+                    let case = format!("{model:?} {change:?} {moment:?}, fallback: {fallback}");
                     let f = Nova3::choosing(model, fallback, |_| {});
                     if change.starts_without_a_key() {
                         let storage = f.app.state::<EchoStorage>();
@@ -1301,19 +1351,24 @@ fn a_key_that_changes_before_a_live_recording_is_sent_never_carries_it() {
                     if change == First {
                         f.store.forget_keys();
                     }
+                    let (app, store) = (f.app.handle().clone(), f.store.clone());
+                    let mut act: Option<Act> = Some(Box::new(move || {
+                        change.happen(&app, &store, model);
+                        store.reset_calls();
+                    }));
+                    if moment == Starting {
+                        *f.while_starting.lock().unwrap() = act.take();
+                    }
                     let session = f.press("one").await;
+                    assert!(f.while_starting.lock().unwrap().is_none(), "{case}");
                     let mut words = speech(SECOND);
                     f.say(&words);
                     settle().await;
                     f.assert_untouched();
-                    let (app, store) = (f.app.handle().clone(), f.store.clone());
-                    let act = move || {
-                        change.happen(&app, model);
-                        store.reset_calls();
-                    };
-                    if change == ReplacedLate {
-                        *f.before_read.lock().unwrap() = Some(Box::new(act));
-                    } else {
+                    if moment == Reading {
+                        *f.before_read.lock().unwrap() = act.take();
+                    }
+                    if let Some(act) = act {
                         act();
                     }
                     f.confirm("one", &session).await.unwrap();
@@ -1348,7 +1403,7 @@ fn a_key_that_changes_before_a_live_recording_is_sent_never_carries_it() {
                     let reads = f.store.calls().iter().filter(|c| **c == "read").count();
                     assert_eq!(
                         reads,
-                        usize::from(change == ReplacedLate),
+                        usize::from(moment == Reading || change == Outside),
                         "{case}: key reads"
                     );
                     assert!(f.before_read.lock().unwrap().is_none(), "{case}");
@@ -1362,4 +1417,54 @@ fn a_key_that_changes_before_a_live_recording_is_sent_never_carries_it() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Makes every read of the saved settings fail, or work again.
+fn settings_readable(db: &std::path::Path, readable: bool) {
+    let (from, to) = match readable {
+        true => ("unreadable", "settings"),
+        false => ("settings", "unreadable"),
+    };
+    let rename = format!("ALTER TABLE {from} RENAME TO {to}");
+    let connection = rusqlite::Connection::open(db).unwrap();
+    connection.execute_batch(&rename).unwrap();
+}
+
+// Keep: a live recording knows its key from the one read of the settings that chose its route. If
+// that read fails, nothing starts. Settings that cannot be read right after it cost no key.
+#[test]
+fn a_live_recording_takes_its_key_from_the_settings_that_chose_it() {
+    for model in [HOSTED, SCRIBE] {
+        run(async {
+            let f = Nova3::choosing(model, false, |_| {});
+            let failed = start_undecided_capture(&f.overlay, "none", async |_, _| {
+                settings_readable(&f.db, false);
+                Ok(())
+            });
+            let error = failed.await.unwrap_err();
+            assert_eq!(error.code, CaptureErrorCode::CoordinatorUnavailable);
+            assert_eq!(error.stage, "settings");
+            assert!(!f.capture.has_reservation(), "the microphone stays taken");
+            f.assert_untouched();
+            settings_readable(&f.db, true);
+
+            let db = f.db.clone();
+            let act = move || settings_readable(&db, false);
+            *f.while_starting.lock().unwrap() = Some(Box::new(act));
+            let session = f.press("one").await;
+            assert!(f.while_starting.lock().unwrap().is_none());
+            settings_readable(&f.db, true);
+            f.say(&speech(SECOND));
+            settle().await;
+            f.assert_untouched();
+            f.confirm("one", &session).await.unwrap();
+            for _ in 0..20 {
+                next(Duration::from_millis(50)).await;
+            }
+            assert_eq!(f.states("one"), ["transcribing"], "{model:?}");
+            assert_eq!(f.store.read_accounts(), [model.account()]);
+            assert!(f.provider.has_connection(), "{model:?}: no socket");
+            f.end(End::Overlay, &session).await;
+        });
+    }
 }

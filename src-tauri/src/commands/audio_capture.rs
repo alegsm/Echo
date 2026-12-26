@@ -3,7 +3,7 @@ use serde::Deserialize;
 use tauri::{State, WebviewWindow};
 
 use super::stt::segments::{
-    abandon_live, confirm_live, prepare_live, revoke_superseded, CaptureDictations,
+    abandon_live, confirm_live, key_at_start, prepare_live, revoke_superseded, CaptureDictations,
 };
 use crate::audio::{
     AudioArtifactMetadata, CancelCapture, CaptureError, CaptureErrorCode, CaptureIntent,
@@ -181,6 +181,7 @@ async fn start_capture_with<R: tauri::Runtime>(
             .read_settings()
             .map_err(|_| CaptureErrorCode::CoordinatorUnavailable)?
             .settings;
+        let saved_key = key_at_start(&app, &settings);
         let microphone_input = settings.microphone_input.take();
         let sound_volume = if settings.recording_sounds {
             settings.recording_sound_volume
@@ -204,6 +205,7 @@ async fn start_capture_with<R: tauri::Runtime>(
         route.activity = activity;
         Ok((
             std::sync::Arc::new(route),
+            saved_key,
             storage.replacement_matcher(),
             microphone_input,
             sound_volume,
@@ -211,7 +213,7 @@ async fn start_capture_with<R: tauri::Runtime>(
     })
     .await
     .unwrap_or(Err(CaptureErrorCode::CoordinatorUnavailable));
-    let (route, matcher, microphone_input, sound_volume) = match frozen {
+    let (route, saved_key, matcher, microphone_input, sound_volume) = match frozen {
         Ok(frozen) => frozen,
         Err(code) => {
             capture.cancel_start(&pending.reservation, "settings_unavailable");
@@ -222,7 +224,7 @@ async fn start_capture_with<R: tauri::Runtime>(
     pending.reservation.microphone_input = microphone_input;
     pending.reservation.route = Some(route);
     pending.reservation.replacements = matcher;
-    pending.reservation.live = prepare_live(&app, &pending.reservation);
+    pending.reservation.live = prepare_live(&app, &pending.reservation, saved_key);
     let begun = begin_capture(pending, capture).await;
     if begun.is_err() {
         abandon_live(&app, &request.intent_id);

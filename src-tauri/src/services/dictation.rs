@@ -357,8 +357,10 @@ pub(crate) trait SegmentProvider: Send + Sync {
     /// The local fallback took over. The key is dropped, and no request may read another.
     fn retire(&self) {}
 
-    /// Reads the key of a live dictation, which has no other request. `saved` is the key that was
-    /// saved when the recording started. No other key is read or returned.
+    /// Reads the key of a live dictation, which has no other request. `saved` is the key that Echo
+    /// knew as the saved one when the recording started. If Echo has seen it change since, nothing
+    /// is read. If the read itself shows a change, the key it found is not returned. Echo cannot
+    /// see that another program replaced a key it had not read since its own start.
     fn live_key(
         &self,
         _settings: FrozenJobSettings,

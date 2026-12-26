@@ -1,7 +1,7 @@
 //! The app around the real Scribe v3 Live adapter. Only its address is one of this machine. The
 //! saved settings alone make a recording live, as in the app.
 use super::super::super::scribe_live;
-use super::super::fallback::{chosen, Helper, FALLBACKS};
+use super::super::fallback::{chosen, Helper, RUNS_LOCALLY};
 use super::*;
 use crate::providers::live::scribe::MODEL;
 use crate::services::dictation::live::tests::harness::PROVIDER_WORDS;
@@ -246,8 +246,8 @@ impl Query {
 fn a_scribe_live_dictation_is_shown_corrected_saved_and_delivered_once() {
     use crate::services::polish::Ready;
     const EDIT: &str = "Todos o\u{ed}mos el sustituto, el sustituto.";
-    run(async {
-        let f = Scribe::new(false);
+    with_each_fallback(async |fallback| {
+        let f = Scribe::new(fallback);
         let mut terms: Vec<_> = (0..25)
             .map(|i| format!("Zorvex {i:02} {}", "x".repeat(39)))
             .collect();
@@ -382,8 +382,8 @@ fn no_other_selection_opens_a_live_socket() {
         json!({"providerId": "deepgram-nova-3"}),
         json!({"transcriptionSource": "local"}),
     ] {
-        run(async {
-            let f = Scribe::new(true);
+        with_each_fallback(async |fallback| {
+            let f = Scribe::new(fallback);
             f.patch(patch.clone());
             f.start("one").await.unwrap();
             f.patch(json!({
@@ -394,6 +394,7 @@ fn no_other_selection_opens_a_live_socket() {
             assert!(f.dictations().entries.lock().unwrap().is_empty(), "{patch}");
             tick(Duration::from_secs(1)).await;
             f.assert_untouched();
+            assert_eq!(f.helper.counts(), (0, 0, 0), "{patch}");
         });
     }
 }
@@ -418,6 +419,10 @@ fn a_short_scribe_dictation_ends_as_the_provider_answers_it() {
                 Answer::TooLittle,
                 Answer::Never,
             ] {
+                if fallback && !RUNS_LOCALLY && !matches!(answer, Answer::Words | Answer::Nothing) {
+                    // The local model finishes this one.
+                    continue;
+                }
                 run(async {
                     let case = format!("{answer:?} after {samples}, fallback: {fallback}");
                     let f = Scribe::new(fallback);
@@ -475,8 +480,8 @@ fn a_short_scribe_dictation_ends_as_the_provider_answers_it() {
 
 #[test]
 fn a_scribe_recording_under_the_native_minimum_is_never_pasted() {
-    run(async {
-        let f = Scribe::new(true);
+    with_each_fallback(async |fallback| {
+        let f = Scribe::new(fallback);
         let session = f.start("one").await.unwrap();
         let peer = f.connect().await;
         f.speak(SECOND * 29 / 100);
@@ -512,6 +517,10 @@ fn each_documented_error_of_scribe_ends_the_dictation_or_moves_it_to_the_local_m
         ("transcriber_error", ProviderFailed),
     ] {
         for fallback in FALLBACKS {
+            if fallback && !RUNS_LOCALLY {
+                // The local model finishes this one.
+                continue;
+            }
             run(async {
                 let f = Scribe::new(fallback);
                 let session = f.start("one").await.unwrap();
@@ -556,6 +565,10 @@ fn a_scribe_key_that_cannot_work_opens_no_socket() {
         ("refused", ProviderCredentialRejected),
     ] {
         for fallback in FALLBACKS {
+            if fallback && !RUNS_LOCALLY {
+                // The local model finishes this one.
+                continue;
+            }
             run(async {
                 let f = Scribe::new(fallback);
                 let service = f.app.state::<CredentialService>();
@@ -605,6 +618,10 @@ fn a_scribe_session_that_breaks_never_asks_the_provider_again() {
         ("lost audio", InvalidAudio),
     ] {
         for fallback in FALLBACKS {
+            if fallback && !RUNS_LOCALLY && case != "lost audio" {
+                // The local model finishes this one.
+                continue;
+            }
             run(async {
                 let f = Scribe::new(fallback);
                 let session = f.start("one").await.unwrap();
@@ -682,8 +699,8 @@ fn an_ended_scribe_dictation_leaves_nothing_behind() {
                 // One recording holds the microphone until it ends.
                 continue;
             }
-            run(async {
-                let f = Scribe::new(true);
+            with_each_fallback(async |fallback| {
+                let f = Scribe::new(fallback);
                 let session = f.start("one").await.unwrap();
                 let mut peer = f.connect().await;
                 f.say(&speech(SECOND));
@@ -716,8 +733,8 @@ fn an_ended_scribe_dictation_leaves_nothing_behind() {
 // complete, so the local model does not get them either.
 #[test]
 fn a_scribe_dictation_whose_microphone_goes_away_is_canceled() {
-    run(async {
-        let f = Scribe::new(true);
+    with_each_fallback(async |fallback| {
+        let f = Scribe::new(fallback);
         f.start("one").await.unwrap();
         let mut peer = f.connect().await;
         f.say(&speech(SECOND));
@@ -768,8 +785,11 @@ fn the_retry_of_a_scribe_dictation_is_local() {
 // hears every sample once and in order, and so does the local model when Scribe never answers.
 #[test]
 fn the_longest_scribe_dictation_is_complete_for_the_provider_and_the_local_model() {
-    // The recording that is never answered needs the local model.
-    for answers in FALLBACKS.map(|local| !local) {
+    for answers in [true, false] {
+        if !answers && !RUNS_LOCALLY {
+            // The local model finishes the recording that is never answered.
+            continue;
+        }
         run(async {
             let f = Scribe::new(true);
             let session = f.start("one").await.unwrap();
@@ -819,8 +839,8 @@ fn the_longest_scribe_dictation_is_complete_for_the_provider_and_the_local_model
 // Keep: a repeat gesture records from its first press, and Scribe never hears of it.
 #[test]
 fn a_repeat_gesture_opens_no_scribe_session() {
-    run(async {
-        let f = Scribe::with(true, |app| {
+    with_each_fallback(async |fallback| {
+        let f = Scribe::with(fallback, |app| {
             app.manage(crate::services::repeat_paste::RepeatPaste::default());
         });
         let session = f.press("one").await;
@@ -839,6 +859,7 @@ fn a_repeat_gesture_opens_no_scribe_session() {
         f.connect().await;
         f.end(End::Overlay, &session).await;
         assert_eq!(f.history(), 0);
+        assert_eq!(f.helper.counts(), (0, 0, 0));
     });
 }
 

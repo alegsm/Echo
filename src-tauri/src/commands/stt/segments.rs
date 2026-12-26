@@ -27,7 +27,9 @@ use crate::services::dictation::{
 };
 use crate::services::repeat_paste::RepeatPaste;
 use crate::services::transcription_jobs::{too_many_jobs, TranscriptionJobs, MAX_ACTIVE_JOBS};
-use crate::storage::{EchoStorage, KeyStatus, SettingsUpdate};
+use crate::storage::{
+    EchoStorage, KeyStatus, PersistedSettings, SettingsUpdate, TranscriptionSource,
+};
 
 use super::errors::{
     artifact_error, artifact_message, artifact_unavailable, history_error, job_canceled,
@@ -1003,17 +1005,34 @@ fn scribe_live(route: &FrozenJobSettings) -> Option<ScribeLive> {
     route.live.then(|| ScribeLive::new(&scribe_options(route)))
 }
 
+/// The saved key of the Hosted model in `settings`, for `prepare_live`. Call it with the settings
+/// that the recording is frozen from, right after they were read. It looks only into Echo's
+/// memory. A recording that is not live ignores the answer.
+pub(crate) fn key_at_start(
+    app: &AppHandle<impl tauri::Runtime>,
+    settings: &PersistedSettings,
+) -> Option<KeyRef> {
+    if settings.transcription_source != TranscriptionSource::Hosted {
+        return None;
+    }
+    let provider = ProviderId::try_from(settings.provider_id.as_str()).ok()?;
+    app.try_state::<CredentialService>()?
+        .saved_key(settings, provider)
+}
+
 /// Makes a recording live if its frozen settings say so. The audio waits in memory until
-/// `capture_event` sees the first callback and `confirm_live` lets it go.
+/// `capture_event` sees the first callback and `confirm_live` lets it go. `saved_key` is what
+/// `key_at_start` answered for those settings. It is not looked up again here.
 pub(crate) fn prepare_live(
     app: &AppHandle<impl tauri::Runtime>,
     reservation: &CaptureReservation,
+    saved_key: Option<KeyRef>,
 ) -> Option<LiveInput> {
     if reservation.purpose != crate::audio::CapturePurpose::PushToTalk {
         return None;
     }
     let route = reservation.route.as_ref()?;
-    let provider = route.hosted_provider().ok()?;
+    route.hosted_provider().ok()?;
     #[cfg(not(test))]
     let adapter = live_adapter(route)?;
     #[cfg(test)]
@@ -1030,9 +1049,6 @@ pub(crate) fn prepare_live(
             return None;
         }
     };
-    let saved_key = app
-        .state::<CredentialService>()
-        .saved_key(&app.state::<EchoStorage>(), provider);
     let dictations = app.state::<CaptureDictations>();
     let runtime = tokio::runtime::Handle::current();
     let (queue, ingress) = live::queue(adapter.tail());
