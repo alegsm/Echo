@@ -95,7 +95,9 @@ Here are three possible edits.
 - “I want to, I want to start tomorrow.” becomes “I want to start tomorrow.”
 - On Medium, “It should be three, no, actually five.” can become “It should be five.”
 
-ONIVO and Hosted AI Correction can run without a language hint. S1-mini requires an English hint. Echo uses each accepted reply exactly as written, including spaces and line breaks. If ONIVO adds a [specific response marker](docs/architecture.md#final-ai-correction-pass), Echo keeps that phrase as it was after Replacements. The model can make mistakes, change the meaning or language, or rewrite names, numbers, identifiers and even your Replacements. Check important details before sharing.
+ONIVO and Hosted AI Correction can run without a language hint. S1-mini requires an English hint. Echo uses each accepted reply exactly as written, including spaces and line breaks. If ONIVO adds a [specific response marker](docs/architecture.md#final-ai-correction-pass), Echo keeps that phrase as it was after Replacements. The model can make mistakes, change the meaning or language, or rewrite names, numbers and identifiers. Check important details before sharing.
+
+On Low and Medium, a hosted correction must keep the text of your Replacements, in the same order. Only one change is allowed: the first letter may become a capital, so “the mill” may become “The mill”. Otherwise Echo drops the whole correction and keeps your text after Replacements. That also happens when you repeat or take back a replaced word while speaking and the model removes it. Custom instructions and local models may still change your Replacements. Echo does not check a Replacement whose text holds a long dash, because Low and Medium ask the model to replace long dashes.
 
 With Local AI Correction, you see speech after Replacements right away. Echo waits for 12 complete words before requesting a live correction. When more speech is ready, Echo groups about 30 to 60 words together where possible, even across short sentences. The local model receives only the current group. Echo never adds earlier groups or text from History.
 

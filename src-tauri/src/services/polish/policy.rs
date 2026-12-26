@@ -111,6 +111,32 @@ impl Input {
         }
         Ok(())
     }
+
+    /// Whether `reply` holds the text of every Replacement, in order and without overlap. The first
+    /// letter may become a capital, and nothing else may change. Custom instructions may ask for
+    /// anything. Low and Medium ask the model to replace long dashes, so a Replacement that holds one
+    /// is not checked. `eligible` has accepted the ranges.
+    pub(super) fn replacements_kept(&self, reply: &str) -> bool {
+        if matches!(self.instructions, super::Instructions::Custom(_)) {
+            return true;
+        }
+        self.protected
+            .iter()
+            .map(|range| &self.text[range.clone()])
+            .filter(|written| !written.contains(['—', '–']))
+            .try_fold(reply, |rest, written| {
+                let mut chars = written.chars();
+                let first = chars.next().into_iter().flat_map(char::to_uppercase);
+                let capital: String = first.chain(chars).collect();
+                // The earlier match leaves the most text for the next Replacement.
+                [written, &capital]
+                    .into_iter()
+                    .filter_map(|form| Some(rest.find(form)? + form.len()))
+                    .min()
+                    .map(|end| &rest[end..])
+            })
+            .is_some()
+    }
 }
 
 pub(super) const MAX_BYTES: usize = 384;

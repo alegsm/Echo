@@ -69,6 +69,8 @@ enum Status {
     Malformed,
     /// The provider says that the reply stopped at the output cap.
     Cut,
+    /// The reply does not hold the text of every Replacement, in order.
+    ReplacementChanged,
     ResponseFraming,
     WatchFailed,
     Cancelled,
@@ -171,6 +173,9 @@ async fn pass<'a>(
                 && wire::response_frames(&edit) > wire::response_frames(&input.text)
             {
                 return Some(fallback(Status::ResponseFraming));
+            }
+            if matches!(route, Route::Hosted(_)) && !input.replacements_kept(&edit) {
+                return Some(fallback(Status::ReplacementChanged));
             }
             Some(Outcome {
                 text: Some(Cow::Owned(edit)),
@@ -608,6 +613,7 @@ impl Drop for Evaluation<'_> {
             Status::WatchFailed => ("failed", "watch"),
             Status::Malformed => ("failed", "malformed_reply"),
             Status::Cut => ("failed", "reply_cut"),
+            Status::ReplacementChanged => ("failed", "replacement_changed"),
             Status::ResponseFraming => ("failed", "response_framing"),
             Status::Skipped(reason) => (
                 "skipped",

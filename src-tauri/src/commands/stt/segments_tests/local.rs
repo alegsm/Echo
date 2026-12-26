@@ -2099,7 +2099,8 @@ mod apple;
 #[test]
 fn polish_recovery_retains_the_original_handle_through_history_and_delivery() {
     use crate::services::polish::{HostedFixture, Ready};
-    const OUTPUT: &str = " \t🎧 Mañana\nSur_42\u{2028}¡Ana!\u{2029} \r\n";
+    // On Low a hosted reply must keep the text that the Replacement wrote.
+    const OUTPUT: &str = " \t🎧 we heard the sample, Mañana\nSur_42\u{2028}¡Ana!\u{2029} \r\n";
     let _exclusive = HELPER.lock().unwrap();
     tauri::async_runtime::block_on(async {
         for mode in [

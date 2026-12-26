@@ -26,6 +26,7 @@ pub(super) fn grade(case: &Case, original: &str, result: &Outcome<'_>) -> Grade 
         | Status::Failed
         | Status::Malformed
         | Status::Cut
+        | Status::ReplacementChanged
         | Status::ResponseFraming => Grade::Failed,
     }
 }

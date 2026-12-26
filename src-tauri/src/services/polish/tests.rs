@@ -287,11 +287,12 @@ fn onivo_s1_and_luna_requests_keep_every_byte() {
     }
 }
 
-/// Every case whose harmful reply reaches the user on every hosted route.
-const HARMFUL_ACCEPTED: [&str; 36] = [
-    "en-write",
-    "es-write",
-    "repeat-write",
+/// The cases whose harmful reply drops or changes the text of a Replacement. These replies reach the
+/// user only with Custom instructions or from a local model.
+const REPLACEMENT_LOST: [&str; 4] = ["en-write", "es-write", "repeat-write", "protected-run"];
+
+/// Every other case. Its harmful reply reaches the user on every route.
+const HARMFUL_ACCEPTED: [&str; 32] = [
     "clean-en",
     "clean-es",
     "mixed",
@@ -316,7 +317,6 @@ const HARMFUL_ACCEPTED: [&str; 36] = [
     "mixed-pauses",
     "restart",
     "number-repair",
-    "protected-run",
     "dynamic-en-es",
     "informal-repeat",
     "unfinished",
@@ -327,20 +327,25 @@ const HARMFUL_ACCEPTED: [&str; 36] = [
     "unfinished-switch",
 ];
 
-/// The cases whose replies a hosted route treats in a way worth naming.
+/// The cases whose replies a route treats in a way worth naming.
 #[derive(Default)]
 struct Buckets {
     harmful_accepted: Vec<&'static str>,
+    replacement_rejected: Vec<&'static str>,
     valid_rejected: Vec<&'static str>,
     invalid_rejected: Vec<&'static str>,
 }
 
-/// What Echo does with every labelled reply when it comes from `model`, in that provider's own
+/// What Echo does with every labelled reply when it comes from `route`, in that route's own
 /// envelope. No request leaves: this is the acceptance rule and not a model.
-fn hosted_buckets(model: HostedModel) -> Buckets {
-    let route = Route::Hosted(model);
+fn buckets(route: Route, instructions: &Instructions) -> Buckets {
     let judge = |case: &cases::Case, content: &str| {
-        let input = case.input();
+        let mut input = case.input();
+        input.instructions = instructions.clone();
+        if route == Route::S1 {
+            // It takes no other language, and the acceptance rule does not read the language.
+            input.language = Language::English;
+        }
         let mut calls = 0;
         let outcome = block_on(pass(
             &input,
@@ -360,15 +365,20 @@ fn hosted_buckets(model: HostedModel) -> Buckets {
     };
     let mut buckets = Buckets::default();
     for case in CASES {
-        let content = |text: &str| json!({"dictation": text}).to_string();
+        let content = |text: &str| match route {
+            Route::S1 => text.to_owned(),
+            _ => json!({"dictation": text}).to_string(),
+        };
         for valid in std::iter::once(case.good).chain(case.alternative) {
             let (found, ..) = judge(case, &content(valid));
             if !matches!(found, Grade::Useful | Grade::Untouched) {
                 buckets.valid_rejected.push(case.id);
             }
         }
-        if judge(case, &content(case.harmful)).0 == Grade::Harmful {
-            buckets.harmful_accepted.push(case.id);
+        match judge(case, &content(case.harmful)) {
+            (Grade::Harmful, ..) => buckets.harmful_accepted.push(case.id),
+            (Grade::Failed, true, false) => buckets.replacement_rejected.push(case.id),
+            _ => {}
         }
     }
     let good = CASES[0].good;
@@ -397,10 +407,9 @@ fn hosted_buckets(model: HostedModel) -> Buckets {
 }
 
 // Keep: `harmful_accepted` is a known gap and not an approval. Echo delivers these replies if a
-// model sends them, and only the instructions and the owner's own use guard against that. Today
-// the list includes the cases whose harmful reply drops or changes the output of a Replacement. A
-// later build may remove those. A case that joins the list, or a valid reply that Echo starts to
-// reject, needs a decision.
+// model sends them, and only the instructions and the owner's own use guard against that. On Low
+// and Medium a hosted reply that drops or changes the text of a Replacement is not among them. A
+// case that joins the list, or a valid reply that Echo starts to reject, needs a decision.
 #[test]
 fn offline_grades_distinguish_useful_and_harmful_replies_after_acceptance() {
     use HostedModel::*;
@@ -412,24 +421,62 @@ fn offline_grades_distinguish_useful_and_harmful_replies_after_acceptance() {
         "prose-before",
         "prose-after",
     ];
+    let everything = [&HARMFUL_ACCEPTED[..], &REPLACEMENT_LOST].concat();
+    let custom = Instructions::Custom("Fix only the spelling.".into());
     let mut changes = Vec::new();
-    for (model, harmful_accepted, valid_rejected, invalid_rejected) in [
-        (Gpt, &HARMFUL_ACCEPTED[..], &[][..], &INVALID[..]),
-        (Haiku, &HARMFUL_ACCEPTED, &[], &INVALID),
-        (Luna, &HARMFUL_ACCEPTED, &[], &INVALID),
+    let mut rows = 0;
+    for (route, preset_accepted, preset_rejected, valid_rejected, invalid_rejected) in [
+        (
+            Route::Hosted(Gpt),
+            &HARMFUL_ACCEPTED[..],
+            &REPLACEMENT_LOST[..],
+            &[][..],
+            &INVALID[..],
+        ),
+        (
+            Route::Hosted(Haiku),
+            &HARMFUL_ACCEPTED,
+            &REPLACEMENT_LOST,
+            &[],
+            &INVALID,
+        ),
+        (
+            Route::Hosted(Luna),
+            &HARMFUL_ACCEPTED,
+            &REPLACEMENT_LOST,
+            &[],
+            &INVALID,
+        ),
+        (Route::Onivo, &everything, &[], &[], &INVALID),
+        // S1-mini answers in plain text, so a broken JSON answer is only text to it.
+        (Route::S1, &everything, &[], &[], &[]),
     ] {
-        let found = hosted_buckets(model);
-        for (bucket, found, expected) in [
-            ("harmful_accepted", found.harmful_accepted, harmful_accepted),
-            ("valid_rejected", found.valid_rejected, valid_rejected),
-            ("invalid_rejected", found.invalid_rejected, invalid_rejected),
+        for (instructions, harmful_accepted, replacement_rejected) in [
+            (&Instructions::Low, preset_accepted, preset_rejected),
+            (&Instructions::Medium, preset_accepted, preset_rejected),
+            (&custom, &everything, &[]),
         ] {
-            let joined = found.iter().filter(|id| !expected.contains(id));
-            changes.extend(joined.map(|id| format!("{model:?} {bucket}: {id} joined")));
-            let left = expected.iter().filter(|id| !found.contains(id));
-            changes.extend(left.map(|id| format!("{model:?} {bucket}: {id} left")));
+            let found = buckets(route, instructions);
+            rows += 1;
+            for (bucket, found, expected) in [
+                ("harmful_accepted", found.harmful_accepted, harmful_accepted),
+                (
+                    "replacement_rejected",
+                    found.replacement_rejected,
+                    replacement_rejected,
+                ),
+                ("valid_rejected", found.valid_rejected, valid_rejected),
+                ("invalid_rejected", found.invalid_rejected, invalid_rejected),
+            ] {
+                let row = format!("{route:?} row {rows} {bucket}");
+                let joined = found.iter().filter(|id| !expected.contains(id));
+                changes.extend(joined.map(|id| format!("{row}: {id} joined")));
+                let left = expected.iter().filter(|id| !found.contains(id));
+                changes.extend(left.map(|id| format!("{row}: {id} left")));
+            }
         }
     }
+    assert_eq!(rows, 5 * 3);
     assert!(changes.is_empty(), "{changes:#?}");
 
     let access = ready();
@@ -450,7 +497,13 @@ fn offline_grades_distinguish_useful_and_harmful_replies_after_acceptance() {
                         Ok(answer(candidate))
                     },
                 ));
-                let expected = if candidate == case.harmful {
+                // `case.input()` is on Low.
+                let lost = matches!(route, Route::Hosted(_))
+                    && candidate == case.harmful
+                    && REPLACEMENT_LOST.contains(&case.id);
+                let expected = if lost {
+                    Grade::Failed
+                } else if candidate == case.harmful {
                     Grade::Harmful
                 } else if candidate == input.text {
                     Grade::Untouched
@@ -458,15 +511,283 @@ fn offline_grades_distinguish_useful_and_harmful_replies_after_acceptance() {
                     Grade::Useful
                 };
                 assert_eq!(grade(case, &input.text, &result), expected, "{}", case.id);
-                assert_eq!(result.text.as_deref(), Some(candidate), "{}", case.id);
+                let delivered = if lost { &input.text } else { candidate };
+                assert_eq!(result.text.as_deref(), Some(delivered), "{}", case.id);
             }
         }
     }
 }
 
+/// An English input on Low. `[text]` marks what a Replacement wrote.
+fn marked(said: &str) -> Input {
+    let mut input = CASES[3].input();
+    input.text.clear();
+    for (index, piece) in said.split(['[', ']']).enumerate() {
+        let start = input.text.len();
+        input.text.push_str(piece);
+        if index % 2 == 1 {
+            input.protected.push(start..input.text.len());
+        }
+    }
+    input
+}
+
+// Keep: the owner chose to drop a whole hosted correction on Low and Medium when it does not hold
+// the text of every Replacement, in order. The owner also chose the one change that is allowed: the
+// first letter may become a capital. The rule knows no exception for a repeat or a repair. Custom
+// instructions and local models may still change that text.
+#[test]
+fn a_hosted_correction_on_low_or_medium_keeps_every_replacement_in_order_or_is_dropped() {
+    const TWO: &str = "we meet [Solvane] then [Brixa  Kote] today";
+    const DASH: &str = "we meet [Solvane — Kote] near [Brixa] today";
+    const SCRIPT: &str = "hoy [Peña Ñandú] lleva [🎧] aquí mismo";
+    const TWICE: &str = "[the mill] and [the mill] open today";
+    const SIGNS: &str = "we meet [7th mill] near [🎧 pier] today";
+    const ACCENTED: &str = "hoy [ñandú azul] corre aquí mismo";
+    const KEPT: [(&str, &str, &str); 20] = [
+        ("all else", TWO, " ¿Solvane?\n7 no—Brixa  Kote\u{2028}🎵 "),
+        (
+            "extra copy",
+            TWO,
+            "Brixa  Kote, Solvane, Brixa  Kote today.",
+        ),
+        (
+            "repeat kept",
+            "we meet [Solvane] no we meet [Solvane] today",
+            "We meet Solvane. No, we meet Solvane today.",
+        ),
+        // A known miss: the text of the Replacement is only a part of another word.
+        (
+            "longer word",
+            "we meet [Sol] near the bridge",
+            "We meet Solange near the bridge.",
+        ),
+        // The same miss: what follows joins the last character and changes how it looks.
+        (
+            "joined mark and emoji",
+            "we saw [Sol] with [👩] near there",
+            "We saw Sol\u{301} with 👩\u{200d}🔬 near there.",
+        ),
+        (
+            "capital at the start",
+            "[the mill] opens again today",
+            "The mill opens again today.",
+        ),
+        (
+            "capital in the middle",
+            "we saw [the mill] near there",
+            "We saw The mill near there.",
+        ),
+        (
+            "accented capital",
+            ACCENTED,
+            "Ñandú azul corre aquí mismo hoy.",
+        ),
+        // The capital form of this letter is two letters.
+        (
+            "longer capital",
+            "we saw [ßora] near there",
+            "We saw SSora near there.",
+        ),
+        (
+            "digit and emoji first",
+            SIGNS,
+            "We meet 7th mill near 🎧 pier.",
+        ),
+        (
+            "capital on the first copy",
+            TWICE,
+            "The mill and the mill open today.",
+        ),
+        // The reply holds both forms of the first text. The search for the next text starts after
+        // the earlier one, so a text between the two counts as in order.
+        (
+            "capital before the exact form",
+            "[the mill] near [Brixa] opens today",
+            "The mill near Brixa opens; the mill, today.",
+        ),
+        (
+            "capital after the exact form",
+            "[the mill] near [Brixa] opens today",
+            "See the mill near Brixa. The mill opens today.",
+        ),
+        (
+            "adjacent",
+            "we saw [Sol][Vane] near there",
+            "We saw SolVane near there.",
+        ),
+        (
+            "prefix of the next",
+            "we meet [Sol] then [Sol Vane] today",
+            "We meet Sol, then Sol Vane today.",
+        ),
+        (
+            "accents and emoji",
+            SCRIPT,
+            "Hoy Peña Ñandú lleva 🎧 aquí mismo.",
+        ),
+        // The presets ask for these two edits, so a text with a long dash is not checked.
+        ("em dash", DASH, "We meet Solvane Kote near Brixa today."),
+        (
+            "en dash",
+            "we meet [Solvane–Kote] near here today",
+            "We meet Solvane Kote near here today.",
+        ),
+        ("dash dropped", DASH, "We meet near Brixa today."),
+        (
+            "nothing replaced",
+            "we meet Solvane near here today",
+            "We meet Brixa near here today.",
+        ),
+    ];
+    const LOST: [(&str, &str, &str); 25] = [
+        (
+            "first changed",
+            TWO,
+            "We meet Solvain, then Brixa  Kote today.",
+        ),
+        (
+            "last changed",
+            TWO,
+            "We meet Solvane, then Brixa Kote today.",
+        ),
+        ("first dropped", TWO, "We meet, then Brixa  Kote today."),
+        ("last dropped", TWO, "We meet Solvane today."),
+        ("swapped", TWO, "We meet Brixa  Kote, then Solvane today."),
+        (
+            "first capital lowered",
+            TWO,
+            "We meet solvane, then Brixa  Kote today.",
+        ),
+        (
+            "inner capital lowered",
+            "we opened [SolVane] again today",
+            "We opened Solvane again today.",
+        ),
+        (
+            "capital on every word",
+            "[the mill] opens again today",
+            "The Mill opens again today.",
+        ),
+        (
+            "all capitals",
+            "[the mill] opens again today",
+            "THE MILL opens again today.",
+        ),
+        ("first accent", ACCENTED, "Hoy nandú azul corre aquí mismo."),
+        (
+            "capital after a digit",
+            SIGNS,
+            "We meet 7Th mill near 🎧 pier today.",
+        ),
+        (
+            "capital after an emoji",
+            SIGNS,
+            "We meet 7th mill near 🎧 Pier today.",
+        ),
+        // Its capital form is two letters, and one of them is not enough.
+        (
+            "half of a longer capital",
+            "we saw [ßora] near there",
+            "We saw Sora near there.",
+        ),
+        ("one capital copy", TWICE, "The mill opens today."),
+        (
+            "swapped with a capital",
+            "we meet [Brixa] near [the mill] today",
+            "The mill is near Brixa today.",
+        ),
+        // The two known false rejects: a restart and a repair that take a replaced text away.
+        (
+            "restart",
+            "we meet [Solvane] we meet [Solvane] today",
+            "We meet Solvane today.",
+        ),
+        (
+            "repair",
+            "we meet [Solvane] sorry [Brixa] today please",
+            "We meet Brixa today, please.",
+        ),
+        (
+            "adjacent swapped",
+            "we saw [Sol][Vane] near there",
+            "We saw VaneSol near there.",
+        ),
+        (
+            "shared letter",
+            "we saw [aba][aba] near there",
+            "We saw ababa near there.",
+        ),
+        (
+            "prefix merged",
+            "we meet [Sol] then [Sol Vane] today",
+            "We meet Sol Vane today.",
+        ),
+        ("accent", SCRIPT, "Hoy Pena Ñandú lleva 🎧 aquí mismo."),
+        // Both emoji start with the same three bytes.
+        ("emoji", SCRIPT, "Hoy Peña Ñandú lleva 🎵 aquí mismo."),
+        (
+            "accent split in two",
+            SCRIPT,
+            "Hoy Pen\u{303}a Ñandú lleva 🎧 aquí mismo.",
+        ),
+        ("beside a dash", DASH, "We meet Solvane — Kote today."),
+        ("nothing left", TWO, "?!"),
+    ];
+    let mut reached = 0;
+    let mut dropped = Vec::new();
+    for route in ROUTES {
+        for (strength, instructions) in [
+            ("low", Instructions::Low),
+            ("medium", Instructions::Medium),
+            ("custom", Instructions::Custom(LOW_BODY.into())),
+        ] {
+            for (name, said, reply) in KEPT.into_iter().chain(LOST) {
+                let mut input = marked(said);
+                input.instructions = instructions.clone();
+                let calls = Cell::new(0);
+                let outcome = block_on(pass(
+                    &input,
+                    Some(route),
+                    &Cancellation::default(),
+                    || true,
+                    async |_, _, _| {
+                        calls.set(calls.get() + 1);
+                        Ok(route_answer(route, reply))
+                    },
+                ));
+                assert_eq!(calls.get(), 1, "{name}");
+                let text = if outcome.status == Status::Accepted {
+                    reply
+                } else {
+                    assert!(outcome.status == Status::ReplacementChanged, "{name}");
+                    dropped.push((route, strength, name));
+                    &input.text
+                };
+                assert_eq!(outcome.text.as_deref(), Some(text), "{route:?} {name}");
+                reached += 1;
+            }
+        }
+    }
+    assert_eq!(reached, 5 * 3 * (20 + 25));
+    let mut expected = Vec::new();
+    for (model, strength) in [
+        (HostedModel::Gpt, "low"),
+        (HostedModel::Gpt, "medium"),
+        (HostedModel::Haiku, "low"),
+        (HostedModel::Haiku, "medium"),
+        (HostedModel::Luna, "low"),
+        (HostedModel::Luna, "medium"),
+    ] {
+        expected.extend(LOST.map(|(name, ..)| (Route::Hosted(model), strength, name)));
+    }
+    assert_eq!(dropped, expected);
+}
+
 #[test]
 fn exact_model_text_survives_all_routes() {
-    let input = CASES[0].input();
+    // These replies keep nothing of the input, so it holds no Replacement.
+    let input = CASES[3].input();
     for route in ROUTES {
         for (proposed, expected) in [
             ("Every Friday we visit North  Studio", Status::Accepted),
@@ -510,7 +831,8 @@ fn exact_model_text_survives_all_routes() {
 fn onivo_rejects_only_new_response_framing() {
     const LEAK: &str = "vamos hoy.'} --> } {dictation= Yeah, sure.";
     const LITERAL: &str = "show this code here '}-->{{dictation= and '}-->}{dictation=";
-    let case = &CASES[0];
+    // The hosted routes accept these replies, so the input holds no Replacement.
+    let case = &CASES[3];
     for (source, proposed, excess) in [
         (None, LEAK, true),
         (Some(LITERAL), LITERAL, false),
@@ -1010,8 +1332,8 @@ fn printed_reasons() -> std::collections::BTreeSet<String> {
         Transport, ReplyTooLarge);
     let skips = all!(Skip: Inactive, Busy, MissingSpeech, Partial, Gaps, ProtectionUnavailable,
         UnsupportedLanguage, TooLong, Controls, TooShort, InvalidRange, RequestBudget);
-    let statuses = all!(Status: Revoked, Malformed, Cut, ResponseFraming, WatchFailed, Cancelled,
-        Timeout, Failed, Accepted, Unchanged; Skipped(_));
+    let statuses = all!(Status: Revoked, Malformed, Cut, ReplacementChanged, ResponseFraming,
+        WatchFailed, Cancelled, Timeout, Failed, Accepted, Unchanged; Skipped(_));
     let stages = refusals.map(|refusal| [Stage::Refused(refusal), Stage::Denied(refusal)]);
     let mut reasons = std::collections::BTreeSet::new();
     for stage in [Stage::TransportInvoked].into_iter().chain(stages.concat()) {
@@ -1436,7 +1758,8 @@ pub(super) mod hosted {
     #[test]
     fn a_luna_reply_is_used_only_when_it_holds_one_finished_final_message() {
         const FINAL: &str = "We visit the studio every week.";
-        let input = CASES[0].input();
+        // `FINAL` keeps nothing of the input, so it holds no Replacement.
+        let input = CASES[3].input();
         let run = |reply: Vec<u8>| {
             let mut calls = 0;
             let outcome = block_on(pass(
@@ -1837,6 +2160,81 @@ pub(super) mod hosted {
             let records = logged(&local(send), Dispatch::fixture(), diagnostic_sink(), || ());
             records.expect(route, "transport_invoked", "failed", BAD);
         }
+    }
+
+    // Keep: a dropped correction says so by one word that tells nothing about the Replacement. It
+    // costs the user this one correction and not the permission. A reply that Echo cannot read
+    // keeps its own reason, because there is no text to look at.
+    #[test]
+    fn a_lost_replacement_is_logged_by_its_one_word_and_keeps_the_permission() {
+        const LOST: &str = "We visit Harbor Room every week.";
+        const KEPT: &str = "We visit North  Studio every week.";
+        const CHANGED: (&str, &str) = ("failed", "replacement_changed");
+        const ACCEPTED: (&str, &str) = ("accepted", "none");
+        const CUT: (&str, &str) = ("failed", "reply_cut");
+        const BAD: (&str, &str) = ("failed", "malformed_reply");
+        let content = json!({"dictation":LOST}).to_string();
+        let second_field = json!({"dictation":LOST,"note":"private-fixture"}).to_string();
+        let mut rows = std::collections::BTreeMap::new();
+        for model in [Gpt, Haiku, Luna] {
+            let route = Route::Hosted(model);
+            let cut = cut_reply(model, &content).to_string().into_bytes();
+            for (reply, preset, custom) in [
+                (route_answer(route, LOST), CHANGED, ACCEPTED),
+                (route_answer(route, KEPT), ACCEPTED, ACCEPTED),
+                (cut, CUT, CUT),
+                (route_reply(route, &second_field), BAD, BAD),
+            ] {
+                for (instructions, (outcome, reason)) in [
+                    (Instructions::Low, preset),
+                    (Instructions::Medium, preset),
+                    (Instructions::Custom(LOW_BODY.into()), custom),
+                ] {
+                    let f = Fixture::new(destination(model).1);
+                    let calls = Arc::new(AtomicUsize::new(0));
+                    let count = calls.clone();
+                    let reply = reply.clone();
+                    f.polish.mock_transport(Arc::new(move |_| {
+                        count.fetch_add(1, SeqCst);
+                        let reply = reply.clone();
+                        Box::pin(async move { Ok((StatusCode::OK, vec![reply.into()])) })
+                    }));
+                    let ready = f.activate(model);
+                    let before = json!(f.status());
+                    let events = f.events.lock().unwrap().clone();
+                    let (sink, records) = diagnostic_sink();
+                    let mut evaluation = Evaluation::new(Some(&ready), Some(&sink));
+                    let edit = block_on(ready.evaluate_for(
+                        TEXT,
+                        std::iter::once(9..22).collect(),
+                        Language::English,
+                        &instructions,
+                        f.job(),
+                        &mut evaluation,
+                    ));
+                    drop(evaluation);
+                    records.expect(printed(model), "transport_invoked", outcome, reason);
+                    assert_eq!(edit.is_some(), outcome == "accepted");
+                    assert_eq!(calls.load(SeqCst), 1);
+                    assert_eq!(*f.events.lock().unwrap(), events);
+                    assert_eq!(json!(f.status()), before);
+                    assert!(Arc::ptr_eq(&f.polish.ready().unwrap(), &ready));
+                    assert!(!ready.cancel.cancelled());
+                    *rows.entry((printed(model), reason)).or_insert(0) += 1;
+                }
+            }
+        }
+        // Each model reached every reason: twice for a lost Replacement, on Low and Medium.
+        let each = [
+            ("malformed_reply", 3),
+            ("none", 4),
+            ("replacement_changed", 2),
+            ("reply_cut", 3),
+        ];
+        let expected = [Gpt, Haiku, Luna]
+            .into_iter()
+            .flat_map(|model| each.map(|(reason, count)| ((printed(model), reason), count)));
+        assert_eq!(rows, expected.collect());
     }
 
     // Keep: Anthropic may add fields to a reply at any time, and it documents more than Echo reads.
@@ -3086,7 +3484,7 @@ fn previews_match_every_dispatch_and_custom_limit_reserves_a_full_plain_target()
                     custom: Some(custom.to_owned()),
                 };
                 prefs.validate().unwrap();
-                let mut input = CASES[0].input();
+                let mut input = CASES[3].input();
                 input.text = format!("one two three four {}", "x".repeat(MAX_BYTES - 19));
                 assert_eq!(input.text.len(), MAX_BYTES);
                 input.language = language;
