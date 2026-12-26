@@ -44,7 +44,7 @@ Before downgrading to a build without the [Hosted fallback](architecture.md#host
 
 Before downgrading to a build without [live dictation](architecture.md#live-dictation), the saved Scribe mode must be Regular. In the newer build on a Mac, open **Transcription > Hosted models** and set **Scribe mode** to **Regular**. Wait until Regular shows as selected, then quit Echo and check that the settings row holds no `scribeMode`. If the key is still there, restore a backup from the target version, or remove `scribeMode` from the `value_json` of that row. An older build rejects the key and stops before it opens a window. It leaves the row as it was. History rows with the model `scribe_v3_live` stay readable. Other downgrade restrictions still apply.
 
-Before downgrading to a build without Nova-3 Live, the saved Deepgram mode must be Regular as well. No screen writes `deepgramMode` yet, so a row holds it only if something else put it there. Quit Echo and check that the settings row holds no `deepgramMode`. If it does, restore a backup from the target version, or remove `deepgramMode` from the `value_json` of that row. An older build rejects the key and stops before it opens a window. It leaves the row as it was. History rows with the model `nova-3-live` stay readable. Other downgrade restrictions still apply.
+Before downgrading to a build without Nova-3 Live, the saved Nova-3 mode must be Regular as well. In the newer build on a Mac, open **Transcription > Hosted models** and set **Nova-3 mode** to **Regular**. Wait until Regular shows as selected, then quit Echo and check that the settings row holds no `deepgramMode`. Do the same before you go back to a build that runs Nova-3 Live but has no **Nova-3 mode**: it would keep streaming with a stored `live`, without a way to turn it off. If the key is still there, restore a backup from the target version, or remove `deepgramMode` from the `value_json` of that row. An older build rejects the key and stops before it opens a window. It leaves the row as it was. History rows with the model `nova-3-live` stay readable. Other downgrade restrictions still apply.
 
 For a downgrade to the immediate predecessor of Languages, first open Settings → Languages in the newer build. Leave Dynamic by choosing Automatic or Fixed. If the Fixed menu includes a saved tag outside the ten standard choices, restore it as Fixed. Remove every favorite. Quit Echo and verify the settings JSON in `echo.sqlite3` has no `languageMode`, `favoriteLanguages` or `unlistedLanguage` keys. This preserves History. Older destination restrictions still apply. Downgrading cannot recall information already sent.
 
@@ -498,6 +498,31 @@ On Apple silicon with both [local helpers](#optional-apple-speech-test-bundle), 
 5. For each dictation, record the time from stop to paste and the count of unrequested commits in the `live_session` line. No signed build has measured that count yet.
 6. Check that History holds one entry named ElevenLabs Scribe v3 Live and that Echo pasted once. Check the double tap, which must send nothing for its two presses, and a local fallback after a lost network.
 7. Return to **Regular** and check the rate, the name and one recorded dictation. Compare the billed seconds with the account.
+
+[Nova-3 Live](../README.md#nova-3-live) needs the owner's signed Mac build and a real Deepgram account, because automated tests reach no provider. A step marked **Paid** sends audio to Deepgram and can cost money. Speak invented text only, and record names, counts and times, never keys or what was said. [Live session diagnostics](architecture.md#live-session-diagnostics) explains each field of the `live_session` line.
+
+Look first, without dictating:
+
+1. On the Nova-3 card, check that Regular is selected at first, with its rate and without the notice. Choose **Live** and check the Live rate with its date, the notice and the name in **Next recording**. Restart Echo and check that Live stayed. Set **Scribe mode** as well, and check that each card keeps its own choice, price and notice.
+2. Inspect the card, Setup, the switch from Local to Hosted and the expanded overlay in both themes, with the dashboard at 760 by 560 and 980 by 760. With **Share audio for training** on, Setup and the switch dialog must show the Live and the training notice. Turn sharing off again. Check **Nova-3 mode** with Tab, the arrow keys, Space, the mouse and VoiceOver. A keyboard choice keeps the focus on the selected mode, and a mouse choice must not scroll the page.
+
+Then dictate as on an ordinary day, with **Debug log** on:
+
+3. **Paid.** Dictate one short word, then for one second, then for about 30 seconds. Check the first and the last words, one paste each and one History entry each, named Deepgram Nova-3 Live. The line reads `provider=nova-3-live` and `outcome=completed`. `failed=before_audio` with `http_status=4xx` means that Deepgram refused the connection, for example for a parameter, the key, credit or a rate limit.
+4. **Paid.** End one dictation with a phone number and one with a date, and stop at once. Both must be complete and formatted.
+5. **Paid.** Switch between English and Spanish, with pauses inside sentences. No word may be lost or doubled. `reason=overlap` means that a final reached back into words that were final already.
+6. **Paid.** Speak right up to the stop. `last_final_ms` far below `audio_ms` can mean missing last words. Record `drain_ms`, `ended_by` and [`paste_us - stop_us`](#macos-performance-log-lines). `reason=unfinished` or `reason=drain_timeout` means that the stop needs work.
+7. **Paid.** Cancel a dictation while you speak. Nothing is pasted, and the line reads `outcome=canceled`. A double tap must write no line for its two presses.
+8. **Paid.** Turn the network off while you speak, once with a local fallback and once without. The line reads `failed=after_audio`. Expect one local text, then one error.
+9. **Paid.** Return to **Regular**, restart Echo and dictate. Check the Regular rate and name, and that no `live_session` line appears.
+
+These are optional:
+
+- **Paid.** Pause for more than 30 seconds in one dictation, then go on. It must complete.
+- **Paid.** Speak at once after the key press and stop soon after. Record `queue_peak`. After a stop Echo sends waiting audio without a gap, and how Deepgram's hosted service treats that is unknown. `reason=closed_by_provider` or `reason=disconnected` with `failed=after_audio` and `close_code` would be a sign of trouble.
+- **Paid.** Say a name from the Phrasebook, once with **Share audio for training** on and once with it off. Deepgram keeps the audio of the first one, and Echo cannot recall it.
+- Use a disposable wrong key. Expect `reason=key_refused` and the key notice. Save the right key again.
+- Compare the billed seconds and key terms in Deepgram's console with `audio_ms`, for a dictation with a long silence too.
 
 Enable Debug log in Settings before reproducing capture failures. Use the [canonical locations and deletion guidance](../README.md#privacy-and-local-data). Logs must contain lifecycle evidence without audio, transcripts, prompts, keys, clipboard contents or device names and IDs. Enabling diagnostics during an existing capture starts full observation on the next recording.
 

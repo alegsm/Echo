@@ -42,8 +42,31 @@ export const scribeLive = {
   label: 'ElevenLabs',
   model: 'scribe_v3_live',
   name: 'Scribe v3 Live',
-  rate: '$0.22 per audio hour, billed per second.'
+  rate: '$0.22 per audio hour, billed per second.',
+  setting: 'scribeMode',
+  legend: 'Scribe mode',
+  notice: 'Scribe v3 Live sends audio to ElevenLabs as you speak. ElevenLabs bills every second, including silence. Phrasebook terms cost extra.'
 } as const;
+
+/** Nova-3 while its audio streams, a mode like Scribe v3 Live. Its rate was read later than `ratesCheckedOn`. */
+export const deepgramLive = {
+  id: 'deepgram-nova-3',
+  company: 'deepgram',
+  label: 'Deepgram',
+  model: 'nova-3-live',
+  name: 'Nova-3 Live',
+  rate: '$0.29 per audio hour in one language ($0.0048 per minute) or $0.35 multilingual ($0.0058 per minute), billed per second. Key terms from Phrasebook add $0.0013 per minute. Checked 2026-12-26.',
+  setting: 'deepgramMode',
+  legend: 'Nova-3 mode',
+  notice: 'Nova-3 Live sends audio to Deepgram as you speak, including silence. Deepgram bills per second of processed audio. Phrasebook terms cost extra.'
+} as const;
+
+export type LiveModel = typeof scribeLive | typeof deepgramLive;
+
+/** The Live version of a Hosted model, if it has one. This does not say that Live is in force. */
+export function liveModel(id?: string): LiveModel | undefined {
+  return [scribeLive, deepgramLive].find((live) => live.id === id);
+}
 
 /** A company with one saved key for all its models. Anthropic has no transcription model. */
 export type KeyProvider = (typeof providerOptions)[number]['company'] | 'anthropic';

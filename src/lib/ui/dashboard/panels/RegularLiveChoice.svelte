@@ -1,14 +1,16 @@
 <script lang="ts">
   import { onDestroy, tick } from 'svelte';
-  import type { HostedMode } from '#lib/core/settings.ts';
+  import type { HostedMode, LiveModel } from '#lib/core/settings.ts';
   import { getDashboardContext } from '../context';
-  import { liveNotice, saveScribeMode, selectionLocked, type ProviderOperation } from './provider-selection';
+  import { saveModeChoice, selectionLocked, type ProviderOperation } from './provider-selection';
 
-  /** `rate` and `warning` are the IDs of the lines that price the mode and say what its key needs. */
-  let { operation, rate, warning }: { operation: ProviderOperation; rate: string; warning?: string } = $props();
+  /** `live` is the catalog entry of the model. `rate` and `warning` are the IDs of the lines that price the mode and say what its key needs. */
+  let { live, operation, rate, warning }: { live: LiveModel; operation: ProviderOperation; rate: string; warning?: string } = $props();
   const ctx = getDashboardContext();
   const modes = { regular: 'Regular', live: 'Live' } as const satisfies Record<HostedMode, string>;
-  const stored = $derived(ctx.settings().scribeMode);
+  const stored = $derived(ctx.settings()[live.setting]);
+  // Both cards are on one page, so the names and IDs carry the provider.
+  const noticeId = $derived(`live-notice-${live.id}`);
   const locked = $derived(selectionLocked(ctx, operation));
   let error = $state<string>();
   let group: HTMLFieldSetElement;
@@ -20,34 +22,37 @@
   async function choose(mode: HostedMode) {
     // The group shows only what is saved, also while a save runs.
     checked().checked = true;
+    // A mouse need not focus the choice, so only a group that has the focus gets it back.
+    const focused = group.contains(document.activeElement);
     error = undefined;
-    const message = await saveScribeMode(ctx, operation, mode);
+    const message = await saveModeChoice(ctx, operation, live.setting, mode);
     if (!mounted) return;
     error = message;
-    // The lock disables the choices, which can drop their focus.
+    // The lock disables the choices, which can drop their focus. After a refusal it can also still be on the wrong one.
     await tick();
-    if (mounted && document.activeElement === document.body) checked().focus();
+    const active = document.activeElement;
+    if (mounted && focused && (active === document.body || group.contains(active))) checked().focus();
   }
 </script>
 
-<div class="scribe-mode">
-  <fieldset bind:this={group} aria-describedby={[rate, stored === 'live' && 'scribe-live-notice', warning].filter(Boolean).join(' ')}>
-    <legend>Scribe mode</legend>
+<div class="mode-choice">
+  <fieldset bind:this={group} aria-describedby={[rate, stored === 'live' && noticeId, warning].filter(Boolean).join(' ')}>
+    <legend>{live.legend}</legend>
     {#each Object.entries(modes) as [mode, label] (mode)}
       <label>
-        <input type="radio" name="scribe-mode" value={mode} disabled={locked} checked={stored === mode}
+        <input type="radio" name="live-mode-{live.id}" value={mode} disabled={locked} checked={stored === mode}
           onchange={() => void choose(mode as HostedMode)} />
         {label}
       </label>
     {/each}
   </fieldset>
   <!-- This stays mounted, so screen readers announce the notice when Live is saved. -->
-  <p id="scribe-live-notice" role="status">{stored === 'live' ? liveNotice : ''}</p>
+  <p id={noticeId} role="status">{stored === 'live' ? live.notice : ''}</p>
   {#if error}<p class="error" role="alert">{error}</p>{/if}
 </div>
 
 <style>
-  .scribe-mode { display: grid; gap: 4px; }
+  .mode-choice { display: grid; gap: 4px; }
   fieldset { display: flex; align-items: center; flex-wrap: wrap; gap: 0 16px; min-width: 0; margin: 0; padding: 0; border: 0; }
   legend { padding: 0; font: var(--t-label); color: var(--echo-fg); }
   label { display: flex; align-items: center; gap: 6px; min-height: 32px; font: var(--t-body); color: var(--echo-fg); cursor: pointer; }

@@ -1224,8 +1224,9 @@ test.each(['hosted', 'local'] as const)('model switches save only their own sett
     }
     await m.click('#provider-deepgram-nova-3 .manage');
     const controls = [...m.h.target.querySelectorAll('#provider-deepgram-nova-3 :is(button, input):not(dialog *)')];
-    expect(controls.slice(0, 4).map(node => node.getAttribute('aria-label') ?? node.id)).toEqual(
-      ['Manage key for Deepgram', 'Use model Nova-3', 'Share audio for training', 'provider-key']);
+    expect(controls.slice(0, 6).map(node => node.getAttribute('type') === 'radio' ? node.closest('label')!.textContent.trim()
+      : node.getAttribute('aria-label') ?? node.id)).toEqual(
+      ['Manage key for Deepgram', 'Use model Nova-3', 'Regular', 'Live', 'Share audio for training', 'provider-key']);
 
     const release = m.hold();
     await m.click(deepgram);

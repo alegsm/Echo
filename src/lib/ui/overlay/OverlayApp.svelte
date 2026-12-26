@@ -8,7 +8,7 @@
   import { reduceShell, retainsPreviewWindow } from './overlay-shell-phase';
   import { createOverlayController, initialOverlayState, overlayAtRest, overlayPresentation, errorLabels, fallbackStatus } from './overlay-controller';
   import { cancelStyleCacheFlush, flushStyleCache } from './style-cache-flush';
-  import { chooseModel, localLabel, scribeLive, selectedProvider } from '#lib/core/settings.ts';
+  import { chooseModel, liveModel, localLabel, selectedProvider } from '#lib/core/settings.ts';
   import { createEchoRuntime } from '#lib/runtime/runtime.ts';
   import type { CarriedState, EchoRuntime } from '#lib/core/types.ts';
 
@@ -51,10 +51,10 @@
   const hasVisibleError = $derived(presentation.hasVisibleError);
   const hasVisibleSuccess = $derived(presentation.hasVisibleSuccess);
   const statusTone = $derived(presentation.statusTone);
-  const activeProvider = $derived(selectedProvider({ providerId: viewState.snapshot.activeProviderId }));
+  const activeProvider = $derived((viewState.snapshot.live && liveModel(viewState.snapshot.activeProviderId))
+    || selectedProvider({ providerId: viewState.snapshot.activeProviderId }));
   const currentModelText = $derived(
     viewState.snapshot.transcriptionSource === 'local' ? localLabel(viewState.snapshot.localModel, viewState.snapshot.appleSpeechLocale) :
-    viewState.snapshot.live ? `${scribeLive.label} / ${scribeLive.model}` :
     activeProvider ? `${activeProvider.label} / ${activeProvider.model}` : chooseModel
   );
   const activityText = $derived(presentation.activityText);

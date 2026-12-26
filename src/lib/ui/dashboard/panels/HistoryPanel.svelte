@@ -13,7 +13,7 @@
   import { createHistoryController, initialHistoryState, dayLabel, timeLabel } from './history-controller';
   import './history-panel.css';
   import { getDashboardContext } from '../context.js';
-  import { localLabel, localName, needsHostedModel, providerOptions, retiredModels, scribeLive } from '#lib/core/settings.ts';
+  import { liveModel, localLabel, localName, needsHostedModel, providerOptions, retiredModels } from '#lib/core/settings.ts';
   import type { HistoryEntry, TranscriptRecord } from '#lib/core/transcript.ts';
   import AlertBanner from '../AlertBanner.svelte';
   import HistoryConfirmations from './HistoryConfirmations.svelte';
@@ -41,7 +41,8 @@
   function sourceLabel(record: TranscriptRecord) {
     if (record.fallbackFrom) return `Fallback · ${localName(record.providerModel ?? '', record.language)}`;
     if (record.providerId === 'local') return localLabel(record.providerModel ?? '', record.language);
-    if (record.providerModel === scribeLive.model) return `Hosted · ${scribeLive.label} ${scribeLive.name}`;
+    const live = liveModel(record.providerId);
+    if (live && record.providerModel === live.model) return `Hosted · ${live.label} ${live.name}`;
     const provider = providerOptions.find(({ id }) => id === record.providerId);
     if (provider) return `Hosted · ${provider.label}`;
     return Object.hasOwn(retiredModels, record.providerId)

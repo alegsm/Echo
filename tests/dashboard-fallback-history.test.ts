@@ -90,11 +90,13 @@ test('History names the local model of a fallback in every row, and Copy and Del
   } finally { await h.cleanup(); }
 }, 60_000);
 
-test('History names Scribe v3 Live for a live dictation and only the provider for a recorded one', async () => {
-  const live = { providerId: 'elevenlabs-scribe-v3', providerModel: 'scribe_v3_live' };
-  const h = await historyScreen([record(0, live), record(1, live), record(2, { ...live, providerModel: 'scribe_v3' })]);
+test.each([
+  ['ElevenLabs', 'Scribe v3 Live', { providerId: 'elevenlabs-scribe-v3', providerModel: 'scribe_v3_live' }, 'scribe_v3'],
+  ['Deepgram', 'Nova-3 Live', { providerId: 'deepgram-nova-3', providerModel: 'nova-3-live' }, 'nova-3']
+] as const)('History names %s %s for a live dictation and only the provider for a recorded one', async (company, name, live, recorded) => {
+  const h = await historyScreen([record(0, live), record(1, live), record(2, { ...live, providerModel: recorded })]);
   try {
-    expect(h.sources()).toEqual(['Hosted · ElevenLabs Scribe v3 Live', 'Hosted · ElevenLabs']);
-    expect(h.target.querySelector('#latest-heading')!.textContent).toEndWith(' · Hosted · ElevenLabs Scribe v3 Live');
+    expect(h.sources()).toEqual([`Hosted · ${company} ${name}`, `Hosted · ${company}`]);
+    expect(h.target.querySelector('#latest-heading')!.textContent).toEndWith(` · Hosted · ${company} ${name}`);
   } finally { await h.cleanup(); }
 });

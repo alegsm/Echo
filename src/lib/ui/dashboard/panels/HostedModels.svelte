@@ -1,12 +1,12 @@
 <script lang="ts">
   import { hostedLanguageNotice } from './languages-controller';
   import { onDestroy, onMount, tick } from 'svelte';
-  import { needsHostedModel, providerOptions, ratesCheckedOn, scribeLive, type ProviderId } from '#lib/core/settings.ts';
+  import { liveModel, needsHostedModel, providerOptions, ratesCheckedOn, scribeLive, type ProviderId } from '#lib/core/settings.ts';
   import { getDashboardContext, getKeys } from '../context';
   import DashboardCard from '../layout/DashboardCard.svelte';
   import ModelHeading from './ModelHeading.svelte';
   import ModelOption from './ModelOption.svelte';
-  import ScribeMode from './ScribeMode.svelte';
+  import RegularLiveChoice from './RegularLiveChoice.svelte';
   import KeyEditor from './KeyEditor.svelte';
   import { keyStates } from './key-controller';
   import { keyInvalid, keySaved } from './provider-controller';
@@ -102,7 +102,7 @@
 <p class="catalog-note" id="hosted-notice">Hosted recordings go to the provider you choose. Each provider requires an API key and may charge for use. Rates are US dollars, checked {ratesCheckedOn}. {hostedLanguageNotice}</p>
 {#each providerOptions as option, index (option.id)}
   {@const id = option.id}
-  {@const scribe = id === scribeLive.id}
+  {@const live = liveModel(id)}
   {@const model = hostedModel(ctx, id) ?? option}
   {@const saved = keySaved(ctx, id)}
   {@const active = ctx.settings().transcriptionSource === 'hosted' && ctx.settings().providerId === id}
@@ -128,7 +128,7 @@
           </button>
           {#if (saved || unchosen) && !active}
             <!-- Keep the trigger focusable when the dialog closes. activate guards the lock. -->
-            <button type="button" class="use-model" aria-describedby="hosted-notice{model === scribeLive ? ' scribe-live-notice' : ''}" aria-label="Use model {names[model.model]}" aria-disabled={locked}
+            <button type="button" class="use-model" aria-describedby="hosted-notice{model === live ? ` live-notice-${id}` : ''}" aria-label="Use model {names[model.model]}" aria-disabled={locked}
               onclick={(event) => activate(id, event.currentTarget)}>Use model</button>
           {/if}
         </div>
@@ -138,11 +138,11 @@
         {#each modelFacts(model) as fact (fact)}<li id={fact === model.rate ? `rate-${id}` : undefined}>{fact}</li>{/each}
       </ul>
       {#if editor !== id}<p class="key-state">Key: {keyStates[keys.keyState({ kind: 'speech', id })]}</p>{/if}
-      {#if scribe && offersLive(ctx)}
-        <ScribeMode {operation} rate="rate-{id}" warning={keyWarning && `key-warning-${id}`} />
+      {#if live && offersLive(ctx)}
+        <RegularLiveChoice {live} {operation} rate="rate-{id}" warning={keyWarning && `key-warning-${id}`} />
       {/if}
       {#if setting}<ModelOption option={setting} {operation} />{/if}
-      {#if scribe}<p class="retention">{scribeRetention}</p>{/if}
+      {#if id === scribeLive.id}<p class="retention">{scribeRetention}</p>{/if}
       {#if keyWarning}<p class="warning" id="key-warning-{id}">{keyWarning}</p>{/if}
       {#if active}{@render localFallback()}{/if}
       {#if error?.id === id && !active}<p role="alert">{error.message}</p>{/if}

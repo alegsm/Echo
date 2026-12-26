@@ -306,10 +306,16 @@ test('a local fallback replaces the live words, and none of them come back', asy
   } finally { await h.cleanup(); }
 }, 60_000);
 
-// Keep: what native reports as Scribe v3 Live streams and costs more, so the overlay must not name Regular.
-test('the overlay names the mode that native reports, and a live Scribe dictation shows the states it has', async () => {
-  const scribe = { activeProviderId: 'elevenlabs-scribe-v3' };
-  for (const [route, name] of [[{ ...scribe, live: true }, 'ElevenLabs / scribe_v3_live'], [scribe, 'ElevenLabs / scribe_v3']] as const) {
+// Keep: what native reports as Live streams and costs more, so the overlay must not name Regular or another provider.
+test.each([
+  ['ElevenLabs', 'elevenlabs-scribe-v3', 'scribe_v3'], ['Deepgram', 'deepgram-nova-3', 'nova-3']
+] as const)('the overlay names the mode that native reports for %s, and a live dictation shows the states it has', async (company, activeProviderId, model) => {
+  const liveName = { 'scribe_v3': 'scribe_v3_live', 'nova-3': 'nova-3-live' }[model];
+  const selected = { activeProviderId };
+  for (const [route, name] of [
+    [{ ...selected, live: true }, `${company} / ${liveName}`], [selected, `${company} / ${model}`],
+    [{ ...selected, live: true, transcriptionSource: 'local', localModel: 'parakeet-v3-q8-0' }, 'Local · Parakeet v3 Q8_0']
+  ] as const) {
     const h = await liveOverlay(false, route);
     try {
       await h.click('.matrix-shell');
@@ -322,7 +328,7 @@ test('the overlay names the mode that native reports, and a live Scribe dictatio
       expect(h.spoken).toEqual({ polite: ['Recording'], alert: [] });
     } finally { await h.cleanup(); }
   }
-  const h = await liveOverlay(false, { ...scribe, live: true });
+  const h = await liveOverlay(false, { ...selected, live: true });
   try {
     await h.hold();
     await h.advance(2_000);
@@ -342,7 +348,7 @@ test('the overlay names the mode that native reports, and a live Scribe dictatio
     await h.release();
     await h.seal();
     expect(h.tone()).toBe('loading');
-    await h.finish('Amber lanterns drift on', { providerId: scribe.activeProviderId, providerModel: 'scribe_v3_live' });
+    await h.finish('Amber lanterns drift on', { providerId: activeProviderId, providerModel: liveName });
     await h.advance(6_000);
     expect([h.pill(), h.tone()]).toEqual([undefined, 'idle']);
     expect(h.spoken).toEqual({ polite: ['Recording', 'Transcribing', 'Transcript ready'], alert: [] });

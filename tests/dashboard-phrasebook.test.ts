@@ -247,7 +247,14 @@ test('a prompt save rereads the fit, and only the newest reply replaces the line
 test('the fit of a live model counts what the live request holds', async () => {
   const m = await mountFit();
   try {
-    await m.answer(m.reads.splice(0), { ...fit('elevenlabs-scribe-v3', 30, 20), live: true });
-    expect(m.lines().phrasebook).toStartWith('ElevenLabs Scribe v3 Live uses 20 of 30 terms.');
+    // Groq is selected here. The name comes from the native answer alone.
+    for (const [providerId, live, name] of [
+      ['elevenlabs-scribe-v3', true, 'ElevenLabs Scribe v3 Live'], ['deepgram-nova-3', true, 'Deepgram Nova-3 Live'],
+      ['deepgram-nova-3', undefined, 'Deepgram Nova-3']
+    ] as const) {
+      await m.answer(m.reads.splice(0), { ...fit(providerId, 30, 20), live });
+      expect(m.lines().phrasebook).toStartWith(`${name} uses 20 of 30 terms.`);
+      m.revise();
+    }
   } finally { await m.h.cleanup(); }
 });
