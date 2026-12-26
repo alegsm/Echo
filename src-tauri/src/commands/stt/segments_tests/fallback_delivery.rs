@@ -607,14 +607,26 @@ fn a_missing_or_changed_key_finishes_locally_and_the_new_key_never_carries_the_r
                     service.remove(&storage, HOSTED, |_| {}).unwrap();
                 }
                 "gone from the store" => f.store.forget_keys(),
-                // The save waits for the read to end, so it lands while the request is on its way.
-                "read" => f.store.pause_after_read(move || {
-                    std::thread::spawn(replace);
-                }),
+                // The save starts after the read has ended, so it lands while the request is on its
+                // way. The read refuses a save that starts earlier. It holds the item's lock here,
+                // and `resolve` waits for that lock.
+                "read" => {
+                    let app = f.app.handle().clone();
+                    f.store.pause_after_read(move || {
+                        std::thread::spawn(move || {
+                            app.state::<CredentialService>()
+                                .resolve(&app.state::<EchoStorage>(), HOSTED, |_| {})
+                                .unwrap();
+                            replace();
+                        });
+                    });
+                }
                 _ => f.server.before_reply(replace),
             }
             if case == "read" {
-                f.server.before_reply(move || done.recv().unwrap());
+                let limit = Duration::from_secs(5);
+                f.server
+                    .before_reply(move || done.recv_timeout(limit).unwrap());
             }
             f.store.reset_calls();
             let (request, result) = f.dictate("first").await;
