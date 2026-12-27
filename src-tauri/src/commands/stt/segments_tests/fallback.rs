@@ -910,13 +910,12 @@ fn a_running_correction_of_hosted_text_is_dropped_with_it() {
                 Ok(reply.to_string().into_bytes())
             })
         });
-        let d = Dictation::new(
-            paid,
-            FrozenJobSettings {
-                correction: Some(Correction::fixture(ready)),
-                ..configured()
-            },
-        );
+        let settings = FrozenJobSettings {
+            correction: Some(Correction::fixture(ready)),
+            ..configured()
+        };
+        let usage = settings.usage.clone();
+        let d = Dictation::new(paid, settings);
         let audio = pieces(5, 1_000, &[]);
         d.run.submit(&so_far(&audio, 2)).unwrap();
         wait_until(|| asked.lock().unwrap().len() == 1).await;
@@ -929,6 +928,12 @@ fn a_running_correction_of_hosted_text_is_dropped_with_it() {
         assert_eq!(done.provider.transcript, local_text(0..5));
         assert_eq!(done.edit.unwrap().text(), EDIT);
         assert_eq!(asked.lock().unwrap().len(), 2);
+        // The one that was dropped had been sent, so it stays in the usage.
+        let sent = ["live preview canceled", "live final succeeded"];
+        assert_eq!(
+            stored_corrections(&usage, 2),
+            local_corrections("cleanup.fast", &sent)
+        );
         assert!(asked.lock().unwrap()[1].contains(&local_text(0..5)));
         assert_eq!(d.shown.lock().unwrap().len(), shown);
         // The final text is new. It names no hosted preview as the text it corrects.

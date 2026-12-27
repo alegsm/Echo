@@ -1,3 +1,4 @@
+use super::manifest::ModelId;
 use crate::providers::keys::KeyProvider;
 use std::time::Duration;
 
@@ -84,6 +85,14 @@ impl Route {
         }
     }
 
+    pub(super) const fn local(self) -> Option<ModelId> {
+        match self {
+            Self::Onivo => Some(ModelId::Onivo),
+            Self::S1 => Some(ModelId::S1),
+            Self::Hosted(_) => None,
+        }
+    }
+
     pub(super) fn id(self) -> &'static str {
         match self {
             Self::Onivo => "cleanup.fast",
@@ -95,11 +104,18 @@ impl Route {
     }
 }
 
-impl From<super::manifest::ModelId> for Route {
-    fn from(value: super::manifest::ModelId) -> Self {
+impl ModelId {
+    /// The model as a request to it names it.
+    pub fn id(self) -> &'static str {
+        Route::from(self).id()
+    }
+}
+
+impl From<ModelId> for Route {
+    fn from(value: ModelId) -> Self {
         match value {
-            super::manifest::ModelId::Onivo => Self::Onivo,
-            super::manifest::ModelId::S1 => Self::S1,
+            ModelId::Onivo => Self::Onivo,
+            ModelId::S1 => Self::S1,
         }
     }
 }

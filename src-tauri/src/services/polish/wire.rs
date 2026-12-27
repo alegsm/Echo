@@ -148,37 +148,38 @@ pub(super) fn reply(route: Route, bytes: &[u8]) -> (Result<String, Status>, Corr
     (text(route, &outer), report)
 }
 
-/// The tokens that a hosted model says it used. Each number stands on its own.
+/// The tokens that the model says it used. Each number stands on its own.
 fn reported(route: Route, outer: &Value) -> CorrectionReport {
-    let Route::Hosted(model) = route else {
-        return CorrectionReport::default();
-    };
     // The database holds signed 64-bit integers.
     let count = |path| {
         let count = outer["usage"].pointer(path)?.as_u64()?;
         i64::try_from(count).is_ok().then_some(count)
     };
-    let mut report = match model {
-        HostedModel::Gpt => CorrectionReport {
+    let mut report = match route {
+        Route::Onivo | Route::S1 | Route::Hosted(HostedModel::Gpt) => CorrectionReport {
             input: count("/prompt_tokens"),
             cached_input: count("/prompt_tokens_details/cached_tokens"),
             cache_write: None,
             output: count("/completion_tokens"),
         },
-        HostedModel::Haiku => CorrectionReport {
+        Route::Hosted(HostedModel::Haiku) => CorrectionReport {
             input: count("/input_tokens"),
             cached_input: count("/cache_read_input_tokens"),
             cache_write: count("/cache_creation_input_tokens"),
             output: count("/output_tokens"),
         },
-        HostedModel::Luna => CorrectionReport {
+        Route::Hosted(HostedModel::Luna) => CorrectionReport {
             input: count("/input_tokens"),
             cached_input: count("/input_tokens_details/cached_tokens"),
             cache_write: None,
             output: count("/output_tokens"),
         },
     };
-    if !report.cached_fits(model) {
+    let hosted = match route {
+        Route::Hosted(model) => Some(model),
+        Route::Onivo | Route::S1 => None,
+    };
+    if !report.cached_fits(hosted) {
         report.cached_input = None;
     }
     report

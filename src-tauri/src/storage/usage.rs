@@ -7,8 +7,8 @@ use uuid::{Uuid, Variant, Version};
 
 use super::TranscriptRecord;
 use crate::providers::{groq, live, ProviderId};
-use crate::services::dictation::usage::{MAX_ATTEMPTS, MAX_CORRECTIONS};
-use crate::services::polish::HostedModel;
+use crate::services::dictation::usage::{MAX_ATTEMPTS, MAX_CORRECTIONS, MAX_LOCAL_CORRECTIONS};
+use crate::services::polish::{HostedModel, ModelId};
 
 /// The longest audio a local engine takes at once, in samples.
 const MAX_SAMPLES: u64 = 976_000;
@@ -56,7 +56,7 @@ impl UsageCoverage {
 pub(crate) enum UsageCorrection {
     Disabled,
     Skipped,
-    /// A request for the final text started. `lost` says that one of them, or how it ended, could
+    /// A request for a correction started. `lost` says that one of them, or how it ended, could
     /// not be noted.
     Attempted {
         lost: bool,
@@ -297,17 +297,71 @@ impl UsageAttempt {
     }
 }
 
-/// One request to a hosted model for the correction of the final text.
+/// Which text a local model was sent: a draft while the user spoke, or a part of the final text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CorrectionPurpose {
+    Preview,
+    Final,
+}
+
+impl CorrectionPurpose {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Preview => "preview",
+            Self::Final => "final",
+        }
+    }
+}
+
+/// The model that a correction went to. A hosted model only gets the final text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CorrectionRequest {
+    Hosted(HostedModel),
+    Local(ModelId, CorrectionPurpose),
+}
+
+impl CorrectionRequest {
+    /// The company of a hosted model, as usage names it.
+    pub(crate) fn provider(self) -> &'static str {
+        match self {
+            Self::Hosted(model) => model.provider_name(),
+            Self::Local(..) => "local",
+        }
+    }
+
+    pub(crate) fn model(self) -> &'static str {
+        match self {
+            Self::Hosted(model) => model.id(),
+            Self::Local(model, _) => model.id(),
+        }
+    }
+
+    pub(crate) const fn hosted(self) -> Option<HostedModel> {
+        match self {
+            Self::Hosted(model) => Some(model),
+            Self::Local(..) => None,
+        }
+    }
+
+    const fn purpose(self) -> CorrectionPurpose {
+        match self {
+            Self::Hosted(_) => CorrectionPurpose::Final,
+            Self::Local(_, purpose) => purpose,
+        }
+    }
+}
+
+/// One request to a model that corrects text.
 #[derive(Clone)]
 pub(crate) struct CorrectionAttempt {
     pub id: Uuid,
-    pub model: HostedModel,
+    pub request: CorrectionRequest,
     /// The same words as for speech.
     pub outcome: &'static str,
     pub reported: CorrectionReport,
 }
 
-/// What a reply of a hosted model says about its own usage, in tokens. A number that it lacks, or
+/// What a reply of a correction model says about its own usage, in tokens. A number that it lacks, or
 /// that cannot be right, is `None` and never zero.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct CorrectionReport {
@@ -322,10 +376,11 @@ pub(crate) struct CorrectionReport {
 
 impl CorrectionReport {
     /// Whether the cached input is no more than the whole input it is a part of. An unknown number
-    /// contradicts nothing.
-    pub(crate) fn cached_fits(&self, model: HostedModel) -> bool {
+    /// contradicts nothing. `model` is `None` for a local one.
+    pub(crate) fn cached_fits(&self, model: Option<HostedModel>) -> bool {
         match (model, self.input, self.cached_input) {
-            (HostedModel::Gpt | HostedModel::Luna, Some(all), Some(cached)) => cached <= all,
+            (Some(HostedModel::Haiku), ..) => true,
+            (_, Some(all), Some(cached)) => cached <= all,
             _ => true,
         }
     }
@@ -348,19 +403,20 @@ impl CorrectionAttempt {
         };
         let mut known = numbers.into_iter().flatten();
         (read || *reported == CorrectionReport::default())
-            && (self.model == HostedModel::Haiku || reported.cache_write.is_none())
-            && reported.cached_fits(self.model)
+            && (self.request.hosted() == Some(HostedModel::Haiku) || reported.cache_write.is_none())
+            && reported.cached_fits(self.request.hosted())
             && known.all(|value| i64::try_from(value).is_ok())
     }
 
     /// Every quantity that applies, with where a known value comes from.
     fn units(&self) -> Vec<Unit> {
         let reported = &self.reported;
+        let model = self.request.hosted();
         // OpenAI and Anthropic bill all output tokens they report. What Groq bills for hidden
-        // reasoning is not documented.
-        let billable = match self.model {
-            HostedModel::Luna | HostedModel::Haiku => reported.output,
-            HostedModel::Gpt => None,
+        // reasoning is not documented. Nobody bills for a local model.
+        let billable = match model {
+            Some(HostedModel::Luna | HostedModel::Haiku) => reported.output,
+            Some(HostedModel::Gpt) | None => None,
         };
         let mut units = vec![
             ("input_tokens", "reported", reported.input),
@@ -368,7 +424,7 @@ impl CorrectionAttempt {
             ("output_tokens", "reported", reported.output),
             ("billable_output_tokens", "inferred", billable),
         ];
-        if self.model == HostedModel::Haiku {
+        if model == Some(HostedModel::Haiku) {
             units.push(("cache_write_tokens", "reported", reported.cache_write));
         }
         units
@@ -381,9 +437,40 @@ pub(crate) struct UsageSnapshot {
     /// The speech of the recording.
     pub attempts: Vec<UsageAttempt>,
     pub corrections: Vec<CorrectionAttempt>,
+    /// Whether a draft was sent to the correction model, also when that request is lost.
+    pub previewed: bool,
 }
 
 impl UsageSnapshot {
+    /// Whether `corrections` can belong to one recording, which keeps its correction model. What is
+    /// lost explains a missing request, never a wrong one.
+    fn corrections_agree(&self, live: bool) -> bool {
+        let corrections = &self.corrections;
+        let model = |attempt: &CorrectionAttempt| attempt.request.model();
+        let hosted = (corrections.iter()).any(|attempt| attempt.request.hosted().is_some());
+        let most = if hosted {
+            MAX_CORRECTIONS
+        } else {
+            MAX_LOCAL_CORRECTIONS
+        };
+        let draft = (corrections.iter())
+            .any(|attempt| attempt.request.purpose() == CorrectionPurpose::Preview);
+        // A correction or a draft that was sent is there, unless it is known to be lost.
+        let present = match self.correction {
+            UsageCorrection::Attempted { lost } => {
+                lost || (!corrections.is_empty() && self.previewed == draft)
+            }
+            _ => corrections.is_empty() && !self.previewed,
+        };
+        present
+            && corrections.len() <= most
+            && corrections.windows(2).all(|two| model(&two[0]) == model(&two[1]))
+            && (self.previewed || !draft)
+            // No hosted model gets a draft, and the draft of a live session is not corrected.
+            && !(self.previewed && (hosted || live))
+            && corrections.iter().all(CorrectionAttempt::is_possible)
+    }
+
     /// Whether this can be the usage of `record`, which `live` says was made for a live session.
     /// An entry is saved without usage rather than with wrong usage.
     pub(crate) fn is_valid(&self, record: &TranscriptRecord, live: bool) -> bool {
@@ -405,21 +492,14 @@ impl UsageSnapshot {
         let ids: BTreeSet<_> = (attempts.iter().map(|attempt| attempt.id))
             .chain(corrections.iter().map(|attempt| attempt.id))
             .collect();
-        // A correction that started is there, unless it is known to be lost.
-        let corrected = match self.correction {
-            UsageCorrection::Attempted { lost } => lost || !corrections.is_empty(),
-            _ => corrections.is_empty(),
-        };
         let hosted = attempts.iter().filter(|attempt| attempt.hosted.is_some());
         let most = UsageCoverage::of(record, live, attempts);
         attempts.len() <= MAX_ATTEMPTS
-            && corrections.len() <= MAX_CORRECTIONS
             && ids.len() == attempts.len() + corrections.len()
             && ids.iter().all(|id| {
                 id.get_version() == Some(Version::Random) && id.get_variant() == Variant::RFC4122
             })
-            && corrected
-            && corrections.iter().all(CorrectionAttempt::is_possible)
+            && self.corrections_agree(live)
             // A live session connects once, and only a local engine works after it.
             && (!live || (live_entry && hosted.count() <= 1))
             && attempts.iter().all(|attempt| {
@@ -526,19 +606,25 @@ fn insert(connection: &Connection, id: &str, usage: &UsageSnapshot) -> rusqlite:
         ])?;
         insert_units(&attempt_id, attempt.units())?;
     }
+    // A recording whose drafts were corrected while the user spoke says so on every correction.
+    let mode = if usage.previewed { "live" } else { "final" };
     for attempt in &usage.corrections {
         let attempt_id = attempt.id.to_string();
         let none = None::<bool>;
+        let charge = match attempt.request {
+            CorrectionRequest::Hosted(_) => "possible",
+            CorrectionRequest::Local(..) => "free",
+        };
         attempts.insert(params![
             id,
             attempt_id,
             "correction",
-            attempt.model.provider_name(),
-            attempt.model.id(),
-            "final",
-            "final",
+            attempt.request.provider(),
+            attempt.request.model(),
+            mode,
+            attempt.request.purpose().as_str(),
             attempt.outcome,
-            "possible",
+            charge,
             none,
             none,
             none

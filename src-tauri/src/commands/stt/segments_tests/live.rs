@@ -844,6 +844,10 @@ fn ai_correction_receives_the_live_text_once_after_replacements() {
         let result = release.await.unwrap().unwrap();
         f.check_saved(&request, &result, EDIT);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            saved_corrections(&f.db, &result.transcript.id),
+            local_corrections("cleanup.fast", &["final final succeeded"])
+        );
     });
 }
 

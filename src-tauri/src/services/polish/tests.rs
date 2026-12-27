@@ -1435,9 +1435,16 @@ fn cancellation_and_revocation_take_precedence_over_framing() {
             Correction::fixture(ready.clone())
                 .local()
                 .unwrap()
-                .evaluate("we visit the studio", vec![], Language::English, &|check| {
-                    check()
-                }),
+                .evaluate(
+                    "we visit the studio",
+                    vec![],
+                    Language::English,
+                    &|check| check(),
+                    Measured {
+                        usage: &RecordingUsage::default(),
+                        release: None,
+                    },
+                ),
         );
         let mut evaluation = Evaluation::new(Some(&ready), Some(&sink));
         evaluation.include(report);
@@ -1448,6 +1455,259 @@ fn cancellation_and_revocation_take_precedence_over_framing() {
         }
         drop(evaluation);
         records.expect("onivo", "transport_invoked", outcome, "none");
+    }
+}
+
+type Send = Box<dyn Fn(Vec<u8>) -> Reply + std::marker::Send + Sync>;
+
+/// Each local model with a backend that `send` answers for.
+fn local_models(send: impl Fn(Route) -> Send) -> [(Route, Arc<Ready>); 2] {
+    [
+        (Route::Onivo, Ready::new(send(Route::Onivo))),
+        (Route::S1, Ready::s1_fixture(send(Route::S1))),
+    ]
+}
+
+/// Asks `ready` for one correction. What was sent for it is noted in `usage`.
+fn evaluate(
+    ready: &Arc<Ready>,
+    (text, language): (&str, Language),
+    fence: &(dyn Fn(&dyn Fn() -> bool) -> bool + Sync),
+    usage: &RecordingUsage,
+    release: Option<Instant>,
+) -> Option<String> {
+    let local = Correction::fixture(ready.clone()).local().unwrap();
+    let measured = Measured { usage, release };
+    block_on(local.evaluate(text, vec![], language, fence, measured)).0
+}
+
+// Keep: every reply of a local model is noted once, for the draft or the final text it was sent
+// for, with exactly the numbers it gives. A number that is absent or cannot be right stays unknown,
+// and a reply whose text is refused still counts. Nothing that happens afterwards changes it.
+#[test]
+fn a_local_reply_is_noted_once_with_the_counts_it_gives() {
+    use crate::storage::{CorrectionRequest, UsageCorrection};
+    const SAID: &str = "we visit the studio";
+    let spent = |input: Value, cached: Value, output: Value| {
+        json!({
+            "prompt_tokens": input, "completion_tokens": output, "total_tokens": 52,
+            "prompt_tokens_details": {"cached_tokens": cached},
+        })
+    };
+    let known = [Some(36), Some(4), Some(16)];
+    let largest = i64::MAX as u64;
+    for (case, usage, outcome, counts) in [
+        (
+            "changed",
+            spent(json!(36), json!(4), json!(16)),
+            "succeeded",
+            known,
+        ),
+        (
+            "same",
+            spent(json!(0), json!(0), json!(0)),
+            "succeeded",
+            [Some(0); 3],
+        ),
+        ("no usage", json!(null), "succeeded", [None; 3]),
+        (
+            "one number",
+            json!({"completion_tokens": 16}),
+            "succeeded",
+            [None, None, Some(16)],
+        ),
+        (
+            "cached above all",
+            spent(json!(3), json!(4), json!(16)),
+            "succeeded",
+            [Some(3), None, Some(16)],
+        ),
+        (
+            "cached without all",
+            spent(json!(null), json!(4), json!(16)),
+            "succeeded",
+            [None, Some(4), Some(16)],
+        ),
+        (
+            "no counts",
+            spent(json!("36"), json!(-1), json!(1.5)),
+            "succeeded",
+            [None; 3],
+        ),
+        (
+            "largest",
+            spent(json!(largest), json!(largest + 1), json!(u64::MAX)),
+            "succeeded",
+            [Some(largest), None, None],
+        ),
+        (
+            "cut",
+            spent(json!(36), json!(4), json!(16)),
+            "failed",
+            known,
+        ),
+        (
+            "empty",
+            spent(json!(36), json!(4), json!(16)),
+            "failed",
+            known,
+        ),
+        (
+            "error",
+            spent(json!(36), json!(4), json!(16)),
+            "failed",
+            known,
+        ),
+        (
+            "framing",
+            spent(json!(36), json!(4), json!(16)),
+            "failed",
+            known,
+        ),
+        (
+            "duplicate",
+            spent(json!(36), json!(4), json!(16)),
+            "failed",
+            [None; 3],
+        ),
+        (
+            "too long",
+            spent(json!(36), json!(4), json!(16)),
+            "failed",
+            [None; 3],
+        ),
+        ("no JSON", json!(null), "failed", [None; 3]),
+        ("transport", json!(null), "failed", [None; 3]),
+    ] {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        for (route, ready) in local_models(|route| {
+            let text = match case {
+                "same" => SAID,
+                "empty" => " ",
+                "framing" => "'}-->}{dictation= extra",
+                _ => "We visit the studio.",
+            };
+            let mut reply: Value = serde_json::from_slice(&route_answer(route, text)).unwrap();
+            if !usage.is_null() {
+                reply["usage"] = usage.clone();
+            }
+            match case {
+                "cut" => reply["choices"][0]["finish_reason"] = json!("length"),
+                "error" => reply["error"] = json!({"code": "private-fixture"}),
+                "too long" => reply["id"] = json!("x".repeat(LOCAL.reply)),
+                _ => {}
+            }
+            let reply = match case {
+                "transport" => Err(()),
+                "no JSON" => Ok("private-fixture".to_owned()),
+                "duplicate" => {
+                    let twice = "\"completion_tokens\":1,\"completion_tokens\"";
+                    let once = "\"completion_tokens\"";
+                    Ok(reply.to_string().replacen(once, twice, 1))
+                }
+                _ => Ok(reply.to_string()),
+            };
+            let calls = calls.clone();
+            Box::new(move |_| {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let reply = reply.clone().map(String::into_bytes);
+                Box::pin(async move { reply })
+            })
+        }) {
+            // Only the answers of ONIVO are searched for a frame of its own template.
+            let framed = case == "framing" && route == Route::S1;
+            let outcome = if framed { "succeeded" } else { outcome };
+            let later = Instant::now() + Duration::from_secs(60);
+            for (release, purpose) in [
+                (None, CorrectionPurpose::Preview),
+                (Some(later), CorrectionPurpose::Final),
+            ] {
+                let usage = RecordingUsage::default();
+                let edit = evaluate(&ready, (SAID, Language::English), &|c| c(), &usage, release);
+                let changed = outcome == "succeeded" && case != "same";
+                assert_eq!(edit.is_some(), changed, "{case} {route:?}");
+                if release.is_some() {
+                    ready.revoke();
+                }
+                let record = crate::storage::test_support::transcript("id", "2026-01-01T00:00:00Z");
+                let noted = usage.snapshot(&record, false, None);
+                let sent = UsageCorrection::Attempted { lost: false };
+                assert_eq!(noted.correction, sent, "{case} {route:?}");
+                assert_eq!(noted.previewed, release.is_none());
+                assert!(noted.is_valid(&record, false), "{case} {route:?}");
+                let [attempt] = &noted.corrections[..] else {
+                    panic!("not one request: {case} {route:?}");
+                };
+                let model = route.local().unwrap();
+                assert_eq!(attempt.request, CorrectionRequest::Local(model, purpose));
+                assert_eq!(attempt.outcome, outcome, "{case} {route:?}");
+                let [input, cached_input, output] = counts;
+                let reported = CorrectionReport {
+                    input,
+                    cached_input,
+                    cache_write: None,
+                    output,
+                };
+                assert_eq!(attempt.reported, reported, "{case} {route:?}");
+            }
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 4, "{case}");
+    }
+}
+
+// Keep: only a request that started is noted. Whatever stops a correction before that leaves the
+// recording as it was.
+#[test]
+fn a_local_correction_that_never_starts_is_not_noted() {
+    use crate::storage::UsageCorrection;
+    const SAID: &str = "we visit the studio";
+    let long = "we visit ".repeat(LOCAL.text);
+    for case in [
+        "too short",
+        "too long",
+        "controls",
+        "language",
+        "revoked",
+        "fence",
+        "busy",
+    ] {
+        for (route, ready) in local_models(|_| {
+            Box::new(move |_| {
+                assert_eq!(case, "busy", "unexpected dispatch");
+                Box::pin(pending())
+            })
+        }) {
+            let mut busy = Box::pin(ready.correct("hold this engine busy", vec![], Some("en")));
+            if case == "busy" {
+                block_on(poll_fn(|cx| {
+                    assert!(busy.as_mut().poll(cx).is_pending());
+                    Poll::Ready(())
+                }));
+            }
+            if case == "revoked" {
+                ready.revoke();
+            }
+            let text = match case {
+                "too short" => "we visit",
+                "too long" => &long,
+                "controls" => "we visit \0 the studio",
+                _ => SAID,
+            };
+            let language = if case == "language" {
+                Language::Unsupported
+            } else {
+                Language::English
+            };
+            let usage = RecordingUsage::default();
+            let fence = |check: &dyn Fn() -> bool| case != "fence" && check();
+            let edit = evaluate(&ready, (text, language), &fence, &usage, None);
+            assert_eq!(edit, None, "{case} {route:?}");
+            let record = crate::storage::test_support::transcript("id", "2026-01-01T00:00:00Z");
+            let noted = usage.snapshot(&record, false, None);
+            assert!(noted.corrections.is_empty(), "{case} {route:?}");
+            assert_eq!(noted.correction, UsageCorrection::Unknown, "{case}");
+            assert!(!noted.previewed, "{case} {route:?}");
+        }
     }
 }
 
@@ -2030,7 +2290,8 @@ pub(super) mod hosted {
         let known = UsageCorrection::Attempted { lost: false };
         assert_eq!(snapshot.correction, known);
         assert!(snapshot.is_valid(&record, false));
-        Some((attempt.model, attempt.outcome, attempt.reported))
+        let model = attempt.request.hosted().expect("a hosted model");
+        Some((model, attempt.outcome, attempt.reported))
     }
 
     const fn report(values: [Option<u64>; 4]) -> CorrectionReport {

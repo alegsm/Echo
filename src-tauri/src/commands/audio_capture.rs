@@ -212,6 +212,8 @@ async fn start_capture_with<R: tauri::Runtime>(
         route.usage.correction = match (&polish, &route.correction) {
             (Some(_), None) if active => UsageCorrection::Skipped,
             (Some(_), None) => UsageCorrection::Disabled,
+            // Until it is asked, a local model has cost nothing.
+            (Some(_), Some(correction)) if correction.is_local() => UsageCorrection::Skipped,
             _ => UsageCorrection::Unknown,
         };
         route.activity = activity;

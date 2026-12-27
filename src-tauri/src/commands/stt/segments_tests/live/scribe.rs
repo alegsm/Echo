@@ -332,6 +332,11 @@ fn a_scribe_live_dictation_is_shown_corrected_saved_and_delivered_once() {
         let result = release.await.unwrap().unwrap();
         assert!(result.transcript.text == EDIT, "not the corrected text");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+        // The drafts of a live session are shown as they came.
+        assert_eq!(
+            saved_corrections(&f.db, &result.transcript.id),
+            local_corrections("cleanup.fast", &["final final succeeded"])
+        );
         let choices = f.check_live(&request, &result, words.len());
         // Only the 21 terms that fit were sent.
         assert_eq!(choices.as_deref(), Some("1 - 1 21"));

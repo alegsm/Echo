@@ -6,7 +6,7 @@ use super::{
     stitching, *,
 };
 use crate::services::polish::{
-    words, Evaluation, Language, Local, Report, Skip, MAX_BYTES, MIN_WORDS,
+    words, Evaluation, Language, Local, Measured, Report, Skip, MAX_BYTES, MIN_WORDS,
 };
 use crate::storage::MAX_TRANSCRIPT_BYTES;
 use std::{collections::VecDeque, ops::Range, sync::Weak, task::Poll, time::Duration};
@@ -304,6 +304,15 @@ struct Attempt {
     report: Report,
 }
 
+/// What a planned correction is for.
+#[derive(Clone, Copy)]
+enum Turn {
+    /// The draft of this generation. It starts only while that is still the newest one.
+    Preview(usize),
+    /// The final text, which waits until this moment.
+    Release(time::Instant),
+}
+
 struct Pending {
     anchor: Arc<Anchor>,
     work: Pin<Box<dyn Future<Output = (Option<String>, Report)> + Send>>,
@@ -315,8 +324,12 @@ impl Pending {
         job: &ActiveJob,
         local: Local,
         anchor: Anchor,
-        generation: Option<usize>,
+        turn: Turn,
     ) -> Self {
+        let (generation, release) = match turn {
+            Turn::Preview(generation) => (Some(generation), None),
+            Turn::Release(deadline) => (None, Some(deadline)),
+        };
         let owner = Arc::downgrade(owner);
         let job = job.clone();
         let anchor = Arc::new(anchor);
@@ -349,6 +362,10 @@ impl Pending {
                     writes,
                     Language::for_job(&job.settings),
                     &fence,
+                    Measured {
+                        usage: &job.settings.usage,
+                        release,
+                    },
                 )
                 .await
         });
@@ -966,7 +983,7 @@ async fn preview(
                 &job,
                 local.clone(),
                 anchor,
-                Some(generation),
+                Turn::Preview(generation),
             ));
         }
     }
@@ -1068,7 +1085,7 @@ impl SegmentedDictation {
                         job,
                         local.clone(),
                         anchor,
-                        None,
+                        Turn::Release(deadline),
                     ));
                     let outcome = active.work.as_mut().await;
                     if session.record(&source, outcome) {
@@ -1115,7 +1132,9 @@ impl SegmentedDictation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::dictation::usage::RecordingUsage;
     use crate::services::polish::{Correction, Ready};
+    use crate::storage::{CorrectionPurpose, CorrectionRequest, UsageCorrection};
 
     fn source(text: &str, quiet: bool) -> Source {
         let mut span = Span::whole(text.len());
@@ -1260,6 +1279,10 @@ mod tests {
             vec![],
             Language::English,
             &|check| check(),
+            Measured {
+                usage: &Default::default(),
+                release: None,
+            },
         ));
         let identity = Matcher::compile([("said", "said")]);
         for changed in [
@@ -1283,5 +1306,341 @@ mod tests {
             session.rebase(&different);
             assert!(session.pending.is_none() && session.book.is_empty());
         }
+    }
+
+    /// A dictation whose speech is already there.
+    struct Transcribed;
+
+    impl SegmentProvider for Transcribed {
+        fn transcribe(
+            &self,
+            _: FrozenJobSettings,
+            _: Arc<[u8]>,
+            _: DispatchGate,
+        ) -> ProviderFuture<'_> {
+            unreachable!()
+        }
+
+        fn transcribe_pair(
+            &self,
+            _: FrozenJobSettings,
+            _: Arc<[u8]>,
+            _: DispatchGate,
+        ) -> ProviderFuture<'_> {
+            unreachable!()
+        }
+
+        fn transcribe_whole(
+            &self,
+            _: FrozenJobSettings,
+            _: NativeAudioArtifact,
+            _: DispatchGate,
+        ) -> ProviderFuture<'_> {
+            unreachable!()
+        }
+    }
+
+    /// The first group of the text below, which is what the draft holds.
+    const DRAFT: &str =
+        "these twelve words can already start a preview before the recording ends today.";
+
+    /// A recording that ends while its draft is being corrected.
+    struct Stopping {
+        jobs: TranscriptionJobs,
+        run: Arc<SegmentedDictation>,
+        job: ActiveJob,
+        local: Local,
+        /// When each request started, in milliseconds.
+        sent: Arc<Mutex<Vec<u64>>>,
+        start: time::Instant,
+        text: String,
+    }
+
+    impl Stopping {
+        /// The model answers a request after `answer`.
+        fn new(answer: Duration) -> Self {
+            let start = time::Instant::now();
+            let sent = Arc::<Mutex<Vec<u64>>>::default();
+            let log = sent.clone();
+            let ready = Ready::s1_fixture(move |_| {
+                (log.lock().unwrap()).push(start.elapsed().as_millis() as u64);
+                Box::pin(async move {
+                    time::sleep(answer).await;
+                    let reply = serde_json::json!({"choices": [{"finish_reason": "stop",
+                        "message": {"role": "assistant", "content": "Corrected."}}]});
+                    Ok(reply.to_string().into_bytes())
+                })
+            });
+            let correction = Correction::fixture(ready);
+            let local = correction.local().unwrap();
+            let settings = FrozenJobSettings {
+                voice_isolation: false,
+                correction: Some(correction),
+                activity: Default::default(),
+                local: None,
+                fallback: None,
+                provider_id: Some(ProviderId::GroqWhisperTurbo),
+                live: false,
+                saved_key: None,
+                language_context: LanguageContext::Fixed("en".into()),
+                language: Some("en".into()),
+                prompt: None,
+                keyterms: Vec::new(),
+                options: Default::default(),
+                paste_after_transcription: true,
+                restore_clipboard: true,
+                diagnostics: false,
+                usage: Default::default(),
+            };
+            let request = JobRequest {
+                owner: "overlay".into(),
+                artifact_id: "artifact".into(),
+                session_id: "session".into(),
+                intent_id: "intent".into(),
+                artifact_intent_id: "intent".into(),
+                created_at: "2026-11-01T00:00:00Z".into(),
+            };
+            let jobs = TranscriptionJobs::default();
+            let job = jobs.admit_initial(request.clone(), settings).unwrap();
+            let admitted = job.clone();
+            let run = SegmentedDictation::new(
+                request,
+                jobs.clone(),
+                Arc::new(Transcribed),
+                Arc::new(move |_| Ok(admitted.clone())),
+            );
+            Self {
+                jobs,
+                run,
+                job,
+                local,
+                sent,
+                start,
+                text: format!("{DRAFT} {}", "we make plans together ".repeat(9).trim_end()),
+            }
+        }
+
+        /// The correction of the draft, planned and not started.
+        fn draft(&self) -> Pending {
+            let anchor = source(&self.text, true).anchor(0..DRAFT.len()).unwrap();
+            let turn = Turn::Preview(0);
+            Pending::new(&self.run, &self.job, self.local.clone(), anchor, turn)
+        }
+
+        async fn starts(&self, draft: &mut Pending) {
+            std::future::poll_fn(|cx| {
+                assert!(draft.work.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+        }
+
+        /// Ends the recording and hands `draft` over to the release, as its worker does.
+        async fn stop(&self, draft: Pending) -> Result<DictationCompletion, SttJobError> {
+            self.run.seal_preview();
+            let (changed, _changes) = mpsc::channel(1);
+            let (take, _handoff) = oneshot::channel();
+            let (send, session) = oneshot::channel();
+            let handed = Session {
+                pending: Some(draft),
+                ..Session::default()
+            };
+            assert!(send.send(handed).is_ok());
+            self.run.state.lock().unwrap().live.worker = Some(Worker {
+                changed,
+                take,
+                session,
+            });
+            let mut completion = DictationCompletion {
+                edit: None,
+                correction_notice: None,
+                corrections: Default::default(),
+                gap_ranges: vec![],
+                provider: TranscriptionResult {
+                    transcript: self.text.clone(),
+                    provider_id: Some(ProviderId::GroqWhisperTurbo),
+                    provider_model: ProviderId::GroqWhisperTurbo.model(),
+                    provider_ms: 0,
+                    edges: None,
+                },
+                partial: false,
+                credential_rejected: false,
+                credential: None,
+                has_speech: true,
+                stop_to_transcript_ms: 0,
+            };
+            let mut span = Span::whole(self.text.len());
+            span.quiet = true;
+            let (job, local) = (&self.job, self.local.clone());
+            let finished = self
+                .run
+                .finish_local(job, local, vec![span], &mut completion);
+            finished.await.map(|()| completion)
+        }
+
+        fn elapsed(&self) -> u64 {
+            self.start.elapsed().as_millis() as u64
+        }
+
+        fn usage(&self) -> &RecordingUsage {
+            &self.job.settings.usage
+        }
+
+        /// The purpose and the outcome of every request that is noted.
+        fn noted(&self) -> Vec<(CorrectionPurpose, &'static str)> {
+            let record = crate::storage::test_support::transcript("id", "2026-01-01T00:00:00Z");
+            let noted = self.usage().snapshot(&record, false, None);
+            assert!(noted.is_valid(&record, false));
+            let sent = self.sent.lock().unwrap().len();
+            assert_eq!(noted.corrections.len(), sent);
+            let known = UsageCorrection::Attempted { lost: false };
+            assert_eq!(noted.correction == known, sent > 0);
+            let request = |request| match request {
+                CorrectionRequest::Local(crate::services::polish::ModelId::S1, purpose) => purpose,
+                _ => panic!("another model"),
+            };
+            (noted.corrections.iter())
+                .map(|attempt| (request(attempt.request), attempt.outcome))
+                .collect()
+        }
+    }
+
+    fn paused(work: impl Future<Output = ()>) {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap()
+            .block_on(work)
+    }
+
+    const fn ms(ms: u64) -> Duration {
+        Duration::from_millis(ms)
+    }
+
+    const NEVER: Duration = ms(3_600_000);
+
+    // Keep: a draft that is dropped or fenced off before its limit was canceled, and at its limit or
+    // later it timed out, also when nobody looked at it for a while. One that was planned and never
+    // started leaves no trace, whether the recording ends or is gone.
+    #[test]
+    fn an_unfinished_draft_times_out_at_its_limit_and_is_canceled_before_it() {
+        use CorrectionPurpose::Preview;
+        paused(async {
+            for (end, after, polled, outcome) in [
+                ("drop", 999, false, "canceled"),
+                ("drop", 1_000, false, "timeout"),
+                ("drop", 5_000, false, "timeout"),
+                ("wait", 999, true, "timeout"),
+                ("late poll", 5_000, true, "timeout"),
+                ("cancel", 999, true, "canceled"),
+                ("cancel", 1_000, true, "timeout"),
+                ("revoke", 999, true, "canceled"),
+                ("revoke", 5_000, true, "timeout"),
+            ] {
+                let f = Stopping::new(NEVER);
+                let mut draft = f.draft();
+                assert_eq!(f.noted(), []);
+                f.starts(&mut draft).await;
+                assert_eq!(f.noted(), [(Preview, "pending")]);
+                time::advance(ms(after)).await;
+                match end {
+                    "cancel" => assert_eq!(f.jobs.cancel_owner("overlay").unwrap(), 1),
+                    "revoke" => (f.job.settings.correction.as_ref().unwrap()).ready.revoke(),
+                    _ => {}
+                }
+                if polled {
+                    assert_eq!(draft.work.as_mut().await.0, None);
+                }
+                drop(draft);
+                assert_eq!(f.noted(), [(Preview, outcome)], "{end} after {after} ms");
+                assert_eq!(*f.sent.lock().unwrap(), [0]);
+            }
+            for end in ["drop", "stop", "newer text", "gone"] {
+                let mut f = Stopping::new(NEVER);
+                let mut draft = f.draft();
+                match end {
+                    "stop" => f.run.seal_preview(),
+                    "newer text" => f.run.state.lock().unwrap().live.generation += 1,
+                    "gone" => {
+                        let other = Stopping::new(NEVER);
+                        f.run = other.run;
+                    }
+                    _ => {}
+                }
+                if end != "drop" {
+                    let (output, report) = draft.work.as_mut().await;
+                    assert!(output.is_none() && report.aborted(), "{end}");
+                }
+                drop(draft);
+                assert_eq!(f.noted(), [], "{end}");
+            }
+        });
+    }
+
+    // Keep: a draft that is under way when the recording ends stays a draft and keeps its own limit.
+    // The release waits for it, sends only what is left, and ends all of it one second after the
+    // recording did. A draft that never started is not sent for the release either.
+    #[test]
+    fn a_draft_that_crosses_the_stop_stays_a_draft_with_its_own_limit() {
+        use CorrectionPurpose::{Final, Preview};
+        paused(async {
+            for (case, answer, sent, during, noted, end) in [
+                (
+                    "no answer",
+                    NEVER,
+                    vec![0, 1_000],
+                    vec![(Preview, "timeout"), (Final, "pending")],
+                    vec![(Preview, "timeout"), (Final, "timeout")],
+                    1_400,
+                ),
+                (
+                    "answers",
+                    ms(600),
+                    vec![0, 600],
+                    vec![(Preview, "succeeded"), (Final, "succeeded")],
+                    vec![(Preview, "succeeded"), (Final, "succeeded")],
+                    1_200,
+                ),
+                (
+                    "canceled",
+                    NEVER,
+                    vec![0, 1_000],
+                    vec![(Preview, "timeout"), (Final, "pending")],
+                    vec![(Preview, "timeout"), (Final, "canceled")],
+                    1_300,
+                ),
+            ] {
+                let f = Stopping::new(answer);
+                let mut draft = f.draft();
+                f.starts(&mut draft).await;
+                time::sleep(ms(400)).await;
+                assert_eq!(f.noted(), [(Preview, "pending")]);
+                let stop = f.stop(draft);
+                let (result, ()) = futures_util::future::join(stop, async {
+                    time::sleep(ms(850)).await;
+                    assert_eq!(f.noted(), during, "{case}");
+                    if case == "canceled" {
+                        time::sleep(ms(50)).await;
+                        assert_eq!(f.jobs.cancel_owner("overlay").unwrap(), 1);
+                    }
+                })
+                .await;
+                assert_eq!(result.is_err(), case == "canceled");
+                if let Ok(done) = result {
+                    assert_eq!(done.edit.is_some(), case == "answers");
+                }
+                assert_eq!(*f.sent.lock().unwrap(), sent, "{case}");
+                assert_eq!(f.noted(), noted, "{case}");
+                assert_eq!(f.elapsed(), end.max(1_250), "{case}");
+            }
+
+            let f = Stopping::new(ms(100));
+            let done = f.stop(f.draft()).await.unwrap();
+            // The whole text fits into one request now.
+            assert_eq!(done.edit.unwrap().text(), "Corrected.");
+            assert_eq!(f.noted(), [(Final, "succeeded")]);
+            assert_eq!(*f.sent.lock().unwrap(), [0]);
+        });
     }
 }

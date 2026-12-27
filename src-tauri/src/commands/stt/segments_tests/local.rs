@@ -7,7 +7,6 @@ use crate::audio::{
 use crate::commands::local_models::{stop_local_engine, FileArgs, StopProof};
 use crate::commands::storage::settings::update_settings_with;
 use crate::services::apple_speech::AppleSpeech;
-use crate::services::dictation::usage::RecordingUsage;
 use crate::services::{
     local_models::{LocalModels, ModelId},
     runtime::EchoRuntime,
@@ -2210,7 +2209,7 @@ fn polish_recovery_retains_the_original_handle_through_history_and_delivery() {
     let _exclusive = HELPER.lock().unwrap();
     tauri::async_runtime::block_on(async {
         for mode in [
-            "local", "framing", "hosted", "revoked", "inactive", "invalid",
+            "local", "framing", "short", "hosted", "revoked", "inactive", "invalid",
         ] {
             let root = tempfile::tempdir().unwrap();
             let helper = root.path().join("fixture");
@@ -2235,10 +2234,15 @@ fn polish_recovery_retains_the_original_handle_through_history_and_delivery() {
             app.state::<EchoRuntime>()
                 .replace_persisted_settings(saved.revision, &saved.settings)
                 .unwrap();
+            // Two words are too few for a correction.
+            let heard = match mode {
+                "short" => "the sample",
+                _ => "we heard the sample",
+            };
             app.state::<EchoStorage>()
                 .save_replacement_rules(
                     1,
-                    &json!([{"heardAs":"sample","write":"we heard the sample","enabled":true}]),
+                    &json!([{"heardAs":"sample","write":heard,"enabled":true}]),
                 )
                 .unwrap();
             let hosted = matches!(mode, "hosted" | "revoked" | "invalid").then(HostedFixture::gpt);
@@ -2274,7 +2278,7 @@ fn polish_recovery_retains_the_original_handle_through_history_and_delivery() {
                     .unwrap();
             }
             let overlay = owner("overlay");
-            if matches!(mode, "local" | "framing") {
+            if matches!(mode, "local" | "framing" | "short") {
                 let count = calls.clone();
                 let ready = Ready::new(move |body| {
                     count.fetch_add(1, Ordering::SeqCst);
@@ -2341,8 +2345,11 @@ fn polish_recovery_retains_the_original_handle_through_history_and_delivery() {
                 .unwrap();
             assert_eq!(
                 result.transcript.text,
-                if matches!(mode, "revoked" | "inactive" | "framing" | "invalid") {
-                    "we heard the sample"
+                if matches!(
+                    mode,
+                    "revoked" | "inactive" | "framing" | "invalid" | "short"
+                ) {
+                    heard
                 } else {
                     OUTPUT
                 }
@@ -2355,6 +2362,7 @@ fn polish_recovery_retains_the_original_handle_through_history_and_delivery() {
                 "inactive" | "invalid" => {
                     records.expect("none", "not_started", "skipped", "inactive")
                 }
+                "short" => records.expect("onivo", "not_started", "skipped", "too_short"),
                 "revoked" => records.expect("hosted", "not_started", "revoked", "none"),
                 "framing" => {
                     records.expect("onivo", "transport_invoked", "failed", "response_framing")
@@ -2371,7 +2379,15 @@ fn polish_recovery_retains_the_original_handle_through_history_and_delivery() {
                     "attempted complete",
                     "groq openai/gpt-oss-20b final final succeeded possible",
                 ],
-                "invalid" => vec!["skipped complete"],
+                "invalid" | "short" => vec!["skipped complete"],
+                "local" => vec![
+                    "attempted complete",
+                    "local cleanup.fast final final succeeded free",
+                ],
+                "framing" => vec![
+                    "attempted complete",
+                    "local cleanup.fast final final failed free",
+                ],
                 _ => vec!["unknown unmeasured"],
             };
             let saved = saved_corrections(&fixture.db, &result.transcript.id);

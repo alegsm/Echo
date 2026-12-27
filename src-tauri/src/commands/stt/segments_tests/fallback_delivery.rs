@@ -1119,16 +1119,24 @@ fn canceling_or_quitting_during_the_local_run_saves_and_keeps_nothing() {
 
 // Keep: an interrupted recording waits for the user. Recovering it sends the rest of it to the
 // provider once, and a failure there may end with the local model, in History only. The entry keeps
-// what was sent before the interruption, and no piece is sent twice.
+// what was sent before the interruption, a corrected draft included, and no piece is sent twice.
 #[test]
 fn an_interrupted_recording_runs_locally_only_after_the_user_recovers_it() {
     tauri::async_runtime::block_on(async {
-        for sent_before in [0, 1] {
-            let f = Fixture::new(words("hosted sample"));
+        for (sent_before, corrected) in [(0, false), (1, false), (1, true)] {
+            let f = Fixture::new(words(if corrected { DRAFT } else { "hosted sample" }));
+            let asked = Arc::default();
+            if corrected {
+                turn_on(&f.app, exclaiming(&asked));
+            }
             let session_id = f.start("first").await;
             if sent_before == 1 {
                 f.speak();
-                wait_until(|| f.preview() == ["hosted replaced"]).await;
+                if corrected {
+                    wait_until(|| f.preview().last() == Some(&format!("{DRAFT}!"))).await;
+                } else {
+                    wait_until(|| f.preview() == ["hosted replaced"]).await;
+                }
             }
             f.server.answer(Reply::Http(500, "{}".into()));
             f.feed(&[0.2; 16_000]);
@@ -1152,6 +1160,8 @@ fn an_interrupted_recording_runs_locally_only_after_the_user_recovers_it() {
             assert_eq!(BTreeSet::from_iter(&pieces).len(), sent_before + 1);
             assert_eq!(f.server.samples(), pieces[..sent_before]);
             assert_eq!(f.helper.counts(), (0, 0, 0));
+            let drafts: &[&str] = if corrected { &[DRAFT] } else { &[] };
+            assert_eq!(*asked.lock().unwrap(), drafts);
             let result = interrupted_action(
                 f.app.handle(),
                 &owner("overlay"),
@@ -1163,7 +1173,14 @@ fn an_interrupted_recording_runs_locally_only_after_the_user_recovers_it() {
             .unwrap()
             .unwrap();
             let text = vec!["we all heard replaced"; pieces.len()].join(" ");
-            assert_eq!(result.transcript.text, text);
+            if corrected {
+                assert_eq!(result.transcript.text, format!("{text}!"));
+                assert_eq!(*asked.lock().unwrap(), [DRAFT, &text]);
+                let saved = saved_corrections(&f.db, &result.transcript.id);
+                assert_eq!(saved, draft_and_final());
+            } else {
+                assert_eq!(result.transcript.text, text);
+            }
             assert_eq!(
                 result.transcript.fallback_from.as_deref(),
                 Some(HOSTED.as_str())
@@ -1179,9 +1196,10 @@ fn an_interrupted_recording_runs_locally_only_after_the_user_recovers_it() {
                 .map(|piece| format!("{LOCAL_MODEL_Q8} fallback succeeded {piece}"));
             let runs = Vec::from_iter(runs);
             assert_eq!(f.heard_runs(0), runs);
+            let correction = if corrected { "attempted" } else { "unknown" };
             assert_eq!(
                 saved_usage(&f.db, &result.transcript.id),
-                ("complete unknown".into(), runs)
+                (format!("complete {correction}"), runs)
             );
             let jobs = f.app.state::<TranscriptionJobs>();
             let proof = AttemptProof {
@@ -1267,14 +1285,16 @@ fn local_text_passes_once_through_the_correction_that_is_still_allowed() {
                 assert_eq!(saved_usage(&f.db, id).1, f.heard_runs(0), "{case}");
                 assert_eq!(f.requests(&result), [request_of("failed")], "{case}");
                 f.check_local(&request, &result, text);
-                // A local correction is not measured.
-                let expected = if case == "hosted" {
-                    vec![
+                let expected = match case {
+                    "local" => vec![
+                        "attempted complete",
+                        "local cleanup.fast final final succeeded free",
+                    ],
+                    "hosted" => vec![
                         "attempted complete",
                         "groq openai/gpt-oss-20b final final succeeded possible",
-                    ]
-                } else {
-                    vec!["unknown unmeasured"]
+                    ],
+                    _ => vec!["unknown unmeasured"],
                 };
                 assert_eq!(saved_corrections(&f.db, id), expected, "{case}");
             }
@@ -1730,6 +1750,87 @@ fn a_preview_task_that_runs_late_does_not_cancel_the_correction_of_the_local_tex
         let result = f.execute(&request).await.unwrap();
         f.check_local(&request, &result, EDIT);
         assert_eq!(f.history(), 1);
+        // The draft was too late to be sent, and the final text was sent once.
+        assert_eq!(
+            saved_corrections(&f.db, &result.transcript.id),
+            local_corrections("cleanup.fast", &["final final succeeded"])
+        );
+    });
+}
+
+/// What the provider hears when its text is long enough for a correction.
+const DRAFT: &str = "when we finish our work for the day we go to town.";
+
+/// A local model that ends every text with an exclamation mark and notes in `asked` what it got.
+fn exclaiming(asked: &Arc<Mutex<Vec<String>>>) -> Arc<Ready> {
+    let seen = asked.clone();
+    Ready::new(move |body| {
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        let said = body["messages"][1]["content"].as_str().unwrap();
+        let said: Value = serde_json::from_str(said).unwrap();
+        let said = said["dictation"].as_str().unwrap().to_owned();
+        let content = json!({"dictation": format!("{said}!")}).to_string();
+        seen.lock().unwrap().push(said);
+        let reply = json!({
+            "choices": [{"finish_reason": "stop", "message": {
+                "role": "assistant", "content": content}}],
+            "usage": {"prompt_tokens": 90, "completion_tokens": 12}
+        });
+        Box::pin(async move { Ok(reply.to_string().into_bytes()) })
+    })
+}
+
+/// What [`saved_corrections`] gives after [`exclaiming`] corrected one draft and the final text.
+fn draft_and_final() -> Vec<String> {
+    let mut expected = local_corrections(
+        "cleanup.fast",
+        &["live preview succeeded", "live final succeeded"],
+    );
+    // Both replies gave the same counts.
+    let counted = ["input_tokens 90 reported", "output_tokens 12 reported"];
+    expected.extend(
+        counted
+            .iter()
+            .flat_map(|counted| [*counted; 2])
+            .map(String::from),
+    );
+    expected
+}
+
+// Keep: a draft that was corrected before the provider failed belongs to the recording, also when
+// the local model fails after it and only the retry gives the text. The retry corrects that text
+// itself, and the entry names both requests beside every RUN.
+#[test]
+fn a_retry_saves_the_corrected_draft_beside_its_own_correction() {
+    const LOCAL: &str = "we all heard replaced we all heard replaced";
+    tauri::async_runtime::block_on(async {
+        let f = Fixture::new(words(DRAFT));
+        let asked = Arc::default();
+        turn_on(&f.app, exclaiming(&asked));
+        *f.helper.fail_run.lock().unwrap() = Some(0);
+        let session = f.start("first").await;
+        f.speak();
+        wait_until(|| f.preview().last() == Some(&format!("{DRAFT}!"))).await;
+        f.server.answer(Reply::Http(500, "{}".into()));
+        f.speak();
+        wait_until(|| f.pending("first")).await;
+        let request = f.stop("first", session);
+        let error = f.execute(&request).await.unwrap_err();
+        assert_eq!(*asked.lock().unwrap(), [DRAFT]);
+        let token = error.recovery.expect("a retry").token;
+        let result = f.retry(&request, &token, false).await.unwrap().unwrap();
+        f.check_local(&request, &result, &format!("{LOCAL}!"));
+        assert_eq!(*asked.lock().unwrap(), [DRAFT, LOCAL]);
+        let id = &result.transcript.id;
+        assert_eq!(saved_corrections(&f.db, id), draft_and_final());
+        let (known, runs) = saved_usage(&f.db, id);
+        assert_eq!(known, "complete attempted");
+        let run = |outcome| format!("{LOCAL_MODEL_Q8} fallback {outcome} 40000");
+        assert_eq!(runs, [run("failed"), run("succeeded"), run("succeeded")]);
+        assert_eq!(
+            f.requests(&result),
+            ["failed", "succeeded"].map(|outcome| request_with(outcome, 40_000))
+        );
     });
 }
 

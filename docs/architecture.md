@@ -593,12 +593,12 @@ Provider requests use [the shared HTTP client](../src-tauri/src/providers/mod.rs
 
 ### Usage of a saved entry
 
-Three optional tables in [database.rs](../src-tauri/src/storage/database.rs) hold what one saved entry used for speech and AI Correction. Echo measures local speech, the speech requests of Regular recordings, the connections of Live ones and the final correction by a hosted model. It also records when correction was off or skipped. It does not measure corrections by a local model or drafts of any model yet. No command returns these rows.
+Three optional tables in [database.rs](../src-tauri/src/storage/database.rs) hold what one saved entry used for speech and AI Correction. Echo measures local speech, the speech requests of Regular recordings, the connections of Live ones, every correction request to a local model and the final correction by a hosted one. It also records when correction was off or skipped. A local model corrects drafts of Local and Regular recordings while the user speaks. The drafts of a Live recording are never corrected, and a hosted model never gets a draft. No command returns these rows.
 
 | Table | One row for each | Holds |
 | --- | --- | --- |
 | `transcript_usage` | measured entry | How complete the speech and correction evidence is, and whether correction was `disabled`, `skipped`, `attempted` or `unknown`. |
-| `transcript_usage_attempts` | request sent to a provider or local engine, or live connection | Stage, provider, model, mode, purpose, outcome, charge state and up to three request options. |
+| `transcript_usage_attempts` | request that Echo gave to its HTTP client or to a local speech engine, or live connection. The row does not prove that a provider received it. | Stage, provider, model, mode, purpose, outcome, charge state and up to three request options. |
 | `transcript_usage_units` | kind of quantity of an attempt | A whole number and its source. |
 
 History owns these rows. Each attempt has its own random UUID, separate from the transcript, job, delivery and provider IDs, so a retry, a repair, a local fallback and a measured correction count once each. The tables have no column for prices, audio, prompts, transcript text, credentials or provider response IDs. The length of the recording stays in `transcripts.duration_ms`.
@@ -621,9 +621,9 @@ Correction has its own state and coverage. What is lost of one stage does not ch
 | Correction | Coverage | Meaning |
 | --- | --- | --- |
 | `disabled` | `complete` | AI Correction was off when the recording started, whatever the settings say later. |
-| `skipped` | `complete` | The instructions or the model could not be used at the start, or Echo held the final request back and told the user. |
-| `attempted` | `complete`, or `incomplete` when the attempt was lost or has not ended | Echo gave the final request for a hosted model to its HTTP client. This outranks a notice to the user. |
-| `unknown` | `unmeasured` | Everything else, for example a local model, or a hosted request that ended before the HTTP client got it. |
+| `skipped` | `complete` | The instructions or the model could not be used at the start, or Echo held the final request back and told the user, or a selected local model was never asked, for example because the text was too short. |
+| `attempted` | `complete`, or `incomplete` when the attempt was lost or has not ended | Echo gave a request for a local model, or the final request for a hosted one, to its HTTP client. This outranks a notice to the user. |
+| `unknown` | `unmeasured` | Everything else, for example a hosted request that ended before the HTTP client got it, or a recording that started before Echo had set up its correction models. |
 
 An `attempted` entry can be `incomplete` without an attempt below it. Then the HTTP client got a request, but nothing else about it could be noted. `attempted` does not say that the provider received the request: a connection that failed counts too.
 
@@ -693,13 +693,35 @@ The numbers come from `usage` in a reply with status 200 that Echo can read as J
 
 A whole input is therefore `input_tokens` alone for Groq and OpenAI, and the sum of the first three kinds for Anthropic. A cached part above its input is dropped. The output already includes hidden reasoning, which Echo neither adds nor stores apart. Echo never counts tokens from the text.
 
-**The lists.** The speech list holds at most 903 attempts. A recording without a local fallback needs up to 606: two for each of 301 pieces, three repairs and one for the whole recording. One with a local fallback needs up to 903: each piece once at the provider and in two passes of the local model. In Live, one connection takes the place of the pieces at the provider. The final correction has a list of its own for one attempt, because a recording is corrected once, also after a retry or a recovery. With correction off, nothing touches that list. Measuring never waits. An attempt that does not fit or meets a busy list is lost, and the coverage of its stage is then `incomplete`.
+**Local correction.** Every request to ONIVO (`cleanup.fast`) or S1-mini (`s1-mini`) adds one attempt with the stage `correction`, the provider `local` and the charge `free`. [polish.rs](../src-tauri/src/services/polish.rs) adds it after the last checks, right before the HTTP client starts the request to the model’s own process on this computer. Text that is too short or too long, a language the model does not take, a busy slot, a permission that ended and a planned draft that newer text or the end of the recording overtook add nothing.
 
-**Saving.** [storage/usage.rs](../src-tauri/src/storage/usage.rs) writes the rows in a savepoint of the transaction that adds the entry. Usage that contradicts itself or its entry is not written. A Live entry needs Scribe v3 or Nova-3 as its provider, with the live model of that provider or a local fallback after it, also when no connection was noted. If SQLite refuses the rows, only the savepoint is undone. If that also fails, or SQLite has ended the transaction, Echo confirms that nothing of it is left and saves the entry once more without usage. Either way History gets one entry and one new revision, and the entry is unmeasured. A failed History save writes neither. Saving the same entry again changes nothing.
+The purpose is set at that moment. It is `preview` for a draft and `final` for a part of the final text. A draft that is under way when the recording ends stays a `preview`. If its answer becomes part of the final text, no request is added. A draft that Echo throws away keeps its attempt. The mode is the same for all corrections of an entry: `live` when at least one draft was sent, and `final` otherwise. Here `live` means that text was corrected while the user spoke. It says nothing about Live transcription.
+
+| Outcome | What happened |
+| --- | --- |
+| `succeeded` | The reply holds a usable text, also when it changes nothing or Echo does not use it. |
+| `failed` | An error status, no connection, or a reply that is too large, cut or unreadable. For ONIVO, also a reply to which it added response framing. |
+| `timeout` | The time limit passed before the answer was complete. |
+| `canceled` | The permission ended, or the request was dropped before its limit, for example because the dictation was canceled. |
+
+A draft has one second from its start, also when the recording ends meanwhile. A part of the final text has one second as well, but never longer than one second after the release started to wait. Measuring reads these limits and changes none of them.
+
+| Kind | Where the number of a local correction comes from |
+| --- | --- |
+| `input_tokens` | Reported: `prompt_tokens`. |
+| `cached_input_tokens` | Reported: `prompt_tokens_details.cached_tokens`, a part of the input. |
+| `output_tokens` | Reported: `completion_tokens`. |
+| `billable_output_tokens` | Unavailable: nobody bills for a local model. |
+
+A count that the reply lacks is `unavailable`, not zero. The attempt is `free` either way.
+
+**The lists.** The speech list holds at most 903 attempts. A recording without a local fallback needs up to 606: two for each of 301 pieces, three repairs and one for the whole recording. One with a local fallback needs up to 903: each piece once at the provider and in two passes of the local model. In Live, one connection takes the place of the pieces at the provider. Corrections have a list of their own. It holds one attempt for a hosted model, because the final text is corrected once, also after a retry or a recovery. For a local model it holds 903, which is three for each of 301 pieces. Speech that keeps changing can need more. Then the first 903 stay and the correction is `incomplete`. Echo also notes apart from the list that a draft was sent, so the mode is right when the row of that draft is lost. With correction off, nothing touches that list. Measuring never waits. An attempt that does not fit or meets a busy list is lost, and the coverage of its stage is then `incomplete`.
+
+**Saving.** [storage/usage.rs](../src-tauri/src/storage/usage.rs) writes the rows in a savepoint of the transaction that adds the entry. Usage that contradicts itself or its entry is not written. A Live entry needs Scribe v3 or Nova-3 as its provider, with the live model of that provider or a local fallback after it, also when no connection was noted. All corrections of an entry need the same model. If SQLite refuses the rows, only the savepoint is undone. If that also fails, or SQLite has ended the transaction, Echo confirms that nothing of it is left and saves the entry once more without usage. Either way History gets one entry and one new revision, and the entry is unmeasured. A failed History save writes neither. Saving the same entry again changes nothing.
 
 **Units.** Each kind names its unit: 16 kHz samples, milliseconds, terms or tokens. Kinds can overlap, such as `input_tokens` and `cached_input_tokens`, so adding them together can count the same usage twice. A quantity is `reported` by the provider, `measured` by Echo or `inferred` from a known rule. `unavailable` stores no number. A missing kind does not apply to the attempt, and a stored zero is a real zero.
 
-**Charges.** An attempt is `free` only when its provider is `local`. A hosted request or connection is `possible`, `confirmed` or `unknown`, also after a timeout or a cancellation. Only billing evidence makes it `confirmed`. Echo has none, so it saves every one of them as `possible`.
+**Charges.** An attempt is `free` only when its provider is `local`, and Echo saves every local one as `free`. A hosted request or connection is `possible`, `confirmed` or `unknown`, also after a timeout or a cancellation. Only billing evidence makes it `confirmed`. Echo has none, so it saves every one of them as `possible`.
 
 **Dispatch.** A speech attempt uses the provider `local` exactly when its mode is `local`, and the purpose `stream` exactly when its mode is `live`. Correction can run on a local or hosted provider in either of its modes, `live` or `final`.
 

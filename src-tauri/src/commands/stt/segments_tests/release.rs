@@ -1,5 +1,4 @@
 use super::*;
-use crate::services::dictation::usage::RecordingUsage;
 use crate::storage::UsageCorrection;
 
 #[test]
@@ -496,6 +495,7 @@ fn local_polish_runs_once_after_writes_and_cancel_drops_the_request() {
                 ..Default::default()
             });
             let current = Arc::new(Mutex::new(settings()));
+            let usage = current.lock().unwrap().usage.clone();
             let run = dictation_from(&jobs, provider, published.clone(), current.clone());
             run.bind_replacements(Arc::new(Matcher::compile([("studio", "North  Studio")])));
             let calls = Arc::new(AtomicUsize::new(0));
@@ -547,6 +547,11 @@ fn local_polish_runs_once_after_writes_and_cancel_drops_the_request() {
                     result.edit.unwrap().into_live_text().unwrap(),
                     "We visit North  Studio every week on our way to the local market."
                 );
+                // The release took the answer of the draft and asked for nothing.
+                assert_eq!(
+                    stored_corrections(&usage, 1),
+                    local_corrections("cleanup.fast", &["live preview succeeded"])
+                );
             }
             assert_eq!(calls.load(Ordering::SeqCst), 1);
         }
@@ -576,6 +581,7 @@ fn final_offsets_follow_the_committed_text_even_after_a_release_tail_or_revocati
                 ..Default::default()
             });
             let current = Arc::new(Mutex::new(settings()));
+            let usage = current.lock().unwrap().usage.clone();
             let run = dictation_from(&jobs, provider, published.clone(), current.clone());
             run.bind_replacements(Arc::new(Matcher::compile([
                 ("git hub", "GitHub"),
@@ -643,6 +649,14 @@ fn final_offsets_follow_the_committed_text_even_after_a_release_tail_or_revocati
             let record = stored.unwrap();
             assert!(record.get("corrections").is_none());
             assert_eq!(record["text"], row.text);
+            // The model answered, whatever came of its text and of the entry afterwards.
+            let expected = if hosted.is_some() {
+                let sent = "groq openai/gpt-oss-20b final final succeeded possible";
+                vec!["attempted complete".into(), sent.into()]
+            } else {
+                local_corrections("cleanup.fast", &["final final succeeded"])
+            };
+            assert_eq!(stored_corrections(&usage, 1), expected, "{mode}");
             let replacement = json!({"start":9,"end":15,"fromStart":9,"fromEnd":12});
             if mode == "large" {
                 assert_eq!(row.text, "x ".repeat(8_100));
@@ -1487,6 +1501,7 @@ fn late_preview_cannot_replace_new_speech_or_a_longer_winner() {
                 ..Default::default()
             });
             let current = Arc::new(Mutex::new(settings()));
+            let usage = current.lock().unwrap().usage.clone();
             let run = dictation_from(&jobs, provider, events.clone(), current.clone());
             if longer {
                 run.bind_replacements(Arc::new(Matcher::compile([
@@ -1559,6 +1574,17 @@ fn late_preview_cannot_replace_new_speech_or_a_longer_winner() {
                 (!longer).then_some(corrected)
             );
             assert_eq!(calls.lock().unwrap().len(), 2);
+            // The draft that new speech replaced was sent too. That the user switched the model off
+            // after the last answer takes nothing back.
+            let first = if longer {
+                "live preview canceled"
+            } else {
+                "live preview succeeded"
+            };
+            assert_eq!(
+                stored_corrections(&usage, 2),
+                local_corrections("cleanup.fast", &[first, "live preview succeeded"])
+            );
         }
     });
 }
@@ -1584,6 +1610,7 @@ fn seal_transfers_one_inflight_request_and_release_uses_one_deadline() {
             ..Default::default()
         });
         let current = Arc::new(Mutex::new(settings()));
+        let usage = current.lock().unwrap().usage.clone();
         let run = dictation_from(&jobs, provider, events.clone(), current.clone());
         let calls = Arc::new(AtomicUsize::new(0));
         let count = calls.clone();
@@ -1603,7 +1630,13 @@ fn seal_transfers_one_inflight_request_and_release_uses_one_deadline() {
         assert!(done.edit.is_none());
         assert!(done.provider.transcript.ends_with("words follow"));
         assert_eq!(events.lock().unwrap().len(), 1);
-        assert!(calls.load(Ordering::SeqCst) <= 2);
+        let calls = calls.load(Ordering::SeqCst);
+        assert!(calls <= 2);
+        let sent = ["live preview timeout", "live final timeout"];
+        assert_eq!(
+            stored_corrections(&usage, calls),
+            local_corrections("cleanup.fast", &sent[..calls])
+        );
     });
 }
 
@@ -1638,6 +1671,7 @@ fn failed_and_unchanged_phrases_do_not_spin_or_repeat_at_release() {
                 diagnostics: true,
                 ..settings()
             }));
+            let usage = current.lock().unwrap().usage.clone();
             let frozen = current.clone();
             let run = SegmentedDictation::new_with_publisher(
                 request(),
@@ -1687,6 +1721,17 @@ fn failed_and_unchanged_phrases_do_not_spin_or_repeat_at_release() {
             assert_eq!(done.edit.unwrap().text(), expected);
             assert_eq!(calls.load(Ordering::SeqCst), 5);
             records.expect("onivo", "transport_invoked", "accepted", "response_framing");
+            // No connection, no answer, the same text, and the frame before or after an edit.
+            let (failed, read) = ("live preview failed", "live preview succeeded");
+            let [fourth, fifth] = if framing_first {
+                [failed, read]
+            } else {
+                [read, failed]
+            };
+            assert_eq!(
+                stored_corrections(&usage, 5),
+                local_corrections("cleanup.fast", &[failed, failed, read, fourth, fifth])
+            );
         }
     });
 }
@@ -1709,6 +1754,7 @@ fn repaired_and_recovered_occurrences_do_not_inherit_preview_edits() {
                 ..Default::default()
             });
             let current = Arc::new(Mutex::new(settings()));
+            let usage = current.lock().unwrap().usage.clone();
             let run = dictation_from(&jobs, provider, events.clone(), current.clone());
             let calls = Arc::new(AtomicUsize::new(0));
             let count = calls.clone();
@@ -1750,6 +1796,13 @@ fn repaired_and_recovered_occurrences_do_not_inherit_preview_edits() {
                 } else {
                     2
                 }
+            );
+            let calls = calls.load(Ordering::SeqCst);
+            let sent = ["live preview succeeded", "live final succeeded"];
+            assert_eq!(
+                stored_corrections(&usage, calls),
+                local_corrections("cleanup.fast", &sent[..calls]),
+                "{mode}"
             );
         }
     });
@@ -2164,6 +2217,7 @@ fn dynamic_correction_keeps_trailing_speech_and_skips_s1() {
                 diagnostics: true,
                 ..settings()
             }));
+            let usage = current.lock().unwrap().usage.clone();
             let frozen = current.clone();
             let run = SegmentedDictation::new_with_publisher(
                 request(),
@@ -2226,6 +2280,7 @@ fn dynamic_correction_keeps_trailing_speech_and_skips_s1() {
                 assert!(calls.lock().unwrap().is_empty());
                 assert!(done.edit.is_none());
                 records.expect("s1", "not_started", "skipped", "unsupported_language");
+                assert_eq!(stored_corrections(&usage, 0), ["unknown unmeasured"]);
             } else {
                 assert_eq!(done.edit.unwrap().text(), last);
                 assert_eq!(
@@ -2236,6 +2291,10 @@ fn dynamic_correction_keeps_trailing_speech_and_skips_s1() {
                     ]
                 );
                 records.expect("onivo", "transport_invoked", "accepted", "none");
+                assert_eq!(
+                    stored_corrections(&usage, 2),
+                    local_corrections("cleanup.fast", &["live preview succeeded"; 2])
+                );
             }
         }
     });
@@ -2266,6 +2325,7 @@ fn consecutive_local_groups_send_only_the_current_target_and_never_reopen_a_tail
                 ..Default::default()
             });
             let current = Arc::new(Mutex::new(settings()));
+            let usage = current.lock().unwrap().usage.clone();
             let run = dictation_from(&jobs, provider, events.clone(), current.clone());
             run.bind_replacements(Arc::new(Matcher::compile([("studio", "North  Studio")])));
             let calls = Arc::new(AtomicUsize::new(0));
@@ -2331,6 +2391,11 @@ fn consecutive_local_groups_send_only_the_current_target_and_never_reopen_a_tail
                 format!("{FIRST}! {SECOND}! one last thought")
             );
             assert_eq!(calls.load(Ordering::SeqCst), 2);
+            let model = if s1 { "s1-mini" } else { "cleanup.fast" };
+            assert_eq!(
+                stored_corrections(&usage, 2),
+                local_corrections(model, &["live preview succeeded"; 2])
+            );
         }
     });
 }

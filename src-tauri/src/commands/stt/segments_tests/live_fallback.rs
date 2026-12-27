@@ -427,6 +427,63 @@ fn what_is_not_a_failure_of_the_provider_never_starts_the_local_model() {
     }
 }
 
+// Keep: the text of the local model that took over is corrected like any other. Its one request is
+// saved beside the broken connection and the RUNs, and what the provider had shown was never sent.
+#[test]
+fn the_correction_of_a_text_that_took_over_is_saved_beside_both_kinds_of_speech() {
+    use crate::services::polish::Ready;
+    const EDIT: &str = "Todo lo que se dijo.";
+    run(async {
+        let f = Local::new(Protocol::Json);
+        f.patch(json!({"languageMode": "dynamic", "favoriteLanguages": ["es", "en"]}));
+        const SAID: &str = "todos dijimos lo que se escucha";
+        *f.helper.words.lock().unwrap() = Some(SAID);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let ready = Ready::new(move |body| {
+            count.fetch_add(1, Ordering::SeqCst);
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let expected = json!({"dictation": SAID}).to_string();
+            assert!(body["messages"][1]["content"] == expected, "another text");
+            let content = json!({"dictation": EDIT}).to_string();
+            let reply = json!({"choices": [{"finish_reason": "stop", "message": {
+                "role": "assistant", "content": content}}]});
+            Box::pin(async move { Ok(reply.to_string().into_bytes()) })
+        });
+        turn_on(&f.app, ready);
+        let session = f.start("one").await.unwrap();
+        let mut peer = f.connect().await;
+        f.speak(SECOND);
+        peer.interim(
+            0,
+            "todo lo que el proveedor dice antes de fallar en esta prueba tan larga",
+        )
+        .await;
+        until(|| !f.shown().is_empty()).await;
+        peer.failure("fixture_failed").await;
+        f.switches("one").await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let request = f.stop("one", &session);
+        let result = f.release(&request).await.unwrap().unwrap();
+        assert!(result.transcript.text == EDIT, "not the corrected text");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let id = &result.transcript.id;
+        assert_eq!(
+            saved_corrections(&f.db(), id),
+            local_corrections("cleanup.fast", &["final final succeeded"])
+        );
+        let runs = vec![format!("{LOCAL_MODEL_Q8} fallback succeeded {SECOND}")];
+        assert_eq!(
+            saved_usage(&f.db(), id),
+            ("complete attempted".into(), runs)
+        );
+        let sent = saved_requests(&f.db(), id);
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].starts_with("nova-3-live stream failed "));
+        f.check_delivered(&request, &result);
+    });
+}
+
 // Keep: a recording without speech gives the local model nothing to do, so no engine opens.
 #[test]
 fn a_silent_recording_whose_provider_failed_reports_that_it_was_silent() {

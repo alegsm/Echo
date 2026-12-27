@@ -1,6 +1,6 @@
-//! What one recording sent to a provider or to local speech engines, and its final correction by a
-//! hosted model, kept in memory until its History entry is saved. It holds counts, choices, model
-//! names and random IDs, never audio, text, keys or replies.
+//! What one recording sent to a provider or to local speech engines, and to the model that corrects
+//! its text, kept in memory until its History entry is saved. It holds counts, choices, model names
+//! and random IDs, never audio, text, keys or replies.
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
@@ -10,10 +10,11 @@ use tokio::time::Instant;
 
 use super::{MAX_SEAM_REPAIRS, MAX_SEGMENTS};
 use crate::providers::ProviderId;
-use crate::services::polish::{HostedModel, Notice};
+use crate::services::polish::{HostedModel, ModelId, Notice};
 use crate::storage::{
-    CorrectionAttempt, CorrectionReport, HostedUsage, TranscriptRecord, UsageAttempt,
-    UsageCorrection, UsageCoverage, UsagePurpose, UsageReport, UsageSnapshot,
+    CorrectionAttempt, CorrectionPurpose, CorrectionReport, CorrectionRequest, HostedUsage,
+    TranscriptRecord, UsageAttempt, UsageCorrection, UsageCoverage, UsagePurpose, UsageReport,
+    UsageSnapshot,
 };
 
 /// The most attempts one recording can need. Without a local fallback that is every piece twice,
@@ -32,6 +33,11 @@ pub(crate) const MAX_ATTEMPTS: usize = {
 /// The most final corrections one recording can send to a hosted model. Only recognized speech is
 /// corrected, also after a retry or a recovery, and a correction is never sent again.
 pub(crate) const MAX_CORRECTIONS: usize = 1;
+
+/// The most requests to a local correction model that are kept for one recording. A dictation asks
+/// for at most `MAX_SEGMENTS` answers that it keeps, and this holds three times as many. Speech
+/// that changes again and again can need more, and then the rest is marked as lost.
+pub(crate) const MAX_LOCAL_CORRECTIONS: usize = 3 * MAX_SEGMENTS;
 
 /// The usage of one recording. Its retry, its recovery and its local fallback share it. A
 /// measurement never waits for another one: what cannot be noted at once is marked as lost.
@@ -52,6 +58,8 @@ struct Ledger {
     corrections: Attempts<CorrectionAttempt>,
     /// Whether a correction was sent, noted or not. Until then nothing touches `corrections`.
     corrected: AtomicBool,
+    /// Whether one of them was for a draft. It stays when the row of that one is lost.
+    previewed: AtomicBool,
 }
 
 struct Attempts<T> {
@@ -129,8 +137,8 @@ impl Drop for Submitted {
     }
 }
 
-/// A final correction that Echo's HTTP client was given. Whoever lets go of it without an outcome
-/// stopped waiting for the reply, because its time was up or for another reason.
+/// A correction that Echo's HTTP client was given. Whoever lets go of it without an outcome stopped
+/// waiting for the reply, because its time was up or for another reason.
 pub(crate) struct Correcting {
     ledger: Arc<Ledger>,
     position: Option<usize>,
@@ -269,12 +277,31 @@ impl RecordingUsage {
 
     /// Notes a final correction by `model` right before its request starts. It has until `deadline`.
     pub(crate) fn correcting(&self, model: HostedModel, deadline: Instant) -> Correcting {
+        self.correct(CorrectionRequest::Hosted(model), MAX_CORRECTIONS, deadline)
+    }
+
+    /// The same for a local model, which also gets drafts.
+    pub(crate) fn correcting_locally(
+        &self,
+        model: ModelId,
+        purpose: CorrectionPurpose,
+        deadline: Instant,
+    ) -> Correcting {
+        if purpose == CorrectionPurpose::Preview {
+            self.ledger.previewed.store(true, Ordering::Release);
+        }
+        let request = CorrectionRequest::Local(model, purpose);
+        self.correct(request, MAX_LOCAL_CORRECTIONS, deadline)
+    }
+
+    /// Keeps `most` requests like `request`.
+    fn correct(&self, request: CorrectionRequest, most: usize, deadline: Instant) -> Correcting {
         self.ledger.corrected.store(true, Ordering::Release);
         let position = self.ledger.corrections.with(|attempts| {
-            (attempts.len() < MAX_CORRECTIONS).then(|| {
+            (attempts.len() < most).then(|| {
                 attempts.push(CorrectionAttempt {
                     id: uuid::Uuid::new_v4(),
-                    model,
+                    request,
                     outcome: "pending",
                     reported: CorrectionReport::default(),
                 });
@@ -327,6 +354,7 @@ impl RecordingUsage {
             speech,
             corrections,
             corrected,
+            previewed,
         } = &*self.ledger;
         let attempts = speech.with(|attempts| Some(attempts.clone()));
         let attempts = attempts.unwrap_or_default();
@@ -347,6 +375,7 @@ impl RecordingUsage {
             },
             attempts,
             corrections: sent.flatten().unwrap_or_default(),
+            previewed: corrected && previewed.load(Ordering::Acquire),
         }
     }
 }
@@ -429,8 +458,25 @@ mod tests {
 
     /// A final correction that is under way, with time left.
     fn correct(usage: &RecordingUsage, model: HostedModel) -> Correcting {
-        usage.correcting(model, Instant::now() + std::time::Duration::from_secs(60))
+        usage.correcting(model, later())
     }
+
+    fn later() -> Instant {
+        Instant::now() + std::time::Duration::from_secs(60)
+    }
+
+    /// A request to ONIVO that is under way, with time left.
+    fn ask(usage: &RecordingUsage, purpose: CorrectionPurpose) -> Correcting {
+        usage.correcting_locally(ModelId::Onivo, purpose, later())
+    }
+
+    /// What a local model said about one correction.
+    const COUNTED: CorrectionReport = CorrectionReport {
+        input: Some(36),
+        cached_input: Some(0),
+        cache_write: None,
+        output: Some(16),
+    };
 
     /// What Haiku said about one correction.
     const TOKENS: CorrectionReport = CorrectionReport {
@@ -518,12 +564,125 @@ mod tests {
         assert!(over.is_valid(&record, false));
     }
 
+    // Keep: a recording that corrects its text again and again keeps the first requests, and only
+    // its correction says that some are missing. The entry with all of them can be saved.
+    #[test]
+    fn a_full_list_of_local_corrections_keeps_its_rows_beside_all_the_speech() {
+        use CorrectionPurpose::{Final, Preview};
+        assert_eq!(MAX_LOCAL_CORRECTIONS, 903);
+        let usage = RecordingUsage::default();
+        (0..903).for_each(|_| run(&usage).succeeded());
+        for n in 0..903 {
+            let purpose = if n < 602 { Preview } else { Final };
+            ask(&usage, purpose).settle("succeeded", COUNTED);
+        }
+        let full = snapshot(&usage);
+        assert_eq!((full.attempts.len(), full.corrections.len()), (903, 903));
+        assert_eq!(full.correction, UsageCorrection::Attempted { lost: false });
+        assert!(full.is_valid(&entry(), false));
+
+        // Its answer has no place either, and it is still not a hosted model's one request.
+        ask(&usage, Final).settle("failed", COUNTED);
+        let over = snapshot(&usage);
+        assert_eq!(over.speech, UsageCoverage::Complete);
+        assert_eq!(over.correction, UsageCorrection::Attempted { lost: true });
+        let ids = |usage: &UsageSnapshot| -> Vec<Uuid> {
+            let speech = usage.attempts.iter().map(|attempt| attempt.id);
+            speech
+                .chain(usage.corrections.iter().map(|attempt| attempt.id))
+                .collect()
+        };
+        assert_eq!(ids(&over), ids(&full));
+        assert!(over
+            .corrections
+            .iter()
+            .all(|sent| sent.outcome == "succeeded"));
+        assert!(over.is_valid(&entry(), false));
+
+        let kept = std::collections::BTreeSet::from_iter(ids(&over).iter().map(Uuid::to_string));
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("history.sqlite3");
+        let storage = crate::storage::test_support::initialized(&path);
+        let stages = crate::storage::LocalStages {
+            load_ms: None,
+            run_ms: 7.,
+        };
+        let write =
+            storage.corrected_transcript_writer("um hello".into(), Some(stages), Some(over));
+        write(entry()).unwrap();
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let state: String = db
+            .query_row(
+                "SELECT speech_coverage||' '||correction_state||' '||correction_coverage
+                 FROM transcript_usage",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "complete attempted incomplete");
+        let mut saved = db
+            .prepare("SELECT attempt_id FROM transcript_usage_attempts ORDER BY attempt_id")
+            .unwrap();
+        let saved = saved.query_map([], |row| row.get::<_, String>(0)).unwrap();
+        assert!(saved.map(Result::unwrap).eq(kept));
+    }
+
+    // Keep: whether drafts were corrected is known also when nothing is left of their requests.
+    // Without that, what remains would pass for a recording that was corrected once at its end.
+    #[test]
+    fn a_draft_that_cannot_be_noted_still_shows_in_what_is_left() {
+        use CorrectionPurpose::{Final, Preview};
+        for case in ["draft", "overflow", "poisoned", "no draft"] {
+            let usage = RecordingUsage::default();
+            run(&usage).succeeded();
+            if case == "poisoned" {
+                let copy = usage.clone();
+                let _ = std::thread::spawn(move || {
+                    let _held = copy.ledger.corrections.noted.lock().unwrap();
+                    panic!("fixture");
+                })
+                .join();
+            }
+            if case == "overflow" {
+                let finals = 0..MAX_LOCAL_CORRECTIONS;
+                finals.for_each(|_| ask(&usage, Final).settle("succeeded", COUNTED));
+            }
+            let held = (case == "draft").then(|| usage.ledger.corrections.noted.lock().unwrap());
+            let first = if case == "no draft" { Final } else { Preview };
+            let lost = ask(&usage, first);
+            drop(held);
+            lost.settle("succeeded", COUNTED);
+            ask(&usage, Final).settle("succeeded", COUNTED);
+            let mut left = snapshot(&usage);
+            let rows = match case {
+                "draft" => 1,
+                "no draft" => 2,
+                "overflow" => MAX_LOCAL_CORRECTIONS,
+                _ => 0,
+            };
+            assert_eq!(left.corrections.len(), rows, "{case}");
+            let is_final = |sent: &CorrectionAttempt| {
+                sent.request == CorrectionRequest::Local(ModelId::Onivo, Final)
+            };
+            assert!(left.corrections.iter().all(is_final), "{case}");
+            let lost = case != "no draft";
+            assert_eq!(left.previewed, lost, "{case}");
+            let known = UsageCorrection::Attempted { lost };
+            assert_eq!(left.correction, known, "{case}");
+            assert_eq!(left.speech, UsageCoverage::Complete, "{case}");
+            assert!(left.is_valid(&entry(), false), "{case}");
+            // The rows cannot explain the draft, so without a loss it contradicts them.
+            left.correction = UsageCorrection::Attempted { lost: false };
+            assert_eq!(left.is_valid(&entry(), false), !lost, "{case}");
+        }
+    }
+
     // Keep: a request for a correction never waits to be measured. What is lost of it makes only
     // the correction incomplete, still says that something was sent, and leaves the speech alone.
     #[test]
     fn a_correction_that_cannot_be_noted_costs_the_speech_nothing() {
         // The outcome that is left of the correction, and whether some of it is lost.
-        for (case, outcome, lost) in [
+        for ((case, outcome, lost), request) in [
             ("noted", Some("succeeded"), false),
             ("dropped", Some("canceled"), false),
             ("late", Some("timeout"), false),
@@ -533,7 +692,24 @@ mod tests {
             ("second", Some("succeeded"), true),
             ("snapshot", None, true),
             ("poisoned", None, true),
-        ] {
+        ]
+        .into_iter()
+        .flat_map(|case| {
+            let haiku = CorrectionRequest::Hosted(HostedModel::Haiku);
+            let draft = CorrectionRequest::Local(ModelId::S1, CorrectionPurpose::Preview);
+            [(case, haiku), (case, draft)]
+        }) {
+            // Only a hosted model is held to one request.
+            if (case, request.hosted()) == ("second", None) {
+                continue;
+            }
+            let start = |usage: &RecordingUsage, deadline| match request {
+                CorrectionRequest::Hosted(model) => usage.correcting(model, deadline),
+                CorrectionRequest::Local(model, purpose) => {
+                    usage.correcting_locally(model, purpose, deadline)
+                }
+            };
+            let answer = request.hosted().map_or(COUNTED, |_| TOKENS);
             let usage = RecordingUsage::default();
             // A recovery works with a copy.
             let copy = usage.clone();
@@ -550,8 +726,8 @@ mod tests {
             }
             let held = hold("start");
             let sent = match case {
-                "late" => copy.correcting(HostedModel::Haiku, Instant::now()),
-                _ => correct(&copy, HostedModel::Haiku),
+                "late" => start(&copy, Instant::now()),
+                _ => start(&copy, later()),
             };
             drop(held);
             let held = hold("end");
@@ -562,7 +738,7 @@ mod tests {
                     None
                 }
                 _ => {
-                    sent.settle("succeeded", TOKENS);
+                    sent.settle("succeeded", answer);
                     None
                 }
             };
@@ -581,9 +757,9 @@ mod tests {
             assert!(snapshot.is_valid(&entry(), false), "{case}");
             let left = snapshot.corrections.iter().map(|sent| {
                 let read = sent.outcome == "succeeded";
-                let reported = if read { TOKENS } else { Default::default() };
+                let reported = if read { answer } else { Default::default() };
                 assert_eq!(sent.reported, reported, "{case}");
-                assert_eq!(sent.model, HostedModel::Haiku, "{case}");
+                assert_eq!(sent.request, request, "{case}");
                 sent.outcome
             });
             assert_eq!(Vec::from_iter(left), Vec::from_iter(outcome), "{case}");
@@ -944,11 +1120,11 @@ mod tests {
                     usage.corrections[0].outcome = "timeout"
                 }),
                 ("a cache write of another provider", |_, usage| {
-                    usage.corrections[0].model = HostedModel::Luna;
+                    usage.corrections[0].request = CorrectionRequest::Hosted(HostedModel::Luna);
                     usage.corrections[0].reported.cached_input = None;
                 }),
                 ("a part above the whole", |_, usage| {
-                    usage.corrections[0].model = HostedModel::Gpt;
+                    usage.corrections[0].request = CorrectionRequest::Hosted(HostedModel::Gpt);
                     usage.corrections[0].reported.cache_write = None;
                 }),
                 ("too many tokens", |_, usage| {
@@ -956,6 +1132,68 @@ mod tests {
                 }),
             ],
         );
+
+        use CorrectionPurpose::{Final, Preview};
+        let drafted = RecordingUsage::default();
+        run(&drafted).succeeded();
+        ask(&drafted, Preview).settle("succeeded", COUNTED);
+        ask(&drafted, Final).settle("failed", COUNTED);
+        // A loss explains none of these.
+        for lost in [false, true] {
+            if lost {
+                let _held = drafted.ledger.corrections.noted.lock().unwrap();
+                drop(ask(&drafted, Preview));
+            }
+            refuse(
+                entry(),
+                &drafted,
+                &[
+                    ("another local model", |_, usage| {
+                        usage.corrections[1].request = CorrectionRequest::Local(ModelId::S1, Final)
+                    }),
+                    ("a hosted model after a local one", |_, usage| {
+                        let gpt = CorrectionRequest::Hosted(HostedModel::Gpt);
+                        usage.corrections[1].request = gpt
+                    }),
+                    ("a hosted model after a lost draft", |_, usage| {
+                        let gpt = CorrectionRequest::Hosted(HostedModel::Gpt);
+                        usage.corrections.truncate(1);
+                        usage.corrections[0].request = gpt
+                    }),
+                    ("a draft nobody sent", |_, usage| usage.previewed = false),
+                    ("skipped but drafted", |_, usage| {
+                        usage.corrections.clear();
+                        usage.correction = UsageCorrection::Skipped
+                    }),
+                    ("the ID of a RUN", |_, usage| {
+                        usage.corrections[1].id = usage.attempts[0].id
+                    }),
+                    ("a cache write", |_, usage| {
+                        usage.corrections[0].reported.cache_write = Some(0)
+                    }),
+                    ("a part above the whole", |_, usage| {
+                        usage.corrections[0].reported.cached_input = Some(37)
+                    }),
+                    ("a report without a reply", |_, usage| {
+                        usage.corrections[0].outcome = "canceled"
+                    }),
+                    ("over the limit", |_, usage| {
+                        let sent = usage.corrections.iter().cycle();
+                        let sent = sent.take(MAX_LOCAL_CORRECTIONS + 1);
+                        usage.corrections = sent.cloned().collect();
+                        (usage.corrections.iter_mut()).for_each(|sent| sent.id = Uuid::new_v4());
+                    }),
+                ],
+            );
+        }
+
+        // The drafts of a live session are shown as they came, and only its final text is corrected.
+        let live = RecordingUsage::default();
+        drop(answered(&live));
+        ask(&live, Final).settle("succeeded", COUNTED);
+        assert!((live.snapshot(&live_entry(), true, None)).is_valid(&live_entry(), true));
+        drop(ask(&live, Preview));
+        assert!(!(live.snapshot(&live_entry(), true, None)).is_valid(&live_entry(), true));
 
         let fallback = RecordingUsage::default();
         drop(groq(&fallback, UsagePurpose::Segment));

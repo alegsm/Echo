@@ -1,7 +1,7 @@
 use super::test_support::{initialized, transcript};
 use super::*;
 use crate::providers::ProviderId;
-use crate::services::polish::HostedModel;
+use crate::services::polish::{HostedModel, ModelId};
 use rusqlite::{ffi, types::Value};
 use std::collections::BTreeMap;
 use std::ffi::{c_char, c_int, c_void, CStr};
@@ -621,6 +621,7 @@ fn measured(id: &str, model: &'static str, hosted: Option<&str>) -> Measured {
             })
             .into(),
         corrections: vec![],
+        previewed: false,
     };
     assert!(usage.is_valid(&record, false));
     (record, Some(stages), usage)
@@ -1136,17 +1137,17 @@ fn a_report_its_provider_cannot_give_costs_the_entry_only_its_usage() {
     assert_eq!(page.total_count, saved);
 }
 
-/// A final correction by `model` whose reply gave `reported`: the input, its cached part, what was
-/// written to the cache and the output.
+/// A correction that `request` asked for, whose reply gave `reported`: the input, its cached part,
+/// what was written to the cache and the output.
 fn correction(
-    model: HostedModel,
+    request: CorrectionRequest,
     outcome: &'static str,
     reported: [Option<u64>; 4],
 ) -> CorrectionAttempt {
     let [input, cached_input, cache_write, output] = reported;
     CorrectionAttempt {
         id: uuid::Uuid::new_v4(),
-        model,
+        request,
         outcome,
         reported: CorrectionReport {
             input,
@@ -1159,10 +1160,23 @@ fn correction(
 
 // Keep: a correction is saved apart from the speech, under the provider and model it was sent to.
 // Its raw counts, the one derived from them and what nobody knows keep their sources, and a zero
-// stays a zero. All of it stays with its entry and leaves with it.
+// stays a zero. A local model costs nothing, and a draft says so. All of it stays with its entry and
+// leaves with it.
 #[test]
-fn a_final_correction_is_saved_once_beside_the_speech_and_leaves_with_its_entry() {
+fn corrections_are_saved_once_beside_the_speech_and_leave_with_their_entry() {
+    use CorrectionPurpose::{Final, Preview};
     use HostedModel::{Gpt, Haiku, Luna};
+    let hosted = |model, outcome, reported| {
+        vec![correction(
+            CorrectionRequest::Hosted(model),
+            outcome,
+            reported,
+        )]
+    };
+    let local = |model, purpose, outcome, [input, cached, output]: [Option<u64>; 3]| {
+        let request = CorrectionRequest::Local(model, purpose);
+        correction(request, outcome, [input, cached, None, output])
+    };
     let text = |value: &str| Value::Text(value.into());
     let whole = [Some(36), Some(4), None, Some(16)];
     let written = [Some(36), Some(40), Some(0), Some(16)];
@@ -1171,79 +1185,134 @@ fn a_final_correction_is_saved_once_beside_the_speech_and_leaves_with_its_entry(
     let write = |value| ("cache_write_tokens", "reported", value);
     let output = |value| ("output_tokens", "reported", value);
     let billed = |value| ("billable_output_tokens", "inferred", value);
-    for (sent, lost, coverage, dispatch, expected) in [
+    let free = |[all, part, written]: [Option<u64>; 3]| {
+        vec![input(all), cached(part), output(written), billed(None)]
+    };
+    let counted = [Some(36), Some(0), Some(16)];
+    for ((sent, previewed), lost, coverage, dispatch, expected) in [
         (
-            Some(correction(Gpt, "succeeded", whole)),
+            (hosted(Gpt, "succeeded", whole), false),
             false,
             "complete",
-            "groq openai/gpt-oss-20b",
-            vec![
+            "groq openai/gpt-oss-20b final possible",
+            vec![vec![
                 input(Some(36)),
                 cached(Some(4)),
                 output(Some(16)),
                 billed(None),
-            ],
+            ]],
         ),
         (
-            Some(correction(Luna, "failed", whole)),
+            (hosted(Luna, "failed", whole), false),
             false,
             "complete",
-            "openai gpt-6-luna",
-            vec![
+            "openai gpt-6-luna final possible",
+            vec![vec![
                 input(Some(36)),
                 cached(Some(4)),
                 output(Some(16)),
                 billed(Some(16)),
-            ],
+            ]],
         ),
         (
-            Some(correction(Haiku, "succeeded", written)),
+            (hosted(Haiku, "succeeded", written), false),
             false,
             "complete",
-            "anthropic claude-haiku-5-5",
-            vec![
+            "anthropic claude-haiku-5-5 final possible",
+            vec![vec![
                 input(Some(36)),
                 cached(Some(40)),
                 write(Some(0)),
                 output(Some(16)),
                 billed(Some(16)),
-            ],
+            ]],
         ),
         (
-            Some(correction(Haiku, "timeout", [None; 4])),
+            (hosted(Haiku, "timeout", [None; 4]), false),
             false,
             "complete",
-            "anthropic claude-haiku-5-5",
-            vec![
+            "anthropic claude-haiku-5-5 final possible",
+            vec![vec![
                 input(None),
                 cached(None),
                 write(None),
                 output(None),
                 billed(None),
+            ]],
+        ),
+        (
+            (hosted(Luna, "canceled", [None; 4]), false),
+            false,
+            "complete",
+            "openai gpt-6-luna final possible",
+            vec![vec![input(None), cached(None), output(None), billed(None)]],
+        ),
+        (
+            (hosted(Luna, "pending", [None; 4]), false),
+            false,
+            "incomplete",
+            "openai gpt-6-luna final possible",
+            vec![vec![input(None), cached(None), output(None), billed(None)]],
+        ),
+        (
+            (
+                hosted(Luna, "succeeded", [None, None, None, Some(0)]),
+                false,
+            ),
+            true,
+            "incomplete",
+            "openai gpt-6-luna final possible",
+            vec![vec![
+                input(None),
+                cached(None),
+                output(Some(0)),
+                billed(Some(0)),
+            ]],
+        ),
+        ((vec![], false), true, "incomplete", "", vec![]),
+        (
+            (
+                vec![
+                    local(ModelId::Onivo, Preview, "succeeded", counted),
+                    local(ModelId::Onivo, Preview, "canceled", [None; 3]),
+                    local(ModelId::Onivo, Preview, "failed", [None, Some(4), None]),
+                    local(ModelId::Onivo, Final, "timeout", [None; 3]),
+                    local(ModelId::Onivo, Final, "succeeded", [Some(0); 3]),
+                ],
+                true,
+            ),
+            false,
+            "complete",
+            "local cleanup.fast live free",
+            vec![
+                free(counted),
+                free([None; 3]),
+                free([None, Some(4), None]),
+                free([None; 3]),
+                free([Some(0); 3]),
             ],
         ),
         (
-            Some(correction(Luna, "canceled", [None; 4])),
-            false,
-            "complete",
-            "openai gpt-6-luna",
-            vec![input(None), cached(None), output(None), billed(None)],
-        ),
-        (
-            Some(correction(Luna, "pending", [None; 4])),
+            (
+                vec![
+                    local(ModelId::S1, Final, "succeeded", counted),
+                    local(ModelId::S1, Final, "pending", [None; 3]),
+                ],
+                false,
+            ),
             false,
             "incomplete",
-            "openai gpt-6-luna",
-            vec![input(None), cached(None), output(None), billed(None)],
+            "local s1-mini final free",
+            vec![free(counted), free([None; 3])],
         ),
+        // The draft itself is lost, and the rest still says that there was one.
         (
-            Some(correction(Luna, "succeeded", [None, None, None, Some(0)])),
+            (vec![local(ModelId::S1, Final, "succeeded", counted)], true),
             true,
             "incomplete",
-            "openai gpt-6-luna",
-            vec![input(None), cached(None), output(Some(0)), billed(Some(0))],
+            "local s1-mini live free",
+            vec![free(counted)],
         ),
-        (None, true, "incomplete", "", vec![]),
     ] {
         for end in ["delete", "clear", "expiry"] {
             let root = tempfile::tempdir().unwrap();
@@ -1257,7 +1326,8 @@ fn a_final_correction_is_saved_once_beside_the_speech_and_leaves_with_its_entry(
                 true,
             );
             new.2.correction = UsageCorrection::Attempted { lost };
-            new.2.corrections = sent.iter().cloned().collect();
+            new.2.corrections = sent.clone();
+            new.2.previewed = previewed;
             assert!(new.2.is_valid(&new.0, false));
             let speech = new.2.attempts.len();
             append_measured(&storage, new).unwrap();
@@ -1274,20 +1344,25 @@ fn a_final_correction_is_saved_once_beside_the_speech_and_leaves_with_its_entry(
             );
             assert_eq!(rows(&db, &stages), [[Value::Integer(speech as i64)]]);
             let corrections =
-                "SELECT attempt_id,provider||' '||model,mode,purpose,outcome,charge_state,
-                    multilingual,training_opt_out,remove_fillers
-                 FROM transcript_usage_attempts WHERE stage='correction'";
+                "SELECT attempt_id,provider||' '||model||' '||mode||' '||charge_state,purpose,
+                    outcome,multilingual,training_opt_out,remove_fillers
+                 FROM transcript_usage_attempts WHERE stage='correction' ORDER BY rowid";
             let expected_rows: Rows = (sent.iter())
                 .map(|sent| {
                     let id = sent.id.to_string();
-                    let words = [&id, dispatch, "final", "final", sent.outcome, "possible"];
+                    let purpose = match sent.request {
+                        CorrectionRequest::Local(_, Preview) => "preview",
+                        _ => "final",
+                    };
+                    let words = [&id, dispatch, purpose, sent.outcome];
                     let mut row = Vec::from(words.map(text));
                     row.extend([Value::Null, Value::Null, Value::Null]);
                     row
                 })
                 .collect();
             assert_eq!(rows(&db, corrections), expected_rows);
-            if let Some(sent) = &sent {
+            assert_eq!(sent.len(), expected.len());
+            for (sent, expected) in sent.iter().zip(&expected) {
                 let expected = expected.iter().map(|(kind, source, value)| {
                     let known = value.map(|value| format!("{source} {value}"));
                     ((*kind).into(), known.unwrap_or("unavailable -".into()))
@@ -1375,11 +1450,13 @@ fn an_entry_is_saved_once_without_the_usage_that_failed() {
         let raise = format!("SELECT RAISE({action}{message}); END;");
         format!("CREATE TRIGGER refuse BEFORE INSERT ON {table} BEGIN {raise}")
     };
-    // Only the correction by Haiku has this kind.
-    let cache_write = |action| {
-        let refused = " WHEN NEW.kind='cache_write_tokens' BEGIN ";
-        refuse(units, action).replacen(" BEGIN ", refused, 1)
+    let refuse_kind = |kind: &str, action| {
+        let refused = format!(" WHEN NEW.kind='{kind}' BEGIN ");
+        refuse(units, action).replacen(" BEGIN ", &refused, 1)
     };
+    // Only the correction by Haiku has the first kind, and only a correction has the second.
+    let cache_write = |action| refuse_kind("cache_write_tokens", action);
+    let billable = |action| refuse_kind("billable_output_tokens", action);
     let history = "CREATE TRIGGER refuse BEFORE UPDATE ON history_meta
         BEGIN SELECT RAISE(ABORT,'fixture'); END;";
     for ((trigger, mut savepoint, saved), live) in [
@@ -1390,6 +1467,8 @@ fn an_entry_is_saved_once_without_the_usage_that_failed() {
         // The rows of the speech and of the correction itself are already written then.
         (cache_write("ABORT"), vec![], true),
         (cache_write("ROLLBACK"), vec![], true),
+        (billable("ABORT"), vec![], true),
+        (billable("ROLLBACK"), vec![], true),
         (refuse(parents, "IGNORE"), vec![], true),
         (refuse(attempts, "IGNORE"), vec![], true),
         (refuse(units, "IGNORE"), vec![], true),
@@ -1423,9 +1502,24 @@ fn an_entry_is_saved_once_without_the_usage_that_failed() {
             let tokens = report([None, Some(14), Some(0), Some(10), Some(4)]);
             submitted("entry", ProviderId::OpenAiTranscribe, tokens, true)
         };
-        let haiku = correction(HostedModel::Haiku, "succeeded", [Some(1); 4]);
         mixed.2.correction = UsageCorrection::Attempted { lost: false };
-        mixed.2.corrections = vec![haiku];
+        mixed.2.corrections = if trigger.contains("billable") {
+            // A live session has no corrected drafts.
+            mixed.2.previewed = !live;
+            let first = if live {
+                CorrectionPurpose::Final
+            } else {
+                CorrectionPurpose::Preview
+            };
+            let local = |purpose| {
+                let request = CorrectionRequest::Local(ModelId::Onivo, purpose);
+                correction(request, "succeeded", [Some(1), Some(1), None, Some(1)])
+            };
+            vec![local(first), local(CorrectionPurpose::Final)]
+        } else {
+            let haiku = CorrectionRequest::Hosted(HostedModel::Haiku);
+            vec![correction(haiku, "succeeded", [Some(1); 4])]
+        };
         assert!(mixed.2.is_valid(&mixed.0, live));
         let result = append_measured(&storage, mixed);
         assert_eq!(set(None, std::ptr::null_mut()), ffi::SQLITE_OK);

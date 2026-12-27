@@ -41,6 +41,10 @@ pub(crate) use policy::{words, Language, Skip, MIN_WORDS};
 pub(crate) const MAX_BYTES: usize = selection::LOCAL.text;
 use super::credentials::polish::Markers;
 use super::dictation::usage::{Correcting, RecordingUsage};
+use crate::storage::CorrectionPurpose;
+// Only a local model needs it here.
+#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+use crate::storage::CorrectionReport;
 #[cfg(test)]
 use selection::experiment::{Access, Selection};
 use selection::Route;
@@ -91,7 +95,7 @@ struct Answer {
     attempt: Option<Correcting>,
 }
 
-#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+#[cfg(test)]
 impl From<Vec<u8>> for Answer {
     fn from(body: Vec<u8>) -> Self {
         Self {
@@ -283,8 +287,12 @@ impl Correction {
         })
     }
 
+    pub(crate) fn is_local(&self) -> bool {
+        self.ready.route.local().is_some()
+    }
+
     pub(crate) fn local(&self) -> Option<Local> {
-        matches!(self.ready.route, Route::Onivo | Route::S1)
+        self.is_local()
             .then(|| Local(self.ready.clone(), self.instructions.clone()))
     }
 
@@ -331,6 +339,15 @@ impl Edit {
 #[derive(Clone)]
 pub(crate) struct Local(Arc<Ready>, Instructions);
 
+/// Where a request to a local model is noted, and what it is for.
+#[derive(Clone, Copy)]
+pub(crate) struct Measured<'a> {
+    pub usage: &'a RecordingUsage,
+    /// When the release stops waiting, for a part of the final text. A draft has no release yet and
+    /// keeps only the limit of its own request, also when the recording ends meanwhile.
+    pub release: Option<Instant>,
+}
+
 impl Local {
     pub(crate) fn revoked(&self) -> bool {
         self.0.cancel.cancelled()
@@ -360,8 +377,10 @@ impl Local {
         writes: Vec<Range<usize>>,
         language: Language,
         fence: &(dyn Fn(&dyn Fn() -> bool) -> bool + Sync),
+        measured: Measured<'_>,
     ) -> (Option<String>, Report) {
         let mut evaluation = Evaluation::new(Some(&self.0), None);
+        evaluation.local = Some(measured);
         let edit = self
             .0
             .evaluate_for(
@@ -476,8 +495,16 @@ impl Ready {
                 #[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
                 Backend::Local(send) => {
                     evaluation.stage = Stage::TransportInvoked;
-                    let body = send(body).await;
-                    body.map(Answer::from).map_err(|()| Status::Failed)
+                    let attempt = evaluation.correcting_locally(deadline);
+                    match send(body).await {
+                        Ok(body) => Ok(Answer { body, attempt }),
+                        Err(()) => {
+                            if let Some(attempt) = attempt {
+                                attempt.settle("failed", CorrectionReport::default());
+                            }
+                            Err(Status::Failed)
+                        }
+                    }
                 }
                 Backend::Hosted(sender) => sender.send(self, job, deadline, body, evaluation).await,
             },
@@ -633,7 +660,10 @@ enum Stage {
 /// This guard never receives transcript, request or response bytes in production.
 pub(crate) struct Evaluation<'a> {
     diagnostics: Option<&'a Diagnostics>,
+    /// Where the request to a hosted model is noted.
     usage: Option<&'a RecordingUsage>,
+    /// The same for one request to a local model.
+    local: Option<Measured<'a>>,
     route: Option<Route>,
     stage: Stage,
     status: Status,
@@ -646,6 +676,7 @@ impl<'a> Evaluation<'a> {
         Self {
             diagnostics,
             usage: None,
+            local: None,
             route: ready.map(|r| r.route),
             stage: Stage::NotStarted,
             status: Status::Cancelled,
@@ -654,9 +685,27 @@ impl<'a> Evaluation<'a> {
         }
     }
 
-    /// Notes the request in `usage` if a hosted model is asked. No local model is measured.
+    /// Notes the request in `usage` if a hosted model is asked. The requests to a local model are
+    /// noted one by one in `Local::evaluate`.
     pub(crate) fn measure(&mut self, usage: &'a RecordingUsage) {
         self.usage = Some(usage);
+    }
+
+    /// Notes the request to a local model right before it starts. The request has until `deadline`,
+    /// or less when the release ends first.
+    // Only Apple silicon has local correction models.
+    #[cfg_attr(
+        not(any(test, all(target_os = "macos", target_arch = "aarch64"))),
+        allow(dead_code)
+    )]
+    fn correcting_locally(&self, deadline: Instant) -> Option<Correcting> {
+        let Measured { usage, release } = self.local?;
+        let model = self.route?.local()?;
+        let (purpose, deadline) = match release {
+            None => (CorrectionPurpose::Preview, deadline),
+            Some(release) => (CorrectionPurpose::Final, deadline.min(release)),
+        };
+        Some(usage.correcting_locally(model, purpose, deadline))
     }
 
     pub(crate) fn skip(&mut self, reason: Skip) {

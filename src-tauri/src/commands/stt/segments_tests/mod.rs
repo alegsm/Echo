@@ -33,6 +33,7 @@ use std::time::{Duration, Instant};
 
 use crate::audio::{AudioArtifactMetadata, AudioSegment, CapturePurpose, NativeAudioArtifact};
 use crate::providers::{ProviderId, SegmentConfidence, TranscriptionEdges, TranscriptionResult};
+use crate::services::dictation::usage::RecordingUsage;
 use crate::services::dictation::{
     FrozenJobSettings, JobRequest, PartialTranscriptEvent, SegmentProvider, SegmentedDictation,
     SttJobError, SttJobErrorCode, SttJobStage,
@@ -56,16 +57,16 @@ fn saved_usage(db: &std::path::Path, id: &str) -> (String, Vec<String>) {
     (entry.concat(), saved_attempts(&db, id, "="))
 }
 
-/// What is saved of the final correction of an entry: its state and coverage, then each request, and
-/// then the known quantities of those requests by kind.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+/// What is saved of the corrections of an entry: its state and coverage, then each request in the
+/// order they started, and then the known quantities of those requests by kind.
 fn saved_corrections(db: &std::path::Path, id: &str) -> Vec<String> {
     let db = rusqlite::Connection::open(db).unwrap();
     [
         "SELECT correction_state||' '||correction_coverage FROM transcript_usage
          WHERE transcript_id=?1",
         "SELECT provider||' '||model||' '||mode||' '||purpose||' '||outcome||' '||charge_state
-         FROM transcript_usage_attempts WHERE transcript_id=?1 AND stage='correction'",
+         FROM transcript_usage_attempts WHERE transcript_id=?1 AND stage='correction'
+         ORDER BY rowid",
         "SELECT kind||' '||value||' '||source FROM transcript_usage_units
          JOIN transcript_usage_attempts USING(transcript_id,attempt_id)
          WHERE transcript_id=?1 AND stage='correction' AND value IS NOT NULL ORDER BY kind",
@@ -77,6 +78,43 @@ fn saved_corrections(db: &std::path::Path, id: &str) -> Vec<String> {
         rows.map(Result::unwrap).collect::<Vec<_>>()
     })
     .collect()
+}
+
+/// Saves the corrections of a recording with an entry in a History of its own and gives what
+/// [`saved_corrections`] finds there. Each of the `calls` requests that the fake model received has
+/// one row with an ID of its own.
+fn stored_corrections(usage: &RecordingUsage, calls: usize) -> Vec<String> {
+    use crate::storage::{test_support, UsageCoverage};
+    let record = test_support::transcript("id", "9998-01-01T00:00:00Z");
+    let mut noted = usage.snapshot(&record, false, None);
+    // The entry stands for any speech, so it takes none of what this recording sent for it.
+    noted.attempts.clear();
+    noted.speech = UsageCoverage::Incomplete;
+    assert!(noted.is_valid(&record, false));
+    let ids = noted.corrections.iter().map(|sent| sent.id.to_string());
+    let ids = std::collections::BTreeSet::from_iter(ids);
+    assert_eq!((noted.corrections.len(), ids.len()), (calls, calls));
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("history.sqlite3");
+    let storage = test_support::initialized(&path);
+    let write = storage.corrected_transcript_writer(record.text.clone(), None, Some(noted));
+    write(record).unwrap();
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let mut query = db
+        .prepare("SELECT attempt_id FROM transcript_usage_attempts ORDER BY attempt_id")
+        .unwrap();
+    let saved = query.query_map([], |row| row.get(0)).unwrap();
+    assert!(saved.map(Result::<String, _>::unwrap).eq(ids));
+    saved_corrections(&path, "id")
+}
+
+/// What [`saved_corrections`] gives for requests to a local model without any counts. Each of
+/// `sent` is the mode, the purpose and the outcome of one.
+fn local_corrections(model: &str, sent: &[&str]) -> Vec<String> {
+    let sent = sent.iter().map(|sent| format!("local {model} {sent} free"));
+    std::iter::once("attempted complete".into())
+        .chain(sent)
+        .collect()
 }
 
 /// The model, purpose, outcome and samples of each speech request to a provider saved with an entry.
