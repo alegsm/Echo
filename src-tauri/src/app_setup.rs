@@ -108,6 +108,9 @@ pub fn shutdown_application<R: tauri::Runtime>(app: &AppHandle<R>) {
     if let Some(repeat) = app.try_state::<RepeatPaste>() {
         repeat.revoke(None);
     }
+    if let Some(storage) = app.try_state::<crate::storage::EchoStorage>() {
+        storage.close_usage();
+    }
     if let Some(levels) = app.try_state::<Arc<LevelDispatch>>() {
         levels.clear();
     }

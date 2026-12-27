@@ -461,3 +461,226 @@ fn commit_keeps_the_earlier_text_only_of_a_correction_that_changed_the_saved_tex
         ["hosted", "local"].map(|phase| (phase, EARLIER.to_owned()))
     );
 }
+
+// Keep: a saved entry gets the usage that comes late, whatever happens to its job from the write on.
+// A dictation that was canceled before the write saves nothing, so nothing is added to it.
+#[test]
+fn late_usage_reaches_an_entry_whose_job_ended_during_its_write() {
+    use crate::services::dictation::usage::RecordingUsage;
+    use crate::storage::{
+        test_support::{initialized, transcript},
+        HostedUsage, UsagePurpose,
+    };
+    for case in ["saved", "before", "writing", "gone", "poisoned"] {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("history.sqlite3");
+        let storage = initialized(&path);
+        let jobs = TranscriptionJobs::default();
+        let job = jobs.admit_initial(request(case, "s", "a"), settings());
+        let job = job.unwrap();
+        let mut row = transcript(case, "9998-01-01T00:00:00Z");
+        let usage = RecordingUsage::default();
+        let hosted = HostedUsage::new(ProviderId::GroqWhisperTurbo);
+        let open = usage.submitted(UsagePurpose::Segment, Some(320), hosted);
+        let mut late = None;
+        let write = storage.measured_transcript_writer(
+            row.text.clone(),
+            None,
+            Some(usage.evidence(&row, false, None)),
+            |rest| late = Some(rest),
+        );
+        let cancel = || jobs.cancel("dashboard", "s", case).unwrap();
+        if case == "before" {
+            cancel();
+        }
+        let commit = |record| {
+            let result = write(record);
+            match case {
+                "writing" => drop(cancel()),
+                "gone" => assert!(jobs.complete_success(&job).unwrap()),
+                "poisoned" => {
+                    let poison = || {
+                        let _held = jobs.lock().unwrap();
+                        panic!("fixture");
+                    };
+                    let done = std::thread::scope(|scope| scope.spawn(poison).join());
+                    assert!(done.is_err());
+                }
+                _ => {}
+            }
+            result
+        };
+        let result = jobs.commit_transcript(&job, &mut row, None, Default::default(), true, commit);
+        assert_eq!(
+            result.is_ok(),
+            matches!(case, "saved" | "writing"),
+            "{case}"
+        );
+        assert_eq!(late.is_some(), case != "before", "{case}");
+        if case == "saved" {
+            let delivered = storage.update_transcript_delivery(case, 1, "copied", None);
+            assert_eq!(delivered.unwrap().history_revision, 2);
+        }
+        drop(open);
+        let Some(late) = late else {
+            assert!(storage.get_transcript(case).unwrap().is_none());
+            continue;
+        };
+        tauri::async_runtime::block_on(late.run());
+        let saved: String = rusqlite::Connection::open(&path)
+            .unwrap()
+            .query_row(
+                "SELECT speech_coverage||' '||outcome FROM transcript_usage
+                 JOIN transcript_usage_attempts USING(transcript_id)",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(saved, "complete canceled", "{case}");
+        let revision = storage.get_transcript(case).unwrap().unwrap().revision;
+        assert_eq!(revision, if case == "saved" { 2 } else { 1 }, "{case}");
+    }
+}
+
+// Keep: an entry whose text could not be delivered still gets the usage that comes after that. Neither
+// that nor a restart changes its History, and it stays the one that a repeated paste uses.
+#[test]
+fn late_usage_after_a_failed_delivery_keeps_the_entry_that_is_pasted_again() {
+    use crate::services::dictation::usage::RecordingUsage;
+    use crate::storage::{
+        test_support::{initialized, transcript},
+        EchoStorage, HostedUsage, UsagePurpose, UsageReport,
+    };
+    const OPENAI: ProviderId = ProviderId::OpenAiTranscribe;
+    for error in ["insertion_failed", "clipboard_failed"] {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("history.sqlite3");
+        let storage = initialized(&path);
+        // The older entry could be pasted again. The newer one never can.
+        let mut older = transcript("older", "9998-01-01T00:00:00Z");
+        older.text = "older words".into();
+        storage.append_transcript(older).unwrap();
+        let mut newer = transcript("newer", "9998-01-03T00:00:00Z");
+        newer.text = "newer words".into();
+        newer.insertion_mode = "failed".into();
+        newer.error_code = Some("provider_failed".into());
+        storage.append_transcript(newer).unwrap();
+
+        let jobs = TranscriptionJobs::default();
+        let job = jobs.admit_initial(request("intent", "s", "a"), settings());
+        let mut row = transcript(error, "9998-01-02T00:00:00Z");
+        row.text = format!("words after {error}");
+        row.provider_id = OPENAI.as_str().into();
+        row.provider_model = Some(OPENAI.model().into());
+        let usage = RecordingUsage::default();
+        let open = usage.submitted(UsagePurpose::Segment, Some(320), HostedUsage::new(OPENAI));
+        let evidence = usage.evidence(&row, false, None);
+        let attempt = evidence.0.attempts[0].id;
+        let mut late = None;
+        let write =
+            storage.measured_transcript_writer(row.text.clone(), None, Some(evidence), |rest| {
+                late = Some(rest)
+            });
+        let saved = jobs.commit_transcript(
+            &job.unwrap(),
+            &mut row,
+            None,
+            Default::default(),
+            true,
+            write,
+        );
+        saved.unwrap().0.unwrap();
+        let revision = jobs.delivery_revision("dashboard", "s", "intent", error);
+        let failed =
+            storage.update_transcript_delivery(error, revision.unwrap(), "failed", Some(error));
+        failed.unwrap();
+        jobs.complete_delivery("dashboard", "intent").unwrap();
+
+        let stored = |sql: &str| -> Vec<String> {
+            let db = rusqlite::Connection::open(&path).unwrap();
+            let mut rows = db.prepare(sql).unwrap();
+            let rows = rows.query_map([], |row| row.get(0)).unwrap();
+            rows.map(Result::unwrap).collect()
+        };
+        let measured = || {
+            [
+                "SELECT concat_ws(' ',transcript_id,speech_coverage,correction_coverage,
+                                  correction_state) FROM transcript_usage",
+                "SELECT concat_ws(' ',transcript_id,attempt_id,stage,provider,model,mode,purpose,
+                                  outcome,charge_state,multilingual,training_opt_out,
+                                  remove_fillers) FROM transcript_usage_attempts",
+                "SELECT concat_ws(' ',transcript_id,attempt_id,kind,value,source)
+                 FROM transcript_usage_units ORDER BY kind",
+            ]
+            .map(stored)
+        };
+        let expected = |coverage: &str, outcome: &str, tokens: [&str; 4]| {
+            let [audio, input, output, text] = tokens;
+            let units = [
+                ("audio_input_tokens", audio),
+                ("billable_ms", "unavailable"),
+                ("effective_terms", "unavailable"),
+                ("increment_ms", "unavailable"),
+                ("input_tokens", input),
+                ("minimum_ms", "unavailable"),
+                ("output_tokens", output),
+                ("reported_ms", "unavailable"),
+                ("submitted_samples_16khz", "320 measured"),
+                ("text_input_tokens", text),
+            ];
+            let (provider, model) = (OPENAI.as_str(), OPENAI.model());
+            [
+                vec![format!("{error} {coverage} unmeasured unknown")],
+                vec![format!(
+                    "{error} {attempt} speech {provider} {model} regular segment {outcome} possible"
+                )],
+                Vec::from(units.map(|(kind, value)| format!("{error} {attempt} {kind} {value}"))),
+            ]
+        };
+        let repeated = |storage: &EchoStorage| {
+            let bound = storage.repeat_revision().unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let candidate = storage.repeat_candidate(bound, deadline).unwrap();
+            assert!(storage.repeat_current(bound));
+            candidate.expect("an entry to paste again")
+        };
+        let before = storage.list_history(10, None).unwrap();
+        let unfinished = expected("incomplete", "pending", ["unavailable"; 4]);
+        assert_eq!(measured(), unfinished);
+        let bound = storage.repeat_revision().unwrap();
+        let candidate = repeated(&storage);
+        assert_eq!(candidate.text, row.text);
+
+        let reported = UsageReport {
+            ms: None,
+            input_tokens: Some(14),
+            output_tokens: Some(0),
+            audio_input_tokens: Some(10),
+            text_input_tokens: Some(4),
+        };
+        open.settle("succeeded", reported);
+        tauri::async_runtime::block_on(late.expect("a request to wait for").run());
+        assert!(storage.repeat_current(bound));
+
+        let finished = expected(
+            "complete",
+            "succeeded",
+            ["10 reported", "14 reported", "0 reported", "4 reported"],
+        );
+        let check = |storage: &EchoStorage| {
+            assert_eq!(measured(), finished);
+            let entry = storage.get_transcript(error).unwrap().unwrap();
+            assert_eq!(entry.revision, 2);
+            assert_eq!(entry.record.insertion_mode, "failed");
+            assert_eq!(entry.record.error_code.as_deref(), Some(error));
+            // The candidate is the same one, down to its ID and its revision.
+            assert!(repeated(storage) == candidate);
+            let page = storage.list_history(10, None).unwrap();
+            assert_eq!((page.revision, page.total_count), (before.revision, 3));
+            assert_eq!(page.records, before.records);
+        };
+        check(&storage);
+        drop(storage);
+        check(&initialized(&path));
+    }
+}

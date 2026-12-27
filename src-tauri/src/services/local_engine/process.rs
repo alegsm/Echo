@@ -408,6 +408,7 @@ impl Child {
                 Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => break None,
             };
+            let sending = req.usage.sending();
             if !(req.live)() || req.reply.is_closed() || !live() {
                 continue;
             }
@@ -424,7 +425,7 @@ impl Child {
                             < Duration::from_secs(1))
             };
             let mut sent = None;
-            let note = || sent = Some(req.usage.sent(req.model, req.purpose, pcm));
+            let note = || sent = Some(sending.sent(req.model, req.purpose, pcm));
             let reply = self.exchange(2, pcm, start + DEADLINE, live, receive, note);
             if matches!(reply, Err(WorkerError::Cancelled)) {
                 if let Some(sent) = sent.take() {

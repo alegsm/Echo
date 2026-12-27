@@ -1834,6 +1834,83 @@ fn a_retry_saves_the_corrected_draft_beside_its_own_correction() {
     });
 }
 
+// Keep: the draft of a provider that failed can still be on its way out when the local text is saved
+// and delivered. Nothing waits for it. Its entry says so, and is completed when the draft is over,
+// also when Echo could not finish the dictation after the save.
+#[test]
+fn a_draft_that_ends_after_the_delivery_completes_its_entry() {
+    use crate::services::polish::Ready;
+    /// Something that takes its time to go away.
+    struct Slow(std::sync::mpsc::Receiver<()>);
+    impl Drop for Slow {
+        fn drop(&mut self) {
+            let _ = self.0.recv();
+        }
+    }
+    const LOCAL: &str = "we all heard replaced we all heard replaced";
+    for broken in [false, true] {
+        tauri::async_runtime::block_on(async {
+            let f = Fixture::new(words(DRAFT));
+            let (end, slow) = std::sync::mpsc::channel();
+            let slow = Mutex::new(Some(Slow(slow)));
+            let ready = Ready::new(move |_| {
+                let slow = slow.lock().unwrap().take().expect("one request");
+                Box::pin(async move {
+                    let _slow = slow;
+                    std::future::pending().await
+                })
+            });
+            turn_on(&f.app, ready);
+            let session = f.start("first").await;
+            f.speak();
+            let run = f.entry("first");
+            wait_until(|| run.run.job().is_some()).await;
+            let usage = run.run.job().unwrap().settings.usage;
+            let any = crate::storage::test_support::transcript("any", "9998-01-01T00:00:00Z");
+            wait_until(|| !usage.snapshot(&any, false, None).corrections.is_empty()).await;
+            f.server.answer(Reply::Http(500, "{}".into()));
+            f.speak();
+            wait_until(|| f.pending("first")).await;
+            let request = f.stop("first", session);
+            if broken {
+                f.app.state::<EchoRuntime>().poison_lock();
+            }
+            let result = f.execute(&request).await;
+            let draft = |known: &str, outcome: &str| {
+                vec![
+                    format!("attempted {known}"),
+                    format!("local cleanup.fast live preview {outcome} free"),
+                ]
+            };
+            let db = rusqlite::Connection::open(&f.db).unwrap();
+            let read = |sql| {
+                db.query_row(sql, [], |row| row.get::<_, String>(0))
+                    .unwrap()
+            };
+            let history = || {
+                read(
+                    "SELECT revision||' '||record_revision||' '||text||' '||updated_at
+                      FROM history_meta,transcripts",
+                )
+            };
+            let id = read("SELECT id FROM transcripts");
+            assert_eq!(
+                saved_corrections(&f.db, &id),
+                draft("incomplete", "pending")
+            );
+            assert_eq!(result.is_err(), broken);
+            if let Ok(result) = result {
+                f.check_local(&request, &result, LOCAL);
+            }
+            let before = history();
+            end.send(()).unwrap();
+            let done = draft("complete", "canceled");
+            wait_until(|| saved_corrections(&f.db, &id) == done).await;
+            assert_eq!(history(), before);
+        });
+    }
+}
+
 /// A dictation whose key another request finds refused. Its status is saved either between the
 /// look at the settings and the end of the read, or only after this dictation has ended.
 async fn dictate_during_a_refusal(saved_first: bool) {

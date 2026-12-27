@@ -33,17 +33,19 @@ pub(super) fn persist_success(
     let choices = std::mem::take(&mut completion.provider.corrections);
     let mut record = build_record(&job, &completion.audio, completion.provider);
     let live = job.settings.live;
-    let usage = (job.settings.usage).snapshot(&record, live, correction_notice);
-    let usage = Some(usage).filter(|usage| usage.is_valid(&record, live));
+    let usage = (job.settings.usage).evidence(&record, live, correction_notice);
+    let usage = Some(usage).filter(|(usage, _)| usage.is_valid(&record, live));
     // Do not block cancellation on an unrelated settings or history operation.
     // After acquiring storage, fence the transaction and delivery grant together.
     let (persistence, corrections) = {
         let storage = app.state::<EchoStorage>();
         // `commit_transcript` replaces the text only with a correction that is still allowed.
-        let write = storage.corrected_transcript_writer(
+        let write = storage.measured_transcript_writer(
             record.text.clone(),
             job.settings.local.as_ref().map(|engine| engine.stages()),
             usage,
+            // Nothing waits for it, and nothing that fails after the save takes it back.
+            |late| drop(tauri::async_runtime::spawn(late.run())),
         );
         jobs.commit_transcript(&job, &mut record, edit, choices, allow_delivery, write)?
     };

@@ -498,6 +498,7 @@ impl Recognition {
             child.check()?;
             match request {
                 Request::Run(run) => {
+                    let sending = run.usage.sending();
                     if !(run.live)() || run.reply.is_closed() {
                         continue;
                     }
@@ -505,7 +506,7 @@ impl Recognition {
                         .filter(|pcm| (2..=1_952_000).contains(&pcm.len()))
                         .ok_or(FAILED)?;
                     child.send(&frame(2, pcm))?;
-                    let sent = run.usage.sent(run.model, run.purpose, pcm);
+                    let sent = sending.sent(run.model, run.purpose, pcm);
                     let reply = child.receive(|_| Ok(()));
                     if reply.is_err() && child.cancelled() {
                         sent.canceled();

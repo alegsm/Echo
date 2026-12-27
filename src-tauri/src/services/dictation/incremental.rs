@@ -351,7 +351,9 @@ impl Pending {
                 {
                     return false;
                 }
-                let live = owner.jobs.polish_if_live(&job, check);
+                // The first check notes the request, which needs no job registry. A preview that is
+                // abandoned takes this same state, so it is noted before that or never.
+                let live = owner.jobs.polish_if_live(&job, &|| true) && check();
                 started.store(live, std::sync::atomic::Ordering::Relaxed);
                 live
             };
@@ -1359,11 +1361,17 @@ mod tests {
     impl Stopping {
         /// The model answers a request after `answer`.
         fn new(answer: Duration) -> Self {
+            Self::asking(answer, || {})
+        }
+
+        /// The same, with `asked` called whenever the model is asked.
+        fn asking(answer: Duration, asked: impl Fn() + Send + Sync + 'static) -> Self {
             let start = time::Instant::now();
             let sent = Arc::<Mutex<Vec<u64>>>::default();
             let log = sent.clone();
             let ready = Ready::s1_fixture(move |_| {
                 (log.lock().unwrap()).push(start.elapsed().as_millis() as u64);
+                asked();
                 Box::pin(async move {
                     time::sleep(answer).await;
                     let reply = serde_json::json!({"choices": [{"finish_reason": "stop",
@@ -1556,12 +1564,13 @@ mod tests {
                 assert_eq!(f.noted(), [(Preview, outcome)], "{end} after {after} ms");
                 assert_eq!(*f.sent.lock().unwrap(), [0]);
             }
-            for end in ["drop", "stop", "newer text", "gone"] {
+            for end in ["drop", "stop", "newer text", "abandoned", "gone"] {
                 let mut f = Stopping::new(NEVER);
                 let mut draft = f.draft();
                 match end {
                     "stop" => f.run.seal_preview(),
                     "newer text" => f.run.state.lock().unwrap().live.generation += 1,
+                    "abandoned" => f.run.state.lock().unwrap().live.abandon(),
                     "gone" => {
                         let other = Stopping::new(NEVER);
                         f.run = other.run;
@@ -1642,5 +1651,126 @@ mod tests {
             assert_eq!(f.noted(), [(Final, "succeeded")]);
             assert_eq!(*f.sent.lock().unwrap(), [0]);
         });
+    }
+
+    /// The longest a test waits for its other thread, so a failure ends it instead of hanging it.
+    const LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+    /// Asks once whether `draft` may start, right after `before`.
+    fn poll_draft(f: &Stopping, mut draft: Pending, before: impl FnOnce()) -> Pending {
+        paused(async {
+            before();
+            let polled = futures_util::poll!(draft.work.as_mut());
+            assert_eq!(polled.is_pending(), !f.sent.lock().unwrap().is_empty());
+        });
+        draft
+    }
+
+    /// Gives every draft up, as the local model does when it takes over, and answers how many of
+    /// them the entry that is saved then knows.
+    fn give_up(f: &Stopping, mut state: std::sync::MutexGuard<'_, SegmentState>) -> usize {
+        state.live.abandon();
+        drop(state);
+        let record = crate::storage::test_support::transcript("id", "2026-01-01T00:00:00Z");
+        let (known, unsettled) = f.usage().evidence(&record, false, None);
+        assert_eq!(unsettled.is_some(), known.corrections.len() == 1);
+        known.corrections.len()
+    }
+
+    /// The model was asked for as many drafts as the entry knows, and those end as canceled.
+    fn assert_only_known(f: &Stopping, draft: Pending, known: usize) {
+        assert_eq!(f.sent.lock().unwrap().len(), known);
+        drop(draft);
+        let ended: &[_] = &[(CorrectionPurpose::Preview, "canceled")];
+        assert_eq!(f.noted(), ended[..known]);
+    }
+
+    // Keep: when the local model takes over, a draft was either noted before it was given up, or it is
+    // never sent. So the entry that is saved after that knows every draft, also one that ends later.
+    #[test]
+    fn a_draft_is_noted_before_it_is_given_up_or_never() {
+        // The draft is first. It is given up while the model is being asked.
+        let (asked, at) = std::sync::mpsc::channel();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
+        let f = Stopping::asking(NEVER, move || {
+            let _ = asked.send(());
+            let _ = wait.lock().unwrap().recv_timeout(LIMIT);
+        });
+        let draft = f.draft();
+        let (known, draft) = std::thread::scope(|scope| {
+            // It goes with this scope, so a failure here lets the other thread end.
+            let go = go;
+            let starting = scope.spawn(|| poll_draft(&f, draft, || {}));
+            at.recv_timeout(LIMIT).expect("a request");
+            let state = f.run.state.try_lock();
+            let known = give_up(&f, state.expect("nothing is held while the model is asked"));
+            go.send(()).unwrap();
+            (known, starting.join().unwrap())
+        });
+        assert_eq!(known, 1);
+        assert_only_known(&f, draft, known);
+
+        // The draft is first by as little as possible. It is given up once it is permitted to start.
+        let f = Stopping::new(NEVER);
+        let anchor = f.draft().anchor.clone();
+        let known = Mutex::new(None);
+        let fence = |check: &dyn Fn() -> bool| {
+            let live = check();
+            let mut known = known.lock().unwrap();
+            known.get_or_insert_with(|| give_up(&f, f.run.state.lock().unwrap()));
+            live
+        };
+        paused(async {
+            let work = f.local.evaluate(
+                &anchor.input,
+                vec![],
+                Language::for_job(&f.job.settings),
+                &fence,
+                Measured {
+                    usage: f.usage(),
+                    release: None,
+                },
+            );
+            assert!(futures_util::poll!(std::pin::pin!(work)).is_pending());
+        });
+        assert_eq!(*known.lock().unwrap(), Some(1));
+
+        // The draft is second. It asks while it is being given up.
+        let f = Stopping::new(NEVER);
+        let draft = f.draft();
+        let (asking, at) = std::sync::mpsc::channel();
+        let (known, draft) = std::thread::scope(|scope| {
+            let state = f.run.state.lock().unwrap();
+            let starting = scope.spawn(|| poll_draft(&f, draft, move || asking.send(()).unwrap()));
+            at.recv_timeout(LIMIT).expect("a draft that asks");
+            let known = give_up(&f, state);
+            (known, starting.join().unwrap())
+        });
+        assert_eq!(known, 0);
+        assert_only_known(&f, draft, known);
+    }
+
+    // Keep: the same holds when nothing decides which of the two is first.
+    #[test]
+    fn a_draft_that_races_with_being_given_up_is_noted_or_never_sent() {
+        for turn in 0..400 {
+            let f = Stopping::new(NEVER);
+            let draft = f.draft();
+            let both = std::sync::Barrier::new(2);
+            let (known, draft) = std::thread::scope(|scope| {
+                let starting = scope.spawn(|| {
+                    poll_draft(&f, draft, || {
+                        both.wait();
+                        // Lets either side be the first one now and then.
+                        (0..turn % 20 * 50).for_each(|_| std::hint::spin_loop());
+                    })
+                });
+                both.wait();
+                let known = give_up(&f, f.run.state.lock().unwrap());
+                (known, starting.join().unwrap())
+            });
+            assert_only_known(&f, draft, known);
+        }
     }
 }

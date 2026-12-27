@@ -265,16 +265,19 @@ fn serve_fake(
     std::thread::spawn(move || {
         while let Ok(request) = requests.recv() {
             match request {
-                Request::Run(run) if (run.live)() => {
+                Request::Run(run) => {
+                    let sending = run.usage.sending();
+                    if !(run.live)() {
+                        continue;
+                    }
                     let pcm = crate::audio::wav::pcm16_mono_data(&run.audio);
-                    let sent = (run.usage).sent(run.model, run.purpose, pcm.unwrap_or_default());
+                    let sent = sending.sent(run.model, run.purpose, pcm.unwrap_or_default());
                     if let Some(text) = answer(Call::Run(&run.audio)) {
                         *stages.lock().unwrap() = FAKE_STAGES;
                         sent.succeeded();
                         let _ = run.reply.send(text);
                     }
                 }
-                Request::Run(_) => {}
                 // A finished helper session takes no more audio.
                 Request::Finish(reply) => {
                     if answer(Call::Finish).is_some() {

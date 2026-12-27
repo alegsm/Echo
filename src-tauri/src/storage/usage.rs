@@ -1,9 +1,14 @@
 //! The usage that is written with a new History entry. Its tables are in `database`. It holds
 //! counts, choices and fixed names, never audio, text, keys or replies.
+mod reconcile;
+
 use std::collections::BTreeSet;
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, Statement};
 use uuid::{Uuid, Variant, Version};
+
+pub(super) use reconcile::Receipts;
+pub(crate) use reconcile::Reconciliation;
 
 use super::TranscriptRecord;
 use crate::providers::{groq, live, ProviderId};
@@ -30,24 +35,80 @@ impl UsageCoverage {
         }
     }
 
-    /// The most that `attempts` can prove about the speech of `record`. `live` says that the
-    /// recording was made for a live session.
-    pub(crate) fn of(record: &TranscriptRecord, live: bool, attempts: &[UsageAttempt]) -> Self {
-        let local = record.provider_id == "local";
-        let settled = attempts.iter().all(|attempt| attempt.outcome != "pending");
-        // Text needs an attempt of the engine that wrote it. A Hosted recording without speech can
-        // have sent nothing, for example when its key could not be read. Live text exists only
-        // after the final answer of the provider, or of the local model that took over.
-        let wrote = |attempt: &UsageAttempt| {
-            attempt.hosted.is_none() == local && (!live || attempt.outcome == "succeeded")
-        };
-        let explained =
-            attempts.iter().any(wrote) || (!live && !local && record.insertion_mode == "failed");
-        if settled && explained {
+    fn known(complete: bool) -> Self {
+        if complete {
             Self::Complete
         } else {
             Self::Incomplete
         }
+    }
+}
+
+/// What an entry itself says about the attempts that its speech needs.
+#[derive(Clone, Copy)]
+pub(crate) struct SpeechBasis {
+    local: bool,
+    live: bool,
+    failed: bool,
+}
+
+/// What decides, together with the attempts of an entry, how complete their evidence is. It is
+/// fixed when the entry is saved. What is lost by then stays lost.
+#[derive(Clone, Copy)]
+pub(crate) struct UsageBasis {
+    pub speech: SpeechBasis,
+    pub speech_lost: bool,
+    pub correction: UsageCorrection,
+    /// Whether a draft was sent to the correction model, also when that request is lost.
+    pub previewed: bool,
+}
+
+/// The attempts that an entry was saved with, by stage, whether they had ended or not.
+pub(crate) struct UsageMembers {
+    pub speech: BTreeSet<Uuid>,
+    pub corrections: BTreeSet<Uuid>,
+}
+
+impl SpeechBasis {
+    /// `live` says that the recording of `record` was made for a live session.
+    pub(crate) fn of(record: &TranscriptRecord, live: bool) -> Self {
+        Self {
+            local: record.provider_id == "local",
+            live,
+            failed: record.insertion_mode == "failed",
+        }
+    }
+
+    /// The most that attempts can prove about the speech, from the `end` of each.
+    fn coverage<'a>(self, attempts: impl IntoIterator<Item = (bool, &'a str)>) -> UsageCoverage {
+        let Self {
+            local,
+            live,
+            failed,
+        } = self;
+        // Text needs an attempt of the engine that wrote it. A Hosted recording without speech can
+        // have sent nothing, for example when its key could not be read. Live text exists only
+        // after the final answer of the provider, or of the local model that took over.
+        let mut explained = !live && !local && failed;
+        for (by_local, outcome) in attempts {
+            if outcome == "pending" {
+                return UsageCoverage::Incomplete;
+            }
+            explained |= by_local == local && (!live || outcome == "succeeded");
+        }
+        UsageCoverage::known(explained)
+    }
+}
+
+impl UsageBasis {
+    /// The same, less what is lost.
+    pub(crate) fn speech_coverage<'a>(
+        &self,
+        attempts: impl IntoIterator<Item = (bool, &'a str)>,
+    ) -> UsageCoverage {
+        UsageCoverage::known(
+            !self.speech_lost && self.speech.coverage(attempts) == UsageCoverage::Complete,
+        )
     }
 }
 
@@ -75,17 +136,13 @@ impl UsageCorrection {
         }
     }
 
-    /// `attempts` are the corrections that were noted.
-    fn coverage(self, attempts: &[CorrectionAttempt]) -> UsageCoverage {
+    /// `outcomes` are those of the corrections that were noted.
+    fn coverage<'a>(self, outcomes: impl IntoIterator<Item = &'a str>) -> UsageCoverage {
         match self {
             Self::Disabled | Self::Skipped => UsageCoverage::Complete,
-            Self::Attempted { lost } => {
-                if lost || attempts.iter().any(|attempt| attempt.outcome == "pending") {
-                    UsageCoverage::Incomplete
-                } else {
-                    UsageCoverage::Complete
-                }
-            }
+            Self::Attempted { lost } => UsageCoverage::known(
+                !lost && outcomes.into_iter().all(|outcome| outcome != "pending"),
+            ),
             Self::Unknown => UsageCoverage::Unmeasured,
         }
     }
@@ -116,6 +173,56 @@ impl UsagePurpose {
 
 /// A kind of quantity, where a known value comes from, and the value.
 type Unit = (&'static str, &'static str, Option<u64>);
+
+/// What the row of an attempt says from its start on. Only its outcome and its quantities can
+/// change after that.
+struct Dispatched {
+    stage: &'static str,
+    provider: &'static str,
+    model: &'static str,
+    mode: &'static str,
+    purpose: &'static str,
+    /// Only the provider knows whether it charged for a request, whatever came of it.
+    charge: &'static str,
+    multilingual: Option<bool>,
+    training_opt_out: Option<bool>,
+    remove_fillers: Option<bool>,
+}
+
+impl Dispatched {
+    /// Runs a statement that takes the entry, the attempt, these columns in this order and the
+    /// outcome, and that changes one row.
+    fn write(
+        &self,
+        statement: &mut Statement,
+        id: &str,
+        attempt_id: &str,
+        outcome: &str,
+    ) -> rusqlite::Result<()> {
+        expect_one(statement.execute(params![
+            id,
+            attempt_id,
+            self.stage,
+            self.provider,
+            self.model,
+            self.mode,
+            self.purpose,
+            self.charge,
+            self.multilingual,
+            self.training_opt_out,
+            self.remove_fillers,
+            outcome
+        ])?)
+    }
+}
+
+/// SQLite can skip a row without an error.
+fn expect_one(changed: usize) -> rusqlite::Result<()> {
+    match changed {
+        1 => Ok(()),
+        _ => Err(rusqlite::Error::StatementChangedRows(changed)),
+    }
+}
 
 /// One complete RUN that a local engine was sent, or one request that Echo gave to its HTTP client
 /// for a provider, or one live connection that it asked a provider for.
@@ -229,12 +336,57 @@ const fn live_model(provider: ProviderId) -> Option<&'static str> {
 }
 
 impl UsageAttempt {
-    /// Whether this is what one request of a Regular recording can be. With a local fallback, each
-    /// piece is sent once and nothing else is.
-    fn is_request(&self, hosted: &HostedUsage, fell_back: bool) -> bool {
+    /// Whether a local engine got it, and its outcome.
+    pub(crate) fn end(&self) -> (bool, &'static str) {
+        (self.hosted.is_none(), self.outcome)
+    }
+
+    /// Whether one attempt can be like this, whichever entry it belongs to.
+    fn is_possible(&self) -> bool {
+        let quantities = match &self.hosted {
+            None => {
+                self.outcome != "timeout"
+                    && (self.samples).is_some_and(|samples| (1..=MAX_SAMPLES).contains(&samples))
+            }
+            Some(hosted) => {
+                hosted.reported.can_come_from(hosted.provider)
+                    && match self.purpose {
+                        UsagePurpose::Stream => self.is_stream(hosted),
+                        _ => self.is_request(hosted),
+                    }
+            }
+        };
+        quantities
+            && ["pending", "succeeded", "failed", "timeout", "canceled"].contains(&self.outcome)
+    }
+
+    fn dispatched(&self) -> Dispatched {
+        let hosted = self.hosted.as_ref();
+        let (provider, mode, charge) = match hosted {
+            Some(hosted) if self.purpose == UsagePurpose::Stream => {
+                (hosted.provider.as_str(), "live", "possible")
+            }
+            Some(hosted) => (hosted.provider.as_str(), "regular", "possible"),
+            None => ("local", "local", "free"),
+        };
+        Dispatched {
+            stage: "speech",
+            provider,
+            model: self.model,
+            mode,
+            purpose: self.purpose.as_str(),
+            charge,
+            multilingual: hosted.and_then(|hosted| hosted.multilingual),
+            training_opt_out: hosted.and_then(|hosted| hosted.training_opt_out),
+            remove_fillers: hosted.and_then(|hosted| hosted.remove_fillers),
+        }
+    }
+
+    /// Whether this is what one request of a Regular recording can be.
+    fn is_request(&self, hosted: &HostedUsage) -> bool {
         use UsagePurpose::*;
         self.model == hosted.provider.model()
-            && (self.purpose == Segment || (!fell_back && matches!(self.purpose, Repair | Whole)))
+            && matches!(self.purpose, Segment | Repair | Whole)
             && self.samples != Some(0)
             && hosted.stream_elapsed_ms.is_none()
             && hosted.has_own_choices(false)
@@ -408,6 +560,24 @@ impl CorrectionAttempt {
             && known.all(|value| i64::try_from(value).is_ok())
     }
 
+    /// A recording whose drafts were corrected while the user spoke says so on every correction.
+    fn dispatched(&self, previewed: bool) -> Dispatched {
+        Dispatched {
+            stage: "correction",
+            provider: self.request.provider(),
+            model: self.request.model(),
+            mode: if previewed { "live" } else { "final" },
+            purpose: self.request.purpose().as_str(),
+            charge: match self.request {
+                CorrectionRequest::Hosted(_) => "possible",
+                CorrectionRequest::Local(..) => "free",
+            },
+            multilingual: None,
+            training_opt_out: None,
+            remove_fillers: None,
+        }
+    }
+
     /// Every quantity that applies, with where a known value comes from.
     fn units(&self) -> Vec<Unit> {
         let reported = &self.reported;
@@ -493,7 +663,7 @@ impl UsageSnapshot {
             .chain(corrections.iter().map(|attempt| attempt.id))
             .collect();
         let hosted = attempts.iter().filter(|attempt| attempt.hosted.is_some());
-        let most = UsageCoverage::of(record, live, attempts);
+        let most = SpeechBasis::of(record, live).coverage(attempts.iter().map(UsageAttempt::end));
         attempts.len() <= MAX_ATTEMPTS
             && ids.len() == attempts.len() + corrections.len()
             && ids.iter().all(|id| {
@@ -503,7 +673,7 @@ impl UsageSnapshot {
             // A live session connects once, and only a local engine works after it.
             && (!live || (live_entry && hosted.count() <= 1))
             && attempts.iter().all(|attempt| {
-                ["pending", "succeeded", "failed", "timeout", "canceled"].contains(&attempt.outcome)
+                attempt.is_possible()
                     && match &attempt.hosted {
                         None => {
                             local
@@ -513,19 +683,17 @@ impl UsageSnapshot {
                                     Fallback => fell_back,
                                     Stream => false,
                                 }
-                                && attempt.outcome != "timeout"
-                                && (attempt.samples)
-                                    .is_some_and(|samples| (1..=MAX_SAMPLES).contains(&samples))
                         }
                         Some(hosted) => {
                             provider == Some(hosted.provider)
                                 && (local || entry_model(attempt.model))
-                                && if live {
-                                    attempt.is_stream(hosted)
-                                } else {
-                                    attempt.is_request(hosted, local)
+                                // With a local fallback, a Regular recording sends each piece once
+                                // and nothing else.
+                                && match attempt.purpose {
+                                    Stream => live,
+                                    Segment => !live,
+                                    _ => !live && !local,
                                 }
-                                && hosted.reported.can_come_from(hosted.provider)
                         }
                     }
             })
@@ -534,102 +702,79 @@ impl UsageSnapshot {
     }
 }
 
-/// Adds usage to the entry that `transaction` has just written. If that fails, the entry stays
-/// and has no usage. Answers false when the failure took the transaction with it or could not be
-/// undone. Nothing of that transaction may be committed then.
-pub(super) fn attach(transaction: &Connection, id: &str, usage: &UsageSnapshot) -> bool {
+/// What became of the usage of an entry that a transaction has just written.
+pub(super) enum Attachment {
+    Attached,
+    /// The entry stays, and nothing of its usage is left.
+    Omitted,
+    /// The failure took the transaction with it or could not be undone. Nothing of that
+    /// transaction may be committed.
+    Broken,
+}
+
+/// Adds usage to the entry that `transaction` has just written. A failure costs only the usage, if
+/// SQLite lets it.
+pub(super) fn attach(transaction: &Connection, id: &str, usage: &UsageSnapshot) -> Attachment {
+    let mut attached = Attachment::Omitted;
     if transaction.execute_batch("SAVEPOINT entry_usage").is_ok() {
         let saved = insert(transaction, id, usage)
             .and_then(|()| transaction.execute_batch("RELEASE entry_usage"));
-        if saved.is_err()
-            && transaction
-                .execute_batch("ROLLBACK TO entry_usage; RELEASE entry_usage")
-                .is_err()
+        if saved.is_ok() {
+            attached = Attachment::Attached;
+        } else if transaction
+            .execute_batch("ROLLBACK TO entry_usage; RELEASE entry_usage")
+            .is_err()
         {
-            return false;
+            return Attachment::Broken;
         }
     }
-    !transaction.is_autocommit()
+    if transaction.is_autocommit() {
+        Attachment::Broken
+    } else {
+        attached
+    }
 }
 
-/// `Statement::insert` also fails when SQLite skipped the row without an error.
 fn insert(connection: &Connection, id: &str, usage: &UsageSnapshot) -> rusqlite::Result<()> {
-    let mut entry = connection.prepare(
+    let outcomes = usage.corrections.iter().map(|attempt| attempt.outcome);
+    expect_one(connection.execute(
         "INSERT INTO transcript_usage(transcript_id,speech_coverage,correction_coverage,correction_state)
          VALUES(?1,?2,?3,?4)",
-    )?;
-    entry.insert(params![
-        id,
-        usage.speech.as_str(),
-        usage.correction.coverage(&usage.corrections).as_str(),
-        usage.correction.as_str()
-    ])?;
+        params![
+            id,
+            usage.speech.as_str(),
+            usage.correction.coverage(outcomes).as_str(),
+            usage.correction.as_str()
+        ],
+    )?)?;
     let mut attempts = connection.prepare(
-        "INSERT INTO transcript_usage_attempts(transcript_id,attempt_id,stage,provider,model,mode,purpose,outcome,charge_state,multilingual,training_opt_out,remove_fillers)
+        "INSERT INTO transcript_usage_attempts(transcript_id,attempt_id,stage,provider,model,mode,purpose,charge_state,multilingual,training_opt_out,remove_fillers,outcome)
          VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
     )?;
     let mut units = connection.prepare(
         "INSERT INTO transcript_usage_units(transcript_id,attempt_id,kind,value,source)
          VALUES(?1,?2,?3,?4,?5)",
     )?;
-    let mut insert_units = |attempt_id: &str, quantities: Vec<Unit>| -> rusqlite::Result<()> {
+    let mut add = |attempt_id: Uuid,
+                   start: Dispatched,
+                   outcome,
+                   quantities: Vec<Unit>|
+     -> rusqlite::Result<()> {
+        let attempt_id = attempt_id.to_string();
+        start.write(&mut attempts, id, &attempt_id, outcome)?;
         for (kind, source, value) in quantities {
             let source = value.map_or("unavailable", |_| source);
-            units.insert(params![id, attempt_id, kind, value, source])?;
+            expect_one(units.execute(params![id, attempt_id, kind, value, source])?)?;
         }
         Ok(())
     };
     for attempt in &usage.attempts {
-        let attempt_id = attempt.id.to_string();
-        let hosted = attempt.hosted.as_ref();
-        // Only the provider knows whether it charged for a request, whatever came of it.
-        let (provider, mode, charge) = match hosted {
-            Some(hosted) if attempt.purpose == UsagePurpose::Stream => {
-                (hosted.provider.as_str(), "live", "possible")
-            }
-            Some(hosted) => (hosted.provider.as_str(), "regular", "possible"),
-            None => ("local", "local", "free"),
-        };
-        attempts.insert(params![
-            id,
-            attempt_id,
-            "speech",
-            provider,
-            attempt.model,
-            mode,
-            attempt.purpose.as_str(),
-            attempt.outcome,
-            charge,
-            hosted.and_then(|hosted| hosted.multilingual),
-            hosted.and_then(|hosted| hosted.training_opt_out),
-            hosted.and_then(|hosted| hosted.remove_fillers)
-        ])?;
-        insert_units(&attempt_id, attempt.units())?;
+        let start = attempt.dispatched();
+        add(attempt.id, start, attempt.outcome, attempt.units())?;
     }
-    // A recording whose drafts were corrected while the user spoke says so on every correction.
-    let mode = if usage.previewed { "live" } else { "final" };
     for attempt in &usage.corrections {
-        let attempt_id = attempt.id.to_string();
-        let none = None::<bool>;
-        let charge = match attempt.request {
-            CorrectionRequest::Hosted(_) => "possible",
-            CorrectionRequest::Local(..) => "free",
-        };
-        attempts.insert(params![
-            id,
-            attempt_id,
-            "correction",
-            attempt.request.provider(),
-            attempt.request.model(),
-            mode,
-            attempt.request.purpose().as_str(),
-            attempt.outcome,
-            charge,
-            none,
-            none,
-            none
-        ])?;
-        insert_units(&attempt_id, attempt.units())?;
+        let start = attempt.dispatched(usage.previewed);
+        add(attempt.id, start, attempt.outcome, attempt.units())?;
     }
     Ok(())
 }

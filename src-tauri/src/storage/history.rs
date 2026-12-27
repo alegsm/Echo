@@ -1,12 +1,14 @@
 use std::collections::BTreeMap;
 
-use rusqlite::{params, Connection, OptionalExtension, Row};
+use rusqlite::{named_params, params, Connection, OptionalExtension, Row};
 
 use super::models::{
     HistoryCursor, HistoryMutation, HistoryPage, StorageError, StorageResult, StoredTranscript,
     TranscriptAudioMetadata, TranscriptRecord, TranscriptTiming, MAX_HISTORY_PAGE,
 };
+use super::usage::Attachment;
 use super::EchoStorage;
+use crate::services::dictation::usage::Unsettled;
 use std::sync::atomic::Ordering;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -34,11 +36,14 @@ impl EchoStorage {
             })
     }
 
-    // A writer may have committed SQLite but not published its revision yet.
+    // A writer may have committed SQLite but not published its revision yet, so nobody else may
+    // have access to History meanwhile. Late usage has no revision to publish and does not count,
+    // whether it takes the connection, writes or gives it back.
     pub(crate) fn repeat_current(&self, expected: RepeatRevision) -> bool {
-        self.connection
-            .try_lock()
-            .is_ok_and(|_guard| self.repeat_revision() == Some(expected))
+        let Ok(_no_writer) = self.writer.history.try_lock() else {
+            return false;
+        };
+        !self.writer.connection.is_poisoned() && self.repeat_revision() == Some(expected)
     }
 
     // A large History must never queue microphone settings behind a scan. Use
@@ -72,17 +77,18 @@ impl EchoStorage {
             return Err(StorageError::Database);
         }
         let retention = settings.history_retention_days;
-        let mut statement = transaction.prepare(
+        let mut statement = transaction.prepare(&format!(
             "SELECT id,record_revision,insertion_mode,error_code,
-                    CASE WHEN length(CAST(text AS BLOB)) <= ?2 THEN text END
-             FROM transcripts WHERE (?1 IS NULL OR julianday(created_at)>=julianday(?3,?1))
+                    CASE WHEN length(CAST(text AS BLOB)) <= :most THEN text END
+             FROM transcripts WHERE {}
              ORDER BY julianday(created_at) DESC,id DESC",
-        )?;
-        let mut rows = statement.query(params![
-            retention.map(|days| format!("-{days} days")),
-            super::MAX_TRANSCRIPT_BYTES,
-            now
-        ])?;
+            super::retention::RETAINED
+        ))?;
+        let mut rows = statement.query(named_params! {
+            ":most": super::MAX_TRANSCRIPT_BYTES,
+            ":now": now,
+            ":age": super::retention::age(retention),
+        })?;
         while let Some(row) = rows.next()? {
             if std::time::Instant::now() >= deadline {
                 return Err(StorageError::Database);
@@ -198,29 +204,54 @@ impl EchoStorage {
         stages: Option<super::LocalStages>,
     ) -> impl FnOnce(TranscriptRecord) -> StorageResult<HistoryMutation> + '_ {
         let connection = self.lock();
-        move |record| self.append_locked(&mut *connection?, record, None, stages, None)
+        move |record| {
+            let appended = self.append_locked(&mut *connection?, record, None, stages, None);
+            appended.map(|appended| appended.mutation)
+        }
     }
 
-    /// `original` is the text before AI Correction. The entry keeps it only if the record that
-    /// is written holds another text. `usage` is saved with a new entry if it can be, and never
-    /// keeps the entry from being saved. Acquire the connection, by calling this, before entering
-    /// the job registry's commit fence.
+    /// The same as `measured_transcript_writer` for usage that nothing is added to later.
+    #[cfg(test)]
     pub(crate) fn corrected_transcript_writer(
         &self,
         original: String,
         stages: Option<super::LocalStages>,
         usage: Option<super::UsageSnapshot>,
     ) -> impl FnOnce(TranscriptRecord) -> StorageResult<HistoryMutation> + '_ {
+        self.measured_transcript_writer(original, stages, usage.map(|usage| (usage, None)), drop)
+    }
+
+    /// `original` is the text before AI Correction. The entry keeps it only if the record that
+    /// is written holds another text. `usage` is saved with a new entry if it can be, and never
+    /// keeps the entry from being saved. `reconcile` gets what that usage still waits for, once the
+    /// entry is saved and the connection is free. Acquire the connection, by calling this, before
+    /// entering the job registry's commit fence.
+    pub(crate) fn measured_transcript_writer<'a>(
+        &'a self,
+        original: String,
+        stages: Option<super::LocalStages>,
+        usage: Option<(super::UsageSnapshot, Option<Unsettled>)>,
+        reconcile: impl FnOnce(super::Reconciliation) + 'a,
+    ) -> impl FnOnce(TranscriptRecord) -> StorageResult<HistoryMutation> + 'a {
         let connection = self.lock();
         move |record| {
+            let mut connection = connection?;
             let original = Some(original).filter(|text| *text != record.text);
-            self.append_locked(
-                &mut *connection?,
+            let id = record.id.clone();
+            let (usage, unsettled) = usage.unzip();
+            let appended = self.append_locked(
+                &mut connection,
                 record,
                 original.as_deref(),
                 stages,
                 usage.as_ref(),
-            )
+            )?;
+            let late = (unsettled.flatten())
+                .filter(|_| appended.measured)
+                .and_then(|rest| super::Reconciliation::new(&self.writer, &id, rest));
+            drop(connection);
+            late.map(reconcile);
+            Ok(appended.mutation)
         }
     }
 
@@ -231,7 +262,7 @@ impl EchoStorage {
         original: Option<&str>,
         stages: Option<super::LocalStages>,
         usage: Option<&super::UsageSnapshot>,
-    ) -> StorageResult<HistoryMutation> {
+    ) -> StorageResult<Appended> {
         record.validate()?;
         original.map_or(Ok(()), super::validation::validate_transcript_text)?;
         if (record.provider_id == "local") != stages.is_some() {
@@ -241,16 +272,20 @@ impl EchoStorage {
         validate_sqlite_timestamp(&transaction, &record.created_at)?;
         if let Some(existing) = find(&transaction, &record.id)? {
             if existing.record == record {
-                return Ok(HistoryMutation {
-                    cleanup_status: None,
-                    history_revision: history_revision(&transaction)?,
-                    transcript: Some(existing),
-                    record_id: None,
-                    affected_count: 0,
+                return Ok(Appended {
+                    mutation: HistoryMutation {
+                        cleanup_status: None,
+                        history_revision: history_revision(&transaction)?,
+                        transcript: Some(existing),
+                        record_id: None,
+                        affected_count: 0,
+                    },
+                    measured: false,
                 });
             }
             return Err(StorageError::TranscriptConflict);
         }
+        self.writer.receipts.replace(&record.id);
         insert(&transaction, &record)?;
         if let Some(original) = original {
             transaction.execute(
@@ -266,7 +301,8 @@ impl EchoStorage {
             }
             stage.execute(params![record.id, "localTranscribeMs", stages.run_ms])?;
         }
-        if usage.is_some_and(|usage| !super::usage::attach(&transaction, &record.id, usage)) {
+        let attached = usage.map(|usage| super::usage::attach(&transaction, &record.id, usage));
+        if matches!(attached, Some(Attachment::Broken)) {
             // The entry is written again only once nothing of the first try can be left.
             if transaction.is_autocommit() {
                 drop(transaction);
@@ -282,15 +318,18 @@ impl EchoStorage {
         transaction.commit()?;
         self.history_revision
             .store(history_revision, Ordering::Release);
-        Ok(HistoryMutation {
-            cleanup_status: None,
-            history_revision,
-            transcript: Some(StoredTranscript {
-                revision: 1,
-                record,
-            }),
-            record_id: None,
-            affected_count: 1,
+        Ok(Appended {
+            mutation: HistoryMutation {
+                cleanup_status: None,
+                history_revision,
+                transcript: Some(StoredTranscript {
+                    revision: 1,
+                    record,
+                }),
+                record_id: None,
+                affected_count: 1,
+            },
+            measured: matches!(attached, Some(Attachment::Attached)),
         })
     }
 
@@ -379,6 +418,12 @@ impl EchoStorage {
             affected_count: 1,
         })
     }
+}
+
+struct Appended {
+    mutation: HistoryMutation,
+    /// Whether this call added the entry together with its usage.
+    measured: bool,
 }
 
 fn validate_delivery(insertion_mode: &str, error_code: Option<&str>) -> StorageResult<()> {

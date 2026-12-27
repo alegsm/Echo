@@ -1747,6 +1747,92 @@ fn warm_q8_rechecks_the_helper_and_descriptor_before_run() {
     });
 }
 
+// Keep: from the last look at the permission until the whole RUN is written, nobody can tell whether
+// it will count. An entry that is saved meanwhile must not call its speech complete, whichever engine
+// is at work. A RUN that was refused or only partly written leaves nothing behind.
+#[test]
+fn speech_is_incomplete_while_a_worker_may_be_writing_a_run() {
+    use crate::services::local_engine::{Call, Engine};
+    use crate::storage::UsageCoverage::{self, *};
+    /// The number of RUNs and what an entry could say that is saved now.
+    fn known(usage: &RecordingUsage, model: &str) -> (usize, UsageCoverage) {
+        let mut record = crate::storage::test_support::transcript("any", "2026-01-01T00:00:00Z");
+        record.provider_id = "local".into();
+        record.provider_model = Some(model.into());
+        let noted = usage.snapshot(&record, false, None);
+        (noted.attempts.len(), noted.speech)
+    }
+    let _exclusive = HELPER.lock().unwrap();
+    tauri::async_runtime::block_on(async {
+        for (kind, case) in ["fake", "parakeet", "apple"]
+            .into_iter()
+            .flat_map(|kind| [(kind, "whole"), (kind, "refused")])
+            .chain([("parakeet", "partial")])
+        {
+            let root = tempfile::tempdir().unwrap();
+            let fixture = if kind == "apple" {
+                Fixture::synthetic_apple(root.path(), "ok")
+            } else {
+                let helper = root.path().join("fixture");
+                let stuck = r"printf 'EIPC\002\000\001\200\000\000\000\000'
+exec /bin/sleep 30";
+                script(&helper, if case == "partial" { stuck } else { SUCCESS });
+                Fixture::new(root.path(), helper, None)
+            };
+            let engine = match kind {
+                "apple" => {
+                    let speech = fixture.app.state::<AppleSpeech>();
+                    assert!(speech.installed("en-US"));
+                    Engine::apple(speech.recognition("en-US"))
+                }
+                "parakeet" => Engine::start(fixture.models.reserve(ModelId::Q4)),
+                _ => Engine::fake(
+                    LOCAL_MODEL,
+                    Arc::new(|call| match call {
+                        Call::Run(_) => Some("sample".into()),
+                        Call::Finish => Some(String::new()),
+                    }),
+                ),
+            };
+            let model = engine.model();
+            let usage = RecordingUsage::default();
+            // An earlier RUN explains the text, so only the next one is in question.
+            drop((usage.sending()).sent(model, UsagePurpose::Segment, &[0; 640]));
+            let seen = Arc::<Mutex<Vec<_>>>::default();
+            let live = {
+                let (seen, usage) = (seen.clone(), usage.clone());
+                Arc::new(move || {
+                    let mut seen = seen.lock().unwrap();
+                    seen.push(known(&usage, model));
+                    // The first look is the caller's, before the worker has the RUN.
+                    seen.len() == 1 || case != "refused"
+                })
+            };
+            let samples = if case == "partial" { 900_000 } else { 320 };
+            let audio = crate::audio::encode_wav(&vec![0.2; samples], 16000, 1);
+            let (client, sent) = (engine.clone(), usage.clone());
+            let running = tauri::async_runtime::spawn(async move {
+                let run = client.transcribe(audio.into(), live, sent, UsagePurpose::Segment);
+                run.await.is_ok()
+            });
+            if case == "partial" {
+                wait_until(|| seen.lock().unwrap().len() == 2).await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                assert_eq!(known(&usage, model), (1, Incomplete));
+                engine.stop();
+            }
+            let answered = running.await.unwrap();
+            assert_eq!(answered, case == "whole", "{kind} {case}");
+            wait_until(|| known(&usage, model).1 == Complete).await;
+            let runs = if answered { 2 } else { 1 };
+            assert_eq!(known(&usage, model).0, runs, "{kind} {case}");
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen[..2], [(1, Complete), (1, Incomplete)], "{kind} {case}");
+            assert!(seen[2..].iter().all(|known| *known == (2, Complete)));
+        }
+    });
+}
+
 #[test]
 fn failed_run_releases_the_q4_slot_before_notifying_the_caller() {
     use crate::services::local_engine::Engine;

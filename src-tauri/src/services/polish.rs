@@ -30,7 +30,7 @@ use std::{
     borrow::Cow,
     future::{poll_fn, Future},
     ops::Range,
-    sync::Arc,
+    sync::{Arc, Mutex},
     task::Poll,
 };
 use tokio::{sync::watch, time::Instant};
@@ -143,12 +143,26 @@ async fn correct<'a>(
     .await
 }
 
+#[cfg(test)]
 async fn pass<'a>(
     input: &'a Input,
     route: Option<Route>,
     deadline: Instant,
     cancel: &Cancellation,
     live: impl Fn() -> bool,
+    send: impl AsyncFnOnce(Route, Vec<u8>, Instant) -> Result<Answer, Status>,
+) -> Outcome<'a> {
+    admitted_pass(input, route, deadline, cancel, (&live, &live), send).await
+}
+
+/// `start` is asked once, right before `send` first runs and only if nothing else keeps it from
+/// running. `live` is asked every time after that.
+async fn admitted_pass<'a>(
+    input: &'a Input,
+    route: Option<Route>,
+    deadline: Instant,
+    cancel: &Cancellation,
+    (start, live): (impl Fn() -> bool, impl Fn() -> bool),
     send: impl AsyncFnOnce(Route, Vec<u8>, Instant) -> Result<Answer, Status>,
 ) -> Outcome<'a> {
     let fallback = |status| {
@@ -215,10 +229,21 @@ async fn pass<'a>(
                 Err(status) => fallback(status),
             })
         });
+        let mut started = false;
+        let mut permitted = || {
+            if started {
+                return live();
+            }
+            started = true;
+            start()
+        };
         tokio::time::timeout_at(
             deadline,
             poll_fn(|cx| {
-                if cancelled.as_mut().poll(cx).is_ready() || Instant::now() >= deadline || !live() {
+                if cancelled.as_mut().poll(cx).is_ready()
+                    || Instant::now() >= deadline
+                    || !permitted()
+                {
                     return Poll::Ready(None);
                 }
                 pending.as_mut().poll(cx)
@@ -485,17 +510,27 @@ impl Ready {
                 status: Status::Skipped(Skip::Busy),
             };
         };
-        pass(
+        let local = evaluation.local_request(deadline);
+        let noted = Mutex::new(None);
+        let start = || {
+            (job.fence)(&|| {
+                if let (Some(note), Ok(mut noted)) = (&local, noted.lock()) {
+                    *noted = Some(note());
+                }
+                true
+            })
+        };
+        admitted_pass(
             input,
             Some(self.route),
             deadline,
             &self.cancel,
-            || (job.fence)(&|| true),
+            (start, || (job.fence)(&|| true)),
             async |_, body, deadline| match &*request {
                 #[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
                 Backend::Local(send) => {
                     evaluation.stage = Stage::TransportInvoked;
-                    let attempt = evaluation.correcting_locally(deadline);
+                    let attempt = noted.lock().ok().and_then(|mut noted| noted.take());
                     match send(body).await {
                         Ok(body) => Ok(Answer { body, attempt }),
                         Err(()) => {
@@ -691,21 +726,16 @@ impl<'a> Evaluation<'a> {
         self.usage = Some(usage);
     }
 
-    /// Notes the request to a local model right before it starts. The request has until `deadline`,
-    /// or less when the release ends first.
-    // Only Apple silicon has local correction models.
-    #[cfg_attr(
-        not(any(test, all(target_os = "macos", target_arch = "aarch64"))),
-        allow(dead_code)
-    )]
-    fn correcting_locally(&self, deadline: Instant) -> Option<Correcting> {
+    /// What notes the request to a local model, for the moment it is permitted to start. The request
+    /// has until `deadline`, or less when the release ends first.
+    fn local_request(&self, deadline: Instant) -> Option<impl Fn() -> Correcting + 'a> {
         let Measured { usage, release } = self.local?;
         let model = self.route?.local()?;
         let (purpose, deadline) = match release {
             None => (CorrectionPurpose::Preview, deadline),
             Some(release) => (CorrectionPurpose::Final, deadline.min(release)),
         };
-        Some(usage.correcting_locally(model, purpose, deadline))
+        Some(move || usage.correcting_locally(model, purpose, deadline))
     }
 
     pub(crate) fn skip(&mut self, reason: Skip) {

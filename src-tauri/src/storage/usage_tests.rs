@@ -1,6 +1,9 @@
 use super::test_support::{initialized, transcript};
 use super::*;
 use crate::providers::ProviderId;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+use crate::services::dictation::usage::Sending;
+use crate::services::dictation::usage::{LiveStream, RecordingUsage, Submitted};
 use crate::services::polish::{HostedModel, ModelId};
 use rusqlite::{ffi, types::Value};
 use std::collections::BTreeMap;
@@ -1540,5 +1543,921 @@ fn an_entry_is_saved_once_without_the_usage_that_failed() {
         db.execute_batch("DROP TRIGGER IF EXISTS refuse").unwrap();
         append_measured(&storage, measured("next", LOCAL_MODEL, None)).unwrap();
         assert_eq!(usage(&db, "next")[2].len(), 4, "{case}");
+    }
+}
+
+type Late = Option<Reconciliation>;
+/// Ends one request of a recording.
+type End = Box<dyn FnOnce()>;
+
+/// Saves an entry with the usage of its recording so far, and answers what it still waits for.
+/// `gap` runs between the look at that usage and the save.
+fn save_around(
+    storage: &EchoStorage,
+    record: &TranscriptRecord,
+    live: bool,
+    usage: &RecordingUsage,
+    gap: impl FnOnce(),
+) -> (StorageResult<HistoryMutation>, Late) {
+    let evidence = usage.evidence(record, live, None);
+    assert!(evidence.0.is_valid(record, live));
+    let stages = (record.provider_id == "local").then_some(LocalStages {
+        load_ms: None,
+        run_ms: 7.,
+    });
+    let late = std::cell::Cell::new(None);
+    let write =
+        storage.measured_transcript_writer("um hello".into(), stages, Some(evidence), |rest| {
+            // The connection is free by now.
+            assert!(storage.get_transcript(&record.id).unwrap().is_some());
+            late.set(Some(rest));
+        });
+    gap();
+    let result = write(record.clone());
+    (result, late.into_inner())
+}
+
+fn save(storage: &EchoStorage, record: &TranscriptRecord, usage: &RecordingUsage) -> Late {
+    let (result, late) = save_around(storage, record, false, usage, || {});
+    result.unwrap();
+    late
+}
+
+fn on_runtime<T>(paused: bool, work: impl std::future::Future<Output = T>) -> T {
+    let mut runtime = tokio::runtime::Builder::new_current_thread();
+    let runtime = runtime.enable_all().start_paused(paused).build().unwrap();
+    runtime.block_on(work)
+}
+
+/// The longest a test waits for another thread, so a failure ends it instead of hanging it.
+const LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+async fn until(done: impl Fn() -> bool) {
+    let wait = async {
+        while !done() {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    };
+    tokio::time::timeout(LIMIT, wait).await.expect("a change");
+}
+
+/// The entry of a recording that OpenAI transcribed.
+fn openai(id: &str) -> TranscriptRecord {
+    let mut record = transcript(id, "9998-01-01T00:00:00Z");
+    record.provider_id = "openai-gpt-4o-mini-transcribe".into();
+    record.provider_model = Some(ProviderId::OpenAiTranscribe.model().into());
+    record
+}
+
+fn ask_openai(usage: &RecordingUsage) -> Submitted {
+    let hosted = HostedUsage::new(ProviderId::OpenAiTranscribe);
+    usage.submitted(UsagePurpose::Segment, Some(320), hosted)
+}
+
+const TOKENS: UsageReport = report([None, Some(14), Some(0), Some(10), Some(4)]);
+
+fn later() -> tokio::time::Instant {
+    tokio::time::Instant::now() + std::time::Duration::from_secs(3_600)
+}
+
+/// The rows of an entry without its ID.
+fn usage_of(db: &Connection, id: &str) -> [Rows; 3] {
+    usage(db, id).map(|rows| rows.into_iter().map(|row| row[1..].to_vec()).collect())
+}
+
+/// How complete the speech and the correction are.
+fn coverage(db: &Connection, id: &str) -> [String; 2] {
+    let sql =
+        "SELECT speech_coverage,correction_coverage FROM transcript_usage WHERE transcript_id=?1";
+    db.query_row(sql, [id], |row| Ok([row.get(0)?, row.get(1)?]))
+        .unwrap()
+}
+
+fn pending(db: &Connection, id: &str) -> usize {
+    let sql = "SELECT count(*) FROM transcript_usage_attempts WHERE transcript_id=?1 AND outcome='pending'";
+    db.query_row(sql, [id], |row| row.get(0)).unwrap()
+}
+
+/// Every way a recording can be measured, with requests that are still under way.
+fn recordings() -> Vec<(TranscriptRecord, bool, RecordingUsage, Vec<End>)> {
+    let nothing = UsageReport::default();
+    let mut all: Vec<(TranscriptRecord, bool, RecordingUsage, Vec<End>)> = vec![];
+
+    let usage = RecordingUsage::default();
+    let [first, second, third] = std::array::from_fn(|_| ask_openai(&usage));
+    let luna = usage.correcting(HostedModel::Luna, later());
+    let counted = CorrectionReport {
+        input: Some(9),
+        cached_input: Some(0),
+        cache_write: None,
+        output: Some(0),
+    };
+    let ends: Vec<End> = vec![
+        Box::new(move || first.settle("succeeded", TOKENS)),
+        Box::new(move || second.settle("timeout", nothing)),
+        Box::new(|| drop(third)),
+        Box::new(move || luna.settle("succeeded", counted)),
+    ];
+    all.push((openai("tokens"), false, usage, ends));
+
+    let usage = RecordingUsage::default();
+    let mut record = openai("milliseconds");
+    record.provider_id = "deepgram-nova-3".into();
+    record.provider_model = Some(ProviderId::DeepgramNova3.model().into());
+    let nova = HostedUsage {
+        multilingual: Some(true),
+        training_opt_out: Some(false),
+        terms: Some(0),
+        ..HostedUsage::new(ProviderId::DeepgramNova3)
+    };
+    let heard = usage.submitted(UsagePurpose::Segment, Some(320), nova);
+    let zero = report([Some(0), None, None, None, None]);
+    let ends: Vec<End> = vec![Box::new(move || heard.settle("failed", zero))];
+    all.push((record.clone(), false, usage, ends));
+
+    // The final answer of a live session counts, whatever ends its connection.
+    let usage = RecordingUsage::default();
+    record.id = "live".into();
+    record.provider_model = Some("nova-3-live".into());
+    let mut stream = LiveStream::new(usage.clone());
+    stream.dispatched("nova-3-live", nova);
+    stream.opened();
+    stream.flushed(1_600);
+    stream.reported(Some(100));
+    stream.answered();
+    let haiku = usage.correcting(HostedModel::Haiku, later());
+    let counted = CorrectionReport {
+        input: Some(36),
+        cached_input: Some(40),
+        cache_write: Some(0),
+        output: None,
+    };
+    let ends: Vec<End> = vec![
+        Box::new(move || stream.settle("timeout")),
+        Box::new(move || haiku.settle("failed", counted)),
+    ];
+    all.push((record, true, usage, ends));
+
+    // Speech of a local engine is measured where one can run.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        let usage = RecordingUsage::default();
+        let mut record = openai("fallback");
+        record.fallback_from = Some(std::mem::replace(&mut record.provider_id, "local".into()));
+        record.provider_model = Some(LOCAL_MODEL.into());
+        (record.language, record.prompt) = (None, None);
+        let abandoned = ask_openai(&usage);
+        let run = |usage: &RecordingUsage| {
+            let sending = usage.sending();
+            sending.sent(LOCAL_MODEL, UsagePurpose::Fallback, &[0; 640])
+        };
+        let (lost, heard) = (run(&usage), run(&usage));
+        let ask = |purpose| usage.correcting_locally(ModelId::Onivo, purpose, later());
+        let draft = ask(CorrectionPurpose::Preview);
+        let last = ask(CorrectionPurpose::Final);
+        let ends: Vec<End> = vec![
+            Box::new(|| drop(abandoned)),
+            Box::new(|| drop(lost)),
+            Box::new(|| heard.succeeded()),
+            Box::new(|| drop(draft)),
+            Box::new(move || last.settle("succeeded", CorrectionReport::default())),
+        ];
+        all.push((record, false, usage, ends));
+    }
+    all
+}
+
+// Keep: an entry that was saved while requests were under way ends up with exactly the rows it would
+// have had if it had been saved after them, whatever their order. Its text, its History revision and
+// what a repeated paste may use stay as they were, and a stage is complete only with its last row.
+#[test]
+fn requests_that_end_after_the_save_complete_their_own_entry() {
+    for (record, live, usage, mut ends) in recordings() {
+        let id = &*record.id;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("history.sqlite3");
+        let storage = initialized(&path);
+        let db = Connection::open(&path).unwrap();
+        // Another entry waits for the same requests with rows of its own.
+        let mut other = record.clone();
+        other.id = "other".into();
+        let (_, other_late) = save_around(&storage, &other, live, &usage, || {});
+        let gap = ends.pop().unwrap();
+        let (result, late) = save_around(&storage, &record, live, &usage, gap);
+        result.unwrap();
+        // Nothing is there yet, not even what ended before the entry was written.
+        assert_eq!(pending(&db, id), ends.len() + 1, "{id}");
+        assert!(coverage(&db, id).contains(&"incomplete".into()), "{id}");
+        let history = all_but_usage(&db);
+        let bound = storage.repeat_revision().unwrap();
+
+        on_runtime(false, async {
+            let late = tokio::spawn(late.unwrap().run());
+            let first = (!ends.is_empty()).then(|| ends.remove(0));
+            while let Some(end) = ends.pop() {
+                end();
+            }
+            if let Some(first) = first {
+                until(|| pending(&db, id) == 1).await;
+                assert_eq!(coverage(&db, id)[0], "incomplete", "{id}");
+                assert_ne!(coverage(&db, id)[1], "incomplete", "{id}");
+                first();
+            }
+            late.await.unwrap();
+            assert_ne!(usage_of(&db, "other"), usage_of(&db, id), "{id}");
+            other_late.unwrap().run().await;
+        });
+        assert_eq!(all_but_usage(&db), history, "{id}");
+        assert!(storage.repeat_current(bound), "{id}");
+        let saved = usage_of(&db, id);
+        assert_eq!(usage_of(&db, "other"), saved, "{id}");
+
+        let mut after = record.clone();
+        after.id = "after".into();
+        let (_, late) = save_around(&storage, &after, live, &usage, || {});
+        assert!(late.is_none(), "{id}");
+        assert_eq!(pending(&db, "after"), 0, "{id}");
+        assert_eq!(usage_of(&db, "after"), saved, "{id}");
+        drop(storage);
+        let storage = initialized(&path);
+        assert_eq!(usage_of(&db, id), saved, "{id}");
+        assert_eq!(storage.get_transcript(id).unwrap().unwrap().record, record);
+    }
+}
+
+// Keep: what was lost before the save stays lost. The other stage does not suffer from it, and a RUN
+// that a worker was still writing is neither added later nor forgotten.
+#[test]
+fn a_stage_that_lost_something_never_becomes_complete() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("history.sqlite3");
+    let storage = initialized(&path);
+    let db = Connection::open(&path).unwrap();
+    let usage = RecordingUsage::default();
+    let (speech, corrected) = (
+        ask_openai(&usage),
+        usage.correcting(HostedModel::Haiku, later()),
+    );
+    // Only one correction of a recording can be noted.
+    drop(usage.correcting(HostedModel::Haiku, later()));
+    let late = save(&storage, &openai("correction"), &usage).unwrap();
+    speech.settle("succeeded", TOKENS);
+    corrected.settle("succeeded", CorrectionReport::default());
+    on_runtime(false, late.run());
+    assert_eq!(pending(&db, "correction"), 0);
+    assert_eq!(coverage(&db, "correction"), ["complete", "incomplete"]);
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    for ends in ["written", "refused"] {
+        let usage = RecordingUsage::default();
+        let mut record = openai(ends);
+        record.fallback_from = Some(std::mem::replace(&mut record.provider_id, "local".into()));
+        record.provider_model = Some(LOCAL_MODEL.into());
+        (record.language, record.prompt) = (None, None);
+        let open = ask_openai(&usage);
+        let run = |sending: Sending| sending.sent(LOCAL_MODEL, UsagePurpose::Fallback, &[0; 640]);
+        run(usage.sending()).succeeded();
+        let sending = usage.sending();
+        let draft = usage.correcting_locally(ModelId::Onivo, CorrectionPurpose::Preview, later());
+        let late = save(&storage, &record, &usage).unwrap();
+        match ends {
+            "written" => run(sending).succeeded(),
+            _ => drop(sending),
+        }
+        drop((open, draft));
+        on_runtime(false, late.run());
+        assert_eq!(pending(&db, ends), 0);
+        assert_eq!(coverage(&db, ends), ["incomplete", "complete"], "{ends}");
+        assert_eq!(usage_of(&db, ends)[1].len(), 3, "{ends}");
+        // An entry that is saved now knows how the worker ended.
+        record.id = format!("{ends} and saved again");
+        assert!(save(&storage, &record, &usage).is_none());
+        assert_eq!(coverage(&db, &record.id), ["complete", "complete"]);
+    }
+}
+
+// Keep: a stage is complete only while it holds exactly the attempts it was saved with. One that is
+// gone or was replaced by another keeps it incomplete, also when all that is left has ended. The
+// others still get their outcome, and the other stage does not suffer from it.
+#[test]
+fn a_stage_that_misses_an_attempt_never_becomes_complete() {
+    let [_, attempts, _] = USAGE_TABLES;
+    let gone = format!("DELETE FROM {attempts} WHERE attempt_id='$a';");
+    let replaced = format!(
+        "INSERT INTO {attempts} SELECT transcript_id,'00000000-0000-4000-8000-000000000001',
+             stage,provider,model,mode,purpose,'failed',charge_state,multilingual,
+             training_opt_out,remove_fillers
+         FROM {attempts} WHERE attempt_id='$a'; {gone}"
+    );
+    for (stage, position, change) in [0, 1]
+        .into_iter()
+        // The first attempt of each stage has ended before the save, and the second one ends later.
+        .flat_map(|stage| [(stage, 0), (stage, 1)])
+        .flat_map(|(stage, position)| {
+            ["", &gone, &replaced].map(|change| (stage, position, change))
+        })
+    {
+        let case = format!("{stage} {position} {change}");
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("history.sqlite3");
+        let storage = initialized(&path);
+        let db = Connection::open(&path).unwrap();
+        db.pragma_update(None, "foreign_keys", true).unwrap();
+        let usage = RecordingUsage::default();
+        let [ended, second, third] = std::array::from_fn(|_| ask_openai(&usage));
+        ended.settle("succeeded", TOKENS);
+        let correct = || {
+            let purpose = CorrectionPurpose::Final;
+            usage.correcting_locally(ModelId::Onivo, purpose, later())
+        };
+        let [corrected, next, last] = std::array::from_fn(|_| correct());
+        let nothing = CorrectionReport::default();
+        corrected.settle("succeeded", nothing);
+        let evidence = usage.snapshot(&openai("id"), false, None);
+        let ids = [
+            evidence.attempts.iter().map(|sent| sent.id).collect(),
+            evidence.corrections.iter().map(|sent| sent.id).collect(),
+        ];
+        let ids: [Vec<uuid::Uuid>; 2] = ids;
+        let late = save(&storage, &openai("id"), &usage).unwrap();
+        let target = ids[stage][position].to_string();
+        db.execute_batch(&change.replace("$a", &target)).unwrap();
+
+        second.settle("failed", UsageReport::default());
+        next.settle("failed", nothing);
+        third.settle("succeeded", TOKENS);
+        last.settle("succeeded", nothing);
+        on_runtime(false, late.run());
+        assert_eq!(pending(&db, "id"), 0, "{case}");
+        for id in [ids[0][2], ids[1][2]] {
+            let sql = format!("SELECT outcome FROM {attempts} WHERE attempt_id='{id}'");
+            assert_eq!(
+                rows(&db, &sql),
+                [[Value::Text("succeeded".into())]],
+                "{case}"
+            );
+        }
+        let mut expected = ["complete"; 2];
+        if !change.is_empty() {
+            expected[stage] = "incomplete";
+        }
+        assert_eq!(coverage(&db, "id"), expected, "{case}");
+    }
+}
+
+// Keep: an outcome that does not fit what is stored changes nothing of it, and neither does one that
+// SQLite refuses or skips half way. The other requests of the entry still get theirs.
+#[test]
+fn an_outcome_that_does_not_fit_its_entry_changes_nothing() {
+    let [parents, attempts, units] = USAGE_TABLES;
+    let set = |change: &str| format!("UPDATE {attempts} SET {change} WHERE attempt_id='$a'");
+    let unit = |kind: &str, change: &str| {
+        format!("UPDATE {units} SET {change} WHERE attempt_id='$a' AND kind='{kind}'")
+    };
+    let mut cases = vec![
+        // Somebody else knows the outcome already, the same one or another.
+        (set("outcome='succeeded'"), true),
+        (set("outcome='failed'"), true),
+        (set("provider='groq-whisper-turbo'"), true),
+        (set("model='another'"), true),
+        (set("mode='live',purpose='stream'"), true),
+        (set("purpose='whole'"), true),
+        (set("charge_state='confirmed'"), true),
+        (set("multilingual=1"), true),
+        (set("training_opt_out=0"), true),
+        (set("remove_fillers=0"), true),
+        (unit("submitted_samples_16khz", "value=321"), true),
+        (unit("input_tokens", "value=13,source='reported'"), true),
+        (unit("input_tokens", "value=14,source='measured'"), true),
+        (unit("reported_ms", "value=0,source='reported'"), true),
+        (
+            format!("DELETE FROM {units} WHERE attempt_id='$a' AND kind='input_tokens'"),
+            true,
+        ),
+        (
+            format!("INSERT INTO {units} VALUES('id','$a','submitted_ms',NULL,'unavailable')"),
+            true,
+        ),
+        (
+            format!("DELETE FROM {attempts} WHERE attempt_id='$a'"),
+            true,
+        ),
+        (
+            format!("UPDATE {parents} SET speech_coverage='complete'"),
+            false,
+        ),
+        (
+            format!("UPDATE {parents} SET correction_state='skipped'"),
+            false,
+        ),
+        (format!("DELETE FROM {parents}"), false),
+        ("a report that cannot be".into(), true),
+    ];
+    for table in USAGE_TABLES {
+        for action in ["IGNORE", "ABORT", "FAIL", "ROLLBACK"] {
+            let message = if action == "IGNORE" { "" } else { ",'fixture'" };
+            let sql = format!(
+                "CREATE TRIGGER refuse BEFORE UPDATE ON {table}
+                 BEGIN SELECT RAISE({action}{message}); END"
+            );
+            // The other request has nothing to fill in.
+            cases.push((sql, table == units));
+        }
+    }
+    for (change, other) in cases {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("history.sqlite3");
+        let storage = initialized(&path);
+        let db = Connection::open(&path).unwrap();
+        db.pragma_update(None, "foreign_keys", true).unwrap();
+        let usage = RecordingUsage::default();
+        let (wrong, fine) = (ask_openai(&usage), ask_openai(&usage));
+        let evidence = usage.snapshot(&openai("id"), false, None);
+        let [a, b] = [0, 1].map(|n| evidence.attempts[n].id.to_string());
+        let late = save(&storage, &openai("id"), &usage).unwrap();
+        let impossible = change.starts_with("a report");
+        if !impossible {
+            db.execute_batch(&change.replace("$a", &a)).unwrap();
+        }
+        let before = (usage_of(&db, "id"), all_but_usage(&db));
+        let mut reported = TOKENS;
+        reported.ms = impossible.then_some(1);
+        on_runtime(false, async {
+            let late = tokio::spawn(late.run());
+            wrong.settle("succeeded", reported);
+            // Its write is over once the connection was free for a while.
+            for _ in 0..20 {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            assert_eq!((usage_of(&db, "id"), all_but_usage(&db)), before);
+            fine.settle("failed", UsageReport::default());
+            late.await.unwrap();
+        });
+        let of = |rows: &[Rows; 3], id: &str| {
+            let own = |rows: &Rows| {
+                let id = Value::Text(id.into());
+                rows.iter()
+                    .filter(|row| row[0] == id)
+                    .cloned()
+                    .collect::<Rows>()
+            };
+            [own(&rows[1]), own(&rows[2])]
+        };
+        let after = usage_of(&db, "id");
+        assert_eq!(of(&after, &a), of(&before.0, &a), "{change}");
+        assert_eq!(of(&after, &b) != of(&before.0, &b), other, "{change}");
+        if change.starts_with("DELETE") && change.contains(attempts) {
+            assert_eq!(coverage(&db, "id")[0], "incomplete");
+        }
+        assert_eq!(all_but_usage(&db), before.1, "{change}");
+        assert!(storage.lock().unwrap().is_autocommit());
+    }
+}
+
+// Keep: an outcome belongs to the entry that was saved for it. Once that is deleted, cleared, expired
+// or replaced it goes nowhere, also when the new entry has the same ID or the same requests.
+#[test]
+fn an_entry_that_is_gone_or_replaced_gets_nothing_from_before() {
+    for (case, running) in [
+        "deleted",
+        "cleared",
+        "expired",
+        "purged",
+        "unmeasured",
+        "same requests",
+        "other requests",
+    ]
+    .into_iter()
+    .flat_map(|case| [(case, false), (case, true)])
+    {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("history.sqlite3");
+        let storage = initialized(&path);
+        let db = Connection::open(&path).unwrap();
+        let mut record = openai("id");
+        if matches!(case, "expired" | "purged") {
+            // History keeps an entry for 30 days, and drops it when it next looks.
+            record.created_at = "2001-01-01T00:00:00Z".into();
+        }
+        let usage = RecordingUsage::default();
+        let request = ask_openai(&usage);
+        let late = save(&storage, &record, &usage).unwrap();
+        let other = RecordingUsage::default();
+        let _open = ask_openai(&other);
+        on_runtime(false, async {
+            let (mut waiting, mut next) = (Some(late), None);
+            let mut run = None;
+            if running {
+                run = waiting.take().map(|late| tokio::spawn(late.run()));
+                tokio::task::yield_now().await;
+            }
+            match case {
+                "expired" => {}
+                "purged" => drop(storage.list_history(10, None).unwrap()),
+                "cleared" => drop(storage.clear_history(1).unwrap()),
+                _ => drop(storage.delete_transcript("id", 1).unwrap()),
+            }
+            match case {
+                "unmeasured" => drop(storage.append_transcript(record.clone()).unwrap()),
+                "same requests" => next = save(&storage, &record, &usage),
+                "other requests" => next = save(&storage, &record, &other),
+                _ => {}
+            }
+            let before = (self::usage(&db, "id"), all_but_usage(&db));
+            request.settle("succeeded", TOKENS);
+            if let Some(late) = waiting {
+                late.run().await;
+            }
+            if let Some(run) = run {
+                run.await.unwrap();
+            }
+            assert_eq!((self::usage(&db, "id"), all_but_usage(&db)), before);
+            let measured = matches!(case, "expired" | "same requests" | "other requests");
+            assert_eq!(before.0 == NO_USAGE, !measured, "{case}");
+            if case == "same requests" {
+                next.unwrap().run().await;
+                assert_eq!(pending(&db, "id"), 0);
+                assert_eq!(coverage(&db, "id")[0], "complete");
+            }
+        });
+    }
+}
+
+// Keep: only the save that wrote an entry with usage may complete it. A save that failed, that left
+// the usage out or that found the entry already there may not, and takes nothing from one that may.
+#[test]
+fn only_a_save_that_wrote_unfinished_usage_can_add_to_it() {
+    let refuse = |table: &str, action: &str| {
+        format!(
+            "CREATE TRIGGER refuse BEFORE INSERT ON {table}
+             BEGIN SELECT RAISE({action},'fixture'); END"
+        )
+    };
+    for (case, saved) in [
+        (refuse("transcripts", "ABORT"), false),
+        (refuse("transcript_usage_units", "ABORT"), true),
+        (refuse("transcript_usage_units", "ROLLBACK"), true),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("history.sqlite3");
+        let storage = initialized(&path);
+        let db = Connection::open(&path).unwrap();
+        let usage = RecordingUsage::default();
+        let request = ask_openai(&usage);
+        db.execute_batch(&case).unwrap();
+        let (result, late) = save_around(&storage, &openai("id"), false, &usage, || {});
+        assert_eq!((result.is_ok(), late.is_none()), (saved, true), "{case}");
+        assert_eq!(self::usage(&db, "id"), NO_USAGE, "{case}");
+        db.execute_batch("DROP TRIGGER refuse").unwrap();
+        // The same recording can be saved again, under another ID if the first one is taken.
+        let record = openai(if saved { "next" } else { "id" });
+        let late = save(&storage, &record, &usage).expect("the right to add");
+        let revision = storage.list_history(1, None).unwrap().revision;
+        assert!(save(&storage, &record, &usage).is_none(), "a replay");
+        let mut conflict = record.clone();
+        conflict.text = "another".into();
+        let (result, none) = save_around(&storage, &conflict, false, &usage, || {});
+        assert_eq!(result.unwrap_err(), StorageError::TranscriptConflict);
+        assert!(none.is_none());
+        request.settle("succeeded", TOKENS);
+        on_runtime(false, late.run());
+        assert_eq!(coverage(&db, &record.id)[0], "complete", "{case}");
+        assert_eq!(storage.list_history(1, None).unwrap().revision, revision);
+    }
+    let root = tempfile::tempdir().unwrap();
+    let storage = initialized(&root.path().join("history.sqlite3"));
+    let usage = RecordingUsage::default();
+    drop(ask_openai(&usage));
+    assert!(save(&storage, &openai("finished"), &usage).is_none());
+}
+
+/// Calls `act` whenever the storage commits a change, while it still holds its connection.
+struct OnCommit<'a>(&'a EchoStorage, *mut Box<dyn Fn() + Send + Sync>);
+
+impl<'a> OnCommit<'a> {
+    fn new(storage: &'a EchoStorage, act: impl Fn() + Send + Sync + 'static) -> Self {
+        unsafe extern "C" fn call(act: *mut c_void) -> c_int {
+            // SAFETY: `act` is the box below, which is freed only after the hook is gone.
+            unsafe { (*act.cast::<Box<dyn Fn() + Send + Sync>>())() };
+            0
+        }
+        let act = Box::into_raw(Box::new(Box::new(act) as Box<dyn Fn() + Send + Sync>));
+        let connection = storage.lock().unwrap();
+        // SAFETY: the connection is open and held.
+        unsafe { ffi::sqlite3_commit_hook(connection.handle(), Some(call), act.cast()) };
+        Self(storage, act)
+    }
+}
+
+impl Drop for OnCommit<'_> {
+    fn drop(&mut self) {
+        // This also runs after a failure, which may have poisoned the connection.
+        let connection = self.0.writer.connection.lock();
+        let connection = connection.unwrap_or_else(std::sync::PoisonError::into_inner);
+        // SAFETY: nothing runs the hook while the connection is held here, and nothing can later.
+        unsafe {
+            ffi::sqlite3_commit_hook(connection.handle(), None, std::ptr::null_mut());
+            drop(Box::from_raw(self.1));
+        }
+    }
+}
+
+/// Stops every commit until it is let go, or for `LIMIT` if nobody does that. Answers when one stops,
+/// and what lets it go.
+fn hold_commits(
+    storage: &EchoStorage,
+) -> (
+    OnCommit<'_>,
+    std::sync::mpsc::Receiver<()>,
+    std::sync::mpsc::Sender<()>,
+) {
+    let (stopped, at) = std::sync::mpsc::channel();
+    let (go, wait) = std::sync::mpsc::channel();
+    let wait = Mutex::new(wait);
+    let hook = OnCommit::new(storage, move || {
+        // A test that failed holds nothing up any more. Nothing here may panic inside SQLite.
+        let _ = stopped.send(());
+        let _ = wait.lock().map(|wait| wait.recv_timeout(LIMIT));
+    });
+    (hook, at, go)
+}
+
+/// The longest that anything takes which waits for nobody. It is over before `hold_commits` lets a
+/// commit go by itself, so an answer that had to wait for that one comes too late.
+const PROMPT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// What `work` answers on a thread of its own, or an error if it panics or takes longer than
+/// `PROMPT`. Let go of what it may wait for before `scope` ends, because that joins the thread. What
+/// the scope itself owns goes also after a failure.
+fn promptly<'scope, T: Send + 'scope>(
+    scope: &'scope std::thread::Scope<'scope, '_>,
+    work: impl FnOnce() -> T + Send + 'scope,
+) -> Result<T, std::sync::mpsc::RecvTimeoutError> {
+    let (done, answer) = std::sync::mpsc::channel();
+    scope.spawn(move || done.send(work()));
+    answer.recv_timeout(PROMPT)
+}
+
+// Keep: late usage never stops a repeated paste, also not while it takes the connection or gives it
+// back.
+#[test]
+fn a_repeated_paste_goes_on_while_late_usage_comes_and_goes() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("history.sqlite3");
+    let storage = initialized(&path);
+    let usage = RecordingUsage::default();
+    let requests: Vec<_> = (0..200).map(|_| ask_openai(&usage)).collect();
+    let late = save(&storage, &openai("id"), &usage).unwrap();
+    let bound = storage.repeat_revision().unwrap();
+    drop(requests);
+    // Late usage has the connection a little longer than its write takes, at both ends.
+    let before = std::thread::scope(|scope| {
+        let held = storage.writer.connection.lock().unwrap();
+        let before = promptly(scope, || storage.repeat_current(bound));
+        drop(held);
+        before
+    });
+    // Every write takes the connection and gives it back while the paste keeps asking.
+    let refused = std::thread::scope(|scope| {
+        let adding = scope.spawn(|| on_runtime(false, late.run()));
+        let mut refused = 0;
+        while !adding.is_finished() {
+            refused += usize::from(!storage.repeat_current(bound));
+        }
+        refused
+    });
+    assert_eq!((before, refused), (Ok(true), 0));
+    assert_eq!(pending(&Connection::open(&path).unwrap(), "id"), 0);
+}
+
+// Keep: a repeated paste goes on while late usage is written, because that changes no text. It still
+// refuses to run beside a writer that may change History, from before that one has the connection
+// until it has said what it changed, and after any writer failed half way.
+#[test]
+fn a_repeated_paste_waits_for_history_and_not_for_late_usage() {
+    let root = tempfile::tempdir().unwrap();
+    let storage = initialized(&root.path().join("history.sqlite3"));
+    let usage = RecordingUsage::default();
+    let request = ask_openai(&usage);
+    let late = save(&storage, &openai("id"), &usage).unwrap();
+    let bound = storage.repeat_revision().unwrap();
+    request.settle("succeeded", TOKENS);
+    let (hook, mut at, go) = hold_commits(&storage);
+    std::thread::scope(|scope| {
+        // It goes with this scope, so a failure here lets the threads end.
+        let go = go;
+        let adding = scope.spawn(|| on_runtime(false, late.run()));
+        at.recv_timeout(LIMIT).expect("a commit of late usage");
+        let during = promptly(scope, || storage.repeat_current(bound));
+        assert_eq!(during, Ok(true));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        assert!(storage.repeat_candidate(bound, deadline).unwrap().is_some());
+        go.send(()).unwrap();
+        adding.join().unwrap();
+        assert!(storage.repeat_current(bound));
+
+        // The next writer still waits for the connection, which late usage has.
+        let held = storage.writer.connection.lock().unwrap();
+        let saving = scope.spawn(|| storage.append_transcript(openai("next")).unwrap());
+        let refused = promptly(scope, || {
+            let start = std::time::Instant::now();
+            while storage.repeat_current(bound) {
+                assert!(start.elapsed() < PROMPT, "a writer that waits");
+                std::thread::yield_now();
+            }
+        });
+        drop(held);
+        refused.expect("a refusal while a writer waits");
+        let during = promptly(scope, || {
+            // Only one thread at a time can use a receiver.
+            let at = &mut at;
+            let start = std::time::Instant::now();
+            while at.try_recv().is_err() {
+                assert!(!storage.repeat_current(bound));
+                assert!(start.elapsed() < PROMPT, "a commit of an entry");
+            }
+            storage.repeat_current(bound)
+        });
+        assert_eq!(during, Ok(false));
+        // From here on the writer waits for nobody, so nothing can wait for it for long.
+        go.send(()).unwrap();
+        while !saving.is_finished() {
+            assert!(!storage.repeat_current(bound));
+        }
+        saving.join().unwrap();
+        assert!(!storage.repeat_current(bound));
+        assert!(storage.repeat_current(storage.repeat_revision().unwrap()));
+    });
+    assert!(at.try_recv().is_err(), "a commit that nobody let go");
+    drop(hook);
+
+    for late in [true, false] {
+        let storage = initialized(&root.path().join(format!("{late}.sqlite3")));
+        let bound = storage.repeat_revision().unwrap();
+        assert!(storage.repeat_current(bound));
+        let failed = std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                let _late = late.then(|| storage.writer.connection.lock().unwrap());
+                let _history = (!late).then(|| storage.lock().unwrap());
+                panic!("fixture");
+            });
+            writer.join().is_err()
+        });
+        assert!(failed);
+        assert!(!storage.repeat_current(bound), "{late}");
+        let refused = storage.current_timestamp().unwrap_err();
+        assert_eq!(refused, StorageError::LockUnavailable, "{late}");
+    }
+}
+
+// Keep: six entries can wait at once. A further one is saved like any other and stays incomplete. An
+// entry whose task was aborted keeps its place until its write is over, and that write is whole.
+#[test]
+fn at_most_six_entries_wait_at_once() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("history.sqlite3");
+    let storage = initialized(&path);
+    let db = Connection::open(&path).unwrap();
+    let usage = RecordingUsage::default();
+    let request = ask_openai(&usage);
+    let mut held: Vec<_> = (0..6)
+        .map(|n| save(&storage, &openai(&n.to_string()), &usage).expect("a place"))
+        .collect();
+    let open = RecordingUsage::default();
+    let _open = ask_openai(&open);
+    let rest = || open.evidence(&openai("any"), false, None).1.unwrap();
+    assert!(save(&storage, &openai("seventh"), &open).is_none());
+    assert_eq!(coverage(&db, "seventh")[0], "incomplete");
+    // A place that lost its entry is still taken.
+    storage.delete_transcript("5", 1).unwrap();
+    assert!(Reconciliation::new(&storage.writer, "any", rest()).is_none());
+
+    let (hook, at, go) = hold_commits(&storage);
+    request.settle("succeeded", TOKENS);
+    on_runtime(false, async {
+        let go = go;
+        let adding = tokio::spawn(held.remove(0).run());
+        let stopped = tokio::task::spawn_blocking(move || at.recv_timeout(LIMIT));
+        stopped.await.unwrap().expect("a commit of late usage");
+        adding.abort();
+        assert!(adding.await.unwrap_err().is_cancelled());
+        assert!(Reconciliation::new(&storage.writer, "any", rest()).is_none());
+        go.send(()).unwrap();
+        until(|| pending(&db, "0") == 0).await;
+        until(|| Reconciliation::new(&storage.writer, "any", rest()).is_some()).await;
+    });
+    drop(hook);
+    assert_eq!(coverage(&db, "0")[0], "complete");
+    assert!(save(&storage, &openai("eighth"), &open).is_some());
+}
+
+/// Closes the storage to late usage as soon as a row changes, which is before that is committed.
+unsafe extern "C" fn close_on_change(
+    storage: *mut c_void,
+    _: c_int,
+    _: *const c_char,
+    _: *const c_char,
+    _: i64,
+) {
+    // SAFETY: the test takes the hook away before it lets go of its storage.
+    unsafe { (*storage.cast::<EchoStorage>()).close_usage() }
+}
+
+// Keep: late usage waits for a busy connection without holding anything up, and for one minute at
+// most. After that, and once Echo quits or the storage is gone, nothing is added to any entry.
+#[test]
+fn late_usage_ends_with_its_minute_or_with_the_app() {
+    const MINUTE: std::time::Duration = std::time::Duration::from_secs(60);
+    for case in [
+        "busy for a while",
+        "busy for a minute",
+        "no outcome",
+        "outcome too late",
+        "closed",
+        "closed while waiting",
+        "closed while writing",
+        "storage gone",
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("history.sqlite3");
+        let storage = initialized(&path);
+        let db = Connection::open(&path).unwrap();
+        on_runtime(true, async {
+            let usage = RecordingUsage::default();
+            let request = ask_openai(&usage);
+            let settle = || request.settle("succeeded", TOKENS);
+            let start = tokio::time::Instant::now();
+            let late = save(&storage, &openai("id"), &usage).unwrap();
+            match case {
+                "busy for a while" => {
+                    // Keeps the connection the way a slow save does.
+                    let busy = storage.transcript_writer(None);
+                    settle();
+                    let late = tokio::spawn(late.run());
+                    tokio::time::sleep(MINUTE / 2).await;
+                    assert_eq!(pending(&db, "id"), 1);
+                    drop(busy);
+                    late.await.unwrap();
+                    assert!(start.elapsed() < MINUTE / 2 + MINUTE / 60);
+                }
+                "busy for a minute" => {
+                    let _busy = storage.transcript_writer(None);
+                    settle();
+                    late.run().await;
+                    assert_eq!(start.elapsed(), MINUTE);
+                }
+                "no outcome" => {
+                    late.run().await;
+                    assert_eq!(start.elapsed(), MINUTE);
+                    settle();
+                }
+                "outcome too late" => {
+                    settle();
+                    tokio::time::advance(MINUTE).await;
+                    late.run().await;
+                }
+                "closed" => {
+                    storage.close_usage();
+                    settle();
+                    late.run().await;
+                    let open = RecordingUsage::default();
+                    let _open = ask_openai(&open);
+                    assert!(save(&storage, &openai("next"), &open).is_none());
+                }
+                "closed while waiting" => {
+                    let late = tokio::spawn(late.run());
+                    tokio::task::yield_now().await;
+                    storage.close_usage();
+                    late.await.unwrap();
+                    assert_eq!(start.elapsed(), std::time::Duration::ZERO);
+                    settle();
+                }
+                "closed while writing" => {
+                    // SAFETY: the connection is held while the hook changes.
+                    let hook = |call, storage: &EchoStorage, to: *const EchoStorage| unsafe {
+                        let connection = storage.lock().unwrap();
+                        ffi::sqlite3_update_hook(connection.handle(), call, to.cast_mut().cast());
+                    };
+                    hook(Some(close_on_change), &storage, &storage);
+                    settle();
+                    late.run().await;
+                    hook(None, &storage, std::ptr::null());
+                }
+                _ => {
+                    drop(storage);
+                    settle();
+                    late.run().await;
+                    // The next start of Echo does not look for it.
+                    drop(initialized(&path));
+                }
+            }
+        });
+        let done = case == "busy for a while";
+        assert_eq!(pending(&db, "id"), usize::from(!done), "{case}");
+        let expected = if done { "complete" } else { "incomplete" };
+        assert_eq!(coverage(&db, "id")[0], expected, "{case}");
+        let filled = "SELECT count(*) FROM transcript_usage_units WHERE source='reported'";
+        let filled: usize = db.query_row(filled, [], |row| row.get(0)).unwrap();
+        assert_eq!(filled, if done { 4 } else { 0 }, "{case}");
     }
 }

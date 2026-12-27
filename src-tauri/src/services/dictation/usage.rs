@@ -1,20 +1,25 @@
 //! What one recording sent to a provider or to local speech engines, and to the model that corrects
 //! its text, kept in memory until its History entry is saved. It holds counts, choices, model names
 //! and random IDs, never audio, text, keys or replies.
+mod settlement;
+
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc, Mutex,
 };
 
-use tokio::time::Instant;
+use tokio::{sync::watch, time::Instant};
+
+use settlement::Noted;
+pub(crate) use settlement::{Outcomes, Settled, Unsettled};
 
 use super::{MAX_SEAM_REPAIRS, MAX_SEGMENTS};
 use crate::providers::ProviderId;
 use crate::services::polish::{HostedModel, ModelId, Notice};
 use crate::storage::{
     CorrectionAttempt, CorrectionPurpose, CorrectionReport, CorrectionRequest, HostedUsage,
-    TranscriptRecord, UsageAttempt, UsageCorrection, UsageCoverage, UsagePurpose, UsageReport,
-    UsageSnapshot,
+    SpeechBasis, TranscriptRecord, UsageAttempt, UsageBasis, UsageCorrection, UsageMembers,
+    UsagePurpose, UsageReport, UsageSnapshot,
 };
 
 /// The most attempts one recording can need. Without a local fallback that is every piece twice,
@@ -55,6 +60,9 @@ pub(crate) struct RecordingUsage {
 #[derive(Default)]
 struct Ledger {
     speech: Attempts<UsageAttempt>,
+    /// The workers of local engines that may be writing a RUN, which is noted only once all of it
+    /// is written.
+    sending: AtomicUsize,
     corrections: Attempts<CorrectionAttempt>,
     /// Whether a correction was sent, noted or not. Until then nothing touches `corrections`.
     corrected: AtomicBool,
@@ -63,7 +71,7 @@ struct Ledger {
 }
 
 struct Attempts<T> {
-    noted: Mutex<Vec<T>>,
+    noted: Mutex<Vec<Noted<T>>>,
     lost: AtomicBool,
 }
 
@@ -83,12 +91,43 @@ impl std::fmt::Debug for RecordingUsage {
 }
 
 impl<T> Attempts<T> {
-    fn with<R>(&self, act: impl FnOnce(&mut Vec<T>) -> Option<R>) -> Option<R> {
+    fn with<R>(&self, act: impl FnOnce(&mut Vec<Noted<T>>) -> Option<R>) -> Option<R> {
         let done = (self.noted.try_lock().ok()).and_then(|mut noted| act(&mut noted));
         if done.is_none() {
             self.lost.store(true, Ordering::Release);
         }
         done
+    }
+}
+
+impl<T: Clone> Attempts<T> {
+    /// Keeps the first `most` attempts.
+    fn note(&self, most: usize, attempt: T) -> Option<usize> {
+        self.with(|attempts| {
+            (attempts.len() < most).then(|| {
+                attempts.push(Noted::new(attempt));
+                attempts.len() - 1
+            })
+        })
+    }
+
+    /// An outcome that cannot be noted is told to nobody.
+    fn settle(&self, position: usize, end: impl FnOnce(&mut T)) {
+        if let Some(told) = self.with(|attempts| Some(attempts.get_mut(position)?.settle(end))) {
+            told.tell();
+        }
+    }
+
+    /// All attempts as they are now, and the outcomes that are still to come.
+    fn followed(&self) -> (Vec<T>, Vec<watch::Receiver<Option<T>>>) {
+        let all = self.with(|attempts| {
+            let known = attempts.iter().map(|noted| noted.attempt.clone()).collect();
+            Some((
+                known,
+                attempts.iter_mut().filter_map(Noted::follow).collect(),
+            ))
+        });
+        all.unwrap_or_default()
     }
 }
 
@@ -111,11 +150,9 @@ impl Pending {
     /// `measured` adds what only the end of the attempt tells.
     fn settle_with(&mut self, outcome: &'static str, measured: impl FnOnce(&mut UsageAttempt)) {
         if let Some(position) = self.position.take() {
-            self.ledger.speech.with(|attempts| {
-                let attempt = attempts.get_mut(position)?;
+            self.ledger.speech.settle(position, |attempt| {
                 attempt.outcome = outcome;
                 measured(attempt);
-                Some(())
             });
         }
     }
@@ -153,10 +190,8 @@ impl Correcting {
     /// Only the first outcome counts.
     fn finish(&mut self, outcome: &'static str, reported: CorrectionReport) {
         if let Some(position) = self.position.take() {
-            self.ledger.corrections.with(|attempts| {
-                let attempt = attempts.get_mut(position)?;
+            self.ledger.corrections.settle(position, |attempt| {
                 (attempt.outcome, attempt.reported) = (outcome, reported);
-                Some(())
             });
         }
     }
@@ -297,17 +332,13 @@ impl RecordingUsage {
     /// Keeps `most` requests like `request`.
     fn correct(&self, request: CorrectionRequest, most: usize, deadline: Instant) -> Correcting {
         self.ledger.corrected.store(true, Ordering::Release);
-        let position = self.ledger.corrections.with(|attempts| {
-            (attempts.len() < most).then(|| {
-                attempts.push(CorrectionAttempt {
-                    id: uuid::Uuid::new_v4(),
-                    request,
-                    outcome: "pending",
-                    reported: CorrectionReport::default(),
-                });
-                attempts.len() - 1
-            })
-        });
+        let attempt = CorrectionAttempt {
+            id: uuid::Uuid::new_v4(),
+            request,
+            outcome: "pending",
+            reported: CorrectionReport::default(),
+        };
+        let position = self.ledger.corrections.note(most, attempt);
         Correcting {
             ledger: self.ledger.clone(),
             position,
@@ -322,63 +353,91 @@ impl RecordingUsage {
         samples: Option<u64>,
         hosted: Option<HostedUsage>,
     ) -> Pending {
-        let position = self.ledger.speech.with(|attempts| {
-            (attempts.len() < MAX_ATTEMPTS).then(|| {
-                attempts.push(UsageAttempt {
-                    id: uuid::Uuid::new_v4(),
-                    model,
-                    purpose,
-                    outcome: "pending",
-                    samples,
-                    hosted,
-                });
-                attempts.len() - 1
-            })
-        });
+        let attempt = UsageAttempt {
+            id: uuid::Uuid::new_v4(),
+            model,
+            purpose,
+            outcome: "pending",
+            samples,
+            hosted,
+        };
+        let position = self.ledger.speech.note(MAX_ATTEMPTS, attempt);
         Pending {
             ledger: self.ledger.clone(),
             position,
         }
     }
 
-    /// The usage of the entry `record`, as far as it is known now. `live` says that the recording
-    /// was made for a live session. `notice` is what the final correction told the user. It counts
-    /// only when no request for that correction started.
+    /// The usage of the entry `record`, as far as it is known now, and what of it is still to come.
+    /// `live` says that the recording was made for a live session. `notice` is what the final
+    /// correction told the user. It counts only when no request for that correction started.
+    pub(crate) fn evidence(
+        &self,
+        record: &TranscriptRecord,
+        live: bool,
+        notice: Option<Notice>,
+    ) -> (UsageSnapshot, Option<Unsettled>) {
+        let ledger = &*self.ledger;
+        // The recording is over, so a worker that is counted from here on finds it closed. One that
+        // was counted before is either seen here or has noted its RUN. Writing a zero more, rather
+        // than reading, puts the two in one order.
+        let sending = ledger.sending.fetch_add(0, Ordering::AcqRel) > 0;
+        let (attempts, speech) = ledger.speech.followed();
+        let speech_lost = sending || ledger.speech.lost.load(Ordering::Acquire);
+        let corrected = ledger.corrected.load(Ordering::Acquire);
+        let (corrections, corrected_later) = if corrected {
+            ledger.corrections.followed()
+        } else {
+            Default::default()
+        };
+        let basis = UsageBasis {
+            speech: SpeechBasis::of(record, live),
+            speech_lost,
+            correction: match notice {
+                _ if corrected => UsageCorrection::Attempted {
+                    lost: ledger.corrections.lost.load(Ordering::Acquire),
+                },
+                Some(Notice::Skipped) => UsageCorrection::Skipped,
+                _ => self.correction,
+            },
+            previewed: corrected && ledger.previewed.load(Ordering::Acquire),
+        };
+        let outcomes = Outcomes {
+            speech,
+            corrections: corrected_later,
+        };
+        let unsettled = (!outcomes.is_empty()).then(|| Unsettled {
+            basis,
+            members: UsageMembers {
+                speech: attempts.iter().map(|attempt| attempt.id).collect(),
+                corrections: corrections.iter().map(|attempt| attempt.id).collect(),
+            },
+            outcomes,
+        });
+        let snapshot = UsageSnapshot {
+            speech: basis.speech_coverage(attempts.iter().map(UsageAttempt::end)),
+            correction: basis.correction,
+            attempts,
+            corrections,
+            previewed: basis.previewed,
+        };
+        (snapshot, unsettled)
+    }
+
+    /// The same without what is still to come.
+    #[cfg(test)]
     pub(crate) fn snapshot(
         &self,
         record: &TranscriptRecord,
         live: bool,
         notice: Option<Notice>,
     ) -> UsageSnapshot {
-        let Ledger {
-            speech,
-            corrections,
-            corrected,
-            previewed,
-        } = &*self.ledger;
-        let attempts = speech.with(|attempts| Some(attempts.clone()));
-        let attempts = attempts.unwrap_or_default();
-        let lost = speech.lost.load(Ordering::Acquire);
-        let corrected = corrected.load(Ordering::Acquire);
-        let sent = corrected.then(|| corrections.with(|attempts| Some(attempts.clone())));
-        UsageSnapshot {
-            speech: match UsageCoverage::of(record, live, &attempts) {
-                UsageCoverage::Complete if lost => UsageCoverage::Incomplete,
-                coverage => coverage,
-            },
-            correction: match notice {
-                _ if corrected => UsageCorrection::Attempted {
-                    lost: corrections.lost.load(Ordering::Acquire),
-                },
-                Some(Notice::Skipped) => UsageCorrection::Skipped,
-                _ => self.correction,
-            },
-            attempts,
-            corrections: sent.flatten().unwrap_or_default(),
-            previewed: corrected && previewed.load(Ordering::Acquire),
-        }
+        self.evidence(record, live, notice).0
     }
 }
+
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+pub(crate) use sent::Sending;
 
 /// Only the workers of the local engines measure, and they run on Apple silicon alone.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -389,10 +448,28 @@ mod sent {
     /// says otherwise. The worker lets go of it before the caller hears anything.
     pub(crate) struct Sent(Pending);
 
+    /// A worker that may be writing a RUN. An entry that is saved meanwhile cannot know whether the
+    /// RUN will be complete, so its speech stays incomplete.
+    pub(crate) struct Sending(RecordingUsage);
+
     impl RecordingUsage {
-        /// Notes a RUN once all of it was written. `pcm` is its audio without any header.
-        pub(crate) fn sent(&self, model: &'static str, purpose: UsagePurpose, pcm: &[u8]) -> Sent {
-            Sent(self.note(model, purpose, Some(pcm.len() as u64 / 2), None))
+        /// Counts the worker from before it asks for the last time whether it may send a RUN.
+        pub(crate) fn sending(&self) -> Sending {
+            self.ledger.sending.fetch_add(1, Ordering::AcqRel);
+            Sending(self.clone())
+        }
+    }
+
+    impl Sending {
+        /// Notes the RUN once all of it was written. `pcm` is its audio without any header.
+        pub(crate) fn sent(self, model: &'static str, purpose: UsagePurpose, pcm: &[u8]) -> Sent {
+            Sent((self.0).note(model, purpose, Some(pcm.len() as u64 / 2), None))
+        }
+    }
+
+    impl Drop for Sending {
+        fn drop(&mut self) {
+            self.0.ledger.sending.fetch_sub(1, Ordering::AcqRel);
         }
     }
 
@@ -416,7 +493,9 @@ mod sent {
 #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
 mod tests {
     use super::*;
-    use crate::storage::{test_support::transcript, APPLE_MODEL, LOCAL_MODEL, LOCAL_MODEL_Q8};
+    use crate::storage::{
+        test_support::transcript, UsageCoverage, APPLE_MODEL, LOCAL_MODEL, LOCAL_MODEL_Q8,
+    };
     use uuid::Uuid;
 
     /// Makes an entry and its usage contradict each other.
@@ -432,7 +511,9 @@ mod tests {
     }
 
     fn run(usage: &RecordingUsage) -> sent::Sent {
-        usage.sent(LOCAL_MODEL, UsagePurpose::Segment, &[0; 640])
+        usage
+            .sending()
+            .sent(LOCAL_MODEL, UsagePurpose::Segment, &[0; 640])
     }
 
     fn snapshot(usage: &RecordingUsage) -> UsageSnapshot {
@@ -526,7 +607,9 @@ mod tests {
     }
 
     fn fall_back(usage: &RecordingUsage) {
-        let run = usage.sent(LOCAL_MODEL, UsagePurpose::Fallback, &[0; 640]);
+        let run = usage
+            .sending()
+            .sent(LOCAL_MODEL, UsagePurpose::Fallback, &[0; 640]);
         run.succeeded();
     }
 
@@ -545,7 +628,9 @@ mod tests {
             groq(&usage, UsagePurpose::Segment).settle("failed", UsageReport::default());
         }
         for _ in 0..602 {
-            let run = usage.sent(LOCAL_MODEL, UsagePurpose::Fallback, &[0; 640]);
+            let run = usage
+                .sending()
+                .sent(LOCAL_MODEL, UsagePurpose::Fallback, &[0; 640]);
             run.succeeded();
         }
         // The correction has a place of its own.
@@ -867,8 +952,13 @@ mod tests {
                         .settle("timeout", UsageReport::default()),
                     "open" => open = Some(groq(&usage, UsagePurpose::Segment)),
                     "run" => fall_back(&usage),
-                    "failed" => drop(usage.sent(LOCAL_MODEL, UsagePurpose::Fallback, &[0; 640])),
+                    "failed" => drop(usage.sending().sent(
+                        LOCAL_MODEL,
+                        UsagePurpose::Fallback,
+                        &[0; 640],
+                    )),
                     "canceled" => usage
+                        .sending()
                         .sent(LOCAL_MODEL, UsagePurpose::Fallback, &[0; 640])
                         .canceled(),
                     "stream" => streaming = Some(stream(&usage)),
@@ -1198,7 +1288,9 @@ mod tests {
         let fallback = RecordingUsage::default();
         drop(groq(&fallback, UsagePurpose::Segment));
         for _ in 0..2 {
-            let sent = fallback.sent(LOCAL_MODEL, UsagePurpose::Fallback, &[0; 640]);
+            let sent = fallback
+                .sending()
+                .sent(LOCAL_MODEL, UsagePurpose::Fallback, &[0; 640]);
             sent.succeeded();
         }
         let mut record = entry();
