@@ -6,6 +6,9 @@ use std::time::{Duration, Instant};
 
 use reqwest::{RequestBuilder, Response, StatusCode};
 
+use crate::services::dictation::usage::RecordingUsage;
+use crate::storage::{HostedUsage, UsagePurpose, UsageReport};
+
 pub mod deepgram;
 pub mod elevenlabs;
 pub mod groq;
@@ -368,13 +371,47 @@ impl fmt::Display for ProviderError {
 
 impl std::error::Error for ProviderError {}
 
+/// The recording that a request belongs to, and which part of it the request carries.
+pub(crate) type Measured<'a> = (&'a RecordingUsage, UsagePurpose);
+
+/// A request ready to be sent, and what it carries as counts and choices. The request can hold
+/// Phrasebook terms, so this has no `Debug`.
+pub(super) struct ProviderRequest {
+    pub request: RequestBuilder,
+    /// The audio in it, or `None` when its layout is unknown.
+    pub samples: Option<u64>,
+    pub usage: HostedUsage,
+}
+
+/// Checks a key. It belongs to no recording, so it is not measured.
 pub async fn transcribe(
     client: &reqwest::Client,
     provider_id: ProviderId,
     request: &TranscriptionRequest,
     api_key: &str,
 ) -> Result<TranscriptionResult, ProviderError> {
-    transcribe_with_verdict(client, provider_id, request, api_key, VerdictMode::Strict).await
+    let verdict = VerdictMode::Strict;
+    transcribe_with_verdict(client, provider_id, request, api_key, verdict, None).await
+}
+
+/// Sends a repair or a whole recording.
+pub(crate) async fn transcribe_strict(
+    client: &reqwest::Client,
+    provider_id: ProviderId,
+    request: &TranscriptionRequest,
+    api_key: &str,
+    measured: Measured<'_>,
+) -> Result<TranscriptionResult, ProviderError> {
+    let verdict = VerdictMode::Strict;
+    transcribe_with_verdict(
+        client,
+        provider_id,
+        request,
+        api_key,
+        verdict,
+        Some(measured),
+    )
+    .await
 }
 
 pub(crate) async fn transcribe_segment(
@@ -382,13 +419,31 @@ pub(crate) async fn transcribe_segment(
     provider_id: ProviderId,
     request: &TranscriptionRequest,
     api_key: &str,
+    measured: Measured<'_>,
 ) -> Result<TranscriptionResult, ProviderError> {
-    transcribe_with_verdict(
+    let origin = provider_id.origin();
+    send_segment(client, provider_id, request, api_key, origin, measured).await
+}
+
+/// `origin` is apart from [`transcribe_segment`] so tests can answer on loopback.
+pub(crate) async fn send_segment(
+    client: &reqwest::Client,
+    provider_id: ProviderId,
+    request: &TranscriptionRequest,
+    api_key: &str,
+    origin: &str,
+    measured: Measured<'_>,
+) -> Result<TranscriptionResult, ProviderError> {
+    let verdict = VerdictMode::CaptureSegment;
+    let measured = Some(measured);
+    send_with_verdict(
         client,
         provider_id,
         request,
         api_key,
-        VerdictMode::CaptureSegment,
+        origin,
+        verdict,
+        measured,
     )
     .await
 }
@@ -398,6 +453,7 @@ pub(crate) async fn transcribe_once(
     provider_id: ProviderId,
     request: &TranscriptionRequest,
     api_key: &str,
+    measured: Measured<'_>,
 ) -> Result<TranscriptionResult, ProviderError> {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     let client = match CLIENT.get() {
@@ -409,7 +465,8 @@ pub(crate) async fn transcribe_once(
             CLIENT.get_or_init(|| built)
         }
     };
-    send_once(client, provider_id, request, api_key, provider_id.origin()).await
+    let origin = provider_id.origin();
+    send_once(client, provider_id, request, api_key, origin, measured).await
 }
 
 /// `client` and `origin` are apart from [`transcribe_once`] so tests can answer on loopback.
@@ -419,13 +476,14 @@ pub(crate) async fn send_once(
     request: &TranscriptionRequest,
     api_key: &str,
     origin: &str,
+    measured: Measured<'_>,
 ) -> Result<TranscriptionResult, ProviderError> {
     if api_key.trim().is_empty() {
         return Err(ProviderError::missing_credential());
     }
     let started_at = Instant::now();
     let provider_request = build_request(provider_id, client, request, api_key, origin)?;
-    let payload = read_payload(send(provider_request).await?).await?;
+    let payload = exchange(provider_id, provider_request, Some(measured)).await?;
     // A reply without a transcript field is unreadable, not silent: the local model could still
     // hear the piece.
     if transcript_field(provider_id, &payload).is_none() {
@@ -447,15 +505,45 @@ async fn transcribe_with_verdict(
     request: &TranscriptionRequest,
     api_key: &str,
     verdict: VerdictMode,
+    measured: Option<Measured<'_>>,
+) -> Result<TranscriptionResult, ProviderError> {
+    let origin = provider_id.origin();
+    send_with_verdict(
+        client,
+        provider_id,
+        request,
+        api_key,
+        origin,
+        verdict,
+        measured,
+    )
+    .await
+}
+
+async fn send_with_verdict(
+    client: &reqwest::Client,
+    provider_id: ProviderId,
+    request: &TranscriptionRequest,
+    api_key: &str,
+    origin: &str,
+    verdict: VerdictMode,
+    measured: Option<Measured<'_>>,
 ) -> Result<TranscriptionResult, ProviderError> {
     if api_key.trim().is_empty() {
         return Err(ProviderError::missing_credential());
     }
 
     let started_at = Instant::now();
-    let provider_request =
-        build_request(provider_id, client, request, api_key, provider_id.origin())?;
-    execute_with_verdict(provider_id, provider_request, request, started_at, verdict).await
+    let provider_request = build_request(provider_id, client, request, api_key, origin)?;
+    execute_with_verdict(
+        provider_id,
+        provider_request,
+        request,
+        started_at,
+        verdict,
+        measured,
+    )
+    .await
 }
 
 fn build_request(
@@ -464,7 +552,7 @@ fn build_request(
     request: &TranscriptionRequest,
     api_key: &str,
     origin: &str,
-) -> Result<RequestBuilder, ProviderError> {
+) -> Result<ProviderRequest, ProviderError> {
     match provider_id {
         ProviderId::GroqWhisperTurbo => groq::build_request(client, request, api_key, origin),
         ProviderId::OpenAiTranscribe => openai::build_request(client, request, api_key, origin),
@@ -513,17 +601,85 @@ fn audio_part(
 
 pub(super) async fn execute_with_verdict(
     provider_id: ProviderId,
-    provider_request: RequestBuilder,
+    provider_request: ProviderRequest,
     input: &TranscriptionRequest,
     started_at: Instant,
     verdict: VerdictMode,
+    measured: Option<Measured<'_>>,
 ) -> Result<TranscriptionResult, ProviderError> {
-    let payload = read_payload(send(provider_request).await?).await?;
+    let payload = exchange(provider_id, provider_request, measured).await?;
     transcription(provider_id, &payload, input, started_at, verdict)
 }
 
-async fn send(provider_request: RequestBuilder) -> Result<Response, ProviderError> {
-    provider_request.send().await.map_err(|error| {
+/// Sends one request and reads its reply. A measured request is noted once it is built and right
+/// before it starts, so one that never starts leaves no trace. Its outcome is noted before the
+/// caller hears anything and does not depend on what the caller makes of the transcript.
+async fn exchange(
+    provider_id: ProviderId,
+    provider_request: ProviderRequest,
+    measured: Option<Measured<'_>>,
+) -> Result<serde_json::Value, ProviderError> {
+    let ProviderRequest {
+        request,
+        samples,
+        usage: carried,
+    } = provider_request;
+    let (client, request) = request.build_split();
+    let request = request.map_err(|_| request_failed())?;
+    let submitted = measured.map(|(usage, purpose)| usage.submitted(purpose, samples, carried));
+    let reply = match send(&client, request).await {
+        Ok(response) => read_payload(response).await,
+        Err(error) => Err(error),
+    };
+    if let Some(submitted) = submitted {
+        let outcome = match &reply {
+            Ok(payload) if transcript_field(provider_id, payload).is_some() => "succeeded",
+            Err(error) if error.code == ProviderErrorCode::Timeout => "timeout",
+            _ => "failed",
+        };
+        let reported = reply.as_ref().map(|payload| reported(provider_id, payload));
+        submitted.settle(outcome, reported.unwrap_or_default());
+    }
+    reply
+}
+
+/// The numbers a reply gives about its own usage. Echo reads none from Groq and Scribe v3, so
+/// theirs stay unknown.
+fn reported(provider_id: ProviderId, payload: &serde_json::Value) -> UsageReport {
+    match provider_id {
+        ProviderId::OpenAiTranscribe => openai::reported(payload),
+        ProviderId::DeepgramNova3 => deepgram::reported(payload),
+        ProviderId::GroqWhisperTurbo | ProviderId::ElevenLabsScribeV3 => UsageReport::default(),
+    }
+}
+
+/// Seconds as the nearest whole millisecond. A length that would round to nothing is unknown, not
+/// zero, and so is one that the database cannot hold.
+fn whole_ms(seconds: &serde_json::Value) -> Option<u64> {
+    // A float cannot hold every whole number of this size.
+    if let Some(seconds) = seconds.as_u64() {
+        let ms = seconds.checked_mul(1_000)?;
+        return i64::try_from(ms).is_ok().then_some(ms);
+    }
+    let seconds = seconds.as_f64().filter(|seconds| *seconds >= 0.0)?;
+    let ms = (seconds * 1_000.0).round();
+    // `i64::MAX as f64` is 2^63, the first value past the range.
+    if ms >= i64::MAX as f64 || (ms == 0.0 && seconds > 0.0) {
+        return None;
+    }
+    Some(ms as u64)
+}
+
+/// The samples in audio that Echo wrote itself.
+fn pcm_samples(pcm: &[u8]) -> u64 {
+    pcm.len() as u64 / 2
+}
+
+async fn send(
+    client: &reqwest::Client,
+    request: reqwest::Request,
+) -> Result<Response, ProviderError> {
+    client.execute(request).await.map_err(|error| {
         if error.is_timeout() {
             ProviderError::new(
                 ProviderErrorCode::Timeout,

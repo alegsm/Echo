@@ -15,6 +15,7 @@ use crate::services::dictation::{
 };
 use crate::services::runtime::{EchoErrorCode, EchoRuntime};
 use crate::services::transcription_jobs::TranscriptionJobs;
+use crate::storage::UsagePurpose;
 
 use super::errors::*;
 use super::events::{emit_job, emit_state, JobEvent};
@@ -254,16 +255,19 @@ pub(super) async fn transcribe_strict_wav(
     client: &reqwest::Client,
     credential: &DictationCredential,
     settings: FrozenJobSettings,
-    request: TranscriptionRequest,
+    request: (TranscriptionRequest, UsagePurpose),
     can_dispatch: DispatchGate,
 ) -> Result<TranscriptionResult, SttJobError> {
+    let (request, purpose) = request;
+    let usage = &settings.usage;
     let provider = settings.hosted_provider()?;
     transcribe_strict_wav_with(
         credential,
         can_dispatch,
         || resolve_key_at_start(app, settings.clone()),
         |api_key| async move {
-            providers::transcribe(client, provider, &request, api_key.as_str()).await
+            let (key, measured) = (api_key.as_str(), (usage, purpose));
+            providers::transcribe_strict(client, provider, &request, key, measured).await
         },
     )
     .await

@@ -53,12 +53,39 @@ fn saved_usage(db: &std::path::Path, id: &str) -> (String, Vec<String>) {
     let entry = read(
         "SELECT speech_coverage||' '||correction_state FROM transcript_usage WHERE transcript_id=?1",
     );
-    let runs = read(
-        "SELECT model||' '||purpose||' '||outcome||' '||value FROM transcript_usage_attempts
-         LEFT JOIN transcript_usage_units USING(transcript_id,attempt_id)
-         WHERE transcript_id=?1 ORDER BY transcript_usage_attempts.rowid",
-    );
-    (entry.concat(), runs)
+    (entry.concat(), saved_attempts(&db, id, "="))
+}
+
+/// The model, purpose, outcome and samples of each request to a provider saved with an entry.
+/// Nothing promises the order of these rows, so they come `sorted`, with every duplicate.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn saved_requests(db: &std::path::Path, id: &str) -> Vec<String> {
+    let db = rusqlite::Connection::open(db).unwrap();
+    sorted(saved_attempts(&db, id, "<>"))
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn sorted(rows: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut rows = Vec::from_iter(rows);
+    rows.sort();
+    rows
+}
+
+/// The attempts whose provider `is` the local one or not, in the order they were noted. One without
+/// its samples fails the test.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn saved_attempts(db: &rusqlite::Connection, id: &str, is: &str) -> Vec<String> {
+    let mut query = db
+        .prepare(&format!(
+            "SELECT model||' '||purpose||' '||outcome||' '||value FROM transcript_usage_attempts
+             LEFT JOIN (SELECT * FROM transcript_usage_units WHERE kind='submitted_samples_16khz')
+             USING(transcript_id,attempt_id)
+             WHERE transcript_id=?1 AND provider{is}'local'
+             ORDER BY transcript_usage_attempts.rowid"
+        ))
+        .unwrap();
+    let rows = query.query_map([id], |row| row.get(0)).unwrap();
+    rows.map(Result::unwrap).collect()
 }
 
 /// Without a saved local fallback, and with one.
@@ -244,9 +271,14 @@ impl SegmentProvider for FakeProvider {
                 .lock()
                 .unwrap()
                 .push((ordinal, settings.clone()));
+            // Noted as a real request is, so a repair that is dropped leaves its outcome.
+            let request = crate::storage::HostedUsage::new(hosted(&settings));
+            let purpose = crate::storage::UsagePurpose::Repair;
+            let submitted = settings.usage.submitted(purpose, None, request);
             if let Some(release) = &self.pair_release {
                 release.lock().await.recv().await;
             }
+            submitted.settle("succeeded", Default::default());
             self.pair_completed.fetch_add(1, Ordering::SeqCst);
             let text = self
                 .pair_outcomes

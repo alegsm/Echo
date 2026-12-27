@@ -44,8 +44,13 @@ impl Local {
         let f = Fixture::with(protocol, true, |app| {
             app.manage(open);
         });
-        f.patch(json!({"hostedFallback": chosen()}));
+        // The saved mode makes the recording live, as in the app.
+        f.patch(json!({"hostedFallback": chosen(), "deepgramMode": "live"}));
         Self { f, helper }
+    }
+
+    fn db(&self) -> std::path::PathBuf {
+        self.app.state::<EchoStorage>().path().to_owned()
     }
 
     /// Lets the clock run until the overlay hears that the local model takes over.
@@ -93,6 +98,11 @@ impl Local {
         assert_eq!(record.provider_model.as_deref(), Some(LOCAL_MODEL_Q8));
         assert_eq!(record.fallback_from.as_deref(), Some(HOSTED.as_str()));
         assert_eq!(record.error_code, None);
+        // What the live session was sent is not measured, so the local RUNs are not all.
+        let (coverage, runs) = saved_usage(&self.db(), &record.id);
+        assert_eq!(coverage, "incomplete unknown");
+        assert_eq!(runs.len(), self.helper.counts().1);
+        assert!(saved_requests(&self.db(), &record.id).is_empty());
         self.check_delivered(request, result);
     }
 
@@ -320,7 +330,16 @@ fn a_provider_that_answers_leaves_the_local_model_out_and_drops_the_audio() {
             let f = Local::new(protocol);
             f.store.reset_calls();
             let (request, result) = f.dictate("one", "una muestra").await;
-            f.check_saved(&request, &result, "una sustituto");
+            let record = &result.transcript;
+            assert_eq!(record.text, "una sustituto");
+            assert_eq!(record.provider_id, HOSTED.as_str());
+            assert_eq!(record.provider_model.as_deref(), Some("nova-3-live"));
+            assert_eq!((&record.fallback_from, &record.error_code), (&None, &None));
+            assert!(record.duration_ms > 0);
+            f.check_delivered(&request, &result);
+            let usage = saved_usage(&f.db(), &result.transcript.id);
+            assert_eq!(usage, ("unmeasured unknown".into(), vec![]));
+            assert!(saved_requests(&f.db(), &result.transcript.id).is_empty());
             assert_eq!(f.helper.counts(), (0, 0, 0));
             assert_eq!(f.states("one"), ["transcribing", "completed"]);
             assert_eq!(f.store.calls(), ["construct", "read"]);

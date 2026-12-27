@@ -1,9 +1,11 @@
 //! Deepgram Nova-3 transcription.
 
 use super::{
-    documented_code, newest_that_fit, sensitive_header, vocabulary, ProviderError, ProviderId,
-    TranscriptionRequest, VocabularyRules,
+    documented_code, newest_that_fit, pcm_samples, sensitive_header, vocabulary, whole_ms,
+    ProviderError, ProviderId, ProviderRequest, TranscriptionRequest, VocabularyRules,
 };
+use crate::audio::wav::pcm16_mono_data;
+use crate::storage::{HostedUsage, UsageReport};
 use std::sync::Arc;
 
 pub(super) const ORIGIN: &str = "https://api.deepgram.com";
@@ -97,14 +99,21 @@ pub(super) fn build_request(
     request: &TranscriptionRequest,
     api_key: &str,
     origin: &str,
-) -> Result<reqwest::RequestBuilder, ProviderError> {
+) -> Result<ProviderRequest, ProviderError> {
     let query = query(&Nova3Options {
         language: request.language.as_deref(),
         favorites: &request.dynamic_languages,
         phrasebook: &request.keyterms,
         training_opt_out: request.options.training_opt_out,
     });
-    Ok(client
+    let carries = |name| query.iter().filter(move |(key, _)| *key == name);
+    let usage = HostedUsage {
+        multilingual: Some(carries("language").any(|(_, code)| *code == "multi")),
+        training_opt_out: Some(carries("mip_opt_out").next().is_some()),
+        terms: Some(carries("keyterm").count()),
+        ..HostedUsage::new(ProviderId::DeepgramNova3)
+    };
+    let builder = client
         .post(format!("{origin}{PATH}"))
         .query(&query)
         .header(
@@ -112,5 +121,17 @@ pub(super) fn build_request(
             sensitive_header(&format!("Token {api_key}"))?,
         )
         .header(reqwest::header::CONTENT_TYPE, &request.mime_type)
-        .body(bytes::Bytes::from_owner(Arc::clone(&request.audio))))
+        .body(bytes::Bytes::from_owner(Arc::clone(&request.audio)));
+    Ok(ProviderRequest {
+        request: builder,
+        samples: pcm16_mono_data(&request.audio).map(pcm_samples),
+        usage,
+    })
+}
+
+pub(super) fn reported(payload: &serde_json::Value) -> UsageReport {
+    UsageReport {
+        ms: payload.pointer("/metadata/duration").and_then(whole_ms),
+        ..Default::default()
+    }
 }

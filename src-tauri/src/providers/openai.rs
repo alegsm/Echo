@@ -1,9 +1,12 @@
 //! OpenAI gpt-transcribe transcription.
 
 use super::{
-    documented_code, leading_text, multipart_file, newest_that_fit, non_empty, two_letter_code,
-    vocabulary, ProviderError, ProviderId, TranscriptionRequest, VocabularyRules,
+    documented_code, leading_text, multipart_file, newest_that_fit, non_empty, pcm_samples,
+    two_letter_code, vocabulary, whole_ms, ProviderError, ProviderId, ProviderRequest,
+    TranscriptionRequest, VocabularyRules,
 };
+use crate::audio::wav::pcm16_mono_data;
+use crate::storage::{HostedUsage, UsageReport};
 
 pub(super) const ORIGIN: &str = "https://api.openai.com";
 const PATH: &str = "/v1/audio/transcriptions";
@@ -41,7 +44,7 @@ pub(super) fn build_request(
     request: &TranscriptionRequest,
     api_key: &str,
     origin: &str,
-) -> Result<reqwest::RequestBuilder, ProviderError> {
+) -> Result<ProviderRequest, ProviderError> {
     let mut form = reqwest::multipart::Form::new()
         .part("file", multipart_file(request)?)
         .text("model", ProviderId::OpenAiTranscribe.model());
@@ -49,14 +52,55 @@ pub(super) fn build_request(
     for code in tags.filter_map(|tag| language_code(tag)) {
         form = form.text("languages[]", code);
     }
-    for term in keywords(&request.keyterms) {
-        form = form.text("keywords[]", term.to_owned());
+    let keywords = keywords(&request.keyterms);
+    for term in &keywords {
+        form = form.text("keywords[]", (*term).to_owned());
     }
     if let Some(prompt) = non_empty(request.prompt.as_deref()) {
         form = form.text("prompt", prompt.to_owned());
     }
-    Ok(client
-        .post(format!("{origin}{PATH}"))
-        .bearer_auth(api_key)
-        .multipart(form))
+    Ok(ProviderRequest {
+        request: client
+            .post(format!("{origin}{PATH}"))
+            .bearer_auth(api_key)
+            .multipart(form),
+        samples: pcm16_mono_data(&request.audio).map(pcm_samples),
+        usage: HostedUsage {
+            terms: Some(keywords.len()),
+            ..HostedUsage::new(ProviderId::OpenAiTranscribe)
+        },
+    })
+}
+
+/// OpenAI reports either the length of the audio or tokens.
+pub(super) fn reported(payload: &serde_json::Value) -> UsageReport {
+    let Some(usage) = payload.get("usage") else {
+        return UsageReport::default();
+    };
+    match usage.get("type").and_then(serde_json::Value::as_str) {
+        Some("duration") => UsageReport {
+            ms: usage.get("seconds").and_then(whole_ms),
+            ..Default::default()
+        },
+        Some("tokens") => {
+            // The database holds signed 64-bit integers.
+            let count = |path| {
+                let count = usage.pointer(path)?.as_u64()?;
+                i64::try_from(count).is_ok().then_some(count)
+            };
+            let mut report = UsageReport {
+                ms: None,
+                input_tokens: count("/input_tokens"),
+                output_tokens: count("/output_tokens"),
+                audio_input_tokens: count("/input_token_details/audio_tokens"),
+                text_input_tokens: count("/input_token_details/text_tokens"),
+            };
+            if !report.parts_fit() {
+                // Nothing says which part is wrong.
+                (report.audio_input_tokens, report.text_input_tokens) = (None, None);
+            }
+            report
+        }
+        _ => UsageReport::default(),
+    }
 }

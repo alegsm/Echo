@@ -8,7 +8,8 @@ use crate::services::credentials::{
     polish::{KeyRef, ResolvedKey},
 };
 use crate::services::dictation::{
-    FrozenJobSettings, LanguageContext, SttJobError, SttJobErrorCode, SttJobStage,
+    usage::RecordingUsage, FrozenJobSettings, LanguageContext, SttJobError, SttJobErrorCode,
+    SttJobStage,
 };
 use crate::storage::{
     EchoStorage, KeyStatus, LanguageMode, PersistedSettings, TranscriptionSource, PLATFORM,
@@ -117,7 +118,8 @@ fn freeze_with(
     provider_id: Option<ProviderId>,
 ) -> Result<FrozenJobSettings, SttJobError> {
     let language_context = language_context(settings)?;
-    let prompt = provider_id.and_then(|id| transcription_prompt(id, settings));
+    let (prompt, groq_terms) =
+        provider_id.map_or((None, None), |id| transcription_prompt(id, settings));
     Ok(FrozenJobSettings {
         voice_isolation: settings.voice_isolation,
         correction: None,
@@ -138,24 +140,30 @@ fn freeze_with(
         paste_after_transcription: settings.paste_after_transcription,
         restore_clipboard: settings.restore_clipboard,
         diagnostics: settings.debug_logging_enabled,
-        usage: Default::default(),
+        usage: RecordingUsage::frozen(groq_terms),
     })
 }
 
-/// History stores this prompt, so it is fitted here rather than in the adapter.
-fn transcription_prompt(provider_id: ProviderId, settings: &PersistedSettings) -> Option<String> {
+/// History stores this prompt, so it is fitted here rather than in the adapter. Groq's prompt
+/// comes with the number of Phrasebook terms in it.
+fn transcription_prompt(
+    provider_id: ProviderId,
+    settings: &PersistedSettings,
+) -> (Option<String>, Option<usize>) {
     let custom = settings.custom_prompt.as_deref();
     match provider_id {
         ProviderId::GroqWhisperTurbo => {
-            providers::groq::prompt(
+            let prompt = providers::groq::prompt(
                 custom,
                 &settings.phrasebook_terms,
                 saved_language_is_english(settings),
-            )
-            .text
+            );
+            (prompt.text, Some(prompt.terms))
         }
-        ProviderId::OpenAiTranscribe => providers::openai::prompt(custom).map(str::to_owned),
-        _ => None,
+        ProviderId::OpenAiTranscribe => {
+            (providers::openai::prompt(custom).map(str::to_owned), None)
+        }
+        _ => (None, None),
     }
 }
 
@@ -878,6 +886,16 @@ mod tests {
         assert_eq!(frozen.prompt.as_deref(), Some("Custom instruction"));
     }
 
+    /// The Phrasebook terms that a Groq request of this recording is said to carry.
+    fn counted_terms(frozen: &FrozenJobSettings) -> Option<usize> {
+        use crate::storage::{test_support::transcript, HostedUsage, UsagePurpose};
+        let request = HostedUsage::new(ProviderId::GroqWhisperTurbo);
+        let _sent = (frozen.usage).submitted(UsagePurpose::Segment, None, request);
+        let record = transcript("any", "2026-01-01T00:00:00Z");
+        let noted = frozen.usage.snapshot(&record, false, None);
+        noted.attempts[0].hosted.unwrap().terms
+    }
+
     #[test]
     fn segments_frozen_prompt_keeps_custom_then_phrasebook_and_defaults_to_none() {
         for provider in [ProviderId::GroqWhisperTurbo, ProviderId::OpenAiTranscribe] {
@@ -891,6 +909,8 @@ mod tests {
                 };
                 let frozen = freeze_provider_settings(&settings, provider).unwrap();
                 assert_eq!(frozen.keyterms, terms);
+                let groq = provider == ProviderId::GroqWhisperTurbo;
+                assert_eq!(counted_terms(&frozen), groq.then_some(terms.len()));
                 let phrasebook = if terms.is_empty() || provider == ProviderId::OpenAiTranscribe {
                     String::new()
                 } else {
@@ -904,6 +924,16 @@ mod tests {
             let frozen = freeze_provider_settings(&PersistedSettings::default(), provider).unwrap();
             assert_eq!(frozen.prompt, None);
         }
+        // Only the terms that fit beside the custom prompt are counted.
+        let settings = PersistedSettings {
+            custom_prompt: Some("a ".repeat(300)),
+            phrasebook_terms: (0..100).map(|n| format!("term{n}")).collect(),
+            ..Default::default()
+        };
+        let frozen = freeze_provider_settings(&settings, ProviderId::GroqWhisperTurbo).unwrap();
+        let sent = frozen.prompt.as_ref().unwrap().matches("term").count();
+        assert!((1..100).contains(&sent), "{sent}");
+        assert_eq!(counted_terms(&frozen), Some(sent));
         let settings = PersistedSettings {
             custom_prompt: Some("Custom instruction".into()),
             phrasebook_terms: vec!["Sample".into(), "Echo".into()],

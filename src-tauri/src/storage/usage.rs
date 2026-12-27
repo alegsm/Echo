@@ -1,10 +1,12 @@
-//! The usage that is written with a new History entry. Its tables are in `database`.
+//! The usage that is written with a new History entry. Its tables are in `database`. It holds
+//! counts, choices and fixed names, never audio, text, keys or replies.
 use std::collections::BTreeSet;
 
 use rusqlite::{params, Connection};
 use uuid::{Uuid, Variant, Version};
 
 use super::TranscriptRecord;
+use crate::providers::{groq, ProviderId};
 use crate::services::dictation::usage::MAX_ATTEMPTS;
 
 /// The longest audio a local engine takes at once, in samples.
@@ -24,6 +26,29 @@ impl UsageCoverage {
             Self::Complete => "complete",
             Self::Incomplete => "incomplete",
             Self::Unmeasured => "unmeasured",
+        }
+    }
+
+    /// The most that `attempts` can prove about the speech of `record`. `live` says that a live
+    /// session received the recording, and no request of such a session is measured.
+    pub(crate) fn of(record: &TranscriptRecord, live: bool, attempts: &[UsageAttempt]) -> Self {
+        let local = record.provider_id == "local";
+        if live {
+            return if record.fallback_from.is_none() {
+                Self::Unmeasured
+            } else {
+                Self::Incomplete
+            };
+        }
+        let settled = attempts.iter().all(|attempt| attempt.outcome != "pending");
+        // Text needs an attempt of the engine that wrote it. A Hosted recording without speech can
+        // have sent nothing, for example when its key could not be read.
+        let explained = attempts.iter().any(|run| run.hosted.is_none() == local)
+            || (!local && record.insertion_mode == "failed");
+        if settled && explained {
+            Self::Complete
+        } else {
+            Self::Incomplete
         }
     }
 }
@@ -54,7 +79,7 @@ impl UsageCorrection {
     }
 }
 
-/// Which part of a recording a local engine was given, or that it replaced a provider.
+/// Which part of a recording was sent, or that a local engine replaced a provider.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum UsagePurpose {
     Segment,
@@ -74,15 +99,136 @@ impl UsagePurpose {
     }
 }
 
-/// One complete RUN that a local engine was sent.
+/// One complete RUN that a local engine was sent, or one request that Echo gave to its HTTP client
+/// for a provider.
 #[derive(Clone)]
 pub(crate) struct UsageAttempt {
     pub id: Uuid,
     pub model: &'static str,
     pub purpose: UsagePurpose,
-    /// The word the table keeps: pending, succeeded, failed or canceled.
+    /// The word the table keeps: pending, succeeded, failed, timeout or canceled.
     pub outcome: &'static str,
-    pub samples: u64,
+    /// `None` when the audio was not in the layout Echo writes.
+    pub samples: Option<u64>,
+    /// `None` for a local engine.
+    pub hosted: Option<HostedUsage>,
+}
+
+/// What only a request to a provider has.
+#[derive(Clone, Copy)]
+pub(crate) struct HostedUsage {
+    pub provider: ProviderId,
+    /// A choice this provider does not have is `None`.
+    pub multilingual: Option<bool>,
+    pub training_opt_out: Option<bool>,
+    pub remove_fillers: Option<bool>,
+    /// The Phrasebook terms in the request, or `None` when they were not counted.
+    pub terms: Option<usize>,
+    pub reported: UsageReport,
+}
+
+/// What a reply says about its own usage. A number that it lacks, or that cannot be right, is
+/// `None` and never zero.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct UsageReport {
+    pub ms: Option<u64>,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    /// Parts of `input_tokens`, never an addition to it.
+    pub audio_input_tokens: Option<u64>,
+    pub text_input_tokens: Option<u64>,
+}
+
+impl UsageReport {
+    /// Whether the known parts of the input are no more than all of it. An unknown number
+    /// contradicts nothing.
+    pub(crate) fn parts_fit(&self) -> bool {
+        let [audio, text] = [self.audio_input_tokens, self.text_input_tokens];
+        let parts = audio.unwrap_or(0).checked_add(text.unwrap_or(0));
+        self.input_tokens
+            .is_none_or(|all| parts.is_some_and(|parts| parts <= all))
+    }
+
+    /// Whether `provider` can have given these numbers together and the database can hold them.
+    pub(crate) fn can_come_from(&self, provider: ProviderId) -> bool {
+        let tokens = [
+            self.input_tokens,
+            self.output_tokens,
+            self.audio_input_tokens,
+            self.text_input_tokens,
+        ];
+        let (timed, counted) = (self.ms.is_some(), tokens.iter().any(Option::is_some));
+        let given = match provider {
+            ProviderId::GroqWhisperTurbo | ProviderId::ElevenLabsScribeV3 => !timed && !counted,
+            ProviderId::DeepgramNova3 => !counted,
+            ProviderId::OpenAiTranscribe => !(timed && counted),
+        };
+        let mut known = tokens.into_iter().chain([self.ms]).flatten();
+        given && self.parts_fit() && known.all(|value| i64::try_from(value).is_ok())
+    }
+}
+
+impl HostedUsage {
+    pub(crate) const fn new(provider: ProviderId) -> Self {
+        Self {
+            provider,
+            multilingual: None,
+            training_opt_out: None,
+            remove_fillers: None,
+            terms: None,
+            reported: UsageReport {
+                ms: None,
+                input_tokens: None,
+                output_tokens: None,
+                audio_input_tokens: None,
+                text_input_tokens: None,
+            },
+        }
+    }
+
+    fn has_own_choices(&self) -> bool {
+        let nova = self.provider == ProviderId::DeepgramNova3;
+        let scribe = self.provider == ProviderId::ElevenLabsScribeV3;
+        self.multilingual.is_some() == nova
+            && self.training_opt_out.is_some() == nova
+            && self.remove_fillers.is_some() == scribe
+    }
+}
+
+impl UsageAttempt {
+    /// Every quantity that applies, with where a known value comes from.
+    fn units(&self) -> Vec<(&'static str, &'static str, Option<u64>)> {
+        let mut units = vec![("submitted_samples_16khz", "measured", self.samples)];
+        let Some(hosted) = &self.hosted else {
+            return units;
+        };
+        let reported = &hosted.reported;
+        let minimum = (hosted.provider == ProviderId::GroqWhisperTurbo).then_some(groq::MINIMUM_MS);
+        units.extend([
+            (
+                "effective_terms",
+                "measured",
+                hosted.terms.map(|terms| terms as u64),
+            ),
+            ("minimum_ms", "inferred", minimum),
+            ("increment_ms", "inferred", None),
+            ("billable_ms", "reported", None),
+            ("reported_ms", "reported", reported.ms),
+        ]);
+        if hosted.provider == ProviderId::OpenAiTranscribe {
+            units.extend([
+                ("input_tokens", "reported", reported.input_tokens),
+                ("output_tokens", "reported", reported.output_tokens),
+                (
+                    "audio_input_tokens",
+                    "reported",
+                    reported.audio_input_tokens,
+                ),
+                ("text_input_tokens", "reported", reported.text_input_tokens),
+            ]);
+        }
+        units
+    }
 }
 
 pub(crate) struct UsageSnapshot {
@@ -92,37 +238,53 @@ pub(crate) struct UsageSnapshot {
 }
 
 impl UsageSnapshot {
-    /// Whether this can be the usage of `record`. An entry is saved without usage rather than with
-    /// wrong usage.
-    pub(crate) fn is_valid(&self, record: &TranscriptRecord) -> bool {
+    /// Whether this can be the usage of `record`, which `live` says a live session received. An
+    /// entry is saved without usage rather than with wrong usage.
+    pub(crate) fn is_valid(&self, record: &TranscriptRecord, live: bool) -> bool {
         let attempts = &self.attempts;
         let local = record.provider_id == "local";
         let fell_back = record.fallback_from.is_some();
+        let provider = match &record.fallback_from {
+            Some(provider) => Some(provider.as_str()),
+            None => Some(record.provider_id.as_str()).filter(|_| !local),
+        };
+        // A recording keeps its model through every retry, and History accepts only the models
+        // Echo has.
+        let entry_model = |model| record.provider_model.as_deref() == Some(model);
         let ids: BTreeSet<_> = attempts.iter().map(|attempt| attempt.id).collect();
+        let most = UsageCoverage::of(record, live, attempts);
         attempts.len() <= MAX_ATTEMPTS
             && ids.len() == attempts.len()
-            // Only local engines are measured.
-            && (local || attempts.is_empty())
             && attempts.iter().all(|attempt| {
                 attempt.id.get_version() == Some(Version::Random)
                     && attempt.id.get_variant() == Variant::RFC4122
-                    // A recording keeps its local model through every retry, and History accepts
-                    // only the models Echo has.
-                    && record.provider_model.as_deref() == Some(attempt.model)
-                    && (attempt.purpose == UsagePurpose::Fallback) == fell_back
-                    && ["pending", "succeeded", "failed", "canceled"].contains(&attempt.outcome)
-                    && (1..=MAX_SAMPLES).contains(&attempt.samples)
+                    && ["pending", "succeeded", "failed", "timeout", "canceled"]
+                        .contains(&attempt.outcome)
+                    && match &attempt.hosted {
+                        None => {
+                            local
+                                && entry_model(attempt.model)
+                                && (attempt.purpose == UsagePurpose::Fallback) == fell_back
+                                && attempt.outcome != "timeout"
+                                && (attempt.samples)
+                                    .is_some_and(|samples| (1..=MAX_SAMPLES).contains(&samples))
+                        }
+                        Some(hosted) => {
+                            !live
+                                && provider == Some(hosted.provider.as_str())
+                                && attempt.model == hosted.provider.model()
+                                && (local || entry_model(attempt.model))
+                                // With a fallback, each piece is sent once and nothing else is.
+                                && (attempt.purpose == UsagePurpose::Segment
+                                    || (!local && attempt.purpose != UsagePurpose::Fallback))
+                                && attempt.samples != Some(0)
+                                && hosted.has_own_choices()
+                                && hosted.reported.can_come_from(hosted.provider)
+                        }
+                    }
             })
-            && match self.speech {
-                // The hosted requests before a fallback are not measured.
-                UsageCoverage::Complete => {
-                    !fell_back
-                        && !attempts.is_empty()
-                        && attempts.iter().all(|attempt| attempt.outcome != "pending")
-                }
-                UsageCoverage::Incomplete => true,
-                UsageCoverage::Unmeasured => !local,
-            }
+            && (self.speech == most
+                || (self.speech, most) == (UsageCoverage::Incomplete, UsageCoverage::Complete))
     }
 }
 
@@ -157,23 +319,38 @@ fn insert(connection: &Connection, id: &str, usage: &UsageSnapshot) -> rusqlite:
         usage.correction.as_str()
     ])?;
     let mut attempts = connection.prepare(
-        "INSERT INTO transcript_usage_attempts(transcript_id,attempt_id,stage,provider,model,mode,purpose,outcome,charge_state)
-         VALUES(?1,?2,'speech','local',?3,'local',?4,?5,'free')",
+        "INSERT INTO transcript_usage_attempts(transcript_id,attempt_id,stage,provider,model,mode,purpose,outcome,charge_state,multilingual,training_opt_out,remove_fillers)
+         VALUES(?1,?2,'speech',?3,?4,?5,?6,?7,?8,?9,?10,?11)",
     )?;
     let mut units = connection.prepare(
         "INSERT INTO transcript_usage_units(transcript_id,attempt_id,kind,value,source)
-         VALUES(?1,?2,'submitted_samples_16khz',?3,'measured')",
+         VALUES(?1,?2,?3,?4,?5)",
     )?;
     for attempt in &usage.attempts {
         let attempt_id = attempt.id.to_string();
+        let hosted = attempt.hosted.as_ref();
+        // Only the provider knows whether it charged for a request, whatever came of it.
+        let (provider, mode, charge) = match hosted {
+            Some(hosted) => (hosted.provider.as_str(), "regular", "possible"),
+            None => ("local", "local", "free"),
+        };
         attempts.insert(params![
             id,
             attempt_id,
+            provider,
             attempt.model,
+            mode,
             attempt.purpose.as_str(),
-            attempt.outcome
+            attempt.outcome,
+            charge,
+            hosted.and_then(|hosted| hosted.multilingual),
+            hosted.and_then(|hosted| hosted.training_opt_out),
+            hosted.and_then(|hosted| hosted.remove_fillers)
         ])?;
-        units.insert(params![id, attempt_id, attempt.samples])?;
+        for (kind, source, value) in attempt.units() {
+            let source = value.map_or("unavailable", |_| source);
+            units.insert(params![id, attempt_id, kind, value, source])?;
+        }
     }
     Ok(())
 }

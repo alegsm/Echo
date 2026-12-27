@@ -28,7 +28,7 @@ use crate::services::dictation::{
 use crate::services::repeat_paste::RepeatPaste;
 use crate::services::transcription_jobs::{too_many_jobs, TranscriptionJobs, MAX_ACTIVE_JOBS};
 use crate::storage::{
-    EchoStorage, KeyStatus, PersistedSettings, SettingsUpdate, TranscriptionSource,
+    EchoStorage, KeyStatus, PersistedSettings, SettingsUpdate, TranscriptionSource, UsagePurpose,
 };
 
 use super::errors::{
@@ -215,21 +215,34 @@ impl<R: tauri::Runtime> SegmentProvider for NativeProvider<R> {
                 move |key| async move {
                     let request = pipeline::build_wav_request(audio, &settings);
                     let key = key.as_str();
-                    #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
-                    if let Some(server) = &self.loopback {
-                        let (client, origin) = (&server.client, &server.origin);
-                        return providers::send_once(client, provider, &request, key, origin).await;
-                    }
+                    let measured = (&settings.usage, UsagePurpose::Segment);
                     if !settings.has_fallback() {
+                        #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+                        if let Some(server) = &self.loopback {
+                            let (client, origin) = (&server.client, &server.origin);
+                            return providers::send_segment(
+                                client, provider, &request, key, origin, measured,
+                            )
+                            .await;
+                        }
                         return providers::transcribe_segment(
                             &self.client,
                             provider,
                             &request,
                             key,
+                            measured,
                         )
                         .await;
                     }
-                    providers::transcribe_once(provider, &request, key).await
+                    #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+                    if let Some(server) = &self.loopback {
+                        let (client, origin) = (&server.client, &server.origin);
+                        return providers::send_once(
+                            client, provider, &request, key, origin, measured,
+                        )
+                        .await;
+                    }
+                    providers::transcribe_once(provider, &request, key, measured).await
                 },
             )
             .await
@@ -248,7 +261,7 @@ impl<R: tauri::Runtime> SegmentProvider for NativeProvider<R> {
                 &self.client,
                 &self.credential,
                 settings,
-                request,
+                (request, UsagePurpose::Repair),
                 can_dispatch,
             )
             .await
@@ -268,7 +281,7 @@ impl<R: tauri::Runtime> SegmentProvider for NativeProvider<R> {
                 &self.client,
                 &self.credential,
                 settings,
-                request,
+                (request, UsagePurpose::Whole),
                 can_dispatch,
             )
             .await

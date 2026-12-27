@@ -1,9 +1,14 @@
 //! Groq Whisper Large V3 Turbo transcription.
 
 use super::{
-    leading_text, multipart_file, newest_that_fit, non_empty, two_letter_code, ProviderError,
-    ProviderErrorCode, ProviderId, TranscriptionRequest,
+    leading_text, multipart_file, newest_that_fit, non_empty, pcm_samples, two_letter_code,
+    ProviderError, ProviderErrorCode, ProviderId, ProviderRequest, TranscriptionRequest,
 };
+use crate::audio::wav::pcm16_mono_data;
+use crate::storage::HostedUsage;
+
+/// Groq's published prices count at least this much audio for every request.
+pub(crate) const MINIMUM_MS: u64 = 10_000;
 
 const MIN_AVG_LOGPROB: f64 = -0.75;
 const MAX_NO_SPEECH_PROB: f64 = 0.60;
@@ -98,7 +103,7 @@ pub(super) fn build_request(
     request: &TranscriptionRequest,
     api_key: &str,
     url: &str,
-) -> Result<reqwest::RequestBuilder, ProviderError> {
+) -> Result<ProviderRequest, ProviderError> {
     let mut form = reqwest::multipart::Form::new()
         .part("file", multipart_file(request)?)
         .text("model", ProviderId::GroqWhisperTurbo.model())
@@ -113,7 +118,12 @@ pub(super) fn build_request(
         form = form.text("prompt", prompt.to_owned());
     }
 
-    Ok(client.post(url).bearer_auth(api_key).multipart(form))
+    Ok(ProviderRequest {
+        request: client.post(url).bearer_auth(api_key).multipart(form),
+        samples: pcm16_mono_data(&request.audio).map(pcm_samples),
+        // The terms were counted when they were fitted into the prompt.
+        usage: HostedUsage::new(ProviderId::GroqWhisperTurbo),
+    })
 }
 
 /// Why the trailing scan kept or dropped one segment.

@@ -55,6 +55,12 @@ fn segments_release_retires_older_repair_and_awaits_only_final_seam() {
             if cancel {
                 assert_eq!(result.unwrap_err().code, SttJobErrorCode::JobCanceled);
             } else {
+                // Nothing is open when the text is ready, so its entry can count every repair.
+                let record = crate::storage::test_support::transcript("id", "2026-01-01T00:00:00Z");
+                let usage = provider.pair_calls.lock().unwrap()[0].1.usage.clone();
+                let noted = usage.snapshot(&record, false, None).attempts;
+                let outcomes: Vec<_> = noted.iter().map(|repair| repair.outcome).collect();
+                assert_eq!(outcomes, ["canceled", "succeeded"][..expected_pairs]);
                 assert_eq!(
                     result.unwrap().1.provider.transcript,
                     if duration < 60_000 {

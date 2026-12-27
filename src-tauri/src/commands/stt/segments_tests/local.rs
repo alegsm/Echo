@@ -646,9 +646,9 @@ impl Drop for Fixture {
 /// The outcome and samples of every RUN noted so far.
 fn runs(usage: &RecordingUsage) -> Vec<String> {
     let record = crate::storage::test_support::transcript("any", "2026-01-01T00:00:00Z");
-    let attempts = usage.snapshot(&record, None).attempts;
+    let attempts = usage.snapshot(&record, false, None).attempts;
     (attempts.iter())
-        .map(|run| format!("{} {}", run.outcome, run.samples))
+        .map(|run| format!("{} {}", run.outcome, run.samples.unwrap()))
         .collect()
 }
 

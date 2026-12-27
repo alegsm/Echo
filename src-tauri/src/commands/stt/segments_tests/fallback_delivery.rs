@@ -46,11 +46,22 @@ fn words(text: &str) -> Reply {
 
 type Hook = Box<dyn FnOnce() + Send>;
 
-/// The provider on loopback. It keeps the key of every request.
+/// What the provider learned from one request.
+struct Received {
+    key: String,
+    /// The samples in its WAV file.
+    samples: usize,
+    /// How many of the terms of `numbered_terms` it names.
+    terms: usize,
+}
+
+/// The provider on loopback.
 struct Server {
     address: std::net::SocketAddr,
-    keys: Arc<Mutex<Vec<String>>>,
+    received: Arc<Mutex<Vec<Received>>>,
     reply: Arc<Mutex<Reply>>,
+    /// The answer to the next request, before `reply` answers again.
+    next_reply: Arc<Mutex<Option<Reply>>>,
     before_reply: Arc<Mutex<Option<Hook>>>,
     /// The connection being served, or nothing once the server has stopped.
     serving: Arc<Mutex<Option<Weak<TcpStream>>>>,
@@ -62,13 +73,15 @@ impl Server {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let mut server = Self {
             address: listener.local_addr().unwrap(),
-            keys: Arc::default(),
+            received: Arc::default(),
             reply: Arc::new(Mutex::new(reply)),
+            next_reply: Arc::default(),
             before_reply: Arc::default(),
             serving: Arc::new(Mutex::new(Some(Weak::new()))),
             thread: None,
         };
-        let (keys, reply) = (server.keys.clone(), server.reply.clone());
+        let (received, reply) = (server.received.clone(), server.reply.clone());
+        let next_reply = server.next_reply.clone();
         let (before, serving) = (server.before_reply.clone(), server.serving.clone());
         server.thread = Some(std::thread::spawn(move || {
             for stream in listener.incoming() {
@@ -78,15 +91,17 @@ impl Server {
                     None => return,
                 }
                 // A request dropped by the switch to the local model may arrive cut off.
-                let Some(key) = read_key(&stream) else {
+                let Some(request) = read_request(&stream) else {
                     continue;
                 };
-                keys.lock().unwrap().push(key);
+                received.lock().unwrap().push(request);
                 let hook = before.lock().unwrap().take();
                 if let Some(hook) = hook {
                     hook();
                 }
-                let (status, length, body) = match reply.lock().unwrap().clone() {
+                let next = next_reply.lock().unwrap().take();
+                let reply = next.unwrap_or_else(|| reply.lock().unwrap().clone());
+                let (status, length, body) = match reply {
                     Reply::Http(status, body) => (status, body.len(), body),
                     Reply::Announce(length) => (200, length, String::new()),
                     Reply::Close => continue,
@@ -100,12 +115,24 @@ impl Server {
         server
     }
 
+    fn each<T>(&self, read: impl Fn(&Received) -> T) -> Vec<T> {
+        self.received.lock().unwrap().iter().map(read).collect()
+    }
+
     fn keys(&self) -> Vec<String> {
-        self.keys.lock().unwrap().clone()
+        self.each(|request| request.key.clone())
+    }
+
+    fn samples(&self) -> Vec<usize> {
+        self.each(|request| request.samples)
     }
 
     fn answer(&self, reply: Reply) {
         *self.reply.lock().unwrap() = reply;
+    }
+
+    fn answer_next(&self, reply: Reply) {
+        *self.next_reply.lock().unwrap() = Some(reply);
     }
 
     fn before_reply(&self, hook: impl FnOnce() + Send + 'static) {
@@ -127,8 +154,15 @@ impl Drop for Server {
     }
 }
 
-/// Reads one whole request and returns its bearer key, or nothing if the client left first.
-fn read_key(mut stream: &TcpStream) -> Option<String> {
+/// Terms for a Phrasebook that a request can be searched for.
+fn numbered_terms(count: usize) -> Vec<String> {
+    (0..count).map(|n| format!("{TERM}{n}")).collect()
+}
+
+const TERM: &str = "invented";
+
+/// Reads one whole request with its form, or nothing if the client left first.
+fn read_request(mut stream: &TcpStream) -> Option<Received> {
     let (mut request, mut buffer) = (Vec::new(), [0; 4096]);
     loop {
         let read = stream.read(&mut buffer).unwrap_or(0);
@@ -149,9 +183,26 @@ fn read_key(mut stream: &TcpStream) -> Option<String> {
         let length: usize = field("content-length").unwrap().parse().unwrap();
         if request.len() >= end + 4 + length {
             let key = field("authorization").unwrap();
-            return Some(key.strip_prefix("Bearer ").unwrap().into());
+            let (samples, terms) = read_form(&request[end + 4..]);
+            return Some(Received {
+                key: key.strip_prefix("Bearer ").unwrap().into(),
+                samples,
+                terms,
+            });
         }
     }
+}
+
+/// The samples of the one WAV file in a form, and the terms in the fields around it.
+fn read_form(form: &[u8]) -> (usize, usize) {
+    let boundary = form.split(|byte| *byte == b'\r').next().unwrap();
+    let start = form.windows(4).position(|w| w == b"RIFF").unwrap();
+    let (before, wav) = form.split_at(start);
+    let bytes = u32::from_le_bytes(wav[40..44].try_into().unwrap()) as usize;
+    let after = &wav[44 + bytes..];
+    assert!(after.starts_with(&[b"\r\n", boundary].concat()));
+    let terms = |part| String::from_utf8_lossy(part).matches(TERM).count();
+    (bytes / 2, terms(before) + terms(after))
 }
 
 struct Fixture {
@@ -298,6 +349,15 @@ impl Fixture {
         save_key(self.app.handle(), key);
     }
 
+    /// Groq transcribes from the next recording on.
+    fn use_groq(&self) {
+        let groq = ProviderId::GroqWhisperTurbo;
+        self.patch(json!({"providerId": groq.as_str()}));
+        let service = self.app.state::<CredentialService>();
+        let storage = self.app.state::<EchoStorage>();
+        service.save(&storage, groq, "synthetic-1", |_| {}).unwrap();
+    }
+
     /// The app with a permitted hosted correction, whose key has another account than speech.
     fn allow_groq_correction(&self, hosted: &crate::services::polish::HostedFixture) {
         let storage = self.app.state::<EchoStorage>();
@@ -375,6 +435,16 @@ impl Fixture {
         audio
     }
 
+    /// The samples of each piece with sound in the finished recording.
+    fn piece_samples(&self, request: &TranscribeArtifactRequest) -> Vec<usize> {
+        let kept = self.sealed(request);
+        let pieces = kept
+            .segments
+            .iter()
+            .filter_map(|piece| piece.bytes.as_ref());
+        pieces.map(|wav| (wav.len() - 44) / 2).collect()
+    }
+
     /// The text of the preview so far.
     fn preview(&self) -> Vec<String> {
         let partials = self.partials.lock().unwrap();
@@ -450,6 +520,11 @@ impl Fixture {
             .collect()
     }
 
+    /// The requests saved with the entry of `result`.
+    fn requests(&self, result: &TranscribeArtifactResult) -> Vec<String> {
+        saved_requests(&self.db, &result.transcript.id)
+    }
+
     /// One local entry with its usage and one delivery.
     fn check_local(
         &self,
@@ -457,9 +532,8 @@ impl Fixture {
         result: &TranscribeArtifactResult,
         text: &str,
     ) {
-        // The provider's requests are not measured, so what the local model ran is not all.
         let (coverage, runs) = saved_usage(&self.db, &result.transcript.id);
-        assert!(coverage.starts_with("incomplete "), "{coverage}");
+        assert!(coverage.starts_with("complete "), "{coverage}");
         assert!(!runs.is_empty());
         let run = format!("{LOCAL_MODEL_Q8} fallback ");
         assert!(runs.iter().all(|saved| saved.starts_with(&run)), "{runs:?}");
@@ -532,6 +606,15 @@ fn save_key(app: &tauri::AppHandle<MockRuntime>, key: &str) {
         .unwrap();
 }
 
+/// The saved row of a request with the one second that `dictate` records.
+fn request_of(outcome: &str) -> String {
+    request_with(outcome, 16_000)
+}
+
+fn request_with(outcome: &str, samples: usize) -> String {
+    format!("gpt-transcribe segment {outcome} {samples}")
+}
+
 /// The helper files a fixture looks for in its folder.
 const PARAKEET_HELPER: &str = "echo-local-engine";
 const APPLE_HELPER: &str = "echo-apple-speech";
@@ -598,6 +681,7 @@ fn a_failed_answer_is_replaced_by_one_saved_and_delivered_local_transcript() {
             assert_eq!(f.helper.counts(), (1, 1, 1), "{case}");
             assert_eq!(f.states("first"), FINISHED, "{case}");
             f.check_local(&request, &result, "we all heard replaced");
+            assert_eq!(f.requests(&result), [request_of("failed")], "{case}");
             assert_eq!(f.history(), 1);
 
             f.server.answer(words("hosted sample"));
@@ -609,6 +693,7 @@ fn a_failed_answer_is_replaced_by_one_saved_and_delivered_local_transcript() {
             let result = result.unwrap();
             if refused {
                 f.check_local(&request, &result, "we all heard replaced");
+                assert!(f.requests(&result).is_empty(), "{case}");
                 assert_eq!(f.server.keys().len(), 1);
                 assert!(f.store.calls().is_empty(), "a refused key was read again");
                 assert_eq!(f.key_status().as_deref(), Some("invalid"));
@@ -621,8 +706,9 @@ fn a_failed_answer_is_replaced_by_one_saved_and_delivered_local_transcript() {
                 assert_eq!(result.transcript.fallback_from, None);
                 assert_eq!(
                     saved_usage(&f.db, &result.transcript.id),
-                    ("unmeasured unknown".into(), vec![])
+                    ("complete unknown".into(), vec![])
                 );
+                assert_eq!(f.requests(&result), [request_of("succeeded")]);
                 f.check_one_delivery(&request, &result);
                 assert_eq!(f.states("second"), ["transcribing", "completed"]);
                 assert_eq!(f.helper.counts(), (1, 1, 1));
@@ -674,8 +760,16 @@ fn a_missing_or_changed_key_finishes_locally_and_the_new_key_never_carries_the_r
             }
             f.store.reset_calls();
             let (request, result) = f.dictate("first").await;
-            f.check_local(&request, &result.unwrap(), "we all heard replaced");
+            let result = result.unwrap();
+            f.check_local(&request, &result, "we all heard replaced");
             let keys = f.server.keys();
+            // The provider's answer was readable, although nobody may use it any more.
+            let sent = if case == "answer" { 1 } else { 0 };
+            if case != "read" {
+                assert_eq!(f.requests(&result), vec![request_of("succeeded"); sent]);
+            } else {
+                assert!(f.requests(&result).len() >= keys.len());
+            }
             match case {
                 "missing" => assert_eq!((keys.len(), f.store.calls().len()), (0, 0)),
                 "gone from the store" => {
@@ -701,6 +795,10 @@ fn an_unreadable_store_and_an_empty_answer_start_no_local_run() {
         let result = result.unwrap();
         assert_eq!(result.transcript.text, "[Transcription gap]");
         assert_eq!(result.transcript.fallback_from, None);
+        // Nothing was sent, and that is known.
+        let (coverage, runs) = saved_usage(&f.db, &result.transcript.id);
+        assert_eq!((coverage.as_str(), runs.len()), ("complete unknown", 0));
+        assert!(f.requests(&result).is_empty());
         assert_eq!((f.server.keys().len(), f.helper.counts()), (0, (0, 0, 0)));
         assert_eq!(f.states("denied"), ["transcribing", "completed"]);
 
@@ -715,6 +813,161 @@ fn an_unreadable_store_and_an_empty_answer_start_no_local_run() {
 
 fn failing() -> Fixture {
     Fixture::new(Reply::Http(500, "{}".into()))
+}
+
+// Keep: without a local fallback Echo sends a failed piece again, then the whole recording, and it
+// sends two pieces together when their seam is in doubt. Each of these is a request of its own in
+// the usage of the entry. Pairs and whole recordings end at a closed port here.
+#[test]
+fn every_retry_repair_and_whole_recording_is_saved_as_its_own_request() {
+    tauri::async_runtime::block_on(async {
+        let f = failing();
+        f.patch(json!({"hostedFallback": null}));
+        let (_, result) = f.dictate("first").await;
+        let result = result.unwrap();
+        assert_eq!(result.transcript.text, "[Transcription gap]");
+        assert_eq!(f.server.samples(), [16_000; 2]);
+        let whole = "gpt-transcribe whole failed 16000".to_owned();
+        assert_eq!(
+            f.requests(&result),
+            sorted([request_of("failed"), request_of("failed"), whole])
+        );
+        let (coverage, _) = saved_usage(&f.db, &result.transcript.id);
+        assert_eq!(coverage, "complete unknown");
+
+        // Groq gave no confidence for the words at the seam.
+        let f = Fixture::new(words("hosted sample"));
+        f.patch(json!({"hostedFallback": null}));
+        f.use_groq();
+        let session = f.start("first").await;
+        f.speak();
+        f.feed(&[0.2; 16_000]);
+        let request = f.stop("first", session);
+        let kept = f.sealed(&request);
+        let samples = |wav: &[u8]| (wav.len() - 44) / 2;
+        let mut expected: Vec<_> = (kept.segments.iter())
+            .filter_map(|piece| piece.bytes.as_ref())
+            .map(|wav| format!("segment succeeded {}", samples(wav)))
+            .collect();
+        assert_eq!(expected.len(), 2);
+        expected.push(format!(
+            "repair failed {}",
+            samples(&kept.pair_wav(0).unwrap())
+        ));
+        let result = f.execute(&request).await.unwrap();
+        assert_eq!(result.transcript.text, "hosted replaced hosted replaced");
+        let expected = expected
+            .iter()
+            .map(|row| format!("whisper-large-v3-turbo {row}"));
+        assert_eq!(f.requests(&result), sorted(expected));
+        let (coverage, runs) = saved_usage(&f.db, &result.transcript.id);
+        assert_eq!((coverage.as_str(), runs.len()), ("complete unknown", 0));
+        f.check_one_delivery(&request, &result);
+    });
+}
+
+// Keep: a reply without a transcript is a failed request either way. Without a local fallback its
+// piece counts as quiet and is not sent again, while a piece whose request failed is. With one, the
+// local model hears the recording and nothing is sent twice.
+#[test]
+fn a_piece_is_sent_again_only_after_a_failure_and_without_a_local_fallback() {
+    const HOSTED_TEXT: &str = "hosted replaced";
+    const LOCAL_TEXT: &str = "we all heard replaced";
+    tauri::async_runtime::block_on(async {
+        let unreadable = Reply::Http(200, "{}".into());
+        let failure = Reply::Http(500, "{}".into());
+        for (case, fallback, reply, outcomes, text) in [
+            (
+                "quiet",
+                None,
+                &unreadable,
+                &["failed"][..],
+                vec![HOSTED_TEXT],
+            ),
+            (
+                "sent again",
+                None,
+                &failure,
+                &["failed", "succeeded"],
+                vec![HOSTED_TEXT; 2],
+            ),
+            (
+                "unreadable, then local",
+                Some(chosen()),
+                &unreadable,
+                &["failed"],
+                vec![LOCAL_TEXT; 2],
+            ),
+            (
+                "failed, then local",
+                Some(chosen()),
+                &failure,
+                &["failed"],
+                vec![LOCAL_TEXT; 2],
+            ),
+        ] {
+            let f = Fixture::new(words("hosted sample"));
+            let local = fallback.is_some();
+            f.patch(json!({"hostedFallback": fallback}));
+            let session = f.start("first").await;
+            f.speak();
+            wait_until(|| f.preview() == [HOSTED_TEXT]).await;
+            f.server.answer_next(reply.clone());
+            f.feed(&[0.2; 16_000]);
+            let request = f.stop("first", session);
+            let [first, second] = f.piece_samples(&request)[..] else {
+                panic!("{case}: two pieces");
+            };
+            assert_ne!(first, second);
+            let result = f.execute(&request).await.unwrap();
+            assert_eq!(result.transcript.text, text.join(" "), "{case}");
+            let mut sent = vec![first];
+            sent.extend(vec![second; outcomes.len()]);
+            assert_eq!(f.server.samples(), sent, "{case}");
+            let again = outcomes.iter().map(|outcome| request_with(outcome, second));
+            let expected = std::iter::once(request_with("succeeded", first)).chain(again);
+            assert_eq!(f.requests(&result), sorted(expected), "{case}");
+            let (coverage, runs) = saved_usage(&f.db, &result.transcript.id);
+            assert_eq!(coverage, "complete unknown", "{case}");
+            assert_eq!(runs, f.heard_runs(0), "{case}");
+            assert_eq!(runs.len(), if local { 2 } else { 0 }, "{case}");
+            f.check_one_delivery(&request, &result);
+        }
+    });
+}
+
+// Keep: a request to Groq is saved with the number of Phrasebook terms that were in its prompt, not
+// with the size of the Phrasebook.
+#[test]
+fn a_groq_request_is_saved_with_the_terms_that_its_prompt_carried() {
+    tauri::async_runtime::block_on(async {
+        for (custom, offered, fits) in [
+            (Some("a ".repeat(300)), 100, 1..100),
+            (None, 3, 3..4),
+            (Some("Team notes".into()), 0, 0..1),
+        ] {
+            let f = Fixture::new(words("hosted sample"));
+            f.use_groq();
+            let terms = numbered_terms(offered);
+            f.patch(json!({"customPrompt": custom, "phrasebookTerms": terms}));
+            let (_, result) = f.dictate("first").await;
+            let result = result.unwrap();
+            assert_eq!(result.transcript.text, "hosted replaced");
+            let carried = f.server.each(|request| request.terms);
+            assert_eq!(carried.len(), 1);
+            assert!(fits.contains(&carried[0]), "{offered}: {carried:?}");
+            let db = rusqlite::Connection::open(&f.db).unwrap();
+            let saved: usize = db
+                .query_row(
+                    "SELECT value FROM transcript_usage_units
+                     WHERE transcript_id=?1 AND kind='effective_terms'",
+                    [&result.transcript.id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!([saved], carried[..], "{offered}");
+        }
+    });
 }
 
 // Keep: a missing model ends the dictation. Another try would find it missing again.
@@ -768,6 +1021,7 @@ fn a_failed_run_offers_one_retry_and_nothing_after_it() {
                         saved_usage(&f.db, &result.transcript.id).1,
                         [run("failed"), run("succeeded")]
                     );
+                    assert_eq!(f.requests(&result), [request_of("failed")]);
                 }
                 "failure" | "missing" => {
                     let reason = if case == "missing" {
@@ -829,64 +1083,85 @@ fn canceling_or_quitting_during_the_local_run_saves_and_keeps_nothing() {
     });
 }
 
-// Keep: an interrupted recording waits for the user. Recovering it sends it to the provider
-// once, and a failure there may end with the local model, in History only.
+// Keep: an interrupted recording waits for the user. Recovering it sends the rest of it to the
+// provider once, and a failure there may end with the local model, in History only. The entry keeps
+// what was sent before the interruption, and no piece is sent twice.
 #[test]
 fn an_interrupted_recording_runs_locally_only_after_the_user_recovers_it() {
     tauri::async_runtime::block_on(async {
-        let f = failing();
-        let window = &f.overlay;
-        let session = crate::commands::audio_capture::start_fixture_capture(window, "first")
+        for sent_before in [0, 1] {
+            let f = Fixture::new(words("hosted sample"));
+            let session_id = f.start("first").await;
+            if sent_before == 1 {
+                f.speak();
+                wait_until(|| f.preview() == ["hosted replaced"]).await;
+            }
+            f.server.answer(Reply::Http(500, "{}".into()));
+            f.feed(&[0.2; 16_000]);
+            f.input
+                .notify(&f.capture, [cpal::ErrorKind::DeviceNotAvailable]);
+            let meta = f
+                .capture
+                .stop(StopCapture {
+                    owner: owner("overlay"),
+                    intent_id: "first".into(),
+                    session_id,
+                })
+                .unwrap();
+            let offer = f.app.state::<CaptureDictations>().offer(&meta).unwrap();
+            let request = TranscribeArtifactRequest {
+                artifact_id: meta.artifact_id,
+                intent_id: meta.intent_id,
+                session_id: meta.session_id,
+            };
+            let pieces = f.piece_samples(&request);
+            assert_eq!(BTreeSet::from_iter(&pieces).len(), sent_before + 1);
+            assert_eq!(f.server.samples(), pieces[..sent_before]);
+            assert_eq!(f.helper.counts(), (0, 0, 0));
+            let result = interrupted_action(
+                f.app.handle(),
+                &owner("overlay"),
+                request.clone(),
+                &offer.token,
+                InterruptionAction::Recover,
+            )
             .await
+            .unwrap()
             .unwrap();
-        for chunk in [0.2; 16_000].chunks(320) {
-            f.input.feed_samples(&f.capture, chunk);
+            let text = vec!["we all heard replaced"; pieces.len()].join(" ");
+            assert_eq!(result.transcript.text, text);
+            assert_eq!(
+                result.transcript.fallback_from.as_deref(),
+                Some(HOSTED.as_str())
+            );
+            assert_eq!(f.server.samples(), pieces);
+            assert_eq!(f.helper.counts(), (1, pieces.len(), 1));
+            let (last, before) = pieces.split_last().unwrap();
+            let before = before.iter().map(|piece| request_with("succeeded", *piece));
+            let expected = before.chain([request_with("failed", *last)]);
+            assert_eq!(f.requests(&result), sorted(expected));
+            let runs = pieces
+                .iter()
+                .map(|piece| format!("{LOCAL_MODEL_Q8} fallback succeeded {piece}"));
+            let runs = Vec::from_iter(runs);
+            assert_eq!(f.heard_runs(0), runs);
+            assert_eq!(
+                saved_usage(&f.db, &result.transcript.id),
+                ("complete unknown".into(), runs)
+            );
+            let jobs = f.app.state::<TranscriptionJobs>();
+            let proof = AttemptProof {
+                intent_id: request.intent_id,
+                session_id: request.session_id,
+                artifact_id: request.artifact_id,
+                transcript_id: result.transcript.id.clone(),
+            };
+            let text = &result.transcript.text;
+            assert!(jobs
+                .claim_delivery("overlay", &proof, text, (true, true))
+                .is_none());
+            assert_eq!((f.kept(), f.history()), (0, 1));
         }
-        f.input
-            .notify(&f.capture, [cpal::ErrorKind::DeviceNotAvailable]);
-        let meta = f
-            .capture
-            .stop(StopCapture {
-                owner: owner("overlay"),
-                intent_id: "first".into(),
-                session_id: session.session_id,
-            })
-            .unwrap();
-        let offer = f.app.state::<CaptureDictations>().offer(&meta).unwrap();
-        assert_eq!((f.server.keys().len(), f.helper.counts()), (0, (0, 0, 0)));
-        let request = TranscribeArtifactRequest {
-            artifact_id: meta.artifact_id,
-            intent_id: meta.intent_id,
-            session_id: meta.session_id,
-        };
-        let result = interrupted_action(
-            f.app.handle(),
-            &owner("overlay"),
-            request.clone(),
-            &offer.token,
-            InterruptionAction::Recover,
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert_eq!(result.transcript.text, "we all heard replaced");
-        assert_eq!(
-            result.transcript.fallback_from.as_deref(),
-            Some(HOSTED.as_str())
-        );
-        assert_eq!((f.server.keys().len(), f.helper.counts()), (1, (1, 1, 1)));
-        let jobs = f.app.state::<TranscriptionJobs>();
-        let proof = AttemptProof {
-            intent_id: request.intent_id,
-            session_id: request.session_id,
-            artifact_id: request.artifact_id,
-            transcript_id: result.transcript.id.clone(),
-        };
-        let text = &result.transcript.text;
-        assert!(jobs
-            .claim_delivery("overlay", &proof, text, (true, true))
-            .is_none());
-        assert_eq!((f.kept(), f.history()), (0, 1));
     });
 }
 
@@ -956,6 +1231,7 @@ fn local_text_passes_once_through_the_correction_that_is_still_allowed() {
                 f.check_entry(&request, &result, text);
             } else {
                 assert_eq!(saved_usage(&f.db, id).1, f.heard_runs(0), "{case}");
+                assert_eq!(f.requests(&result), [request_of("failed")], "{case}");
                 f.check_local(&request, &result, text);
             }
             let page = storage.list_history(10, None).unwrap();
@@ -1656,6 +1932,8 @@ fn a_ten_minute_recording_that_ends_by_itself_runs_locally_from_the_kept_pieces(
                 break;
             }
             if round == 150 {
+                // The provider has answered a piece before it starts to fail.
+                wait_until(|| f.preview().contains(&"hosted replaced".into())).await;
                 f.server.answer(Reply::Http(500, "{}".into()));
             }
             f.feed(&sound);
@@ -1724,6 +2002,11 @@ fn a_ten_minute_recording_that_ends_by_itself_runs_locally_from_the_kept_pieces(
         assert_eq!(f.history(), 1);
         let first = f.heard_runs(0);
         assert_eq!(saved_usage(&f.db, &result.transcript.id).1, first);
+        // Every piece the provider got before it failed, and none after it.
+        let sent = f.requests(&result);
+        assert!((f.server.keys().len()..spoken.len()).contains(&sent.len()));
+        assert!(sent.iter().any(|sent| sent.contains(" succeeded ")));
+        assert!(sent.iter().any(|sent| sent.contains(" failed ")));
 
         // Three pieces of different lengths show the order.
         let session = f.start("second").await;
@@ -1737,5 +2020,6 @@ fn a_ten_minute_recording_that_ends_by_itself_runs_locally_from_the_kept_pieces(
         let second = f.heard_runs(first.len());
         assert_eq!(BTreeSet::from_iter(&second).len(), 3, "{second:?}");
         assert_eq!(saved_usage(&f.db, &result.transcript.id).1, second);
+        assert!((1..=3).contains(&f.requests(&result).len()));
     });
 }

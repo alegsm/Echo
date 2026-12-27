@@ -23,8 +23,11 @@ fn check(
     assert_eq!(f.history(), 1);
     assert_eq!(
         saved_usage(&f.db, &result.transcript.id),
-        (format!("unmeasured {correction}"), vec![])
+        (format!("complete {correction}"), vec![])
     );
+    // The recording of `dictate` is one second long. The correction adds no speech.
+    let sent = "gpt-transcribe segment succeeded 16000";
+    assert_eq!(saved_requests(&f.db, &result.transcript.id), [sent]);
     // The field is absent, not null, when there is nothing to tell.
     let told = json!(result).get("correctionNotice").cloned();
     assert_eq!(told, notice.map(|notice| json!(notice)));

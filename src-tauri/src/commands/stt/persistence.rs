@@ -32,8 +32,9 @@ pub(super) fn persist_success(
     let correction_notice = completion.provider.correction_notice;
     let choices = std::mem::take(&mut completion.provider.corrections);
     let mut record = build_record(&job, &completion.audio, completion.provider);
-    let usage = job.settings.usage.snapshot(&record, correction_notice);
-    let usage = Some(usage).filter(|usage| usage.is_valid(&record));
+    let live = job.settings.live;
+    let usage = (job.settings.usage).snapshot(&record, live, correction_notice);
+    let usage = Some(usage).filter(|usage| usage.is_valid(&record, live));
     // Do not block cancellation on an unrelated settings or history operation.
     // After acquiring storage, fence the transaction and delivery grant together.
     let (persistence, corrections) = {

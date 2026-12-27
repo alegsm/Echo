@@ -7,6 +7,10 @@ use std::time::{Duration, Instant};
 use reqwest::StatusCode;
 use serde_json::json;
 
+use crate::services::dictation::usage::RecordingUsage;
+use crate::storage::{
+    test_support::transcript, HostedUsage, UsageAttempt, UsagePurpose, UsageReport,
+};
 use crate::test_support::clear_child_environment;
 
 use super::{
@@ -156,6 +160,7 @@ fn provider_redirects_never_send_credentials_to_a_second_host() {
             &input,
             Instant::now(),
             super::VerdictMode::Strict,
+            None,
         ));
         let original = redirect.received();
         assert!(String::from_utf8_lossy(&original).contains("xi-api-key:"));
@@ -534,6 +539,7 @@ fn groq_reply_over_loopback_loses_its_quiet_trailing_segment() {
         &request,
         Instant::now(),
         super::VerdictMode::CaptureSegment,
+        None,
     ))
     .unwrap();
     assert_eq!(result.transcript, "Ship it now.");
@@ -717,7 +723,8 @@ fn invalid_audio_mime_is_rejected_before_network_use() {
             "test-only-key",
             "http://127.0.0.1:9",
         )
-        .expect_err(name);
+        .err()
+        .expect(name);
         assert_eq!(error.code, ProviderErrorCode::InvalidAudio, "{name}");
     }
 }
@@ -806,6 +813,7 @@ fn segments_pair_wav_multipart_preserves_selected_pcm_and_frozen_fields() {
             &request,
             Instant::now(),
             super::VerdictMode::Strict,
+            None,
         ))
         .unwrap();
         assert_eq!(result.transcript, "whole transcript");
@@ -847,10 +855,11 @@ fn response_body_timeout_keeps_timeout_classification() {
 
     let error = tauri::async_runtime::block_on(execute_with_verdict(
         ProviderId::OpenAiTranscribe,
-        client.get(&server.url).timeout(Duration::from_millis(75)),
+        bare(client.get(&server.url).timeout(Duration::from_millis(75))),
         &vocabulary_request(None),
         Instant::now(),
         super::VerdictMode::Strict,
+        None,
     ))
     .expect_err("delayed body must time out");
 
@@ -864,10 +873,11 @@ fn declared_oversized_response_is_rejected_without_buffering() {
 
     let error = tauri::async_runtime::block_on(execute_with_verdict(
         ProviderId::DeepgramNova3,
-        test_client().get(&server.url),
+        bare(test_client().get(&server.url)),
         &vocabulary_request(None),
         Instant::now(),
         super::VerdictMode::Strict,
+        None,
     ))
     .expect_err("oversized response must fail");
 
@@ -879,10 +889,11 @@ fn loopback_status_errors_do_not_expose_response_body() {
     let server = TestServer::start(500, b"private provider body", Duration::ZERO);
     let error = tauri::async_runtime::block_on(execute_with_verdict(
         ProviderId::GroqWhisperTurbo,
-        test_client().get(&server.url),
+        bare(test_client().get(&server.url)),
         &vocabulary_request(None),
         Instant::now(),
         super::VerdictMode::Strict,
+        None,
     ))
     .expect_err("provider status must fail");
 
@@ -979,8 +990,93 @@ fn vocabulary_rules_drop_only_invalid_terms_and_preserve_order() {
     }
 }
 
-/// Sends `request` to a loopback server as `provider` and returns the raw bytes received.
+/// A request that no adapter built.
+fn bare(request: reqwest::RequestBuilder) -> super::ProviderRequest {
+    super::ProviderRequest {
+        request,
+        samples: None,
+        usage: HostedUsage::new(ProviderId::OpenAiTranscribe),
+    }
+}
+
+/// What a recording noted so far.
+fn attempts(usage: &RecordingUsage) -> Vec<UsageAttempt> {
+    let record = transcript("any", "2026-01-01T00:00:00Z");
+    usage.snapshot(&record, false, None).attempts
+}
+
+/// The request and the usage of a recording, frozen as the app does it: Groq's Phrasebook terms are
+/// fitted into the prompt and counted there.
+fn frozen(
+    provider: ProviderId,
+    request: &TranscriptionRequest,
+) -> (TranscriptionRequest, RecordingUsage) {
+    let mut request = request.clone();
+    let mut counted = None;
+    if provider == ProviderId::GroqWhisperTurbo {
+        let prompt = super::groq::prompt(request.prompt.as_deref(), &request.keyterms, false);
+        (request.prompt, counted) = (prompt.text, Some(prompt.terms));
+    }
+    (request, RecordingUsage::frozen(counted))
+}
+
+/// The `offered` terms that Groq received, read from the list that ends its prompt.
+fn prompt_terms(received: &[u8], offered: &[String]) -> Vec<String> {
+    let prompt = form_values(received, "prompt").concat();
+    let list = prompt.rsplit("\n\n").next().unwrap();
+    let list = list.strip_suffix('.').unwrap_or(list).split(", ");
+    let sent = list.filter(|term| offered.iter().any(|offered| offered == term));
+    sent.map(str::to_owned).collect()
+}
+
+/// Checks that `usage` holds one request, and that it says what the provider received.
+fn check_evidence(
+    usage: &RecordingUsage,
+    provider: ProviderId,
+    request: &TranscriptionRequest,
+    received: &[u8],
+) {
+    let noted = attempts(usage);
+    let [attempt] = &noted[..] else {
+        panic!("{} requests were noted", noted.len());
+    };
+    assert_eq!(attempt.model, provider.model());
+    // Audio in another layout is sent as before, and its length is unknown.
+    let pcm = crate::audio::wav::pcm16_mono_data(&request.audio);
+    let samples = pcm.map(|pcm| pcm.chunks_exact(2).len() as u64);
+    assert_eq!(attempt.samples, samples);
+    let hosted = attempt.hosted.expect("a hosted request");
+    assert_eq!(hosted.provider, provider);
+    let nova = provider == ProviderId::DeepgramNova3;
+    let query = |name| query_values(received, name);
+    assert_eq!(
+        (
+            hosted.terms,
+            hosted.multilingual,
+            hosted.training_opt_out,
+            hosted.remove_fillers
+        ),
+        (
+            Some(match provider {
+                ProviderId::GroqWhisperTurbo => prompt_terms(received, &request.keyterms).len(),
+                ProviderId::OpenAiTranscribe => form_values(received, "keywords[]").len(),
+                ProviderId::ElevenLabsScribeV3 => form_values(received, "keyterms").len(),
+                ProviderId::DeepgramNova3 => query("keyterm").len(),
+            }),
+            nova.then(|| query("language") == ["multi"]),
+            nova.then(|| query("mip_opt_out") == ["true"]),
+            (provider == ProviderId::ElevenLabsScribeV3)
+                .then(|| form_values(received, "no_verbatim") == ["true"]),
+        ),
+        "{}",
+        provider.as_str()
+    );
+}
+
+/// Sends `request` to a loopback server as `provider` and returns the raw bytes received. What was
+/// measured has to match them.
 fn sent_request(provider: ProviderId, request: &TranscriptionRequest) -> Vec<u8> {
+    let (request, usage) = &frozen(provider, request);
     let server = TestServer::start(200, b"{\"text\":\"ok\"}", Duration::ZERO);
     // The reply only has to be accepted; Deepgram's transcript sits at another path, so
     // its verdict is ignored here.
@@ -997,8 +1093,11 @@ fn sent_request(provider: ProviderId, request: &TranscriptionRequest) -> Vec<u8>
         request,
         Instant::now(),
         super::VerdictMode::Strict,
+        Some((usage, UsagePurpose::Segment)),
     ));
-    server.received()
+    let received = server.received();
+    check_evidence(usage, provider, request, &received);
+    received
 }
 
 /// The values a request carries in its language fields: the multipart parts `language`,
@@ -1160,6 +1259,7 @@ fn upgraded_adapters_preserve_empty_and_credential_errors_without_body_text() {
                 &vocabulary_request(None),
                 Instant::now(),
                 super::VerdictMode::Strict,
+                None,
             ))
             .unwrap_err();
             assert_eq!(error.code, code);
@@ -1436,6 +1536,17 @@ fn adapters_send_each_provider_request_contract() {
             }
         },
         {
+            let mut request = vocabulary_request(None);
+            request.prompt = Some("say it ".repeat(200));
+            request.keyterms = oversized_phrasebook();
+            AdapterCase {
+                provider: ProviderId::GroqWhisperTurbo,
+                request,
+                model: "whisper-large-v3-turbo",
+                verify: groq_adapter_sends_only_the_terms_that_fit,
+            }
+        },
+        {
             let mut request = adapter_request(ProviderId::ElevenLabsScribeV3, Some("pt-BR"));
             request.keyterms = vec![
                 "Sample".into(),
@@ -1482,24 +1593,35 @@ fn adapters_send_each_provider_request_contract() {
             _ => (br#"{"text":"ok"}"#, "ok"),
         };
         let server = TestServer::start(200, body, Duration::ZERO);
+        let (request, usage) = frozen(case.provider, &case.request);
         let result = tauri::async_runtime::block_on(execute_with_verdict(
             case.provider,
             super::build_request(
                 case.provider,
                 &test_client(),
-                &case.request,
+                &request,
                 "test-only-key",
                 &server.url,
             )
             .unwrap(),
-            &case.request,
+            &request,
             Instant::now(),
             super::VerdictMode::Strict,
+            Some((&usage, UsagePurpose::Whole)),
         ))
         .unwrap();
         assert_eq!(result.transcript, transcript);
         assert_eq!(result.provider_model, case.model);
-        (case.verify)(&server.received(), &case.request);
+        let received = server.received();
+        check_evidence(&usage, case.provider, &request, &received);
+        let [attempt] = &attempts(&usage)[..] else {
+            unreachable!()
+        };
+        assert_eq!(
+            (attempt.purpose, attempt.outcome),
+            (UsagePurpose::Whole, "succeeded")
+        );
+        (case.verify)(&received, &request);
     }
 }
 
@@ -1538,6 +1660,12 @@ fn groq_adapter_serializes_prompt_without_language(bytes: &[u8], _request: &Tran
     assert!(!received.contains("name=\"language\""));
     assert!(received.contains("name=\"prompt\"\r\n\r\nSample Echo"));
     assert!(received.contains("name=\"response_format\"\r\n\r\nverbose_json"));
+}
+
+fn groq_adapter_sends_only_the_terms_that_fit(bytes: &[u8], request: &TranscriptionRequest) {
+    let sent = prompt_terms(bytes, &request.keyterms);
+    assert!((17..100).contains(&sent.len()), "{}", sent.len());
+    assert!(sent.ends_with(&request.keyterms[83..]));
 }
 
 fn scribe_v3_adapter_sends_raw_pcm_and_explicit_options(
@@ -1786,4 +1914,401 @@ fn groq_prompt_fits_the_custom_prompt_and_the_newest_terms() {
     let english = super::groq::prompt(None, some, true);
     assert_eq!(english.terms, 30);
     assert_eq!(english.text, Some(format!("{}.", some.join(", "))));
+}
+
+/// The ways a request of a recording is sent.
+#[derive(Clone, Copy, Debug)]
+enum Path {
+    /// A piece of a recording with a local fallback.
+    Once,
+    /// A piece of a recording without one.
+    Segment,
+    Strict,
+}
+
+const PATHS: [Path; 3] = [Path::Once, Path::Segment, Path::Strict];
+
+async fn send_measured(
+    path: Path,
+    client: &reqwest::Client,
+    (provider, request, key): (ProviderId, &TranscriptionRequest, &str),
+    url: &str,
+    usage: &RecordingUsage,
+) -> Result<super::TranscriptionResult, super::ProviderError> {
+    let measured = (usage, UsagePurpose::Segment);
+    match path {
+        Path::Once => super::send_once(client, provider, request, key, url, measured).await,
+        Path::Segment => super::send_segment(client, provider, request, key, url, measured).await,
+        Path::Strict => {
+            let built = super::build_request(provider, client, request, key, url)?;
+            let (now, verdict) = (Instant::now(), super::VerdictMode::Strict);
+            execute_with_verdict(provider, built, request, now, verdict, Some(measured)).await
+        }
+    }
+}
+
+// Keep: the outcome says whether the provider gave a readable answer, whatever Echo makes of it, and
+// what a reply reports about its own usage is kept even when the reply is useless. The caller's
+// verdict stays as it was.
+#[test]
+fn an_outcome_tells_a_readable_answer_from_an_unreadable_one() {
+    use ProviderErrorCode::*;
+    use ProviderId::*;
+    let silent = json!({"text": "Thank you.", "segments": [{"no_speech_prob": 0.9}]});
+    let unsure = json!({"text": "hi", "segments": [{"no_speech_prob": 0.1, "avg_logprob": -1.0}]});
+    let nova = |transcript: serde_json::Value| {
+        json!({"metadata": {"duration": 25.933313},
+            "results": {"channels": [{"alternatives": [{"transcript": transcript}]}]}})
+    };
+    let tokens = json!({"type": "tokens", "input_tokens": 14, "output_tokens": 0});
+    let usage_only = json!({"usage": tokens});
+    let nothing = UsageReport::default();
+    let seconds = UsageReport {
+        ms: Some(25_933),
+        ..nothing
+    };
+    let counted = UsageReport {
+        input_tokens: Some(14),
+        output_tokens: Some(0),
+        ..nothing
+    };
+    for (case, provider, status, body, outcome, reported, verdicts) in [
+        (
+            "text",
+            DeepgramNova3,
+            200,
+            nova(json!("hi")).to_string(),
+            "succeeded",
+            seconds,
+            [None; 3],
+        ),
+        (
+            "empty",
+            DeepgramNova3,
+            200,
+            nova(json!("")).to_string(),
+            "succeeded",
+            seconds,
+            [Some(EmptyTranscript); 3],
+        ),
+        (
+            "silent",
+            GroqWhisperTurbo,
+            200,
+            silent.to_string(),
+            "succeeded",
+            nothing,
+            [Some(Silence), Some(Silence), Some(LowConfidence)],
+        ),
+        (
+            "unsure",
+            GroqWhisperTurbo,
+            200,
+            unsure.to_string(),
+            "succeeded",
+            nothing,
+            [None, None, Some(LowConfidence)],
+        ),
+        (
+            "no segments",
+            GroqWhisperTurbo,
+            200,
+            json!({"segments": []}).to_string(),
+            "failed",
+            nothing,
+            [Some(InvalidResponse), Some(Silence), Some(LowConfidence)],
+        ),
+        (
+            "missing",
+            OpenAiTranscribe,
+            200,
+            usage_only.to_string(),
+            "failed",
+            counted,
+            [
+                Some(InvalidResponse),
+                Some(EmptyTranscript),
+                Some(EmptyTranscript),
+            ],
+        ),
+        (
+            "no string",
+            DeepgramNova3,
+            200,
+            nova(json!(5)).to_string(),
+            "failed",
+            seconds,
+            [
+                Some(InvalidResponse),
+                Some(EmptyTranscript),
+                Some(EmptyTranscript),
+            ],
+        ),
+        (
+            "malformed",
+            ElevenLabsScribeV3,
+            200,
+            "private body".into(),
+            "failed",
+            nothing,
+            [Some(InvalidResponse); 3],
+        ),
+        (
+            "oversized",
+            OpenAiTranscribe,
+            200,
+            String::new(),
+            "failed",
+            nothing,
+            [Some(InvalidResponse); 3],
+        ),
+        (
+            "refused",
+            ElevenLabsScribeV3,
+            401,
+            usage_only.to_string(),
+            "failed",
+            nothing,
+            [Some(CredentialRejected); 3],
+        ),
+        (
+            "failed",
+            OpenAiTranscribe,
+            500,
+            usage_only.to_string(),
+            "failed",
+            nothing,
+            [Some(RequestFailed); 3],
+        ),
+        (
+            "redirect",
+            OpenAiTranscribe,
+            302,
+            String::new(),
+            "failed",
+            nothing,
+            [Some(RequestFailed); 3],
+        ),
+    ] {
+        for (path, verdict) in PATHS.into_iter().zip(verdicts) {
+            let body: &'static [u8] = body.clone().leak().as_bytes();
+            let length = if case == "oversized" {
+                MAX_PROVIDER_RESPONSE_BYTES + 1
+            } else {
+                body.len()
+            };
+            let server = TestServer::start_with_length(status, body, length, Duration::ZERO);
+            let usage = RecordingUsage::default();
+            let request = request_with_audio(level_wav(&[(0.1, 0.1)]), false);
+            let sent = (provider, &request, "test-only-key");
+            let result = tauri::async_runtime::block_on(send_measured(
+                path,
+                &test_client(),
+                sent,
+                &server.url,
+                &usage,
+            ));
+            let case = format!("{case} {path:?}");
+            assert_eq!(result.err().map(|error| error.code), verdict, "{case}");
+            let noted = attempts(&usage);
+            assert_eq!(noted.len(), 1, "{case}");
+            assert_eq!(
+                (noted[0].outcome, noted[0].samples),
+                (outcome, Some(1_600)),
+                "{case}"
+            );
+            assert_eq!(noted[0].hosted.unwrap().reported, reported, "{case}");
+        }
+    }
+}
+
+// Keep: a request that never starts leaves no trace, and one that did is noted before its answer,
+// whether the answer comes too late or nobody waits for it any more.
+#[test]
+fn a_request_is_noted_when_it_starts_and_never_before() {
+    let input = request_with_audio(level_wav(&[(0.1, 0.1)]), false);
+    let no_mime = TranscriptionRequest {
+        mime_type: "not a mime".into(),
+        ..input.clone()
+    };
+    let unknown = vocabulary_request(None);
+    let quick = |millis| {
+        let client = super::http_client_builder().https_only(false);
+        client
+            .timeout(Duration::from_millis(millis))
+            .build()
+            .unwrap()
+    };
+    for path in PATHS {
+        // Nothing listens here, so a request that starts by mistake fails and is noted.
+        let nowhere = "http://127.0.0.1:9";
+        for provider in ProviderId::ALL {
+            let usage = RecordingUsage::default();
+            // The key fails in the builder of two adapters and in the request of the others.
+            let sent = (provider, &input, "test\nonly");
+            let result = tauri::async_runtime::block_on(send_measured(
+                path,
+                &test_client(),
+                sent,
+                nowhere,
+                &usage,
+            ));
+            assert_eq!(result.unwrap_err().code, ProviderErrorCode::RequestFailed);
+            assert!(attempts(&usage).is_empty(), "{provider:?} {path:?}");
+        }
+        let usage = RecordingUsage::default();
+        for (provider, request) in [
+            (ProviderId::OpenAiTranscribe, &no_mime),
+            (ProviderId::ElevenLabsScribeV3, &unknown),
+        ] {
+            let sent = (provider, request, "test-only-key");
+            let client = test_client();
+            let sending = send_measured(path, &client, sent, nowhere, &usage);
+            let error = tauri::async_runtime::block_on(sending).unwrap_err();
+            assert_eq!(error.code, ProviderErrorCode::InvalidAudio);
+        }
+        let sent = (ProviderId::OpenAiTranscribe, &input, "test-only-key");
+        let client = test_client();
+        drop(send_measured(path, &client, sent, nowhere, &usage));
+        assert!(attempts(&usage).is_empty(), "{path:?}");
+
+        // The connection is accepted by the system, and nobody ever answers.
+        let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", silent.local_addr().unwrap());
+        let late = TestServer::start(200, b"{\"text\":\"late\"}", Duration::from_millis(250));
+        for (url, client) in [(&url, quick(75)), (&late.url, quick(75))] {
+            let sending = send_measured(path, &client, sent, url, &usage);
+            let error = tauri::async_runtime::block_on(sending).unwrap_err();
+            assert_eq!(error.code, ProviderErrorCode::Timeout);
+        }
+        tauri::async_runtime::block_on(async {
+            let mut sending = Box::pin(send_measured(path, &client, sent, &url, &usage));
+            assert!(poll_once(sending.as_mut()).await.is_pending());
+            assert_eq!(attempts(&usage).last().unwrap().outcome, "pending");
+        });
+        let outcomes: Vec<_> = attempts(&usage).iter().map(|sent| sent.outcome).collect();
+        assert_eq!(outcomes, ["timeout", "timeout", "canceled"], "{path:?}");
+    }
+}
+
+/// Polls `future` once.
+async fn poll_once<F: std::future::Future>(
+    mut future: std::pin::Pin<&mut F>,
+) -> std::task::Poll<F::Output> {
+    std::future::poll_fn(|context| std::task::Poll::Ready(future.as_mut().poll(context))).await
+}
+
+// Keep: a number the provider gives is stored as given, in whole milliseconds or whole tokens. One
+// that is missing or cannot be right stays unknown and is never turned into zero.
+#[test]
+fn reported_usage_is_taken_only_when_it_can_be_right() {
+    for (seconds, ms) in [
+        (json!(25.933313), Some(25_933)),
+        (json!(1.001), Some(1_001)),
+        (json!(7), Some(7_000)),
+        (json!(0), Some(0)),
+        (json!(0.0), Some(0)),
+        (json!(0.0006), Some(1)),
+        // A float skips the odd numbers from 2^53 on.
+        (
+            json!(9_007_199_254_740_991_u64),
+            Some(9_007_199_254_740_991_000),
+        ),
+        (
+            json!(9_007_199_254_740_992_u64),
+            Some(9_007_199_254_740_992_000),
+        ),
+        (
+            json!(9_007_199_254_740_993_u64),
+            Some(9_007_199_254_740_993_000),
+        ),
+        // The last whole second that the database can hold, and the next.
+        (
+            json!(9_223_372_036_854_775_u64),
+            Some(9_223_372_036_854_775_000),
+        ),
+        (json!(9_223_372_036_854_776_u64), None),
+        (json!(u64::MAX), None),
+        (json!(-1), None),
+        (json!(0.0004), None),
+        (json!(-0.5), None),
+        (json!(9.3e15), None),
+        (json!(1e308), None),
+        (json!("7"), None),
+        (json!(null), None),
+    ] {
+        for (provider, payload) in [
+            (
+                ProviderId::DeepgramNova3,
+                json!({"metadata": {"duration": seconds}}),
+            ),
+            (
+                ProviderId::OpenAiTranscribe,
+                json!({"usage": {"type": "duration", "seconds": seconds}}),
+            ),
+        ] {
+            let expected = UsageReport {
+                ms,
+                ..Default::default()
+            };
+            assert_eq!(super::reported(provider, &payload), expected, "{payload}");
+            assert!(expected.can_come_from(provider), "{payload}");
+        }
+    }
+    // The input, the output, then the audio and the text in the input.
+    let too_many = i64::MAX as u64 + 1;
+    for (usage, expected) in [
+        (
+            json!({"input_tokens": 14, "output_tokens": 45, "input_token_details": {"audio_tokens": 10, "text_tokens": 4}}),
+            [Some(14), Some(45), Some(10), Some(4)],
+        ),
+        (
+            json!({"input_tokens": 0, "output_tokens": 0, "input_token_details": {"audio_tokens": 0, "text_tokens": 0}}),
+            [Some(0); 4],
+        ),
+        (
+            json!({"input_tokens": 14, "input_token_details": {"audio_tokens": 10}}),
+            [Some(14), None, Some(10), None],
+        ),
+        (
+            json!({"output_tokens": 45, "input_token_details": {"text_tokens": 4}}),
+            [None, Some(45), None, Some(4)],
+        ),
+        (
+            json!({"input_tokens": 1.5, "output_tokens": -1, "input_token_details": {"audio_tokens": "10", "text_tokens": null}}),
+            [None; 4],
+        ),
+        (
+            json!({"input_tokens": too_many, "output_tokens": i64::MAX}),
+            [None, Some(i64::MAX as u64), None, None],
+        ),
+        (
+            json!({"input_tokens": 14, "output_tokens": 45, "input_token_details": {"audio_tokens": 10, "text_tokens": 5}}),
+            [Some(14), Some(45), None, None],
+        ),
+        (
+            json!({"input_tokens": 14, "input_token_details": {"audio_tokens": 15}}),
+            [Some(14), None, None, None],
+        ),
+        (json!({}), [None; 4]),
+    ] {
+        let [input_tokens, output_tokens, audio_input_tokens, text_input_tokens] = expected;
+        let report = |kind: serde_json::Value| {
+            let mut usage = usage.clone();
+            usage["type"] = kind;
+            super::reported(ProviderId::OpenAiTranscribe, &json!({"usage": usage}))
+        };
+        let expected = UsageReport {
+            ms: None,
+            input_tokens,
+            output_tokens,
+            audio_input_tokens,
+            text_input_tokens,
+        };
+        assert_eq!(report(json!("tokens")), expected, "{usage}");
+        assert!(expected.can_come_from(ProviderId::OpenAiTranscribe));
+        for other in [json!("duration"), json!("credits"), json!(null)] {
+            assert_eq!(report(other), UsageReport::default(), "{usage}");
+        }
+    }
 }

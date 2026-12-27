@@ -1,9 +1,10 @@
 //! ElevenLabs Scribe v3 transcription. It uploads raw PCM and states every option it depends on.
 
 use super::{
-    audio_part, sensitive_header, two_letter_code, vocabulary, ProviderError, ProviderErrorCode,
-    ProviderId, TranscriptionRequest, VocabularyRules,
+    audio_part, pcm_samples, sensitive_header, two_letter_code, vocabulary, ProviderError,
+    ProviderErrorCode, ProviderId, ProviderRequest, TranscriptionRequest, VocabularyRules,
 };
+use crate::storage::HostedUsage;
 use std::sync::Arc;
 
 pub(super) const ORIGIN: &str = "https://api.elevenlabs.io";
@@ -22,13 +23,14 @@ pub(super) fn build_request(
     request: &TranscriptionRequest,
     api_key: &str,
     origin: &str,
-) -> Result<reqwest::RequestBuilder, ProviderError> {
+) -> Result<ProviderRequest, ProviderError> {
     let wav = bytes::Bytes::from_owner(Arc::clone(&request.audio));
     // Any other layout would be transcribed, and billed, as noise.
     let pcm = crate::audio::wav::pcm16_mono_data(&wav).ok_or(ProviderError::new(
         ProviderErrorCode::InvalidAudio,
         "Recorded audio is not 16 kHz mono PCM.",
     ))?;
+    let samples = Some(pcm_samples(pcm));
     let file = audio_part(
         wav.slice_ref(pcm),
         "echo-dictation.pcm".into(),
@@ -59,11 +61,21 @@ pub(super) fn build_request(
             form = form.text("secondary_language_codes", code);
         }
     }
+    let mut terms = 0;
     for term in vocabulary(&request.keyterms, &VOCABULARY_RULES) {
         form = form.text("keyterms", term.to_owned());
+        terms += 1;
     }
-    Ok(client
-        .post(format!("{origin}{PATH}"))
-        .header("xi-api-key", sensitive_header(api_key)?)
-        .multipart(form.part("file", file)))
+    Ok(ProviderRequest {
+        request: client
+            .post(format!("{origin}{PATH}"))
+            .header("xi-api-key", sensitive_header(api_key)?)
+            .multipart(form.part("file", file)),
+        samples,
+        usage: HostedUsage {
+            remove_fillers: Some(request.options.remove_fillers),
+            terms: Some(terms),
+            ..HostedUsage::new(ProviderId::ElevenLabsScribeV3)
+        },
+    })
 }

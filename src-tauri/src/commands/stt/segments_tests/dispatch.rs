@@ -1724,12 +1724,22 @@ fn a_key_changed_between_two_requests_never_carries_the_second() {
                 Ok(key)
             };
             let sends = AtomicUsize::new(0);
+            // A real request, which a mistake would send to a closed port of this machine.
+            let frozen = settings();
+            let client = reqwest::Client::new();
+            let audio = crate::audio::encode_wav(&[0.1; 320], 16_000, 1).into();
+            let wav = crate::commands::stt::pipeline::build_wav_request(audio, &frozen);
             let send = |_| {
                 if last {
                     service.save(&storage, groq, "synthetic-2", |_| {}).unwrap();
                 }
                 async {
                     sends.fetch_add(1, Ordering::SeqCst);
+                    let measured = (&frozen.usage, crate::storage::UsagePurpose::Segment);
+                    let nowhere = "http://127.0.0.1:9";
+                    let _ =
+                        crate::providers::send_once(&client, groq, &wav, "key", nowhere, measured)
+                            .await;
                     Err(ProviderError::new(ProviderErrorCode::Timeout, "Fixture."))
                 }
             };
@@ -1748,6 +1758,9 @@ fn a_key_changed_between_two_requests_never_carries_the_second() {
                 let code = result.unwrap_err().code;
                 assert_eq!(code, SttJobErrorCode::MissingProviderKey);
                 assert!(!cell.has_sent());
+                let record = crate::storage::test_support::transcript("id", "2026-01-01T00:00:00Z");
+                let noted = frozen.usage.snapshot(&record, false, None);
+                assert!(noted.attempts.is_empty());
             }
         }
     }

@@ -33,7 +33,10 @@ pub(crate) use history::{RepeatCandidate, RepeatRevision};
 pub use models::*;
 pub(crate) use polish_preferences::{PolishPreferences, Strength, MAX_REVISION};
 pub use replacements::ReplacementSnapshot;
-pub(crate) use usage::{UsageAttempt, UsageCorrection, UsageCoverage, UsagePurpose, UsageSnapshot};
+pub(crate) use usage::{
+    HostedUsage, UsageAttempt, UsageCorrection, UsageCoverage, UsagePurpose, UsageReport,
+    UsageSnapshot,
+};
 pub(crate) use validation::MAX_TRANSCRIPT_BYTES;
 
 pub struct EchoStorage {
@@ -47,6 +50,12 @@ pub struct EchoStorage {
 }
 
 impl EchoStorage {
+    /// Lets a test read the tables beside the app.
+    #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
     pub fn open(path: impl AsRef<Path>) -> StorageResult<Self> {
         let connection = database::open(path.as_ref())?;
         Ok(Self {

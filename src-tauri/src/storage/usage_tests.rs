@@ -1,6 +1,8 @@
 use super::test_support::{initialized, transcript};
 use super::*;
+use crate::providers::ProviderId;
 use rusqlite::{ffi, types::Value};
+use std::collections::BTreeMap;
 use std::ffi::{c_char, c_int, c_void, CStr};
 
 type Rows = Vec<Vec<Value>>;
@@ -34,12 +36,12 @@ pub(super) fn usage_tables(db: &Connection) -> Vec<String> {
     names.map(Result::unwrap).collect()
 }
 
-/// Every stored usage value of one entry, table by table.
+/// Every stored usage value of one entry, table by table, in the order of its IDs and kinds.
 pub(super) fn usage(db: &Connection, id: &str) -> [Rows; 3] {
     USAGE_TABLES.map(|table| {
         rows(
             db,
-            &format!("SELECT * FROM {table} WHERE transcript_id='{id}' ORDER BY rowid"),
+            &format!("SELECT * FROM {table} WHERE transcript_id='{id}' ORDER BY 1,2,3"),
         )
     })
 }
@@ -582,8 +584,8 @@ fn a_failed_usage_transaction_leaves_nothing_behind() {
     );
 }
 
-/// An entry with its stages and the usage its engine measured.
-type Measured = (TranscriptRecord, LocalStages, UsageSnapshot);
+/// An entry with the stages of its local engine and the usage of its recording.
+type Measured = (TranscriptRecord, Option<LocalStages>, UsageSnapshot);
 
 /// A dictation that `model` transcribed, with a RUN for each way one can end. It ran as the
 /// fallback of `hosted` if there is one.
@@ -613,18 +615,132 @@ fn measured(id: &str, model: &'static str, hosted: Option<&str>) -> Measured {
                 model,
                 purpose: hosted.map_or(purpose, |_| UsagePurpose::Fallback),
                 outcome,
-                samples,
+                samples: Some(samples),
+                hosted: None,
             })
             .into(),
     };
-    assert!(usage.is_valid(&record));
+    assert!(usage.is_valid(&record, false));
+    (record, Some(stages), usage)
+}
+
+/// A dictation that was sent to `provider`. Its entry comes from there, or from the local model
+/// that took over. The reply to the first request said `reported` about its usage.
+fn submitted(id: &str, provider: ProviderId, reported: UsageReport, taken_over: bool) -> Measured {
+    let (mut record, mut stages, mut usage) = measured(id, LOCAL_MODEL, Some(provider.as_str()));
+    let purposes = if taken_over {
+        [UsagePurpose::Segment; 3]
+    } else {
+        record = transcript(id, "9998-01-01T00:00:00Z");
+        record.provider_id = provider.as_str().into();
+        record.provider_model = Some(provider.model().into());
+        usage.attempts.clear();
+        stages = None;
+        [
+            UsagePurpose::Segment,
+            UsagePurpose::Repair,
+            UsagePurpose::Whole,
+        ]
+    };
+    let full = HostedUsage {
+        multilingual: (provider == ProviderId::DeepgramNova3).then_some(true),
+        training_opt_out: (provider == ProviderId::DeepgramNova3).then_some(false),
+        remove_fillers: (provider == ProviderId::ElevenLabsScribeV3).then_some(true),
+        terms: Some(0),
+        reported,
+        provider,
+    };
+    let bare = HostedUsage {
+        terms: None,
+        reported: UsageReport::default(),
+        ..full
+    };
+    let requests = [
+        ("succeeded", Some(16_000), full),
+        ("timeout", None, bare),
+        ("canceled", Some(320), bare),
+    ];
+    let requests = requests.into_iter().zip(purposes);
+    let requests = requests.map(|((outcome, samples, hosted), purpose)| UsageAttempt {
+        id: uuid::Uuid::new_v4(),
+        model: provider.model(),
+        purpose,
+        outcome,
+        samples,
+        hosted: Some(hosted),
+    });
+    usage.attempts.splice(0..0, requests);
     (record, stages, usage)
 }
 
-/// Saves an entry whose text was "um hello" before AI Correction.
+/// The quantities a reply can report, in the order of [`report`].
+const REPORTED: [&str; 5] = [
+    "reported_ms",
+    "input_tokens",
+    "output_tokens",
+    "audio_input_tokens",
+    "text_input_tokens",
+];
+
+const fn report(values: [Option<u64>; 5]) -> UsageReport {
+    let [ms, input_tokens, output_tokens, audio_input_tokens, text_input_tokens] = values;
+    UsageReport {
+        ms,
+        input_tokens,
+        output_tokens,
+        audio_input_tokens,
+        text_input_tokens,
+    }
+}
+
+fn ids(measured: &Measured) -> Vec<String> {
+    let attempts = measured.2.attempts.iter();
+    attempts.map(|attempt| attempt.id.to_string()).collect()
+}
+
+/// The source and the value of each kind of quantity that an attempt has.
+fn units(db: &Connection, attempt: &str) -> BTreeMap<String, String> {
+    let sql = format!(
+        "SELECT kind, source||' '||ifnull(value,'-') FROM transcript_usage_units
+         WHERE attempt_id='{attempt}'"
+    );
+    let mut query = db.prepare(&sql).unwrap();
+    let rows = query.query_map([], |row| Ok((row.get(0)?, row.get(1)?)));
+    rows.unwrap().map(Result::unwrap).collect()
+}
+
+/// What [`units`] gives for a request to `provider`.
+fn request_units(
+    provider: ProviderId,
+    [samples, terms]: [Option<u64>; 2],
+    reported: [Option<u64>; 5],
+) -> BTreeMap<String, String> {
+    let groq = provider == ProviderId::GroqWhisperTurbo;
+    let tokens = provider == ProviderId::OpenAiTranscribe;
+    let reported = REPORTED.into_iter().zip(reported);
+    let reported = reported.take(if tokens { 5 } else { 1 });
+    [
+        ("submitted_samples_16khz", "measured", samples),
+        ("effective_terms", "measured", terms),
+        ("minimum_ms", "inferred", groq.then_some(10_000)),
+        ("increment_ms", "", None),
+        ("billable_ms", "", None),
+    ]
+    .into_iter()
+    .chain(reported.map(|(kind, value)| (kind, "reported", value)))
+    .map(|(kind, source, value)| {
+        let known = value.map(|value| format!("{source} {value}"));
+        (kind.into(), known.unwrap_or("unavailable -".into()))
+    })
+    .collect()
+}
+
+/// Saves an entry whose text was "um hello" before AI Correction, with its usage if that is valid,
+/// as a finished dictation does.
 fn append_measured(storage: &EchoStorage, measured: Measured) -> StorageResult<HistoryMutation> {
     let (record, stages, usage) = measured;
-    storage.corrected_transcript_writer("um hello".into(), Some(stages), Some(usage))(record)
+    let usage = Some(usage).filter(|usage| usage.is_valid(&record, false));
+    storage.corrected_transcript_writer("um hello".into(), stages, usage)(record)
 }
 
 // Keep: History saves what was measured with the new entry, and the same save again, a save of
@@ -642,9 +758,7 @@ fn measured_usage_is_saved_once_with_its_entry() {
         let storage = initialized(&path);
         let db = Connection::open(&path).unwrap();
         let new = measured("entry", model, hosted);
-        let ids: Vec<_> = (new.2.attempts.iter())
-            .map(|attempt| attempt.id.to_string())
-            .collect();
+        let ids = ids(&new);
         append_measured(&storage, new).unwrap();
 
         let text = |value: &str| Value::Text(value.into());
@@ -667,15 +781,14 @@ fn measured_usage_is_saved_once_with_its_entry() {
             row.extend([Value::Integer(samples), text("measured")]);
             row
         };
+        let mut order = [0, 1, 2, 3];
+        order.sort_by_key(|n| &ids[*n]);
         let saved = [
             vec![row(&["incomplete", "complete", "disabled"])],
-            vec![
-                attempt(0, "failed"),
-                attempt(1, "pending"),
-                attempt(2, "canceled"),
-                attempt(3, "succeeded"),
-            ],
-            vec![unit(0, 1), unit(1, 16_000), unit(2, 320), unit(3, 976_000)],
+            order
+                .map(|n| attempt(n, ["failed", "pending", "canceled", "succeeded"][n]))
+                .into(),
+            order.map(|n| unit(n, [1, 16_000, 320, 976_000][n])).into(),
         ];
         assert_eq!(usage(&db, "entry"), saved);
 
@@ -698,6 +811,185 @@ fn measured_usage_is_saved_once_with_its_entry() {
         assert_eq!(usage(&db, "entry"), saved);
         assert_eq!(storage.list_history(10, None).unwrap().revision, 3);
     }
+}
+
+// Keep: History keeps every request of a dictation with what was sent, what the provider reported
+// and what stays unknown, next to the RUNs of a local model that took over. Saving again, a
+// conflict, a delivery and a restart change nothing, and the entry takes all of it with it when it
+// goes.
+#[test]
+fn requests_to_a_provider_are_saved_once_and_leave_with_their_entry() {
+    let attempts = "SELECT attempt_id, provider||' '||model||' '||stage||' '||mode||' '||purpose||' '||outcome||' '||charge_state,
+            multilingual, training_opt_out, remove_fillers
+         FROM transcript_usage_attempts WHERE transcript_id='entry' ORDER BY attempt_id";
+    let flag = |value: Option<bool>| value.map_or(Value::Null, |on| Value::Integer(on.into()));
+    let seconds = [Some(1_001), None, None, None, None];
+    for (provider, flags, reported) in [
+        (ProviderId::GroqWhisperTurbo, [None; 3], [None; 5]),
+        (ProviderId::OpenAiTranscribe, [None; 3], seconds),
+        (
+            ProviderId::OpenAiTranscribe,
+            [None; 3],
+            [None, Some(14), Some(0), Some(10), Some(4)],
+        ),
+        (
+            ProviderId::ElevenLabsScribeV3,
+            [None, None, Some(true)],
+            [None; 5],
+        ),
+        (
+            ProviderId::DeepgramNova3,
+            [Some(true), Some(false), None],
+            seconds,
+        ),
+    ] {
+        let new = |taken_over| submitted("entry", provider, report(reported), taken_over);
+        for (taken_over, end) in [(false, "delete"), (true, "clear"), (true, "expiry")] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("history.sqlite3");
+            let storage = initialized(&path);
+            let db = Connection::open(&path).unwrap();
+            let first = new(taken_over);
+            let ids = ids(&first);
+            append_measured(&storage, first).unwrap();
+
+            let purposes = if taken_over {
+                ["segment"; 3]
+            } else {
+                ["segment", "repair", "whole"]
+            };
+            let sent = purposes.iter().zip(["succeeded", "timeout", "canceled"]);
+            let mut expected: Vec<_> = sent
+                .map(|(purpose, outcome)| {
+                    let (id, model) = (provider.as_str(), provider.model());
+                    let row = format!("{id} {model} speech regular {purpose} {outcome} possible");
+                    (row, flags.map(flag))
+                })
+                .collect();
+            if taken_over {
+                for outcome in ["failed", "pending", "canceled", "succeeded"] {
+                    let row = format!("local {LOCAL_MODEL} speech local fallback {outcome} free");
+                    expected.push((row, [Value::Null, Value::Null, Value::Null]));
+                }
+            }
+            // The IDs are random, so the map puts the rows in the order of the query.
+            let expected: BTreeMap<_, _> = ids.iter().zip(expected).collect();
+            let expected: Vec<_> = expected
+                .into_iter()
+                .map(|(id, (row, flags))| {
+                    let mut row = vec![Value::Text(id.clone()), Value::Text(row)];
+                    row.extend(flags);
+                    row
+                })
+                .collect();
+            assert_eq!(rows(&db, attempts), expected);
+            for (id, measured, reported) in [
+                (&ids[0], [Some(16_000), Some(0)], reported),
+                (&ids[1], [None; 2], [None; 5]),
+            ] {
+                let expected = request_units(provider, measured, reported);
+                assert_eq!(units(&db, id), expected, "{provider:?}");
+            }
+            if taken_over {
+                let samples = ("submitted_samples_16khz".into(), "measured 1".into());
+                assert_eq!(units(&db, &ids[3]), BTreeMap::from([samples]));
+            }
+
+            let saved = usage(&db, "entry");
+            let again = append_measured(&storage, new(taken_over));
+            assert_eq!(again.unwrap().affected_count, 0);
+            let mut other = new(taken_over);
+            other.0.text = "another text".into();
+            let conflict = append_measured(&storage, other).unwrap_err();
+            assert_eq!(conflict, StorageError::TranscriptConflict);
+            storage
+                .update_transcript_delivery("entry", 1, "failed", Some("insertion_failed"))
+                .unwrap();
+            drop(storage);
+            let storage = initialized(&path);
+            assert_eq!(usage(&db, "entry"), saved);
+            match end {
+                "delete" => drop(storage.delete_transcript("entry", 2).unwrap()),
+                "clear" => drop(storage.clear_history(2).unwrap()),
+                _ => {
+                    let old = "UPDATE transcripts SET created_at='2000-01-01T00:00:00Z'";
+                    db.execute(old, []).unwrap();
+                    drop(storage);
+                    let storage = initialized(&path);
+                    assert_eq!(storage.list_history(10, None).unwrap().total_count, 0);
+                }
+            }
+            assert_eq!(usage(&db, "entry"), NO_USAGE, "{end}");
+        }
+    }
+}
+
+// Keep: numbers that the provider cannot have given together never reach History, and the entry is
+// saved without usage. Numbers that are only missing contradict nothing.
+#[test]
+fn a_report_its_provider_cannot_give_costs_the_entry_only_its_usage() {
+    const MOST: u64 = i64::MAX as u64;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("history.sqlite3");
+    let storage = initialized(&path);
+    let db = Connection::open(&path).unwrap();
+    let mut saved = 0;
+    // The values are in the order of `REPORTED`.
+    for (reported, valid_for) in [
+        ([None; 5], "groq openai scribe nova"),
+        ([Some(0), None, None, None, None], "openai nova"),
+        ([Some(MOST), None, None, None, None], "openai nova"),
+        ([Some(MOST + 1), None, None, None, None], ""),
+        ([None, Some(0), None, None, None], "openai"),
+        ([None, None, Some(MOST), None, None], "openai"),
+        ([None, None, None, Some(10), None], "openai"),
+        ([None, None, None, None, Some(4)], "openai"),
+        ([None, None, None, Some(MOST), Some(MOST)], "openai"),
+        ([None, Some(14), Some(0), Some(10), Some(4)], "openai"),
+        // The parts need not explain the whole input.
+        ([None, Some(14), Some(0), Some(10), Some(3)], "openai"),
+        ([None, Some(14), None, Some(14), None], "openai"),
+        ([None, Some(14), None, Some(15), None], ""),
+        ([None, Some(14), None, None, Some(15)], ""),
+        ([None, Some(14), None, Some(10), Some(5)], ""),
+        ([None, Some(MOST), None, Some(MOST), Some(1)], ""),
+        ([None, Some(MOST + 1), None, None, None], ""),
+        ([None, None, Some(MOST + 1), None, None], ""),
+        ([None, None, None, Some(MOST + 1), None], ""),
+        ([None, None, None, None, Some(MOST + 1)], ""),
+        // Either a length or tokens.
+        ([Some(1_001), Some(14), None, None, None], ""),
+        ([Some(1_001), None, Some(0), None, None], ""),
+        ([Some(1_001), None, None, Some(10), None], ""),
+        ([Some(1_001), None, None, None, Some(4)], ""),
+    ] {
+        for (name, provider) in [
+            ("groq", ProviderId::GroqWhisperTurbo),
+            ("openai", ProviderId::OpenAiTranscribe),
+            ("scribe", ProviderId::ElevenLabsScribeV3),
+            ("nova", ProviderId::DeepgramNova3),
+        ] {
+            for taken_over in [false, true] {
+                let case = format!("{name} {taken_over} {reported:?}");
+                let valid = valid_for.split(' ').any(|valid| valid == name);
+                let new = submitted(&case, provider, report(reported), taken_over);
+                assert_eq!(new.2.is_valid(&new.0, false), valid, "{case}");
+                let ids = ids(&new);
+                let result = append_measured(&storage, new).unwrap();
+                saved += 1;
+                assert_eq!(result.affected_count, 1, "{case}");
+                if valid {
+                    let expected = request_units(provider, [Some(16_000), Some(0)], reported);
+                    assert_eq!(units(&db, &ids[0]), expected, "{case}");
+                    assert_eq!(usage(&db, &case)[1].len(), ids.len(), "{case}");
+                } else {
+                    assert_eq!(usage(&db, &case), NO_USAGE, "{case}");
+                }
+            }
+        }
+    }
+    let page = storage.list_history(1, None).unwrap();
+    assert_eq!(page.total_count, saved);
 }
 
 /// Refuses the savepoint operations that `data`, a `Vec<&str>`, names.
@@ -762,7 +1054,11 @@ fn an_entry_is_saved_once_without_the_usage_that_failed() {
         };
         let refused = (&mut savepoint as *mut Vec<&str>).cast();
         assert_eq!(set(Some(refuse_savepoint), refused), ffi::SQLITE_OK);
-        let result = append_measured(&storage, measured("entry", LOCAL_MODEL, None));
+        // One entry that holds both kinds of rows, the requests first.
+        let tokens = report([None, Some(14), Some(0), Some(10), Some(4)]);
+        let mixed = submitted("entry", ProviderId::OpenAiTranscribe, tokens, true);
+        assert!(mixed.2.is_valid(&mixed.0, false));
+        let result = append_measured(&storage, mixed);
         assert_eq!(set(None, std::ptr::null_mut()), ffi::SQLITE_OK);
 
         assert_eq!(result.is_ok(), saved, "{case}");
