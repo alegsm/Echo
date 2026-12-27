@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::time::Instant;
+use tokio::time::{self, Instant};
 use tokio_tungstenite::tungstenite::protocol::frame::coding::{CloseCode, Data, OpCode};
 use tokio_tungstenite::tungstenite::protocol::frame::{CloseFrame, Frame};
 use tokio_tungstenite::tungstenite::protocol::Message;
@@ -71,6 +71,17 @@ fn protocol_of(wait: Wait) -> Protocol {
     match wait {
         Wait::PeriodicAcknowledgment | Wait::Quiet => Protocol::Json,
         _ => Protocol::Binary,
+    }
+}
+
+/// The samples that have left when a session waits there, and whether its connection is open.
+fn sent_by(wait: Wait) -> (usize, bool) {
+    match wait {
+        Wait::Upgrade | Wait::UpgradeAfterStop => (0, false),
+        Wait::Speech | Wait::EndOfAudio | Wait::Quiet | Wait::FinalResult => (0, true),
+        // Part of the second message has left too.
+        Wait::StalledWrite => (CHUNK, true),
+        Wait::PeriodicAcknowledgment => (250 * CHUNK, true),
     }
 }
 
@@ -145,6 +156,10 @@ fn cancel_and_disposal_end_every_wait_without_another_send_or_preview() {
                     assert!(later.is_none(), "{wait:?} was followed by a preview");
                 }
                 far.left_without_a_word(wait).await;
+                let (samples, open) = sent_by(wait);
+                let open = open.then_some(Duration::ZERO);
+                let noted = noted(&live.usage);
+                assert_eq!(noted, left("canceled", samples, open), "{wait:?}");
                 assert_eq!(live.ingress.push(&speech(0, CHUNK)), Err(IngressClosed));
                 tick(Duration::from_secs(1)).await;
                 assert!(!live.listener.has_connection(), "{wait:?} reconnected");
@@ -192,6 +207,31 @@ fn a_missing_or_replaced_key_opens_no_connection() {
             assert_eq!(finished, Err(LiveFailure::MissingKey), "{case}");
             assert_eq!(elapsed, Duration::ZERO);
             assert!(!live.listener.has_connection(), "{case}");
+            assert_eq!(live.noted(), None, "{case}");
+        });
+    }
+}
+
+// Keep: only a request that may have left can cost the user something.
+#[test]
+fn what_ends_a_session_while_it_connects_leaves_no_usage() {
+    for reason in [
+        LiveFailure::Canceled,
+        LiveFailure::KeyChanged,
+        LiveFailure::UpgradeTimeout,
+    ] {
+        run(async {
+            let keys = Keys::new();
+            let mut live = start_with(Protocol::Json, keys.current());
+            // The session waits for the connection, which nothing has answered yet.
+            tokio::task::yield_now().await;
+            match reason {
+                LiveFailure::Canceled => live.session.cancel(),
+                LiveFailure::KeyChanged => keys.save("invented-key-next"),
+                _ => time::advance(UPGRADE_TIMEOUT).await,
+            }
+            assert_eq!(live.session.finished().await, Err(reason));
+            assert_eq!(live.noted(), None, "{reason}");
         });
     }
 }
@@ -212,6 +252,9 @@ fn a_key_that_changes_during_any_wait_ends_the_session() {
                 let (finished, elapsed) = ends(&mut live.session, 2 * NOW).await;
                 assert_eq!(finished, Err(LiveFailure::KeyChanged), "{wait:?}");
                 assert!(elapsed <= NOW, "{wait:?} noticed after {elapsed:?}");
+                let (samples, open) = sent_by(wait);
+                let open = open.then_some(elapsed);
+                assert_eq!(live.noted(), left("failed", samples, open), "{wait:?}");
                 far.left_without_a_word(wait).await;
                 live.assert_no_new_preview();
                 assert!(live.refusals.lock().unwrap().is_empty());
@@ -279,6 +322,7 @@ fn a_key_replaced_while_a_message_is_read_shows_no_preview() {
         peer.interim(0, "ya no se muestra").await;
         let finished = live.session.finished().await;
         assert_eq!(finished, Err(LiveFailure::KeyChanged));
+        assert_eq!(live.noted(), left("failed", 0, Some(Duration::ZERO)));
         live.assert_no_new_preview();
     });
 }
@@ -298,6 +342,8 @@ fn the_key_is_checked_again_before_a_result_is_accepted() {
         peer.finalized(0, "ya no vale").await;
         let finished = live.session.finished().await;
         assert_eq!(finished, Err(LiveFailure::KeyChanged));
+        let open = Some(Duration::from_millis(500));
+        assert_eq!(live.noted(), left("failed", 0, open));
     });
 }
 
@@ -318,6 +364,7 @@ fn a_refused_key_is_reported_once_and_only_while_it_is_the_saved_one() {
                 let answer = format!("HTTP/1.1 {status} No\r\nContent-Length: 0\r\n\r\n");
                 upgrade.answer(&answer).await;
                 let finished = live.session.finished().await;
+                assert_eq!(live.noted(), left("failed", 0, None));
                 let refusals = live.refusals.lock().unwrap().len();
                 if replaced {
                     // A late refusal is about the old key, so the new one keeps its status.
@@ -377,6 +424,7 @@ fn an_upgrade_that_is_not_accepted_is_never_followed_or_tried_again() {
             upgrade.answer(&answer).await;
             let finished = live.session.finished().await;
             assert_eq!(finished, Err(LiveFailure::UpgradeFailed), "{case}");
+            assert_eq!(live.noted(), left("failed", 0, None), "{case}");
             assert!(key.is_current(), "{case} says nothing about the key");
             assert!(live.refusals.lock().unwrap().is_empty());
             tick(Duration::from_secs(1)).await;
@@ -420,9 +468,11 @@ fn the_live_socket_ignores_system_proxies() {
 fn an_origin_outside_the_policy_is_refused_before_any_connection() {
     run(async {
         let key = Arc::new(KEY.into());
-        let (mut session, _ingress, _) = start_at(Protocol::Json, "ws://192.0.2.7:9", key, None);
+        let (mut session, _ingress, _, usage) =
+            start_at(Protocol::Json, "ws://192.0.2.7:9", key, None);
         let finished = session.finished().await;
         assert_eq!(finished, Err(LiveFailure::InvalidEndpoint));
+        assert_eq!(noted(&usage), None);
     });
 }
 
@@ -432,7 +482,7 @@ fn a_tls_handshake_that_fails_after_tcp_accepted_ends_the_session_without_the_ke
         let listener = Listener::bind();
         // The session takes the server name from its origin. Nothing asks a resolver for it.
         let (client, mut server) = listener.opened().await;
-        let (mut session, _ingress, _) = start_at(
+        let (mut session, _ingress, _, usage) = start_at(
             Protocol::Binary,
             "wss://live.invalid",
             Arc::new(KEY.into()),
@@ -451,6 +501,7 @@ fn a_tls_handshake_that_fails_after_tcp_accepted_ends_the_session_without_the_ke
         server.write_all(b"HTTP/1.1 400 No\r\n\r\n").await.unwrap();
         let finished = session.finished().await;
         assert_eq!(finished, Err(LiveFailure::ConnectFailed));
+        assert_eq!(noted(&usage), None);
         // A reset is a way to close too. What came before it is in `heard`.
         let _ = server.read_to_end(&mut heard).await;
         let mut sent = heard.windows(KEY.len());
@@ -489,6 +540,9 @@ fn a_provider_that_does_not_answer_fails_at_its_bound() {
             let (mut live, mut far) = reach(wait, Arc::new(KEY.into())).await;
             let ended = ends(&mut live.session, bound).await;
             assert_eq!(ended, (Err(reason), bound), "{wait:?}");
+            let (samples, open) = sent_by(wait);
+            let open = open.then_some(bound);
+            assert_eq!(live.noted(), left("timeout", samples, open), "{wait:?}");
             far.left_without_a_word(wait).await;
             assert!(!live.listener.has_connection(), "{wait:?} was retried");
         });
@@ -523,6 +577,8 @@ fn an_unanswered_ping_ends_the_session_after_five_seconds() {
             let ended = ends(&mut live.session, Duration::from_secs(6)).await;
             let expected = (Err(LiveFailure::PongTimeout), Duration::from_secs(5));
             assert_eq!(ended, expected);
+            let open = Some(Duration::from_secs(15));
+            assert_eq!(live.noted(), left("timeout", 0, open));
         });
     }
 }
@@ -533,6 +589,8 @@ fn a_write_that_does_not_finish_ends_the_session() {
         let (mut live, mut far) = reach(Wait::StalledWrite, Arc::new(KEY.into())).await;
         let ended = ends(&mut live.session, WRITE_TIMEOUT).await;
         assert_eq!(ended, (Err(LiveFailure::WriteTimeout), WRITE_TIMEOUT));
+        let sent = left("timeout", CHUNK, Some(WRITE_TIMEOUT));
+        assert_eq!(live.noted(), sent);
         far.left_without_a_word(Wait::StalledWrite).await;
     });
 }
@@ -549,6 +607,7 @@ fn audio_the_queue_cannot_hold_ends_the_session_instead_of_being_dropped() {
         assert_eq!(live.ingress.push(&speech(0, 1)), Err(IngressClosed));
         let (finished, _) = ends(&mut live.session, NOW).await;
         assert_eq!(finished, Err(LiveFailure::Overflow));
+        assert_eq!(live.noted(), left("failed", 0, None));
         upgrade.closed().await;
     });
 }
@@ -621,6 +680,8 @@ fn a_peer_that_breaks_off_or_the_protocol_ends_the_session_with_one_error() {
             }
             let finished = live.session.finished().await;
             assert_eq!(finished, Err(expected), "{case}");
+            let sent = left("failed", 0, Some(Duration::ZERO));
+            assert_eq!(live.noted(), sent, "{case}");
             tick(Duration::from_secs(1)).await;
             assert!(!live.listener.has_connection(), "{case} was retried");
         });
@@ -676,12 +737,15 @@ fn acknowledged_silence_is_not_an_empty_success() {
             live.session.stop(Instant::now());
             live.ingress.finish();
             settle().await;
+            let mut open = Duration::ZERO;
             if protocol == Protocol::Json {
-                tick(Duration::from_millis(500)).await;
+                open = Duration::from_millis(500);
+                tick(open).await;
             }
             peer.finish(0, " ").await;
             let finished = live.session.finished().await;
             assert_eq!(finished, Err(LiveFailure::Silence));
+            assert_eq!(live.noted(), left("succeeded", CHUNK, Some(open)));
             assert_eq!(
                 LiveFailure::Silence.code(),
                 SttJobErrorCode::ProviderSilence

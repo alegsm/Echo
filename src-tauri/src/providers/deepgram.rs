@@ -94,6 +94,17 @@ pub(super) fn query<'a>(options: &Nova3Options<'a>) -> Vec<(&'static str, &'a st
     query
 }
 
+/// What usage keeps of a request with this query: its choices and how many terms it carries.
+pub(super) fn usage(query: &[(&'static str, &str)]) -> HostedUsage {
+    let carries = |name| query.iter().filter(move |(key, _)| *key == name);
+    HostedUsage {
+        multilingual: Some(carries("language").any(|(_, code)| *code == "multi")),
+        training_opt_out: Some(carries("mip_opt_out").next().is_some()),
+        terms: Some(carries("keyterm").count()),
+        ..HostedUsage::new(ProviderId::DeepgramNova3)
+    }
+}
+
 pub(super) fn build_request(
     client: &reqwest::Client,
     request: &TranscriptionRequest,
@@ -106,13 +117,6 @@ pub(super) fn build_request(
         phrasebook: &request.keyterms,
         training_opt_out: request.options.training_opt_out,
     });
-    let carries = |name| query.iter().filter(move |(key, _)| *key == name);
-    let usage = HostedUsage {
-        multilingual: Some(carries("language").any(|(_, code)| *code == "multi")),
-        training_opt_out: Some(carries("mip_opt_out").next().is_some()),
-        terms: Some(carries("keyterm").count()),
-        ..HostedUsage::new(ProviderId::DeepgramNova3)
-    };
     let builder = client
         .post(format!("{origin}{PATH}"))
         .query(&query)
@@ -125,7 +129,7 @@ pub(super) fn build_request(
     Ok(ProviderRequest {
         request: builder,
         samples: pcm16_mono_data(&request.audio).map(pcm_samples),
-        usage,
+        usage: usage(&query),
     })
 }
 

@@ -86,8 +86,17 @@ fn only_the_languages_and_the_filler_choice_in_use_are_sent() {
             phrasebook: &[],
             remove_fillers,
         };
-        let sent = ScribeLive::new(&options).path_and_query();
+        let adapter = ScribeLive::new(&options);
+        let sent = adapter.path_and_query();
         assert!(sent == format!("{FIXED_PART}{expected}"), "{case}");
+        let (model, usage) = adapter.usage();
+        assert_eq!(model, MODEL);
+        assert_eq!(usage.provider, ProviderId::ElevenLabsScribeV3);
+        let multilingual = expected.contains("&multilang_mode=true");
+        assert_eq!(usage.multilingual, Some(multilingual), "{case}");
+        assert_eq!(usage.training_opt_out, None);
+        assert_eq!(usage.remove_fillers, Some(remove_fillers), "{case}");
+        assert_eq!(usage.terms, Some(0), "{case}");
     }
 }
 
@@ -138,6 +147,8 @@ fn the_whole_encoded_address_stays_within_its_limit() {
         };
         let kept = options.keyterms() == phrasebook[2 - sent..];
         assert!(kept, "{sent} terms fit");
+        let counted = ScribeLive::new(&options).usage().1.terms;
+        assert_eq!(counted, Some(sent), "a term that was left out counts");
         assert!(length(&options) <= LIMIT, "the address is too long");
         if extra == 0 {
             assert!(length(&options) == LIMIT, "the address could be longer");

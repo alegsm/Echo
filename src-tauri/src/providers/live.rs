@@ -8,6 +8,7 @@ use std::time::Duration;
 use reqwest::header::{HeaderName, HeaderValue};
 
 use super::ProviderError;
+use crate::storage::HostedUsage;
 
 pub(crate) mod deepgram;
 #[cfg(test)]
@@ -79,7 +80,10 @@ pub(crate) enum LiveEvent {
         acknowledges: bool,
     },
     /// The provider has answered the last request and says no more. It brings no text.
-    Finished,
+    Finished {
+        /// How much audio the provider says it processed, when it gives a usable number.
+        duration_ms: Option<u64>,
+    },
     /// Final text for audio whose words are final already. It can hold old and new words.
     Overlap,
     /// The provider refused the key after it had accepted the connection.
@@ -173,6 +177,8 @@ pub(crate) trait LiveAdapter: Send {
     fn keep_alive(&self) -> Option<KeepAlive>;
     fn periodic_commit(&self) -> Option<PeriodicCommit>;
     fn stop(&self) -> StopActions;
+    /// The model and the choices of the request at `path_and_query`, as usage names them.
+    fn usage(&self) -> (&'static str, HostedUsage);
     /// `None` leaves the diagnostic record without the part about the provider.
     fn report(&self) -> Option<LiveReport>;
     /// A connection the test has opened itself, in place of the name lookup and TCP. The origin
@@ -217,6 +223,9 @@ impl LiveAdapter for Box<dyn LiveAdapter> {
     }
     fn stop(&self) -> StopActions {
         (**self).stop()
+    }
+    fn usage(&self) -> (&'static str, HostedUsage) {
+        (**self).usage()
     }
     fn report(&self) -> Option<LiveReport> {
         (**self).report()

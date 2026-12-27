@@ -360,7 +360,8 @@ impl<'a, A: LiveAdapter> Exchange<'a, A> {
                 }
                 added
             }
-            LiveEvent::Finished => {
+            LiveEvent::Finished { duration_ms } => {
+                self.task.stream.reported(duration_ms);
                 self.complete(Ending::Summary)?;
                 false
             }
@@ -387,7 +388,9 @@ impl<'a, A: LiveAdapter> Exchange<'a, A> {
         Ok(())
     }
 
+    /// The final answer is here, so the provider did its work whatever the goodbye brings.
     fn leave(&mut self) {
+        self.task.stream.answered();
         self.phase = Phase::Leaving;
         let end = self.stop.end.take().map(message);
         for message in end.into_iter().chain([Message::Close(None)]) {
@@ -449,7 +452,7 @@ impl<'a, A: LiveAdapter> Exchange<'a, A> {
             self.last_audio = now;
             self.last_audio_left = Some(Instant::now());
             self.uncommitted_samples += samples;
-            self.task.samples_sent += samples;
+            self.task.stream.flushed(samples);
         }
         // A provider may not count a ping as a message.
         if !matches!(purpose, Purpose::Ping(_)) {

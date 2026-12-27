@@ -647,6 +647,7 @@ fn submitted(id: &str, provider: ProviderId, reported: UsageReport, taken_over: 
         training_opt_out: (provider == ProviderId::DeepgramNova3).then_some(false),
         remove_fillers: (provider == ProviderId::ElevenLabsScribeV3).then_some(true),
         terms: Some(0),
+        stream_elapsed_ms: None,
         reported,
         provider,
     };
@@ -670,6 +671,34 @@ fn submitted(id: &str, provider: ProviderId, reported: UsageReport, taken_over: 
         hosted: Some(hosted),
     });
     usage.attempts.splice(0..0, requests);
+    (record, stages, usage)
+}
+
+fn live_model(provider: ProviderId) -> &'static str {
+    match provider {
+        ProviderId::ElevenLabsScribeV3 => "scribe_v3_live",
+        _ => "nova-3-live",
+    }
+}
+
+/// A dictation that was streamed to `provider`, which wrote its text, or which took too long and
+/// left it to the local model.
+fn streamed(id: &str, provider: ProviderId, reported: UsageReport, taken_over: bool) -> Measured {
+    let (mut record, stages, mut usage) = submitted(id, provider, reported, taken_over);
+    let runs = usage.attempts.split_off(3);
+    usage.attempts.truncate(1);
+    let stream = &mut usage.attempts[0];
+    stream.model = live_model(provider);
+    stream.purpose = UsagePurpose::Stream;
+    let hosted = stream.hosted.as_mut().unwrap();
+    hosted.multilingual = Some(true);
+    hosted.stream_elapsed_ms = Some(2_500);
+    if taken_over {
+        stream.outcome = "timeout";
+    } else {
+        record.provider_model = Some(stream.model.into());
+    }
+    usage.attempts.extend(runs);
     (record, stages, usage)
 }
 
@@ -735,11 +764,27 @@ fn request_units(
     .collect()
 }
 
+/// What [`units`] gives for a live connection to `provider`.
+fn stream_units(
+    provider: ProviderId,
+    [samples, terms, elapsed]: [Option<u64>; 3],
+    reported: [Option<u64>; 5],
+) -> BTreeMap<String, String> {
+    let mut units = request_units(provider, [samples, terms], reported);
+    let elapsed = elapsed.map(|ms| format!("measured {ms}"));
+    let unknown = || "unavailable -".to_owned();
+    units.insert("stream_minimum_ms".into(), unknown());
+    units.insert("stream_elapsed_ms".into(), elapsed.unwrap_or_else(unknown));
+    units
+}
+
 /// Saves an entry whose text was "um hello" before AI Correction, with its usage if that is valid,
-/// as a finished dictation does.
+/// as a finished dictation does. One with a stream was made for a live session.
 fn append_measured(storage: &EchoStorage, measured: Measured) -> StorageResult<HistoryMutation> {
     let (record, stages, usage) = measured;
-    let usage = Some(usage).filter(|usage| usage.is_valid(&record, false));
+    let mut attempts = usage.attempts.iter();
+    let live = attempts.any(|attempt| attempt.purpose == UsagePurpose::Stream);
+    let usage = Some(usage).filter(|usage| usage.is_valid(&record, live));
     storage.corrected_transcript_writer("um hello".into(), stages, usage)(record)
 }
 
@@ -813,7 +858,7 @@ fn measured_usage_is_saved_once_with_its_entry() {
     }
 }
 
-// Keep: History keeps every request of a dictation with what was sent, what the provider reported
+// Keep: History keeps every request and every live connection of a dictation with what was sent, what the provider reported
 // and what stays unknown, next to the RUNs of a local model that took over. Saving again, a
 // conflict, a delivery and a restart change nothing, and the entry takes all of it with it when it
 // goes.
@@ -824,26 +869,48 @@ fn requests_to_a_provider_are_saved_once_and_leave_with_their_entry() {
          FROM transcript_usage_attempts WHERE transcript_id='entry' ORDER BY attempt_id";
     let flag = |value: Option<bool>| value.map_or(Value::Null, |on| Value::Integer(on.into()));
     let seconds = [Some(1_001), None, None, None, None];
-    for (provider, flags, reported) in [
-        (ProviderId::GroqWhisperTurbo, [None; 3], [None; 5]),
-        (ProviderId::OpenAiTranscribe, [None; 3], seconds),
+    for (mode, provider, flags, reported) in [
         (
+            "regular",
+            ProviderId::GroqWhisperTurbo,
+            [None; 3],
+            [None; 5],
+        ),
+        ("regular", ProviderId::OpenAiTranscribe, [None; 3], seconds),
+        (
+            "regular",
             ProviderId::OpenAiTranscribe,
             [None; 3],
             [None, Some(14), Some(0), Some(10), Some(4)],
         ),
         (
+            "regular",
             ProviderId::ElevenLabsScribeV3,
             [None, None, Some(true)],
             [None; 5],
         ),
         (
+            "regular",
+            ProviderId::DeepgramNova3,
+            [Some(true), Some(false), None],
+            seconds,
+        ),
+        (
+            "live",
+            ProviderId::ElevenLabsScribeV3,
+            [Some(true), None, Some(true)],
+            [None; 5],
+        ),
+        (
+            "live",
             ProviderId::DeepgramNova3,
             [Some(true), Some(false), None],
             seconds,
         ),
     ] {
-        let new = |taken_over| submitted("entry", provider, report(reported), taken_over);
+        let live = mode == "live";
+        let make = if live { streamed } else { submitted };
+        let new = |taken_over| make("entry", provider, report(reported), taken_over);
         for (taken_over, end) in [(false, "delete"), (true, "clear"), (true, "expiry")] {
             let root = tempfile::tempdir().unwrap();
             let path = root.path().join("history.sqlite3");
@@ -853,16 +920,29 @@ fn requests_to_a_provider_are_saved_once_and_leave_with_their_entry() {
             let ids = ids(&first);
             append_measured(&storage, first).unwrap();
 
-            let purposes = if taken_over {
-                ["segment"; 3]
-            } else {
-                ["segment", "repair", "whole"]
+            let purposes: &[_] = match (live, taken_over) {
+                (true, true) => &[("stream", "timeout")],
+                (true, false) => &[("stream", "succeeded")],
+                (false, true) => &[
+                    ("segment", "succeeded"),
+                    ("segment", "timeout"),
+                    ("segment", "canceled"),
+                ],
+                (false, false) => &[
+                    ("segment", "succeeded"),
+                    ("repair", "timeout"),
+                    ("whole", "canceled"),
+                ],
             };
-            let sent = purposes.iter().zip(["succeeded", "timeout", "canceled"]);
-            let mut expected: Vec<_> = sent
+            let model = if live {
+                live_model(provider)
+            } else {
+                provider.model()
+            };
+            let mut expected: Vec<_> = (purposes.iter())
                 .map(|(purpose, outcome)| {
-                    let (id, model) = (provider.as_str(), provider.model());
-                    let row = format!("{id} {model} speech regular {purpose} {outcome} possible");
+                    let id = provider.as_str();
+                    let row = format!("{id} {model} speech {mode} {purpose} {outcome} possible");
                     (row, flags.map(flag))
                 })
                 .collect();
@@ -883,16 +963,23 @@ fn requests_to_a_provider_are_saved_once_and_leave_with_their_entry() {
                 })
                 .collect();
             assert_eq!(rows(&db, attempts), expected);
-            for (id, measured, reported) in [
-                (&ids[0], [Some(16_000), Some(0)], reported),
-                (&ids[1], [None; 2], [None; 5]),
-            ] {
-                let expected = request_units(provider, measured, reported);
-                assert_eq!(units(&db, id), expected, "{provider:?}");
+            if live {
+                let measured = [Some(16_000), Some(0), Some(2_500)];
+                let expected = stream_units(provider, measured, reported);
+                assert_eq!(units(&db, &ids[0]), expected, "{provider:?}");
+            } else {
+                for (id, measured, reported) in [
+                    (&ids[0], [Some(16_000), Some(0)], reported),
+                    (&ids[1], [None; 2], [None; 5]),
+                ] {
+                    let expected = request_units(provider, measured, reported);
+                    assert_eq!(units(&db, id), expected, "{provider:?}");
+                }
             }
             if taken_over {
                 let samples = ("submitted_samples_16khz".into(), "measured 1".into());
-                assert_eq!(units(&db, &ids[3]), BTreeMap::from([samples]));
+                let first = &ids[purposes.len()];
+                assert_eq!(units(&db, first), BTreeMap::from([samples]));
             }
 
             let saved = usage(&db, "entry");
@@ -922,6 +1009,61 @@ fn requests_to_a_provider_are_saved_once_and_leave_with_their_entry() {
             assert_eq!(usage(&db, "entry"), NO_USAGE, "{end}");
         }
     }
+}
+
+// Keep: a zero is a measurement and nothing more. That no audio is known to have left does not say
+// that the connection was open, and one without an end says nothing at all.
+#[test]
+fn a_live_connection_keeps_zero_and_unknown_apart() {
+    const MOST: u64 = i64::MAX as u64;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("history.sqlite3");
+    let storage = initialized(&path);
+    let db = Connection::open(&path).unwrap();
+    let scribe = ProviderId::ElevenLabsScribeV3;
+    let nova = ProviderId::DeepgramNova3;
+    for (provider, outcome, [samples, elapsed, reported], valid) in [
+        (scribe, "failed", [Some(0), None, None], true),
+        (nova, "timeout", [Some(0), None, None], true),
+        (nova, "canceled", [Some(0), Some(0), None], true),
+        (nova, "failed", [Some(1_600), Some(0), Some(0)], true),
+        (nova, "pending", [None, None, None], true),
+        (nova, "failed", [Some(1), Some(MOST), Some(MOST)], true),
+        // One that is over has a count, and one that is not has none.
+        (nova, "failed", [None, Some(7), None], false),
+        (nova, "pending", [Some(0), None, None], false),
+        (nova, "pending", [None, Some(7), None], false),
+        (nova, "pending", [None, None, Some(7)], false),
+        // Nothing leaves or comes back before the connection is open.
+        (nova, "failed", [Some(1_600), None, None], false),
+        (nova, "failed", [Some(0), None, Some(7)], false),
+        (nova, "succeeded", [Some(0), None, None], false),
+        // Scribe reports nothing.
+        (scribe, "failed", [Some(0), Some(7), Some(7)], false),
+        (nova, "failed", [Some(MOST + 1), Some(7), None], false),
+        (nova, "failed", [Some(0), Some(MOST + 1), None], false),
+    ] {
+        let case = format!("{provider:?} {outcome} {samples:?} {elapsed:?} {reported:?}");
+        let mut new = streamed(&case, provider, UsageReport::default(), true);
+        let stream = &mut new.2.attempts[0];
+        (stream.outcome, stream.samples) = (outcome, samples);
+        let hosted = stream.hosted.as_mut().unwrap();
+        hosted.stream_elapsed_ms = elapsed;
+        hosted.reported.ms = reported;
+        assert_eq!(new.2.is_valid(&new.0, true), valid, "{case}");
+        assert!(!new.2.is_valid(&new.0, false), "{case} in Regular");
+        let id = ids(&new).remove(0);
+        append_measured(&storage, new).unwrap();
+        if valid {
+            let reported = [reported, None, None, None, None];
+            let expected = stream_units(provider, [samples, Some(0), elapsed], reported);
+            assert_eq!(units(&db, &id), expected, "{case}");
+            assert_eq!(usage(&db, &case)[1].len(), 5, "{case}");
+        } else {
+            assert_eq!(usage(&db, &case), NO_USAGE, "{case}");
+        }
+    }
+    assert_eq!(storage.list_history(1, None).unwrap().total_count, 16);
 }
 
 // Keep: numbers that the provider cannot have given together never reach History, and the entry is
@@ -1027,7 +1169,7 @@ fn an_entry_is_saved_once_without_the_usage_that_failed() {
     };
     let history = "CREATE TRIGGER refuse BEFORE UPDATE ON history_meta
         BEGIN SELECT RAISE(ABORT,'fixture'); END;";
-    for (trigger, mut savepoint, saved) in [
+    for ((trigger, mut savepoint, saved), live) in [
         (refuse(parents, "ABORT"), vec![], true),
         (refuse(attempts, "FAIL"), vec![], true),
         (refuse(units, "ABORT"), vec![], true),
@@ -1039,8 +1181,11 @@ fn an_entry_is_saved_once_without_the_usage_that_failed() {
         (String::new(), vec!["RELEASE"], true),
         (refuse(units, "ABORT"), vec!["ROLLBACK"], true),
         (history.into(), vec![], false),
-    ] {
-        let case = format!("{trigger} {savepoint:?}");
+    ]
+    .into_iter()
+    .flat_map(|case| [(case.clone(), false), (case, true)])
+    {
+        let case = format!("{trigger} {savepoint:?} {live}");
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("history.sqlite3");
         let storage = initialized(&path);
@@ -1054,10 +1199,15 @@ fn an_entry_is_saved_once_without_the_usage_that_failed() {
         };
         let refused = (&mut savepoint as *mut Vec<&str>).cast();
         assert_eq!(set(Some(refuse_savepoint), refused), ffi::SQLITE_OK);
-        // One entry that holds both kinds of rows, the requests first.
-        let tokens = report([None, Some(14), Some(0), Some(10), Some(4)]);
-        let mixed = submitted("entry", ProviderId::OpenAiTranscribe, tokens, true);
-        assert!(mixed.2.is_valid(&mixed.0, false));
+        // One entry that holds both kinds of rows, those of the provider first.
+        let mixed = if live {
+            let nothing = UsageReport::default();
+            streamed("entry", ProviderId::ElevenLabsScribeV3, nothing, true)
+        } else {
+            let tokens = report([None, Some(14), Some(0), Some(10), Some(4)]);
+            submitted("entry", ProviderId::OpenAiTranscribe, tokens, true)
+        };
+        assert!(mixed.2.is_valid(&mixed.0, live));
         let result = append_measured(&storage, mixed);
         assert_eq!(set(None, std::ptr::null_mut()), ffi::SQLITE_OK);
 

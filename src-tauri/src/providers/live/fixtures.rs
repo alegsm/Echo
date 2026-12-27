@@ -14,7 +14,8 @@ use super::{
     pcm16le, Frame, KeepAlive, LiveAdapter, LiveEvent, LiveProvider, LiveReport, Malformed,
     PeriodicCommit, Span, StopActions, Tail,
 };
-use crate::providers::{sensitive_header, ProviderError};
+use crate::providers::{sensitive_header, ProviderError, ProviderId};
+use crate::storage::HostedUsage;
 
 /// Base64 audio inside JSON text, committed by the client.
 pub(crate) struct JsonFixture {
@@ -26,6 +27,17 @@ pub(crate) struct JsonFixture {
 pub(crate) struct BinaryFixture {
     pub origin: &'static str,
     pub opened: Option<Box<dyn Connection>>,
+}
+
+/// Both stand in for Nova-3 Live, which the app around them was told to use.
+fn usage() -> (&'static str, HostedUsage) {
+    let hosted = HostedUsage {
+        multilingual: Some(true),
+        training_opt_out: Some(true),
+        terms: Some(1),
+        ..HostedUsage::new(ProviderId::DeepgramNova3)
+    };
+    (super::deepgram::MODEL, hosted)
 }
 
 fn commit(commit: bool, audio: &[u8]) -> Frame {
@@ -129,6 +141,10 @@ impl LiveAdapter for JsonFixture {
         }
     }
 
+    fn usage(&self) -> (&'static str, HostedUsage) {
+        usage()
+    }
+
     fn report(&self) -> Option<LiveReport> {
         None
     }
@@ -205,6 +221,10 @@ impl LiveAdapter for BinaryFixture {
             end: Some(control("CloseStream")),
             clean_close_ends: false,
         }
+    }
+
+    fn usage(&self) -> (&'static str, HostedUsage) {
+        usage()
     }
 
     fn report(&self) -> Option<LiveReport> {

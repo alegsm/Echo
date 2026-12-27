@@ -35,6 +35,7 @@ pub(crate) use start::Confirmation;
 #[cfg(test)]
 pub(crate) use start::{LiveFactory, LiveStart};
 
+use super::usage::{LiveStream, RecordingUsage};
 use super::SttJobErrorCode;
 use crate::audio::AudioCapturePolicy;
 use crate::providers::live::transport::{
@@ -115,6 +116,15 @@ impl LiveFailure {
             }
             Self::CaptureLost => SttJobErrorCode::InvalidAudio,
             Self::Silence => SttJobErrorCode::ProviderSilence,
+        }
+    }
+
+    /// The word usage keeps for a connection that ended with it before the final answer.
+    const fn outcome(self) -> &'static str {
+        match self.code() {
+            SttJobErrorCode::JobCanceled => "canceled",
+            SttJobErrorCode::ProviderTimeout => "timeout",
+            _ => "failed",
         }
     }
 
@@ -491,12 +501,14 @@ impl LiveQueue {
     /// Prepares the session over this queue. It starts when the returned task is spawned.
     /// `refused` runs at most once, with the reference that admits the "invalid" status, and only
     /// when the provider refused `key` while it was still the saved one. The session writes its
-    /// diagnostic record only with `debug_log`, the user's Debug log setting.
+    /// diagnostic record only with `debug_log`, the user's Debug log setting. `usage` gets its
+    /// connection either way.
     pub(crate) fn start<A: LiveAdapter + 'static>(
         self,
         adapter: A,
         key: Arc<ResolvedKey>,
         debug_log: bool,
+        usage: RecordingUsage,
         refused: impl FnOnce(KeyRef) + Send + 'static,
     ) -> (LiveSession, impl Future<Output = ()> + Send) {
         let (preview, previews) = preview::channel();
@@ -511,8 +523,7 @@ impl LiveQueue {
             audio: self.audio,
             preview,
             text: Assembler::default(),
-            connected: false,
-            samples_sent: 0,
+            stream: LiveStream::new(usage),
             upgrade_answered: None,
             ended_by: None,
             closed_with: None,
@@ -603,8 +614,7 @@ struct Task<A> {
     audio: mpsc::Receiver<Vec<i16>>,
     preview: Publisher,
     text: Assembler,
-    connected: bool,
-    samples_sent: usize,
+    stream: LiveStream,
     /// The class of the answer that refused the upgrade.
     upgrade_answered: Option<StatusClass>,
     /// What said that the provider was done.
@@ -615,21 +625,26 @@ struct Task<A> {
 
 impl<A: LiveAdapter> Task<A> {
     async fn run(
-        mut self,
+        self,
         debug_log: bool,
         refused: impl FnOnce(KeyRef),
         complete: oneshot::Sender<Result<LiveTranscript, LiveFailure>>,
     ) {
+        // A task that is dropped lets go of this before `complete`, so nobody hears that the
+        // session is over while its usage is still open.
+        let mut task = self;
         // The socket is closed when this returns.
-        let mut result = self.converse().await;
-        let mut record = self.record();
-        let Guard { control, key, .. } = self.guard;
+        let mut result = task.converse().await;
+        task.stream
+            .settle(result.map_or_else(LiveFailure::outcome, |()| "succeeded"));
+        let mut record = task.record();
+        let Guard { control, key, .. } = task.guard;
         if result == Err(LiveFailure::KeyRefused) {
             key.refuse(refused);
         }
         let reference = key.reference();
-        let text = self.text.into_committed();
-        drop(self.audio);
+        let text = task.text.into_committed();
+        drop(task.audio);
         {
             // One step for a cancellation: it comes before the decision, or the receiver has the
             // result already.
@@ -658,7 +673,7 @@ impl<A: LiveAdapter> Task<A> {
         let drains_from = signals.drains_from(self.guard.started);
         let stage = if drains_from <= now {
             Stage::Draining
-        } else if self.connected {
+        } else if self.stream.is_opened() {
             Stage::Streaming
         } else {
             Stage::Connecting
@@ -668,11 +683,11 @@ impl<A: LiveAdapter> Task<A> {
             stage,
             failure: None,
             elapsed_ms: (now - self.guard.started).as_millis(),
-            audio_ms: audio_duration(self.samples_sent).as_millis(),
+            audio_ms: audio_duration(self.stream.samples()).as_millis(),
             queue_peak: signals.queue_peak,
             evidence: self.adapter.report().map(|report| Evidence {
                 report,
-                audio_left: self.samples_sent > 0,
+                audio_left: self.stream.samples() > 0,
                 upgrade_answered: self.upgrade_answered,
                 ended_by: self.ended_by,
                 closed_with: self.closed_with,
@@ -699,9 +714,12 @@ impl<A: LiveAdapter> Task<A> {
             .map_err(|_| LiveFailure::UpgradeFailed)?;
         // `wait` admits the request that carries the key like any other message.
         let answered = &mut self.upgrade_answered;
-        let socket = transport::upgrade(&endpoint, connection, credential, answered);
+        let (model, hosted) = self.adapter.usage();
+        let stream = &mut self.stream;
+        let dispatched = || stream.dispatched(model, hosted);
+        let socket = transport::upgrade(&endpoint, connection, credential, answered, dispatched);
         let socket = self.guard.wait(upgraded_by, socket).await?;
-        self.connected = true;
+        self.stream.opened();
         let mut exchange = Exchange::new(self, socket);
         poll_fn(|context| exchange.poll(context)).await?;
         if self.text.preview().committed().trim().is_empty() {

@@ -149,7 +149,9 @@ impl SegmentedDictation {
         let key = queue.until(key).await.map_err(failed)??;
         let provider = Arc::clone(&self.provider);
         let control = queue.control();
-        let (session, task) = queue.start(adapter, key, job.settings.diagnostics, move |key| {
+        let usage = job.settings.usage.clone();
+        let debug_log = job.settings.diagnostics;
+        let (session, task) = queue.start(adapter, key, debug_log, usage, move |key| {
             provider.refuse_key(key);
         });
         Handle::current().spawn(task);

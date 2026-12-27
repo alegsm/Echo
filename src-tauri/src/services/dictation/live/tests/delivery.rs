@@ -56,6 +56,12 @@ fn a_late_upgrade_loses_no_audio_and_the_tail_is_padded_once() {
             let_quiet_pass(protocol).await;
             peer.finish(0, "toma la primera nota").await;
             assert_text(live.session.finished().await, "toma la primera nota");
+            // The padding was sent like the rest. The wait for the upgrade is no open time.
+            let open = match protocol {
+                Protocol::Json => QUIET,
+                _ => Duration::ZERO,
+            };
+            assert_eq!(live.noted(), left("succeeded", 96 * CHUNK, Some(open)));
         });
     }
 }

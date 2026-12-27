@@ -14,7 +14,7 @@ use crate::providers::ProviderError;
 use crate::services::dictation::live::tests::harness::{
     deepgram_results, deepgram_summary, PROVIDER_WORDS,
 };
-use crate::storage::{HostedMode, PersistedSettings, LOCAL_MODEL_Q8};
+use crate::storage::{HostedMode, HostedUsage, PersistedSettings, LOCAL_MODEL_Q8};
 use reqwest::header::{HeaderName, HeaderValue};
 use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame, Message};
 
@@ -69,6 +69,9 @@ impl LiveAdapter for Here {
     }
     fn stop(&self) -> StopActions {
         self.adapter.stop()
+    }
+    fn usage(&self) -> (&'static str, HostedUsage) {
+        self.adapter.usage()
     }
     fn report(&self) -> Option<LiveReport> {
         self.adapter.report()
@@ -287,7 +290,13 @@ impl Nova3 {
         self.check_ended();
     }
 
-    fn check_live(&self, request: &TranscribeArtifactRequest, result: &TranscribeArtifactResult) {
+    /// Deepgram got `samples` and wrote the text. Returns the choices and the terms it was sent.
+    fn check_live(
+        &self,
+        request: &TranscribeArtifactRequest,
+        result: &TranscribeArtifactResult,
+        samples: usize,
+    ) -> Option<String> {
         self.assert_never_recorded("a live text");
         self.check_row(request, result, (HOSTED.as_str(), "nova-3-live", None));
         assert_eq!(self.helper.counts(), (0, 0, 0));
@@ -295,25 +304,38 @@ impl Nova3 {
             self.states(&request.intent_id),
             ["transcribing", "completed"]
         );
+        let sent = format!("nova-3-live succeeded {samples} 1500");
+        self.check_usage(&result.transcript.id, Some(sent), 0)
     }
 
-    /// The local model got every sample of `spoken` once, in one run, and wrote the text.
+    /// The local model got every sample of `spoken` once, in one run, and wrote the text. `sent` is
+    /// what became of the connection before it, if there was one: its outcome, the samples that
+    /// left and what the provider reported.
     fn check_local(
         &self,
         request: &TranscribeArtifactRequest,
         result: &TranscribeArtifactResult,
         spoken: &[f32],
+        sent: Option<(&str, usize, &str)>,
     ) {
         assert!(
             self.heard_locally() == pcm(spoken),
             "not the whole recording"
         );
-        let (opened, _, finished) = self.helper.counts();
+        let (opened, runs, finished) = self.helper.counts();
         assert_eq!((opened, finished), (1, 1));
         self.assert_never_recorded("a local text");
         let failed = Some(self.model.as_str());
         self.check_row(request, result, ("local", LOCAL_MODEL_Q8, failed));
         assert_eq!(self.states("one"), LOCAL);
+        let model = if self.model == SCRIBE {
+            "scribe_v3_live"
+        } else {
+            "nova-3-live"
+        };
+        let sent = sent
+            .map(|(outcome, samples, reported)| format!("{model} {outcome} {samples} {reported}"));
+        self.check_usage(&result.transcript.id, sent, runs);
     }
 
     /// The error a dictation without a local model ends with, after which nothing is left.
@@ -550,7 +572,9 @@ fn a_nova_3_live_dictation_is_shown_corrected_saved_and_delivered_once() {
         let result = release.await.unwrap().unwrap();
         assert!(result.transcript.text == EDIT, "not the corrected text");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        f.check_live(&request, &result);
+        let choices = f.check_live(&request, &result, words.len());
+        // Only the ten terms that fit were sent.
+        assert_eq!(choices.as_deref(), Some("1 1 - 10"));
         assert_eq!(f.store.calls(), ["construct", "read"]);
         assert_eq!(f.key_status().as_deref(), Some("valid"));
         let ordinals: Vec<_> = f
@@ -596,7 +620,7 @@ fn a_nova_3_live_recording_that_starts_with_correction_off_stays_uncorrected() {
             let text = spoken.replace("muestra", "sustituto");
             assert!(result.transcript.text == text, "another text");
             assert!(json!(result).get("correctionNotice").is_none());
-            f.check_live(&request, &result);
+            f.check_live(&request, &result, SECOND);
             assert!(hosted.store.calls().is_empty());
         });
     }
@@ -640,7 +664,9 @@ fn the_settings_of_a_nova_3_live_recording_are_those_of_its_start() {
             hear(&mut peer, SECOND).await;
             finish(&mut peer, 0, "una").await;
             let result = release.await.unwrap().unwrap();
-            f.check_live(&request, &result);
+            let choices = f.check_live(&request, &result, SECOND);
+            let expected = if shares { "0 0 - 1" } else { "0 1 - 1" };
+            assert_eq!(choices.as_deref(), Some(expected));
         });
     }
 }
@@ -882,10 +908,16 @@ fn a_nova_3_dictation_ends_as_deepgram_answers_its_stop() {
                             let result = outcome.unwrap();
                             let text = &result.transcript.text;
                             assert!(text == "una sustituto", "{case}: another text");
-                            f.check_live(&request, &result);
+                            f.check_live(&request, &result, samples);
                         }
                         Some(_) if fallback && answer != Answer::Nothing => {
-                            f.check_local(&request, &outcome.unwrap(), &words);
+                            // A summary tells its duration although words are still open.
+                            let sent = match answer {
+                                Answer::Open => ("failed", samples, "1500"),
+                                Answer::Never => ("timeout", samples, "-"),
+                                _ => ("failed", samples, "-"),
+                            };
+                            f.check_local(&request, &outcome.unwrap(), &words, Some(sent));
                         }
                         Some(code) => f.check_failed(outcome, code, &case).await,
                     }
@@ -933,7 +965,7 @@ fn a_deepgram_key_that_cannot_work_opens_no_socket() {
                     f.switches().await;
                     let request = f.stop("one", &session);
                     let result = f.outcome(f.release(&request), case).await.unwrap();
-                    f.check_local(&request, &result, &words);
+                    f.check_local(&request, &result, &words, None);
                 } else {
                     let request = f.ends_by_itself(&session).await;
                     let outcome = f.outcome(f.release(&request), case).await;
@@ -1045,7 +1077,13 @@ fn a_nova_3_session_that_breaks_never_asks_deepgram_again() {
                     words.extend(more);
                     let request = f.stop("one", &session);
                     let result = f.outcome(f.release(&request), case).await.unwrap();
-                    f.check_local(&request, &result, &words);
+                    let sent = match case {
+                        "no upgrade" => ("timeout", 0, "-"),
+                        "overflow" => ("failed", 0, "-"),
+                        status if status.parse::<u16>().is_ok() => ("failed", 0, "-"),
+                        _ => ("failed", SECOND - CHUNK, "-"),
+                    };
+                    f.check_local(&request, &result, &words, Some(sent));
                 } else {
                     let request = f.ends_by_itself(&session).await;
                     let outcome = f.outcome(f.release(&request), case).await;
@@ -1159,7 +1197,7 @@ fn a_nova_3_dictation_right_after_a_stop_shows_and_pastes_nothing_stale() {
         let result = release.await.unwrap().unwrap();
         assert!(result.transcript.text == "otra", "another text");
         assert!(f.shown() == ["una", "otra"], "other previews");
-        f.check_live(&request, &result);
+        f.check_live(&request, &result, words.len());
     });
 }
 
@@ -1210,11 +1248,12 @@ fn the_longest_nova_3_dictation_is_complete_for_deepgram_and_the_local_model() {
                 let result = release.await.unwrap().unwrap();
                 assert_eq!(result.transcript.duration_ms, 600_000);
                 assert!(result.transcript.text == spans.join(" "), "another text");
-                f.check_live(&request, &result);
+                f.check_live(&request, &result, words.len());
             } else {
                 tick(LIVE_DRAIN_TIMEOUT).await;
                 let result = f.outcome(release, "no answer").await.unwrap();
-                f.check_local(&request, &result, &words);
+                let sent = Some(("timeout", words.len(), "-"));
+                f.check_local(&request, &result, &words, sent);
             }
         });
     }
@@ -1437,7 +1476,7 @@ fn a_key_that_changes_before_a_live_recording_is_sent_never_carries_it() {
                         words.extend(more);
                         let request = f.stop("one", &session);
                         let outcome = f.outcome(f.release(&request), &case).await;
-                        f.check_local(&request, &outcome.unwrap(), &words);
+                        f.check_local(&request, &outcome.unwrap(), &words, None);
                         None
                     } else {
                         let request = f.ends_by_itself(&session).await;

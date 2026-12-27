@@ -260,6 +260,10 @@ impl Fixture {
         fixture.patch(json!({
             "transcriptionSource": "hosted", "providerId": HOSTED.as_str(),
         }));
+        if live {
+            // The injected adapter stands in for the one that this mode chooses.
+            fixture.patch(json!({"deepgramMode": "live"}));
+        }
         fixture.save_key(KEY);
         fixture.store.reset_calls();
         fixture
@@ -393,6 +397,62 @@ impl Fixture {
         }
     }
 
+    /// Requires complete usage of the speech of the entry `id`: `sent`, the one connection to a
+    /// provider with its model, outcome, samples and reported milliseconds, if there was any, and
+    /// `runs` of the local model after it. Returns the choices and the terms of that connection.
+    pub fn check_usage(&self, id: &str, sent: Option<String>, runs: usize) -> Option<String> {
+        let db = rusqlite::Connection::open(&self.db).unwrap();
+        let count = |sql: &str| -> usize { db.query_row(sql, [id], |row| row.get(0)).unwrap() };
+        let complete = "SELECT count(*) FROM transcript_usage
+            WHERE transcript_id=?1 AND speech_coverage='complete'";
+        assert_eq!(count(complete), 1, "the usage is not complete");
+        let local = "SELECT count(*) FROM transcript_usage_attempts
+            WHERE transcript_id=?1 AND provider='local' AND mode='local' AND purpose='fallback'";
+        assert_eq!(count(local), runs, "RUNs of the local model");
+        let all = "SELECT count(*) FROM transcript_usage_attempts WHERE transcript_id=?1";
+        assert_eq!(count(all), runs + usize::from(sent.is_some()));
+        let sent = sent?;
+        let unit = |kind| {
+            format!(
+                "(SELECT ifnull(value,'-') FROM transcript_usage_units AS u
+                  WHERE u.transcript_id=a.transcript_id AND u.attempt_id=a.attempt_id
+                  AND u.kind='{kind}')"
+            )
+        };
+        let [samples, reported, open, terms] = [
+            "submitted_samples_16khz",
+            "reported_ms",
+            "stream_elapsed_ms",
+            "effective_terms",
+        ]
+        .map(unit);
+        let sql = format!(
+            "SELECT model||' '||outcome||' '||{samples}||' '||{reported}, {samples}>0, {open},
+               printf('%s %s %s ', ifnull(multilingual,'-'), ifnull(training_opt_out,'-'),
+                 ifnull(remove_fillers,'-'))||{terms}
+             FROM transcript_usage_attempts AS a
+             WHERE transcript_id=?1 AND stage='speech' AND mode='live' AND purpose='stream'
+               AND charge_state='possible'"
+        );
+        let read = |row: &rusqlite::Row<'_>| -> rusqlite::Result<(String, bool, bool, String)> {
+            let open = row.get::<_, rusqlite::types::Value>(2)?;
+            let open = matches!(open, rusqlite::types::Value::Integer(_));
+            Ok((row.get(0)?, row.get(1)?, open, row.get(3)?))
+        };
+        let (saved, spoke, open, choices) = db.query_row(&sql, [id], read).unwrap();
+        assert_eq!(saved, sent);
+        assert!(open || !spoke, "audio left before the connection was open");
+        Some(choices)
+    }
+
+    /// All the samples that the entry `id` says were sent.
+    fn sent_samples(&self, id: &str) -> usize {
+        let db = rusqlite::Connection::open(&self.db).unwrap();
+        let sql = "SELECT sum(value) FROM transcript_usage_units
+            WHERE transcript_id=?1 AND kind='submitted_samples_16khz'";
+        db.query_row(sql, [id], |row| row.get(0)).unwrap()
+    }
+
     /// One saved Hosted text that can be delivered once, and no audio left behind.
     pub fn check_saved(
         &self,
@@ -403,10 +463,17 @@ impl Fixture {
         let record = &result.transcript;
         assert!(record.text == text, "the text is not the expected one");
         assert_eq!(record.provider_id, HOSTED.as_str());
-        assert_eq!(record.provider_model.as_deref(), Some(HOSTED.model()));
+        assert_eq!(record.provider_model.as_deref(), Some("nova-3-live"));
         assert_eq!((&record.fallback_from, &record.error_code), (&None, &None));
         assert!(record.duration_ms > 0 && result.persistence.saved);
         assert_eq!(self.history(), 1);
+        // Both injected protocols fill up the last chunk and report nothing.
+        let samples = self.sent_samples(&record.id);
+        let spoken = record.duration_ms as usize * SECOND / 1_000;
+        assert_eq!(samples % CHUNK, 0, "a chunk that is not full");
+        assert!((spoken..=spoken + CHUNK).contains(&samples), "other audio");
+        let sent = format!("nova-3-live succeeded {samples} -");
+        self.check_usage(&record.id, Some(sent), 0);
         let proof = Self::proof(request, result);
         let claims = (0..3)
             .filter_map(|_| {

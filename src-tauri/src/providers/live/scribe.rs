@@ -16,7 +16,8 @@ use super::{
     pcm16le, Frame, KeepAlive, LiveAdapter, LiveEvent, LiveProvider, LiveReport, Malformed,
     PeriodicCommit, Span, StopActions, Tail, SAMPLE_RATE,
 };
-use crate::providers::{sensitive_header, two_letter_code, ProviderError};
+use crate::providers::{sensitive_header, two_letter_code, ProviderError, ProviderId};
+use crate::storage::HostedUsage;
 
 const ORIGIN: &str = "wss://api.elevenlabs.io";
 const PATH: &str = "/v1/speech-to-text/realtime";
@@ -212,6 +213,7 @@ fn check_optional(
 
 pub(crate) struct ScribeLive {
     path_and_query: String,
+    usage: HostedUsage,
     /// The number of the segment that Scribe is still revising.
     segment: usize,
     report: LiveReport,
@@ -224,8 +226,16 @@ pub(crate) struct ScribeLive {
 
 impl ScribeLive {
     pub(crate) fn new(options: &ScribeOptions) -> Self {
+        let url = options.url();
+        let count = |name| url.query_pairs().filter(|(key, _)| key == name).count();
         Self {
-            path_and_query: options.url().as_str()[ORIGIN.len()..].to_owned(),
+            path_and_query: url.as_str()[ORIGIN.len()..].to_owned(),
+            usage: HostedUsage {
+                multilingual: Some(count("multilang_mode") > 0),
+                remove_fillers: Some(count("no_verbatim") > 0),
+                terms: Some(count(KEYTERMS)),
+                ..HostedUsage::new(ProviderId::ElevenLabsScribeV3)
+            },
             segment: 0,
             report: LiveReport::default(),
             #[cfg(test)]
@@ -365,6 +375,10 @@ impl LiveAdapter for ScribeLive {
             end: None,
             clean_close_ends: false,
         }
+    }
+
+    fn usage(&self) -> (&'static str, HostedUsage) {
+        (MODEL, self.usage)
     }
 
     fn report(&self) -> Option<LiveReport> {

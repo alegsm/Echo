@@ -10,7 +10,7 @@ use crate::commands::stt::TranscribeArtifactResult;
 use crate::services::credentials::CredentialService;
 use crate::services::dictation::fallback::{Failure, Open};
 use crate::services::dictation::live::tests::harness::{
-    run, settle, tick, Peer, Protocol, Sent, PROTOCOLS,
+    run, settle, tick, Peer, Protocol, Sent, CHUNK, PROTOCOLS,
 };
 use crate::services::dictation::live::LIVE_DRAIN_TIMEOUT;
 use crate::storage::{EchoStorage, LOCAL_MODEL_Q8};
@@ -78,18 +78,23 @@ impl Local {
     }
 
     /// One saved local text of the whole recording, that names both models and is pasted once.
-    /// `spoken` are the lengths of what the user said.
+    /// `spoken` are the lengths of what the user said. `sent` is what became of the connection
+    /// before it, if there was one: its outcome and the samples that left.
     fn check_local(
         &self,
         request: &TranscribeArtifactRequest,
         result: &TranscribeArtifactResult,
         spoken: &[usize],
+        sent: Option<(&str, usize)>,
     ) {
         let expected: Vec<i16> = spoken.iter().flat_map(|part| pcm(&speech(*part))).collect();
         assert!(self.heard() == expected, "not the whole recording");
         let heard = self.helper.heard.lock().unwrap();
         let text = heard.iter().map(|piece| samples(piece).next().unwrap());
         let text: Vec<_> = text.map(|first| format!("local-{first}")).collect();
+        let runs = heard.iter().map(|piece| samples(piece).count());
+        let run = |samples| format!("{LOCAL_MODEL_Q8} fallback succeeded {samples}");
+        let runs: Vec<_> = runs.map(run).collect();
         drop(heard);
         assert_eq!(self.helper.counts(), (1, text.len(), 1));
         let record = &result.transcript;
@@ -98,11 +103,11 @@ impl Local {
         assert_eq!(record.provider_model.as_deref(), Some(LOCAL_MODEL_Q8));
         assert_eq!(record.fallback_from.as_deref(), Some(HOSTED.as_str()));
         assert_eq!(record.error_code, None);
-        // What the live session was sent is not measured, so the local RUNs are not all.
-        let (coverage, runs) = saved_usage(&self.db(), &record.id);
-        assert_eq!(coverage, "incomplete unknown");
-        assert_eq!(runs.len(), self.helper.counts().1);
-        assert!(saved_requests(&self.db(), &record.id).is_empty());
+        // What the local model did takes nothing away from what the provider was sent.
+        let sent = sent.map(|(outcome, samples)| format!("nova-3-live {outcome} {samples} -"));
+        self.check_usage(&record.id, sent, self.helper.counts().1);
+        let usage = saved_usage(&self.db(), &record.id);
+        assert_eq!(usage, ("complete unknown".into(), runs));
         self.check_delivered(request, result);
     }
 
@@ -235,7 +240,12 @@ fn every_failure_while_recording_ends_with_one_local_text_of_the_whole_recording
             let request = f.stop("one", &session);
             assert_eq!(f.helper.counts(), (0, 0, 0), "{case} ran before the stop");
             let result = f.release(&request).await.unwrap().unwrap();
-            f.check_local(&request, &result, &spoken);
+            let sent = match case {
+                "missing key" | "not a key" => None,
+                "not upgraded" | "overflow" => Some(("failed", 0)),
+                _ => Some(("failed", 9 * CHUNK)),
+            };
+            f.check_local(&request, &result, &spoken, sent);
             assert_eq!(f.states("one"), FINISHED, "{case}");
             assert_eq!(f.shown().len(), shown, "{case} showed more");
             let more = !["missing key", "key changed"].contains(&case);
@@ -294,6 +304,13 @@ fn a_failure_after_the_stop_ends_with_the_local_text() {
                     result.transcript.fallback_from.as_deref(),
                     Some(HOSTED.as_str())
                 );
+                // Both protocols fill up the third chunk.
+                let sent = match case {
+                    "never connected" => "nova-3-live timeout 0 -".into(),
+                    "silent" => format!("nova-3-live timeout {} -", 3 * CHUNK),
+                    _ => format!("nova-3-live failed {} -", 3 * CHUNK),
+                };
+                f.check_usage(&result.transcript.id, Some(sent), 1);
                 f.check_delivered(&request, &result);
                 assert_eq!(f.states("one"), FINISHED);
                 assert!(f.shown().is_empty());
@@ -318,7 +335,8 @@ fn a_key_changed_after_the_live_text_still_selects_the_local_model() {
         assert_eq!(f.states("one"), ["transcribing"]);
         f.save_key("invented-key-other");
         let result = f.release(&request).await.unwrap().unwrap();
-        f.check_local(&request, &result, &[SECOND]);
+        // The provider did its work, whether Echo may use it or not.
+        f.check_local(&request, &result, &[SECOND], Some(("succeeded", SECOND)));
         assert_eq!(f.states("one"), FINISHED);
     });
 }
@@ -337,9 +355,10 @@ fn a_provider_that_answers_leaves_the_local_model_out_and_drops_the_audio() {
             assert_eq!((&record.fallback_from, &record.error_code), (&None, &None));
             assert!(record.duration_ms > 0);
             f.check_delivered(&request, &result);
+            let sent = format!("nova-3-live succeeded {SECOND} -");
+            f.check_usage(&result.transcript.id, Some(sent), 0);
             let usage = saved_usage(&f.db(), &result.transcript.id);
-            assert_eq!(usage, ("unmeasured unknown".into(), vec![]));
-            assert!(saved_requests(&f.db(), &result.transcript.id).is_empty());
+            assert_eq!(usage, ("complete unknown".into(), vec![]));
             assert_eq!(f.helper.counts(), (0, 0, 0));
             assert_eq!(f.states("one"), ["transcribing", "completed"]);
             assert_eq!(f.store.calls(), ["construct", "read"]);
@@ -532,6 +551,13 @@ fn a_failed_local_run_offers_one_retry_and_a_missing_model_none() {
         assert_eq!(f.helper.counts(), (2, 2, 1));
         assert!(f.heard() == [pcm(&speech(SECOND)), pcm(&speech(SECOND))].concat());
         assert_eq!(result.transcript.provider_id, "local");
+        let saved = saved_requests(&f.db(), &result.transcript.id);
+        assert_eq!(saved.len(), 1);
+        assert!(saved[0].starts_with("nova-3-live stream failed "));
+        let run = |outcome| format!("{LOCAL_MODEL_Q8} fallback {outcome} {SECOND}");
+        let runs = vec![run("failed"), run("succeeded")];
+        let usage = saved_usage(&f.db(), &result.transcript.id);
+        assert_eq!(usage, ("complete unknown".into(), runs));
         f.check_delivered(&request, &result);
         assert!(f.store.calls().is_empty(), "the retry read a key");
         let again = f.retry(&request, &offer.token).await.unwrap_err();

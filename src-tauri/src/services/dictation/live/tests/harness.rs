@@ -38,7 +38,8 @@ use crate::providers::live::{
 use crate::providers::{ProviderError, ProviderId};
 use crate::services::credentials::polish::{KeyRef, ResolvedKey};
 use crate::services::credentials::{tests::CountingStore, CredentialService};
-use crate::storage::{test_support, EchoStorage};
+use crate::services::dictation::usage::RecordingUsage;
+use crate::storage::{test_support, EchoStorage, HostedUsage, UsageAttempt, UsagePurpose};
 use crate::test_support::clear_child_environment;
 
 pub(crate) const KEY: &str = "invented-key-41c7";
@@ -276,7 +277,7 @@ pub(crate) struct Upgrade {
 }
 
 impl Upgrade {
-    async fn read(mut stream: Box<dyn Connection>) -> Self {
+    pub(crate) async fn read(mut stream: Box<dyn Connection>) -> Self {
         let mut head = String::new();
         while !head.ends_with("\r\n\r\n") {
             let mut part = [0; 1024];
@@ -562,6 +563,7 @@ pub(crate) struct Dictation {
     pub listener: Listener,
     /// Every key the session reported as refused.
     pub refusals: Refusals,
+    pub usage: RecordingUsage,
 }
 
 /// Starts `adapter` with the Debug log on or off.
@@ -569,16 +571,52 @@ pub(crate) fn begin<A: LiveAdapter + 'static>(
     adapter: A,
     key: Arc<ResolvedKey>,
     debug_log: bool,
-) -> (LiveSession, LiveIngress, Refusals) {
+) -> (LiveSession, LiveIngress, Refusals, RecordingUsage) {
     let refusals = Refusals::default();
     let record = {
         let refusals = Arc::clone(&refusals);
         move |key| refusals.lock().unwrap().push(key)
     };
     let (queue, ingress) = queue(adapter.tail());
-    let (session, task) = queue.start(adapter, key, debug_log, record);
+    let usage = RecordingUsage::default();
+    let (session, task) = queue.start(adapter, key, debug_log, usage.clone(), record);
     tokio::spawn(task);
-    (session, ingress, refusals)
+    (session, ingress, refusals, usage)
+}
+
+/// The one connection that `usage` knows of.
+fn connection(usage: &RecordingUsage) -> Option<UsageAttempt> {
+    let entry = test_support::transcript("id", "2026-01-01T00:00:00Z");
+    let mut attempts = usage.snapshot(&entry, true, None).attempts;
+    let attempt = attempts.pop()?;
+    assert!(attempts.is_empty(), "a second connection");
+    assert_eq!(attempt.purpose, UsagePurpose::Stream);
+    Some(attempt)
+}
+
+/// How a connection ended, the samples that left, and the milliseconds that it was open and that
+/// the provider reported.
+pub(crate) type Noted = Option<(&'static str, Option<u64>, Option<u64>, Option<u64>)>;
+
+pub(crate) fn noted(usage: &RecordingUsage) -> Noted {
+    let attempt = connection(usage)?;
+    let HostedUsage {
+        stream_elapsed_ms,
+        reported,
+        ..
+    } = attempt.hosted.unwrap();
+    let Some(ms) = stream_elapsed_ms else {
+        assert_eq!(reported.ms, None);
+        return Some((attempt.outcome, attempt.samples, None, None));
+    };
+    Some((attempt.outcome, attempt.samples, Some(ms), reported.ms))
+}
+
+/// A connection that ended with `outcome` after `samples` had left. `open` is how long it was
+/// open, if it ever was. The provider reported nothing.
+pub(crate) fn left(outcome: &'static str, samples: usize, open: Option<Duration>) -> Noted {
+    let open = open.map(|open| open.as_millis() as u64);
+    Some((outcome, Some(samples as u64), open, None))
 }
 
 pub(crate) fn start_at(
@@ -586,7 +624,7 @@ pub(crate) fn start_at(
     origin: &'static str,
     key: Arc<ResolvedKey>,
     opened: Option<Box<dyn Connection>>,
-) -> (LiveSession, LiveIngress, Refusals) {
+) -> (LiveSession, LiveIngress, Refusals, RecordingUsage) {
     match protocol {
         Protocol::Json => begin(JsonFixture { origin, opened }, key, true),
         Protocol::Binary => begin(BinaryFixture { origin, opened }, key, true),
@@ -644,12 +682,13 @@ pub(crate) fn start_deepgram(
 ) -> Dictation {
     let listener = Listener::bind();
     let adapter = deepgram_at(options, listener.origin, None);
-    let (session, ingress, refusals) = begin(adapter, key, debug_log);
+    let (session, ingress, refusals, usage) = begin(adapter, key, debug_log);
     Dictation {
         session,
         ingress,
         listener,
         refusals,
+        usage,
     }
 }
 
@@ -660,12 +699,13 @@ pub(crate) fn start_scribe(
 ) -> Dictation {
     let listener = Listener::bind();
     let adapter = scribe_at(options, listener.origin, None);
-    let (session, ingress, refusals) = begin(adapter, key, debug_log);
+    let (session, ingress, refusals, usage) = begin(adapter, key, debug_log);
     Dictation {
         session,
         ingress,
         listener,
         refusals,
+        usage,
     }
 }
 
@@ -681,12 +721,13 @@ fn start_over(
     opened: Option<Box<dyn Connection>>,
 ) -> Dictation {
     let listener = Listener::bind();
-    let (session, ingress, refusals) = start_at(protocol, listener.origin, key, opened);
+    let (session, ingress, refusals, usage) = start_at(protocol, listener.origin, key, opened);
     Dictation {
         session,
         ingress,
         listener,
         refusals,
+        usage,
     }
 }
 
@@ -791,6 +832,23 @@ pub(crate) async fn slowly_flushed(
 }
 
 impl Dictation {
+    pub(crate) fn noted(&self) -> Noted {
+        noted(&self.usage)
+    }
+
+    /// The model of the connection, whether it is multilingual, keeps the audio out of training
+    /// and removes fillers, and how many terms it carries.
+    pub(crate) fn asked_for(&self) -> (&'static str, [Option<bool>; 3], Option<usize>) {
+        let attempt = connection(&self.usage).unwrap();
+        let hosted = attempt.hosted.unwrap();
+        let choices = [
+            hosted.multilingual,
+            hosted.training_opt_out,
+            hosted.remove_fillers,
+        ];
+        (attempt.model, choices, hosted.terms)
+    }
+
     /// Waits until the preview shows `text`, of which the first `committed` bytes are final.
     /// A peer that speaks and then waits here knows that everything it sent before was read.
     pub(crate) async fn shows(&mut self, committed: &str, interim: &str) {
@@ -875,6 +933,9 @@ impl<A: LiveAdapter, F: FnMut() + Send> LiveAdapter for WhileReading<A, F> {
     fn stop(&self) -> StopActions {
         self.adapter.stop()
     }
+    fn usage(&self) -> (&'static str, HostedUsage) {
+        self.adapter.usage()
+    }
     fn report(&self) -> Option<LiveReport> {
         self.adapter.report()
     }
@@ -894,12 +955,13 @@ pub(crate) fn start_while_reading(
         },
         act,
     };
-    let (session, ingress, refusals) = begin(adapter, key, true);
+    let (session, ingress, refusals, usage) = begin(adapter, key, true);
     Dictation {
         session,
         ingress,
         listener,
         refusals,
+        usage,
     }
 }
 

@@ -6,7 +6,7 @@ use rusqlite::{params, Connection};
 use uuid::{Uuid, Variant, Version};
 
 use super::TranscriptRecord;
-use crate::providers::{groq, ProviderId};
+use crate::providers::{groq, live, ProviderId};
 use crate::services::dictation::usage::MAX_ATTEMPTS;
 
 /// The longest audio a local engine takes at once, in samples.
@@ -29,22 +29,19 @@ impl UsageCoverage {
         }
     }
 
-    /// The most that `attempts` can prove about the speech of `record`. `live` says that a live
-    /// session received the recording, and no request of such a session is measured.
+    /// The most that `attempts` can prove about the speech of `record`. `live` says that the
+    /// recording was made for a live session.
     pub(crate) fn of(record: &TranscriptRecord, live: bool, attempts: &[UsageAttempt]) -> Self {
         let local = record.provider_id == "local";
-        if live {
-            return if record.fallback_from.is_none() {
-                Self::Unmeasured
-            } else {
-                Self::Incomplete
-            };
-        }
         let settled = attempts.iter().all(|attempt| attempt.outcome != "pending");
         // Text needs an attempt of the engine that wrote it. A Hosted recording without speech can
-        // have sent nothing, for example when its key could not be read.
-        let explained = attempts.iter().any(|run| run.hosted.is_none() == local)
-            || (!local && record.insertion_mode == "failed");
+        // have sent nothing, for example when its key could not be read. Live text exists only
+        // after the final answer of the provider, or of the local model that took over.
+        let wrote = |attempt: &UsageAttempt| {
+            attempt.hosted.is_none() == local && (!live || attempt.outcome == "succeeded")
+        };
+        let explained =
+            attempts.iter().any(wrote) || (!live && !local && record.insertion_mode == "failed");
         if settled && explained {
             Self::Complete
         } else {
@@ -79,12 +76,14 @@ impl UsageCorrection {
     }
 }
 
-/// Which part of a recording was sent, or that a local engine replaced a provider.
+/// Which part of a recording was sent, that it was streamed while it was made, or that a local
+/// engine replaced a provider.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum UsagePurpose {
     Segment,
     Repair,
     Whole,
+    Stream,
     Fallback,
 }
 
@@ -94,13 +93,14 @@ impl UsagePurpose {
             Self::Segment => "segment",
             Self::Repair => "repair",
             Self::Whole => "whole",
+            Self::Stream => "stream",
             Self::Fallback => "fallback",
         }
     }
 }
 
 /// One complete RUN that a local engine was sent, or one request that Echo gave to its HTTP client
-/// for a provider.
+/// for a provider, or one live connection that it asked a provider for.
 #[derive(Clone)]
 pub(crate) struct UsageAttempt {
     pub id: Uuid,
@@ -108,7 +108,8 @@ pub(crate) struct UsageAttempt {
     pub purpose: UsagePurpose,
     /// The word the table keeps: pending, succeeded, failed, timeout or canceled.
     pub outcome: &'static str,
-    /// `None` when the audio was not in the layout Echo writes.
+    /// `None` when the audio was not in the layout Echo writes, and for a stream until it ends.
+    /// Then it is what is known to have left, which can be zero although more was on its way.
     pub samples: Option<u64>,
     /// `None` for a local engine.
     pub hosted: Option<HostedUsage>,
@@ -124,6 +125,9 @@ pub(crate) struct HostedUsage {
     pub remove_fillers: Option<bool>,
     /// The Phrasebook terms in the request, or `None` when they were not counted.
     pub terms: Option<usize>,
+    /// How long the connection of a stream was open. `None` when Echo never saw it open, or it
+    /// still is.
+    pub stream_elapsed_ms: Option<u64>,
     pub reported: UsageReport,
 }
 
@@ -176,6 +180,7 @@ impl HostedUsage {
             training_opt_out: None,
             remove_fillers: None,
             terms: None,
+            stream_elapsed_ms: None,
             reported: UsageReport {
                 ms: None,
                 input_tokens: None,
@@ -186,16 +191,53 @@ impl HostedUsage {
         }
     }
 
-    fn has_own_choices(&self) -> bool {
+    /// Whether these are the choices a request has, or with `stream` a live connection.
+    fn has_own_choices(&self, stream: bool) -> bool {
         let nova = self.provider == ProviderId::DeepgramNova3;
         let scribe = self.provider == ProviderId::ElevenLabsScribeV3;
-        self.multilingual.is_some() == nova
+        self.multilingual.is_some() == (nova || (scribe && stream))
             && self.training_opt_out.is_some() == nova
             && self.remove_fillers.is_some() == scribe
     }
 }
 
+/// The model that `provider` has for a live session, if it has one.
+const fn live_model(provider: ProviderId) -> Option<&'static str> {
+    match provider {
+        ProviderId::ElevenLabsScribeV3 => Some(live::scribe::MODEL),
+        ProviderId::DeepgramNova3 => Some(live::deepgram::MODEL),
+        ProviderId::GroqWhisperTurbo | ProviderId::OpenAiTranscribe => None,
+    }
+}
+
 impl UsageAttempt {
+    /// Whether this is what one request of a Regular recording can be. With a local fallback, each
+    /// piece is sent once and nothing else is.
+    fn is_request(&self, hosted: &HostedUsage, fell_back: bool) -> bool {
+        use UsagePurpose::*;
+        self.model == hosted.provider.model()
+            && (self.purpose == Segment || (!fell_back && matches!(self.purpose, Repair | Whole)))
+            && self.samples != Some(0)
+            && hosted.stream_elapsed_ms.is_none()
+            && hosted.has_own_choices(false)
+    }
+
+    /// Whether this is what one live connection can be. Its quantities are known once it is over,
+    /// and nothing can leave or be answered before it is open.
+    fn is_stream(&self, hosted: &HostedUsage) -> bool {
+        let reported = hosted.reported.ms.is_some();
+        let quantities = match (self.outcome, self.samples, hosted.stream_elapsed_ms) {
+            ("pending", samples, elapsed) => samples.is_none() && elapsed.is_none() && !reported,
+            (_, None, _) => false,
+            (outcome, Some(samples), None) => outcome != "succeeded" && samples == 0 && !reported,
+            (_, Some(samples), Some(ms)) => [samples, ms].iter().all(|n| i64::try_from(*n).is_ok()),
+        };
+        live_model(hosted.provider) == Some(self.model)
+            && self.purpose == UsagePurpose::Stream
+            && quantities
+            && hosted.has_own_choices(true)
+    }
+
     /// Every quantity that applies, with where a known value comes from.
     fn units(&self) -> Vec<(&'static str, &'static str, Option<u64>)> {
         let mut units = vec![("submitted_samples_16khz", "measured", self.samples)];
@@ -227,6 +269,12 @@ impl UsageAttempt {
                 ("text_input_tokens", "reported", reported.text_input_tokens),
             ]);
         }
+        if self.purpose == UsagePurpose::Stream {
+            units.extend([
+                ("stream_minimum_ms", "inferred", None),
+                ("stream_elapsed_ms", "measured", hosted.stream_elapsed_ms),
+            ]);
+        }
         units
     }
 }
@@ -238,23 +286,30 @@ pub(crate) struct UsageSnapshot {
 }
 
 impl UsageSnapshot {
-    /// Whether this can be the usage of `record`, which `live` says a live session received. An
-    /// entry is saved without usage rather than with wrong usage.
+    /// Whether this can be the usage of `record`, which `live` says was made for a live session.
+    /// An entry is saved without usage rather than with wrong usage.
     pub(crate) fn is_valid(&self, record: &TranscriptRecord, live: bool) -> bool {
+        use UsagePurpose::*;
         let attempts = &self.attempts;
         let local = record.provider_id == "local";
         let fell_back = record.fallback_from.is_some();
-        let provider = match &record.fallback_from {
-            Some(provider) => Some(provider.as_str()),
-            None => Some(record.provider_id.as_str()).filter(|_| !local),
-        };
+        // The provider that was chosen for the recording, whoever wrote its text.
+        let provider = record.fallback_from.as_ref().unwrap_or(&record.provider_id);
+        let provider = ProviderId::try_from(provider.as_str()).ok();
         // A recording keeps its model through every retry, and History accepts only the models
         // Echo has.
         let entry_model = |model| record.provider_model.as_deref() == Some(model);
+        // A live session has a provider with a live model, also when it never got to connect.
+        let live_entry = provider
+            .and_then(live_model)
+            .is_some_and(|model| local || entry_model(model));
         let ids: BTreeSet<_> = attempts.iter().map(|attempt| attempt.id).collect();
+        let hosted = attempts.iter().filter(|attempt| attempt.hosted.is_some());
         let most = UsageCoverage::of(record, live, attempts);
         attempts.len() <= MAX_ATTEMPTS
             && ids.len() == attempts.len()
+            // A live session connects once, and only a local engine works after it.
+            && (!live || (live_entry && hosted.count() <= 1))
             && attempts.iter().all(|attempt| {
                 attempt.id.get_version() == Some(Version::Random)
                     && attempt.id.get_variant() == Variant::RFC4122
@@ -264,21 +319,23 @@ impl UsageSnapshot {
                         None => {
                             local
                                 && entry_model(attempt.model)
-                                && (attempt.purpose == UsagePurpose::Fallback) == fell_back
+                                && match attempt.purpose {
+                                    Segment | Repair | Whole => !fell_back,
+                                    Fallback => fell_back,
+                                    Stream => false,
+                                }
                                 && attempt.outcome != "timeout"
                                 && (attempt.samples)
                                     .is_some_and(|samples| (1..=MAX_SAMPLES).contains(&samples))
                         }
                         Some(hosted) => {
-                            !live
-                                && provider == Some(hosted.provider.as_str())
-                                && attempt.model == hosted.provider.model()
+                            provider == Some(hosted.provider)
                                 && (local || entry_model(attempt.model))
-                                // With a fallback, each piece is sent once and nothing else is.
-                                && (attempt.purpose == UsagePurpose::Segment
-                                    || (!local && attempt.purpose != UsagePurpose::Fallback))
-                                && attempt.samples != Some(0)
-                                && hosted.has_own_choices()
+                                && if live {
+                                    attempt.is_stream(hosted)
+                                } else {
+                                    attempt.is_request(hosted, local)
+                                }
                                 && hosted.reported.can_come_from(hosted.provider)
                         }
                     }
@@ -331,6 +388,9 @@ fn insert(connection: &Connection, id: &str, usage: &UsageSnapshot) -> rusqlite:
         let hosted = attempt.hosted.as_ref();
         // Only the provider knows whether it charged for a request, whatever came of it.
         let (provider, mode, charge) = match hosted {
+            Some(hosted) if attempt.purpose == UsagePurpose::Stream => {
+                (hosted.provider.as_str(), "live", "possible")
+            }
             Some(hosted) => (hosted.provider.as_str(), "regular", "possible"),
             None => ("local", "local", "free"),
         };

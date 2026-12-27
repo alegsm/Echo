@@ -6,6 +6,8 @@ use std::sync::{
     Arc, Mutex,
 };
 
+use tokio::time::Instant;
+
 use super::{MAX_SEAM_REPAIRS, MAX_SEGMENTS};
 use crate::providers::ProviderId;
 use crate::services::polish::Notice;
@@ -16,7 +18,7 @@ use crate::storage::{
 
 /// The most attempts one recording can need. Without a local fallback that is every piece twice,
 /// every repair once and the whole recording once. With one it is every piece once at the provider
-/// and in two passes of the local model.
+/// and in two passes of the local model. A live session has one stream in place of the pieces.
 pub(crate) const MAX_ATTEMPTS: usize = {
     let ordinary = 2 * MAX_SEGMENTS + MAX_SEAM_REPAIRS + 1;
     let fallback = 3 * MAX_SEGMENTS;
@@ -70,13 +72,20 @@ struct Pending {
 impl Pending {
     /// Only the first outcome counts.
     fn settle(&mut self, outcome: &'static str, reported: UsageReport) {
+        self.settle_with(outcome, |attempt| {
+            if let Some(hosted) = &mut attempt.hosted {
+                hosted.reported = reported;
+            }
+        });
+    }
+
+    /// `measured` adds what only the end of the attempt tells.
+    fn settle_with(&mut self, outcome: &'static str, measured: impl FnOnce(&mut UsageAttempt)) {
         if let Some(position) = self.position.take() {
             self.ledger.with(|attempts| {
                 let attempt = attempts.get_mut(position)?;
                 attempt.outcome = outcome;
-                if let Some(hosted) = &mut attempt.hosted {
-                    hosted.reported = reported;
-                }
+                measured(attempt);
                 Some(())
             });
         }
@@ -96,6 +105,86 @@ impl Submitted {
 impl Drop for Submitted {
     fn drop(&mut self) {
         self.0.settle("canceled", UsageReport::default());
+    }
+}
+
+/// The one connection of a live session, and what is known about it so far. The task that owns the
+/// socket owns this too, so whatever ends that task settles the attempt from what is here.
+pub(crate) struct LiveStream {
+    usage: RecordingUsage,
+    request: Option<Pending>,
+    opened: Option<Instant>,
+    samples: usize,
+    reported_ms: Option<u64>,
+    answered: bool,
+}
+
+impl LiveStream {
+    pub(crate) fn new(usage: RecordingUsage) -> Self {
+        Self {
+            usage,
+            request: None,
+            opened: None,
+            samples: 0,
+            reported_ms: None,
+            answered: false,
+        }
+    }
+
+    /// Notes the connection right before the request for it may start to leave.
+    pub(crate) fn dispatched(&mut self, model: &'static str, hosted: HostedUsage) {
+        let request = (self.usage).note(model, UsagePurpose::Stream, None, Some(hosted));
+        self.request = Some(request);
+    }
+
+    /// The provider accepted the connection.
+    pub(crate) fn opened(&mut self) {
+        self.opened = Some(Instant::now());
+    }
+
+    pub(crate) fn is_opened(&self) -> bool {
+        self.opened.is_some()
+    }
+
+    /// `samples` more have left completely.
+    pub(crate) fn flushed(&mut self, samples: usize) {
+        self.samples += samples;
+    }
+
+    pub(crate) fn samples(&self) -> usize {
+        self.samples
+    }
+
+    /// The provider's own number of how much audio it processed.
+    pub(crate) fn reported(&mut self, ms: Option<u64>) {
+        self.reported_ms = ms;
+    }
+
+    /// The provider's final answer is here. Nothing that happens later takes this back.
+    pub(crate) fn answered(&mut self) {
+        self.answered = true;
+    }
+
+    /// The connection is over. `outcome` counts only when the final answer never came.
+    pub(crate) fn settle(&mut self, outcome: &'static str) {
+        let Some(mut request) = self.request.take() else {
+            return;
+        };
+        let outcome = if self.answered { "succeeded" } else { outcome };
+        let elapsed = (self.opened).map(|opened| opened.elapsed().as_millis() as u64);
+        request.settle_with(outcome, |attempt| {
+            attempt.samples = Some(self.samples as u64);
+            if let Some(hosted) = &mut attempt.hosted {
+                hosted.stream_elapsed_ms = elapsed;
+                hosted.reported.ms = self.reported_ms;
+            }
+        });
+    }
+}
+
+impl Drop for LiveStream {
+    fn drop(&mut self) {
+        self.settle("canceled");
     }
 }
 
@@ -147,8 +236,8 @@ impl RecordingUsage {
         }
     }
 
-    /// The usage of the entry `record`, as far as it is known now. `live` says that a live session
-    /// received the recording. `notice` is what the final correction told the user.
+    /// The usage of the entry `record`, as far as it is known now. `live` says that the recording
+    /// was made for a live session. `notice` is what the final correction told the user.
     pub(crate) fn snapshot(
         &self,
         record: &TranscriptRecord,
@@ -248,6 +337,50 @@ mod tests {
         usage.submitted(purpose, Some(320), hosted)
     }
 
+    const LIVE: &str = "nova-3-live";
+
+    /// The entry of a live recording that Nova-3 transcribed.
+    fn live_entry() -> TranscriptRecord {
+        let mut record = hosted_entry();
+        record.provider_id = "deepgram-nova-3".into();
+        record.provider_model = Some(LIVE.into());
+        record
+    }
+
+    /// The entry of a live recording that the Q4 model transcribed in place of Nova-3.
+    fn live_taken_over() -> TranscriptRecord {
+        let mut record = entry();
+        record.fallback_from = Some("deepgram-nova-3".into());
+        record
+    }
+
+    /// A connection that is about to be asked for, as the adapter of Nova-3 Live describes it.
+    fn stream(usage: &RecordingUsage) -> LiveStream {
+        let hosted = HostedUsage {
+            multilingual: Some(true),
+            training_opt_out: Some(true),
+            terms: Some(2),
+            ..HostedUsage::new(ProviderId::DeepgramNova3)
+        };
+        let mut stream = LiveStream::new(usage.clone());
+        stream.dispatched(LIVE, hosted);
+        stream
+    }
+
+    /// The same one, answered after one chunk of audio.
+    fn answered(usage: &RecordingUsage) -> LiveStream {
+        let mut stream = stream(usage);
+        stream.opened();
+        stream.flushed(1_600);
+        stream.answered();
+        stream
+    }
+
+    fn fall_back(usage: &RecordingUsage) {
+        let run = usage.sent(LOCAL_MODEL, UsagePurpose::Fallback, &[0; 640]);
+        run.succeeded();
+    }
+
     fn groq(usage: &RecordingUsage, purpose: UsagePurpose) -> Submitted {
         request(usage, ProviderId::GroqWhisperTurbo, purpose)
     }
@@ -279,7 +412,7 @@ mod tests {
     }
 
     // Keep: how complete an entry's usage is follows from how it was recorded, not from the engine
-    // that wrote it. No request of a live session is measured.
+    // that wrote it.
     #[test]
     fn coverage_depends_on_the_mode_and_on_open_requests() {
         use UsageCoverage::*;
@@ -299,31 +432,133 @@ mod tests {
             ("open", hosted_entry(), false, "open", Incomplete),
             ("text from nowhere", hosted_entry(), false, "", Incomplete),
             ("nothing sent, no text", silent(), false, "", Complete),
-            ("live", hosted_entry(), true, "", Unmeasured),
+            ("live", live_entry(), true, "answer", Complete),
+            ("live, open", live_entry(), true, "stream", Incomplete),
+            ("live, no answer", live_entry(), true, "break", Incomplete),
+            ("live text from nowhere", live_entry(), true, "", Incomplete),
             ("before the upload", taken_over(), false, "run", Complete),
             ("after it", taken_over(), false, "request run", Complete),
             ("during it", taken_over(), false, "open run", Incomplete),
             ("no local RUN", taken_over(), false, "request", Incomplete),
-            ("live fallback", taken_over(), true, "run", Incomplete),
+            ("live, not sent", live_taken_over(), true, "run", Complete),
+            (
+                "live, broken",
+                live_taken_over(),
+                true,
+                "break run",
+                Complete,
+            ),
+            (
+                "live, not used",
+                live_taken_over(),
+                true,
+                "answer run",
+                Complete,
+            ),
+            (
+                "live, unsettled",
+                live_taken_over(),
+                true,
+                "stream run",
+                Incomplete,
+            ),
+            (
+                "live, no local RUN",
+                live_taken_over(),
+                true,
+                "break",
+                Incomplete,
+            ),
+            (
+                "live, no local answer",
+                live_taken_over(),
+                true,
+                "break failed canceled",
+                Incomplete,
+            ),
+            (
+                "live, not sent, no local answer",
+                live_taken_over(),
+                true,
+                "failed",
+                Incomplete,
+            ),
+            (
+                "live, local retry",
+                live_taken_over(),
+                true,
+                "break failed canceled run",
+                Complete,
+            ),
         ] {
             let usage = RecordingUsage::default();
             let mut open = None;
+            let mut streaming = None;
             for step in noted.split(' ') {
                 match step {
                     "request" => groq(&usage, UsagePurpose::Segment)
                         .settle("timeout", UsageReport::default()),
                     "open" => open = Some(groq(&usage, UsagePurpose::Segment)),
-                    "run" => {
-                        let run = usage.sent(LOCAL_MODEL, UsagePurpose::Fallback, &[0; 640]);
-                        run.succeeded();
-                    }
+                    "run" => fall_back(&usage),
+                    "failed" => drop(usage.sent(LOCAL_MODEL, UsagePurpose::Fallback, &[0; 640])),
+                    "canceled" => usage
+                        .sent(LOCAL_MODEL, UsagePurpose::Fallback, &[0; 640])
+                        .canceled(),
+                    "stream" => streaming = Some(stream(&usage)),
+                    "break" => stream(&usage).settle("failed"),
+                    "answer" => drop(answered(&usage)),
                     _ => {}
                 }
             }
             let snapshot = usage.snapshot(&record, live, None);
             assert_eq!(snapshot.speech, expected, "{case}");
             assert!(snapshot.is_valid(&record, live), "{case}");
-            drop(open);
+            drop((open, streaming));
+        }
+    }
+
+    // Keep: a live session never waits to be measured. A connection that could not be noted, or
+    // whose end could not, leaves the entry incomplete and without a made-up number.
+    #[test]
+    fn a_connection_that_cannot_be_noted_makes_the_rest_incomplete() {
+        for (case, expected) in [
+            ("noted", vec![("succeeded", Some(1_600))]),
+            ("start", vec![]),
+            ("end", vec![("pending", None)]),
+        ] {
+            let usage = RecordingUsage::default();
+            let ledger = usage.ledger.clone();
+            let hold = |now: &str| (case == now).then(|| ledger.attempts.lock().unwrap());
+            let held = hold("start");
+            let stream = answered(&usage);
+            drop(held);
+            // Its own count goes on, so the Debug log tells the same.
+            assert_eq!(stream.samples(), 1_600);
+            let held = hold("end");
+            drop(stream);
+            drop(held);
+            for taken_over in [false, true] {
+                let record = if taken_over {
+                    fall_back(&usage);
+                    live_taken_over()
+                } else {
+                    live_entry()
+                };
+                let snapshot = usage.snapshot(&record, true, None);
+                let coverage = match case {
+                    "noted" => UsageCoverage::Complete,
+                    _ => UsageCoverage::Incomplete,
+                };
+                assert_eq!(snapshot.speech, coverage, "{case}");
+                assert!(snapshot.is_valid(&record, true), "{case}");
+                let hosted = snapshot.attempts.iter().filter_map(|attempt| {
+                    let hosted = attempt.hosted.as_ref()?;
+                    let settled = attempt.outcome != "pending";
+                    assert_eq!(hosted.stream_elapsed_ms.is_some(), settled, "{case}");
+                    Some((attempt.outcome, attempt.samples))
+                });
+                assert_eq!(Vec::from_iter(hosted), expected, "{case}");
+            }
         }
     }
 
@@ -409,17 +644,21 @@ mod tests {
             ["succeeded", "canceled", "failed"]
         );
 
+        let refuse_from =
+            |live, record: TranscriptRecord, usage: &RecordingUsage, changes: &[_]| {
+                let valid = usage.snapshot(&record, live, None);
+                assert!(valid.is_valid(&record, live));
+                let accepted = changes.iter().filter(|(_, change): &&(&str, Change)| {
+                    let (mut record, mut usage) =
+                        (record.clone(), usage.snapshot(&record, live, None));
+                    change(&mut record, &mut usage);
+                    usage.is_valid(&record, live)
+                });
+                let accepted: Vec<_> = accepted.map(|(case, _)| case).collect();
+                assert!(accepted.is_empty(), "{accepted:?}");
+            };
         let refuse = |record: TranscriptRecord, usage: &RecordingUsage, changes: &[_]| {
-            let valid = usage.snapshot(&record, false, None);
-            assert!(valid.is_valid(&record, false));
-            let accepted = changes.iter().filter(|(_, change): &&(&str, Change)| {
-                let (mut record, mut usage) =
-                    (record.clone(), usage.snapshot(&record, false, None));
-                change(&mut record, &mut usage);
-                usage.is_valid(&record, false)
-            });
-            let accepted: Vec<_> = accepted.map(|(case, _)| case).collect();
-            assert!(accepted.is_empty(), "{accepted:?}");
+            refuse_from(false, record, usage, changes)
         };
         refuse(
             entry(),
@@ -445,6 +684,9 @@ mod tests {
                 }),
                 ("fallback without a hosted model", |_, usage| {
                     usage.attempts[2].purpose = UsagePurpose::Fallback
+                }),
+                ("a RUN as a stream", |_, usage| {
+                    usage.attempts[2].purpose = UsagePurpose::Stream
                 }),
                 ("no samples", |_, usage| usage.attempts[0].samples = Some(0)),
                 ("unknown samples", |_, usage| {
@@ -566,5 +808,128 @@ mod tests {
             live.speech = speech;
             assert!(!live.is_valid(&hosted_entry(), true));
         }
+
+        let streamed = RecordingUsage::default();
+        drop(answered(&streamed));
+        let regular = streamed.snapshot(&live_entry(), true, None);
+        assert!(!regular.is_valid(&live_entry(), false), "not a live entry");
+        refuse_from(
+            true,
+            live_entry(),
+            &streamed,
+            &[
+                ("a second connection", |_, usage| {
+                    let mut second = usage.attempts[0].clone();
+                    second.id = Uuid::new_v4();
+                    usage.attempts.push(second);
+                }),
+                ("a request of Regular", |_, usage| {
+                    usage.attempts[0].purpose = Segment
+                }),
+                ("the Regular model", |record, usage| {
+                    usage.attempts[0].model = "nova-3";
+                    record.provider_model = Some("nova-3".into());
+                }),
+                ("the Regular model of the entry", |record, _| {
+                    record.provider_model = Some("nova-3".into())
+                }),
+                ("the other live model", |record, usage| {
+                    usage.attempts[0].model = "scribe_v3_live";
+                    record.provider_model = Some("scribe_v3_live".into());
+                }),
+                ("the entry of another provider", |record, _| {
+                    record.provider_id = "elevenlabs-scribe-v3".into()
+                }),
+                ("a provider without Live", |record, usage| {
+                    record.provider_id = "groq-whisper-turbo".into();
+                    let hosted = HostedUsage {
+                        stream_elapsed_ms: Some(0),
+                        ..HostedUsage::new(ProviderId::GroqWhisperTurbo)
+                    };
+                    usage.attempts[0].hosted = Some(hosted);
+                }),
+                ("an unknown choice", |_, usage| {
+                    let hosted = usage.attempts[0].hosted.as_mut().unwrap();
+                    hosted.multilingual = None
+                }),
+                ("no connection", |_, usage| usage.attempts.clear()),
+                ("no answer", |_, usage| usage.attempts[0].outcome = "failed"),
+                ("unmeasured", |_, usage| {
+                    usage.speech = UsageCoverage::Unmeasured
+                }),
+                ("a local RUN", |_, usage| {
+                    let local = RecordingUsage::default();
+                    run(&local).succeeded();
+                    usage.attempts.extend(snapshot(&local).attempts);
+                }),
+            ],
+        );
+        fall_back(&streamed);
+        refuse_from(
+            true,
+            live_taken_over(),
+            &streamed,
+            &[
+                ("after another provider", |record, _| {
+                    record.fallback_from = Some("elevenlabs-scribe-v3".into())
+                }),
+                ("after no provider", |record, _| record.fallback_from = None),
+                ("a piece in place of the fallback", |_, usage| {
+                    usage.attempts[1].purpose = Segment
+                }),
+                ("a RUN as a stream", |_, usage| {
+                    usage.attempts[1].purpose = Stream
+                }),
+                ("another local model", |_, usage| {
+                    usage.attempts[1].model = LOCAL_MODEL_Q8
+                }),
+                ("pending but complete", |_, usage| {
+                    usage.attempts[0].outcome = "pending"
+                }),
+                ("complete without a local answer", |_, usage| {
+                    usage.attempts[1].outcome = "failed"
+                }),
+            ],
+        );
+
+        // Without any connection, the entry alone tells whether it can be a live one.
+        let unsent = RecordingUsage::default();
+        fall_back(&unsent);
+        refuse_from(
+            true,
+            live_taken_over(),
+            &unsent,
+            &[
+                ("after Groq", |record, _| {
+                    record.fallback_from = Some("groq-whisper-turbo".into())
+                }),
+                ("after OpenAI", |record, _| {
+                    record.fallback_from = Some("openai-gpt-4o-mini-transcribe".into())
+                }),
+                ("local without a fallback", |record, usage| {
+                    record.fallback_from = None;
+                    usage.attempts[0].purpose = Segment;
+                }),
+            ],
+        );
+        refuse_from(
+            true,
+            live_entry(),
+            &RecordingUsage::default(),
+            &[
+                ("the Regular model", |record, _| {
+                    record.provider_model = Some("nova-3".into())
+                }),
+                ("the other live model", |record, _| {
+                    record.provider_model = Some("scribe_v3_live".into())
+                }),
+                ("a provider without Live", |record, _| {
+                    *record = hosted_entry()
+                }),
+                ("a local entry without a fallback", |record, _| {
+                    *record = entry()
+                }),
+            ],
+        );
     }
 }

@@ -19,11 +19,12 @@ use super::{
     pcm16le, Frame, KeepAlive, LiveAdapter, LiveEvent, LiveProvider, LiveReport, Malformed,
     Nova3Report, PeriodicCommit, Span, StopActions, Tail,
 };
-use crate::providers::deepgram::{query, Nova3Options, PATH};
-use crate::providers::{sensitive_header, ProviderError};
+use crate::providers::deepgram::{query, usage, Nova3Options, PATH};
+use crate::providers::{sensitive_header, whole_ms, ProviderError};
+use crate::storage::HostedUsage;
 
 const ORIGIN: &str = "wss://api.deepgram.com";
-/// What a diagnostic record calls a live Nova-3 session. The request asks for `nova-3`.
+/// What usage and a diagnostic record call a live Nova-3 session. The request asks for `nova-3`.
 pub(crate) const MODEL: &str = "nova-3-live";
 /// What a live request carries beyond the parameters of every Nova-3 request. Deepgram recommends
 /// 100 ms of silence before a pause ends a span for mixed languages, and Echo asks for it in all.
@@ -50,6 +51,12 @@ struct Kind<'a> {
 struct ErrorKind<'a> {
     #[serde(borrow)]
     variant: Cow<'a, str>,
+}
+
+/// The one field of the summary that Echo reads, in seconds.
+#[derive(Deserialize)]
+struct Summary {
+    duration: serde_json::Value,
 }
 
 /// The fields of a `Results` message that Echo needs. Whatever else it holds may be of any type.
@@ -149,6 +156,7 @@ const fn is_unspaced(character: char) -> bool {
 
 pub(crate) struct Nova3Live {
     path_and_query: String,
+    usage: HostedUsage,
     finals: Vec<Final>,
     /// The last character of the final text.
     last: Option<char>,
@@ -176,11 +184,13 @@ impl Nova3Live {
             },
             ..*options
         };
+        let query = query(&options);
         url.query_pairs_mut()
-            .extend_pairs(query(&options))
+            .extend_pairs(&query)
             .extend_pairs(LIVE_QUERY);
         Self {
             path_and_query: url.as_str()[ORIGIN.len()..].to_owned(),
+            usage: usage(&query),
             finals: Vec::new(),
             last: None,
             open: None,
@@ -322,8 +332,14 @@ impl LiveAdapter for Nova3Live {
         match &*parse::<Kind>(message)?.name {
             "Results" => return self.read(&parse(message)?),
             // Deepgram documents it only as the summary after `CloseStream`. One that comes before
-            // that can be no answer.
-            "Metadata" => return Ok(requested.then_some(LiveEvent::Finished)),
+            // that can be no answer. It ends the dictation whatever its duration looks like.
+            "Metadata" => {
+                return Ok(requested.then(|| LiveEvent::Finished {
+                    duration_ms: parse::<Summary>(message)
+                        .ok()
+                        .and_then(|summary| whole_ms(&summary.duration)),
+                }))
+            }
             "SpeechStarted" | "UtteranceEnd" => {}
             // Deepgram closes the connection after a fault it cannot go on from.
             "Error" if parse::<ErrorKind>(message).is_ok_and(|e| e.variant == "SchemaError") => {
@@ -357,6 +373,10 @@ impl LiveAdapter for Nova3Live {
             // before a close has been read, so a normal one loses nothing.
             clean_close_ends: true,
         }
+    }
+
+    fn usage(&self) -> (&'static str, HostedUsage) {
+        (MODEL, self.usage)
     }
 
     fn report(&self) -> Option<LiveReport> {

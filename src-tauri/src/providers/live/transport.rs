@@ -233,13 +233,15 @@ impl fmt::Display for StatusClass {
     }
 }
 
-/// Sends the one request that carries the key. Any answer but the upgrade is an error, and
+/// Sends the one request that carries the key. `dispatched` runs right before the request may start
+/// to leave, and not when it could not be built. Any answer but the upgrade is an error, and
 /// `answered` then tells its class.
 pub(crate) async fn upgrade(
     endpoint: &Endpoint,
     connection: Verified,
     (name, value): (HeaderName, HeaderValue),
     answered: &mut Option<StatusClass>,
+    dispatched: impl FnOnce(),
 ) -> Result<Socket, TransportError> {
     let connection = connection.into_connection();
     let mut request = (&endpoint.uri)
@@ -252,6 +254,7 @@ pub(crate) async fn upgrade(
         // Each message leaves at once instead of waiting for a full buffer.
         .write_buffer_size(0)
         .max_write_buffer_size(MAX_MESSAGE_BYTES);
+    dispatched();
     match tokio_tungstenite::client_async_with_config(request, connection, Some(config)).await {
         Ok((socket, _)) => Ok(socket),
         Err(tungstenite::Error::Http(answer)) => {

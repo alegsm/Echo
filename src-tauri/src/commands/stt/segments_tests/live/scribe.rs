@@ -129,18 +129,28 @@ impl Scribe {
         self.check_ended();
     }
 
-    fn check_live(&self, request: &TranscribeArtifactRequest, result: &TranscribeArtifactResult) {
+    /// Scribe got `samples` and wrote the text. Returns the choices and the terms it was sent.
+    fn check_live(
+        &self,
+        request: &TranscribeArtifactRequest,
+        result: &TranscribeArtifactResult,
+        samples: usize,
+    ) -> Option<String> {
         self.check_row(request, result, (SCRIBE.as_str(), "scribe_v3_live", None));
         assert_eq!(self.helper.counts(), (0, 0, 0));
         assert_eq!(self.states("one"), ["transcribing", "completed"]);
+        let sent = format!("scribe_v3_live succeeded {samples} -");
+        self.check_usage(&result.transcript.id, Some(sent), 0)
     }
 
-    /// The local model got every sample of `spoken` once and wrote the text.
+    /// The local model got every sample of `spoken` once and wrote the text. `sent` is what became
+    /// of the connection before it, if there was one: its outcome and the samples that left.
     fn check_local(
         &self,
         request: &TranscribeArtifactRequest,
         result: &TranscribeArtifactResult,
         spoken: &[f32],
+        sent: Option<(&str, usize)>,
     ) {
         assert!(
             self.heard_locally() == pcm(spoken),
@@ -149,6 +159,9 @@ impl Scribe {
         let failed = Some(SCRIBE.as_str());
         self.check_row(request, result, ("local", LOCAL_MODEL_Q8, failed));
         assert_eq!(self.states("one"), LOCAL);
+        let sent = sent.map(|(outcome, samples)| format!("scribe_v3_live {outcome} {samples} -"));
+        let runs = self.helper.counts().1;
+        self.check_usage(&result.transcript.id, sent, runs);
     }
 
     /// The error a dictation without a local model ends with, after which nothing is left.
@@ -319,7 +332,9 @@ fn a_scribe_live_dictation_is_shown_corrected_saved_and_delivered_once() {
         let result = release.await.unwrap().unwrap();
         assert!(result.transcript.text == EDIT, "not the corrected text");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        f.check_live(&request, &result);
+        let choices = f.check_live(&request, &result, words.len());
+        // Only the 21 terms that fit were sent.
+        assert_eq!(choices.as_deref(), Some("1 - 1 21"));
         assert_eq!(f.store.calls(), ["construct", "read"]);
         assert_eq!(f.scribe_status().as_deref(), Some("valid"));
         assert_eq!(f.key_status(), None, "the status of another key changed");
@@ -364,7 +379,9 @@ fn the_mode_and_the_filler_choice_of_a_recording_are_those_of_its_start() {
             hear(&mut peer, SECOND).await;
             finish(&mut peer, 0, "una").await;
             let result = release.await.unwrap().unwrap();
-            f.check_live(&request, &result);
+            let choices = f.check_live(&request, &result, SECOND);
+            let expected = if keep { "0 - 0 0" } else { "0 - 1 0" };
+            assert_eq!(choices.as_deref(), Some(expected));
         });
     }
 }
@@ -456,13 +473,20 @@ fn a_short_scribe_dictation_ends_as_the_provider_answers_it() {
                             let result = outcome.unwrap();
                             let text = &result.transcript.text;
                             assert!(text == "una sustituto", "{case}: another text");
-                            f.check_live(&request, &result);
+                            f.check_live(&request, &result, samples);
                         }
                         Answer::Nothing => {
                             f.check_failed(outcome, SttJobErrorCode::InvalidAudio, &case);
                             assert_eq!(f.helper.counts(), (0, 0, 0), "{case}");
                         }
-                        _ if fallback => f.check_local(&request, &outcome.unwrap(), &words),
+                        _ if fallback => {
+                            let outcomes = match answer {
+                                Answer::Never => "timeout",
+                                _ => "failed",
+                            };
+                            let sent = Some((outcomes, samples));
+                            f.check_local(&request, &outcome.unwrap(), &words, sent);
+                        }
                         Answer::TooLittle => {
                             f.check_failed(outcome, SttJobErrorCode::ProviderFailed, &case);
                         }
@@ -537,7 +561,8 @@ fn each_documented_error_of_scribe_ends_the_dictation_or_moves_it_to_the_local_m
                     f.say(after);
                     let request = f.stop("one", &session);
                     let result = f.release(&request).await.unwrap().unwrap();
-                    f.check_local(&request, &result, &words);
+                    let sent = Some(("failed", SECOND - CHUNK));
+                    f.check_local(&request, &result, &words, sent);
                 } else {
                     let request = f.ends_by_itself(&session).await;
                     let outcome = f.release(&request).await.unwrap();
@@ -589,7 +614,7 @@ fn a_scribe_key_that_cannot_work_opens_no_socket() {
                     f.switches().await;
                     let request = f.stop("one", &session);
                     let result = f.release(&request).await.unwrap().unwrap();
-                    f.check_local(&request, &result, &words);
+                    f.check_local(&request, &result, &words, None);
                 } else {
                     let request = f.ends_by_itself(&session).await;
                     let outcome = f.release(&request).await.unwrap();
@@ -671,7 +696,12 @@ fn a_scribe_session_that_breaks_never_asks_the_provider_again() {
                     f.switches().await;
                     let request = f.stop("one", &session);
                     let result = f.release(&request).await.unwrap().unwrap();
-                    f.check_local(&request, &result, &words);
+                    let sent = match case {
+                        "no upgrade" => ("timeout", 0),
+                        "overflow" | "not upgraded" | "refused upgrade" => ("failed", 0),
+                        _ => ("failed", SECOND - CHUNK),
+                    };
+                    f.check_local(&request, &result, &words, Some(sent));
                 } else {
                     let request = f.ends_by_itself(&session).await;
                     let outcome = f.release(&request).await.unwrap();
@@ -779,6 +809,14 @@ fn the_retry_of_a_scribe_dictation_is_local() {
         assert!(f.heard_locally() == pcm(&words), "not the whole recording");
         let failed = Some(SCRIBE.as_str());
         f.check_row(&request, &result, ("local", LOCAL_MODEL_Q8, failed));
+        // The one connection stays with the entry, next to the RUN that failed and its retry.
+        let saved = saved_requests(&f.db, &result.transcript.id);
+        assert_eq!(saved.len(), 1);
+        assert!(saved[0].starts_with("scribe_v3_live stream failed "));
+        let run = |outcome| format!("{LOCAL_MODEL_Q8} fallback {outcome} {SECOND}");
+        let (coverage, runs) = saved_usage(&f.db, &result.transcript.id);
+        assert_eq!(coverage, "complete unknown");
+        assert_eq!(runs, [run("failed"), run("succeeded")]);
         assert_eq!(f.store.calls(), ["construct", "read"]);
     });
 }
@@ -828,11 +866,12 @@ fn the_longest_scribe_dictation_is_complete_for_the_provider_and_the_local_model
                 peer.committed(commits + 1, "").await;
                 let result = release.await.unwrap().unwrap();
                 assert_eq!(result.transcript.duration_ms, 600_000);
-                f.check_live(&request, &result);
+                f.check_live(&request, &result, words.len());
             } else {
                 tick(LIVE_DRAIN_TIMEOUT).await;
                 let result = release.await.unwrap().unwrap();
-                f.check_local(&request, &result, &words);
+                let sent = Some(("timeout", words.len()));
+                f.check_local(&request, &result, &words, sent);
             }
         });
     }

@@ -1,7 +1,10 @@
 //! What a provider that stops taking messages does to a session, before and after it has
 //! answered the last request.
 
-use std::sync::Arc;
+use std::future::Future;
+use std::pin::pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Wake, Waker};
 use std::time::Duration;
 
 use tokio::time::Instant;
@@ -9,9 +12,13 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::frame::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::Message;
 
-use super::super::{LiveFailure, LIVE_DRAIN_TIMEOUT};
+use super::super::{queue, LiveFailure, LIVE_DRAIN_TIMEOUT};
 use super::harness::*;
+use super::wire::wire;
+use crate::providers::live::fixtures::BinaryFixture;
 use crate::providers::live::transport::WRITE_TIMEOUT;
+use crate::providers::live::LiveAdapter;
+use crate::services::dictation::usage::RecordingUsage;
 
 /// How long the drain may still take when it ends before a stalled write does.
 const REST_OF_DRAIN: Duration = Duration::from_secs(1);
@@ -29,10 +36,14 @@ enum Cause {
 /// Stops a session, blocks everything it still wants to say, and then lets `cause` end it. When
 /// `answer` is given, the provider sends it as the final result first, so that the end frame of
 /// the protocol is what waits. Otherwise the answer to a ping does, unless the session must hear
-/// the provider: it reads nothing while such an answer waits.
-async fn end_by(cause: Cause, answer: Option<&str>) -> (Finished, Duration) {
+/// the provider: it reads nothing while such an answer waits. The connection must be noted with
+/// `outcome`.
+async fn end_by(cause: Cause, answer: Option<&str>, outcome: &'static str) -> (Finished, Duration) {
     let keys = Keys::new();
     let (mut live, mut peer, wire) = wired(Protocol::Binary, keys.current(), STALLS_SOON).await;
+    let opened = Instant::now();
+    live.ingress.push(&speech(0, CHUNK)).unwrap();
+    peer.audio(1).await;
     live.session.stop(Instant::now());
     live.ingress.finish();
     peer.expect(Sent::Finalize).await;
@@ -62,6 +73,8 @@ async fn end_by(cause: Cause, answer: Option<&str>) -> (Finished, Duration) {
             drop(peer);
             let finished = live.session.finished().await;
             assert!(wire.is_closed(), "the session kept the connection");
+            let sent = left(outcome, CHUNK, Some(opened.elapsed()));
+            assert_eq!(live.noted(), sent, "{cause:?}");
             return (finished, blocked.elapsed());
         }
         Cause::Cancel => {
@@ -76,6 +89,8 @@ async fn end_by(cause: Cause, answer: Option<&str>) -> (Finished, Duration) {
             ends(&mut live.session, LIVE_DRAIN_TIMEOUT).await.0
         }
     };
+    let sent = left(outcome, CHUNK, Some(opened.elapsed()));
+    assert_eq!(live.noted(), sent, "{cause:?}");
     let elapsed = blocked.elapsed();
     assert!(wire.is_closed(), "the session kept the connection");
     assert_eq!(peer.rest().await, [], "{cause:?} came too late");
@@ -92,13 +107,13 @@ fn nothing_the_provider_does_after_the_final_result_takes_it_back() {
         (Cause::DrainDeadline, REST_OF_DRAIN),
     ] {
         run(async {
-            let (finished, elapsed) = end_by(cause, Some("todo listo")).await;
+            let (finished, elapsed) = end_by(cause, Some("todo listo"), "succeeded").await;
             assert_text(finished, "todo listo");
             assert_eq!(elapsed, bound, "{cause:?}");
         });
     }
     run(async {
-        let (finished, _) = end_by(Cause::StalledWrite, Some("")).await;
+        let (finished, _) = end_by(Cause::StalledWrite, Some(""), "succeeded").await;
         assert_eq!(finished, Err(LiveFailure::Silence));
     });
 }
@@ -110,7 +125,8 @@ fn a_cancel_or_another_key_after_the_final_result_still_ends_without_it() {
         (Cause::KeyReplaced, LiveFailure::KeyChanged),
     ] {
         run(async {
-            let (finished, elapsed) = end_by(cause, Some("todo listo")).await;
+            // The provider did its work all the same.
+            let (finished, elapsed) = end_by(cause, Some("todo listo"), "succeeded").await;
             assert_eq!(finished, Err(reason));
             assert!(elapsed <= Duration::from_millis(100), "{cause:?}");
         });
@@ -119,17 +135,97 @@ fn a_cancel_or_another_key_after_the_final_result_still_ends_without_it() {
 
 #[test]
 fn before_the_final_result_each_of_them_is_an_error() {
-    for (cause, reason) in [
-        (Cause::ProviderCloses, LiveFailure::ClosedByProvider),
-        (Cause::Disconnect, LiveFailure::Disconnected),
-        (Cause::StalledWrite, LiveFailure::WriteTimeout),
-        (Cause::DrainDeadline, LiveFailure::DrainTimeout),
-        (Cause::Cancel, LiveFailure::Canceled),
-        (Cause::KeyReplaced, LiveFailure::KeyChanged),
+    for (cause, reason, outcome) in [
+        (
+            Cause::ProviderCloses,
+            LiveFailure::ClosedByProvider,
+            "failed",
+        ),
+        (Cause::Disconnect, LiveFailure::Disconnected, "failed"),
+        (Cause::StalledWrite, LiveFailure::WriteTimeout, "timeout"),
+        (Cause::DrainDeadline, LiveFailure::DrainTimeout, "timeout"),
+        (Cause::Cancel, LiveFailure::Canceled, "canceled"),
+        (Cause::KeyReplaced, LiveFailure::KeyChanged, "failed"),
     ] {
         run(async {
-            let (finished, _) = end_by(cause, None).await;
+            let (finished, _) = end_by(cause, None, outcome).await;
             assert_eq!(finished, Err(reason), "{cause:?}");
+        });
+    }
+}
+
+/// Reads the usage at the very moment at which the holder of a session hears that it is over.
+struct Hears {
+    usage: RecordingUsage,
+    noted: Mutex<Vec<Noted>>,
+}
+
+impl Wake for Hears {
+    fn wake(self: Arc<Self>) {
+        self.noted.lock().unwrap().push(noted(&self.usage));
+    }
+}
+
+// Keep: whoever hears that a session is over saves its usage next, also when the task was dropped.
+#[test]
+fn the_connection_is_settled_before_anyone_hears_that_the_session_is_over() {
+    for (reached, expected) in [
+        ("upgrade", left("canceled", 0, None)),
+        ("speech", left("canceled", CHUNK, Some(WRITE_TIMEOUT))),
+        ("goodbye", left("succeeded", CHUNK, Some(WRITE_TIMEOUT))),
+        ("end", left("succeeded", CHUNK, Some(WRITE_TIMEOUT))),
+    ] {
+        run(async {
+            let (wire, client, server) = wire(STALLS_SOON);
+            let adapter = BinaryFixture {
+                origin: "ws://127.0.0.1:9",
+                opened: Some(Box::new(client)),
+            };
+            let usage = RecordingUsage::default();
+            let (queue, mut ingress) = queue(adapter.tail());
+            let key = Arc::new(KEY.into());
+            let (mut session, task) = queue.start(adapter, key, false, usage.clone(), |_| {});
+            let task = tokio::spawn(task);
+            let upgrade = Upgrade::read(Box::new(server)).await;
+            let hears = Arc::new(Hears {
+                usage,
+                noted: Mutex::default(),
+            });
+            {
+                let waker = Waker::from(Arc::clone(&hears));
+                let finished = pin!(session.finished());
+                let waits = finished.poll(&mut Context::from_waker(&waker)).is_pending();
+                assert!(waits, "{reached}");
+            }
+            // What is still on its way is no usage yet.
+            assert_eq!(noted(&hears.usage), Some(("pending", None, None, None)));
+            if reached == "upgrade" {
+                task.abort();
+                settle().await;
+                assert_eq!(*hears.noted.lock().unwrap(), [expected], "{reached}");
+                return;
+            }
+            let mut peer = upgrade.open(Protocol::Binary).await;
+            ingress.push(&speech(0, CHUNK)).unwrap();
+            peer.audio(1).await;
+            tick(WRITE_TIMEOUT).await;
+            if reached != "speech" {
+                ingress.finish();
+                peer.expect(Sent::Finalize).await;
+                if reached == "goodbye" {
+                    peer.fill_the_wire().await;
+                }
+                peer.finalized(0, "todo listo").await;
+                settle().await;
+            }
+            if reached != "end" {
+                assert_eq!(noted(&hears.usage), Some(("pending", None, None, None)));
+                task.abort();
+                settle().await;
+                assert_eq!(session.finished().await, Err(LiveFailure::Canceled));
+            }
+            assert!(wire.is_closed(), "{reached} kept the connection");
+            assert_eq!(*hears.noted.lock().unwrap(), [expected], "{reached}");
         });
     }
 }

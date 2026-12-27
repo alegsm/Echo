@@ -98,6 +98,8 @@ fn the_provider_receives_the_settings_and_every_sample_as_it_was_captured() {
             };
             let mut live = start_scribe(&options, keys.current(), true);
             let upgrade = live.listener.accept().await;
+            let asked_for = [Some(true), None, Some(true)];
+            assert_eq!(live.asked_for(), ("scribe_v3_live", asked_for, Some(2)));
             // Nothing but the end of the request is taken off, so an altered value shows.
             let head = upgrade.head.strip_suffix("\r\n\r\n").unwrap();
             let mut lines = head.split("\r\n");
@@ -143,6 +145,10 @@ fn the_provider_receives_the_settings_and_every_sample_as_it_was_captured() {
             tick(QUIET).await;
             peer.finish(0, "toma nota").await;
             assert_text(live.session.finished().await, "toma nota");
+            // The silence counts, and so does a last chunk that is not full. Nine seconds passed
+            // before the connection was open.
+            let sent = left("succeeded", captured.len(), Some(QUIET));
+            assert_eq!(live.noted(), sent);
         });
     }
 }
@@ -942,9 +948,10 @@ fn a_connection_that_is_refused_or_not_the_providers_never_receives_the_key() {
         // Nothing can listen on port 0, so this fails at once on every system.
         let origin = "ws://127.0.0.1:0";
         let key = Arc::new(KEY.into());
-        let (mut session, _ingress, _) = start_at(Protocol::Scribe, origin, key, None);
+        let (mut session, _ingress, _, usage) = start_at(Protocol::Scribe, origin, key, None);
         let finished = session.finished().await;
         assert_eq!(finished, Err(LiveFailure::ConnectFailed));
+        assert_eq!(noted(&usage), None);
     });
     run(async {
         // The compiled origin over a connection to this test. Nothing resolves its name.
@@ -952,7 +959,7 @@ fn a_connection_that_is_refused_or_not_the_providers_never_receives_the_key() {
         let (client, mut server) = listener.opened().await;
         let mut adapter = ScribeLive::new(&PLAIN);
         adapter.opened = Some(Box::new(client));
-        let (mut session, _ingress, _) = begin(adapter, Arc::new(KEY.into()), true);
+        let (mut session, _ingress, _, usage) = begin(adapter, Arc::new(KEY.into()), true);
         let mut heard = vec![0; 5];
         server.read_exact(&mut heard).await.unwrap();
         assert_eq!(heard[0], 22, "this is not a TLS handshake");
@@ -967,6 +974,7 @@ fn a_connection_that_is_refused_or_not_the_providers_never_receives_the_key() {
         server.write_all(b"HTTP/1.1 400 No\r\n\r\n").await.unwrap();
         let finished = session.finished().await;
         assert_eq!(finished, Err(LiveFailure::ConnectFailed));
+        assert_eq!(noted(&usage), None);
         let _ = server.read_to_end(&mut hello).await;
         assert!(!holds(&hello, KEY), "the key left");
         assert!(!listener.has_connection(), "the session tried again");

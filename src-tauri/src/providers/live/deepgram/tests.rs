@@ -3,6 +3,7 @@ use serde_json::{json, Value};
 use super::*;
 use crate::providers::deepgram::MULTILINGUAL_CODES;
 use crate::providers::live::transport::Endpoint;
+use crate::providers::ProviderId;
 
 const MULTILINGUAL: Nova3Options<'static> = Nova3Options {
     language: None,
@@ -112,8 +113,17 @@ fn the_address_holds_the_settings_in_use_and_nothing_else() {
             phrasebook,
             training_opt_out,
         };
-        let sent = Nova3Live::new(&options).path_and_query();
+        let adapter = Nova3Live::new(&options);
+        let sent = adapter.path_and_query();
         assert!(sent == format!("{base}{expected}{LIVE_PART}"), "{case}");
+        let (model, usage) = adapter.usage();
+        assert_eq!(model, MODEL);
+        assert_eq!(usage.provider, ProviderId::DeepgramNova3);
+        let multilingual = expected.starts_with("multi");
+        assert_eq!(usage.multilingual, Some(multilingual), "{case}");
+        assert_eq!(usage.training_opt_out, Some(training_opt_out), "{case}");
+        assert_eq!(usage.remove_fillers, None);
+        assert_eq!(usage.terms, Some(phrasebook.len()), "{case}");
     }
 }
 
@@ -134,7 +144,9 @@ fn the_longest_address_is_known_and_the_terms_keep_both_limits() {
         assert!(Endpoint::new(adapter.origin(), &sent).is_ok(), "no address");
         assert_eq!(sent.matches("&language_hint=").count(), 63);
         let length = adapter.origin().len() + sent.len();
-        (length, sent.matches("&keyterm=").count())
+        let terms = sent.matches("&keyterm=").count();
+        assert_eq!(adapter.usage().1.terms, Some(terms), "another count");
+        (length, terms)
     };
     assert_eq!(sent(&[]), (168 + 1_103, 0));
     // One character each, four bytes and twelve encoded ones, so 100 use the budget exactly.
@@ -247,8 +259,28 @@ fn fields_echo_does_not_use_may_be_missing_or_of_any_type() {
         let read = adapter.decode(&message.to_string(), false);
         assert!(matches!(read, Ok(Some(LiveEvent::Committed { .. }))));
         let summary = json!({ "type": "Metadata", "duration": value });
-        let read = adapter.decode(&summary.to_string(), true);
-        assert!(matches!(read, Ok(Some(LiveEvent::Finished))));
+        assert_eq!(summed_up(summary), value.as_u64().map(|_| 7_000));
+    }
+    assert_eq!(summed_up(json!({ "type": "Metadata" })), None);
+    for (duration, expected) in [
+        (json!(0), Some(0)),
+        (json!(0.0), Some(0)),
+        (json!(1.5), Some(1_500)),
+        (json!(-1.5), None),
+        (json!(1e300), None),
+        (json!(u64::MAX), None),
+    ] {
+        let summary = json!({ "type": "Metadata", "duration": duration });
+        assert_eq!(summed_up(summary), expected, "{duration}");
+    }
+}
+
+/// The duration of a summary that Echo asked for. It must end the dictation.
+fn summed_up(summary: Value) -> Option<u64> {
+    let mut adapter = Nova3Live::new(&MULTILINGUAL);
+    match adapter.decode(&summary.to_string(), true) {
+        Ok(Some(LiveEvent::Finished { duration_ms })) => duration_ms,
+        _ => panic!("the summary did not end the dictation"),
     }
 }
 

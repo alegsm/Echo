@@ -69,6 +69,8 @@ fn the_provider_receives_the_settings_and_every_sample_as_it_was_captured() {
             };
             let mut live = start_deepgram(&options, keys.current(), true);
             let upgrade = live.listener.accept().await;
+            let asked_for = [Some(true), Some(true), None];
+            assert_eq!(live.asked_for(), ("nova-3-live", asked_for, Some(1)));
             // Nothing but the end of the request is taken off, so an altered value shows.
             let head = upgrade.head.strip_suffix("\r\n\r\n").unwrap();
             let mut lines = head.split("\r\n");
@@ -117,6 +119,10 @@ fn the_provider_receives_the_settings_and_every_sample_as_it_was_captured() {
             assert!(heard == captured, "the audio changed");
             peer.finish(0, "toma nota").await;
             assert_text(live.session.finished().await, "toma nota");
+            // The silence counts, and so does a last chunk that is not full.
+            let samples = Some(captured.len() as u64);
+            let sent = Some(("succeeded", samples, Some(0), Some(1_500)));
+            assert_eq!(live.noted(), sent);
         });
     }
 }
@@ -545,6 +551,17 @@ fn the_summary_or_a_normal_close_completes_a_dictation_without_open_words() {
                     Ok(text) => assert_text(finished, text),
                     Err(failure) => assert_eq!(finished, Err(failure), "{end:?}"),
                 }
+                // The end is an answer, unless it leaves words open. Only the summary says how
+                // much audio that was, whatever became of the words.
+                let outcome = match expected {
+                    Err(LiveFailure::Unfinished) => "failed",
+                    _ => "succeeded",
+                };
+                let reported = matches!(end, End::Summary).then_some(1_500);
+                let sent = Some((outcome, Some(0), Some(0), reported));
+                assert_eq!(live.noted(), sent, "{end:?}");
+                let asked_for = [Some(true), Some(true), None];
+                assert_eq!(live.asked_for(), ("nova-3-live", asked_for, Some(0)));
                 tick(Duration::from_secs(1)).await;
                 assert!(!live.listener.has_connection(), "{end:?} was retried");
             });
@@ -554,15 +571,17 @@ fn the_summary_or_a_normal_close_completes_a_dictation_without_open_words() {
 
 #[test]
 fn nothing_ends_a_dictation_before_its_request_has_left() {
-    // Metadata that comes earlier changes nothing.
+    let mut early = deepgram_summary();
+    early["duration"] = json!(9);
+    // Metadata that comes earlier changes nothing, and its duration is not the one of the end.
     run(async {
         let (mut live, mut peer, _wire) = roomy().await;
-        peer.say(deepgram_summary()).await;
+        peer.say(early.clone()).await;
         peer.say(between(0, 1_000, "uno", true)).await;
         live.shows("uno", "").await;
-        peer.say(deepgram_summary()).await;
+        peer.say(early.clone()).await;
         live.session.stop(Instant::now());
-        peer.say(deepgram_summary()).await;
+        peer.say(early.clone()).await;
         settle().await;
         // The last audio comes after the stop.
         live.ingress.push(&speech(0, CHUNK)).unwrap();
@@ -570,6 +589,9 @@ fn nothing_ends_a_dictation_before_its_request_has_left() {
         peer.audio(1).await;
         peer.finish(1, "dos").await;
         assert_text(live.session.finished().await, "uno dos");
+        let samples = Some(CHUNK as u64);
+        let sent = Some(("succeeded", samples, Some(0), Some(1_500)));
+        assert_eq!(live.noted(), sent);
     });
     // The request has started, but it has not left.
     for closes in [false, true] {
@@ -580,13 +602,14 @@ fn nothing_ends_a_dictation_before_its_request_has_left() {
             stop(&mut live);
             settle().await;
             assert!(wire.is_stalled(), "the request has left");
-            peer.say(deepgram_summary()).await;
+            peer.say(early.clone()).await;
             peer.say(between(0, 1_000, "uno", true)).await;
             live.shows("uno", "").await;
             if closes {
                 peer.send(End::Close1000.message()).await;
                 let finished = live.session.finished().await;
                 assert_eq!(finished, Err(LiveFailure::ClosedByProvider));
+                assert_eq!(live.noted(), left("failed", 0, Some(Duration::ZERO)));
                 return;
             }
             peer.make_room(STALLS_SOON).await;
@@ -611,6 +634,31 @@ fn nothing_ends_a_dictation_before_its_request_has_left() {
             peer.send(end.message()).await;
             let finished = live.session.finished().await;
             assert_eq!(finished, Err(LiveFailure::ClosedByProvider), "{end:?}");
+        });
+    }
+}
+
+// Keep: a number that Deepgram lacks or gets wrong must cost the user nothing.
+#[test]
+fn a_summary_without_a_usable_duration_ends_the_dictation_all_the_same() {
+    for (duration, reported) in [
+        (json!(0), Some(0)),
+        (json!(12.25), Some(12_250)),
+        (json!(-1), None),
+        (json!("1.5"), None),
+        (json!(null), None),
+    ] {
+        run(async {
+            let (mut live, mut peer, _wire) = roomy().await;
+            stop(&mut live);
+            peer.expect(Sent::CloseStream).await;
+            peer.say(between(0, 1_000, "todo listo", true)).await;
+            let mut summary = deepgram_summary();
+            summary["duration"] = duration;
+            peer.say(summary).await;
+            assert_text(live.session.finished().await, "todo listo");
+            let sent = Some(("succeeded", Some(0), Some(0), reported));
+            assert_eq!(live.noted(), sent);
         });
     }
 }
@@ -1091,13 +1139,14 @@ fn a_connection_that_is_not_the_providers_never_receives_the_key() {
         let (client, mut server) = listener.opened().await;
         let mut adapter = Nova3Live::new(&MULTILINGUAL);
         adapter.opened = Some(Box::new(client));
-        let (mut session, _ingress, _) = begin(adapter, Arc::new(KEY.into()), true);
+        let (mut session, _ingress, _, usage) = begin(adapter, Arc::new(KEY.into()), true);
         let mut heard = vec![0; 5];
         server.read_exact(&mut heard).await.unwrap();
         assert_eq!(heard[0], 22, "this is not a TLS handshake");
         drop(server);
         let finished = session.finished().await;
         assert_eq!(finished, Err(LiveFailure::ConnectFailed));
+        assert_eq!(noted(&usage), None);
         assert!(!listener.has_connection(), "the session tried again");
     });
 }

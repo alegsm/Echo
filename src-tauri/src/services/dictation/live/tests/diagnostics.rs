@@ -214,7 +214,7 @@ fn each_session_logs_one_record_without_the_key_or_a_word() {
 }
 
 /// Ends one Scribe session in every way that leaves another record. Each field a provider can fill
-/// holds words that Echo must not repeat.
+/// holds words that Echo must not repeat. The usage is the same with and without the Debug log.
 async fn end_scribe_sessions(debug_log: bool) {
     let start = || start_scribe(&PLAIN, Arc::new(KEY.into()), debug_log);
     let odd = json!({ "message_type": PROVIDER_WORDS, "error": KEY, PROVIDER_WORDS: SPOKEN });
@@ -252,6 +252,8 @@ async fn end_scribe_sessions(debug_log: bool) {
     tick(Duration::from_millis(500)).await;
     peer.finish(1, "").await;
     assert_text(live.session.finished().await, SPOKEN);
+    let open = Some(Duration::from_millis(500));
+    assert_eq!(live.noted(), left("succeeded", 5_600, open));
 
     // Before any audio has left, and after.
     for speaks in [false, true] {
@@ -269,6 +271,9 @@ async fn end_scribe_sessions(debug_log: bool) {
         peer.failure(name).await;
         let finished = live.session.finished().await;
         assert_eq!(finished, Err(LiveFailure::ProviderFailed));
+        let samples = if speaks { CHUNK } else { 0 };
+        let sent = left("failed", samples, Some(Duration::ZERO));
+        assert_eq!(live.noted(), sent);
     }
 
     for (status, failure) in [
@@ -284,6 +289,7 @@ async fn end_scribe_sessions(debug_log: bool) {
             ))
             .await;
         assert_eq!(live.session.finished().await, Err(failure));
+        assert_eq!(live.noted(), left("failed", 0, None));
     }
 
     let mut live = start();
@@ -656,6 +662,9 @@ fn nothing_the_session_can_print_holds_the_key_or_a_word() {
     };
     let key: Arc<ResolvedKey> = Arc::new(KEY.into());
     let endpoint = Endpoint::new("wss://live.invalid", "/fixture?term=nebulosa").unwrap();
+    let finished = LiveEvent::Finished {
+        duration_ms: Some(1_500),
+    };
     let mut printed = vec![
         format!("{:?}", span()),
         format!("{:?}", LiveEvent::Interim(span())),
@@ -667,7 +676,7 @@ fn nothing_the_session_can_print_holds_the_key_or_a_word() {
             }
         ),
         format!("{:?} {:?}", LiveEvent::Refused, LiveEvent::Failed),
-        format!("{:?} {:?}", LiveEvent::Finished, LiveEvent::Overlap),
+        format!("{:?} {:?}", LiveEvent::Overlap, finished),
         format!(
             "{:?}",
             LivePreview {
