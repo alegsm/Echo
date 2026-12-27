@@ -27,8 +27,40 @@ fn filled(unit: &str, bytes: usize) -> String {
     text
 }
 
-fn long_texts(bytes: usize) -> [String; 5] {
-    ["and mañana we go otra vez ", "\"", "\\", "ñ", "👩‍💻"].map(|unit| filled(unit, bytes))
+/// Texts of `bytes` bytes that JSON does not have to escape.
+fn plain_texts(bytes: usize) -> [String; 5] {
+    let repeated = |unit: &str| {
+        let mut text = unit.repeat(bytes / unit.len());
+        text.push_str(&"x".repeat(bytes - text.len()));
+        text
+    };
+    [
+        repeated("then we can all go there again "),
+        repeated("mañana vamos otra vez al año próximo "),
+        filled("and mañana we go otra vez ", bytes),
+        filled("ñ", bytes),
+        filled("👩‍💻", bytes),
+    ]
+}
+
+/// The same, and two texts in which almost every byte needs an escape.
+fn long_texts(bytes: usize) -> impl Iterator<Item = String> {
+    let escaped = ["\"", "\\"].map(|unit| filled(unit, bytes));
+    plain_texts(bytes).into_iter().chain(escaped)
+}
+
+/// Texts of one byte over `bytes` that a cut at `bytes` would split inside their last character.
+fn split_texts(bytes: usize) -> [String; 2] {
+    ["ñ", "👩"].map(|last| {
+        let text = filled("ñ", bytes + 1 - last.len()) + last;
+        assert!(text.len() == bytes + 1 && !text.is_char_boundary(bytes));
+        text
+    })
+}
+
+/// The bytes that an answer with the same text has, which is also what the model reads.
+fn escaped(text: &str) -> usize {
+    json!({ "dictation": text }).to_string().len()
 }
 
 /// Answers with the text it got and an exclamation mark, `delay` after the request.
@@ -68,18 +100,18 @@ async fn attempt(
 #[test]
 fn every_hosted_model_corrects_long_text_with_a_reply_that_takes_seconds() {
     for fixture in MODELS {
-        for bytes in [398, 4096] {
-            for text in long_texts(bytes) {
-                let f = fixture();
-                let sent = echo_after(&f, Duration::from_millis(2_900));
-                let ready = f.polish.ready().unwrap();
-                let mut evaluation = Evaluation::new(Some(&ready), None);
-                let edit = with_paused_time(attempt(&f, &ready, &text, &mut evaluation));
-                // Compared as a flag, so that a failure does not print kilobytes.
-                assert!(edit.is_some_and(|edit| edit.text == format!("{text}!")));
-                assert_eq!(evaluation.notice(), None);
-                assert_eq!(sent.lock().unwrap().len(), 1);
-            }
+        let texts = [398, 4096, 4097].into_iter().flat_map(long_texts);
+        for text in texts.chain(split_texts(4096)).chain(plain_texts(8176)) {
+            let f = fixture();
+            let sent = echo_after(&f, Duration::from_millis(2_900));
+            let ready = f.polish.ready().unwrap();
+            let mut evaluation = Evaluation::new(Some(&ready), None);
+            let edit = with_paused_time(attempt(&f, &ready, &text, &mut evaluation));
+            // Compared as a flag, so that a failure does not print kilobytes.
+            let whole = edit.is_some_and(|edit| edit.text == format!("{text}!"));
+            assert!(whole, "{} bytes, {} escaped", text.len(), escaped(&text));
+            assert_eq!(evaluation.notice(), None);
+            assert_eq!(sent.lock().unwrap().len(), 1);
         }
     }
 }
@@ -89,9 +121,7 @@ fn every_hosted_model_corrects_long_text_with_a_reply_that_takes_seconds() {
 #[test]
 fn one_byte_over_the_limit_sends_nothing_and_says_so() {
     for fixture in MODELS {
-        let split = format!("{}ñ", filled("ñ", 4095));
-        assert!(split.len() == 4097 && !split.is_char_boundary(4096));
-        for text in long_texts(4097).into_iter().chain([split]) {
+        for text in long_texts(8177).chain(split_texts(8176)) {
             let f = fixture();
             f.polish.mock_transport(Arc::new(|_| panic!("sent")));
             let ready = f.polish.ready().unwrap();
@@ -114,10 +144,18 @@ fn the_output_cap_follows_the_escaped_text_between_fixed_ends() {
         (filled("ñ", 398), 414, [833, 465, 465]),
         (filled("ñ", 4096), 4112, [5140, 4626, 4626]),
         (quotes, 8182, [10_226, 9204, 9204]),
-        // Longer than any text that is sent.
-        (filled("\\", 5000), 9990, [10_240, 9216, 9216]),
+        (filled("\\", 4097), 8184, [10_230, 9207, 9207]),
+        // The longest text that is sent, and the longest answer that still gets its eighth.
+        (filled("ñ", 8176), 8192, [10_240, 9216, 9216]),
+        (filled("\\", 4101), 8192, [10_240, 9216, 9216]),
+        // Only a text of up to 4,096 bytes is sent with a cap that leaves less than that.
+        (
+            format!("a b c d {}", "\"".repeat(4088)),
+            8200,
+            [10_240, 9216, 9216],
+        ),
     ] {
-        assert_eq!(json!({ "dictation": text }).to_string().len(), escaped);
+        assert_eq!(self::escaped(&text), escaped);
         for (model, field, cap) in [
             (Gpt, "max_completion_tokens", gpt),
             (Haiku, "max_tokens", haiku),
@@ -127,7 +165,7 @@ fn the_output_cap_follows_the_escaped_text_between_fixed_ends() {
             let body = wire::serialize(route, &text, Language::Mixed, &Instructions::Low);
             let body: Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(body[field], cap, "{model:?} {escaped}");
-            assert!(cap > escaped || escaped > 9216);
+            assert!(cap > escaped);
         }
         for route in [Route::Onivo, Route::S1] {
             let body = wire::serialize(route, &text, Language::English, &Instructions::Low);
@@ -137,11 +175,12 @@ fn the_output_cap_follows_the_escaped_text_between_fixed_ends() {
     }
 }
 
-// Keep: every text up to the limit fits, whatever it escapes to and with the longest Custom text. One
-// byte more of text or of request is skipped for its own reason. Its key is not read, and the model
-// stays permitted.
+// Keep: a text over 4,096 bytes is sent only when the output cap has room for its whole escaped
+// answer and an eighth more. A shorter one is sent whatever it escapes to. Both fit beside the
+// longest Custom text. One byte more of text, of answer or of request is skipped for its own reason.
+// Its key is not read, nothing is noted as sent, and the model stays permitted.
 #[test]
-fn the_longest_text_fits_beside_the_longest_custom_instructions() {
+fn the_longest_text_and_answer_fit_beside_the_longest_custom_instructions() {
     let longest = format!("{}x", "\"".repeat(custom_capacity() / 2));
     assert_eq!(custom_size(&longest), custom_capacity());
     let language = Language::Bilingual;
@@ -150,18 +189,32 @@ fn the_longest_text_fits_beside_the_longest_custom_instructions() {
         let empty = Instructions::Custom("".into());
         let used = wire::serialize(Route::Hosted(model), &text, language, &empty).len();
         let spare = 32 * 1024 - used;
+        let (answer, budget) = (filled("\\", 4101), Some("request_budget"));
+        let short = format!("a b c d {}", "\"".repeat(4088));
+        assert_eq!((answer.len(), escaped(&answer)), (4101, 8192));
+        assert_eq!((short.len(), escaped(&short)), (4096, 8200));
         for (text, custom, skipped) in [
             (text.clone(), longest.clone(), None),
-            (filled("\\", 4097), longest.clone(), Some("too_long")),
+            (filled("\\", 4097), longest.clone(), None),
+            (filled("ñ", 8176), longest.clone(), None),
+            (filled("ñ", 8177), longest.clone(), Some("too_long")),
+            (answer.clone(), longest.clone(), None),
+            (format!("{answer}x"), longest.clone(), budget),
+            (short.clone(), longest.clone(), None),
+            (format!("{short}x"), longest.clone(), budget),
+            (filled("\"", 8176), longest.clone(), budget),
+            (filled("\"", 8177), longest.clone(), Some("too_long")),
             // No Custom text that can be saved is this long. It fills the request to its limit.
             (text.clone(), "x".repeat(spare), None),
-            (text, "x".repeat(spare + 1), Some("request_budget")),
+            (text, "x".repeat(spare + 1), budget),
         ] {
             let f = fixture();
             let sent = echo_after(&f, Duration::ZERO);
             let ready = f.polish.ready().unwrap();
             let (sink, records) = diagnostic_sink();
+            let usage = RecordingUsage::default();
             let mut evaluation = Evaluation::new(Some(&ready), Some(&sink));
+            evaluation.measure(&usage);
             let instructions = Instructions::Custom(custom.clone().into());
             let edit = with_paused_time(ready.evaluate_for(
                 &text,
@@ -186,6 +239,7 @@ fn the_longest_text_fits_beside_the_longest_custom_instructions() {
             records.expect(printed(model), stage, outcome, skipped.unwrap_or("none"));
             let sent = sent.lock().unwrap();
             assert_eq!(sent.len(), usize::from(fits));
+            assert_eq!(noted(&usage).is_some(), fits);
             assert!(sent.iter().all(|body| parts(body).0.contains(&custom)));
             assert_eq!(f.store.calls().is_empty(), !fits);
             assert!(Arc::ptr_eq(&ready, &f.polish.ready().unwrap()));
@@ -556,9 +610,11 @@ fn only_a_hosted_skip_or_timeout_gives_a_notice() {
 }
 
 // Keep: the checks before the request give the same notice as the table above says, so none of them
-// ends as another status.
+// ends as another status. A long text passes the same checks, before its size is weighed.
 #[test]
 fn text_that_echo_may_not_send_is_skipped_with_a_notice() {
+    let control = filled("\"", 8175) + "\u{7}";
+    let three_words = format!("three short words {}", "\"".repeat(8000));
     for fixture in MODELS {
         for (text, language, writes, skip) in [
             (
@@ -574,6 +630,8 @@ fn text_that_echo_may_not_send_is_skipped_with_a_notice() {
                 None,
                 Skip::Controls,
             ),
+            (&control, Language::English, None, Skip::Controls),
+            (&three_words, Language::English, None, Skip::TooShort),
             (
                 "we visit the market today",
                 Language::English,

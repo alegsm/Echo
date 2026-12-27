@@ -475,14 +475,16 @@ Dynamic requires exactly English and Spanish for AI Correction, in either order.
 | Limit | Local | Hosted |
 | --- | --- | --- |
 | Time for one pass | 1 second | 3 seconds |
-| Text after Replacements | 384 bytes | 4,096 bytes |
+| Text after Replacements | 384 bytes | 8,176 bytes, see below |
 | Serialized request | 1,392 bytes | 32 KiB |
 | Reply | 16 KiB | 64 KiB |
 | Output cap | 144 tokens | From the text, see below |
 
 The local request limit follows from the 2,048 tokens of context of the local models: one token per request byte, 512 for chat markers and 144 for output. Custom instructions have the same capacity for every model, which the local limits set.
 
-The hosted output cap grows with the text, as the answer has to escape it in JSON, plus one eighth for edits. It counts one token per byte, which is more than ordinary text needs. GPT-6 Luna gets 144 to 9,216 tokens and Haiku 5.5 gets 256 to 9,216. GPT-OSS 20B gets 512 to 10,240, because hidden reasoning may need part of it. These are Echo's own ceilings, not limits that a provider documents. A longer text can use more tokens and cost more.
+The hosted output cap grows with the text, as the answer has to escape it in JSON, plus one eighth for edits. It counts one token per byte, which is more than ordinary text needs. GPT-6 Luna gets 144 to 9,216 tokens and Haiku 5.5 gets 256 to 9,216. GPT-OSS 20B gets 512 to 10,240, because hidden reasoning may need part of it. These are Echo's own ceilings, not limits that a provider documents. No test shows that a provider accepts them or answers in time. A longer text can use more tokens and cost more.
+
+Echo weighs the text as the model gets it, `{"dictation":"…"}`. That adds 16 bytes, and one more for each quote and backslash. Above 4,096 bytes of text, those bytes plus one eighth must fit in 9,216 tokens, which allows 8,192 bytes. So 8,176 bytes fit only without a quote or backslash, and 4,097 bytes fit with up to 4,079 of them. A text that needs more is skipped as `request_budget`, before Echo reads the key. A text of up to 4,096 bytes skips only this check, and its cap stops at the maximum. The other input checks, the permission and the serialized request limit still apply.
 
 The [wire adapters](../src-tauri/src/services/polish/wire.rs) require one completed assistant answer within the reply limit. S1-mini returns plain text. ONIVO and Hosted AI Correction return a JSON object containing exactly one string field named `dictation`. Echo rejects blank text. It also rejects NUL characters because [clipboard delivery](../src-tauri/src/commands/clipboard.rs) cannot publish them. The time limit includes decoding.
 
@@ -959,7 +961,7 @@ Routes are `none`, `onivo`, `s1` and `hosted`. Only a hosted line has one more f
 | `protection_unavailable`, `invalid_range` | Echo could not tell which parts of the text Replacements wrote. |
 | `unsupported_language` | The model does not correct the language of the dictation. |
 | `too_short`, `too_long`, `controls` | The text had fewer than four words, was too long or held a control character or line separator. |
-| `request_budget` | The request would have been over its size budget. |
+| `request_budget` | The serialized request would have been over its limit, or a hosted text above 4,096 bytes could have needed an escaped answer over 9,216 tokens. |
 
 The reasons from `http_400` to `reply_cut` are only for hosted requests and mean the same for every hosted model. They come from the status, the connection, the size and the field that says why the model stopped, never from the provider’s text or headers. `replacement_changed` is also only for hosted requests. It is the only one of these hosted reasons that depends on the corrected text. The line never carries the Replacement, its length or its position. A cut reply has `stop_reason` `max_tokens` from Anthropic, `status` `incomplete` with the reason `max_output_tokens` from OpenAI, or `finish_reason` `length` from Groq. Groq does not document that value, so Echo assumes it from the OpenAI-compatible format. A reply that stopped for another reason, such as a content filter, is `malformed_reply`. With `outcome=failed` the permission continues. With `outcome=revoked` the reason names the status only when that answer ended the permission: `http_401`, `http_403` or, for Haiku 5.5 and GPT-6 Luna, `http_404`. If the user or a key change ended it first, the reason stays `none`, even when an answer arrives afterwards. A 200 answer that Echo cannot use is `failed` with `reply_cut`, `malformed_reply` or `replacement_changed`. Echo looks for Replacements only in a finished text it could read, so the first two come first. A request that passes the deadline is `timeout` with `none`. Local models report every failed request as `backend` and a cut reply as `malformed_reply`.
 

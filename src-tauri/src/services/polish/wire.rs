@@ -10,6 +10,9 @@ use crate::storage::CorrectionReport;
 pub(super) const LOCAL_TOKENS: usize = 144;
 /// The largest output cap for an answer of a hosted model.
 const HOSTED_TOKENS: usize = 9 * 1024;
+/// The longest text, in bytes, that a hosted model gets although its escaped answer may need more
+/// than `HOSTED_TOKENS`.
+const ALWAYS_ANSWERED: usize = 4 * 1024;
 
 pub(super) fn request(
     route: Route,
@@ -17,16 +20,27 @@ pub(super) fn request(
     language: Language,
     instructions: &Instructions,
 ) -> Option<Vec<u8>> {
+    let (system, user) = instructions.compose(route, language, text);
+    if matches!(route, Route::Hosted(_))
+        && text.len() > ALWAYS_ANSWERED
+        && answer_tokens(&user) > HOSTED_TOKENS
+    {
+        return None;
+    }
     // Bound both layers of escaping and even non-prompt fields before dispatch.
-    let bytes = serialize(route, text, language, instructions);
+    let bytes = body(route, &system, &user);
     (bytes.len() <= route.limits().request).then_some(bytes)
 }
 
-/// The output cap of `route` for an answer to `user`, which holds the text as the answer has to
-/// write it. A token stands for at least one byte, so the bytes of the text and an eighth more
-/// leave room for an edit. A cap that is too small would cut the answer.
+/// The room for an answer to `user`, which holds the text as the answer has to write it. A token
+/// stands for at least one byte, so the bytes of the text and an eighth more leave room for an edit.
+fn answer_tokens(user: &str) -> usize {
+    user.len() + user.len() / 8
+}
+
+/// The output cap of `route` for an answer to `user`. A cap that is too small would cut the answer.
 fn output_cap(route: Route, user: &str) -> usize {
-    let answer = |least| (user.len() + user.len() / 8).clamp(least, HOSTED_TOKENS);
+    let answer = |least| answer_tokens(user).clamp(least, HOSTED_TOKENS);
     match route {
         Route::Onivo | Route::S1 => LOCAL_TOKENS,
         Route::Hosted(HostedModel::Luna) => answer(144),
@@ -55,7 +69,11 @@ pub(super) fn serialize(
     instructions: &Instructions,
 ) -> Vec<u8> {
     let (system, user) = instructions.compose(route, language, text);
-    let tokens = output_cap(route, &user);
+    body(route, &system, &user)
+}
+
+fn body(route: Route, system: &str, user: &str) -> Vec<u8> {
+    let tokens = output_cap(route, user);
     let mut payload = match route {
         Route::S1 => json!({"chat_template_kwargs":{"enable_thinking":false},"temperature":0}),
         Route::Onivo => json!({

@@ -42,27 +42,39 @@ fn check(
 }
 
 // Keep: a model may need seconds for its answer, and that answer still replaces the text in History
-// and in the one paste.
+// and in the one paste. So does the answer to a text of more than 4,096 bytes, which goes out whole.
 #[test]
 fn an_edit_that_takes_more_than_a_second_is_saved_and_delivered_once() {
+    let long: &str = "we all heard them "
+        .repeat(228)
+        .trim_end()
+        .to_owned()
+        .leak();
+    assert_eq!(long.len(), 4103);
+    let long_edit: &str = format!("{long}.").leak();
     tauri::async_runtime::block_on(async {
-        let f = Fixture::new(words(SPOKEN));
-        let hosted = HostedFixture::gpt();
-        let calls = Arc::new(AtomicUsize::new(0));
-        hosted.reply_after(Duration::from_millis(1_200), REPLACED, EDIT, calls.clone());
-        f.allow_groq_correction(&hosted);
-        let (request, result) = f.dictate("first").await;
-        let result = result.unwrap();
-        check(&f, &request, &result, EDIT, None, "attempted");
-        // This reply says nothing about its usage.
-        assert_eq!(
-            saved_corrections(&f.db, &result.transcript.id),
-            [
-                "attempted complete",
-                "groq openai/gpt-oss-20b final final succeeded possible",
-            ]
-        );
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        for (spoken, replaced, edit, delay) in [
+            (SPOKEN, REPLACED, EDIT, Duration::from_millis(1_200)),
+            (long, long, long_edit, Duration::ZERO),
+        ] {
+            let f = Fixture::new(words(spoken));
+            let hosted = HostedFixture::gpt();
+            let calls = Arc::new(AtomicUsize::new(0));
+            hosted.reply_after(delay, replaced, edit, calls.clone());
+            f.allow_groq_correction(&hosted);
+            let (request, result) = f.dictate("first").await;
+            let result = result.unwrap();
+            check(&f, &request, &result, edit, None, "attempted");
+            // This reply says nothing about its usage.
+            assert_eq!(
+                saved_corrections(&f.db, &result.transcript.id),
+                [
+                    "attempted complete",
+                    "groq openai/gpt-oss-20b final final succeeded possible",
+                ]
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        }
     });
 }
 
@@ -151,16 +163,29 @@ fn a_stalled_correction_gives_the_replaced_text_once_or_nothing_after_a_cancel()
     });
 }
 
-// Keep: a text over the limit is delivered whole and at once, and the user hears why it was not
-// corrected. A recording that starts while the instructions cannot be read is not corrected either.
+// Keep: a text that is over the limit after Replacements, or whose escaped answer would be, is
+// delivered whole and at once, and the user hears why it was not corrected. A recording that starts
+// while the instructions cannot be read is not corrected either.
 #[test]
 fn a_text_that_is_too_long_is_delivered_unchanged_with_a_notice() {
     tauri::async_runtime::block_on(async {
-        let long = "we all heard them ".repeat(228).trim_end().to_owned();
-        assert!(long.len() > 4096);
+        // As spoken, each of them is short enough.
+        let long = "we all heard sample today "
+            .repeat(293)
+            .trim_end()
+            .to_owned();
+        let quoted = format!("{SPOKEN} {}", "\"".repeat(4075));
+        let replaced = |text: &str| text.replace(SPOKEN, REPLACED);
+        assert!(long.len() < 8176 && replaced(&long).len() > 8176);
+        let escaped = |text: &str| json!({ "dictation": text }).to_string().len();
+        assert_eq!(
+            [&quoted, &replaced(&quoted)].map(|t| escaped(t)),
+            [8192, 8194]
+        );
         for (spoken, text, notice) in [
-            (long.as_str(), long.as_str(), Some("skipped")),
-            (SPOKEN, REPLACED, None),
+            (long.as_str(), replaced(&long), Some("skipped")),
+            (quoted.as_str(), replaced(&quoted), Some("skipped")),
+            (SPOKEN, REPLACED.to_owned(), None),
         ] {
             let f = Fixture::new(words(spoken));
             let hosted = HostedFixture::gpt();
@@ -171,7 +196,11 @@ fn a_text_that_is_too_long_is_delivered_unchanged_with_a_notice() {
                 db.execute_batch("DELETE FROM polish_preferences").unwrap();
             }
             let (request, result) = f.dictate("first").await;
-            check(&f, &request, &result.unwrap(), text, notice, "skipped");
+            let result = result.unwrap();
+            check(&f, &request, &result, &text, notice, "skipped");
+            // No request is saved with the entry.
+            let saved = saved_corrections(&f.db, &result.transcript.id);
+            assert_eq!(saved, ["skipped complete"]);
             assert!(hosted.store.calls().is_empty());
         }
     });

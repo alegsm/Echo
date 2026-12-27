@@ -200,11 +200,11 @@ fn eligibility_precedes_dispatch_even_for_escaped_json() {
             input.text = text.into();
             skipped(&input, &selection, &access, reason);
         }
-        // A hosted request has room for every eligible text.
-        if route == Route::Onivo {
-            input.text = format!("one two three four {}", "\"".repeat(350));
-            skipped(&input, &selection, &access, Skip::RequestBudget);
-        }
+        // Quotes within the text limit can still need more room than the route has.
+        let quotes = if route == Route::Onivo { 350 } else { 4079 };
+        input.text = format!("one two three four {}", "\"".repeat(quotes));
+        assert!(input.text.len() <= route.limits().text);
+        skipped(&input, &selection, &access, Skip::RequestBudget);
         input.text = "más de cuatro palabras aquí".into();
         input.protected.push(2..3);
         skipped(&input, &selection, &access, Skip::InvalidRange);

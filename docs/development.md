@@ -421,7 +421,7 @@ The [limit tests](../src-tauri/src/services/polish/tests/hosted/limits.rs) cover
 cargo test --offline --manifest-path src-tauri/Cargo.toml --locked --lib hosted::limits
 ```
 
-They check bilingual, quote-heavy and backslash-heavy texts at 4,096 and 4,097 bytes, the output caps, the reply limit, and a lookup, request or reply that stalls until three seconds have passed. The [dictation tests](../src-tauri/src/commands/stt/segments_tests/fallback_delivery/correction.rs) check History, the one delivery and the notice with a real clock. These tests use synthetic replies. They cannot show how long a provider takes, what it charges, or that it accepts these output caps.
+They check English, Spanish, mixed, accented and emoji texts at 4,096, 4,097, 8,176 and 8,177 bytes, quote-heavy and backslash-heavy texts around the room for their escaped answer, the output caps, the request limit, the reply limit, and a lookup, request or reply that stalls until three seconds have passed. The [dictation tests](../src-tauri/src/commands/stt/segments_tests/fallback_delivery/correction.rs) check History, the one delivery and the notice with a real clock. These tests use synthetic replies. They cannot show how long a provider takes, what it charges, or that it accepts these output caps.
 
 ## Required checks
 

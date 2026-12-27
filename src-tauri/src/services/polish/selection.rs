@@ -72,7 +72,9 @@ pub(super) const LOCAL: Limits = Limits {
 /// Limits of Echo, not of any provider.
 pub(super) const HOSTED: Limits = Limits {
     time: Duration::from_secs(3),
-    text: 4 * 1024,
+    // `{"dictation":""}` takes 16 bytes. With them, the longest text without an escape has 8 KiB,
+    // the most that `wire` can leave an eighth more for.
+    text: 8 * 1024 - 16,
     request: 32 * 1024,
     reply: 64 * 1024,
 };
