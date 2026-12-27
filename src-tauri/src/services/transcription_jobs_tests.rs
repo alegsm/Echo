@@ -223,6 +223,7 @@ fn cancellation_and_disposal_fence_history_and_unsaved_delivery() {
 #[test]
 fn polish_commit_selects_one_record_after_storage_and_allows_cancel_during_write() {
     use crate::{
+        services::dictation::usage::CorrectionStarts,
         services::polish::{HostedModel, ModelId, Ready},
         storage::{
             test_support::{initialized, transcript},
@@ -282,10 +283,14 @@ fn polish_commit_selects_one_record_after_storage_and_allows_cancel_during_write
             let held = storage.transcript_writer(None);
             let pending = scope.spawn(|| {
                 started.send(()).unwrap();
-                let request = if hosted.is_some() {
-                    CorrectionRequest::Hosted(HostedModel::Luna)
+                let (request, started) = if hosted.is_some() {
+                    let luna = HostedModel::Luna;
+                    let started = CorrectionStarts::Final(luna);
+                    (CorrectionRequest::Hosted(luna), started)
                 } else {
-                    CorrectionRequest::Local(ModelId::Onivo, CorrectionPurpose::Final)
+                    let (model, drafted) = (ModelId::Onivo, false);
+                    let request = CorrectionRequest::Local(model, CorrectionPurpose::Final);
+                    (request, CorrectionStarts::Local { model, drafted })
                 };
                 let usage = UsageSnapshot {
                     speech: UsageCoverage::Unmeasured,
@@ -297,7 +302,7 @@ fn polish_commit_selects_one_record_after_storage_and_allows_cancel_during_write
                         outcome: "succeeded",
                         reported: CorrectionReport::default(),
                     }],
-                    previewed: false,
+                    started,
                 };
                 let write = storage.corrected_transcript_writer(original.into(), None, Some(usage));
                 jobs.commit_transcript(

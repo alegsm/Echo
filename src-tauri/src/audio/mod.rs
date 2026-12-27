@@ -35,7 +35,8 @@ use backend::{CaptureBackend, CpalCaptureBackend};
 use gate::CaptureGate;
 pub(crate) use tail_level::{tail_level, TailLevel};
 pub(crate) use types::{
-    level_clock_ms, AudioLevel, LevelSink, LEVEL_INTERVAL, LEVEL_LIFETIME, MAXIMUM_SEGMENTS,
+    level_clock_ms, AudioLevel, LevelSink, LEVEL_INTERVAL, LEVEL_LIFETIME,
+    MAXIMUM_CAPTURE_DURATION, MAXIMUM_SEGMENTS,
 };
 pub(crate) use wav::encode_wav;
 

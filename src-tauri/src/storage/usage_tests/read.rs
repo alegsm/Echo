@@ -66,9 +66,18 @@ pub(super) fn matrix() -> Vec<Measured> {
         let read = matches!(outcome, "succeeded" | "failed");
         let said = |value| Some(value).filter(|_| read);
         let whole = [said(36), said(4), None, said(16)];
+        // What Haiku reads from its cache and writes to it is no part of its input.
+        let written = [said(36), said(40), said(0), said(16)];
         let hosted = |model, reported| {
             let request = CorrectionRequest::Hosted(model);
             vec![correction(request, outcome, reported)]
+        };
+        let live = |model, reported, purposes: &[CorrectionPurpose]| {
+            let request = |purpose: &_| CorrectionRequest::HostedLive(model, *purpose);
+            let purposes = purposes.iter();
+            purposes
+                .map(|purpose| correction(request(purpose), outcome, reported))
+                .collect()
         };
         let local = |model, purposes: &[CorrectionPurpose]| {
             let request = |purpose: &_| CorrectionRequest::Local(model, *purpose);
@@ -80,16 +89,17 @@ pub(super) fn matrix() -> Vec<Measured> {
         for corrections in [
             hosted(HostedModel::Gpt, whole),
             hosted(HostedModel::Luna, whole),
-            // What Haiku reads from its cache and writes to it is no part of its input.
-            hosted(HostedModel::Haiku, [said(36), said(40), said(0), said(16)]),
+            hosted(HostedModel::Haiku, written),
+            live(HostedModel::Gpt, whole, &[Preview, Preview, Final]),
+            live(HostedModel::Luna, whole, &[Preview]),
+            live(HostedModel::Haiku, written, &[Final]),
             local(ModelId::Onivo, &[Preview, Preview, Final]),
             // The draft became the final text, so nothing else was sent.
             local(ModelId::Onivo, &[Preview]),
             local(ModelId::S1, &[Final, Final]),
         ] {
             let mut new = submitted(&id(&all), ProviderId::GroqWhisperTurbo, nothing, true);
-            new.2.previewed = (corrections.iter())
-                .any(|sent| matches!(sent.request, CorrectionRequest::Local(_, Preview)));
+            new.2.started = CorrectionStarts::told_by(&corrections).unwrap();
             new.2.correction = UsageCorrection::Attempted { lost: false };
             new.2.corrections = corrections;
             assert!(new.2.is_valid(&new.0, false));
@@ -100,10 +110,10 @@ pub(super) fn matrix() -> Vec<Measured> {
 }
 
 /// By ID, the words, the options and the quantities of an attempt.
-type Told = BTreeMap<String, (String, [Option<bool>; 3], BTreeMap<String, String>)>;
+pub(super) type Told = BTreeMap<String, (String, [Option<bool>; 3], BTreeMap<String, String>)>;
 
 /// What the tables hold about the attempts of an entry.
-fn stored(db: &Connection, id: &str) -> Told {
+pub(super) fn stored(db: &Connection, id: &str) -> Told {
     let mut query = db
         .prepare(
             "SELECT attempt_id,stage||' '||provider||' '||model||' '||mode||' '||purpose||' '
@@ -121,7 +131,7 @@ fn stored(db: &Connection, id: &str) -> Told {
 }
 
 /// The same from what was read.
-fn told(entry: &EntryUsage) -> Told {
+pub(super) fn told(entry: &EntryUsage) -> Told {
     let attempts = entry.attempts.iter().map(|attempt| {
         let group = &attempt.group;
         let words = [

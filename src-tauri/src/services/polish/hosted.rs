@@ -236,7 +236,11 @@ impl Sender {
             return Err(Status::Revoked);
         }
         *stage = Stage::TransportInvoked;
-        let mut attempt = usage.map(|usage| usage.correcting(self.grant.model_id, deadline));
+        let model = self.grant.model_id;
+        let mut attempt = usage.map(|(usage, live)| match live {
+            None => usage.correcting(model, deadline),
+            Some(purpose) => usage.correcting_live(model, purpose, deadline),
+        });
         let mut refused = |refusal| {
             *stage = Stage::Refused(refusal);
             if let Some(attempt) = attempt.take() {

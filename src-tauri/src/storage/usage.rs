@@ -24,7 +24,7 @@ pub(crate) use reconcile::Reconciliation;
 
 use super::TranscriptRecord;
 use crate::providers::{groq, live, ProviderId};
-use crate::services::dictation::usage::{MAX_ATTEMPTS, MAX_CORRECTIONS, MAX_LOCAL_CORRECTIONS};
+use crate::services::dictation::usage::{CorrectionStarts, MAX_ATTEMPTS, MAX_LOCAL_CORRECTIONS};
 use crate::services::polish::{HostedModel, ModelId};
 
 /// The longest audio a local engine takes at once, in samples.
@@ -71,7 +71,7 @@ pub(crate) struct UsageBasis {
     pub speech: SpeechBasis,
     pub speech_lost: bool,
     pub correction: UsageCorrection,
-    /// Whether a draft was sent to the correction model, also when that request is lost.
+    /// Whether a local model was sent a draft, also when that request is lost.
     pub previewed: bool,
 }
 
@@ -461,7 +461,7 @@ impl UsageAttempt {
     }
 }
 
-/// Which text a local model was sent: a draft while the user spoke, or a part of the final text.
+/// Which text a model was sent: a draft while the user spoke, or the final text or a part of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CorrectionPurpose {
     Preview,
@@ -477,10 +477,13 @@ impl CorrectionPurpose {
     }
 }
 
-/// The model that a correction went to. A hosted model only gets the final text.
+/// The model that a correction went to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CorrectionRequest {
+    /// The final text, for a model that gets nothing else.
     Hosted(HostedModel),
+    /// All of a draft or the final text, for a model that gets both.
+    HostedLive(HostedModel, CorrectionPurpose),
     Local(ModelId, CorrectionPurpose),
 }
 
@@ -488,21 +491,21 @@ impl CorrectionRequest {
     /// The company of a hosted model, as usage names it.
     pub(crate) fn provider(self) -> &'static str {
         match self {
-            Self::Hosted(model) => model.provider_name(),
+            Self::Hosted(model) | Self::HostedLive(model, _) => model.provider_name(),
             Self::Local(..) => "local",
         }
     }
 
     pub(crate) fn model(self) -> &'static str {
         match self {
-            Self::Hosted(model) => model.id(),
+            Self::Hosted(model) | Self::HostedLive(model, _) => model.id(),
             Self::Local(model, _) => model.id(),
         }
     }
 
     pub(crate) const fn hosted(self) -> Option<HostedModel> {
         match self {
-            Self::Hosted(model) => Some(model),
+            Self::Hosted(model) | Self::HostedLive(model, _) => Some(model),
             Self::Local(..) => None,
         }
     }
@@ -510,7 +513,7 @@ impl CorrectionRequest {
     const fn purpose(self) -> CorrectionPurpose {
         match self {
             Self::Hosted(_) => CorrectionPurpose::Final,
-            Self::Local(_, purpose) => purpose,
+            Self::HostedLive(_, purpose) | Self::Local(_, purpose) => purpose,
         }
     }
 }
@@ -572,16 +575,22 @@ impl CorrectionAttempt {
             && known.all(|value| i64::try_from(value).is_ok())
     }
 
-    /// A recording whose drafts were corrected while the user spoke says so on every correction.
+    /// A recording whose drafts were corrected while the user spoke says so on every correction. A
+    /// hosted model has that from its request, and a local one from whether it was sent a draft.
     fn dispatched(&self, previewed: bool) -> Dispatched {
+        let live = match self.request {
+            CorrectionRequest::Hosted(_) => false,
+            CorrectionRequest::HostedLive(..) => true,
+            CorrectionRequest::Local(..) => previewed,
+        };
         Dispatched {
             stage: "correction",
             provider: self.request.provider(),
             model: self.request.model(),
-            mode: if previewed { "live" } else { "final" },
+            mode: if live { "live" } else { "final" },
             purpose: self.request.purpose().as_str(),
             charge: match self.request {
-                CorrectionRequest::Hosted(_) => "possible",
+                CorrectionRequest::Hosted(_) | CorrectionRequest::HostedLive(..) => "possible",
                 CorrectionRequest::Local(..) => "free",
             },
             multilingual: None,
@@ -619,37 +628,30 @@ pub(crate) struct UsageSnapshot {
     /// The speech of the recording.
     pub attempts: Vec<UsageAttempt>,
     pub corrections: Vec<CorrectionAttempt>,
-    /// Whether a draft was sent to the correction model, also when that request is lost.
-    pub previewed: bool,
+    /// The corrections that started, also those that are lost.
+    pub started: CorrectionStarts,
 }
 
 impl UsageSnapshot {
-    /// Whether `corrections` can belong to one recording, which keeps its correction model. What is
-    /// lost explains a missing request, never a wrong one.
+    /// Whether `corrections` can belong to one recording that started these. What is lost explains a
+    /// missing request, never a wrong one.
     fn corrections_agree(&self, live: bool) -> bool {
-        let corrections = &self.corrections;
-        let model = |attempt: &CorrectionAttempt| attempt.request.model();
-        let hosted = (corrections.iter()).any(|attempt| attempt.request.hosted().is_some());
-        let most = if hosted {
-            MAX_CORRECTIONS
-        } else {
-            MAX_LOCAL_CORRECTIONS
-        };
-        let draft = (corrections.iter())
-            .any(|attempt| attempt.request.purpose() == CorrectionPurpose::Preview);
-        // A correction or a draft that was sent is there, unless it is known to be lost.
+        let (corrections, started) = (&self.corrections, self.started);
         let present = match self.correction {
             UsageCorrection::Attempted { lost } => {
-                lost || (!corrections.is_empty() && self.previewed == draft)
+                started != CorrectionStarts::Nothing
+                    && if lost {
+                        started.explain(corrections)
+                    } else {
+                        started.are_all_in(corrections)
+                    }
             }
-            _ => corrections.is_empty() && !self.previewed,
+            _ => started == CorrectionStarts::Nothing && corrections.is_empty(),
         };
         present
-            && corrections.len() <= most
-            && corrections.windows(2).all(|two| model(&two[0]) == model(&two[1]))
-            && (self.previewed || !draft)
-            // No hosted model gets a draft, and the draft of a live session is not corrected.
-            && !(self.previewed && (hosted || live))
+            && corrections.len() <= MAX_LOCAL_CORRECTIONS
+            // No local model gets the drafts of a live session.
+            && !(live && started.drafted_locally())
             && corrections.iter().all(CorrectionAttempt::is_possible)
     }
 
@@ -785,7 +787,7 @@ fn insert(connection: &Connection, id: &str, usage: &UsageSnapshot) -> rusqlite:
         add(attempt.id, start, attempt.outcome, attempt.units())?;
     }
     for attempt in &usage.corrections {
-        let start = attempt.dispatched(usage.previewed);
+        let start = attempt.dispatched(usage.started.drafted_locally());
         add(attempt.id, start, attempt.outcome, attempt.units())?;
     }
     Ok(())

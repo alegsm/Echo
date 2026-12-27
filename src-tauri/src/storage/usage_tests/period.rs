@@ -2,11 +2,11 @@
 use super::read::{at, keep_everything, matrix, unchecked, NOW};
 use super::*;
 
-const YEAR: (&str, &str) = ("9998-01-01T00:00:00Z", "9999-01-01T00:00:00Z");
+pub(super) const YEAR: (&str, &str) = ("9998-01-01T00:00:00Z", "9999-01-01T00:00:00Z");
 
 /// A group in words, its attempts, and per kind the attempts and the sum of each source. An
 /// unavailable one has no sum.
-type Summed = BTreeMap<String, (u64, BTreeMap<(String, String), (u64, Option<u64>)>)>;
+pub(super) type Summed = BTreeMap<String, (u64, BTreeMap<(String, String), (u64, Option<u64>)>)>;
 
 /// The words of a group in SQL. An option that does not apply is a dash.
 const WORDS: &str = "stage||' '||provider||' '||model||' '||mode||' '||purpose||' '||outcome||' '
@@ -34,7 +34,7 @@ fn words(group: &UsageGroup) -> String {
 }
 
 /// What SQLite adds up, apart from the code under test.
-fn summed(db: &Connection) -> Summed {
+pub(super) fn summed(db: &Connection) -> Summed {
     let mut all = Summed::new();
     let sql = format!("SELECT {WORDS},count(*) FROM transcript_usage_attempts GROUP BY 1");
     for row in rows(db, &sql) {
@@ -65,7 +65,7 @@ fn summed(db: &Connection) -> Summed {
 }
 
 /// The same from what was read. Checks that no attempt is missing from any kind.
-fn told(totals: &UsageTotals) -> Summed {
+pub(super) fn told(totals: &UsageTotals) -> Summed {
     let groups = totals.groups.iter().map(|(group, of)| {
         let mut kinds = BTreeMap::new();
         assert_eq!(of.kinds.len(), 14);

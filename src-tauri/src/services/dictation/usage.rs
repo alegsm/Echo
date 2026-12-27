@@ -2,6 +2,9 @@
 //! its text, kept in memory until its History entry is saved. It holds counts, choices, model names
 //! and random IDs, never audio, text, keys or replies.
 mod settlement;
+mod starts;
+#[cfg(test)]
+mod starts_tests;
 
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -12,6 +15,8 @@ use tokio::{sync::watch, time::Instant};
 
 use settlement::Noted;
 pub(crate) use settlement::{Outcomes, Settled, Unsettled};
+pub(crate) use starts::CorrectionStarts;
+use starts::Started;
 
 use super::{MAX_SEAM_REPAIRS, MAX_SEGMENTS};
 use crate::providers::ProviderId;
@@ -35,13 +40,10 @@ pub(crate) const MAX_ATTEMPTS: usize = {
     }
 };
 
-/// The most final corrections one recording can send to a hosted model. Only recognized speech is
-/// corrected, also after a retry or a recovery, and a correction is never sent again.
-pub(crate) const MAX_CORRECTIONS: usize = 1;
-
 /// The most requests to a local correction model that are kept for one recording. A dictation asks
 /// for at most `MAX_SEGMENTS` answers that it keeps, and this holds three times as many. Speech
-/// that changes again and again can need more, and then the rest is marked as lost.
+/// that changes again and again can need more, and then the rest is marked as lost. A hosted model
+/// gets far fewer, and `CorrectionStarts` limits those.
 pub(crate) const MAX_LOCAL_CORRECTIONS: usize = 3 * MAX_SEGMENTS;
 
 /// The usage of one recording. Its retry, its recovery and its local fallback share it. A
@@ -64,11 +66,12 @@ struct Ledger {
     /// is written.
     sending: AtomicUsize,
     corrections: Attempts<CorrectionAttempt>,
-    /// Whether a correction was sent, noted or not. Until then nothing touches `corrections`.
-    corrected: AtomicBool,
-    /// Whether one of them was for a draft. It stays when the row of that one is lost.
-    previewed: AtomicBool,
+    /// The corrections that were sent, noted or not. Until there is one, nothing touches
+    /// `corrections`. It stays when a row is lost.
+    started: Started,
 }
+
+type Followed<T> = (Vec<T>, Vec<watch::Receiver<Option<T>>>);
 
 struct Attempts<T> {
     noted: Mutex<Vec<Noted<T>>>,
@@ -101,10 +104,10 @@ impl<T> Attempts<T> {
 }
 
 impl<T: Clone> Attempts<T> {
-    /// Keeps the first `most` attempts.
-    fn note(&self, most: usize, attempt: T) -> Option<usize> {
+    /// Keeps the first `most` attempts. `fits` is asked while nobody else can add one.
+    fn note(&self, most: usize, attempt: T, fits: impl FnOnce() -> bool) -> Option<usize> {
         self.with(|attempts| {
-            (attempts.len() < most).then(|| {
+            (attempts.len() < most && fits()).then(|| {
                 attempts.push(Noted::new(attempt));
                 attempts.len() - 1
             })
@@ -118,16 +121,34 @@ impl<T: Clone> Attempts<T> {
         }
     }
 
-    /// All attempts as they are now, and the outcomes that are still to come.
-    fn followed(&self) -> (Vec<T>, Vec<watch::Receiver<Option<T>>>) {
+    /// All attempts as they are now, and the outcomes that are still to come. `beside` is read at
+    /// the same moment, also when the attempts are lost.
+    fn followed<R>(&self, beside: impl Fn() -> R) -> (Followed<T>, R) {
         let all = self.with(|attempts| {
             let known = attempts.iter().map(|noted| noted.attempt.clone()).collect();
-            Some((
-                known,
-                attempts.iter_mut().filter_map(Noted::follow).collect(),
-            ))
+            let open = attempts.iter_mut().filter_map(Noted::follow).collect();
+            Some(((known, open), beside()))
         });
-        all.unwrap_or_default()
+        all.unwrap_or_else(|| (Default::default(), beside()))
+    }
+}
+
+impl Ledger {
+    /// Adds the row of a correction that made what started `reserved`. One that does not belong to
+    /// this recording gets no row, and neither does one that a later one overtook.
+    fn add(&self, request: CorrectionRequest, reserved: Option<CorrectionStarts>) -> Option<usize> {
+        let Some(reserved) = reserved else {
+            self.corrections.lost.store(true, Ordering::Release);
+            return None;
+        };
+        let attempt = CorrectionAttempt {
+            id: uuid::Uuid::new_v4(),
+            request,
+            outcome: "pending",
+            reported: CorrectionReport::default(),
+        };
+        let in_turn = || self.started.is_in_turn(reserved);
+        (self.corrections).note(MAX_LOCAL_CORRECTIONS, attempt, in_turn)
     }
 }
 
@@ -312,33 +333,34 @@ impl RecordingUsage {
 
     /// Notes a final correction by `model` right before its request starts. It has until `deadline`.
     pub(crate) fn correcting(&self, model: HostedModel, deadline: Instant) -> Correcting {
-        self.correct(CorrectionRequest::Hosted(model), MAX_CORRECTIONS, deadline)
+        self.correct(CorrectionRequest::Hosted(model), deadline)
     }
 
-    /// The same for a local model, which also gets drafts.
+    /// The same when `model` also gets the drafts of this recording.
+    pub(crate) fn correcting_live(
+        &self,
+        model: HostedModel,
+        purpose: CorrectionPurpose,
+        deadline: Instant,
+    ) -> Correcting {
+        self.correct(CorrectionRequest::HostedLive(model, purpose), deadline)
+    }
+
+    /// The same for a local model.
     pub(crate) fn correcting_locally(
         &self,
         model: ModelId,
         purpose: CorrectionPurpose,
         deadline: Instant,
     ) -> Correcting {
-        if purpose == CorrectionPurpose::Preview {
-            self.ledger.previewed.store(true, Ordering::Release);
-        }
-        let request = CorrectionRequest::Local(model, purpose);
-        self.correct(request, MAX_LOCAL_CORRECTIONS, deadline)
+        self.correct(CorrectionRequest::Local(model, purpose), deadline)
     }
 
-    /// Keeps `most` requests like `request`.
-    fn correct(&self, request: CorrectionRequest, most: usize, deadline: Instant) -> Correcting {
-        self.ledger.corrected.store(true, Ordering::Release);
-        let attempt = CorrectionAttempt {
-            id: uuid::Uuid::new_v4(),
-            request,
-            outcome: "pending",
-            reported: CorrectionReport::default(),
-        };
-        let position = self.ledger.corrections.note(most, attempt);
+    /// The start comes before the row, so it is known also when the row is lost.
+    fn correct(&self, request: CorrectionRequest, deadline: Instant) -> Correcting {
+        let position = self
+            .ledger
+            .add(request, self.ledger.started.reserve(request));
         Correcting {
             ledger: self.ledger.clone(),
             position,
@@ -361,7 +383,7 @@ impl RecordingUsage {
             samples,
             hosted,
         };
-        let position = self.ledger.speech.note(MAX_ATTEMPTS, attempt);
+        let position = self.ledger.speech.note(MAX_ATTEMPTS, attempt, || true);
         Pending {
             ledger: self.ledger.clone(),
             position,
@@ -382,25 +404,25 @@ impl RecordingUsage {
         // was counted before is either seen here or has noted its RUN. Writing a zero more, rather
         // than reading, puts the two in one order.
         let sending = ledger.sending.fetch_add(0, Ordering::AcqRel) > 0;
-        let (attempts, speech) = ledger.speech.followed();
+        let ((attempts, speech), ()) = ledger.speech.followed(|| ());
         let speech_lost = sending || ledger.speech.lost.load(Ordering::Acquire);
-        let corrected = ledger.corrected.load(Ordering::Acquire);
-        let (corrections, corrected_later) = if corrected {
-            ledger.corrections.followed()
-        } else {
-            Default::default()
+        let ((corrections, corrected_later), started) = match ledger.started.now() {
+            CorrectionStarts::Nothing => Default::default(),
+            _ => ledger.corrections.followed(|| ledger.started.now()),
         };
         let basis = UsageBasis {
             speech: SpeechBasis::of(record, live),
             speech_lost,
             correction: match notice {
-                _ if corrected => UsageCorrection::Attempted {
-                    lost: ledger.corrections.lost.load(Ordering::Acquire),
+                _ if started != CorrectionStarts::Nothing => UsageCorrection::Attempted {
+                    // A request can have started and wait for its row.
+                    lost: ledger.corrections.lost.load(Ordering::Acquire)
+                        || !started.are_all_in(&corrections),
                 },
                 Some(Notice::Skipped) => UsageCorrection::Skipped,
                 _ => self.correction,
             },
-            previewed: corrected && ledger.previewed.load(Ordering::Acquire),
+            previewed: started.drafted_locally(),
         };
         let outcomes = Outcomes {
             speech,
@@ -419,7 +441,7 @@ impl RecordingUsage {
             correction: basis.correction,
             attempts,
             corrections,
-            previewed: basis.previewed,
+            started,
         };
         (snapshot, unsettled)
     }
@@ -647,6 +669,27 @@ mod tests {
         assert_eq!(over.attempts.len(), 903);
         assert_eq!(over.correction, UsageCorrection::Attempted { lost: false });
         assert!(over.is_valid(&record, false));
+
+        // So do 120 drafts of a hosted model and the final text after them, also when the local
+        // model that took over is tried again.
+        let usage = RecordingUsage::default();
+        (0..301).for_each(|_| drop(groq(&usage, UsagePurpose::Segment)));
+        for n in 0..602 {
+            fall_back(&usage.clone());
+            if n < 120 {
+                let draft = CorrectionPurpose::Preview;
+                usage
+                    .correcting_live(HostedModel::Haiku, draft, later())
+                    .settle("failed", TOKENS);
+            }
+        }
+        let last = CorrectionPurpose::Final;
+        drop(usage.correcting_live(HostedModel::Haiku, last, later()));
+        let full = usage.snapshot(&record, false, None);
+        assert_eq!((full.attempts.len(), full.corrections.len()), (903, 121));
+        assert_eq!(full.speech, UsageCoverage::Complete);
+        assert_eq!(full.correction, UsageCorrection::Attempted { lost: false });
+        assert!(full.is_valid(&record, false));
     }
 
     // Keep: a recording that corrects its text again and again keeps the first requests, and only
@@ -751,7 +794,11 @@ mod tests {
             };
             assert!(left.corrections.iter().all(is_final), "{case}");
             let lost = case != "no draft";
-            assert_eq!(left.previewed, lost, "{case}");
+            let known = CorrectionStarts::Local {
+                model: ModelId::Onivo,
+                drafted: lost,
+            };
+            assert_eq!(left.started, known, "{case}");
             let known = UsageCorrection::Attempted { lost };
             assert_eq!(left.correction, known, "{case}");
             assert_eq!(left.speech, UsageCoverage::Complete, "{case}");
@@ -781,15 +828,19 @@ mod tests {
         .into_iter()
         .flat_map(|case| {
             let haiku = CorrectionRequest::Hosted(HostedModel::Haiku);
+            let live = CorrectionRequest::HostedLive(HostedModel::Haiku, CorrectionPurpose::Final);
             let draft = CorrectionRequest::Local(ModelId::S1, CorrectionPurpose::Preview);
-            [(case, haiku), (case, draft)]
+            [(case, haiku), (case, live), (case, draft)]
         }) {
-            // Only a hosted model is held to one request.
+            // Only a hosted model is held to one final request.
             if (case, request.hosted()) == ("second", None) {
                 continue;
             }
             let start = |usage: &RecordingUsage, deadline| match request {
                 CorrectionRequest::Hosted(model) => usage.correcting(model, deadline),
+                CorrectionRequest::HostedLive(model, purpose) => {
+                    usage.correcting_live(model, purpose, deadline)
+                }
                 CorrectionRequest::Local(model, purpose) => {
                     usage.correcting_locally(model, purpose, deadline)
                 }
@@ -1250,7 +1301,12 @@ mod tests {
                         usage.corrections.truncate(1);
                         usage.corrections[0].request = gpt
                     }),
-                    ("a draft nobody sent", |_, usage| usage.previewed = false),
+                    ("a draft nobody sent", |_, usage| {
+                        usage.started = CorrectionStarts::Local {
+                            model: ModelId::Onivo,
+                            drafted: false,
+                        }
+                    }),
                     ("skipped but drafted", |_, usage| {
                         usage.corrections.clear();
                         usage.correction = UsageCorrection::Skipped

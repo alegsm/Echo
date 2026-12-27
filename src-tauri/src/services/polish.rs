@@ -695,8 +695,9 @@ enum Stage {
 /// This guard never receives transcript, request or response bytes in production.
 pub(crate) struct Evaluation<'a> {
     diagnostics: Option<&'a Diagnostics>,
-    /// Where the request to a hosted model is noted.
-    usage: Option<&'a RecordingUsage>,
+    /// Where the request to a hosted model is noted, and what it is for when that model also gets
+    /// drafts. No recording asks for that yet.
+    usage: Option<(&'a RecordingUsage, Option<CorrectionPurpose>)>,
     /// The same for one request to a local model.
     local: Option<Measured<'a>>,
     route: Option<Route>,
@@ -723,7 +724,13 @@ impl<'a> Evaluation<'a> {
     /// Notes the request in `usage` if a hosted model is asked. The requests to a local model are
     /// noted one by one in `Local::evaluate`.
     pub(crate) fn measure(&mut self, usage: &'a RecordingUsage) {
-        self.usage = Some(usage);
+        self.usage = Some((usage, None));
+    }
+
+    /// The same for a hosted model that also gets drafts.
+    #[cfg(test)]
+    fn measure_live(&mut self, usage: &'a RecordingUsage, purpose: CorrectionPurpose) {
+        self.usage = Some((usage, Some(purpose)));
     }
 
     /// What notes the request to a local model, for the moment it is permitted to start. The request

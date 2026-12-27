@@ -5,6 +5,7 @@ use super::{
     trial::{grade, Grade},
     *,
 };
+use crate::services::dictation::usage::CorrectionStarts;
 use bytes::Bytes;
 use serde_json::{json, Value};
 use std::{cell::Cell, future::pending, time::Duration};
@@ -1633,12 +1634,13 @@ fn a_local_reply_is_noted_once_with_the_counts_it_gives() {
                 let noted = usage.snapshot(&record, false, None);
                 let sent = UsageCorrection::Attempted { lost: false };
                 assert_eq!(noted.correction, sent, "{case} {route:?}");
-                assert_eq!(noted.previewed, release.is_none());
+                let model = route.local().unwrap();
+                let drafted = release.is_none();
+                assert_eq!(noted.started, CorrectionStarts::Local { model, drafted });
                 assert!(noted.is_valid(&record, false), "{case} {route:?}");
                 let [attempt] = &noted.corrections[..] else {
                     panic!("not one request: {case} {route:?}");
                 };
-                let model = route.local().unwrap();
                 assert_eq!(attempt.request, CorrectionRequest::Local(model, purpose));
                 assert_eq!(attempt.outcome, outcome, "{case} {route:?}");
                 let [input, cached_input, output] = counts;
@@ -1706,13 +1708,14 @@ fn a_local_correction_that_never_starts_is_not_noted() {
             let noted = usage.snapshot(&record, false, None);
             assert!(noted.corrections.is_empty(), "{case} {route:?}");
             assert_eq!(noted.correction, UsageCorrection::Unknown, "{case}");
-            assert!(!noted.previewed, "{case} {route:?}");
+            assert_eq!(noted.started, CorrectionStarts::Nothing, "{case} {route:?}");
         }
     }
 }
 
 pub(super) mod hosted {
     mod limits;
+    mod usage;
     use super::super::{hosted as hosted_transport, HostedModel::*};
     use super::*;
     use crate::providers::keys::{

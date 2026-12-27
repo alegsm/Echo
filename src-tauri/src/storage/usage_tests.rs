@@ -3,12 +3,13 @@ use super::*;
 use crate::providers::ProviderId;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use crate::services::dictation::usage::Sending;
-use crate::services::dictation::usage::{LiveStream, RecordingUsage, Submitted};
+use crate::services::dictation::usage::{CorrectionStarts, LiveStream, RecordingUsage, Submitted};
 use crate::services::polish::{HostedModel, ModelId};
 use rusqlite::{ffi, types::Value};
 use std::collections::BTreeMap;
 use std::ffi::{c_char, c_int, c_void, CStr};
 
+mod live;
 mod period;
 mod read;
 
@@ -651,7 +652,7 @@ fn measured(id: &str, model: &'static str, hosted: Option<&str>) -> Measured {
             })
             .into(),
         corrections: vec![],
-        previewed: false,
+        started: CorrectionStarts::Nothing,
     };
     assert!(usage.is_valid(&record, false));
     (record, Some(stages), usage)
@@ -1203,6 +1204,14 @@ fn corrections_are_saved_once_beside_the_speech_and_leave_with_their_entry() {
             reported,
         )]
     };
+    let live = |model, purpose, outcome, reported| {
+        correction(
+            CorrectionRequest::HostedLive(model, purpose),
+            outcome,
+            reported,
+        )
+    };
+    let drafted = |model, drafted| CorrectionStarts::Local { model, drafted };
     let local = |model, purpose, outcome, [input, cached, output]: [Option<u64>; 3]| {
         let request = CorrectionRequest::Local(model, purpose);
         correction(request, outcome, [input, cached, None, output])
@@ -1219,9 +1228,12 @@ fn corrections_are_saved_once_beside_the_speech_and_leave_with_their_entry() {
         vec![input(all), cached(part), output(written), billed(None)]
     };
     let counted = [Some(36), Some(0), Some(16)];
-    for ((sent, previewed), lost, coverage, dispatch, expected) in [
+    for ((sent, started), lost, coverage, dispatch, expected) in [
         (
-            (hosted(Gpt, "succeeded", whole), false),
+            (
+                hosted(Gpt, "succeeded", whole),
+                CorrectionStarts::Final(Gpt),
+            ),
             false,
             "complete",
             "groq openai/gpt-oss-20b final possible",
@@ -1233,7 +1245,7 @@ fn corrections_are_saved_once_beside_the_speech_and_leave_with_their_entry() {
             ]],
         ),
         (
-            (hosted(Luna, "failed", whole), false),
+            (hosted(Luna, "failed", whole), CorrectionStarts::Final(Luna)),
             false,
             "complete",
             "openai gpt-6-luna final possible",
@@ -1245,7 +1257,10 @@ fn corrections_are_saved_once_beside_the_speech_and_leave_with_their_entry() {
             ]],
         ),
         (
-            (hosted(Haiku, "succeeded", written), false),
+            (
+                hosted(Haiku, "succeeded", written),
+                CorrectionStarts::Final(Haiku),
+            ),
             false,
             "complete",
             "anthropic claude-haiku-5-5 final possible",
@@ -1258,7 +1273,10 @@ fn corrections_are_saved_once_beside_the_speech_and_leave_with_their_entry() {
             ]],
         ),
         (
-            (hosted(Haiku, "timeout", [None; 4]), false),
+            (
+                hosted(Haiku, "timeout", [None; 4]),
+                CorrectionStarts::Final(Haiku),
+            ),
             false,
             "complete",
             "anthropic claude-haiku-5-5 final possible",
@@ -1271,14 +1289,20 @@ fn corrections_are_saved_once_beside_the_speech_and_leave_with_their_entry() {
             ]],
         ),
         (
-            (hosted(Luna, "canceled", [None; 4]), false),
+            (
+                hosted(Luna, "canceled", [None; 4]),
+                CorrectionStarts::Final(Luna),
+            ),
             false,
             "complete",
             "openai gpt-6-luna final possible",
             vec![vec![input(None), cached(None), output(None), billed(None)]],
         ),
         (
-            (hosted(Luna, "pending", [None; 4]), false),
+            (
+                hosted(Luna, "pending", [None; 4]),
+                CorrectionStarts::Final(Luna),
+            ),
             false,
             "incomplete",
             "openai gpt-6-luna final possible",
@@ -1287,7 +1311,7 @@ fn corrections_are_saved_once_beside_the_speech_and_leave_with_their_entry() {
         (
             (
                 hosted(Luna, "succeeded", [None, None, None, Some(0)]),
-                false,
+                CorrectionStarts::Final(Luna),
             ),
             true,
             "incomplete",
@@ -1299,7 +1323,67 @@ fn corrections_are_saved_once_beside_the_speech_and_leave_with_their_entry() {
                 billed(Some(0)),
             ]],
         ),
-        ((vec![], false), true, "incomplete", "", vec![]),
+        (
+            (vec![], CorrectionStarts::Final(Luna)),
+            true,
+            "incomplete",
+            "",
+            vec![],
+        ),
+        // Of a hosted model that got drafts too, each row says so itself.
+        (
+            (
+                vec![
+                    live(Luna, Preview, "succeeded", whole),
+                    live(Luna, Preview, "timeout", [None; 4]),
+                    live(Luna, Final, "failed", [Some(0), None, None, Some(0)]),
+                ],
+                CorrectionStarts::Live {
+                    model: Luna,
+                    previews: 2,
+                    ended: true,
+                },
+            ),
+            false,
+            "complete",
+            "openai gpt-6-luna live possible",
+            vec![
+                vec![
+                    input(Some(36)),
+                    cached(Some(4)),
+                    output(Some(16)),
+                    billed(Some(16)),
+                ],
+                vec![input(None), cached(None), output(None), billed(None)],
+                vec![
+                    input(Some(0)),
+                    cached(None),
+                    output(Some(0)),
+                    billed(Some(0)),
+                ],
+            ],
+        ),
+        // All its drafts are lost.
+        (
+            (
+                vec![live(Haiku, Final, "succeeded", written)],
+                CorrectionStarts::Live {
+                    model: Haiku,
+                    previews: 3,
+                    ended: true,
+                },
+            ),
+            true,
+            "incomplete",
+            "anthropic claude-haiku-5-5 live possible",
+            vec![vec![
+                input(Some(36)),
+                cached(Some(40)),
+                write(Some(0)),
+                output(Some(16)),
+                billed(Some(16)),
+            ]],
+        ),
         (
             (
                 vec![
@@ -1309,7 +1393,7 @@ fn corrections_are_saved_once_beside_the_speech_and_leave_with_their_entry() {
                     local(ModelId::Onivo, Final, "timeout", [None; 3]),
                     local(ModelId::Onivo, Final, "succeeded", [Some(0); 3]),
                 ],
-                true,
+                drafted(ModelId::Onivo, true),
             ),
             false,
             "complete",
@@ -1328,7 +1412,7 @@ fn corrections_are_saved_once_beside_the_speech_and_leave_with_their_entry() {
                     local(ModelId::S1, Final, "succeeded", counted),
                     local(ModelId::S1, Final, "pending", [None; 3]),
                 ],
-                false,
+                drafted(ModelId::S1, false),
             ),
             false,
             "incomplete",
@@ -1337,7 +1421,10 @@ fn corrections_are_saved_once_beside_the_speech_and_leave_with_their_entry() {
         ),
         // The draft itself is lost, and the rest still says that there was one.
         (
-            (vec![local(ModelId::S1, Final, "succeeded", counted)], true),
+            (
+                vec![local(ModelId::S1, Final, "succeeded", counted)],
+                drafted(ModelId::S1, true),
+            ),
             true,
             "incomplete",
             "local s1-mini live free",
@@ -1357,7 +1444,7 @@ fn corrections_are_saved_once_beside_the_speech_and_leave_with_their_entry() {
             );
             new.2.correction = UsageCorrection::Attempted { lost };
             new.2.corrections = sent.clone();
-            new.2.previewed = previewed;
+            new.2.started = started;
             assert!(new.2.is_valid(&new.0, false));
             let speech = new.2.attempts.len();
             append_measured(&storage, new).unwrap();
@@ -1381,7 +1468,8 @@ fn corrections_are_saved_once_beside_the_speech_and_leave_with_their_entry() {
                 .map(|sent| {
                     let id = sent.id.to_string();
                     let purpose = match sent.request {
-                        CorrectionRequest::Local(_, Preview) => "preview",
+                        CorrectionRequest::HostedLive(_, Preview)
+                        | CorrectionRequest::Local(_, Preview) => "preview",
                         _ => "final",
                     };
                     let words = [&id, dispatch, purpose, sent.outcome];
@@ -1534,8 +1622,7 @@ fn an_entry_is_saved_once_without_the_usage_that_failed() {
         };
         mixed.2.correction = UsageCorrection::Attempted { lost: false };
         mixed.2.corrections = if trigger.contains("billable") {
-            // A live session has no corrected drafts.
-            mixed.2.previewed = !live;
+            // No local model gets the drafts of a live session.
             let first = if live {
                 CorrectionPurpose::Final
             } else {
@@ -1550,6 +1637,7 @@ fn an_entry_is_saved_once_without_the_usage_that_failed() {
             let haiku = CorrectionRequest::Hosted(HostedModel::Haiku);
             vec![correction(haiku, "succeeded", [Some(1); 4])]
         };
+        mixed.2.started = CorrectionStarts::told_by(&mixed.2.corrections).unwrap();
         assert!(mixed.2.is_valid(&mixed.0, live));
         let result = append_measured(&storage, mixed);
         assert_eq!(set(None, std::ptr::null_mut()), ffi::SQLITE_OK);
