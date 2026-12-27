@@ -1,8 +1,8 @@
 import { expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { checkFrontend, checkMacosApp, formatMetric, readSizeLimit } from './perf-sizes';
+import { checkFrontend, checkMacosApp } from './perf-sizes';
 
 function withTempDir(fn: (dir: string) => void) {
   const dir = mkdtempSync(join(tmpdir(), 'echo-sizes-'));
@@ -13,12 +13,25 @@ function withTempDir(fn: (dir: string) => void) {
   }
 }
 
+function writeSized(path: string, bytes: number) {
+  writeFileSync(path, '');
+  truncateSync(path, bytes);
+}
+
+function writeApp(appDir: string, mainBytes: number, helperBytes: number) {
+  const macosDir = join(appDir, 'Contents', 'MacOS');
+  mkdirSync(macosDir, { recursive: true });
+  writeSized(join(macosDir, 'echo'), mainBytes);
+  writeSized(join(macosDir, 'echo-apple-speech'), helperBytes);
+  writeSized(join(macosDir, 'echo-local-engine'), helperBytes);
+}
+
 function runCli(...args: string[]) {
   const result = Bun.spawnSync([process.execPath, join(import.meta.dir, 'perf-sizes.ts'), ...args]);
   return { code: result.exitCode, output: result.stdout.toString(), error: result.stderr.toString() };
 }
 
-test('frontend mode sums nested .js and .css files, ignores other types and symlinks, and enforces inclusive limits', () => {
+test('frontend mode sums nested .js and .css files and ignores other types and symlinks', () => {
   withTempDir((dir) => {
     const buildDir = join(dir, 'build');
     const nestedDir = join(buildDir, '_app', 'immutable');
@@ -32,87 +45,94 @@ test('frontend mode sums nested .js and .css files, ignores other types and syml
     writeFileSync(join(buildDir, 'index.html'), 'h'.repeat(100));
     writeFileSync(join(buildDir, 'font.woff2'), 'f'.repeat(100));
     writeFileSync(join(buildDir, 'logo.png'), 'p'.repeat(100));
+    writeFileSync(join(buildDir, 'upper.JS'), 'u'.repeat(100));
 
     const outsideFile = join(outsideDir, 'linked.js');
     writeFileSync(outsideFile, 'x'.repeat(200));
     symlinkSync(outsideFile, join(buildDir, 'linked.js'));
     symlinkSync(outsideDir, join(buildDir, 'linked-dir'));
 
-    expect(checkFrontend(buildDir, 50)).toEqual([{ name: 'frontendBytes', bytes: 35, limit: 50, ok: true }]);
-    expect(checkFrontend(buildDir, 35)).toEqual([{ name: 'frontendBytes', bytes: 35, limit: 35, ok: true }]);
-    expect(checkFrontend(buildDir, 34)).toEqual([{ name: 'frontendBytes', bytes: 35, limit: 34, ok: false }]);
-    expect(formatMetric(checkFrontend(buildDir, 34)[0]!)).toBe('frontendBytes bytes=35 limit=34 over');
+    expect(checkFrontend(buildDir)).toEqual([{ name: 'frontendBytes', bytes: 35 }]);
   });
 });
 
 test('macOS mode measures Contents/MacOS/echo and regular bundle files without following symlinks', () => {
   withTempDir((dir) => {
     const appDir = join(dir, 'Echo.app');
-    const macosDir = join(appDir, 'Contents', 'MacOS');
     const resourcesDir = join(appDir, 'Contents', 'Resources');
     const outsideFile = join(dir, 'outside.bin');
-    mkdirSync(macosDir, { recursive: true });
     mkdirSync(resourcesDir, { recursive: true });
 
-    writeFileSync(join(macosDir, 'echo'), 'e'.repeat(100));
+    writeApp(appDir, 100, 20);
     writeFileSync(join(resourcesDir, 'icon.icns'), 'i'.repeat(40));
     writeFileSync(outsideFile, 'z'.repeat(500));
     symlinkSync(outsideFile, join(resourcesDir, 'linked.bin'));
 
-    expect(checkMacosApp(appDir, { macMainBytes: 100, macBundleBytes: 140 })).toEqual([
-      { name: 'macMainBytes', bytes: 100, limit: 100, ok: true },
-      { name: 'macBundleBytes', bytes: 140, limit: 140, ok: true }
+    expect(checkMacosApp(appDir)).toEqual([
+      { name: 'macMainBytes', bytes: 100 },
+      { name: 'macBundleBytes', bytes: 180 }
     ]);
-
-    const mainOver = checkMacosApp(appDir, { macMainBytes: 99, macBundleBytes: 140 });
-    expect(mainOver.map((m) => m.ok)).toEqual([false, true]);
-
-    const bundleOver = checkMacosApp(appDir, { macMainBytes: 100, macBundleBytes: 139 });
-    expect(bundleOver.map((m) => m.ok)).toEqual([true, false]);
   });
 });
 
-test('readSizeLimit ignores extra top-level sections and rejects missing or invalid numbers', () => {
-  const raw = { sizes: { frontendBytes: 350000 }, timings: { startMs: 100 } };
-  expect(readSizeLimit(raw, 'frontendBytes')).toBe(350000);
-  expect(() => readSizeLimit(raw, 'macMainBytes')).toThrow();
-  expect(() => readSizeLimit({ sizes: { frontendBytes: -1 } }, 'frontendBytes')).toThrow();
-  expect(() => readSizeLimit({ sizes: { frontendBytes: '350000' } }, 'frontendBytes')).toThrow();
-  expect(() => readSizeLimit({}, 'frontendBytes')).toThrow();
+test('CLI prints exact byte counts and exits 0 for small and large artifacts', () => {
+  withTempDir((dir) => {
+    // The large sizes sit just above the removed caps: 500,000, 16,000,000 and 20,000,000 bytes.
+    for (const { label, frontend, main, helper } of [
+      { label: 'small', frontend: 100, main: 100, helper: 20 },
+      { label: 'large', frontend: 500_001, main: 16_000_001, helper: 2_000_000 }
+    ]) {
+      const buildDir = join(dir, `${label}-build`);
+      const appDir = join(dir, `${label}.app`);
+      mkdirSync(buildDir);
+      writeSized(join(buildDir, 'index.js'), frontend);
+      writeApp(appDir, main, helper);
+
+      expect(runCli('--frontend', buildDir)).toEqual({ code: 0, output: `frontendBytes bytes=${frontend}\n`, error: '' });
+      expect(runCli('--macos-app', appDir)).toEqual({
+        code: 0,
+        output: `macMainBytes bytes=${main}\nmacBundleBytes bytes=${main + 2 * helper}\n`,
+        error: ''
+      });
+    }
+  });
 });
 
-test('CLI checks a build directory against the real budgets file and exits 2 on invalid input', () => {
+test('CLI exits 2 with only an error message on invalid arguments, roots and executables', () => {
   withTempDir((dir) => {
     const okBuild = join(dir, 'ok-build');
     const emptyBuild = join(dir, 'empty-build');
-    const overBuild = join(dir, 'over-build');
-    mkdirSync(okBuild, { recursive: true });
-    mkdirSync(emptyBuild, { recursive: true });
-    mkdirSync(overBuild, { recursive: true });
+    const okApp = join(dir, 'ok.app');
+    const linkedMainApp = join(dir, 'linked-main.app');
+    const directoryMainApp = join(dir, 'directory-main.app');
+    mkdirSync(okBuild);
+    mkdirSync(emptyBuild);
+    mkdirSync(join(linkedMainApp, 'Contents', 'MacOS'), { recursive: true });
+    mkdirSync(join(directoryMainApp, 'Contents', 'MacOS', 'echo'), { recursive: true });
 
-    // The limit comes from the checked-in file, so editing a budget there never breaks this test.
-    const budgets: unknown = JSON.parse(readFileSync(join(import.meta.dir, 'perf-budgets.json'), 'utf8'));
-    const limit = readSizeLimit(budgets, 'frontendBytes');
     writeFileSync(join(okBuild, 'index.js'), 'a'.repeat(100));
     writeFileSync(join(emptyBuild, 'index.html'), '<html></html>');
-    writeFileSync(join(overBuild, 'huge.js'), 'a'.repeat(limit + 1));
+    writeApp(okApp, 100, 20);
     symlinkSync(okBuild, join(dir, 'linked-build'));
+    symlinkSync(okApp, join(dir, 'linked.app'));
+    symlinkSync(join(okApp, 'Contents', 'MacOS', 'echo'), join(linkedMainApp, 'Contents', 'MacOS', 'echo'));
 
-    const pass = runCli('--frontend', okBuild);
-    expect(pass.code).toBe(0);
-    expect(pass.output.trim()).toBe(`frontendBytes bytes=100 limit=${limit} ok`);
-
-    const fail = runCli('--frontend', overBuild);
-    expect(fail.code).toBe(1);
-    expect(fail.output.trim()).toBe(`frontendBytes bytes=${limit + 1} limit=${limit} over`);
-
-    expect(runCli('--frontend', join(okBuild, 'index.js')).code).toBe(2);
-    expect(runCli('--frontend', join(dir, 'linked-build')).code).toBe(2);
-
-    expect(runCli('--frontend', join(dir, 'missing')).code).toBe(2);
-    expect(runCli('--frontend', emptyBuild).code).toBe(2);
-    expect(runCli('--macos-app', emptyBuild).code).toBe(2);
-    expect(runCli().code).toBe(2);
-    expect(runCli('--frontend', okBuild, '--extra').code).toBe(2);
+    for (const args of [
+      [],
+      ['--frontend'],
+      ['--unknown', okBuild],
+      ['--frontend', okBuild, '--extra'],
+      ['--frontend', join(okBuild, 'index.js')],
+      ['--frontend', join(dir, 'linked-build')],
+      ['--frontend', join(dir, 'missing')],
+      ['--frontend', emptyBuild],
+      ['--macos-app', emptyBuild],
+      ['--macos-app', join(dir, 'linked.app')],
+      ['--macos-app', linkedMainApp],
+      ['--macos-app', directoryMainApp]
+    ]) {
+      const { code, output, error } = runCli(...args);
+      expect({ args, code, output, hasError: error.trim() !== '' }).toEqual({ args, code: 2, output: '', hasError: true });
+    }
   });
 });

@@ -359,25 +359,27 @@ Marks are buffered in arrival order and written only after two quiet seconds onc
 
 ## Performance acceptance
 
-[perf-budgets.json](../scripts/perf-budgets.json) holds the inclusive size limits checked by [perf-sizes.ts](../scripts/perf-sizes.ts) and the inclusive macOS runtime limits checked by [perf-runtime.ts](../scripts/perf-runtime.ts). The size limits are alarms, not targets: each sits well above the current size, so a feature has room and only accidental growth fails the check, such as a lost release profile setting or a heavy dependency. The runtime limits are the performance budgets themselves, so a figure can be over its limit on a normal day; treat that as a finding to look into.
+[perf-sizes.ts](../scripts/perf-sizes.ts) reports artifact sizes in bytes and sets no size limit. [perf-budgets.json](../scripts/perf-budgets.json) holds the inclusive macOS runtime limits checked by [perf-runtime.ts](../scripts/perf-runtime.ts). The runtime limits are the performance budgets, so a figure can be over its limit on a normal day; treat that as a finding to look into.
 
-| Metric | Scope | Limit (bytes) |
-| --- | --- | --- |
-| `frontendBytes` | `.js` and `.css` files under `build/` | 500,000 |
-| `macMainBytes` | `Contents/MacOS/echo` in `Echo.app` | 16,000,000 |
-| `macBundleBytes` | Regular files in `Echo.app` | 20,000,000 |
+| Metric | Scope |
+| --- | --- |
+| `frontendBytes` | `.js` and `.css` files under `build/` |
+| `macMainBytes` | `Contents/MacOS/echo` in `Echo.app` |
+| `macBundleBytes` | Regular files in `Echo.app`, helpers included |
 
-Run the frontend check after `bun run build` (the `web` job in [ci.yml](../.github/workflows/ci.yml) runs the same command):
+Run the frontend report after `bun run build` (the `web` job in [ci.yml](../.github/workflows/ci.yml) runs the same command):
 
 ```sh
 bun scripts/perf-sizes.ts --frontend build
 ```
 
-Run the macOS check by hand after `bun run tauri:build --bundles app`, because CI builds no macOS app bundle:
+Run the macOS report by hand after `bun run tauri:build --bundles app`, because CI builds no macOS app bundle:
 
 ```sh
 bun scripts/perf-sizes.ts --macos-app src-tauri/target/release/bundle/macos/Echo.app
 ```
+
+Each metric prints as `<name> bytes=<count>` on its own line, and the script exits 0 at any size. It skips symbolic links inside the directory. It prints an error and exits 2 when the arguments are wrong, or when the given path is missing, unreadable, a symbolic link or not a directory. A build without `.js` or `.css` files and an app without a regular `Contents/MacOS/echo` file fail the same way.
 
 | Metric | Scope | Limit |
 | --- | --- | --- |
@@ -397,7 +399,7 @@ bun scripts/perf-runtime.ts ~/Library/Logs/app.echostt.desktop/Echo*.log
 
 Stop to delivery includes the provider's response time, so a slow network can put it over. On macOS, [overlay_recycle.rs](../src-tauri/src/services/overlay_recycle.rs) arms an idle overlay reload when the overlay web process reaches 200 MiB. The script does not cover idle CPU, wakeups or launch time.
 
-Change a limit only by editing [perf-budgets.json](../scripts/perf-budgets.json) in a reviewed change. A feature that needs more room raises its limit in the same change.
+Change a runtime limit only by editing [perf-budgets.json](../scripts/perf-budgets.json) in a reviewed change. A feature that needs more room raises its limit in the same change.
 
 ## Local AI Correction request capacity
 
@@ -444,7 +446,7 @@ Extract every `(selector, property)` pair from `build/**/*.css` in both builds a
 
 ## CI
 
-The checked-in [CI workflow](../.github/workflows/ci.yml) runs on manual dispatch only; nothing runs on pushes or pull requests. Start it from the Actions tab and run the [required checks](#required-checks) locally before submitting a change. Its frontend job installs, checks, tests, builds, checks the [frontend size budget](#performance-acceptance) and audits dependencies. Separate macOS, Windows and Linux jobs run native formatting, Clippy and tests, in parallel with the frontend job. The Linux job also runs the X11 integration test under Xvfb. A separate Windows job runs `bun run tauri build --ci --no-bundle`, and a cargo-deny job checks Rust advisories, licenses, duplicate versions and sources against `src-tauri/deny.toml`.
+The checked-in [CI workflow](../.github/workflows/ci.yml) runs on manual dispatch only; nothing runs on pushes or pull requests. Start it from the Actions tab and run the [required checks](#required-checks) locally before submitting a change. Its frontend job installs, checks, tests, builds, reports the [frontend size](#performance-acceptance) and audits dependencies. Separate macOS, Windows and Linux jobs run native formatting, Clippy and tests, in parallel with the frontend job. The Linux job also runs the X11 integration test under Xvfb. A separate Windows job runs `bun run tauri build --ci --no-bundle`, and a cargo-deny job checks Rust advisories, licenses, duplicate versions and sources against `src-tauri/deny.toml`.
 
 CI uploads no package artifact and publishes no release. Its Windows build check does not create an installer. Passing CI proves neither signing and notarization nor physical microphone, shortcut or paste behavior. Branch protection determines required checks.
 

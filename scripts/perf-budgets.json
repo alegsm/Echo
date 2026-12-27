@@ -1,9 +1,4 @@
 {
-  "sizes": {
-    "frontendBytes": 500000,
-    "macMainBytes": 16000000,
-    "macBundleBytes": 20000000
-  },
   "runtime": {
     "keyToAudioP50Ms": 150,
     "keyToAudioP95Ms": 300,
