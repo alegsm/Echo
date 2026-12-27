@@ -1,7 +1,7 @@
 use super::{
     hosted,
     manifest::{ModelId, MODEL, RUNTIME, S1},
-    Grant, HostedModel, Ready,
+    Activation, Grant, HostedModel, Ready,
 };
 use crate::services::{
     credentials::{polish::ResolvedKey, CredentialService},
@@ -129,6 +129,8 @@ impl Default for Envelope {
     }
 }
 
+#[cfg(test)]
+pub(super) use shared::LiveConsent;
 pub(crate) use shared::{Polish, WeakPolish};
 
 mod shared {
@@ -167,6 +169,14 @@ mod shared {
     pub(crate) struct Polish(Arc<Manager>);
     type Emitter = Arc<dyn Fn(Envelope) + Send + Sync>;
     pub(crate) struct WeakPolish(Weak<Manager>);
+
+    /// What the user agreed to send, each on its own. One does not stand for the other.
+    #[cfg(test)]
+    #[derive(Clone, Copy)]
+    pub(in super::super) struct LiveConsent {
+        pub final_text: bool,
+        pub drafts: bool,
+    }
 
     impl WeakPolish {
         pub fn upgrade(&self) -> Option<Polish> {
@@ -286,7 +296,7 @@ mod shared {
         fn revoke(&mut self) {
             if let Some(ready) = self.set_ready(None) {
                 ready.revoke();
-                if let Some(activation) = ready.activation {
+                if let Some(activation) = ready.activation() {
                     self.ended.send_replace(activation);
                 }
             }
@@ -510,6 +520,7 @@ mod shared {
             Ok(saved)
         }
 
+        /// Permits `model` for the final text of a recording only.
         pub fn use_hosted(
             &self,
             credentials: &CredentialService,
@@ -517,6 +528,37 @@ mod shared {
             model: HostedModel,
             generation: &str,
             credential_generation: String,
+        ) -> Result<Envelope> {
+            let row = credential_generation;
+            self.activate_hosted(credentials, storage, model, generation, row, false)
+        }
+
+        /// Permits `model` for drafts as well. The app does not offer that yet.
+        #[cfg(test)]
+        pub(in super::super) fn use_hosted_live(
+            &self,
+            credentials: &CredentialService,
+            storage: &EchoStorage,
+            model: HostedModel,
+            (generation, credential_generation): (&str, String),
+            consent: LiveConsent,
+        ) -> Result<Envelope> {
+            if !(consent.final_text && consent.drafts) {
+                return Err("invalid_request");
+            }
+            let row = credential_generation;
+            self.activate_hosted(credentials, storage, model, generation, row, true)
+        }
+
+        /// The only way to a hosted permission. `drafts` is part of it from here on.
+        fn activate_hosted(
+            &self,
+            credentials: &CredentialService,
+            storage: &EchoStorage,
+            model: HostedModel,
+            generation: &str,
+            credential_generation: String,
+            drafts: bool,
         ) -> Result<Envelope> {
             let setup = self.0.admission.reserve_polish_setup()?;
             let transition = self.0.admission.transition().map_err(|_| "busy")?;
@@ -550,7 +592,8 @@ mod shared {
                 s.status.selected_model_id = None;
                 s.status.hosted = Some(grant.clone());
                 s.activations += 1;
-                let ready = Ready::hosted(sender, s.activations);
+                let serial = s.activations;
+                let ready = Ready::hosted(sender, Activation { serial, drafts });
                 s.set_ready(Some(ready));
                 Ok(s.rotate())
             })?;

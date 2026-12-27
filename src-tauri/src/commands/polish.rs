@@ -416,9 +416,9 @@ mod tests {
             let window = tauri::WebviewWindowBuilder::new(&app, label, Default::default())
                 .build()
                 .unwrap();
-            let invoke = |cmd: &str, body: InvokeBody| {
+            let invoke_from = |window: &WebviewWindow<_>, cmd: &str, body: InvokeBody| {
                 get_ipc_response(
-                    &window,
+                    window,
                     InvokeRequest {
                         cmd: cmd.into(),
                         callback: CallbackFn(0),
@@ -437,6 +437,7 @@ mod tests {
                 )
                 .map(|b| b.deserialize::<Value>().unwrap())
             };
+            let invoke = |cmd: &str, body| invoke_from(&window, cmd, body);
             for cmd in [
                 "get_polish_preferences",
                 "save_polish_preferences",
@@ -687,10 +688,41 @@ mod tests {
                 assert_eq!(events.try_iter().last(), Some((active.clone(), true)));
                 assert!(!active.to_string().contains("sentinel"));
                 assert_eq!(get(), confirmed);
+                // Every proof is current, so only the shape or the window refuses these. The
+                // dashboard has no way to ask for drafts, and trying leaves the model in use.
+                let held = app.state::<Polish>().ready().unwrap();
+                let again = json!({"generation":active["generation"], "provider":"groq",
+                    "modelId":"gpt", "credentialGeneration":credential, "consent":true});
+                for (key, value) in [
+                    ("timing", json!("live")),
+                    ("live", json!(true)),
+                    ("drafts", json!(true)),
+                    ("draftConsent", json!(true)),
+                    ("consent", json!({"final":true, "drafts":true})),
+                    ("consent", json!(["final", "drafts"])),
+                    ("consent", json!("live")),
+                    ("consent", json!(false)),
+                    ("provider", json!("openai")),
+                    ("modelId", json!("luna")),
+                ] {
+                    let mut wider = again.clone();
+                    wider[key] = value.clone();
+                    assert_eq!(use_hosted(wider), Err(json!("invalid_request")), "{key}");
+                    // The same in place of the ordinary consent.
+                    let mut other = again.clone();
+                    other.as_object_mut().unwrap().remove("consent");
+                    other[key] = value;
+                    assert_eq!(use_hosted(other), Err(json!("invalid_request")), "{key}");
+                }
+                let overlay = app.get_webview_window("overlay").unwrap();
+                let refused = invoke_from(&overlay, "use_hosted_polish", InvokeBody::Json(again));
+                assert!(refused.unwrap_err().to_string().contains("not allowed"));
+                assert_eq!(read(), active);
+                assert!(events.try_iter().next().is_none());
+                assert!(Arc::ptr_eq(&app.state::<Polish>().ready().unwrap(), &held));
                 let capture = gate.admit(None).unwrap();
                 // A recording is running, so the model cannot change under it. Every proof is
                 // current: the same kind of request succeeds below, after the recording.
-                let held = app.state::<Polish>().ready().unwrap();
                 let switch = json!({"generation":active["generation"], "provider":"openai",
                     "modelId":"luna", "credentialGeneration":openai, "consent":true});
                 assert_eq!(use_hosted(switch), Err(json!("busy")));

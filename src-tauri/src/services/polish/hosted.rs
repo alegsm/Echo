@@ -196,7 +196,12 @@ impl Sender {
         evaluation: &mut Evaluation<'_>,
     ) -> Result<Answer, Status> {
         let (stage, usage) = (&mut evaluation.stage, evaluation.usage);
-        let authorized = || (job.fence)(&|| self.reader.allows(&self.grant, ready, deadline));
+        let purpose = evaluation.purpose;
+        let authorized = || {
+            (job.fence)(&|| {
+                ready.covers(purpose) && self.reader.allows(&self.grant, ready, deadline)
+            })
+        };
         let permit = self
             .slot
             .clone()
@@ -237,9 +242,13 @@ impl Sender {
         }
         *stage = Stage::TransportInvoked;
         let model = self.grant.model_id;
-        let mut attempt = usage.map(|(usage, live)| match live {
-            None => usage.correcting(model, deadline),
-            Some(purpose) => usage.correcting_live(model, purpose, deadline),
+        // The permission decides how the request is noted, also when no draft came before it.
+        let mut attempt = usage.map(|usage| {
+            if ready.gets_drafts() {
+                usage.correcting_live(model, purpose, deadline)
+            } else {
+                usage.correcting(model, deadline)
+            }
         });
         let mut refused = |refusal| {
             *stage = Stage::Refused(refusal);

@@ -1218,15 +1218,24 @@ fn an_interrupted_recording_runs_locally_only_after_the_user_recovers_it() {
 }
 
 // Keep: local text is corrected once like any other, after Replacements. A Hosted correction the
-// user allowed still receives it, and one they ended since does not. If SQLite refuses the usage of
+// user allowed still receives it, and one they ended since does not, even when they allowed the same
+// model again. The entry keeps whether they had allowed drafts. If SQLite refuses the usage of
 // such an entry, by undoing the statement or the whole transaction, only the usage is missing.
 #[test]
 fn local_text_passes_once_through_the_correction_that_is_still_allowed() {
-    use crate::services::polish::{HostedFixture, Ready};
+    use crate::services::polish::{HostedFixture, HostedModel::Gpt, Ready};
     const EDIT: &str = "We all heard replaced.";
     const REPLACED: &str = "we all heard replaced";
     tauri::async_runtime::block_on(async {
-        for case in ["local", "hosted", "revoked", "ABORT", "ROLLBACK"] {
+        for case in [
+            "local",
+            "hosted",
+            "live",
+            "revoked",
+            "used again",
+            "ABORT",
+            "ROLLBACK",
+        ] {
             let f = failing();
             let db = rusqlite::Connection::open(&f.db).unwrap();
             let refused = matches!(case, "ABORT" | "ROLLBACK");
@@ -1241,7 +1250,11 @@ fn local_text_passes_once_through_the_correction_that_is_still_allowed() {
             // The correction key lives in another account than the failing speech key.
             f.patch(json!({"languageMode": "dynamic", "favoriteLanguages": ["es", "en"]}));
             let calls = Arc::new(AtomicUsize::new(0));
-            let hosted = (case != "local").then(HostedFixture::gpt);
+            let hosted = match case {
+                "local" => None,
+                "live" | "used again" => Some(HostedFixture::live(Gpt)),
+                _ => Some(HostedFixture::gpt()),
+            };
             if let Some(hosted) = &hosted {
                 hosted.reply(REPLACED, EDIT, calls.clone());
                 f.allow_groq_correction(hosted);
@@ -1263,14 +1276,16 @@ fn local_text_passes_once_through_the_correction_that_is_still_allowed() {
                 turn_on(&f.app, ready);
             }
             let request = f.record("first").await;
-            if case == "revoked" {
-                hosted.as_ref().unwrap().switch();
+            match (case, &hosted) {
+                ("revoked", Some(hosted)) => hosted.switch(),
+                ("used again", Some(hosted)) => drop(hosted.activate(Gpt)),
+                _ => {}
             }
             let storage = f.app.state::<EchoStorage>();
             let before = storage.list_history(10, None).unwrap().revision;
             let result = f.execute(&request).await.unwrap();
             let (text, sent) = match case {
-                "revoked" => (REPLACED, 0),
+                "revoked" | "used again" => (REPLACED, 0),
                 _ => (EDIT, 1),
             };
             let id = &result.transcript.id;
@@ -1294,6 +1309,10 @@ fn local_text_passes_once_through_the_correction_that_is_still_allowed() {
                         "attempted complete",
                         "groq openai/gpt-oss-20b final final succeeded possible",
                     ],
+                    "live" => vec![
+                        "attempted complete",
+                        "groq openai/gpt-oss-20b live final succeeded possible",
+                    ],
                     _ => vec!["unknown unmeasured"],
                 };
                 assert_eq!(saved_corrections(&f.db, id), expected, "{case}");
@@ -1303,6 +1322,9 @@ fn local_text_passes_once_through_the_correction_that_is_still_allowed() {
             let original = (text == EDIT).then(|| (id.clone(), REPLACED.to_owned()));
             assert_eq!(page.originals, original.into_iter().collect(), "{case}");
             assert_eq!(calls.load(Ordering::SeqCst), sent, "{case}");
+            // The model that the user allowed since stays in use.
+            let used = hosted.is_none_or(|hosted| hosted.polish.ready().is_some());
+            assert!(used, "{case}");
             assert_eq!(f.server.keys(), ["synthetic-1"], "{case}");
             assert_eq!(f.helper.counts(), (1, 1, 1), "{case}");
         }

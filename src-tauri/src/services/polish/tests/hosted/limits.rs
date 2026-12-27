@@ -521,13 +521,6 @@ fn an_answer_stays_the_outcome_when_its_edit_is_not_used() {
     }
 }
 
-/// How the one request in `usage` ended so far.
-fn noted_as(usage: &RecordingUsage) -> Option<&'static str> {
-    let record = transcript("id", "2026-01-01T00:00:00Z");
-    let snapshot = usage.snapshot(&record, false, None);
-    snapshot.corrections.first().map(|attempt| attempt.outcome)
-}
-
 // Keep: a correction that is dropped with its dictation leaves an outcome too, and the time limit
 // is what ended it when that had passed.
 #[test]

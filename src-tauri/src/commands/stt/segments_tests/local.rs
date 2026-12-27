@@ -2289,13 +2289,21 @@ mod apple;
 
 #[test]
 fn polish_recovery_retains_the_original_handle_through_history_and_delivery() {
-    use crate::services::polish::{HostedFixture, Ready};
+    use crate::services::polish::{HostedFixture, HostedModel::Gpt, Ready};
     // On Low a hosted reply must keep the text that the Replacement wrote.
     const OUTPUT: &str = " \t🎧 we heard the sample, Mañana\nSur_42\u{2028}¡Ana!\u{2029} \r\n";
     let _exclusive = HELPER.lock().unwrap();
     tauri::async_runtime::block_on(async {
         for mode in [
-            "local", "framing", "short", "hosted", "revoked", "inactive", "invalid",
+            "local",
+            "framing",
+            "short",
+            "hosted",
+            "live",
+            "revoked",
+            "used again",
+            "inactive",
+            "invalid",
         ] {
             let root = tempfile::tempdir().unwrap();
             let helper = root.path().join("fixture");
@@ -2331,7 +2339,11 @@ fn polish_recovery_retains_the_original_handle_through_history_and_delivery() {
                     &json!([{"heardAs":"sample","write":heard,"enabled":true}]),
                 )
                 .unwrap();
-            let hosted = matches!(mode, "hosted" | "revoked" | "invalid").then(HostedFixture::gpt);
+            let hosted = match mode {
+                "hosted" | "revoked" | "invalid" => Some(HostedFixture::gpt()),
+                "live" | "used again" => Some(HostedFixture::live(Gpt)),
+                _ => None,
+            };
             let calls = Arc::new(AtomicUsize::new(0));
             if let Some(f) = &hosted {
                 f.reply("we heard the sample", OUTPUT, calls.clone());
@@ -2410,8 +2422,11 @@ fn polish_recovery_retains_the_original_handle_through_history_and_delivery() {
                     .unwrap();
             }
             assert_eq!(calls.load(Ordering::SeqCst), 0);
-            if mode == "revoked" {
-                hosted.as_ref().unwrap().switch();
+            match (mode, &hosted) {
+                ("revoked", Some(hosted)) => hosted.switch(),
+                // The same model and key. The recording must not borrow the new permission.
+                ("used again", Some(hosted)) => drop(hosted.activate(Gpt)),
+                _ => {}
             }
             let saved = storage.read_settings().unwrap();
             update_settings_with(
@@ -2433,7 +2448,7 @@ fn polish_recovery_retains_the_original_handle_through_history_and_delivery() {
                 result.transcript.text,
                 if matches!(
                     mode,
-                    "revoked" | "inactive" | "framing" | "invalid" | "short"
+                    "revoked" | "used again" | "inactive" | "framing" | "invalid" | "short"
                 ) {
                     heard
                 } else {
@@ -2442,14 +2457,17 @@ fn polish_recovery_retains_the_original_handle_through_history_and_delivery() {
             );
             assert_eq!(
                 calls.load(Ordering::SeqCst),
-                usize::from(matches!(mode, "local" | "hosted" | "framing"))
+                usize::from(matches!(mode, "local" | "hosted" | "live" | "framing"))
             );
             match mode {
                 "inactive" | "invalid" => {
                     records.expect("none", "not_started", "skipped", "inactive")
                 }
                 "short" => records.expect("onivo", "not_started", "skipped", "too_short"),
-                "revoked" => records.expect("hosted", "not_started", "revoked", "none"),
+                "revoked" | "used again" => {
+                    records.expect("hosted", "not_started", "revoked", "none");
+                    assert!(hosted.unwrap().polish.ready().is_some());
+                }
                 "framing" => {
                     records.expect("onivo", "transport_invoked", "failed", "response_framing")
                 }
@@ -2464,6 +2482,11 @@ fn polish_recovery_retains_the_original_handle_through_history_and_delivery() {
                 "hosted" => vec![
                     "attempted complete",
                     "groq openai/gpt-oss-20b final final succeeded possible",
+                ],
+                // No draft was sent. What the user allowed says how the final text is noted.
+                "live" => vec![
+                    "attempted complete",
+                    "groq openai/gpt-oss-20b live final succeeded possible",
                 ],
                 "invalid" | "short" => vec!["skipped complete"],
                 "local" => vec![

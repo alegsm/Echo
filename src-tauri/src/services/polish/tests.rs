@@ -1716,7 +1716,7 @@ fn a_local_correction_that_never_starts_is_not_noted() {
 pub(super) mod hosted {
     mod limits;
     mod usage;
-    use super::super::{hosted as hosted_transport, HostedModel::*};
+    use super::super::{hosted as hosted_transport, manager::LiveConsent, HostedModel::*};
     use super::*;
     use crate::providers::keys::{
         KeyAddress::{self, Anthropic, GroqLegacy, GroqSpeech, OpenAi},
@@ -1821,6 +1821,13 @@ pub(super) mod hosted {
             f
         }
 
+        /// The user allowed drafts as well, which only tests can ask for.
+        pub fn live(model: HostedModel) -> Self {
+            let f = Self::new(destination(model).1);
+            f.activate_live(model);
+            f
+        }
+
         fn new(address: KeyAddress) -> Self {
             Self::behind(Arc::default(), address)
         }
@@ -1866,8 +1873,19 @@ pub(super) mod hosted {
         fn save_haiku_key(&self) -> String {
             fixture_saved(&self.credentials, &self.db, &self.gate, Anthropic)
         }
-        fn activate(&self, model: HostedModel) -> Arc<Ready> {
+        pub fn activate(&self, model: HostedModel) -> Arc<Ready> {
             self.activate_with(model, &self.generation)
+        }
+        fn activate_live(&self, model: HostedModel) -> Arc<Ready> {
+            let consent = LiveConsent {
+                final_text: true,
+                drafts: true,
+            };
+            let proof = (&*self.status().generation, self.generation.clone());
+            self.polish
+                .use_hosted_live(&self.credentials, &self.db, model, proof, consent)
+                .unwrap();
+            self.polish.ready().unwrap()
         }
         fn activate_with(&self, model: HostedModel, credential: &str) -> Arc<Ready> {
             self.polish
@@ -1885,6 +1903,47 @@ pub(super) mod hosted {
             Dispatch {
                 markers: Some(self.markers()),
                 ..Dispatch::fixture()
+            }
+        }
+        /// `ready` corrects no text for `purpose` and ends as `status`. No key is read, no request
+        /// is noted and the permission in use stays as it is, whether or not anybody measures.
+        fn refuses(
+            &self,
+            ready: &Arc<Ready>,
+            purpose: CorrectionPurpose,
+            status: Status,
+            case: &str,
+        ) {
+            let before = (json!(self.status()), self.store.calls());
+            for measured in [false, true] {
+                let usage = RecordingUsage::default();
+                let mut evaluation = Evaluation::new(Some(ready), None);
+                if purpose == CorrectionPurpose::Preview {
+                    evaluation.preview();
+                }
+                if measured {
+                    evaluation.measure(&usage);
+                }
+                let (language, low) = (Language::English, Instructions::Low);
+                let job = self.job();
+                let work = ready.evaluate_for(TEXT, vec![], language, &low, job, &mut evaluation);
+                assert!(block_on(work).is_none(), "{case}");
+                assert!(evaluation.status == status, "{case}");
+                assert!(matches!(evaluation.stage, Stage::NotStarted), "{case}");
+                assert_eq!(evaluation.notice(), None, "{case}");
+                assert_eq!(noted(&usage), None, "{case}");
+            }
+            let after = (json!(self.status()), self.store.calls());
+            assert_eq!(after, before, "{case}");
+        }
+        fn refuses_a_draft(&self, ready: &Arc<Ready>, case: &str) {
+            let status = Status::Skipped(Skip::Inactive);
+            self.refuses(ready, CorrectionPurpose::Preview, status, case);
+        }
+        /// The permission of `ready` is over, for every text.
+        fn refuses_all(&self, ready: &Arc<Ready>, case: &str) {
+            for purpose in [CorrectionPurpose::Preview, CorrectionPurpose::Final] {
+                self.refuses(ready, purpose, Status::Revoked, case);
             }
         }
         /// The active permission, as a dictation holds it.
@@ -2295,6 +2354,13 @@ pub(super) mod hosted {
         assert!(snapshot.is_valid(&record, false));
         let model = attempt.request.hosted().expect("a hosted model");
         Some((model, attempt.outcome, attempt.reported))
+    }
+
+    /// How the first request in `usage` ended so far.
+    fn noted_as(usage: &RecordingUsage) -> Option<&'static str> {
+        let record = transcript("id", "2026-01-01T00:00:00Z");
+        let snapshot = usage.snapshot(&record, false, None);
+        snapshot.corrections.first().map(|attempt| attempt.outcome)
     }
 
     const fn report(values: [Option<u64>; 4]) -> CorrectionReport {
@@ -3345,7 +3411,9 @@ pub(super) mod hosted {
     }
 
     // Keep: turning correction off while the OS is still answering ends the permission, not what
-    // the answer says about the key. Transcription must not go on with a key that is gone.
+    // the answer says about the key. Transcription must not go on with a key that is gone, and
+    // neither may a permission that the user gave for that key meanwhile. A key that is still there
+    // ends nothing.
     #[test]
     fn a_key_lost_during_a_lookup_ends_even_when_the_permission_ended_first() {
         use crate::providers::ProviderId;
@@ -3354,7 +3422,7 @@ pub(super) mod hosted {
         let id = ProviderId::GroqWhisperTurbo;
         let mut kept = Vec::new();
         for event in ["lost", "rotated", "denied", "unchanged"] {
-            for end in ["off", "revoke"] {
+            for end in ["off", "revoke", "used again"] {
                 let f = Fixture::new(GroqSpeech);
                 f.polish
                     .mock_transport(Arc::new(|_| panic!("unauthorized dispatch")));
@@ -3379,18 +3447,23 @@ pub(super) mod hosted {
                     ended.set(ended.get() + 1);
                     if ended.get() == 2 {
                         let id = &grant.grant_id;
-                        let ended = if end == "off" {
-                            f.polish.request(Action::Off, &status.generation)
-                        } else {
-                            f.polish.revoke_hosted(&status.generation, id)
-                        };
-                        ended.unwrap();
+                        match end {
+                            "off" => {
+                                f.polish.request(Action::Off, &status.generation).unwrap();
+                            }
+                            "revoke" => {
+                                f.polish.revoke_hosted(&status.generation, id).unwrap();
+                            }
+                            _ => drop(f.activate(Gpt)),
+                        }
+                        assert!(ready.revoked());
                     }
                     true
                 };
                 let answer = reader.lookup(&grant, f.job().markers, live);
                 assert_eq!(answer.is_ok(), event == "unchanged");
-                assert!(f.polish.ready().is_none());
+                let used = (event, end) == ("unchanged", "used again");
+                assert_eq!(f.polish.ready().is_some(), used, "{event} {end}");
                 drop(ready);
                 let current = f.credentials.polish.is_current(key.reference());
                 if current != (event == "unchanged") {
@@ -3654,6 +3727,7 @@ pub(super) mod hosted {
                 assert_eq!(json!(s.f.status())["hosted"], grant, "{case}");
                 let now = s.f.polish.ready().expect(&case);
                 assert!(Arc::ptr_eq(&ready, &now), "{case}");
+                s.f.refuses_a_draft(&now, &case);
                 s.corrected_by(model, &now, &case);
             }
         }

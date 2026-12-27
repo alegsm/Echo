@@ -273,11 +273,19 @@ enum Backend {
     Hosted(hosted::Sender),
 }
 
+/// One Use of a hosted model. It never changes, so a recording that keeps its model keeps this too.
+#[derive(Clone, Copy)]
+struct Activation {
+    /// Its place in the order of activations. It names no key, model or grant, so the overlay may
+    /// know it.
+    serial: u64,
+    /// Whether the user also allowed the drafts of a recording, and not only its final text.
+    drafts: bool,
+}
+
 pub(crate) struct Ready {
     route: Route,
-    /// The place of a hosted model in the order of activations. It names no key, model or grant, so
-    /// the overlay may know it.
-    activation: Option<u64>,
+    activation: Option<Activation>,
     cancel: Cancellation,
     request: tokio::sync::Mutex<Backend>,
 }
@@ -464,7 +472,7 @@ impl Ready {
         })
     }
 
-    fn hosted(sender: hosted::Sender, activation: u64) -> Arc<Self> {
+    fn hosted(sender: hosted::Sender, activation: Activation) -> Arc<Self> {
         Arc::new(Self {
             route: Route::Hosted(sender.grant.model_id),
             activation: Some(activation),
@@ -482,7 +490,17 @@ impl Ready {
     }
 
     pub(crate) fn activation(&self) -> Option<u64> {
-        self.activation
+        self.activation.map(|activation| activation.serial)
+    }
+
+    /// Whether the user allowed a hosted model to get drafts.
+    fn gets_drafts(&self) -> bool {
+        self.activation.is_some_and(|activation| activation.drafts)
+    }
+
+    /// Whether the permission of a hosted model covers a text for `purpose`.
+    fn covers(&self, purpose: CorrectionPurpose) -> bool {
+        purpose == CorrectionPurpose::Final || self.gets_drafts()
     }
 
     #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
@@ -593,6 +611,11 @@ impl Ready {
             evaluation.status = Status::Revoked;
             return None;
         }
+        // Before the slot, so a draft that nobody allowed cannot keep the final text from it.
+        if !self.covers(evaluation.purpose) {
+            evaluation.skip(Skip::Inactive);
+            return None;
+        }
         if text.len() > limits.text {
             evaluation.skip(Skip::TooLong);
             return None;
@@ -695,10 +718,11 @@ enum Stage {
 /// This guard never receives transcript, request or response bytes in production.
 pub(crate) struct Evaluation<'a> {
     diagnostics: Option<&'a Diagnostics>,
-    /// Where the request to a hosted model is noted, and what it is for when that model also gets
-    /// drafts. No recording asks for that yet.
-    usage: Option<(&'a RecordingUsage, Option<CorrectionPurpose>)>,
-    /// The same for one request to a local model.
+    /// What a hosted model is asked for, measured or not. Its permission must cover that.
+    purpose: CorrectionPurpose,
+    /// Where the request to a hosted model is noted.
+    usage: Option<&'a RecordingUsage>,
+    /// Where one request to a local model is noted, and what it is for.
     local: Option<Measured<'a>>,
     route: Option<Route>,
     stage: Stage,
@@ -711,6 +735,7 @@ impl<'a> Evaluation<'a> {
     pub(crate) fn new(ready: Option<&Ready>, diagnostics: Option<&'a Diagnostics>) -> Self {
         Self {
             diagnostics,
+            purpose: CorrectionPurpose::Final,
             usage: None,
             local: None,
             route: ready.map(|r| r.route),
@@ -724,13 +749,13 @@ impl<'a> Evaluation<'a> {
     /// Notes the request in `usage` if a hosted model is asked. The requests to a local model are
     /// noted one by one in `Local::evaluate`.
     pub(crate) fn measure(&mut self, usage: &'a RecordingUsage) {
-        self.usage = Some((usage, None));
+        self.usage = Some(usage);
     }
 
-    /// The same for a hosted model that also gets drafts.
+    /// Asks a hosted model to correct a draft. No recording does that yet.
     #[cfg(test)]
-    fn measure_live(&mut self, usage: &'a RecordingUsage, purpose: CorrectionPurpose) {
-        self.usage = Some((usage, Some(purpose)));
+    fn preview(&mut self) {
+        self.purpose = CorrectionPurpose::Preview;
     }
 
     /// What notes the request to a local model, for the moment it is permitted to start. The request
