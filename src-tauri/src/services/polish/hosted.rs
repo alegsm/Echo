@@ -1,10 +1,11 @@
 //! An activation contains no key. Only the final dictation future owns a send.
 use super::{
     selection::{Route, HOSTED},
-    wire, Dispatch, Grant, HostedModel, Instructions, Language, Ready, Refusal, Skip, Stage,
-    Status,
+    wire, Answer, Dispatch, Evaluation, Grant, HostedModel, Instructions, Language, Ready, Refusal,
+    Skip, Stage, Status,
 };
 use crate::services::credentials::polish::{Presence, Reader, ResolvedKey};
+use crate::storage::CorrectionReport;
 use reqwest::{
     header::{HeaderValue, AUTHORIZATION, CONTENT_TYPE},
     Client, Request, StatusCode,
@@ -192,8 +193,9 @@ impl Sender {
         job: &Dispatch<'_>,
         deadline: Instant,
         body: Vec<u8>,
-        stage: &mut Stage,
-    ) -> Result<Vec<u8>, Status> {
+        evaluation: &mut Evaluation<'_>,
+    ) -> Result<Answer, Status> {
+        let (stage, usage) = (&mut evaluation.stage, evaluation.usage);
         let authorized = || (job.fence)(&|| self.reader.allows(&self.grant, ready, deadline));
         let permit = self
             .slot
@@ -234,8 +236,12 @@ impl Sender {
             return Err(Status::Revoked);
         }
         *stage = Stage::TransportInvoked;
+        let mut attempt = usage.map(|usage| usage.correcting(self.grant.model_id, deadline));
         let mut refused = |refusal| {
             *stage = Stage::Refused(refusal);
+            if let Some(attempt) = attempt.take() {
+                attempt.settle("failed", CorrectionReport::default());
+            }
             Status::Failed
         };
         let (status, response) = self
@@ -244,7 +250,9 @@ impl Sender {
             .await
             .map_err(|()| refused(Refusal::Transport))?;
         if status == StatusCode::OK {
-            return wire::bounded(response, HOSTED.reply).await.map_err(refused);
+            let body = wire::bounded(response, HOSTED.reply).await;
+            let body = body.map_err(refused)?;
+            return Ok(Answer { body, attempt });
         }
         let class = classify(status);
         let failed = refused(class);

@@ -358,7 +358,7 @@ fn buckets(route: Route, instructions: &Instructions) -> Buckets {
             async |selected, _, _| {
                 calls += 1;
                 assert_eq!(selected, route);
-                Ok(route_reply(route, content))
+                Ok(route_reply(route, content).into())
             },
         ));
         assert_eq!(calls, 1, "{} was not asked", case.id);
@@ -786,7 +786,7 @@ fn a_hosted_correction_on_low_or_medium_keeps_every_replacement_in_order_or_is_d
                     || true,
                     async |_, _, _| {
                         calls.set(calls.get() + 1);
-                        Ok(route_answer(route, reply))
+                        Ok(route_answer(route, reply).into())
                     },
                 ));
                 assert_eq!(calls.get(), 1, "{name}");
@@ -846,7 +846,7 @@ fn exact_model_text_survives_all_routes() {
                 async |selected, _, _| {
                     calls += 1;
                     assert_eq!(selected, route);
-                    Ok(route_answer(route, proposed))
+                    Ok(route_answer(route, proposed).into())
                 },
             ));
             assert_eq!(calls, 1);
@@ -915,7 +915,7 @@ fn onivo_rejects_only_new_response_framing() {
                 || true,
                 async |_, _, _| {
                     calls += 1;
-                    Ok(route_answer(route, proposed))
+                    Ok(route_answer(route, proposed).into())
                 },
             ));
             assert_eq!(calls, 1);
@@ -1017,7 +1017,7 @@ fn long_speech_uses_one_bounded_request() {
                 async |_, body, _| {
                     calls += 1;
                     assert!(body.len() <= route.limits().request);
-                    Ok(route_answer(route, &proposed))
+                    Ok(route_answer(route, &proposed).into())
                 },
             ));
             assert_eq!(calls, 1);
@@ -1307,7 +1307,7 @@ fn s1_requires_frozen_english_and_honors_revocation() {
 fn plain_s1_replies_still_require_one_complete_assistant_message() {
     let edit = "We open the green door.";
     let valid = envelope(edit);
-    let parse = |value: Value| wire::reply(Route::S1, value.to_string().as_bytes()).ok();
+    let parse = |value: Value| wire::reply(Route::S1, value.to_string().as_bytes()).0.ok();
     assert_eq!(parse(valid.clone()).as_deref(), Some(edit));
     assert!(parse(envelope(" ")).is_none());
     for formatted in [
@@ -1464,8 +1464,12 @@ pub(super) mod hosted {
         tests::CountingStore,
         CredentialService,
     };
+    use crate::services::dictation::usage::RecordingUsage;
     use crate::services::local_engine::Supervisor;
-    use crate::storage::{test_support::initialized, EchoStorage};
+    use crate::storage::{
+        test_support::{initialized, transcript},
+        CorrectionReport, EchoStorage, UsageCorrection,
+    };
     use reqwest::StatusCode;
     use std::sync::{
         atomic::{AtomicUsize, Ordering::SeqCst},
@@ -1834,7 +1838,7 @@ pub(super) mod hosted {
                 || true,
                 async |_, _, _| {
                     calls += 1;
-                    Ok(reply)
+                    Ok(reply.into())
                 },
             ));
             assert_eq!(calls, 1);
@@ -2008,19 +2012,76 @@ pub(super) mod hosted {
         ] {
             let mut invalid = valid.clone();
             *invalid.pointer_mut(path).unwrap() = value;
-            assert!(wire::reply(Route::Hosted(Haiku), invalid.to_string().as_bytes()).is_err());
+            let reply = wire::reply(Route::Hosted(Haiku), invalid.to_string().as_bytes());
+            assert!(reply.0.is_err());
         }
     }
 
-    /// One correction of `TEXT` that must leave it alone, and what it logs. `before_line` runs
-    /// between the end of the correction and its record.
+    /// The one request that `usage` holds, with its model, its outcome and what its reply reported.
+    /// Without one, nothing may say that a correction was sent.
+    fn noted(usage: &RecordingUsage) -> Option<(HostedModel, &'static str, CorrectionReport)> {
+        let record = transcript("id", "2026-01-01T00:00:00Z");
+        let snapshot = usage.snapshot(&record, false, None);
+        let [attempt] = &snapshot.corrections[..] else {
+            assert!(snapshot.corrections.is_empty());
+            assert_eq!(snapshot.correction, UsageCorrection::Unknown);
+            return None;
+        };
+        let known = UsageCorrection::Attempted { lost: false };
+        assert_eq!(snapshot.correction, known);
+        assert!(snapshot.is_valid(&record, false));
+        Some((attempt.model, attempt.outcome, attempt.reported))
+    }
+
+    const fn report(values: [Option<u64>; 4]) -> CorrectionReport {
+        let [input, cached_input, cache_write, output] = values;
+        CorrectionReport {
+            input,
+            cached_input,
+            cache_write,
+            output,
+        }
+    }
+
+    /// The numbers of a reply in the fields of its provider, in the order of [`report`]. `null`
+    /// leaves a field out. Hidden reasoning is a part of the output that Echo must not add.
+    fn spent(model: HostedModel, [input, cached, write, output]: [Value; 4]) -> Value {
+        let mut usage = match model {
+            Gpt => json!({
+                "prompt_tokens":input, "completion_tokens":output,
+                "prompt_tokens_details":{"cached_tokens":cached},
+                "completion_tokens_details":{"reasoning_tokens":7}
+            }),
+            Haiku => json!({
+                "input_tokens":input, "output_tokens":output, "cache_read_input_tokens":cached,
+                "output_tokens_details":{"thinking_tokens":7}
+            }),
+            Luna => json!({
+                "input_tokens":input, "output_tokens":output,
+                "input_tokens_details":{"cached_tokens":cached},
+                "output_tokens_details":{"reasoning_tokens":7}
+            }),
+        };
+        usage["cache_creation_input_tokens"] = write;
+        let fields = usage.as_object_mut().unwrap();
+        fields.retain(|_, value| !value.is_null());
+        usage
+    }
+
+    /// One correction of `TEXT` that must leave it alone, what it logs, and what is noted of its
+    /// request. `before_line` runs between the end of the correction and its record.
     fn logged(
         ready: &Arc<Ready>,
         job: Dispatch<'_>,
         (sink, records): (Diagnostics, Records),
         before_line: impl FnOnce(),
-    ) -> Records {
+    ) -> (
+        Records,
+        Option<(HostedModel, &'static str, CorrectionReport)>,
+    ) {
+        let usage = RecordingUsage::default();
         let mut evaluation = Evaluation::new(Some(ready), Some(&sink));
+        evaluation.measure(&usage);
         let edit = block_on(ready.evaluate_for(
             TEXT,
             vec![],
@@ -2032,7 +2093,7 @@ pub(super) mod hosted {
         assert!(edit.is_none());
         before_line();
         drop(evaluation);
-        records
+        (records, noted(&usage))
     }
 
     // Keep: the class is all a user can read about a refusal, so each status needs the right one.
@@ -2072,7 +2133,9 @@ pub(super) mod hosted {
                         .unwrap();
                 }
                 let ready = f.activate(Haiku);
-                let records = logged(&ready, f.job(), (sink, records), || ());
+                let (records, sent) = logged(&ready, f.job(), (sink, records), || ());
+                // A refusal that ends the permission is still the answer to a request.
+                assert_eq!(sent, Some((Haiku, "failed", report([None; 4]))));
                 if logging {
                     records.expect(printed(Haiku), "transport_invoked", outcome, reason);
                 } else {
@@ -2137,8 +2200,9 @@ pub(super) mod hosted {
             rows.push((model, name, reply, reason));
         }
         assert_eq!(rows.len(), 3 * 3 + 13);
-        for (model, name, reply, reason) in rows {
+        for (model, name, mut reply, reason) in rows {
             let case = format!("{model:?} {name}");
+            reply["usage"] = spent(model, [json!(36), json!(4), json!(null), json!(16)]);
             let f = Fixture::new(destination(model).1);
             let calls = Arc::new(AtomicUsize::new(0));
             let count = calls.clone();
@@ -2149,8 +2213,11 @@ pub(super) mod hosted {
             }));
             let ready = f.activate(model);
             let before = json!(f.status());
-            let records = logged(&ready, f.job(), diagnostic_sink(), || ());
+            let (records, sent) = logged(&ready, f.job(), diagnostic_sink(), || ());
             records.expect(printed(model), "transport_invoked", "failed", reason);
+            // The provider counted these tokens, although none of the text is used.
+            let counted = report([Some(36), Some(4), None, Some(16)]);
+            assert_eq!(sent, Some((model, "failed", counted)), "{case}");
             assert_eq!(calls.load(SeqCst), 1, "{case}");
             assert_eq!(json!(f.status()), before, "{case}");
             assert!(Arc::ptr_eq(&f.polish.ready().unwrap(), &ready), "{case}");
@@ -2166,8 +2233,10 @@ pub(super) mod hosted {
                 let reply = reply.clone();
                 Box::pin(async move { Ok(reply) })
             };
-            let records = logged(&local(send), Dispatch::fixture(), diagnostic_sink(), || ());
+            let (records, sent) =
+                logged(&local(send), Dispatch::fixture(), diagnostic_sink(), || ());
             records.expect(route, "transport_invoked", "failed", BAD);
+            assert_eq!(sent, None, "a local model is not measured");
         }
     }
 
@@ -2212,7 +2281,9 @@ pub(super) mod hosted {
                     let before = json!(f.status());
                     let events = f.events.lock().unwrap().clone();
                     let (sink, records) = diagnostic_sink();
+                    let usage = RecordingUsage::default();
                     let mut evaluation = Evaluation::new(Some(&ready), Some(&sink));
+                    evaluation.measure(&usage);
                     let edit = block_on(ready.evaluate_for(
                         TEXT,
                         std::iter::once(9..22).collect(),
@@ -2224,6 +2295,13 @@ pub(super) mod hosted {
                     drop(evaluation);
                     records.expect(printed(model), "transport_invoked", outcome, reason);
                     assert_eq!(edit.is_some(), outcome == "accepted");
+                    let ended = if edit.is_some() {
+                        "succeeded"
+                    } else {
+                        "failed"
+                    };
+                    let sent = noted(&usage).map(|(model, outcome, _)| (model, outcome));
+                    assert_eq!(sent, Some((model, ended)));
                     assert_eq!(calls.load(SeqCst), 1);
                     assert_eq!(*f.events.lock().unwrap(), events);
                     assert_eq!(json!(f.status()), before);
@@ -2384,11 +2462,14 @@ pub(super) mod hosted {
                             markers: Some(f.markers()),
                             fence: &fence,
                         };
-                        let records = logged(&ready, job, diagnostic_sink(), || {
+                        let (records, sent) = logged(&ready, job, diagnostic_sink(), || {
                             if moment == LATE {
                                 act();
                             }
                         });
+                        // Echo reads an answer that is there, also right after the permission ended.
+                        let answer = status.map_or("canceled", |_| "failed");
+                        assert_eq!(sent, Some((model, answer, report([None; 4]))), "{case}");
                         // A permission the provider has ended cannot be ended again.
                         let ended = moment == LATE && denied && end != "key";
                         assert_eq!(acted.load(SeqCst), usize::from(!ended), "{case}");
@@ -2493,8 +2574,14 @@ pub(super) mod hosted {
                     .unwrap();
                 let ready = f.activate(model);
                 let before = f.db.read_settings().unwrap();
-                let records = logged(&ready, f.job(), diagnostic_sink(), || ());
+                let (records, sent) = logged(&ready, f.job(), diagnostic_sink(), || ());
                 assert_eq!(calls.load(SeqCst), 1, "{case}");
+                let ended = if mode == "stall" { "timeout" } else { "failed" };
+                // Of these replies only this one can be read, and only Luna's has numbers.
+                let counted = (mode == "nul" && model == Luna).then_some([36, 16]);
+                let [input, output] = counted.map_or([None; 2], |counted| counted.map(Some));
+                let counted = report([input, None, None, output]);
+                assert_eq!(sent, Some((model, ended, counted)), "{case}");
                 // OpenAI documents 404 as "model not found". Groq's 404 keeps the permission.
                 let rejected =
                     matches!(mode, "auth" | "forbidden") || (mode == "not found" && model == Luna);
@@ -2573,11 +2660,36 @@ pub(super) mod hosted {
             }
             let before = f.db.read_settings().unwrap();
             f.store.reset_calls();
-            assert!(block_on(old.correct_for(TEXT, vec![], Some("en"), f.job())).is_none());
+            let (sink, records) = diagnostic_sink();
+            let usage = RecordingUsage::default();
+            let mut evaluation = Evaluation::new(Some(&old), Some(&sink));
+            evaluation.measure(&usage);
+            assert!(block_on(old.evaluate_for(
+                TEXT,
+                vec![],
+                Language::English,
+                &Instructions::Low,
+                f.job(),
+                &mut evaluation
+            ))
+            .is_none());
             assert!(f.polish.ready().is_none());
             if matches!(mode, "invalid" | "same") {
                 assert!(f.store.calls().is_empty());
             }
+            // Nothing was sent, and the entry does not claim to know more than that.
+            assert_eq!(noted(&usage), None, "{mode}");
+            let record = transcript("id", "2026-01-01T00:00:00Z");
+            let snapshot = usage.snapshot(&record, false, evaluation.notice());
+            assert_eq!(snapshot.correction, UsageCorrection::Unknown, "{mode}");
+            drop(evaluation);
+            // Saving a key ends the permission before the correction. The others end at the lookup.
+            let stage = if mode == "same" {
+                "not_started"
+            } else {
+                "backend_attempted"
+            };
+            records.expect(printed(Gpt), stage, "revoked", "none");
             // A key that is gone is remembered as gone. Nothing else changes what is saved.
             let saved = || f.db.read_settings().unwrap().settings.key_saved(id);
             let until = std::time::Instant::now() + Duration::from_secs(3);
@@ -2588,6 +2700,18 @@ pub(super) mod hosted {
             if mode != "missing" {
                 assert_eq!(before, f.db.read_settings().unwrap());
             }
+            let text = record.text.clone();
+            (f.db.corrected_transcript_writer(text, None, Some(snapshot)))(record).unwrap();
+            let row = rusqlite::Connection::open(f._dir.path().join("db"))
+                .unwrap()
+                .query_row(
+                    "SELECT correction_state||' '||correction_coverage||' '||
+                         (SELECT count(*) FROM transcript_usage_attempts)
+                     FROM transcript_usage",
+                    [],
+                    |row| row.get::<_, String>(0),
+                );
+            assert_eq!(row.unwrap(), "unknown unmeasured 0", "{mode}");
         }
     }
 
@@ -3318,7 +3442,9 @@ pub(super) mod hosted {
             if mode != "close" {
                 let next = f.activate_with(Haiku, &haiku);
                 let (sink, records) = diagnostic_sink();
+                let usage = RecordingUsage::default();
                 let mut evaluation = Evaluation::new(Some(&next), Some(&sink));
+                evaluation.measure(&usage);
                 assert!(block_on(next.evaluate_for(
                     TEXT,
                     vec![],
@@ -3329,6 +3455,10 @@ pub(super) mod hosted {
                 ))
                 .is_none());
                 assert!(evaluation.status == Status::Skipped(Skip::Busy));
+                assert_eq!(noted(&usage), None);
+                let record = transcript("id", "2026-01-01T00:00:00Z");
+                let skipped = usage.snapshot(&record, false, evaluation.notice());
+                assert_eq!(skipped.correction, UsageCorrection::Skipped);
                 drop(evaluation);
                 records.expect(printed(Haiku), "not_started", "skipped", "busy");
             }
@@ -3434,7 +3564,7 @@ fn valid_content_is_verbatim_except_for_new_onivo_response_frames() {
                 Instant::now() + route.limits().time,
                 &Cancellation::default(),
                 || true,
-                async |_, _, _| Ok(route_answer(route, &edit)),
+                async |_, _, _| Ok(route_answer(route, &edit).into()),
             ));
             assert!(result.status == expected);
             assert_eq!(
@@ -3550,7 +3680,7 @@ fn previews_match_every_dispatch_and_custom_limit_reserves_a_full_plain_target()
                         } else {
                             assert_eq!(user, json!({"dictation":input.text}).to_string());
                         }
-                        Ok(route_answer(route, "  full text!\n"))
+                        Ok(route_answer(route, "  full text!\n").into())
                     },
                 ));
                 assert_eq!(calls.get(), usize::from(eligible));

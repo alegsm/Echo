@@ -1,7 +1,11 @@
 //! One dictation through the app with a hosted correction that is slow, stalled, skipped or off.
 //! The model is a mock, and the user must get their text once whatever it does.
 use super::*;
-use crate::services::polish::HostedFixture;
+use crate::providers::keys::KeyAddress;
+use crate::services::{
+    credentials::polish::fixture_saved,
+    polish::{Action, HostedFixture, HostedModel, Polish},
+};
 
 const SPOKEN: &str = "we all heard sample today";
 const REPLACED: &str = "we all heard replaced today";
@@ -48,7 +52,16 @@ fn an_edit_that_takes_more_than_a_second_is_saved_and_delivered_once() {
         hosted.reply_after(Duration::from_millis(1_200), REPLACED, EDIT, calls.clone());
         f.allow_groq_correction(&hosted);
         let (request, result) = f.dictate("first").await;
-        check(&f, &request, &result.unwrap(), EDIT, None, "unknown");
+        let result = result.unwrap();
+        check(&f, &request, &result, EDIT, None, "attempted");
+        // This reply says nothing about its usage.
+        assert_eq!(
+            saved_corrections(&f.db, &result.transcript.id),
+            [
+                "attempted complete",
+                "groq openai/gpt-oss-20b final final succeeded possible",
+            ]
+        );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     });
 }
@@ -110,9 +123,25 @@ fn a_stalled_correction_gives_the_replaced_text_once_or_nothing_after_a_cancel()
                 if end == "cancel" {
                     assert_eq!(result.unwrap_err().code, SttJobErrorCode::JobCanceled);
                     assert_eq!(f.history(), 0);
+                    let db = rusqlite::Connection::open(&f.db).unwrap();
+                    let all = "SELECT count(*) FROM transcript_usage";
+                    let rows: usize = db.query_row(all, [], |row| row.get(0)).unwrap();
+                    assert_eq!(rows, 0, "{case}");
                 } else {
                     let notice = (end == "timeout").then_some("timeout");
-                    check(&f, &request, &result.unwrap(), REPLACED, notice, "unknown");
+                    let sent = stall == "transport";
+                    let state = if sent { "attempted" } else { "unknown" };
+                    let result = result.unwrap();
+                    check(&f, &request, &result, REPLACED, notice, state);
+                    let ended = if end == "off" { "canceled" } else { "timeout" };
+                    let row = format!("groq openai/gpt-oss-20b final final {ended} possible");
+                    let expected = if sent {
+                        vec!["attempted complete".to_owned(), row]
+                    } else {
+                        vec!["unknown unmeasured".to_owned()]
+                    };
+                    let saved = saved_corrections(&f.db, &result.transcript.id);
+                    assert_eq!(saved, expected, "{case}");
                 }
                 let _ = release.send(());
                 let expected = usize::from(stall == "transport");
@@ -183,4 +212,123 @@ fn a_dictation_that_starts_with_correction_off_never_waits_for_it() {
             assert!(hosted.store.calls().is_empty());
         }
     }
+}
+
+// Keep: whatever a hosted model answers, the entry says what was asked of it, and what the provider
+// counted stays when the text is of no use. The text is delivered once and the speech stays complete.
+#[test]
+fn each_hosted_model_leaves_one_correction_with_the_entry_whatever_it_answers() {
+    use HostedModel::{Gpt, Haiku, Luna};
+    let models = [
+        (
+            Gpt,
+            KeyAddress::GroqSpeech,
+            "groq openai/gpt-oss-20b",
+            json!({"prompt_tokens": 36, "completion_tokens": 16,
+                "prompt_tokens_details": {"cached_tokens": 4}}),
+            vec![
+                "cached_input_tokens 4 reported",
+                "input_tokens 36 reported",
+                "output_tokens 16 reported",
+            ],
+        ),
+        (
+            Haiku,
+            KeyAddress::Anthropic,
+            "anthropic claude-haiku-5-5",
+            json!({"input_tokens": 36, "output_tokens": 16, "cache_read_input_tokens": 40,
+                "cache_creation_input_tokens": 0}),
+            vec![
+                "billable_output_tokens 16 inferred",
+                "cache_write_tokens 0 reported",
+                "cached_input_tokens 40 reported",
+                "input_tokens 36 reported",
+                "output_tokens 16 reported",
+            ],
+        ),
+        (
+            Luna,
+            KeyAddress::OpenAi,
+            "openai gpt-6-luna",
+            json!({"input_tokens": 36, "output_tokens": 16,
+                "input_tokens_details": {"cached_tokens": 0},
+                "output_tokens_details": {"reasoning_tokens": 9}}),
+            vec![
+                "billable_output_tokens 16 inferred",
+                "cached_input_tokens 0 reported",
+                "input_tokens 36 reported",
+                "output_tokens 16 reported",
+            ],
+        ),
+    ];
+    tauri::async_runtime::block_on(async {
+        for (model, address, dispatch, usage, counted) in models {
+            for (case, answer, text, outcome) in [
+                ("edit", Some(EDIT), EDIT, "succeeded"),
+                ("same text", Some(REPLACED), REPLACED, "succeeded"),
+                (
+                    "lost Replacement",
+                    Some("We all heard."),
+                    REPLACED,
+                    "failed",
+                ),
+                ("refused key", None, REPLACED, "failed"),
+            ] {
+                let case = format!("{model:?} {case}");
+                let f = Fixture::new(words(SPOKEN));
+                let folder = f._root.path().to_owned();
+                let polish = Polish::new(folder, f.models.engine.clone(), |_| {});
+                let credentials = f.app.state::<CredentialService>();
+                credentials.polish.bind(&polish);
+                f.app.manage(polish.clone());
+                let calls = Arc::new(AtomicUsize::new(0));
+                let (count, usage) = (calls.clone(), usage.clone());
+                polish.mock_transport(Arc::new(move |_| {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    let content = json!({"dictation": answer}).to_string();
+                    let mut reply = match model {
+                        Gpt => json!({"choices": [{"finish_reason": "stop", "message": {
+                            "role": "assistant", "content": content}}]}),
+                        Haiku => json!({"type": "message", "role": "assistant",
+                            "stop_reason": "end_turn",
+                            "content": [{"type": "text", "text": content}]}),
+                        Luna => json!({"object": "response", "status": "completed", "output": [{
+                            "type": "message", "role": "assistant", "status": "completed",
+                            "content": [{"type": "output_text", "text": content}]}]}),
+                    };
+                    reply["usage"] = usage.clone();
+                    let status = match answer {
+                        Some(_) => reqwest::StatusCode::OK,
+                        None => reqwest::StatusCode::UNAUTHORIZED,
+                    };
+                    let reply = vec![reply.to_string().into_bytes().into()];
+                    Box::pin(async move { Ok((status, reply)) })
+                }));
+                let storage = f.app.state::<EchoStorage>();
+                let row = fixture_saved(&credentials, &storage, &f.models.engine, address);
+                let status = json!(polish.request(Action::Read, "").unwrap());
+                let generation = status["generation"].as_str().unwrap();
+                polish
+                    .use_hosted(&credentials, &storage, model, generation, row)
+                    .unwrap();
+
+                let (request, result) = f.dictate("first").await;
+                let result = result.unwrap();
+                check(&f, &request, &result, text, None, "attempted");
+                let mut expected = vec![
+                    "attempted complete".to_owned(),
+                    format!("{dispatch} final final {outcome} possible"),
+                ];
+                // The body of a refusal is not read.
+                if answer.is_some() {
+                    expected.extend(counted.iter().map(|unit| unit.to_string()));
+                }
+                let saved = saved_corrections(&f.db, &result.transcript.id);
+                assert_eq!(saved, expected, "{case}");
+                assert_eq!(calls.load(Ordering::SeqCst), 1, "{case}");
+                // A refused key ends the permission, and the request was made all the same.
+                assert_eq!(polish.ready().is_some(), answer.is_some(), "{case}");
+            }
+        }
+    });
 }

@@ -223,10 +223,10 @@ fn cancellation_and_disposal_fence_history_and_unsaved_delivery() {
 #[test]
 fn polish_commit_selects_one_record_after_storage_and_allows_cancel_during_write() {
     use crate::{
-        services::polish::Ready,
+        services::polish::{HostedModel, Ready},
         storage::{
             test_support::{initialized, transcript},
-            UsageCorrection, UsageCoverage, UsageSnapshot,
+            CorrectionAttempt, CorrectionReport, UsageCorrection, UsageCoverage, UsageSnapshot,
         },
     };
     let temp = tempfile::tempdir().unwrap();
@@ -283,8 +283,14 @@ fn polish_commit_selects_one_record_after_storage_and_allows_cancel_during_write
                 started.send(()).unwrap();
                 let usage = UsageSnapshot {
                     speech: UsageCoverage::Unmeasured,
-                    correction: UsageCorrection::Unknown,
+                    correction: UsageCorrection::Attempted { lost: false },
                     attempts: vec![],
+                    corrections: vec![CorrectionAttempt {
+                        id: uuid::Uuid::new_v4(),
+                        model: HostedModel::Luna,
+                        outcome: "succeeded",
+                        reported: CorrectionReport::default(),
+                    }],
                 };
                 let write = storage.corrected_transcript_writer(original.into(), None, Some(usage));
                 jobs.commit_transcript(
@@ -326,11 +332,13 @@ fn polish_commit_selects_one_record_after_storage_and_allows_cancel_during_write
         let claim = |text: &str| jobs.claim_delivery("dashboard", &proof, text, (true, true));
         let usage: usize = db
             .query_row(
-                "SELECT count(*) FROM transcript_usage WHERE transcript_id=?1",
+                "SELECT count(*) FROM transcript_usage JOIN transcript_usage_attempts
+                 USING(transcript_id) WHERE transcript_id=?1 AND stage='correction'",
                 [phase],
                 |row| row.get(0),
             )
             .unwrap();
+        // The request was made, whichever text is saved.
         assert_eq!(usage, usize::from(!canceled), "{phase}");
         if canceled {
             assert!(result.is_err());

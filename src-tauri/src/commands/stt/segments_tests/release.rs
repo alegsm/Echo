@@ -1,4 +1,6 @@
 use super::*;
+use crate::services::dictation::usage::RecordingUsage;
+use crate::storage::UsageCorrection;
 
 #[test]
 fn segments_cancel_during_whole_request_delivers_no_fallback() {
@@ -842,6 +844,19 @@ fn hesitation_offsets_keep_the_retained_middle_occurrence_and_rebase_the_release
     })
 }
 
+/// What `usage` says about the final correction, and how its request ended if there was one.
+/// `told` is what the user was told about it.
+fn correction(
+    usage: &RecordingUsage,
+    told: Option<crate::services::polish::Notice>,
+) -> (UsageCorrection, Option<&'static str>) {
+    let record = crate::storage::test_support::transcript("id", "2026-01-01T00:00:00Z");
+    let noted = usage.snapshot(&record, false, told);
+    assert!(noted.corrections.len() <= 1);
+    let sent = noted.corrections.first();
+    (noted.correction, sent.map(|attempt| attempt.outcome))
+}
+
 #[test]
 fn hosted_polish_cancellation_during_lookup_or_response_never_replays_work() {
     use crate::services::polish::HostedFixture;
@@ -887,6 +902,7 @@ fn hosted_polish_cancellation_during_lookup_or_response_never_replays_work() {
                 diagnostics: true,
                 ..settings()
             }));
+            let usage = current.lock().unwrap().usage.clone();
             let run = dictation(&jobs, provider, current.clone());
             let (_, records) = observe_polish(&run, true);
             let f = fixture();
@@ -933,6 +949,8 @@ fn hosted_polish_cancellation_during_lookup_or_response_never_replays_work() {
                 assert!(result.partial && result.edit.is_none());
                 assert!(f.store.calls().is_empty());
                 assert_eq!(calls.load(Ordering::SeqCst), 0);
+                let told = result.correction_notice;
+                assert_eq!(correction(&usage, told), (UsageCorrection::Skipped, None));
                 records.expect(route, "not_started", "skipped", "partial");
                 continue;
             }
@@ -949,6 +967,8 @@ fn hosted_polish_cancellation_during_lookup_or_response_never_replays_work() {
                 assert_eq!(kept, "we  visit privateSentinel station");
                 assert!(result.edit.is_none());
                 records.expect(route, "transport_invoked", outcome, reason);
+                let known = UsageCorrection::Attempted { lost: false };
+                assert_eq!(correction(&usage, None), (known, Some("failed")));
                 assert_eq!(f.polish.ready().is_none(), outcome == "revoked");
                 assert_eq!(calls.load(Ordering::SeqCst), 1);
                 continue;
@@ -987,9 +1007,14 @@ fn hosted_polish_cancellation_during_lookup_or_response_never_replays_work() {
                 },
                 "none",
             );
+            let sent = correction(&usage, None);
             if mode == "lookup" {
+                // Nothing left, and nothing proves that this was meant.
+                assert_eq!(sent, (UsageCorrection::Unknown, None));
                 release.send(()).unwrap();
             } else {
+                let known = UsageCorrection::Attempted { lost: false };
+                assert_eq!(sent, (known, Some("canceled")), "{mode}");
                 assert!(answer.send(()).is_err());
             }
             assert_eq!(calls.load(Ordering::SeqCst), usize::from(mode != "lookup"));

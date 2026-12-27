@@ -1206,6 +1206,7 @@ impl SegmentedDictation {
                         evaluation.watch_failed();
                     }
                 })?;
+                evaluation.measure(&job.settings.usage);
                 let mut pass = std::pin::pin!(correction.ready.evaluate_for(
                     &completion.provider.transcript,
                     writes,

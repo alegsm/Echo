@@ -868,11 +868,14 @@ fn every_retry_repair_and_whole_recording_is_saved_as_its_own_request() {
 
 // Keep: a reply without a transcript is a failed request either way. Without a local fallback its
 // piece counts as quiet and is not sent again, while a piece whose request failed is. With one, the
-// local model hears the recording and nothing is sent twice.
+// local model hears the recording and nothing is sent twice. A hosted model is asked once to correct
+// the text of all pieces, however many requests that text took.
 #[test]
 fn a_piece_is_sent_again_only_after_a_failure_and_without_a_local_fallback() {
+    use crate::services::polish::HostedFixture;
     const HOSTED_TEXT: &str = "hosted replaced";
     const LOCAL_TEXT: &str = "we all heard replaced";
+    const EDIT: &str = "Hosted replaced, hosted replaced.";
     tauri::async_runtime::block_on(async {
         let unreadable = Reply::Http(200, "{}".into());
         let failure = Reply::Http(500, "{}".into());
@@ -892,6 +895,13 @@ fn a_piece_is_sent_again_only_after_a_failure_and_without_a_local_fallback() {
                 vec![HOSTED_TEXT; 2],
             ),
             (
+                "sent again, then corrected",
+                None,
+                &failure,
+                &["failed", "succeeded"],
+                vec![EDIT],
+            ),
+            (
                 "unreadable, then local",
                 Some(chosen()),
                 &unreadable,
@@ -909,6 +919,13 @@ fn a_piece_is_sent_again_only_after_a_failure_and_without_a_local_fallback() {
             let f = Fixture::new(words("hosted sample"));
             let local = fallback.is_some();
             f.patch(json!({"hostedFallback": fallback}));
+            let calls = Arc::new(AtomicUsize::new(0));
+            let corrected = text == [EDIT];
+            let hosted = corrected.then(HostedFixture::gpt);
+            if let Some(hosted) = &hosted {
+                hosted.reply("hosted replaced hosted replaced", EDIT, calls.clone());
+                f.allow_groq_correction(hosted);
+            }
             let session = f.start("first").await;
             f.speak();
             wait_until(|| f.preview() == [HOSTED_TEXT]).await;
@@ -928,9 +945,26 @@ fn a_piece_is_sent_again_only_after_a_failure_and_without_a_local_fallback() {
             let expected = std::iter::once(request_with("succeeded", first)).chain(again);
             assert_eq!(f.requests(&result), sorted(expected), "{case}");
             let (coverage, runs) = saved_usage(&f.db, &result.transcript.id);
-            assert_eq!(coverage, "complete unknown", "{case}");
+            let (both, expected) = if corrected {
+                let sent = "groq openai/gpt-oss-20b final final succeeded possible";
+                ("complete attempted", vec!["attempted complete", sent])
+            } else {
+                ("complete unknown", vec!["unknown unmeasured"])
+            };
+            assert_eq!(coverage, both, "{case}");
+            let saved = saved_corrections(&f.db, &result.transcript.id);
+            assert_eq!(saved, expected, "{case}");
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                usize::from(corrected),
+                "{case}"
+            );
             assert_eq!(runs, f.heard_runs(0), "{case}");
             assert_eq!(runs.len(), if local { 2 } else { 0 }, "{case}");
+            let storage = f.app.state::<EchoStorage>();
+            let entry = storage.get_transcript(&result.transcript.id).unwrap();
+            assert!(entry.unwrap().record == result.transcript, "{case}");
+            assert_eq!(f.history(), 1, "{case}");
             f.check_one_delivery(&request, &result);
         }
     });
@@ -1233,6 +1267,16 @@ fn local_text_passes_once_through_the_correction_that_is_still_allowed() {
                 assert_eq!(saved_usage(&f.db, id).1, f.heard_runs(0), "{case}");
                 assert_eq!(f.requests(&result), [request_of("failed")], "{case}");
                 f.check_local(&request, &result, text);
+                // A local correction is not measured.
+                let expected = if case == "hosted" {
+                    vec![
+                        "attempted complete",
+                        "groq openai/gpt-oss-20b final final succeeded possible",
+                    ]
+                } else {
+                    vec!["unknown unmeasured"]
+                };
+                assert_eq!(saved_corrections(&f.db, id), expected, "{case}");
             }
             let page = storage.list_history(10, None).unwrap();
             assert_eq!((page.revision, page.total_count), (before + 1, 1), "{case}");
@@ -1456,7 +1500,18 @@ fn a_key_refused_for_speech_ends_its_correction_before_the_local_text() {
             } else {
                 "we all heard replaced"
             };
-            f.check_local(&request, &result.unwrap(), text);
+            let result = result.unwrap();
+            f.check_local(&request, &result, text);
+            let expected = if corrected {
+                vec![
+                    "attempted complete",
+                    "openai gpt-6-luna final final succeeded possible",
+                ]
+            } else {
+                vec!["unknown unmeasured"]
+            };
+            let saved = saved_corrections(&f.db, &result.transcript.id);
+            assert_eq!(saved, expected, "{status}");
             let key = f.server.keys();
             assert_eq!(key.len(), 1, "{status}");
             let input = json!({"dictation": "we all heard replaced"}).to_string();

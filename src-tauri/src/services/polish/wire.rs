@@ -2,8 +2,9 @@ use bytes::Bytes;
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{json, Value};
 
-use super::selection::{HostedModel, Route, LOCAL};
+use super::selection::{HostedModel, Route};
 use super::{Instructions, Language, Refusal, Status};
+use crate::storage::CorrectionReport;
 
 /// The output cap of the local models, which share their context with the request.
 pub(super) const LOCAL_TOKENS: usize = 144;
@@ -133,19 +134,64 @@ pub(super) async fn bounded(mut reader: impl Reader, limit: usize) -> Result<Vec
 }
 
 /// The text of a finished reply. Any other reply is `Malformed`, or `Cut` when the provider of a
-/// hosted model says that it stopped at the output cap.
-pub(super) fn reply(route: Route, bytes: &[u8]) -> Result<String, Status> {
-    if bytes.len() > route.limits().reply {
-        return Err(Status::Malformed);
+/// hosted model says that it stopped at the output cap. What the reply says about its usage comes
+/// with it, also when the text is of no use.
+pub(super) fn reply(route: Route, bytes: &[u8]) -> (Result<String, Status>, CorrectionReport) {
+    let outer = (bytes.len() <= route.limits().reply)
+        .then(|| serde_json::from_slice(bytes).ok())
+        .flatten();
+    let Some(Json(outer)) = outer else {
+        return (Err(Status::Malformed), CorrectionReport::default());
+    };
+    // The text may be refused, and what the provider counted stays.
+    let report = reported(route, &outer);
+    (text(route, &outer), report)
+}
+
+/// The tokens that a hosted model says it used. Each number stands on its own.
+fn reported(route: Route, outer: &Value) -> CorrectionReport {
+    let Route::Hosted(model) = route else {
+        return CorrectionReport::default();
+    };
+    // The database holds signed 64-bit integers.
+    let count = |path| {
+        let count = outer["usage"].pointer(path)?.as_u64()?;
+        i64::try_from(count).is_ok().then_some(count)
+    };
+    let mut report = match model {
+        HostedModel::Gpt => CorrectionReport {
+            input: count("/prompt_tokens"),
+            cached_input: count("/prompt_tokens_details/cached_tokens"),
+            cache_write: None,
+            output: count("/completion_tokens"),
+        },
+        HostedModel::Haiku => CorrectionReport {
+            input: count("/input_tokens"),
+            cached_input: count("/cache_read_input_tokens"),
+            cache_write: count("/cache_creation_input_tokens"),
+            output: count("/output_tokens"),
+        },
+        HostedModel::Luna => CorrectionReport {
+            input: count("/input_tokens"),
+            cached_input: count("/input_tokens_details/cached_tokens"),
+            cache_write: None,
+            output: count("/output_tokens"),
+        },
+    };
+    if !report.cached_fits(model) {
+        report.cached_input = None;
     }
-    let Json(outer) = serde_json::from_slice(bytes).map_err(|_| Status::Malformed)?;
+    report
+}
+
+fn text(route: Route, outer: &Value) -> Result<String, Status> {
     if outer.get("error").is_some_and(|v| !v.is_null()) || outer.get("delta").is_some() {
         return Err(Status::Malformed);
     }
-    if cut(route, &outer) {
+    if cut(route, outer) {
         return Err(Status::Cut);
     }
-    finished(route, &outer).ok_or(Status::Malformed)
+    finished(route, outer).ok_or(Status::Malformed)
 }
 
 fn cut(route: Route, outer: &Value) -> bool {
@@ -366,7 +412,8 @@ pub(super) async fn send(
     if response.status() != reqwest::StatusCode::OK {
         return Err(());
     }
-    bounded(response, LOCAL.reply).await.map_err(|_| ())
+    let limit = super::selection::LOCAL.reply;
+    bounded(response, limit).await.map_err(|_| ())
 }
 
 #[cfg(any(all(test, unix), all(target_os = "macos", target_arch = "aarch64")))]
@@ -379,7 +426,7 @@ pub(super) async fn warmup_route(client: &reqwest::Client, route: Route) -> Resu
     )
     .ok_or(())?;
     let bytes = send(client.clone(), body).await?;
-    reply(route, &bytes).map_err(|_| ())?;
+    reply(route, &bytes).0.map_err(|_| ())?;
     Ok(())
 }
 

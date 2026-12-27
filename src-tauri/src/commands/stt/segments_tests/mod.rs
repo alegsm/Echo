@@ -56,7 +56,30 @@ fn saved_usage(db: &std::path::Path, id: &str) -> (String, Vec<String>) {
     (entry.concat(), saved_attempts(&db, id, "="))
 }
 
-/// The model, purpose, outcome and samples of each request to a provider saved with an entry.
+/// What is saved of the final correction of an entry: its state and coverage, then each request, and
+/// then the known quantities of those requests by kind.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn saved_corrections(db: &std::path::Path, id: &str) -> Vec<String> {
+    let db = rusqlite::Connection::open(db).unwrap();
+    [
+        "SELECT correction_state||' '||correction_coverage FROM transcript_usage
+         WHERE transcript_id=?1",
+        "SELECT provider||' '||model||' '||mode||' '||purpose||' '||outcome||' '||charge_state
+         FROM transcript_usage_attempts WHERE transcript_id=?1 AND stage='correction'",
+        "SELECT kind||' '||value||' '||source FROM transcript_usage_units
+         JOIN transcript_usage_attempts USING(transcript_id,attempt_id)
+         WHERE transcript_id=?1 AND stage='correction' AND value IS NOT NULL ORDER BY kind",
+    ]
+    .iter()
+    .flat_map(|sql| {
+        let mut query = db.prepare(sql).unwrap();
+        let rows = query.query_map([id], |row| row.get(0)).unwrap();
+        rows.map(Result::unwrap).collect::<Vec<_>>()
+    })
+    .collect()
+}
+
+/// The model, purpose, outcome and samples of each speech request to a provider saved with an entry.
 /// Nothing promises the order of these rows, so they come `sorted`, with every duplicate.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn saved_requests(db: &std::path::Path, id: &str) -> Vec<String> {
@@ -71,7 +94,7 @@ fn sorted(rows: impl IntoIterator<Item = String>) -> Vec<String> {
     rows
 }
 
-/// The attempts whose provider `is` the local one or not, in the order they were noted. One without
+/// The speech attempts whose provider `is` the local one or not, in the order they were noted. One without
 /// its samples fails the test.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn saved_attempts(db: &rusqlite::Connection, id: &str, is: &str) -> Vec<String> {
@@ -80,7 +103,7 @@ fn saved_attempts(db: &rusqlite::Connection, id: &str, is: &str) -> Vec<String> 
             "SELECT model||' '||purpose||' '||outcome||' '||value FROM transcript_usage_attempts
              LEFT JOIN (SELECT * FROM transcript_usage_units WHERE kind='submitted_samples_16khz')
              USING(transcript_id,attempt_id)
-             WHERE transcript_id=?1 AND provider{is}'local'
+             WHERE transcript_id=?1 AND stage='speech' AND provider{is}'local'
              ORDER BY transcript_usage_attempts.rowid"
         ))
         .unwrap();

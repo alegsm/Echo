@@ -2365,6 +2365,17 @@ fn polish_recovery_retains_the_original_handle_through_history_and_delivery() {
             assert!(!json!(result.transcript)
                 .to_string()
                 .contains("private-sentinel"));
+            // The recovery saves what the recording knew at its start and the one request it made.
+            let expected = match mode {
+                "hosted" => vec![
+                    "attempted complete",
+                    "groq openai/gpt-oss-20b final final succeeded possible",
+                ],
+                "invalid" => vec!["skipped complete"],
+                _ => vec!["unknown unmeasured"],
+            };
+            let saved = saved_corrections(&fixture.db, &result.transcript.id);
+            assert_eq!(saved, expected, "{mode}");
             fixture.check(&req, &result, true);
             assert_eq!(
                 app.state::<EchoStorage>()

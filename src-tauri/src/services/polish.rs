@@ -40,6 +40,7 @@ pub(crate) use policy::{words, Language, Skip, MIN_WORDS};
 /// The longest text a local model takes at once, in bytes.
 pub(crate) const MAX_BYTES: usize = selection::LOCAL.text;
 use super::credentials::polish::Markers;
+use super::dictation::usage::{Correcting, RecordingUsage};
 #[cfg(test)]
 use selection::experiment::{Access, Selection};
 use selection::Route;
@@ -83,6 +84,23 @@ struct Outcome<'a> {
     status: Status,
 }
 
+/// The body of a reply, and the attempt in the usage of the recording that brought it, if that is
+/// measured.
+struct Answer {
+    body: Vec<u8>,
+    attempt: Option<Correcting>,
+}
+
+#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+impl From<Vec<u8>> for Answer {
+    fn from(body: Vec<u8>) -> Self {
+        Self {
+            body,
+            attempt: None,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Cancellation(watch::Sender<bool>);
 
@@ -113,7 +131,10 @@ async fn correct<'a>(
         Instant::now() + route.unwrap_or(Route::Onivo).limits().time,
         cancel,
         || access.permit(selection) == permit,
-        async |route, body, _| send(route, body).await.map_err(|()| Status::Failed),
+        async |route, body, _| {
+            let body = send(route, body).await;
+            body.map(Answer::from).map_err(|()| Status::Failed)
+        },
     )
     .await
 }
@@ -124,7 +145,7 @@ async fn pass<'a>(
     deadline: Instant,
     cancel: &Cancellation,
     live: impl Fn() -> bool,
-    send: impl AsyncFnOnce(Route, Vec<u8>, Instant) -> Result<Vec<u8>, Status>,
+    send: impl AsyncFnOnce(Route, Vec<u8>, Instant) -> Result<Answer, Status>,
 ) -> Outcome<'a> {
     let fallback = |status| {
         if cancel.cancelled() {
@@ -161,25 +182,33 @@ async fn pass<'a>(
         let mut stop = cancel.0.subscribe();
         let mut cancelled = std::pin::pin!(stop.wait_for(|v| *v));
         let mut pending = std::pin::pin!(async {
-            let bytes = match send(route, body, deadline).await {
-                Ok(bytes) => bytes,
+            let Answer { body, attempt } = match send(route, body, deadline).await {
+                Ok(answer) => answer,
                 Err(status) => return Some(fallback(status)),
             };
-            let edit = match wire::reply(route, &bytes) {
-                Ok(edit) => edit,
-                Err(status) => return Some(fallback(status)),
-            };
-            if route == Route::Onivo
-                && wire::response_frames(&edit) > wire::response_frames(&input.text)
-            {
-                return Some(fallback(Status::ResponseFraming));
+            let (edit, reported) = wire::reply(route, &body);
+            let edit = edit.and_then(|edit| {
+                if route == Route::Onivo
+                    && wire::response_frames(&edit) > wire::response_frames(&input.text)
+                {
+                    return Err(Status::ResponseFraming);
+                }
+                if matches!(route, Route::Hosted(_)) && !input.replacements_kept(&edit) {
+                    return Err(Status::ReplacementChanged);
+                }
+                Ok(edit)
+            });
+            // Whatever ends the permission or the wait from here on, the provider has answered.
+            if let Some(attempt) = attempt {
+                let outcome = if edit.is_ok() { "succeeded" } else { "failed" };
+                attempt.settle(outcome, reported);
             }
-            if matches!(route, Route::Hosted(_)) && !input.replacements_kept(&edit) {
-                return Some(fallback(Status::ReplacementChanged));
-            }
-            Some(Outcome {
-                text: Some(Cow::Owned(edit)),
-                status: Status::Accepted,
+            Some(match edit {
+                Ok(edit) => Outcome {
+                    text: Some(Cow::Owned(edit)),
+                    status: Status::Accepted,
+                },
+                Err(status) => fallback(status),
             })
         });
         tokio::time::timeout_at(
@@ -419,7 +448,7 @@ impl Ready {
             input,
             deadline,
             &Dispatch::fixture(),
-            &mut Stage::NotStarted,
+            &mut Evaluation::new(Some(self), None),
         )
         .await
     }
@@ -429,7 +458,7 @@ impl Ready {
         input: &'a Input,
         deadline: Instant,
         job: &Dispatch<'_>,
-        stage: &mut Stage,
+        evaluation: &mut Evaluation<'_>,
     ) -> Outcome<'a> {
         let Ok(request) = self.request.try_lock() else {
             return Outcome {
@@ -446,10 +475,11 @@ impl Ready {
             async |_, body, deadline| match &*request {
                 #[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
                 Backend::Local(send) => {
-                    *stage = Stage::TransportInvoked;
-                    send(body).await.map_err(|()| Status::Failed)
+                    evaluation.stage = Stage::TransportInvoked;
+                    let body = send(body).await;
+                    body.map(Answer::from).map_err(|()| Status::Failed)
                 }
-                Backend::Hosted(sender) => sender.send(self, job, deadline, body, stage).await,
+                Backend::Hosted(sender) => sender.send(self, job, deadline, body, evaluation).await,
             },
         )
         .await
@@ -512,9 +542,7 @@ impl Ready {
             partial: false,
             language,
         };
-        let outcome = self
-            .run_for(&input, deadline, &job, &mut evaluation.stage)
-            .await;
+        let outcome = self.run_for(&input, deadline, &job, evaluation).await;
         evaluation.status = if self.cancel.cancelled() {
             Status::Revoked
         } else if outcome.status == Status::Revoked && !(job.fence)(&|| true) {
@@ -605,6 +633,7 @@ enum Stage {
 /// This guard never receives transcript, request or response bytes in production.
 pub(crate) struct Evaluation<'a> {
     diagnostics: Option<&'a Diagnostics>,
+    usage: Option<&'a RecordingUsage>,
     route: Option<Route>,
     stage: Stage,
     status: Status,
@@ -616,12 +645,18 @@ impl<'a> Evaluation<'a> {
     pub(crate) fn new(ready: Option<&Ready>, diagnostics: Option<&'a Diagnostics>) -> Self {
         Self {
             diagnostics,
+            usage: None,
             route: ready.map(|r| r.route),
             stage: Stage::NotStarted,
             status: Status::Cancelled,
             response_framing: false,
             start: std::time::Instant::now(),
         }
+    }
+
+    /// Notes the request in `usage` if a hosted model is asked. No local model is measured.
+    pub(crate) fn measure(&mut self, usage: &'a RecordingUsage) {
+        self.usage = Some(usage);
     }
 
     pub(crate) fn skip(&mut self, reason: Skip) {

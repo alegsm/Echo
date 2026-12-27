@@ -17,6 +17,20 @@ impl HostedModel {
             Self::Luna => KeyProvider::OpenAi,
         }
     }
+
+    /// The company as usage names it.
+    pub fn provider_name(self) -> &'static str {
+        match self {
+            Self::Gpt => "groq",
+            Self::Haiku => "anthropic",
+            Self::Luna => "openai",
+        }
+    }
+
+    /// The model as its provider names it.
+    pub fn id(self) -> &'static str {
+        Route::Hosted(self).id()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]

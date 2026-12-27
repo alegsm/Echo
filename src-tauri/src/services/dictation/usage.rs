@@ -1,6 +1,6 @@
-//! What one recording sent to a provider or to local speech engines, kept in memory until its
-//! History entry is saved. It holds counts, choices, model names and random IDs, never audio, text,
-//! keys or replies.
+//! What one recording sent to a provider or to local speech engines, and its final correction by a
+//! hosted model, kept in memory until its History entry is saved. It holds counts, choices, model
+//! names and random IDs, never audio, text, keys or replies.
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
@@ -10,10 +10,10 @@ use tokio::time::Instant;
 
 use super::{MAX_SEAM_REPAIRS, MAX_SEGMENTS};
 use crate::providers::ProviderId;
-use crate::services::polish::Notice;
+use crate::services::polish::{HostedModel, Notice};
 use crate::storage::{
-    HostedUsage, TranscriptRecord, UsageAttempt, UsageCorrection, UsageCoverage, UsagePurpose,
-    UsageReport, UsageSnapshot,
+    CorrectionAttempt, CorrectionReport, HostedUsage, TranscriptRecord, UsageAttempt,
+    UsageCorrection, UsageCoverage, UsagePurpose, UsageReport, UsageSnapshot,
 };
 
 /// The most attempts one recording can need. Without a local fallback that is every piece twice,
@@ -29,6 +29,10 @@ pub(crate) const MAX_ATTEMPTS: usize = {
     }
 };
 
+/// The most final corrections one recording can send to a hosted model. Only recognized speech is
+/// corrected, also after a retry or a recovery, and a correction is never sent again.
+pub(crate) const MAX_CORRECTIONS: usize = 1;
+
 /// The usage of one recording. Its retry, its recovery and its local fallback share it. A
 /// measurement never waits for another one: what cannot be noted at once is marked as lost.
 #[derive(Clone, Default)]
@@ -41,10 +45,27 @@ pub(crate) struct RecordingUsage {
     ledger: Arc<Ledger>,
 }
 
+/// Speech and correction are apart, so what one of them loses says nothing about the other.
 #[derive(Default)]
 struct Ledger {
-    attempts: Mutex<Vec<UsageAttempt>>,
+    speech: Attempts<UsageAttempt>,
+    corrections: Attempts<CorrectionAttempt>,
+    /// Whether a correction was sent, noted or not. Until then nothing touches `corrections`.
+    corrected: AtomicBool,
+}
+
+struct Attempts<T> {
+    noted: Mutex<Vec<T>>,
     lost: AtomicBool,
+}
+
+impl<T> Default for Attempts<T> {
+    fn default() -> Self {
+        Self {
+            noted: Mutex::default(),
+            lost: AtomicBool::default(),
+        }
+    }
 }
 
 impl std::fmt::Debug for RecordingUsage {
@@ -53,9 +74,9 @@ impl std::fmt::Debug for RecordingUsage {
     }
 }
 
-impl Ledger {
-    fn with<T>(&self, act: impl FnOnce(&mut Vec<UsageAttempt>) -> Option<T>) -> Option<T> {
-        let done = (self.attempts.try_lock().ok()).and_then(|mut attempts| act(&mut attempts));
+impl<T> Attempts<T> {
+    fn with<R>(&self, act: impl FnOnce(&mut Vec<T>) -> Option<R>) -> Option<R> {
+        let done = (self.noted.try_lock().ok()).and_then(|mut noted| act(&mut noted));
         if done.is_none() {
             self.lost.store(true, Ordering::Release);
         }
@@ -82,7 +103,7 @@ impl Pending {
     /// `measured` adds what only the end of the attempt tells.
     fn settle_with(&mut self, outcome: &'static str, measured: impl FnOnce(&mut UsageAttempt)) {
         if let Some(position) = self.position.take() {
-            self.ledger.with(|attempts| {
+            self.ledger.speech.with(|attempts| {
                 let attempt = attempts.get_mut(position)?;
                 attempt.outcome = outcome;
                 measured(attempt);
@@ -105,6 +126,42 @@ impl Submitted {
 impl Drop for Submitted {
     fn drop(&mut self) {
         self.0.settle("canceled", UsageReport::default());
+    }
+}
+
+/// A final correction that Echo's HTTP client was given. Whoever lets go of it without an outcome
+/// stopped waiting for the reply, because its time was up or for another reason.
+pub(crate) struct Correcting {
+    ledger: Arc<Ledger>,
+    position: Option<usize>,
+    deadline: Instant,
+}
+
+impl Correcting {
+    pub(crate) fn settle(mut self, outcome: &'static str, reported: CorrectionReport) {
+        self.finish(outcome, reported);
+    }
+
+    /// Only the first outcome counts.
+    fn finish(&mut self, outcome: &'static str, reported: CorrectionReport) {
+        if let Some(position) = self.position.take() {
+            self.ledger.corrections.with(|attempts| {
+                let attempt = attempts.get_mut(position)?;
+                (attempt.outcome, attempt.reported) = (outcome, reported);
+                Some(())
+            });
+        }
+    }
+}
+
+impl Drop for Correcting {
+    fn drop(&mut self) {
+        let outcome = if Instant::now() >= self.deadline {
+            "timeout"
+        } else {
+            "canceled"
+        };
+        self.finish(outcome, CorrectionReport::default());
     }
 }
 
@@ -210,6 +267,27 @@ impl RecordingUsage {
         Submitted(self.note(hosted.provider.model(), purpose, samples, Some(hosted)))
     }
 
+    /// Notes a final correction by `model` right before its request starts. It has until `deadline`.
+    pub(crate) fn correcting(&self, model: HostedModel, deadline: Instant) -> Correcting {
+        self.ledger.corrected.store(true, Ordering::Release);
+        let position = self.ledger.corrections.with(|attempts| {
+            (attempts.len() < MAX_CORRECTIONS).then(|| {
+                attempts.push(CorrectionAttempt {
+                    id: uuid::Uuid::new_v4(),
+                    model,
+                    outcome: "pending",
+                    reported: CorrectionReport::default(),
+                });
+                attempts.len() - 1
+            })
+        });
+        Correcting {
+            ledger: self.ledger.clone(),
+            position,
+            deadline,
+        }
+    }
+
     fn note(
         &self,
         model: &'static str,
@@ -217,7 +295,7 @@ impl RecordingUsage {
         samples: Option<u64>,
         hosted: Option<HostedUsage>,
     ) -> Pending {
-        let position = self.ledger.with(|attempts| {
+        let position = self.ledger.speech.with(|attempts| {
             (attempts.len() < MAX_ATTEMPTS).then(|| {
                 attempts.push(UsageAttempt {
                     id: uuid::Uuid::new_v4(),
@@ -237,26 +315,38 @@ impl RecordingUsage {
     }
 
     /// The usage of the entry `record`, as far as it is known now. `live` says that the recording
-    /// was made for a live session. `notice` is what the final correction told the user.
+    /// was made for a live session. `notice` is what the final correction told the user. It counts
+    /// only when no request for that correction started.
     pub(crate) fn snapshot(
         &self,
         record: &TranscriptRecord,
         live: bool,
         notice: Option<Notice>,
     ) -> UsageSnapshot {
-        let attempts = self.ledger.with(|attempts| Some(attempts.clone()));
+        let Ledger {
+            speech,
+            corrections,
+            corrected,
+        } = &*self.ledger;
+        let attempts = speech.with(|attempts| Some(attempts.clone()));
         let attempts = attempts.unwrap_or_default();
-        let lost = self.ledger.lost.load(Ordering::Acquire);
+        let lost = speech.lost.load(Ordering::Acquire);
+        let corrected = corrected.load(Ordering::Acquire);
+        let sent = corrected.then(|| corrections.with(|attempts| Some(attempts.clone())));
         UsageSnapshot {
             speech: match UsageCoverage::of(record, live, &attempts) {
                 UsageCoverage::Complete if lost => UsageCoverage::Incomplete,
                 coverage => coverage,
             },
             correction: match notice {
+                _ if corrected => UsageCorrection::Attempted {
+                    lost: corrections.lost.load(Ordering::Acquire),
+                },
                 Some(Notice::Skipped) => UsageCorrection::Skipped,
                 _ => self.correction,
             },
             attempts,
+            corrections: sent.flatten().unwrap_or_default(),
         }
     }
 }
@@ -337,6 +427,19 @@ mod tests {
         usage.submitted(purpose, Some(320), hosted)
     }
 
+    /// A final correction that is under way, with time left.
+    fn correct(usage: &RecordingUsage, model: HostedModel) -> Correcting {
+        usage.correcting(model, Instant::now() + std::time::Duration::from_secs(60))
+    }
+
+    /// What Haiku said about one correction.
+    const TOKENS: CorrectionReport = CorrectionReport {
+        input: Some(36),
+        cached_input: Some(40),
+        cache_write: Some(0),
+        output: Some(16),
+    };
+
     const LIVE: &str = "nova-3-live";
 
     /// The entry of a live recording that Nova-3 transcribed.
@@ -399,16 +502,104 @@ mod tests {
             let run = usage.sent(LOCAL_MODEL, UsagePurpose::Fallback, &[0; 640]);
             run.succeeded();
         }
+        // The correction has a place of its own.
+        correct(&usage, HostedModel::Haiku).settle("succeeded", TOKENS);
         let mut record = entry();
         record.fallback_from = Some("groq-whisper-turbo".into());
         let full = usage.snapshot(&record, false, None);
         assert_eq!(full.speech, UsageCoverage::Complete);
+        assert_eq!((full.attempts.len(), full.corrections.len()), (903, 1));
         assert!(full.is_valid(&record, false));
         drop(groq(&usage, UsagePurpose::Segment));
         let over = usage.snapshot(&record, false, None);
         assert_eq!(over.speech, UsageCoverage::Incomplete);
         assert_eq!(over.attempts.len(), 903);
+        assert_eq!(over.correction, UsageCorrection::Attempted { lost: false });
         assert!(over.is_valid(&record, false));
+    }
+
+    // Keep: a request for a correction never waits to be measured. What is lost of it makes only
+    // the correction incomplete, still says that something was sent, and leaves the speech alone.
+    #[test]
+    fn a_correction_that_cannot_be_noted_costs_the_speech_nothing() {
+        // The outcome that is left of the correction, and whether some of it is lost.
+        for (case, outcome, lost) in [
+            ("noted", Some("succeeded"), false),
+            ("dropped", Some("canceled"), false),
+            ("late", Some("timeout"), false),
+            ("open", Some("pending"), false),
+            ("start", None, true),
+            ("end", Some("pending"), true),
+            ("second", Some("succeeded"), true),
+            ("snapshot", None, true),
+            ("poisoned", None, true),
+        ] {
+            let usage = RecordingUsage::default();
+            // A recovery works with a copy.
+            let copy = usage.clone();
+            run(&copy).succeeded();
+            let hold =
+                |now: &str| (case == now).then(|| usage.ledger.corrections.noted.lock().unwrap());
+            if case == "poisoned" {
+                let copy = usage.clone();
+                let _ = std::thread::spawn(move || {
+                    let _held = copy.ledger.corrections.noted.lock().unwrap();
+                    panic!("fixture");
+                })
+                .join();
+            }
+            let held = hold("start");
+            let sent = match case {
+                "late" => copy.correcting(HostedModel::Haiku, Instant::now()),
+                _ => correct(&copy, HostedModel::Haiku),
+            };
+            drop(held);
+            let held = hold("end");
+            let open = match case {
+                "open" => Some(sent),
+                "dropped" | "late" => {
+                    drop(sent);
+                    None
+                }
+                _ => {
+                    sent.settle("succeeded", TOKENS);
+                    None
+                }
+            };
+            drop(held);
+            if case == "second" {
+                correct(&copy, HostedModel::Luna).settle("failed", CorrectionReport::default());
+            }
+            let held = hold("snapshot");
+            // The user was told of a skip, but a request counts for more.
+            let snapshot = usage.snapshot(&entry(), false, Some(Notice::Skipped));
+            drop((held, open));
+            assert_eq!(snapshot.speech, UsageCoverage::Complete, "{case}");
+            assert_eq!(snapshot.attempts.len(), 1, "{case}");
+            let attempted = UsageCorrection::Attempted { lost };
+            assert_eq!(snapshot.correction, attempted, "{case}");
+            assert!(snapshot.is_valid(&entry(), false), "{case}");
+            let left = snapshot.corrections.iter().map(|sent| {
+                let read = sent.outcome == "succeeded";
+                let reported = if read { TOKENS } else { Default::default() };
+                assert_eq!(sent.reported, reported, "{case}");
+                assert_eq!(sent.model, HostedModel::Haiku, "{case}");
+                sent.outcome
+            });
+            assert_eq!(Vec::from_iter(left), Vec::from_iter(outcome), "{case}");
+        }
+
+        // Lost speech says nothing about the correction either.
+        let usage = RecordingUsage::default();
+        let held = usage.ledger.speech.noted.lock().unwrap();
+        run(&usage).succeeded();
+        drop(held);
+        correct(&usage, HostedModel::Gpt).settle("failed", CorrectionReport::default());
+        let snapshot = snapshot(&usage);
+        assert_eq!(snapshot.speech, UsageCoverage::Incomplete);
+        let known = UsageCorrection::Attempted { lost: false };
+        assert_eq!(snapshot.correction, known);
+        assert!(snapshot.is_valid(&entry(), false));
     }
 
     // Keep: how complete an entry's usage is follows from how it was recorded, not from the engine
@@ -528,7 +719,7 @@ mod tests {
         ] {
             let usage = RecordingUsage::default();
             let ledger = usage.ledger.clone();
-            let hold = |now: &str| (case == now).then(|| ledger.attempts.lock().unwrap());
+            let hold = |now: &str| (case == now).then(|| ledger.speech.noted.lock().unwrap());
             let held = hold("start");
             let stream = answered(&usage);
             drop(held);
@@ -586,27 +777,27 @@ mod tests {
                     (1..MAX_ATTEMPTS + more).for_each(|_| run(&copy).succeeded());
                 }
                 "start" => {
-                    let held = usage.ledger.attempts.lock().unwrap();
+                    let held = usage.ledger.speech.noted.lock().unwrap();
                     let lost = run(&copy);
                     drop(held);
                     lost.succeeded();
                 }
                 "end" => {
                     let open = run(&copy);
-                    let held = usage.ledger.attempts.lock().unwrap();
+                    let held = usage.ledger.speech.noted.lock().unwrap();
                     open.succeeded();
                     drop(held);
                     noted = 2;
                 }
                 "snapshot" => {
-                    let held = usage.ledger.attempts.lock().unwrap();
+                    let held = usage.ledger.speech.noted.lock().unwrap();
                     let contended = snapshot(&copy);
                     drop(held);
                     assert!(contended.attempts.is_empty() && contended.is_valid(&entry(), false));
                 }
                 _ => {
                     let _ = std::thread::spawn(move || {
-                        let _held = copy.ledger.attempts.lock().unwrap();
+                        let _held = copy.ledger.speech.noted.lock().unwrap();
                         panic!("fixture");
                     })
                     .join();
@@ -713,6 +904,55 @@ mod tests {
                     let runs = usage.attempts.iter().cycle().take(MAX_ATTEMPTS + 1);
                     usage.attempts = runs.cloned().collect();
                     (usage.attempts.iter_mut()).for_each(|run| run.id = Uuid::new_v4());
+                }),
+            ],
+        );
+
+        let corrected = usage.clone();
+        correct(&corrected, HostedModel::Haiku).settle("failed", TOKENS);
+        refuse(
+            entry(),
+            &corrected,
+            &[
+                ("the ID of a RUN", |_, usage| {
+                    usage.corrections[0].id = usage.attempts[0].id
+                }),
+                ("UUID version 1", |_, usage| {
+                    usage.corrections[0].id = Uuid::from_u128(0x1000_8000_0000_0000_0001)
+                }),
+                ("a second correction", |_, usage| {
+                    let mut second = usage.corrections[0].clone();
+                    second.id = Uuid::new_v4();
+                    usage.corrections.push(second);
+                }),
+                ("skipped but sent", |_, usage| {
+                    usage.correction = UsageCorrection::Skipped
+                }),
+                ("unknown but sent", |_, usage| {
+                    usage.correction = UsageCorrection::Unknown
+                }),
+                ("complete without a request", |_, usage| {
+                    usage.corrections.clear()
+                }),
+                ("unknown outcome", |_, usage| {
+                    usage.corrections[0].outcome = "refused"
+                }),
+                ("a report before the reply", |_, usage| {
+                    usage.corrections[0].outcome = "pending"
+                }),
+                ("a report without a reply", |_, usage| {
+                    usage.corrections[0].outcome = "timeout"
+                }),
+                ("a cache write of another provider", |_, usage| {
+                    usage.corrections[0].model = HostedModel::Luna;
+                    usage.corrections[0].reported.cached_input = None;
+                }),
+                ("a part above the whole", |_, usage| {
+                    usage.corrections[0].model = HostedModel::Gpt;
+                    usage.corrections[0].reported.cache_write = None;
+                }),
+                ("too many tokens", |_, usage| {
+                    usage.corrections[0].reported.output = Some(i64::MAX as u64 + 1)
                 }),
             ],
         );

@@ -34,8 +34,8 @@ pub use models::*;
 pub(crate) use polish_preferences::{PolishPreferences, Strength, MAX_REVISION};
 pub use replacements::ReplacementSnapshot;
 pub(crate) use usage::{
-    HostedUsage, UsageAttempt, UsageCorrection, UsageCoverage, UsagePurpose, UsageReport,
-    UsageSnapshot,
+    CorrectionAttempt, CorrectionReport, HostedUsage, UsageAttempt, UsageCorrection, UsageCoverage,
+    UsagePurpose, UsageReport, UsageSnapshot,
 };
 pub(crate) use validation::MAX_TRANSCRIPT_BYTES;
 

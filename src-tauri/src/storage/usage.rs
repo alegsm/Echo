@@ -7,7 +7,8 @@ use uuid::{Uuid, Variant, Version};
 
 use super::TranscriptRecord;
 use crate::providers::{groq, live, ProviderId};
-use crate::services::dictation::usage::MAX_ATTEMPTS;
+use crate::services::dictation::usage::{MAX_ATTEMPTS, MAX_CORRECTIONS};
+use crate::services::polish::HostedModel;
 
 /// The longest audio a local engine takes at once, in samples.
 const MAX_SAMPLES: u64 = 976_000;
@@ -55,6 +56,11 @@ impl UsageCoverage {
 pub(crate) enum UsageCorrection {
     Disabled,
     Skipped,
+    /// A request for the final text started. `lost` says that one of them, or how it ended, could
+    /// not be noted.
+    Attempted {
+        lost: bool,
+    },
     #[default]
     Unknown,
 }
@@ -64,13 +70,22 @@ impl UsageCorrection {
         match self {
             Self::Disabled => "disabled",
             Self::Skipped => "skipped",
+            Self::Attempted { .. } => "attempted",
             Self::Unknown => "unknown",
         }
     }
 
-    const fn coverage(self) -> UsageCoverage {
+    /// `attempts` are the corrections that were noted.
+    fn coverage(self, attempts: &[CorrectionAttempt]) -> UsageCoverage {
         match self {
             Self::Disabled | Self::Skipped => UsageCoverage::Complete,
+            Self::Attempted { lost } => {
+                if lost || attempts.iter().any(|attempt| attempt.outcome == "pending") {
+                    UsageCoverage::Incomplete
+                } else {
+                    UsageCoverage::Complete
+                }
+            }
             Self::Unknown => UsageCoverage::Unmeasured,
         }
     }
@@ -98,6 +113,9 @@ impl UsagePurpose {
         }
     }
 }
+
+/// A kind of quantity, where a known value comes from, and the value.
+type Unit = (&'static str, &'static str, Option<u64>);
 
 /// One complete RUN that a local engine was sent, or one request that Echo gave to its HTTP client
 /// for a provider, or one live connection that it asked a provider for.
@@ -239,7 +257,7 @@ impl UsageAttempt {
     }
 
     /// Every quantity that applies, with where a known value comes from.
-    fn units(&self) -> Vec<(&'static str, &'static str, Option<u64>)> {
+    fn units(&self) -> Vec<Unit> {
         let mut units = vec![("submitted_samples_16khz", "measured", self.samples)];
         let Some(hosted) = &self.hosted else {
             return units;
@@ -279,10 +297,90 @@ impl UsageAttempt {
     }
 }
 
+/// One request to a hosted model for the correction of the final text.
+#[derive(Clone)]
+pub(crate) struct CorrectionAttempt {
+    pub id: Uuid,
+    pub model: HostedModel,
+    /// The same words as for speech.
+    pub outcome: &'static str,
+    pub reported: CorrectionReport,
+}
+
+/// What a reply of a hosted model says about its own usage, in tokens. A number that it lacks, or
+/// that cannot be right, is `None` and never zero.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CorrectionReport {
+    pub input: Option<u64>,
+    /// A part of `input`, except for Haiku, which counts it apart.
+    pub cached_input: Option<u64>,
+    /// Only Haiku reports it, apart from `input`.
+    pub cache_write: Option<u64>,
+    /// Hidden reasoning included, where the provider says so.
+    pub output: Option<u64>,
+}
+
+impl CorrectionReport {
+    /// Whether the cached input is no more than the whole input it is a part of. An unknown number
+    /// contradicts nothing.
+    pub(crate) fn cached_fits(&self, model: HostedModel) -> bool {
+        match (model, self.input, self.cached_input) {
+            (HostedModel::Gpt | HostedModel::Luna, Some(all), Some(cached)) => cached <= all,
+            _ => true,
+        }
+    }
+}
+
+impl CorrectionAttempt {
+    /// Whether one request can have ended like this. Only a reply that was read reports anything.
+    fn is_possible(&self) -> bool {
+        let reported = &self.reported;
+        let numbers = [
+            reported.input,
+            reported.cached_input,
+            reported.cache_write,
+            reported.output,
+        ];
+        let read = match self.outcome {
+            "succeeded" | "failed" => true,
+            "pending" | "timeout" | "canceled" => false,
+            _ => return false,
+        };
+        let mut known = numbers.into_iter().flatten();
+        (read || *reported == CorrectionReport::default())
+            && (self.model == HostedModel::Haiku || reported.cache_write.is_none())
+            && reported.cached_fits(self.model)
+            && known.all(|value| i64::try_from(value).is_ok())
+    }
+
+    /// Every quantity that applies, with where a known value comes from.
+    fn units(&self) -> Vec<Unit> {
+        let reported = &self.reported;
+        // OpenAI and Anthropic bill all output tokens they report. What Groq bills for hidden
+        // reasoning is not documented.
+        let billable = match self.model {
+            HostedModel::Luna | HostedModel::Haiku => reported.output,
+            HostedModel::Gpt => None,
+        };
+        let mut units = vec![
+            ("input_tokens", "reported", reported.input),
+            ("cached_input_tokens", "reported", reported.cached_input),
+            ("output_tokens", "reported", reported.output),
+            ("billable_output_tokens", "inferred", billable),
+        ];
+        if self.model == HostedModel::Haiku {
+            units.push(("cache_write_tokens", "reported", reported.cache_write));
+        }
+        units
+    }
+}
+
 pub(crate) struct UsageSnapshot {
     pub speech: UsageCoverage,
     pub correction: UsageCorrection,
+    /// The speech of the recording.
     pub attempts: Vec<UsageAttempt>,
+    pub corrections: Vec<CorrectionAttempt>,
 }
 
 impl UsageSnapshot {
@@ -303,18 +401,29 @@ impl UsageSnapshot {
         let live_entry = provider
             .and_then(live_model)
             .is_some_and(|model| local || entry_model(model));
-        let ids: BTreeSet<_> = attempts.iter().map(|attempt| attempt.id).collect();
+        let corrections = &self.corrections;
+        let ids: BTreeSet<_> = (attempts.iter().map(|attempt| attempt.id))
+            .chain(corrections.iter().map(|attempt| attempt.id))
+            .collect();
+        // A correction that started is there, unless it is known to be lost.
+        let corrected = match self.correction {
+            UsageCorrection::Attempted { lost } => lost || !corrections.is_empty(),
+            _ => corrections.is_empty(),
+        };
         let hosted = attempts.iter().filter(|attempt| attempt.hosted.is_some());
         let most = UsageCoverage::of(record, live, attempts);
         attempts.len() <= MAX_ATTEMPTS
-            && ids.len() == attempts.len()
+            && corrections.len() <= MAX_CORRECTIONS
+            && ids.len() == attempts.len() + corrections.len()
+            && ids.iter().all(|id| {
+                id.get_version() == Some(Version::Random) && id.get_variant() == Variant::RFC4122
+            })
+            && corrected
+            && corrections.iter().all(CorrectionAttempt::is_possible)
             // A live session connects once, and only a local engine works after it.
             && (!live || (live_entry && hosted.count() <= 1))
             && attempts.iter().all(|attempt| {
-                attempt.id.get_version() == Some(Version::Random)
-                    && attempt.id.get_variant() == Variant::RFC4122
-                    && ["pending", "succeeded", "failed", "timeout", "canceled"]
-                        .contains(&attempt.outcome)
+                ["pending", "succeeded", "failed", "timeout", "canceled"].contains(&attempt.outcome)
                     && match &attempt.hosted {
                         None => {
                             local
@@ -372,17 +481,24 @@ fn insert(connection: &Connection, id: &str, usage: &UsageSnapshot) -> rusqlite:
     entry.insert(params![
         id,
         usage.speech.as_str(),
-        usage.correction.coverage().as_str(),
+        usage.correction.coverage(&usage.corrections).as_str(),
         usage.correction.as_str()
     ])?;
     let mut attempts = connection.prepare(
         "INSERT INTO transcript_usage_attempts(transcript_id,attempt_id,stage,provider,model,mode,purpose,outcome,charge_state,multilingual,training_opt_out,remove_fillers)
-         VALUES(?1,?2,'speech',?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
     )?;
     let mut units = connection.prepare(
         "INSERT INTO transcript_usage_units(transcript_id,attempt_id,kind,value,source)
          VALUES(?1,?2,?3,?4,?5)",
     )?;
+    let mut insert_units = |attempt_id: &str, quantities: Vec<Unit>| -> rusqlite::Result<()> {
+        for (kind, source, value) in quantities {
+            let source = value.map_or("unavailable", |_| source);
+            units.insert(params![id, attempt_id, kind, value, source])?;
+        }
+        Ok(())
+    };
     for attempt in &usage.attempts {
         let attempt_id = attempt.id.to_string();
         let hosted = attempt.hosted.as_ref();
@@ -397,6 +513,7 @@ fn insert(connection: &Connection, id: &str, usage: &UsageSnapshot) -> rusqlite:
         attempts.insert(params![
             id,
             attempt_id,
+            "speech",
             provider,
             attempt.model,
             mode,
@@ -407,10 +524,26 @@ fn insert(connection: &Connection, id: &str, usage: &UsageSnapshot) -> rusqlite:
             hosted.and_then(|hosted| hosted.training_opt_out),
             hosted.and_then(|hosted| hosted.remove_fillers)
         ])?;
-        for (kind, source, value) in attempt.units() {
-            let source = value.map_or("unavailable", |_| source);
-            units.insert(params![id, attempt_id, kind, value, source])?;
-        }
+        insert_units(&attempt_id, attempt.units())?;
+    }
+    for attempt in &usage.corrections {
+        let attempt_id = attempt.id.to_string();
+        let none = None::<bool>;
+        attempts.insert(params![
+            id,
+            attempt_id,
+            "correction",
+            attempt.model.provider_name(),
+            attempt.model.id(),
+            "final",
+            "final",
+            attempt.outcome,
+            "possible",
+            none,
+            none,
+            none
+        ])?;
+        insert_units(&attempt_id, attempt.units())?;
     }
     Ok(())
 }

@@ -1,6 +1,7 @@
 use super::test_support::{initialized, transcript};
 use super::*;
 use crate::providers::ProviderId;
+use crate::services::polish::HostedModel;
 use rusqlite::{ffi, types::Value};
 use std::collections::BTreeMap;
 use std::ffi::{c_char, c_int, c_void, CStr};
@@ -619,6 +620,7 @@ fn measured(id: &str, model: &'static str, hosted: Option<&str>) -> Measured {
                 hosted: None,
             })
             .into(),
+        corrections: vec![],
     };
     assert!(usage.is_valid(&record, false));
     (record, Some(stages), usage)
@@ -1134,6 +1136,212 @@ fn a_report_its_provider_cannot_give_costs_the_entry_only_its_usage() {
     assert_eq!(page.total_count, saved);
 }
 
+/// A final correction by `model` whose reply gave `reported`: the input, its cached part, what was
+/// written to the cache and the output.
+fn correction(
+    model: HostedModel,
+    outcome: &'static str,
+    reported: [Option<u64>; 4],
+) -> CorrectionAttempt {
+    let [input, cached_input, cache_write, output] = reported;
+    CorrectionAttempt {
+        id: uuid::Uuid::new_v4(),
+        model,
+        outcome,
+        reported: CorrectionReport {
+            input,
+            cached_input,
+            cache_write,
+            output,
+        },
+    }
+}
+
+// Keep: a correction is saved apart from the speech, under the provider and model it was sent to.
+// Its raw counts, the one derived from them and what nobody knows keep their sources, and a zero
+// stays a zero. All of it stays with its entry and leaves with it.
+#[test]
+fn a_final_correction_is_saved_once_beside_the_speech_and_leaves_with_its_entry() {
+    use HostedModel::{Gpt, Haiku, Luna};
+    let text = |value: &str| Value::Text(value.into());
+    let whole = [Some(36), Some(4), None, Some(16)];
+    let written = [Some(36), Some(40), Some(0), Some(16)];
+    let input = |value| ("input_tokens", "reported", value);
+    let cached = |value| ("cached_input_tokens", "reported", value);
+    let write = |value| ("cache_write_tokens", "reported", value);
+    let output = |value| ("output_tokens", "reported", value);
+    let billed = |value| ("billable_output_tokens", "inferred", value);
+    for (sent, lost, coverage, dispatch, expected) in [
+        (
+            Some(correction(Gpt, "succeeded", whole)),
+            false,
+            "complete",
+            "groq openai/gpt-oss-20b",
+            vec![
+                input(Some(36)),
+                cached(Some(4)),
+                output(Some(16)),
+                billed(None),
+            ],
+        ),
+        (
+            Some(correction(Luna, "failed", whole)),
+            false,
+            "complete",
+            "openai gpt-6-luna",
+            vec![
+                input(Some(36)),
+                cached(Some(4)),
+                output(Some(16)),
+                billed(Some(16)),
+            ],
+        ),
+        (
+            Some(correction(Haiku, "succeeded", written)),
+            false,
+            "complete",
+            "anthropic claude-haiku-5-5",
+            vec![
+                input(Some(36)),
+                cached(Some(40)),
+                write(Some(0)),
+                output(Some(16)),
+                billed(Some(16)),
+            ],
+        ),
+        (
+            Some(correction(Haiku, "timeout", [None; 4])),
+            false,
+            "complete",
+            "anthropic claude-haiku-5-5",
+            vec![
+                input(None),
+                cached(None),
+                write(None),
+                output(None),
+                billed(None),
+            ],
+        ),
+        (
+            Some(correction(Luna, "canceled", [None; 4])),
+            false,
+            "complete",
+            "openai gpt-6-luna",
+            vec![input(None), cached(None), output(None), billed(None)],
+        ),
+        (
+            Some(correction(Luna, "pending", [None; 4])),
+            false,
+            "incomplete",
+            "openai gpt-6-luna",
+            vec![input(None), cached(None), output(None), billed(None)],
+        ),
+        (
+            Some(correction(Luna, "succeeded", [None, None, None, Some(0)])),
+            true,
+            "incomplete",
+            "openai gpt-6-luna",
+            vec![input(None), cached(None), output(Some(0)), billed(Some(0))],
+        ),
+        (None, true, "incomplete", "", vec![]),
+    ] {
+        for end in ["delete", "clear", "expiry"] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("history.sqlite3");
+            let storage = initialized(&path);
+            let db = Connection::open(&path).unwrap();
+            let mut new = submitted(
+                "entry",
+                ProviderId::OpenAiTranscribe,
+                report([None; 5]),
+                true,
+            );
+            new.2.correction = UsageCorrection::Attempted { lost };
+            new.2.corrections = sent.iter().cloned().collect();
+            assert!(new.2.is_valid(&new.0, false));
+            let speech = new.2.attempts.len();
+            append_measured(&storage, new).unwrap();
+
+            let state =
+                "SELECT speech_coverage,correction_coverage,correction_state FROM transcript_usage";
+            assert_eq!(
+                rows(&db, state),
+                [[text("incomplete"), text(coverage), text("attempted")]]
+            );
+            let stages = format!(
+                "SELECT count(*) FROM {} WHERE stage='speech'",
+                USAGE_TABLES[1]
+            );
+            assert_eq!(rows(&db, &stages), [[Value::Integer(speech as i64)]]);
+            let corrections =
+                "SELECT attempt_id,provider||' '||model,mode,purpose,outcome,charge_state,
+                    multilingual,training_opt_out,remove_fillers
+                 FROM transcript_usage_attempts WHERE stage='correction'";
+            let expected_rows: Rows = (sent.iter())
+                .map(|sent| {
+                    let id = sent.id.to_string();
+                    let words = [&id, dispatch, "final", "final", sent.outcome, "possible"];
+                    let mut row = Vec::from(words.map(text));
+                    row.extend([Value::Null, Value::Null, Value::Null]);
+                    row
+                })
+                .collect();
+            assert_eq!(rows(&db, corrections), expected_rows);
+            if let Some(sent) = &sent {
+                let expected = expected.iter().map(|(kind, source, value)| {
+                    let known = value.map(|value| format!("{source} {value}"));
+                    ((*kind).into(), known.unwrap_or("unavailable -".into()))
+                });
+                let expected = BTreeMap::from_iter(expected);
+                assert_eq!(units(&db, &sent.id.to_string()), expected);
+            }
+
+            let saved = usage(&db, "entry");
+            let mut again = submitted(
+                "entry",
+                ProviderId::OpenAiTranscribe,
+                report([None; 5]),
+                true,
+            );
+            again.2.correction = UsageCorrection::Attempted { lost: true };
+            let again = append_measured(&storage, again);
+            assert_eq!(again.unwrap().affected_count, 0);
+            storage
+                .update_transcript_delivery("entry", 1, "failed", Some("insertion_failed"))
+                .unwrap();
+            drop(storage);
+            let mut storage = initialized(&path);
+            assert_eq!(usage(&db, "entry"), saved);
+            match end {
+                "delete" => drop(storage.delete_transcript("entry", 2).unwrap()),
+                "clear" => drop(storage.clear_history(2).unwrap()),
+                _ => {
+                    let old = "UPDATE transcripts SET created_at='2000-01-01T00:00:00Z'";
+                    db.execute(old, []).unwrap();
+                    drop(storage);
+                    storage = initialized(&path);
+                }
+            }
+            for table in USAGE_TABLES {
+                assert_eq!(
+                    rows(&db, &format!("SELECT * FROM {table}")),
+                    Rows::new(),
+                    "{end}"
+                );
+            }
+            // The next entry with this ID gets nothing of the old one.
+            append_measured(&storage, measured("entry", LOCAL_MODEL, None)).unwrap();
+            let [parent, attempts, _] = usage(&db, "entry");
+            assert_eq!(
+                parent[0][2..],
+                [text("complete"), text("disabled")],
+                "{end}"
+            );
+            assert_eq!(attempts.len(), 4, "{end}");
+        }
+    }
+}
+
 /// Refuses the savepoint operations that `data`, a `Vec<&str>`, names.
 unsafe extern "C" fn refuse_savepoint(
     data: *mut c_void,
@@ -1167,6 +1375,11 @@ fn an_entry_is_saved_once_without_the_usage_that_failed() {
         let raise = format!("SELECT RAISE({action}{message}); END;");
         format!("CREATE TRIGGER refuse BEFORE INSERT ON {table} BEGIN {raise}")
     };
+    // Only the correction by Haiku has this kind.
+    let cache_write = |action| {
+        let refused = " WHEN NEW.kind='cache_write_tokens' BEGIN ";
+        refuse(units, action).replacen(" BEGIN ", refused, 1)
+    };
     let history = "CREATE TRIGGER refuse BEFORE UPDATE ON history_meta
         BEGIN SELECT RAISE(ABORT,'fixture'); END;";
     for ((trigger, mut savepoint, saved), live) in [
@@ -1174,6 +1387,9 @@ fn an_entry_is_saved_once_without_the_usage_that_failed() {
         (refuse(attempts, "FAIL"), vec![], true),
         (refuse(units, "ABORT"), vec![], true),
         (refuse(units, "ROLLBACK"), vec![], true),
+        // The rows of the speech and of the correction itself are already written then.
+        (cache_write("ABORT"), vec![], true),
+        (cache_write("ROLLBACK"), vec![], true),
         (refuse(parents, "IGNORE"), vec![], true),
         (refuse(attempts, "IGNORE"), vec![], true),
         (refuse(units, "IGNORE"), vec![], true),
@@ -1200,13 +1416,16 @@ fn an_entry_is_saved_once_without_the_usage_that_failed() {
         let refused = (&mut savepoint as *mut Vec<&str>).cast();
         assert_eq!(set(Some(refuse_savepoint), refused), ffi::SQLITE_OK);
         // One entry that holds both kinds of rows, those of the provider first.
-        let mixed = if live {
+        let mut mixed = if live {
             let nothing = UsageReport::default();
             streamed("entry", ProviderId::ElevenLabsScribeV3, nothing, true)
         } else {
             let tokens = report([None, Some(14), Some(0), Some(10), Some(4)]);
             submitted("entry", ProviderId::OpenAiTranscribe, tokens, true)
         };
+        let haiku = correction(HostedModel::Haiku, "succeeded", [Some(1); 4]);
+        mixed.2.correction = UsageCorrection::Attempted { lost: false };
+        mixed.2.corrections = vec![haiku];
         assert!(mixed.2.is_valid(&mixed.0, live));
         let result = append_measured(&storage, mixed);
         assert_eq!(set(None, std::ptr::null_mut()), ffi::SQLITE_OK);

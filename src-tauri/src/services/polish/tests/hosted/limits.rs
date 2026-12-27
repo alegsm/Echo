@@ -208,7 +208,7 @@ fn a_reply_is_used_up_to_sixty_four_kib_and_never_in_part() {
                 };
                 let mut reply = route_answer(route, EDIT);
                 reply.resize(bytes, b' ');
-                assert_eq!(wire::reply(route, &reply).is_ok(), fits);
+                assert_eq!(wire::reply(route, &reply).0.is_ok(), fits);
                 f.polish.mock_transport(Arc::new(move |_| {
                     let chunks = reply.chunks(piece).map(Bytes::copy_from_slice).collect();
                     Box::pin(async move { Ok((StatusCode::OK, chunks)) })
@@ -270,7 +270,9 @@ fn stalled_work_ends_at_three_seconds_or_when_the_model_is_switched_off() {
                     })
                 }));
                 let ready = f.polish.ready().unwrap();
+                let usage = RecordingUsage::default();
                 let mut evaluation = Evaluation::new(Some(&ready), None);
+                evaluation.measure(&usage);
                 with_paused_time(async {
                     let start = Instant::now();
                     let mut work = std::pin::pin!(attempt(&f, &ready, TEXT, &mut evaluation));
@@ -305,10 +307,200 @@ fn stalled_work_ends_at_three_seconds_or_when_the_model_is_switched_off() {
                 };
                 assert!(evaluation.status == status, "{stall} {off}");
                 assert_eq!(evaluation.notice(), notice, "{stall} {off}");
+                // A lookup sends nothing, whoever gave up on it.
+                let ended = if off { "canceled" } else { "timeout" };
+                let sent = noted(&usage).map(|(_, outcome, reported)| (outcome, reported));
+                let expected = (stall != "lookup").then_some((ended, report([None; 4])));
+                assert_eq!(sent, expected, "{stall} {off}");
                 assert_eq!(late.send(()).is_err(), stall != "lookup");
                 assert_eq!(calls.load(SeqCst), usize::from(stall != "lookup"));
             }
         }
+    }
+}
+
+/// Answers every request with what the returned reply holds by then.
+fn answers(f: &Fixture) -> Arc<Mutex<Vec<u8>>> {
+    let reply = Arc::new(Mutex::new(vec![]));
+    let current = reply.clone();
+    f.polish.mock_transport(Arc::new(move |_| {
+        let reply = Bytes::from(current.lock().unwrap().clone());
+        Box::pin(async move { Ok((StatusCode::OK, vec![reply])) })
+    }));
+    reply
+}
+
+/// A finished reply of `model` with `text` that says `usage` about itself.
+fn counted_reply(model: HostedModel, text: &str, usage: Value) -> Value {
+    let reply = route_answer(Route::Hosted(model), text);
+    let mut reply: Value = serde_json::from_slice(&reply).unwrap();
+    reply["usage"] = usage;
+    reply
+}
+
+// Keep: each provider counts in its own way. A number that is missing or cannot be right is unknown,
+// costs no other number and never turns into a zero, and none of them decides about the text.
+#[test]
+fn each_reported_number_stands_on_its_own_and_costs_no_edit() {
+    const MOST: u64 = i64::MAX as u64;
+    let whole = [Some(36), Some(4), Some(2), Some(16)];
+    let mut rows: Vec<([Value; 4], [Option<u64>; 4])> = vec![
+        (whole.map(|n| json!(n)), whole),
+        ([0; 4].map(|n| json!(n)), [Some(0); 4]),
+        ([MOST; 4].map(|n| json!(n)), [Some(MOST); 4]),
+        ([(); 4].map(|()| json!(null)), [None; 4]),
+    ];
+    for wrong in [
+        json!(null),
+        json!(-1),
+        json!(16.0),
+        json!(1e30),
+        json!("16"),
+        json!(true),
+        json!([16]),
+        json!({"tokens":16}),
+        json!(MOST + 1),
+        json!(u64::MAX),
+    ] {
+        for field in 0..4 {
+            let (mut said, mut known) = (whole.map(|n| json!(n)), whole);
+            (said[field], known[field]) = (wrong.clone(), None);
+            rows.push((said, known));
+        }
+    }
+    for (fixture, model) in MODELS.into_iter().zip([Gpt, Haiku, Luna]) {
+        let f = fixture();
+        let ready = f.polish.ready().unwrap();
+        let answer = answers(&f);
+        let check = |reply: Vec<u8>, expected: [Option<u64>; 4], accepted: bool| {
+            let case = format!("{model:?} {}", String::from_utf8_lossy(&reply));
+            *answer.lock().unwrap() = reply;
+            let usage = RecordingUsage::default();
+            let mut evaluation = Evaluation::new(Some(&ready), None);
+            evaluation.measure(&usage);
+            let edit = block_on(attempt(&f, &ready, TEXT, &mut evaluation));
+            assert_eq!(
+                edit.map(|e| e.text),
+                accepted.then(|| EDIT.into()),
+                "{case}"
+            );
+            let ended = if accepted { "succeeded" } else { "failed" };
+            let expected = Some((model, ended, report(expected)));
+            assert_eq!(noted(&usage), expected, "{case}");
+        };
+        let own = |mut known: [Option<u64>; 4]| {
+            // Only Anthropic counts what it writes to its cache.
+            known[2] = known[2].filter(|_| model == Haiku);
+            known
+        };
+        let reply = |said| counted_reply(model, EDIT, spent(model, said)).to_string();
+        for (said, known) in &rows {
+            check(reply(said.clone()).into(), own(*known), true);
+        }
+        // The cache of Anthropic is apart from its input. Elsewhere it is a part of the input.
+        let above = [36, 37, 0, 16];
+        let mut known = above.map(Some);
+        known[1] = known[1].filter(|_| model == Haiku);
+        check(reply(above.map(|n| json!(n))).into(), own(known), true);
+        for nothing in [json!(null), json!([]), json!("36"), json!(36), json!({})] {
+            let reply = counted_reply(model, EDIT, nothing).to_string();
+            check(reply.into(), [None; 4], true);
+        }
+        // A reply that says a number twice is no reply that Echo can read.
+        let twice = reply(whole.map(|n| json!(n))).replace(":16", ":16,\"output_tokens\":16");
+        let twice = twice.replace("\"completion_tokens\"", "\"output_tokens\"");
+        check(twice.into(), [None; 4], false);
+    }
+}
+
+// Keep: the provider's answer is what the request came to. That Echo has no use for it, or may no
+// longer use it, does not make it a request without an answer.
+#[test]
+fn an_answer_stays_the_outcome_when_its_edit_is_not_used() {
+    for (fixture, model) in MODELS.into_iter().zip([Gpt, Haiku, Luna]) {
+        for (text, end) in [(EDIT, ""), (TEXT, "")]
+            .into_iter()
+            .chain(["job", "off"].map(|end| (EDIT, end)))
+        {
+            let case = format!("{model:?} {end} {text}");
+            let f = fixture();
+            let numbers = [36, 4, 0, 16].map(|n| json!(n));
+            let reply = counted_reply(model, text, spent(model, numbers));
+            *answers(&f).lock().unwrap() = reply.to_string().into();
+            let ready = f.polish.ready().unwrap();
+            let usage = RecordingUsage::default();
+            // Echo asks the fence once more after an answer that came at once.
+            let fence = |check: &dyn Fn() -> bool| {
+                if noted_as(&usage) == Some("succeeded") && !end.is_empty() {
+                    if end == "off" && f.polish.ready().is_some() {
+                        f.off();
+                    }
+                    return false;
+                }
+                check()
+            };
+            let mut evaluation = Evaluation::new(Some(&ready), None);
+            evaluation.measure(&usage);
+            let edit = block_on(ready.evaluate_for(
+                TEXT,
+                vec![],
+                Language::English,
+                &Instructions::Low,
+                Dispatch {
+                    markers: Some(f.markers()),
+                    fence: &fence,
+                },
+                &mut evaluation,
+            ));
+            assert_eq!(edit.is_some(), end.is_empty() && text == EDIT, "{case}");
+            let status = match (end, text) {
+                ("job", _) => Status::Cancelled,
+                ("off", _) => Status::Revoked,
+                (_, TEXT) => Status::Unchanged,
+                _ => Status::Accepted,
+            };
+            assert!(evaluation.status == status, "{case}");
+            let write = (model == Haiku).then_some(0);
+            let counted = report([Some(36), Some(4), write, Some(16)]);
+            assert_eq!(noted(&usage), Some((model, "succeeded", counted)), "{case}");
+        }
+    }
+}
+
+/// How the one request in `usage` ended so far.
+fn noted_as(usage: &RecordingUsage) -> Option<&'static str> {
+    let record = transcript("id", "2026-01-01T00:00:00Z");
+    let snapshot = usage.snapshot(&record, false, None);
+    snapshot.corrections.first().map(|attempt| attempt.outcome)
+}
+
+// Keep: a correction that is dropped with its dictation leaves an outcome too, and the time limit
+// is what ended it when that had passed.
+#[test]
+fn a_dropped_request_is_canceled_until_its_time_is_up() {
+    for (waited, outcome) in [(2_999, "canceled"), (3_000, "timeout")] {
+        let f = Fixture::luna();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        f.polish.mock_transport(Arc::new(move |_| {
+            count.fetch_add(1, SeqCst);
+            Box::pin(pending())
+        }));
+        let ready = f.polish.ready().unwrap();
+        let usage = RecordingUsage::default();
+        let mut evaluation = Evaluation::new(Some(&ready), None);
+        evaluation.measure(&usage);
+        with_paused_time(async {
+            let mut work = Box::pin(attempt(&f, &ready, TEXT, &mut evaluation));
+            while calls.load(SeqCst) == 0 {
+                tokio::task::yield_now().await;
+                starts(work.as_mut()).await;
+            }
+            assert_eq!(noted_as(&usage), Some("pending"));
+            tokio::time::advance(Duration::from_millis(waited)).await;
+            drop(work);
+        });
+        assert_eq!(noted(&usage), Some((Luna, outcome, report([None; 4]))));
     }
 }
 

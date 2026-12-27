@@ -593,7 +593,7 @@ Provider requests use [the shared HTTP client](../src-tauri/src/providers/mod.rs
 
 ### Usage of a saved entry
 
-Three optional tables in [database.rs](../src-tauri/src/storage/database.rs) hold what one saved entry used for speech and AI Correction. Echo measures local speech, the speech requests of Regular recordings and the connections of Live ones, and records when correction was off or skipped. It does not measure correction that may have run yet. No command returns these rows.
+Three optional tables in [database.rs](../src-tauri/src/storage/database.rs) hold what one saved entry used for speech and AI Correction. Echo measures local speech, the speech requests of Regular recordings, the connections of Live ones and the final correction by a hosted model. It also records when correction was off or skipped. It does not measure corrections by a local model or drafts of any model yet. No command returns these rows.
 
 | Table | One row for each | Holds |
 | --- | --- | --- |
@@ -601,7 +601,7 @@ Three optional tables in [database.rs](../src-tauri/src/storage/database.rs) hol
 | `transcript_usage_attempts` | request sent to a provider or local engine, or live connection | Stage, provider, model, mode, purpose, outcome, charge state and up to three request options. |
 | `transcript_usage_units` | kind of quantity of an attempt | A whole number and its source. |
 
-History owns these rows. Each attempt has its own random UUID, separate from the transcript, job, delivery and provider IDs, so a retry, a repair, a local fallback and each correction draft count once. The tables have no column for prices, audio, prompts, transcript text, credentials or provider response IDs. The length of the recording stays in `transcripts.duration_ms`.
+History owns these rows. Each attempt has its own random UUID, separate from the transcript, job, delivery and provider IDs, so a retry, a repair, a local fallback and a measured correction count once each. The tables have no column for prices, audio, prompts, transcript text, credentials or provider response IDs. The length of the recording stays in `transcripts.duration_ms`.
 
 **Coverage.** `complete`, `incomplete` and `unmeasured` describe the evidence, not the amount used. An entry without a `transcript_usage` row is unmeasured. Neither a missing row nor `unknown` means zero.
 
@@ -616,7 +616,16 @@ History owns these rows. Each attempt has its own random UUID, separate from the
 
 The mode comes from the settings frozen at the start of the recording, not from the model that wrote the text. A Regular entry without any speech can be `complete` without an attempt, for example when the key store could not be read and nothing was sent.
 
-Correction coverage is `complete` for `disabled` and `skipped`, which mean that no request was made, and `unmeasured` for `unknown`. `disabled` means that AI Correction was off when the recording started, whatever the settings say later. `skipped` means that the instructions or the model could not be used at the start, or that Echo held the final request back and told the user. Everything else is `unknown`. Nothing writes `attempted` yet.
+Correction has its own state and coverage. What is lost of one stage does not change the coverage of the other.
+
+| Correction | Coverage | Meaning |
+| --- | --- | --- |
+| `disabled` | `complete` | AI Correction was off when the recording started, whatever the settings say later. |
+| `skipped` | `complete` | The instructions or the model could not be used at the start, or Echo held the final request back and told the user. |
+| `attempted` | `complete`, or `incomplete` when the attempt was lost or has not ended | Echo gave the final request for a hosted model to its HTTP client. This outranks a notice to the user. |
+| `unknown` | `unmeasured` | Everything else, for example a local model, or a hosted request that ended before the HTTP client got it. |
+
+An `attempted` entry can be `incomplete` without an attempt below it. Then the HTTP client got a request, but nothing else about it could be noted. `attempted` does not say that the provider received the request: a connection that failed counts too.
 
 **Local speech.** [dictation/usage.rs](../src-tauri/src/services/dictation/usage.rs) keeps one list for each recording. Its retry, its recovery after an interruption and its local fallback share that list. The engine’s worker adds an attempt once a complete RUN is on the helper’s pipe, with the engine’s model, the purpose and the number of 16 kHz samples. A RUN that was refused or only partly written, a piece without sound, OPEN, RESET and FINISH add none. The worker also sets the outcome, before the caller gets an answer: `succeeded` for valid text or an empty answer, `canceled` when it saw the cancellation before the answer, and `failed` otherwise. A dictation that is canceled, fails to finish or is not delivered later does not change the outcome of a RUN that ended.
 
@@ -661,9 +670,30 @@ The task that owns the socket sets the outcome right after the socket is closed,
 
 The samples are a lower limit after an interruption. Audio that waited or left only in part is not in them, so a measured zero does not prove that the provider got nothing or charges nothing. A zero next to a `stream_elapsed_ms` says that the connection was open. A zero without one says that Echo started the upgrade and saw no successful one. It does not say whether the provider got the request, refused it or charged for it. While an attempt is `pending`, all its measured and reported numbers but the terms are unavailable.
 
-Only OpenAI attempts have token kinds. A number that is missing, negative, malformed or too large, and a length above zero that would round to zero, is `unavailable`. What a reply reports is kept even when its transcript is useless. `multilingual` and `training_opt_out` are set for Nova-3, `remove_fillers` for Scribe v3 and `multilingual` for Scribe v3 Live as well, each from what the request carried. The other options stay empty.
+Of the speech attempts, only those of OpenAI have token kinds. A number that is missing, negative, malformed or too large, and a length above zero that would round to zero, is `unavailable`. What a reply reports is kept even when its transcript is useless. `multilingual` and `training_opt_out` are set for Nova-3, `remove_fillers` for Scribe v3 and `multilingual` for Scribe v3 Live as well, each from what the request carried. The other options stay empty.
 
-**The list.** It holds at most 903 attempts. A recording without a local fallback needs up to 606: two for each of 301 pieces, three repairs and one for the whole recording. One with a local fallback needs up to 903: each piece once at the provider and in two passes of the local model. In Live, one connection takes the place of the pieces at the provider. Measuring never waits. An attempt that does not fit or meets a busy list is lost, and the coverage is then `incomplete`.
+**Hosted correction.** The final correction by a hosted model adds one attempt with the stage `correction` and the mode and purpose `final`. [polish/hosted.rs](../src-tauri/src/services/polish/hosted.rs) adds it after the last permission check, right before the HTTP client starts the request. A busy slot, a key that is missing or cannot be read, a permission that ended and a time limit that passed before that moment add nothing. Provider and model come from the choice frozen at the start of the recording: `groq` with `openai/gpt-oss-20b`, `anthropic` with `claude-haiku-5-5`, or `openai` with `gpt-6-luna`. The outcome is set as soon as the reply is read and checked, before Echo decides whether to use the text:
+
+| Outcome | What happened |
+| --- | --- |
+| `succeeded` | The reply holds a usable text, also when it changes nothing or Echo may no longer use it. |
+| `failed` | An error status, no connection, or a reply that is too large, broken off, cut, unreadable or loses a Replacement. A refused key is `failed` too, although it ends the permission. |
+| `timeout` | The time limit passed before the answer was complete. |
+| `canceled` | The permission ended or the dictation was dropped before the answer was complete. |
+
+The numbers come from `usage` in a reply with status 200 that Echo can read as JSON, whatever its text is worth. Each one stands on its own:
+
+| Kind | Groq | Anthropic | OpenAI |
+| --- | --- | --- | --- |
+| `input_tokens` | `prompt_tokens` | `input_tokens`, without the cache | `input_tokens` |
+| `cached_input_tokens` | `prompt_tokens_details.cached_tokens`, a part of the input | `cache_read_input_tokens`, apart from the input | `input_tokens_details.cached_tokens`, a part of the input |
+| `cache_write_tokens` | Does not apply | `cache_creation_input_tokens`, apart from the input | Does not apply |
+| `output_tokens` | `completion_tokens` | `output_tokens` | `output_tokens` |
+| `billable_output_tokens` | Unavailable | Inferred: the output | Inferred: the output |
+
+A whole input is therefore `input_tokens` alone for Groq and OpenAI, and the sum of the first three kinds for Anthropic. A cached part above its input is dropped. The output already includes hidden reasoning, which Echo neither adds nor stores apart. Echo never counts tokens from the text.
+
+**The lists.** The speech list holds at most 903 attempts. A recording without a local fallback needs up to 606: two for each of 301 pieces, three repairs and one for the whole recording. One with a local fallback needs up to 903: each piece once at the provider and in two passes of the local model. In Live, one connection takes the place of the pieces at the provider. The final correction has a list of its own for one attempt, because a recording is corrected once, also after a retry or a recovery. With correction off, nothing touches that list. Measuring never waits. An attempt that does not fit or meets a busy list is lost, and the coverage of its stage is then `incomplete`.
 
 **Saving.** [storage/usage.rs](../src-tauri/src/storage/usage.rs) writes the rows in a savepoint of the transaction that adds the entry. Usage that contradicts itself or its entry is not written. A Live entry needs Scribe v3 or Nova-3 as its provider, with the live model of that provider or a local fallback after it, also when no connection was noted. If SQLite refuses the rows, only the savepoint is undone. If that also fails, or SQLite has ended the transaction, Echo confirms that nothing of it is left and saves the entry once more without usage. Either way History gets one entry and one new revision, and the entry is unmeasured. A failed History save writes neither. Saving the same entry again changes nothing.
 
@@ -681,7 +711,7 @@ SQLite refuses an unknown value, a dispatch or charge that breaks these rules, a
 
 **Cancellation.** Echo checks for a cancellation once more just before it writes the entry. A dictation canceled before that check saves neither an entry nor usage. A cancellation during the write comes too late to stop it: History keeps the entry with its usage, but Echo does not deliver the text.
 
-**Limits.** Usage exists only for entries in History. A dictation that was canceled before the write or never saved, or whose entry was deleted, has none, so totals from these tables can be lower than what a provider bills. Echo has no separate estimate for that activity.
+**Limits.** Usage exists only for entries in History. A dictation that was canceled before the write or never saved, or whose entry was deleted, has none, so totals from these tables can be lower than what a provider bills. The same goes for a correction that got no readable reply: its request is saved, but its tokens are unavailable. Echo has no separate estimate for that activity.
 
 ### Provider key records
 

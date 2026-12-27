@@ -407,9 +407,11 @@ impl Fixture {
             WHERE transcript_id=?1 AND speech_coverage='complete'";
         assert_eq!(count(complete), 1, "the usage is not complete");
         let local = "SELECT count(*) FROM transcript_usage_attempts
-            WHERE transcript_id=?1 AND provider='local' AND mode='local' AND purpose='fallback'";
+            WHERE transcript_id=?1 AND stage='speech' AND provider='local' AND mode='local'
+              AND purpose='fallback'";
         assert_eq!(count(local), runs, "RUNs of the local model");
-        let all = "SELECT count(*) FROM transcript_usage_attempts WHERE transcript_id=?1";
+        let all = "SELECT count(*) FROM transcript_usage_attempts
+            WHERE transcript_id=?1 AND stage='speech'";
         assert_eq!(count(all), runs + usize::from(sent.is_some()));
         let sent = sent?;
         let unit = |kind| {
