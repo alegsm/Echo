@@ -105,7 +105,7 @@ fn count_expired(connection: &Connection, days: Option<u32>, now: &str) -> Stora
     )?)
 }
 
-fn validate_retention(days: Option<u32>) -> StorageResult<()> {
+pub(super) fn validate_retention(days: Option<u32>) -> StorageResult<()> {
     if days.is_some_and(|value| !(1..=3650).contains(&value)) {
         Err(StorageError::Validation("historyRetentionDays"))
     } else {

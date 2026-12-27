@@ -35,8 +35,11 @@ pub use models::*;
 pub(crate) use polish_preferences::{PolishPreferences, Strength, MAX_REVISION};
 pub use replacements::ReplacementSnapshot;
 use usage::Receipts;
-#[cfg(test)]
-pub(crate) use usage::UsageCoverage;
+#[allow(unused_imports, reason = "for the first feature that shows usage")]
+pub(crate) use usage::{
+    AttemptUsage, EntryUsage, GroupTotals, KindTotals, KnownTotal, UsageCoverage, UsageGroup,
+    UsageQuantity, UsageTotals,
+};
 pub(crate) use usage::{
     CorrectionAttempt, CorrectionPurpose, CorrectionReport, CorrectionRequest, HostedUsage,
     Reconciliation, SpeechBasis, UsageAttempt, UsageBasis, UsageCorrection, UsageMembers,

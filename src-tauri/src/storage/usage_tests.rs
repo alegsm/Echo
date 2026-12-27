@@ -9,6 +9,9 @@ use rusqlite::{ffi, types::Value};
 use std::collections::BTreeMap;
 use std::ffi::{c_char, c_int, c_void, CStr};
 
+mod period;
+mod read;
+
 type Rows = Vec<Vec<Value>>;
 
 /// The usage tables in name order, which is also parent before child.
@@ -139,6 +142,30 @@ fn a_database_without_usage_opens_unchanged_and_unmeasured() {
             assert_eq!(rows(&db, &format!("SELECT * FROM {table}")), Rows::new());
         }
     }
+    let storage = initialized(&path);
+    for (id, provider, fallback_from) in [
+        ("fallback", "local", Some("groq-whisper-turbo")),
+        ("hosted", "groq-whisper-turbo", None),
+    ] {
+        let read = storage.usage_for_entry(id).unwrap().unwrap();
+        assert_eq!(
+            (&*read.provider, read.fallback_from.as_deref()),
+            (provider, fallback_from)
+        );
+        assert_unmeasured(&read);
+    }
+    assert_eq!(all_but_usage(&db), before);
+}
+
+/// Unmeasured says that nothing is known, not that nothing was used.
+fn assert_unmeasured(read: &EntryUsage) {
+    assert_eq!(read.recorded_ms, 1_000);
+    assert_eq!(
+        [read.speech, read.correction],
+        [UsageCoverage::Unmeasured; 2]
+    );
+    assert_eq!(read.correction_state, "unknown");
+    assert!(read.attempts.is_empty());
 }
 
 // Keep: every dispatch of an entry stays a separate row, and an unknown amount stays apart from
@@ -1535,6 +1562,9 @@ fn an_entry_is_saved_once_without_the_usage_that_failed() {
         assert_eq!(page.originals.len(), usize::from(saved), "{case}");
         let stages = rows(&db, "SELECT * FROM transcript_stages").len();
         assert_eq!(stages, if saved { 2 } else { 0 }, "{case}");
+        let read = storage.usage_for_entry("entry").unwrap();
+        assert_eq!(read.is_some(), saved, "{case}");
+        read.iter().for_each(assert_unmeasured);
         if let Ok(result) = result {
             assert_eq!((result.history_revision, result.affected_count), (1, 1));
         }
@@ -1750,6 +1780,17 @@ fn requests_that_end_after_the_save_complete_their_own_entry() {
         assert!(coverage(&db, id).contains(&"incomplete".into()), "{id}");
         let history = all_but_usage(&db);
         let bound = storage.repeat_revision().unwrap();
+        let read = |storage: &EchoStorage, id: &str| {
+            let mut read = storage.usage_for_entry(id).unwrap().unwrap();
+            read.id.clear();
+            read
+        };
+        let unfinished = read(&storage, id);
+        let waiting = |entry: &EntryUsage| {
+            let attempts = entry.attempts.iter();
+            attempts.filter(|a| a.group.outcome == "pending").count()
+        };
+        assert_eq!(waiting(&unfinished), ends.len() + 1, "{id}");
 
         on_runtime(false, async {
             let late = tokio::spawn(late.unwrap().run());
@@ -1771,6 +1812,13 @@ fn requests_that_end_after_the_save_complete_their_own_entry() {
         assert!(storage.repeat_current(bound), "{id}");
         let saved = usage_of(&db, id);
         assert_eq!(usage_of(&db, "other"), saved, "{id}");
+        // The next read has it, although History has the same revision.
+        let finished = read(&storage, id);
+        assert_eq!(waiting(&finished), 0, "{id}");
+        assert_eq!(finished.attempts.len(), unfinished.attempts.len(), "{id}");
+        assert_ne!(finished.speech, UsageCoverage::Incomplete, "{id}");
+        assert_ne!(finished.correction, UsageCoverage::Incomplete, "{id}");
+        assert_eq!(read(&storage, "other"), finished, "{id}");
 
         let mut after = record.clone();
         after.id = "after".into();
@@ -1781,6 +1829,8 @@ fn requests_that_end_after_the_save_complete_their_own_entry() {
         drop(storage);
         let storage = initialized(&path);
         assert_eq!(usage_of(&db, id), saved, "{id}");
+        assert_eq!(read(&storage, id), finished, "{id}");
+        assert_eq!(read(&storage, "after"), finished, "{id}");
         assert_eq!(storage.get_transcript(id).unwrap().unwrap().record, record);
     }
 }
@@ -2074,6 +2124,17 @@ fn an_entry_that_is_gone_or_replaced_gets_nothing_from_before() {
             assert_eq!((self::usage(&db, "id"), all_but_usage(&db)), before);
             let measured = matches!(case, "expired" | "same requests" | "other requests");
             assert_eq!(before.0 == NO_USAGE, !measured, "{case}");
+            // An expired entry is still there, but not for a reader.
+            let read = storage.usage_for_entry("id").unwrap();
+            match case {
+                "unmeasured" => assert_unmeasured(&read.unwrap()),
+                "same requests" | "other requests" => {
+                    let read = read.unwrap();
+                    assert_eq!(read.attempts.len(), 1, "{case}");
+                    assert_eq!(read.attempts[0].group.outcome, "pending", "{case}");
+                }
+                _ => assert_eq!(read, None, "{case}"),
+            }
             if case == "same requests" {
                 next.unwrap().run().await;
                 assert_eq!(pending(&db, "id"), 0);

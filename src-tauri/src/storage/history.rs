@@ -593,7 +593,7 @@ pub(super) fn validate_sqlite_timestamp(connection: &Connection, value: &str) ->
         .ok_or(StorageError::Validation("transcript.createdAt"))
 }
 
-fn validate_record_id(id: &str) -> StorageResult<()> {
+pub(super) fn validate_record_id(id: &str) -> StorageResult<()> {
     if !id.is_empty() && id.len() <= 128 {
         Ok(())
     } else {

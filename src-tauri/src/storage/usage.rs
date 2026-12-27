@@ -1,5 +1,13 @@
 //! The usage that is written with a new History entry. Its tables are in `database`. It holds
 //! counts, choices and fixed names, never audio, text, keys or replies.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "nothing in Echo shows usage yet, only tests read it"
+    )
+)]
+mod read;
 mod reconcile;
 
 use std::collections::BTreeSet;
@@ -7,6 +15,10 @@ use std::collections::BTreeSet;
 use rusqlite::{params, Connection, Statement};
 use uuid::{Uuid, Variant, Version};
 
+pub(crate) use read::{
+    AttemptUsage, EntryUsage, GroupTotals, KindTotals, KnownTotal, UsageGroup, UsageQuantity,
+    UsageTotals,
+};
 pub(super) use reconcile::Receipts;
 pub(crate) use reconcile::Reconciliation;
 
@@ -19,7 +31,7 @@ use crate::services::polish::{HostedModel, ModelId};
 const MAX_SAMPLES: u64 = 976_000;
 
 /// How complete the evidence is. It says nothing about the amount.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum UsageCoverage {
     Complete,
     Incomplete,
