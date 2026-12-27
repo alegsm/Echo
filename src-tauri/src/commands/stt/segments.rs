@@ -1097,6 +1097,7 @@ pub(crate) fn prepare_live(
             }),
             newest: Arc::new(app.state::<DesktopAudioCapture>().newest(reservation)),
             publish: dictations.live_publisher.clone(),
+            drafts: None,
             runtime,
         }),
         refused: false,

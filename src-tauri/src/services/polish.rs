@@ -21,7 +21,7 @@ mod selection;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-pub(crate) use tests::hosted::Fixture as HostedFixture;
+pub(crate) use tests::hosted::{Fixture as HostedFixture, HostedReply};
 #[cfg(test)]
 mod trial;
 mod wire;
@@ -30,7 +30,7 @@ use std::{
     borrow::Cow,
     future::{poll_fn, Future},
     ops::Range,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     task::Poll,
 };
 use tokio::{sync::watch, time::Instant};
@@ -117,6 +117,36 @@ impl Cancellation {
     fn cancelled(&self) -> bool {
         *self.0.borrow()
     }
+}
+
+/// Changes each time something that was taken is free again.
+type Vacancy = watch::Receiver<()>;
+
+struct Freed(watch::Sender<()>);
+
+impl Drop for Freed {
+    fn drop(&mut self) {
+        self.0.send_replace(());
+    }
+}
+
+/// What only one correction may have at a time. The fields are dropped in this order, so whoever
+/// hears that it is free can take it.
+struct Held<T> {
+    held: T,
+    _freed: Freed,
+}
+
+/// Tries once and never queues. The vacancy is watched from before the try, so a release right after
+/// it is not missed.
+fn hold<T>(
+    freed: &watch::Sender<()>,
+    take: impl FnOnce() -> Option<T>,
+) -> Result<Held<T>, Vacancy> {
+    let vacancy = freed.subscribe();
+    let held = take().ok_or(vacancy)?;
+    let _freed = Freed(freed.clone());
+    Ok(Held { held, _freed })
 }
 
 #[cfg(test)]
@@ -288,6 +318,8 @@ pub(crate) struct Ready {
     activation: Option<Activation>,
     cancel: Cancellation,
     request: tokio::sync::Mutex<Backend>,
+    /// Told when `request` is free again.
+    freed: watch::Sender<()>,
 }
 
 /// The model and the instructions that one recording keeps from its start, also through a retry or a
@@ -469,6 +501,7 @@ impl Ready {
             activation: None,
             cancel: Cancellation::default(),
             request: tokio::sync::Mutex::new(Backend::Local(Box::new(send))),
+            freed: Default::default(),
         })
     }
 
@@ -478,6 +511,7 @@ impl Ready {
             activation: Some(activation),
             cancel: Cancellation::default(),
             request: tokio::sync::Mutex::new(Backend::Hosted(sender)),
+            freed: Default::default(),
         })
     }
 
@@ -489,12 +523,22 @@ impl Ready {
         self.cancel.cancelled()
     }
 
+    /// Resolves once the permission is over.
+    pub(crate) async fn ended(&self) {
+        let _ = self.cancel.0.subscribe().wait_for(|over| *over).await;
+    }
+
+    /// The longest text it takes, in bytes.
+    pub(crate) fn text_limit(&self) -> usize {
+        self.route.limits().text
+    }
+
     pub(crate) fn activation(&self) -> Option<u64> {
         self.activation.map(|activation| activation.serial)
     }
 
     /// Whether the user allowed a hosted model to get drafts.
-    fn gets_drafts(&self) -> bool {
+    pub(crate) fn gets_drafts(&self) -> bool {
         self.activation.is_some_and(|activation| activation.drafts)
     }
 
@@ -522,11 +566,15 @@ impl Ready {
         job: &Dispatch<'_>,
         evaluation: &mut Evaluation<'_>,
     ) -> Outcome<'a> {
-        let Ok(request) = self.request.try_lock() else {
-            return Outcome {
-                text: Some(Cow::Borrowed(&input.text)),
-                status: Status::Skipped(Skip::Busy),
-            };
+        let request = match hold(&self.freed, || self.request.try_lock().ok()) {
+            Ok(request) => request,
+            Err(vacancy) => {
+                evaluation.vacancy = Some(vacancy);
+                return Outcome {
+                    text: Some(Cow::Borrowed(&input.text)),
+                    status: Status::Skipped(Skip::Busy),
+                };
+            }
         };
         let local = evaluation.local_request(deadline);
         let noted = Mutex::new(None);
@@ -544,7 +592,7 @@ impl Ready {
             deadline,
             &self.cancel,
             (start, || (job.fence)(&|| true)),
-            async |_, body, deadline| match &*request {
+            async |_, body, deadline| match &*request.held {
                 #[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
                 Backend::Local(send) => {
                     evaluation.stage = Stage::TransportInvoked;
@@ -729,6 +777,10 @@ pub(crate) struct Evaluation<'a> {
     status: Status,
     response_framing: bool,
     start: std::time::Instant,
+    /// Gets the moment at which a request to a hosted model starts, whatever comes of it.
+    invoked: Option<&'a OnceLock<Instant>>,
+    /// Set when something was taken, for that alone.
+    vacancy: Option<Vacancy>,
 }
 
 impl<'a> Evaluation<'a> {
@@ -743,6 +795,8 @@ impl<'a> Evaluation<'a> {
             status: Status::Cancelled,
             response_framing: false,
             start: std::time::Instant::now(),
+            invoked: None,
+            vacancy: None,
         }
     }
 
@@ -752,10 +806,25 @@ impl<'a> Evaluation<'a> {
         self.usage = Some(usage);
     }
 
-    /// Asks a hosted model to correct a draft. No recording does that yet.
-    #[cfg(test)]
-    fn preview(&mut self) {
+    /// Asks a hosted model to correct a draft. That gives no permission for one.
+    pub(crate) fn preview(&mut self) {
         self.purpose = CorrectionPurpose::Preview;
+    }
+
+    /// Sets `invoked` in the same step that notes the request to a hosted model. It stays empty when
+    /// nothing was sent.
+    pub(crate) fn time(&mut self, invoked: &'a OnceLock<Instant>) {
+        self.invoked = Some(invoked);
+    }
+
+    /// What to wait for before another try, if the correction found something taken.
+    pub(crate) fn vacancy(&mut self) -> Option<Vacancy> {
+        self.vacancy.take()
+    }
+
+    /// Whether the model gave a valid answer that is the same text.
+    pub(crate) fn unchanged(&self) -> bool {
+        self.status == Status::Unchanged
     }
 
     /// What notes the request to a local model, for the moment it is permitted to start. The request

@@ -1,5 +1,6 @@
 pub(crate) mod corrections;
 pub(crate) mod fallback;
+mod hosted_drafts;
 mod incremental;
 pub(crate) mod live;
 pub(crate) mod replacements;

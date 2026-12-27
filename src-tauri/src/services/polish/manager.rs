@@ -196,7 +196,7 @@ mod shared {
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         idle: Condvar,
         emit: Mutex<Option<Emitter>>,
-        slot: Arc<tokio::sync::Semaphore>,
+        slot: hosted::Slot,
         #[cfg(test)]
         transport: hosted::Mock,
     }
@@ -462,7 +462,7 @@ mod shared {
                 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
                 idle: Condvar::new(),
                 emit: Mutex::new(Some(Arc::new(emit))),
-                slot: Arc::new(tokio::sync::Semaphore::new(1)),
+                slot: Default::default(),
                 #[cfg(test)]
                 transport: Default::default(),
             }))

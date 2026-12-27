@@ -1749,7 +1749,58 @@ pub(super) mod hosted {
         generation: String,
         events: Arc<Mutex<Vec<Value>>>,
     }
+
+    /// What a test lets the provider do with one request.
+    pub(crate) enum HostedReply {
+        Edit(String),
+        Malformed,
+        Refused,
+        Broken,
+    }
+
     impl Fixture {
+        /// Hands the text of every request to `act` as it is sent, and gives back what that makes
+        /// of it.
+        pub fn answer_with<F>(&self, act: impl Fn(String) -> F + std::marker::Send + Sync + 'static)
+        where
+            F: Future<Output = HostedReply> + std::marker::Send + 'static,
+        {
+            self.polish.mock_transport(Arc::new(move |request| {
+                let body: Value =
+                    serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
+                let route = ROUTES.into_iter().find(|route| body["model"] == route.id());
+                let sent: Value = serde_json::from_str(parts(&body).1).unwrap();
+                let reply = act(sent["dictation"].as_str().unwrap().into());
+                Box::pin(async move {
+                    Ok(match reply.await {
+                        HostedReply::Edit(edit) => {
+                            let reply = route_answer(route.unwrap(), &edit);
+                            (StatusCode::OK, vec![reply.into()])
+                        }
+                        HostedReply::Malformed => (StatusCode::OK, vec![Bytes::from_static(b"{")]),
+                        HostedReply::Refused => (StatusCode::TOO_MANY_REQUESTS, vec![]),
+                        HostedReply::Broken => return Err(()),
+                    })
+                })
+            }));
+        }
+
+        /// The user saves another key for `model`, which ends every permission for the one before.
+        pub fn replace_key(&self, model: HostedModel) {
+            use crate::services::credentials::polish::Action::{Inspect, Replace};
+            let (authority, provider) = (&self.credentials.polish, model.provider());
+            for action in [Inspect, Replace("fixture-next".into())] {
+                let entries = json!(authority.snapshot().unwrap())["entries"].clone();
+                let mut rows = entries.as_array().unwrap().iter();
+                let row = rows.find(|row| row["provider"] == json!(provider)).unwrap();
+                let generation = row["generation"].as_str().unwrap();
+                let job = authority.begin(&self.gate, provider, generation, action);
+                let done =
+                    (self.credentials).run_polish(&self.db, &self.gate, job.unwrap(), |_| {});
+                assert!(done.unwrap().succeeded());
+            }
+        }
+
         pub fn reply(&self, input: &'static str, output: &'static str, calls: Arc<AtomicUsize>) {
             self.reply_after(Duration::ZERO, input, output, calls);
         }
@@ -3731,6 +3782,44 @@ pub(super) mod hosted {
                 s.corrected_by(model, &now, &case);
             }
         }
+    }
+
+    // Keep: whoever waits for something taken hears of it only once it can be taken, also when it was
+    // given back before the wait began. A try that fails tells nobody anything, or two of them would
+    // wake each other for ever.
+    #[test]
+    fn capacity_is_free_before_anybody_hears_of_it() {
+        struct Taker(Mutex<Vec<bool>>, Arc<tokio::sync::Mutex<()>>);
+        impl std::task::Wake for Taker {
+            fn wake(self: Arc<Self>) {
+                self.0.lock().unwrap().push(self.1.try_lock().is_ok());
+            }
+        }
+        let place = Arc::new(tokio::sync::Mutex::new(()));
+        let freed = tokio::sync::watch::Sender::default();
+        let take = || hold(&freed, || place.try_lock().ok());
+        let taker = Arc::new(Taker(Mutex::default(), place.clone()));
+        let waker = std::task::Waker::from(taker.clone());
+        let mut context = std::task::Context::from_waker(&waker);
+
+        let held = take().ok().unwrap();
+        let mut vacancy = take().err().unwrap();
+        assert!(take().is_err());
+        assert!(!vacancy.has_changed().unwrap());
+        let mut waiting = Box::pin(vacancy.changed());
+        assert!(waiting.as_mut().poll(&mut context).is_pending());
+        drop(held);
+        assert_eq!(*taker.0.lock().unwrap(), [true]);
+        assert!(waiting.as_mut().poll(&mut context).is_ready());
+
+        // The place is given back in the middle of the try that finds it taken.
+        let mut held = take().ok();
+        let late = hold(&freed, || {
+            let found = place.try_lock().ok();
+            held = None;
+            found
+        });
+        assert!(late.err().unwrap().has_changed().unwrap());
     }
 
     #[test]

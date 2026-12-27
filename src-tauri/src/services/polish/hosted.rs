@@ -1,8 +1,9 @@
-//! An activation contains no key. Only the final dictation future owns a send.
+//! An activation contains no key. Only the future that waits for a correction owns its send.
 use super::{
+    hold,
     selection::{Route, HOSTED},
-    wire, Answer, Dispatch, Evaluation, Grant, HostedModel, Instructions, Language, Ready, Refusal,
-    Skip, Stage, Status,
+    wire, Answer, Dispatch, Evaluation, Grant, Held, HostedModel, Instructions, Language, Ready,
+    Refusal, Skip, Stage, Status, Vacancy,
 };
 use crate::services::credentials::polish::{Presence, Reader, ResolvedKey};
 use crate::storage::CorrectionReport;
@@ -11,7 +12,10 @@ use reqwest::{
     Client, Request, StatusCode,
 };
 use std::{sync::Arc, time::Duration};
-use tokio::{sync::Semaphore, time::Instant};
+use tokio::{
+    sync::{watch, OwnedSemaphorePermit, Semaphore},
+    time::Instant,
+};
 
 #[cfg(test)]
 type Response = Result<(StatusCode, Vec<bytes::Bytes>), ()>;
@@ -170,15 +174,39 @@ fn classify(status: StatusCode) -> Refusal {
     }
 }
 
+/// The one place for a hosted correction. A lookup keeps it until the OS answers, also when nobody
+/// waits for the key any more.
+#[derive(Clone)]
+pub(super) struct Slot {
+    place: Arc<Semaphore>,
+    /// Told when the place is free again.
+    freed: watch::Sender<()>,
+}
+
+impl Default for Slot {
+    fn default() -> Self {
+        Self {
+            place: Arc::new(Semaphore::new(1)),
+            freed: Default::default(),
+        }
+    }
+}
+
+impl Slot {
+    fn take(&self) -> Result<Held<OwnedSemaphorePermit>, Vacancy> {
+        hold(&self.freed, || self.place.clone().try_acquire_owned().ok())
+    }
+}
+
 pub(super) struct Sender {
     pub grant: Grant,
     reader: Reader,
-    slot: Arc<Semaphore>,
+    slot: Slot,
     transport: Transport,
 }
 
 impl Sender {
-    pub fn new(grant: Grant, reader: Reader, slot: Arc<Semaphore>, transport: Transport) -> Self {
+    pub fn new(grant: Grant, reader: Reader, slot: Slot, transport: Transport) -> Self {
         Self {
             grant,
             reader,
@@ -196,17 +224,16 @@ impl Sender {
         evaluation: &mut Evaluation<'_>,
     ) -> Result<Answer, Status> {
         let (stage, usage) = (&mut evaluation.stage, evaluation.usage);
-        let purpose = evaluation.purpose;
+        let (purpose, invoked) = (evaluation.purpose, evaluation.invoked);
         let authorized = || {
             (job.fence)(&|| {
                 ready.covers(purpose) && self.reader.allows(&self.grant, ready, deadline)
             })
         };
-        let permit = self
-            .slot
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Status::Skipped(Skip::Busy))?;
+        let permit = self.slot.take().map_err(|vacancy| {
+            evaluation.vacancy = Some(vacancy);
+            Status::Skipped(Skip::Busy)
+        })?;
         if !authorized() {
             return Err(Status::Revoked);
         }
@@ -242,6 +269,9 @@ impl Sender {
         }
         *stage = Stage::TransportInvoked;
         let model = self.grant.model_id;
+        if let Some(invoked) = invoked {
+            let _ = invoked.set(Instant::now());
+        }
         // The permission decides how the request is noted, also when no draft came before it.
         let mut attempt = usage.map(|usage| {
             if ready.gets_drafts() {

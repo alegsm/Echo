@@ -15,8 +15,8 @@ use tokio::{sync::watch, time::Instant};
 
 use settlement::Noted;
 pub(crate) use settlement::{Outcomes, Settled, Unsettled};
-pub(crate) use starts::CorrectionStarts;
 use starts::Started;
+pub(crate) use starts::{CorrectionStarts, MAX_HOSTED_PREVIEWS};
 
 use super::{MAX_SEAM_REPAIRS, MAX_SEGMENTS};
 use crate::providers::ProviderId;

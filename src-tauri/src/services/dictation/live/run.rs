@@ -1,10 +1,13 @@
 //! One recording that is sent while the user speaks, as part of its dictation. It is one unit of
 //! provider work: release waits for it like for any piece, and shares everything after it.
 
+use std::future::Future;
 use std::ops::Range;
+use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures_util::future::{select, Either};
 use serde::Serialize;
 use tokio::runtime::Handle;
 use tokio::time::{timeout_at, Instant};
@@ -15,6 +18,7 @@ use super::{
 };
 use crate::providers::live::LiveAdapter;
 use crate::services::credentials::polish::KeyRef;
+use crate::services::dictation::hosted_drafts::{DraftFeed, Recording};
 use crate::services::dictation::replacements::Matcher;
 use crate::services::dictation::{
     ActiveJob, FrozenJobSettings, SegmentedDictation, SttJobError, SttJobErrorCode,
@@ -56,6 +60,9 @@ pub(crate) struct LiveRun {
     pub confirmed: Box<dyn FnOnce() + Send>,
     pub newest: Newest,
     pub publish: LivePublisher,
+    /// Whole drafts for a hosted model that may get them, and who takes its answers. Nothing makes
+    /// them yet.
+    pub drafts: Option<DraftFeed>,
     pub runtime: Handle,
 }
 
@@ -89,6 +96,14 @@ impl Stream {
     pub(crate) fn text(&self) -> Option<(String, Option<KeyRef>)> {
         let heard = self.result.as_ref()?;
         Some((heard.text.clone(), heard.key))
+    }
+}
+
+/// Lets `drafts` run while `speech` does and drops them with it. Their end changes nothing for it.
+async fn beside<T>(speech: impl Future<Output = T>, drafts: impl Future<Output = ()>) -> T {
+    match select(pin!(speech), pin!(drafts)).await {
+        Either::Left((heard, _)) => heard,
+        Either::Right(((), speech)) => speech.await,
     }
 }
 
@@ -132,14 +147,43 @@ impl SegmentedDictation {
             confirmed,
             newest,
             publish,
+            drafts,
             ..
         } = live;
         let failed = |failure: LiveFailure| self.provider.live_error(failure.code());
         if !queue.until(confirmation).await.map_err(failed)? {
             return Err(job_canceled());
         }
+        let confirmed_at = Instant::now();
         confirmed();
-        let job = self.admit_live(newest)?;
+        let job = self.admit_live(newest.clone())?;
+        let drafts = drafts.and_then(|feed| {
+            let (control, ending) = (queue.control(), queue.control());
+            let recording = Recording {
+                confirmed: confirmed_at,
+                newest,
+                is_open: Box::new(move || control.records()),
+                ended: Box::pin(async move { ending.ended().await }),
+            };
+            self.correct_drafts(&job, recording, feed)
+        });
+        let speech = self.hear(&job, adapter, queue, saved_key, publish);
+        match drafts {
+            Some(drafts) => beside(speech, drafts).await,
+            None => speech.await,
+        }
+    }
+
+    /// The rest of that order, and then the text.
+    async fn hear(
+        self: &Arc<Self>,
+        job: &ActiveJob,
+        adapter: Box<dyn LiveAdapter>,
+        queue: LiveQueue,
+        saved_key: Option<KeyRef>,
+        publish: LivePublisher,
+    ) -> Result<Heard, SttJobError> {
+        let failed = |failure: LiveFailure| self.provider.live_error(failure.code());
         let capacity = self.wait_for_capacity(|| self.jobs.provider_permit());
         let Some(_permit) = queue.until(capacity).await.map_err(failed)? else {
             return Err(job_canceled());
@@ -155,7 +199,7 @@ impl SegmentedDictation {
             provider.refuse_key(key);
         });
         Handle::current().spawn(task);
-        self.preview_until_finished(&job, session, &control, publish)
+        self.preview_until_finished(job, session, &control, publish)
             .await
             .or_else(|failure| match failure {
                 // A recording without words ends like one sent in pieces.

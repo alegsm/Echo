@@ -225,6 +225,8 @@ struct Signals {
     stop_requested: Option<Instant>,
     queue_peak: usize,
     task: Option<Waker>,
+    /// Waits beside `task` for the end of the recording. Neither replaces the other.
+    ending: Option<Waker>,
     #[cfg(test)]
     key_checks: std::cell::Cell<usize>,
 }
@@ -244,6 +246,11 @@ impl Signals {
         Ok(())
     }
 
+    /// Whether the user is still recording and nothing has ended the dictation.
+    fn records(&self) -> bool {
+        self.stop_requested.is_none() && self.check().is_ok()
+    }
+
     /// The start of the drain: the stop, or the capture limit if nobody stops.
     fn drains_from(&self, started: Instant) -> Instant {
         let limit = started + AudioCapturePolicy::default().maximum_capture_duration;
@@ -259,11 +266,9 @@ impl Control {
     fn signal(&self, change: impl FnOnce(&mut Signals)) {
         let mut signals = self.signals();
         change(&mut signals);
-        let task = signals.task.take();
+        let wakers = [signals.task.take(), signals.ending.take()];
         drop(signals);
-        if let Some(task) = task {
-            task.wake();
-        }
+        wakers.into_iter().flatten().for_each(Waker::wake);
     }
 
     fn stop(&self, requested: Instant) {
@@ -295,6 +300,24 @@ impl LiveControl {
     /// Whether the capture itself lost audio.
     fn lost_audio(&self) -> bool {
         self.0.signals().lost
+    }
+
+    /// Whether the user is still recording and nothing has ended the dictation.
+    fn records(&self) -> bool {
+        self.0.signals().records()
+    }
+
+    /// Resolves once `records` answers false. It has a waker of its own, for one waiter at a time.
+    async fn ended(&self) {
+        poll_fn(|context| {
+            let mut signals = self.0.signals();
+            if !signals.records() {
+                return Poll::Ready(());
+            }
+            signals.ending = Some(context.waker().clone());
+            Poll::Pending
+        })
+        .await;
     }
 
     /// When the user stopped.
