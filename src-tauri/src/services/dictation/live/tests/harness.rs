@@ -23,7 +23,8 @@ use tokio_tungstenite::tungstenite::protocol::{Message, Role};
 use tokio_tungstenite::WebSocketStream;
 
 use super::super::{
-    queue, LiveFailure, LiveIngress, LivePreview, LiveQueue, LiveSession, LiveTranscript,
+    queue, LiveControl, LiveFailure, LiveIngress, LivePreview, LiveQueue, LiveSession,
+    LiveTranscript,
 };
 use super::wire::{wire, Wire};
 use crate::providers::deepgram::Nova3Options;
@@ -38,6 +39,7 @@ use crate::providers::live::{
 use crate::providers::{ProviderError, ProviderId};
 use crate::services::credentials::polish::{KeyRef, ResolvedKey};
 use crate::services::credentials::{tests::CountingStore, CredentialService};
+use crate::services::dictation::hosted_drafts::DraftLink;
 use crate::services::dictation::usage::RecordingUsage;
 use crate::storage::{test_support, EchoStorage, HostedUsage, UsageAttempt, UsagePurpose};
 use crate::test_support::clear_child_environment;
@@ -584,6 +586,20 @@ pub(crate) fn begin<A: LiveAdapter + 'static>(
     (session, ingress, refusals, usage)
 }
 
+/// Starts `adapter` with a text that also goes to `drafts`.
+pub(in crate::services::dictation) fn start_drafting<A: LiveAdapter + 'static>(
+    adapter: A,
+    drafts: DraftLink,
+) -> (LiveSession, LiveIngress, LiveControl) {
+    let (mut queue, ingress) = queue(adapter.tail());
+    queue.drafts = drafts;
+    let control = queue.control();
+    let key = Arc::new(KEY.into());
+    let (session, task) = queue.start(adapter, key, false, RecordingUsage::default(), |_| {});
+    tokio::spawn(task);
+    (session, ingress, control)
+}
+
 /// The one connection that `usage` knows of.
 fn connection(usage: &RecordingUsage) -> Option<UsageAttempt> {
     let entry = test_support::transcript("id", "2026-01-01T00:00:00Z");
@@ -645,7 +661,7 @@ pub(crate) const PLAIN: ScribeOptions<'static> = ScribeOptions {
     remove_fillers: false,
 };
 
-fn scribe_at(
+pub(crate) fn scribe_at(
     options: &ScribeOptions,
     origin: &'static str,
     opened: Option<Box<dyn Connection>>,
@@ -664,7 +680,7 @@ pub(crate) const MULTILINGUAL: Nova3Options<'static> = Nova3Options {
     training_opt_out: true,
 };
 
-fn deepgram_at(
+pub(crate) fn deepgram_at(
     options: &Nova3Options,
     origin: &'static str,
     opened: Option<Box<dyn Connection>>,

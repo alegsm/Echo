@@ -29,12 +29,15 @@ use assembler::{Assembler, SpanError};
 use diagnostics::{CloseCode, Ending, Evidence, LiveRecord, Stage};
 use exchange::Exchange;
 pub(crate) use input::LiveInput;
-use preview::{Previews, Publisher};
+use preview::{Previews, Publisher, Snapshot};
 pub(crate) use run::{LivePreviewEvent, LivePublisher, LiveRun, Stream};
 pub(crate) use start::Confirmation;
 #[cfg(test)]
 pub(crate) use start::{LiveFactory, LiveStart};
 
+use super::hosted_drafts::DraftLink;
+#[cfg(test)]
+use super::hosted_drafts::DraftRevision;
 use super::usage::{LiveStream, RecordingUsage};
 use super::SttJobErrorCode;
 use crate::audio::AudioCapturePolicy;
@@ -354,7 +357,7 @@ impl LiveSession {
     /// is over and nothing did.
     #[cfg(test)]
     pub(crate) async fn next_preview(&mut self) -> Option<LivePreview> {
-        self.previews.next().await
+        Some(self.previews.next().await?.preview)
     }
 
     /// Waits for whichever comes first: the result, or text that came after the last copy this
@@ -364,7 +367,7 @@ impl LiveSession {
         let completion = &mut self.completion;
         let preview = pin!(async move {
             match previews.next().await {
-                Some(preview) => preview,
+                Some(snapshot) => snapshot,
                 // The session is over, so the result decides.
                 None => std::future::pending().await,
             }
@@ -373,7 +376,7 @@ impl LiveSession {
             Either::Left((result, _)) => {
                 LiveStep::Finished(result.unwrap_or(Err(LiveFailure::Canceled)))
             }
-            Either::Right((preview, _)) => LiveStep::Preview(preview),
+            Either::Right((snapshot, _)) => LiveStep::Preview(snapshot),
         }
     }
 
@@ -387,7 +390,7 @@ impl LiveSession {
 
 /// What a live dictation did next.
 pub(crate) enum LiveStep {
-    Preview(LivePreview),
+    Preview(Snapshot),
     Finished(Result<LiveTranscript, LiveFailure>),
 }
 
@@ -469,6 +472,11 @@ pub(crate) struct LiveQueue {
     control: Arc<Control>,
     audio: mpsc::Receiver<Vec<i16>>,
     opened: Instant,
+    /// Where the session's text goes besides the overlay. Set once the drafts are permitted.
+    drafts: DraftLink,
+    /// Drafts that a test makes itself, in place of those of the speech.
+    #[cfg(test)]
+    pub fed: Option<tokio::sync::watch::Receiver<DraftRevision>>,
 }
 
 /// Opens the queue of one live dictation. `tail` is that of the adapter the session will use.
@@ -480,6 +488,9 @@ pub(crate) fn queue(tail: Tail) -> (LiveQueue, LiveIngress) {
             control: Arc::clone(&control),
             audio,
             opened: Instant::now(),
+            drafts: DraftLink::default(),
+            #[cfg(test)]
+            fed: None,
         },
         LiveIngress {
             control,
@@ -534,7 +545,7 @@ impl LiveQueue {
         usage: RecordingUsage,
         refused: impl FnOnce(KeyRef) + Send + 'static,
     ) -> (LiveSession, impl Future<Output = ()> + Send) {
-        let (preview, previews) = preview::channel();
+        let (preview, previews) = preview::channel(self.drafts);
         let (complete, completion) = oneshot::channel();
         let task = Task {
             adapter,
@@ -658,6 +669,8 @@ impl<A: LiveAdapter> Task<A> {
         let mut task = self;
         // The socket is closed when this returns.
         let mut result = task.converse().await;
+        // Whoever hears of the end below must not find a draft that could still leave.
+        task.preview.withdraw();
         task.stream
             .settle(result.map_or_else(LiveFailure::outcome, |()| "succeeded"));
         let mut record = task.record();

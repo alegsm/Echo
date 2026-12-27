@@ -1,11 +1,12 @@
 //! Sends the drafts of one recording to a hosted model that the user also allowed to have them, one
 //! at a time. It knows nothing of how the speech is transcribed: whoever makes the drafts gives a
-//! `DraftFeed`, and whoever records gives a `Recording`. The app has no such feed yet.
+//! `DraftFeed`, and whoever records gives a `Recording`. A live recording makes them through a
+//! `DraftSource`. The app asks for none yet.
 
 use std::future::{poll_fn, Future};
 use std::ops::Range;
 use std::pin::{pin, Pin};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -13,10 +14,13 @@ use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 use tokio::time::{timeout_at, Instant};
 
+use super::corrections::Published;
+use super::replacements::Matcher;
 use super::usage::MAX_HOSTED_PREVIEWS;
 use super::{ActiveJob, SegmentState, SegmentedDictation};
 use crate::services::polish::{words, Correction, Dispatch, Edit, Evaluation, Language};
 use crate::services::transcription_jobs::Newest;
+use crate::storage::MAX_TRANSCRIPT_BYTES;
 
 /// From the confirmation to the first request, and from one request to the next.
 const DRAFT_EVERY: Duration = Duration::from_secs(5);
@@ -33,12 +37,93 @@ pub(crate) struct Draft {
     pub writes: Vec<Range<usize>>,
 }
 
+impl Draft {
+    /// `raw` as a release would correct it if the user stopped now. `None` if no model may get it:
+    /// it is empty or too long, or its Replacements failed or are too many.
+    pub(super) fn of(raw: &str, matcher: &Matcher, limit: usize) -> Option<Self> {
+        if raw.len() > MAX_TRANSCRIPT_BYTES {
+            return None;
+        }
+        let mut text = raw.trim().to_owned();
+        let shown = Published::default();
+        let writes = matcher.final_with_offsets(&mut text, &[], &shown, &mut None)?;
+        let draft = Self { text, writes };
+        (draft.fits(limit) && !draft.text.trim().is_empty()).then_some(draft)
+    }
+
+    /// Whether a model that takes `limit` bytes may get it.
+    fn fits(&self, limit: usize) -> bool {
+        self.text.len() <= limit && self.writes.len() <= MAX_DRAFT_WRITES
+    }
+}
+
 /// What the recording says now. A later one has a higher revision.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct DraftRevision {
     pub revision: u64,
     /// `None` takes back what came before: the text is incomplete, or its Replacements are unknown.
     pub draft: Option<Arc<Draft>>,
+}
+
+/// The drafts that the speech of one recording makes. It lives exactly as long as they are sent.
+pub(super) struct DraftSource(Arc<watch::Sender<DraftRevision>>);
+
+impl DraftSource {
+    pub(super) fn new() -> (Self, watch::Receiver<DraftRevision>) {
+        let (latest, drafts) = watch::channel(DraftRevision {
+            revision: 0,
+            draft: None,
+        });
+        (Self(Arc::new(latest)), drafts)
+    }
+
+    pub(super) fn link(&self) -> DraftLink {
+        DraftLink(Arc::downgrade(&self.0))
+    }
+}
+
+/// How the speech reaches its `DraftSource` while there is one. It never keeps the source alive
+/// longer than one short step, and it is used without any lock. The default has no source.
+#[derive(Clone, Default)]
+pub(super) struct DraftLink(Weak<watch::Sender<DraftRevision>>);
+
+impl DraftLink {
+    /// Takes back the draft, because the text is another one now. Answers the revision of that text.
+    pub(super) fn withdraw(&self) -> Option<u64> {
+        let latest = self.0.upgrade()?;
+        let mut revision = 0;
+        latest.send_modify(|now| {
+            now.revision += 1;
+            now.draft = None;
+            revision = now.revision;
+        });
+        Some(revision)
+    }
+
+    /// Makes the draft of `revision`, unless there is newer text by now. There can also be some once
+    /// `make` is done, and then its draft is dropped.
+    pub(super) fn offer(&self, revision: u64, make: impl FnOnce() -> Option<Draft>) {
+        let waits = |now: &DraftRevision| now.revision == revision && now.draft.is_none();
+        let is_wanted = |latest: Arc<watch::Sender<DraftRevision>>| {
+            let is_wanted = waits(&latest.borrow());
+            is_wanted
+        };
+        if !self.0.upgrade().is_some_and(is_wanted) {
+            return;
+        }
+        let Some(draft) = make().map(Arc::new) else {
+            return;
+        };
+        if let Some(latest) = self.0.upgrade() {
+            latest.send_if_modified(|now| {
+                let is_wanted = waits(now);
+                if is_wanted {
+                    now.draft = Some(draft);
+                }
+                is_wanted
+            });
+        }
+    }
 }
 
 /// Gets the edit of the draft that is still the latest, or `None` when the model gave the same text
@@ -97,10 +182,7 @@ fn worth_sending<'a>(
     sent: &[[u8; 32]],
 ) -> Option<(&'a Draft, [u8; 32])> {
     let draft = latest.draft.as_deref()?;
-    if draft.text.len() > limit
-        || draft.writes.len() > MAX_DRAFT_WRITES
-        || words(&draft.text) < MIN_DRAFT_WORDS
-    {
+    if !draft.fits(limit) || words(&draft.text) < MIN_DRAFT_WORDS {
         return None;
     }
     let digest = Sha256::digest(&draft.text).into();
@@ -148,7 +230,9 @@ impl SegmentedDictation {
                         let mut state = self.state.lock().expect("dictation state lock");
                         Self::register_dispatcher(&mut state, context.waker());
                         !takes_drafts(&state)
-                    };
+                    }
+                    // A newer recording wakes nobody, so whatever comes next finds it here.
+                    || !(fence.newest)();
                 if is_over {
                     // Dropping `work` drops its request as well.
                     return Poll::Ready(());

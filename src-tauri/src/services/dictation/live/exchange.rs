@@ -15,6 +15,7 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::Message;
 
 use super::diagnostics::Ending;
+use super::preview::Snapshot;
 use super::{audio_duration, LiveFailure, Task, KEY_CHECK_EVERY};
 use crate::providers::live::transport::{Socket, TransportError, WRITE_TIMEOUT};
 use crate::providers::live::{
@@ -370,8 +371,9 @@ impl<'a, A: LiveAdapter> Exchange<'a, A> {
             LiveEvent::Failed => return Err(LiveFailure::ProviderFailed),
         };
         if changed {
+            let revision = self.task.preview.withdraw();
             let preview = self.task.text.preview().clone();
-            let publish = || self.task.preview.publish(preview);
+            let publish = || self.task.preview.publish(Snapshot { preview, revision });
             self.task.guard.admit(publish)?;
         }
         Ok(())

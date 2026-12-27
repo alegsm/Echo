@@ -1,26 +1,33 @@
 //! One recording at a time: a synthetic model, saved keys in memory and a paused clock. That clock
-//! waits while a key is being read, so every request has an exact time.
+//! waits while a key is being read, so every request has an exact time. A test makes the drafts
+//! itself, or a provider on loopback says the words and the recording makes them.
 use super::*;
 use crate::audio::{AudioArtifactMetadata, CapturePurpose, NativeAudioArtifact};
-use crate::providers::live::{deepgram, fixtures::JsonFixture, Tail};
+use crate::providers::live::{deepgram, fixtures::JsonFixture, scribe, LiveAdapter};
 use crate::providers::ProviderId;
 use crate::services::credentials::polish::{KeyRef, ResolvedKey};
-use crate::services::dictation::live::tests::harness::{self, settle, tick, Listener, Protocol};
-use crate::services::dictation::live::{self, LiveInput, LiveRun};
+use crate::services::dictation::live::tests::harness::{
+    self, settle, tick, Listener, Peer, Protocol,
+};
+use crate::services::dictation::live::{self, LiveControl, LiveInput, LivePreviewEvent, LiveRun};
 use crate::services::dictation::usage::RecordingUsage;
 use crate::services::dictation::{
-    DispatchGate, FrozenJobSettings, JobRequest, KeyFuture, LanguageContext, ProviderFuture,
-    SegmentProvider, SttJobError,
+    DictationCompletion, DispatchGate, FrozenJobSettings, JobRequest, KeyFuture, LanguageContext,
+    ProviderFuture, SegmentProvider, SttJobError, SttJobErrorCode,
 };
 use crate::services::polish::{HostedFixture, HostedModel, HostedReply, Ready};
 use crate::services::transcription_jobs::TranscriptionJobs;
-use crate::storage::{test_support::transcript, CorrectionPurpose, CorrectionRequest};
+use crate::storage::{
+    test_support::transcript, CorrectionPurpose, CorrectionRequest, HostedFallback, LocalModel,
+};
 use futures_util::future::{join, FutureExt};
+use futures_util::StreamExt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{mpsc, Mutex};
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 use tokio::time::{advance, sleep, sleep_until};
+use tokio_tungstenite::tungstenite::protocol::Message;
 
 const MODEL: HostedModel = HostedModel::Gpt;
 /// No test may wait longer than this for another thread.
@@ -68,6 +75,7 @@ impl SegmentProvider for Speech {
 }
 
 type Act = Box<dyn FnOnce() + Send>;
+type Accept = dyn Fn(&DraftRevision, Option<Edit>) + Send + Sync;
 type Log<T> = Arc<Mutex<Vec<T>>>;
 
 /// What the model does with a text.
@@ -81,16 +89,27 @@ struct Rig {
     usage: RecordingUsage,
     input: LiveInput,
     gesture: Mutex<Option<oneshot::Sender<bool>>>,
+    /// Drafts that the test makes. `None` when they come from the speech, or once it closed them.
     feed: Mutex<Option<watch::Sender<DraftRevision>>>,
+    /// Alive exactly as long as something may still hand a result over.
+    sink: Mutex<Weak<Accept>>,
+    provider: ProviderId,
     is_newest: Arc<AtomicBool>,
-    /// How often anything asked whether the recording is still the newest.
-    looks: Arc<AtomicUsize>,
+    /// How often a request or a handover asked whether the recording is still the newest. Both lock
+    /// the dictation for that.
+    looks: AtomicUsize,
+    /// How often that was asked without the lock, as the scheduler does each time it wakes.
+    steps: AtomicUsize,
     confirmed: Mutex<Instant>,
     model: Mutex<Model>,
     /// Each request, with the milliseconds since the confirmation.
     sent: Log<(u64, String)>,
     /// Each result that was handed over: its revision and its edit.
     accepted: Log<(u64, Option<String>)>,
+    /// The ranges that Replacements had written in the draft of each of them.
+    writes: Log<Vec<Range<usize>>>,
+    /// What the overlay was told.
+    shown: Log<LivePreviewEvent>,
     /// Runs once, when the next answer is there and nothing has looked at it yet.
     on_answer: Mutex<Option<Act>>,
     /// Runs once, when an answer has passed every check of the correction and the scheduler asks a
@@ -103,9 +122,15 @@ struct Rig {
 /// What a test changes before the recording starts.
 struct Setup {
     settings: FrozenJobSettings,
+    /// Whether anything takes the results. Without that there are no drafts.
     has_feed: bool,
+    /// Whether the test makes the drafts, and not the speech.
+    is_fed: bool,
     speech: Speech,
-    origin: &'static str,
+    adapter: Box<dyn LiveAdapter>,
+    /// The rules that were frozen with the recording, and those its dictation applies.
+    replacements: Arc<Matcher>,
+    bound: Option<Arc<Matcher>>,
 }
 
 fn corrected(text: &str) -> String {
@@ -159,13 +184,21 @@ impl Rig {
     /// A recording that has not been confirmed.
     fn new(hosted: HostedFixture, change: impl FnOnce(&mut Setup)) -> Arc<Self> {
         let ready = hosted.polish.ready();
+        let replacements = Arc::<Matcher>::default();
         let mut setup = Setup {
             settings: settings(ready.clone().map(Correction::fixture)),
             has_feed: true,
+            is_fed: true,
             speech: Speech(None),
-            origin: "ws://127.0.0.1:9",
+            adapter: Box::new(JsonFixture {
+                origin: "ws://127.0.0.1:9",
+                opened: None,
+            }),
+            bound: Some(replacements.clone()),
+            replacements,
         };
         change(&mut setup);
+        let provider = setup.settings.provider_id.unwrap();
         let usage = setup.settings.usage.clone();
         let jobs = TranscriptionJobs::default();
         let (admits, frozen) = (jobs.clone(), setup.settings.clone());
@@ -176,17 +209,24 @@ impl Rig {
             Arc::new(move |request| admits.admit_initial(request.clone(), frozen.clone())),
         );
         let _ = run.polish_markers.set(hosted.markers());
-        let (queue, ingress) = live::queue(Tail::Padded);
+        if let Some(bound) = setup.bound {
+            run.bind_replacements(bound);
+        }
+        let (mut queue, ingress) = live::queue(setup.adapter.tail());
         let input = LiveInput::new(queue.control(), ingress, Handle::current());
         let (gesture, decided) = oneshot::channel();
         let none = DraftRevision {
             revision: 0,
             draft: None,
         };
-        let (feed, latest) = watch::channel(none);
-        let looks = Arc::<AtomicUsize>::default();
+        let feed = setup.is_fed.then(|| {
+            let (feed, latest) = watch::channel(none);
+            // Without anybody who takes the results the recording must not get it, or it would keep it.
+            queue.fed = setup.has_feed.then_some(latest);
+            feed
+        });
         let is_newest = Arc::new(AtomicBool::new(true));
-        let (count, newest) = (looks.clone(), is_newest.clone());
+        let newest = is_newest.clone();
         let rig = Arc::new(Self {
             hosted,
             ready,
@@ -195,15 +235,20 @@ impl Rig {
             usage,
             input,
             gesture: Mutex::new(Some(gesture)),
-            feed: Mutex::new(Some(feed)),
+            feed: Mutex::new(feed),
+            sink: Mutex::new(Weak::<fn(&DraftRevision, Option<Edit>)>::new()),
+            provider,
             is_newest,
-            looks,
+            looks: Default::default(),
+            steps: Default::default(),
             confirmed: Mutex::new(Instant::now()),
             model: Mutex::new(Box::new(|text| {
                 (Duration::ZERO, HostedReply::Edit(corrected(text)))
             })),
             sent: Default::default(),
             accepted: Default::default(),
+            writes: Default::default(),
+            shown: Default::default(),
             on_answer: Default::default(),
             on_last_check: Default::default(),
             on_accept: Default::default(),
@@ -230,30 +275,37 @@ impl Rig {
             assert!(rig.run.state.try_lock().is_ok());
             let text = edit.map(|edit| edit.text().to_owned());
             rig.accepted.lock().unwrap().push((now.revision, text));
+            let draft = now.draft.as_ref().unwrap();
+            rig.writes.lock().unwrap().push(draft.writes.clone());
             let act = rig.on_accept.lock().unwrap().take();
             act.into_iter().for_each(|act| act());
         });
-        let asked = Arc::downgrade(&rig);
+        *rig.sink.lock().unwrap() = Arc::downgrade(&accept);
+        let (asked, shows) = (Arc::downgrade(&rig), Arc::downgrade(&rig));
         rig.run.stream(LiveRun {
-            adapter: Box::new(JsonFixture {
-                origin: setup.origin,
-                opened: None,
-            }),
+            adapter: setup.adapter,
             confirmation: Box::pin(async { decided.await.unwrap_or(false) }),
             queue,
             route: Arc::new(setup.settings),
             saved_key: None,
-            replacements: Default::default(),
+            replacements: setup.replacements,
             confirmed: Box::new(|| {}),
             newest: Arc::new(move || {
-                count.fetch_add(1, SeqCst);
                 if let Some(rig) = asked.upgrade() {
-                    rig.note_last_check();
+                    if rig.run.state.try_lock().is_ok() {
+                        rig.steps.fetch_add(1, SeqCst);
+                    } else {
+                        rig.looks.fetch_add(1, SeqCst);
+                        rig.note_last_check();
+                    }
                 }
                 newest.load(SeqCst)
             }),
-            publish: Arc::new(|_| {}),
-            drafts: setup.has_feed.then_some(DraftFeed { latest, accept }),
+            publish: Arc::new(move |event| {
+                let rig = shows.upgrade().unwrap();
+                rig.shown.lock().unwrap().push(event);
+            }),
+            drafts: setup.has_feed.then_some(accept),
             runtime: Handle::current(),
         });
         rig
@@ -344,10 +396,20 @@ impl Rig {
         }
     }
 
-    /// Whether anything still takes drafts of this recording.
-    fn listens(&self) -> bool {
+    /// Whether anything still reads the drafts that the test makes.
+    fn reads(&self) -> bool {
         let feed = self.feed.lock().unwrap();
         feed.as_ref().is_some_and(|feed| feed.receiver_count() > 0)
+    }
+
+    /// Whether anything may still hand a result over.
+    fn takes(&self) -> bool {
+        self.sink.lock().unwrap().strong_count() > 0
+    }
+
+    /// The texts that were sent, without their time.
+    fn texts(&self) -> Vec<String> {
+        self.sent().into_iter().map(|(_, text)| text).collect()
     }
 
     /// Whether the speech is still under way, also while it drains.
@@ -358,8 +420,12 @@ impl Rig {
     /// The purpose and the outcome of each request, as History would count them.
     fn requests(&self) -> Vec<(CorrectionPurpose, &'static str)> {
         let mut record = transcript("id", "2026-01-01T00:00:00Z");
-        record.provider_id = ProviderId::DeepgramNova3.as_str().into();
-        record.provider_model = Some(deepgram::MODEL.into());
+        record.provider_id = self.provider.as_str().into();
+        let model = match self.provider {
+            ProviderId::ElevenLabsScribeV3 => scribe::MODEL,
+            _ => deepgram::MODEL,
+        };
+        record.provider_model = Some(model.into());
         let known = self.usage.snapshot(&record, true, None);
         assert!(known.is_valid(&record, true));
         let rows = known.corrections.iter().map(|row| match row.request {
@@ -505,10 +571,11 @@ fn only_a_feed_and_a_permission_for_drafts_start_anything() {
             });
             rig.confirm().await;
             rig.says(&said("morning"));
-            assert!(!rig.listens(), "{case}");
+            assert_eq!((rig.reads(), rig.takes()), (false, false), "{case}");
             rig.at(30_000).await;
             assert!(rig.speaks(), "{case}");
             assert_eq!((rig.lookups(), rig.looks.load(SeqCst)), (0, 0), "{case}");
+            assert_eq!(rig.steps.load(SeqCst), 0, "{case}");
             assert!(rig.sent().is_empty() && rig.requests().is_empty(), "{case}");
             rig.input.stop();
             rig.at(32_900).await;
@@ -548,9 +615,10 @@ fn a_draft_that_cannot_be_corrected_replaces_the_one_before_it() {
             rig.at(index as u64 * 1_000).await;
             rig.says(&good);
             rig.say(draft.map(|(text, writes)| Draft { text, writes }));
-            let before = rig.looks.load(SeqCst);
+            let (looks, steps) = (rig.looks.load(SeqCst), rig.steps.load(SeqCst));
             rig.at(index as u64 * 1_000 + 999).await;
-            assert!(rig.looks.load(SeqCst) - before <= 1, "draft {index} spins");
+            assert!(rig.looks.load(SeqCst) - looks <= 1, "draft {index} spins");
+            assert_eq!(rig.steps.load(SeqCst) - steps, 1, "draft {index} spins");
         }
         rig.at(20_000).await;
         assert_eq!((rig.lookups(), rig.sent().len()), (0, 0));
@@ -635,7 +703,8 @@ fn the_next_draft_waits_from_the_request_and_not_from_the_lookup() {
         rig.hosted.store.deny_reads(true);
         rig.says(&said("at night"));
         rig.at(36_000).await;
-        assert!(!rig.listens() && rig.speaks());
+        assert_eq!((rig.reads(), rig.takes()), (false, false));
+        assert!(rig.speaks());
         assert_eq!((rig.lookups(), rig.sent().len()), (4, 2));
     });
 }
@@ -664,8 +733,7 @@ fn a_draft_that_changed_during_the_lookup_is_not_sent() {
             until(|| rig.accepted().len() == 1).await;
             rig.at(30_000).await;
             let sent = if case == "another text" { &b } else { &a };
-            let texts: Vec<_> = rig.sent().into_iter().map(|(_, text)| text).collect();
-            assert_eq!(texts, [sent.as_str()], "{case}");
+            assert_eq!(rig.texts(), [sent.as_str()], "{case}");
             let last = if case == "the same text again" { 3 } else { 2 };
             assert_eq!(rig.accepted(), [(last, Some(corrected(sent)))], "{case}");
             assert_eq!(rig.requests().len(), 1, "{case}");
@@ -728,9 +796,10 @@ fn a_waiting_draft_goes_out_once_the_place_is_free() {
         let go_on = rig.stall().await;
         rig.says(&said("evening"));
         pass(4).await;
-        let looks = rig.looks.load(SeqCst);
+        let (looks, steps) = (rig.looks.load(SeqCst), rig.steps.load(SeqCst));
         pass(10).await;
         assert_eq!(rig.looks.load(SeqCst), looks);
+        assert_eq!(rig.steps.load(SeqCst), steps);
         assert_eq!((rig.lookups(), rig.sent().len()), (1, 0));
         assert!(rig.requests().is_empty());
         drop(go_on);
@@ -757,10 +826,12 @@ fn a_waiting_draft_goes_out_once_the_permission_is_free() {
         let other =
             tokio::spawn(async move { other.correct_final("another text of somebody").await });
         rig.at(5_100).await;
-        let looks = rig.looks.load(SeqCst);
+        let (looks, steps) = (rig.looks.load(SeqCst), rig.steps.load(SeqCst));
         rig.says(&said("evening"));
         rig.at(5_900).await;
         assert_eq!((rig.looks.load(SeqCst), rig.sent().len()), (looks, 1));
+        // The newer text wakes the scheduler once, and the taken permission never does.
+        assert_eq!(rig.steps.load(SeqCst) - steps, 1);
         rig.at(20_000).await;
         assert!(other.await.unwrap().is_some());
         assert_eq!(rig.sent()[1..], [(6_000, said("evening"))]);
@@ -840,13 +911,19 @@ fn whatever_ends_the_recording_or_the_permission_ends_its_drafts() {
                     }
                 }
                 settle().await;
-                // Only this one tells nobody. It holds at the next request or answer.
-                assert_eq!(rig.listens(), how == "superseded", "{case}");
+                // Only this one tells nobody, so the drafts end with whatever wakes them next.
+                let waits = how == "superseded";
+                assert_eq!((rig.reads(), rig.takes()), (waits, waits), "{case}");
                 let drains = matches!(how, "stopped" | "superseded" | "off" | "feed closed");
                 assert!(!drains || rig.speaks(), "{case}");
                 rig.says(&said("at noon"));
+                settle().await;
+                assert_eq!((rig.reads(), rig.takes()), (false, false), "{case}");
+                assert!(!drains || rig.speaks(), "{case}");
+                let steps = rig.steps.load(SeqCst);
                 drop(stalled);
                 rig.at(25_000).await;
+                assert_eq!(rig.steps.load(SeqCst), steps, "{case}");
 
                 let sent = usize::from(matches!(moment, "transport" | "answer"));
                 assert_eq!(rig.sent().len(), sent, "{case}");
@@ -924,6 +1001,7 @@ fn whoever_takes_an_edit_may_end_the_recording() {
             rig.at(6_000).await;
             rig.says(&said("evening"));
             rig.at(20_000).await;
+            assert_eq!((rig.reads(), rig.takes()), (false, false), "{how}");
             assert_eq!(rig.accepted().len(), 1, "{how}");
             assert_eq!(rig.sent().len(), 1, "{how}");
             assert_eq!(rig.requests().len(), 1, "{how}");
@@ -1031,34 +1109,191 @@ fn the_last_draft_leaves_a_place_for_the_final_text() {
     });
 }
 
-// Keep: the release of a real live recording cuts off its draft at once and still waits for the last
-// words, and its final text is corrected.
+// Keep: a draft is made outside every lock, so newer text can come while that is under way. The older
+// draft then never gets in, also when the same words come back. Nobody can reach the drafts any more
+// once their scheduler is gone.
 #[test]
-fn the_release_drops_a_draft_and_corrects_the_final_text() {
+fn a_draft_made_of_older_text_never_replaces_newer_text() {
+    let draft = |text: &str| {
+        let (text, writes) = (text.into(), vec![]);
+        Some(Draft { text, writes })
+    };
+    let (source, latest) = DraftSource::new();
+    let link = source.link();
+    let now = || {
+        let now = latest.borrow().clone();
+        (now.revision, now.draft.map(|draft| draft.text.clone()))
+    };
+    let first = link.withdraw().unwrap();
+    assert_eq!(first, 1);
+    link.offer(first, || {
+        assert_eq!(link.withdraw(), Some(2));
+        draft("a")
+    });
+    assert_eq!(now(), (2, None));
+    assert_eq!(link.withdraw(), Some(3));
+    for older in [first, 2] {
+        link.offer(older, || panic!("a draft was made of older text"));
+    }
+    link.offer(3, || None);
+    assert_eq!(now(), (3, None));
+    link.offer(3, || draft("a"));
+    assert_eq!(now(), (3, Some("a".into())));
+    link.offer(3, || panic!("a second draft was made of one text"));
+    assert_eq!(link.withdraw(), Some(4));
+    assert_eq!(now(), (4, None));
+
+    link.offer(4, || {
+        drop(source);
+        draft("b")
+    });
+    assert_eq!(now(), (4, None));
+    assert!(latest.has_changed().is_err());
+    assert_eq!(link.withdraw(), None);
+    link.offer(4, || panic!("a draft was made for nobody"));
+}
+
+// Keep: whoever hears that the session is over finds no draft of it. Text that comes with a
+// cancellation, and is therefore shown to nobody, takes the draft back like any other.
+#[test]
+fn a_session_that_ends_leaves_no_draft_behind() {
     harness::run(async {
+        for is_canceled in [false, true] {
+            let (source, latest) = DraftSource::new();
+            let link = source.link();
+            let listener = Listener::bind();
+            let cancels = Arc::new(OnceLock::<LiveControl>::new());
+            let canceled = cancels.clone();
+            let adapter = harness::WhileReading {
+                adapter: harness::deepgram_at(&harness::MULTILINGUAL, listener.origin, None),
+                act: move || {
+                    canceled.get().into_iter().for_each(LiveControl::cancel);
+                },
+            };
+            let (mut session, _ingress, control) = harness::start_drafting(adapter, link.clone());
+            let mut peer = listener.accept().await.open(Protocol::Deepgram).await;
+            peer.interim(0, "we will visit").await;
+            assert!(session.next_preview().await.is_some());
+            let draft = Draft {
+                text: "we will visit".into(),
+                writes: vec![],
+            };
+            link.offer(1, || Some(draft));
+            assert!(latest.borrow().draft.is_some());
+            if is_canceled {
+                assert!(cancels.set(control).is_ok());
+                peer.interim(0, "we will").await;
+            } else {
+                drop(peer);
+            }
+            assert!(session.finished().await.is_err());
+            // Once for the text, if any came, and once for the end.
+            let now = latest.borrow();
+            assert!(now.draft.is_none());
+            assert_eq!(now.revision, 2 + u64::from(is_canceled));
+        }
+    });
+}
+
+const PROVIDERS: [Protocol; 2] = [Protocol::Scribe, Protocol::Deepgram];
+
+/// A recording that a provider on loopback hears. Only what that says makes drafts.
+struct Heard {
+    rig: Arc<Rig>,
+    peer: Peer,
+    _listener: Listener,
+}
+
+impl Heard {
+    async fn new(
+        protocol: Protocol,
+        hosted: HostedFixture,
+        change: impl FnOnce(&mut Setup),
+    ) -> Self {
         let listener = Listener::bind();
         let origin = listener.origin;
-        let rig = Rig::new(HostedFixture::live(MODEL), |setup| {
+        let rig = Rig::new(hosted, |setup| {
+            setup.is_fed = false;
             setup.speech = Speech(Some(Arc::new(ResolvedKey::from("key"))));
-            setup.origin = origin;
+            let model;
+            (model, setup.adapter) = match protocol {
+                Protocol::Scribe => {
+                    let adapter = harness::scribe_at(&harness::PLAIN, origin, None);
+                    (ProviderId::ElevenLabsScribeV3, Box::new(adapter) as _)
+                }
+                _ => {
+                    let adapter = harness::deepgram_at(&harness::MULTILINGUAL, origin, None);
+                    (ProviderId::DeepgramNova3, Box::new(adapter) as _)
+                }
+            };
+            setup.settings.provider_id = Some(model);
+            change(setup);
         });
         rig.confirm().await;
-        let mut peer = listener.accept().await.complete(Protocol::Json).await;
+        let mut peer = listener.accept().await.open(protocol).await;
         rig.input.push(&harness::speech(0, harness::CHUNK));
         peer.audio(1).await;
-        peer.interim(0, &said("morning")).await;
-        rig.answer(|_| (Duration::from_secs(60), HostedReply::Malformed));
-        rig.says(&said("morning"));
-        tick(Duration::from_millis(5_100)).await;
-        until(|| rig.sent().len() == 1).await;
+        Self {
+            rig,
+            peer,
+            _listener: listener,
+        }
+    }
 
-        rig.input.stop();
+    /// One whose user allowed drafts, with these Replacements.
+    async fn permitted(protocol: Protocol, rules: &[(&str, &str)]) -> Self {
+        let rules = Arc::new(Matcher::compile(rules.iter().copied()));
+        Self::new(protocol, HostedFixture::live(MODEL), |setup| {
+            setup.bound = Some(rules.clone());
+            setup.replacements = rules;
+        })
+        .await
+    }
+
+    /// Returns once the recording has heard everything that was said before. It answers the pings
+    /// of the recording as well.
+    async fn read(&mut self) {
+        self.peer.send(Message::Ping("read".into())).await;
+        let read = Message::Pong("read".into());
+        while self.peer.socket.next().await.unwrap().unwrap() != read {}
         settle().await;
-        assert!(!rig.listens() && rig.speaks());
-        assert_eq!(rig.requests(), [(CorrectionPurpose::Preview, "canceled")]);
-        rig.input.finish();
+    }
+
+    async fn interim(&mut self, span: usize, text: &str) {
+        self.peer.interim(span, text).await;
+        self.read().await;
+    }
+
+    async fn committed(&mut self, span: usize, text: &str) {
+        self.peer.committed(span, text).await;
+        self.read().await;
+    }
+
+    /// Goes to this many milliseconds after the confirmation.
+    async fn at(&mut self, ms: u64) {
+        let until = *self.rig.confirmed.lock().unwrap() + Duration::from_millis(ms);
+        while Instant::now() < until {
+            tick(Duration::from_secs(1).min(until - Instant::now())).await;
+            self.read().await;
+        }
+    }
+
+    /// Waits for this many requests without moving the clock.
+    async fn sends(&self, requests: usize) {
+        until(|| self.rig.sent().len() == requests).await;
+        settle().await;
+    }
+
+    /// The user stops, the provider ends `span` with `text`, and the dictation is released.
+    async fn release(
+        &mut self,
+        span: usize,
+        text: &str,
+    ) -> Result<DictationCompletion, SttJobError> {
+        self.read().await;
+        self.rig.input.stop();
+        self.rig.input.finish();
         tick(Duration::from_millis(500)).await;
-        rig.answer(|text| (Duration::ZERO, HostedReply::Edit(corrected(text))));
         let audio = NativeAudioArtifact {
             stopped_at: None,
             is_complete: true,
@@ -1076,16 +1311,548 @@ fn the_release_drops_a_draft_and_corrects_the_final_text() {
             },
             segments: Vec::new().into(),
         };
-        let text = format!("{} after lunch", said("morning"));
-        let last = async {
-            assert!(rig.speaks());
-            peer.finish(0, &text).await;
+        let last = self.peer.finish(span, text);
+        let (released, ()) = join(self.rig.run.release(&audio), last).await;
+        released.map(|(_, completion)| completion)
+    }
+}
+
+// Keep: a draft is everything the provider has said so far, final or not, with the Replacements a
+// release would make now. One can begin in final words and end in others, which the overlay never
+// shows. Twelve words and five seconds decide when it goes, to the millisecond.
+#[test]
+fn the_whole_speech_goes_out_with_the_replacements_of_a_release() {
+    harness::run(async {
+        let english = LanguageContext::Fixed("en".into());
+        let spanish = LanguageContext::Fixed("es".into());
+        let mixed = LanguageContext::Dynamic(vec!["en".into(), "es".into()]);
+        let languages = [
+            (
+                english,
+                "we will visit the studio of nova",
+                ["lumen near the river", "lumen near the river soon"],
+                "we will visit the studio of Ñova Lumen near the river soon",
+                "after lunch",
+            ),
+            (
+                spanish,
+                "mañana visitamos el estudio nuevo de nova",
+                ["lumen cerca del río", "lumen cerca del río pequeño"],
+                "mañana visitamos el estudio nuevo de Ñova Lumen cerca del río pequeño",
+                "después de comer",
+            ),
+            (
+                mixed,
+                "mañana we push the build to nova",
+                ["lumen antes del meeting", "lumen antes del daily meeting"],
+                "mañana we push the build to Ñova Lumen antes del daily meeting",
+                "y luego we celebrate",
+            ),
+        ];
+        for protocol in PROVIDERS {
+            for (language, first, [short, long], whole, more) in &languages {
+                let case = format!("{protocol:?}, {whole}");
+                let rules = [("nova lumen", "Ñova Lumen")];
+                let rules = Arc::new(Matcher::compile(rules));
+                let mut heard = Heard::new(protocol, HostedFixture::live(MODEL), |setup| {
+                    setup.settings.language_context = language.clone();
+                    setup.bound = Some(rules.clone());
+                    setup.replacements = rules;
+                })
+                .await;
+                heard.committed(0, first).await;
+                heard.interim(1, long).await;
+                heard.at(4_999).await;
+                assert_eq!(heard.rig.lookups(), 0, "{case}");
+                heard.at(5_000).await;
+                heard.sends(1).await;
+
+                // One word less, and then more than before.
+                assert_eq!(words(&format!("{first} {short}")), 11, "{case}");
+                heard.interim(1, short).await;
+                heard.at(11_000).await;
+                assert_eq!(heard.rig.lookups(), 1, "{case}");
+                heard.committed(1, long).await;
+                heard.interim(2, more).await;
+                // The overlay has just been told, so this waits for its next turn.
+                heard.at(11_100).await;
+                heard.sends(2).await;
+                heard.interim(2, &format!("{more} {more}")).await;
+                heard.at(16_099).await;
+                assert_eq!(heard.rig.lookups(), 2, "{case}");
+                heard.at(16_100).await;
+                heard.sends(3).await;
+
+                let rig = &heard.rig;
+                let expected = [
+                    (5_000, whole.to_string()),
+                    (11_100, format!("{whole} {more}")),
+                    (16_100, format!("{whole} {more} {more}")),
+                ];
+                assert_eq!(rig.sent(), expected, "{case}");
+                until(|| rig.accepted().len() == 3).await;
+                let edits = rig.accepted().into_iter().map(|(_, edit)| edit.unwrap());
+                let expected = expected.iter().map(|(_, text)| corrected(text));
+                assert!(edits.eq(expected), "{case}");
+                for writes in rig.writes.lock().unwrap().iter() {
+                    let written = writes.iter().map(|range| &whole[range.clone()]);
+                    assert!(written.eq(["Ñova Lumen"]), "{case}");
+                }
+                let preview = (CorrectionPurpose::Preview, "succeeded");
+                assert_eq!(rig.requests(), [preview; 3], "{case}");
+                // The overlay settles the final words alone, and is not what the model gets.
+                let shown = rig.shown.lock().unwrap();
+                let begins = format!("{first} lumen");
+                assert!(shown.last().unwrap().text.starts_with(&begins), "{case}");
+            }
+        }
+    });
+}
+
+// Keep: the limits of a draft count the text after Replacements in bytes, and every range they wrote,
+// also where that is what was said. Text beyond a limit is never cut to fit. It sends nothing, the
+// next text that fits goes at once, and the release still has every word.
+#[test]
+fn speech_beyond_a_limit_is_never_sent_in_part() {
+    harness::run(async {
+        let limit = HostedFixture::live(MODEL)
+            .polish
+            .ready()
+            .unwrap()
+            .text_limit();
+        let same = [("casa", "casa")];
+        let grows = [("casa", "ñandú muy grande")];
+        let nul = [("casa", "ca\0sa")];
+        let writes = |count: usize| vec!["casa"; count].join(" ");
+        // As long as `bytes` once "casa" is replaced, and most letters take two of them.
+        let grown = |bytes: usize| {
+            let mut text = String::from("casa");
+            let left = bytes - grows[0].1.len();
+            text.push_str(&" ñoñería".repeat(left / " ñoñería".len()));
+            text.push_str(&"a".repeat(left % " ñoñería".len()));
+            text
         };
-        let (released, ()) = join(rig.run.release(&audio), last).await;
-        let edit = released.unwrap().1.edit.unwrap();
-        assert_eq!(edit.text(), corrected(&text));
-        assert_eq!(rig.sent()[1].1, text);
-        assert_eq!(rig.requests()[1], (CorrectionPurpose::Final, "succeeded"));
-        assert!(rig.accepted().is_empty());
+        let quoted = "\"a\" ".repeat(limit / 4 - 1);
+        type Rules<'a> = &'a [(&'a str, &'a str)];
+        let cases: [(&str, Rules, String, bool); 9] = [
+            (
+                "more words than the overlay",
+                &[],
+                "uno ".repeat(1_000),
+                true,
+            ),
+            ("256 ranges", &same, writes(256), true),
+            ("257 ranges", &same, writes(257), false),
+            ("one byte less", &grows, grown(limit - 1), true),
+            ("the longest text", &grows, grown(limit), true),
+            ("one byte more", &grows, grown(limit + 1), false),
+            ("too many escapes", &[], quoted, false),
+            (
+                "a failed Replacement",
+                &nul,
+                format!("{} casa", said("")),
+                false,
+            ),
+            ("no words", &[], String::new(), false),
+        ];
+        for (case, rules, raw, fits) in cases {
+            let mut heard = Heard::permitted(Protocol::Deepgram, rules).await;
+            // What was good before it does not go out in its place.
+            heard.interim(0, &said("morning")).await;
+            heard.interim(0, &raw).await;
+            heard.at(5_000).await;
+            // What the release returns, whatever the drafts did.
+            let mut whole = raw.trim().to_owned();
+            if case != "a failed Replacement" {
+                for (from, to) in rules {
+                    whole = whole.replace(from, to);
+                }
+            }
+            let bytes = match case {
+                "one byte less" => limit - 1,
+                "the longest text" => limit,
+                "one byte more" => limit + 1,
+                _ => whole.len(),
+            };
+            assert_eq!(whole.len(), bytes, "{case}");
+            let preview = (CorrectionPurpose::Preview, "succeeded");
+            if fits {
+                heard.sends(1).await;
+                assert!(heard.rig.texts() == [whole.as_str()], "{case}");
+                until(|| heard.rig.accepted().len() == 1).await;
+                assert_eq!(heard.rig.requests(), [preview], "{case}");
+                let ranges = raw.matches("casa").count();
+                assert_eq!(heard.rig.writes.lock().unwrap()[0].len(), ranges, "{case}");
+            } else {
+                heard.at(6_000).await;
+                assert_eq!(heard.rig.lookups(), 0, "{case}");
+                assert!(heard.rig.requests().is_empty(), "{case}");
+                heard.interim(0, &said("evening")).await;
+                heard.sends(1).await;
+                assert_eq!(heard.rig.sent(), [(6_000, said("evening"))], "{case}");
+            }
+            let shown = heard.rig.shown.lock().unwrap().last().unwrap().text.clone();
+            assert!(shown.split_whitespace().count() <= 768, "{case}");
+
+            if raw.is_empty() {
+                continue;
+            }
+            let released = heard.release(0, raw.trim()).await.unwrap();
+            assert!(released.provider.transcript == whole, "{case}");
+        }
+    });
+}
+
+// Keep: the longest transcript there can be is no draft and is released whole, and so is one that is a
+// byte shorter. One byte more ends the speech as it always did. No part of any is ever sent.
+#[test]
+fn the_longest_speech_sends_no_draft_and_keeps_its_text() {
+    harness::run(async {
+        // One frame holds this much, and a space joins it to the one before it.
+        const PIECE: usize = 50_000;
+        const LAST: usize = MAX_TRANSCRIPT_BYTES / PIECE - 1;
+        for bytes in [
+            MAX_TRANSCRIPT_BYTES - 1,
+            MAX_TRANSCRIPT_BYTES,
+            MAX_TRANSCRIPT_BYTES + 1,
+        ] {
+            let mut heard = Heard::permitted(Protocol::Deepgram, &[]).await;
+            heard.interim(0, &said("morning")).await;
+            let piece = "casa ".repeat(PIECE / 5);
+            for span in 0..LAST {
+                heard.committed(span, piece.trim_end()).await;
+            }
+            let end = "b".repeat(bytes - LAST * PIECE);
+            if bytes <= MAX_TRANSCRIPT_BYTES {
+                heard.interim(LAST, &end).await;
+                heard.at(6_000).await;
+                let released = heard.release(LAST, &end).await.unwrap();
+                let whole = piece.repeat(LAST) + &end;
+                assert_eq!(whole.len(), bytes);
+                assert!(released.provider.transcript == whole && released.edit.is_none());
+            } else {
+                heard.peer.interim(LAST, &end).await;
+                until(|| !heard.rig.speaks()).await;
+                let state = heard.rig.run.state.lock().unwrap();
+                let error = state.error.as_ref().unwrap();
+                assert_eq!(error.code, SttJobErrorCode::ProviderInvalidResponse);
+            }
+            assert!(!heard.rig.takes());
+            assert_eq!((heard.rig.lookups(), heard.rig.sent().len()), (0, 0));
+            assert!(heard.rig.requests().is_empty());
+        }
+    });
+}
+
+// Keep: changed text takes the draft back the moment it is read, although the overlay and the next
+// draft wait for their tenth of a second. The due time falls into that wait here.
+#[test]
+fn changed_text_takes_a_draft_back_before_the_overlay_shows_it() {
+    harness::run(async {
+        for protocol in PROVIDERS {
+            for (case, next) in [
+                ("another text", said("at noon")),
+                ("too short", "we will".into()),
+                ("no text", String::new()),
+            ] {
+                let case = format!("{protocol:?}, {case}");
+                let mut heard = Heard::permitted(protocol, &[]).await;
+                heard.interim(0, &said("morning")).await;
+                heard.at(4_950).await;
+                heard.interim(0, &said("evening")).await;
+                heard.at(4_990).await;
+                heard.interim(0, &next).await;
+                let overlay = || heard.rig.shown.lock().unwrap().last().unwrap().text.clone();
+                assert_eq!(overlay(), said("evening"), "{case}");
+                heard.at(5_049).await;
+                assert_eq!(heard.rig.lookups(), 0, "{case}");
+                heard.at(5_050).await;
+                assert_eq!(
+                    heard.rig.shown.lock().unwrap().last().unwrap().text,
+                    next,
+                    "{case}"
+                );
+                if words(&next) < MIN_DRAFT_WORDS {
+                    heard.at(9_000).await;
+                    assert_eq!(heard.rig.lookups(), 0, "{case}");
+                    assert!(heard.rig.requests().is_empty(), "{case}");
+                } else {
+                    heard.sends(1).await;
+                    assert_eq!(heard.rig.sent(), [(5_050, next)], "{case}");
+                }
+            }
+        }
+    });
+}
+
+// Keep: while a key is read and while a request is under way, any change of the speech ends the older
+// draft: other words, none, the same ones again, or the same ones now final. Nothing that has not
+// left goes out, no late answer is used, and only a request that left counts.
+#[test]
+fn a_late_lookup_or_answer_never_brings_an_older_draft_back() {
+    harness::run(async {
+        for protocol in PROVIDERS {
+            for change in ["shorter", "gone", "back again", "final"] {
+                for moment in ["lookup", "transport"] {
+                    let case = format!("{protocol:?}, {change}, {moment}");
+                    let first = said("morning");
+                    let mut heard = Heard::permitted(protocol, &[]).await;
+                    heard.rig.answer(|text| {
+                        let reply = HostedReply::Edit(corrected(text));
+                        (Duration::from_secs(1), reply)
+                    });
+                    heard.interim(0, &first).await;
+                    heard.at(4_999).await;
+                    let mut stalled = None;
+                    if moment == "lookup" {
+                        stalled = Some(heard.rig.stall().await);
+                    } else {
+                        heard.at(5_000).await;
+                        heard.sends(1).await;
+                        heard.at(5_500).await;
+                    }
+                    match change {
+                        "shorter" => heard.interim(0, "we will visit").await,
+                        "gone" => heard.interim(0, "").await,
+                        "back again" => {
+                            heard.peer.interim(0, "we will visit").await;
+                            heard.interim(0, &first).await;
+                        }
+                        _ => heard.committed(0, &first).await,
+                    }
+                    drop(stalled);
+                    // The same words are new again only if they never went out.
+                    let returns = matches!(change, "back again" | "final");
+                    let again = moment == "lookup" && returns;
+                    if again {
+                        tick(Duration::from_millis(100)).await;
+                        heard.sends(1).await;
+                    }
+                    heard.at(20_000).await;
+
+                    let rig = &heard.rig;
+                    let sent = usize::from(again || moment == "transport");
+                    assert_eq!(rig.texts(), vec![first.clone(); sent], "{case}");
+                    let edit = Some(corrected(&first));
+                    let accepted: Vec<_> = rig.accepted().into_iter().map(|row| row.1).collect();
+                    assert_eq!(accepted, vec![edit; usize::from(again)], "{case}");
+                    let row = (CorrectionPurpose::Preview, "succeeded");
+                    assert_eq!(rig.requests(), vec![row; sent], "{case}");
+                    assert_eq!(rig.lookups(), 1 + usize::from(again), "{case}");
+                }
+            }
+        }
+    });
+}
+
+// Keep: the release of a real live recording cuts off its draft at once and still waits for the last
+// words, and its final text is corrected.
+#[test]
+fn the_release_drops_a_draft_and_corrects_the_final_text() {
+    harness::run(async {
+        for protocol in PROVIDERS {
+            let mut heard = Heard::permitted(protocol, &[("river", "River")]).await;
+            let rig = heard.rig.clone();
+            rig.answer(|_| (Duration::from_secs(60), HostedReply::Malformed));
+            heard.interim(0, &said("morning")).await;
+            heard.at(5_000).await;
+            heard.sends(1).await;
+
+            rig.input.stop();
+            settle().await;
+            assert!(!rig.takes() && rig.speaks(), "{protocol:?}");
+            let canceled = (CorrectionPurpose::Preview, "canceled");
+            assert_eq!(rig.requests(), [canceled], "{protocol:?}");
+            // It still speaks, and that is no draft any more.
+            heard.interim(0, &said("evening")).await;
+            rig.answer(|text| (Duration::ZERO, HostedReply::Edit(corrected(text))));
+            let text = format!("{} after lunch", said("morning"));
+            let released = heard.release(0, &text).await.unwrap();
+
+            let text = text.replace("river", "River");
+            assert_eq!(released.provider.transcript, text, "{protocol:?}");
+            assert_eq!(released.edit.unwrap().text(), corrected(&text));
+            let drafted = said("morning").replace("river", "River");
+            assert_eq!(rig.texts(), [drafted, text], "{protocol:?}");
+            let last = (CorrectionPurpose::Final, "succeeded");
+            assert_eq!(rig.requests(), [canceled, last], "{protocol:?}");
+            assert!(rig.accepted().is_empty(), "{protocol:?}");
+        }
+    });
+}
+
+// Keep: a broken connection, a cancellation, a newer recording and the end of the permission stop the
+// drafts of real speech. More speech brings none back. The local fallback takes over as before.
+#[test]
+fn whatever_ends_the_speech_or_the_permission_ends_the_drafts_it_makes() {
+    harness::run(async {
+        for protocol in PROVIDERS {
+            for how in [
+                "broken",
+                "broken, fallback",
+                "canceled",
+                "superseded",
+                "superseded, silence",
+                "off",
+            ] {
+                for moment in ["waiting", "transport"] {
+                    let case = format!("{protocol:?}, {how}, {moment}");
+                    let hosted = HostedFixture::live(MODEL);
+                    let mut heard = Heard::new(protocol, hosted, |setup| {
+                        setup.settings.fallback =
+                            (how == "broken, fallback").then_some(HostedFallback {
+                                model: LocalModel::ParakeetQ8,
+                                locale: None,
+                            });
+                    })
+                    .await;
+                    let rig = heard.rig.clone();
+                    rig.answer(|text| {
+                        let reply = HostedReply::Edit(corrected(text));
+                        (Duration::from_secs(1), reply)
+                    });
+                    heard.interim(0, &said("morning")).await;
+                    heard.at(4_999).await;
+                    if moment == "transport" {
+                        heard.at(5_000).await;
+                        heard.sends(1).await;
+                        heard.at(5_500).await;
+                    }
+                    match how {
+                        "canceled" => rig.input.cancel(),
+                        "superseded" | "superseded, silence" => {
+                            rig.is_newest.store(false, SeqCst);
+                        }
+                        "off" => rig.hosted.off(),
+                        _ => {}
+                    }
+                    if how.starts_with("broken") {
+                        drop(heard);
+                        until(|| !rig.speaks()).await;
+                        assert_eq!(rig.run.fell_back(), how.ends_with("fallback"), "{case}");
+                    } else {
+                        settle().await;
+                        heard.peer.feed(Message::Pong("still here".into())).await;
+                        if how == "off" {
+                            assert!(rig.speaks(), "{case}");
+                            heard.interim(0, &said("evening")).await;
+                        }
+                        if how.starts_with("superseded") {
+                            // Nobody has told the drafts. Newer words do, or else the time of the
+                            // next request or the answer to the last one. The speech goes on.
+                            assert!(rig.takes(), "{case}");
+                            if how == "superseded" {
+                                heard.interim(0, &said("evening")).await;
+                            } else {
+                                heard.at(6_500).await;
+                                until(|| !rig.takes()).await;
+                            }
+                            assert!(rig.speaks() && !rig.takes(), "{case}");
+                            let steps = rig.steps.load(SeqCst);
+                            heard.interim(0, &said("at noon")).await;
+                            assert_eq!(rig.steps.load(SeqCst), steps, "{case}");
+                        }
+                    }
+                    assert!(!rig.takes(), "{case}");
+                    let steps = rig.steps.load(SeqCst);
+                    tick(Duration::from_secs(8)).await;
+                    settle().await;
+                    assert_eq!(rig.steps.load(SeqCst), steps, "{case}");
+
+                    let sent = usize::from(moment == "transport");
+                    assert_eq!((rig.lookups(), rig.sent().len()), (sent, sent), "{case}");
+                    assert!(rig.accepted().is_empty(), "{case}");
+                    let rows = rig.requests();
+                    assert_eq!(rows.len(), sent, "{case}");
+                    let is_done = |row: &(CorrectionPurpose, &str)| {
+                        row.0 == CorrectionPurpose::Preview && row.1 != "pending"
+                    };
+                    assert!(rows.iter().all(is_done), "{case}");
+                }
+            }
+        }
+    });
+}
+
+// Keep: without somebody who takes the results, a permission for drafts and the very rules that were
+// frozen with the recording, real speech makes no draft and reads no key. Drafts change nothing of
+// what the overlay shows or the release returns.
+#[test]
+fn speech_without_every_condition_makes_no_drafts_and_stays_the_same() {
+    harness::run(async {
+        for protocol in PROVIDERS {
+            for case in [
+                "drafts",
+                "no feed",
+                "off",
+                "final only",
+                "local",
+                "no rules",
+                "other rules",
+            ] {
+                let name = format!("{protocol:?}, {case}");
+                let hosted = match case {
+                    "final only" => HostedFixture::gpt(),
+                    _ => HostedFixture::live(MODEL),
+                };
+                hosted.store.reset_calls();
+                let rules = || Arc::new(Matcher::compile([("river", "River")]));
+                let mut heard = Heard::new(protocol, hosted, |setup| {
+                    setup.replacements = rules();
+                    setup.bound = match case {
+                        "no rules" => None,
+                        "other rules" => Some(rules()),
+                        _ => Some(setup.replacements.clone()),
+                    };
+                    match case {
+                        "no feed" => setup.has_feed = false,
+                        "off" => setup.settings.correction = None,
+                        "local" => {
+                            let ready = Ready::s1_fixture(|_| panic!("a local model got a draft"));
+                            setup.settings.correction = Some(Correction::fixture(ready));
+                        }
+                        _ => {}
+                    }
+                })
+                .await;
+                let rig = heard.rig.clone();
+                assert_eq!(rig.takes(), case == "drafts", "{name}");
+                heard.interim(0, "we will visit").await;
+                heard.at(1_000).await;
+                heard.interim(0, &said("morning")).await;
+                heard.at(5_000).await;
+                if case == "drafts" {
+                    heard.sends(1).await;
+                }
+                heard.at(6_000).await;
+                let drafts = usize::from(case == "drafts");
+                assert_eq!(
+                    (rig.lookups(), rig.sent().len()),
+                    (drafts, drafts),
+                    "{name}"
+                );
+
+                let replaced = |text: String| match case {
+                    "no rules" => text,
+                    _ => text.replace("river", "River"),
+                };
+                let shown = rig.shown.lock().unwrap().clone();
+                let shown: Vec<_> = shown.into_iter().map(|e| (e.ordinal, e.text)).collect();
+                let expected = [(0, "we will visit".into()), (1, replaced(said("morning")))];
+                assert_eq!(shown, expected, "{name}");
+                if case == "local" {
+                    // Its final text needs a real engine, which has tests of its own.
+                    continue;
+                }
+                let released = heard.release(0, &said("in the end")).await.unwrap();
+                let text = replaced(said("in the end"));
+                assert_eq!(released.provider.transcript, text, "{name}");
+                let edit = released.edit.map(|edit| edit.text().to_owned());
+                let expected = (case != "off").then(|| corrected(&text));
+                assert_eq!(edit, expected, "{name}");
+                let last = usize::from(case != "off");
+                assert_eq!(rig.sent().len(), drafts + last, "{name}");
+            }
+        }
     });
 }

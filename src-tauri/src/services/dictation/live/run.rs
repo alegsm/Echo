@@ -12,13 +12,16 @@ use serde::Serialize;
 use tokio::runtime::Handle;
 use tokio::time::{timeout_at, Instant};
 
+use super::preview::Snapshot;
 use super::shown::Shown;
 use super::{
     Confirmation, LiveControl, LiveFailure, LivePreview, LiveQueue, LiveSession, LiveStep,
 };
 use crate::providers::live::LiveAdapter;
 use crate::services::credentials::polish::KeyRef;
-use crate::services::dictation::hosted_drafts::{DraftFeed, Recording};
+use crate::services::dictation::hosted_drafts::{
+    AcceptDraft, Draft, DraftFeed, DraftSource, Recording,
+};
 use crate::services::dictation::replacements::Matcher;
 use crate::services::dictation::{
     ActiveJob, FrozenJobSettings, SegmentedDictation, SttJobError, SttJobErrorCode,
@@ -60,9 +63,9 @@ pub(crate) struct LiveRun {
     pub confirmed: Box<dyn FnOnce() + Send>,
     pub newest: Newest,
     pub publish: LivePublisher,
-    /// Whole drafts for a hosted model that may get them, and who takes its answers. Nothing makes
-    /// them yet.
-    pub drafts: Option<DraftFeed>,
+    /// Takes the answers of a hosted model that may get the drafts of this recording. Without it
+    /// there are none. The app gives none yet.
+    pub drafts: Option<AcceptDraft>,
     pub runtime: Handle,
 }
 
@@ -142,8 +145,9 @@ impl SegmentedDictation {
         let LiveRun {
             adapter,
             confirmation,
-            queue,
+            mut queue,
             saved_key,
+            replacements,
             confirmed,
             newest,
             publish,
@@ -157,7 +161,12 @@ impl SegmentedDictation {
         let confirmed_at = Instant::now();
         confirmed();
         let job = self.admit_live(newest.clone())?;
-        let drafts = drafts.and_then(|feed| {
+        let drafts = drafts.and_then(|accept| {
+            // Without the rules of this recording nobody knows what its release would write. Rules
+            // that change nothing are known.
+            if !Arc::ptr_eq(self.replacements.get()?, &replacements) {
+                return None;
+            }
             let (control, ending) = (queue.control(), queue.control());
             let recording = Recording {
                 confirmed: confirmed_at,
@@ -165,7 +174,16 @@ impl SegmentedDictation {
                 is_open: Box::new(move || control.records()),
                 ended: Box::pin(async move { ending.ended().await }),
             };
-            self.correct_drafts(&job, recording, feed)
+            let (source, latest) = DraftSource::new();
+            #[cfg(test)]
+            let latest = queue.fed.take().unwrap_or(latest);
+            let feed = DraftFeed { latest, accept };
+            let drafts = self.correct_drafts(&job, recording, feed)?;
+            queue.drafts = source.link();
+            Some(async move {
+                drafts.await;
+                drop(source);
+            })
         });
         let speech = self.hear(&job, adapter, queue, saved_key, publish);
         match drafts {
@@ -237,19 +255,29 @@ impl SegmentedDictation {
             if let Ok(finished) = timeout_at(due, session.finished()).await {
                 break finished;
             }
-            let preview = match session.next().await {
+            let Snapshot { preview, revision } = match session.next().await {
                 LiveStep::Finished(finished) => break finished,
-                LiveStep::Preview(preview) => preview,
+                LiveStep::Preview(snapshot) => snapshot,
             };
             if self.show(job, control, &mut shown, &preview, next, &publish) {
                 next += 1;
                 due = Instant::now() + PREVIEW_EVERY;
+            }
+            if let Some(revision) = revision {
+                let draft = || self.draft(job, &preview.text);
+                session.previews.drafts.offer(revision, draft);
             }
         }?;
         Ok(Heard {
             text: finished.text.trim().to_owned(),
             key: Some(finished.key),
         })
+    }
+
+    /// The draft of all text so far, not of what the overlay shows.
+    fn draft(&self, job: &ActiveJob, raw: &str) -> Option<Draft> {
+        let limit = job.settings.correction.as_ref()?.ready.text_limit();
+        Draft::of(raw, self.replacements.get()?, limit)
     }
 
     /// Answers whether it told the overlay. After the stop the preview stays as it is.
