@@ -3,7 +3,8 @@ use serde::Deserialize;
 use tauri::{State, WebviewWindow};
 
 use super::stt::segments::{
-    abandon_live, confirm_live, key_at_start, prepare_live, revoke_superseded, CaptureDictations,
+    abandon_live, confirm_live, key_at_start, prepare_drafts, prepare_live, revoke_superseded,
+    CaptureDictations,
 };
 use crate::audio::{
     AudioArtifactMetadata, CancelCapture, CaptureError, CaptureErrorCode, CaptureIntent,
@@ -248,6 +249,7 @@ async fn start_capture_with<R: tauri::Runtime>(
         }
     }
     pending.reservation.live = prepare_live(&app, &pending.reservation, saved_key);
+    pending.reservation.drafts = prepare_drafts(&app, &pending.reservation);
     let begun = begin_capture(pending, capture).await;
     if begun.is_err() {
         abandon_live(&app, &request.intent_id);
@@ -392,8 +394,8 @@ async fn begin_capture(
     }
 }
 
-/// The overlay decided that the key press of this live recording dictates. Until then its audio
-/// waits on this device.
+/// The overlay decided that the key press of this recording dictates. Until then the audio of a live
+/// one waits on this device, and one that is sent in pieces has no drafts.
 #[tauri::command]
 pub(crate) async fn confirm_live_dictation<R: tauri::Runtime>(
     request: ConfirmLiveDictationRequest,

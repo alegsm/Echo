@@ -17,6 +17,7 @@ mod isolation;
 pub(crate) use isolation::tests::vowel;
 mod processing;
 mod protected;
+mod regular_drafts;
 mod resample;
 mod segmenter;
 mod sounds;
@@ -30,9 +31,12 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::services::dictation::replacements::Matcher;
+use crate::services::dictation::{AcceptDraft, FrozenJobSettings, JobRequest};
 use actor::{ActorCommand, ActorDependencies, AudioActor};
 use backend::{CaptureBackend, CpalCaptureBackend};
 use gate::CaptureGate;
+pub(crate) use regular_drafts::{RegularDrafts, Wake};
 pub(crate) use tail_level::{tail_level, TailLevel};
 pub(crate) use types::{
     level_clock_ms, AudioLevel, LevelSink, LEVEL_INTERVAL, LEVEL_LIFETIME,
@@ -209,6 +213,40 @@ impl DesktopAudioCapture {
     ) -> impl Fn() -> bool + Send + Sync + 'static {
         let (gate, generation) = (Arc::clone(&self.inner.gate), reservation.generation);
         move || gate.last_generation() == generation
+    }
+
+    /// Lets text of a recording that is sent in pieces be corrected while it runs, if its frozen
+    /// settings allow that. `accept` gets the answers.
+    pub(crate) fn prepare_drafts(
+        &self,
+        reservation: &CaptureReservation,
+        accept: AcceptDraft,
+    ) -> Option<Arc<RegularDrafts>> {
+        RegularDrafts::prepare(&self.inner.gate, reservation, accept)
+    }
+
+    /// Accepts, once, that the key press of the running recording dictates. Its drafts hear of it
+    /// when the answer is dropped.
+    pub(crate) fn confirm_drafts(
+        &self,
+        intent_id: &str,
+        session_id: &str,
+    ) -> Result<Wake, CaptureError> {
+        self.inner
+            .gate
+            .confirm_drafts(intent_id, session_id)
+            .ok_or_else(|| CaptureError::new(CaptureErrorCode::InvalidReservation, "confirm"))
+    }
+
+    /// The drafts of the running recording for the dictation that leased its first pieces, once.
+    pub(crate) fn bind_drafts(
+        &self,
+        request: &JobRequest,
+        route: &Arc<FrozenJobSettings>,
+        replacements: &Arc<Matcher>,
+    ) -> Option<Arc<RegularDrafts>> {
+        let drafts = self.inner.gate.unbound_drafts()?;
+        drafts.bind(request, route, replacements).then_some(drafts)
     }
 
     pub(crate) fn is_current(&self, reservation: &CaptureReservation) -> bool {

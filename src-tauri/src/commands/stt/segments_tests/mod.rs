@@ -80,6 +80,25 @@ fn saved_corrections(db: &std::path::Path, id: &str) -> Vec<String> {
     .collect()
 }
 
+/// Checks that History holds exactly one hosted request for the one draft of the entry `id` and one for
+/// its final text, whatever else it knows of them.
+fn check_draft_and_final(db: &std::path::Path, id: &str) {
+    let row = |purpose| format!("groq openai/gpt-oss-20b live {purpose} succeeded possible");
+    let rows = [row("preview"), row("final")];
+    assert_eq!(saved_corrections(db, id)[1..3], rows);
+    let db = rusqlite::Connection::open(db).unwrap();
+    let mut query = db
+        .prepare(
+            "SELECT attempt_id FROM transcript_usage_attempts
+             WHERE transcript_id=?1 AND stage='correction'",
+        )
+        .unwrap();
+    let ids = query.query_map([id], |row| row.get(0)).unwrap();
+    let ids: Vec<String> = ids.map(Result::unwrap).collect();
+    let distinct = std::collections::BTreeSet::from_iter(&ids);
+    assert_eq!((ids.len(), distinct.len()), (rows.len(), rows.len()));
+}
+
 /// Saves the corrections of a recording with an entry in a History of its own and gives what
 /// [`saved_corrections`] finds there. Each of the `calls` requests that the fake model received has
 /// one row with an ID of its own.

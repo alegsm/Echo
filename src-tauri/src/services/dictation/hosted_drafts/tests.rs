@@ -1,10 +1,16 @@
 //! One recording at a time: a synthetic model, saved keys in memory and a paused clock. That clock
 //! waits while a key is being read, so every request has an exact time. A test makes the drafts
-//! itself, or a provider on loopback says the words and the recording makes them.
+//! itself, or a provider on loopback says the words and the recording makes them. A recording in
+//! pieces makes them of the answer that the test gives for each piece.
 use super::*;
-use crate::audio::{AudioArtifactMetadata, CapturePurpose, NativeAudioArtifact};
+use crate::audio::tests::fixtures::{observe_capture, owner, FakeBackend, FakeInput};
+use crate::audio::{
+    encode_wav, AudioArtifactMetadata, AudioCapturePolicy, AudioSegment, CancelCapture,
+    CaptureIntent, CapturePhase, CapturePurpose, DesktopAudioCapture, NativeAudioArtifact,
+    SegmentCutKind, StopCapture,
+};
 use crate::providers::live::{deepgram, fixtures::JsonFixture, scribe, LiveAdapter};
-use crate::providers::ProviderId;
+use crate::providers::{ProviderId, TranscriptionResult};
 use crate::services::credentials::polish::{KeyRef, ResolvedKey};
 use crate::services::dictation::live::tests::harness::{
     self, settle, tick, Listener, Peer, Protocol,
@@ -13,19 +19,20 @@ use crate::services::dictation::live::{self, LiveControl, LiveInput, LivePreview
 use crate::services::dictation::usage::RecordingUsage;
 use crate::services::dictation::{
     DictationCompletion, DispatchGate, FrozenJobSettings, JobRequest, KeyFuture, LanguageContext,
-    ProviderFuture, SegmentProvider, SttJobError, SttJobErrorCode,
+    ProviderFuture, SegmentProvider, SttJobError, SttJobErrorCode, SttJobStage,
 };
-use crate::services::polish::{HostedFixture, HostedModel, HostedReply, Ready};
+use crate::services::polish::{HostedFixture, HostedModel, HostedReply, Notice, Ready};
 use crate::services::transcription_jobs::TranscriptionJobs;
 use crate::storage::{
     test_support::transcript, CorrectionPurpose, CorrectionRequest, HostedFallback, LocalModel,
 };
 use futures_util::future::{join, FutureExt};
 use futures_util::StreamExt;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{mpsc, Mutex};
 use tokio::runtime::Handle;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Notify};
 use tokio::time::{advance, sleep, sleep_until};
 use tokio_tungstenite::tungstenite::protocol::Message;
 
@@ -378,19 +385,8 @@ impl Rig {
         if self.on_last_check.lock().unwrap().is_none() || self.sent().is_empty() {
             return;
         }
-        let correction = Correction::fixture(self.ready.clone().unwrap());
-        let mut evaluation = Evaluation::new(Some(&correction.ready), None);
         // Without a word there is nothing to correct, so this only tries to take the permission.
-        let tried = correction.ready.evaluate_for(
-            "",
-            vec![],
-            Language::for_job(&settings(None)),
-            &correction.instructions,
-            Dispatch::fixture(),
-            &mut evaluation,
-        );
-        assert!(tried.now_or_never().is_some());
-        if evaluation.vacancy().is_none() {
+        if taken(self.ready.clone().unwrap(), "").is_none() {
             let act = self.on_last_check.lock().unwrap().take();
             act.into_iter().for_each(|act| act());
         }
@@ -459,19 +455,39 @@ impl Rig {
             .await
     }
 
-    /// Lets one second pass, in which a key lookup starts. It stands still until the answer is
-    /// dropped.
     async fn stall(&self) -> mpsc::Sender<()> {
-        let (reads, reading) = mpsc::channel();
-        let (go_on, waits) = mpsc::channel::<()>();
-        self.hosted.store.pause_after_read(move || {
-            let _ = reads.send(());
-            let _ = waits.recv_timeout(REAL_LIMIT);
-        });
-        pass(1).await;
-        reading.recv_timeout(REAL_LIMIT).unwrap();
-        go_on
+        stall(&self.hosted).await
     }
+}
+
+/// What a correction of `text` finds taken now, to be told once that is free. It must end at once, so
+/// `text` has no words or something is taken. Then no key is read and nothing is sent or noted.
+fn taken(ready: Arc<Ready>, text: &str) -> Option<watch::Receiver<()>> {
+    let correction = Correction::fixture(ready);
+    let mut evaluation = Evaluation::new(Some(&correction.ready), None);
+    let tried = correction.ready.evaluate_for(
+        text,
+        vec![],
+        Language::for_job(&settings(None)),
+        &correction.instructions,
+        Dispatch::fixture(),
+        &mut evaluation,
+    );
+    assert!(tried.now_or_never().is_some());
+    evaluation.vacancy()
+}
+
+/// Lets one second pass, in which a key lookup starts. It stands still until the answer is dropped.
+async fn stall(hosted: &HostedFixture) -> mpsc::Sender<()> {
+    let (reads, reading) = mpsc::channel();
+    let (go_on, waits) = mpsc::channel::<()>();
+    hosted.store.pause_after_read(move || {
+        let _ = reads.send(());
+        let _ = waits.recv_timeout(REAL_LIMIT);
+    });
+    pass(1).await;
+    reading.recv_timeout(REAL_LIMIT).unwrap();
+    go_on
 }
 
 /// Runs a test on a paused clock that goes on by itself whenever every task waits, but not while a
@@ -498,6 +514,19 @@ async fn until(done: impl Fn() -> bool) {
         std::thread::sleep(Duration::from_micros(200));
         settle().await;
     }
+}
+
+/// Waits for what another thread tells, while the clock stands still. When nothing comes the clock
+/// goes on, and `paused` ends the test.
+async fn told<T>(signal: impl Future<Output = T>) -> T {
+    let (done, waits) = mpsc::channel::<()>();
+    let hold = tokio::task::spawn_blocking(move || {
+        let _ = waits.recv_timeout(REAL_LIMIT);
+    });
+    let told = signal.await;
+    drop(done);
+    hold.await.unwrap();
+    told
 }
 
 /// Moves the clock although a key is being read.
@@ -1853,6 +1882,943 @@ fn speech_without_every_condition_makes_no_drafts_and_stays_the_same() {
                 let last = usize::from(case != "off");
                 assert_eq!(rig.sent().len(), drafts + last, "{name}");
             }
+        }
+    });
+}
+
+/// Speech recognition that answers a piece once the test has said what it holds. A failed piece has
+/// no words. A repair waits for a permit and never has the words of the pieces it covers.
+struct Answers {
+    pieces: watch::Sender<BTreeMap<u8, Option<String>>>,
+    repairs: Semaphore,
+}
+
+impl SegmentProvider for Answers {
+    fn transcribe(
+        &self,
+        settings: FrozenJobSettings,
+        audio: Arc<[u8]>,
+        _: DispatchGate,
+    ) -> ProviderFuture<'_> {
+        Box::pin(async move {
+            let mut answers = self.pieces.subscribe();
+            let known = answers
+                .wait_for(|known| known.contains_key(&audio[44]))
+                .await;
+            let answer = known.unwrap()[&audio[44]].clone();
+            answer.map(|text| heard(&settings, text)).ok_or_else(broken)
+        })
+    }
+
+    fn transcribe_pair(
+        &self,
+        settings: FrozenJobSettings,
+        _: Arc<[u8]>,
+        _: DispatchGate,
+    ) -> ProviderFuture<'_> {
+        Box::pin(async move {
+            self.repairs.acquire().await.unwrap().forget();
+            Ok(heard(&settings, "repaired words".into()))
+        })
+    }
+
+    fn transcribe_whole(
+        &self,
+        _: FrozenJobSettings,
+        _: NativeAudioArtifact,
+        _: DispatchGate,
+    ) -> ProviderFuture<'_> {
+        Box::pin(async { Err(broken()) })
+    }
+}
+
+fn heard(settings: &FrozenJobSettings, transcript: String) -> TranscriptionResult {
+    TranscriptionResult {
+        transcript,
+        edges: None,
+        provider_id: settings.provider_id,
+        provider_model: settings.model(),
+        provider_ms: 1,
+    }
+}
+
+fn broken() -> SttJobError {
+    let (code, stage) = (SttJobErrorCode::ProviderFailed, SttJobStage::Provider);
+    SttJobError::new(code, stage, false, "Fixture failure.")
+}
+
+/// A recording in pieces that runs in a real capture. The test says what each piece holds.
+struct Pieces {
+    hosted: HostedFixture,
+    capture: DesktopAudioCapture,
+    request: JobRequest,
+    jobs: TranscriptionJobs,
+    run: Arc<SegmentedDictation>,
+    usage: RecordingUsage,
+    answers: Arc<Answers>,
+    cut: SegmentCutKind,
+    confirmed: Arc<Mutex<Instant>>,
+    /// How long the model takes for each request.
+    delay: Arc<Mutex<Duration>>,
+    sent: Log<(u64, String)>,
+    accepted: Log<Option<String>>,
+    writes: Log<Vec<Range<usize>>>,
+    /// Told when the first piece asks for the job.
+    admitted: Arc<Notify>,
+    /// Told after each handover.
+    handed: Arc<Notify>,
+    /// Runs once, inside the next handover.
+    on_accept: Arc<Mutex<Option<Act>>>,
+    _input: FakeInput,
+}
+
+impl Pieces {
+    fn new(rules: &[(&str, &str)]) -> Self {
+        Self::with(rules, true, |_| {})
+    }
+
+    /// Without somebody who `takes` the results the capture is never asked for drafts.
+    fn with(
+        rules: &[(&str, &str)],
+        takes: bool,
+        change: impl FnOnce(&mut FrozenJobSettings),
+    ) -> Self {
+        let hosted = HostedFixture::live(MODEL);
+        let mut route = settings(hosted.polish.ready().map(Correction::fixture));
+        route.live = false;
+        change(&mut route);
+        let (route, usage) = (Arc::new(route.clone()), route.usage);
+        let replacements = Arc::new(Matcher::compile(rules.iter().copied()));
+
+        let (backend, input) = FakeBackend::continuous();
+        let artifact = Arc::<Mutex<Option<String>>>::default();
+        let named = artifact.clone();
+        let capture = observe_capture(
+            backend,
+            AudioCapturePolicy {
+                minimum_capture_duration: Duration::ZERO,
+                minimum_sample_count: 0,
+                ..Default::default()
+            },
+            Arc::new(move |event| {
+                if event.outcome == "segment_closed" {
+                    *named.lock().unwrap() = event.artifact_id;
+                }
+            }),
+        );
+        capture.freeze_time();
+        let intent = CaptureIntent {
+            intent_id: "intent".into(),
+            purpose: CapturePurpose::PushToTalk,
+        };
+        let mut reservation = capture.reserve(owner("overlay"), intent).unwrap();
+        reservation.route = Some(route.clone());
+        reservation.replacements = replacements.clone();
+        let (accepted, writes) = (Log::default(), Log::default());
+        let handed = Arc::<Notify>::default();
+        let on_accept = Arc::<Mutex<Option<Act>>>::default();
+        if takes {
+            let (edits, ranges) = (Arc::clone(&accepted), Arc::clone(&writes));
+            let (tells, acts) = (handed.clone(), on_accept.clone());
+            let accept: AcceptDraft = Arc::new(move |now, edit| {
+                let text = edit.map(|edit| edit.text().to_owned());
+                edits.lock().unwrap().push(text);
+                let draft = now.draft.as_ref().unwrap();
+                ranges.lock().unwrap().push(draft.writes.clone());
+                let act = acts.lock().unwrap().take();
+                act.into_iter().for_each(|act| act());
+                tells.notify_one();
+            });
+            reservation.drafts = capture.prepare_drafts(&reservation, accept);
+            assert!(reservation.drafts.is_some());
+        }
+        let session_id = capture.begin(reservation).unwrap().session_id;
+        input.feed(&capture, 0.2, 2_000);
+        input.feed(&capture, 0.0, 500);
+        let request = JobRequest {
+            artifact_id: artifact.lock().unwrap().take().unwrap(),
+            session_id,
+            ..request()
+        };
+
+        let jobs = TranscriptionJobs::default();
+        let answers = Arc::new(Answers {
+            pieces: Default::default(),
+            repairs: Semaphore::new(0),
+        });
+        let (admits, frozen) = (jobs.clone(), (*route).clone());
+        let admitted = Arc::<Notify>::default();
+        let tells = admitted.clone();
+        let run = SegmentedDictation::new(
+            request.clone(),
+            jobs.clone(),
+            answers.clone(),
+            Arc::new(move |request| {
+                tells.notify_one();
+                admits.admit_initial(request.clone(), frozen.clone())
+            }),
+        );
+        let _ = run.polish_markers.set(hosted.markers());
+        run.bind_replacements(replacements.clone());
+        let drafts = capture.bind_drafts(&request, &route, &replacements);
+        assert_eq!(drafts.is_some(), takes);
+        if let Some(drafts) = drafts {
+            run.expect_drafts(drafts);
+        }
+
+        let confirmed = Arc::new(Mutex::new(Instant::now()));
+        let (delay, sent) = (Arc::<Mutex<Duration>>::default(), Log::default());
+        let (clock, wait, log) = (confirmed.clone(), delay.clone(), Arc::clone(&sent));
+        hosted.answer_with(move |text: String| {
+            let at = clock.lock().unwrap().elapsed().as_millis() as u64;
+            let (wait, reply) = (*wait.lock().unwrap(), corrected(&text));
+            log.lock().unwrap().push((at, text));
+            async move {
+                sleep(wait).await;
+                HostedReply::Edit(reply)
+            }
+        });
+        Self {
+            hosted,
+            capture,
+            request,
+            jobs,
+            run,
+            usage,
+            answers,
+            cut: SegmentCutKind::QuietWindow,
+            confirmed,
+            delay,
+            sent,
+            accepted,
+            writes,
+            admitted,
+            handed,
+            on_accept,
+            _input: input,
+        }
+    }
+
+    async fn confirm(&self) {
+        *self.confirmed.lock().unwrap() = Instant::now();
+        let wake = self
+            .capture
+            .confirm_drafts("intent", &self.request.session_id);
+        drop(wake.unwrap());
+        settle().await;
+    }
+
+    async fn at(&self, ms: u64) {
+        let until = *self.confirmed.lock().unwrap() + Duration::from_millis(ms);
+        sleep_until(until).await;
+        settle().await;
+    }
+
+    /// The first `count` pieces of the recording. Those of `silent` hold no speech.
+    fn audio(&self, count: u8, silent: &[u8], is_complete: bool) -> NativeAudioArtifact {
+        let segments = (0..count).map(|ordinal| AudioSegment {
+            protected_samples: None,
+            ordinal: ordinal.into(),
+            cut_kind: self.cut,
+            duration_ms: 1_000,
+            bytes: (!silent.contains(&ordinal)).then(|| {
+                let mut wav = encode_wav(&[0.2; 16], 16_000, 1);
+                // The first sample tells the pieces apart.
+                wav[44] = ordinal;
+                wav.into()
+            }),
+        });
+        NativeAudioArtifact {
+            stopped_at: None,
+            is_complete,
+            metadata: AudioArtifactMetadata {
+                interrupted: false,
+                artifact_id: self.request.artifact_id.clone(),
+                session_id: self.request.session_id.clone(),
+                intent_id: "intent".into(),
+                purpose: CapturePurpose::PushToTalk,
+                mime_type: "audio/wav",
+                byte_size: count.into(),
+                duration_ms: u64::from(count) * 1_000,
+                sample_rate: 16_000,
+                channel_count: 1,
+            },
+            segments: segments.collect::<Vec<_>>().into(),
+        }
+    }
+
+    fn records(&self, count: u8, silent: &[u8]) {
+        self.run.submit(&self.audio(count, silent, false)).unwrap();
+    }
+
+    /// Speech recognition answers this piece, without any time passing. `None` is a failure.
+    async fn says(&self, ordinal: u8, text: Option<&str>) {
+        self.lands(|| {
+            self.answers.pieces.send_modify(|known| {
+                known.insert(ordinal, text.map(str::to_owned));
+            });
+        })
+        .await;
+    }
+
+    /// Lets one request for speech recognition get its answer, and waits until the dictation has used
+    /// it. The dictation then tells its release, and nothing else may be under way that does.
+    async fn lands(&self, answer: impl FnOnce()) {
+        let mut changes = self.run.changes.lock().await;
+        // There is room for one, and submitted audio tells as well.
+        let _ = changes.try_recv();
+        answer();
+        told(changes.recv()).await.unwrap();
+        drop(changes);
+        settle().await;
+    }
+
+    async fn is_admitted(&self) {
+        told(self.admitted.notified()).await;
+        // The dictation is locked until the drafts of the job were started.
+        assert!(self.run.job().is_some());
+        settle().await;
+    }
+
+    fn stop(&self) {
+        self.capture.stop(self.stop_request()).unwrap();
+    }
+
+    fn stop_request(&self) -> StopCapture {
+        StopCapture {
+            owner: owner("overlay"),
+            intent_id: "intent".into(),
+            session_id: self.request.session_id.clone(),
+        }
+    }
+
+    fn cancel(&self) {
+        let cancel = CancelCapture {
+            owner: owner("overlay"),
+            intent_id: "intent".into(),
+            session_id: None,
+            reason: "test",
+        };
+        self.capture.cancel(cancel).unwrap();
+    }
+
+    /// The text without its correction, and the correction.
+    async fn release(&self, count: u8, silent: &[u8]) -> (String, Option<String>) {
+        let audio = self.audio(count, silent, true);
+        let (_, done) = self.run.release(&audio).await.unwrap();
+        let edit = done.edit.map(|edit| edit.text().to_owned());
+        (done.provider.transcript, edit)
+    }
+
+    fn sent(&self) -> Vec<(u64, String)> {
+        self.sent.lock().unwrap().clone()
+    }
+
+    fn accepted(&self) -> Vec<Option<String>> {
+        self.accepted.lock().unwrap().clone()
+    }
+
+    fn lookups(&self) -> usize {
+        self.hosted.store.read_accounts().len()
+    }
+
+    /// The purpose and the outcome of each correction that History would count.
+    fn requests(&self) -> Vec<(CorrectionPurpose, &'static str)> {
+        let mut record = transcript("id", "2026-01-01T00:00:00Z");
+        record.provider_id = ProviderId::DeepgramNova3.as_str().into();
+        let known = self.usage.snapshot(&record, true, None);
+        let rows = known.corrections.iter().map(|row| match row.request {
+            CorrectionRequest::HostedLive(MODEL, purpose) => (purpose, row.outcome),
+            _ => panic!("another request"),
+        });
+        rows.collect()
+    }
+}
+
+const PREVIEW: (CorrectionPurpose, &str) = (CorrectionPurpose::Preview, "succeeded");
+const FINAL: (CorrectionPurpose, &str) = (CorrectionPurpose::Final, "succeeded");
+
+// Keep: a draft of a recording in pieces is the very text that its release would send. The pieces
+// may be answered in any order, some hold no speech, and a rule may match across two of them.
+#[test]
+fn pieces_go_out_as_the_text_that_their_release_corrects() {
+    paused(async {
+        let english = LanguageContext::Fixed("en".into());
+        let spanish = LanguageContext::Fixed("es".into());
+        let mixed = LanguageContext::Dynamic(vec!["en".into(), "es".into()]);
+        for (language, first, second, whole, more) in [
+            (
+                english,
+                "we will visit the studio of nova",
+                "lumen near the river soon",
+                "we will visit the studio of Ñova Lumen near the river soon",
+                "after lunch",
+            ),
+            (
+                spanish,
+                "mañana visitamos el estudio nuevo de nova",
+                "lumen cerca del río pequeño",
+                "mañana visitamos el estudio nuevo de Ñova Lumen cerca del río pequeño",
+                "después de comer",
+            ),
+            (
+                mixed,
+                "mañana we push the build to nova",
+                "lumen antes del daily meeting",
+                "mañana we push the build to Ñova Lumen antes del daily meeting",
+                "y luego we celebrate",
+            ),
+        ] {
+            let rules = [("nova lumen", "Ñova Lumen")];
+            let p = Pieces::with(&rules, true, |route| route.language_context = language);
+            // The second piece is silence, and the fourth turns out to be.
+            p.records(4, &[1]);
+            p.confirm().await;
+            p.says(3, Some("")).await;
+            p.says(2, Some(second)).await;
+            p.at(4_000).await;
+            p.says(0, Some(first)).await;
+            p.at(4_999).await;
+            assert_eq!(p.lookups(), 0, "{whole}");
+            p.at(6_000).await;
+            p.records(5, &[1]);
+            p.says(4, Some(more)).await;
+            p.at(12_000).await;
+            let longer = format!("{whole} {more}");
+            let mut expected = vec![(5_000, whole.to_owned()), (10_000, longer.clone())];
+            assert_eq!(p.sent(), expected);
+            let edits = [whole, &longer].map(|text| Some(corrected(text)));
+            assert_eq!(p.accepted(), edits);
+            for writes in p.writes.lock().unwrap().iter() {
+                let written = writes.iter().map(|range| &whole[range.clone()]);
+                assert!(written.eq(["Ñova Lumen"]), "{whole}");
+            }
+
+            p.stop();
+            let released = p.release(5, &[1]).await;
+            assert_eq!(released, (longer.clone(), Some(corrected(&longer))));
+            expected.push((12_000, longer));
+            assert_eq!(p.sent(), expected);
+            assert_eq!(p.requests(), [PREVIEW, PREVIEW, FINAL], "{whole}");
+        }
+    });
+}
+
+// Keep: the five seconds run from the gesture, whether the first piece is admitted before it, after
+// it, or late because every place is taken. Speech recognition never waits for the gesture.
+#[test]
+fn the_gesture_alone_starts_the_clock_of_the_pieces() {
+    paused(async {
+        for case in ["gesture first", "speech first", "no place"] {
+            let p = Pieces::new(&[]);
+            let mut places = Vec::new();
+            match case {
+                "gesture first" => {
+                    p.confirm().await;
+                    p.at(2_000).await;
+                    p.records(1, &[]);
+                    p.says(0, Some(&said("morning"))).await;
+                }
+                "speech first" => {
+                    p.records(1, &[]);
+                    p.says(0, Some(&said("morning"))).await;
+                    sleep(Duration::from_secs(20)).await;
+                    assert_eq!((p.lookups(), p.sent().len()), (0, 0));
+                    p.confirm().await;
+                }
+                _ => {
+                    for _ in 0..crate::services::transcription_jobs::MAX_ACTIVE_JOBS {
+                        places.push(p.jobs.provider_permit().await);
+                    }
+                    p.records(1, &[]);
+                    p.confirm().await;
+                    p.at(3_000).await;
+                    assert!(p.run.job().is_none());
+                    places.clear();
+                    p.says(0, Some(&said("morning"))).await;
+                }
+            }
+            p.at(4_999).await;
+            assert_eq!(p.lookups(), 0, "{case}");
+            p.at(5_000).await;
+            p.handed.notified().await;
+            assert_eq!(p.accepted().len(), 1, "{case}");
+            assert_eq!(p.sent(), [(5_000, said("morning"))], "{case}");
+        }
+
+        // Eleven words wait for a twelfth, however late.
+        let p = Pieces::new(&[]);
+        p.confirm().await;
+        p.records(2, &[]);
+        p.says(0, Some(&said(""))).await;
+        p.at(8_000).await;
+        assert_eq!(p.lookups(), 0);
+        p.says(1, Some("morning")).await;
+        p.at(9_000).await;
+        assert_eq!(p.sent(), [(8_000, said("morning"))]);
+    });
+}
+
+// Keep: a missing or failed piece, and a text beyond a limit, take back the draft before them. What
+// comes late never brings that one back, and the release still has every word that was heard.
+#[test]
+fn what_makes_no_whole_text_takes_the_draft_back() {
+    paused(async {
+        let (first, last) = (said("morning"), "and then we go home");
+        let p = Pieces::new(&[]);
+        p.confirm().await;
+        p.records(3, &[]);
+        p.says(0, Some(&first)).await;
+        p.at(4_000).await;
+        p.says(2, Some(last)).await;
+        p.at(20_000).await;
+        assert_eq!((p.lookups(), p.sent().len()), (0, 0), "a gap went out");
+        p.says(1, Some("near the bridge")).await;
+        p.at(21_000).await;
+        let whole = format!("{first} near the bridge {last}");
+        assert_eq!(p.sent(), [(20_000, whole)]);
+
+        let p = Pieces::new(&[]);
+        p.confirm().await;
+        p.records(3, &[]);
+        p.says(0, Some(&first)).await;
+        p.at(4_000).await;
+        p.says(1, None).await;
+        p.says(2, Some(last)).await;
+        p.at(20_000).await;
+        p.stop();
+        let (text, edit) = p.release(3, &[]).await;
+        assert!(text.starts_with(&first) && text.ends_with(last), "{text}");
+        assert_eq!((edit, p.lookups()), (None, 0), "a failure went out");
+
+        // With a local fallback the first failure hands the whole recording to the local model.
+        let fallback = HostedFallback {
+            model: LocalModel::ParakeetQ8,
+            locale: None,
+        };
+        let p = Pieces::with(&[], true, |route| route.fallback = Some(fallback));
+        p.confirm().await;
+        p.records(2, &[]);
+        p.says(0, Some(&first)).await;
+        p.at(4_000).await;
+        p.says(1, None).await;
+        assert!(p.run.fell_back());
+        p.at(20_000).await;
+        assert_eq!((p.lookups(), p.sent().len()), (0, 0), "the provider failed");
+
+        let limit = p.hosted.polish.ready().unwrap().text_limit();
+        let same = [("casa", "casa")];
+        let grows = [("casa", "ñandú muy grande")];
+        let casas = |count: usize| vec!["casa"; count].join(" ");
+        // As long as `bytes` once "casa" is replaced.
+        let grown = |bytes: usize| {
+            let left = bytes - grows[0].1.len() - 1;
+            format!("casa {}", "a".repeat(left))
+        };
+        let twelve = "uno ".repeat(12);
+        for (case, rules, added, fits) in [
+            ("256 ranges", &same, casas(256), true),
+            ("257 ranges", &same, casas(257), false),
+            ("the longest", &grows, grown(limit - twelve.len()), true),
+            (
+                "one byte more",
+                &grows,
+                grown(limit - twelve.len() + 1),
+                false,
+            ),
+        ] {
+            let p = Pieces::new(rules);
+            p.confirm().await;
+            p.records(2, &[]);
+            p.says(0, Some(&twelve)).await;
+            p.at(4_000).await;
+            p.says(1, Some(&added)).await;
+            p.at(20_000).await;
+            let whole = format!("{twelve}{}", added.replace("casa", rules[0].1));
+            let expected = fits.then(|| (5_000, whole.clone()));
+            assert_eq!(p.sent(), Vec::from_iter(expected), "{case}");
+            p.stop();
+            assert_eq!(p.release(2, &[]).await.0, whole, "{case}");
+        }
+    });
+}
+
+// Keep: while a piece is missing there is no draft, also when what follows it holds no words. The one
+// before it is not sent, or its answer is dropped, until the missing piece is known.
+#[test]
+fn a_missing_piece_takes_the_draft_back_whatever_follows_it() {
+    paused(async {
+        let first = said("morning");
+        for later in [Some(""), Some("… ..."), None] {
+            for (is_sent, missing) in [(false, ""), (false, " in the rain"), (true, " in the rain")]
+            {
+                let case = format!("{later:?}, {is_sent}, {missing:?}");
+                let p = Pieces::new(&[]);
+                *p.delay.lock().unwrap() = Duration::from_secs(2);
+                p.confirm().await;
+                p.records(2, &[]);
+                p.says(0, Some(&first)).await;
+                p.at(if is_sent { 6_000 } else { 4_000 }).await;
+                match later {
+                    Some(text) => {
+                        p.records(3, &[]);
+                        p.says(2, Some(text)).await;
+                    }
+                    None => p.records(3, &[2]),
+                }
+                p.at(20_000).await;
+                let mut sent = Vec::from_iter(is_sent.then(|| (5_000, first.clone())));
+                assert_eq!(p.sent(), sent, "{case}");
+                assert!(p.accepted().is_empty(), "{case}");
+
+                p.says(1, Some(missing)).await;
+                p.at(25_000).await;
+                let whole = format!("{first}{missing}");
+                sent.push((20_000, whole.clone()));
+                assert_eq!(p.sent(), sent, "{case}");
+                assert_eq!(p.accepted(), [Some(corrected(&whole))], "{case}");
+            }
+        }
+    });
+}
+
+// Keep: a piece that asks for drafts never waits for the capture gate when there are none to get,
+// because nobody takes them or because the first piece got them already.
+#[test]
+fn pieces_without_drafts_to_get_leave_the_capture_gate_alone() {
+    paused(async {
+        for takes in [false, true] {
+            let p = Pieces::with(&[], takes, |_| {});
+            let (capture, request) = (p.capture.clone(), p.request.clone());
+            let (answer, answered) = mpsc::channel();
+            let mut got = None;
+            let cancel = CancelCapture {
+                owner: owner("overlay"),
+                intent_id: "intent".into(),
+                session_id: None,
+                reason: "recopy_gesture",
+            };
+            // The gate is locked while a cancellation is marked.
+            let marked = p.capture.cancel_recopy(cancel, || {
+                std::thread::spawn(move || {
+                    let (route, rules) = (Arc::new(settings(None)), Arc::default());
+                    let drafts = capture.bind_drafts(&request, &route, &rules);
+                    let _ = answer.send(drafts.is_some());
+                });
+                got = answered.recv_timeout(REAL_LIMIT).ok();
+            });
+            marked.unwrap();
+            assert_eq!(got, Some(false), "taken: {takes}");
+        }
+    });
+}
+
+// Keep: a piece with words drops the answer to the text before it, and the longer text goes at its
+// own time. A piece without words changes nothing, and neither does a repair, which only the release
+// uses.
+#[test]
+fn only_new_words_drop_the_answer_to_a_draft_of_pieces() {
+    paused(async {
+        let mut p = Pieces::new(&[]);
+        p.cut = SegmentCutKind::Valley;
+        *p.delay.lock().unwrap() = Duration::from_secs(2);
+        let first = said("morning");
+        p.confirm().await;
+        p.records(4, &[]);
+        p.says(0, Some(&first)).await;
+        p.at(6_000).await;
+        p.says(1, Some("in the rain")).await;
+        p.at(9_000).await;
+        assert!(p.accepted().is_empty(), "an old answer was handed over");
+        p.at(11_000).await;
+        // Everything up to these is known, so they are silence at the end.
+        p.says(2, Some("")).await;
+        p.says(3, Some("… ...")).await;
+        p.records(5, &[4]);
+        p.lands(|| p.answers.repairs.add_permits(1)).await;
+        assert!(p.accepted().is_empty(), "the request is still under way");
+        p.at(13_000).await;
+        let whole = format!("{first} in the rain");
+        assert_eq!(p.sent(), [(5_000, first), (10_000, whole.clone())]);
+        assert_eq!(p.accepted(), [Some(corrected(&whole))]);
+        p.at(30_000).await;
+        assert_eq!(p.requests(), [PREVIEW; 2]);
+        p.stop();
+        assert_eq!(p.release(5, &[4]).await.0, "repaired words");
+    });
+}
+
+// Keep: the end of the recording, of the dictation or of the permission stops the drafts at once,
+// before a key is read, while one is read and while a request is under way. Nothing is sent or handed
+// over after it. A release then sends the final text without waiting for the model.
+#[test]
+fn every_end_stops_the_drafts_of_pieces_at_once() {
+    paused(async {
+        for moment in ["waiting", "lookup", "transport"] {
+            for how in [
+                "stopped",
+                "superseded",
+                "canceled",
+                "overlay closed",
+                "dictation canceled",
+                "off",
+            ] {
+                let case = format!("{how}, {moment}");
+                let p = Pieces::new(&[]);
+                *p.delay.lock().unwrap() = Duration::from_secs(3);
+                p.confirm().await;
+                p.records(2, &[]);
+                p.says(0, Some(&said("morning"))).await;
+                p.at(4_999).await;
+                let mut stalled = None;
+                match moment {
+                    "lookup" => stalled = Some(stall(&p.hosted).await),
+                    "transport" => {
+                        p.at(5_500).await;
+                        assert_eq!(p.sent().len(), 1, "{case}");
+                    }
+                    _ => {}
+                }
+                match how {
+                    "stopped" => p.stop(),
+                    "superseded" => {
+                        p.stop();
+                        let next = CaptureIntent {
+                            intent_id: "next".into(),
+                            purpose: CapturePurpose::PushToTalk,
+                        };
+                        p.capture.reserve(owner("overlay"), next).unwrap();
+                    }
+                    "canceled" => p.cancel(),
+                    "overlay closed" => p.capture.cleanup_owner(owner("overlay")).unwrap(),
+                    "dictation canceled" => p.run.cancel(),
+                    _ => p.hosted.off(),
+                }
+                settle().await;
+                match stalled {
+                    // The lookup keeps the one place for a request until its thread is done, whenever
+                    // that is. The final text needs that place, so its release comes after that.
+                    Some(go_on) if matches!(how, "stopped" | "superseded") => {
+                        let ready = p.hosted.polish.ready().unwrap();
+                        // The draft has let go of the permission, so only the place is still taken.
+                        assert!(taken(ready.clone(), "").is_none(), "{case}");
+                        let mut place = taken(ready, &said("evening")).expect(&case);
+                        drop(go_on);
+                        told(place.changed()).await.unwrap();
+                    }
+                    others => drop(others),
+                }
+                let drafts = usize::from(moment == "transport");
+                if how != "dictation canceled" {
+                    p.says(1, Some("in the rain")).await;
+                }
+                if matches!(how, "stopped" | "superseded") {
+                    *p.delay.lock().unwrap() = Duration::ZERO;
+                    let stopped = Instant::now();
+                    let text = format!("{} in the rain", said("morning"));
+                    let edit = Some(corrected(&text));
+                    assert_eq!(p.release(2, &[]).await, (text, edit), "{case}");
+                    assert_eq!(stopped.elapsed(), Duration::ZERO, "{case}");
+                    assert_eq!(p.sent().len(), drafts + 1, "{case}");
+                    // The stop dropped the request of the draft, if there was one.
+                    let mut rows = vec![(CorrectionPurpose::Preview, "canceled"); drafts];
+                    rows.push(FINAL);
+                    assert_eq!(p.requests(), rows, "{case}");
+                    let lookups = 1 + usize::from(moment != "waiting");
+                    assert_eq!(p.lookups(), lookups, "{case}");
+                } else {
+                    sleep(Duration::from_secs(20)).await;
+                    assert_eq!(p.sent().len(), drafts, "{case}");
+                    assert_eq!(p.requests().len(), drafts, "{case}");
+                }
+                assert!(p.accepted().is_empty(), "{case}");
+                let rows = p.requests();
+                assert!(rows.iter().all(|row| row.1 != "pending"), "{case}");
+            }
+        }
+    });
+}
+
+// Keep: a release that follows its stop at once still finds the model free, although a request for a
+// draft was under way and its task had no turn to end yet.
+#[test]
+fn a_release_right_after_the_stop_gets_the_model_from_the_last_draft() {
+    paused(async {
+        let p = Pieces::new(&[]);
+        *p.delay.lock().unwrap() = Duration::from_secs(3);
+        let text = said("morning");
+        p.confirm().await;
+        p.records(1, &[]);
+        p.says(0, Some(&text)).await;
+        p.at(5_500).await;
+        assert_eq!(p.sent().len(), 1);
+        *p.delay.lock().unwrap() = Duration::ZERO;
+        p.stop();
+        let released = p.release(1, &[]).await;
+        assert_eq!(released, (text.clone(), Some(corrected(&text))));
+        assert_eq!(p.sent(), [(5_000, text.clone()), (5_500, text)]);
+        assert_eq!(p.confirmed.lock().unwrap().elapsed().as_millis(), 5_500);
+        assert_eq!(p.requests().len(), 2);
+        assert!(p.accepted().is_empty());
+    });
+}
+
+// Keep: a release never waits for whoever takes the result of a draft, not even for one that itself
+// waits for that release. It still finds the model free.
+#[test]
+fn a_release_does_not_wait_for_whoever_takes_a_draft() {
+    paused(async {
+        let p = Pieces::new(&[]);
+        let text = said("morning");
+        p.confirm().await;
+        p.records(1, &[]);
+        p.says(0, Some(&text)).await;
+        let (capture, stop) = (p.capture.clone(), p.stop_request());
+        let (run, audio) = (p.run.clone(), p.audio(1, &[], true));
+        let (note, noted) = mpsc::channel();
+        *p.on_accept.lock().unwrap() = Some(Box::new(move || {
+            let (answer, answered) = mpsc::channel();
+            // This blocks the only thread of the drafts, so the release has another.
+            std::thread::spawn(move || {
+                paused(async move {
+                    capture.stop(stop).unwrap();
+                    let (_, done) = run.release(&audio).await.unwrap();
+                    let edit = done.edit.map(|edit| edit.text().to_owned());
+                    let _ = answer.send((done.provider.transcript, edit));
+                });
+            });
+            let _ = note.send(answered.recv_timeout(REAL_LIMIT).ok());
+        }));
+        p.at(5_000).await;
+        p.handed.notified().await;
+        let edit = Some(corrected(&text));
+        let released = noted.try_recv().unwrap();
+        assert_eq!(released, Some((text.clone(), edit.clone())));
+        p.at(30_000).await;
+        assert_eq!(p.accepted(), [edit]);
+        assert_eq!(p.sent().len(), 2);
+        assert_eq!(p.requests(), [PREVIEW, FINAL]);
+    });
+}
+
+// Keep: a key lookup for a draft that still stands at the stop keeps the one place for a request. The
+// release does not wait for it. The user gets the text as it was heard and a notice, and neither the
+// draft nor the final text goes out later.
+#[test]
+fn a_key_that_is_still_being_read_at_the_stop_leaves_the_text_without_its_correction() {
+    paused(async {
+        let p = Pieces::new(&[]);
+        let text = said("morning");
+        p.confirm().await;
+        p.records(1, &[]);
+        p.says(0, Some(&text)).await;
+        p.at(4_999).await;
+        let stalled = stall(&p.hosted).await;
+        p.stop();
+        let stopped = Instant::now();
+        let released = p.run.release(&p.audio(1, &[], true)).await;
+        let (_, done) = released.unwrap();
+        assert_eq!(stopped.elapsed(), Duration::ZERO);
+        assert_eq!(done.provider.transcript, text);
+        assert!(done.edit.is_none());
+        assert_eq!(done.correction_notice, Some(Notice::Skipped));
+        drop(stalled);
+        sleep(Duration::from_secs(20)).await;
+        assert_eq!((p.lookups(), p.sent().len()), (1, 0));
+        assert!(p.accepted().is_empty() && p.requests().is_empty());
+    });
+}
+
+// Keep: whatever ends the drafts ends their task at once, also while the gesture is still to come. The
+// gesture of a recording that goes on counts all the same, starts nothing and leaves its text alone.
+#[test]
+fn nothing_waits_for_the_gesture_once_the_drafts_are_over() {
+    paused(async {
+        // The drafts are all that ever runs on this runtime beside the test.
+        let tasks = || Handle::current().metrics().num_alive_tasks();
+        for how in [
+            "off",
+            "off before the first piece",
+            "failed",
+            "fell back",
+            "interrupted",
+            "dictation canceled",
+            "stopped",
+            "canceled",
+        ] {
+            let p = Pieces::with(&[], true, |route| {
+                route.fallback = (how == "fell back").then_some(HostedFallback {
+                    model: LocalModel::ParakeetQ8,
+                    locale: None,
+                });
+            });
+            let is_early = how == "off before the first piece";
+            if is_early {
+                p.hosted.off();
+            }
+            p.records(1, &[]);
+            p.is_admitted().await;
+            assert_eq!(tasks(), usize::from(!is_early), "{how}");
+            match how {
+                "off" => p.hosted.off(),
+                "failed" => p.run.fail(broken()),
+                "fell back" => p.says(0, None).await,
+                "interrupted" => p.run.interrupt(),
+                "dictation canceled" => p.run.cancel(),
+                "stopped" => p.stop(),
+                "canceled" => p.cancel(),
+                _ => {}
+            }
+            settle().await;
+            assert_eq!(tasks(), 0, "{how}: something still waits");
+            if !matches!(how, "stopped" | "canceled") {
+                p.confirm().await;
+                let phase = p.capture.snapshot().unwrap().phase;
+                assert_eq!(phase, CapturePhase::Recording, "{how}");
+            }
+            if how.starts_with("off") {
+                let text = said("morning");
+                p.says(0, Some(&text)).await;
+                p.at(20_000).await;
+                p.stop();
+                assert_eq!(p.release(1, &[]).await, (text, None), "{how}");
+            }
+            sleep(Duration::from_secs(20)).await;
+            assert_eq!((tasks(), p.lookups()), (0, 0), "{how}");
+            assert!(p.accepted().is_empty(), "{how}");
+        }
+    });
+}
+
+// Keep: without somebody who takes the results, without a gesture, or when the first piece finds a
+// place only after the recording is complete, nothing goes out before the final text.
+#[test]
+fn pieces_without_every_condition_send_only_their_final_text() {
+    paused(async {
+        for case in ["nobody takes them", "no gesture", "complete at once"] {
+            let p = Pieces::with(&[], case != "nobody takes them", |_| {});
+            if case == "complete at once" {
+                p.confirm().await;
+            } else {
+                p.records(1, &[]);
+                p.is_admitted().await;
+            }
+            let text = said("morning");
+            let release = async {
+                if case == "complete at once" {
+                    p.run.submit(&p.audio(1, &[], true)).unwrap();
+                    p.is_admitted().await;
+                }
+                p.says(0, Some(&text)).await;
+                sleep(Duration::from_secs(20)).await;
+                assert_eq!(p.lookups(), 0, "{case}");
+                p.stop();
+                p.release(1, &[]).await
+            };
+            let released = release.await;
+            assert_eq!(released, (text.clone(), Some(corrected(&text))), "{case}");
+            assert_eq!(p.requests(), [FINAL], "{case}");
+            assert!(p.accepted().is_empty(), "{case}");
         }
     });
 }

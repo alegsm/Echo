@@ -21,7 +21,7 @@ fn policy() -> AudioCapturePolicy {
     }
 }
 
-fn route(fallback: bool, voice_isolation: bool) -> FrozenJobSettings {
+pub(super) fn route(fallback: bool, voice_isolation: bool) -> FrozenJobSettings {
     FrozenJobSettings {
         voice_isolation,
         correction: None,

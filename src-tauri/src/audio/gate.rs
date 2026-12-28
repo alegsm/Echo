@@ -1,7 +1,8 @@
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
+use super::regular_drafts::{RegularDrafts, Wake};
 use super::types::{
     CancelCapture, CaptureError, CaptureErrorCode, CaptureIntent, CapturePurpose,
     CaptureReservation, TrustedCaptureOwner,
@@ -16,6 +17,18 @@ struct ActiveIntent {
     generation: u64,
     session_id: Option<String>,
     permission: Option<crate::services::local_engine::Activity>,
+    /// Open only while this recording runs.
+    drafts: Weak<RegularDrafts>,
+}
+
+impl ActiveIntent {
+    /// Ends the drafts of this recording and lets go of them. Whoever locked the gate declares the
+    /// place for the answer before that, so it wakes the others once the gate is unlocked.
+    fn end_drafts(&mut self) -> Option<Wake> {
+        std::mem::take(&mut self.drafts)
+            .upgrade()
+            .map(RegularDrafts::end)
+    }
 }
 
 #[derive(Default)]
@@ -24,6 +37,9 @@ pub(crate) struct CaptureGate {
     pub(super) sounds: super::sounds::Sounds,
     next_generation: AtomicU64,
     current_generation: AtomicU64,
+    /// The recording whose drafts no dictation has yet, or 0. It is read without the lock, because
+    /// every piece asks and most recordings have none.
+    unbound_drafts: AtomicU64,
 }
 
 #[derive(Default)]
@@ -79,6 +95,7 @@ impl CaptureGate {
             generation,
             session_id: None,
             permission: None,
+            drafts: Weak::new(),
         });
         self.current_generation.store(generation, Ordering::Release);
         Ok(CaptureReservation {
@@ -91,8 +108,57 @@ impl CaptureGate {
             purpose: intent.purpose,
             diagnostics_token,
             live: None,
+            drafts: None,
             generation,
         })
+    }
+
+    /// Ties `drafts` to the reservation that they were prepared for.
+    pub(super) fn hold_drafts(
+        &self,
+        reservation: &CaptureReservation,
+        drafts: &Arc<RegularDrafts>,
+    ) -> Result<(), CaptureError> {
+        let mut state = self.lock_state()?;
+        let intent = state
+            .active
+            .as_mut()
+            .filter(|intent| matches_reservation(intent, reservation))
+            .filter(|_| self.is_current(reservation.generation))
+            .ok_or_else(invalid_reservation)?;
+        intent.drafts = Arc::downgrade(drafts);
+        self.unbound_drafts
+            .store(reservation.generation, Ordering::Release);
+        Ok(())
+    }
+
+    /// The drafts of the recording that runs now, until a dictation has them.
+    pub(super) fn unbound_drafts(&self) -> Option<Arc<RegularDrafts>> {
+        let generation = self.unbound_drafts.load(Ordering::Acquire);
+        if generation == 0 || !self.is_current(generation) {
+            return None;
+        }
+        self.state.lock().ok()?.active.as_ref()?.drafts.upgrade()
+    }
+
+    /// Whether the drafts of this recording had no dictation until now.
+    pub(super) fn claim_drafts(&self, generation: u64) -> bool {
+        self.unbound_drafts
+            .compare_exchange(generation, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// Accepts the gesture of this recording while it runs. A cancellation is either before that or
+    /// after it.
+    pub(super) fn confirm_drafts(&self, intent_id: &str, session_id: &str) -> Option<Wake> {
+        let state = self.state.lock().ok()?;
+        let intent = state.active.as_ref().filter(|intent| {
+            intent.intent_id == intent_id
+                && intent.session_id.as_deref() == Some(session_id)
+                && intent.phase == super::types::CapturePhase::Recording
+                && self.is_current(intent.generation)
+        })?;
+        intent.drafts.upgrade()?.confirm()
     }
 
     pub(super) fn hold_permission(
@@ -118,6 +184,7 @@ impl CaptureGate {
         mark: impl FnOnce(),
         enqueue: impl FnOnce(u64, Option<String>) -> Result<(), CaptureError>,
     ) -> Result<u64, CaptureError> {
+        let _wake;
         let mut state = self.lock_state()?;
         let invalid = || CaptureError::new(CaptureErrorCode::InvalidReservation, "recopy_cancel");
         let Some(intent) = state.active.as_ref().filter(|intent| {
@@ -134,7 +201,8 @@ impl CaptureGate {
             return Err(invalid());
         }
         mark();
-        let intent = state.active.take().unwrap();
+        let mut intent = state.active.take().unwrap();
+        _wake = intent.end_drafts();
         add_tombstone(&mut state, request);
         self.sounds.revoke();
         self.current_generation.store(0, Ordering::Release);
@@ -170,6 +238,7 @@ impl CaptureGate {
     }
 
     pub(crate) fn set_phase(&self, generation: u64, phase: super::types::CapturePhase) {
+        let _wake;
         if let Ok(mut state) = self.state.lock() {
             if let Some(intent) = state
                 .active
@@ -178,6 +247,7 @@ impl CaptureGate {
             {
                 if phase == super::types::CapturePhase::Stopping {
                     self.sounds.revoke_start(generation);
+                    _wake = intent.end_drafts();
                 }
                 intent.phase = phase;
             }
@@ -193,11 +263,12 @@ impl CaptureGate {
         request: &CancelCapture,
         generation: Option<u64>,
     ) -> Result<bool, CaptureError> {
+        let _wake;
         let mut state = self.lock_state()?;
         if generation.is_some_and(|id| !self.is_current(id)) {
             return Ok(false);
         }
-        let Some(intent) = state.active.as_ref() else {
+        let Some(intent) = state.active.as_mut() else {
             if state.completion.as_ref().is_some_and(|intent| {
                 intent.owner == request.owner
                     && intent.intent_id == request.intent_id
@@ -226,6 +297,7 @@ impl CaptureGate {
                 "cancel",
             ));
         }
+        _wake = intent.end_drafts();
         add_tombstone(&mut state, request);
         state.active = None;
         self.sounds.revoke();
@@ -238,6 +310,7 @@ impl CaptureGate {
     }
 
     pub(crate) fn release_current(&self, generation: u64, completion: bool) -> bool {
+        let _wake;
         if let Ok(mut state) = self.state.lock() {
             if state
                 .active
@@ -245,7 +318,8 @@ impl CaptureGate {
                 .is_some_and(|intent| intent.generation == generation)
             {
                 let current = self.current_generation.swap(0, Ordering::AcqRel) == generation;
-                let active = state.active.take();
+                let mut active = state.active.take();
+                _wake = active.as_mut().and_then(ActiveIntent::end_drafts);
                 if current && completion {
                     self.sounds.allow_stop(generation);
                     state.completion = active;
@@ -259,7 +333,13 @@ impl CaptureGate {
     }
 
     pub(crate) fn invalidate(&self, generation: u64) {
+        let _wake;
         if let Ok(mut state) = self.state.lock() {
+            _wake = state
+                .active
+                .as_mut()
+                .filter(|intent| intent.generation == generation)
+                .and_then(ActiveIntent::end_drafts);
             state
                 .recopy_generation
                 .take_if(|value| *value == generation);
@@ -278,8 +358,10 @@ impl CaptureGate {
     }
 
     pub(crate) fn invalidate_current(&self) {
+        let _wake;
         let mut state = self.state.lock();
         if let Ok(state) = state.as_mut() {
+            _wake = state.active.as_mut().and_then(ActiveIntent::end_drafts);
             state.recopy_generation = None;
         }
         self.sounds.revoke();
@@ -287,16 +369,13 @@ impl CaptureGate {
     }
 
     pub(crate) fn cancel_owner(&self, owner: &TrustedCaptureOwner) {
+        let _wake;
         if let Ok(mut state) = self.state.lock() {
             if owner.as_str() == "overlay" {
                 state.recopy_generation = None;
             }
-            if state
-                .active
-                .as_ref()
-                .is_some_and(|intent| intent.owner == *owner)
-            {
-                state.active = None;
+            if let Some(mut intent) = state.active.take_if(|intent| intent.owner == *owner) {
+                _wake = intent.end_drafts();
                 self.sounds.revoke();
                 self.current_generation.store(0, Ordering::Release);
             }

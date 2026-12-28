@@ -9,8 +9,8 @@ use tauri::{AppHandle, Manager};
 use tokio::sync::oneshot;
 
 use crate::audio::{
-    ArtifactReleaseDisposition, ArtifactReleaseRequest, CaptureError, CaptureErrorCode,
-    CaptureEvent, CapturePhase, CaptureReservation, DesktopAudioCapture, TrustedCaptureOwner,
+    ArtifactReleaseDisposition, ArtifactReleaseRequest, CaptureError, CaptureEvent, CapturePhase,
+    CaptureReservation, DesktopAudioCapture, RegularDrafts, TrustedCaptureOwner,
 };
 use crate::providers::live::deepgram::Nova3Live;
 use crate::providers::live::scribe::ScribeLive;
@@ -20,6 +20,8 @@ use crate::services::credentials::polish::{KeyMetadata, KeyRef, ResolvedKey};
 use crate::services::credentials::CredentialService;
 use crate::services::dictation::fallback::{Failure, Fallback, Open};
 use crate::services::dictation::live::{self, LiveControl, LiveInput, LivePublisher, LiveRun};
+#[cfg(test)]
+use crate::services::dictation::AcceptDraft;
 use crate::services::dictation::{
     ActiveJob, DispatchGate, FrozenJobSettings, JobRequest, KeyFuture, LocalRecovery,
     SegmentProvider, SegmentPublisher, SegmentedDictation, StartJob, SttJobError, SttJobErrorCode,
@@ -1105,6 +1107,27 @@ pub(crate) fn prepare_live(
     Some(input)
 }
 
+/// Lets the text of a recording that is sent in pieces be corrected while the user speaks. Nothing
+/// in the app takes the answers yet, so it prepares nothing there.
+pub(crate) fn prepare_drafts(
+    app: &AppHandle<impl tauri::Runtime>,
+    reservation: &CaptureReservation,
+) -> Option<Arc<RegularDrafts>> {
+    #[cfg(not(test))]
+    let accept = None;
+    #[cfg(test)]
+    let accept = app
+        .try_state::<DraftConsumer>()
+        .map(|consumer| (consumer.0)(&reservation.intent_id));
+    let accept = accept?;
+    app.state::<DesktopAudioCapture>()
+        .prepare_drafts(reservation, accept)
+}
+
+/// What the app of one test has that takes the answers for each recording.
+#[cfg(test)]
+pub(crate) struct DraftConsumer(pub Box<dyn Fn(&str) -> AcceptDraft + Send + Sync>);
+
 /// Forgets a live start whose capture did not begin.
 pub(crate) fn abandon_live(app: &AppHandle<impl tauri::Runtime>, intent_id: &str) {
     if let Some(dictations) = app.try_state::<CaptureDictations>() {
@@ -1114,8 +1137,8 @@ pub(crate) fn abandon_live(app: &AppHandle<impl tauri::Runtime>, intent_id: &str
     }
 }
 
-/// Lets the audio of the running live recording go, once, because the overlay decided that its
-/// key press dictates.
+/// Lets the audio of the running live recording go, or the drafts of one that is sent in pieces,
+/// once, because the overlay decided that its key press dictates.
 pub(crate) fn confirm_live(
     app: &AppHandle<impl tauri::Runtime>,
     intent_id: &str,
@@ -1143,13 +1166,22 @@ pub(crate) fn confirm_live(
             // One that found no room ends by itself, and its release reports that.
             start.refused || is_running && is_registered()
         })
-        .and_then(|start| start.release.take())
-        .ok_or_else(|| CaptureError::new(CaptureErrorCode::InvalidReservation, "confirm"))?;
+        .and_then(|start| start.release.take());
+    let drafts = match &release {
+        Some(_) => None,
+        None => Some(
+            app.state::<DesktopAudioCapture>()
+                .confirm_drafts(intent_id, session_id)?,
+        ),
+    };
     if let Some(repeat) = app.try_state::<RepeatPaste>() {
         repeat.revoke(Some(intent_id));
     }
-    // Nobody receives it when the recording has already failed. Its release reports why.
-    let _ = release.send(());
+    drop(drafts);
+    if let Some(release) = release {
+        // Nobody receives it when the recording has already failed. Its release reports why.
+        let _ = release.send(());
+    }
     Ok(())
 }
 
@@ -1401,6 +1433,12 @@ impl CaptureDictation {
                     && !self.released.load(Ordering::Acquire)
                 {
                     self.bind(&bundle);
+                    let drafts = bundle.route.as_ref().and_then(|route| {
+                        capture.bind_drafts(&self.request, route, &bundle.replacements)
+                    });
+                    if let Some(drafts) = drafts {
+                        self.run.expect_drafts(drafts);
+                    }
                     if let Err(error) = self.run.submit(&bundle.audio) {
                         self.run.fail(error);
                     }

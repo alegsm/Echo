@@ -558,6 +558,52 @@ fn local_polish_runs_once_after_writes_and_cancel_drops_the_request() {
     })
 }
 
+// Keep: a cancellation while the model answers the final text ends the release, although the answer
+// comes in the same poll and nothing polls for the cancellation again.
+#[test]
+fn cancel_inside_the_final_model_call_drops_its_answer() {
+    use crate::services::{dictation::replacements::Matcher, polish::Ready};
+    use serde_json::{json, Value};
+    tauri::async_runtime::block_on(async {
+        let jobs = TranscriptionJobs::default();
+        let provider = Arc::new(FakeProvider {
+            wav_ordinals: true,
+            delay_ms: Some(0),
+            outcomes: vec![(0, Ok("we visit studio every week".into()))],
+            ..Default::default()
+        });
+        let current = Arc::new(Mutex::new(settings()));
+        let usage = current.lock().unwrap().usage.clone();
+        let run = dictation(&jobs, provider, current.clone());
+        run.bind_replacements(Arc::new(Matcher::compile([("studio", "North  Studio")])));
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let (log, own) = (asked.clone(), Arc::downgrade(&run));
+        let ready = Ready::new(move |body| {
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            let text = body["messages"][1]["content"].clone();
+            log.lock().unwrap().push(text);
+            let own = own.clone();
+            Box::pin(async move {
+                own.upgrade().unwrap().cancel();
+                Ok(json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":r#"{"dictation":"We visit North  Studio every week."}"#}}]}).to_string().into_bytes())
+            })
+        });
+        permit(&current, ready);
+        // The recording is complete from its first piece, so the model is asked only by the release.
+        let released = run.release(&release_audio(3000, 1)).await;
+        assert_eq!(released.unwrap_err().code, SttJobErrorCode::JobCanceled);
+        assert!(jobs.is_cancelled(&run.job().unwrap()).unwrap());
+        assert_eq!(
+            *asked.lock().unwrap(),
+            [r#"{"dictation":"we visit North  Studio every week"}"#]
+        );
+        assert_eq!(
+            stored_corrections(&usage, 1),
+            local_corrections("cleanup.fast", &["final final succeeded"])
+        );
+    })
+}
+
 #[test]
 fn final_offsets_follow_the_committed_text_even_after_a_release_tail_or_revocation() {
     use crate::services::{

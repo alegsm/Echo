@@ -44,6 +44,8 @@ struct Fixture {
     input: FakeInput,
     models: Arc<LocalModels>,
     partials: Arc<Mutex<Vec<PartialTranscriptEvent>>>,
+    /// Told after each of them.
+    published: Arc<tokio::sync::Notify>,
     db: PathBuf,
 }
 
@@ -60,13 +62,18 @@ impl Fixture {
             .unwrap();
         let partials = Arc::new(Mutex::new(vec![]));
         let sink = partials.clone();
+        let published = Arc::<tokio::sync::Notify>::default();
+        let tells = published.clone();
         // No credential service is installed. Only the explicit fake can serve Hosted.
         let app = mock_builder()
             .manage(storage)
             .manage(models.clone())
             .manage(TranscriptionJobs::default())
             .manage(CaptureDictations::with_partial_publisher(Arc::new(
-                move |e| sink.lock().unwrap().push(e),
+                move |e| {
+                    sink.lock().unwrap().push(e);
+                    tells.notify_one();
+                },
             )))
             .manage(EchoRuntime::default())
             .manage(reqwest::Client::new())
@@ -101,6 +108,7 @@ impl Fixture {
             input,
             models,
             partials,
+            published,
             db,
         }
     }
@@ -2749,5 +2757,67 @@ fn voice_isolation_fails_closed_before_preview_during_dispatch_and_at_drain() {
             assert!(fixture.partials.lock().unwrap().is_empty());
         }
         assert_eq!(provider.calls.lock().unwrap().len(), 1);
+    });
+}
+
+// Keep: a local speech model makes drafts for a hosted correction as a hosted one does. It still
+// hears every piece once, and the entry has the draft and the final text as separate requests.
+#[test]
+fn a_local_recording_in_pieces_gives_its_drafts_to_the_hosted_correction() {
+    use super::live_confirmation::take_drafts;
+    use crate::services::dictation::live::tests::harness::{run, tick};
+    use crate::services::polish::{HostedFixture, HostedModel, HostedReply};
+    let _exclusive = HELPER.lock().unwrap();
+    run(async {
+        const TEXT: &str = "we will visit the old replaced near the river on monday morning";
+        let root = tempfile::tempdir().unwrap();
+        let helper = root.path().join("fixture");
+        let says = TEXT.replace("replaced", "sample");
+        let frame = format!("\\{:03o}\\000\\000\\000{says}", says.len());
+        script(
+            &helper,
+            &SUCCESS.replace("\\006\\000\\000\\000sample", &frame),
+        );
+        let fixture = Fixture::new(root.path(), helper, None);
+        let hosted = HostedFixture::live(HostedModel::Gpt);
+        let mut drafts = take_drafts(&fixture.app, &hosted);
+        let sent = Arc::<Mutex<Vec<String>>>::default();
+        let log = sent.clone();
+        hosted.answer_with(move |text| {
+            log.lock().unwrap().push(text.clone());
+            async move { HostedReply::Edit(format!("Well, {text}")) }
+        });
+        fixture.select(TranscriptionSource::Local);
+        // The key press is confirmed on this thread, whose clock stands still.
+        let session =
+            crate::commands::audio_capture::start_fixture_capture(&fixture.overlay, "one")
+                .await
+                .unwrap();
+        assert!(session.live_confirmation_required);
+        let piece = [vec![0.2; 32_000], vec![0.; 8_000]].concat();
+        for chunk in piece.chunks(320) {
+            fixture.input.feed_samples(&fixture.capture, chunk);
+        }
+        fixture.published.notified().await;
+        assert_eq!(fixture.partials.lock().unwrap().len(), 1);
+        tick(Duration::from_millis(4_999)).await;
+        assert!(hosted.store.read_accounts().is_empty());
+        tick(Duration::from_millis(1)).await;
+        let edit = format!("Well, {TEXT}");
+        let draft = drafts.recv().await.unwrap();
+        assert_eq!(draft, ("one".into(), Some(edit.clone())));
+
+        let request = fixture.feed(session, &[], false).await;
+        let result = execute(fixture.app.handle(), &owner("overlay"), request.clone())
+            .await
+            .unwrap();
+        assert_eq!(result.transcript.text, edit);
+        assert_eq!(*sent.lock().unwrap(), [TEXT; 2]);
+        assert!(drafts.try_recv().is_err(), "a late draft");
+        let id = &result.transcript.id;
+        let (_, runs) = saved_usage(&fixture.db, id);
+        assert_eq!(runs.len(), 1, "a piece was heard twice");
+        check_draft_and_final(&fixture.db, id);
+        fixture.check(&request, &result, true);
     });
 }

@@ -7,6 +7,7 @@ pub(crate) mod replacements;
 mod stitching;
 pub(crate) mod usage;
 use corrections::{Choices, Corrections, Published};
+pub(crate) use hosted_drafts::AcceptDraft;
 use stitching::{Origin, Piece, Span};
 
 use replacements::{Matcher, Transcript};
@@ -419,6 +420,7 @@ struct SegmentState {
     /// Present when this dictation is sent while the user speaks.
     stream: Option<live::Stream>,
     live: incremental::Live,
+    drafts: hosted_drafts::Regular,
     preview: Transcript,
     published: Published,
     release_base: Option<Published>,
@@ -508,6 +510,7 @@ impl SegmentedDictation {
             state: Mutex::new(SegmentState {
                 stream: None,
                 live: Default::default(),
+                drafts: Default::default(),
                 preview: Transcript::default(),
                 published: Default::default(),
                 release_base: None,
@@ -607,6 +610,7 @@ impl SegmentedDictation {
                 });
             } else {
                 state.silent_ordinals.insert(segment.ordinal);
+                state.withdraw_draft(segment.ordinal);
             }
         }
         state.audio = Some(audio.clone());
@@ -701,7 +705,7 @@ impl SegmentedDictation {
             }
             if state.job.is_none() {
                 match (self.start_job)(&self.request) {
-                    Ok(job) => state.job = Some(job),
+                    Ok(job) => self.start_drafts(&mut state, job),
                     Err(error) => {
                         state.error = Some(error);
                         Self::wake_dispatchers(&mut state);
@@ -818,6 +822,7 @@ impl SegmentedDictation {
                             self.publish_status(&job, ordinal, PartialTranscriptStatus::Recovered);
                         }
                         state.results.insert(ordinal, Arc::new(result));
+                        state.withdraw_draft(ordinal);
                         self.publish_contiguous_results(&job, &mut state)
                     }
                     Some(Err(error)) => {
@@ -835,6 +840,7 @@ impl SegmentedDictation {
                                     | SttJobErrorCode::ProviderCredentialRejected
                             );
                             state.failures.insert(ordinal);
+                            state.withdraw_draft(ordinal);
                             if !state.interrupted {
                                 self.publish_status(&job, ordinal, PartialTranscriptStatus::Gap);
                             }
@@ -1162,13 +1168,17 @@ impl SegmentedDictation {
                 .map_or(0, |stop| stop.elapsed().as_millis());
             return Ok((job, completion));
         }
-        let published = self
-            .state
-            .lock()
-            .map_err(|_| SttJobError::invalid())?
-            .release_base
-            .take()
-            .unwrap_or_default();
+        let (published, drafts) = {
+            let mut state = self.state.lock().map_err(|_| SttJobError::invalid())?;
+            let published = state.release_base.take().unwrap_or_default();
+            (published, state.drafts.leave())
+        };
+        if let Some(turn) = drafts {
+            // The stop ended them. A request of theirs still holds the model until it is dropped,
+            // and the final text would find it taken. Whoever takes their results is not awaited.
+            let _taken = self.until_canceled(turn.acquire()).await?;
+            turn.close();
+        }
         let protected = match self.active_matcher() {
             Some(matcher) => matcher.final_with_offsets(
                 &mut completion.provider.transcript,

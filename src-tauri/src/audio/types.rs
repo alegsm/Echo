@@ -75,6 +75,9 @@ pub struct CaptureReservation {
     pub(crate) diagnostics_token: Option<crate::microphone_diagnostic_event::DiagnosticToken>,
     /// Where the audio goes while the user speaks, when this recording is live.
     pub(crate) live: Option<crate::services::dictation::live::LiveInput>,
+    /// Whether text of this recording may be corrected while the user speaks, when it is sent in
+    /// pieces. The app prepares none yet.
+    pub(crate) drafts: Option<Arc<super::regular_drafts::RegularDrafts>>,
     pub(crate) generation: u64,
 }
 
@@ -106,7 +109,8 @@ pub struct CancelCapture {
 pub struct CaptureSessionMetadata {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub microphone_fallback: bool,
-    /// The recording is live, so nothing of it leaves this device before the overlay confirms it.
+    /// The overlay must say when the key press dictates. Before that nothing of a live recording
+    /// leaves this device, and one that is sent in pieces has no drafts.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub live_confirmation_required: bool,
     pub session_id: String,

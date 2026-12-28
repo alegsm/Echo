@@ -1,7 +1,9 @@
 //! Sends the drafts of one recording to a hosted model that the user also allowed to have them, one
 //! at a time. It knows nothing of how the speech is transcribed: whoever makes the drafts gives a
-//! `DraftFeed`, and whoever records gives a `Recording`. A live recording makes them through a
-//! `DraftSource`. The app asks for none yet.
+//! `DraftFeed`, and whoever records gives a `Recording`. Speech makes them through a `DraftSource`,
+//! in a live recording and in `regular` alike. The app asks for none yet.
+
+mod regular;
 
 use std::future::{poll_fn, Future};
 use std::ops::Range;
@@ -10,8 +12,9 @@ use std::sync::{Arc, OnceLock, Weak};
 use std::task::Poll;
 use std::time::Duration;
 
+use futures_util::future::select;
 use sha2::{Digest, Sha256};
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch, Semaphore};
 use tokio::time::{timeout_at, Instant};
 
 use super::corrections::Published;
@@ -21,6 +24,7 @@ use super::{ActiveJob, SegmentState, SegmentedDictation};
 use crate::services::polish::{words, Correction, Dispatch, Edit, Evaluation, Language};
 use crate::services::transcription_jobs::Newest;
 use crate::storage::MAX_TRANSCRIPT_BYTES;
+pub(super) use regular::Regular;
 
 /// From the confirmation to the first request, and from one request to the next.
 const DRAFT_EVERY: Duration = Duration::from_secs(5);
@@ -39,9 +43,9 @@ pub(crate) struct Draft {
 
 impl Draft {
     /// `raw` as a release would correct it if the user stopped now. `None` if no model may get it:
-    /// it is empty or too long, or its Replacements failed or are too many.
+    /// it is empty or too long, it holds a NUL, or its Replacements failed or are too many.
     pub(super) fn of(raw: &str, matcher: &Matcher, limit: usize) -> Option<Self> {
-        if raw.len() > MAX_TRANSCRIPT_BYTES {
+        if raw.len() > MAX_TRANSCRIPT_BYTES || raw.contains('\0') {
             return None;
         }
         let mut text = raw.trim().to_owned();
@@ -83,11 +87,18 @@ impl DraftSource {
 }
 
 /// How the speech reaches its `DraftSource` while there is one. It never keeps the source alive
-/// longer than one short step, and it is used without any lock. The default has no source.
+/// longer than one short step. A draft is made without any lock. It may be taken back while the
+/// dictation is locked, so that no answer can be used after the text has changed. The default has no
+/// source.
 #[derive(Clone, Default)]
 pub(super) struct DraftLink(Weak<watch::Sender<DraftRevision>>);
 
 impl DraftLink {
+    /// Whether anybody still sends the drafts.
+    fn has_source(&self) -> bool {
+        self.0.strong_count() > 0
+    }
+
     /// Takes back the draft, because the text is another one now. Answers the revision of that text.
     pub(super) fn withdraw(&self) -> Option<u64> {
         let latest = self.0.upgrade()?;
@@ -152,11 +163,45 @@ pub(crate) struct Recording {
 struct Fence<'a> {
     run: &'a SegmentedDictation,
     job: &'a ActiveJob,
+    correction: &'a Correction,
     newest: Newest,
     is_open: Box<dyn Fn() -> bool + Send + Sync>,
+    /// The one place for a request. It is taken only from before a request until that has let go of
+    /// the model, so never while somebody takes the result. Closing it ends the drafts.
+    turn: Arc<Semaphore>,
 }
 
 impl Fence<'_> {
+    /// Does `work` until it is done, or until the job, the recording, the dictation or the permission
+    /// is over.
+    async fn guard(
+        &self,
+        mut canceled: oneshot::Receiver<()>,
+        mut ended: Pin<Box<dyn Future<Output = ()> + Send>>,
+        work: impl Future,
+    ) {
+        let mut revoked = pin!(self.correction.ready.ended());
+        let mut work = pin!(work);
+        poll_fn(|context| {
+            let is_over = Pin::new(&mut canceled).poll(context).is_ready()
+                || ended.as_mut().poll(context).is_ready()
+                || revoked.as_mut().poll(context).is_ready()
+                || {
+                    let mut state = self.run.state.lock().expect("dictation state lock");
+                    SegmentedDictation::register_dispatcher(&mut state, context.waker());
+                    !takes_drafts(&state)
+                }
+                // A newer recording wakes nobody, so whatever comes next finds it here.
+                || !(self.newest)();
+            if is_over {
+                // Dropping `work` drops its request as well.
+                return Poll::Ready(());
+            }
+            work.as_mut().poll(context).map(drop)
+        })
+        .await;
+    }
+
     /// The order of the locks is that of the final correction: the dictation, the jobs, and then
     /// whatever `check` takes. The signals of the recording and the feed are let go at once.
     fn admits(&self, source: impl Fn() -> bool, check: &dyn Fn() -> bool) -> bool {
@@ -199,61 +244,45 @@ impl SegmentedDictation {
         recording: Recording,
         feed: DraftFeed,
     ) -> Option<impl Future<Output = ()> + Send + 'a> {
-        let correction = job.settings.correction.as_ref()?;
-        if !correction.ready.gets_drafts() {
-            return None;
-        }
-        let mut canceled = self.jobs.watch_polish(job).ok()?;
+        let canceled = self.watch_drafts(job)?;
         let Recording {
             confirmed,
             newest,
             is_open,
-            mut ended,
+            ended,
         } = recording;
         let fence = Fence {
             run: self,
             job,
+            correction: job.settings.correction.as_ref()?,
             newest,
             is_open,
+            turn: Arc::new(Semaphore::new(1)),
         };
         let mut open = feed.latest.clone();
         Some(async move {
-            let mut closed = pin!(async move { while open.changed().await.is_ok() {} });
-            let mut revoked = pin!(correction.ready.ended());
-            let mut work = pin!(send_drafts(&fence, correction, confirmed, feed));
-            poll_fn(|context| {
-                let is_over = Pin::new(&mut canceled).poll(context).is_ready()
-                    || ended.as_mut().poll(context).is_ready()
-                    || closed.as_mut().poll(context).is_ready()
-                    || revoked.as_mut().poll(context).is_ready()
-                    || {
-                        let mut state = self.state.lock().expect("dictation state lock");
-                        Self::register_dispatcher(&mut state, context.waker());
-                        !takes_drafts(&state)
-                    }
-                    // A newer recording wakes nobody, so whatever comes next finds it here.
-                    || !(fence.newest)();
-                if is_over {
-                    // Dropping `work` drops its request as well.
-                    return Poll::Ready(());
-                }
-                work.as_mut().poll(context)
-            })
-            .await;
+            let closed = pin!(async move { while open.changed().await.is_ok() {} });
+            let sending = pin!(send_drafts(&fence, confirmed, feed));
+            fence.guard(canceled, ended, select(closed, sending)).await;
         })
+    }
+
+    /// Watches for the end of `job` if a hosted model may get its drafts.
+    fn watch_drafts(&self, job: &ActiveJob) -> Option<oneshot::Receiver<()>> {
+        let correction = job.settings.correction.as_ref()?;
+        if !correction.ready.gets_drafts() {
+            return None;
+        }
+        self.jobs.watch_polish(job).ok()
     }
 }
 
 /// Goes on until nothing more may be sent. Whoever polls it ends it before that.
-async fn send_drafts(
-    fence: &Fence<'_>,
-    Correction {
+async fn send_drafts(fence: &Fence<'_>, confirmed: Instant, feed: DraftFeed) {
+    let Correction {
         ready,
         instructions,
-    }: &Correction,
-    confirmed: Instant,
-    feed: DraftFeed,
-) {
+    } = fence.correction;
     let DraftFeed { mut latest, accept } = feed;
     let settings = &fence.job.settings;
     let language = Language::for_job(settings);
@@ -281,6 +310,10 @@ async fn send_drafts(
             }
             continue;
         }
+        // Whoever closed it needs the model now, and may not even find it taken for a moment.
+        let Ok(turn) = fence.turn.try_acquire() else {
+            return;
+        };
         let is_latest = || latest.has_changed().is_ok() && *latest.borrow() == now;
         let invoked = OnceLock::new();
         let mut evaluation = Evaluation::new(Some(ready), None);
@@ -305,6 +338,8 @@ async fn send_drafts(
                 &mut evaluation,
             )
             .await;
+        // The request is over. Whoever takes the result below may wait for the release.
+        drop(turn);
         if let Some(mut vacancy) = evaluation.vacancy() {
             if vacancy.changed().await.is_err() {
                 return;

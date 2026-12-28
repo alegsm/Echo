@@ -1547,12 +1547,10 @@ fn a_live_recording_takes_its_key_from_the_settings_that_chose_it() {
             settle().await;
             f.assert_untouched();
             f.confirm("one", &session).await.unwrap();
-            for _ in 0..20 {
-                next(Duration::from_millis(50)).await;
-            }
+            // The socket opens last, however long another thread takes to read the key.
+            let _upgrade = f.provider.accept().await;
             assert_eq!(f.states("one"), ["transcribing"], "{model:?}");
             assert_eq!(f.store.read_accounts(), [model.account()]);
-            assert!(f.provider.has_connection(), "{model:?}: no socket");
             f.end(End::Overlay, &session).await;
         });
     }

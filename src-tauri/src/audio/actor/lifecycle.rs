@@ -39,6 +39,9 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
             self.fail_start(&reservation, None, error.clone());
             return Err(error);
         }
+        if let Some(drafts) = &reservation.drafts {
+            drafts.name(&session_id, &artifact_id);
+        }
         let preparation = self.prepare_capture(&reservation, &session_id);
         let played = match self.open_and_play(&reservation, preparation) {
             Ok(played) => played,
@@ -391,7 +394,12 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
                 .set_phase(active.reservation.generation, CapturePhase::Recording);
             CaptureSessionMetadata {
                 microphone_fallback: active.microphone_fallback,
-                live_confirmation_required: active.live().is_some(),
+                live_confirmation_required: active.live().is_some()
+                    || active
+                        .reservation
+                        .drafts
+                        .as_ref()
+                        .is_some_and(|drafts| drafts.begin()),
                 session_id: active.session_id.clone(),
                 intent_id: active.reservation.intent_id.clone(),
                 purpose: active.reservation.purpose,

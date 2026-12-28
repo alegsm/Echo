@@ -13,15 +13,22 @@ use crate::services::dictation::live::tests::harness::{
     run, settle, tick, Protocol, CHUNK, PROTOCOLS,
 };
 use crate::services::dictation::live::LIVE_DRAIN_TIMEOUT;
+use crate::services::dictation::DispatchGate;
+use crate::services::polish::{HostedFixture, HostedModel, HostedReply};
 use crate::services::repeat_paste::{Epoch, RepeatPaste};
 use crate::services::runtime::EchoRuntime;
 use crate::services::transcription_jobs::MAX_ACTIVE_JOBS;
+use crate::storage::EchoStorage;
 use futures_util::{future::join, FutureExt};
 use serde_json::{json, Value};
 use std::cell::Cell;
 use std::sync::atomic::AtomicBool;
 use tauri::test::{get_ipc_response, MockRuntime};
 use tauri::Manager;
+use tokio::sync::{mpsc, Notify};
+
+type Heard<'a> =
+    Pin<Box<dyn Future<Output = Result<TranscriptionResult, SttJobError>> + Send + 'a>>;
 
 /// The last moment at which a second press still repeats the last text.
 const GESTURE: Duration = Duration::from_millis(500);
@@ -58,6 +65,14 @@ impl Fixture {
         let place = |_| self.jobs().inner().provider_permit().now_or_never();
         let places: Option<Vec<_>> = (0..MAX_ACTIVE_JOBS).map(place).collect();
         assert!(places.is_some(), "a provider permit was taken");
+    }
+
+    /// History has one attempt for the one draft of the entry `id` and one for its final text.
+    fn check_drafted(&self, id: &str) {
+        let storage = self.app.state::<EchoStorage>();
+        let db = std::path::PathBuf::from(storage.lock().unwrap().path().unwrap());
+        assert_eq!(saved_corrections(&db, id)[0], "attempted complete");
+        check_draft_and_final(&db, id);
     }
 
     async fn check_gone(&self) {
@@ -532,4 +547,176 @@ fn only_a_live_recording_asks_for_a_confirmation() {
             assert_eq!(confirmed.is_ok(), live);
         });
     }
+}
+
+/// Each draft of an app as it is handed over: the recording it belongs to, and its correction.
+pub(super) type Drafts = mpsc::UnboundedReceiver<(String, Option<String>)>;
+
+/// Lets recordings of `app` in pieces be corrected by `hosted` while the user speaks, and notes what
+/// they hand over.
+pub(super) fn take_drafts(
+    app: &impl tauri::Manager<tauri::test::MockRuntime>,
+    hosted: &HostedFixture,
+) -> Drafts {
+    // The app keeps its own settings, so they name the item the fixture uses.
+    let storage = app.state::<EchoStorage>();
+    let groq = ProviderId::GroqWhisperTurbo.as_str();
+    storage.set_provider_key_saved(groq, true).unwrap();
+    let revision = storage.read_settings().unwrap().revision;
+    let slot = crate::providers::keys::GroqSlot::Speech;
+    storage.select_groq(revision, slot, None).unwrap();
+    assert!(app.manage(hosted.polish.clone()));
+    let (taken, drafts) = mpsc::unbounded_channel();
+    assert!(
+        app.manage(super::super::DraftConsumer(Box::new(move |intent| {
+            let (taken, intent) = (taken.clone(), intent.to_owned());
+            Arc::new(move |_, edit| {
+                let edit = edit.map(|edit| edit.text().to_owned());
+                let _ = taken.send((intent.clone(), edit));
+            })
+        })))
+    );
+    drafts
+}
+
+/// Speech recognition that hears the same words in every piece, and tells when it is asked.
+struct Hears(&'static str, Arc<Notify>);
+
+impl SegmentProvider for Hears {
+    fn transcribe(&self, settings: FrozenJobSettings, _: Arc<[u8]>, _: DispatchGate) -> Heard<'_> {
+        self.1.notify_one();
+        Box::pin(async move {
+            Ok(TranscriptionResult {
+                transcript: self.0.into(),
+                edges: None,
+                provider_id: settings.provider_id,
+                provider_model: hosted(&settings).model(),
+                provider_ms: 1,
+            })
+        })
+    }
+
+    fn transcribe_pair(
+        &self,
+        settings: FrozenJobSettings,
+        audio: Arc<[u8]>,
+        gate: DispatchGate,
+    ) -> Heard<'_> {
+        self.transcribe(settings, audio, gate)
+    }
+
+    fn transcribe_whole(
+        &self,
+        _: FrozenJobSettings,
+        _: NativeAudioArtifact,
+        _: DispatchGate,
+    ) -> Heard<'_> {
+        unreachable!()
+    }
+}
+
+// Keep: with somebody who takes the drafts, a recording in pieces asks for the same confirmation as
+// a live one and accepts it under the same rules. The five seconds run from it, a newer recording
+// changes nothing for the older one, and History has one row for each request.
+#[test]
+fn a_recording_in_pieces_has_drafts_once_the_overlay_confirms_it() {
+    run(async {
+        const HEARD: &str = "la muestra de hoy va a quedar lista antes de las ocho";
+        const TEXT: &str = "la sustituto de hoy va a quedar lista antes de las ocho";
+        let asked = Arc::<Notify>::default();
+        let f = Fixture::with(Protocol::Json, false, |app| {
+            app.manage(RepeatPaste::default());
+            app.manage(Arc::new(Hears(HEARD, asked.clone())) as Arc<dyn SegmentProvider>);
+        });
+        let hosted = HostedFixture::live(HostedModel::Gpt);
+        let mut drafts = take_drafts(&f.app, &hosted);
+        let sent = Arc::<Mutex<Vec<String>>>::default();
+        let log = sent.clone();
+        hosted.answer_with(move |text| {
+            log.lock().unwrap().push(text.clone());
+            async move { HostedReply::Edit(format!("Entonces {text}")) }
+        });
+
+        let (session, armed) = press_armed(&f, "one").await;
+        f.speak(2 * SECOND);
+        f.input.feed_samples(&f.capture, &vec![0.; SECOND]);
+        // Speech recognition does not wait for the gesture.
+        asked.notified().await;
+        assert_eq!(f.states("one"), ["transcribing"]);
+        tick(Duration::from_secs(20)).await;
+        let own = json!({ "request": { "intentId": "one", "sessionId": session } });
+        let refused = confirm_from(&window(&f, "dashboard"), own).await;
+        assert_eq!(refused.unwrap_err()["code"], "invalid_owner");
+        f.confirm("one", "another").await.unwrap_err();
+        f.confirm("another", &session).await.unwrap_err();
+        assert!(armed.load(Ordering::Acquire));
+        assert!(sent.lock().unwrap().is_empty());
+
+        // On this thread, whose clock stands still.
+        super::super::confirm_live(f.app.handle(), "one", &session).unwrap();
+        assert!(!armed.load(Ordering::Acquire), "it can still repeat");
+        let replayed = f.confirm("one", &session).await.unwrap_err();
+        assert_eq!(replayed["code"], "invalid_reservation");
+        settle().await;
+        tick(Duration::from_millis(4_999)).await;
+        assert!(hosted.store.read_accounts().is_empty());
+        tick(Duration::from_millis(1)).await;
+        let edit = format!("Entonces {TEXT}");
+        let draft = drafts.recv().await.unwrap();
+        assert_eq!(draft, ("one".into(), Some(edit.clone())));
+        assert_eq!(*sent.lock().unwrap(), [TEXT]);
+
+        let request = f.stop("one", &session);
+        f.confirm("one", &session).await.unwrap_err();
+        let newer = f.press("two").await;
+        let result = f.release(&request).await.unwrap().unwrap();
+        assert_eq!(result.transcript.text, edit);
+        assert_eq!(*sent.lock().unwrap(), [TEXT; 2]);
+        assert!(drafts.try_recv().is_err(), "a late draft");
+        f.check_drafted(&result.transcript.id);
+        let proof = Fixture::proof(&request, &result);
+        let claim = || (f.jobs()).claim_delivery("overlay", &proof, &edit, (true, true));
+        assert_eq!((claim().is_some(), claim().is_some()), (true, false));
+        // A stale call of the first recording does nothing for the second.
+        f.confirm("two", &session).await.unwrap_err();
+        f.confirm("two", &newer).await.unwrap();
+        f.capture
+            .cancel(cancel("two", &newer, "user_cancelled"))
+            .unwrap();
+        f.confirm("two", &newer).await.unwrap_err();
+        tick(Duration::from_secs(20)).await;
+        assert_eq!(sent.lock().unwrap().len(), 2);
+        assert!(drafts.try_recv().is_err());
+    });
+}
+
+// Keep: a repeat gesture ends the drafts of what its first press recorded, although its speech was
+// heard already.
+#[test]
+fn a_repeat_gesture_makes_no_drafts_of_its_first_press() {
+    run(async {
+        let asked = Arc::<Notify>::default();
+        let f = Fixture::with(Protocol::Json, false, |app| {
+            app.manage(RepeatPaste::default());
+            let speech = Hears("uno dos tres", asked.clone());
+            app.manage(Arc::new(speech) as Arc<dyn SegmentProvider>);
+        });
+        let hosted = HostedFixture::live(HostedModel::Gpt);
+        hosted.answer_with(|_| async { panic!("a request was sent") });
+        let mut drafts = take_drafts(&f.app, &hosted);
+        let (session, _) = press_armed(&f, "one").await;
+        for _ in 0..4 {
+            f.speak(2 * SECOND);
+            f.input.feed_samples(&f.capture, &vec![0.; SECOND]);
+        }
+        asked.notified().await;
+        assert_eq!(f.states("one"), ["transcribing"]);
+        assert!(f.app.state::<RepeatPaste>().claim("one").is_ok());
+        f.retire("one", &session).unwrap();
+        f.confirm("one", &session).await.unwrap_err();
+        tick(Duration::from_secs(20)).await;
+        assert!(hosted.store.read_accounts().is_empty());
+        assert!(drafts.try_recv().is_err());
+        f.check_gone().await;
+    });
 }

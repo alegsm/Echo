@@ -912,26 +912,12 @@ async fn preview(
                     continue;
                 }
                 generation = snapshot.generation;
-                if snapshot
-                    .pieces
-                    .iter()
-                    .flatten()
-                    .map(|piece| piece.result.transcript.len())
-                    .sum::<usize>()
-                    > MAX_TRANSCRIPT_BYTES
-                {
+                let Some((text, spans)) = stitching::assemble_within_limit(snapshot.pieces) else {
                     session.pending = None;
                     source = None;
                     queue = None;
                     continue;
-                }
-                let (text, spans) = stitching::assemble(snapshot.pieces);
-                if text.text.len() > MAX_TRANSCRIPT_BYTES {
-                    session.pending = None;
-                    source = None;
-                    queue = None;
-                    continue;
-                }
+                };
                 let current = Arc::new(Source::new(
                     text.text,
                     spans,
@@ -1104,6 +1090,10 @@ impl SegmentedDictation {
             }))
             .await??
         };
+        // A cancellation inside a poll of the pass ends the pass, so nothing looks for it again.
+        if canceled.try_recv() != Err(oneshot::error::TryRecvError::Empty) {
+            return Err(job_canceled());
+        }
         evaluation.skip(if source.text.len() > MAX_BYTES {
             Skip::TooLong
         } else {
