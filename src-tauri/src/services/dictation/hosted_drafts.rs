@@ -1,8 +1,10 @@
 //! Sends the drafts of one recording to a hosted model that the user also allowed to have them, one
 //! at a time. It knows nothing of how the speech is transcribed: whoever makes the drafts gives a
 //! `DraftFeed`, and whoever records gives a `Recording`. Speech makes them through a `DraftSource`,
-//! in a live recording and in `regular` alike. `preview` shows the edits. The app asks for none yet.
+//! in a live recording and in `regular` alike. `preview` shows the edits, and the dictation keeps the
+//! last valid answer for its release. The app asks for none yet.
 
+mod consumer;
 mod preview;
 mod regular;
 
@@ -25,6 +27,7 @@ use super::{ActiveJob, SegmentState, SegmentedDictation};
 use crate::services::polish::{words, Correction, Dispatch, Edit, Evaluation, Language};
 use crate::services::transcription_jobs::Newest;
 use crate::storage::MAX_TRANSCRIPT_BYTES;
+use consumer::Consumer;
 pub(crate) use preview::DraftTag;
 pub(super) use preview::Preview;
 pub(super) use regular::Regular;
@@ -142,8 +145,32 @@ impl DraftLink {
     }
 }
 
+/// The last valid answer of a hosted model to a draft of this recording. It stays when the text changes,
+/// because the text can come back.
+pub(super) struct Accepted {
+    draft: Arc<Draft>,
+    job_sequence: u64,
+    language: Language,
+    /// `None` when the model gave the same text back.
+    pub(super) edit: Option<Edit>,
+}
+
+impl Accepted {
+    /// Whether it answers exactly the final `text` of `job`, with the same ranges from Replacements,
+    /// under a permission that still holds.
+    pub(super) fn answers(&self, job: &ActiveJob, text: &str, writes: &[Range<usize>]) -> bool {
+        let ready = job.settings.correction.as_ref().map(|now| &now.ready);
+        self.job_sequence == job.job_sequence
+            && self.language == Language::for_job(&job.settings)
+            && self.draft.text == text
+            && self.draft.writes == writes
+            && ready.is_some_and(|ready| ready.gets_drafts() && !ready.revoked())
+    }
+}
+
 /// Gets the edit of the draft that is still the latest, or `None` when the model gave the same text
-/// back. It is called without any lock, and may end the recording.
+/// back. It is called without any lock, on a thread that is there for this alone, and may end the
+/// recording.
 pub(crate) type AcceptDraft = Arc<dyn Fn(&DraftRevision, Option<Edit>) + Send + Sync>;
 
 pub(crate) struct DraftFeed {
@@ -165,19 +192,21 @@ pub(crate) struct Recording {
 }
 
 /// What must still hold when a draft goes out and when its answer is used.
-struct Fence<'a> {
-    run: &'a SegmentedDictation,
-    job: &'a ActiveJob,
-    correction: &'a Correction,
+struct Fence {
+    run: Arc<SegmentedDictation>,
+    job: ActiveJob,
+    correction: Correction,
     newest: Newest,
     is_open: Box<dyn Fn() -> bool + Send + Sync>,
+    feed: DraftFeed,
+    consumer: Consumer,
     preview: Arc<Preview>,
     /// The one place for a request. It is taken only from before a request until that has let go of
     /// the model, so never while somebody takes the result. Closing it ends the drafts.
     turn: Arc<Semaphore>,
 }
 
-impl Fence<'_> {
+impl Fence {
     /// Does `work` until it is done, or until the job, the recording, the dictation or the permission
     /// is over.
     async fn guard(
@@ -211,19 +240,64 @@ impl Fence<'_> {
     /// The order of the locks is that of the final correction: the dictation, the jobs, and then
     /// whatever `check` takes. The signals of the recording and the feed are let go at once.
     fn admits(&self, source: impl Fn() -> bool, check: &dyn Fn() -> bool) -> bool {
-        let Ok(state) = self.run.state.lock() else {
-            return false;
-        };
-        takes_drafts(&state)
+        let state = self.run.state.lock();
+        state.is_ok_and(|state| self.admits_now(&state, source, check))
+    }
+
+    fn admits_now(
+        &self,
+        state: &SegmentState,
+        source: impl Fn() -> bool,
+        check: &dyn Fn() -> bool,
+    ) -> bool {
+        takes_drafts(state)
             && (self.is_open)()
             && (self.newest)()
             && source()
-            && self.run.jobs.polish_if_live(self.job, check)
+            && self.run.jobs.polish_if_live(&self.job, check)
+    }
+
+    /// Whether `now` is still the text of the recording, and nobody has closed the drafts.
+    fn is_latest(&self, now: &DraftRevision) -> bool {
+        let latest = &self.feed.latest;
+        latest.has_changed().is_ok() && *latest.borrow() == *now
+    }
+
+    /// Whether an answer to `now` may still be used.
+    fn takes_answer(&self, state: &SegmentState, now: &DraftRevision) -> bool {
+        let is_permitted = || !self.correction.ready.revoked();
+        self.admits_now(state, || self.is_latest(now), &is_permitted)
+    }
+
+    /// Keeps the valid answer to `now` for the release, if it may still be used. The dictation stays
+    /// locked until the answer is in its place, so no release can have taken that yet.
+    fn keep(&self, now: &DraftRevision, language: Language, edit: &Option<Edit>) -> bool {
+        let (Some(draft), Ok(mut state)) = (&now.draft, self.run.state.lock()) else {
+            return false;
+        };
+        let sequence = self.job.job_sequence;
+        let is_own = (state.job.as_ref()).is_some_and(|job| job.job_sequence == sequence);
+        if !is_own || !self.takes_answer(&state, now) {
+            return false;
+        }
+        state.accepted = Some(Accepted {
+            draft: draft.clone(),
+            job_sequence: sequence,
+            language,
+            edit: edit.clone(),
+        });
+        true
+    }
+
+    /// Whoever takes the result of `now`, if that may still be used.
+    fn receiver(&self, now: &DraftRevision) -> Option<AcceptDraft> {
+        let state = self.run.state.lock().ok()?;
+        (self.takes_answer(&state, now)).then(|| self.feed.accept.clone())
     }
 }
 
 fn takes_drafts(state: &SegmentState) -> bool {
-    SegmentedDictation::accepts_dispatch(state) && !state.interrupted
+    SegmentedDictation::accepts_dispatch(state) && !state.interrupted && !state.sealed
 }
 
 /// The latest draft and the digest of its text, if it is one to send.
@@ -244,13 +318,13 @@ impl SegmentedDictation {
     /// Corrects the drafts of this recording until it ends. Without a permission for drafts this
     /// answers `None`: nothing waits, runs or reads a key. Call it once, right after the job was
     /// admitted, because the final correction replaces the watch that is registered here.
-    pub(super) fn correct_drafts<'a>(
-        &'a self,
-        job: &'a ActiveJob,
+    pub(super) fn correct_drafts(
+        self: &Arc<Self>,
+        job: &ActiveJob,
         recording: Recording,
         feed: DraftFeed,
         preview: Arc<Preview>,
-    ) -> Option<impl Future<Output = ()> + Send + 'a> {
+    ) -> Option<impl Future<Output = ()> + Send> {
         let canceled = self.watch_drafts(job)?;
         let Recording {
             confirmed,
@@ -258,19 +332,21 @@ impl SegmentedDictation {
             is_open,
             ended,
         } = recording;
-        let fence = Fence {
-            run: self,
-            job,
-            correction: job.settings.correction.as_ref()?,
+        let mut open = feed.latest.clone();
+        let fence = Arc::new(Fence {
+            run: Arc::clone(self),
+            job: job.clone(),
+            correction: job.settings.correction.clone()?,
             newest,
             is_open,
+            feed,
+            consumer: Consumer::default(),
             preview,
             turn: Arc::new(Semaphore::new(1)),
-        };
-        let mut open = feed.latest.clone();
+        });
         Some(async move {
             let closed = pin!(async move { while open.changed().await.is_ok() {} });
-            let sending = pin!(send_drafts(&fence, confirmed, feed));
+            let sending = pin!(send_drafts(&fence, confirmed));
             fence.guard(canceled, ended, select(closed, sending)).await;
         })
     }
@@ -286,12 +362,12 @@ impl SegmentedDictation {
 }
 
 /// Goes on until nothing more may be sent. Whoever polls it ends it before that.
-async fn send_drafts(fence: &Fence<'_>, confirmed: Instant, feed: DraftFeed) {
+async fn send_drafts(fence: &Arc<Fence>, confirmed: Instant) {
     let Correction {
         ready,
         instructions,
-    } = fence.correction;
-    let DraftFeed { mut latest, accept } = feed;
+    } = &fence.correction;
+    let mut latest = fence.feed.latest.clone();
     let settings = &fence.job.settings;
     let language = Language::for_job(settings);
     let mut due = confirmed + DRAFT_EVERY;
@@ -322,7 +398,6 @@ async fn send_drafts(fence: &Fence<'_>, confirmed: Instant, feed: DraftFeed) {
         let Ok(turn) = fence.turn.try_acquire() else {
             return;
         };
-        let is_latest = || latest.has_changed().is_ok() && *latest.borrow() == now;
         let invoked = OnceLock::new();
         let mut evaluation = Evaluation::new(Some(ready), None);
         evaluation.preview();
@@ -331,7 +406,7 @@ async fn send_drafts(fence: &Fence<'_>, confirmed: Instant, feed: DraftFeed) {
         // A request that has left may finish while newer text waits. Until then only the latest
         // draft may go on.
         let may_go_on = |check: &dyn Fn() -> bool| {
-            fence.admits(|| invoked.get().is_some() || is_latest(), check)
+            fence.admits(|| invoked.get().is_some() || fence.is_latest(&now), check)
         };
         let edit = ready
             .evaluate_for(
@@ -363,8 +438,10 @@ async fn send_drafts(fence: &Fence<'_>, confirmed: Instant, feed: DraftFeed) {
         let shown = edit
             .as_ref()
             .and_then(|edit| fence.preview.edited(&now, edit.text()));
-        if is_valid && fence.admits(is_latest, &|| !ready.revoked()) {
-            accept(&now, edit);
+        if is_valid
+            && fence.keep(&now, language, &edit)
+            && fence.consumer.tell(fence, &now, edit).await
+        {
             if let Some(shown) = shown {
                 fence.preview.correct(shown);
             }

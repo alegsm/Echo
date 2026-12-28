@@ -467,6 +467,108 @@ fn commit_keeps_the_earlier_text_only_of_a_correction_that_changed_the_saved_tex
     );
 }
 
+// Keep: a hosted answer counts only while the permission that its recording froze still holds, also when
+// that ends while the commit waits for the storage. This is as true for an answer that changed nothing.
+// The speech is saved in any case, and only its own text can be pasted, once.
+#[test]
+fn a_hosted_answer_reaches_the_commit_only_under_the_permission_of_its_recording() {
+    use crate::{
+        services::{
+            dictation::corrections::{Choices, HostedAnswer},
+            polish::{Correction, Dispatch, HostedFixture, HostedModel::Gpt},
+        },
+        storage::test_support::{initialized, transcript},
+    };
+    const HEARD: &str = "um caminamos a la estación";
+    const EDIT: &str = "Caminamos a la estación.";
+    let temp = tempfile::tempdir().unwrap();
+    let storage = initialized(&temp.path().join("history.sqlite3"));
+    let jobs = TranscriptionJobs::default();
+    for is_changed in [true, false] {
+        for how in ["kept", "off", "another key", "another model", "canceled"] {
+            let id = &format!("{how}, changed: {is_changed}");
+            let hosted = HostedFixture::live(Gpt);
+            let ready = hosted.polish.ready().unwrap();
+            let edit = is_changed.then(|| {
+                hosted.reply(HEARD, EDIT, Arc::default());
+                let work = Dispatch {
+                    markers: Some(hosted.markers()),
+                    ..Dispatch::fixture()
+                };
+                let edit = ready.correct_for(HEARD, vec![], Some("es"), work);
+                tauri::async_runtime::block_on(edit).unwrap()
+            });
+            let answer = HostedAnswer {
+                activation: ready.activation().unwrap(),
+                is_changed,
+            };
+            let choices = Choices {
+                hosted: Some(answer),
+                ..Default::default()
+            };
+            let mut frozen = settings();
+            frozen.correction = Some(Correction::fixture(ready));
+            let job = jobs.admit_initial(request(id, "s", "a"), frozen).unwrap();
+            let mut row = transcript(id, "9998-01-01T00:00:00Z");
+            row.text = HEARD.into();
+            let (started, attempting) = std::sync::mpsc::sync_channel(0);
+            let result = std::thread::scope(|scope| {
+                // The storage is taken while the commit asks for it.
+                let held = storage.transcript_writer(None);
+                let pending = scope.spawn(|| {
+                    started.send(()).unwrap();
+                    let write = storage.corrected_transcript_writer(HEARD.into(), None, None);
+                    jobs.commit_transcript(&job, &mut row, edit, choices, true, write)
+                });
+                attempting.recv().unwrap();
+                match how {
+                    "off" => hosted.off(),
+                    "another key" => hosted.replace_key(Gpt),
+                    "another model" => hosted.switch(),
+                    "canceled" => drop(jobs.cancel("dashboard", "s", id).unwrap()),
+                    _ => {}
+                }
+                drop(held);
+                pending.join().unwrap()
+            });
+            let proof = AttemptProof {
+                intent_id: id.clone(),
+                session_id: "s".into(),
+                artifact_id: "a".into(),
+                transcript_id: id.clone(),
+            };
+            let claim = |text| jobs.claim_delivery("dashboard", &proof, text, (true, true));
+            let stored = storage.get_transcript(id).unwrap();
+            if how == "canceled" {
+                assert_eq!(result.unwrap_err().code, SttJobErrorCode::JobCanceled);
+                assert!(stored.is_none() && claim(HEARD).is_none() && claim(EDIT).is_none());
+                continue;
+            }
+            let (saved, (_, left)) = result.unwrap();
+            assert!(saved.is_ok(), "{id}");
+            assert_eq!(left, (how == "kept").then_some(answer), "{id}");
+            let is_edited = is_changed && how == "kept";
+            let (text, other) = if is_edited {
+                (EDIT, HEARD)
+            } else {
+                (HEARD, EDIT)
+            };
+            assert_eq!(
+                (stored.unwrap().record.text, &*row.text),
+                (text.into(), text)
+            );
+            let page = storage.list_history(200, None).unwrap();
+            let original = page.originals.get(id).map(String::as_str);
+            assert_eq!(original, is_edited.then_some(HEARD), "{id}");
+            assert!(claim(other).is_none(), "{id}");
+            assert_eq!(
+                (claim(text).is_some(), claim(text).is_some()),
+                (true, false)
+            );
+        }
+    }
+}
+
 // Keep: a saved entry gets the usage that comes late, whatever happens to its job from the write on.
 // A dictation that was canceled before the write saves nothing, so nothing is added to it.
 #[test]

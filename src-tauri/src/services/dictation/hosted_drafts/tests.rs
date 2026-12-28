@@ -28,11 +28,13 @@ use crate::services::transcription_jobs::TranscriptionJobs;
 use crate::storage::{
     test_support::transcript, CorrectionPurpose, CorrectionRequest, HostedFallback, LocalModel,
 };
-use futures_util::future::{join, FutureExt};
+use futures_util::future::{join, Either, FutureExt};
 use futures_util::StreamExt;
-use std::collections::BTreeMap;
+use std::cell::Cell;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{mpsc, Mutex};
+use std::thread::ThreadId;
 use tokio::runtime::Handle;
 use tokio::sync::{oneshot, Notify};
 use tokio::time::{advance, sleep, sleep_until};
@@ -43,6 +45,18 @@ const MODEL: HostedModel = HostedModel::Gpt;
 const REAL_LIMIT: Duration = Duration::from_secs(10);
 
 type Act = Box<dyn FnOnce() + Send>;
+
+/// What does `first`, tells the test, and does not return before that lets it.
+fn holding(first: impl FnOnce() + Send + 'static) -> (Act, Held) {
+    let (here, arrived) = oneshot::channel();
+    let (go_on, waits) = mpsc::channel();
+    let act = move || {
+        first();
+        let _ = here.send(());
+        let _ = waits.recv_timeout(REAL_LIMIT);
+    };
+    (Box::new(act), Held { arrived, go_on })
+}
 
 /// Holds whoever is told the next text of one kind, or lets that text do something. It also wakes the
 /// test that waits for what a log says.
@@ -55,14 +69,9 @@ struct Told {
 impl Told {
     /// Holds the overlay while it is told of the next "speech", "edit" or "status".
     fn hold(&self, kind: &'static str) -> Held {
-        let (here, arrived) = oneshot::channel();
-        let (go_on, waits) = mpsc::channel();
-        let act = move || {
-            let _ = here.send(());
-            let _ = waits.recv_timeout(REAL_LIMIT);
-        };
-        *self.next.lock().unwrap() = Some((kind, Box::new(act)));
-        Held { arrived, go_on }
+        let (act, held) = holding(|| {});
+        *self.next.lock().unwrap() = Some((kind, act));
+        held
     }
 
     /// Like `hold`, and once the overlay goes on it runs `end` itself. Then it is held again.
@@ -110,7 +119,7 @@ impl Told {
     }
 }
 
-/// An overlay that does not return before the test lets it.
+/// Somebody who does not return before the test lets them.
 struct Held {
     arrived: oneshot::Receiver<()>,
     go_on: mpsc::Sender<()>,
@@ -123,7 +132,56 @@ impl Held {
 
     fn let_go(self) {
         let was_held = self.go_on.send(());
-        was_held.expect("the overlay did not wait for the test");
+        was_held.expect("nobody waited for the test");
+    }
+}
+
+/// How many results were handed over, and how many of these the scheduler knows to be over. Only then
+/// may the clock go on, which waits for no thread of anybody else.
+struct Handovers {
+    /// The thread of the test, where the scheduler runs as well.
+    home: ThreadId,
+    runtime: Handle,
+    returned: AtomicUsize,
+    known: watch::Sender<usize>,
+}
+
+impl Handovers {
+    fn new() -> Self {
+        Self {
+            home: std::thread::current().id(),
+            runtime: Handle::current(),
+            returned: AtomicUsize::new(0),
+            known: watch::Sender::new(0),
+        }
+    }
+
+    /// Whoever was told returns. The scheduler waits for that by then, because another task had its turn
+    /// after it, so it surely wakes once more.
+    fn note_return(&self) {
+        let (here, waits) = mpsc::channel();
+        self.runtime.spawn(async move {
+            let _ = here.send(());
+        });
+        let _ = waits.recv_timeout(REAL_LIMIT);
+        self.returned.fetch_add(1, SeqCst);
+    }
+
+    /// Somebody asks whether the recording is the newest, as the scheduler does whenever it wakes.
+    fn note_step(&self) {
+        if std::thread::current().id() == self.home {
+            let returned = self.returned.load(SeqCst);
+            self.known
+                .send_if_modified(|known| std::mem::replace(known, returned) != returned);
+        }
+    }
+
+    /// Waits until the scheduler goes on after this many handovers, while the clock stands still.
+    async fn reach(&self, count: usize) {
+        let mut known = self.known.subscribe();
+        let is_known = async { known.wait_for(|known| *known >= count).await.map(drop) };
+        told(is_known).await.unwrap();
+        settle().await;
     }
 }
 
@@ -171,6 +229,24 @@ impl SegmentProvider for Speech {
 type Accept = dyn Fn(&DraftRevision, Option<Edit>) + Send + Sync;
 type Log<T> = Arc<Mutex<Vec<T>>>;
 
+/// A result that was handed over: the revision, the edit and what Replacements wrote in the draft.
+#[derive(Clone)]
+struct Taken {
+    revision: u64,
+    edit: Option<String>,
+    writes: Vec<Range<usize>>,
+}
+
+impl Taken {
+    fn new(now: &DraftRevision, edit: Option<Edit>) -> Self {
+        Self {
+            revision: now.revision,
+            edit: edit.map(|edit| edit.text().to_owned()),
+            writes: now.draft.as_ref().unwrap().writes.clone(),
+        }
+    }
+}
+
 /// What the model does with a text.
 type Model = Box<dyn Fn(&str) -> (Duration, HostedReply) + Send + Sync>;
 
@@ -197,10 +273,10 @@ struct Rig {
     model: Mutex<Model>,
     /// Each request, with the milliseconds since the confirmation.
     sent: Log<(u64, String)>,
-    /// Each result that was handed over: its revision and its edit.
-    accepted: Log<(u64, Option<String>)>,
-    /// The ranges that Replacements had written in the draft of each of them.
-    writes: Log<Vec<Range<usize>>>,
+    taken: Log<Taken>,
+    handovers: Handovers,
+    /// Closes when nothing can hand a result over any more.
+    over: watch::Receiver<()>,
     /// What the overlay was told.
     shown: Log<LivePreviewEvent>,
     told: Told,
@@ -209,6 +285,9 @@ struct Rig {
     /// Runs once, when an answer has passed every check of the correction and the scheduler asks a
     /// last time whether it may hand it over. The dictation is locked then.
     on_last_check: Mutex<Option<Act>>,
+    /// Runs once, when the thread of whoever takes the results asks again right before it tells them.
+    /// The dictation is locked then.
+    on_recheck: Mutex<Option<Act>>,
     /// Runs once, inside the next handover.
     on_accept: Mutex<Option<Act>>,
 }
@@ -321,6 +400,7 @@ impl Rig {
         });
         let is_newest = Arc::new(AtomicBool::new(true));
         let newest = is_newest.clone();
+        let (alive, over) = watch::channel(());
         let rig = Arc::new(Self {
             hosted,
             ready,
@@ -340,12 +420,14 @@ impl Rig {
                 (Duration::ZERO, HostedReply::Edit(corrected(text)))
             })),
             sent: Default::default(),
-            accepted: Default::default(),
-            writes: Default::default(),
+            taken: Default::default(),
+            handovers: Handovers::new(),
+            over,
             shown: Default::default(),
             told: Default::default(),
             on_answer: Default::default(),
             on_last_check: Default::default(),
+            on_recheck: Default::default(),
             on_accept: Default::default(),
         });
         let asked = Arc::downgrade(&rig);
@@ -366,6 +448,7 @@ impl Rig {
         });
         let taker = Arc::downgrade(&rig);
         let accept: AcceptDraft = Arc::new(move |now, edit| {
+            let _ = &alive;
             let rig = taker.upgrade().unwrap();
             // Whoever is called may use the dictation. Only the overlay's own thread may hold it for
             // a moment.
@@ -374,13 +457,11 @@ impl Rig {
                 assert!(std::time::Instant::now() < limit, "the dictation is held");
                 std::thread::yield_now();
             }
-            let text = edit.map(|edit| edit.text().to_owned());
-            rig.accepted.lock().unwrap().push((now.revision, text));
+            rig.taken.lock().unwrap().push(Taken::new(now, edit));
             rig.told.news.send_replace(());
-            let draft = now.draft.as_ref().unwrap();
-            rig.writes.lock().unwrap().push(draft.writes.clone());
             let act = rig.on_accept.lock().unwrap().take();
             act.into_iter().for_each(|act| act());
+            rig.handovers.note_return();
         });
         *rig.sink.lock().unwrap() = Arc::downgrade(&accept);
         let (asked, shows) = (Arc::downgrade(&rig), Arc::downgrade(&rig));
@@ -394,11 +475,18 @@ impl Rig {
             confirmed: Box::new(|| {}),
             newest: Arc::new(move || {
                 if let Some(rig) = asked.upgrade() {
+                    rig.handovers.note_step();
                     if rig.run.state.try_lock().is_ok() {
                         rig.steps.fetch_add(1, SeqCst);
                     } else {
                         rig.looks.fetch_add(1, SeqCst);
-                        rig.note_last_check();
+                        // Whatever belongs to the runtime knows it, also a thread for blocking work.
+                        if Handle::try_current().is_ok() {
+                            rig.note_last_check();
+                        } else {
+                            let act = rig.on_recheck.lock().unwrap().take();
+                            act.into_iter().for_each(|act| act());
+                        }
                     }
                 }
                 newest.load(SeqCst)
@@ -492,7 +580,22 @@ impl Rig {
     }
 
     fn accepted(&self) -> Vec<(u64, Option<String>)> {
-        self.accepted.lock().unwrap().clone()
+        let taken = self.taken.lock().unwrap().clone();
+        let rows = taken.into_iter().map(|taken| (taken.revision, taken.edit));
+        rows.collect()
+    }
+
+    /// Waits until the scheduler goes on after this many handovers.
+    async fn hands(&self, count: usize) {
+        self.handovers.reach(count).await;
+    }
+
+    /// Waits until nothing can hand a result over any more: neither the scheduler nor whoever is still
+    /// on the way to be told.
+    async fn is_over(&self) {
+        let mut over = self.over.clone();
+        told(async { while over.changed().await.is_ok() {} }).await;
+        assert!(!self.takes());
     }
 
     /// How many keys were read.
@@ -662,9 +765,43 @@ async fn until(done: impl Fn() -> bool) {
     }
 }
 
+thread_local! {
+    /// Whether the clock of this test stands still anyway. Then nothing else has to hold it.
+    static IS_HELD: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs one case with a clock that only the test moves and a single thread for blocking work, which
+/// reads the keys and tells the overlay. Like `finished`, it answers once nothing does that any more.
+fn crowded<T>(case: impl Future<Output = T>) -> T {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        // The other one holds the clock, and ends a case that hangs.
+        .max_blocking_threads(2)
+        .build()
+        .unwrap();
+    IS_HELD.set(true);
+    let done = runtime.block_on(async {
+        let (_running, ended) = mpsc::channel::<()>();
+        let watchdog = tokio::task::spawn_blocking(move || {
+            let _ = ended.recv_timeout(2 * REAL_LIMIT);
+        });
+        match select(pin!(case), watchdog).await {
+            Either::Left((done, _)) => done,
+            Either::Right(_) => panic!("the case waits for something that never comes"),
+        }
+    });
+    drop(runtime);
+    IS_HELD.set(false);
+    done
+}
+
 /// Waits for what another thread tells, while the clock stands still. When nothing comes the clock
 /// goes on, and `paused` ends the test.
 async fn told<T>(signal: impl Future<Output = T>) -> T {
+    if IS_HELD.get() {
+        return signal.await;
+    }
     let (done, waits) = mpsc::channel::<()>();
     let hold = tokio::task::spawn_blocking(move || {
         let _ = waits.recv_timeout(REAL_LIMIT);
@@ -698,14 +835,17 @@ fn drafts_go_out_five_seconds_after_the_confirmation_and_after_each_other() {
         rig.at(4_999).await;
         assert_eq!(rig.lookups(), 0);
         rig.at(6_000).await;
+        rig.hands(1).await;
         rig.says(&said("evening"));
         rig.at(7_000).await;
         rig.says(&said("at noon"));
         rig.at(12_000).await;
+        rig.hands(2).await;
         rig.says(&eleven);
         rig.at(16_500).await;
         rig.says(&said("at night"));
         rig.at(40_000).await;
+        rig.hands(3).await;
         let expected = [
             (5_000, said("morning")),
             (10_000, said("at noon")),
@@ -842,6 +982,7 @@ fn a_waiting_draft_that_is_taken_back_is_not_sent() {
 
             rig.says(&said("morning"));
             rig.at(31_000).await;
+            rig.hands(1).await;
             assert_eq!(rig.sent(), [(30_000, said("morning"))], "{moment}");
             let edit = Some(corrected(&said("morning")));
             assert_eq!(rig.accepted(), [(3, edit)], "{moment}");
@@ -860,7 +1001,7 @@ fn the_next_draft_waits_from_the_request_and_not_from_the_lookup() {
         let go_on = rig.stall().await;
         pass(1).await;
         drop(go_on);
-        until(|| rig.accepted().len() == 1).await;
+        rig.hands(1).await;
         rig.says(&said("evening"));
         rig.at(11_998).await;
         assert_eq!(rig.lookups(), 1);
@@ -871,6 +1012,7 @@ fn the_next_draft_waits_from_the_request_and_not_from_the_lookup() {
         assert_eq!((rig.lookups(), rig.sent().len()), (2, 1));
         rig.says(&said("at noon"));
         rig.at(31_000).await;
+        rig.hands(2).await;
         let expected = [(6_999, said("morning")), (30_000, said("at noon"))];
         assert_eq!(rig.sent(), expected);
         assert_eq!(rig.requests().len(), 2);
@@ -905,7 +1047,7 @@ fn a_draft_that_changed_during_the_lookup_is_not_sent() {
             }
             assert!(rig.sent().is_empty(), "{case}");
             drop(go_on);
-            until(|| rig.accepted().len() == 1).await;
+            rig.hands(1).await;
             rig.at(30_000).await;
             let sent = if case == "another text" { &b } else { &a };
             assert_eq!(rig.texts(), [sent.as_str()], "{case}");
@@ -942,6 +1084,7 @@ fn newer_text_drops_the_answer_and_no_text_goes_twice() {
             rig.says(&said(&format!("at noon plus {minute}")));
         }
         rig.at(40_000).await;
+        rig.hands(1).await;
         let expected = [
             (5_000, a),
             (14_000, said("at noon")),
@@ -978,7 +1121,7 @@ fn a_waiting_draft_goes_out_once_the_place_is_free() {
         assert_eq!((rig.lookups(), rig.sent().len()), (1, 0));
         assert!(rig.requests().is_empty());
         drop(go_on);
-        until(|| rig.accepted().len() == 1).await;
+        rig.hands(1).await;
         rig.at(60_000).await;
         assert_eq!(rig.sent(), [(19_999, said("evening"))]);
         assert_eq!((rig.lookups(), rig.requests().len()), (2, 1));
@@ -1009,6 +1152,7 @@ fn a_waiting_draft_goes_out_once_the_permission_is_free() {
         assert_eq!(rig.steps.load(SeqCst) - steps, 1);
         rig.at(20_000).await;
         assert!(other.await.unwrap().is_some());
+        rig.hands(1).await;
         assert_eq!(rig.sent()[1..], [(6_000, said("evening"))]);
         assert_eq!(rig.accepted().len(), 1);
     });
@@ -1151,6 +1295,11 @@ fn a_permission_that_ends_right_before_the_handover_keeps_the_answer_back() {
             *rig.on_last_check.lock().unwrap() = Some(Box::new(act));
             rig.says(&said("morning"));
             rig.at(20_000).await;
+            if ends {
+                rig.is_over().await;
+            } else {
+                rig.hands(1).await;
+            }
 
             assert!(rig.on_last_check.lock().unwrap().is_none(), "{case}");
             assert_eq!(rig.ready.as_ref().unwrap().revoked(), ends, "{case}");
@@ -1163,19 +1312,32 @@ fn a_permission_that_ends_right_before_the_handover_keeps_the_answer_back() {
     });
 }
 
-// Keep: whoever takes an edit may end the recording with it.
+thread_local! {
+    /// Goes with the thread that it was set on.
+    static ENDS_WITH_THREAD: Cell<Option<oneshot::Sender<()>>> = const { Cell::new(None) };
+}
+
+// Keep: whoever takes an edit may end the recording with it. Nothing of the drafts is left then, not
+// even the thread that told of the edit.
 #[test]
 fn whoever_takes_an_edit_may_end_the_recording() {
     paused(async {
         for (how, _) in ENDS {
             let rig = Rig::started().await;
             let ending = Arc::downgrade(&rig);
-            let act = move || end(&ending.upgrade().unwrap(), how);
+            let (runs, ended) = oneshot::channel();
+            let act = move || {
+                ENDS_WITH_THREAD.set(Some(runs));
+                end(&ending.upgrade().unwrap(), how);
+            };
             *rig.on_accept.lock().unwrap() = Some(Box::new(act));
             rig.says(&said("morning"));
             rig.at(6_000).await;
+            rig.told.when(|| rig.accepted().len() == 1).await;
             rig.says(&said("evening"));
             rig.at(20_000).await;
+            rig.is_over().await;
+            assert!(told(ended).await.is_err(), "{how}");
             assert_eq!((rig.reads(), rig.takes()), (false, false), "{how}");
             assert_eq!(rig.accepted().len(), 1, "{how}");
             assert_eq!(rig.sent().len(), 1, "{how}");
@@ -1208,9 +1370,12 @@ fn every_request_counts_and_only_valid_answers_are_handed_over() {
         });
         for turn in 0..8 {
             rig.at(turn * 5_000 + 4_000).await;
+            // Only the first two answers are valid before the last one.
+            rig.hands(turn.min(2) as usize).await;
             rig.write(&said(&format!("at {turn}")), first(2));
         }
         rig.at(60_000).await;
+        rig.hands(3).await;
         let times: Vec<_> = rig.sent().into_iter().map(|(at, _)| at).collect();
         assert_eq!(times, (1..9).map(|turn| turn * 5_000).collect::<Vec<_>>());
         let last = Some(corrected(&said("at 7")));
@@ -1232,7 +1397,7 @@ fn every_request_counts_and_only_valid_answers_are_handed_over() {
 }
 
 // Keep: a recording sends no more drafts than History can count, and the final text has a place of
-// its own after them.
+// its own after them. One thread tells of all their answers.
 #[test]
 fn the_last_draft_leaves_a_place_for_the_final_text() {
     paused(async {
@@ -1241,23 +1406,30 @@ fn the_last_draft_leaves_a_place_for_the_final_text() {
         let mut frozen = settings(correction);
         frozen.usage = rig.usage.clone();
         let job = rig.jobs.admit_initial(request(), frozen).unwrap();
+        rig.run.state.lock().unwrap().job = Some(job.clone());
         let (feed, latest) = watch::channel(DraftRevision {
             revision: 0,
             draft: None,
         });
-        let accepted = Arc::<AtomicUsize>::default();
-        let count = accepted.clone();
+        let handovers = Arc::new(Handovers::new());
+        let (count, steps) = (handovers.clone(), handovers.clone());
+        let threads = Arc::<Mutex<HashSet<ThreadId>>>::default();
+        let tells = threads.clone();
         // Nothing but the scheduler ends this recording, which is longer than any the app makes.
         let recording = Recording {
             confirmed: Instant::now(),
-            newest: Arc::new(|| true),
+            newest: Arc::new(move || {
+                steps.note_step();
+                true
+            }),
             is_open: Box::new(|| true),
             ended: Box::pin(std::future::pending()),
         };
         let feed_of_drafts = DraftFeed {
             latest,
             accept: Arc::new(move |_, _| {
-                count.fetch_add(1, SeqCst);
+                tells.lock().unwrap().insert(std::thread::current().id());
+                count.note_return();
             }),
         };
         let preview = Preview::new(
@@ -1273,6 +1445,8 @@ fn the_last_draft_leaves_a_place_for_the_final_text() {
             .run
             .correct_drafts(&job, recording, feed_of_drafts, preview);
         let speech = async {
+            // Each text is there well before it goes out, and stays until its answer is told.
+            sleep(Duration::from_secs(1)).await;
             for revision in 1..=130 {
                 let draft = Draft {
                     text: said(&format!("at {revision}")),
@@ -1283,11 +1457,13 @@ fn the_last_draft_leaves_a_place_for_the_final_text() {
                     draft: Some(Arc::new(draft)),
                 });
                 sleep(Duration::from_secs(5)).await;
+                handovers.reach(rig.sent().len()).await;
             }
         };
         join(speech, drafts.unwrap()).await;
         assert_eq!(rig.sent().len(), 120);
-        assert_eq!(accepted.load(SeqCst), 120);
+        assert_eq!(handovers.returned.load(SeqCst), 120);
+        assert_eq!(threads.lock().unwrap().len(), 1);
         assert!(rig.correct_final(&said("in the end")).await.is_some());
         let mut expected = vec![(CorrectionPurpose::Preview, "succeeded"); 120];
         expected.push((CorrectionPurpose::Final, "succeeded"));
@@ -1471,17 +1647,13 @@ impl Heard {
         settle().await;
     }
 
-    /// The user stops, the provider ends `span` with `text`, and the dictation is released.
-    async fn release(
-        &mut self,
-        span: usize,
-        text: &str,
-    ) -> Result<DictationCompletion, SttJobError> {
+    /// The user stops. Answers the audio for the release.
+    async fn stops(&mut self) -> NativeAudioArtifact {
         self.read().await;
         self.rig.input.stop();
         self.rig.input.finish();
         tick(Duration::from_millis(500)).await;
-        let audio = NativeAudioArtifact {
+        NativeAudioArtifact {
             stopped_at: None,
             is_complete: true,
             metadata: AudioArtifactMetadata {
@@ -1497,9 +1669,34 @@ impl Heard {
                 channel_count: 1,
             },
             segments: Vec::new().into(),
-        };
+        }
+    }
+
+    /// The user stops and the dictation is released, while the provider ends `span` with `text`.
+    async fn release(
+        &mut self,
+        span: usize,
+        text: &str,
+    ) -> Result<DictationCompletion, SttJobError> {
+        let audio = self.stops().await;
         let last = self.peer.finish(span, text);
         let (released, ()) = join(self.rig.run.release(&audio), last).await;
+        released.map(|(_, completion)| completion)
+    }
+
+    /// The same for an `act` that must come between the last words and the release, which therefore
+    /// waits for the end of the speech here.
+    async fn release_after(
+        &mut self,
+        span: usize,
+        text: &str,
+        act: impl FnOnce(),
+    ) -> Result<DictationCompletion, SttJobError> {
+        let audio = self.stops().await;
+        self.peer.finish(span, text).await;
+        self.rig.ends().await;
+        act();
+        let released = self.rig.run.release(&audio).await;
         released.map(|(_, completion)| completion)
     }
 }
@@ -1552,7 +1749,7 @@ fn the_whole_speech_goes_out_with_the_replacements_of_a_release() {
                 heard.at(4_999).await;
                 assert_eq!(heard.rig.lookups(), 0, "{case}");
                 heard.at(5_000).await;
-                heard.sends(1).await;
+                heard.rig.hands(1).await;
 
                 // One word less, and then more than before.
                 assert_eq!(words(&format!("{first} {short}")), 11, "{case}");
@@ -1563,12 +1760,12 @@ fn the_whole_speech_goes_out_with_the_replacements_of_a_release() {
                 heard.interim(2, more).await;
                 // The overlay has just been told, so this waits for its next turn.
                 heard.at(11_100).await;
-                heard.sends(2).await;
+                heard.rig.hands(2).await;
                 heard.interim(2, &format!("{more} {more}")).await;
                 heard.at(16_099).await;
                 assert_eq!(heard.rig.lookups(), 2, "{case}");
                 heard.at(16_100).await;
-                heard.sends(3).await;
+                heard.rig.hands(3).await;
 
                 let rig = &heard.rig;
                 let expected = [
@@ -1577,12 +1774,11 @@ fn the_whole_speech_goes_out_with_the_replacements_of_a_release() {
                     (16_100, format!("{whole} {more} {more}")),
                 ];
                 assert_eq!(rig.sent(), expected, "{case}");
-                until(|| rig.accepted().len() == 3).await;
                 let edits = rig.accepted().into_iter().map(|(_, edit)| edit.unwrap());
                 let expected = expected.iter().map(|(_, text)| corrected(text));
                 assert!(edits.eq(expected), "{case}");
-                for writes in rig.writes.lock().unwrap().iter() {
-                    let written = writes.iter().map(|range| &whole[range.clone()]);
+                for taken in rig.taken.lock().unwrap().iter() {
+                    let written = taken.writes.iter().map(|range| &whole[range.clone()]);
                     assert!(written.eq(["Ñova Lumen"]), "{case}");
                 }
                 let preview = (CorrectionPurpose::Preview, "succeeded");
@@ -1666,10 +1862,11 @@ fn speech_beyond_a_limit_is_never_sent_in_part() {
             if fits {
                 heard.sends(1).await;
                 assert!(heard.rig.texts() == [whole.as_str()], "{case}");
-                until(|| heard.rig.accepted().len() == 1).await;
+                heard.rig.hands(1).await;
                 assert_eq!(heard.rig.requests(), [preview], "{case}");
                 let ranges = raw.matches("casa").count();
-                assert_eq!(heard.rig.writes.lock().unwrap()[0].len(), ranges, "{case}");
+                let written = heard.rig.taken.lock().unwrap()[0].writes.len();
+                assert_eq!(written, ranges, "{case}");
             } else {
                 heard.at(6_000).await;
                 assert_eq!(heard.rig.lookups(), 0, "{case}");
@@ -1686,6 +1883,18 @@ fn speech_beyond_a_limit_is_never_sent_in_part() {
             }
             let released = heard.release(0, raw.trim()).await.unwrap();
             assert!(released.provider.transcript == whole, "{case}");
+            // The answer to a draft that fits is reused. The final text has limits of its own, which
+            // allow more ranges.
+            let is_corrected = fits || case == "257 ranges";
+            let edit = released.edit.as_ref().map(|edit| edit.text());
+            let expected = is_corrected.then(|| corrected(&whole));
+            assert!(edit == expected.as_deref(), "{case}");
+            let notice = (!is_corrected).then_some(Notice::Skipped);
+            assert_eq!(released.correction_notice, notice, "{case}");
+            let mut rows = vec![PREVIEW];
+            rows.extend((case == "257 ranges").then_some(FINAL));
+            assert_eq!(heard.rig.requests(), rows, "{case}");
+            assert_eq!(heard.rig.lookups(), rows.len(), "{case}");
         }
     });
 }
@@ -1813,6 +2022,7 @@ fn a_late_lookup_or_answer_never_brings_an_older_draft_back() {
                         heard.sends(1).await;
                     }
                     heard.at(20_000).await;
+                    heard.rig.hands(usize::from(again)).await;
 
                     let rig = &heard.rig;
                     let sent = usize::from(again || moment == "transport");
@@ -2065,11 +2275,15 @@ enum Answer {
     Stumbles,
 }
 
+const REPAIRED: &str = "every word was repaired";
+
 /// Speech recognition that answers a piece once the test has said what it holds. A repair waits for a
 /// permit and never has the words of the pieces it covers.
 struct Answers {
     pieces: watch::Sender<BTreeMap<u8, Answer>>,
     repairs: Semaphore,
+    /// What it hears in the whole recording. Without this it fails.
+    whole: Mutex<Option<String>>,
 }
 
 impl SegmentProvider for Answers {
@@ -2109,17 +2323,20 @@ impl SegmentProvider for Answers {
     ) -> ProviderFuture<'_> {
         Box::pin(async move {
             self.repairs.acquire().await.unwrap().forget();
-            Ok(heard(&settings, "repaired words".into()))
+            Ok(heard(&settings, REPAIRED.into()))
         })
     }
 
     fn transcribe_whole(
         &self,
-        _: FrozenJobSettings,
+        settings: FrozenJobSettings,
         _: NativeAudioArtifact,
         _: DispatchGate,
     ) -> ProviderFuture<'_> {
-        Box::pin(async { Err(broken()) })
+        Box::pin(async move {
+            let whole = self.whole.lock().unwrap().clone();
+            whole.map(|text| heard(&settings, text)).ok_or_else(broken)
+        })
     }
 }
 
@@ -2151,9 +2368,10 @@ struct Pieces {
     confirmed: Arc<Mutex<Instant>>,
     /// How long the model takes for each request.
     delay: Arc<Mutex<Duration>>,
+    /// Whether the model gives every text back as it is.
+    changes_nothing: Arc<AtomicBool>,
     sent: Log<(u64, String)>,
-    accepted: Log<Option<String>>,
-    writes: Log<Vec<Range<usize>>>,
+    taken: Log<Taken>,
     /// What the overlay was told.
     shown: Log<PartialTranscriptEvent>,
     told: Arc<Told>,
@@ -2208,17 +2426,14 @@ impl Pieces {
         let mut reservation = capture.reserve(owner("overlay"), intent).unwrap();
         reservation.route = Some(route.clone());
         reservation.replacements = replacements.clone();
-        let (accepted, writes) = (Log::default(), Log::default());
+        let taken = Log::default();
         let handed = Arc::<Notify>::default();
         let on_accept = Arc::<Mutex<Option<Act>>>::default();
         if takes {
-            let (edits, ranges) = (Arc::clone(&accepted), Arc::clone(&writes));
+            let takes = Arc::clone(&taken);
             let (tells, acts) = (handed.clone(), on_accept.clone());
             let accept: AcceptDraft = Arc::new(move |now, edit| {
-                let text = edit.map(|edit| edit.text().to_owned());
-                edits.lock().unwrap().push(text);
-                let draft = now.draft.as_ref().unwrap();
-                ranges.lock().unwrap().push(draft.writes.clone());
+                takes.lock().unwrap().push(Taken::new(now, edit));
                 let act = acts.lock().unwrap().take();
                 act.into_iter().for_each(|act| act());
                 tells.notify_one();
@@ -2239,6 +2454,7 @@ impl Pieces {
         let answers = Arc::new(Answers {
             pieces: Default::default(),
             repairs: Semaphore::new(0),
+            whole: Default::default(),
         });
         let (admits, frozen) = (jobs.clone(), (*route).clone());
         let admitted = Arc::<Notify>::default();
@@ -2271,9 +2487,16 @@ impl Pieces {
         let confirmed = Arc::new(Mutex::new(Instant::now()));
         let (delay, sent) = (Arc::<Mutex<Duration>>::default(), Log::default());
         let (clock, wait, log) = (confirmed.clone(), delay.clone(), Arc::clone(&sent));
+        let changes_nothing = Arc::<AtomicBool>::default();
+        let is_same = changes_nothing.clone();
         hosted.answer_with(move |text: String| {
             let at = clock.lock().unwrap().elapsed().as_millis() as u64;
-            let (wait, reply) = (*wait.lock().unwrap(), corrected(&text));
+            let wait = *wait.lock().unwrap();
+            let reply = if is_same.load(SeqCst) {
+                text.clone()
+            } else {
+                corrected(&text)
+            };
             log.lock().unwrap().push((at, text));
             async move {
                 sleep(wait).await;
@@ -2291,9 +2514,9 @@ impl Pieces {
             cut: SegmentCutKind::QuietWindow,
             confirmed,
             delay,
+            changes_nothing,
             sent,
-            accepted,
-            writes,
+            taken,
             shown,
             told,
             admitted,
@@ -2437,7 +2660,14 @@ impl Pieces {
     }
 
     fn accepted(&self) -> Vec<Option<String>> {
-        self.accepted.lock().unwrap().clone()
+        let taken = self.taken.lock().unwrap().clone();
+        taken.into_iter().map(|taken| taken.edit).collect()
+    }
+
+    /// Waits for the end of the next handover, while the clock stands still. The scheduler goes on
+    /// after that, and the edit shows only then.
+    async fn hands(&self) {
+        told(self.handed.notified()).await;
     }
 
     fn lookups(&self) -> usize {
@@ -2503,25 +2733,29 @@ fn pieces_go_out_as_the_text_that_their_release_corrects() {
             p.at(4_999).await;
             assert_eq!(p.lookups(), 0, "{whole}");
             p.at(6_000).await;
+            p.hands().await;
+            let shows_edit = || p.texts().last().is_some_and(|text| text.3);
+            p.told.when(shows_edit).await;
             p.records(5, &[1]);
             p.says(4, Some(more)).await;
             p.at(12_000).await;
+            p.hands().await;
             let longer = format!("{whole} {more}");
-            let mut expected = vec![(5_000, whole.to_owned()), (10_000, longer.clone())];
+            let expected = [(5_000, whole.to_owned()), (10_000, longer.clone())];
             assert_eq!(p.sent(), expected);
             let edits = [whole, &longer].map(|text| Some(corrected(text)));
             assert_eq!(p.accepted(), edits);
-            for writes in p.writes.lock().unwrap().iter() {
-                let written = writes.iter().map(|range| &whole[range.clone()]);
+            for taken in p.taken.lock().unwrap().iter() {
+                let written = taken.writes.iter().map(|range| &whole[range.clone()]);
                 assert!(written.eq(["Ñova Lumen"]), "{whole}");
             }
 
             p.stop();
             let released = p.release(5, &[1]).await;
             assert_eq!(released, (longer.clone(), Some(corrected(&longer))));
-            expected.push((12_000, longer));
+            // It is that very text, so its answer is there already.
             assert_eq!(p.sent(), expected);
-            assert_eq!(p.requests(), [PREVIEW, PREVIEW, FINAL], "{whole}");
+            assert_eq!((p.lookups(), p.requests()), (2, vec![PREVIEW; 2]));
         }
     });
 }
@@ -2563,7 +2797,7 @@ fn the_gesture_alone_starts_the_clock_of_the_pieces() {
             p.at(4_999).await;
             assert_eq!(p.lookups(), 0, "{case}");
             p.at(5_000).await;
-            p.handed.notified().await;
+            p.hands().await;
             assert_eq!(p.accepted().len(), 1, "{case}");
             assert_eq!(p.sent(), [(5_000, said("morning"))], "{case}");
         }
@@ -2695,6 +2929,7 @@ fn a_missing_piece_takes_the_draft_back_whatever_follows_it() {
 
                 p.says(1, Some(missing)).await;
                 p.at(25_000).await;
+                p.hands().await;
                 let whole = format!("{first}{missing}");
                 sent.push((20_000, whole.clone()));
                 assert_eq!(p.sent(), sent, "{case}");
@@ -2760,13 +2995,16 @@ fn only_new_words_drop_the_answer_to_a_draft_of_pieces() {
         p.lands(|| p.answers.repairs.add_permits(1)).await;
         assert!(p.accepted().is_empty(), "the request is still under way");
         p.at(13_000).await;
+        p.hands().await;
         let whole = format!("{first} in the rain");
         assert_eq!(p.sent(), [(5_000, first), (10_000, whole.clone())]);
         assert_eq!(p.accepted(), [Some(corrected(&whole))]);
         p.at(30_000).await;
         assert_eq!(p.requests(), [PREVIEW; 2]);
         p.stop();
-        assert_eq!(p.release(5, &[4]).await.0, "repaired words");
+        let edit = Some(corrected(REPAIRED));
+        assert_eq!(p.release(5, &[4]).await, (REPAIRED.into(), edit));
+        assert_eq!(p.requests(), [PREVIEW, PREVIEW, FINAL]);
     });
 }
 
@@ -2885,41 +3123,592 @@ fn a_release_right_after_the_stop_gets_the_model_from_the_last_draft() {
     });
 }
 
-// Keep: a release never waits for whoever takes the result of a draft, not even for one that itself
-// waits for that release. It still finds the model free.
+// Keep: a release never waits for whoever takes the result of a draft, not even for one that returns
+// only after that release. All of this shares one thread for blocking work, and it still shows newer
+// speech, takes the answer that is there and reads the key for any other text.
 #[test]
 fn a_release_does_not_wait_for_whoever_takes_a_draft() {
-    paused(async {
-        let p = Pieces::new(&[]);
-        let text = said("morning");
-        p.confirm().await;
-        p.records(1, &[]);
-        p.says(0, Some(&text)).await;
-        let (capture, stop) = (p.capture.clone(), p.stop_request());
-        let (run, audio) = (p.run.clone(), p.audio(1, &[], true));
-        let (note, noted) = mpsc::channel();
-        *p.on_accept.lock().unwrap() = Some(Box::new(move || {
-            let (answer, answered) = mpsc::channel();
-            // This blocks the only thread of the drafts, so the release has another.
-            std::thread::spawn(move || {
-                paused(async move {
+    let first = said("morning");
+    let longer = format!("{first} after lunch");
+    for (case, text, is_answered) in [
+        ("stopped by the consumer", &first, true),
+        ("more words at the release", &longer, true),
+        ("more words before the stop", &longer, true),
+        ("superseded", &first, true),
+        ("off", &first, false),
+        ("canceled", &first, false),
+    ] {
+        crowded(async {
+            let p = Pieces::new(&[]);
+            let (capture, stop) = (p.capture.clone(), p.stop_request());
+            let stops = case == "stopped by the consumer";
+            let (act, mut held) = holding(move || {
+                if stops {
                     capture.stop(stop).unwrap();
-                    let (_, done) = run.release(&audio).await.unwrap();
-                    let edit = done.edit.map(|edit| edit.text().to_owned());
-                    let _ = answer.send((done.provider.transcript, edit));
-                });
+                }
             });
-            let _ = note.send(answered.recv_timeout(REAL_LIMIT).ok());
-        }));
-        p.at(5_000).await;
-        p.handed.notified().await;
-        let edit = Some(corrected(&text));
-        let released = noted.try_recv().unwrap();
-        assert_eq!(released, Some((text.clone(), edit.clone())));
-        p.at(30_000).await;
-        assert_eq!(p.accepted(), [edit]);
-        assert_eq!(p.sent().len(), 2);
-        assert_eq!(p.requests(), [PREVIEW, FINAL]);
+            *p.on_accept.lock().unwrap() = Some(act);
+            p.confirm().await;
+            p.records(1, &[]);
+            p.says(0, Some(&first)).await;
+            p.pass_to(5_000).await;
+            held.arrives().await;
+            match case {
+                // Speech recognition answers it as soon as the release asks for it.
+                "more words at the release" => p.answers.pieces.send_modify(|known| {
+                    known.insert(1, Answer::Words("after lunch".into()));
+                }),
+                "more words before the stop" => {
+                    p.records(2, &[]);
+                    p.says(1, Some("after lunch")).await;
+                    let rows = [(1, 1, first.clone(), false), (4, 2, longer.clone(), false)];
+                    p.tells(&rows, case).await;
+                }
+                "off" => p.hosted.off(),
+                "canceled" => p.run.cancel(),
+                _ => {}
+            }
+            if !stops {
+                p.stop();
+            }
+            if case == "superseded" {
+                let next = CaptureIntent {
+                    intent_id: "next".into(),
+                    purpose: CapturePurpose::PushToTalk,
+                };
+                p.capture.reserve(owner("overlay"), next).unwrap();
+            }
+            let has_more = *text == longer;
+            let audio = p.audio(1 + u8::from(has_more), &[], true);
+            let released = p.run.release(&audio).await.map(|(_, done)| done);
+            if case == "canceled" {
+                let error = released.map(|done| done.provider.transcript).unwrap_err();
+                assert_eq!(error.code, SttJobErrorCode::JobCanceled);
+            } else {
+                let done = released.unwrap();
+                assert_eq!(done.provider.transcript, *text, "{case}");
+                let edit = done.edit.map(|edit| edit.text().to_owned());
+                assert_eq!(edit, is_answered.then(|| corrected(text)), "{case}");
+                assert_eq!(done.correction_notice, None, "{case}");
+            }
+            let mut rows = vec![PREVIEW];
+            rows.extend(has_more.then_some(FINAL));
+            assert_eq!(p.requests(), rows, "{case}");
+            held.let_go();
+            p.hands().await;
+            p.pass_to(30_000).await;
+            assert_eq!(p.accepted(), [Some(corrected(&first))], "{case}");
+            assert_eq!((p.lookups(), p.sent().len()), (rows.len(), rows.len()));
+            assert!(p.texts().iter().all(|text| !text.3), "{case}");
+        });
+    }
+}
+
+/// Whether the valid answer behind a release changes the text. `None` without such an answer.
+fn answered(done: &DictationCompletion) -> Option<bool> {
+    done.corrections.hosted.map(|answer| answer.is_changed)
+}
+
+// Keep: a live release takes the last valid answer if that was for exactly this text and these ranges
+// of Replacements, whatever was said in between. It then reads no key and sends nothing. Every other
+// text gets one request of its own.
+#[test]
+fn a_live_release_takes_the_last_valid_answer_to_exactly_its_text() {
+    const LOST: (CorrectionPurpose, &str) = (CorrectionPurpose::Preview, "failed");
+    harness::run(async {
+        let spanish = (
+            LanguageContext::Fixed("es".into()),
+            "mañana visitamos el viejo estudio de nova lumen cerca del río por la",
+            "tarde",
+        );
+        let mixed = (
+            LanguageContext::Dynamic(vec!["en".into(), "es".into()]),
+            "mañana we push the last build to nova lumen antes del daily",
+            "meeting",
+        );
+        for (protocol, (language, start, end)) in PROVIDERS.into_iter().zip([spanish, mixed]) {
+            let raw = format!("{start} {end}");
+            let text = raw.replace("nova lumen", "Ñova");
+            for (case, rows) in [
+                ("the same", vec![PREVIEW]),
+                ("unchanged", vec![PREVIEW]),
+                ("final before the stop", vec![PREVIEW]),
+                ("other words that waited", vec![PREVIEW]),
+                ("other words that were too few", vec![PREVIEW]),
+                ("other words without an answer", vec![PREVIEW, LOST]),
+                ("other words with a late answer", vec![PREVIEW, PREVIEW]),
+                ("other words with an answer", vec![PREVIEW, PREVIEW, FINAL]),
+                ("other words at the end", vec![PREVIEW, FINAL]),
+                ("other ranges", vec![PREVIEW, FINAL]),
+                ("no valid answer", vec![LOST, FINAL]),
+                ("nothing before the stop", vec![FINAL]),
+            ] {
+                let name = format!("{protocol:?}, {case}");
+                let hosted = HostedFixture::live(MODEL);
+                let mut heard = Heard::new(protocol, hosted, |setup| {
+                    let rules = Arc::new(Matcher::compile([("nova lumen", "Ñova")]));
+                    setup.settings.language_context = language.clone();
+                    setup.bound = Some(rules.clone());
+                    setup.replacements = rules;
+                })
+                .await;
+                let rig = heard.rig.clone();
+                let has_failed = AtomicBool::new(false);
+                rig.answer(move |text| {
+                    let is_other = text.ends_with("casa");
+                    let fails = match case {
+                        "other words without an answer" => is_other,
+                        "no valid answer" => !has_failed.swap(true, SeqCst),
+                        _ => false,
+                    };
+                    let reply = match case {
+                        _ if fails => HostedReply::Malformed,
+                        "unchanged" => HostedReply::Edit(text.into()),
+                        _ => HostedReply::Edit(corrected(text)),
+                    };
+                    let is_late = is_other && case == "other words with a late answer";
+                    (Duration::from_secs(is_late.into()), reply)
+                });
+                let other = format!("{raw} y luego a casa");
+                if case != "nothing before the stop" {
+                    heard.interim(0, &raw).await;
+                    heard.at(5_000).await;
+                    heard.sends(1).await;
+                    if case != "no valid answer" {
+                        rig.hands(1).await;
+                    }
+                }
+                match case {
+                    "final before the stop" => {
+                        heard.committed(0, &raw).await;
+                        heard.at(20_000).await;
+                    }
+                    "other words that waited" => {
+                        heard.interim(0, &other).await;
+                        heard.at(9_000).await;
+                    }
+                    "other words that were too few" => {
+                        heard.interim(0, "casa").await;
+                        heard.at(20_000).await;
+                    }
+                    "other words without an answer" | "other words with an answer" => {
+                        heard.interim(0, &other).await;
+                        heard.at(10_000).await;
+                        heard.sends(2).await;
+                        if case == "other words with an answer" {
+                            rig.hands(2).await;
+                        }
+                    }
+                    "other words with a late answer" => {
+                        heard.interim(0, &other).await;
+                        heard.at(10_000).await;
+                        heard.sends(2).await;
+                        heard.interim(0, &raw).await;
+                        heard.at(20_000).await;
+                        assert_eq!(rig.accepted().len(), 1, "{name}");
+                    }
+                    _ => {}
+                }
+                let said = match case {
+                    "other words at the end" => &other,
+                    // The rule finds nothing in it, so the same text comes without any range.
+                    "other ranges" => &text,
+                    _ => &raw,
+                };
+                let span = usize::from(case == "final before the stop");
+                let last = if span == 1 { "" } else { said };
+                let released = heard.release(span, last).await.unwrap();
+                let whole = said.replace("nova lumen", "Ñova");
+                assert_eq!(released.provider.transcript, whole, "{name}");
+                let is_changed = case != "unchanged";
+                let edit = released.edit.as_ref().map(|edit| edit.text());
+                let expected = is_changed.then(|| corrected(&whole));
+                assert_eq!(edit, expected.as_deref(), "{name}");
+                assert_eq!(answered(&released), Some(is_changed), "{name}");
+                assert_eq!(released.correction_notice, None, "{name}");
+                assert_eq!(rig.requests(), rows, "{name}");
+                assert_eq!((rig.lookups(), rig.sent().len()), (rows.len(), rows.len()));
+            }
+        }
+    });
+}
+
+// Keep: the same for a recording in pieces, also when a newer recording has begun. A missing piece that
+// turns out to be empty brings the text back, but one that failed ends the answer for good, whatever
+// the whole recording then says. Whoever ends the permission ends an answer without changes as well.
+#[test]
+fn a_release_of_pieces_takes_the_last_valid_answer_to_exactly_its_text() {
+    paused(async {
+        let first = said("morning");
+        let longer = format!("{first} after lunch");
+        let gone = format!("{first} [Transcription gap]");
+        for is_changed in [true, false] {
+            for (case, text, rows, is_answered) in [
+                ("the same", &first, vec![PREVIEW], true),
+                ("silence", &first, vec![PREVIEW], true),
+                ("a missing piece", &first, vec![PREVIEW], true),
+                ("superseded", &first, vec![PREVIEW], true),
+                ("more words", &longer, vec![PREVIEW, FINAL], true),
+                ("interrupted", &first, vec![PREVIEW, FINAL], true),
+                ("recovered", &first, vec![PREVIEW, FINAL], true),
+                ("failed", &gone, vec![PREVIEW], false),
+                ("off", &first, vec![PREVIEW], false),
+                ("another model", &first, vec![PREVIEW], false),
+                ("another key", &first, vec![PREVIEW], false),
+            ] {
+                let name = format!("{case}, changed: {is_changed}");
+                // A gap has its mark only with a rule.
+                let p = Pieces::new(&[("nova", "Nova")]);
+                p.changes_nothing.store(!is_changed, SeqCst);
+                p.confirm().await;
+                p.records(1, &[]);
+                p.says(0, Some(&first)).await;
+                p.at(5_000).await;
+                p.hands().await;
+                let (mut count, mut silent) = (1, &[][..]);
+                match case {
+                    "silence" => {
+                        p.records(3, &[1]);
+                        p.says(2, Some("… ...")).await;
+                        (count, silent) = (3, &[1]);
+                    }
+                    "a missing piece" => {
+                        p.records(3, &[2]);
+                        p.says(1, Some("")).await;
+                        (count, silent) = (3, &[2]);
+                    }
+                    "more words" => {
+                        p.records(2, &[]);
+                        p.says(1, Some("after lunch")).await;
+                        count = 2;
+                    }
+                    "failed" | "recovered" => {
+                        let whole = (case == "recovered").then(|| first.clone());
+                        *p.answers.whole.lock().unwrap() = whole;
+                        p.records(2, &[]);
+                        p.says(1, None).await;
+                        count = 2;
+                    }
+                    "interrupted" => {
+                        p.run.interrupt();
+                        p.run.resume(None);
+                    }
+                    "off" => p.hosted.off(),
+                    "another model" => p.hosted.switch(),
+                    "another key" => p.hosted.replace_key(MODEL),
+                    _ => {}
+                }
+                p.stop();
+                if case == "superseded" {
+                    let next = CaptureIntent {
+                        intent_id: "next".into(),
+                        purpose: CapturePurpose::PushToTalk,
+                    };
+                    p.capture.reserve(owner("overlay"), next).unwrap();
+                }
+                // Another model reads its key when it is chosen.
+                let (stopped, lookups) = (Instant::now(), p.lookups());
+                let audio = p.audio(count, silent, true);
+                let (_, done) = p.run.release(&audio).await.unwrap();
+                assert_eq!(stopped.elapsed(), Duration::ZERO, "{name}");
+                assert_eq!(done.provider.transcript, *text, "{name}");
+                let edit = done.edit.as_ref().map(|edit| edit.text().to_owned());
+                let expected = (is_answered && is_changed).then(|| corrected(text));
+                assert_eq!(edit, expected, "{name}");
+                assert_eq!(answered(&done), is_answered.then_some(is_changed), "{name}");
+                let notice = (case == "failed").then_some(Notice::Skipped);
+                assert_eq!(done.correction_notice, notice, "{name}");
+                assert_eq!(p.requests(), rows, "{name}");
+                assert_eq!(p.lookups() - lookups, rows.len() - 1, "{name}");
+                assert_eq!(p.accepted().len(), 1, "{name}");
+            }
+        }
+    });
+}
+
+// Keep: a valid answer completes nothing after a cancellation. A newer recording cancels a live one in
+// the same way, whether or not the answer changes the text.
+#[test]
+fn a_cancellation_before_the_release_leaves_the_last_answer_unused() {
+    harness::run(async {
+        for protocol in PROVIDERS {
+            for is_changed in [true, false] {
+                for how in [
+                    "nothing",
+                    "dictation canceled",
+                    "job canceled",
+                    "owner canceled",
+                    "superseded",
+                ] {
+                    let case = format!("{protocol:?}, {how}, changed: {is_changed}");
+                    let mut heard = Heard::permitted(protocol, &[]).await;
+                    let rig = heard.rig.clone();
+                    rig.answer(move |text| {
+                        let edit = if is_changed {
+                            corrected(text)
+                        } else {
+                            text.into()
+                        };
+                        (Duration::ZERO, HostedReply::Edit(edit))
+                    });
+                    let text = said("morning");
+                    heard.interim(0, &text).await;
+                    heard.at(5_000).await;
+                    rig.hands(1).await;
+                    let ends = rig.clone();
+                    let act = move || match how {
+                        "job canceled" => ends.cancel_job(),
+                        "nothing" => {}
+                        _ => end(&ends, how),
+                    };
+                    let released = heard.release_after(0, &text, act).await;
+                    assert_eq!(rig.requests(), [PREVIEW], "{case}");
+                    assert_eq!(rig.lookups(), 1, "{case}");
+                    if how == "nothing" {
+                        assert_eq!(answered(&released.unwrap()), Some(is_changed), "{case}");
+                    } else {
+                        let error = released.map(|done| done.provider.transcript);
+                        let error = error.unwrap_err();
+                        assert_eq!(error.code, SttJobErrorCode::JobCanceled, "{case}");
+                    }
+                }
+            }
+        }
+    });
+}
+
+// Keep: an answer that is there needs neither the key nor the model, so the release uses it while
+// another correction has both. Any other text goes without its correction, and only then with a notice.
+#[test]
+fn a_busy_model_costs_only_a_text_without_an_answer_its_correction() {
+    paused(async {
+        for has_more in [false, true] {
+            let p = Pieces::new(&[]);
+            let first = said("morning");
+            p.confirm().await;
+            p.records(1, &[]);
+            p.says(0, Some(&first)).await;
+            p.at(5_000).await;
+            p.hands().await;
+            p.stop();
+            settle().await;
+            let correction = Correction::fixture(p.hosted.polish.ready().unwrap());
+            let markers = Some(p.hosted.markers());
+            let busy = tokio::spawn(async move {
+                let ready = &correction.ready;
+                let dispatch = Dispatch {
+                    markers,
+                    ..Dispatch::fixture()
+                };
+                let mut evaluation = Evaluation::new(Some(ready), None);
+                let (text, language) = ("another text of somebody", Language::English);
+                let instructions = &correction.instructions;
+                let work = ready.evaluate_for(
+                    text,
+                    vec![],
+                    language,
+                    instructions,
+                    dispatch,
+                    &mut evaluation,
+                );
+                work.await.is_some()
+            });
+            let stalled = stall(&p.hosted).await;
+            if has_more {
+                p.answers.pieces.send_modify(|known| {
+                    known.insert(1, Answer::Words("after lunch".into()));
+                });
+            }
+            let stopped = Instant::now();
+            let audio = p.audio(1 + u8::from(has_more), &[], true);
+            let (_, done) = p.run.release(&audio).await.unwrap();
+            assert_eq!(stopped.elapsed(), Duration::ZERO, "more words: {has_more}");
+            let edit = done.edit.map(|edit| edit.text().to_owned());
+            let (notice, expected) = if has_more {
+                (Some(Notice::Skipped), None)
+            } else {
+                (None, Some(corrected(&first)))
+            };
+            assert_eq!((done.correction_notice, edit), (notice, expected));
+            assert_eq!(p.requests(), [PREVIEW], "more words: {has_more}");
+            assert!(!busy.is_finished(), "the model was free");
+            drop(stalled);
+            assert!(busy.await.unwrap());
+        }
+    });
+}
+
+// Keep: a stop that comes right after the scheduler has asked for it leaves the answer to the release,
+// which then sends nothing. Nobody is told of it any more.
+#[test]
+fn a_stop_right_after_the_last_check_leaves_the_answer_to_the_release() {
+    harness::run(async {
+        for protocol in PROVIDERS {
+            for stops in [false, true] {
+                let case = format!("{protocol:?}, stops: {stops}");
+                let mut heard = Heard::permitted(protocol, &[]).await;
+                let rig = heard.rig.clone();
+                let ending = Arc::downgrade(&rig);
+                let (did, asked) = oneshot::channel();
+                let act = move || {
+                    if stops {
+                        ending.upgrade().unwrap().input.stop();
+                    }
+                    let _ = did.send(());
+                };
+                *rig.on_last_check.lock().unwrap() = Some(Box::new(act));
+                let text = said("morning");
+                heard.interim(0, &text).await;
+                heard.at(5_000).await;
+                told(asked).await.unwrap();
+                if !stops {
+                    rig.hands(1).await;
+                }
+                let released = heard.release(0, &text).await.unwrap();
+                assert_eq!(released.edit.unwrap().text(), corrected(&text), "{case}");
+                assert_eq!(rig.requests(), [PREVIEW], "{case}");
+                rig.is_over().await;
+                assert_eq!(rig.accepted().len(), usize::from(!stops), "{case}");
+            }
+        }
+    });
+}
+
+// Keep: the same for a live recording. Whoever takes the results is held until the release is over, on
+// the same runtime and with one thread for blocking work.
+#[test]
+fn whoever_takes_a_draft_never_holds_up_the_live_speech() {
+    let first = said("morning");
+    let longer = format!("{first} after lunch");
+    for protocol in PROVIDERS {
+        for (how, text, is_answered) in [
+            ("the same words", &first, true),
+            ("more words", &longer, true),
+            ("off", &first, false),
+            ("dictation canceled", &first, false),
+            ("superseded", &first, false),
+        ] {
+            let case = format!("{protocol:?}, {how}");
+            crowded(async {
+                let mut heard = Heard::permitted(protocol, &[]).await;
+                let rig = heard.rig.clone();
+                let (act, mut held) = holding(|| {});
+                *rig.on_accept.lock().unwrap() = Some(act);
+                heard.interim(0, &first).await;
+                heard.at(5_000).await;
+                held.arrives().await;
+                heard.interim(0, &said("evening")).await;
+                heard.at(6_000).await;
+                rig.told.when(|| rig.speech() == said("evening")).await;
+                let released = match how {
+                    "the same words" | "more words" => heard.release(0, text).await,
+                    _ => heard.release_after(0, text, || end(&rig, how)).await,
+                };
+                if matches!(how, "dictation canceled" | "superseded") {
+                    let error = released.map(|done| done.provider.transcript).unwrap_err();
+                    assert_eq!(error.code, SttJobErrorCode::JobCanceled, "{case}");
+                } else {
+                    let done = released.unwrap();
+                    assert_eq!(done.provider.transcript, *text, "{case}");
+                    let edit = done.edit.map(|edit| edit.text().to_owned());
+                    assert_eq!(edit, is_answered.then(|| corrected(text)), "{case}");
+                    assert_eq!(done.correction_notice, None, "{case}");
+                }
+                let mut rows = vec![PREVIEW];
+                rows.extend((how == "more words").then_some(FINAL));
+                assert_eq!(rig.requests(), rows, "{case}");
+                assert_eq!(rig.lookups(), rows.len(), "{case}");
+                held.let_go();
+                rig.is_over().await;
+                assert_eq!(rig.accepted().len(), 1, "{case}");
+                // The edit of the first text was never told after the second one.
+                assert!(rig.shown().iter().all(|row| !row.3), "{case}");
+            });
+        }
+    }
+}
+
+// Keep: an answer on its way is asked about again right before somebody is told of it. Newer text, a
+// newer recording and the end of the permission all keep it back there. The release still has it, if
+// that may go on and the permission holds.
+#[test]
+fn an_answer_on_its_way_reaches_nobody_once_it_is_over() {
+    harness::run(async {
+        for protocol in PROVIDERS {
+            for how in ["nothing", "newer text", "superseded", "off"] {
+                let case = format!("{protocol:?}, {how}");
+                // The test makes the drafts, and the provider says what the release gets.
+                let hosted = HostedFixture::live(MODEL);
+                let mut heard = Heard::new(protocol, hosted, |setup| setup.is_fed = true).await;
+                let rig = heard.rig.clone();
+                let ending = Arc::downgrade(&rig);
+                let (did, asked) = oneshot::channel();
+                let act = move || {
+                    let rig = ending.upgrade().unwrap();
+                    match how {
+                        "nothing" => {}
+                        "newer text" => rig.says(&said("evening")),
+                        _ => end(&rig, how),
+                    }
+                    let _ = did.send(());
+                };
+                *rig.on_recheck.lock().unwrap() = Some(Box::new(act));
+                let text = said("morning");
+                rig.says(&text);
+                heard.at(5_000).await;
+                told(asked).await.unwrap();
+                if how == "nothing" {
+                    rig.hands(1).await;
+                }
+                let released = heard.release(0, &text).await;
+                if how == "superseded" {
+                    let error = released.map(|done| done.provider.transcript).unwrap_err();
+                    assert_eq!(error.code, SttJobErrorCode::JobCanceled, "{case}");
+                } else {
+                    let done = released.unwrap();
+                    assert_eq!(done.provider.transcript, text, "{case}");
+                    let edit = done.edit.map(|edit| edit.text().to_owned());
+                    let expected = (how != "off").then(|| corrected(&text));
+                    assert_eq!(edit, expected, "{case}");
+                }
+                assert_eq!(rig.requests(), [PREVIEW], "{case}");
+                assert_eq!(rig.lookups(), 1, "{case}");
+                rig.is_over().await;
+                let told = usize::from(how == "nothing");
+                assert_eq!(rig.accepted().len(), told, "{case}");
+            }
+        }
+    });
+}
+
+// Keep: whoever takes the results and panics is told of nothing more, and no edit shows. The drafts go
+// on all the same, and the release has the last answer.
+#[test]
+fn a_consumer_that_panics_costs_the_release_nothing() {
+    harness::run(async {
+        for protocol in PROVIDERS {
+            let mut heard = Heard::permitted(protocol, &[]).await;
+            let rig = heard.rig.clone();
+            let (runs, ended) = oneshot::channel::<()>();
+            let act = move || {
+                let _runs = runs;
+                panic!("the consumer of this test panics");
+            };
+            *rig.on_accept.lock().unwrap() = Some(Box::new(act));
+            heard.interim(0, &said("morning")).await;
+            heard.at(5_000).await;
+            assert!(told(ended).await.is_err(), "{protocol:?}");
+            heard.interim(0, &said("evening")).await;
+            heard.at(10_000).await;
+            heard.sends(2).await;
+            let released = heard.release(0, &said("evening")).await.unwrap();
+            let edit = released.edit.map(|edit| edit.text().to_owned());
+            assert_eq!(edit, Some(corrected(&said("evening"))), "{protocol:?}");
+            assert_eq!(rig.requests(), [PREVIEW; 2], "{protocol:?}");
+            rig.is_over().await;
+            assert_eq!(rig.accepted().len(), 1, "{protocol:?}");
+            assert!(rig.shown().iter().all(|row| !row.3), "{protocol:?}");
+        }
     });
 }
 
@@ -3199,7 +3988,7 @@ fn a_held_overlay_hears_nothing_that_is_over() {
                     let first = said("morning");
                     heard.interim(0, &first).await;
                     heard.at(5_000).await;
-                    rig.told.when(|| rig.accepted().len() == 1).await;
+                    rig.hands(1).await;
                     held.arrives().await;
                     let mut expected = vec![(1, 1, first.clone(), false)];
                     if kind == "edit" {
@@ -3285,7 +4074,7 @@ fn an_overlay_may_end_the_live_recording_it_is_told_of() {
                     let first = said("morning");
                     heard.interim(0, &first).await;
                     heard.at(5_000).await;
-                    rig.told.when(|| rig.accepted().len() == 1).await;
+                    rig.hands(1).await;
                     held.arrives().await;
                     let mut expected = vec![(1, 1, first.clone(), false)];
                     if kind == "edit" {
@@ -3409,7 +4198,7 @@ fn an_edit_shows_in_place_of_its_pieces() {
             expected.push((4, 2, second.clone(), false));
             p.tells(&expected, &case).await;
             p.at(5_000).await;
-            p.handed.notified().await;
+            p.hands().await;
             expected.push((5, 2, corrected(&second), true));
             p.tells(&expected, &case).await;
 
@@ -3432,7 +4221,7 @@ fn an_edit_shows_in_place_of_its_pieces() {
             p.stop();
             let released = p.release(6, &[2]).await;
             assert_eq!(released, (third.clone(), Some(corrected(&third))), "{case}");
-            assert_eq!(p.requests(), [PREVIEW, PREVIEW, FINAL], "{case}");
+            assert_eq!(p.requests(), [PREVIEW, PREVIEW], "{case}");
             (p, expected)
         });
         assert_eq!(p.texts(), expected, "{case}");
@@ -3450,7 +4239,7 @@ fn a_gap_shows_in_the_text_and_beside_it() {
         p.records(1, &[]);
         p.says(0, Some(&first)).await;
         p.at(5_000).await;
-        p.handed.notified().await;
+        p.hands().await;
         let mut expected = vec![
             (1, 1, first.clone(), false),
             (2, 1, corrected(&first), true),
@@ -3492,7 +4281,7 @@ fn no_edit_shows_in_place_of_a_text_without_a_piece() {
             p.records(1, &[]);
             p.says(0, Some(&first)).await;
             p.at(5_000).await;
-            p.handed.notified().await;
+            p.hands().await;
             assert!(p.shows_edits(1, &first));
             let mut expected = vec![
                 (1, 1, first.clone(), false),
@@ -3519,7 +4308,7 @@ fn no_edit_shows_in_place_of_a_text_without_a_piece() {
             p.tells(&expected, case).await;
             let (ordinal, revision, ..) = *expected.last().unwrap();
             p.at(12_000).await;
-            p.handed.notified().await;
+            p.hands().await;
             assert_eq!(p.accepted().last(), Some(&Some(corrected(&whole))));
             assert!(!p.shows_edits(revision, &whole), "{case}");
 
@@ -3529,7 +4318,7 @@ fn no_edit_shows_in_place_of_a_text_without_a_piece() {
             whole.push_str(" after lunch");
             p.tells(&expected, case).await;
             p.at(20_000).await;
-            p.handed.notified().await;
+            p.hands().await;
             assert_eq!(p.accepted().last(), Some(&Some(corrected(&whole))));
             assert!(!p.shows_edits(revision + 1, &whole), "{case}");
             p.stop();
@@ -3556,7 +4345,7 @@ fn no_edit_shows_in_place_of_a_text_without_a_piece() {
         expected.push((10, 3, first.clone(), false));
         p.tells(&expected, "empty").await;
         p.at(5_000).await;
-        p.handed.notified().await;
+        p.hands().await;
         expected.push((11, 3, corrected(&first), true));
         p.tells(&expected, "edited").await;
         (p, expected)
@@ -3580,7 +4369,7 @@ fn a_piece_without_words_leaves_the_text_whole_however_long_it_is() {
                 p.records(1, &[]);
                 p.says(0, Some(&first)).await;
                 p.at(5_000).await;
-                p.handed.notified().await;
+                p.hands().await;
                 let mut expected = vec![
                     (1, 1, first.clone(), false),
                     (2, 1, corrected(&first), true),
@@ -3604,7 +4393,7 @@ fn a_piece_without_words_leaves_the_text_whole_however_long_it_is() {
                 expected.push((ordinal, revision, whole.clone(), false));
                 p.tells(&expected, &case).await;
                 p.at(10_000).await;
-                p.handed.notified().await;
+                p.hands().await;
                 let edits = [Some(corrected(&first)), Some(corrected(&whole))];
                 assert_eq!(p.accepted(), edits, "{case}");
                 expected.push((ordinal + 1, revision, corrected(&whole), true));
@@ -3613,8 +4402,8 @@ fn a_piece_without_words_leaves_the_text_whole_however_long_it_is() {
                 let released = p.release(3, &[]).await;
                 assert_eq!(released, (whole.clone(), Some(corrected(&whole))), "{case}");
                 let sent = [(5_000, first.clone()), (10_000, whole.clone())];
-                assert_eq!(p.sent()[..2], sent, "{case}");
-                assert_eq!(p.requests(), [PREVIEW, PREVIEW, FINAL], "{case}");
+                assert_eq!(p.sent(), sent, "{case}");
+                assert_eq!(p.requests(), [PREVIEW, PREVIEW], "{case}");
                 (p, expected)
             });
             assert_eq!(p.texts(), expected, "{case}");
@@ -3653,7 +4442,7 @@ fn a_held_overlay_hears_nothing_of_pieces_that_is_over() {
                 p.records(3, &[]);
                 p.says(0, Some(&first)).await;
                 p.pass_to(5_000).await;
-                told(p.handed.notified()).await;
+                p.hands().await;
                 held.arrives().await;
                 let mut expected = vec![(1, 1, first.clone(), false)];
                 if kind == "edit" {
@@ -3771,7 +4560,7 @@ fn a_held_overlay_hears_every_status_in_order_and_then_the_newest_text() {
             held.arrives().await;
             if words.is_empty() {
                 p.pass_to(5_000).await;
-                told(p.handed.notified()).await;
+                p.hands().await;
             }
             p.says(1, Some(words)).await;
             if !words.is_empty() {
@@ -3817,7 +4606,7 @@ fn an_overlay_may_end_the_recording_in_pieces_it_is_told_of() {
                     }
                     _ => {
                         p.pass_to(5_000).await;
-                        told(p.handed.notified()).await;
+                        p.hands().await;
                     }
                 }
                 held.arrives().await;

@@ -368,6 +368,7 @@ impl SegmentedDictation {
         let canceled = matches!(&outcome, Err(error) if error.code == SttJobErrorCode::JobCanceled);
         if revoked || canceled {
             state.canceled = true;
+            state.accepted = None;
             self.provider.retire();
             Self::wake_dispatchers(&mut state);
         } else if Self::accepts_dispatch(&state) {
@@ -385,6 +386,7 @@ impl SegmentedDictation {
                         .is_some_and(|job| self.replace_provider(&job, &mut state, &failed));
                     if !replaced {
                         state.error = Some(error);
+                        state.accepted = None;
                         self.provider.retire();
                         Self::wake_dispatchers(&mut state);
                         if let Some(stream) = &state.stream {

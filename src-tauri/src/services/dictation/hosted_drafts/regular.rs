@@ -7,7 +7,9 @@ use std::sync::Arc;
 use futures_util::future::select;
 use tokio::sync::{watch, Semaphore};
 
-use super::{send_drafts, Draft, DraftFeed, DraftLink, DraftRevision, DraftSource, Fence, Preview};
+use super::{
+    send_drafts, Consumer, Draft, DraftFeed, DraftLink, DraftRevision, DraftSource, Fence, Preview,
+};
 use crate::audio::RegularDrafts;
 use crate::services::dictation::stitching::{self, strip_edge_ellipses, Origin, Piece};
 use crate::services::dictation::{
@@ -105,7 +107,7 @@ impl SegmentedDictation {
         let Some(recording) = recording.filter(|recording| recording.is_open()) else {
             return;
         };
-        if state.sealed || !super::takes_drafts(state) {
+        if !super::takes_drafts(state) {
             return;
         }
         let Some(canceled) = self.watch_drafts(&job) else {
@@ -131,29 +133,30 @@ impl SegmentedDictation {
         state.drafts.preview = Some(preview.clone());
         let run = Arc::clone(self);
         runtime.spawn(async move {
-            let Some(correction) = &job.settings.correction else {
+            let Some(correction) = job.settings.correction.clone() else {
                 return;
             };
             let (open, ending) = (recording.clone(), recording.clone());
-            let fence = Fence {
-                run: &run,
-                job: &job,
+            let fence = Arc::new(Fence {
+                run: run.clone(),
+                job: job.clone(),
                 correction,
                 newest: recording.newest(),
                 is_open: Box::new(move || open.is_open()),
+                feed: DraftFeed {
+                    latest: latest.clone(),
+                    accept: recording.accept(),
+                },
+                consumer: Consumer::default(),
                 preview,
                 turn,
-            };
-            let feed = DraftFeed {
-                latest: latest.clone(),
-                accept: recording.accept(),
-            };
+            });
             let work = async {
                 // No draft is made before the gesture, but whatever ends the drafts ends this too.
                 let Some(confirmed) = recording.confirmed().await else {
                     return;
                 };
-                let sending = pin!(send_drafts(&fence, confirmed, feed));
+                let sending = pin!(send_drafts(&fence, confirmed));
                 select(sending, pin!(run.join_pieces(&job, &source, latest))).await;
             };
             let ended = Box::pin(async move { ending.ended().await });

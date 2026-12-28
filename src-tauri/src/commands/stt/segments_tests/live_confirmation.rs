@@ -1,14 +1,15 @@
 //! Which key presses let a live recording leave this device. The overlay decides, and until it
 //! has confirmed the recording over its own command nothing of it is sent.
-use super::live::{finish, next, until, End, Fixture, KEY, SECOND};
+use super::live::{deliver, finish, next, until, End, Fixture, KEY, SECOND};
 use super::*;
 use crate::audio::{
     tests::fixtures::owner, CancelCapture, CaptureError, CaptureErrorCode, CapturePhase,
     StopCapture,
 };
 use crate::commands::audio_capture::{cancel_marking_recopy, start_undecided_capture};
-use crate::commands::stt::TranscribeArtifactRequest;
+use crate::commands::stt::{pipeline, TranscribeArtifactRequest, TranscribeArtifactResult};
 use crate::platform::RepeatFocus;
+use crate::services::dictation::corrections::HostedAnswer;
 use crate::services::dictation::live::tests::harness::{
     run, settle, tick, Protocol, CHUNK, PROTOCOLS,
 };
@@ -68,12 +69,48 @@ impl Fixture {
         assert!(places.is_some(), "a provider permit was taken");
     }
 
-    /// History has one attempt for the one draft of the entry `id` and one for its final text.
-    fn check_drafted(&self, id: &str) {
+    /// History has one attempt for each of `purposes` for the entry `id`, and its `original`.
+    fn check_drafted(&self, id: &str, purposes: &[&str], original: Option<&str>) {
         let storage = self.app.state::<EchoStorage>();
         let db = std::path::PathBuf::from(storage.lock().unwrap().path().unwrap());
         assert_eq!(saved_corrections(&db, id)[0], "attempted complete");
-        check_draft_and_final(&db, id);
+        check_drafted(&db, id, purposes, original);
+    }
+
+    /// The text that History has for `result` is pasted once, and no other text is. With
+    /// `is_superseded` the user starts the next recording while the paste waits. Answers whether it was
+    /// pasted.
+    async fn check_pasted(
+        &self,
+        request: &TranscribeArtifactRequest,
+        result: &TranscribeArtifactResult,
+        other: &str,
+        is_superseded: bool,
+    ) -> bool {
+        let proof = Fixture::proof(request, result);
+        let storage = self.app.state::<EchoStorage>();
+        let saved = storage.get_transcript(&result.transcript.id).unwrap();
+        let text = &saved.expect("the text is in History").record.text;
+        assert_eq!(*text, result.transcript.text);
+        let claim =
+            |text: &str| (self.jobs()).claim_delivery("overlay", &proof, text, (true, true));
+        assert!(claim(other).is_none(), "another text can be pasted");
+        let first = claim(text).expect("the saved text can be pasted");
+        assert!(claim(text).is_none(), "it can be pasted twice");
+        let (outcome, calls) = deliver(first, text.clone(), async {
+            if is_superseded {
+                self.press("next").await;
+            }
+        })
+        .await;
+        assert!(claim(text).is_none(), "it can be pasted again");
+        let published = format!("publish {text}");
+        let calls = Vec::from_iter(calls.iter().map(String::as_str));
+        assert_eq!(calls[..2], ["snapshot", &published]);
+        let is_pasted = outcome == Ok(true);
+        assert_eq!(calls[2..] == ["paste", "restore"], is_pasted);
+        assert_eq!(calls[2..] == ["restore"], !is_pasted);
+        is_pasted
     }
 
     async fn check_gone(&self) {
@@ -622,34 +659,62 @@ fn check_told(told: &Value, ordinal: u32, revision: u64, activation: Option<u64>
     assert_eq!(told, expected);
 }
 
-/// A live recording that is released after an edit of its draft, from its key press to its paste.
-/// The overlay alone hears the speech, its edit and then the speech again, and the final text is
-/// made of the speech.
-pub(super) fn check_live_drafts<F: std::ops::Deref<Target = Fixture>>(start: impl FnOnce() -> F) {
-    let mut left = None;
-    run(async {
-        let f = start();
-        let logs = release_drafted(&f).await;
-        left = Some((f, logs));
-    });
-    // The runtime of the recording has ended, and that waits until nobody tells the overlay any more.
-    let (f, (told, elsewhere)) = left.unwrap();
-    assert_eq!(*f.told.borrow(), told);
-    assert!(
-        elsewhere.lock().unwrap().is_empty(),
-        "another window heard it"
-    );
+/// How a live recording ends after the answer to its draft.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Ends {
+    Same,
+    /// The model gave the draft back as it was.
+    Unchanged,
+    OtherWords,
+    /// The next recording starts while the paste waits.
+    Superseded,
+}
+
+/// A live recording that is released after the answer to its draft, from its key press to its paste.
+/// The overlay alone hears the speech, its edit and then the speech again. The final text is made of
+/// the speech, and only other words are sent once more.
+pub(super) fn check_live_drafts<F: std::ops::Deref<Target = Fixture>>(start: impl Fn() -> F) {
+    for ends in [
+        Ends::Same,
+        Ends::Unchanged,
+        Ends::OtherWords,
+        Ends::Superseded,
+    ] {
+        let mut left = None;
+        run(async {
+            let f = start();
+            let logs = release_drafted(&f, ends).await;
+            left = Some((f, logs));
+        });
+        // The runtime of the recording has ended, and that waits until nobody tells the overlay any
+        // more.
+        let (f, (told, elsewhere)) = left.unwrap();
+        assert_eq!(*f.told.borrow(), told, "{ends:?}");
+        assert!(
+            elsewhere.lock().unwrap().is_empty(),
+            "another window heard it"
+        );
+    }
 }
 
 /// Answers what the overlay heard before the stop, and the log of the dashboard.
-async fn release_drafted(f: &Fixture) -> (Vec<Value>, Arc<Mutex<Vec<Value>>>) {
+async fn release_drafted(f: &Fixture, ends: Ends) -> (Vec<Value>, Arc<Mutex<Vec<Value>>>) {
+    let is_changed = ends != Ends::Unchanged;
+    let answer = move |text: &str| {
+        if is_changed {
+            format!("Entonces {text}")
+        } else {
+            text.to_owned()
+        }
+    };
     let hosted = HostedFixture::live(HostedModel::Gpt);
     let mut drafts = take_drafts(&f.app, &hosted);
     let sent = Arc::<Mutex<Vec<String>>>::default();
     let log = sent.clone();
     hosted.answer_with(move |text| {
-        log.lock().unwrap().push(text.clone());
-        async move { HostedReply::Edit(format!("Entonces {text}")) }
+        let edit = answer(&text);
+        log.lock().unwrap().push(text);
+        async move { HostedReply::Edit(edit) }
     });
     let dashboard = window(f, "dashboard");
     let elsewhere = hears(&dashboard, "echo-partial-transcript");
@@ -673,12 +738,13 @@ async fn release_drafted(f: &Fixture) -> (Vec<Value>, Arc<Mutex<Vec<Value>>>) {
     f.shows(TEXT).await;
     assert!(sent.lock().unwrap().is_empty());
     tick(Duration::from_secs(5)).await;
-    let edit = format!("Entonces {TEXT}");
     let draft = drafts.recv().await.unwrap();
-    assert_eq!(draft, ("one".into(), Some(edit.clone())));
-    f.hears(2).await;
+    let edit = is_changed.then(|| answer(TEXT));
+    assert_eq!(draft, ("one".into(), edit));
+    let shown = 1 + usize::from(is_changed);
+    f.hears(shown).await;
     peer.committed(0, HEARD).await;
-    let told = f.hears(3).await;
+    let told = f.hears(shown + 1).await;
 
     let job = &jobs.lock().unwrap()[0]["jobSequence"].clone();
     let names = json!({
@@ -688,12 +754,12 @@ async fn release_drafted(f: &Fixture) -> (Vec<Value>, Arc<Mutex<Vec<Value>>>) {
     let activation = hosted.polish.ready().unwrap().activation();
     assert!(activation.is_some());
     check_told(&told[0], 1, revision(0), None, &names);
-    check_told(&told[1], 2, revision(0), activation, &names);
-    assert!(revision(2) > revision(0));
-    assert_eq!(
-        (&told[2]["ordinal"], &told[2]["text"]),
-        (&json!(4), &json!(TEXT))
-    );
+    if is_changed {
+        check_told(&told[1], 2, revision(0), activation, &names);
+    }
+    let last = &told[shown];
+    assert!(revision(shown) > revision(0));
+    assert_eq!((&last["ordinal"], &last["text"]), (&json!(4), &json!(TEXT)));
 
     // What the provider was asked meanwhile, up to here.
     peer.send(Message::Ping("read".into())).await;
@@ -701,17 +767,84 @@ async fn release_drafted(f: &Fixture) -> (Vec<Value>, Arc<Mutex<Vec<Value>>>) {
     let request = f.stop("one", &session);
     let release = f.release(&request);
     peer.audio(1).await;
-    finish(&mut peer, 1, "").await;
+    let (last, whole, purposes) = match ends {
+        Ends::OtherWords => (
+            "y media",
+            format!("{TEXT} y media"),
+            &["preview", "final"][..],
+        ),
+        _ => ("", TEXT.to_owned(), &["preview"][..]),
+    };
+    finish(&mut peer, 1, last).await;
     let result = release.await.unwrap().unwrap();
-    assert_eq!(result.transcript.text, edit);
-    assert_eq!(*sent.lock().unwrap(), [TEXT; 2]);
+    assert_eq!(result.transcript.text, answer(&whole), "{ends:?}");
+    assert_eq!(sent.lock().unwrap()[..], [TEXT, &whole][..purposes.len()]);
     assert!(drafts.try_recv().is_err(), "a late draft");
-    f.check_drafted(&result.transcript.id);
-    let proof = Fixture::proof(&request, &result);
-    let claim = || (f.jobs()).claim_delivery("overlay", &proof, &edit, (true, true));
-    assert_eq!((claim().is_some(), claim().is_some()), (true, false));
-    f.check_ended();
+    // An added word has no place in the speech, so no change of that edit has a mark.
+    let marks = json!({ "tailStart": 0, "edits": [{ "start": 3, "end": 12 }] });
+    let marks = if is_changed { Value::Null } else { marks };
+    assert_eq!(json!(result.corrections), marks, "{ends:?}");
+    let original = Some(&*whole).filter(|_| is_changed);
+    f.check_drafted(&result.transcript.id, purposes, original);
+    let other = if is_changed { &whole } else { "Entonces" };
+    let is_superseded = ends == Ends::Superseded;
+    let is_pasted = f.check_pasted(&request, &result, other, is_superseded);
+    assert_eq!(is_pasted.await, !is_superseded, "{ends:?}");
+    if !is_superseded {
+        f.check_ended();
+    }
     (told, elsewhere)
+}
+
+// Keep: once the local model has replaced the provider, no answer to what the provider heard is used,
+// not even when the local text is the same. That text gets one request of its own. Only the fake local
+// engine can finish such a recording.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn the_local_text_after_a_failed_provider_gets_a_correction_of_its_own() {
+    use super::fallback::{chosen, Helper};
+    use crate::services::dictation::fallback::Open;
+    for protocol in PROTOCOLS {
+        run(async {
+            let helper = Arc::new(Helper::default());
+            *helper.words.lock().unwrap() = Some(HEARD);
+            let open = helper.open() as Open;
+            let f = Fixture::with(protocol, true, |app| {
+                app.manage(open);
+            });
+            f.patch(json!({"hostedFallback": chosen(), "deepgramMode": "live"}));
+            let hosted = HostedFixture::live(HostedModel::Gpt);
+            let mut drafts = take_drafts(&f.app, &hosted);
+            let sent = Arc::<Mutex<Vec<String>>>::default();
+            let log = sent.clone();
+            hosted.answer_with(move |text| {
+                log.lock().unwrap().push(text.clone());
+                async move { HostedReply::Edit(format!("Entonces {text}")) }
+            });
+            let session = f.press("one").await;
+            super::super::confirm_live(f.app.handle(), "one", &session).unwrap();
+            let mut peer = f.connect().await;
+            f.speak(SECOND);
+            peer.audio(9).await;
+            peer.interim(0, HEARD).await;
+            f.shows(TEXT).await;
+            tick(Duration::from_secs(5)).await;
+            let edit = format!("Entonces {TEXT}");
+            let draft = drafts.recv().await.unwrap();
+            assert_eq!(draft, ("one".into(), Some(edit.clone())));
+            peer.failure("fixture_failed").await;
+            while f.states("one") != ["transcribing", "fallback_pending"] {
+                next(Duration::from_millis(50)).await;
+            }
+            let request = f.stop("one", &session);
+            let result = f.release(&request).await.unwrap().unwrap();
+            assert_eq!(result.transcript.provider_id, "local");
+            assert_eq!(result.transcript.text, edit);
+            assert_eq!(*sent.lock().unwrap(), [TEXT; 2]);
+            f.check_drafted(&result.transcript.id, &["preview", "final"], Some(TEXT));
+            assert!(f.check_pasted(&request, &result, TEXT, false).await);
+        });
+    }
 }
 
 /// Speech recognition that hears the same words in every piece, and tells when it is asked.
@@ -752,7 +885,8 @@ impl SegmentProvider for Hears {
 
 // Keep: with somebody who takes the drafts, a recording in pieces asks for the same confirmation as
 // a live one and accepts it under the same rules. The five seconds run from it, a newer recording
-// changes nothing for the older one, and History has one row for each request.
+// changes nothing for the older one, which is pasted with the answer to its draft and sends nothing
+// more. History has one row for each request.
 #[test]
 fn a_recording_in_pieces_has_drafts_once_the_overlay_confirms_it() {
     let mut left = None;
@@ -818,12 +952,10 @@ fn a_recording_in_pieces_has_drafts_once_the_overlay_confirms_it() {
         let newer = f.press("two").await;
         let result = f.release(&request).await.unwrap().unwrap();
         assert_eq!(result.transcript.text, edit);
-        assert_eq!(*sent.lock().unwrap(), [TEXT; 2]);
+        assert_eq!(*sent.lock().unwrap(), [TEXT]);
         assert!(drafts.try_recv().is_err(), "a late draft");
-        f.check_drafted(&result.transcript.id);
-        let proof = Fixture::proof(&request, &result);
-        let claim = || (f.jobs()).claim_delivery("overlay", &proof, &edit, (true, true));
-        assert_eq!((claim().is_some(), claim().is_some()), (true, false));
+        f.check_drafted(&result.transcript.id, &["preview"], Some(TEXT));
+        assert!(f.check_pasted(&request, &result, TEXT, false).await);
         // A stale call of the first recording does nothing for the second.
         f.confirm("two", &session).await.unwrap_err();
         f.confirm("two", &newer).await.unwrap();
@@ -832,7 +964,7 @@ fn a_recording_in_pieces_has_drafts_once_the_overlay_confirms_it() {
             .unwrap();
         f.confirm("two", &newer).await.unwrap_err();
         tick(Duration::from_secs(20)).await;
-        assert_eq!(sent.lock().unwrap().len(), 2);
+        assert_eq!(sent.lock().unwrap().len(), 1);
         assert!(drafts.try_recv().is_err());
         left = Some((f, told, elsewhere));
     });
@@ -840,6 +972,89 @@ fn a_recording_in_pieces_has_drafts_once_the_overlay_confirms_it() {
     let (f, told, elsewhere) = left.unwrap();
     assert_eq!(*f.told.borrow(), told);
     assert!(elsewhere.lock().unwrap().is_empty());
+}
+
+// Keep: the answer to a draft is saved with the marks of its own changes, counted in UTF-16 like the
+// overlay does. Once its permission ends between the release and the commit, the speech is saved with
+// the marks of its own Replacements. Nothing is sent again, and only the saved text can be pasted.
+#[test]
+fn a_reused_answer_is_saved_with_its_marks_or_leaves_those_of_the_speech() {
+    const SAID: &str = "🎧 mañana la muestra, de hoy va a quedar lista antes de las ocho";
+    const SPEECH: &str = "🎧 mañana la sustituto, de hoy va a quedar lista antes de las ocho";
+    const EDIT: &str = "🎧 Mañana la sustituto, de hoy va a quedar lista antes de las ocho.";
+    for (is_changed, is_revoked) in [(true, false), (true, true), (false, false), (false, true)] {
+        let case = format!("changed: {is_changed}, revoked: {is_revoked}");
+        run(async {
+            let f = Fixture::with(Protocol::Json, false, |app| {
+                let speech = Hears(SAID, Arc::default());
+                app.manage(Arc::new(speech) as Arc<dyn SegmentProvider>);
+            });
+            let hosted = HostedFixture::live(HostedModel::Gpt);
+            let mut drafts = take_drafts(&f.app, &hosted);
+            let sent = Arc::<Mutex<Vec<String>>>::default();
+            let log = sent.clone();
+            hosted.answer_with(move |text| {
+                log.lock().unwrap().push(text);
+                let answer = if is_changed { EDIT } else { SPEECH };
+                async move { HostedReply::Edit(answer.into()) }
+            });
+            let session = f.press("one").await;
+            f.speak(2 * SECOND);
+            f.input.feed_samples(&f.capture, &vec![0.; SECOND]);
+            f.hears(1).await;
+            super::super::confirm_live(f.app.handle(), "one", &session).unwrap();
+            settle().await;
+            tick(Duration::from_secs(5)).await;
+            let draft = drafts.recv().await.unwrap();
+            assert_eq!(draft, ("one".into(), is_changed.then(|| EDIT.into())));
+            let activation = hosted.polish.ready().unwrap().activation().unwrap();
+
+            // The command does the same. Here the permission can end between its two steps.
+            let request = f.stop("one", &session);
+            let entry = f.dictations().entries.lock().unwrap()["one"].clone();
+            let (overlay, jobs) = (owner("overlay"), f.jobs());
+            let bundle = pipeline::read_bundle(&f.capture, &overlay, &entry.request, true).await;
+            let bundle = bundle.unwrap();
+            entry.bind(&bundle);
+            let audio = bundle.audio.clone();
+            let (job, done) = entry.run.release(&audio).await.unwrap();
+            let answer = HostedAnswer {
+                activation,
+                is_changed,
+            };
+            assert_eq!(done.corrections.hosted, Some(answer), "{case}");
+            if is_revoked {
+                hosted.off();
+            }
+            let context = pipeline::TranscriptionContext {
+                app: f.app.handle(),
+                jobs: &jobs,
+                capture: &f.capture,
+                owner: &overlay,
+            };
+            let result = pipeline::finish_transcription(&context, job, bundle, Ok(done)).await;
+            let result = result.unwrap();
+
+            let replaced = json!({ "start": 13, "end": 22 });
+            let (text, other, original, edits) = if is_changed && !is_revoked {
+                let edits = json!([
+                    { "start": 3, "end": 9, "fromStart": 3, "fromEnd": 9 },
+                    // With the comma, which is part of the same word.
+                    { "start": 13, "end": 23 },
+                    { "start": 62, "end": 67, "fromStart": 62, "fromEnd": 66 },
+                ]);
+                (EDIT, SPEECH, Some(SPEECH), edits)
+            } else {
+                (SPEECH, EDIT, None, json!([replaced]))
+            };
+            assert_eq!(result.transcript.text, text, "{case}");
+            let marks = json!({ "baseOrdinal": 1, "tailStart": 0, "edits": edits });
+            assert_eq!(json!(result.corrections), marks, "{case}");
+            assert_eq!(*sent.lock().unwrap(), [SPEECH], "{case}");
+            f.check_drafted(&result.transcript.id, &["preview"], original);
+            assert!(f.check_pasted(&request, &result, other, false).await);
+        });
+    }
 }
 
 // Keep: a repeat gesture ends the drafts of what its first press recorded, although its speech was

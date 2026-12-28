@@ -827,6 +827,15 @@ impl<'a> Evaluation<'a> {
         self.status == Status::Unchanged
     }
 
+    /// Takes the valid answer to the draft that has exactly this text. Nothing is sent for it.
+    pub(crate) fn reuse(&mut self, is_changed: bool) {
+        self.status = if is_changed {
+            Status::Accepted
+        } else {
+            Status::Unchanged
+        };
+    }
+
     /// What notes the request to a local model, for the moment it is permitted to start. The request
     /// has until `deadline`, or less when the release ends first.
     fn local_request(&self, deadline: Instant) -> Option<impl Fn() -> Correcting + 'a> {

@@ -70,11 +70,25 @@ impl Edit {
     }
 }
 
+/// The marks for the original text and for the edit, before the commit chooses between them.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Choices {
     pub(crate) original: Option<Corrections>,
     pub(crate) polished: Option<Corrections>,
+    /// Set when a hosted model gave a valid answer to exactly this text.
+    pub(crate) hosted: Option<HostedAnswer>,
 }
+
+/// What a hosted model made of the final text, and the activation that allowed it. It stays in native
+/// memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HostedAnswer {
+    pub(crate) activation: u64,
+    pub(crate) is_changed: bool,
+}
+
+/// What the commit chose: the marks of the saved text, and the answer behind it if that still counts.
+pub(crate) type Chosen = (Option<Corrections>, Option<HostedAnswer>);
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Winner {

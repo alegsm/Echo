@@ -604,6 +604,91 @@ fn cancel_inside_the_final_model_call_drops_its_answer() {
     })
 }
 
+// Keep: a cancellation while a hosted model answers the final text ends the release as well, although
+// the answer comes in the same poll. The same answer without it is saved and delivered once.
+#[test]
+fn cancel_inside_the_hosted_final_poll_drops_its_answer() {
+    use crate::services::{
+        polish::{HostedFixture, HostedReply},
+        transcription_jobs::AttemptProof,
+    };
+    const SAID: &str = "we visit the station every week";
+    const EDIT: &str = "We visit the station every week.";
+    tauri::async_runtime::block_on(async {
+        for cancels in [false, true] {
+            let jobs = TranscriptionJobs::default();
+            let provider = Arc::new(FakeProvider {
+                wav_ordinals: true,
+                delay_ms: Some(0),
+                outcomes: vec![(0, Ok(SAID.into()))],
+                ..Default::default()
+            });
+            let current = Arc::new(Mutex::new(settings()));
+            let usage = current.lock().unwrap().usage.clone();
+            let run = dictation(&jobs, provider, current.clone());
+            let hosted = HostedFixture::gpt();
+            let asked = Arc::new(Mutex::new(Vec::new()));
+            let (log, own) = (asked.clone(), Arc::downgrade(&run));
+            hosted.answer_with(move |text| {
+                log.lock().unwrap().push(text);
+                let own = own.clone();
+                async move {
+                    if cancels {
+                        own.upgrade().unwrap().cancel();
+                    }
+                    HostedReply::Edit(EDIT.into())
+                }
+            });
+            permit(&current, hosted.polish.ready().unwrap());
+            assert!(run.polish_markers.set(hosted.markers()).is_ok());
+            let released = run.release(&release_audio(3000, 1)).await;
+            assert_eq!(*asked.lock().unwrap(), [SAID]);
+            // The provider has answered either way.
+            assert_eq!(
+                stored_corrections(&usage, 1),
+                [
+                    "attempted complete",
+                    "groq openai/gpt-oss-20b final final succeeded possible"
+                ]
+            );
+            if cancels {
+                let released = released.map(|(_, done)| done.provider.transcript);
+                assert_eq!(released.unwrap_err().code, SttJobErrorCode::JobCanceled);
+                assert!(jobs.is_cancelled(&run.job().unwrap()).unwrap());
+                continue;
+            }
+            let (job, done) = released.unwrap();
+            assert_eq!(done.provider.transcript, SAID);
+            let mut row = crate::storage::test_support::transcript("id", "2026-01-01T00:00:00Z");
+            row.text = done.provider.transcript;
+            let mut stored = Vec::new();
+            let _ = jobs
+                .commit_transcript(
+                    &job,
+                    &mut row,
+                    done.edit,
+                    done.corrections,
+                    true,
+                    |record| {
+                        stored.push(record.text);
+                        Err(crate::storage::StorageError::Database)
+                    },
+                )
+                .unwrap();
+            assert_eq!(stored, [EDIT]);
+            let proof = AttemptProof {
+                intent_id: job.request.intent_id.clone(),
+                session_id: job.request.session_id.clone(),
+                artifact_id: job.request.artifact_id.clone(),
+                transcript_id: row.id.clone(),
+            };
+            let claim = |text| jobs.claim_delivery("overlay", &proof, text, (true, true));
+            assert!(claim(SAID).is_none());
+            assert_eq!((0..3).filter_map(|_| claim(EDIT)).count(), 1);
+        }
+    })
+}
+
 #[test]
 fn final_offsets_follow_the_committed_text_even_after_a_release_tail_or_revocation() {
     use crate::services::{
@@ -679,7 +764,7 @@ fn final_offsets_follow_the_committed_text_even_after_a_release_tail_or_revocati
                 hosted.as_ref().unwrap().switch();
             }
             let mut stored = None;
-            let (_, offsets) = jobs
+            let (_, (offsets, answer)) = jobs
                 .commit_transcript(
                     &job,
                     &mut row,
@@ -692,6 +777,9 @@ fn final_offsets_follow_the_committed_text_even_after_a_release_tail_or_revocati
                     },
                 )
                 .unwrap();
+            // Only a hosted answer that made the saved text comes along with it.
+            let answer = answer.map(|answer| answer.is_changed);
+            assert_eq!(answer, (mode == "hosted").then_some(true), "{mode}");
             let record = stored.unwrap();
             assert!(record.get("corrections").is_none());
             assert_eq!(record["text"], row.text);
@@ -833,7 +921,7 @@ fn hesitation_offsets_keep_the_retained_middle_occurrence_and_rebase_the_release
                 ready.revoke();
             }
             let mut stored = None;
-            let (_, offsets) = jobs
+            let (_, (offsets, _)) = jobs
                 .commit_transcript(
                     &job,
                     &mut row,
@@ -2061,7 +2149,7 @@ fn repeated_words_outside_the_rolling_preview_survive_one_aggregate_commit() {
         let mut record = crate::storage::test_support::transcript("id", "2026-01-01T00:00:00Z");
         record.text = done.provider.transcript;
         let expected = text.replace("start", "Start").replace("finish", "Finish");
-        let (_, offsets) = jobs
+        let (_, (offsets, _)) = jobs
             .commit_transcript(
                 &job,
                 &mut record,

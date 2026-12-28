@@ -319,7 +319,7 @@ impl TranscriptionJobs {
     ) -> Result<
         (
             crate::storage::StorageResult<crate::storage::HistoryMutation>,
-            Option<super::dictation::corrections::Corrections>,
+            super::dictation::corrections::Chosen,
         ),
         SttJobError,
     > {
@@ -335,11 +335,21 @@ impl TranscriptionJobs {
             registry.add_tombstone(key);
             return Err(job_canceled());
         }
-        let corrections = if let Some(text) = edit.and_then(super::polish::Edit::into_live_text) {
+        // An answer counts only under the permission that this recording froze, whether or not it
+        // changes the text.
+        let hosted = choices.hosted.filter(|answer| {
+            let correction = job.settings.correction.as_ref();
+            correction.is_some_and(|correction| {
+                correction.ready.activation() == Some(answer.activation)
+                    && !correction.ready.revoked()
+            })
+        });
+        let edit = edit.filter(|_| choices.hosted.is_none() || hosted.is_some());
+        let chosen = if let Some(text) = edit.and_then(super::polish::Edit::into_live_text) {
             record.text = text;
-            choices.polished
+            (choices.polished, hosted)
         } else {
-            choices.original
+            (choices.original, hosted.filter(|answer| !answer.is_changed))
         };
         // Storage has already been acquired. The write is now committed to
         // run, but cancellation during I/O can still prevent delivery.
@@ -360,7 +370,7 @@ impl TranscriptionJobs {
                 .deliveries
                 .authorize(job, &record.id, &record.text, revision, entry.newest);
         }
-        Ok((result, corrections))
+        Ok((result, chosen))
     }
 
     #[cfg(test)]

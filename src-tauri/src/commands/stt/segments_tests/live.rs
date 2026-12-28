@@ -1056,11 +1056,11 @@ fn an_end_during_the_drain_saves_nothing_and_ends_the_release() {
 
 /// What the late paste would have done to the user's document.
 #[derive(Clone, Default)]
-struct Desk(Arc<Mutex<Vec<&'static str>>>);
+struct Desk(Arc<Mutex<Vec<String>>>);
 
 impl Desk {
-    fn log(&self, call: &'static str) {
-        self.0.lock().unwrap().push(call);
+    fn log(&self, call: &str) {
+        self.0.lock().unwrap().push(call.into());
     }
 }
 
@@ -1069,8 +1069,8 @@ impl DeliveryPlatform for Desk {
         self.log("snapshot");
         Ok("before".into())
     }
-    fn publish_protected(&self, _: &str) -> Result<u64, ()> {
-        self.log("publish");
+    fn publish_protected(&self, text: &str) -> Result<u64, ()> {
+        self.log(&format!("publish {text}"));
         Ok(1)
     }
     fn paste(&self) -> Result<(), ()> {
@@ -1083,13 +1083,13 @@ impl DeliveryPlatform for Desk {
     }
 }
 
-/// Delivers the text the way the app does. `ended` happens while the paste waits for the
-/// clipboard.
-async fn deliver(
+/// Delivers the text the way the app does and answers what that did, with the text on the clipboard.
+/// `ended` happens while the paste waits for the clipboard.
+pub(super) async fn deliver(
     claim: crate::services::transcription_jobs::DeliveryClaim,
     text: String,
     ended: impl Future<Output = ()>,
-) -> (Result<bool, DeliveryError>, Vec<&'static str>) {
+) -> (Result<bool, DeliveryError>, Vec<String>) {
     let (waits, waiting) = oneshot::channel();
     let (go, going) = std::sync::mpsc::channel::<()>();
     let (desk, waits) = (Desk::default(), Mutex::new(Some(waits)));
@@ -1127,6 +1127,7 @@ fn a_late_paste_of_an_older_live_dictation_never_happens() {
                 .jobs()
                 .claim_delivery("overlay", &proof, &text, (true, true))
                 .expect("a finished dictation can be delivered");
+            let publish = format!("publish {text}");
             let (outcome, calls) = deliver(claim, text, async {
                 if let Some(how) = how {
                     f.end(how, &request.session_id).await;
@@ -1135,10 +1136,10 @@ fn a_late_paste_of_an_older_live_dictation_never_happens() {
             .await;
             if how.is_some() {
                 assert_eq!(outcome, Err(DeliveryError::InsertionFailed), "{how:?}");
-                assert_eq!(calls, ["snapshot", "publish", "restore"], "{how:?}");
+                assert_eq!(calls, ["snapshot", &publish, "restore"], "{how:?}");
             } else {
                 assert_eq!(outcome, Ok(true));
-                assert_eq!(calls, ["snapshot", "publish", "paste", "restore"]);
+                assert_eq!(calls, ["snapshot", &publish, "paste", "restore"]);
             }
         });
     }

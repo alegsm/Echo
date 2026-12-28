@@ -6,7 +6,7 @@ pub(crate) mod live;
 pub(crate) mod replacements;
 mod stitching;
 pub(crate) mod usage;
-use corrections::{Choices, Corrections, Published};
+use corrections::{Choices, Corrections, HostedAnswer, Published};
 pub(crate) use hosted_drafts::{AcceptDraft, DraftTag};
 use stitching::{Origin, Piece, Span};
 
@@ -425,6 +425,8 @@ struct SegmentState {
     stream: Option<live::Stream>,
     live: incremental::Live,
     drafts: hosted_drafts::Regular,
+    /// What the release may use in place of a request of its own.
+    accepted: Option<hosted_drafts::Accepted>,
     preview: Transcript,
     published: Published,
     release_base: Option<Published>,
@@ -515,6 +517,7 @@ impl SegmentedDictation {
                 stream: None,
                 live: Default::default(),
                 drafts: Default::default(),
+                accepted: None,
                 preview: Transcript::default(),
                 published: Default::default(),
                 release_base: None,
@@ -575,6 +578,7 @@ impl SegmentedDictation {
             if state.fallback.is_some() && stream.lost_audio() {
                 stream.end_capture();
                 state.error = Some(self.provider.live_error(SttJobErrorCode::InvalidAudio));
+                state.accepted = None;
                 state.sealed = audio.is_complete;
                 return Ok(());
             }
@@ -589,6 +593,7 @@ impl SegmentedDictation {
                 Ok(job) => state.job = Some(job),
                 Err(error) => {
                     state.error = Some(error);
+                    state.accepted = None;
                     Self::wake_dispatchers(&mut state);
                     state.sealed = true;
                     return Ok(());
@@ -650,6 +655,7 @@ impl SegmentedDictation {
         let mut state = self.state.lock().expect("dictation state lock");
         state.suspended = true;
         state.interrupted = true;
+        state.accepted = None;
         state.live.seal();
         Self::wake_dispatchers(&mut state);
     }
@@ -713,6 +719,7 @@ impl SegmentedDictation {
                     Ok(job) => self.start_drafts(&mut state, job),
                     Err(error) => {
                         state.error = Some(error);
+                        state.accepted = None;
                         Self::wake_dispatchers(&mut state);
                         state.pending -= 1;
                         let _ = self.changed.try_send(());
@@ -823,6 +830,7 @@ impl SegmentedDictation {
             state.pending -= 1;
             if state.canceled || self.jobs.is_cancelled(&job).unwrap_or(true) {
                 state.canceled = true;
+                state.accepted = None;
                 state.results.clear();
                 Self::wake_dispatchers(&mut state);
             } else if Self::accepts_dispatch(&state) {
@@ -841,6 +849,8 @@ impl SegmentedDictation {
                         self.publish_contiguous_results(&job, &mut state)
                     }
                     Some(Err(error)) => {
+                        // Whatever follows, no draft was the whole text.
+                        state.accepted = None;
                         if error.code == SttJobErrorCode::JobCanceled {
                             state.canceled = true;
                             Self::wake_dispatchers(&mut state);
@@ -1072,6 +1082,7 @@ impl SegmentedDictation {
         let mut state = self.state.lock().expect("dictation state lock");
         if state.error.is_none() && !state.canceled {
             state.error = Some(error);
+            state.accepted = None;
             state.audio = None;
             state.results.clear();
             if let Some(stream) = &state.stream {
@@ -1085,6 +1096,7 @@ impl SegmentedDictation {
     pub(crate) fn cancel(&self) {
         let mut state = self.state.lock().expect("dictation state lock");
         state.canceled = true;
+        state.accepted = None;
         if let Some(stream) = &state.stream {
             stream.cancel();
         }
@@ -1225,10 +1237,10 @@ impl SegmentedDictation {
                 .map_or(0, |stop| stop.elapsed().as_millis());
             return Ok((job, completion));
         }
-        let (published, drafts) = {
+        let (published, drafts, accepted) = {
             let mut state = self.state.lock().map_err(|_| SttJobError::invalid())?;
             let published = state.release_base.take().unwrap_or_default();
-            (published, state.drafts.leave())
+            (published, state.drafts.leave(), state.accepted.take())
         };
         if let Some(turn) = drafts {
             // The stop ended them. A request of theirs still holds the model until it is dropped,
@@ -1274,26 +1286,43 @@ impl SegmentedDictation {
                         evaluation.watch_failed();
                     }
                 })?;
-                evaluation.measure(&job.settings.usage);
-                let mut pass = std::pin::pin!(correction.ready.evaluate_for(
-                    &completion.provider.transcript,
-                    writes,
-                    super::polish::Language::for_job(&job.settings),
-                    &correction.instructions,
-                    super::polish::Dispatch {
-                        markers: self.polish_markers.get().cloned(),
-                        fence: &fence,
-                    },
-                    &mut evaluation,
-                ));
-                completion.edit = self
-                    .until_canceled(std::future::poll_fn(|cx| {
-                        if std::pin::Pin::new(&mut canceled).poll(cx).is_ready() {
-                            return std::task::Poll::Ready(Err(job_canceled()));
-                        }
-                        pass.as_mut().poll(cx).map(Ok)
-                    }))
-                    .await??;
+                self.still_finishes(&job, &mut canceled)?;
+                let text = &completion.provider.transcript;
+                if let Some(accepted) = accepted.filter(|last| last.answers(&job, text, &writes)) {
+                    completion.edit = accepted.edit;
+                    evaluation.reuse(completion.edit.is_some());
+                } else {
+                    evaluation.measure(&job.settings.usage);
+                    let mut pass = std::pin::pin!(correction.ready.evaluate_for(
+                        text,
+                        writes,
+                        super::polish::Language::for_job(&job.settings),
+                        &correction.instructions,
+                        super::polish::Dispatch {
+                            markers: self.polish_markers.get().cloned(),
+                            fence: &fence,
+                        },
+                        &mut evaluation,
+                    ));
+                    completion.edit = self
+                        .until_canceled(std::future::poll_fn(|cx| {
+                            if std::pin::Pin::new(&mut canceled).poll(cx).is_ready() {
+                                return std::task::Poll::Ready(Err(job_canceled()));
+                            }
+                            pass.as_mut().poll(cx).map(Ok)
+                        }))
+                        .await??;
+                }
+                // The last poll may have ended the job itself.
+                self.still_finishes(&job, &mut canceled)?;
+                let is_changed = completion.edit.is_some();
+                let activation = correction.ready.activation();
+                completion.corrections.hosted = activation
+                    .filter(|_| is_changed || evaluation.unchanged())
+                    .map(|activation| HostedAnswer {
+                        activation,
+                        is_changed,
+                    });
             } else {
                 evaluation.skip(Skip::ProtectionUnavailable);
             }
@@ -1458,6 +1487,7 @@ impl SegmentedDictation {
             if let Some((Err(error), _)) = &result {
                 if job.settings.local.is_some() {
                     state.error = Some(error.clone());
+                    state.accepted = None;
                     Self::wake_dispatchers(&mut state);
                 }
             }
@@ -1541,6 +1571,29 @@ impl SegmentedDictation {
             };
         }
         (ordinal == final_left).then_some(final_left)
+    }
+
+    /// Whether the release of `job` may go on, asked anew. `canceled` is the watch of its correction.
+    fn still_finishes(
+        &self,
+        job: &ActiveJob,
+        canceled: &mut tokio::sync::oneshot::Receiver<()>,
+    ) -> Result<(), SttJobError> {
+        use tokio::sync::oneshot::error::TryRecvError;
+        {
+            let state = self.state.lock().map_err(|_| SttJobError::invalid())?;
+            if state.canceled {
+                return Err(job_canceled());
+            }
+            if let Some(error) = &state.error {
+                return Err(error.clone());
+            }
+        }
+        let is_watched = canceled.try_recv() == Err(TryRecvError::Empty);
+        if !is_watched || self.jobs.is_cancelled(job)? {
+            return Err(job_canceled());
+        }
+        Ok(())
     }
 
     async fn until_canceled<T>(&self, future: impl Future<Output = T>) -> Result<T, SttJobError> {

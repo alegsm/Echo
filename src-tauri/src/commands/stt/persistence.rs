@@ -37,7 +37,7 @@ pub(super) fn persist_success(
     let usage = Some(usage).filter(|(usage, _)| usage.is_valid(&record, live));
     // Do not block cancellation on an unrelated settings or history operation.
     // After acquiring storage, fence the transaction and delivery grant together.
-    let (persistence, corrections) = {
+    let (persistence, (corrections, _)) = {
         let storage = app.state::<EchoStorage>();
         // `commit_transcript` replaces the text only with a correction that is still allowed.
         let write = storage.measured_transcript_writer(

@@ -80,12 +80,12 @@ fn saved_corrections(db: &std::path::Path, id: &str) -> Vec<String> {
     .collect()
 }
 
-/// Checks that History holds exactly one hosted request for the one draft of the entry `id` and one for
-/// its final text, whatever else it knows of them.
-fn check_draft_and_final(db: &std::path::Path, id: &str) {
+/// Checks that History holds exactly one hosted request for each of `purposes` for the entry `id`,
+/// whatever else it knows of them, and the `original` that undo gives back, if there is one.
+fn check_drafted(db: &std::path::Path, id: &str, purposes: &[&str], original: Option<&str>) {
     let row = |purpose| format!("groq openai/gpt-oss-20b live {purpose} succeeded possible");
-    let rows = [row("preview"), row("final")];
-    assert_eq!(saved_corrections(db, id)[1..3], rows);
+    let rows = Vec::from_iter(purposes.iter().map(row));
+    assert_eq!(saved_corrections(db, id)[1..=rows.len()], rows);
     let db = rusqlite::Connection::open(db).unwrap();
     let mut query = db
         .prepare(
@@ -97,6 +97,12 @@ fn check_draft_and_final(db: &std::path::Path, id: &str) {
     let ids: Vec<String> = ids.map(Result::unwrap).collect();
     let distinct = std::collections::BTreeSet::from_iter(&ids);
     assert_eq!((ids.len(), distinct.len()), (rows.len(), rows.len()));
+    let mut query = db
+        .prepare("SELECT text FROM transcript_originals WHERE transcript_id=?1")
+        .unwrap();
+    let kept = query.query_map([id], |row| row.get(0)).unwrap();
+    let kept: Vec<String> = kept.map(Result::unwrap).collect();
+    assert_eq!(kept, Vec::from_iter(original));
 }
 
 /// Saves the corrections of a recording with an entry in a History of its own and gives what

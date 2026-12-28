@@ -175,6 +175,7 @@ impl SegmentedDictation {
     pub(crate) fn retry_fallback(&self) {
         let mut state = self.state.lock().expect("dictation state lock");
         state.fallback = Some(Start::Retry);
+        state.accepted = None;
         self.provider.retire();
     }
 
@@ -219,6 +220,7 @@ impl SegmentedDictation {
     /// Capture goes on, and the job stays the same.
     fn latch(&self, job: &ActiveJob, state: &mut SegmentState, trigger: Trigger) {
         state.fallback = Some(Start::Automatic(trigger));
+        state.accepted = None;
         self.jobs.outlive_newer(job);
         state.results.clear();
         state.failures.clear();

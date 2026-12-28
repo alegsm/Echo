@@ -2761,7 +2761,7 @@ fn voice_isolation_fails_closed_before_preview_during_dispatch_and_at_drain() {
 }
 
 // Keep: a local speech model makes drafts for a hosted correction as a hosted one does. It still
-// hears every piece once, and the entry has the draft and the final text as separate requests.
+// hears every piece once. The final text is that of the draft, so the entry has no other request.
 #[test]
 fn a_local_recording_in_pieces_gives_its_drafts_to_the_hosted_correction() {
     use super::live_confirmation::take_drafts;
@@ -2812,12 +2812,12 @@ fn a_local_recording_in_pieces_gives_its_drafts_to_the_hosted_correction() {
             .await
             .unwrap();
         assert_eq!(result.transcript.text, edit);
-        assert_eq!(*sent.lock().unwrap(), [TEXT; 2]);
+        assert_eq!(*sent.lock().unwrap(), [TEXT]);
         assert!(drafts.try_recv().is_err(), "a late draft");
         let id = &result.transcript.id;
         let (_, runs) = saved_usage(&fixture.db, id);
         assert_eq!(runs.len(), 1, "a piece was heard twice");
-        check_draft_and_final(&fixture.db, id);
+        check_drafted(&fixture.db, id, &["preview"], Some(TEXT));
         fixture.check(&request, &result, true);
     });
 }
