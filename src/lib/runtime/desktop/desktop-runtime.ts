@@ -75,11 +75,11 @@ class DesktopRuntime implements EchoRuntime {
   /** The last dictation with a hosted answer. Its withdrawal and its error reach every listener too. */
   private hostedId?: string;
   private readonly ready: Promise<void>;
-  private readonly partialTranscript = createPartialTranscriptState((projection, endsWait) => {
+  private readonly partialTranscript = createPartialTranscriptState((projection, endsWait, captureReplaced) => {
     if (!this.options.hotkeyOwner) return;
     const announce = () => {
       if (projection.phase !== 'active') this.retireLevels(projection.dictationId);
-      this.emit({ type: 'partial_transcript_changed', projection });
+      this.emit({ type: 'partial_transcript_changed', projection, ...(captureReplaced && { captureReplaced }) });
     };
     // What withdraws a hosted text or ends a wait goes on after this, such as a cancellation.
     if (endsWait || (projection.phase === 'cleared' && projection.dictationId === this.hostedId)) this.isolate(announce);

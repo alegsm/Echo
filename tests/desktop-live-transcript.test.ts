@@ -4,12 +4,17 @@ import { createPartialTranscriptState } from '../src/lib/runtime/desktop/partial
 /** The state behind its three native events. Dictation "a" records in session "s" as job 7. */
 async function recording() {
   const changes: unknown[] = [];
+  /** Every change that was marked as the start of a replacement capture. */
+  const replacements: unknown[] = [];
   /** Each company that was named as slow, and `undefined` once none is. */
   const slow: unknown[] = [];
   /** The phase and session of each capture event that the runtime hears of. */
   const heard: unknown[] = [];
   const listeners = new Map<string, (event: { payload: unknown }) => void>();
-  const state = createPartialTranscriptState(projection => changes.push(projection), company => slow.push(company));
+  const state = createPartialTranscriptState((projection, _, captureReplaced) => {
+    changes.push(projection);
+    if (captureReplaced) replacements.push(projection);
+  }, company => slow.push(company));
   await state.start({
     invoke: async <T>() => undefined as T,
     async listen(name, listener) {
@@ -31,7 +36,7 @@ async function recording() {
   state.begin('a');
   capture('recording');
   job('transcribing');
-  return { state, changes, slow, heard, send, capture, job, live, regular, wait, shown: () => state.getProjection()?.text };
+  return { state, changes, replacements, slow, heard, send, capture, job, live, regular, wait, shown: () => state.getProjection()?.text };
 }
 
 test('a live preview shows before any finished piece and replaces the one before it as a whole', async () => {
@@ -270,9 +275,11 @@ for (const route of ['live', 'regular'] as const) {
 for (const route of ['live', 'regular'] as const) {
   test(`another capture of the same dictation starts without the ${route} drafts of the first, whose late events change nothing`, async () => {
     for (const released of [false, true]) {
-      const { state, changes, heard, capture, job, regular, speech, edit, shown } = await drafted(route);
+      const { state, changes, replacements, heard, capture, job, regular, speech, edit, shown } = await drafted(route);
       speech(1, 1, 'amber caza');
       edit(2, 1, 10);
+      capture('recording');
+      expect(replacements).toEqual([]);
       if (released) { state.stop(); capture('stopping'); }
       heard.length = 0;
       capture('recording', { sessionId: 't' });
@@ -317,6 +324,7 @@ for (const route of ['live', 'regular'] as const) {
       expect(heard).toEqual([['recording', 't'], ...others, ...others, ['stopping', 't']]);
       capture('idle', { sessionId: 't', error: 'device_unavailable' });
       expect([heard.at(-1), shown()]).toEqual([['idle', 't'], '']);
+      expect(replacements).toEqual([{ dictationId: 'a', ordinal: -1, text: '', eligible: false, phase: 'active' }]);
     }
   });
 
@@ -647,7 +655,12 @@ test('a capture that replaced another one answers only to its own interruption, 
     h.capture('idle', { outcome: 'artifact_created', artifactId: 'artifact', interrupted: true });
     expect([how, h.slow]).toStrictEqual([how, ['groq', undefined]]);
     change(h);
+    // An event older than the last one starts nothing, and nothing starts over a capture that is over for good.
+    h.capture('recording', { sessionId: 't', sequence: 1 });
+    expect([how, h.replacements]).toEqual([how, []]);
     h.capture('recording', { sessionId: 't' });
+    const starts = how.startsWith('is ') ? 1 : 0;
+    expect([how, h.replacements.length, h.state.getProjection()?.phase]).toEqual([how, starts, starts ? 'active' : 'cleared']);
     h.slow.length = 0;
     h.job('transcribing', t);
     h.wait(1, { speech: 'openai', ...t });
@@ -655,6 +668,8 @@ test('a capture that replaced another one answers only to its own interruption, 
     let changes = h.changes.length;
     settle(h);
     expect([how, h.slow, h.changes.length]).toStrictEqual([how, ['openai'], changes]);
+    h.live(1, 'cobalt', t);
+    expect([how, h.shown(), h.replacements.length]).toEqual([how, starts ? 'cobalt' : '', starts]);
 
     // Its own interruption hides the name until its own recovery.
     h.capture('idle', { sessionId: 't', outcome: 'artifact_created', artifactId: 'artifact-t', interrupted: true });

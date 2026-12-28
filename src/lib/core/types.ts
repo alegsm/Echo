@@ -149,7 +149,8 @@ export type EchoRuntimeEvent =
   | { type: 'state_changed'; snapshot: EchoSnapshot; owner?: NamedResult }
   | { type: 'hands_free_changed'; active: boolean }
   | { type: 'recording_progress'; microphoneFallback?: boolean; intentId: string; sessionId: string; elapsedMs: number; limitMs: number }
-  | { type: 'partial_transcript_changed'; projection: PartialTranscriptProjection }
+  /** `captureReplaced` once, as another capture of the same dictation takes over from one that can still be recovered. */
+  | { type: 'partial_transcript_changed'; projection: PartialTranscriptProjection; captureReplaced?: true }
   /** The company that is slow to answer a request of the dictation on screen, or none. Only the overlay hears of it. */
   | { type: 'hosted_wait_changed'; company?: KeyProvider }
   | { type: 'transcript_completed'; recovered?: { saved: boolean }; transcript: TranscriptRecord; dictationId?: string; corrections?: PreviewCorrections;

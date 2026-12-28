@@ -19,8 +19,10 @@ type HostedWaitEvent = { intentId: string; sessionId: string; jobSequence: numbe
 type JobEvent = { intentId: string; sessionId?: string; jobSequence?: number; state: string };
 
 /** Retains overlay preview text; final transcript delivery uses a separate path. `endsWait`: this projection is also how the overlay
- * hears that nothing more follows for a company that was named. */
-export function createPartialTranscriptState(onChanged: (projection: PartialTranscriptProjection, endsWait: boolean) => void = () => undefined,
+ * hears that nothing more follows for a company that was named. `captureReplaced`: this projection starts another capture of the
+ * same dictation. No projection keeps that, so whoever asks for the current one later is not told. */
+export function createPartialTranscriptState(
+  onChanged: (projection: PartialTranscriptProjection, endsWait: boolean, captureReplaced?: true) => void = () => undefined,
   onWaitChanged: (company: KeyProvider | undefined) => void = () => undefined) {
   let current: PartialTranscript | undefined;
   let projection: PartialTranscriptProjection | undefined;
@@ -114,10 +116,10 @@ export function createPartialTranscriptState(onChanged: (projection: PartialTran
   }
 
   /** The text of another job or capture counts from the start. A notice on screen has its own time and stays. */
-  function restart(dictationId: string) {
+  function restart(dictationId: string, captureReplaced?: true) {
     base = undefined;
     current = { dictationId, ordinal: -1, text: '' };
-    publish({ ...current, eligible: hasClosedSegment, phase: 'active' });
+    publish({ ...current, eligible: hasClosedSegment, phase: 'active' }, captureReplaced);
   }
 
   function replaceCapture(sessionId: string) {
@@ -126,7 +128,7 @@ export function createPartialTranscriptState(onChanged: (projection: PartialTran
     if (job.showsFinal || (isOver && owesEnd)) publish({ ...projection!, phase: 'cleared' });
     setJob({ sessionId });
     hasStopped = hasReleased = hasClosedSegment = owesEnd = false;
-    if (!isOver) restart(projection!.dictationId);
+    if (!isOver) restart(projection!.dictationId, true);
   }
 
   function applyJob({ intentId, sessionId, jobSequence: sequence, state }: JobEvent) {
@@ -156,11 +158,11 @@ export function createPartialTranscriptState(onChanged: (projection: PartialTran
     }
   }
 
-  function publish(next: PartialTranscriptProjection) {
+  function publish(next: PartialTranscriptProjection, captureReplaced?: true) {
     const endsWait = owesEnd && next.phase === 'cleared';
     if (endsWait) owesEnd = false;
     projection = next;
-    onChanged(next, endsWait);
+    onChanged(next, endsWait, captureReplaced);
   }
 
   function apply(event: PieceEvent) {

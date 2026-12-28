@@ -768,6 +768,37 @@ test('a dictation starts over also from text that never showed, and its ordinals
   expect(reduceOverlayPreview(empty, partial({ ordinal: 1, text: 'cobalt', changedWords: [] }), 20, new Set()).text).toBe('cobalt');
 });
 
+// Keep: a cleared preview stays shut for whatever still comes of its dictation. Only the start of the capture that replaced an
+// interrupted one opens it, once, and shares no word with the first even where the ordinals are the same.
+test('a cleared preview opens again only for a marked start of another capture', () => {
+  const start = { ordinal: -1, text: '', eligible: false };
+  const reduce = (state: typeof emptyPreview, event: EchoRuntimeEvent, now: number) => reduceOverlayPreview(state, event, now, new Set());
+  const marked = (overrides: Partial<PartialTranscriptProjection> = {}) =>
+    ({ ...partial({ ...start, ...overrides }), captureReplaced: true }) as EchoRuntimeEvent;
+  for (const text of ['amber kettle', '']) {
+    const first = reduce(reduce(emptyPreview, partial(start), 0), partial({ ordinal: text ? 1 : -1, text }), 0);
+    const cleared = reduce(first, partial({ ...start, phase: 'cleared' }), 100);
+    expect(cleared.cleared).toBeTrue();
+    for (const refused of [partial(start), partial({ ordinal: 1 }), marked({ eligible: true }), marked({ ordinal: 1, text: 'words', eligible: true }),
+      marked({ text: 'words' }), marked({ fallback: 'running' }), marked({ phase: 'completed' }), marked({ phase: 'cleared' })]) {
+      expect(reduce(cleared, refused, 200)).toBe(cleared);
+    }
+    const opened = reduce(cleared, marked(), 1_000);
+    expect(opened).toMatchObject({ cleared: false, words: [], text: '', ordinal: -1, phase: 'hidden', generation: cleared.generation + 1 });
+    expect(reduce(opened, partial(start), 1_000)).toBe(opened);
+    // Neither a delta nor a whole text takes an ID of the first capture.
+    for (const changedWords of [undefined, []]) {
+      const shown = reduce(opened, partial({ ordinal: 1, text: 'cobalt kettle', changedWords }), 1_000);
+      expect(shown.words.map(({ text, arrivedAt, revealDelayMs }) => [text, arrivedAt, revealDelayMs])).toEqual([['cobalt', 1_000, 0], ['kettle', 1_000, 84]]);
+      const ids = shown.words.map(word => word.id);
+      expect(first.words.filter(word => ids.includes(word.id))).toEqual([]);
+      expect(reduce(shown, partial({ ordinal: 2, text: 'cobalt kettle whistles', changedWords }), 3_000).words.slice(0, 2)).toEqual(shown.words);
+    }
+    // What clears the second one shuts it again.
+    expect(reduce(reduce(opened, partial({ ...start, phase: 'cleared' }), 1_100), partial({ ordinal: 1 }), 1_200).text).toBe('');
+  }
+});
+
 const hosted = (text: string, more: object = {}) => ({ type: 'transcript_completed', dictationId: 'a', transcript: { text } as never,
   hostedFinal: { activation: 10, tailStart: 0 }, ...more }) as never as EchoRuntimeEvent;
 const settledFinal = { type: 'final_settled' } as const, withdrawn = { type: 'final_withdrawn' } as const;

@@ -337,11 +337,12 @@ async function liveOverlay(reducedMotion = false, route: Partial<EchoSnapshot> =
       capture('idle', { outcome: 'artifact_created', artifactId: 'artifact-' + captures, interrupted: true });
       await settle();
     },
-    async recover() {
+    /** The user recovers it. While another capture runs, native goes on to report that one. */
+    async recover(state: EchoSnapshot['state'] = 'transcribing') {
       let offer: number | undefined;
       runtime.subscribe(event => { if (event.type === 'dictation_actions_changed') offer = event.recovery?.id; })();
       void runtime.resolveInterruption(offer!, 'recover');
-      change({ state: 'transcribing' });
+      change({ state });
       await settle();
     },
     async job(state: string, more: object = {}) {
@@ -622,6 +623,85 @@ test.each(['live', 'regular'] as const)('another capture of the same dictation t
     expect(h.commands).not.toContain('cancel_audio_capture');
   } finally { await h.cleanup(); }
 }, 60_000);
+
+// Keep: once the system has ended a capture, native can go on with another one of the same dictation. The words of the second
+// show as the first ones of a dictation do, whatever becomes of the first capture, and also when all of it comes between two frames.
+for (const route of ['live', 'regular'] as const) for (const reducedMotion of [false, true]) {
+  test(`a capture that replaces an interrupted one shows its own ${route} words (reduced motion ${reducedMotion})`, async () => {
+    const next = { sessionId: 'next', jobSequence: JOB + 1 };
+    for (const how of ['alone', 'after the recovery', 'before the recovery', 'between two frames'] as const) {
+      const h = await liveOverlay(reducedMotion);
+      const marks: unknown[] = [], at = (value: unknown) => [how, value];
+      const closeNext = () => h.capture('recording', { ...next, outcome: 'segment_closed' });
+      const glows = () => h.target.querySelectorAll('.preview-replaced').length;
+      try {
+        await h.hold();
+        await h.closePiece();
+        await h[route](1, 'amber caza', { draft: { revision: 1 } });
+        await h.advance(1_000);
+        // The change of this edit is still to come when the system ends the capture.
+        await h[route](2, 'amber casa', { draft: { revision: 1, activation: 10 }, changedWords: [{ start: 6, end: 10 }] });
+        const first = h.words();
+        expect(at(first.length)).toEqual(at(2));
+        const mark = (event: EchoRuntimeEvent) => {
+          if (event.type === 'partial_transcript_changed' && 'captureReplaced' in event) marks.push([event.projection.ordinal, event.captureReplaced]);
+        };
+        h.runtime.subscribe(mark);
+
+        if (how === 'between two frames') {
+          // Each of these reaches the overlay at once, and none waits for it to draw.
+          await Promise.all([h.interrupt(), h.replace(next.sessionId), h.job('transcribing', next),
+            ...(route === 'regular' ? [closeNext()] : []), h[route](1, 'cobalt caza', { ...next, draft: { revision: 1 } })]);
+        } else {
+          await h.interrupt();
+          await h.advance(0);
+          expect(at(h.words().length)).toEqual(at(0));
+          if (how === 'after the recovery') await h.recover();
+          await h.replace(next.sessionId);
+          // An overlay that asks now is told of an ordinary start.
+          h.runtime.subscribe(mark)();
+          if (how === 'before the recovery') await h.recover('recording');
+          await h[route](1, 'before its job', { ...next, draft: { revision: 1 } });
+          await h.job('transcribing', next);
+          await h.closePiece();
+          expect(at(h.pill())).toEqual(at(undefined));
+          await h[route](1, 'cobalt caza', { ...next, draft: { revision: 1 } });
+          if (route === 'regular') {
+            expect(at(h.pill())).toEqual(at(undefined));
+            await closeNext();
+          }
+        }
+        expect(at(h.pill())).toEqual(at('cobalt caza'));
+        const words = h.words(), now = performance.now();
+        expect(at(words.some(word => first.includes(word)))).toEqual(at(false));
+        expect(at(words.map(word => Number(word.getAttribute('data-reveal-at-ms'))))).toEqual(at([now, now + 84]));
+        expect(at(words.map(word => word.classList.contains('preview-word-settled')))).toEqual(at([reducedMotion, reducedMotion]));
+        await h.advance(1_000);
+        expect(at([h.pill(), glows()])).toEqual(at(['cobalt caza', 0]));
+
+        await h[route](2, 'cobalt casa', { ...next, draft: { revision: 1, activation: 11 }, changedWords: [{ start: 7, end: 11 }] });
+        await h.advance(0);
+        expect(at([h.pill(), glows(), h.words()[0] === words[0]])).toEqual(at(['cobalt casa', reducedMotion ? 0 : 1, true]));
+
+        const shown = h.words();
+        await h[route](3, 'late speech', { draft: { revision: 2 } });
+        await h[route](3, 'late edit', { draft: { revision: 1, activation: 12 } });
+        await h.regular(9, '', { changedWords: undefined, status: 'gap' });
+        await h.closePiece();
+        await h.job('failed');
+        await h.job('canceled');
+        await h.capture('idle', { error: 'device_unavailable' });
+        await h.advance(5_000);
+        expect(at([h.pill(), h.tone(), glows()])).toEqual(at(['cobalt casa', 'active', 0]));
+        expect(at(h.words().every((word, i) => word === shown[i]))).toEqual(at(true));
+        expect(at(marks)).toEqual(at([[-1, true]]));
+        expect(at(h.spoken.alert)).toEqual(at([]));
+        expect(at(h.spoken.polite.join())).not.toContain('casa');
+      } finally { await h.cleanup(); }
+      expect(h.timers.size).toBe(0);
+    }
+  }, 60_000);
+}
 
 // Keep: a notice about one piece says nothing about whether the first speech is finished, so it may not bring text up early.
 test('a notice before the first finished piece shows no draft, and the draft shows without the notice once the piece ends', async () => {

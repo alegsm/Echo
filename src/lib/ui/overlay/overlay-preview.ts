@@ -85,6 +85,9 @@ export function previewCaretState(words: PreviewWord[], now: number, reducedMoti
 
 type OverlayPreview = {
   dictationId?: string;
+  /** Stands for the dictation in the IDs of its words once another capture has reused a cleared preview. The overlay may not have
+   * drawn since, and a word with an ID of the first capture would take over the node and the animation of that word. */
+  wordOwner?: string;
   generation: number;
   text: string;
   words: PreviewWord[];
@@ -147,9 +150,9 @@ function align(previous: string[], next: string[]): (number | undefined)[] {
   return matches;
 }
 
-function snapshotWords(previous: PreviewWord[], projection: PartialTranscriptProjection, tokens: RegExpExecArray[], now: number,
+function snapshotWords(previous: PreviewWord[], projection: PartialTranscriptProjection, owner: string, tokens: RegExpExecArray[], now: number,
   plan: ReturnType<typeof editPlan>, measured: boolean, final: boolean): PreviewWord[] {
-  const { text, dictationId, ordinal } = projection;
+  const { text, ordinal } = projection;
   const changedWords = plan?.ranges ?? [];
   let range = 0;
   const changed = tokens.map(token => {
@@ -173,7 +176,7 @@ function snapshotWords(previous: PreviewWord[], projection: PartialTranscriptPro
       while (words.length < end) {
         const i = words.length;
         words.push({
-          id: JSON.stringify([dictationId, ordinal, i]), text: tokens[i][0], chunkOrdinal: ordinal,
+          id: JSON.stringify([owner, ordinal, i]), text: tokens[i][0], chunkOrdinal: ordinal,
           arrivedAt: now, revealDelayMs: start + (i - offset) * duration - now,
           revealDurationMs: duration
         });
@@ -206,7 +209,7 @@ function snapshotWords(previous: PreviewWord[], projection: PartialTranscriptPro
   }
   gap(tokens.length, previous.length, true);
   const appended = tokens.slice(words.length).map(token => token[0]);
-  words.push(...schedule(previous, appended, dictationId, ordinal, now, words.length));
+  words.push(...schedule(previous, appended, owner, ordinal, now, words.length));
   let end = 0;
   return words.map((word, i) => {
     const start = tokens[i].index;
@@ -222,7 +225,7 @@ function snapshotWords(previous: PreviewWord[], projection: PartialTranscriptPro
   });
 }
 
-function schedule(previous: PreviewWord[], appended: string[], dictationId: string, ordinal: number, now: number, offset = 0) {
+function schedule(previous: PreviewWord[], appended: string[], owner: string, ordinal: number, now: number, offset = 0) {
   const characterCount = appended.reduce((count, word) => count + Array.from(word).length, 0)
     + Math.max(0, appended.length - 1);
   const intervalMs = characterCount ? Math.min(PREVIEW_CHARACTER_MS, PREVIEW_CHUNK_MAX_MS / characterCount) : 0;
@@ -232,7 +235,7 @@ function schedule(previous: PreviewWord[], appended: string[], dictationId: stri
   return appended.map((word, index) => {
     const revealDurationMs = Array.from(word).length * intervalMs;
     const scheduled = {
-      id: JSON.stringify([dictationId, ordinal, index + offset]),
+      id: JSON.stringify([owner, ordinal, index + offset]),
       text: word, chunkOrdinal: ordinal, arrivedAt: now, revealDelayMs, revealDurationMs
     };
     revealDelayMs += revealDurationMs + intervalMs;
@@ -332,16 +335,17 @@ function reconcile(state: OverlayPreview, projection: PartialTranscriptProjectio
   visible?: ReadonlySet<string>, final = false): OverlayPreview {
   const previous = (state.pending?.words ?? state.words).slice(-768);
   const { text, corrections, changedWords } = projection;
+  const owner = state.wordOwner ?? projection.dictationId;
   const tokens = [...text.matchAll(/\P{White_Space}+/gu)];
   const plan = editPlan(text, tokens, previous, state.ordinal, corrections, changedWords);
   if (final && !plan) return state;
   // A valid silent refresh still owns the final text. Cancel any pending
   // strike whose target the final snapshot supersedes.
   if (plan?.stale || (final && !plan?.ranges.length)) {
-    const words = snapshotWords(previous, projection, tokens, now, plan, true, final).map(settle);
+    const words = snapshotWords(previous, projection, owner, tokens, now, plan, true, final).map(settle);
     return { ...state, text, words, pending: undefined };
   }
-  const words = snapshotWords(previous, projection, tokens, now, plan, visible !== undefined, final);
+  const words = snapshotWords(previous, projection, owner, tokens, now, plan, visible !== undefined, final);
   if (final) state = { ...state, text };
   const ids = new Set(words.map(w => w.id));
   const strikes = state.pending?.strikes.filter(s => !s.targets.length || s.targets.some(id => ids.has(id))) ?? [];
@@ -389,7 +393,7 @@ function showFinal(state: OverlayPreview & { dictationId: string }, event: Extra
     const plan = corrections && editPlan(text, tokens, words, shown.ordinal, corrections);
     const isProven = plan && !plan.stale;
     words = snapshotWords(words, { dictationId, ordinal, text, corrections: isProven ? corrections : undefined,
-      eligible: true, phase: 'active' }, tokens, now, isProven ? plan : undefined, true, true);
+      eligible: true, phase: 'active' }, shown.wordOwner ?? dictationId, tokens, now, isProven ? plan : undefined, true, true);
   }
   return { dictationId, generation: state.generation + 1, text, words, ordinal, activation,
     phase: 'visible', cleared: false, completed: true, final: 'held' };
@@ -442,9 +446,13 @@ export function reduceOverlayPreview(state: OverlayPreview, event: PreviewEvent,
     // Another job or capture of the same dictation took over, and its ordinals count from the start.
     const restarts = !isNew && projection.ordinal === -1 && !projection.text && state.ordinal !== -1
       && (Boolean(state.final) || (state.phase !== 'fading' && state.releaseUntil === undefined));
-    if (!isNew && !restarts && (state.final || state.released || state.cleared || state.phase === 'fading' || state.releaseUntil !== undefined ||
+    // Only the marked start of a replacement capture opens a preview that has been cleared.
+    const reopens = !isNew && state.cleared && event.captureReplaced === true && projection.ordinal === -1 && !projection.text
+      && !projection.eligible;
+    if (!isNew && !restarts && !reopens && (state.final || state.released || state.cleared || state.phase === 'fading' || state.releaseUntil !== undefined ||
       projection.ordinal < state.ordinal || (projection.ordinal === state.ordinal && state.text))) return state;
-    if (isNew || restarts) state = { ...emptyPreview, dictationId: projection.dictationId, generation: state.generation + 1 };
+    if (isNew || restarts || reopens) state = { ...emptyPreview, dictationId: projection.dictationId, generation: state.generation + 1,
+      ...(reopens && { wordOwner: `${projection.dictationId}/${state.generation + 1}` }) };
     else if (state.activation !== undefined && projection.activation === undefined) state = endEdit(state);
     const beforeEdit = projection.activation === undefined ? undefined : state.beforeEdit ?? state;
     const snapshot = projection.changedWords !== undefined || projection.corrections !== undefined;
@@ -462,7 +470,7 @@ export function reduceOverlayPreview(state: OverlayPreview, event: PreviewEvent,
     } else {
       const suffix = text.slice(state.text.length);
       const tokens = [...suffix.matchAll(/\P{White_Space}+/gu)];
-      const appended: PreviewWord[] = schedule(state.words, tokens.map(t => t[0]), projection.dictationId, projection.ordinal, now);
+      const appended: PreviewWord[] = schedule(state.words, tokens.map(t => t[0]), state.wordOwner ?? projection.dictationId, projection.ordinal, now);
       let end = 0;
       for (const [i, token] of tokens.entries()) {
         appended[i].separator = suffix.slice(end, token.index);
