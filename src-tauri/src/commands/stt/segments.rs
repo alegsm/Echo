@@ -35,6 +35,7 @@ use super::errors::{
     artifact_error, artifact_message, artifact_unavailable, history_error, job_canceled,
     missing_key, provider_error, provider_message,
 };
+use super::events::overlay_waits;
 use super::pipeline::{self, TranscriptionContext};
 use super::settings::{
     nova_3_options, open_fallback, record_key_status, resolve_credential, resolve_key_at_start,
@@ -469,7 +470,8 @@ impl CaptureDictations {
                 .state::<EchoStorage>()
                 .current_timestamp()
                 .map_err(history_error)?;
-            let job = registry.admit_initial(request, settings)?;
+            let mut job = registry.admit_initial(request, settings)?;
+            job.settings.usage.waits = overlay_waits(handle.clone(), &job);
             if let Err(e) = pipeline::emit_started(&handle, &job) {
                 registry.complete_failure(&job)?;
                 return Err(e);

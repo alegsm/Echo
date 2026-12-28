@@ -1,7 +1,7 @@
 // @ts-nocheck
 import { expect, test } from 'bun:test';
 import { createDictationController } from '../src/lib/runtime/desktop/dictation-controller';
-import { createTranscriptDeliveryQueue } from '../src/lib/runtime/desktop/transcript-delivery-queue';
+import { createTranscriptDeliveryQueue, DeliveryReportError } from '../src/lib/runtime/desktop/transcript-delivery-queue';
 
 test('captured artifact is transcribed natively and applied without audio IPC', async () => {
   const harness = createHarness();
@@ -307,7 +307,9 @@ function createHarness(overrides = {}) {
     },
     clock,
     onSettled: overrides.onSettled,
+    isReplaced: overrides.isReplaced,
     onPersistenceError: overrides.onPersistenceError ?? (() => undefined),
+    onDeliveryReportError: overrides.onDeliveryReportError,
     onFallbackDelivered: () => notices.push('fallback'),
     onCorrectionNotice: (...notice) => notices.push(notice),
     claimPreview: overrides.claimPreview,
@@ -436,4 +438,35 @@ test('a correction notice follows the delivery of the newest dictation only', as
   pending.resolve({ ...completion('capture-intent', 7), correctionNotice: 'skipped' });
   await stopping;
   expect([older.delivered, older.notices]).toEqual([['transcript-capture-intent'], []]);
+});
+
+// Keep: a capture that another one of the same dictation replaced has lost the screen, and nothing else. Its text still goes out,
+// and what fails is reported until the user begins another dictation.
+test('what a replaced capture ends with goes out without the name of the dictation or its notices, but with its errors', async () => {
+  const isReplaced = proof => proof.sessionId === 'session-a';
+  const answer = completion('capture-intent', 7);
+  answer.transcript.fallbackFrom = 'groq-whisper-turbo';
+  const cause = new Error('synthetic report'), failure = new Error('synthetic failure');
+  for (const isOlder of [false, true]) {
+    const settled = [], errors = [];
+    const options = { isReplaced, onSettled: (...args) => settled.push(args), onPersistenceError: () => errors.push('history'),
+      onDeliveryReportError: error => errors.push(error) };
+    const end = async (answers, overrides) => {
+      const pending = deferred();
+      const harness = createHarness({ ...options, ...overrides, transcribe: () => pending.promise.then(answers) });
+      const stopping = harness.controller.stop().catch(error => { errors.push(error); });
+      await waitFor(() => harness.proofs.length === 1);
+      if (isOlder) await harness.controller.start();
+      pending.resolve();
+      await stopping;
+      return harness;
+    };
+    const works = await end(() => ({ ...answer, persistence: { saved: false }, correctionNotice: 'timeout' }));
+    expect([works.delivered, works.completionIdentities, works.notices]).toEqual([['transcript-capture-intent'], [undefined], []]);
+    await end(() => answer, { delivery: createTranscriptDeliveryQueue({ async deliver() { throw new DeliveryReportError('pasted', cause); } }) });
+    await end(() => { throw failure; });
+    expect([isOlder, errors]).toEqual([isOlder, isOlder ? [] : ['history', cause, failure]]);
+    // Whoever hears of an end can tell which capture it was.
+    expect(settled).toEqual(['completed', 'completed', 'cleared', 'cleared'].map(phase => ['capture-intent', phase, 'session-a']));
+  }
 });

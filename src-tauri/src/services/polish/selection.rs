@@ -1,5 +1,6 @@
 use super::manifest::ModelId;
 use crate::providers::keys::KeyProvider;
+use crate::services::dictation::hosted_wait::HOSTED_TIMEOUT;
 use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -73,7 +74,7 @@ pub(super) const LOCAL: Limits = Limits {
 
 /// Limits of Echo, not of any provider.
 pub(super) const HOSTED: Limits = Limits {
-    time: Duration::from_secs(3),
+    time: HOSTED_TIMEOUT,
     // `{"dictation":""}` takes 16 bytes. With them, the longest text without an escape has 8 KiB,
     // the most that `wire` can leave an eighth more for.
     text: 8 * 1024 - 16,

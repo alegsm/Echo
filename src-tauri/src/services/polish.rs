@@ -40,6 +40,7 @@ pub(crate) use policy::{words, Language, Skip, MIN_WORDS};
 /// The longest text a local model takes at once, in bytes.
 pub(crate) const MAX_BYTES: usize = selection::LOCAL.text;
 use super::credentials::polish::Markers;
+use super::dictation::hosted_wait::Superseded;
 use super::dictation::usage::{Correcting, RecordingUsage};
 use crate::storage::CorrectionPurpose;
 // Only a local model needs it here.
@@ -779,6 +780,8 @@ pub(crate) struct Evaluation<'a> {
     start: std::time::Instant,
     /// Gets the moment at which a request to a hosted model starts, whatever comes of it.
     invoked: Option<&'a OnceLock<Instant>>,
+    /// Ends the warning that the request is slow, and not the request.
+    superseded: Option<Superseded<'a>>,
     /// Set when something was taken, for that alone.
     vacancy: Option<Vacancy>,
 }
@@ -796,6 +799,7 @@ impl<'a> Evaluation<'a> {
             response_framing: false,
             start: std::time::Instant::now(),
             invoked: None,
+            superseded: None,
             vacancy: None,
         }
     }
@@ -815,6 +819,12 @@ impl<'a> Evaluation<'a> {
     /// nothing was sent.
     pub(crate) fn time(&mut self, invoked: &'a OnceLock<Instant>) {
         self.invoked = Some(invoked);
+    }
+
+    /// Nobody waits for the answer any more once `superseded` resolves. The request goes on, and the
+    /// overlay no longer says that it is slow.
+    pub(crate) fn warn_until(&mut self, superseded: impl Future<Output = ()> + Send + 'a) {
+        self.superseded = Some(Box::pin(superseded));
     }
 
     /// What to wait for before another try, if the correction found something taken.

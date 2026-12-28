@@ -1,4 +1,4 @@
-import type { EchoSettings, TranscriptionSource } from './settings';
+import type { EchoSettings, KeyProvider, TranscriptionSource } from './settings';
 import type { ProviderId, RetiredAccount } from './settings';
 import type { HistoryEntry, TranscriptRecord } from './transcript';
 
@@ -150,6 +150,8 @@ export type EchoRuntimeEvent =
   | { type: 'hands_free_changed'; active: boolean }
   | { type: 'recording_progress'; microphoneFallback?: boolean; intentId: string; sessionId: string; elapsedMs: number; limitMs: number }
   | { type: 'partial_transcript_changed'; projection: PartialTranscriptProjection }
+  /** The company that is slow to answer a request of the dictation on screen, or none. Only the overlay hears of it. */
+  | { type: 'hosted_wait_changed'; company?: KeyProvider }
   | { type: 'transcript_completed'; recovered?: { saved: boolean }; transcript: TranscriptRecord; dictationId?: string; corrections?: PreviewCorrections;
       hostedFinal?: HostedFinalDisplay }
   /** Another result is the newest one native named, or a late name changed the `owner` of the state sent last. The name of the

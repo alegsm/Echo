@@ -187,6 +187,12 @@ class CaptureIntentController {
     return this.attempt?.isHeld ?? false;
   }
 
+  /** The newest capture, also while it stops. It has no session until native has named one. */
+  getCapture() {
+    const attempt = this.attempt;
+    return attempt && { intentId: attempt.intentId, sessionId: attempt.session?.sessionId ?? attempt.automaticSessionId };
+  }
+
   async dispose() {
     if (this.isDisposed) return;
     this.isDisposed = true;

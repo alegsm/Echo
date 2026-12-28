@@ -1727,6 +1727,7 @@ pub(super) mod hosted {
         tests::CountingStore,
         CredentialService,
     };
+    use crate::services::dictation::hosted_wait::{HOSTED_TIMEOUT, HOSTED_WARNING};
     use crate::services::dictation::usage::RecordingUsage;
     use crate::services::local_engine::Supervisor;
     use crate::storage::{
@@ -2453,6 +2454,16 @@ pub(super) mod hosted {
         usage
     }
 
+    /// Runs with virtual time, so thirty seconds cost nothing and an exact limit can be asserted.
+    fn with_paused_time<T>(work: impl Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap()
+            .block_on(work)
+    }
+
     /// One correction of `TEXT` that must leave it alone, what it logs, and what is noted of its
     /// request. `before_line` runs between the end of the correction and its record.
     fn logged(
@@ -2467,7 +2478,7 @@ pub(super) mod hosted {
         let usage = RecordingUsage::default();
         let mut evaluation = Evaluation::new(Some(ready), Some(&sink));
         evaluation.measure(&usage);
-        let edit = block_on(ready.evaluate_for(
+        let edit = with_paused_time(ready.evaluate_for(
             TEXT,
             vec![],
             Language::English,
@@ -3846,10 +3857,20 @@ pub(super) mod hosted {
                 Box::pin(async { Err(()) })
             }));
             let job = f.job();
-            let pending = tauri::async_runtime::spawn(async move {
-                old.correct_for(TEXT, vec![], Some("en"), job).await
+            // The limit is on a clock that stands still while the lookup does.
+            let clock = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .build()
+                .unwrap();
+            let pending =
+                clock.spawn(async move { old.correct_for(TEXT, vec![], Some("en"), job).await });
+            clock.block_on(async {
+                tokio::task::yield_now().await;
+                wait.recv_timeout(Duration::from_secs(3)).unwrap();
+                tokio::time::advance(HOSTED_TIMEOUT - Duration::from_millis(1)).await;
             });
-            wait.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert!(!pending.is_finished());
             let status = f.status();
             match mode {
                 "revoke" => {
@@ -3867,9 +3888,9 @@ pub(super) mod hosted {
                 "switch" => {
                     f.activate_with(Haiku, &haiku);
                 }
-                _ => (),
+                _ => clock.block_on(tokio::time::advance(Duration::from_millis(1))),
             }
-            assert!(block_on(pending).unwrap().is_none());
+            assert!(clock.block_on(pending).unwrap().is_none());
             if mode != "close" {
                 let next = f.activate_with(Haiku, &haiku);
                 let (sink, records) = diagnostic_sink();

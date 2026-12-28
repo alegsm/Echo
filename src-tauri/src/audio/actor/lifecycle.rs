@@ -231,6 +231,10 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
             self.backend_event_sender.clone(),
         );
         let started_at = self.now();
+        if let Some(live) = &reservation.live {
+            // The time after the limit runs from the same moment as the limit itself.
+            live.start(self.policy.maximum_capture_duration);
+        }
         if let Some(observer) = preparation.diagnostics.as_ref() {
             observer.mark_play_started();
         }

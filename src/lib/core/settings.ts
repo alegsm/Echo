@@ -71,6 +71,10 @@ export function liveModel(id?: string): LiveModel | undefined {
 /** A company with one saved key for all its models. Anthropic has no transcription model. */
 export type KeyProvider = (typeof providerOptions)[number]['company'] | 'anthropic';
 
+export function isKeyProvider(value: unknown): value is KeyProvider {
+  return value === 'anthropic' || providerOptions.some((option) => option.company === value);
+}
+
 export function companyName(company: KeyProvider) {
   return providerOptions.find((option) => option.company === company)?.label ?? 'Anthropic';
 }

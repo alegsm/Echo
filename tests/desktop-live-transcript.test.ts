@@ -4,10 +4,12 @@ import { createPartialTranscriptState } from '../src/lib/runtime/desktop/partial
 /** The state behind its three native events. Dictation "a" records in session "s" as job 7. */
 async function recording() {
   const changes: unknown[] = [];
+  /** Each company that was named as slow, and `undefined` once none is. */
+  const slow: unknown[] = [];
   /** The phase and session of each capture event that the runtime hears of. */
   const heard: unknown[] = [];
   const listeners = new Map<string, (event: { payload: unknown }) => void>();
-  const state = createPartialTranscriptState(projection => changes.push(projection));
+  const state = createPartialTranscriptState(projection => changes.push(projection), company => slow.push(company));
   await state.start({
     invoke: async <T>() => undefined as T,
     async listen(name, listener) {
@@ -23,11 +25,13 @@ async function recording() {
     send('echo-stt-job', { intentId: 'a', sessionId: 's', jobSequence: 7, state: jobState, ...more });
   const regular = (ordinal: number, text: string, more: object = {}) => send('echo-partial-transcript',
     { sessionId: 's', jobSequence: 7, dictationId: 'a', ordinal, text, changedWords: [], ...more });
+  const wait = (revision: number, more: object = {}) =>
+    send('echo-hosted-wait', { intentId: 'a', sessionId: 's', jobSequence: 7, revision, ...more });
   const live = (ordinal: number, text: string, more: object = {}) => regular(ordinal, text, { live: true, ...more });
   state.begin('a');
   capture('recording');
   job('transcribing');
-  return { state, changes, heard, send, capture, job, live, regular, shown: () => state.getProjection()?.text };
+  return { state, changes, slow, heard, send, capture, job, live, regular, wait, shown: () => state.getProjection()?.text };
 }
 
 test('a live preview shows before any finished piece and replaces the one before it as a whole', async () => {
@@ -465,4 +469,243 @@ test('a canceled retry takes its finished text away, also from a preview that it
     expect(changes.slice(before)).toEqual(claims ? [expect.objectContaining({ dictationId: 'a', text: '', phase: 'cleared' })] : []);
     expect(state.claimPreview({ intentId: 'a', sessionId: 's' }, 8, 11)).toBeFalse();
   }
+});
+
+const slowDraft = { draft: { company: 'openai', activation: 5 } };
+const slowFinal = { final: { company: 'anthropic', activation: 5 } };
+
+// Keep: Tauri can deliver these late or out of order. A name on screen always belongs to a request that still runs.
+test('only the newest state of the running job names a slow company, and only one that Echo knows', async () => {
+  const { state, slow, wait, changes } = await recording();
+  const shown = changes.length;
+  for (const more of [{ intentId: 'b' }, { sessionId: 'other' }, { sessionId: undefined }, { jobSequence: 6 }, { jobSequence: 8 },
+    { jobSequence: undefined }]) wait(9, { speech: 'groq', ...more });
+  for (const revision of [0, -1, 1.5, '3', undefined]) wait(revision as number, { speech: 'groq' });
+  expect(slow).toEqual([]);
+  wait(3, { speech: 'elevenlabs' });
+  wait(2, { speech: 'groq' });
+  wait(3, {});
+  expect(slow).toEqual(['elevenlabs']);
+  // Speech goes first, then the final text. The same company is named once.
+  wait(4, { speech: 'deepgram', ...slowDraft, ...slowFinal });
+  wait(5, { ...slowDraft, ...slowFinal });
+  wait(6, { ...slowFinal });
+  wait(7, slowDraft);
+  wait(8);
+  wait(7, slowDraft);
+  expect(slow).toEqual(['elevenlabs', 'deepgram', 'anthropic', 'openai', undefined]);
+  wait(9, { speech: 'openai' });
+  // A name that Echo does not know is none. It never becomes the one that others fall back to.
+  for (const [at, more] of [{ speech: 'mistral' }, { speech: 'toString' }, { speech: 7 }, { speech: null }, { draft: { company: 'xai', activation: 5 } },
+    { final: { company: 'groq' } }, { final: 'groq' }].entries()) wait(10 + at, more);
+  expect(slow.splice(5)).toEqual(['openai', undefined]);
+  // None of this touched the text.
+  expect(changes).toHaveLength(shown);
+  wait(20, { speech: 'groq' });
+  expect(state.getSlowCompany()).toBe('groq');
+  state.dispose();
+  wait(21);
+  expect([state.getSlowCompany(), slow]).toEqual([undefined, ['elevenlabs', 'deepgram', 'anthropic', 'openai', undefined, 'groq']]);
+});
+
+// Keep: what ends a request ends its name before native says so, and nothing that is still on its way brings it back.
+test('whatever ends a request takes its company away and keeps late states out', async () => {
+  const ends: Record<string, [object, (h: Awaited<ReturnType<typeof recording>>) => void, object?]> = {
+    'the release drops a draft': [slowDraft, h => h.state.stop(), slowFinal],
+    'the stop drops a draft': [slowDraft, h => h.capture('stopping'), slowFinal],
+    'the fallback drops the speech': [{ speech: 'groq' }, h => h.job('fallback_pending'), slowFinal],
+    'the end of the permission': [slowFinal, h => h.state.correctionEnded(5), { final: { company: 'openai', activation: 6 } }],
+    'a retry': [{ speech: 'groq' }, h => h.job('transcribing', { jobSequence: 8 })],
+    'another capture': [{ speech: 'groq' }, h => h.capture('recording', { sessionId: 't' })],
+    'another dictation': [{ speech: 'groq' }, h => h.state.begin('b')],
+    'a clear': [{ speech: 'groq' }, h => h.state.clear('a')],
+    ...Object.fromEntries(['completed', 'failed', 'canceled'].map(end => [end, [{ speech: 'groq' }, h => h.job(end)]]))
+  };
+  for (const [how, [before, end, after]] of Object.entries(ends)) {
+    const h = await recording();
+    h.wait(1, before);
+    expect([how, h.slow.length, h.slow[0] !== undefined]).toEqual([how, 1, true]);
+    end(h);
+    expect([how, h.slow.slice(1)]).toEqual([how, [undefined]]);
+    h.wait(2, before);
+    expect([how, h.slow.length]).toEqual([how, 2]);
+    if (!after) continue;
+    // Another request of the same job still counts.
+    h.wait(3, { ...before, ...after });
+    expect([how, h.slow.length, h.slow[2] !== undefined]).toEqual([how, 3, true]);
+  }
+  // The revisions of a later job start again.
+  const { slow, wait, job } = await recording();
+  wait(40, { speech: 'groq' });
+  job('failed');
+  job('transcribing', { jobSequence: 8 });
+  wait(41, { speech: 'groq' });
+  wait(1, { speech: 'openai', jobSequence: 8 });
+  expect(slow).toEqual(['groq', undefined, 'openai']);
+});
+
+// Keep: the local model has replaced the company, whichever of the two events native sends first. Only the correction of the
+// finished text can still be slow then.
+test('a fallback hides slow speech and slow drafts for as long as its job runs', async () => {
+  const both = { speech: 'groq', ...slowDraft };
+  for (const order of [['fallback_pending', 'fallback_running'], ['fallback_running', 'fallback_pending']]) {
+    const { state, slow, wait, job, capture } = await recording();
+    wait(1, both);
+    job(order[0]);
+    expect(slow).toEqual(['groq', undefined]);
+    // The speech ends before the draft does, and either state can be late.
+    wait(2, slowDraft);
+    job(order[1]);
+    wait(3, both);
+    wait(4, slowDraft);
+    expect(slow).toEqual(['groq', undefined]);
+    capture('stopping');
+    wait(5, { ...both, ...slowFinal });
+    wait(6);
+    expect(slow.splice(2)).toEqual(['anthropic', undefined]);
+    // An interruption takes the notice of the fallback away, and not the fallback.
+    wait(7, both);
+    state.clear('a', 'interrupted');
+    state.reopen('a');
+    wait(8, both);
+    expect(slow).toHaveLength(2);
+    // A later job starts with a company again.
+    job('failed');
+    job('transcribing', { jobSequence: 8 });
+    wait(1, { speech: 'openai', jobSequence: 8 });
+    expect(slow.splice(2)).toEqual(['openai']);
+  }
+});
+
+// Keep: native never repeats a state, so what it says while the user decides counts once they recover the recording.
+test('a recovered recording names the company that is slow by then, and a job that is over names none', async () => {
+  const hidden: [string, (h: Awaited<ReturnType<typeof recording>>) => void, string | undefined][] = [
+    ['nothing new', () => undefined, 'groq'],
+    ['another company', h => h.wait(2, { speech: 'openai' }), 'openai'],
+    ['the end of the wait', h => h.wait(2), undefined],
+    ['late states', h => { h.wait(3); h.wait(2, { speech: 'openai' }); h.wait(9, { speech: 'openai', jobSequence: 6 }); }, undefined],
+    ['a cancel that finds nothing to cancel', h => { h.state.clear(); h.wait(2, { speech: 'openai' }); }, 'openai'],
+    ['a failed job', h => { h.job('failed'); h.wait(2, { speech: 'openai' }); }, undefined],
+    ['a canceled job', h => { h.job('canceled'); h.wait(2, { speech: 'openai' }); }, undefined],
+    ['a later job', h => { h.job('transcribing', { jobSequence: 8 }); h.wait(2, { speech: 'openai' }); }, undefined],
+    ['a later job that is slow', h => { h.job('transcribing', { jobSequence: 8 }); h.wait(1, { speech: 'openai', jobSequence: 8 }); }, 'openai'],
+    ['another capture', h => { h.capture('recording', { sessionId: 't' }); h.wait(2, { speech: 'openai' }); }, undefined],
+    ['another dictation', h => { h.state.begin('b'); h.wait(2, { speech: 'openai' }); }, undefined]
+  ];
+  for (const [how, change, expected] of hidden) {
+    const h = await recording();
+    h.wait(1, { speech: 'groq' });
+    h.capture('stopping');
+    h.state.clear('a', 'interrupted');
+    h.state.clear('a', 'interrupted');
+    change(h);
+    expect([how, h.slow]).toEqual([how, ['groq', undefined]]);
+    h.state.reopen('a');
+    expect([how, h.state.getSlowCompany(), h.slow.length]).toEqual([how, expected, expected ? 3 : 2]);
+    if (expected) h.state.clear('a');
+    h.wait(20, { speech: 'groq' });
+    h.state.reopen('a');
+    if (expected) expect([how, h.state.getSlowCompany()]).toEqual([how, undefined]);
+  }
+  // The first job of a recording can start after the interruption.
+  const { state, slow, job, capture, send } = await recording();
+  state.begin('c');
+  const own = { intentId: 'c', sessionId: 'u' };
+  capture('recording', own);
+  state.clear('c', 'interrupted');
+  job('transcribing', { ...own, jobSequence: 9 });
+  send('echo-hosted-wait', { ...own, jobSequence: 9, revision: 1, speech: 'groq' });
+  expect(slow).toEqual([]);
+  state.reopen('c');
+  expect(slow).toEqual(['groq']);
+});
+
+// Keep: each capture of a dictation is interrupted, recovered and ended on its own. Nothing about an earlier one shows, hides or
+// ends what a later one says, in whatever order it comes.
+test('a capture that replaced another one answers only to its own interruption, recovery and end', async () => {
+  const t = { sessionId: 't', jobSequence: 8 };
+  type State = Awaited<ReturnType<typeof recording>>;
+  const settle = (h: State) => {
+    h.state.reopen('a', 's');
+    h.state.clear('a', 'interrupted', 's');
+    h.state.clear('a', 'completed', 's');
+    h.state.clear('a', 'cleared', 's');
+    for (const end of ['failed', 'canceled', 'completed']) h.job(end);
+    h.capture('idle', { outcome: 'artifact_created', artifactId: 'artifact', interrupted: true });
+    h.capture('idle', { error: 'device_unavailable' });
+    h.wait(30, { speech: 'groq' });
+  };
+  const first: Record<string, (h: State) => void> = {
+    'is interrupted': () => undefined,
+    'is recovered': h => h.state.reopen('a', 's'),
+    'failed after its recovery': h => { h.state.reopen('a', 's'); h.job('failed'); },
+    'was settled after its recovery': h => { h.state.reopen('a', 's'); h.state.clear('a', 'cleared', 's'); }
+  };
+  for (const [how, change] of Object.entries(first)) {
+    const h = await recording();
+    h.wait(1, { speech: 'groq' });
+    h.capture('idle', { outcome: 'artifact_created', artifactId: 'artifact', interrupted: true });
+    expect([how, h.slow]).toStrictEqual([how, ['groq', undefined]]);
+    change(h);
+    h.capture('recording', { sessionId: 't' });
+    h.slow.length = 0;
+    h.job('transcribing', t);
+    h.wait(1, { speech: 'openai', ...t });
+    expect([how, h.slow]).toStrictEqual([how, ['openai']]);
+    let changes = h.changes.length;
+    settle(h);
+    expect([how, h.slow, h.changes.length]).toStrictEqual([how, ['openai'], changes]);
+
+    // Its own interruption hides the name until its own recovery.
+    h.capture('idle', { sessionId: 't', outcome: 'artifact_created', artifactId: 'artifact-t', interrupted: true });
+    changes = h.changes.length;
+    settle(h);
+    h.wait(2, { speech: 'deepgram', ...t });
+    expect([how, h.slow, h.changes.length]).toStrictEqual([how, ['openai', undefined], changes]);
+    h.state.reopen('a', 't');
+    expect([how, h.slow.at(-1)]).toStrictEqual([how, 'deepgram']);
+
+    // A third capture has nothing left of either, and an ended job stays shut.
+    h.capture('recording', { sessionId: 'u' });
+    h.job('transcribing', { sessionId: 'u', jobSequence: 9 });
+    h.state.reopen('a', 't');
+    h.wait(3, { speech: 'groq', ...t });
+    expect([how, h.slow.at(-1)]).toStrictEqual([how, undefined]);
+    h.wait(1, { speech: 'elevenlabs', sessionId: 'u', jobSequence: 9 });
+    h.state.clear('a', 'cleared', 't');
+    expect([how, h.slow.at(-1)]).toStrictEqual([how, 'elevenlabs']);
+    h.job('failed', { sessionId: 'u', jobSequence: 9 });
+    const ended = h.slow.length;
+    h.state.reopen('a', 'u');
+    h.wait(2, { speech: 'groq', sessionId: 'u', jobSequence: 9 });
+    expect([how, h.slow.length, h.slow.at(-1)]).toStrictEqual([how, ended, undefined]);
+  }
+});
+
+// Keep: the overlay keeps room for a slow recording until it hears of its end. A recording that is recovered or tried again has
+// been taken off the screen before, so its end is told once more, and only then.
+test('the end of a recovered or repeated recording is told once if a company was named for it', async () => {
+  for (const [how, sequence] of [['recovered', 7], ['repeated', 8]] as const) for (const isSlow of [true, false]) {
+    const { state, changes, capture, job, wait } = await recording();
+    capture('stopping');
+    if (how === 'recovered') { state.clear('a', 'interrupted', 's'); state.reopen('a', 's'); }
+    else { job('failed'); job('transcribing', { jobSequence: sequence }); }
+    const before = changes.length;
+    if (isSlow) { wait(1, { speech: 'groq', jobSequence: sequence }); wait(2, { jobSequence: sequence }); }
+    expect(changes).toHaveLength(before);
+    // The finished text may still come to the same place.
+    job('completed', { jobSequence: sequence });
+    expect(changes).toHaveLength(before);
+    state.clear('a', 'cleared', 's');
+    state.clear('a', 'cleared', 's');
+    expect([how, isSlow, changes.slice(before)]).toEqual([how, isSlow,
+      isSlow ? [expect.objectContaining({ dictationId: 'a', phase: 'cleared' })] : []]);
+  }
+  // The text of a finished job no longer comes to this place once another capture has it.
+  const { changes, capture, job, wait } = await recording();
+  wait(1, { speech: 'groq' });
+  job('completed');
+  const before = changes.length;
+  capture('recording', { sessionId: 't' });
+  expect(changes.slice(before)).toEqual([expect.objectContaining({ dictationId: 'a', phase: 'cleared' })]);
 });

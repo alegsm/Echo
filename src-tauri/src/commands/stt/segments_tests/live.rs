@@ -804,7 +804,7 @@ fn previews_name_their_recording_and_the_words_replacements_changed() {
 }
 
 // Keep: a press that ends before the provider wrote or even accepted anything is a dictation
-// like any other, and it is there within the three seconds a stop may take.
+// like any other, and it is there within the time a stop may take.
 #[test]
 fn a_quick_stop_without_any_preview_is_transcribed_and_delivered() {
     for protocol in PROTOCOLS {
@@ -898,7 +898,7 @@ fn a_recording_that_reaches_its_limit_ends_like_one_the_user_stops() {
 // Keep: words the provider had already settled are not a transcript. Without its last answer the
 // dictation fails, and nothing of it is saved, pasted, kept or offered again.
 #[test]
-fn a_provider_that_does_not_finish_within_three_seconds_fails_the_dictation() {
+fn a_provider_that_does_not_finish_within_the_drain_fails_the_dictation() {
     for protocol in PROTOCOLS {
         run(async {
             let f = Fixture::new(protocol);
@@ -916,7 +916,8 @@ fn a_provider_that_does_not_finish_within_three_seconds_fails_the_dictation() {
             peer.audio(10).await;
             tick(QUIET).await;
             peer.expect(peer.last_request()).await;
-            tick(LIVE_DRAIN_TIMEOUT - QUIET - Duration::from_millis(100)).await;
+            let nearly = LIVE_DRAIN_TIMEOUT - QUIET - Duration::from_millis(100);
+            assert_eq!(peer.attend(nearly).await, []);
             assert_eq!(f.states("one"), ["transcribing"]);
             tick(Duration::from_millis(100)).await;
             let error = release.await.unwrap().unwrap_err();

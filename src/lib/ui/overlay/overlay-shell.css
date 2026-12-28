@@ -543,6 +543,28 @@ main.expanded .recording-limit {
   top: 10px;
 }
 
+/* A longer text than the countdown. A second line grows away from the preview, and moves the details down. */
+.hosted-wait {
+  top: auto;
+  bottom: 80px;
+  border-radius: 14px;
+  text-wrap: balance;
+}
+
+main.expanded:has(.hosted-wait) .overlay {
+  grid-template-rows: auto minmax(0, 1fr) 16px;
+  padding-top: 10px;
+}
+
+main.expanded .hosted-wait {
+  position: relative;
+  top: auto;
+  bottom: auto;
+  left: auto;
+  translate: none;
+  justify-self: center;
+}
+
 /* Keep landed pill geometry fixed and centred inside .orb-shell so words wrap once while clipped during expansion. */
 /* The release hold and final fade keep the pill in its landed box. */
 .preview-pill {

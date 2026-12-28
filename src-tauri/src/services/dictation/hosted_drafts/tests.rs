@@ -9,9 +9,13 @@ use crate::audio::{
     CaptureIntent, CapturePhase, CapturePurpose, DesktopAudioCapture, NativeAudioArtifact,
     SegmentCutKind, StopCapture,
 };
+use crate::providers::keys::KeyProvider;
 use crate::providers::live::{deepgram, fixtures::JsonFixture, scribe, LiveAdapter};
 use crate::providers::{ProviderId, TranscriptionResult};
 use crate::services::credentials::polish::{KeyRef, ResolvedKey};
+use crate::services::dictation::hosted_wait::{
+    fixture::Told as SlowTold, SlowCorrection, Waiting, HOSTED_TIMEOUT,
+};
 use crate::services::dictation::live::tests::harness::{
     self, settle, tick, Listener, Peer, Protocol,
 };
@@ -893,9 +897,9 @@ fn only_a_feed_and_a_permission_for_drafts_start_anything() {
             assert_eq!(rig.steps.load(SeqCst), 0, "{case}");
             assert!(rig.sent().is_empty() && rig.requests().is_empty(), "{case}");
             rig.input.stop();
-            rig.at(32_900).await;
+            rig.at(59_900).await;
             assert!(rig.speaks(), "{case}");
-            rig.at(33_000).await;
+            rig.at(60_000).await;
             assert!(!rig.speaks(), "{case}");
         }
     });
@@ -1006,20 +1010,20 @@ fn the_next_draft_waits_from_the_request_and_not_from_the_lookup() {
         rig.at(11_998).await;
         assert_eq!(rig.lookups(), 1);
         let go_on = rig.stall().await;
-        pass(3).await;
+        pass(HOSTED_TIMEOUT.as_secs()).await;
         drop(go_on);
-        rig.at(30_000).await;
+        rig.at(60_000).await;
         assert_eq!((rig.lookups(), rig.sent().len()), (2, 1));
         rig.says(&said("at noon"));
-        rig.at(31_000).await;
+        rig.at(61_000).await;
         rig.hands(2).await;
-        let expected = [(6_999, said("morning")), (30_000, said("at noon"))];
+        let expected = [(6_999, said("morning")), (60_000, said("at noon"))];
         assert_eq!(rig.sent(), expected);
         assert_eq!(rig.requests().len(), 2);
 
         rig.hosted.store.deny_reads(true);
         rig.says(&said("at night"));
-        rig.at(36_000).await;
+        rig.at(66_000).await;
         assert_eq!((rig.reads(), rig.takes()), (false, false));
         assert!(rig.speaks());
         assert_eq!((rig.lookups(), rig.sent().len()), (4, 2));
@@ -1102,7 +1106,7 @@ fn newer_text_drops_the_answer_and_no_text_goes_twice() {
     });
 }
 
-// Keep: a lookup that outlives its three seconds keeps the only place for a hosted correction. The
+// Keep: a lookup that outlives its thirty seconds keeps the only place for a hosted correction. The
 // text that waits for it goes out once that is free, without more speech and without asking for it
 // in between.
 #[test]
@@ -1113,7 +1117,7 @@ fn a_waiting_draft_goes_out_once_the_place_is_free() {
         rig.at(4_999).await;
         let go_on = rig.stall().await;
         rig.says(&said("evening"));
-        pass(4).await;
+        pass(HOSTED_TIMEOUT.as_secs()).await;
         let (looks, steps) = (rig.looks.load(SeqCst), rig.steps.load(SeqCst));
         pass(10).await;
         assert_eq!(rig.looks.load(SeqCst), looks);
@@ -1122,8 +1126,8 @@ fn a_waiting_draft_goes_out_once_the_place_is_free() {
         assert!(rig.requests().is_empty());
         drop(go_on);
         rig.hands(1).await;
-        rig.at(60_000).await;
-        assert_eq!(rig.sent(), [(19_999, said("evening"))]);
+        rig.at(80_000).await;
+        assert_eq!(rig.sent(), [(45_999, said("evening"))]);
         assert_eq!((rig.lookups(), rig.requests().len()), (2, 1));
     });
 }
@@ -1190,6 +1194,66 @@ fn end(rig: &Rig, how: &str) {
     }
 }
 
+// Keep: a slow draft is named only while its answer may still show. Newer words take the name back at
+// once and let the request finish, and whatever ends the drafts ends it with them. A key that takes
+// long to read names nobody.
+#[test]
+fn a_slow_draft_is_named_until_nobody_waits_for_it() {
+    let others = ["answered", "refused", "newer words", "no words"];
+    for how in ENDS.map(|(how, _)| how).into_iter().chain(others) {
+        paused(async {
+            let slow = SlowTold::default();
+            let rig = Rig::new(HostedFixture::live(MODEL), |setup| {
+                setup.settings.usage.waits = slow.waits.clone();
+            });
+            rig.confirm().await;
+            rig.answer(move |text| {
+                let reply = match how {
+                    "refused" => HostedReply::Broken,
+                    _ => HostedReply::Edit(corrected(text)),
+                };
+                (Duration::from_secs(15), reply)
+            });
+            rig.says(&said("morning"));
+            rig.at(4_999).await;
+            let go_on = rig.stall().await;
+            pass(12).await;
+            assert!(slow.all().is_empty(), "{how}: the key was slow");
+            drop(go_on);
+            rig.at(27_998).await;
+            assert_eq!(rig.sent(), [(17_999, said("morning"))], "{how}");
+            assert!(slow.all().is_empty(), "{how}");
+            rig.at(27_999).await;
+            let named = Waiting::Draft(SlowCorrection {
+                company: KeyProvider::Groq,
+                activation: rig.ready.as_ref().unwrap().activation().unwrap(),
+            });
+            assert_eq!(slow.all(), [vec![named]], "{how}");
+            match how {
+                "answered" | "refused" => rig.at(32_999).await,
+                "newer words" => rig.says(&said("evening")),
+                "no words" => rig.say(None),
+                _ => end(&rig, how),
+            }
+            if how == "superseded" {
+                // Only this one tells nobody, so it ends with whatever wakes the drafts next.
+                rig.says(&said("at noon"));
+            }
+            settle().await;
+            assert_eq!(slow.all(), [vec![named], vec![]], "{how}");
+            rig.at(42_998).await;
+            assert_eq!(slow.all().len(), 2, "{how}");
+            let goes_on = how == "newer words";
+            let expected = if goes_on { 2 } else { 1 };
+            assert_eq!(rig.sent().len(), expected, "{how}: another request");
+            if goes_on {
+                assert_eq!(rig.sent()[1], (32_999, said("evening")));
+                assert_eq!(rig.requests()[0].1, "succeeded", "it was cut off");
+            }
+        });
+    }
+}
+
 // Keep: whatever ends the recording or the permission ends the drafts at any moment. Nothing goes
 // out after it and no answer arrives, but a request that had left stays noted. It ends no more than
 // the drafts: the speech drains, and a permission that is left still corrects the final text.
@@ -1213,7 +1277,7 @@ fn whatever_ends_the_recording_or_the_permission_ends_its_drafts() {
                         let go_on = rig.stall().await;
                         if moment == "busy" {
                             rig.says(&said("evening"));
-                            pass(4).await;
+                            pass(HOSTED_TIMEOUT.as_secs()).await;
                         }
                         end(&rig, how);
                         stalled = Some(go_on);
@@ -1241,7 +1305,7 @@ fn whatever_ends_the_recording_or_the_permission_ends_its_drafts() {
                 assert!(!drains || rig.speaks(), "{case}");
                 let steps = rig.steps.load(SeqCst);
                 drop(stalled);
-                rig.at(25_000).await;
+                rig.at(60_000).await;
                 assert_eq!(rig.steps.load(SeqCst), steps, "{case}");
 
                 let sent = usize::from(matches!(moment, "transport" | "answer"));
@@ -1374,10 +1438,15 @@ fn every_request_counts_and_only_valid_answers_are_handed_over() {
             rig.hands(turn.min(2) as usize).await;
             rig.write(&said(&format!("at {turn}")), first(2));
         }
-        rig.at(60_000).await;
+        rig.at(64_999).await;
+        assert_eq!(rig.sent().len(), 7);
+        rig.at(70_000).await;
         rig.hands(3).await;
         let times: Vec<_> = rig.sent().into_iter().map(|(at, _)| at).collect();
-        assert_eq!(times, (1..9).map(|turn| turn * 5_000).collect::<Vec<_>>());
+        // The seventh request has its whole thirty seconds, and the next draft waits for its end.
+        let mut expected: Vec<_> = (1..8).map(|turn| turn * 5_000).collect();
+        expected.push(65_000);
+        assert_eq!(times, expected);
         let last = Some(corrected(&said("at 7")));
         let expected = [(1, Some(corrected(&said("at 0")))), (2, None), (8, last)];
         assert_eq!(rig.accepted(), expected);

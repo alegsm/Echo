@@ -16,14 +16,15 @@ use tokio_tungstenite::tungstenite::protocol::Message;
 
 use super::diagnostics::Ending;
 use super::preview::Snapshot;
-use super::{audio_duration, LiveFailure, Task, KEY_CHECK_EVERY};
+use super::{audio_duration, LiveFailure, Task, KEY_CHECK_EVERY, LIVE_DRAIN_TIMEOUT};
 use crate::providers::live::transport::{Socket, TransportError, WRITE_TIMEOUT};
 use crate::providers::live::{
     Frame, KeepAlive, LiveAdapter, LiveEvent, PeriodicCommit, StopActions,
 };
+use crate::services::dictation::hosted_wait::{SlowRequest, Waiting, HOSTED_WARNING};
 
 const PING_EVERY: Duration = Duration::from_secs(10);
-/// How long the provider may take to answer a ping or a commit.
+/// How long the provider may take to answer a ping, or a commit while the user speaks.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
 /// More messages than a provider leaves unread unless it never stops sending.
 const BACKLOG: usize = 1_000;
@@ -49,6 +50,14 @@ enum Phase {
     Leaving,
 }
 
+/// An outstanding request for committed text.
+struct Request {
+    /// When its answer must be here, unless the drain has begun by then.
+    by: Instant,
+    /// Set while the overlay says that the answer is slow. It ends with the request.
+    warning: Option<SlowRequest>,
+}
+
 pub(super) struct Exchange<'a, A> {
     task: &'a mut Task<A>,
     socket: Socket,
@@ -72,8 +81,7 @@ pub(super) struct Exchange<'a, A> {
     next_ping: Instant,
     /// The outstanding ping, and when its answer must be here.
     ping: Option<(Bytes, Instant)>,
-    /// When the outstanding request for committed text must be answered.
-    request: Option<Instant>,
+    request: Option<Request>,
     /// How many messages were read since the last request for committed text was queued.
     heard: usize,
     audio_ended: bool,
@@ -178,6 +186,7 @@ impl<'a, A: LiveAdapter> Exchange<'a, A> {
             if read || wrote || queued {
                 continue;
             }
+            self.warn(now);
             let wake = self.next_wake(now);
             self.timer.as_mut().reset(wake);
             ready!(self.timer.as_mut().poll(context));
@@ -194,16 +203,22 @@ impl<'a, A: LiveAdapter> Exchange<'a, A> {
         matches!(self.writing, Some((Purpose::Request, _)))
     }
 
-    /// The bounds of everything the session waits for, and how it fails once one has passed.
-    fn bounds(&self) -> [(Option<Instant>, LiveFailure); 4] {
+    /// The bounds of everything the session waits for, and how it fails once one has passed. A
+    /// request that is outstanding when the drain begins has the time of the drain and no less.
+    fn bounds(&self) -> impl Fn(Instant) -> [(Option<Instant>, LiveFailure); 4] {
         let written = self.writing.as_ref().map(|(_, by)| *by);
         let ponged = self.ping.as_ref().map(|(_, by)| *by);
-        [
-            (written, LiveFailure::WriteTimeout),
-            (self.pong, LiveFailure::WriteTimeout),
-            (ponged, LiveFailure::PongTimeout),
-            (self.request, LiveFailure::CommitTimeout),
-        ]
+        let answered = self.request.as_ref().map(|request| request.by);
+        let pong = self.pong;
+        move |drains_from| {
+            let answered = answered.filter(|by| *by <= drains_from);
+            [
+                (written, LiveFailure::WriteTimeout),
+                (pong, LiveFailure::WriteTimeout),
+                (ponged, LiveFailure::PongTimeout),
+                (answered, LiveFailure::CommitTimeout),
+            ]
+        }
     }
 
     /// Does `step`, one operation on the socket, only while the session may go on and no bound has
@@ -215,10 +230,10 @@ impl<'a, A: LiveAdapter> Exchange<'a, A> {
     ) -> Result<(T, Instant), LiveFailure> {
         let bounds = self.bounds();
         let socket = Pin::new(&mut self.socket);
-        self.task.guard.admit(|| {
+        self.task.guard.admit(|drains_from| {
             let now = Instant::now();
             let late = |by: Option<Instant>| by.is_some_and(|by| by <= now);
-            match bounds.into_iter().find(|(by, _)| late(*by)) {
+            match bounds(drains_from).into_iter().find(|(by, _)| late(*by)) {
                 Some((_, failure)) => Err(failure),
                 None => Ok((step(socket), now)),
             }
@@ -274,10 +289,25 @@ impl<'a, A: LiveAdapter> Exchange<'a, A> {
         self.outbox.push_back((Purpose::Request, message(frame)));
     }
 
+    /// Says that the provider is slow once an answer it owes is that late. The time runs from the
+    /// start of the drain for all requests together, as the drain itself does.
+    fn warn(&mut self, now: Instant) {
+        let Some(request) = &mut self.request else {
+            return;
+        };
+        if request.warning.is_none() && self.task.guard.drains_from() + HOSTED_WARNING <= now {
+            let company = self.task.adapter.provider().company();
+            let waits = self.task.stream.waits();
+            request.warning = Some(waits.slow(Waiting::Speech(company)));
+        }
+    }
+
     /// The next moment at which something can be due or late.
     fn next_wake(&self, now: Instant) -> Instant {
-        let mut moments = vec![Some(self.task.guard.drained_by())];
-        moments.extend(self.bounds().map(|(by, _)| by));
+        let drains_from = self.task.guard.drains_from();
+        let mut moments = vec![Some(drains_from + LIVE_DRAIN_TIMEOUT)];
+        moments.extend(self.bounds()(drains_from).map(|(by, _)| by));
+        moments.push((self.request.as_ref()).map(|_| drains_from + HOSTED_WARNING));
         if self.is_idle() {
             let keep_alive = self.keep_alive.as_ref();
             // The quiet matters only where `queue_due` asks for the final result after it.
@@ -374,7 +404,7 @@ impl<'a, A: LiveAdapter> Exchange<'a, A> {
             let revision = self.task.preview.withdraw();
             let preview = self.task.text.preview().clone();
             let publish = || self.task.preview.publish(Snapshot { preview, revision });
-            self.task.guard.admit(publish)?;
+            self.task.guard.admit(|_| publish())?;
         }
         Ok(())
     }
@@ -426,7 +456,12 @@ impl<'a, A: LiveAdapter> Exchange<'a, A> {
         started.map_err(TransportError::from)?;
         match &purpose {
             Purpose::Ping(nonce) => self.ping = Some((nonce.clone(), now + ANSWER_TIMEOUT)),
-            Purpose::Request => self.request = Some(now + ANSWER_TIMEOUT),
+            Purpose::Request => {
+                self.request = Some(Request {
+                    by: now + ANSWER_TIMEOUT,
+                    warning: None,
+                });
+            }
             Purpose::Audio { .. } | Purpose::Other => {}
         }
         self.writing = Some((purpose, now + WRITE_TIMEOUT));

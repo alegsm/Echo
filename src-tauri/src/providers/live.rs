@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use reqwest::header::{HeaderName, HeaderValue};
 
+use super::keys::KeyProvider;
 use super::ProviderError;
 use crate::storage::HostedUsage;
 
@@ -41,6 +42,18 @@ impl LiveProvider {
             Self::JsonFixture => "json_fixture",
             #[cfg(test)]
             Self::BinaryFixture => "binary_fixture",
+        }
+    }
+
+    /// The company that runs it.
+    pub(crate) const fn company(self) -> KeyProvider {
+        match self {
+            Self::ScribeV3Live => KeyProvider::ElevenLabs,
+            Self::Nova3Live => KeyProvider::Deepgram,
+            #[cfg(test)]
+            Self::JsonFixture => KeyProvider::Groq,
+            #[cfg(test)]
+            Self::BinaryFixture => KeyProvider::OpenAi,
         }
     }
 }

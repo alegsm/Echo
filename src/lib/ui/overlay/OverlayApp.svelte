@@ -46,7 +46,7 @@
   const expanded = $derived(overlayWindow.expanded);
 
   const presentation = $derived(overlayPresentation(viewState));
-  const retainedPreview = $derived(Boolean(presentation.recoveryNotice) || Boolean(presentation.warningText) || Boolean(viewState.transcriptionNotice) || Boolean(viewState.copyNotice) || Boolean(viewState.fallbackNotice || viewState.fallbackText) || retainsPreviewWindow(viewState.shell, Boolean(viewState.preview.text)));
+  const retainedPreview = $derived(Boolean(presentation.recoveryNotice) || Boolean(presentation.warningText || viewState.slowCompany || viewState.awaitsSlowText) || Boolean(viewState.transcriptionNotice) || Boolean(viewState.copyNotice) || Boolean(viewState.fallbackNotice || viewState.fallbackText) || retainsPreviewWindow(viewState.shell, Boolean(viewState.preview.text)));
   const isBusy = $derived(presentation.isBusy);
   const isLoading = $derived(presentation.isLoading);
   const hasVisibleError = $derived(presentation.hasVisibleError);
@@ -247,11 +247,15 @@
     if (mounted) syncShell();
   }
 
+  // The answer that ends a wait often brings the finished text. The window keeps its size until that text or the end of the
+  // dictation, and under a preview, because a resize would hold up the frame that has to show the text before its delivery.
+  let keepsRoom = false;
   function refreshPreviewWindow() {
     syncShell();
+    keepsRoom = Boolean(viewState.slowCompany) || (keepsRoom && retainedPreview);
     void Promise.all([
       overlayWindow.setPreview(retainedPreview),
-      overlayWindow.setWarning(Boolean(presentation.warningText))
+      overlayWindow.setWarning(Boolean(presentation.warningText) || keepsRoom)
     ]).then(placementFinished);
   }
 
@@ -375,13 +379,14 @@
     snapshot: viewState.snapshot,
     statusTone,
     warningText: expanded || overlayWindow.warningReady ? presentation.warningText : '',
+    waitText: expanded || overlayWindow.warningReady ? presentation.waitText : '',
     transcriptionNotice: expanded || overlayWindow.previewReady ? viewState.transcriptionNotice : '',
     // The finished text takes the place of the progress, whose tone and status stay until the delivery.
     fallbackNotice: expanded || (overlayWindow.previewReady && !viewState.preview.final) ? viewState.fallbackNotice : '',
     fallbackText: expanded || overlayWindow.previewReady ? viewState.fallbackText : '',
     copyNotice: expanded || overlayWindow.previewReady ? viewState.copyNotice : '',
     copyAnnouncement: expanded || overlayWindow.previewReady ? viewState.copyAnnouncement : '',
-    warningAnnouncement: viewState.warningAnnouncement
+    warningAnnouncement: viewState.warningAnnouncement || presentation.waitText
   }}
   onCollapse={(event) => void toggleDetails(event, true)}
   onInterruption={(id, action) => void runtime?.resolveInterruption(id, action)}

@@ -48,7 +48,7 @@ async fn end_by(cause: Cause, answer: Option<&str>, outcome: &'static str) -> (F
     live.ingress.finish();
     peer.expect(Sent::Finalize).await;
     if cause == Cause::DrainDeadline {
-        tick(LIVE_DRAIN_TIMEOUT - REST_OF_DRAIN).await;
+        assert_eq!(peer.attend(LIVE_DRAIN_TIMEOUT - REST_OF_DRAIN).await, []);
     }
     peer.fill_the_wire().await;
     let waits = answer.is_some() || cause != Cause::ProviderCloses;

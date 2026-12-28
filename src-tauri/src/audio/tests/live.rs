@@ -7,7 +7,9 @@ use crate::audio::wav::{pcm16, pcm16_mono_data};
 use crate::audio::*;
 use crate::providers::live::{Tail, SAMPLE_RATE};
 use crate::services::dictation::live::tests::harness::{ended, waiting, CHUNK};
-use crate::services::dictation::live::{queue, LiveFailure, LiveInput, LiveQueue};
+use crate::services::dictation::live::{
+    queue, LiveFailure, LiveInput, LiveQueue, LIVE_DRAIN_TIMEOUT,
+};
 use crate::services::dictation::FrozenJobSettings;
 use crate::storage::{HostedFallback, LocalModel};
 
@@ -53,11 +55,21 @@ struct Recording {
     session: String,
     queue: LiveQueue,
     input: LiveInput,
-    _runtime: tokio::runtime::Runtime,
+    runtime: tokio::runtime::Runtime,
 }
 
 impl Recording {
     fn start(backend: FakeBackend, policy: AudioCapturePolicy, route: FrozenJobSettings) -> Self {
+        Self::start_while(backend, policy, route, |_| {})
+    }
+
+    /// `meanwhile` runs while the capture starts, and may move the clock of the session.
+    fn start_while(
+        backend: FakeBackend,
+        policy: AudioCapturePolicy,
+        route: FrozenJobSettings,
+        meanwhile: impl FnOnce(&tokio::runtime::Runtime),
+    ) -> Self {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .start_paused(true)
@@ -79,14 +91,18 @@ impl Recording {
             .unwrap();
         reservation.route = Some(Arc::new(route));
         reservation.live = Some(input.clone());
-        let session = capture.begin(reservation).unwrap().session_id;
+        let session = std::thread::scope(|scope| {
+            let starting = scope.spawn(|| capture.begin(reservation));
+            meanwhile(&runtime);
+            starting.join().unwrap().unwrap().session_id
+        });
         Self {
             capture,
             events,
             session,
             queue,
             input,
-            _runtime: runtime,
+            runtime,
         }
     }
 
@@ -282,6 +298,39 @@ fn the_stop_reaches_the_dictation_before_the_stream_closes() {
         assert!(stopped, "the drain began only after the stream closed");
         assert!(stopping.join().unwrap().is_ok());
     });
+}
+
+// Keep: a microphone that opens slowly takes nothing from the provider's time after the recording. That
+// time runs from the limit of this capture, or from an earlier stop.
+#[test]
+fn a_slow_microphone_does_not_shorten_the_time_after_the_recording() {
+    use tokio::time::{advance, Instant};
+    let seconds = Duration::from_secs;
+    for limit in [seconds(600), seconds(20)] {
+        for stops_after in [None, Some(seconds(5))] {
+            let limits = AudioCapturePolicy {
+                maximum_capture_duration: limit,
+                ..policy()
+            };
+            let (backend, opening, open, _) = FakeBackend::blocked();
+            let live = Recording::start_while(backend, limits, route(false, false), |clock| {
+                opening.recv().unwrap();
+                clock.block_on(advance(seconds(2)));
+                open.send(()).unwrap();
+            });
+            live.runtime.block_on(async {
+                let started = Instant::now();
+                if let Some(after) = stops_after {
+                    advance(after).await;
+                    live.stop().unwrap();
+                }
+                let ended = live.queue.until(std::future::pending::<()>()).await;
+                assert_eq!(ended, Err(LiveFailure::DrainTimeout));
+                let recorded = stops_after.unwrap_or(limit);
+                assert_eq!(started.elapsed(), recorded + LIVE_DRAIN_TIMEOUT);
+            });
+        }
+    }
 }
 
 #[test]

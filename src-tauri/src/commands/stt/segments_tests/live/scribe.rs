@@ -2,8 +2,10 @@
 //! saved settings alone make a recording live, as in the app.
 use super::super::super::scribe_live;
 use super::super::fallback::{chosen, Helper, RUNS_LOCALLY};
+use super::super::live_confirmation::Slow;
 use super::*;
 use crate::providers::live::scribe::MODEL;
+use crate::services::dictation::hosted_wait::HOSTED_WARNING;
 use crate::services::dictation::live::tests::harness::PROVIDER_WORDS;
 use crate::storage::LOCAL_MODEL_Q8;
 
@@ -451,6 +453,7 @@ fn a_short_scribe_dictation_ends_as_the_provider_answers_it() {
                 run(async {
                     let case = format!("{answer:?} after {samples}, fallback: {fallback}");
                     let f = Scribe::new(fallback);
+                    let slow = Slow::of(&f.overlay);
                     let session = f.start("one").await.unwrap();
                     let words = speech(samples);
                     f.say(&words);
@@ -463,18 +466,32 @@ fn a_short_scribe_dictation_ends_as_the_provider_answers_it() {
                     settle().await;
                     tick(QUIET).await;
                     peer.expect(Sent::Commit).await;
+                    let own = ("one", &*session);
+                    let told = [json!({ "speech": "elevenlabs" }), json!({})];
                     match answer {
                         Answer::Words => peer.finalized(0, "una muestra").await,
                         Answer::Nothing => peer.finalized(0, "").await,
                         Answer::TooLittle => peer.failure("insufficient_audio_activity").await,
                         Answer::Never => {
-                            tick(LIVE_DRAIN_TIMEOUT - QUIET - Duration::from_millis(100)).await;
+                            let heard = peer.attend(HOSTED_WARNING - QUIET).await;
+                            assert_eq!(heard, [], "{case}");
+                            // Another thread tells it. A wait that ends first would never show.
+                            slow.check(own, &told[..1], &case).await;
+                            let rest = LIVE_DRAIN_TIMEOUT - HOSTED_WARNING;
+                            let nearly = rest - Duration::from_millis(100);
+                            assert_eq!(peer.attend(nearly).await, [], "{case}");
                             assert_eq!(f.states("one"), ["transcribing"], "{case}");
                             tick(Duration::from_millis(100)).await;
                         }
                     }
                     let outcome = release.await.unwrap();
                     assert!(stopped.elapsed() <= LIVE_DRAIN_TIMEOUT, "{case}");
+                    let told = if answer == Answer::Never {
+                        &told[..]
+                    } else {
+                        &[]
+                    };
+                    slow.check(own, told, &case).await;
                     let rest = peer.rest().await;
                     let ended = rest.iter().all(|sent| *sent == Sent::Close);
                     assert!(ended, "{case}: more than the end of the connection");
@@ -878,7 +895,7 @@ fn the_longest_scribe_dictation_is_complete_for_the_provider_and_the_local_model
                 assert_eq!(result.transcript.duration_ms, 600_000);
                 f.check_live(&request, &result, words.len());
             } else {
-                tick(LIVE_DRAIN_TIMEOUT).await;
+                assert_eq!(peer.attend(LIVE_DRAIN_TIMEOUT).await, []);
                 let result = release.await.unwrap().unwrap();
                 let sent = Some(("timeout", words.len()));
                 f.check_local(&request, &result, &words, sent);

@@ -6,7 +6,8 @@ use super::{
     Refusal, Skip, Stage, Status, Vacancy,
 };
 use crate::services::credentials::polish::{Presence, Reader, ResolvedKey};
-use crate::storage::CorrectionReport;
+use crate::services::dictation::hosted_wait::{SlowCorrection, Waiting};
+use crate::storage::{CorrectionPurpose, CorrectionReport};
 use reqwest::{
     header::{HeaderValue, AUTHORIZATION, CONTENT_TYPE},
     Client, Request, StatusCode,
@@ -225,6 +226,7 @@ impl Sender {
     ) -> Result<Answer, Status> {
         let (stage, usage) = (&mut evaluation.stage, evaluation.usage);
         let (purpose, invoked) = (evaluation.purpose, evaluation.invoked);
+        let superseded = evaluation.superseded.take();
         let authorized = || {
             (job.fence)(&|| {
                 ready.covers(purpose) && self.reader.allows(&self.grant, ready, deadline)
@@ -287,16 +289,33 @@ impl Sender {
             }
             Status::Failed
         };
-        let (status, response) = self
-            .transport
-            .execute(request)
-            .await
-            .map_err(|()| refused(Refusal::Transport))?;
-        if status == StatusCode::OK {
-            let body = wire::bounded(response, HOSTED.reply).await;
-            let body = body.map_err(refused)?;
-            return Ok(Answer { body, attempt });
-        }
+        let answered = async {
+            let sent = self.transport.execute(request).await;
+            let (status, response) = sent.map_err(|()| Refusal::Transport)?;
+            if status != StatusCode::OK {
+                return Ok(Err(status));
+            }
+            wire::bounded(response, HOSTED.reply).await.map(Ok)
+        };
+        let answer = match usage.zip(ready.activation()) {
+            Some((usage, activation)) => {
+                let company = model.provider();
+                let slow = SlowCorrection {
+                    company,
+                    activation,
+                };
+                let waiting = match purpose {
+                    CorrectionPurpose::Preview => Waiting::Draft(slow),
+                    CorrectionPurpose::Final => Waiting::Final(slow),
+                };
+                usage.waits.watch(waiting, superseded, answered).await
+            }
+            None => answered.await,
+        };
+        let status = match answer.map_err(&mut refused)? {
+            Ok(body) => return Ok(Answer { body, attempt }),
+            Err(status) => status,
+        };
         let class = classify(status);
         let failed = refused(class);
         if refuses_key(self.grant.model_id, status) && authorized() {

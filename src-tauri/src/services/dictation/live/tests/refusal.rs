@@ -517,8 +517,8 @@ fn a_provider_that_does_not_answer_fails_at_its_bound() {
         (Wait::Upgrade, LiveFailure::UpgradeTimeout, UPGRADE_TIMEOUT),
         (
             Wait::UpgradeAfterStop,
-            LiveFailure::DrainTimeout,
-            LIVE_DRAIN_TIMEOUT,
+            LiveFailure::UpgradeTimeout,
+            UPGRADE_TIMEOUT,
         ),
         (
             Wait::PeriodicAcknowledgment,
@@ -538,7 +538,10 @@ fn a_provider_that_does_not_answer_fails_at_its_bound() {
     ] {
         run(async {
             let (mut live, mut far) = reach(wait, Arc::new(KEY.into())).await;
-            let ended = ends(&mut live.session, bound).await;
+            let ended = match &mut far {
+                Far::Open(peer) => ends_attended(&mut live.session, peer, bound).await,
+                _ => ends(&mut live.session, bound).await,
+            };
             assert_eq!(ended, (Err(reason), bound), "{wait:?}");
             let (samples, open) = sent_by(wait);
             let open = open.then_some(bound);

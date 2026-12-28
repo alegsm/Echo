@@ -1,5 +1,5 @@
 import { hostedModelRequired, LEVEL_LIFETIME_MS } from '#lib/core/types.ts';
-import { defaultSettings } from '#lib/core/settings.ts';
+import { companyName, defaultSettings, type KeyProvider } from '#lib/core/settings.ts';
 import type { CorrectionNotice, DictationActions, EchoErrorCode, EchoRuntimeEvent, EchoSnapshot, FallbackFailure, HostedFinalDisplay, NamedResult, RepeatOutcome } from '#lib/core/types.ts';
 import { emptyShell, reduceShell } from './overlay-shell-phase';
 import { emptyPreview, nextPreviewDeadline, reduceOverlayPreview, type PreviewWord } from './overlay-preview';
@@ -66,6 +66,10 @@ export function initialOverlayState() {
     light: { level: null as number | null },
     recordingProgress: null as Extract<EchoRuntimeEvent, { type: 'recording_progress' }> | null,
     warningAnnouncement: '',
+    /** The runtime names the company that is slow to answer, for as long as it is. */
+    slowCompany: undefined as KeyProvider | undefined,
+    /** A company was slow for the dictation on screen, whose text or end is still to come. */
+    awaitsSlowText: false,
     captureIntentId: undefined as string | undefined,
     transcriptionNotice: '',
     /** Shows from the switch to the local model until its text shows or that dictation ends. */
@@ -130,13 +134,16 @@ export function overlayPresentation(state: OverlayState) {
     : finalMinute ? 'warning'
     : isBusy ? recordingTone
     : 'idle';
+  // A slow company matters less than an error or the end of the recording, and shows again after them.
+  const waitText = state.slowCompany && !warningText && statusTone !== 'error'
+    ? `${companyName(state.slowCompany)} servers are taking too long to respond` : '';
   const activityText = snapshot.state === 'recording' ? 'Listening'
     : snapshot.state === 'transcribing' ? 'Transcribing'
     : snapshot.state === 'stopping' ? 'Finalizing'
     : snapshot.state === 'inserting' ? 'Pasting'
     : snapshot.state === 'requesting_microphone' ? 'Requesting microphone'
     : 'Working';
-  return { isBusy, isLoading, recoveryNotice, hasVisibleError, hasVisibleSuccess, statusTone, activityText, warningText } as const;
+  return { isBusy, isLoading, recoveryNotice, hasVisibleError, hasVisibleSuccess, statusTone, activityText, warningText, waitText } as const;
 }
 
 /** The polite status that a fallback decides, silence included, or `undefined` when the ordinary status applies. */
@@ -151,7 +158,7 @@ export function fallbackStatus(state: OverlayState): string | undefined {
 export function overlayAtRest(state: OverlayState): boolean {
   return overlayPresentation(state).statusTone === 'idle'
     && !state.unsaved.length && !state.actions.recovery && state.actions.pendingJob === undefined
-    && !state.transcriptionNotice
+    && !state.transcriptionNotice && !state.slowCompany
     && state.preview.phase === 'hidden'
     && state.shell.phase === 'resting'
     && !state.handsFree
@@ -424,9 +431,28 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
     if (prior.phase !== next.phase || prior.text !== next.text) effects.refreshPreviewWindow();
   }
 
+  /** Whether no text can follow any more that a slow company held up, or that text has taken its place on screen. */
+  function endsSlowText(event: EchoRuntimeEvent) {
+    switch (event.type) {
+      case 'transcript_completed': return event.dictationId === state.captureIntentId;
+      case 'partial_transcript_changed': {
+        const { dictationId, phase, ordinal, eligible, fallback } = event.projection;
+        // An empty text that is not eligible yet starts another capture.
+        return dictationId === state.captureIntentId
+          && (phase === 'cleared' || (phase === 'active' && ordinal === -1 && !eligible && !fallback));
+      }
+      default: return false;
+    }
+  }
+
   function handleRuntimeEvent(event: EchoRuntimeEvent) {
     if (disposed) return;
     if (event.type === 'recording_level') return handleLevel(event);
+    if (event.type === 'hosted_wait_changed') {
+      state.slowCompany = event.company;
+      if (event.company) state.awaitsSlowText = true;
+      return effects.refreshPreviewWindow();
+    }
     if (correction && endsCorrection(event)) endCorrection();
     if (event.type === 'transcript_completed') event = takeFinal(event);
     const before = overlayPresentation(state);
@@ -573,6 +599,10 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
       state.compactError = event.interrupted === true || event.fallback !== undefined || event.code === 'hosted_model_required';
       state.copyStatus = null;
       effects.showTerminalStateTemporarily();
+    }
+    if (state.awaitsSlowText && endsSlowText(event)) {
+      state.awaitsSlowText = false;
+      effects.refreshPreviewWindow();
     }
     const after = overlayPresentation(state);
     if (Boolean(before.warningText) !== Boolean(after.warningText)

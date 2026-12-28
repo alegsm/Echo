@@ -18,7 +18,7 @@ pub(crate) use settlement::{Outcomes, Settled, Unsettled};
 use starts::Started;
 pub(crate) use starts::{CorrectionStarts, MAX_HOSTED_PREVIEWS};
 
-use super::{MAX_SEAM_REPAIRS, MAX_SEGMENTS};
+use super::{hosted_wait::HostedWaits, MAX_SEAM_REPAIRS, MAX_SEGMENTS};
 use crate::providers::ProviderId;
 use crate::services::polish::{HostedModel, ModelId, Notice};
 use crate::storage::{
@@ -56,6 +56,8 @@ pub(crate) struct RecordingUsage {
     /// itself no longer tells them apart.
     groq_terms: Option<usize>,
     ledger: Arc<Ledger>,
+    /// Where the requests of the admitted job say that they are slow. It is no part of the usage.
+    pub waits: HostedWaits,
 }
 
 /// Speech and correction are apart, so what one of them loses says nothing about the other.
@@ -261,6 +263,11 @@ impl LiveStream {
     /// The provider accepted the connection.
     pub(crate) fn opened(&mut self) {
         self.opened = Some(Instant::now());
+    }
+
+    /// Where the connection says that an answer is slow.
+    pub(crate) fn waits(&self) -> &HostedWaits {
+        &self.usage.waits
     }
 
     pub(crate) fn is_opened(&self) -> bool {

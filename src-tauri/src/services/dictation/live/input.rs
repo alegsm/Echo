@@ -1,5 +1,6 @@
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use tokio::runtime::Handle;
 use tokio::time::Instant;
@@ -28,6 +29,15 @@ impl LiveInput {
     /// A dictation that is over takes no more audio, and says why itself.
     pub(crate) fn push(&self, samples: &[i16]) {
         let _ = self.ingress().push(samples);
+    }
+
+    /// The microphone starts now and records for `limit` at most. A start that is tried again counts
+    /// from the last try.
+    pub(crate) fn start(&self, limit: Duration) {
+        let _clock = self.runtime.enter();
+        let limit = Instant::now() + limit;
+        let control = &self.control.0;
+        control.signal(|signals| signals.capture_limit = Some(limit));
     }
 
     /// The user stopped. The rest of the recording follows, and then `finish`.

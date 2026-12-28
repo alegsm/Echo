@@ -12,7 +12,7 @@ use crate::platform::RepeatFocus;
 use crate::services::credentials::CredentialService;
 use crate::services::dictation::corrections::HostedAnswer;
 use crate::services::dictation::live::tests::harness::{
-    run, settle, tick, Protocol, CHUNK, PROTOCOLS,
+    run, settle, tick, Peer, Protocol, CHUNK, PROTOCOLS,
 };
 use crate::services::dictation::live::LIVE_DRAIN_TIMEOUT;
 use crate::services::dictation::{AcceptDraft, DispatchGate};
@@ -28,6 +28,7 @@ use std::sync::atomic::AtomicBool;
 use tauri::test::{get_ipc_response, MockRuntime};
 use tauri::{Listener, Manager};
 use tokio::sync::{mpsc, Notify};
+use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
 
 type Heard<'a> =
@@ -689,6 +690,35 @@ fn hears(window: &Window, name: &str) -> Arc<Mutex<Vec<Value>>> {
     heard
 }
 
+/// The slow companies that the overlay hears of.
+pub(super) struct Slow(Arc<Mutex<Vec<Value>>>);
+
+impl Slow {
+    pub fn of(overlay: &Window) -> Self {
+        Self(hears(overlay, "echo-hosted-wait"))
+    }
+
+    /// Requires that it was told `expected` by now, in this order and for `request` alone. It hears
+    /// that from another thread, while the clock stands still.
+    pub async fn check(&self, (id, session): (&str, &str), expected: &[Value], case: &str) {
+        let names = |at: usize, expected: &Value| {
+            let mut told = json!({ "intentId": id, "sessionId": session, "revision": at + 1 });
+            let fields = told.as_object_mut().unwrap();
+            fields.extend(expected.as_object().unwrap().clone());
+            told
+        };
+        settle().await;
+        until(|| self.0.lock().unwrap().len() >= expected.len()).await;
+        let mut told = self.0.lock().unwrap().clone();
+        for told in &mut told {
+            let sequence = told.as_object_mut().unwrap().remove("jobSequence");
+            assert!(sequence.is_some_and(|it| it.is_u64()), "{case}");
+        }
+        let expected: Vec<_> = (0..).zip(expected).map(|(at, it)| names(at, it)).collect();
+        assert_eq!(told, expected, "{case}");
+    }
+}
+
 /// The overlay may show the text of `result` before its delivery, while this `activation` lasts.
 fn check_shown(result: &TranscribeArtifactResult, activation: Option<u64>) {
     let shown = json!(result).get("hostedFinal").cloned();
@@ -960,6 +990,142 @@ fn a_use_in_the_dashboard_decides_what_both_kinds_of_recording_send() {
                 assert_eq!(noted, ["attempted complete", only], "{case}");
             }
             assert!(f.check_pasted(&request, &result, other, false).await);
+        });
+    }
+}
+
+/// Lets the clock reach this many milliseconds after `sent`, while a live provider answers its pings.
+async fn at(peer: &mut Option<Peer>, sent: Instant, ms: u64) {
+    settle().await;
+    let rest = sent + Duration::from_millis(ms) - Instant::now();
+    match peer {
+        Some(live) => drop(live.attend(rest).await),
+        None => tick(rest).await,
+    }
+}
+
+// Keep: the user learns which company is slow from the tenth second of its request until the answer,
+// and that answer still counts in the thirtieth. The stop drops a draft without an answer together
+// with its warning, and the final text has a request and a warning of its own.
+#[test]
+fn a_slow_correction_is_named_and_its_late_answer_is_pasted_once() {
+    use crate::providers::keys::KeyAddress;
+    use crate::services::credentials::polish::fixture_saved;
+    use HostedModel::{Gpt, Haiku, Luna};
+    const ANSWER: Duration = Duration::from_millis(29_999);
+    let cases = ["final only", "draft", "stop"].map(|how| [(true, how), (false, how)]);
+    for ((is_live, how), (model, company)) in cases.into_iter().flatten().flat_map(|case| {
+        [(Gpt, "groq"), (Haiku, "anthropic"), (Luna, "openai")].map(|model| (case, model))
+    }) {
+        run(async {
+            let has_drafts = how != "final only";
+            let case = format!("{company}, live speech: {is_live}, {how}");
+            let f = Fixture::with(Protocol::Json, is_live, |app| {
+                if !is_live {
+                    let speech = Hears(HEARD, Arc::default());
+                    app.manage(Arc::new(speech) as Arc<dyn SegmentProvider>);
+                }
+            });
+            let slow = Slow::of(&f.overlay);
+            let elsewhere = hears(&window(&f, "dashboard"), "echo-hosted-wait");
+            let hosted = if has_drafts {
+                HostedFixture::live(model)
+            } else {
+                let hosted = HostedFixture::off_for(model);
+                hosted.activate(model);
+                hosted
+            };
+            // The settings of the app name the key that the fixture uses.
+            let address = match model {
+                Gpt => KeyAddress::GroqSpeech,
+                Haiku => KeyAddress::Anthropic,
+                Luna => KeyAddress::OpenAi,
+            };
+            let (credentials, storage) = (
+                f.app.state::<CredentialService>(),
+                f.app.state::<EchoStorage>(),
+            );
+            fixture_saved(&credentials, &storage, &Arc::default(), address);
+            assert!(f.app.manage(hosted.polish.clone()));
+            let (asked, mut requests) = mpsc::unbounded_channel();
+            hosted.answer_with(move |text| {
+                asked.send((text.clone(), Instant::now())).unwrap();
+                async move {
+                    tokio::time::sleep(ANSWER).await;
+                    HostedReply::Edit(format!("Entonces {text}"))
+                }
+            });
+            let session = f.press("one").await;
+            let own = ("one", &*session);
+            let confirmed = Instant::now();
+            if is_live || has_drafts {
+                super::super::confirm_live(f.app.handle(), "one", &session).unwrap();
+            }
+            let mut peer = None;
+            if is_live {
+                let mut live = f.connect().await;
+                f.speak(SECOND);
+                live.audio(9).await;
+                live.interim(0, HEARD).await;
+                f.shows(TEXT).await;
+                peer = Some(live);
+            } else {
+                f.speak(2 * SECOND);
+                f.input.feed_samples(&f.capture, &vec![0.; SECOND]);
+                f.hears(1).await;
+            }
+            let activation = hosted.polish.ready().unwrap().activation().unwrap();
+            let named = json!({ "company": company, "activation": activation });
+            let mut told = Vec::new();
+            if has_drafts {
+                // The clock stands still while another thread reads the key.
+                at(&mut peer, confirmed, 5_000).await;
+                let (text, sent) = requests.recv().await.unwrap();
+                assert_eq!(text, TEXT, "{case}");
+                at(&mut peer, sent, 9_999).await;
+                slow.check(own, &told, &case).await;
+                at(&mut peer, sent, 10_000).await;
+                told.push(json!({ "draft": named }));
+                slow.check(own, &told, &case).await;
+                if how == "draft" {
+                    at(&mut peer, sent, 29_998).await;
+                    slow.check(own, &told, &case).await;
+                    at(&mut peer, sent, 29_999).await;
+                    told.push(json!({}));
+                    slow.check(own, &told, &case).await;
+                    assert_eq!(f.hears(2).await[1]["text"], format!("Entonces {TEXT}"));
+                }
+            }
+            let request = f.stop("one", &session);
+            let release = f.release(&request);
+            if how == "stop" {
+                told.push(json!({}));
+                slow.check(own, &told, &case).await;
+            }
+            if let Some(live) = &mut peer {
+                live.audio(1).await;
+                finish(live, 0, HEARD).await;
+            }
+            if how != "draft" {
+                let (text, sent) = requests.recv().await.unwrap();
+                assert_eq!(text, TEXT, "{case}");
+                at(&mut None, sent, 9_999).await;
+                slow.check(own, &told, &case).await;
+                at(&mut None, sent, 10_000).await;
+                told.push(json!({ "final": named }));
+                slow.check(own, &told, &case).await;
+                at(&mut None, sent, 29_999).await;
+                told.push(json!({}));
+            }
+            let result = release.await.unwrap().unwrap();
+            slow.check(own, &told, &case).await;
+            assert_eq!(result.transcript.text, format!("Entonces {TEXT}"), "{case}");
+            assert!(json!(result).get("correctionNotice").is_none(), "{case}");
+            assert!(requests.try_recv().is_err(), "{case}: another request");
+            assert!(f.check_pasted(&request, &result, TEXT, false).await);
+            tick(Duration::from_secs(60)).await;
+            slow.check(own, &told, &case).await;
+            assert!(elsewhere.lock().unwrap().is_empty(), "{case}");
         });
     }
 }

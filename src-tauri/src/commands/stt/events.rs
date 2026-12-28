@@ -3,14 +3,18 @@ use std::sync::Arc;
 use tauri::{AppHandle, Emitter};
 
 use crate::commands::events::HistoryCommittedEvent;
+use crate::services::dictation::hosted_wait::{HostedWait, HostedWaits};
 use crate::services::dictation::live::{LivePreviewEvent, LivePublisher};
-use crate::services::dictation::{PartialTranscriptEvent, SegmentPublisher, SttJobErrorCode};
+use crate::services::dictation::{
+    ActiveJob, PartialTranscriptEvent, SegmentPublisher, SttJobErrorCode,
+};
 use crate::services::runtime::DesktopStateEnvelope;
 
 const DESKTOP_STATE_EVENT: &str = "echo-desktop-state";
 const STT_JOB_EVENT: &str = "echo-stt-job";
 const HISTORY_COMMITTED_EVENT: &str = "echo-history-committed";
 const PARTIAL_TRANSCRIPT_EVENT: &str = "echo-partial-transcript";
+const HOSTED_WAIT_EVENT: &str = "echo-hosted-wait";
 
 pub(crate) fn overlay_partial_publisher(app: AppHandle<impl tauri::Runtime>) -> SegmentPublisher {
     Arc::new(move |event: PartialTranscriptEvent| {
@@ -33,6 +37,30 @@ fn emit_partial_to_overlay(
     event: PartialTranscriptEvent,
 ) {
     let _ = emit("overlay", PARTIAL_TRANSCRIPT_EVENT, event);
+}
+
+/// Which companies are slow to answer `job`, for the overlay alone.
+pub(super) fn overlay_waits(app: AppHandle<impl tauri::Runtime>, job: &ActiveJob) -> HostedWaits {
+    let (request, job_sequence) = (job.request.clone(), job.job_sequence);
+    HostedWaits::new(move |slow| {
+        let event = HostedWaitEvent {
+            intent_id: &request.intent_id,
+            session_id: &request.session_id,
+            job_sequence,
+            slow,
+        };
+        let _ = app.emit_to("overlay", HOSTED_WAIT_EVENT, event);
+    })
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HostedWaitEvent<'a> {
+    intent_id: &'a str,
+    session_id: &'a str,
+    job_sequence: u64,
+    #[serde(flatten)]
+    slow: HostedWait,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -246,5 +274,46 @@ mod tests {
             written(&event),
             r#"{"sessionId":"session","jobSequence":4,"dictationId":"intent","ordinal":2,"text":"una muestra","canCorrect":true,"changedWords":[{"start":4,"end":11}],"status":"gap"}"#
         );
+    }
+
+    // Keep: the overlay reads these names and shows nothing that belongs to another recording. The
+    // payload has a company and never why it is slow, what was said or which key was used.
+    #[test]
+    fn slow_companies_are_named_with_every_field_the_overlay_reads() {
+        use crate::providers::keys::KeyProvider::{self, *};
+        use crate::services::dictation::hosted_wait::SlowCorrection;
+        let correction = |company: KeyProvider, activation| SlowCorrection {
+            company,
+            activation,
+        };
+        let written = |slow| {
+            serde_json::to_string(&HostedWaitEvent {
+                intent_id: "intent",
+                session_id: "session",
+                job_sequence: 4,
+                slow,
+            })
+            .unwrap()
+        };
+        let names = r#""intentId":"intent","sessionId":"session","jobSequence":4"#;
+        let slow = HostedWait {
+            revision: 3,
+            speech: Some(ElevenLabs),
+            draft: Some(correction(Anthropic, 7)),
+            last: Some(correction(OpenAi, 8)),
+        };
+        assert_eq!(
+            written(slow),
+            format!(
+                r#"{{{names},"revision":3,"speech":"elevenlabs","draft":{{"company":"anthropic","activation":7}},"final":{{"company":"openai","activation":8}}}}"#
+            )
+        );
+        let over = HostedWait {
+            revision: 4,
+            ..Default::default()
+        };
+        assert_eq!(written(over), format!(r#"{{{names},"revision":4}}"#));
+        let ids = [Groq, Deepgram].map(|company| serde_json::to_string(&company).unwrap());
+        assert_eq!(ids, [r#""groq""#, r#""deepgram""#]);
     }
 }

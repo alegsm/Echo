@@ -5,16 +5,6 @@ use super::*;
 
 const MODELS: [fn() -> Fixture; 3] = [Fixture::gpt, Fixture::haiku, Fixture::luna];
 
-/// Runs with virtual time, so three seconds cost nothing and an exact limit can be asserted.
-fn with_paused_time<T>(work: impl Future<Output = T>) -> T {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .start_paused(true)
-        .build()
-        .unwrap()
-        .block_on(work)
-}
-
 /// Exactly `bytes` bytes that start with five words and go on with `unit`.
 fn filled(unit: &str, bytes: usize) -> String {
     let mut text = String::from("we visit la oficina today ");
@@ -96,14 +86,14 @@ async fn attempt(
 }
 
 // Keep: a normal spoken paragraph is longer than what the local models can take, and a provider may
-// need more than a second for it. The whole text is sent once and the whole reply is used.
+// need almost all of its time for it. The whole text is sent once and the whole reply is used.
 #[test]
-fn every_hosted_model_corrects_long_text_with_a_reply_that_takes_seconds() {
+fn every_hosted_model_corrects_long_text_with_a_reply_that_takes_almost_thirty_seconds() {
     for fixture in MODELS {
         let texts = [398, 4096, 4097].into_iter().flat_map(long_texts);
         for text in texts.chain(split_texts(4096)).chain(plain_texts(8176)) {
             let f = fixture();
-            let sent = echo_after(&f, Duration::from_millis(2_900));
+            let sent = echo_after(&f, HOSTED_TIMEOUT - Duration::from_millis(1));
             let ready = f.polish.ready().unwrap();
             let mut evaluation = Evaluation::new(Some(&ready), None);
             let edit = with_paused_time(attempt(&f, &ready, &text, &mut evaluation));
@@ -286,10 +276,10 @@ async fn starts(mut work: std::pin::Pin<&mut impl Future>) {
     .await;
 }
 
-// Keep: the user waits three seconds at most, wherever the time goes, and nothing that comes later
+// Keep: the user waits thirty seconds at most, wherever the time goes, and nothing that comes later
 // is sent or used. Switching the model off ends the wait at once and says nothing.
 #[test]
-fn stalled_work_ends_at_three_seconds_or_when_the_model_is_switched_off() {
+fn stalled_work_ends_at_thirty_seconds_or_when_the_model_is_switched_off() {
     for fixture in MODELS {
         for stall in ["lookup", "transport", "first chunk", "later chunk"] {
             for off in [false, true] {
@@ -339,14 +329,14 @@ fn stalled_work_ends_at_three_seconds_or_when_the_model_is_switched_off() {
                             starts(work.as_mut()).await;
                         }
                     }
-                    tokio::time::advance(Duration::from_millis(2_999)).await;
+                    tokio::time::advance(Duration::from_millis(29_999)).await;
                     starts(work.as_mut()).await;
                     let waited = if off {
                         f.off();
-                        2_999
+                        29_999
                     } else {
                         tokio::time::advance(Duration::from_millis(1)).await;
-                        3_000
+                        30_000
                     };
                     assert!(work.await.is_none());
                     assert_eq!(start.elapsed(), Duration::from_millis(waited));
@@ -525,7 +515,7 @@ fn an_answer_stays_the_outcome_when_its_edit_is_not_used() {
 // is what ended it when that had passed.
 #[test]
 fn a_dropped_request_is_canceled_until_its_time_is_up() {
-    for (waited, outcome) in [(2_999, "canceled"), (3_000, "timeout")] {
+    for (waited, outcome) in [(29_999, "canceled"), (30_000, "timeout")] {
         let f = Fixture::luna();
         let calls = Arc::new(AtomicUsize::new(0));
         let count = calls.clone();

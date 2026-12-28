@@ -694,3 +694,141 @@ fn a_permission_that_ends_takes_its_drafts_along_and_spares_the_next_one() {
         }
     }
 }
+
+// Keep: the overlay names the company that is slow, and never one that Echo has not asked yet. So the
+// ten seconds run from the request, and the thirty from before the key is read. Whatever ends the
+// request takes the warning back.
+#[test]
+fn a_correction_is_slow_ten_seconds_after_its_request_and_until_it_ends() {
+    use crate::services::dictation::hosted_wait::{fixture::Told, SlowCorrection, Waiting};
+    use crate::services::dictation::live::tests::harness::{run, settle, tick};
+    const MOMENT: Duration = Duration::from_millis(1);
+    const LOOKUP: Duration = Duration::from_secs(4);
+    let company = |model| match model {
+        Gpt => KeyProvider::Groq,
+        Haiku => KeyProvider::Anthropic,
+        Luna => KeyProvider::OpenAi,
+    };
+    for (model, purpose) in MODELS
+        .into_iter()
+        .flat_map(|model| [(model, Preview), (model, Final)])
+    {
+        for end in ["answer", "timeout", "body", "drop", "off", "superseded"] {
+            let case = format!("{model:?} {purpose:?} {end}");
+            let f = Fixture::live(model);
+            let (answer, answered) = tokio::sync::oneshot::channel::<()>();
+            let answered = Mutex::new(Some(answered));
+            let calls = Arc::new(AtomicUsize::new(0));
+            let count = calls.clone();
+            f.polish.mock_transport(Arc::new(move |_| {
+                count.fetch_add(1, SeqCst);
+                let answered = answered.lock().unwrap().take().unwrap();
+                Box::pin(async move {
+                    if end == "body" {
+                        return Ok((StatusCode::OK, vec![hosted_transport::STALLED.into()]));
+                    }
+                    answered.await.map_err(|_| ())?;
+                    Ok((StatusCode::OK, vec![uncounted(model)]))
+                })
+            }));
+            let (entered, looking) = std::sync::mpsc::channel();
+            let (release, paused) = std::sync::mpsc::channel::<()>();
+            f.store.pause_after_read(move || {
+                entered.send(()).unwrap();
+                let _ = paused.recv_timeout(Duration::from_secs(10));
+            });
+            let ready = f.polish.ready().unwrap();
+            let activation = ready.activation().unwrap();
+            let slow = SlowCorrection {
+                company: company(model),
+                activation,
+            };
+            let slow = vec![match purpose {
+                Preview => Waiting::Draft(slow),
+                Final => Waiting::Final(slow),
+            }];
+            let overlay = Told::default();
+            let mut usage = RecordingUsage::default();
+            usage.waits = overlay.waits.clone();
+            let noted = usage.clone();
+            run(async {
+                let (newer, overtaken) = tokio::sync::oneshot::channel::<()>();
+                let job = f.job();
+                let work = tokio::spawn(async move {
+                    let mut evaluation = Evaluation::new(Some(&ready), None);
+                    if purpose == Preview {
+                        evaluation.preview();
+                    }
+                    evaluation.measure(&usage);
+                    if end == "superseded" {
+                        evaluation.warn_until(async { drop(overtaken.await) });
+                    }
+                    let (language, low) = (Language::English, Instructions::Low);
+                    let sent = (TEXT, vec![], language, &low, job);
+                    let (text, writes, language, low, job) = sent;
+                    let work =
+                        ready.evaluate_for(text, writes, language, low, job, &mut evaluation);
+                    let edit = work.await.map(|edit| edit.text);
+                    (edit, evaluation.notice())
+                });
+                settle().await;
+                looking.recv_timeout(Duration::from_secs(3)).unwrap();
+                tick(LOOKUP).await;
+                drop(release);
+                while calls.load(SeqCst) == 0 {
+                    tokio::task::spawn_blocking(std::thread::yield_now)
+                        .await
+                        .unwrap();
+                }
+                tick(HOSTED_WARNING - MOMENT).await;
+                assert!(overlay.all().is_empty(), "{case}");
+                tick(MOMENT).await;
+                assert_eq!(overlay.all(), std::slice::from_ref(&slow), "{case}");
+                let rest = HOSTED_TIMEOUT - LOOKUP - HOSTED_WARNING;
+                let (edit, notice) = match end {
+                    "answer" => {
+                        tick(rest - MOMENT).await;
+                        answer.send(()).unwrap();
+                        work.await.unwrap()
+                    }
+                    "timeout" | "body" => {
+                        tick(rest - MOMENT).await;
+                        assert!(!work.is_finished(), "{case}");
+                        tick(MOMENT).await;
+                        work.await.unwrap()
+                    }
+                    "drop" => {
+                        work.abort();
+                        assert!(work.await.unwrap_err().is_cancelled());
+                        (None, None)
+                    }
+                    "off" => {
+                        f.off();
+                        work.await.unwrap()
+                    }
+                    _ => {
+                        newer.send(()).unwrap();
+                        tick(MOMENT).await;
+                        assert_eq!(overlay.all().len(), 2, "{case}");
+                        assert!(!work.is_finished(), "{case}: the request was ended");
+                        answer.send(()).unwrap();
+                        work.await.unwrap()
+                    }
+                };
+                let is_answered = matches!(end, "answer" | "superseded");
+                assert_eq!(edit.as_deref(), is_answered.then_some(EDIT), "{case}");
+                let is_late = matches!(end, "timeout" | "body");
+                assert_eq!(notice, is_late.then_some(Notice::Timeout), "{case}");
+                assert_eq!(overlay.all(), [slow, vec![]], "{case}");
+            });
+            let outcome = match end {
+                "answer" | "superseded" => "succeeded",
+                "timeout" | "body" => "timeout",
+                _ => "canceled",
+            };
+            let expected = vec![(purpose, outcome, report([None; 4]))];
+            assert_eq!(told(&noted, model), (expected, false), "{case}");
+            assert_eq!(calls.load(SeqCst), 1, "{case}");
+        }
+    }
+}

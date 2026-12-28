@@ -2,6 +2,7 @@
 //! Only its address is one of this machine. The saved settings alone make a recording live.
 use super::super::super::{confirm_live, key_at_start, live_adapter, prepare_live, OnCredential};
 use super::super::fallback::{chosen, Helper, RUNS_LOCALLY};
+use super::super::live_confirmation::Slow;
 use super::*;
 use crate::commands::audio_capture::{start_undecided_capture, OnceFrozen};
 use crate::commands::storage::settings::update_settings_with;
@@ -11,6 +12,7 @@ use crate::providers::live::{
     Tail,
 };
 use crate::providers::ProviderError;
+use crate::services::dictation::hosted_wait::HOSTED_WARNING;
 use crate::services::dictation::live::tests::harness::{
     deepgram_results, deepgram_summary, PROVIDER_WORDS,
 };
@@ -867,6 +869,7 @@ fn a_nova_3_dictation_ends_as_deepgram_answers_its_stop() {
                 run(async {
                     let case = format!("{answer:?} after {samples}, fallback: {fallback}");
                     let f = Nova3::new(fallback);
+                    let slow = Slow::of(&f.overlay);
                     let session = f.start("one").await.unwrap();
                     let words = speech(samples);
                     f.say(&words);
@@ -877,6 +880,8 @@ fn a_nova_3_dictation_ends_as_deepgram_answers_its_stop() {
                     let heard = hear(&mut peer, samples).await;
                     assert!(heard == pcm(&words), "{case}: other samples");
                     peer.expect(Sent::CloseStream).await;
+                    let own = ("one", &*session);
+                    let told = [json!({ "speech": "deepgram" }), json!({})];
                     match answer {
                         Answer::Words => {
                             peer.committed(0, "una muestra").await;
@@ -898,13 +903,24 @@ fn a_nova_3_dictation_ends_as_deepgram_answers_its_stop() {
                         Answer::Fault => peer.send(closes(CloseCode::Error)).await,
                         Answer::Never => {
                             peer.committed(0, "una muestra").await;
-                            tick(LIVE_DRAIN_TIMEOUT - Duration::from_millis(100)).await;
+                            assert_eq!(peer.attend(HOSTED_WARNING).await, [], "{case}");
+                            // Another thread tells it. A wait that ends first would never show.
+                            slow.check(own, &told[..1], &case).await;
+                            let rest = LIVE_DRAIN_TIMEOUT - HOSTED_WARNING;
+                            let nearly = rest - Duration::from_millis(100);
+                            assert_eq!(peer.attend(nearly).await, [], "{case}");
                             assert_eq!(f.states("one"), ["transcribing"], "{case}");
                             tick(Duration::from_millis(100)).await;
                         }
                     }
                     let outcome = f.outcome(release, &case).await;
                     assert!(stopped.elapsed() <= LIVE_DRAIN_TIMEOUT, "{case}");
+                    let told = if answer == Answer::Never {
+                        &told[..]
+                    } else {
+                        &[]
+                    };
+                    slow.check(own, told, &case).await;
                     let rest = peer.rest().await;
                     let ended = rest.iter().all(|sent| *sent == Sent::Close);
                     assert!(ended, "{case}: more than the end of the connection");
@@ -1255,12 +1271,85 @@ fn the_longest_nova_3_dictation_is_complete_for_deepgram_and_the_local_model() {
                 assert!(result.transcript.text == spans.join(" "), "another text");
                 f.check_live(&request, &result, words.len());
             } else {
-                tick(LIVE_DRAIN_TIMEOUT).await;
+                assert_eq!(peer.attend(LIVE_DRAIN_TIMEOUT).await, []);
                 let result = f.outcome(release, "no answer").await.unwrap();
                 let sent = Some(("timeout", words.len(), "-"));
                 f.check_local(&request, &result, &words, sent);
             }
         });
+    }
+}
+
+// Keep: the capture limit counts from the first moment of the recording. A microphone that opens slowly
+// brings neither the warning nor the end of the wait forward, for both providers alike.
+#[test]
+fn a_slow_microphone_takes_nothing_from_the_provider() {
+    use tokio::time::Instant;
+    const SLOW: Duration = Duration::from_secs(2);
+    const MOMENT: Duration = Duration::from_millis(1);
+    for (model, company) in [(SCRIBE, "elevenlabs"), (HOSTED, "deepgram")] {
+        for stops in [false, true] {
+            run(async {
+                let case = format!("{company}, the user stops: {stops}");
+                let f = Nova3::choosing(model, false, |_| {});
+                let slow = Slow::of(&f.overlay);
+                let (opening, open) = f.hold_capture("opening", |_| ());
+                let opens = async {
+                    until(|| opening.try_recv().is_ok()).await;
+                    tick(SLOW).await;
+                    drop(open);
+                };
+                let (session, ()) = join(f.start("one"), opens).await;
+                let session = session.unwrap();
+                let started = Instant::now();
+                f.say(&speech(SECOND));
+                let mut peer = f.connect().await;
+                // The last chunk waits for the end of the recording.
+                hear_while_speaking(&mut peer, SECOND - CHUNK).await;
+                let mut ended = started + Duration::from_secs(1);
+                if !stops {
+                    ended = started + Duration::from_secs(600);
+                    let heard = peer.attend(ended - Instant::now()).await;
+                    assert!(heard.iter().all(|sent| *sent == Sent::KeepAlive), "{case}");
+                    f.capture.advance_time(Duration::from_secs(599));
+                    assert_eq!(f.capture.snapshot().unwrap().phase, CapturePhase::Idle);
+                } else {
+                    tick(ended - Instant::now()).await;
+                }
+                let request = f.stop("one", &session);
+                let release = f.release(&request);
+                hear(&mut peer, CHUNK).await;
+                settle().await;
+                if model == SCRIBE {
+                    tick(QUIET).await;
+                }
+                let asked = loop {
+                    match peer.next().await {
+                        Some(Sent::Ping) => peer.flush().await,
+                        asked => break asked,
+                    }
+                };
+                assert_eq!(asked, Some(peer.last_request()), "{case}");
+                // Nothing is said until the tenth second, and nothing is over until the thirtieth.
+                let own = ("one", &*session);
+                let warned = [json!({ "speech": company }), json!({})];
+                for (at, told) in [
+                    (HOSTED_WARNING - MOMENT, 0),
+                    (HOSTED_WARNING, 1),
+                    (LIVE_DRAIN_TIMEOUT - MOMENT, 1),
+                ] {
+                    assert_eq!(peer.attend(ended + at - Instant::now()).await, [], "{case}");
+                    slow.check(own, &warned[..told], &case).await;
+                    assert_eq!(f.states("one"), ["transcribing"], "{case}");
+                }
+                tick(MOMENT).await;
+                let outcome = f.outcome(release, &case).await;
+                assert_eq!(Instant::now(), ended + LIVE_DRAIN_TIMEOUT, "{case}");
+                f.check_failed(outcome, SttJobErrorCode::ProviderTimeout, &case)
+                    .await;
+                slow.check(own, &warned, &case).await;
+            });
+        }
     }
 }
 

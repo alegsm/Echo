@@ -411,6 +411,11 @@ async fn send_drafts(fence: &Arc<Fence>, confirmed: Instant) {
         evaluation.preview();
         evaluation.measure(&settings.usage);
         evaluation.time(&invoked);
+        let mut newer = fence.feed.latest.clone();
+        let sending = &now;
+        evaluation.warn_until(async move {
+            let _ = newer.wait_for(|latest| latest != sending).await;
+        });
         // A request that has left may finish while newer text waits. Until then only the latest
         // draft may go on.
         let may_go_on = |check: &dyn Fn() -> bool| {

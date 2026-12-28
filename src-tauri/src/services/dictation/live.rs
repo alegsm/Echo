@@ -38,6 +38,7 @@ pub(crate) use start::{LiveFactory, LiveStart};
 use super::hosted_drafts::DraftLink;
 #[cfg(test)]
 use super::hosted_drafts::DraftRevision;
+use super::hosted_wait::HOSTED_TIMEOUT;
 use super::usage::{LiveStream, RecordingUsage};
 use super::SttJobErrorCode;
 use crate::audio::AudioCapturePolicy;
@@ -50,7 +51,7 @@ use crate::services::credentials::polish::{KeyRef, ResolvedKey};
 /// From the moment the user stopped to the final text. It covers whatever is still open then:
 /// the upgrade, queued audio and outstanding answers. Once the final text is here, it only bounds
 /// the last messages of the provider's protocol.
-pub(crate) const LIVE_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
+pub(crate) const LIVE_DRAIN_TIMEOUT: Duration = HOSTED_TIMEOUT;
 /// 100 ms of audio.
 const CHUNK_SAMPLES: usize = SAMPLE_RATE as usize / 10;
 /// Twelve seconds, which outlast the longest upgrade.
@@ -225,6 +226,8 @@ struct Signals {
     capture_over: bool,
     /// All audio is in the queue.
     audio_ended: bool,
+    /// When the capture ends the recording by itself. Known once the microphone starts.
+    capture_limit: Option<Instant>,
     stop_requested: Option<Instant>,
     queue_peak: usize,
     task: Option<Waker>,
@@ -254,9 +257,11 @@ impl Signals {
         self.stop_requested.is_none() && self.check().is_ok()
     }
 
-    /// The start of the drain: the stop, or the capture limit if nobody stops.
-    fn drains_from(&self, started: Instant) -> Instant {
-        let limit = started + AudioCapturePolicy::default().maximum_capture_duration;
+    /// The start of the drain: the stop, or the capture limit if nobody stops. Until the microphone
+    /// starts, the longest recording counts from `opened`, so that no session waits without an end.
+    fn drains_from(&self, opened: Instant) -> Instant {
+        let longest = AudioCapturePolicy::default().maximum_capture_duration;
+        let limit = self.capture_limit.unwrap_or(opened + longest);
         self.stop_requested.map_or(limit, |stop| stop.min(limit))
     }
 }
@@ -552,6 +557,7 @@ impl LiveQueue {
             guard: Guard {
                 control: Arc::clone(&self.control),
                 key,
+                opened: self.opened,
                 started: Instant::now(),
             },
             audio: self.audio,
@@ -577,26 +583,29 @@ impl LiveQueue {
 struct Guard {
     control: Arc<Control>,
     key: Arc<ResolvedKey>,
+    /// When the queue opened. It bounds the session until the capture has told its limit.
+    opened: Instant,
     started: Instant,
 }
 
 impl Guard {
-    fn drained_by(&self) -> Instant {
-        self.control.signals().drains_from(self.started) + LIVE_DRAIN_TIMEOUT
+    fn drains_from(&self) -> Instant {
+        self.control.signals().drains_from(self.opened)
     }
 
     /// When the recording ends at the latest, or `None` once the user has stopped or it has ended.
     fn records_until(&self) -> Option<Instant> {
         let signals = self.control.signals();
         let stopped = signals.stop_requested.is_some();
-        (!stopped).then(|| signals.drains_from(self.started))
+        (!stopped).then(|| signals.drains_from(self.opened))
     }
 
     /// Does `step` only while the session may go on, and lets no cancellation return between
-    /// the check and the step. Cancellation comes first. `step` must not touch the signals.
+    /// the check and the step. Cancellation comes first. `step` gets the start of the drain as it
+    /// is under this check, and must not touch the signals.
     /// Every turn of a wait goes through here once, so a waiting session looks at its key no more
     /// often than `KEY_CHECK_EVERY`.
-    fn admit<T>(&self, step: impl FnOnce() -> T) -> Result<T, LiveFailure> {
+    fn admit<T>(&self, step: impl FnOnce(Instant) -> T) -> Result<T, LiveFailure> {
         let signals = self.control.signals();
         signals.check()?;
         #[cfg(test)]
@@ -604,10 +613,11 @@ impl Guard {
         if !self.key.is_current() {
             return Err(LiveFailure::KeyChanged);
         }
-        if signals.drains_from(self.started) + LIVE_DRAIN_TIMEOUT <= Instant::now() {
+        let drains_from = signals.drains_from(self.opened);
+        if drains_from + LIVE_DRAIN_TIMEOUT <= Instant::now() {
             return Err(LiveFailure::DrainTimeout);
         }
-        Ok(step())
+        Ok(step(drains_from))
     }
 
     /// Waits for one step of the connection, at most until `upgraded_by`.
@@ -622,7 +632,7 @@ impl Guard {
             self.control.wake_on_signal(context);
             loop {
                 let now = Instant::now();
-                let step = self.admit(|| {
+                let step = self.admit(|_| {
                     let in_time = now < upgraded_by;
                     in_time.then(|| step.as_mut().poll(context))
                 })?;
@@ -633,7 +643,7 @@ impl Guard {
                     }
                     Some(Poll::Pending) => {}
                 }
-                let next = upgraded_by.min(self.drained_by());
+                let next = upgraded_by.min(self.drains_from() + LIVE_DRAIN_TIMEOUT);
                 timer.as_mut().reset(next.min(now + KEY_CHECK_EVERY));
                 ready!(timer.as_mut().poll(context));
             }
@@ -706,7 +716,7 @@ impl<A: LiveAdapter> Task<A> {
     fn record(&self) -> LiveRecord {
         let now = Instant::now();
         let signals = self.guard.control.signals();
-        let drains_from = signals.drains_from(self.guard.started);
+        let drains_from = signals.drains_from(self.guard.opened);
         let stage = if drains_from <= now {
             Stage::Draining
         } else if self.stream.is_opened() {

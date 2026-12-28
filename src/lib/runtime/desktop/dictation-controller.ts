@@ -24,16 +24,20 @@ type DictationControllerOptions = {
   delivery: ReturnType<typeof createTranscriptDeliveryQueue>;
   clock: HotkeyClock;
   onActions?(actions: DictationActions): void;
-  onSettled?(intentId: string, phase: 'completed' | 'cleared'): void;
-  /** The user chose to recover this interrupted dictation. */
-  onRecover?(intentId: string): void;
+  /** An `interrupted` capture may go on once the user recovers it. */
+  onSettled?(intentId: string, phase: 'completed' | 'cleared' | 'interrupted', sessionId?: string): void;
+  /** The user chose to recover this interrupted capture. */
+  onRecover?(intentId: string, sessionId: string): void;
+  /** Whether another capture of the same dictation has taken over the screen. What fails for this one is reported all the same. */
+  isReplaced?(proof: ArtifactProof): boolean;
   onFallbackDelivered?(transcript: TranscriptRecord, dictationId: string): void;
   /** Follows the delivery of the newest dictation, after `onFallbackDelivered`. */
   onCorrectionNotice?(notice: CorrectionNotice, transcriptId: string, dictationId: string, activation?: number): void;
   /** The newest text was delivered, but History could not note how. */
   onDeliveryReportError(error: unknown): void;
   onPersistenceError(): void;
-  onTranscript(transcript: TranscriptRecord, dictationId: string, corrections?: PreviewCorrections, recovered?: { saved: boolean },
+  /** A capture that was replaced names no dictation. */
+  onTranscript(transcript: TranscriptRecord, dictationId: string | undefined, corrections?: PreviewCorrections, recovered?: { saved: boolean },
     hostedFinal?: HostedFinalDisplay): void;
   /** Hands the preview to the finished text, if it still belongs to this job and to this activation of the hosted model. */
   claimPreview?(proof: ArtifactProof, jobSequence: number, activation: number): boolean;
@@ -123,7 +127,7 @@ class DictationController {
     if (!capture) this.latest = ++this.nextOrdinal;
     const ordinal = capture?.ordinal ?? this.latest;
     if (outcome.artifact.interrupted) {
-      this.options.onSettled?.(proof.intentId, 'cleared');
+      this.options.onSettled?.(proof.intentId, 'interrupted', proof.sessionId);
       const offer = outcome.artifact.interruption;
       if (offer && typeof offer.token === 'string' && offer.token && Number.isSafeInteger(offer.expiresInMs)
         && offer.expiresInMs > 0 && offer.expiresInMs <= 60_000) {
@@ -159,14 +163,20 @@ class DictationController {
   }
 
   async cancelJob(id: number): Promise<EchoSnapshot | undefined> {
-    if (this.capture?.ordinal === id && this.capture.stopping) return this.cancel();
+    if (this.capture?.ordinal === id && this.capture.stopping) {
+      const stopping = this.options.capture.getCapture();
+      return this.cancel().catch((error: unknown) => {
+        if (stopping) this.options.onSettled?.(stopping.intentId, 'cleared', stopping.sessionId);
+        throw error;
+      });
+    }
     const job = this.jobs.get(id);
     if (!job) return this.options.state.getSnapshot();
     const { proof } = job;
     this.jobs.delete(id);
     this.displays.get(id)?.();
     this.tell(job, () => this.publishActions());
-    this.tell(job, () => this.options.onSettled?.(proof.intentId, 'cleared'));
+    this.tell(job, () => this.options.onSettled?.(proof.intentId, 'cleared', proof.sessionId));
     const result = await this.options.transcription.cancel(proof.sessionId, proof.intentId);
     this.tell(job, () => this.options.state.apply(result.snapshot));
     return this.options.state.getSnapshot();
@@ -220,7 +230,7 @@ class DictationController {
       return this.options.state.getSnapshot();
     }
     if (action === 'recover') {
-      this.options.onRecover?.(entry.proof.intentId);
+      this.options.onRecover?.(entry.proof.intentId, entry.proof.sessionId);
       return this.runTranscription(entry.proof, ++this.nextOrdinal, entry);
     }
     this.publishActions();
@@ -275,6 +285,8 @@ class DictationController {
     retry?: Recovery
   ): Promise<EchoSnapshot | undefined> {
     const live = () => !this.isDisposed && this.jobs.has(ordinal);
+    const isLatest = () => ordinal === this.latest;
+    const isReplaced = () => this.options.isReplaced?.(proof) ?? false;
     const job: Job = { proof };
     this.jobs.set(ordinal, job);
     const epoch = this.destinationEpoch;
@@ -286,10 +298,10 @@ class DictationController {
     const tell = (announce: () => void) => this.tell(job, announce);
     const publish = (completed: NativeTranscriptionResult, hostedFinal?: HostedFinalDisplay) => {
       isPublished = true;
-      tell(() => this.options.onSettled?.(proof.intentId, 'completed'));
+      tell(() => this.options.onSettled?.(proof.intentId, 'completed', proof.sessionId));
       tell(() => this.options.state.apply(completed.snapshot));
       // The marks of a hosted answer go with the display of it.
-      tell(() => this.options.onTranscript(completed.transcript, proof.intentId,
+      tell(() => this.options.onTranscript(completed.transcript, isReplaced() ? undefined : proof.intentId,
         completed.hostedFinal && !hostedFinal ? undefined : completed.corrections,
         retry?.historyOnly ? { saved: completed.persistence.saved } : undefined, hostedFinal));
     };
@@ -299,7 +311,7 @@ class DictationController {
       const until = this.options.clock.now() + DISPLAY_LIMIT_MS;
       job.isHosted = true;
       const { hostedFinal, jobSequence } = completed;
-      const owned = ordinal === this.latest && this.options.claimPreview?.(proof, jobSequence, hostedFinal!.activation);
+      const owned = isLatest() && !isReplaced() && this.options.claimPreview?.(proof, jobSequence, hostedFinal!.activation);
       const displays: Display[] = [];
       let isOpen = true, isAbandoned = false;
       const abandon = () => {
@@ -338,23 +350,23 @@ class DictationController {
       }
       if (!isPublished) publish(completed);
       if (!deliveryOutcome) return this.options.state.getSnapshot();
-      if (!completed.persistence.saved && ordinal === this.latest) tell(() => this.options.onPersistenceError());
+      if (!completed.persistence.saved && isLatest()) tell(() => this.options.onPersistenceError());
       const deliveryResult = await deliveryOutcome;
       if (!deliveryResult.ok) throw deliveryResult.error;
       if (deliveryResult.unreported) {
-        if (live()) await this.reportFailed(proof.intentId, () => ordinal === this.latest && live(), deliveryResult.unreported.cause, tell);
-      } else if (completed.transcript.fallbackFrom && live()) {
+        if (live()) await this.reportFailed(proof, () => isLatest() && live(), deliveryResult.unreported.cause, tell);
+      } else if (completed.transcript.fallbackFrom && live() && !isReplaced()) {
         tell(() => this.options.onFallbackDelivered?.(completed.transcript, proof.intentId));
       }
       const { correctionNotice } = completed;
-      if (correctionNotice && deliveryResult.deliveredAs && ordinal === this.latest && live()) {
+      if (correctionNotice && deliveryResult.deliveredAs && isLatest() && !isReplaced() && live()) {
         tell(() => this.options.onCorrectionNotice?.(correctionNotice, completed.transcript.id, proof.intentId,
           completed.correctionActivation));
       }
-      return ordinal === this.latest && live() ? completed.snapshot.snapshot : this.options.state.getSnapshot();
+      return isLatest() && live() ? completed.snapshot.snapshot : this.options.state.getSnapshot();
     } catch (error) {
       if (!live()) return this.options.state.getSnapshot();
-      tell(() => this.options.onSettled?.(proof.intentId, 'cleared'));
+      tell(() => this.options.onSettled?.(proof.intentId, 'cleared', proof.sessionId));
       // Stop can briefly exclude admission without consuming the native proof.
       if (retry && !retry.interrupted && isSttJobError(error) && error.stage === 'local' && error.code === 'artifact_busy' && error.retryable) {
         if (epoch === this.destinationEpoch && retry.expiresAt > this.options.clock.now()) {
@@ -381,7 +393,7 @@ class DictationController {
         if (!job.isHosted) throw failure;
         return this.options.state.getSnapshot();
       });
-      if (!live() || (ordinal !== this.latest && !retry?.historyOnly)) return snapshot;
+      if (!live() || (!isLatest() && !retry?.historyOnly)) return snapshot;
       if (retry && !retry.interrupted && isSttJobError(error) && error.stage !== 'history') {
         throw { code: 'local_failed', message: 'Local transcription failed.', stage: 'local', retryable: false,
           ...(error.fallback && { fallback: error.fallback }) };
@@ -429,8 +441,8 @@ class DictationController {
   }
 
   /** Settles a delivered dictation as a failed one, so that its error comes before anything else about it. */
-  private async reportFailed(intentId: string, current: () => boolean, error: unknown, tell: (announce: () => void) => void) {
-    tell(() => this.options.onSettled?.(intentId, 'cleared'));
+  private async reportFailed({ intentId, sessionId }: ArtifactProof, current: () => boolean, error: unknown, tell: (announce: () => void) => void) {
+    tell(() => this.options.onSettled?.(intentId, 'cleared', sessionId));
     await this.options.state.refresh().catch(() => undefined);
     if (current()) tell(() => this.options.onDeliveryReportError(error));
   }

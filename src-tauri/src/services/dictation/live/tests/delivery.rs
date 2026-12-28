@@ -330,7 +330,7 @@ fn a_session_nobody_stops_starts_draining_at_the_capture_limit() {
                 assert_text(live.session.finished().await, "diez minutos");
             } else {
                 let limit = LIVE_DRAIN_TIMEOUT;
-                let ended = ends(&mut live.session, limit).await;
+                let ended = ends_attended(&mut live.session, &mut peer, limit).await;
                 assert_eq!(ended, (Err(LiveFailure::DrainTimeout), limit));
             }
         });

@@ -7,6 +7,7 @@ use super::live_confirmation::end_unconfirmed;
 use super::*;
 use crate::audio::{tests::fixtures::owner, CapturePhase, StopCapture};
 use crate::commands::stt::TranscribeArtifactResult;
+use crate::providers::live::transport::UPGRADE_TIMEOUT;
 use crate::services::credentials::CredentialService;
 use crate::services::dictation::fallback::{Failure, Open};
 use crate::services::dictation::live::tests::harness::{
@@ -256,8 +257,8 @@ fn every_failure_while_recording_ends_with_one_local_text_of_the_whole_recording
     }
 }
 
-// Keep: the provider has three seconds after the stop. After that, or when it fails in them, the
-// local model starts, and words the provider had already settled are not part of the text.
+// Keep: the provider has the time of the drain after the stop, and the upgrade its own ten seconds
+// of it. After that, or when it fails in them, the local model starts, and words the provider had already settled are not part of the text.
 #[test]
 fn a_failure_after_the_stop_ends_with_the_local_text() {
     for protocol in PROTOCOLS {
@@ -286,12 +287,14 @@ fn a_failure_after_the_stop_ends_with_the_local_text() {
                 if case == "failed" {
                     peer.as_mut().unwrap().failure("fixture_failed").await;
                 } else {
-                    let waited = if peer.is_some() {
-                        QUIET
-                    } else {
-                        Duration::ZERO
-                    };
-                    tick(LIVE_DRAIN_TIMEOUT - waited - Duration::from_millis(100)).await;
+                    let last = Duration::from_millis(100);
+                    match &mut peer {
+                        Some(peer) => {
+                            let nearly = LIVE_DRAIN_TIMEOUT - QUIET - last;
+                            assert_eq!(peer.attend(nearly).await, []);
+                        }
+                        None => tick(UPGRADE_TIMEOUT - last).await,
+                    }
                     assert_eq!(f.states("one"), ["transcribing"], "{case}");
                     tick(Duration::from_millis(100)).await;
                 }

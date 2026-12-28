@@ -92,6 +92,18 @@ test.each([false, true])('desktop wiring smoke (overlay owner: %s)', async (hotk
     expect((await runtime.startRecording()).state).toBe('recording');
     listeners.get('echo-partial-transcript')?.({ payload: { dictationId: intentId, ordinal: 0, text: 'partial' } });
     expect(events.some(event => event.type === 'partial_transcript_changed' && event.projection.text === 'partial')).toBe(hotkeyOwner);
+    // Whoever subscribes later hears which company is slow right now, and nothing that is over.
+    expect(listeners.has('echo-hosted-wait')).toBe(hotkeyOwner);
+    const names = { intentId, sessionId: 'native-session', jobSequence: 1 };
+    listeners.get('echo-stt-job')?.({ payload: { ...names, state: 'transcribing' } });
+    for (const [revision, company] of [[1, 'openai'], [2, undefined], [3, 'groq'], [4, undefined]] as const) {
+      listeners.get('echo-hosted-wait')?.({ payload: { ...names, revision, ...(company && { draft: { company, activation: 3 } }) } });
+      const late: EchoRuntimeEvent[] = [];
+      runtime.subscribe(event => late.push(event))();
+      const named = [events, late].map(heard => heard.filter(event => event.type === 'hosted_wait_changed'));
+      expect(named[0].at(-1)).toEqual(hotkeyOwner ? { type: 'hosted_wait_changed', company } : undefined);
+      expect(named[1]).toEqual(hotkeyOwner && company ? [{ type: 'hosted_wait_changed', company }] : []);
+    }
     expect(calls.some(([name]) => name === 'deliver_transcript')).toBe(false);
     await runtime.stopRecording();
     expect(events.findLast(event => event.type === 'transcript_completed')).toMatchObject({ transcript, dictationId: intentId });

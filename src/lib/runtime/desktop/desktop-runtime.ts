@@ -75,15 +75,18 @@ class DesktopRuntime implements EchoRuntime {
   /** The last dictation with a hosted answer. Its withdrawal and its error reach every listener too. */
   private hostedId?: string;
   private readonly ready: Promise<void>;
-  private readonly partialTranscript = createPartialTranscriptState((projection) => {
+  private readonly partialTranscript = createPartialTranscriptState((projection, endsWait) => {
     if (!this.options.hotkeyOwner) return;
     const announce = () => {
       if (projection.phase !== 'active') this.retireLevels(projection.dictationId);
       this.emit({ type: 'partial_transcript_changed', projection });
     };
-    // What withdraws a hosted text goes on after this, such as its cancellation.
-    if (projection.phase === 'cleared' && projection.dictationId === this.hostedId) this.isolate(announce);
+    // What withdraws a hosted text or ends a wait goes on after this, such as a cancellation.
+    if (endsWait || (projection.phase === 'cleared' && projection.dictationId === this.hostedId)) this.isolate(announce);
     else announce();
+  }, (company) => {
+    // A wait ends on the way to a native stop or cancel, which a listener that fails must not hold back.
+    if (this.options.hotkeyOwner) this.isolate(() => this.emit({ type: 'hosted_wait_changed', company }));
   });
   private readonly settings;
   private readonly state;
@@ -129,8 +132,9 @@ class DesktopRuntime implements EchoRuntime {
       delivery,
       clock: this.clock,
       onActions: options.hotkeyOwner ? actions => this.emit({ type: 'dictation_actions_changed', ...actions }) : undefined,
-      onSettled: (id, phase) => this.partialTranscript.clear(id, phase),
-      onRecover: (id) => this.partialTranscript.reopen(id),
+      onSettled: (id, phase, sessionId) => this.partialTranscript.settle(id, phase, sessionId),
+      onRecover: (id, sessionId) => this.partialTranscript.reopen(id, sessionId),
+      isReplaced: (proof) => this.partialTranscript.isReplaced(proof),
       onFallbackDelivered: (transcript, dictationId) => this.emit({ type: 'fallback_delivered', transcript, dictationId }),
       onCorrectionNotice: options.hotkeyOwner ? (notice, transcriptId, dictationId, activation) =>
         this.emit({ type: 'correction_notice', notice, transcriptId, dictationId, activation }) : undefined,
@@ -219,7 +223,8 @@ class DesktopRuntime implements EchoRuntime {
 
   async cancelRecording(pendingJob?: number) {
     if (pendingJob === undefined) return (await this.cancelCapture()).snapshot;
-    return this.settle(() => this.dictation.cancelJob(pendingJob));
+    // The job may be older than what is on screen, and settles its own capture.
+    return (await this.settleOutcome(() => this.dictation.cancelJob(pendingJob), true)).snapshot;
   }
 
   async resolveInterruption(id: number, action: 'recover' | 'discard') {
@@ -315,6 +320,8 @@ class DesktopRuntime implements EchoRuntime {
     if (this.options.hotkeyOwner) listener({ type: 'dictation_actions_changed', ...this.dictation.actions() });
     const projection = this.partialTranscript.getProjection();
     if (this.options.hotkeyOwner && projection) listener({ type: 'partial_transcript_changed', projection });
+    const company = this.partialTranscript.getSlowCompany();
+    if (company) listener({ type: 'hosted_wait_changed', company });
     return () => this.listeners.delete(listener);
   }
 
@@ -452,12 +459,11 @@ class DesktopRuntime implements EchoRuntime {
     }
     if (event.phase !== 'idle') return;
     if (event.outcome === 'artifact_created' && event.artifactId) {
-      if (event.interrupted) this.partialTranscript.clear(event.intentId!);
       this.hotkeys.reset(true);
       void this.settle(() => this.dictation.stop(event));
     } else if (event.error) {
       this.hotkeys.reset(true);
-      this.partialTranscript.clear(event.intentId!);
+      this.partialTranscript.clear(event.intentId!, 'cleared', event.sessionId!);
       // A failure after start has no pending command to reject.
       if (event.interrupted && event.error !== 'capture_cancelled') {
         const code = event.error === 'voice_isolation_unavailable' ? event.error
@@ -547,14 +553,20 @@ class DesktopRuntime implements EchoRuntime {
   /** Reports a failed action as an error event; `ok` tells callers that must not continue after it. */
   private async settleOutcome(action: () => Promise<EchoSnapshot | undefined>, preserveCapture = false) {
     let dictationId = this.partialTranscript.getProjection()?.dictationId;
+    // The capture that the action is about. Native may show another one of the same dictation by now.
+    let own = this.capture.getCapture();
     try {
       const pending = action();
       dictationId = this.partialTranscript.getProjection()?.dictationId;
+      own = this.capture.getCapture() ?? own;
       return { ok: true, snapshot: (await pending) ?? this.requireSnapshot() };
     } catch (error) {
-      if (!preserveCapture && dictationId) this.partialTranscript.clear(dictationId);
+      if (!preserveCapture && dictationId) {
+        this.partialTranscript.settle(dictationId, 'cleared', own?.intentId === dictationId ? own.sessionId : undefined);
+      }
       const code = runtimeErrorCode(error);
       await this.state.refresh().catch(() => undefined);
+      // The error of a capture that another one of the same dictation replaced is still told. It only leaves the new one alone.
       if (!dictationId || dictationId === this.partialTranscript.getProjection()?.dictationId) {
         const report = () => this.emitError(code, runtimeErrorMessage(error, code),
           isNativeCaptureError(error) && error.stage === 'interruption', isSttJobError(error) ? error.fallback : undefined);

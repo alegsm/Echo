@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use reqwest::{RequestBuilder, Response, StatusCode};
 
+use crate::services::dictation::hosted_wait::{Waiting, HOSTED_TIMEOUT};
 use crate::services::dictation::usage::RecordingUsage;
 use crate::storage::{HostedUsage, UsagePurpose, UsageReport};
 
@@ -17,7 +18,6 @@ pub(crate) mod live;
 pub mod openai;
 pub(crate) mod retired;
 
-const PROVIDER_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_PROVIDER_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) fn http_client() -> Result<reqwest::Client, reqwest::Error> {
     http_client_builder().build()
@@ -48,7 +48,7 @@ struct HttpClientSettings {
 fn http_client_settings() -> HttpClientSettings {
     HttpClientSettings {
         connect_timeout: Duration::from_secs(10),
-        timeout: PROVIDER_TIMEOUT,
+        timeout: HOSTED_TIMEOUT,
     }
 }
 
@@ -627,9 +627,18 @@ async fn exchange(
     let (client, request) = request.build_split();
     let request = request.map_err(|_| request_failed())?;
     let submitted = measured.map(|(usage, purpose)| usage.submitted(purpose, samples, carried));
-    let reply = match send(&client, request).await {
-        Ok(response) => read_payload(response).await,
-        Err(error) => Err(error),
+    let answered = async {
+        match send(&client, request).await {
+            Ok(response) => read_payload(response).await,
+            Err(error) => Err(error),
+        }
+    };
+    let reply = match measured {
+        Some((usage, _)) => {
+            let waiting = Waiting::Speech(provider_id.key_provider());
+            usage.waits.watch(waiting, None, answered).await
+        }
+        None => answered.await,
     };
     if let Some(submitted) = submitted {
         let outcome = match &reply {

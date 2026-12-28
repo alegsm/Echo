@@ -2312,3 +2312,101 @@ fn reported_usage_is_taken_only_when_it_can_be_right() {
         }
     }
 }
+
+// Keep: every upload has thirty seconds of its own until the last byte of its reply, and the overlay
+// names its company after ten. A check of a key belongs to no recording and tells nobody.
+#[test]
+fn an_upload_is_slow_after_ten_seconds_and_over_after_thirty() {
+    use super::keys::KeyProvider;
+    use crate::services::dictation::hosted_wait::{fixture::Told, Waiting};
+    use crate::services::dictation::hosted_wait::{HOSTED_TIMEOUT, HOSTED_WARNING};
+    use crate::services::dictation::live::tests::harness::{run, tick};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    const MOMENT: Duration = Duration::from_millis(1);
+    let input = request_with_audio(level_wav(&[(0.1, 0.1)]), false);
+    let nova = json!({"results": {"channels": [{"alternatives": [{"transcript": "hi"}]}]}});
+    for (provider, company) in [
+        (ProviderId::GroqWhisperTurbo, KeyProvider::Groq),
+        (ProviderId::OpenAiTranscribe, KeyProvider::OpenAi),
+        (ProviderId::ElevenLabsScribeV3, KeyProvider::ElevenLabs),
+        (ProviderId::DeepgramNova3, KeyProvider::Deepgram),
+    ] {
+        let reply = match provider {
+            ProviderId::DeepgramNova3 => nova.to_string(),
+            _ => json!({"text": "hi"}).to_string(),
+        };
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+            reply.len()
+        );
+        for path in PATHS.map(Some).into_iter().chain([None]) {
+            run(async {
+                let case = format!("{provider:?} {path:?}");
+                let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url = format!("http://{}", server.local_addr().unwrap());
+                let told = Told::default();
+                let mut usage = RecordingUsage::default();
+                usage.waits = told.waits.clone();
+                let send = || {
+                    let (input, url, usage) = (input.clone(), url.clone(), usage.clone());
+                    tokio::spawn(async move {
+                        let (client, key) = (test_client(), "test-only-key");
+                        let Some(path) = path else {
+                            let verdict = super::VerdictMode::Strict;
+                            let sent = (&client, provider, &input, key, &*url);
+                            let (client, provider, input, key, url) = sent;
+                            return super::send_with_verdict(
+                                client, provider, input, key, url, verdict, None,
+                            )
+                            .await;
+                        };
+                        send_measured(path, &client, (provider, &input, key), &url, &usage).await
+                    })
+                };
+                let accept = async || {
+                    let (mut stream, _) = server.accept().await.unwrap();
+                    assert!(stream.read(&mut [0; 1024]).await.unwrap() > 0);
+                    stream
+                };
+                let slow = path.map(|_| Waiting::Speech(company));
+                let warned: Vec<Vec<_>> = slow.map(|slow| vec![slow]).into_iter().collect();
+                // The first one gets no answer and the second one only half of it. The one after
+                // them is a retry, and has all of its time again.
+                for (answered, before) in [("never", 0), ("half", 2), ("late", 4)] {
+                    let before = if path.is_some() { before } else { 0 };
+                    let sending = send();
+                    let mut stream = accept().await;
+                    if answered == "half" {
+                        stream.write_all(head.as_bytes()).await.unwrap();
+                        stream.write_all(&reply.as_bytes()[..3]).await.unwrap();
+                    }
+                    tick(HOSTED_WARNING - MOMENT).await;
+                    assert_eq!(told.all().len(), before, "{case} {answered}");
+                    tick(MOMENT).await;
+                    assert_eq!(told.all()[before..], warned, "{case} {answered}");
+                    tick(HOSTED_TIMEOUT - HOSTED_WARNING - MOMENT).await;
+                    assert!(!sending.is_finished(), "{case} {answered}");
+                    if answered == "late" {
+                        let all = format!("{head}{reply}");
+                        stream.write_all(all.as_bytes()).await.unwrap();
+                        assert_eq!(sending.await.unwrap().unwrap().transcript, "hi", "{case}");
+                    } else {
+                        tick(MOMENT).await;
+                        let error = sending.await.unwrap().unwrap_err();
+                        assert_eq!(error.code, ProviderErrorCode::Timeout, "{case} {answered}");
+                    }
+                    let after = before + 2 * warned.len();
+                    assert_eq!(told.all().len(), after, "{case} {answered}");
+                    assert!(told.all().last().is_none_or(Vec::is_empty), "{case}");
+                }
+                let noted = attempts(&usage);
+                let outcomes: Vec<_> = noted.iter().map(|sent| sent.outcome).collect();
+                let expected: &[_] = match path {
+                    Some(_) => &["timeout", "timeout", "succeeded"],
+                    None => &[],
+                };
+                assert_eq!(outcomes, expected, "{case}");
+            });
+        }
+    }
+}

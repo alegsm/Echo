@@ -768,9 +768,10 @@ fn whatever_else_ends_the_connection_gives_one_error_and_no_text() {
         peer.committed(0, "incompleto").await;
         live.shows("incompleto", "").await;
         stop(&mut live);
-        let ended = ends(&mut live.session, LIVE_DRAIN_TIMEOUT).await;
+        peer.expect(Sent::CloseStream).await;
+        let ended = ends_attended(&mut live.session, &mut peer, LIVE_DRAIN_TIMEOUT).await;
         assert_eq!(ended, (Err(DrainTimeout), LIVE_DRAIN_TIMEOUT));
-        assert_eq!(peer.rest().await, [Sent::CloseStream]);
+        assert_eq!(peer.rest().await, []);
     });
 }
 
@@ -1014,7 +1015,7 @@ fn a_stop_ends_the_gap_and_the_rest_leaves_at_once() {
     }
 }
 
-// Keep: the three seconds run from the stop, whatever is still open then. Here that is the
+// Keep: the time of the drain runs from the stop, whatever is still open then. Here that is the
 // connection, all of the audio and the answer.
 #[test]
 fn a_stop_before_the_connection_leaves_no_gap_and_no_more_time() {
@@ -1034,7 +1035,7 @@ fn a_stop_before_the_connection_leaves_no_gap_and_no_more_time() {
         // Some of the text is final, but the last of it never comes.
         peer.committed(0, "incompleto").await;
         live.shows("incompleto", "").await;
-        let (finished, _) = ends(&mut live.session, LIVE_DRAIN_TIMEOUT).await;
+        let (finished, _) = ends_attended(&mut live.session, &mut peer, LIVE_DRAIN_TIMEOUT).await;
         assert_eq!(finished, Err(LiveFailure::DrainTimeout));
         assert_eq!(stopped.elapsed(), LIVE_DRAIN_TIMEOUT);
         assert_eq!(peer.rest().await, []);
@@ -1079,7 +1080,7 @@ fn the_last_words_may_come_only_after_the_request() {
                 assert!(sent == messages(&spoken), "{case}: the audio changed");
                 // Echo neither leaves nor asks again while Deepgram thinks.
                 let nearly = LIVE_DRAIN_TIMEOUT - Duration::from_millis(100);
-                peer.expect_nothing_for(nearly).await;
+                assert_eq!(peer.attend(nearly).await, [], "{case}");
                 if let Some(last) = last {
                     peer.say(last.clone()).await;
                     settle().await;

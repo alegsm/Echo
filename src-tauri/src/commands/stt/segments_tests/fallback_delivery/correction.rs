@@ -1,9 +1,12 @@
 //! One dictation through the app with a hosted correction that is slow, stalled, skipped or off.
 //! The model is a mock, and the user must get their text once whatever it does.
+use super::super::live_confirmation::Slow;
 use super::*;
 use crate::providers::keys::KeyAddress;
 use crate::services::{
     credentials::polish::fixture_saved,
+    dictation::hosted_wait::{HOSTED_TIMEOUT, HOSTED_WARNING},
+    dictation::live::tests::harness::{run, tick},
     polish::{Action, HostedFixture, HostedModel, Polish},
 };
 
@@ -88,14 +91,14 @@ fn an_edit_that_takes_more_than_a_second_is_saved_and_delivered_once() {
     });
 }
 
-// Keep: a stalled correction holds the text for three seconds at most, and turning it off ends the
+// Keep: a stalled correction holds the text for thirty seconds at most, and turning it off ends the
 // wait at once. The stalled work is still blocked when the user has their text, and a cancelled
 // dictation has no text to give.
 #[test]
 fn a_stalled_correction_gives_the_replaced_text_once_or_nothing_after_a_cancel() {
-    tauri::async_runtime::block_on(async {
-        for stall in ["lookup", "transport"] {
-            for end in ["timeout", "off", "cancel"] {
+    for stall in ["lookup", "transport"] {
+        for end in ["timeout", "off", "cancel"] {
+            run(async {
                 let case = format!("{stall}, {end}");
                 let f = Fixture::new(words(SPOKEN));
                 let hosted = HostedFixture::gpt();
@@ -114,31 +117,37 @@ fn a_stalled_correction_gives_the_replaced_text_once_or_nothing_after_a_cancel()
                     Box::pin(std::future::pending())
                 }));
                 f.allow_groq_correction(&hosted);
+                let slow = Slow::of(&f.overlay);
                 let request = f.record("first").await;
                 let (app, sent) = (f.app.handle().clone(), request.clone());
-                let running = tauri::async_runtime::spawn(async move {
-                    execute(&app, &owner("overlay"), sent).await
-                });
+                let running =
+                    tokio::spawn(async move { execute(&app, &owner("overlay"), sent).await });
                 if stall == "lookup" {
                     wait_until(|| looking.try_recv().is_ok()).await;
                 } else {
                     wait_until(|| calls.load(Ordering::SeqCst) == 1).await;
                 }
-                let stalled = Instant::now();
+                // Nobody is slow before anything was sent to them.
+                let own = ("first", &*request.session_id);
+                let warned = json!({ "final": { "company": "groq", "activation": 1 } });
+                let told = [warned, json!({})];
+                let told = if stall == "transport" { &told[..] } else { &[] };
+                // Only the test moves the clock, so nothing but the limit can end the wait here.
+                tick(HOSTED_WARNING).await;
+                // Another thread tells the overlay. A wait that ends first would never show.
+                slow.check(own, &told[..told.len() / 2], &case).await;
+                tick(HOSTED_TIMEOUT - HOSTED_WARNING - Duration::from_millis(1)).await;
+                assert!(!running.is_finished(), "{case} ended early");
                 if end == "off" {
                     hosted.off();
                 } else if end == "cancel" {
                     let dictations = f.app.state::<CaptureDictations>();
                     assert!(dictations.cancel_session("first", None).is_some());
+                } else {
+                    tick(Duration::from_millis(1)).await;
                 }
                 let result = running.await.unwrap();
-                let waited = stalled.elapsed();
-                if end == "timeout" {
-                    // The limit started a little before the stall was seen.
-                    assert!(waited > Duration::from_secs(2), "{case}: {waited:?}");
-                } else {
-                    assert!(waited < Duration::from_secs(2), "{case}: {waited:?}");
-                }
+                slow.check(own, told, &case).await;
                 // An unclaimed delivery keeps the registry busy, whatever transcript it is for.
                 let idle = f.app.state::<TranscriptionJobs>().idle_sequence(&[]);
                 assert_eq!(idle.is_some(), end == "cancel", "{case}");
@@ -168,9 +177,9 @@ fn a_stalled_correction_gives_the_replaced_text_once_or_nothing_after_a_cancel()
                 let _ = release.send(());
                 let expected = usize::from(stall == "transport");
                 assert_eq!(calls.load(Ordering::SeqCst), expected, "{case}");
-            }
+            });
         }
-    });
+    }
 }
 
 // Keep: a text that is over the limit after Replacements, or whose escaped answer would be, is

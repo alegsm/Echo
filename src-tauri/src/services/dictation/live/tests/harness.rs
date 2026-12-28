@@ -40,6 +40,7 @@ use crate::providers::{ProviderError, ProviderId};
 use crate::services::credentials::polish::{KeyRef, ResolvedKey};
 use crate::services::credentials::{tests::CountingStore, CredentialService};
 use crate::services::dictation::hosted_drafts::DraftLink;
+use crate::services::dictation::hosted_wait::fixture::Told;
 use crate::services::dictation::usage::RecordingUsage;
 use crate::storage::{test_support, EchoStorage, HostedUsage, UsageAttempt, UsagePurpose};
 use crate::test_support::clear_child_environment;
@@ -394,6 +395,19 @@ impl Peer {
         let _ = self.socket.send(message).await;
     }
 
+    /// Lets `duration` pass and answers every ping meanwhile. Returns what else arrived.
+    pub(crate) async fn attend(&mut self, duration: Duration) -> Vec<Sent> {
+        let until = Instant::now() + duration;
+        let mut heard = Vec::new();
+        while Instant::now() < until {
+            tick(STEP.min(until - Instant::now())).await;
+            heard.extend(self.arrived());
+            settle().await;
+        }
+        heard.retain(|sent| *sent != Sent::Ping);
+        heard
+    }
+
     /// What has arrived by now, without waiting for more.
     pub(crate) fn arrived(&mut self) -> Vec<Sent> {
         std::iter::from_fn(|| self.next().now_or_never().flatten()).collect()
@@ -568,11 +582,53 @@ pub(crate) struct Dictation {
     pub usage: RecordingUsage,
 }
 
+/// `wired` with Scribe or Deepgram, and a session that tells `told` when its provider is slow.
+pub(crate) async fn watched(
+    protocol: Protocol,
+    room: usize,
+    told: &Told,
+) -> (Dictation, Peer, Wire) {
+    let listener = Listener::bind();
+    let (origin, key) = (listener.origin, Arc::new(KEY.into()));
+    let (wire, client, server) = wire(room);
+    let opened: Option<Box<dyn Connection>> = Some(Box::new(client));
+    let mut usage = RecordingUsage::default();
+    usage.waits = told.waits.clone();
+    let (session, ingress, refusals, usage) = match protocol {
+        Protocol::Scribe => begin_with(scribe_at(&PLAIN, origin, opened), key, false, usage),
+        Protocol::Deepgram => begin_with(
+            deepgram_at(&MULTILINGUAL, origin, opened),
+            key,
+            false,
+            usage,
+        ),
+        _ => panic!("no company runs an invented protocol"),
+    };
+    let dictation = Dictation {
+        session,
+        ingress,
+        listener,
+        refusals,
+        usage,
+    };
+    let upgrade = Upgrade::read(Box::new(server)).await;
+    (dictation, upgrade.open(protocol).await, wire)
+}
+
 /// Starts `adapter` with the Debug log on or off.
 pub(crate) fn begin<A: LiveAdapter + 'static>(
     adapter: A,
     key: Arc<ResolvedKey>,
     debug_log: bool,
+) -> (LiveSession, LiveIngress, Refusals, RecordingUsage) {
+    begin_with(adapter, key, debug_log, RecordingUsage::default())
+}
+
+fn begin_with<A: LiveAdapter + 'static>(
+    adapter: A,
+    key: Arc<ResolvedKey>,
+    debug_log: bool,
+    usage: RecordingUsage,
 ) -> (LiveSession, LiveIngress, Refusals, RecordingUsage) {
     let refusals = Refusals::default();
     let record = {
@@ -580,7 +636,6 @@ pub(crate) fn begin<A: LiveAdapter + 'static>(
         move |key| refusals.lock().unwrap().push(key)
     };
     let (queue, ingress) = queue(adapter.tail());
-    let usage = RecordingUsage::default();
     let (session, task) = queue.start(adapter, key, debug_log, usage.clone(), record);
     tokio::spawn(task);
     (session, ingress, refusals, usage)
@@ -991,6 +1046,26 @@ pub(crate) async fn ends(session: &mut LiveSession, within: Duration) -> (Finish
         }
         assert!(started.elapsed() < within, "the session outlived its bound");
         tick(STEP).await;
+    }
+}
+
+/// `ends` for a peer that answers every ping and says nothing else. Beside those it may only hear
+/// that the connection is kept alive.
+pub(crate) async fn ends_attended(
+    session: &mut LiveSession,
+    peer: &mut Peer,
+    within: Duration,
+) -> (Finished, Duration) {
+    let started = Instant::now();
+    loop {
+        settle().await;
+        if let Some(finished) = session.finished().now_or_never() {
+            return (finished, started.elapsed());
+        }
+        assert!(started.elapsed() < within, "the session outlived its bound");
+        let mut heard = peer.attend(STEP).await;
+        heard.retain(|sent| *sent != Sent::KeepAlive);
+        assert_eq!(heard, []);
     }
 }
 

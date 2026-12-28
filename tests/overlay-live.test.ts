@@ -11,6 +11,8 @@ type Payload = { dictationId?: string; sessionId?: string; jobSequence?: number;
   draft?: { revision: number; activation?: number }; status?: 'retrying' | 'recovered' | 'gap'; corrections?: PreviewCorrections };
 
 const JOB = 7;
+/** What native says about a job that it does not know under this capture. */
+const invalidJob = { code: 'invalid_job', message: 'Transcription job identifiers are invalid.', stage: 'settings', retryable: false };
 
 /** The boxes and the computed styles of the overlay that its stylesheets give it, which happy-dom does not lay out: the pill
  * fades in while the shell opens, every word wipes in on its own time, and the text wraps in a clip of two rows. */
@@ -117,10 +119,12 @@ async function liveOverlay(reducedMotion = false, route: Partial<EchoSnapshot> =
   h.install('performance', { now: () => now });
   // What the overlay asks of its window, whose answers can stay away.
   const windowCalls: string[] = [];
-  let windowAnswer: Promise<void> | undefined, heldCommand: string | undefined;
+  let windowAnswer: Promise<void> | undefined, heldCommand: string | undefined, height = 0;
   (h.window as any).__TAURI_INTERNALS__ = {
     metadata: { currentWindow: { label: 'overlay' }, currentWebview: { label: 'overlay' } },
-    invoke: async (command: string) => { windowCalls.push(command); if (!heldCommand || command === heldCommand) await windowAnswer; }
+    invoke: async (command: string, args?: { height: number }) => { windowCalls.push(command);
+      if (command === 'position_overlay') height = args!.height;
+      if (!heldCommand || command === heldCommand) await windowAnswer; }
   };
   // Every word is on screen, so the overlay keeps the words it showed after the stop.
   const laidOut = layout ? simulateLayout(h, () => now, reducedMotion) : undefined;
@@ -132,10 +136,14 @@ async function liveOverlay(reducedMotion = false, route: Partial<EchoSnapshot> =
   const commands: string[] = [], jobs: Job[] = [];
   // What the last frame painted, and what the user had seen when the text went out.
   let painted = '', deliveryAnswer: Promise<unknown> | undefined;
-  const deliveries: { at: number; seen: string; request: object }[] = [], reports: object[] = [];
+  const deliveries: { at: number; seen: string; request: object; windowCalls: number }[] = [], reports: object[] = [];
   // What native put on the clipboard for a delivery, which clipboard managers are told to leave alone.
   const clipboard: { text: string; isProtected: true }[] = [];
-  let stopAnswer: Promise<void> | undefined;
+  let stopAnswer: Promise<void> | undefined, interruption: object | undefined;
+  // The capture that native knows each dictation by, and what it answers instead of doing what a command asks.
+  const known = new Map<string, string>(), refusals = new Map<string, object>();
+  const held = new Map<string, Promise<void>>(), cancels: { sessionId?: string; reason: string }[] = [];
+  let namesStart = true;
   let sequence = 0, captureEvents = 0, captures = 0, intent = '';
   let snapshot: Partial<EchoSnapshot> = { state: 'idle' };
   const read = () => ({ sequence, snapshot: { mode: 'desktop', activeShortcut: 'Fn', transcriptionSource: 'hosted',
@@ -153,6 +161,10 @@ async function liveOverlay(reducedMotion = false, route: Partial<EchoSnapshot> =
     async invoke<T>(command: string, args?: Record<string, unknown>) {
       const request = args?.request as Job['proof'];
       commands.push(command);
+      if (command === 'cancel_audio_capture') cancels.push(args!.request as { reason: string });
+      if (refusals.has(command)) throw refusals.get(command);
+      // Native opens the microphone when it is asked to. Only its reply comes late.
+      if (command !== 'start_audio_capture') await held.get(command);
       let value: unknown;
       switch (command) {
         case 'get_desktop_runtime_snapshot': value = read(); break;
@@ -161,20 +173,24 @@ async function liveOverlay(reducedMotion = false, route: Partial<EchoSnapshot> =
         case 'start_audio_capture':
           intent = request.intentId;
           captures++;
+          known.set(intent, session());
           value = { ...request, sessionId: session() };
           change({ state: 'recording' });
-          capture('recording');
+          if (namesStart) capture('recording');
+          await held.get(command);
           break;
         case 'stop_audio_capture':
           await stopAnswer;
-          value = { ...request, sessionId: session(), artifactId: 'artifact-' + captures };
+          value = { ...request, sessionId: session(), artifactId: 'artifact-' + captures, ...interruption };
+          if (interruption) break;
           change({ state: 'stopping' });
           capture('stopping');
           break;
-        case 'transcribe_audio_artifact': case 'retry_local_dictation':
+        case 'transcribe_audio_artifact': case 'retry_local_dictation': case 'recover_interrupted_dictation':
           value = new Promise((resolve, reject) => jobs.push({ proof: request, resolve, reject }));
           break;
         case 'cancel_transcription_job':
+          if ((known.get(request.intentId) ?? request.sessionId) !== request.sessionId) throw invalidJob;
           // Native has nothing to change for a job that is done.
           if (snapshot.state === 'done') { value = { canceled: true, snapshot: read() }; break; }
           value = { canceled: true, snapshot: change({ state: 'idle' }) };
@@ -183,7 +199,7 @@ async function liveOverlay(reducedMotion = false, route: Partial<EchoSnapshot> =
           value = { canceled: true, snapshot: change({ state: 'idle' }) };
           break;
         case 'deliver_transcript': {
-          deliveries.push({ at: now, seen: painted, request });
+          deliveries.push({ at: now, seen: painted, request, windowCalls: windowCalls.length });
           await deliveryAnswer;
           const { text, pasteAfterTranscription } = args!.request as { text: string; pasteAfterTranscription: boolean };
           clipboard.push({ text, isProtected: true });
@@ -226,8 +242,10 @@ async function liveOverlay(reducedMotion = false, route: Partial<EchoSnapshot> =
   await settle();
   const text = (selector: string) => h.target.querySelector(selector)?.textContent?.replace(/\s+/g, ' ').trim();
   return {
-    ...h, clipboard, commands, deliveries, reports, rules: laidOut?.rules, runtime, spoken, settle,
+    ...h, cancels, clipboard, commands, deliveries, reports, rules: laidOut?.rules, runtime, spoken, settle,
     windowCalls,
+    /** The height of the last place that the window was given. */
+    height: () => height,
     /** The window does not answer this command, or any, so no resize of it ends until the returned function fails it. */
     holdWindow(command?: string) {
       const { promise, reject } = Promise.withResolvers<void>();
@@ -284,10 +302,46 @@ async function liveOverlay(reducedMotion = false, route: Partial<EchoSnapshot> =
       stopAnswer = promise;
       return async () => { resolve(); await settle(); };
     },
+    /** Native leaves this command open until the returned function answers it, with the error if there is one. */
+    delay(command: string) {
+      const { promise, resolve, reject } = Promise.withResolvers<void>();
+      promise.catch(() => undefined);
+      held.set(command, promise);
+      return async (error?: object) => { held.delete(command); if (error) reject(error); else resolve(); await settle(); };
+    },
+    /** Native has yet to say which capture the next start opens. */
+    withholdName() { namesStart = false; },
     async capture(phase: string, more: object = {}) { capture(phase, more); await settle(); },
+    /** Native begins another capture of the same dictation and knows the dictation by that one from now on. */
+    async replace(sessionId: string) {
+      known.set(intent, sessionId);
+      change({ state: 'recording' });
+      capture('recording', { sessionId });
+      await settle();
+    },
+    /** Native is done with this dictation, and no longer checks which capture a cancel names. */
+    forget() { known.delete(intent); },
+    /** From now on native answers this command with the error. */
+    refuse(command: string, error: object) { refusals.set(command, error); },
+    async native(state: EchoSnapshot['state']) { change({ state }); await settle(); },
     async seal() {
       change({ state: 'transcribing' });
       capture('idle', { outcome: 'artifact_created', artifactId: 'artifact-' + captures });
+      await settle();
+    },
+    /** The system ends the recording. Native keeps it and offers to recover it. */
+    async interrupt() {
+      interruption = { interrupted: true, interruption: { token: 'synthetic-offer', expiresInMs: 60_000 } };
+      capture('stopping', { outcome: 'capture_interrupted', interrupted: true });
+      change({ state: 'idle' });
+      capture('idle', { outcome: 'artifact_created', artifactId: 'artifact-' + captures, interrupted: true });
+      await settle();
+    },
+    async recover() {
+      let offer: number | undefined;
+      runtime.subscribe(event => { if (event.type === 'dictation_actions_changed') offer = event.recovery?.id; })();
+      void runtime.resolveInterruption(offer!, 'recover');
+      change({ state: 'transcribing' });
       await settle();
     },
     async job(state: string, more: object = {}) {
@@ -304,6 +358,11 @@ async function liveOverlay(reducedMotion = false, route: Partial<EchoSnapshot> =
     },
     /** Native closed a piece of speech, which regular text needs before it shows. */
     async closePiece() { capture('recording', { outcome: 'segment_closed' }); await settle(); },
+    async wait(revision: number, more: object = {}) {
+      send('echo-hosted-wait', { sessionId: session(), jobSequence: JOB, intentId: intent, revision, ...more });
+      await settle();
+    },
+    slow: () => text('[data-hosted-wait]'),
     async endCorrection(activation: number) { send('echo-correction-ended', activation); await settle(); },
     async finish(words: string, record: object = {}, result: object = {}, index = 0) {
       const transcript = { id: 'result', text: words, createdAt: '', durationMs: 300, source: 'desktop',
@@ -316,10 +375,11 @@ async function liveOverlay(reducedMotion = false, route: Partial<EchoSnapshot> =
         delivery: { pasteAfterTranscription: true, restoreClipboard: true }, ...result });
       await settle();
     },
-    async fail(error: { code: EchoErrorCode; message: string; stage?: string; recovery?: object }) {
+    async fail(error: { code: EchoErrorCode; message: string; stage?: string; recovery?: object }, index = 0) {
+      const { proof: { intentId, sessionId }, reject } = jobs[index];
       change({ state: 'error', lastError: error.code });
-      await this.job('failed');
-      jobs[0].reject({ stage: 'provider', retryable: false, ...error });
+      await this.job('failed', { intentId, sessionId, jobSequence: JOB + index });
+      reject({ stage: 'provider', retryable: false, ...error });
       await settle();
     },
     async click(selector: string) {
@@ -1340,5 +1400,470 @@ test('a text that could not be saved goes out without a report, and a failed pas
       await h.play(5_000);
       expect([h.deliveries.length, h.pill()]).toEqual([1, undefined]);
     } finally { await h.cleanup(); }
+  }
+}, 60_000);
+
+const says = (company: string) => `${company} servers are taking too long to respond`;
+
+// Keep: from the native event to the screen, with the name of the company that is asked. It stands beside the words and the
+// controls and takes nothing from either.
+test('a slow company is named above the words, in the details and once to a screen reader', async () => {
+  for (const [id, name] of [['groq', 'Groq'], ['openai', 'OpenAI'], ['elevenlabs', 'ElevenLabs'], ['deepgram', 'Deepgram'],
+    ['anthropic', 'Anthropic']] as const) {
+    const h = await liveOverlay();
+    try {
+      await h.hold();
+      await h.live(1, heard, { draft: { revision: 1 } });
+      await h.advance(1_000);
+      await h.wait(1, { draft: { company: id, activation: 11 } });
+      expect([h.slow(), h.pill(), h.tone()]).toEqual([says(name), heard, 'active']);
+      expect(h.target.querySelector('[data-hosted-wait]')!.closest('[aria-live], [aria-hidden="true"], button')).toBeNull();
+      // Newer words keep coming in, and the same company for another request is no news.
+      await h.live(2, `${heard} Adiós.`, { draft: { revision: 2 } });
+      await h.advance(1_000);
+      expect([h.slow(), h.pill()]).toEqual([says(name), `${heard} Adiós.`]);
+      await h.click('.matrix-shell');
+      expect([h.slow(), h.detail()?.startsWith('Listening')]).toEqual([says(name), true]);
+      await h.click('.detail-actions button');
+      expect([h.slow(), count(h, 'stop_audio_capture')]).toEqual([undefined, 1]);
+      await h.click('.collapse-button');
+      await h.seal();
+      await h.wait(2, { speech: id });
+      await h.wait(3, { final: { company: id, activation: 11 } });
+      expect([h.slow(), h.tone()]).toEqual([says(name), 'loading']);
+      await h.wait(4);
+      expect(h.slow()).toBeUndefined();
+      expect(h.spoken.polite.filter(text => text === says(name))).toHaveLength(2);
+      expect(h.spoken.alert).toEqual([]);
+      await h.finish(accepted);
+      await h.advance(6_000);
+      expect([h.slow(), h.pill(), h.tone()]).toEqual([undefined, undefined, 'idle']);
+      expect(h.clipboard).toEqual([{ text: accepted, isProtected: true }]);
+    } finally { await h.cleanup(); }
+    expect(h.timers.size).toBe(0);
+  }
+}, 60_000);
+
+// Keep: the answer that ends a wait brings the finished text. The text is on screen and goes out exactly when it would have
+// without the wait, also when its words were there before.
+test('a wait that ends with the finished text does not hold it up', async () => {
+  for (const before of [heard, accepted]) for (const reducedMotion of [false, true]) {
+    const at: number[] = [];
+    for (const waits of [false, true]) {
+      const h = await laidOut(reducedMotion);
+      try {
+        await dictate(h, 'live', before);
+        if (waits) await h.wait(1, { final: { company: 'openai', activation: 11 } });
+        expect([waits, h.slow()]).toEqual([waits, waits ? says('OpenAI') : undefined]);
+        await h.play(320);
+        // Without motion the speech has gone at the stop.
+        const holdsWindow = h.pill() === before;
+        expect(holdsWindow).toBe(!reducedMotion);
+        const calls = h.windowCalls.length;
+        if (waits) await h.wait(2);
+        await h.finish(accepted, {}, { hostedFinal });
+        await h.play(400);
+        if (holdsWindow) expect(h.windowCalls.length).toBe(calls);
+        expect(h.deliveries).toHaveLength(1);
+        expect(h.deliveries[0].seen).toBe(accepted);
+        // Without motion the window shrinks right after the delivery, and not before it.
+        if (holdsWindow || waits) expect(h.deliveries[0].windowCalls).toBe(calls);
+        at.push(h.deliveries[0].at);
+        checkDelivered(h, accepted);
+        // A state that was still on its way finds the dictation over.
+        await h.wait(3, { final: { company: 'openai', activation: 11 } });
+        await h.play(6_000);
+        expect([h.slow(), h.pill(), h.tone(), h.height()]).toEqual([undefined, undefined, 'idle', 80]);
+      } finally { await h.cleanup(); }
+      expect(h.timers.size).toBe(0);
+    }
+    expect([before, reducedMotion, at[1]]).toEqual([before, reducedMotion, at[0]]);
+  }
+}, 60_000);
+
+test('the local model takes the name of the company that it replaces away', async () => {
+  const h = await liveOverlay();
+  try {
+    await h.hold();
+    await h.release();
+    await h.seal();
+    await h.wait(1, { speech: 'deepgram' });
+    expect(h.slow()).toBe(says('Deepgram'));
+    await h.job('fallback_pending');
+    await h.wait(2, { speech: 'deepgram' });
+    expect([h.slow(), h.pill()]).toEqual([undefined, 'Using local fallback…']);
+    // The text of the local model may be corrected as well.
+    await h.wait(3, { final: { company: 'groq', activation: 11 } });
+    expect([h.slow(), h.pill()]).toEqual([says('Groq'), 'Using local fallback…']);
+  } finally { await h.cleanup(); }
+});
+
+// Keep: a window can take longer to shrink than the finished text takes to come. Without motion nothing else holds its place.
+test('a window that would not answer does not come between the end of a wait and the finished text', async () => {
+  for (const when of ['at the stop', 'after it', 'after another piece']) {
+    const h = await laidOut(true);
+    try {
+      if (when === 'at the stop') {
+        await h.hold();
+        await h.live(1, heard, { draft: { revision: 1 } });
+        await h.play(1_000);
+        await h.wait(1, { draft: { company: 'openai', activation: 11 } });
+      } else if (when === 'after another piece') {
+        // The first piece is still on its way when the user has said the next one.
+        await h.hold();
+        await h.wait(1, { speech: 'openai' });
+        await h.closePiece();
+        await h.release();
+        await h.seal();
+      } else {
+        await dictate(h);
+        await h.wait(1, { final: { company: 'openai', activation: 11 } });
+      }
+      await h.play(320);
+      expect([when, h.slow(), h.height()]).toEqual([when, says('OpenAI'), 144]);
+      const calls = h.windowCalls.length;
+      h.holdWindow('plugin:window|set_size');
+      if (when === 'at the stop') {
+        await h.release();
+        await h.seal();
+      } else await h.wait(2);
+      expect([when, h.slow(), h.pill()]).toEqual([when, undefined, undefined]);
+      await h.play(200);
+      await h.finish(accepted, {}, { hostedFinal });
+      await h.play(100);
+      expect(h.deliveries.map(({ seen, windowCalls }) => [seen, windowCalls])).toEqual([[accepted, calls]]);
+      checkDelivered(h, accepted);
+      await h.play(6_000);
+      // The first thing that the window was asked for is to shrink once the text has gone out.
+      expect(h.windowCalls.slice(calls)).toEqual(['plugin:window|set_size']);
+    } finally { await h.cleanup(); }
+    expect(h.timers.size).toBe(0);
+  }
+}, 60_000);
+
+// Keep: the place above the orb takes clicks that belong to other apps, so it goes with the dictation that needed it.
+test('the window goes back to the orb with every end of the dictation that was slow', async () => {
+  const ends: Record<string, (h: Overlay) => Promise<unknown>> = {
+    'a plain text': h => h.finish('Synthetic result'),
+    'a failure': h => h.fail({ code: 'provider_timeout', message: 'Provider timed out' }),
+    'a cancel': async h => { await h.runtime.cancelRecording(); },
+    'another dictation': async h => { await h.hold({ started: false }); },
+    'another capture': h => h.capture('recording', { sessionId: 'session-other' })
+  };
+  for (const [how, end] of Object.entries(ends)) {
+    const h = await liveOverlay(true);
+    try {
+      await h.hold();
+      if (how !== 'another capture') { await h.release(); await h.seal(); }
+      await h.wait(1, { speech: 'groq' });
+      await h.wait(2);
+      expect([how, h.slow(), h.height()]).toEqual([how, undefined, 144]);
+      await end(h);
+      await h.advance(6_000);
+      expect([how, h.height()]).toEqual([how, 80]);
+    } finally { await h.cleanup(); }
+  }
+}, 60_000);
+
+// Keep: a listener is told of a wait on the way to the microphone. Whatever it does, the recording ends when the user says so.
+test.each(['stop', 'cancel'] as const)('a listener that fails at the end of a wait does not keep the %s from native', async how => {
+  let failures = 0;
+  const h = await liveOverlay(false, undefined, { first: event => {
+    if (event.type !== 'hosted_wait_changed' || event.company) return;
+    failures++;
+    throw new Error('synthetic listener failure');
+  } });
+  try {
+    await h.hold();
+    await h.wait(1, { draft: { company: 'openai', activation: 11 } });
+    expect([h.slow(), failures]).toEqual([says('OpenAI'), 0]);
+    const ended = (how === 'stop' ? h.runtime.stopRecording() : h.runtime.cancelRecording()).then(() => 'done', () => 'failed');
+    await h.settle();
+    expect(count(h, how === 'stop' ? 'stop_audio_capture' : 'cancel_audio_capture')).toBe(1);
+    // The overlay, which listens after the one that fails, has heard of it too.
+    expect([h.slow(), failures]).toEqual([undefined, 1]);
+    if (how === 'stop') { await h.seal(); await h.finish('Synthetic result'); }
+    expect(await ended).toBe('done');
+  } finally { await h.cleanup(); }
+});
+
+// Keep: the requests of an interrupted recording go on while the user decides, and native says nothing twice.
+test('a recovered recording shows what is slow by then, and its window goes with it', async () => {
+  for (const [hidden, expected] of [[undefined, 'Groq'], [{ speech: 'openai' }, 'OpenAI'], [{}, undefined]] as const) for (const works of [true, false]) {
+    const h = await liveOverlay(true);
+    try {
+      await h.hold();
+      await h.wait(1, { speech: 'groq' });
+      expect(h.slow()).toBe(says('Groq'));
+      await h.interrupt();
+      if (hidden) await h.wait(2, hidden);
+      expect([h.slow(), h.pill()?.startsWith('Interrupted')]).toEqual([undefined, true]);
+      await h.recover();
+      expect(count(h, 'recover_interrupted_dictation')).toBe(1);
+      expect(h.slow()).toBe(expected && says(expected));
+      await h.wait(3);
+      expect(h.slow()).toBeUndefined();
+      if (works) await h.finish('Synthetic result');
+      else await h.fail({ code: 'provider_timeout', message: 'Provider timed out' });
+      await h.wait(4, { speech: 'groq' });
+      await h.advance(6_000);
+      expect([h.slow(), h.height(), h.deliveries.length]).toEqual([undefined, 80, 0]);
+    } finally { await h.cleanup(); }
+    expect(h.timers.size).toBe(0);
+  }
+}, 60_000);
+
+const pendingJob = (h: Overlay) => {
+  let id: number | undefined;
+  h.runtime.subscribe(event => { if (event.type === 'dictation_actions_changed') id = event.pendingJob; })();
+  return id;
+};
+const timedOut = { code: 'provider_timeout', message: 'Provider timed out' } as const;
+
+// Keep: the place above the orb belongs to the recording that was slow. An older one that still runs neither holds it nor loses
+// anything, and a listener that fails to hear of the end keeps nothing from native.
+test('the window goes with the recovered recording, whatever an older one still waits for', async () => {
+  for (const [end, slowAtEnd] of [['cancel', true], ['cancel', false], ['failure', true], ['failure', false], ['native cancel', true]] as const) {
+    let isRecovered = false, failures = 0;
+    const h = await liveOverlay(true, undefined, { first: event => {
+      if (!isRecovered || event.type !== 'partial_transcript_changed' || event.projection.phase !== 'cleared') return;
+      failures++;
+      throw new Error('synthetic listener failure');
+    } });
+    try {
+      await h.hold();
+      await h.release();
+      await h.seal();
+      const older = pendingJob(h);
+      const next = { jobSequence: JOB + 1 };
+      await h.hold({ started: false });
+      await h.job('transcribing', next);
+      await h.wait(1, { speech: 'groq', ...next });
+      await h.interrupt();
+      await h.recover();
+      isRecovered = true;
+      if (!slowAtEnd) await h.wait(2, next);
+      expect([end, h.slow(), h.height()]).toEqual([end, slowAtEnd ? says('Groq') : undefined, 144]);
+      expect(pendingJob(h)).not.toBe(older);
+      if (end === 'cancel') void h.runtime.cancelRecording(pendingJob(h));
+      else if (end === 'failure') await h.fail(timedOut, 1);
+      else await h.job('canceled', next);
+      await h.settle();
+      if (end === 'cancel') expect([count(h, 'cancel_transcription_job'), pendingJob(h)]).toEqual([1, older]);
+      if (end === 'failure') expect(h.spoken.alert).toEqual([timedOut.message]);
+      await h.advance(end === 'failure' ? 5_000 : 100);
+      expect([end, h.slow(), h.height(), failures]).toEqual([end, undefined, 80, 1]);
+      // The older text still goes out, and a state that comes late asks for no room.
+      await h.wait(9, { speech: 'groq', ...next });
+      await h.finish('Synthetic older result');
+      await h.advance(6_000);
+      expect([h.slow(), h.height()]).toEqual([undefined, 80]);
+      expect(h.clipboard.map(({ text }) => text)).toEqual(['Synthetic older result']);
+    } finally { await h.cleanup(); }
+    expect(h.timers.size).toBe(0);
+  }
+}, 60_000);
+
+// Keep: an interruption, its recovery and the end of it belong to one capture. The next capture of the same dictation shows its
+// own wait before, during and after all of them, and keeps its place in the window. What went wrong with the first is still told,
+// and like every error it covers the name for its time only.
+test('a capture that replaces an interrupted one shows its own wait, whatever becomes of the first', async () => {
+  const other = { sessionId: 'session-other', jobSequence: JOB + 1 };
+  for (const recovers of ['after', 'before'] as const) for (const end of ['completed', 'failed', 'canceled', 'cancel refused', 'native cancel'] as const) {
+    const h = await liveOverlay(true);
+    try {
+      await h.hold();
+      await h.wait(1, { speech: 'groq' });
+      await h.interrupt();
+      if (recovers === 'before') await h.recover();
+      await h.replace(other.sessionId);
+      await h.advance(100);
+      expect([recovers, end, h.slow(), h.height()]).toEqual([recovers, end, undefined, 80]);
+      await h.job('transcribing', other);
+      await h.wait(1, { speech: 'openai', ...other });
+      expect([recovers, end, h.slow()]).toEqual([recovers, end, says('OpenAI')]);
+      if (recovers === 'after') await h.recover();
+      await h.wait(5, { speech: 'groq' });
+      await h.wait(6);
+      expect([h.slow(), h.height()]).toEqual([says('OpenAI'), 144]);
+      if (end === 'completed') await h.finish('Synthetic result');
+      else if (end === 'failed') await h.fail(timedOut);
+      else if (end === 'native cancel') await h.job('canceled');
+      else {
+        if (end === 'canceled') h.forget();
+        void h.runtime.cancelRecording(pendingJob(h));
+        await h.settle();
+      }
+      const told = end === 'failed' ? timedOut.message : end === 'cancel refused' ? invalidJob.message : undefined;
+      expect([recovers, end, h.spoken.alert]).toEqual([recovers, end, told ? [told] : []]);
+      if (told) {
+        expect([h.slow(), h.tone()]).toEqual([undefined, 'error']);
+        await h.advance(5_000);
+      }
+      expect([recovers, end, h.slow(), h.height()]).toEqual([recovers, end, says('OpenAI'), 144]);
+      await h.wait(2, { speech: 'groq', ...other });
+      expect([recovers, end, h.slow()]).toEqual([recovers, end, says('Groq')]);
+      // The answer of the second capture is still to come, so its place stays.
+      await h.wait(3, other);
+      await h.advance(6_000);
+      expect([recovers, end, h.slow(), h.height()]).toEqual([recovers, end, undefined, 144]);
+      await h.job('failed', other);
+      await h.advance(100);
+      expect([recovers, end, h.height()]).toEqual([recovers, end, 80]);
+    } finally { await h.cleanup(); }
+    expect(h.timers.size).toBe(0);
+  }
+}, 60_000);
+
+// Keep: a cancel or a stop that native refuses ends the wait of the recording it was for, and of no other one on screen.
+test('a refused cancel or stop takes away the wait of its own recording only', async () => {
+  const other = { sessionId: 'session-other', jobSequence: JOB + 1 }, next = { jobSequence: JOB + 1 };
+  const refused = { code: 'provider_failed', message: 'Cancel failed', stage: 'provider', retryable: false };
+  const cases: Record<string, [stays: boolean, begin: (h: Overlay) => Promise<object>]> = {
+    'the recording on screen': [false, async h => { await h.hold(); await h.release(); await h.seal(); return {}; }],
+    'an older recording': [true, async h => {
+      await h.hold(); await h.release(); await h.seal();
+      await h.hold({ started: false });
+      await h.job('transcribing', next);
+      return next;
+    }],
+    'the recording on screen while it stops': [false, async h => { await h.hold(); h.delayStop(); await h.release(); return {}; }],
+    'a replaced recording while it stops': [true, async h => {
+      await h.hold(); h.delayStop(); await h.release();
+      await h.replace(other.sessionId);
+      await h.job('transcribing', other);
+      return other;
+    }],
+    'stop: the recording on screen': [false, async h => { await h.hold(); return {}; }],
+    'stop: a replaced recording': [true, async h => {
+      await h.hold();
+      await h.replace(other.sessionId);
+      await h.job('transcribing', other);
+      return other;
+    }]
+  };
+  for (const [which, [stays, begin]] of Object.entries(cases)) {
+    const h = await liveOverlay(true);
+    try {
+      const shown = await begin(h);
+      await h.wait(1, { speech: 'openai', ...shown });
+      expect([which, h.slow(), h.height()]).toEqual([which, says('OpenAI'), 144]);
+      h.refuse('cancel_transcription_job', refused);
+      h.refuse('cancel_audio_capture', refused);
+      h.refuse('stop_audio_capture', refused);
+      if (which.startsWith('stop')) await h.release();
+      else void h.runtime.cancelRecording(pendingJob(h));
+      await h.settle();
+      expect([which, h.spoken.alert]).toEqual([which, [refused.message]]);
+      await h.advance(5_000);
+      expect([which, h.slow(), h.height()]).toEqual([which, stays ? says('OpenAI') : undefined, stays ? 144 : 80]);
+      await h.wait(2, { speech: 'groq', ...shown });
+      expect([which, h.slow()]).toEqual([which, stays ? says('Groq') : undefined]);
+      await h.job('failed', shown);
+      await h.advance(100);
+      expect([which, h.slow(), h.height()]).toEqual([which, undefined, 80]);
+    } finally { await h.cleanup(); }
+    expect(h.timers.size).toBe(0);
+  }
+}, 60_000);
+
+// Keep: native names a recording before it answers its start, so an action that native refuses in between has no session of its own
+// to go by. It still ends only the wait of the recording that was started, also when that name or the next recording comes after
+// the action. The name is for the screen alone, and no command carries it before the start is answered.
+test('an action that native refuses before it has answered the start takes away the wait of its own recording only', async () => {
+  const other = { sessionId: 'session-other', jobSequence: JOB + 1 };
+  const refused = { code: 'provider_failed', message: 'Action failed', stage: 'provider', retryable: false };
+  const actions: Record<string, { released: boolean; command: string; act(h: Overlay): unknown; reasons: string[] }> = {
+    'the cancel of the stopping recording': { released: true, command: 'cancel_audio_capture',
+      act: h => h.runtime.cancelRecording(pendingJob(h)), reasons: ['released_before_start', 'dictation_cancelled', 'released_during_start'] },
+    'the cancel of what is on screen': { released: false, command: 'cancel_audio_capture',
+      act: h => h.runtime.cancelRecording(), reasons: ['dictation_cancelled', 'released_during_start'] },
+    'the release': { released: false, command: 'cancel_audio_capture',
+      act: h => h.runtime.stopRecording(), reasons: ['released_before_start', 'released_during_start'] },
+    'the start': { released: false, command: 'start_audio_capture', act: () => undefined, reasons: [] }
+  };
+  for (const [what, { released, command, act, reasons }] of Object.entries(actions))
+  for (const named of ['before', 'after'] as const) for (const replaced of ['before', 'after', 'never'] as const) {
+    // A recording is named before the one that replaces it. A cancel of what is on screen is for the replacement by then.
+    if (replaced === 'before' && (named === 'after' || what === 'the cancel of what is on screen')) continue;
+    const h = await liveOverlay(true), at = [what, named, replaced], isReplaced = replaced !== 'never';
+    try {
+      const shown = isReplaced ? other : {};
+      const replace = async () => { await h.replace(other.sessionId); await h.job('transcribing', other); };
+      const answerStart = h.delay('start_audio_capture');
+      if (named === 'after') h.withholdName();
+      void h.runtime.startRecording();
+      await h.settle();
+      if (released) await h.release();
+      if (replaced === 'before') await replace();
+      const answer = command === 'start_audio_capture' ? answerStart : h.delay(command);
+      void act(h);
+      await h.settle();
+      if (named === 'after') await h.capture('recording');
+      if (replaced === 'after') await replace();
+      else if (!isReplaced) await h.job('transcribing');
+      const isOver = !isReplaced && what === 'the cancel of what is on screen';
+      await h.wait(1, { speech: 'openai', ...shown });
+      expect([...at, h.slow()]).toEqual([...at, isOver ? undefined : says('OpenAI')]);
+      await answer(refused);
+      expect([...at, h.spoken.alert]).toEqual([...at, [refused.message]]);
+      await h.advance(5_000);
+      expect([...at, h.slow(), h.height()]).toEqual([...at, isReplaced ? says('OpenAI') : undefined, isReplaced ? 144 : 80]);
+      if (command !== 'start_audio_capture') await answerStart();
+      await h.wait(2, { speech: 'groq', ...shown });
+      expect([...at, h.slow()]).toEqual([...at, isReplaced ? says('Groq') : undefined]);
+      await h.wait(3, shown);
+      expect([...at, h.slow()]).toEqual([...at, undefined]);
+      await h.job('failed', shown);
+      await h.advance(100);
+      expect([...at, h.height(), h.spoken.alert.length]).toEqual([...at, 80, 1]);
+      expect([...at, h.cancels.map(({ reason, sessionId }) => [reason, sessionId])]).toEqual([...at,
+        reasons.map(reason => [reason, reason === 'released_during_start' ? 'session-1' : undefined])]);
+      expect([count(h, 'start_audio_capture'), count(h, 'stop_audio_capture')]).toEqual([1, 0]);
+    } finally { await h.cleanup(); }
+    expect(h.timers.size).toBe(0);
+  }
+}, 60_000);
+
+// Keep: a recording that another capture of the same dictation replaced still goes out, and what fails on the way is told. Once
+// the user has begun another dictation it is not, as ever. Neither touches the wait on screen.
+test('what fails for a replaced recording is told beside the wait of the next one', async () => {
+  const unsaved = { persistence: { saved: false, errorCode: 'history_write_failed' } };
+  const failures: Record<string, [told: string, sent: number, end: (h: Overlay) => Promise<unknown>]> = {
+    transcription: [timedOut.message, 0, h => h.fail(timedOut)],
+    History: ['Transcript completed, but history could not be saved.', 1, h => h.finish(accepted, {}, { hostedFinal, ...unsaved })],
+    delivery: ['Transcript could not be pasted.', 0, h => {
+      h.refuse('deliver_transcript', { code: 'insertion_failed' });
+      return h.finish(accepted, {}, { hostedFinal });
+    }],
+    'the report of the delivery': ['Report failed', 1, h => {
+      h.refuse('report_transcript_delivery', { code: 'history_write_failed', message: 'Report failed', stage: 'history', retryable: false });
+      return h.finish(accepted, {}, { hostedFinal });
+    }]
+  };
+  for (const [what, [told, sent, end]] of Object.entries(failures))
+  for (const by of ['another capture', 'another capture before the stop', 'another dictation'] as const) {
+    const h = await liveOverlay(true), at = [what, by];
+    try {
+      const isTold = by !== 'another dictation';
+      const next = { jobSequence: JOB + 1, ...(isTold && { sessionId: 'session-other' }) };
+      await h.hold();
+      if (by === 'another capture before the stop') await h.replace('session-other');
+      await h.release(); await h.seal();
+      if (by === 'another capture') await h.replace('session-other');
+      else if (!isTold) await h.hold({ started: false });
+      await h.job('transcribing', next);
+      await h.wait(1, { speech: 'openai', ...next });
+      await end(h);
+      expect([...at, h.spoken.alert, h.clipboard.length]).toEqual([...at, isTold ? [told] : [], sent]);
+      if (isTold) await h.advance(5_000);
+      expect([...at, h.slow(), h.height()]).toEqual([...at, says('OpenAI'), 144]);
+      await h.wait(2, next);
+      expect([...at, h.slow(), h.height()]).toEqual([...at, undefined, 144]);
+      await h.job('failed', next);
+      await h.advance(100);
+      expect([...at, h.height()]).toEqual([...at, 80]);
+    } finally { await h.cleanup(); }
+    expect(h.timers.size).toBe(0);
   }
 }, 60_000);

@@ -495,7 +495,7 @@ fn accepted_limit_an_answer_that_waits_behind_a_blocked_pong_leaves_the_final_co
         commit_arrives_ahead_of_the_answer(&mut peer, &wire).await;
         peer.finalized(0, "justo").await;
         live.shows("justo", "").await;
-        let ended = ends(&mut live.session, LIVE_DRAIN_TIMEOUT).await;
+        let ended = ends_attended(&mut live.session, &mut peer, LIVE_DRAIN_TIMEOUT).await;
         let rest = LIVE_DRAIN_TIMEOUT - QUIET;
         assert_eq!(ended, (Err(LiveFailure::DrainTimeout), rest));
         live.shows("justo", "").await;
@@ -506,23 +506,31 @@ fn accepted_limit_an_answer_that_waits_behind_a_blocked_pong_leaves_the_final_co
 #[test]
 fn accepted_limit_an_answer_that_waits_behind_a_blocked_pong_leaves_a_periodic_commit_to_time_out()
 {
-    run(async {
-        let commit = Commit::Periodic;
-        let (mut live, mut peer, wire) = commit_waits_ahead_of_an_answer(commit).await;
-        let started = Instant::now();
-        commit_arrives_ahead_of_the_answer(&mut peer, &wire).await;
-        peer.committed(0, "a su hora").await;
-        live.shows("a su hora", "").await;
-        // An answered commit would let the final one leave after this stop, whose own limit is
-        // later than the one of the periodic commit.
-        tick(ANSWER_BOUND / 2).await;
-        stop(&mut live);
-        let (finished, _) = ends(&mut live.session, ANSWER_BOUND).await;
-        assert_eq!(finished, Err(LiveFailure::CommitTimeout));
-        assert_eq!(started.elapsed(), ANSWER_BOUND);
-        live.shows("a su hora", "").await;
-        assert_eq!(peer.rest().await, []);
-    });
+    for stops in [false, true] {
+        run(async {
+            let commit = Commit::Periodic;
+            let (mut live, mut peer, wire) = commit_waits_ahead_of_an_answer(commit).await;
+            let started = Instant::now();
+            commit_arrives_ahead_of_the_answer(&mut peer, &wire).await;
+            peer.committed(0, "a su hora").await;
+            live.shows("a su hora", "").await;
+            assert_eq!(peer.attend(ANSWER_BOUND / 2).await, []);
+            let (failure, bound) = if stops {
+                // An answered commit would let the final one leave now. This one has the rest of
+                // the drain instead.
+                stop(&mut live);
+                let drained = ANSWER_BOUND / 2 + LIVE_DRAIN_TIMEOUT;
+                (LiveFailure::DrainTimeout, drained)
+            } else {
+                (LiveFailure::CommitTimeout, ANSWER_BOUND)
+            };
+            let (finished, _) = ends_attended(&mut live.session, &mut peer, bound).await;
+            assert_eq!(finished, Err(failure));
+            assert_eq!(started.elapsed(), bound);
+            live.shows("a su hora", "").await;
+            assert_eq!(peer.rest().await, []);
+        });
+    }
 }
 
 #[test]
@@ -615,7 +623,8 @@ fn a_short_dictation_ends_as_the_provider_answers_it() {
                     }
                     Answer::Nothing => {
                         peer.expect(Sent::Commit).await;
-                        let ended = ends(&mut live.session, LIVE_DRAIN_TIMEOUT).await;
+                        let session = &mut live.session;
+                        let ended = ends_attended(session, &mut peer, LIVE_DRAIN_TIMEOUT).await;
                         let rest = LIVE_DRAIN_TIMEOUT - QUIET;
                         assert_eq!(ended, (Err(LiveFailure::DrainTimeout), rest));
                     }
@@ -990,8 +999,14 @@ fn a_provider_that_reads_too_slowly_ends_the_session_in_time() {
         let ended = ends(&mut live.session, WRITE_TIMEOUT).await;
         assert_eq!(ended, (Err(LiveFailure::WriteTimeout), WRITE_TIMEOUT));
     });
-    // Two pings wait before the final text. Each answer finds room only after `delay`.
-    for (delay, cancels) in [(1_000, false), (1_000, true), (1_900, false)] {
+    // Two pings wait before the final text. Each answer finds room only after `delay`. The last
+    // time the drain has only three seconds left when the commit has left.
+    let ends_late = LIVE_DRAIN_TIMEOUT - QUIET - Duration::from_secs(3);
+    for (delay, cancels, waited) in [
+        (1_000, false, Duration::ZERO),
+        (1_000, true, Duration::ZERO),
+        (1_900, false, ends_late),
+    ] {
         run(async {
             let delay = Duration::from_millis(delay);
             let key = Arc::new(KEY.into());
@@ -1001,6 +1016,7 @@ fn a_provider_that_reads_too_slowly_ends_the_session_in_time() {
             settle().await;
             tick(QUIET).await;
             peer.expect(Sent::Commit).await;
+            assert_eq!(peer.attend(waited).await, []);
             peer.fill_the_wire().await;
             peer.long_ping().await;
             peer.long_ping().await;
@@ -1011,7 +1027,7 @@ fn a_provider_that_reads_too_slowly_ends_the_session_in_time() {
             peer.make_room(LONG_ANSWER).await;
             settle().await;
             assert!(wire.is_stalled(), "the second answer has left");
-            if QUIET + 2 * delay > LIVE_DRAIN_TIMEOUT {
+            if QUIET + waited + 2 * delay > LIVE_DRAIN_TIMEOUT {
                 let (finished, _) = ends(&mut live.session, LIVE_DRAIN_TIMEOUT).await;
                 assert_eq!(finished, Err(LiveFailure::DrainTimeout));
                 assert_eq!(stopped.elapsed(), LIVE_DRAIN_TIMEOUT);

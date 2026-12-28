@@ -40,6 +40,7 @@
     snapshot: EchoSnapshot;
     statusTone: StatusTone;
     warningText?: string;
+    waitText?: string;
     transcriptionNotice?: string;
     fallbackNotice?: string;
     fallbackText?: string;
@@ -405,7 +406,7 @@
   data-mode="orb"
   data-morph-phase={model.shell.phase}
   class:expanded={model.expanded}
-  class:has-preview={(Boolean(model.warningText) || Boolean(compactText) || model.shell.phase !== 'resting') && !model.expanded}
+  class:has-preview={(Boolean(model.warningText || model.waitText) || Boolean(compactText) || model.shell.phase !== 'resting') && !model.expanded}
 >
   <h1 class="sr-only">Echo overlay</h1>
   <section class="overlay" aria-label="Echo overlay">
@@ -414,6 +415,8 @@
     <div data-warning-announcement role="status" aria-live="polite" aria-atomic="true" class="sr-only">{model.warningAnnouncement ?? ''}</div>
     {#if model.warningText}
       <p data-recording-limit class="recording-limit system-message">{model.warningText}</p>
+    {:else if model.waitText}
+      <p data-hosted-wait class="recording-limit hosted-wait system-message">{model.waitText}</p>
     {/if}
     <div role="status" aria-live="polite" aria-atomic="true" class="sr-only">{model.transcriptionNotice ?? ''}</div>
     <div class="sr-only" role="status">{recovery?.interrupted
