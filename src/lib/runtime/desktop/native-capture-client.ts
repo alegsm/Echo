@@ -65,7 +65,10 @@ type NativeCaptureError = {
 
 export type CaptureSession = {
   microphoneFallback?: boolean;
-  /** The recording is live, and native holds all of it back until `confirmLive`. */
+  /**
+   * Native waits for `confirmLive`. A live recording holds all of its audio back until then. A Regular one
+   * holds back only its AI Correction drafts.
+   */
   liveConfirmationRequired?: true;
   channelCount: number;
   intentId: string;

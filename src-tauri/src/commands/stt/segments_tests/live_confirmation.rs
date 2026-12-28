@@ -9,12 +9,13 @@ use crate::audio::{
 use crate::commands::audio_capture::{cancel_marking_recopy, start_undecided_capture};
 use crate::commands::stt::{pipeline, TranscribeArtifactRequest, TranscribeArtifactResult};
 use crate::platform::RepeatFocus;
+use crate::services::credentials::CredentialService;
 use crate::services::dictation::corrections::HostedAnswer;
 use crate::services::dictation::live::tests::harness::{
     run, settle, tick, Protocol, CHUNK, PROTOCOLS,
 };
 use crate::services::dictation::live::LIVE_DRAIN_TIMEOUT;
-use crate::services::dictation::DispatchGate;
+use crate::services::dictation::{AcceptDraft, DispatchGate};
 use crate::services::polish::{Action, HostedFixture, HostedModel, HostedReply};
 use crate::services::repeat_paste::{Epoch, RepeatPaste};
 use crate::services::runtime::EchoRuntime;
@@ -69,10 +70,15 @@ impl Fixture {
         assert!(places.is_some(), "a provider permit was taken");
     }
 
+    fn history_file(&self) -> std::path::PathBuf {
+        let storage = self.app.state::<EchoStorage>();
+        let db = storage.lock().unwrap();
+        db.path().unwrap().into()
+    }
+
     /// History has one attempt for each of `purposes` for the entry `id`, and its `original`.
     fn check_drafted(&self, id: &str, purposes: &[&str], original: Option<&str>) {
-        let storage = self.app.state::<EchoStorage>();
-        let db = std::path::PathBuf::from(storage.lock().unwrap().path().unwrap());
+        let db = self.history_file();
         assert_eq!(saved_corrections(&db, id)[0], "attempted complete");
         check_drafted(&db, id, purposes, original);
     }
@@ -137,8 +143,12 @@ fn window(f: &Fixture, label: &str) -> Window {
 
 /// Calls the command like the renderer of `window` does.
 async fn confirm_from(window: &Window, body: Value) -> Result<Value, Value> {
+    call(window, "confirm_live_dictation", body).await
+}
+
+async fn call(window: &Window, cmd: &str, body: Value) -> Result<Value, Value> {
     let request = tauri::webview::InvokeRequest {
-        cmd: "confirm_live_dictation".into(),
+        cmd: cmd.into(),
         callback: tauri::ipc::CallbackFn(0),
         error: tauri::ipc::CallbackFn(1),
         url: if cfg!(windows) {
@@ -587,6 +597,55 @@ fn only_a_live_recording_asks_for_a_confirmation() {
     }
 }
 
+/// Lets `app` use the model of `hosted`. The app keeps its own settings, so they name the item the
+/// fixture uses.
+fn correct_with(app: &impl tauri::Manager<tauri::test::MockRuntime>, hosted: &HostedFixture) {
+    let storage = app.state::<EchoStorage>();
+    let groq = ProviderId::GroqWhisperTurbo.as_str();
+    storage.set_provider_key_saved(groq, true).unwrap();
+    let revision = storage.read_settings().unwrap().revision;
+    let slot = crate::providers::keys::GroqSlot::Speech;
+    storage.select_groq(revision, slot, None).unwrap();
+    assert!(app.manage(hosted.polish.clone()));
+}
+
+/// The user turns on GPT-OSS 20B in the dashboard, for drafts as well if `is_live`.
+async fn use_hosted(hosted: &HostedFixture, is_live: bool) {
+    use crate::providers::keys::KeyAddress;
+    use crate::services::credentials::polish::fixture_saved;
+    let root = tempfile::tempdir().unwrap();
+    let storage = crate::storage::test_support::initialized(&root.path().join("db"));
+    let credentials = CredentialService::new(hosted.store.clone());
+    credentials.polish.bind(&hosted.polish);
+    let gate = Arc::default();
+    let row = fixture_saved(&credentials, &storage, &gate, KeyAddress::GroqSpeech);
+    hosted.store.reset_calls();
+    let app = tauri::test::mock_builder()
+        .manage(storage)
+        .manage(credentials)
+        .manage(hosted.polish.clone())
+        .invoke_handler(tauri::generate_handler![
+            crate::commands::polish::use_hosted_polish
+        ])
+        .build(tauri::test::mock_context(tauri::test::noop_assets()))
+        .unwrap();
+    let dashboard = tauri::WebviewWindowBuilder::new(&app, "dashboard", Default::default());
+    let dashboard = dashboard.build().unwrap();
+    let status = json!(hosted.polish.request(Action::Read, "").unwrap());
+    let mut intent = json!({
+        "modelId": "gpt", "provider": "groq", "generation": status["generation"],
+        "credentialGeneration": row, "consent": true,
+    });
+    if is_live {
+        intent["timing"] = "live".into();
+        intent["draftConsent"] = true.into();
+    }
+    let used = call(&dashboard, "use_hosted_polish", intent).await.unwrap();
+    assert_eq!(used["hosted"]["active"], true);
+    // The reader keeps what it needs of the key. The rest of that app may go.
+    assert!(hosted.store.read_accounts().is_empty());
+}
+
 /// Each draft of an app as it is handed over: the recording it belongs to, and its correction.
 pub(super) type Drafts = mpsc::UnboundedReceiver<(String, Option<String>)>;
 
@@ -596,14 +655,7 @@ pub(super) fn take_drafts(
     app: &impl tauri::Manager<tauri::test::MockRuntime>,
     hosted: &HostedFixture,
 ) -> Drafts {
-    // The app keeps its own settings, so they name the item the fixture uses.
-    let storage = app.state::<EchoStorage>();
-    let groq = ProviderId::GroqWhisperTurbo.as_str();
-    storage.set_provider_key_saved(groq, true).unwrap();
-    let revision = storage.read_settings().unwrap().revision;
-    let slot = crate::providers::keys::GroqSlot::Speech;
-    storage.select_groq(revision, slot, None).unwrap();
-    assert!(app.manage(hosted.polish.clone()));
+    correct_with(app, hosted);
     let (taken, drafts) = mpsc::unbounded_channel();
     let asked = Mutex::new(std::collections::HashSet::new());
     assert!(
@@ -613,10 +665,10 @@ pub(super) fn take_drafts(
                 "asked twice"
             );
             let (taken, intent) = (taken.clone(), intent.to_owned());
-            Arc::new(move |_, edit| {
+            AcceptDraft::Observer(Arc::new(move |_, edit| {
                 let edit = edit.map(|edit| edit.text().to_owned());
                 let _ = taken.send((intent.clone(), edit));
-            })
+            }))
         })))
     );
     drafts
@@ -802,6 +854,114 @@ async fn release_drafted(f: &Fixture, ends: Ends) -> (Vec<Value>, Arc<Mutex<Vec<
         f.check_ended();
     }
     (told, elsewhere)
+}
+
+// Keep: what the user allows in the dashboard is all that a recording needs. With drafts allowed the
+// overlay is told the edit before the stop and the release uses it again, whether the speech is live or
+// comes in pieces. With the final text alone nothing is sent before the stop. No text goes out twice,
+// not when the model had nothing to change and not when the user turned it off before the stop.
+#[test]
+fn a_use_in_the_dashboard_decides_what_both_kinds_of_recording_send() {
+    let cases = ["final only", "edited", "unchanged", "turned off"];
+    for (is_live, how) in [true, false]
+        .into_iter()
+        .flat_map(|is_live| cases.map(|how| (is_live, how)))
+    {
+        run(async {
+            let has_drafts = how != "final only";
+            let is_changed = how != "unchanged";
+            let case = format!("live speech: {is_live}, {how}");
+            let f = Fixture::with(Protocol::Json, is_live, |app| {
+                if !is_live {
+                    let speech = Hears(HEARD, Arc::default());
+                    app.manage(Arc::new(speech) as Arc<dyn SegmentProvider>);
+                }
+            });
+            let hosted = HostedFixture::off_for(HostedModel::Gpt);
+            correct_with(&f.app, &hosted);
+            let sent = Arc::<Mutex<Vec<String>>>::default();
+            let is_sent = Arc::<tokio::sync::Notify>::default();
+            let (log, told) = (sent.clone(), is_sent.clone());
+            hosted.answer_with(move |text| {
+                log.lock().unwrap().push(text.clone());
+                told.notify_one();
+                let answer = if is_changed {
+                    format!("Entonces {text}")
+                } else {
+                    text
+                };
+                async move { HostedReply::Edit(answer) }
+            });
+            use_hosted(&hosted, has_drafts).await;
+
+            let started = start_undecided_capture(&f.overlay, "one", async |_, _| Ok(())).await;
+            let started = started.unwrap();
+            let session = started.session_id;
+            let is_asked = is_live || has_drafts;
+            assert_eq!(started.live_confirmation_required, is_asked, "{case}");
+            if is_asked {
+                super::super::confirm_live(f.app.handle(), "one", &session).unwrap();
+            }
+            let mut peer = None;
+            if is_live {
+                let mut live = f.connect().await;
+                f.speak(SECOND);
+                live.audio(9).await;
+                live.interim(0, HEARD).await;
+                f.shows(TEXT).await;
+                peer = Some(live);
+            } else {
+                f.speak(2 * SECOND);
+                f.input.feed_samples(&f.capture, &vec![0.; SECOND]);
+                f.hears(1).await;
+            }
+            settle().await;
+            assert!(sent.lock().unwrap().is_empty(), "{case}");
+            tick(Duration::from_secs(5)).await;
+            if has_drafts {
+                // The key is read on a thread that the paused clock does not drive.
+                is_sent.notified().await;
+            }
+            settle().await;
+            let before = Vec::from_iter(has_drafts.then_some(TEXT));
+            assert_eq!(*sent.lock().unwrap(), before, "{case}");
+            let edit = format!("Entonces {TEXT}");
+            if has_drafts && is_changed {
+                let told = f.hears(2).await;
+                assert_eq!(told[1]["text"], edit, "{case}");
+                let activation = hosted.polish.ready().unwrap().activation();
+                assert_eq!(told[1]["draft"]["activation"], json!(activation), "{case}");
+            }
+
+            if how == "turned off" {
+                hosted.off();
+            }
+            let request = f.stop("one", &session);
+            let release = f.release(&request);
+            if let Some(live) = &mut peer {
+                live.audio(1).await;
+                finish(live, 0, HEARD).await;
+            }
+            let result = release.await.unwrap().unwrap();
+            let is_used = matches!(how, "final only" | "edited");
+            let (text, other) = if is_used {
+                (&*edit, TEXT)
+            } else {
+                (TEXT, &*edit)
+            };
+            assert_eq!(result.transcript.text, text, "{case}");
+            assert_eq!(*sent.lock().unwrap(), [TEXT], "{case}");
+            let id = &result.transcript.id;
+            if has_drafts {
+                f.check_drafted(id, &["preview"], is_used.then_some(TEXT));
+            } else {
+                let noted = &saved_corrections(&f.history_file(), id)[..2];
+                let only = "groq openai/gpt-oss-20b final final succeeded possible";
+                assert_eq!(noted, ["attempted complete", only], "{case}");
+            }
+            assert!(f.check_pasted(&request, &result, other, false).await);
+        });
+    }
 }
 
 // Keep: once the local model has replaced the provider, no answer to what the provider heard is used,

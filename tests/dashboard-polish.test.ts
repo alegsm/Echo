@@ -89,7 +89,7 @@ function keys(sequence = 0, changes: Partial<CredentialEntry> = {}): CredentialS
   Object.assign(row, changes, sequence ? { generation: uuid(sequence, '9') } : {});
   return { sequence, entries, groqItem: 'speech', comparison: null, operation: null, errorCode: null };
 }
-const grant = { modelId: 'gpt', provider: 'groq', active: true,
+const grant = { modelId: 'gpt', provider: 'groq', active: true, drafts: false,
   credentialGeneration: uuid(1, '9'), grantId: uuid(1, 'a') } as const;
 
 function promptFixture(args: Record<string, unknown>) {
@@ -225,6 +225,10 @@ async function mount(native: Native = {}, initial: Partial<EchoSettings> = {}) {
       return field;
     },
     emitStatus: (value: PolishEnvelope) => emit(event, observe(value)),
+    /** An event as native never sends it. */
+    emitRaw: (value: unknown) => emit(event, value),
+    timing: () => h.target.querySelector<HTMLInputElement>('input[name=correction-timing]:checked')?.value,
+    choose: (timing: 'final' | 'live') => click('#timing-' + timing),
     async publish(value: PolishEnvelope) { emit(event, observe(value)); await settle(); },
     open: () => click('nav [aria-label="AI Correction"]'),
     settings: () => click('nav [aria-label="Settings"]'),
@@ -327,7 +331,7 @@ test('AI Correction has its own destination and passive catalog with keyboard ac
 test('sample estimates share edits, preserve fractional cents and reject unsafe calculations', async () => {
   const m = await mount();
   const amount = () => m.h.target.querySelector('output')?.textContent;
-  const fields = () => m.h.target.querySelectorAll<HTMLInputElement>('#polish-details input');
+  const fields = () => m.h.target.querySelectorAll<HTMLInputElement>('.cost input');
   function expectInvalid(...indices: number[]) {
     expect(fields()).toHaveLength(3);
     fields().forEach((field, index) => {
@@ -1432,9 +1436,12 @@ for (const { from: [oldId, oldProvider, oldName, oldModel], to: [modelId, provid
     const old = { ...grant, modelId: oldId, provider: oldProvider };
     const credentialGeneration = uuid(2, '9');
     const hosted = { ...grant, modelId, provider, credentialGeneration, grantId: uuid(2, 'a') };
+    const known = keys(1, { provider: oldProvider, presence: 'saved' });
+    // Looking up one key leaves the row of the other as it is.
+    const found = keys(2, { provider, presence: 'saved' });
+    found.entries = found.entries.map((entry, index) => entry.provider === provider ? entry : known.entries[index]);
     const m = await mount({
-      keys: async command => command === keyRead ? keys(1, { provider: oldProvider, presence: 'saved' })
-        : keys(2, { provider, presence: 'saved' }),
+      keys: async command => command === keyRead ? known : found,
       reply: async command => command === 'use_hosted_polish' ? { ...status(2, 'unavailable'), hosted }
         : { ...status(1, 'unavailable'), hosted: old }
     }, { providerKeySaved: { [groq]: true, [openai]: true } });
@@ -1443,7 +1450,7 @@ for (const { from: [oldId, oldProvider, oldName, oldModel], to: [modelId, provid
       expect(m.active()).toBe('polish-' + oldId);
       expect(m.summary()).toBe('On · ' + oldModel);
       await m.inspect(modelId);
-      expect(m.detail()).toContain(`${oldModel} · ${oldName} · Active`);
+      expect(m.detail()).toContain(`${oldModel} · ${oldName} · Final only · Active`);
       const before = m.calls.length;
       await m.press('Allow ' + model);
       expect(m.active()).toBe('polish-' + oldId);
@@ -1459,11 +1466,11 @@ for (const { from: [oldId, oldProvider, oldName, oldModel], to: [modelId, provid
       expect(m.active()).toBe('polish-' + modelId);
       expect(m.summary()).toBe('On · ' + model);
       expect(m.button('#polish-' + modelId).textContent).toContain(model + name);
-      expect(m.detail()).toContain(`${model} · ${name} · Active`);
+      expect(m.detail()).toContain(`${model} · ${name} · Final only · Active`);
       expect(m.detail()).not.toContain(oldName);
       expect(m.button('#polish-' + oldId).querySelector('.active-label')).toBeNull();
       await m.inspect(oldId);
-      expect(m.detail()).not.toContain(oldModel + ' · ' + oldName + ' · Active');
+      expect(m.detail()).not.toContain(oldModel + ' · ' + oldName);
       expect(m.action('Allow ' + oldModel)).toBeTruthy();
       expect(m.calls).toHaveLength(before + 1);
     } finally { await m.h.cleanup(); }
@@ -1555,7 +1562,7 @@ test('a refused GPT-6 Luna goes Off, names the OpenAI key, and comes back only t
     await m.press('↑ Back');
     expect(m.focus() === row).toBeTrue();
     expect(m.summary()).toBe('On · GPT-6 Luna');
-    expect(m.detail()).toContain('GPT-6 Luna · OpenAI · Active');
+    expect(m.detail()).toContain('GPT-6 Luna · OpenAI · Final only · Active');
     expect(m.action('Allow') ?? m.action('Use')).toBeUndefined();
 
     // Custom instructions go to the same company, so their confirmation says the same.
@@ -1609,7 +1616,7 @@ test('a refused GPT-6 Luna goes Off, names the OpenAI key, and comes back only t
 
     await m.press('Turn off');
     expect(m.summary()).toBe('Off');
-    expect(m.detail()).toContain('GPT-6 Luna · OpenAI · Inactive');
+    expect(m.detail()).toContain('GPT-6 Luna · OpenAI · Final only · Inactive');
     await m.press('Revoke');
     expect(m.calls.slice(before + 1)).toEqual([
       ['turn_off_polish', { generation: uuid(3) }], ['revoke_hosted_polish', { generation: uuid(4), grantId: grant.grantId }]
@@ -2240,3 +2247,788 @@ test('a saved preset retains Custom without sending the inactive text to the pro
     expect(m.h.target.querySelector<import('happy-dom').HTMLTextAreaElement>('#correction-custom')?.value).toBe('Keep proper names.');
   } finally { await m.h.cleanup(); }
 });
+
+const changeTo = (sequence: number, hosted: unknown) => ({ ...status(sequence, 'unavailable'), hosted }) as PolishEnvelope;
+
+for (const [modelId, provider, name, model] of hostedModels) {
+  test(`Live on ${model} needs its own choice, Allow and Use, and Final only replaces it the same way`, async () => {
+    const credentialGeneration = uuid(2, '9');
+    const live = { ...grant, modelId, provider, credentialGeneration, drafts: true };
+    let current = changeTo(0, null);
+    const m = await mount({
+      keys: async command => command === keyRead ? keys() : keys(2, { provider, presence: 'saved' }),
+      reply: async () => current
+    }, { providerKeySaved: { [groq]: true, [openai]: true } });
+    const described = (label: string) => m.action(label)!.getAttribute('aria-describedby')!.split(' ')
+      .map(id => m.h.target.querySelector('#' + id)!.textContent.replace(/\s+/g, ' ')).join(' ');
+    const expectCharge = (label: string) => {
+      expect(described(label)).toContain(`For this session, ${name} receives full drafts and the final text after Replacements for ${model}, even when transcription is local.`);
+      expect(described(label)).toContain('Correction timing: Live');
+      expect(described(label)).toContain(kept[modelId]);
+      expect(described(label)).toContain('AI Correction sends no audio.');
+      expect(described(label)).toContain('Without words before Stop, Echo checks only the final text.');
+      expect(described(label)).toContain('Send the full changed draft while you speak, at most once every 5 seconds, starting after 5 seconds and 12 words. '
+        + 'Echo may also send the final text. Each request may cost money, even if you cancel.');
+    };
+    try {
+      await m.open();
+      await m.inspect(modelId);
+      expect(m.timing()).toBe('final');
+      expect(m.detail()).toContain('Send final text after Stop.');
+      const before = m.calls.length;
+      // The button still belongs to Final only until the page repaints.
+      m.button('#timing-live').click();
+      m.action('Allow ' + model)!.click();
+      await m.settle();
+      expect(m.keyCalls.at(-1)?.[0]).toBe(keyRead);
+      expect(m.timing()).toBe('live');
+      expectCharge('Allow drafts and final text');
+      await m.press('Allow drafts and final text');
+      expectCharge(`Use ${model} · Live`);
+      expect(m.calls.slice(before)).toEqual([]);
+      expect(m.active()).toBe('polish-off');
+
+      // The other timing takes the permission back, and choosing Live again does not return it.
+      m.button('#timing-final').click();
+      m.action('Use')!.click();
+      await m.settle();
+      expect(m.action('Use')).toBeUndefined();
+      await m.choose('live');
+      expect(m.action('Use')).toBeUndefined();
+      expect(m.calls.slice(before)).toEqual([]);
+
+      await m.press('Allow drafts and final text');
+      current = changeTo(1, live);
+      const twice = m.action('Use')!;
+      twice.click();
+      twice.click();
+      await m.settle();
+      expect(m.calls.slice(before)).toEqual([['use_hosted_polish', {
+        modelId, provider, generation: uuid(0), credentialGeneration, consent: true, timing: 'live', draftConsent: true
+      }]]);
+      expect(m.active()).toBe('polish-' + modelId);
+      expect(m.detail()).toContain(`${model} · ${name} · Live · Active`);
+      expect(m.action('Allow') ?? m.action('Use')).toBeUndefined();
+
+      // Another timing is only a proposal until its own Use.
+      await m.press('Change timing');
+      expect(m.timing()).toBe('live');
+      expect(m.focus()?.id).toBe('timing-live');
+      expect(m.action('Allow')).toBeUndefined();
+      await m.choose('final');
+      expect(m.detail()).toContain(`${model} stays on Live until you allow and use another timing.`);
+      await m.press('Cancel');
+      expect(m.timing()).toBeUndefined();
+      expect(m.focus()?.id).toBe('change-timing');
+      await m.press('Change timing');
+      await m.choose('final');
+      await m.press('Allow ' + model);
+      expect(m.detail()).toContain(`${model} · ${name} · Live · Active`);
+      expect(m.calls).toHaveLength(before + 1);
+      current = changeTo(2, { ...live, drafts: false, grantId: uuid(2, 'a') });
+      await m.press('Use ' + model);
+      expect(m.calls.slice(before + 1)).toEqual([['use_hosted_polish', {
+        modelId, provider, generation: uuid(1), credentialGeneration, consent: true
+      }]]);
+      expect(m.detail()).toContain(`${model} · ${name} · Final only · Active`);
+    } finally { await m.h.cleanup(); }
+  });
+}
+
+test('whatever ends a proposal while its key is inspected also discards that Allow', async () => {
+  let seq = 0, version = 0;
+  let pending = Promise.withResolvers<CredentialSnapshot>();
+  const m = await mount({
+    keys: async command => command === keyRead ? keys(seq) : pending.promise,
+    reply: async () => status(version, 'unavailable')
+  });
+  const inspected = () => m.keyCalls.filter(([c]) => c === 'inspect_provider_credential').map(([, args]) => args);
+  try {
+    await m.open();
+    await m.inspect('gpt');
+    const ends: Record<string, () => unknown> = {
+      nothing: () => {},
+      model: async () => { await m.inspect('haiku'); await m.inspect('gpt'); },
+      page: async () => { await m.settings(); await m.open(); },
+      hidden: () => { m.h.hidden(true); m.h.hidden(false); },
+      recording: () => { m.state('recording'); m.state('idle'); },
+      status: () => m.publish(status(++version, 'unavailable')),
+      settings: () => m.commit({ language: version % 2 ? 'en' : 'es' }),
+      malformed: () => m.emitRaw({ ...status(++version, 'unavailable'), hosted: { ...grant, drafts: undefined } })
+    };
+    for (const [reason, end] of Object.entries(ends)) {
+      pending = Promise.withResolvers();
+      const generation = seq ? uuid(seq, '9') : uuid(0, '4');
+      await m.choose('live');
+      await m.press('Allow drafts');
+      expect(inspected().at(-1)).toEqual({ provider: 'groq', generation });
+      await end();
+      await m.settle();
+      pending.resolve(keys(++seq, { presence: 'saved' }));
+      await m.settle();
+      expect([reason, !!m.action('Use')]).toEqual([reason, reason === 'nothing']);
+      // The next round needs a key that Echo has not looked up.
+      m.emitKeys(keys(++seq));
+      await m.settle();
+      expect(m.action('Use')).toBeUndefined();
+      if (m.timing() === 'live') await m.choose('final');
+    }
+    expect(m.commands).not.toContain('use_hosted_polish');
+  } finally { await m.h.cleanup(); }
+});
+
+test('leaving or hiding the page drops the proposal, and coming back shows what native has', async () => {
+  let seq = 0;
+  let current = changeTo(1, null);
+  const m = await mount({
+    keys: async command => keys(command === keyRead ? seq : ++seq, { presence: 'saved' }),
+    reply: async () => current
+  });
+  const allowLive = async () => {
+    await m.choose('live');
+    await m.press('Allow drafts');
+    return m.action('Use')!;
+  };
+  try {
+    await m.open();
+    await m.inspect('gpt');
+    await m.press('Manage key');
+    let use = await allowLive();
+    const draft = m.draft('fixture');
+    use.click();
+    await m.settle();
+    expect(m.action('Use')).toBeUndefined();
+    use = await allowLive();
+    const reads = m.calls.filter(([c]) => c === read).length;
+    m.h.hidden(true);
+    use.click();
+    await m.settle();
+    expect(m.timing()).toBe('final');
+    expect(m.calls.filter(([c]) => c === read)).toHaveLength(reads);
+    // Another window turned Live on meanwhile, and its event never came.
+    current = changeTo(2, { ...grant, drafts: true });
+    m.h.hidden(false);
+    await m.settle();
+    expect(m.calls.filter(([c]) => c === read)).toHaveLength(reads + 1);
+    expect(draft.value).toHaveLength(7);
+    expect(m.detail()).toContain('GPT-OSS 20B · Groq · Live · Active');
+
+    await m.settings();
+    await m.open();
+    expect(m.detail()).toContain('GPT-OSS 20B · Groq · Live · Active');
+    await m.h.unmount();
+    m.h.mount({ initialState: { tab: 'polish' } });
+    await m.settle();
+    expect(m.active()).toBe('polish-gpt');
+    await m.inspect('haiku');
+    // The model in use says nothing about another one.
+    expect(m.timing()).toBe('final');
+    expect(m.detail()).toContain('GPT-OSS 20B · Groq · Live · Active');
+
+    // Off and Revoke work during a recording. Off keeps the permission without using it.
+    m.state('recording');
+    await m.settle();
+    current = changeTo(3, { ...grant, drafts: true, active: false });
+    await m.press('Turn off');
+    expect(m.detail()).toContain('GPT-OSS 20B · Groq · Live · Inactive');
+    expect(m.active()).toBe('polish-off');
+    current = changeTo(4, null);
+    await m.press('Revoke');
+    expect(m.detail()).not.toContain('Live · Inactive');
+    m.state('idle');
+    await m.settle();
+    await m.inspect('gpt');
+    expect(m.timing()).toBe('final');
+    expect(m.commands).not.toContain('use_hosted_polish');
+
+    // Echo restarted. Native numbers its statuses from the start again and has no permission.
+    await m.h.unmount();
+    current = unsupported;
+    m.h.mount({ initialState: { tab: 'polish' } });
+    await m.settle();
+    await m.inspect('gpt');
+    expect(m.active()).toBe('polish-off');
+    expect(m.timing()).toBe('final');
+    expect(m.action('Use') ?? m.action('Revoke')).toBeUndefined();
+  } finally { await m.h.cleanup(); }
+});
+
+test('a Use that fails or gets another permission than the one asked for needs a new Allow', async () => {
+  let version = 1, seq = 1;
+  const live = { ...grant, drafts: true };
+  let current = changeTo(version, null);
+  let answer: () => unknown = () => current;
+  const m = await mount({
+    keys: async () => keys(seq, { presence: 'saved' }),
+    reply: async command => (command === 'use_hosted_polish' ? answer() : current) as PolishEnvelope,
+    verify: async () => current
+  });
+  const start = async () => {
+    await m.choose('live');
+    await m.press('Allow drafts');
+    await m.press('Use');
+  };
+  const reads = () => m.calls.filter(([c]) => c === read).length;
+  try {
+    await m.open();
+    await m.inspect('gpt');
+    const wrong: (() => unknown)[] = [
+      () => { throw 'stale_generation'; },
+      () => changeTo(++version, { ...live, drafts: undefined }),
+      () => changeTo(++version, { ...live, drafts: false }),
+      () => changeTo(++version, { ...live, active: false }),
+      () => changeTo(++version, { ...live, credentialGeneration: uuid(7, '9') }),
+      () => changeTo(++version, { ...live, modelId: 'haiku', provider: 'anthropic' }),
+      () => changeTo(++version, null)
+    ];
+    for (const reply of wrong) {
+      answer = () => {
+        const value = reply();
+        // Native never answers a read with less than it has already said.
+        current = changeTo(version, null);
+        return value;
+      };
+      const before = reads();
+      await start();
+      expect(m.h.target.querySelector('#polish-details [role=alert]')?.textContent).toMatch(/allow access again/i);
+      expect(m.action('Use')).toBeUndefined();
+      expect(reads()).toBe(before + 1);
+      expect(m.active()).toBe('polish-off');
+      await m.publish(current = changeTo(++version, null));
+    }
+    // What native says after its reply counts, and the reply cannot replace it.
+    const late = Promise.withResolvers<PolishEnvelope>();
+    answer = () => late.promise;
+    await start();
+    const reply = changeTo(++version, live);
+    await m.publish(current = changeTo(++version, null));
+    late.resolve(reply);
+    await m.settle();
+    expect(m.active()).toBe('polish-off');
+    expect(m.action('Use')).toBeUndefined();
+    // The event can also come first with the very permission that was asked for.
+    const second = Promise.withResolvers<PolishEnvelope>();
+    answer = () => second.promise;
+    await start();
+    current = changeTo(++version, live);
+    await m.publish(current);
+    second.resolve(current);
+    await m.settle();
+    expect(m.detail()).toContain('GPT-OSS 20B · Groq · Live · Active');
+    expect(m.h.target.querySelector('#polish-details [role=alert]')).toBeNull();
+  } finally { await m.h.cleanup(); }
+});
+
+test('a permission that native describes wrongly is never shown or used, and the next read settles it', async () => {
+  const live = { ...grant, drafts: true };
+  const wrong: Record<string, unknown> = {
+    'no drafts': { ...live, drafts: undefined }, 'drafts as text': { ...live, drafts: 'true' }, 'no active': { ...live, active: undefined },
+    'another provider': { ...live, provider: 'openai' }, 'unknown model': { ...live, modelId: 'toString' },
+    'a bad grant': { ...live, grantId: 'grant' }, 'a bad key generation': { ...live, credentialGeneration: uuid(1, '9').replace('-4000-', '-1000-') },
+    'nothing at all': undefined
+  };
+  let version = 1;
+  let current: unknown = changeTo(version, null);
+  let pending: PromiseWithResolvers<PolishEnvelope> | undefined;
+  const m = await mount({
+    keys: async () => keys(1, { presence: 'saved' }),
+    reply: async () => pending ? pending.promise : current as PolishEnvelope
+  });
+  try {
+    await m.open();
+    await m.inspect('gpt');
+    for (const [reason, hosted] of Object.entries(wrong)) {
+      await m.choose('live');
+      await m.press('Allow drafts');
+      const use = m.action('Use')!;
+      pending = Promise.withResolvers();
+      m.emitRaw(changeTo(++version, hosted));
+      use.click();
+      await m.settle();
+      expect([reason, m.summary()]).toEqual([reason, 'Checking…']);
+      expect(m.action('Use') ?? m.action('Allow')).toBeUndefined();
+      const asked = pending;
+      pending = undefined;
+      asked.resolve(changeTo(++version, null));
+      await m.settle();
+      expect([reason, m.summary()]).toEqual([reason, 'Off']);
+      expect(m.timing()).toBe('final');
+    }
+    // An old status is old even when it is malformed.
+    await m.choose('live');
+    await m.press('Allow drafts');
+    m.emitRaw({ ...changeTo(version - 1, live), generation: 'x' });
+    await m.settle();
+    expect(m.action('Use')).toBeTruthy();
+    // Without a sequence it can be the newest there is. Native answers a read with the last status it had.
+    current = changeTo(version, null);
+    m.emitRaw({ ...changeTo(0, live), sequence: '9' });
+    await m.settle();
+    expect(m.action('Use')).toBeUndefined();
+
+    await m.publish(changeTo(++version, live));
+    expect(m.detail()).toContain('Live · Active');
+    current = changeTo(++version, { ...live, drafts: undefined });
+    m.emitRaw(current);
+    await m.settle();
+    expect(m.summary()).toBe('Unavailable');
+    expect(m.detail()).toContain('GPT-OSS 20B · Groq · Status unconfirmed');
+    expect(m.detail()).not.toContain('Live · Active');
+    expect(m.action('Allow') ?? m.action('Use') ?? m.action('Change timing')).toBeUndefined();
+    // Turning off stays possible while the status is in doubt.
+    expect(m.action('Turn off')?.disabled).toBeFalse();
+    current = changeTo(version, { ...live, drafts: false });
+    await m.press('Retry connection');
+    expect(m.detail()).toContain('GPT-OSS 20B · Groq · Final only · Active');
+    expect(m.commands).not.toContain('use_hosted_polish');
+  } finally { await m.h.cleanup(); }
+});
+
+test('Custom instructions for a model in use are confirmed for the timing it has, not the one inspected', async () => {
+  let current = changeTo(1, { ...grant, drafts: true });
+  const custom = 'Keep all names.';
+  const m = await mount({
+    reply: async () => current,
+    preferences: async () => ({ revision: 3, strength: 'medium', custom }),
+    save: async () => ({ revision: 4, strength: 'custom', custom })
+  });
+  const warning = () => m.h.target.querySelector('#confirm-transfer')?.textContent;
+  try {
+    await m.open();
+    await m.inspect('haiku');
+    expect(m.timing()).toBe('final');
+    await m.click('#strength-custom');
+    await m.click('#save-strength');
+    expect(warning()).toContain('GPT-OSS 20B');
+    expect(warning()).toContain('Correction timing: Live');
+    expect(warning()).toContain('Each request may cost money, even if you cancel.');
+    expect(warning()).toContain(custom);
+    const confirm = m.button('#confirm-strength');
+    m.h.hidden(true);
+    confirm.click();
+    m.h.hidden(false);
+    await m.settle();
+    expect(warning()).toBeUndefined();
+    await m.click('#save-strength');
+    // The same model with another timing receives the words at other moments.
+    const stale = m.button('#confirm-strength');
+    current = changeTo(2, { ...grant, grantId: uuid(2, 'a') });
+    m.emitStatus(current);
+    stale.click();
+    await m.settle();
+    expect(m.correctionCalls.some(([command]) => command === 'save_polish_preferences')).toBeFalse();
+    await m.click('#save-strength');
+    expect(warning()).toContain('Correction timing: Final only');
+    await m.click('#confirm-strength');
+    expect(m.correctionCalls.find(([command]) => command === 'save_polish_preferences')?.[1])
+      .toMatchObject({ generation: uuid(2), confirmedGrantId: uuid(2, 'a'), custom });
+  } finally { await m.h.cleanup(); }
+});
+
+for (const drafts of [true, false]) {
+  test(`a Custom confirmation says ${drafts ? 'Live' : 'Final only'} everywhere while the other timing is only proposed`, async () => {
+    const custom = 'Keep all names.';
+    const m = await mount({
+      reply: async () => changeTo(1, { ...grant, drafts }),
+      preferences: async () => ({ revision: 3, strength: 'medium', custom })
+    });
+    const exact = () => m.h.target.querySelector('#correction-strength details')!.textContent;
+    const sent = { live: 'Full draft or final text', final: 'Final text only' };
+    const [now, proposed] = drafts ? ['live', 'final'] as const : ['final', 'live'] as const;
+    try {
+      await m.open();
+      await m.inspect('gpt');
+      await m.press('Change timing');
+      await m.choose(proposed);
+      expect(exact()).toContain(sent[proposed]);
+      await m.click('#strength-custom');
+      await m.click('#save-strength');
+      expect(m.h.target.querySelector('#confirm-transfer')!.textContent)
+        .toContain(`Correction timing: ${drafts ? 'Live' : 'Final only'}`);
+      expect(exact()).toContain(sent[now]);
+      expect(exact()).not.toContain(sent[proposed]);
+      // Without the question, the preview describes the proposal again.
+      await m.click('#confirm-transfer + div button');
+      expect(exact()).toContain(sent[proposed]);
+    } finally { await m.h.cleanup(); }
+  });
+}
+
+/** Every way a malformed status can reach the page. Each one makes 12 the newest sequence known. */
+const malformedSources = ['event', 'read', 'verification', 'Turn off', 'Revoke', 'Download', 'Use'] as const;
+for (const source of malformedSources) for (const active of [true, false]) {
+  if (source === 'Turn off' && !active) continue;
+  test(`a valid ${active ? 'active' : 'inactive'} status below a malformed one settles nothing: ${source}`, async () => {
+    const live = { ...grant, drafts: true, active };
+    const at = (sequence: number, hosted: unknown) => ({ ...status(sequence, 'missing'), hosted }) as PolishEnvelope;
+    const broken = at(12, { ...live, drafts: undefined });
+    // Use needs a page without a permission in use.
+    let current = at(10, source === 'Use' ? null : live);
+    let malformed = '';
+    const native: Native = {
+      keys: async () => keys(1, { presence: 'saved' }),
+      reply: async command => command === read && malformed !== 'read' ? current : malformed ? broken : current,
+      verify: async () => malformed === 'verification' ? broken : current
+    };
+    const m = await mount(native);
+    const reads = () => m.calls.filter(([command]) => command === read).length;
+    const reopen = async () => { m.h.hidden(true); m.h.hidden(false); await m.settle(); };
+    const expectDoubt = () => {
+      expect(m.summary()).toBe('Unavailable');
+      expect(m.detail()).not.toMatch(/Live · (Active|Inactive)/);
+      for (const label of ['Allow', 'Use', 'Change timing', 'Download']) expect(m.action(label)).toBeUndefined();
+      expect(m.active()).toBeUndefined();
+    };
+    try {
+      await m.open();
+      await m.inspect(source === 'Download' ? 'onivo' : 'gpt');
+      if (source === 'Use') {
+        await m.choose('live');
+        await m.press('Allow drafts');
+      }
+      malformed = source;
+      const before = reads();
+      if (source === 'event') {
+        current = at(11, live);
+        m.emitRaw(broken);
+        await m.settle();
+      } else if (source === 'read' || source === 'verification') await reopen();
+      else {
+        current = at(11, live);
+        await m.press(source);
+      }
+      // One read may follow, and a stale answer to it asks for no other.
+      expect(reads() - before).toBe(1);
+      expectDoubt();
+      malformed = '';
+      current = at(11, live);
+      await m.press('Retry connection');
+      expect(reads() - before).toBe(2);
+      expectDoubt();
+      await m.publish(at(11, live));
+      expectDoubt();
+      if (source !== 'Use') {
+        expect(m.action('Revoke')?.disabled).toBeFalse();
+        expect(m.action('Turn off')?.disabled).toBe(active ? false : undefined);
+      }
+
+      // Native reaches the sequence, and the page follows.
+      current = at(12, live);
+      await m.press('Retry connection');
+      expect(m.detail()).toContain(`GPT-OSS 20B · Groq · Live · ${active ? 'Active' : 'Inactive'}`);
+      expect(m.summary()).toBe(active ? 'On · GPT-OSS 20B' : 'Off');
+    } finally { await m.h.cleanup(); }
+  });
+}
+
+test('overlapping reads cannot settle a malformed status, and what arrived meanwhile still counts', async () => {
+  const live = { ...grant, drafts: true };
+  const answers: PromiseWithResolvers<PolishEnvelope>[] = [];
+  let last = changeTo(10, live);
+  let waits = false;
+  const m = await mount({
+    keys: async () => keys(1, { presence: 'saved' }),
+    reply: async () => {
+      if (!waits) return last;
+      answers.push(Promise.withResolvers());
+      return answers.at(-1)!.promise;
+    },
+    verify: async () => last
+  });
+  const answer = async (value: PolishEnvelope) => { answers.at(-1)!.resolve(last = value); await m.settle(); };
+  try {
+    await m.open();
+    await m.inspect('gpt');
+    expect(m.detail()).toContain('Live · Active');
+    waits = true;
+    // This read began before the malformed status, so it needs another one after it.
+    m.h.hidden(true);
+    m.h.hidden(false);
+    await m.settle();
+    expect(answers).toHaveLength(1);
+    m.emitRaw(changeTo(12, undefined));
+    await answer(changeTo(11, live));
+    expect(answers).toHaveLength(2);
+    expect(m.detail()).toContain('Status unconfirmed');
+    await answer(changeTo(12, live));
+    expect(m.detail()).toContain('Live · Active');
+    expect(answers).toHaveLength(2);
+
+    // Nobody knows where this one belongs, and Off arrives before the read that shall tell.
+    m.emitRaw({ ...changeTo(0, live), sequence: '13' });
+    await m.settle();
+    expect(answers).toHaveLength(3);
+    await m.publish(changeTo(14, null));
+    await answer(changeTo(13, live));
+    expect(m.detail()).not.toContain('Live · Active');
+    expect(m.action('Change timing')).toBeUndefined();
+    expect(answers).toHaveLength(4);
+    await answer(changeTo(14, null));
+    expect(m.summary()).toBe('Off');
+    expect(answers).toHaveLength(4);
+
+    // An equal sequence settles it as well, because the read began later.
+    m.emitRaw(null);
+    await m.settle();
+    expect(m.action('Allow')).toBeUndefined();
+    await answer(changeTo(14, null));
+    expect(m.action('Allow')).toBeTruthy();
+    expect(answers).toHaveLength(5);
+  } finally { await m.h.cleanup(); }
+});
+
+/** What puts a status at 10 in doubt while a command is still on its way, and a read that settles nothing. */
+const doubtful: Record<string, { sequence?: unknown; read: number | null; settled: number }> = {
+  'a malformed status': { sequence: 12, read: 11, settled: 12 },
+  'a malformed status without a sequence': { sequence: '12', read: 9, settled: 10 },
+  'a failed read': { read: null, settled: 10 }
+};
+for (const [cause, { sequence, read: stale, settled }] of Object.entries(doubtful)) {
+  for (const order of ['before the read', 'after the read', 'after recovery'] as const) {
+    test(`a local command refused ${order} cannot end the doubt from ${cause}`, async () => {
+      const live = { ...grant, drafts: true };
+      const at = (sequence: number) => ({ ...status(sequence, 'missing'), hosted: live }) as PolishEnvelope;
+      const refused = Promise.withResolvers<PolishEnvelope>();
+      let reading: PromiseWithResolvers<PolishEnvelope> | undefined;
+      let current = at(10);
+      const m = await mount({
+        keys: async () => keys(1, { presence: 'saved' }),
+        reply: async command => command === 'download_polish_model' ? refused.promise : reading ? reading.promise : current,
+        verify: async () => current
+      });
+      const reads = () => m.calls.filter(([command]) => command === read).length;
+      const refuse = async () => { refused.reject('busy'); await m.settle(); };
+      const expectDoubt = async () => {
+        expect(m.summary()).toBe('Unavailable');
+        // The refused model, another hosted model and the one in use.
+        for (const id of ['onivo', 'haiku', 'gpt']) {
+          await m.inspect(id);
+          const offered = ['Allow', 'Use', 'Change timing', 'Download'].filter(label => m.action(label));
+          expect([id, offered]).toEqual([id, []]);
+        }
+        expect(m.detail()).toContain('Status unconfirmed');
+        for (const label of ['Turn off', 'Revoke']) expect(m.action(label)?.disabled).toBeFalse();
+      };
+      const recover = async () => {
+        current = at(settled);
+        await m.press('Retry connection');
+      };
+      try {
+        await m.open();
+        await m.inspect('onivo');
+        await m.press('Download');
+        await m.inspect('gpt');
+        const before = reads();
+        const asked = reading = Promise.withResolvers();
+        if (sequence === undefined) { m.h.hidden(true); m.h.hidden(false); }
+        else m.emitRaw({ ...at(12), sequence, hosted: { ...live, drafts: undefined } });
+        await m.settle();
+        if (order === 'before the read') await refuse();
+        reading = undefined;
+        if (stale === null) asked.reject('unreachable');
+        else asked.resolve(at(stale));
+        await m.settle();
+        if (order === 'after the read') await refuse();
+        await expectDoubt();
+        expect(reads() - before).toBe(1);
+
+        await recover();
+        if (order === 'after recovery') await refuse();
+        expect(m.detail()).toContain('GPT-OSS 20B · Groq · Live · Active');
+        expect(m.action('Change timing')?.disabled).toBeFalse();
+        expect(reads() - before).toBe(2);
+      } finally { await m.h.cleanup(); }
+    });
+  }
+}
+
+for (const active of [true, false]) {
+  test(`a read below the newest known sequence cannot place an unnumbered malformed status: ${active ? 'active' : 'inactive'}`, async () => {
+    const live = { ...grant, drafts: true, active };
+    let current = changeTo(10, live);
+    const m = await mount({
+      keys: async () => keys(1, { presence: 'saved' }), reply: async () => current, verify: async () => current
+    });
+    const reads = () => m.calls.filter(([command]) => command === read).length;
+    const unnumbered = async () => { m.emitRaw({ ...changeTo(0, live), sequence: undefined }); await m.settle(); };
+    const expectDoubt = (count: number) => {
+      expect(m.summary()).toBe('Unavailable');
+      expect(m.action('Allow') ?? m.action('Use') ?? m.action('Change timing')).toBeUndefined();
+      expect(m.action('Revoke')?.disabled).toBeFalse();
+      // Every status that came asked for one read at most.
+      expect(reads()).toBe(count);
+    };
+    const expectSettled = (count: number) => {
+      expect(m.detail()).toContain(`GPT-OSS 20B · Groq · Live · ${active ? 'Active' : 'Inactive'}`);
+      expect(m.action(active ? 'Change timing' : 'Allow')?.disabled).toBeFalse();
+      expect(reads()).toBe(count);
+    };
+    try {
+      await m.open();
+      await m.inspect('gpt');
+      const before = reads();
+      expectSettled(before);
+      current = changeTo(9, live);
+      await unnumbered();
+      expectDoubt(before + 1);
+      // This event may be older than the malformed one. The read it asks for is still below it.
+      m.emitRaw(changeTo(11, live));
+      await m.settle();
+      expectDoubt(before + 2);
+      current = changeTo(10, live);
+      await m.press('Retry connection');
+      expectDoubt(before + 3);
+      current = changeTo(11, live);
+      await m.press('Retry connection');
+      expectSettled(before + 4);
+
+      // The newest known sequence can come from a malformed status as well.
+      current = changeTo(12, live);
+      m.emitRaw(changeTo(13, undefined));
+      await m.settle();
+      await unnumbered();
+      expectDoubt(before + 6);
+      m.emitRaw(changeTo(14, live));
+      await m.settle();
+      expectDoubt(before + 7);
+      // What Revoke answers needs a read too, and that one settles it.
+      current = changeTo(15, null);
+      await m.press('Revoke');
+      expect(m.summary()).toBe('Off');
+      expect(m.action('Allow')?.disabled).toBeFalse();
+      expect(reads()).toBe(before + 8);
+    } finally { await m.h.cleanup(); }
+  });
+}
+
+test('only the inspection of its own key may change a key while an Allow lasts', async () => {
+  let seq = 0;
+  let others = 0;
+  let pending = Promise.withResolvers<CredentialSnapshot>();
+  /** The rows as they are now. Every step has a later sequence. */
+  const now = (own: number, changes: Partial<CredentialSnapshot> = {}): CredentialSnapshot => {
+    const next = keys(own, { presence: changes.operation ? 'unknown' : 'saved' });
+    if (others) next.entries.find(e => e.provider === 'openai')!.generation = uuid(others, '8');
+    return { ...next, ...changes, sequence: ++seq };
+  };
+  const inspecting = { operation: operation(1, 'checking').operation };
+  const m = await mount({ keys: async command => command === keyRead ? keys() : pending.promise });
+  let own = 0;
+  /** Another key each time, which Echo has not looked up. */
+  const fresh = async () => {
+    const next = now(++own);
+    next.entries.find(e => e.provider === 'groq')!.presence = 'unknown';
+    m.emitKeys(next);
+    await m.settle();
+    pending = Promise.withResolvers();
+    await m.press('Allow');
+    expect(m.action('Use')).toBeUndefined();
+  };
+  try {
+    await m.open();
+    await m.inspect('gpt');
+    const during: Record<string, () => void> = {
+      'its own start': () => m.emitKeys(now(++own, inspecting)),
+      'the same rows again': () => { m.emitKeys(now(++own, inspecting)); m.emitKeys(now(own, inspecting)); },
+      'its own finish': () => {
+        m.emitKeys(now(++own, inspecting));
+        const finished = now(++own);
+        m.emitKeys(finished);
+        pending.resolve(finished);
+      },
+      'another key': () => { others++; m.emitKeys(now(++own, inspecting)); },
+      'another key in the reply': () => { m.emitKeys(now(++own, inspecting)); others++; },
+      'its own key outside the inspection': () => { m.emitKeys(now(++own, inspecting)); m.emitKeys(now(++own)); },
+      'a second start': () => { m.emitKeys(now(++own, inspecting)); m.emitKeys(now(++own, inspecting)); }
+    };
+    const allowed = ['its own start', 'the same rows again', 'its own finish'];
+    for (const [reason, change] of Object.entries(during)) {
+      await fresh();
+      change();
+      await m.settle();
+      pending.resolve(now(++own));
+      await m.settle();
+      expect([reason, !!m.action('Use')]).toEqual([reason, allowed.includes(reason)]);
+    }
+
+    // After Allow, the same rows keep it and another key ends it, also before the page repaints.
+    await m.press('Allow');
+    m.emitKeys(now(own));
+    await m.settle();
+    const use = m.action('Use')!;
+    others++;
+    m.emitKeys(now(own));
+    use.click();
+    await m.settle();
+    expect(m.action('Use')).toBeUndefined();
+    expect(m.commands).not.toContain('use_hosted_polish');
+    await m.press('Allow');
+    await m.press('Use');
+    expect(m.commands).toContain('use_hosted_polish');
+  } finally { await m.h.cleanup(); }
+});
+
+for (const editing of [false, true]) {
+  test(`Cancel ${editing ? 'in the key editor' : 'beside the key'} ends the Allow at once, whatever native answers`, async () => {
+    let seq = 0;
+    let inspection = Promise.withResolvers<CredentialSnapshot>();
+    let cancelling = Promise.withResolvers<CredentialSnapshot>();
+    const m = await mount({ keys: async command => command === keyRead ? keys()
+      : command === 'cancel_provider_credential' ? cancelling.promise : inspection.promise });
+    const found = () => keys(++seq, { presence: 'saved' });
+    try {
+      await m.open();
+      await m.inspect('gpt');
+      if (editing) await m.press('Manage key');
+      const orders: Record<string, (cancel: HTMLButtonElement) => Promise<void>> = {
+        'the inspection answers first': async cancel => {
+          cancel.click();
+          inspection.resolve(found());
+          await m.settle();
+          expect(!!m.action('Use')).toBeFalse();
+          cancelling.resolve(operation(seq, 'cancelling'));
+        },
+        'the cancellation fails': async cancel => {
+          cancel.click();
+          cancelling.reject('committed');
+          await m.settle();
+          inspection.resolve(found());
+        },
+        'the inspection had finished': async cancel => {
+          // The operation is over, but the page still shows its Cancel.
+          const finished = found();
+          m.emitKeys(finished);
+          cancel.click();
+          inspection.resolve(finished);
+        },
+        'the cancellation works': async cancel => {
+          cancel.click();
+          cancelling.resolve(operation(++seq, 'cancelling'));
+          await m.settle();
+          inspection.resolve({ ...keys(++seq), errorCode: 'cancelled' });
+        }
+      };
+      for (const [order, run] of Object.entries(orders)) {
+        inspection = Promise.withResolvers();
+        cancelling = Promise.withResolvers();
+        m.emitKeys(keys(++seq));
+        await m.settle();
+        await m.choose('live');
+        await m.press('Allow drafts');
+        m.emitKeys(operation(++seq, 'checking'));
+        await m.settle();
+        const cancel = m.h.target.querySelector<HTMLButtonElement>(`${editing ? '.key-editor ' : ''}[data-operation]`)!;
+        await run(cancel);
+        await m.settle();
+        expect([order, !!m.action('Use')]).toEqual([order, false]);
+        expect(m.h.target.querySelector('#polish-details [role=alert]')?.textContent)
+          .toBe(order === 'the cancellation works' ? 'Cancelled. The key didn’t change.' : undefined);
+        // The user can allow it again.
+        if (order === 'the cancellation works') continue;
+        await m.press('Allow drafts');
+        expect(m.action('Use')).toBeTruthy();
+      }
+      expect(m.commands).not.toContain('use_hosted_polish');
+    } finally { await m.h.cleanup(); }
+  });
+}

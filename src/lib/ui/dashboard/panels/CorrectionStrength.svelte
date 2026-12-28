@@ -4,6 +4,7 @@
   import { getDashboardContext } from '../context';
   import { languages, strengths } from './correction-controller';
   import type { PolishController } from './polish-controller';
+  import { grantTiming } from './hosted-polish-controller';
   import { models } from './polish-catalog';
   import CorrectionDisclosure from './CorrectionDisclosure.svelte';
 
@@ -13,6 +14,8 @@
   const view = $derived(controller.view);
   const inspected = $derived(polish.state.inspected);
   const grant = $derived(polish.state.status?.hosted);
+  /** The question is about the permission in use, whatever timing is proposed meanwhile. */
+  const timing = $derived(view.confirmation && grant?.active ? grantTiming(grant) : polish.hosted.timing());
   const settings = $derived(ctx.settings());
   const language = $derived(settings.languageMode === 'fixed'
     ? languageNames[settings.language as LanguageId] ?? settings.language
@@ -87,7 +90,7 @@
       <textarea id="correction-custom" bind:this={editor} rows="4" spellcheck="false" autocomplete="off"
         disabled={view.saving} value={view.custom} aria-invalid={!!error} aria-describedby="custom-help custom-limit custom-error"
         oninput={e => controller.edit('custom', e.currentTarget.value)}></textarea>
-      <p id="custom-help">Saved on this device. Hosted models receive these instructions with your final text. Leave out secrets.</p>
+      <p id="custom-help">Saved on this device. A hosted model receives these instructions with your final text, and with each draft if you allow Live. Leave out secrets.</p>
       <div>
         <p id="custom-limit" class:error={remaining !== null && remaining < 0}>
           {#if remaining !== null}
@@ -116,7 +119,8 @@
         <summary>{preview.eligible ? 'Exact instructions' : view.strength === 'custom' ? 'Custom (not sent)' : 'Preset (not sent)'} · {models[inspected].name} · {languages[preview.language]}{dirty ? ' · Draft' : ''}</summary>
         {#if preview.eligible}
           <p>System</p><pre>{preview.system}</pre>
-          <p>{inspected === 's1' || inspected === 'onivo' ? 'Current group only' : 'Final text only'}</p><pre>{preview.userTemplate}</pre>
+          <p>{inspected === 's1' || inspected === 'onivo' ? 'Current group only'
+            : timing === 'live' ? 'Full draft or final text' : 'Final text only'}</p><pre>{preview.userTemplate}</pre>
         {:else}
           <p>No instructions are sent with this language setting.</p>
           {#if view.strength !== 'custom'}<pre>{preview[view.strength]}</pre>{/if}
@@ -133,7 +137,7 @@
       </p>
       {#if polish.state.status?.operationId}<p>Wait for setup or download to finish before saving.</p>{/if}
       {#if view.confirmation && grant?.active && preview}
-        <CorrectionDisclosure id="confirm-transfer" model={grant.modelId}
+        <CorrectionDisclosure id="confirm-transfer" model={grant.modelId} timing={grantTiming(grant)}
           instructions={{ strength: 'custom', custom: view.custom }} language={preview.language} />
         <div class="bar">
           <button type="button" bind:this={cancel} onclick={() => { heading.focus(); view.confirmation = null; }}>Keep editing</button>
@@ -156,6 +160,7 @@
   #correction-strength { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; margin: 10px 4px 0; color: var(--echo-fg-2); font: var(--t-meta); text-shadow: var(--echo-field-halo); }
   .read-error { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
   .read-error p { flex: 1 1 280px; }
+  .bar button { scroll-margin: 6px; }
   .bar, .options, label { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; }
   #strength-label, label { color: var(--echo-fg); font: var(--t-label); }
   #correction-languages { margin-left: auto; }

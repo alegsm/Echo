@@ -99,6 +99,8 @@ export function createKeyController(ctx: KeyContext, state: KeyState, client: Pr
   /** Changes when the draft or the question ends, so that nothing asked before it is written. */
   let turn = 0;
   let disposed = false;
+  /** Each new row of the key that `inspect` is reading, and whether an inspection had just begun. */
+  let renewals: { generation?: string; began: boolean }[] = [];
   let unlisten: (() => void) | undefined;
 
   const entry = (provider: KeyProvider) => state.snapshot?.entries.find(row => row.provider === provider);
@@ -170,7 +172,14 @@ export function createKeyController(ctx: KeyContext, state: KeyState, client: Pr
     if (disposed || (state.snapshot && next.sequence <= state.snapshot.sequence)) return;
     const provider = editor && keyCompany(editor.use);
     const before = provider && entry(provider);
+    const inspected = state.pending?.kind === 'inspect' ? entry(state.pending.provider) : undefined;
     state.snapshot = next;
+    if (inspected && inspected.generation !== entry(inspected.provider)?.generation) {
+      renewals.push({
+        generation: entry(inspected.provider)?.generation,
+        began: next.operation?.action === 'inspect' && next.operation.provider === inspected.provider
+      });
+    }
     state.unavailable = false;
     if (next.operation?.operationId !== state.cancelling) state.cancelling = null;
     // Echo's own operation renews the row. Any other change makes the draft and question stale.
@@ -212,10 +221,10 @@ export function createKeyController(ctx: KeyContext, state: KeyState, client: Pr
   }
 
   /** Reads the key once from the OS store. Every change to a key needs a current inspection. */
-  async function inspectRow(provider: KeyProvider): Promise<CredentialEntry | Outcome> {
+  async function inspectRow(provider: KeyProvider, known = entry(provider)): Promise<CredentialEntry | Outcome> {
     const name = companyName(provider);
-    if (!entry(provider)) await refresh();
-    const row = entry(provider);
+    if (!known) await refresh();
+    const row = known ?? entry(provider);
     if (!row) return failed(readFailed(name));
     const reply = await send(client.inspect(row));
     const code = typeof reply === 'string' ? reply : reply.errorCode;
@@ -489,14 +498,19 @@ export function createKeyController(ctx: KeyContext, state: KeyState, client: Pr
         ...await (use.kind === 'speech' ? checkSpeech(use.id) : checkCorrection(use.id)), focus: 'check'
       }));
     },
-    /** Reads a key for permission to use it. Answers with the row, or with what went wrong. */
-    async inspect(provider: KeyProvider) {
+    /** Reads the key of `row` for permission to use it. Answers with its new row, or with what went wrong. */
+    async inspect(row: CredentialEntry) {
       if (locked()) return;
+      const { provider } = row;
       state.pending = { kind: 'inspect', provider };
       state.operation.busy = true;
+      renewals = [];
       try {
-        const row = await tellEnded(provider, () => inspectRow(provider));
-        return 'presence' in row ? row : row.message;
+        const found = await tellEnded(provider, () => inspectRow(provider, row));
+        if (!('presence' in found)) return found.message;
+        // Rust renews the row once when the inspection begins and once when it ends. Any other change is not its own.
+        const [first, ...more] = renewals.filter(({ generation }) => generation !== found.generation);
+        return more.length || first?.began === false ? readFailed(companyName(provider)) : found;
       } finally {
         state.pending = null;
         state.operation.busy = false;

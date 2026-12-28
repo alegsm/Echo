@@ -20,10 +20,8 @@ use crate::services::credentials::polish::{KeyMetadata, KeyRef, ResolvedKey};
 use crate::services::credentials::CredentialService;
 use crate::services::dictation::fallback::{Failure, Fallback, Open};
 use crate::services::dictation::live::{self, LiveControl, LiveInput, LivePublisher, LiveRun};
-#[cfg(test)]
-use crate::services::dictation::AcceptDraft;
 use crate::services::dictation::{
-    ActiveJob, DispatchGate, FrozenJobSettings, JobRequest, KeyFuture, LocalRecovery,
+    AcceptDraft, ActiveJob, DispatchGate, FrozenJobSettings, JobRequest, KeyFuture, LocalRecovery,
     SegmentProvider, SegmentPublisher, SegmentedDictation, StartJob, SttJobError, SttJobErrorCode,
     SttJobStage,
 };
@@ -1081,10 +1079,9 @@ pub(crate) fn prepare_live(
     };
     #[cfg(test)]
     let confirmed = async { confirmed.await && confirmation.await };
-    #[cfg(not(test))]
-    let drafts = None;
+    let drafts = draft_target(reservation);
     #[cfg(test)]
-    let drafts = draft_consumer(app, reservation);
+    let drafts = observed(app, reservation, drafts);
     let work_epoch = dictations.work_epoch.clone();
     *dictations.live_start() = Some(PendingLive {
         reservation: named,
@@ -1111,37 +1108,50 @@ pub(crate) fn prepare_live(
     Some(input)
 }
 
-/// Lets the text of a recording that is sent in pieces be corrected while the user speaks. Nothing
-/// in the app takes the answers yet, so it prepares nothing there.
+/// Lets the text of a recording that is sent in pieces be corrected while the user speaks, if its
+/// frozen settings allow it.
 pub(crate) fn prepare_drafts(
     app: &AppHandle<impl tauri::Runtime>,
     reservation: &CaptureReservation,
 ) -> Option<Arc<RegularDrafts>> {
-    #[cfg(not(test))]
-    let accept = None;
+    if reservation.live.is_some() {
+        // `prepare_live` has set up its drafts already.
+        return None;
+    }
+    let accept = draft_target(reservation);
     #[cfg(test)]
-    let accept = match &reservation.live {
-        // `prepare_live` has asked for it already.
-        Some(_) => None,
-        None => draft_consumer(app, reservation),
-    };
+    let accept = observed(app, reservation, accept);
     let accept = accept?;
     app.state::<DesktopAudioCapture>()
         .prepare_drafts(reservation, accept)
 }
 
-/// What the app of one test has that takes the answers for each recording.
+/// Where the answers to the drafts of this recording go. `None` unless the overlay dictates it and
+/// its frozen settings hold a permission for drafts that has not ended.
+fn draft_target(reservation: &CaptureReservation) -> Option<AcceptDraft> {
+    let ready = &reservation.route.as_ref()?.correction.as_ref()?.ready;
+    let is_dictated = reservation.owner.as_str() == "overlay"
+        && reservation.purpose == crate::audio::CapturePurpose::PushToTalk;
+    (is_dictated && ready.gets_drafts() && !ready.revoked()).then_some(AcceptDraft::Preview)
+}
+
+/// Observes the answers for each recording of the app of one test.
 #[cfg(test)]
 pub(crate) struct DraftConsumer(pub Box<dyn Fn(&str) -> AcceptDraft + Send + Sync>);
 
-/// Whoever takes the answers for this recording. It is asked once for each.
+/// The observer of this recording in place of its `target`, if the test has one. It is asked once for
+/// each recording with drafts, and it cannot give drafts to any other.
 #[cfg(test)]
-fn draft_consumer(
+fn observed(
     app: &AppHandle<impl tauri::Runtime>,
     reservation: &CaptureReservation,
+    target: Option<AcceptDraft>,
 ) -> Option<AcceptDraft> {
-    let consumer = app.try_state::<DraftConsumer>()?;
-    Some((consumer.0)(&reservation.intent_id))
+    let target = target?;
+    Some(match app.try_state::<DraftConsumer>() {
+        Some(consumer) => (consumer.0)(&reservation.intent_id),
+        None => target,
+    })
 }
 
 /// Forgets a live start whose capture did not begin.

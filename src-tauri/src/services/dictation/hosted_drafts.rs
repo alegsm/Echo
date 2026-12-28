@@ -2,8 +2,9 @@
 //! at a time. It knows nothing of how the speech is transcribed: whoever makes the drafts gives a
 //! `DraftFeed`, and whoever records gives a `Recording`. Speech makes them through a `DraftSource`,
 //! in a live recording and in `regular` alike. `preview` shows the edits, and the dictation keeps the
-//! last valid answer for its release. The app asks for none yet.
+//! last valid answer for its release.
 
+#[cfg(test)]
 mod consumer;
 mod preview;
 mod regular;
@@ -27,6 +28,7 @@ use super::{ActiveJob, SegmentState, SegmentedDictation};
 use crate::services::polish::{words, Correction, Dispatch, Edit, Evaluation, Language};
 use crate::services::transcription_jobs::Newest;
 use crate::storage::MAX_TRANSCRIPT_BYTES;
+#[cfg(test)]
 use consumer::Consumer;
 pub(crate) use preview::DraftTag;
 pub(super) use preview::Preview;
@@ -168,10 +170,20 @@ impl Accepted {
     }
 }
 
-/// Gets the edit of the draft that is still the latest, or `None` when the model gave the same text
-/// back. It is called without any lock, on a thread that is there for this alone, and may end the
-/// recording.
-pub(crate) type AcceptDraft = Arc<dyn Fn(&DraftRevision, Option<Edit>) + Send + Sync>;
+/// Who gets the answers beside the release.
+#[derive(Clone)]
+pub(crate) enum AcceptDraft {
+    /// The overlay shows each edit of the draft that is still the latest.
+    Preview,
+    /// The same, once a test was told of the edit, or of `None` when the model gave the same text back.
+    /// The test is told without any lock, on a thread that is there for this alone, and may end the
+    /// recording.
+    #[cfg(test)]
+    Observer(Arc<Observe>),
+}
+
+#[cfg(test)]
+pub(crate) type Observe = dyn Fn(&DraftRevision, Option<Edit>) + Send + Sync;
 
 pub(crate) struct DraftFeed {
     /// Holds only the latest one, so a slow answer never holds up the speech. Closing it ends the
@@ -199,6 +211,7 @@ struct Fence {
     newest: Newest,
     is_open: Box<dyn Fn() -> bool + Send + Sync>,
     feed: DraftFeed,
+    #[cfg(test)]
     consumer: Consumer,
     preview: Arc<Preview>,
     /// The one place for a request. It is taken only from before a request until that has let go of
@@ -288,12 +301,6 @@ impl Fence {
         });
         true
     }
-
-    /// Whoever takes the result of `now`, if that may still be used.
-    fn receiver(&self, now: &DraftRevision) -> Option<AcceptDraft> {
-        let state = self.run.state.lock().ok()?;
-        (self.takes_answer(&state, now)).then(|| self.feed.accept.clone())
-    }
 }
 
 fn takes_drafts(state: &SegmentState) -> bool {
@@ -340,6 +347,7 @@ impl SegmentedDictation {
             newest,
             is_open,
             feed,
+            #[cfg(test)]
             consumer: Consumer::default(),
             preview,
             turn: Arc::new(Semaphore::new(1)),
@@ -438,13 +446,16 @@ async fn send_drafts(fence: &Arc<Fence>, confirmed: Instant) {
         let shown = edit
             .as_ref()
             .and_then(|edit| fence.preview.edited(&now, edit.text()));
-        if is_valid
-            && fence.keep(&now, language, &edit)
-            && fence.consumer.tell(fence, &now, edit).await
-        {
-            if let Some(shown) = shown {
-                fence.preview.correct(shown);
-            }
+        if !is_valid || !fence.keep(&now, language, &edit) {
+            continue;
+        }
+        let may_show = match &fence.feed.accept {
+            AcceptDraft::Preview => true,
+            #[cfg(test)]
+            AcceptDraft::Observer(_) => fence.consumer.tell(fence, &now, edit).await,
+        };
+        if let Some(shown) = shown.filter(|_| may_show) {
+            fence.preview.correct(shown);
         }
     }
 }

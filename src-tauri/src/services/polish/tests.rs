@@ -1872,11 +1872,16 @@ pub(super) mod hosted {
             f
         }
 
-        /// The user allowed drafts as well, which only tests can ask for.
+        /// The user allowed drafts as well.
         pub fn live(model: HostedModel) -> Self {
             let f = Self::new(destination(model).1);
             f.activate_live(model);
             f
+        }
+
+        /// The key of `model` is saved and AI Correction is off.
+        pub fn off_for(model: HostedModel) -> Self {
+            Self::new(destination(model).1)
         }
 
         fn new(address: KeyAddress) -> Self {
@@ -1999,15 +2004,14 @@ pub(super) mod hosted {
         }
         /// The active permission, as a dictation holds it.
         fn grant(&self, model: HostedModel) -> (Grant, Reader) {
+            let shown = json!(self.status())["hosted"].clone();
             let grant = Grant {
                 model_id: model,
                 provider: model.provider(),
                 credential_generation: self.generation.clone(),
-                grant_id: json!(self.status())["hosted"]["grantId"]
-                    .as_str()
-                    .unwrap()
-                    .into(),
+                grant_id: shown["grantId"].as_str().unwrap().into(),
                 active: true,
+                drafts: shown["drafts"].as_bool().unwrap(),
             };
             let reader = self
                 .credentials

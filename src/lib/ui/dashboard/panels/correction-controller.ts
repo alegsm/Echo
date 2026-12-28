@@ -1,4 +1,6 @@
-import type { PolishClient, PolishEnvelope, PolishPreferences, PromptPreview, Strength } from '#lib/runtime/desktop/polish-client.ts';
+import {
+  MalformedStatus, type PolishClient, type PolishEnvelope, type PolishPreferences, type PromptPreview, type Strength
+} from '#lib/runtime/desktop/polish-client.ts';
 import type { DashboardContext } from '../context';
 import type { PolishState } from './polish-controller';
 
@@ -35,7 +37,7 @@ export function initialEditor(): Editor {
 
 export function createCorrectionController(ctx: DashboardContext, page: PolishState, client: PolishClient,
   visible: () => boolean, locked: () => boolean, accept: (next: PolishEnvelope) => void,
-  refreshStatus: () => Promise<void>, hostedBusy: () => boolean) {
+  distrust: (status: MalformedStatus) => boolean, refreshStatus: () => Promise<void>, hostedBusy: () => boolean) {
   const view = page.editor;
   let readId = 0;
   let disposed = false;
@@ -107,9 +109,8 @@ export function createCorrectionController(ctx: DashboardContext, page: PolishSt
       if (!current() || id !== readId) return;
       // A missed status event must never pair newer instructions with an older grant.
       const after = await client.read();
-      if (!current() || id !== readId) return;
       accept(after);
-      if (id !== readId) return;
+      if (!current() || id !== readId) return;
       if (after.generation !== generation || page.status.generation !== generation) {
         view.failed = true;
         return;
@@ -120,8 +121,12 @@ export function createCorrectionController(ctx: DashboardContext, page: PolishSt
       }
       view.saved = saved;
       view.generation = generation;
-    } catch {
-      if (current() && id === readId) view.failed = true;
+    } catch (error) {
+      const malformed = error instanceof MalformedStatus;
+      if (malformed) distrust(error);
+      if (!current() || id !== readId) return;
+      view.failed = true;
+      if (malformed) page.localError = 'unreachable';
     } finally {
       if (current() && id === readId) {
         view.reading = false;

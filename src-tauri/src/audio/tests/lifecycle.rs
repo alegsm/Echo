@@ -2,6 +2,7 @@ use super::fixtures::*;
 use super::live::route;
 use crate::audio::*;
 use crate::services::dictation::live::{queue, LiveInput};
+use crate::services::dictation::AcceptDraft;
 use crate::services::polish::{Correction, HostedFixture, HostedModel, Ready};
 use futures_util::FutureExt;
 use std::sync::atomic::Ordering;
@@ -1911,7 +1912,7 @@ impl Drafted {
         let route = Arc::new(corrected_by(hosted.polish.ready()));
         reservation.route = Some(route.clone());
         let drafts = capture
-            .prepare_drafts(&reservation, Arc::new(|_, _| {}))
+            .prepare_drafts(&reservation, AcceptDraft::Preview)
             .expect("this recording may have drafts");
         reservation.drafts = Some(drafts.clone());
         let replacements = reservation.replacements.clone();
@@ -1976,7 +1977,7 @@ fn only_an_overlay_recording_in_pieces_with_a_permission_for_drafts_gets_them() 
                 "canceled" => capture.cancel_start(&reservation, "test"),
                 _ => {}
             }
-            let drafts = capture.prepare_drafts(&reservation, Arc::new(|_, _| {}));
+            let drafts = capture.prepare_drafts(&reservation, AcceptDraft::Preview);
             let is_prepared = matches!(case, "eligible" | "revoked before the reply");
             assert_eq!(drafts.is_some(), is_prepared, "{case}");
             if matches!(case, "live input" | "canceled") {

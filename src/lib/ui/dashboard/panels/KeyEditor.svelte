@@ -12,7 +12,11 @@
   import ProviderCheckLight from './ProviderCheckLight.svelte';
 
   /** A mounted editor belongs to one model. Its owner mounts another one for another model. */
-  let { use }: { use: KeyUse } = $props();
+  let { use, oncancel }: {
+    use: KeyUse;
+    /** Runs before a key operation is cancelled. */
+    oncancel?: () => void;
+  } = $props();
   const ctx = getDashboardContext();
   const keys = getKeys();
   const provider = $derived(keyCompany(use));
@@ -146,7 +150,10 @@
     {/if}
     {#if operation?.provider === provider && operation.phase === 'checking'}
       <button type="button" class="key-action" data-operation={operation.operationId} disabled={!!keys.state.cancelling}
-        onclick={event => void keys.cancel(event.currentTarget.dataset.operation)}>Cancel</button>
+        onclick={event => {
+          oncancel?.();
+          void keys.cancel(event.currentTarget.dataset.operation);
+        }}>Cancel</button>
     {/if}
   </div>
   <p class="check-result" role="status">{#if progress || result?.message}{#if progress || result?.tone}<span class="result-dot" class:loading={!!progress} class:success={!progress && result?.tone === 'success'} class:error={!progress && result?.tone === 'error'} aria-hidden="true"></span>{/if}{progress || result?.message}{/if}</p>

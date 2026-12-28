@@ -1,5 +1,5 @@
 //! What a permission for the drafts of a recording covers and how long, and what is noted of a
-//! hosted model that gets them. Only tests give that permission. Every provider here is a mock.
+//! hosted model that gets them. Every provider here is a mock.
 use super::*;
 use crate::services::dictation::usage::CorrectionStarts;
 use crate::storage::{CorrectionRequest, PolishPreferences, Strength};

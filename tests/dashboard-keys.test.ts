@@ -29,7 +29,7 @@ async function open({ items, item, allowed, ...saved }: Partial<EchoSettings> & 
   let settings: EchoSettings = { ...defaultSettings, languageMode: 'fixed', language: 'en', ...saved };
   const emit = (event: string, payload: unknown) => callbacks.get(listeners.get(event)!)?.({ payload });
   let polish: PolishEnvelope = { ...off, hosted: allowed ? {
-    modelId: allowed, provider: hostedProviders[allowed], credentialGeneration: id(4), grantId: id(5), active: true
+    modelId: allowed, provider: hostedProviders[allowed], credentialGeneration: id(4), grantId: id(5), active: true, drafts: false
   } : null };
   const native = nativeKeys({ items, item, settings: () => settings, emit,
     endPermission(company) {
@@ -550,7 +550,7 @@ test('a limited check leaves GPT-6 Luna in use after exactly one request', async
     const checks = m.commands.filter(([name]) => name.startsWith('probe_'));
     expect(checks.map(([name, args]) => [name, args.provider, args.modelId])).toEqual([['probe_correction_model', 'openai', 'luna']]);
     expect([inUse(), shown()]).toEqual(['polish-luna', 'On · GPT-6 Luna']);
-    expect(m.text()).toContain('GPT-6 Luna · OpenAI · Active');
+    expect(m.text()).toContain('GPT-6 Luna · OpenAI · Final only · Active');
     expect(m.permission()).toBe('openai');
     // Coming back reads the same permission again.
     await m.correction('haiku');

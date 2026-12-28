@@ -42,6 +42,8 @@ pub(crate) struct Grant {
     pub credential_generation: String,
     pub grant_id: String,
     pub active: bool,
+    /// Whether the model may also get drafts while the user speaks.
+    pub drafts: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

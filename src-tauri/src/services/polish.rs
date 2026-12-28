@@ -4,7 +4,7 @@ mod instructions;
 pub(crate) use instructions::{custom_capacity, custom_size, preview, Instructions, PromptPreview};
 mod manager;
 mod manifest;
-pub(crate) use manager::{Action, Envelope, Polish, WeakPolish};
+pub(crate) use manager::{Action, Envelope, LiveConsent, Polish, WeakPolish};
 pub(crate) use manifest::ModelId;
 #[cfg(test)]
 mod cases;

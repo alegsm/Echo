@@ -7,9 +7,7 @@ use std::sync::Arc;
 use futures_util::future::select;
 use tokio::sync::{watch, Semaphore};
 
-use super::{
-    send_drafts, Consumer, Draft, DraftFeed, DraftLink, DraftRevision, DraftSource, Fence, Preview,
-};
+use super::{send_drafts, Draft, DraftFeed, DraftLink, DraftRevision, DraftSource, Fence, Preview};
 use crate::audio::RegularDrafts;
 use crate::services::dictation::stitching::{self, strip_edge_ellipses, Origin, Piece};
 use crate::services::dictation::{
@@ -147,7 +145,8 @@ impl SegmentedDictation {
                     latest: latest.clone(),
                     accept: recording.accept(),
                 },
-                consumer: Consumer::default(),
+                #[cfg(test)]
+                consumer: Default::default(),
                 preview,
                 turn,
             });

@@ -4,7 +4,8 @@ use crate::providers::keys::KeyProvider;
 use crate::services::{
     credentials::CredentialService,
     polish::{
-        self, Action, Envelope, HostedModel, Instructions, Language, ModelId, Polish, PromptPreview,
+        self, Action, Envelope, HostedModel, Instructions, Language, LiveConsent, ModelId, Polish,
+        PromptPreview,
     },
 };
 use crate::storage::{
@@ -191,18 +192,41 @@ pub fn preview_polish_prompt<R: Runtime>(
     preview(payload.body()).map_err(Into::into)
 }
 
+/// The intent to use a hosted model, and what the user allowed beyond the final text. Drafts need
+/// their timing and their own consent together. Any other shape is refused, so nobody who asks for
+/// drafts gets a permission for the final text alone instead.
+fn hosted_consent(body: &InvokeBody) -> Result<(&Value, Option<LiveConsent>), &'static str> {
+    const FINAL: [&str; 5] = [
+        "modelId",
+        "provider",
+        "generation",
+        "credentialGeneration",
+        "consent",
+    ];
+    if let Ok(data) = fields(body, &FINAL) {
+        return match data["consent"] == true {
+            true => Ok((data, None)),
+            false => Err("invalid_request"),
+        };
+    }
+    let data = fields(body, &[&FINAL[..], &["timing", "draftConsent"]].concat())?;
+    let consent = LiveConsent {
+        final_text: data["consent"] == true,
+        drafts: data["draftConsent"] == true,
+    };
+    if data["timing"] != "live" || !consent.final_text || !consent.drafts {
+        return Err("invalid_request");
+    }
+    Ok((data, Some(consent)))
+}
+
 #[tauri::command]
 pub async fn use_hosted_polish<R: Runtime>(
     window: WebviewWindow<R>,
     payload: Request<'_>,
 ) -> Result<Envelope, String> {
     require_dashboard(&window)?;
-    let InvokeBody::Json(data) = payload.body() else {
-        return Err("invalid_request".into());
-    };
-    if data.as_object().is_none_or(|fields| fields.len() != 5) || data["consent"] != true {
-        return Err("invalid_request".into());
-    }
+    let (data, live) = hosted_consent(payload.body())?;
     let field = |key: &str| string(&data[key], 16);
     let model: HostedModel =
         serde_json::from_value(field("modelId")?.into()).map_err(|_| "invalid_request")?;
@@ -213,16 +237,17 @@ pub async fn use_hosted_polish<R: Runtime>(
     }
     let generation = uuid(data, "generation")?;
     let credential = uuid(data, "credentialGeneration")?;
-    window
-        .state::<Polish>()
-        .use_hosted(
-            &window.state::<CredentialService>(),
-            &window.state::<EchoStorage>(),
-            model,
-            &generation,
-            credential,
-        )
-        .map_err(Into::into)
+    let polish = window.state::<Polish>();
+    let credentials = window.state::<CredentialService>();
+    let storage = window.state::<EchoStorage>();
+    match live {
+        Some(consent) => {
+            let proof = (&*generation, credential);
+            polish.use_hosted_live(&credentials, &storage, model, proof, consent)
+        }
+        None => polish.use_hosted(&credentials, &storage, model, &generation, credential),
+    }
+    .map_err(Into::into)
 }
 
 #[tauri::command]
@@ -674,7 +699,8 @@ mod tests {
                 assert_eq!(
                     active["hosted"],
                     json!({"modelId":"gpt", "provider":"groq",
-                    "credentialGeneration":credential,"active":true,"grantId":grant})
+                    "credentialGeneration":credential,"active":true,"drafts":false,
+                    "grantId":grant})
                 );
                 change["confirmedGrantId"] = grant.clone();
                 let confirmed = save(change.clone()).unwrap();
@@ -688,8 +714,9 @@ mod tests {
                 assert_eq!(events.try_iter().last(), Some((active.clone(), true)));
                 assert!(!active.to_string().contains("sentinel"));
                 assert_eq!(get(), confirmed);
-                // Every proof is current, so only the shape or the window refuses these. The
-                // dashboard has no way to ask for drafts, and trying leaves the model in use.
+                // Every proof is current, so only the shape or the window refuses these. A request
+                // for drafts needs exactly the two fields of `live` below, and any other one leaves
+                // the model in use as it is.
                 let held = app.state::<Polish>().ready().unwrap();
                 let again = json!({"generation":active["generation"], "provider":"groq",
                     "modelId":"gpt", "credentialGeneration":credential, "consent":true});
@@ -714,9 +741,56 @@ mod tests {
                     other[key] = value;
                     assert_eq!(use_hosted(other), Err(json!("invalid_request")), "{key}");
                 }
+                let mut live = again.clone();
+                live["timing"] = json!("live");
+                live["draftConsent"] = json!(true);
+                for (key, value) in [
+                    ("timing", json!("final")),
+                    ("timing", json!("LIVE")),
+                    ("timing", json!(["live"])),
+                    ("timing", json!(true)),
+                    ("timing", Value::Null),
+                    ("draftConsent", json!(false)),
+                    ("draftConsent", json!("true")),
+                    ("draftConsent", json!(1)),
+                    ("draftConsent", json!({"drafts":true})),
+                    ("draftConsent", Value::Null),
+                    ("consent", json!(false)),
+                    ("consent", json!("true")),
+                    ("consent", json!({"final":true, "drafts":true})),
+                    ("consent", Value::Null),
+                    ("drafts", json!(true)),
+                    ("provider", json!("openai")),
+                    ("modelId", json!("luna")),
+                    ("generation", json!("00000000-0000-0000-0000-000000000000")),
+                    (
+                        "credentialGeneration",
+                        json!("00000000-0000-4000-8000-00000000000A"),
+                    ),
+                ] {
+                    let mut mixed = live.clone();
+                    mixed[key] = value;
+                    assert_eq!(use_hosted(mixed), Err(json!("invalid_request")), "{key}");
+                }
+                for key in live.as_object().unwrap().keys() {
+                    let mut short = live.clone();
+                    short.as_object_mut().unwrap().remove(key);
+                    assert_eq!(use_hosted(short), Err(json!("invalid_request")), "{key}");
+                    // Another field in its place, so only its name is wrong.
+                    let mut other = live.clone();
+                    other.as_object_mut().unwrap().remove(key);
+                    other["drafts"] = json!(true);
+                    assert_eq!(use_hosted(other), Err(json!("invalid_request")), "{key}");
+                }
+                let mut stale = live.clone();
+                stale["generation"] = first["generation"].clone();
+                assert_eq!(use_hosted(stale), Err(json!("stale_generation")));
                 let overlay = app.get_webview_window("overlay").unwrap();
-                let refused = invoke_from(&overlay, "use_hosted_polish", InvokeBody::Json(again));
-                assert!(refused.unwrap_err().to_string().contains("not allowed"));
+                for body in [again, live.clone()] {
+                    let refused =
+                        invoke_from(&overlay, "use_hosted_polish", InvokeBody::Json(body));
+                    assert!(refused.unwrap_err().to_string().contains("not allowed"));
+                }
                 assert_eq!(read(), active);
                 assert!(events.try_iter().next().is_none());
                 assert!(Arc::ptr_eq(&app.state::<Polish>().ready().unwrap(), &held));
@@ -726,6 +800,7 @@ mod tests {
                 let switch = json!({"generation":active["generation"], "provider":"openai",
                     "modelId":"luna", "credentialGeneration":openai, "consent":true});
                 assert_eq!(use_hosted(switch), Err(json!("busy")));
+                assert_eq!(use_hosted(live), Err(json!("busy")));
                 assert_eq!(read(), active);
                 let ready = app.state::<Polish>().ready().unwrap();
                 assert!(Arc::ptr_eq(&ready, &held));
@@ -763,9 +838,36 @@ mod tests {
                 assert_eq!(use_hosted(luna.clone()), Err(json!("stale_generation")));
                 assert_eq!(read()["hosted"], Value::Null);
                 luna["credentialGeneration"] = json!(openai);
-                let active = use_hosted(luna).unwrap();
+                let active = use_hosted(luna.clone()).unwrap();
                 assert_eq!(active["hosted"]["modelId"], "luna");
                 assert_eq!(active["hosted"]["provider"], "openai");
+                let gets_drafts = || app.state::<Polish>().ready().unwrap().gets_drafts();
+                // The status says what the model may get, and so does what recordings hold.
+                assert_eq!(active["hosted"]["drafts"], false);
+                assert!(!gets_drafts());
+                luna["generation"] = active["generation"].clone();
+                let mut live = luna.clone();
+                live["timing"] = json!("live");
+                live["draftConsent"] = json!(true);
+                let wider = use_hosted(live.clone()).unwrap();
+                let grant = &wider["hosted"]["grantId"];
+                assert_ne!(*grant, active["hosted"]["grantId"]);
+                assert_eq!(
+                    wider["hosted"],
+                    json!({"modelId":"luna", "provider":"openai", "credentialGeneration":openai,
+                        "active":true, "drafts":true, "grantId":grant})
+                );
+                assert!(gets_drafts());
+                assert_eq!(use_hosted(live), Err(json!("stale_generation")));
+                assert_eq!(read(), wider);
+                let off = json!({"generation":wider["generation"]});
+                let off = invoke("turn_off_polish", InvokeBody::Json(off)).unwrap();
+                assert_eq!(off["hosted"]["active"], false);
+                assert_eq!(off["hosted"]["drafts"], true);
+                luna["generation"] = off["generation"].clone();
+                let narrower = use_hosted(luna).unwrap();
+                assert_eq!(narrower["hosted"]["drafts"], false);
+                assert!(!gets_drafts());
                 let proof = json!({"generation":uuid::Uuid::new_v4().to_string()});
                 assert_eq!(
                     invoke("use_onivo", InvokeBody::Json(proof)),

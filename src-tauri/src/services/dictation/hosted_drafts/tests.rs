@@ -447,7 +447,7 @@ impl Rig {
             }
         });
         let taker = Arc::downgrade(&rig);
-        let accept: AcceptDraft = Arc::new(move |now, edit| {
+        let accept: Arc<Accept> = Arc::new(move |now, edit| {
             let _ = &alive;
             let rig = taker.upgrade().unwrap();
             // Whoever is called may use the dictation. Only the overlay's own thread may hold it for
@@ -498,7 +498,7 @@ impl Rig {
                     rig.told.tell(None, tag);
                 }
             }),
-            drafts: setup.has_feed.then_some(accept),
+            drafts: setup.has_feed.then_some(AcceptDraft::Observer(accept)),
             runtime: Handle::current(),
         });
         rig
@@ -1427,10 +1427,10 @@ fn the_last_draft_leaves_a_place_for_the_final_text() {
         };
         let feed_of_drafts = DraftFeed {
             latest,
-            accept: Arc::new(move |_, _| {
+            accept: AcceptDraft::Observer(Arc::new(move |_, _| {
                 tells.lock().unwrap().insert(std::thread::current().id());
                 count.note_return();
-            }),
+            })),
         };
         let preview = Preview::new(
             &rig.run,
@@ -2432,12 +2432,12 @@ impl Pieces {
         if takes {
             let takes = Arc::clone(&taken);
             let (tells, acts) = (handed.clone(), on_accept.clone());
-            let accept: AcceptDraft = Arc::new(move |now, edit| {
+            let accept = AcceptDraft::Observer(Arc::new(move |now, edit| {
                 takes.lock().unwrap().push(Taken::new(now, edit));
                 let act = acts.lock().unwrap().take();
                 act.into_iter().for_each(|act| act());
                 tells.notify_one();
-            });
+            }));
             reservation.drafts = capture.prepare_drafts(&reservation, accept);
             assert!(reservation.drafts.is_some());
         }

@@ -66,7 +66,7 @@ pub(crate) struct LiveRun {
     pub newest: Newest,
     pub publish: LivePublisher,
     /// Takes the answers of a hosted model that may get the drafts of this recording. Without it
-    /// there are none. The app gives none yet.
+    /// there are none.
     pub drafts: Option<AcceptDraft>,
     pub runtime: Handle,
 }

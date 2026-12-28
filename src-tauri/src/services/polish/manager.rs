@@ -129,9 +129,7 @@ impl Default for Envelope {
     }
 }
 
-#[cfg(test)]
-pub(super) use shared::LiveConsent;
-pub(crate) use shared::{Polish, WeakPolish};
+pub(crate) use shared::{LiveConsent, Polish, WeakPolish};
 
 mod shared {
     use super::super::Cancellation;
@@ -171,9 +169,8 @@ mod shared {
     pub(crate) struct WeakPolish(Weak<Manager>);
 
     /// What the user agreed to send, each on its own. One does not stand for the other.
-    #[cfg(test)]
     #[derive(Clone, Copy)]
-    pub(in super::super) struct LiveConsent {
+    pub(crate) struct LiveConsent {
         pub final_text: bool,
         pub drafts: bool,
     }
@@ -533,9 +530,8 @@ mod shared {
             self.activate_hosted(credentials, storage, model, generation, row, false)
         }
 
-        /// Permits `model` for drafts as well. The app does not offer that yet.
-        #[cfg(test)]
-        pub(in super::super) fn use_hosted_live(
+        /// Permits `model` for drafts as well, which needs both parts of `consent`.
+        pub fn use_hosted_live(
             &self,
             credentials: &CredentialService,
             storage: &EchoStorage,
@@ -568,6 +564,7 @@ mod shared {
                 credential_generation,
                 grant_id: uuid(),
                 active: true,
+                drafts,
             };
             let transport = hosted::Transport::new(
                 #[cfg(test)]

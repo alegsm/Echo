@@ -1,6 +1,6 @@
-//! Tells whoever takes the results of one recording. It has one thread of its own, which starts with
-//! the first result. However long somebody takes there, the threads for blocking work stay free to read
-//! the key of the final text and to tell the overlay.
+//! Tells the test that observes the results of one recording. It has one thread of its own, which
+//! starts with the first result. However long the test takes there, the threads for blocking work stay
+//! free to read the key of the final text and to tell the overlay.
 
 use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::{Arc, OnceLock, Weak};
@@ -8,7 +8,7 @@ use std::thread;
 
 use tokio::sync::oneshot;
 
-use super::{DraftRevision, Fence};
+use super::{AcceptDraft, DraftRevision, Fence};
 use crate::services::polish::Edit;
 
 /// One result on its way.
@@ -53,10 +53,16 @@ fn start(fence: Weak<Fence>) -> SyncSender<Handover> {
             for Handover { now, edit, done } in waiting {
                 // Asked anew, because everything may have changed on the way. All locks and the fence
                 // are let go before anybody is told.
-                let accept = fence.upgrade().and_then(|fence| fence.receiver(&now));
-                let is_told = accept.is_some();
-                if let Some(accept) = accept {
-                    accept(&now, edit);
+                let observe = fence.upgrade().and_then(|fence| {
+                    let state = fence.run.state.lock().ok()?;
+                    let AcceptDraft::Observer(observe) = &fence.feed.accept else {
+                        return None;
+                    };
+                    fence.takes_answer(&state, &now).then(|| observe.clone())
+                });
+                let is_told = observe.is_some();
+                if let Some(observe) = observe {
+                    observe(&now, edit);
                 }
                 let _ = done.send(is_told);
             }

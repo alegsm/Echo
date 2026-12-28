@@ -2170,6 +2170,7 @@ mod tests {
             credential_generation: saved.generation.clone(),
             grant_id: first["hosted"]["grantId"].as_str().unwrap().into(),
             active: true,
+            drafts: false,
         };
         let next = serde_json::json!(activate());
         assert_ne!(first["hosted"]["grantId"], next["hosted"]["grantId"]);
