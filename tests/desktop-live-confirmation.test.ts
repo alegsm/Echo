@@ -327,18 +327,29 @@ test.each([[500, 'repeats'], [500.1, 'sends']] as const)(
   }
 );
 
-test('a bounce does not move the moment of the decision', async () => {
-  const h = await harness();
-  try {
-    await h.press();
-    await h.advance(200);
-    await h.release();
-    await h.advance(40);
-    await h.press();
-    await h.advance(1_000);
-    expect(h.log).toEqual([['records', 0], ['sends', 501]]);
-  } finally { await h.dispose(); }
-});
+// Keep: a press sooner than 30 ms after the release is still the first press. From 30 ms on it is the second one.
+test.each([[29, 'sends', 501], [30, 'repeats', 230]] as const)(
+  'a press %d ms after the release %s at %d ms', async (gap, outcome, at) => {
+    const h = await harness();
+    try {
+      await h.press();
+      await h.advance(200);
+      await h.release();
+      await h.advance(gap);
+      await h.press();
+      await h.advance(1_000);
+      expect(h.log).toEqual([['records', 0], [outcome, at]]);
+      expect(h.requests('confirm_live_dictation')).toHaveLength(outcome === 'sends' ? 1 : 0);
+      await h.release();
+      await h.advance(5_000);
+      const isRepeat = outcome === 'repeats';
+      expect(h.log.slice(2)).toEqual(isRepeat ? [] : [['stops', 1_309]]);
+      expect(h.repeats()).toEqual(isRepeat ? ['pasted'] : []);
+      expect(h.delivered()).toBe(isRepeat ? 0 : 1);
+      expect(h.errors()).toEqual([]);
+    } finally { await h.dispose(); }
+  }
+);
 
 // Keep: a stop is a decision too. Native hears it before the stop, so the recording is sent at all.
 test.each(['release', 'button'])('a quick stop by %s confirms the recording and then stops it', async (how) => {

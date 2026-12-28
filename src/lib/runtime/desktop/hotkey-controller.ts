@@ -3,6 +3,8 @@ const WINDOWS_CONTROL_SHORTCUT = 'Control+Windows';
 const LEGACY_UNREGISTERABLE_SHORTCUTS = new Set(['Ctrl+Opt', 'Control+Option']);
 const TAP_MAX_MS = 300;
 const RELEASE_DEBOUNCE_MS = 80;
+/** With repeat bound, a press sooner than this after a release is contact bounce; from here on it is a second tap. */
+const REPEAT_BOUNCE_MS = 30;
 /** A second press within this time of an armed tap's press repeats the last transcript instead of finishing. */
 const DOUBLE_TAP_MAX_MS = 500;
 
@@ -34,6 +36,7 @@ type HotkeyTransition<Binding> = { state: HotkeyState<Binding>; effect?: HotkeyE
 /** Pure edge transitions; timestamps always describe physical edges, not timer delivery. */
 function transitionHotkey<Binding>(state: HotkeyState<Binding>, input: HotkeyInput<Binding>): HotkeyTransition<Binding> {
   if (input.type === 'press') {
+    if (isDoubleTap(state, input.at)) return { state: { phase: 'idle' }, effect: 'repeat', repeat: state.repeat };
     if (state.phase === 'idle') {
       return {
         state: { phase: 'initial-held', pressedAt: input.at, repeat: input.repeat },
@@ -41,7 +44,6 @@ function transitionHotkey<Binding>(state: HotkeyState<Binding>, input: HotkeyInp
       };
     }
     if (state.phase === 'hands-free') {
-      if (isDoubleTap(state, input.at)) return { state: { phase: 'idle' }, effect: 'repeat', repeat: state.repeat };
       return { state: { phase: 'finishing-held', pressedAt: input.at } };
     }
     if (state.releasedAt !== undefined) {
@@ -59,7 +61,7 @@ function transitionHotkey<Binding>(state: HotkeyState<Binding>, input: HotkeyInp
   if (state.releasedAt === undefined || input.at < state.releasedAt + RELEASE_DEBOUNCE_MS) {
     return { state };
   }
-  if (state.phase === 'initial-held' && state.releasedAt - state.pressedAt <= TAP_MAX_MS) {
+  if (isReleasedTap(state)) {
     return {
       state: { phase: 'hands-free', tapPressedAt: state.pressedAt, repeat: state.repeat },
       effect: 'latch'
@@ -68,12 +70,23 @@ function transitionHotkey<Binding>(state: HotkeyState<Binding>, input: HotkeyInp
   return { state: { phase: 'idle' }, effect: 'stop' };
 }
 
+type ReleasedTap<Binding> = Extract<HotkeyState<Binding>, { phase: 'initial-held' }> & { releasedAt: number };
+
+function isReleasedTap<Binding>(state: HotkeyState<Binding>): state is ReleasedTap<Binding> {
+  return state.phase === 'initial-held' && state.releasedAt !== undefined
+    && state.releasedAt - state.pressedAt <= TAP_MAX_MS;
+}
+
 function isDoubleTap<Binding>(
   state: HotkeyState<Binding>,
   pressedAt: number
-): state is HandsFree<Binding> & { repeat: Binding } {
-  return state.phase === 'hands-free' && state.repeat !== undefined
-    && pressedAt - state.tapPressedAt <= DOUBLE_TAP_MAX_MS;
+): state is (HandsFree<Binding> | ReleasedTap<Binding>) & { repeat: Binding } {
+  if (state.phase === 'hands-free') {
+    return state.repeat !== undefined && pressedAt - state.tapPressedAt <= DOUBLE_TAP_MAX_MS;
+  }
+  // The release debounce ends this phase well inside the double-tap interval.
+  return isReleasedTap(state) && state.repeat !== undefined
+    && pressedAt - state.releasedAt >= REPEAT_BOUNCE_MS;
 }
 
 type ShortcutEvent = { state: 'Pressed' | 'Released' };
@@ -130,6 +143,8 @@ class HotkeyController<Binding extends object> {
   private generation = 0;
   private suppressUntilRelease = false;
   private repeating?: Binding;
+  /** The latest press that belongs to a repeat gesture. It has no release time while it is held. */
+  private consumed?: { releasedAt?: number };
   private cancelTimer: (() => void) | undefined;
   /** The first press that a second one can still repeat. */
   private undecided?: { binding: Binding; pressedAt: number };
@@ -189,6 +204,7 @@ class HotkeyController<Binding extends object> {
     await this.cancelIntent();
     await this.clearActiveShortcut();
     this.suppressUntilRelease = false;
+    this.consumed = undefined;
     if (this.configurationChanged(revision)) return undefined;
     if (!primary) {
       await this.options.boundary.setFnCaptureEnabled(false);
@@ -273,13 +289,34 @@ class HotkeyController<Binding extends object> {
   /** Each physical edge reads the clock once; every decision about that edge uses this reading. */
   private edge(type: 'press' | 'release', at = this.clock.now()) {
     if (this.isDisposed) return;
-    if (this.suppressUntilRelease || this.repeating) {
+    if (this.consume(type, at)) return;
+    if (this.suppressUntilRelease) {
       this.suppressUntilRelease = type === 'press';
       return;
     }
     this.decide(at);
     this.dispatch({ type: 'debounce', at });
     this.dispatch(type === 'press' ? this.pressInput(at) : { type, at });
+  }
+
+  /**
+   * Keeps every edge of a repeat gesture from starting or stopping anything: the held second press with its
+   * auto-repeats and bounce, and any press made before the gesture settles.
+   */
+  private consume(type: 'press' | 'release', at: number) {
+    if (this.repeating) this.consumed ??= {};
+    if (!this.consumed) return false;
+    const { releasedAt } = this.consumed;
+    if (type === 'release') {
+      this.consumed.releasedAt ??= at;
+      return true;
+    }
+    if (this.repeating || releasedAt === undefined || at - releasedAt < REPEAT_BOUNCE_MS) {
+      this.consumed = {};
+      return true;
+    }
+    this.consumed = undefined;
+    return false;
   }
 
   /** Resolves the first press once `at` is too late for a second one to repeat. */
@@ -353,9 +390,8 @@ class HotkeyController<Binding extends object> {
     this.reset();
     this.repeating = binding;
     const generation = this.generation;
-    // The gesture fires on the second press edge, so that press is still held. Its repeats
-    // and its release must not start or stop anything.
-    this.suppressUntilRelease = true;
+    // The gesture fires on the second press edge, so that press is still held.
+    this.consumed = {};
     try {
       if (await this.options.onCancel(binding) === false) return;
       if (this.isDisposed || generation !== this.generation) return;
@@ -393,6 +429,7 @@ class HotkeyController<Binding extends object> {
 
   private async registerGlobal(shortcut: string, revision: number, toggle = false) {
     let held = false;
+    let releasedAt = -Infinity;
     const registration = ++this.registrationGeneration;
     await this.options.boundary.register(shortcut, (event) => {
       if (this.isDisposed || this.activeShortcut !== shortcut || registration !== this.registrationGeneration) return;
@@ -401,11 +438,24 @@ class HotkeyController<Binding extends object> {
         if (event.state === 'Released') this.release();
         return;
       }
+      const at = this.clock.now();
       // Toggle mode never passes releases to `release()`, so the release ends suppression here.
-      if (event.state === 'Released') { held = false; this.suppressUntilRelease = false; return; }
+      if (event.state === 'Released') {
+        if (held) releasedAt = at;
+        held = false;
+        this.suppressUntilRelease = false;
+        this.consume('release', at);
+        this.decide(at);
+        return;
+      }
       if (held) return;
       held = true;
-      const at = this.clock.now();
+      if (this.consume('press', at)) return;
+      const isArmed = this.state.phase === 'hands-free' && this.state.repeat !== undefined;
+      if (isArmed && at - releasedAt < REPEAT_BOUNCE_MS) {
+        this.decide(at);
+        return;
+      }
       if (isDoubleTap(this.state, at)) {
         this.press(at);
       } else if (this.hasIntent()) {

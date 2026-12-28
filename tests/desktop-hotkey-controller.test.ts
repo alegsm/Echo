@@ -575,8 +575,8 @@ test('disposal while the repeat cancel is pending skips the repeat', async () =>
 });
 
 test('an unarmed double tap, a bounce and a long hold keep today\'s stop and send', async () => {
-  for (const sequence of ['unarmed', 'bounce', 'hold']) {
-    const h = createHarness({ repeatArmed: sequence !== 'unarmed' });
+  for (const sequence of ['unarmed', 'unarmed fast', 'bounce', 'hold']) {
+    const h = createHarness({ repeatArmed: !sequence.startsWith('unarmed') });
     const controller = createHotkeyController(h.options);
     await controller.start();
     await controller.configure('Fn');
@@ -584,8 +584,8 @@ test('an unarmed double tap, a bounce and a long hold keep today\'s stop and sen
       h.fnListener({ state: 'pressed' });
       h.clock.advance(400);
     } else {
-      // A bounce re-press 40 ms after the release continues the first press.
-      await doubleTap(h, { secondPressAt: sequence === 'bounce' ? 140 : 300 });
+      // A re-press continues the first press for 80 ms after the release, or for 30 ms when armed.
+      await doubleTap(h, { secondPressAt: { unarmed: 300, 'unarmed fast': 179, bounce: 129 }[sequence] });
       expect(h.actions).toEqual(['press']);
       h.clock.advance(400);
     }
@@ -831,21 +831,164 @@ for (const source of ['Fn', 'Control+Windows', 'Global', 'Fallback']) {
   });
 }
 
-test.each([[300, 79, false], [300, 80, true], [301, 80, false]])(
-  'with a delayed timer, a %d ms press and %d ms gap classify repeat from physical edges', async (duration, gap, repeat) => {
-    const h = createHarness({ repeatArmed: true });
+// Keep: an armed tap of at most 300 ms repeats from 30 ms after its release. A longer press keeps the 80 ms debounce.
+test.each([
+  [100, 29, false], [100, 30, true], [100, 31, true], [100, 40, true], [100, 79, true], [100, 80, true], [100, 81, true],
+  [299, 30, true], [300, 29, false], [300, 30, true], [300, 79, true], [300, 80, true],
+  [301, 30, false], [301, 79, false], [301, 80, false]
+])('an armed %d ms press and %d ms gap classify repeat from physical edges: %p', async (duration, gap, repeat) => {
+  for (const source of ['Fn', 'Control+Windows', 'Global']) {
+    for (const late of [false, true]) {
+      const h = createHarness({ repeatArmed: true, readStepMs: 0.1 });
+      const controller = createHotkeyController(h.options);
+      await controller.start();
+      await controller.configure(source);
+      const clock = late ? { advance: h.clock.elapse } : h.clock;
+      const edge = await doubleTap({ ...h, clock }, { releaseAt: duration, secondPressAt: duration + gap, source });
+      const expected = repeat ? ['press', 'cancel', 'repeat']
+        : duration > 300 && gap >= 80 ? ['press', 'release', 'press'] : ['press'];
+      expect(h.actions).toEqual(expected);
+      expect(controller.hasIntent()).toBe(!repeat);
+      if (repeat) {
+        // No timer of the first tap may act on what follows, not even one that was already due.
+        edge(true);
+        edge(false);
+        edge(false);
+        h.clock.advance(1000);
+        edge(true);
+        for (const stale of h.clock.callbacks.slice(0, 2)) stale();
+        expect(h.actions).toEqual([...expected, 'press']);
+        expect(h.decided).toEqual([]);
+        h.clock.advance(301);
+        edge(false);
+        h.clock.advance(80);
+        expect(h.actions).toEqual([...expected, 'press', 'release']);
+      }
+      await controller.dispose();
+    }
+  }
+});
+
+// Keep: a bounce belongs to the first press. The tap is measured from that press and the gap from the last release.
+test.each([[300, true], [301, false]])('a bounced first tap that ends at %d ms repeats 30 ms later: %p', async (releaseAt, repeat) => {
+  const h = createHarness({ repeatArmed: true });
+  const controller = createHotkeyController(h.options);
+  await controller.start();
+  await controller.configure('Fn');
+  const edge = await doubleTap(h, { releaseAt: 200, secondPressAt: 229 });
+  h.clock.advance(releaseAt - 229);
+  edge(false);
+  h.clock.advance(30);
+  edge(true);
+  for (let i = 0; i < 5; i += 1) await Promise.resolve();
+  expect(h.actions).toEqual(repeat ? ['press', 'cancel', 'repeat'] : ['press']);
+  expect(h.bindings).toHaveLength(1);
+  await controller.dispose();
+});
+
+// Keep: the toggle ignores how long a press is held, but a bounce of its release is not a second press.
+test.each([[29, false], [30, true]])('Fallback: an armed press %d ms after the release repeats: %p', async (gap, repeat) => {
+  const h = createHarness({ nativeAvailable: false, repeatArmed: true });
+  const controller = createHotkeyController(h.options);
+  await controller.start();
+  await controller.configure('Control+Windows', 'Fallback');
+  const edge = await doubleTap(h, { secondPressAt: 100 + gap, source: 'Fallback' });
+  expect(h.actions).toEqual(repeat ? ['press', 'cancel', 'repeat'] : ['press']);
+  if (!repeat) {
+    edge(true);
+    edge(false);
+    h.clock.advance(400);
+    edge(true);
+    expect(h.actions).toEqual(['press', 'release']);
+  }
+  await controller.dispose();
+});
+
+// Keep: a bounce stays a bounce once the repeat window has closed, so it cannot stop and send the recording.
+// The first press at least 30 ms after the last release still stops it. With repeat off, every press stops.
+// The bounce itself decides an overdue first press, because its timer may be late.
+test.each([
+  [490, 500, true, false], [490, 501, true, false], [490, 519, true, false], [490, 520, true, true], [5000, 5029, true, false], [490, 501, false, true]
+])('Fallback: released at %d ms and pressed at %d ms with repeat armed %p stops: %p', async (releaseAt, secondPressAt, repeatArmed, stops) => {
+  for (const late of [false, true]) {
+    const h = createHarness({ nativeAvailable: false, repeatArmed });
     const controller = createHotkeyController(h.options);
     await controller.start();
-    await controller.configure('Fn');
-    h.fnListener({ state: 'pressed' });
-    h.clock.elapse(duration);
-    h.fnListener({ state: 'released' });
-    h.clock.elapse(gap);
-    h.fnListener({ state: 'pressed' });
-    await Promise.resolve();
-    expect(h.actions.includes('repeat')).toBe(repeat);
-    if (duration === 301) expect(h.actions).toEqual(['press', 'release', 'press']);
-    if (gap === 79) expect(h.actions).toEqual(['press']);
+    await controller.configure('Control+Windows', 'Fallback');
+    const clock = late ? { advance: h.clock.elapse } : h.clock;
+    const edge = await doubleTap({ ...h, clock }, { releaseAt, secondPressAt, source: 'Fallback' });
+    expect(h.actions).toEqual(stops ? ['press', 'release'] : ['press']);
+    expect(controller.isHandsFree()).toBe(!stops);
+    if (!stops) {
+      expect(h.decided).toEqual(secondPressAt > 500 ? h.bindings : []);
+      edge(false);
+      h.clock.advance(29);
+      edge(true);
+      expect(h.actions).toEqual(['press']);
+      edge(false);
+      h.clock.advance(30);
+      edge(true);
+      expect(h.actions).toEqual(['press', 'release']);
+      expect(h.decided).toEqual(h.bindings);
+    }
+    edge(false);
+    h.clock.advance(1000);
+    expect(h.actions).toEqual(['press', 'release']);
     await controller.dispose();
   }
-);
+});
+
+// Keep: the toggle records on after its first release, so that release decides an overdue press if the timer is late.
+test.each([[500, false], [501, true]])('Fallback: a release at %d ms finds the first press decided: %p', async (releaseAt, decided) => {
+  const h = createHarness({ nativeAvailable: false, repeatArmed: true, readStepMs: 0.1 });
+  const controller = createHotkeyController(h.options);
+  await controller.start();
+  await controller.configure('Control+Windows', 'Fallback');
+  h.shortcutListener({ state: 'Pressed' });
+  h.clock.elapse(releaseAt);
+  h.shortcutListener({ state: 'Released' });
+  expect(h.decided).toEqual(decided ? h.bindings : []);
+  h.clock.advance(1000);
+  expect(h.decided).toEqual(h.bindings);
+  expect(h.actions).toEqual(['press']);
+  await controller.dispose();
+});
+
+// Keep: the end of a gesture can bounce too, also when it settles while a later press is held.
+for (const source of ['Fn', 'Control+Windows', 'Global', 'Fallback']) {
+  test(`${source}: a bounce after the gesture starts nothing and the next press records`, async () => {
+    for (const pressWhileSettling of [false, true]) {
+      const h = createHarness({ nativeAvailable: source === 'Fallback' ? false : undefined, repeatArmed: true });
+      const cancellation = deferred();
+      h.options.onCancel = () => { h.actions.push('cancel'); return cancellation.promise; };
+      const controller = createHotkeyController(h.options);
+      await controller.start();
+      await controller.configure(source === 'Fallback' ? 'Control+Windows' : source, 'Fallback');
+      const edge = await doubleTap(h, { secondPressAt: 200, source });
+      if (pressWhileSettling) {
+        h.clock.advance(50);
+        edge(false);
+        h.clock.advance(50);
+        edge(true);
+      }
+      cancellation.resolve();
+      await waitUntil(() => h.actions.includes('repeat'));
+      h.clock.advance(100);
+      edge(true);
+      edge(false);
+      h.clock.advance(20);
+      edge(false);
+      h.clock.advance(9);
+      edge(true);
+      edge(true);
+      h.clock.advance(100);
+      expect(h.actions).toEqual(['press', 'cancel', 'repeat']);
+      expect(controller.hasIntent()).toBe(false);
+      edge(false);
+      h.clock.advance(30);
+      edge(true);
+      expect(h.actions).toEqual(['press', 'cancel', 'repeat', 'press']);
+      await controller.dispose();
+    }
+  });
+}

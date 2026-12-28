@@ -478,8 +478,11 @@ test.each(['transcribe_audio_artifact', 'deliver_transcript', 'report_transcript
       expect(h.count('transcribe_audio_artifact')).toBe(2);
       expect(h.count('report_transcript_delivery')).toBe(2);
       await h.edge('released');
+      // A press sooner than this is a bounce of the blocked gesture.
+      await h.advance(30);
       await h.doubleTap();
       expect(h.results()).toEqual(['busy', 'pasted']);
+      expect(h.count('repeat_paste')).toBe(1);
     } finally { await h.releaseHeldCalls(); await h.dispose(); }
   }
 );
@@ -575,6 +578,24 @@ test('confirmed cancellation releases a pending start and a late success cannot 
     expect(h.count('stop_audio_capture')).toBe(1);
     expect(h.count('transcribe_audio_artifact')).toBe(1);
     expect(h.count('repeat_paste')).toBe(1);
+    // The next hold is an ordinary dictation: its own recording is transcribed, delivered and reported once.
+    const { intentId } = h.calls.findLast(([name]) => name === 'start_audio_capture')![1]!.request as { intentId: string };
+    const before = h.calls.length;
+    await h.advance(400);
+    await h.edge('released');
+    await h.advance(80);
+    const next = (command: string) => h.calls.slice(before).filter(([name]) => name === command).map(([, args]) => args!.request);
+    expect(next('stop_audio_capture')).toEqual([expect.objectContaining({ sessionId: `session-${intentId}` })]);
+    expect(next('transcribe_audio_artifact')).toEqual([expect.objectContaining({ artifactId: `artifact-session-${intentId}` })]);
+    expect(next('deliver_transcript')).toEqual([expect.objectContaining({ text: 'Dictation 2' })]);
+    expect(next('report_transcript_delivery')).toEqual([expect.objectContaining({ insertionMode: 'pasted' })]);
+    await h.advance(1_000);
+    expect(h.count('start_audio_capture')).toBe(3);
+    expect(h.count('report_transcript_delivery')).toBe(2);
+    expect(h.count('repeat_paste')).toBe(1);
+    expect(h.cancelReasons()).toEqual([]);
+    expect(h.results()).toEqual(['pasted']);
+    expect(h.events.filter((event) => event.type === 'error')).toEqual([]);
   } finally { await h.releaseHeldCalls(); await h.dispose(); }
 });
 
