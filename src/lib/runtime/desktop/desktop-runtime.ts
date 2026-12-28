@@ -70,11 +70,20 @@ class DesktopRuntime implements EchoRuntime {
   private readonly hotkeys;
   private isDisposed = false;
   private readonly listeners = new Set<(event: EchoRuntimeEvent) => void>();
+  /** An event of a hosted answer is on its way to every listener, whichever of them fails. */
+  private isIsolated = false;
+  /** The last dictation with a hosted answer. Its withdrawal and its error reach every listener too. */
+  private hostedId?: string;
   private readonly ready: Promise<void>;
   private readonly partialTranscript = createPartialTranscriptState((projection) => {
     if (!this.options.hotkeyOwner) return;
-    if (projection.phase !== 'active') this.retireLevels(projection.dictationId);
-    this.emit({ type: 'partial_transcript_changed', projection });
+    const announce = () => {
+      if (projection.phase !== 'active') this.retireLevels(projection.dictationId);
+      this.emit({ type: 'partial_transcript_changed', projection });
+    };
+    // What withdraws a hosted text goes on after this, such as its cancellation.
+    if (projection.phase === 'cleared' && projection.dictationId === this.hostedId) this.isolate(announce);
+    else announce();
   });
   private readonly settings;
   private readonly state;
@@ -133,11 +142,22 @@ class DesktopRuntime implements EchoRuntime {
         'history_write_failed',
         'Transcript completed, but history could not be saved.'
       ),
-      onTranscript: (transcript, dictationId, corrections, recovered) => this.emit({
-        ...(recovered && { recovered }),
-        type: 'transcript_completed', transcript, dictationId,
-        ...(options.hotkeyOwner && corrections ? { corrections } : {})
-      }),
+      onTranscript: (transcript, dictationId, corrections, recovered, hostedFinal) => {
+        const completed: EchoRuntimeEvent = {
+          ...(recovered && { recovered }),
+          type: 'transcript_completed', transcript, dictationId,
+          ...(options.hotkeyOwner && corrections ? { corrections } : {})
+        };
+        // A result that native never named, or has named another one after, does not take the preview over.
+        if (!hostedFinal) this.emit(completed);
+        else if (this.state.getNewestResult()?.id === transcript.id) this.emit({ ...completed, hostedFinal });
+        else this.emit({ ...completed, corrections: undefined });
+      },
+      claimPreview: (proof, jobSequence, activation) => {
+        this.hostedId = proof.intentId;
+        return options.hotkeyOwner && this.partialTranscript.claimPreview(proof, jobSequence, activation);
+      },
+      isolate: (announce) => this.isolate(announce),
       state: this.state,
       transcription
     });
@@ -510,9 +530,11 @@ class DesktopRuntime implements EchoRuntime {
 
   private async listenForCorrectionEnds() {
     const pending = await this.options.boundary.listen<number>('echo-correction-ended', ({ payload: activation }) => {
-      // The preview goes back to the speech before the overlay hears why.
-      this.partialTranscript.correctionEnded(activation);
-      this.emit({ type: 'correction_ended', activation });
+      this.isolate(() => {
+        // The preview goes back to the speech before the overlay hears why.
+        this.partialTranscript.correctionEnded(activation);
+        this.emit({ type: 'correction_ended', activation });
+      });
     });
     if (this.isDisposed) pending();
     else this.unlistenCorrection = pending;
@@ -534,8 +556,10 @@ class DesktopRuntime implements EchoRuntime {
       const code = runtimeErrorCode(error);
       await this.state.refresh().catch(() => undefined);
       if (!dictationId || dictationId === this.partialTranscript.getProjection()?.dictationId) {
-        this.emitError(code, runtimeErrorMessage(error, code), isNativeCaptureError(error) && error.stage === 'interruption',
-          isSttJobError(error) ? error.fallback : undefined);
+        const report = () => this.emitError(code, runtimeErrorMessage(error, code),
+          isNativeCaptureError(error) && error.stage === 'interruption', isSttJobError(error) ? error.fallback : undefined);
+        if (dictationId && dictationId === this.hostedId) this.isolate(report);
+        else report();
       }
       return { ok: false, snapshot: this.requireSnapshot() };
     }
@@ -549,7 +573,19 @@ class DesktopRuntime implements EchoRuntime {
 
   private emit(event: EchoRuntimeEvent) {
     if (this.isDisposed) return;
-    for (const listener of this.listeners) listener(event);
+    for (const listener of this.listeners) {
+      try {
+        listener(event);
+      } catch (error) {
+        if (!this.isIsolated) throw error;
+      }
+    }
+  }
+
+  private isolate(announce: () => void) {
+    const wasIsolated = this.isIsolated;
+    this.isIsolated = true;
+    try { announce(); } finally { this.isIsolated = wasIsolated; }
   }
 
   private emitShortcutError(error: unknown) {

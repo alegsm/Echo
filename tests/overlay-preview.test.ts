@@ -767,3 +767,64 @@ test('a dictation starts over also from text that never showed, and its ordinals
   const empty = reduceOverlayPreview(unseen, partial({ ordinal: -1, text: '', eligible: false }), 10, new Set());
   expect(reduceOverlayPreview(empty, partial({ ordinal: 1, text: 'cobalt', changedWords: [] }), 20, new Set()).text).toBe('cobalt');
 });
+
+const hosted = (text: string, more: object = {}) => ({ type: 'transcript_completed', dictationId: 'a', transcript: { text } as never,
+  hostedFinal: { activation: 10, tailStart: 0 }, ...more }) as never as EchoRuntimeEvent;
+const settledFinal = { type: 'final_settled' } as const, withdrawn = { type: 'final_withdrawn' } as const;
+
+test('a hosted final is legible at once whatever the preview was doing, and holds until its delivery is over', () => {
+  const strike = editBehindStrike(), { speech, seen, edit } = correctedPreview();
+  const empty = reduceOverlayPreview(emptyPreview, partial({ ordinal: -1, text: '' }), 0);
+  const frozen = reduceOverlayPreview(speech, stopped, 1_500, seen);
+  const states = { empty, speech, edit, frozen, fading: reduceOverlayPreview(frozen, tick, 3_500, seen),
+    gone: reduceOverlayPreview(frozen, tick, 9_000, seen), strike: strike.local, 'edit behind a strike': strike.edit };
+  for (const [name, state] of Object.entries(states)) {
+    const final = reduceOverlayPreview(state, hosted('Open  GitHub\ncasa'), 1_600, name.includes('strike') ? strike.seen : seen);
+    expect([name, final.text, final.phase, final.final]).toEqual([name, 'Open  GitHub\ncasa', 'visible', 'held']);
+    expect(final.words.map(word => (word.separator ?? '') + word.text).join('')).toBe('Open  GitHub\ncasa');
+    expect(final.words.every(word => previewTiming.revealEnd(word) <= 1_600)).toBeTrue();
+    expect(final.words.some(word => word.concealed || word.outgoing || word.awaitingGlow || word.emphasisUntil)).toBeFalse();
+    expect(final.generation).toBeGreaterThan(state.generation);
+
+    // Neither time nor late speech, nor the same answer again, moves it.
+    expect(previewTiming.nextPreviewDeadline(final)).toBe(Infinity);
+    expect(reduceOverlayPreview(final, { type: 'preview_released' }, 60_000, seen)).toMatchObject({ words: final.words, final: 'held' });
+    for (const event of [tick, stopped, partial({ ordinal: 99, text: 'late', changedWords: [] }),
+      hosted('again'), ended(9)] as const) expect(reduceOverlayPreview(final, event, 60_000, seen)).toBe(final);
+    // Whoever takes it away takes all of it.
+    for (const event of [withdrawn, ended(10), { type: 'preview_suppressed' }, partial({ ordinal: -1, text: '' }),
+      partial({ dictationId: 'b', ordinal: -1, text: '' })] as const) {
+      expect(reduceOverlayPreview(final, event, 1_700, seen)).toMatchObject({ phase: 'hidden', text: '', words: [] });
+    }
+
+    // Nothing glows here, so the end of the delivery starts the fade.
+    const over = reduceOverlayPreview(final, settledFinal, 60_000, seen);
+    expect([over.final, over.phase, over.text]).toEqual(['settled', 'fading', final.text]);
+    expect(reduceOverlayPreview(over, tick, previewTiming.nextPreviewDeadline(over), seen).phase).toBe('hidden');
+  }
+});
+
+test('a hosted final marks its changes only against the text on screen, and shows only a tail that fits', () => {
+  const { speech, seen } = correctedPreview();
+  const edits = [{ start: 6, end: 10, fromStart: 6, fromEnd: 10 }];
+  const glows = (more: object) => {
+    const final = reduceOverlayPreview(speech, hosted('amber casa here', more), 1_500, seen);
+    expect([final.text, final.words[0].id, final.words[2].id]).toEqual(['amber casa here', speech.words[0].id, speech.words[2].id]);
+    return final.words.filter(word => word.awaitingGlow || word.emphasisUntil).map(word => word.text);
+  };
+  expect(glows({ corrections: { tailStart: 0, baseOrdinal: 1, edits } })).toEqual(['casa']);
+  expect(glows({ corrections: { tailStart: 0, baseOrdinal: 2, edits } })).toEqual([]);
+  expect(glows({ corrections: { tailStart: 0, baseOrdinal: 1, edits: [{ start: 7, end: 300 }] } })).toEqual([]);
+  expect(glows({})).toEqual([]);
+
+  const text = '🎧 dictado amber casa here';
+  const tail = reduceOverlayPreview(speech, hosted(text, { hostedFinal: { activation: 10, tailStart: 11 } }), 1_500, seen);
+  expect([tail.text, tail.final]).toEqual(['amber casa here', 'held']);
+  // Without a tail to show, the completion is one of plain speech.
+  for (const tailStart of [-1, 1, 4, 99, NaN]) {
+    const plain = reduceOverlayPreview(speech, hosted(text, { hostedFinal: { activation: 10, tailStart },
+      corrections: { tailStart: 11, baseOrdinal: 1, edits } }), 1_500, seen);
+    expect([tailStart, plain.final, plain.text]).toEqual([tailStart, undefined, 'amber caza here']);
+  }
+  expect(reduceOverlayPreview(speech, hosted('amber', { dictationId: 'b' }), 1_500, seen)).toBe(speech);
+});

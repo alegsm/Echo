@@ -6,7 +6,7 @@
   import type { DictationActions, EchoSnapshot } from '#lib/core/types.ts';
   import type { OverlayState } from './overlay-controller';
   import type { StatusTone, TonePose } from './state-tone';
-  import { EMPHASIS_MS, PREVIEW_CARET_FADE_MS, previewCaretState, previewContentOffset, previewWordAnimation, revealEnd, revealStart, type PreviewWord } from './overlay-preview';
+  import { EMPHASIS_MS, isShownAtOnce, PREVIEW_CARET_FADE_MS, previewCaretState, previewContentOffset, previewWordAnimation, revealEnd, revealStart, type PreviewWord } from './overlay-preview';
 
   type SurfaceModel = {
     actions?: DictationActions;
@@ -33,6 +33,8 @@
     previewWords: PreviewWord[];
     previewFading?: boolean;
     previewFrozen?: boolean;
+    awaitingPaint?: number;
+    placement?: number;
     reducedMotion?: boolean;
     ringColors: string[];
     snapshot: EchoSnapshot;
@@ -56,6 +58,7 @@
     onDragStart(event: PointerEvent): void;
     onMorphFinished(generation: number): void;
     onPreviewMeasured?(ids: string[]): void;
+    onFinalPainted?(generation: number): void;
     onInterruption?(id: number, action: 'recover' | 'discard'): void;
     onCloseUnsaved?(id: string): void;
     onRetry?(id: number): void;
@@ -65,7 +68,7 @@
     onToggle(event: MouseEvent): void;
   };
 
-  let { model, light, onPreviewMeasured, onCollapse, onCopy, onDragEnd, onDragMove, onDragStart, onMorphFinished, onStop, onToggle, onRetry, onDismiss, onCancel, onInterruption, onCloseUnsaved }: Props = $props();
+  let { model, light, onPreviewMeasured, onFinalPainted, onCollapse, onCopy, onDragEnd, onDragMove, onDragStart, onMorphFinished, onStop, onToggle, onRetry, onDismiss, onCancel, onInterruption, onCloseUnsaved }: Props = $props();
 
   let glowCanvas = $state<HTMLCanvasElement>();
   const shell = $derived(model.shell);
@@ -148,13 +151,95 @@
     }
     node.classList.remove('preview-word-suspended');
     const previous = wordAnimations.get(node);
-    const animation = previewWordAnimation(word, now, reducedMotion || settled.has(word.id), previous);
+    const animation = previewWordAnimation(word, now, reducedMotion || settled.has(word.id) || isShownAtOnce(word), previous);
     if (animation === previous) return;
     wordAnimations.set(node, animation);
     const delay = animation.delayMs;
     node.style.setProperty('--reveal-duration', `${word.revealDurationMs}ms`);
     node.style.setProperty('--reveal-delay', `${delay ?? 0}ms`);
     node.classList.toggle('preview-word-settled', delay === null);
+  }
+
+  const awaitingPaint = $derived(model.awaitingPaint);
+  const placement = $derived(model.placement);
+
+  const isIdentity = (transform: string) => transform === 'none' || transform === 'matrix(1, 0, 0, 1, 0, 0)';
+
+  const placeOf = (box: DOMRect) => [box.left, box.top, box.width, box.height].map(size => Math.round(size * 2)).join();
+
+  /** Where the clip and the words in it are, if all of them can be read right now and the last one to its end. Each word paints
+   * its glyphs in `::after`, so those count and not the text of the node. */
+  function legibleLayout(clip: HTMLElement): string | undefined {
+    const words = model.previewWords;
+    const content = clip.firstElementChild as HTMLElement;
+    const nodes = clip.querySelectorAll<HTMLElement>('[data-preview-word]');
+    if (!clip.isConnected || !words.length || nodes.length !== words.length) return;
+    const bounds = { left: 0, top: 0, right: window.innerWidth, bottom: window.innerHeight };
+    let opacity = 1;
+    for (let node: HTMLElement | null = content; node; node = node.parentElement) {
+      const style = getComputedStyle(node);
+      opacity *= Number(style.opacity);
+      if (style.display === 'none' || style.visibility !== 'visible') return;
+      if (style.overflow !== 'hidden') continue;
+      const box = node.getBoundingClientRect();
+      bounds.left = Math.max(bounds.left, box.left);
+      bounds.top = Math.max(bounds.top, box.top);
+      bounds.right = Math.min(bounds.right, box.right);
+      bounds.bottom = Math.min(bounds.bottom, box.bottom);
+    }
+    const area = clip.getBoundingClientRect();
+    const contentTop = content.getBoundingClientRect().top;
+    const rowHeight = parseFloat(getComputedStyle(clip).lineHeight);
+    const boxes = [area];
+    for (let i = nodes.length - 1; i >= 0; i--) {
+      const box = nodes[i].getBoundingClientRect();
+      const glyphs = nodes[i].querySelector<HTMLElement>('.preview-reveal');
+      // A word without a box, or away from its own row, is missing from the text and has not scrolled out. `offsetTop` is that
+      // row, rounded and without transforms.
+      if (!box.width || !box.height || Math.abs(box.top - contentTop - nodes[i].offsetTop) > 1) return;
+      // Everything before this word has scrolled out of the clip.
+      if (i < nodes.length - 1 && box.bottom <= area.top + 1) break;
+      if (nodes[i].dataset.wordId !== words[i].id || glyphs?.dataset.text !== words[i].text
+        || nodes[i].matches('.preview-outgoing')) return;
+      // The first rows of a long word can have scrolled out as well, but never its last one.
+      if (box.left < bounds.left - 1 || box.right > bounds.right + 1 || box.bottom > bounds.bottom + 1
+        || Math.max(box.top, area.top) < bounds.top - 1 || !(box.bottom - Math.min(box.height, rowHeight) >= area.top - 1)) return;
+      const word = getComputedStyle(nodes[i]), reveal = getComputedStyle(glyphs), face = getComputedStyle(glyphs, '::after');
+      for (const style of [reveal, face]) {
+        if (style.display === 'none' || style.visibility !== 'visible' || !isIdentity(style.transform)) return;
+      }
+      // The word itself is hidden, but its opacity still counts for what it holds.
+      if (opacity * Number(word.opacity) * Number(reveal.opacity) * Number(face.opacity) < 0.95) return;
+      if (face.content !== JSON.stringify(words[i].text)) return;
+      boxes.push(box);
+    }
+    return boxes.map(placeOf).join();
+  }
+
+  /** Reports the finished text once a frame has painted it. What one frame finds in place is on screen when the next one
+   * starts, provided that it is still there. */
+  function confirmPaint(clip: HTMLElement) {
+    const generation = awaitingPaint, report = onFinalPainted;
+    if (generation === undefined || placement === undefined) return;
+    let last: string | undefined;
+    let frame = requestAnimationFrame(function check() {
+      const layout = legibleLayout(clip);
+      if (layout && layout === last) return report?.(generation);
+      last = layout;
+      frame = requestAnimationFrame(check);
+    });
+    return () => cancelAnimationFrame(frame);
+  }
+
+  // What the last frame of a landed preview showed, once all of its words were there to read.
+  let painted: { words: PreviewWord[]; placement: number; clip: HTMLElement; layout: string } | undefined;
+
+  /** Whether an earlier frame has shown all of `words` where they are now. */
+  export function isPainted(words: PreviewWord[]): boolean {
+    if (!painted || painted.placement !== placement || painted.words.length !== words.length) return false;
+    const { words: shown } = painted;
+    return words.every((word, i) => word.id === shown[i].id && word.text === shown[i].text && word.separator === shown[i].separator
+      && word.trailing === shown[i].trailing) && legibleLayout(painted.clip) === painted.layout;
   }
 
   function measurePreview(clip: HTMLElement) {
@@ -176,7 +261,10 @@
     let caretEnd = 0;
     let lastOffset = NaN;
     let nextReveal = 0;
+    // Whether the words can stand elsewhere than in `painted`.
+    let hasMoved = true;
     const caretOutput = { wordIndex: 0, progress: 0, opacity: 0 };
+    if (suppressed) painted = undefined;
     const rows: { left: number; top: number; width: number; bottom: number; revealAt: number }[] = [];
 
     function measure() {
@@ -212,6 +300,7 @@
       caretEnd = last && !settled.has(last.id) ? revealEnd(last) + PREVIEW_CARET_FADE_MS : 0;
       dirty = false;
       fullMeasure = false;
+      hasMoved = true;
     }
 
     function advance(now: number) {
@@ -243,6 +332,7 @@
       // All layout reads above precede every DOM write in this pass.
       if (offset !== lastOffset) {
         lastOffset = offset;
+        hasMoved = true;
         content.style.transform = `translateY(${offset}px)`;
       }
       clip.classList.toggle('overflowing', offset < -lineHeight / 2);
@@ -254,22 +344,39 @@
           caret.style.transform = `translate(${row.left + row.width * state.progress}px, ${row.top}px)`;
         }
       }
-      if (!reduce && (entering || (!frozen && now < caretEnd))) frame = requestAnimationFrame(advance);
+      if (!reduce && (entering || (!frozen && now < caretEnd))) frame = requestAnimationFrame(draw);
+    }
+
+    function draw(now: number) {
+      if (!active) return;
+      advance(now);
+      if (placement === undefined || model.shell.phase !== 'landed' || (!reduce && now < caretEnd - PREVIEW_CARET_FADE_MS)) {
+        painted = undefined;
+      } else if (hasMoved || painted?.placement !== placement) {
+        // Every word is due, so one look at them all holds until something moves.
+        const layout = legibleLayout(clip);
+        painted = layout ? { words, placement, clip, layout } : undefined;
+        hasMoved = false;
+      }
     }
 
     function invalidate(all = false) {
       if (!active || suppressed) return;
       dirty = true;
       fullMeasure ||= all;
-      if (frame === undefined) frame = requestAnimationFrame(advance);
+      if (frame === undefined) frame = requestAnimationFrame(draw);
     }
-    const observer = new ResizeObserver(() => invalidate(true));
+    const observer = new ResizeObserver(() => {
+      // This frame shows the new size without a `draw` of its own.
+      if (painted && !painted.layout.startsWith(placeOf(clip.getBoundingClientRect()) + ',')) painted = undefined;
+      invalidate(true);
+    });
     observer.observe(clip);
     // Literal whitespace edits can update a text node without changing any keys.
     const wordsObserver = new MutationObserver(() => invalidate());
     wordsObserver.observe(content, { childList: true, subtree: true, characterData: true, attributeFilter: ['data-reveal-at-ms'] });
     const fonts = document.fonts;
-    const fontChanged = () => invalidate(true);
+    const fontChanged = () => { painted = undefined; invalidate(true); };
     fonts?.addEventListener('loadingdone', fontChanged);
     if (!suppressed) {
       if (reduce) advance(performance.now());
@@ -333,7 +440,7 @@
                 </div>
               {/if}
               {#if !model.fallbackText}
-                <div data-preview-clip hidden={Boolean(notice)} class="preview-clip" {@attach measurePreview}>
+                <div data-preview-clip hidden={Boolean(notice)} class="preview-clip" {@attach measurePreview} {@attach confirmPaint}>
                   <div data-preview-content class="preview-content" class:literal={model.previewWords[0]?.separator !== undefined}>
                     {#each model.previewWords as word, index (word.id)}
                       {word.separator ?? (index ? ' ' : '')}<span

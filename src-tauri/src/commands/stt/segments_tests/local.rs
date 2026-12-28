@@ -508,14 +508,14 @@ fn interrupted_parakeet_yields_to_a_new_recording_then_resumes_the_same_run() {
     tauri::async_runtime::block_on(async {
         let root = tempfile::tempdir().unwrap();
         let helper = root.path().join("fixture");
-        script(&helper, SUCCESS);
+        script(&helper, &words_by_length());
         let fixture = Fixture::new(root.path(), helper, None);
         fixture.select(TranscriptionSource::Local);
         let app = fixture.app.handle();
         let overlay = owner("overlay");
         let speech = [vec![0.2; 32000], vec![0.; 8000], vec![0.2; 16000]].concat();
         let (req, token) = fixture.interrupt("lost", &speech).await;
-        let next = fixture.record_selected("next", &[0.2; 16000], false).await;
+        let next = fixture.record_selected("next", &[0.2; 24000], false).await;
         let ordinary = execute(app, &overlay, next.clone()).await.unwrap();
         let result = interrupted_action(
             app,
@@ -528,7 +528,9 @@ fn interrupted_parakeet_yields_to_a_new_recording_then_resumes_the_same_run() {
         .unwrap()
         .unwrap();
         assert!(result.persistence.saved);
-        assert!(result.transcript.text.contains("replaced"));
+        // The pieces run in any order, but their words follow the speech.
+        assert_eq!(ordinary.transcript.text, "replaced new");
+        assert_eq!(result.transcript.text, "replaced one replaced two");
         assert!(app
             .state::<TranscriptionJobs>()
             .delivery_revision(
@@ -542,16 +544,24 @@ fn interrupted_parakeet_yields_to_a_new_recording_then_resumes_the_same_run() {
             result.snapshot.snapshot.last_transcript.unwrap().id,
             ordinary.transcript.id
         );
+        let reopened = crate::storage::test_support::initialized(&fixture.db);
+        for saved in [&ordinary.transcript, &result.transcript] {
+            assert!(reopened.get_transcript(&saved.id).unwrap().unwrap().record == *saved);
+            assert_eq!(saved_usage(&fixture.db, &saved.id).0, "complete unknown");
+        }
         // The interrupted recording counts each of its pieces once, and the recording made meanwhile
         // on the same helper has only its own.
-        let run = |samples| format!("{LOCAL_MODEL} segment succeeded {samples}");
+        let run = |saved: &crate::storage::TranscriptRecord, samples| {
+            let id = &saved.id;
+            format!("{id} speech local {LOCAL_MODEL} local segment succeeded free submitted_samples_16khz {samples} measured")
+        };
         assert_eq!(
-            [&ordinary.transcript, &result.transcript]
-                .map(|saved| saved_usage(&fixture.db, &saved.id)),
-            [
-                ("complete unknown".into(), vec![run(16_000)]),
-                ("complete unknown".into(), vec![run(40_000), run(16_000)]),
-            ]
+            all_saved_attempts(&fixture.db),
+            sorted([
+                run(&ordinary.transcript, 24_000),
+                run(&result.transcript, 40_000),
+                run(&result.transcript, 16_000),
+            ])
         );
         assert_eq!(
             app.state::<EchoStorage>()
@@ -687,6 +697,37 @@ while read_frame; do
     fi
     printf 'EIPC\002\000\002\200\006\000\000\000sample'
 done"#;
+
+/// [`SUCCESS`] with words that tell which piece they answer: the 40,000 samples that open the
+/// interrupted recording, the 16,000 that end it, or the 24,000 of the recording made meanwhile.
+fn words_by_length() -> String {
+    SUCCESS.replace(
+        r"printf 'EIPC\002\000\002\200\006\000\000\000sample'",
+        r#"case "$frame_size" in
+        80000) words='sample one' ;;
+        32000) words='sample two' ;;
+        48000) words='sample new' ;;
+        *) exit 1 ;;
+    esac
+    printf 'EIPC\002\000\002\200\012\000\000\000%s' "$words""#,
+    )
+}
+
+/// Every attempt in the whole History with its entry and each of its quantities. Pieces of a
+/// recording reach the engine in any order, so the rows come `sorted`, with every duplicate.
+fn all_saved_attempts(db: &Path) -> Vec<String> {
+    let db = rusqlite::Connection::open(db).unwrap();
+    let mut query = db
+        .prepare(
+            "SELECT transcript_id||' '||stage||' '||provider||' '||model||' '||mode||' '||purpose
+                    ||' '||outcome||' '||charge_state||' '||kind||' '||value||' '||source
+             FROM transcript_usage_attempts
+             LEFT JOIN transcript_usage_units USING(transcript_id,attempt_id)",
+        )
+        .unwrap();
+    let rows = query.query_map([], |row| row.get(0)).unwrap();
+    sorted(rows.map(Result::unwrap))
+}
 
 #[test]
 fn q8_retry_and_warm_captures_keep_frozen_provenance_through_delivery() {

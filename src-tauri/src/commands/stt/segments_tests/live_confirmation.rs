@@ -15,7 +15,7 @@ use crate::services::dictation::live::tests::harness::{
 };
 use crate::services::dictation::live::LIVE_DRAIN_TIMEOUT;
 use crate::services::dictation::DispatchGate;
-use crate::services::polish::{HostedFixture, HostedModel, HostedReply};
+use crate::services::polish::{Action, HostedFixture, HostedModel, HostedReply};
 use crate::services::repeat_paste::{Epoch, RepeatPaste};
 use crate::services::runtime::EchoRuntime;
 use crate::services::transcription_jobs::MAX_ACTIVE_JOBS;
@@ -637,6 +637,13 @@ fn hears(window: &Window, name: &str) -> Arc<Mutex<Vec<Value>>> {
     heard
 }
 
+/// The overlay may show the text of `result` before its delivery, while this `activation` lasts.
+fn check_shown(result: &TranscribeArtifactResult, activation: Option<u64>) {
+    let shown = json!(result).get("hostedFinal").cloned();
+    let expected = activation.map(|activation| json!({ "activation": activation, "tailStart": 0 }));
+    assert_eq!(shown, expected);
+}
+
 /// The overlay was told of all the speech at `ordinal`, and of its edit if there is an `activation`.
 fn check_told(told: &Value, ordinal: u32, revision: u64, activation: Option<u64>, names: &Value) {
     let (text, changed) = match activation {
@@ -784,6 +791,7 @@ async fn release_drafted(f: &Fixture, ends: Ends) -> (Vec<Value>, Arc<Mutex<Vec<
     let marks = json!({ "tailStart": 0, "edits": [{ "start": 3, "end": 12 }] });
     let marks = if is_changed { Value::Null } else { marks };
     assert_eq!(json!(result.corrections), marks, "{ends:?}");
+    check_shown(&result, activation);
     let original = Some(&*whole).filter(|_| is_changed);
     f.check_drafted(&result.transcript.id, purposes, original);
     let other = if is_changed { &whole } else { "Entonces" };
@@ -954,6 +962,7 @@ fn a_recording_in_pieces_has_drafts_once_the_overlay_confirms_it() {
         assert_eq!(result.transcript.text, edit);
         assert_eq!(*sent.lock().unwrap(), [TEXT]);
         assert!(drafts.try_recv().is_err(), "a late draft");
+        check_shown(&result, activation);
         f.check_drafted(&result.transcript.id, &["preview"], Some(TEXT));
         assert!(f.check_pasted(&request, &result, TEXT, false).await);
         // A stale call of the first recording does nothing for the second.
@@ -976,14 +985,20 @@ fn a_recording_in_pieces_has_drafts_once_the_overlay_confirms_it() {
 
 // Keep: the answer to a draft is saved with the marks of its own changes, counted in UTF-16 like the
 // overlay does. Once its permission ends between the release and the commit, the speech is saved with
-// the marks of its own Replacements. Nothing is sent again, and only the saved text can be pasted.
+// the marks of its own Replacements. If it ends after the commit, the saved answer stays without its
+// marks. Nothing is sent again, and only the saved text can be pasted.
 #[test]
 fn a_reused_answer_is_saved_with_its_marks_or_leaves_those_of_the_speech() {
     const SAID: &str = "🎧 mañana la muestra, de hoy va a quedar lista antes de las ocho";
     const SPEECH: &str = "🎧 mañana la sustituto, de hoy va a quedar lista antes de las ocho";
     const EDIT: &str = "🎧 Mañana la sustituto, de hoy va a quedar lista antes de las ocho.";
-    for (is_changed, is_revoked) in [(true, false), (true, true), (false, false), (false, true)] {
-        let case = format!("changed: {is_changed}, revoked: {is_revoked}");
+    let ends = [None, Some("before the commit"), Some("after the commit")];
+    for (is_changed, revoked) in [true, false]
+        .into_iter()
+        .flat_map(|c| ends.map(|end| (c, end)))
+    {
+        let is_revoked = revoked == Some("before the commit");
+        let case = format!("changed: {is_changed}, revoked: {revoked:?}");
         run(async {
             let f = Fixture::with(Protocol::Json, false, |app| {
                 let speech = Hears(SAID, Arc::default());
@@ -1025,6 +1040,14 @@ fn a_reused_answer_is_saved_with_its_marks_or_leaves_those_of_the_speech() {
             assert_eq!(done.corrections.hosted, Some(answer), "{case}");
             if is_revoked {
                 hosted.off();
+            } else if revoked.is_some() {
+                // The commit is over when the job is told to be.
+                let polish = hosted.polish.clone();
+                f.overlay.listen("echo-stt-job", move |_| {
+                    let status = json!(polish.request(Action::Read, "").unwrap());
+                    let generation = status["generation"].as_str().unwrap();
+                    polish.request(Action::Off, generation).unwrap();
+                });
             }
             let context = pipeline::TranscriptionContext {
                 app: f.app.handle(),
@@ -1049,7 +1072,10 @@ fn a_reused_answer_is_saved_with_its_marks_or_leaves_those_of_the_speech() {
             };
             assert_eq!(result.transcript.text, text, "{case}");
             let marks = json!({ "baseOrdinal": 1, "tailStart": 0, "edits": edits });
+            let is_withdrawn = is_changed && revoked == Some("after the commit");
+            let marks = if is_withdrawn { Value::Null } else { marks };
             assert_eq!(json!(result.corrections), marks, "{case}");
+            check_shown(&result, revoked.is_none().then_some(activation));
             assert_eq!(*sent.lock().unwrap(), [SPEECH], "{case}");
             f.check_drafted(&result.transcript.id, &["preview"], original);
             assert!(f.check_pasted(&request, &result, other, false).await);

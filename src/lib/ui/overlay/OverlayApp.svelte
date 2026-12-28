@@ -40,6 +40,7 @@
     onError: (message) => {
       viewState.actionError = message;
       showTerminalStateTemporarily();
+      controller.placementFailed();
     }
   });
   const expanded = $derived(overlayWindow.expanded);
@@ -84,6 +85,7 @@
   const styleCacheAtRest = $derived(overlayAtRest(viewState) && !expanded);
 
   let navigating = $state(false);
+  let surface = $state<ReturnType<typeof OverlaySurface>>();
   // The live preview and its morphs keep the voice pulse; notices, warnings and errors do not.
   const levelVisible = $derived(documentVisible && !navigating && !expanded
     && viewState.snapshot.state === 'recording' && !hasVisibleError && !presentation.recoveryNotice
@@ -92,7 +94,8 @@
 
   const controller = createOverlayController(viewState, {
     levelVisible: () => levelVisible,
-    previewSuppressed: () => expanded || !documentVisible,
+    previewSuppressed: () => expanded || !documentVisible || navigating,
+    isPainted: (words) => surface?.isPainted(words) ?? false,
     reducedMotion: () => reducedMotion, refreshPreviewWindow, clearTerminalStateTimer, showTerminalStateTemporarily
   });
   const { handleRuntimeEvent } = controller;
@@ -129,7 +132,7 @@
       controller.syncLevelVisibility();
       controller.motionChanged();
     };
-    const hidePage = () => { navigating = true; controller.syncLevelVisibility(); };
+    const hidePage = () => { navigating = true; controller.syncLevelVisibility(); controller.motionChanged(); };
     const showPage = () => { navigating = false; syncVisibility(); };
     window.addEventListener('pagehide', hidePage);
     window.addEventListener('pageshow', showPage);
@@ -338,6 +341,7 @@
 </svelte:head>
 
 <OverlaySurface
+  bind:this={surface}
   light={levelVisible ? viewState.light : undefined}
   model={{
     actions: viewState.actions,
@@ -361,7 +365,9 @@
     isLoading,
     previewText: overlayWindow.previewReady ? viewState.preview.text : '',
     previewWords: viewState.preview.words,
-    previewFrozen: viewState.preview.releaseUntil !== undefined,
+    previewFrozen: viewState.preview.releaseUntil !== undefined || Boolean(viewState.preview.final),
+    awaitingPaint: viewState.awaitingPaint,
+    placement: overlayWindow.placement,
     shell: viewState.shell,
     previewFading: viewState.preview.phase === 'fading',
     reducedMotion,
@@ -370,7 +376,8 @@
     statusTone,
     warningText: expanded || overlayWindow.warningReady ? presentation.warningText : '',
     transcriptionNotice: expanded || overlayWindow.previewReady ? viewState.transcriptionNotice : '',
-    fallbackNotice: expanded || overlayWindow.previewReady ? viewState.fallbackNotice : '',
+    // The finished text takes the place of the progress, whose tone and status stay until the delivery.
+    fallbackNotice: expanded || (overlayWindow.previewReady && !viewState.preview.final) ? viewState.fallbackNotice : '',
     fallbackText: expanded || overlayWindow.previewReady ? viewState.fallbackText : '',
     copyNotice: expanded || overlayWindow.previewReady ? viewState.copyNotice : '',
     copyAnnouncement: expanded || overlayWindow.previewReady ? viewState.copyAnnouncement : '',
@@ -388,6 +395,7 @@
   onCancel={(id) => void runtime?.cancelRecording(id)}
   onCopy={copyLastTranscript}
   onPreviewMeasured={controller.previewMeasured}
+  onFinalPainted={controller.finalPainted}
   onMorphFinished={finishShell}
   onDragEnd={() => overlayWindow.handleDragEnd()}
   onDragMove={(event) => void overlayWindow.handleDragMove(event)}

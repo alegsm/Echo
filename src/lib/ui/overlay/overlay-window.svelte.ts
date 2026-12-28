@@ -35,6 +35,7 @@ class OverlayWindowController {
   expanded = $state(false);
   previewReady = $state(false);
   warningReady = $state(false);
+  placement = $state<number>();
   private dragStart: DragStart | undefined;
   private suppressNextClick = false;
   private window: TauriWindow | undefined;
@@ -47,6 +48,7 @@ class OverlayWindowController {
         this.expanded = state.expanded;
         this.previewReady = state.previewReady;
         this.warningReady = state.warningReady;
+        this.placement = state.placement;
       }
     });
   }

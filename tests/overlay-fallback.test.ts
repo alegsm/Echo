@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
 import type { HTMLButtonElement, HTMLTextAreaElement } from 'happy-dom';
 import { defaultSettings } from '../src/lib/core/settings';
-import type { CorrectionNotice, EchoErrorCode, EchoRuntimeEvent, EchoSnapshot } from '../src/lib/core/types';
+import type { CorrectionNotice, EchoErrorCode, EchoRuntimeEvent, EchoSnapshot, HostedFinal } from '../src/lib/core/types';
 import type { TranscriptRecord } from '../src/lib/core/transcript';
 import { createDesktopRuntime } from '../src/lib/runtime/desktop/desktop-runtime';
 import type { NativeCaptureBoundary } from '../src/lib/runtime/desktop/native-capture-client';
@@ -355,7 +355,7 @@ async function fallbackOverlay(reducedMotion = false, { mounted = true } = {}) {
     // snapshot after it released its state, so a change made by `overtake` meanwhile can reach the overlay first. With
     // `beforeSnapshot` the answer overtakes the snapshot too, and that runs between the two.
     async finish(index: number, jobSequence: number, words: string, { saved = true, record = {} as Partial<TranscriptRecord>, historyOnly = false,
-      correctionNotice = undefined as CorrectionNotice | undefined, correctionActivation = 1, answerAfter = 0, overtake = undefined as (() => Promise<void> | void) | undefined, beforeAnswer = undefined as (() => Promise<void>) | undefined,
+      correctionNotice = undefined as CorrectionNotice | undefined, correctionActivation = 1, hostedFinal = undefined as HostedFinal | undefined, answerAfter = 0, overtake = undefined as (() => Promise<void> | void) | undefined, beforeAnswer = undefined as (() => Promise<void>) | undefined,
       beforeSnapshot = undefined as (() => Promise<void>) | undefined } = {}) {
       const transcript: TranscriptRecord = { id: 'result-' + index, text: words, createdAt: '', durationMs: 300, source: 'desktop',
         providerId: 'local', providerModel: 'parakeet-v3-q8-0', fallbackFrom: defaultSettings.providerId,
@@ -375,7 +375,8 @@ async function fallbackOverlay(reducedMotion = false, { mounted = true } = {}) {
       if (answerAfter) await this.advance(answerAfter);
       await beforeAnswer?.();
       jobs[index].resolve({ jobSequence, transcript, snapshot: envelope, persistence: { saved },
-        delivery: { pasteAfterTranscription: true, restoreClipboard: true }, ...(correctionNotice && { correctionNotice, correctionActivation }) });
+        delivery: { pasteAfterTranscription: true, restoreClipboard: true }, ...(correctionNotice && { correctionNotice, correctionActivation }),
+        ...(hostedFinal && { hostedFinal }) });
       await settle();
       await beforeSnapshot?.();
       if (beforeSnapshot) await announce();
@@ -658,6 +659,37 @@ test('a fallback claims success and starts its four seconds only after its deliv
       await h.advance(100);
       expect([h.pill(), h.main('data-tone')]).toEqual([undefined, 'idle']);
       expect(h.spoken).toEqual({ polite: [...before.polite, done], alert: [] });
+    } finally { await h.cleanup(); }
+  }
+}, 60_000);
+
+// Keep: a hosted model can correct what the Mac transcribed. That text takes the place of the progress before it goes out, but
+// it claims nothing: the tag and the success come with the delivery, as for every fallback.
+test('the corrected text of a fallback shows before its delivery, and its tag after', async () => {
+  const hostedFinal = { activation: 11, tailStart: 0 };
+  for (const ends of ['pasted', 'failed']) {
+    const h = await fallbackOverlay(true);
+    try {
+      await switched(h);
+      const before = structuredClone(h.spoken);
+      await h.finish(0, 7, local, { hostedFinal });
+      expect([h.pill(), h.main('data-tone'), h.status()]).toEqual([local, 'loading', notice]);
+      // This document has no layout, so no frame can prove the display. The text goes out when its time is over.
+      await h.advance(399);
+      expect([h.deliveries.length, h.pill()]).toEqual([0, local]);
+      await h.advance(1);
+      expect([h.deliveries.length, h.pill()]).toEqual([1, notice]);
+      expect(h.spoken).toEqual(before);
+      if (ends === 'pasted') {
+        await h.deliver(0);
+        expect([h.pill(), h.main('data-tone')]).toEqual([`${tag} ${local}`, 'success']);
+        expect(h.spoken).toEqual({ polite: [...before.polite, done], alert: [] });
+      } else {
+        await h.deliver(0, { code: 'insertion_failed', message: 'Paste failed' });
+        expect(h.main('data-tone')).toBe('error');
+        expect([h.spoken.alert.length, h.spoken.polite.includes(done)]).toEqual([1, false]);
+      }
+      expect(h.deliveries).toHaveLength(1);
     } finally { await h.cleanup(); }
   }
 }, 60_000);

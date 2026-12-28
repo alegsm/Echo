@@ -11,7 +11,7 @@ type NativeWindow = {
   position(placement: OverlayPlacement): Promise<void>;
   show(): Promise<void>;
 };
-type ShapeState = { expanded: boolean; previewReady: boolean; warningReady: boolean };
+type ShapeState = { expanded: boolean; previewReady: boolean; warningReady: boolean; placement: number | undefined };
 type ShapeOptions = {
   onChanged(state: ShapeState): void;
   onError(message: string): void;
@@ -38,6 +38,7 @@ export class OverlayWindowShapes {
   private placed: Shape | undefined;
   // True while an in-flight resize moves between preview and warning so the pill stays ready.
   private preservingPreview = false;
+  private resizes = 0;
   private native: NativeWindow | undefined;
   private running: Promise<void> | undefined;
 
@@ -49,6 +50,11 @@ export class OverlayWindowShapes {
 
   get warningReady() {
     return this.requested === 'warning' && this.committed === 'warning';
+  }
+
+  /** Numbers the window that holds the preview now. Unlike `previewReady` it is gone during every resize. */
+  get placement() {
+    return isPreviewShape(this.requested) && this.committed === this.requested ? this.resizes : undefined;
   }
 
   get atRest() {
@@ -84,7 +90,8 @@ export class OverlayWindowShapes {
     this.options.onChanged({
       expanded: this.expanded,
       previewReady: this.previewReady,
-      warningReady: this.warningReady
+      warningReady: this.warningReady,
+      placement: this.placement
     });
   }
 
@@ -108,6 +115,7 @@ export class OverlayWindowShapes {
         const { width, height } = SHAPES[target];
         this.preservingPreview = isPreviewShape(this.committed) && isPreviewShape(target);
         this.committed = undefined;
+        this.resizes++;
         this.publish();
         try {
           await native.setSize({ width, height });

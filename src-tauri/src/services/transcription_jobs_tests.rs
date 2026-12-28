@@ -474,7 +474,7 @@ fn commit_keeps_the_earlier_text_only_of_a_correction_that_changed_the_saved_tex
 fn a_hosted_answer_reaches_the_commit_only_under_the_permission_of_its_recording() {
     use crate::{
         services::{
-            dictation::corrections::{Choices, HostedAnswer},
+            dictation::corrections::{Choices, Corrections, HostedAnswer},
             polish::{Correction, Dispatch, HostedFixture, HostedModel::Gpt},
         },
         storage::test_support::{initialized, transcript},
@@ -485,7 +485,15 @@ fn a_hosted_answer_reaches_the_commit_only_under_the_permission_of_its_recording
     let storage = initialized(&temp.path().join("history.sqlite3"));
     let jobs = TranscriptionJobs::default();
     for is_changed in [true, false] {
-        for how in ["kept", "off", "another key", "another model", "canceled"] {
+        for how in [
+            "kept",
+            "not delivered",
+            "canceled during the write",
+            "off",
+            "another key",
+            "another model",
+            "canceled",
+        ] {
             let id = &format!("{how}, changed: {is_changed}");
             let hosted = HostedFixture::live(Gpt);
             let ready = hosted.polish.ready().unwrap();
@@ -502,9 +510,11 @@ fn a_hosted_answer_reaches_the_commit_only_under_the_permission_of_its_recording
                 activation: ready.activation().unwrap(),
                 is_changed,
             };
+            let [heard, edited] = [1, 2].map(|ordinal| Corrections::silent(Some(ordinal), 0));
             let choices = Choices {
                 hosted: Some(answer),
-                ..Default::default()
+                polished: Some(edited.clone()),
+                original: Some(heard.clone()),
             };
             let mut frozen = settings();
             frozen.correction = Some(Correction::fixture(ready));
@@ -518,7 +528,14 @@ fn a_hosted_answer_reaches_the_commit_only_under_the_permission_of_its_recording
                 let pending = scope.spawn(|| {
                     started.send(()).unwrap();
                     let write = storage.corrected_transcript_writer(HEARD.into(), None, None);
-                    jobs.commit_transcript(&job, &mut row, edit, choices, true, write)
+                    let write = |record| {
+                        if how == "canceled during the write" {
+                            jobs.cancel("dashboard", "s", id).unwrap();
+                        }
+                        write(record)
+                    };
+                    let allow_delivery = how != "not delivered";
+                    jobs.commit_transcript(&job, &mut row, edit, choices, allow_delivery, write)
                 });
                 attempting.recv().unwrap();
                 match how {
@@ -544,10 +561,15 @@ fn a_hosted_answer_reaches_the_commit_only_under_the_permission_of_its_recording
                 assert!(stored.is_none() && claim(HEARD).is_none() && claim(EDIT).is_none());
                 continue;
             }
-            let (saved, (_, left)) = result.unwrap();
+            let (saved, (left_marks, left)) = result.unwrap();
             assert!(saved.is_ok(), "{id}");
             assert_eq!(left, (how == "kept").then_some(answer), "{id}");
-            let is_edited = is_changed && how == "kept";
+            // The permission held, so the answer is saved, and without a delivery nobody hears of it.
+            let is_withheld = ["not delivered", "canceled during the write"].contains(&how);
+            let is_edited = is_changed && (how == "kept" || is_withheld);
+            let marks = if is_edited { edited } else { heard };
+            let is_marked = !(is_edited && is_withheld);
+            assert_eq!(left_marks, is_marked.then_some(marks), "{id}");
             let (text, other) = if is_edited {
                 (EDIT, HEARD)
             } else {
@@ -563,7 +585,7 @@ fn a_hosted_answer_reaches_the_commit_only_under_the_permission_of_its_recording
             assert!(claim(other).is_none(), "{id}");
             assert_eq!(
                 (claim(text).is_some(), claim(text).is_some()),
-                (true, false)
+                (!is_withheld, false)
             );
         }
     }

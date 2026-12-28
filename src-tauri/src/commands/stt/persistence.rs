@@ -1,6 +1,7 @@
 use tauri::{AppHandle, Manager};
 
 use crate::services::credentials::polish::KeyRef;
+use crate::services::dictation::corrections::HostedFinal;
 use crate::services::dictation::{ActiveJob, DictationCompletion, SttJobError};
 use crate::services::runtime::{DesktopStateEnvelope, EchoErrorCode, EchoRuntime};
 use crate::services::transcription_jobs::TranscriptionJobs;
@@ -37,7 +38,7 @@ pub(super) fn persist_success(
     let usage = Some(usage).filter(|(usage, _)| usage.is_valid(&record, live));
     // Do not block cancellation on an unrelated settings or history operation.
     // After acquiring storage, fence the transaction and delivery grant together.
-    let (persistence, (corrections, _)) = {
+    let (persistence, (marks, answer)) = {
         let storage = app.state::<EchoStorage>();
         // `commit_transcript` replaces the text only with a correction that is still allowed.
         let write = storage.measured_transcript_writer(
@@ -82,13 +83,21 @@ pub(super) fn persist_success(
     // told of an end after this check, which can reach it before this result does.
     let correction = job.settings.correction.as_ref();
     let permitted = correction.filter(|c| allow_delivery && !c.ready.revoked());
-    let notice = correction_notice.zip(permitted.and_then(|c| c.ready.activation()));
+    let activation = permitted.and_then(|c| c.ready.activation());
+    let notice = correction_notice.zip(activation);
+    let accepted = answer.filter(|answer| activation == Some(answer.activation));
+    // The saved text stays as it is, but nothing shows what a model that ended since made of it.
+    let is_withdrawn = accepted.is_none() && answer.is_some_and(|answer| answer.is_changed);
+    let hosted_final = accepted
+        .filter(|_| job.request.owner == "overlay")
+        .map(|answer| HostedFinal::new(answer, &record.text));
     Ok(TranscribeArtifactResult {
         job_sequence: job.job_sequence,
         transcript: record,
-        corrections,
+        corrections: marks.filter(|_| !is_withdrawn),
         correction_notice: notice.map(|(notice, _)| notice),
         correction_activation: notice.map(|(_, activation)| activation),
+        hosted_final,
         snapshot,
         delivery: DeliveryPlan {
             paste_after_transcription: job.settings.paste_after_transcription,

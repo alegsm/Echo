@@ -11,7 +11,8 @@ const SPOKEN: &str = "we all heard sample today";
 const REPLACED: &str = "we all heard replaced today";
 const EDIT: &str = "We all heard replaced today.";
 
-/// The text in History and in the one delivery, and what the overlay is told about the correction.
+/// The text in History and in the one delivery, and what the overlay is told about the correction. With
+/// a `tail` it may show the text before the delivery, from there on.
 fn check(
     f: &Fixture,
     request: &TranscribeArtifactRequest,
@@ -19,6 +20,7 @@ fn check(
     text: &str,
     notice: Option<&str>,
     correction: &str,
+    tail: Option<usize>,
 ) {
     assert_eq!(result.transcript.text, text);
     let storage = f.app.state::<EchoStorage>();
@@ -38,6 +40,9 @@ fn check(
     // With a notice comes the activation that can still end it. Each case here has it as its first.
     let activation = json!(result).get("correctionActivation").cloned();
     assert_eq!(activation, notice.map(|_| json!(1)));
+    let shown = json!(result).get("hostedFinal").cloned();
+    let expected = tail.map(|tail| json!({ "activation": 1, "tailStart": tail }));
+    assert_eq!(shown, expected);
     f.check_one_delivery(request, result);
 }
 
@@ -52,10 +57,15 @@ fn an_edit_that_takes_more_than_a_second_is_saved_and_delivered_once() {
         .leak();
     assert_eq!(long.len(), 4103);
     let long_edit: &str = format!("{long}.").leak();
+    // One word more, which takes four bytes and two UTF-16 units.
+    let marked: &str = format!("🎧 {long}").leak();
+    let marked_edit: &str = format!("{marked}.").leak();
     tauri::async_runtime::block_on(async {
-        for (spoken, replaced, edit, delay) in [
-            (SPOKEN, REPLACED, EDIT, Duration::from_millis(1_200)),
-            (long, long, long_edit, Duration::ZERO),
+        // The overlay shows the last 768 words of 912 and of 913.
+        for (spoken, replaced, edit, delay, tail) in [
+            (SPOKEN, REPLACED, EDIT, Duration::from_millis(1_200), 0),
+            (long, long, long_edit, Duration::ZERO, 648),
+            (marked, marked, marked_edit, Duration::ZERO, 651),
         ] {
             let f = Fixture::new(words(spoken));
             let hosted = HostedFixture::gpt();
@@ -64,7 +74,7 @@ fn an_edit_that_takes_more_than_a_second_is_saved_and_delivered_once() {
             f.allow_groq_correction(&hosted);
             let (request, result) = f.dictate("first").await;
             let result = result.unwrap();
-            check(&f, &request, &result, edit, None, "attempted");
+            check(&f, &request, &result, edit, None, "attempted", Some(tail));
             // This reply says nothing about its usage.
             assert_eq!(
                 saved_corrections(&f.db, &result.transcript.id),
@@ -144,7 +154,7 @@ fn a_stalled_correction_gives_the_replaced_text_once_or_nothing_after_a_cancel()
                     let sent = stall == "transport";
                     let state = if sent { "attempted" } else { "unknown" };
                     let result = result.unwrap();
-                    check(&f, &request, &result, REPLACED, notice, state);
+                    check(&f, &request, &result, REPLACED, notice, state, None);
                     let ended = if end == "off" { "canceled" } else { "timeout" };
                     let row = format!("groq openai/gpt-oss-20b final final {ended} possible");
                     let expected = if sent {
@@ -197,7 +207,7 @@ fn a_text_that_is_too_long_is_delivered_unchanged_with_a_notice() {
             }
             let (request, result) = f.dictate("first").await;
             let result = result.unwrap();
-            check(&f, &request, &result, &text, notice, "skipped");
+            check(&f, &request, &result, &text, notice, "skipped", None);
             // No request is saved with the entry.
             let saved = saved_corrections(&f.db, &result.transcript.id);
             assert_eq!(saved, ["skipped complete"]);
@@ -237,7 +247,7 @@ fn a_dictation_that_starts_with_correction_off_never_waits_for_it() {
                 });
             }
             let (request, result) = finished.unwrap();
-            check(&f, &request, &result.unwrap(), text, None, "disabled");
+            check(&f, &request, &result.unwrap(), text, None, "disabled", None);
             assert!(hosted.store.calls().is_empty());
         }
     }
@@ -303,6 +313,8 @@ fn each_hosted_model_leaves_one_correction_with_the_entry_whatever_it_answers() 
                 ),
                 ("refused key", None, REPLACED, "failed"),
             ] {
+                // An answer that changes nothing counts as much as an edit.
+                let accepted = (outcome == "succeeded").then_some(0);
                 let case = format!("{model:?} {case}");
                 let f = Fixture::new(words(SPOKEN));
                 let folder = f._root.path().to_owned();
@@ -343,7 +355,7 @@ fn each_hosted_model_leaves_one_correction_with_the_entry_whatever_it_answers() 
 
                 let (request, result) = f.dictate("first").await;
                 let result = result.unwrap();
-                check(&f, &request, &result, text, None, "attempted");
+                check(&f, &request, &result, text, None, "attempted", accepted);
                 let mut expected = vec![
                     "attempted complete".to_owned(),
                     format!("{dispatch} final final {outcome} possible"),

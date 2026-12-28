@@ -41,6 +41,9 @@ pub struct TranscribeArtifactResult {
     /// Comes with the notice, which is void once this activation has ended.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) correction_activation: Option<u64>,
+    /// Set while a hosted model's answer to this text still counts and the overlay owns its delivery.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) hosted_final: Option<crate::services::dictation::corrections::HostedFinal>,
     pub(super) snapshot: DesktopStateEnvelope,
     pub(super) delivery: DeliveryPlan,
     pub(super) persistence: PersistenceStatus,

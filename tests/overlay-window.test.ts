@@ -12,7 +12,7 @@ function deferred() {
 function harness() {
   const requests: unknown[] = [];
   const errors: string[] = [];
-  const states: { expanded: boolean; previewReady: boolean; warningReady: boolean }[] = [];
+  const states: { expanded: boolean; previewReady: boolean; warningReady: boolean; placement: number | undefined }[] = [];
   let pause: { step: string; gate: ReturnType<typeof deferred>; entered: ReturnType<typeof deferred> } | undefined;
   let failure: string | undefined;
   async function request(step: string, value?: unknown) {
@@ -134,6 +134,7 @@ test('user loop: three chunks, timed reveals, expand/collapse, reduced motion, f
   expect(previewContentOffset(rows, 35, now, true)).toBe(-17.5);
   await h.shapes.setExpanded(true);
   expect(h.shapes.previewReady).toBe(false);
+  expect(h.shapes.placement).toBeUndefined();
   now = 5000;
   await h.shapes.setExpanded(false);
   expect(h.shapes.previewReady).toBe(true);
@@ -350,11 +351,15 @@ test.each(['size', 'position', 'show'])('preview to warning and back keeps previ
   await h.shapes.setPreview(true);
   expect(h.shapes.previewReady).toBe(true);
   expect(h.shapes.warningReady).toBe(false);
+  // The pill stays ready during a resize, but nothing that was seen in the old window counts for the new one.
+  const first = h.shapes.placement;
+  expect(first).toBeNumber();
   h.states.length = 0;
 
   const releaseWarning = h.pause(step);
   const toWarning = h.shapes.setWarning(true);
   await releaseWarning.entered;
+  expect([h.shapes.placement, h.states.at(-1)?.placement]).toEqual([undefined, undefined]);
   expect(h.shapes.previewReady).toBe(true);
   expect(h.shapes.warningReady).toBe(false);
   releaseWarning();
@@ -364,6 +369,8 @@ test.each(['size', 'position', 'show'])('preview to warning and back keeps previ
   expect(h.states.every((state) => state.previewReady)).toBe(true);
   expect(h.states.slice(0, -1).every((state) => !state.warningReady)).toBe(true);
   expect(h.states.at(-1)?.warningReady).toBe(true);
+  const second = h.states.at(-1)?.placement;
+  expect(second).toBeGreaterThan(first!);
 
   h.states.length = 0;
   const releasePreview = h.pause(step);
@@ -376,6 +383,7 @@ test.each(['size', 'position', 'show'])('preview to warning and back keeps previ
   expect(h.shapes.previewReady).toBe(true);
   expect(h.shapes.warningReady).toBe(false);
   expect(h.states.every((state) => state.previewReady && !state.warningReady)).toBe(true);
+  expect(h.states.at(-1)?.placement).toBeGreaterThan(second!);
   expect(h.requests.slice(-6)).toEqual([
     ...shapeRequests(380, 144, { x: 150, y: 0 }),
     ...shapeRequests(380, 80, { x: 150, y: 64 })
@@ -414,6 +422,7 @@ test.each(['size', 'position', 'show'])('%s failure between preview and warning 
   await h.shapes.setWarning(true);
   expect(h.shapes.previewReady).toBe(false);
   expect(h.shapes.warningReady).toBe(false);
+  expect(h.shapes.placement).toBeUndefined();
   expect(h.errors).toEqual([`${step} failed`]);
   await h.shapes.setWarning(true);
   expect(h.shapes.previewReady).toBe(true);

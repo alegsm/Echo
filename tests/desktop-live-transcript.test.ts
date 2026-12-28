@@ -397,3 +397,72 @@ test('the text before a segment closes stays unseen, its notices run beside it, 
   words(7, 3, 'Amber caza', { corrections: corrections(4) });
   expect(changes.at(-1)).toMatchObject({ ordinal: 7, corrections: corrections(4) });
 });
+
+// Keep: the finished text takes the preview over only from its own dictation. The words of an older job, of a canceled one or
+// of a model that is gone must not come up over newer speech.
+test('the finished text claims the preview of its own session, job and activation only', async () => {
+  const own = { intentId: 'a', sessionId: 's' };
+  const claim = async (change: (h: Awaited<ReturnType<typeof recording>>) => void = () => {}, proof = own, job = 7, activation = 11) => {
+    const h = await recording();
+    h.regular(1, 'amber caza');
+    h.capture('stopping');
+    h.job('completed');
+    change(h);
+    const before = h.changes.length;
+    const claimed = h.state.claimPreview(proof, job, activation);
+    // The claim itself changes nothing on screen.
+    expect(h.changes).toHaveLength(before);
+    return claimed;
+  };
+  expect(await claim()).toBeTrue();
+  expect(await claim(h => h.state.correctionEnded(10))).toBeTrue();
+  for (const [name, claimed] of Object.entries({
+    dictation: claim(undefined, { ...own, intentId: 'b' }),
+    session: claim(undefined, { ...own, sessionId: 't' }),
+    'older job': claim(undefined, own, 6),
+    'newer job': claim(undefined, own, 8),
+    activation: claim(h => h.state.correctionEnded(11)),
+    canceled: claim(h => h.state.clear('a')),
+    'newer dictation': claim(h => h.state.begin('b')),
+    'other capture': claim(h => h.capture('recording', { sessionId: 't' })),
+    disposed: claim(h => { h.state.begin('b'); h.state.dispose(); })
+  })) expect([name, await claimed]).toEqual([name, false]);
+});
+
+test('a retry claims the preview with its own job, and another capture takes the finished text away', async () => {
+  const { state, job, capture, changes, regular } = await recording();
+  regular(1, 'amber caza');
+  capture('stopping');
+  job('failed');
+  job('transcribing', { jobSequence: 8 });
+  job('completed', { jobSequence: 8 });
+  expect(state.claimPreview({ intentId: 'a', sessionId: 's' }, 7, 11)).toBeFalse();
+  const claimed = state.claimPreview({ intentId: 'a', sessionId: 's' }, 8, 11);
+  capture('recording', { sessionId: 't' });
+  expect(claimed).toBeTrue();
+  expect(changes.at(-1)).toMatchObject({ dictationId: 'a', phase: 'cleared' });
+  expect(state.claimPreview({ intentId: 'a', sessionId: 's' }, 8, 11)).toBeFalse();
+});
+
+// Keep: the failure before the retry has cleared the preview already. The finished text of the retry comes up all the same, so
+// its cancellation has to reach the overlay as well, once.
+test('a canceled retry takes its finished text away, also from a preview that its failure had cleared', async () => {
+  for (const claims of [true, false]) {
+    const { state, job, capture, changes, regular } = await recording();
+    regular(1, 'amber caza');
+    capture('stopping');
+    job('failed');
+    job('transcribing', { jobSequence: 8 });
+    job('completed', { jobSequence: 8 });
+    if (claims) expect(state.claimPreview({ intentId: 'a', sessionId: 's' }, 8, 11)).toBeTrue();
+    // The runtime settles the job itself too, which is no withdrawal.
+    state.clear('a', 'completed');
+    const before = changes.length;
+    state.clear('b');
+    expect(changes).toHaveLength(before);
+    state.clear('a');
+    state.clear('a');
+    expect(changes.slice(before)).toEqual(claims ? [expect.objectContaining({ dictationId: 'a', text: '', phase: 'cleared' })] : []);
+    expect(state.claimPreview({ intentId: 'a', sessionId: 's' }, 8, 11)).toBeFalse();
+  }
+});

@@ -1,4 +1,4 @@
-import type { EchoRuntimeEvent, PartialTranscriptProjection } from '#lib/core/types.ts';
+import type { EchoRuntimeEvent, HostedFinal, PartialTranscriptProjection } from '#lib/core/types.ts';
 import { correctionTail, editPlan } from './preview-edits';
 
 const RED_MS = 100;
@@ -102,13 +102,16 @@ type OverlayPreview = {
   releaseUntil?: number;
   completed?: boolean;
   fadeUntil?: number;
+  /** The words are the finished text. It is held until its delivery is over, and then fades like any other. */
+  final?: 'held' | 'settled';
 };
 
 export const emptyPreview: OverlayPreview = {
   generation: 0, text: '', words: [], ordinal: -1, phase: 'hidden', cleared: false
 };
 
-type PreviewEvent = EchoRuntimeEvent | { type: 'preview_measured' | 'preview_tick' | 'preview_released' }
+type PreviewEvent = EchoRuntimeEvent
+  | { type: 'preview_measured' | 'preview_tick' | 'preview_released' | 'final_settled' | 'final_withdrawn' }
   /** `shown` if only the motion is suppressed, so the text itself is on screen at once. */
   | { type: 'preview_suppressed'; shown?: boolean } | {
   type: 'fade_finished';
@@ -272,6 +275,7 @@ function active(state: OverlayPreview) {
 
 /** Controller owns a single wakeup. Runtime events cannot extend an existing deadline. */
 export function nextPreviewDeadline(state: OverlayPreview) {
+  if (state.final === 'held') return Infinity;
   if (state.fadeUntil !== undefined) return state.fadeUntil;
   let next = Math.min(state.releaseUntil ?? Infinity, state.pending?.swapAt ?? Infinity);
   for (const word of state.words) if (word.emphasisUntil) next = Math.min(next, word.emphasisUntil);
@@ -279,6 +283,7 @@ export function nextPreviewDeadline(state: OverlayPreview) {
 }
 
 function advance(state: OverlayPreview, now: number, measured?: ReadonlySet<string>): OverlayPreview {
+  if (state.final === 'held') return state;
   if (state.fadeUntil !== undefined) return now >= state.fadeUntil ? clear(state) : state;
   if (state.releaseUntil !== undefined && now >= state.releaseUntil) {
     return fade({ ...state, words: (state.pending?.words ?? state.words).map(settle) }, now);
@@ -308,7 +313,7 @@ function advance(state: OverlayPreview, now: number, measured?: ReadonlySet<stri
 }
 
 function release(state: OverlayPreview, now: number, visible?: ReadonlySet<string>): OverlayPreview {
-  if (state.releaseUntil !== undefined || state.phase === 'fading' || state.cleared) return state;
+  if (state.releaseUntil !== undefined || state.phase === 'fading' || state.cleared || state.final) return state;
   state = dropUnseenEdit(state, now, visible);
   if (!state.words.some(w => visible?.has(w.id)) || (state.canCorrect === false && !active(state))) return clear(state);
   // Keep source indices intact for the final offsets without revealing queued speech.
@@ -358,10 +363,42 @@ function reconcile(state: OverlayPreview, projection: PartialTranscriptProjectio
   };
 }
 
+/** Whether this word shows without its wipe, although its node may have started one. */
+export const isShownAtOnce = (word: PreviewWord) => revealEnd(word) === 0;
+
+function show(word: PreviewWord, now: number): PreviewWord {
+  // An earlier edit that has not glowed yet is not news any more.
+  if (word.awaitingGlow) word = settle(word);
+  if (!word.concealed && !word.outgoing && revealEnd(word) <= now) return word;
+  return { ...word, concealed: false, outgoing: false, arrivedAt: 0, revealDelayMs: 0, revealDurationMs: 0 };
+}
+
+/** Puts the saved text in place of whatever is left of the preview, also when nothing is. Words that stay keep their nodes. */
+function showFinal(state: OverlayPreview & { dictationId: string }, event: Extract<EchoRuntimeEvent, { type: 'transcript_completed' }>,
+  { tailStart, activation }: HostedFinal, now: number, visible?: ReadonlySet<string>): OverlayPreview | undefined {
+  const { dictationId } = state;
+  const text = correctionTail(event.transcript.text, { tailStart, edits: [] });
+  const tokens = [...(text ?? '').matchAll(/\P{White_Space}+/gu)];
+  if (!text || !tokens.length) return;
+  const shown = dropUnseenEdit(state, now, visible);
+  let words = (shown.pending?.words ?? shown.words).slice(-768).map(word => show(word, now));
+  const ordinal = shown.ordinal + 1;
+  if (text !== shown.text) {
+    // The marks count against exactly the text on screen. Without that proof the words change silently.
+    const corrections = event.corrections?.tailStart === tailStart ? event.corrections : undefined;
+    const plan = corrections && editPlan(text, tokens, words, shown.ordinal, corrections);
+    const isProven = plan && !plan.stale;
+    words = snapshotWords(words, { dictationId, ordinal, text, corrections: isProven ? corrections : undefined,
+      eligible: true, phase: 'active' }, tokens, now, isProven ? plan : undefined, true, true);
+  }
+  return { dictationId, generation: state.generation + 1, text, words, ordinal, activation,
+    phase: 'visible', cleared: false, completed: true, final: 'held' };
+}
+
 export function reduceOverlayPreview(state: OverlayPreview, event: PreviewEvent, now = performance.now(),
   visible?: ReadonlySet<string>): OverlayPreview {
   if (event.type === 'preview_suppressed') {
-    if (state.releaseUntil !== undefined || state.phase === 'fading') return clear(state);
+    if (state.phase === 'fading' || (state.final ? !event.shown : state.releaseUntil !== undefined)) return clear(state);
     const beforeEdit = event.shown || !state.beforeEdit ? undefined : reduceOverlayPreview(state.beforeEdit, event, now);
     if (!active(state) && beforeEdit === state.beforeEdit) return state;
     return { ...state, beforeEdit, words: (state.pending?.words ?? state.words).map(settle), pending: undefined };
@@ -377,14 +414,17 @@ export function reduceOverlayPreview(state: OverlayPreview, event: PreviewEvent,
     return state.activation === undefined ? state : { ...dropUnseenEdit(state, now, visible), released: true };
   }
   if (event.type === 'preview_tick') return advance(state, now);
-  if (event.type === 'error') return clear(state);
+  if (event.type === 'final_settled') {
+    return state.final === 'held' ? advance({ ...state, final: 'settled', releaseUntil: now + RELEASE_MS }, now, visible) : state;
+  }
+  if (event.type === 'error' || event.type === 'final_withdrawn') return clear(state);
   // During a recording the runtime has already put the speech back.
   if (event.type === 'correction_ended') return (state.activation ?? Infinity) <= event.activation ? clear(state) : state;
   if (event.type === 'state_changed') {
     const phase = event.snapshot.state;
     if (phase === 'idle' || phase === 'error') return clear(state);
     if (phase === 'recording' || phase === 'requesting_microphone') {
-      return state.releaseUntil !== undefined || state.phase === 'fading' ? clear(state) : state;
+      return state.releaseUntil !== undefined || state.phase === 'fading' || state.final ? clear(state) : state;
     }
     return advance(release(state, now, visible), now);
   }
@@ -401,8 +441,8 @@ export function reduceOverlayPreview(state: OverlayPreview, event: PreviewEvent,
     if (isNew && state.dictationId && projection.ordinal !== -1) return state;
     // Another job or capture of the same dictation took over, and its ordinals count from the start.
     const restarts = !isNew && projection.ordinal === -1 && !projection.text && state.ordinal !== -1
-      && state.phase !== 'fading' && state.releaseUntil === undefined;
-    if (!isNew && !restarts && (state.released || state.cleared || state.phase === 'fading' || state.releaseUntil !== undefined ||
+      && (Boolean(state.final) || (state.phase !== 'fading' && state.releaseUntil === undefined));
+    if (!isNew && !restarts && (state.final || state.released || state.cleared || state.phase === 'fading' || state.releaseUntil !== undefined ||
       projection.ordinal < state.ordinal || (projection.ordinal === state.ordinal && state.text))) return state;
     if (isNew || restarts) state = { ...emptyPreview, dictationId: projection.dictationId, generation: state.generation + 1 };
     else if (state.activation !== undefined && projection.activation === undefined) state = endEdit(state);
@@ -434,7 +474,13 @@ export function reduceOverlayPreview(state: OverlayPreview, event: PreviewEvent,
     return { ...state, text, canCorrect, activation: projection.activation, beforeEdit, ordinal: projection.ordinal, phase: text ? 'visible' : 'hidden' };
   }
   if (event.type === 'transcript_completed') {
-    if (!event.dictationId || event.dictationId !== state.dictationId || !state.text || state.completed || state.phase === 'fading') return state;
+    if (!event.dictationId || event.dictationId !== state.dictationId || state.final) return state;
+    if (event.hostedFinal) {
+      const final = showFinal({ ...state, dictationId: event.dictationId }, event, event.hostedFinal, now, visible);
+      if (final) return final;
+      if (event.corrections) return reduceOverlayPreview(state, { ...event, corrections: undefined, hostedFinal: undefined }, now, visible);
+    }
+    if (!state.text || state.completed || state.phase === 'fading') return state;
     state = dropUnseenEdit(state, now, visible);
     // A legacy completion during capture already owns a mounted pill. Its
     // ordinary fade is safe even before the first paint (opacity stays zero).

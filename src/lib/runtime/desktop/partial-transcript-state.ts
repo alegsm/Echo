@@ -22,7 +22,7 @@ export function createPartialTranscriptState(onChanged: (projection: PartialTran
   let nativeCaptureId: string | undefined;
   let nativeSessionId: string | undefined;
   // The native identity of the projected dictation. An event of another session or job changes nothing.
-  let job: { sessionId?: string; sequence?: number; ended?: boolean } = {};
+  let job: { sessionId?: string; sequence?: number; ended?: 'completed' | 'cleared'; showsFinal?: boolean } = {};
   // Live words may still arrive after the user stopped, and the preview no longer follows them.
   let hasStopped = false;
   // The user let go, which native has yet to hear. No draft may follow.
@@ -39,8 +39,11 @@ export function createPartialTranscriptState(onChanged: (projection: PartialTran
 
   function clear(dictationId: string | undefined = projection?.dictationId, phase: 'completed' | 'cleared' = 'cleared') {
     if (isDisposed || !projection || projection.dictationId !== dictationId) return;
-    job.ended = true;
-    if (projection.phase === 'cleared' || projection.phase === phase) return;
+    if (job.ended !== 'cleared') job.ended = phase;
+    // The finished text of a retry comes up over a preview that the failure before it has cleared, and has to go as well.
+    const withdraws = phase === 'cleared' && job.showsFinal;
+    if (!withdraws && (projection.phase === 'cleared' || projection.phase === phase)) return;
+    if (withdraws) job.showsFinal = false;
     current = base = undefined;
     publish({ ...projection, text: '', changedWords: undefined, corrections: undefined, canCorrect: undefined, activation: undefined,
       fallback: undefined, phase });
@@ -55,6 +58,7 @@ export function createPartialTranscriptState(onChanged: (projection: PartialTran
 
   function replaceCapture(sessionId: string) {
     replacedSessions.add(job.sessionId!);
+    if (job.showsFinal) publish({ ...projection!, phase: 'cleared' });
     job = { sessionId, ended: job.ended };
     hasStopped = hasReleased = hasClosedSegment = false;
     if (current) restart(current.dictationId);
@@ -185,7 +189,16 @@ export function createPartialTranscriptState(onChanged: (projection: PartialTran
     },
     /** The user recovers this interrupted dictation. Its job may show its fallback until the dictation ends again. */
     reopen(dictationId: string) {
-      if (projection?.dictationId === dictationId) job.ended = false;
+      if (projection?.dictationId === dictationId) job.ended = undefined;
+    },
+    /** Whether the finished text of this job may take the preview over, which it then does. Nothing may have canceled or replaced
+     * the job, and a retry of a dictation that failed has a newer job of its own. */
+    claimPreview({ intentId, sessionId }: { intentId: string; sessionId: string }, jobSequence: number, activation: number) {
+      const isOwn = projection?.dictationId === intentId && activation > endedActivation && job.ended !== 'cleared'
+        && !replacedSessions.has(sessionId) && (job.sessionId ?? sessionId) === sessionId
+        && (job.sequence ?? (projection.phase === 'cleared' ? undefined : jobSequence)) === jobSequence;
+      if (isOwn) job.showsFinal = true;
+      return isOwn;
     },
     /** The user ends the recording. */
     stop() { hasReleased = true; },

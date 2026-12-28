@@ -360,6 +360,7 @@ impl TranscriptionJobs {
             .remove_matching(&key, job)
             .ok_or_else(job_canceled)?;
         registry.add_tombstone(key);
+        let (marks, hosted) = chosen;
         if allow_delivery && !entry.is_canceled() {
             let revision = result
                 .as_ref()
@@ -369,8 +370,11 @@ impl TranscriptionJobs {
             registry
                 .deliveries
                 .authorize(job, &record.id, &record.text, revision, entry.newest);
+            return Ok((result, (marks, hosted)));
         }
-        Ok((result, chosen))
+        // Without a delivery there is no answer to show, and nothing marks what it changed.
+        let is_changed = hosted.is_some_and(|answer| answer.is_changed);
+        Ok((result, (marks.filter(|_| !is_changed), None)))
     }
 
     #[cfg(test)]

@@ -1,8 +1,8 @@
 import { hostedModelRequired, LEVEL_LIFETIME_MS } from '#lib/core/types.ts';
 import { defaultSettings } from '#lib/core/settings.ts';
-import type { CorrectionNotice, DictationActions, EchoErrorCode, EchoRuntimeEvent, EchoSnapshot, FallbackFailure, NamedResult, RepeatOutcome } from '#lib/core/types.ts';
+import type { CorrectionNotice, DictationActions, EchoErrorCode, EchoRuntimeEvent, EchoSnapshot, FallbackFailure, HostedFinalDisplay, NamedResult, RepeatOutcome } from '#lib/core/types.ts';
 import { emptyShell, reduceShell } from './overlay-shell-phase';
-import { emptyPreview, nextPreviewDeadline, reduceOverlayPreview } from './overlay-preview';
+import { emptyPreview, nextPreviewDeadline, reduceOverlayPreview, type PreviewWord } from './overlay-preview';
 
 const FALLBACK_NOTICE = 'Using the system default microphone';
 const LOCAL_FALLBACK_NOTICE = 'Using local fallback…';
@@ -61,6 +61,8 @@ export function initialOverlayState() {
     actions: {} as DictationActions,
     handsFree: false, actionError: null as string | null, terminalStateVisible: false,
     copyStatus: null as string | null, preview: emptyPreview, shell: emptyShell,
+    /** The generation of the preview whose delivery waits until a frame has shown it. */
+    awaitingPaint: undefined as number | undefined,
     light: { level: null as number | null },
     recordingProgress: null as Extract<EchoRuntimeEvent, { type: 'recording_progress' }> | null,
     warningAnnouncement: '',
@@ -86,6 +88,8 @@ type OverlayEffects = {
   reducedMotion: boolean | (() => boolean);
   levelVisible?: () => boolean;
   previewSuppressed?: () => boolean;
+  /** Whether a frame has already shown exactly these words, and nothing has moved or hidden them since. */
+  isPainted?: (words: PreviewWord[]) => boolean;
   refreshPreviewWindow: () => void;
   clearTerminalStateTimer: () => void;
   showTerminalStateTemporarily: () => void;
@@ -331,6 +335,63 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
       state.transcriptionNotice || overlayPresentation(state).recoveryNotice);
   }
   const suppressed = () => reducedMotion() || covered();
+  // Whatever tells the user more than the finished text does keeps the pill.
+  const finalCovered = () => covered() || Boolean(state.fallbackText) || overlayPresentation(state).hasVisibleError;
+
+  let paint: { generation: number; end(): void } | undefined;
+  // The finished text on screen. Another listener can still hold its delivery back, also after a frame has shown it.
+  let display: { generation: number; abandon(): void } | undefined;
+  function awaitPaint(hostedFinal: HostedFinalDisplay) {
+    const { generation } = state.preview;
+    const abandon = hostedFinal.awaitPaint(new Promise<void>(resolve => {
+      paint = { generation, end() {
+        paint = undefined;
+        state.awaitingPaint = undefined;
+        resolve();
+      } };
+    }), () => {
+      if (paint?.generation === generation) updatePreview({ type: 'final_withdrawn' });
+    });
+    state.awaitingPaint = generation;
+    return abandon;
+  }
+  /** Nobody needs to wait for a text that is gone. */
+  function endDisplay() {
+    const ended = display;
+    display = undefined;
+    paint?.end();
+    ended?.abandon();
+  }
+
+  type Completed = Extract<EchoRuntimeEvent, { type: 'transcript_completed' }>;
+  /** Without a place for the finished text the overlay takes the completion as one of plain speech. */
+  function takeFinal(event: Completed): Completed {
+    if (!event.hostedFinal) return event;
+    const isOwn = event.dictationId === state.captureIntentId && event.hostedFinal.activation > endedActivation;
+    // Nothing is left of the pieces that a gap or a retry was about.
+    if (isOwn && notice) hideNotice();
+    if (isOwn && !finalCovered()) return event;
+    event.hostedFinal.awaitPaint()();
+    return { ...event, corrections: undefined, hostedFinal: undefined };
+  }
+  function showFinal({ hostedFinal }: Completed) {
+    const { final, generation, words } = state.preview;
+    if (!hostedFinal) return;
+    if (final !== 'held') return hostedFinal.awaitPaint()();
+    const isPainted = effects.isPainted?.(words);
+    display = { generation, abandon: isPainted ? hostedFinal.awaitPaint() : awaitPaint(hostedFinal) };
+    // Words that were there before ask for no window, although an earlier failure can have taken it from them.
+    if (!isPainted) effects.refreshPreviewWindow();
+    void hostedFinal.settled.then(() => {
+      if (disposed || state.preview.generation !== generation) return;
+      updatePreview({ type: 'final_settled' });
+      showCorrection();
+    });
+  }
+  /** Takes the finished text away once something covers it. */
+  function checkFinal() {
+    if (state.preview.final && finalCovered()) updatePreview({ type: 'final_withdrawn' });
+  }
 
   function updatePreview(event: Parameters<typeof reduceOverlayPreview>[1]) {
     if (disposed) return;
@@ -344,6 +405,7 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
     if (next === prior) return;
     if (next.dictationId !== prior.dictationId || next.phase === 'hidden') visible?.clear();
     state.preview = next;
+    if (display && (next.final !== 'held' || next.generation !== display.generation)) endDisplay();
     const generation = ++timerGeneration;
     clearTimeout(previewTimer);
     const deadline = nextPreviewDeadline(next);
@@ -366,6 +428,7 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
     if (disposed) return;
     if (event.type === 'recording_level') return handleLevel(event);
     if (correction && endsCorrection(event)) endCorrection();
+    if (event.type === 'transcript_completed') event = takeFinal(event);
     const before = overlayPresentation(state);
     const hadFallback = Boolean(state.fallbackNotice || state.fallbackText);
     if (event.type === 'dictation_actions_changed') {
@@ -452,6 +515,7 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
       }
     }
     updatePreview(event);
+    if (event.type === 'transcript_completed') showFinal(event);
     if (event.type === 'state_changed') {
       const { fallbackResult: result } = state;
       // A fallback that waits for its delivery, or is over, is no finished result, whatever native settles on. One that owns
@@ -514,6 +578,7 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
     if (Boolean(before.warningText) !== Boolean(after.warningText)
       || Boolean(before.recoveryNotice) !== Boolean(after.recoveryNotice)
       || hadFallback !== Boolean(state.fallbackNotice || state.fallbackText)) effects.refreshPreviewWindow();
+    checkFinal();
     showCorrection();
   }
 
@@ -543,6 +608,8 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
       endCorrection();
       hideCopyNotice();
     },
+    /** The native window failed to take its place, and the overlay shows that error. */
+    placementFailed: checkFinal,
     previewMeasured(ids: string[]) {
       if (disposed || !visible) return;
       visible.clear();
@@ -552,11 +619,16 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
     },
     motionChanged() {
       if (disposed || !suppressed()) return;
-      updatePreview({ type: 'preview_suppressed' });
+      updatePreview({ type: 'preview_suppressed', shown: !covered() });
       showCorrection();
+    },
+    /** A frame has shown the whole visible part of this generation of the preview. */
+    finalPainted(generation: number) {
+      if (paint?.generation === generation) paint.end();
     },
     dispose() {
       disposed = true;
+      endDisplay();
       correction = undefined;
       clearLevel();
       visible?.clear();

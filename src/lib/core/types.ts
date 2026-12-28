@@ -81,6 +81,23 @@ export type PreviewCorrections = {
   edits: { start: number; end: number; fromStart?: number; fromEnd?: number }[];
 };
 
+/** A hosted model made or confirmed the finished text, and the text goes when this `activation` of it ends. The overlay can
+ * show the text from `tailStart` on, in UTF-16 units. */
+export type HostedFinal = { activation: number; tailStart: number };
+
+/** What the overlay needs to show that text before its delivery. */
+export type HostedFinalDisplay = HostedFinal & {
+  /** Delays the delivery until `painted` settles, or until the runtime has waited long enough. Only the first promise counts, and
+   * only while the event is sent. `withdraw` runs when the wait is over, before the delivery. Words that no frame has shown by
+   * then must not come up any more.
+   *
+   * The overlay calls the returned function once the text does not show any more, or cannot. That ends the wait at once, whoever
+   * asked for it. It never says that the text was seen. Without `painted` the call delays nothing and only returns that function. */
+  awaitPaint(painted?: Promise<unknown>, withdraw?: () => void): () => void;
+  /** Resolves once the delivery is over, however it went. */
+  settled: Promise<unknown>;
+};
+
 export type PartialTranscriptProjection = {
   corrections?: PreviewCorrections;
   canCorrect?: boolean;
@@ -133,7 +150,8 @@ export type EchoRuntimeEvent =
   | { type: 'hands_free_changed'; active: boolean }
   | { type: 'recording_progress'; microphoneFallback?: boolean; intentId: string; sessionId: string; elapsedMs: number; limitMs: number }
   | { type: 'partial_transcript_changed'; projection: PartialTranscriptProjection }
-  | { type: 'transcript_completed'; recovered?: { saved: boolean }; transcript: TranscriptRecord; dictationId?: string; corrections?: PreviewCorrections }
+  | { type: 'transcript_completed'; recovered?: { saved: boolean }; transcript: TranscriptRecord; dictationId?: string; corrections?: PreviewCorrections;
+      hostedFinal?: HostedFinalDisplay }
   /** Another result is the newest one native named, or a late name changed the `owner` of the state sent last. The name of the
    * newest result comes before the state that shows it, or after a newer state overtook that. Without a `result` the
    * ones named so far were carried over a reload and proved wrong. */
