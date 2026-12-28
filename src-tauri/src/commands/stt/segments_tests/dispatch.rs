@@ -531,6 +531,7 @@ fn partial_events_publish_contiguous_segment_results_once_and_in_ordinal_order()
                     corrections: None,
                     can_correct: Some(false),
                     status: None,
+                    draft: None,
                     dictation_id: "intent".into(),
                     ordinal: 0,
                     text: "piece-0".into()
@@ -542,6 +543,7 @@ fn partial_events_publish_contiguous_segment_results_once_and_in_ordinal_order()
                     corrections: None,
                     can_correct: Some(false),
                     status: None,
+                    draft: None,
                     dictation_id: "intent".into(),
                     ordinal: 1,
                     text: "piece-1".into()
@@ -553,6 +555,7 @@ fn partial_events_publish_contiguous_segment_results_once_and_in_ordinal_order()
                     corrections: None,
                     can_correct: Some(false),
                     status: None,
+                    draft: None,
                     dictation_id: "intent".into(),
                     ordinal: 2,
                     text: "piece-2".into()
@@ -564,6 +567,7 @@ fn partial_events_publish_contiguous_segment_results_once_and_in_ordinal_order()
                     corrections: None,
                     can_correct: Some(false),
                     status: None,
+                    draft: None,
                     dictation_id: "intent".into(),
                     ordinal: 3,
                     text: "piece-3".into()
@@ -588,6 +592,7 @@ fn partial_events_publish_contiguous_segment_results_once_and_in_ordinal_order()
                     corrections: None,
                     can_correct: Some(false),
                     status: None,
+                    draft: None,
                     dictation_id: "intent".into(),
                     ordinal: 0,
                     text: "piece-0".into()
@@ -599,6 +604,7 @@ fn partial_events_publish_contiguous_segment_results_once_and_in_ordinal_order()
                     corrections: None,
                     can_correct: Some(false),
                     status: None,
+                    draft: None,
                     dictation_id: "intent".into(),
                     ordinal: 2,
                     text: "piece-2".into()

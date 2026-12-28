@@ -188,6 +188,8 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
     if (event.level === null) {
       levelRetired = true;
       clearLevel();
+      // The runtime ends the level the moment the user lets go.
+      if (state.preview.activation !== undefined) updatePreview({ type: 'preview_released' });
       return;
     }
     const age = Date.now() - event.measuredAtMs;
@@ -324,10 +326,11 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
     showCorrection();
   }
   let previewTimer: ReturnType<typeof setTimeout> | undefined;
-  function suppressed() {
-    return reducedMotion() || effects.previewSuppressed?.() || Boolean(state.copyNotice ||
+  function covered() {
+    return effects.previewSuppressed?.() || Boolean(state.copyNotice ||
       state.transcriptionNotice || overlayPresentation(state).recoveryNotice);
   }
+  const suppressed = () => reducedMotion() || covered();
 
   function updatePreview(event: Parameters<typeof reduceOverlayPreview>[1]) {
     if (disposed) return;
@@ -336,7 +339,7 @@ export function createOverlayController(state: OverlayState, effects: OverlayEff
     let next = reduceOverlayPreview(prior, event, now, visible);
     if (suppressed()) {
       visible?.clear();
-      next = reduceOverlayPreview(next, { type: 'preview_suppressed' }, now);
+      next = reduceOverlayPreview(next, { type: 'preview_suppressed', shown: !covered() }, now);
     }
     if (next === prior) return;
     if (next.dictationId !== prior.dictationId || next.phase === 'hidden') visible?.clear();

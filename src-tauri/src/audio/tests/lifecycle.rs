@@ -2054,6 +2054,7 @@ fn one_gesture_confirms_the_drafts_of_the_recording_that_runs() {
         assert!(capture.confirm_drafts("one", &one).is_err(), "a stale call");
         assert_eq!((first.confirmed(), second.confirmed()), (Some(None), None));
         assert!(!(first.drafts.newest())() && (second.drafts.newest())());
+        assert!(!(first.drafts.hears())() && (second.drafts.hears())());
         // Without its permission the gesture still counts, but there are no drafts.
         hosted.off();
         drop(capture.confirm_drafts("one", &two).unwrap());
@@ -2112,7 +2113,9 @@ fn only_the_dictation_of_the_recording_gets_its_drafts() {
 }
 
 // Keep: whatever ends the recording ends its drafts first, while the stream may still take its time
-// to close. Whoever waits for the gesture then stops waiting, and no gesture opens them again.
+// to close. Whoever waits for the gesture then stops waiting, and no gesture opens them again. When
+// the permission has ended the drafts before that and nobody has them any more, only the end of the
+// recording ends what is heard.
 #[test]
 fn every_end_of_a_recording_ends_its_drafts_before_the_stream_closes() {
     for case in [
@@ -2124,7 +2127,7 @@ fn every_end_of_a_recording_ends_its_drafts_before_the_stream_closes() {
         "overlay closed",
         "quit",
     ] {
-        for is_confirmed in [false, true] {
+        for stage in ["starting", "confirmed", "without drafts"] {
             with_clock(|| {
                 let hosted = HostedFixture::live(HostedModel::Gpt);
                 let (mut backend, input) = FakeBackend::continuous();
@@ -2133,12 +2136,20 @@ fn every_end_of_a_recording_ends_its_drafts_before_the_stream_closes() {
                 capture.freeze_time();
                 let (own, reservation) = Drafted::reserve(&capture, &hosted, "one");
                 let session = capture.begin(reservation).unwrap().session_id;
-                if is_confirmed {
+                let hears = own.drafts.hears();
+                if stage == "without drafts" {
+                    hosted.off();
+                }
+                if stage != "starting" {
                     drop(capture.confirm_drafts("one", &session).unwrap());
                 }
                 input.feed(&capture, 0.3, 400);
-                assert!(own.drafts.is_open());
-                assert_eq!(own.drafts.ended().now_or_never(), None);
+                assert!(hears(), "{case}, {stage}");
+                let own = (stage != "without drafts").then_some(own);
+                if let Some(own) = &own {
+                    assert!(own.drafts.is_open());
+                    assert_eq!(own.drafts.ended().now_or_never(), None);
+                }
                 let cancel = |reason| CancelCapture {
                     owner: owner("overlay"),
                     intent_id: "one".into(),
@@ -2173,13 +2184,17 @@ fn every_end_of_a_recording_ends_its_drafts_before_the_stream_closes() {
                 std::thread::scope(|scope| {
                     let ending = scope.spawn(end);
                     closing.recv().unwrap();
-                    let is_open = own.drafts.is_open();
-                    let ended = own.drafts.ended().now_or_never();
-                    let confirmed = own.confirmed();
+                    let is_heard = hears();
+                    let drafts = own.as_ref().map(|own| {
+                        let ended = own.drafts.ended().now_or_never();
+                        (own.drafts.is_open(), ended, own.confirmed())
+                    });
                     let again = capture.confirm_drafts("one", &session).is_ok();
                     close.send(()).unwrap();
-                    assert!(!is_open && !again, "{case}: the drafts outlived it");
-                    assert_eq!((ended, confirmed), (Some(()), Some(None)), "{case}");
+                    assert!(!is_heard && !again, "{case}, {stage}: it goes on");
+                    if let Some(drafts) = drafts {
+                        assert_eq!(drafts, (false, Some(()), Some(None)), "{case}, {stage}");
+                    }
                     ending.join().unwrap().unwrap();
                 });
             });
@@ -2192,6 +2207,7 @@ fn every_end_of_a_recording_ends_its_drafts_before_the_stream_closes() {
         let capture = spawn_coordinator(backend, test_policy());
         let (own, reservation) = Drafted::reserve(&capture, &hosted, "one");
         capture.begin(reservation).unwrap_err();
-        assert!(!own.drafts.is_open(), "it never recorded");
+        let hears = own.drafts.hears();
+        assert!(!own.drafts.is_open() && !hears(), "it never recorded");
     });
 }

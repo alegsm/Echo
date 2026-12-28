@@ -1,8 +1,9 @@
 //! Sends the drafts of one recording to a hosted model that the user also allowed to have them, one
 //! at a time. It knows nothing of how the speech is transcribed: whoever makes the drafts gives a
 //! `DraftFeed`, and whoever records gives a `Recording`. Speech makes them through a `DraftSource`,
-//! in a live recording and in `regular` alike. The app asks for none yet.
+//! in a live recording and in `regular` alike. `preview` shows the edits. The app asks for none yet.
 
+mod preview;
 mod regular;
 
 use std::future::{poll_fn, Future};
@@ -24,6 +25,8 @@ use super::{ActiveJob, SegmentState, SegmentedDictation};
 use crate::services::polish::{words, Correction, Dispatch, Edit, Evaluation, Language};
 use crate::services::transcription_jobs::Newest;
 use crate::storage::MAX_TRANSCRIPT_BYTES;
+pub(crate) use preview::DraftTag;
+pub(super) use preview::Preview;
 pub(super) use regular::Regular;
 
 /// From the confirmation to the first request, and from one request to the next.
@@ -94,9 +97,11 @@ impl DraftSource {
 pub(super) struct DraftLink(Weak<watch::Sender<DraftRevision>>);
 
 impl DraftLink {
-    /// Whether anybody still sends the drafts.
-    fn has_source(&self) -> bool {
-        self.0.strong_count() > 0
+    /// Whether this is still the revision of the text. A revision has one draft at most.
+    fn is_at(&self, revision: u64) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|latest| latest.borrow().revision == revision)
     }
 
     /// Takes back the draft, because the text is another one now. Answers the revision of that text.
@@ -166,6 +171,7 @@ struct Fence<'a> {
     correction: &'a Correction,
     newest: Newest,
     is_open: Box<dyn Fn() -> bool + Send + Sync>,
+    preview: Arc<Preview>,
     /// The one place for a request. It is taken only from before a request until that has let go of
     /// the model, so never while somebody takes the result. Closing it ends the drafts.
     turn: Arc<Semaphore>,
@@ -243,6 +249,7 @@ impl SegmentedDictation {
         job: &'a ActiveJob,
         recording: Recording,
         feed: DraftFeed,
+        preview: Arc<Preview>,
     ) -> Option<impl Future<Output = ()> + Send + 'a> {
         let canceled = self.watch_drafts(job)?;
         let Recording {
@@ -257,6 +264,7 @@ impl SegmentedDictation {
             correction: job.settings.correction.as_ref()?,
             newest,
             is_open,
+            preview,
             turn: Arc::new(Semaphore::new(1)),
         };
         let mut open = feed.latest.clone();
@@ -352,8 +360,14 @@ async fn send_drafts(fence: &Fence<'_>, confirmed: Instant, feed: DraftFeed) {
             sent.push(digest);
         }
         let is_valid = edit.is_some() || evaluation.unchanged();
+        let shown = edit
+            .as_ref()
+            .and_then(|edit| fence.preview.edited(&now, edit.text()));
         if is_valid && fence.admits(is_latest, &|| !ready.revoked()) {
             accept(&now, edit);
+            if let Some(shown) = shown {
+                fence.preview.correct(shown);
+            }
         }
     }
 }

@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -19,12 +19,17 @@ struct ActiveIntent {
     permission: Option<crate::services::local_engine::Activity>,
     /// Open only while this recording runs.
     drafts: Weak<RegularDrafts>,
+    /// Told that this recording has ended, also when its drafts were let go of before that.
+    is_over: Option<Arc<AtomicBool>>,
 }
 
 impl ActiveIntent {
-    /// Ends the drafts of this recording and lets go of them. Whoever locked the gate declares the
-    /// place for the answer before that, so it wakes the others once the gate is unlocked.
+    /// Ends the drafts of this recording with it, and lets go of them. Whoever locked the gate declares
+    /// the place for the answer before that, so it wakes the others once the gate is unlocked.
     fn end_drafts(&mut self) -> Option<Wake> {
+        if let Some(is_over) = self.is_over.take() {
+            is_over.store(true, Ordering::Release);
+        }
         std::mem::take(&mut self.drafts)
             .upgrade()
             .map(RegularDrafts::end)
@@ -96,6 +101,7 @@ impl CaptureGate {
             session_id: None,
             permission: None,
             drafts: Weak::new(),
+            is_over: None,
         });
         self.current_generation.store(generation, Ordering::Release);
         Ok(CaptureReservation {
@@ -127,6 +133,7 @@ impl CaptureGate {
             .filter(|_| self.is_current(reservation.generation))
             .ok_or_else(invalid_reservation)?;
         intent.drafts = Arc::downgrade(drafts);
+        intent.is_over = Some(drafts.is_over.clone());
         self.unbound_drafts
             .store(reservation.generation, Ordering::Release);
         Ok(())

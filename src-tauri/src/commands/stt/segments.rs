@@ -1081,6 +1081,10 @@ pub(crate) fn prepare_live(
     };
     #[cfg(test)]
     let confirmed = async { confirmed.await && confirmation.await };
+    #[cfg(not(test))]
+    let drafts = None;
+    #[cfg(test)]
+    let drafts = draft_consumer(app, reservation);
     let work_epoch = dictations.work_epoch.clone();
     *dictations.live_start() = Some(PendingLive {
         reservation: named,
@@ -1099,7 +1103,7 @@ pub(crate) fn prepare_live(
             }),
             newest: Arc::new(app.state::<DesktopAudioCapture>().newest(reservation)),
             publish: dictations.live_publisher.clone(),
-            drafts: None,
+            drafts,
             runtime,
         }),
         refused: false,
@@ -1116,9 +1120,11 @@ pub(crate) fn prepare_drafts(
     #[cfg(not(test))]
     let accept = None;
     #[cfg(test)]
-    let accept = app
-        .try_state::<DraftConsumer>()
-        .map(|consumer| (consumer.0)(&reservation.intent_id));
+    let accept = match &reservation.live {
+        // `prepare_live` has asked for it already.
+        Some(_) => None,
+        None => draft_consumer(app, reservation),
+    };
     let accept = accept?;
     app.state::<DesktopAudioCapture>()
         .prepare_drafts(reservation, accept)
@@ -1127,6 +1133,16 @@ pub(crate) fn prepare_drafts(
 /// What the app of one test has that takes the answers for each recording.
 #[cfg(test)]
 pub(crate) struct DraftConsumer(pub Box<dyn Fn(&str) -> AcceptDraft + Send + Sync>);
+
+/// Whoever takes the answers for this recording. It is asked once for each.
+#[cfg(test)]
+fn draft_consumer(
+    app: &AppHandle<impl tauri::Runtime>,
+    reservation: &CaptureReservation,
+) -> Option<AcceptDraft> {
+    let consumer = app.try_state::<DraftConsumer>()?;
+    Some((consumer.0)(&reservation.intent_id))
+}
 
 /// Forgets a live start whose capture did not begin.
 pub(crate) fn abandon_live(app: &AppHandle<impl tauri::Runtime>, intent_id: &str) {

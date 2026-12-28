@@ -358,6 +358,11 @@ fn a_scribe_live_dictation_is_shown_corrected_saved_and_delivered_once() {
     });
 }
 
+#[test]
+fn the_drafts_of_a_scribe_dictation_are_corrected_in_the_overlay() {
+    super::super::live_confirmation::check_live_drafts(|| Scribe::new(false));
+}
+
 // Keep: what the user chose when the key went down counts for the whole recording. The filler
 // choice of regular Scribe v3 is sent in Live as well, and only while it is on.
 #[test]

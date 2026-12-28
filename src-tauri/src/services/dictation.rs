@@ -7,7 +7,7 @@ pub(crate) mod replacements;
 mod stitching;
 pub(crate) mod usage;
 use corrections::{Choices, Corrections, Published};
-pub(crate) use hosted_drafts::AcceptDraft;
+pub(crate) use hosted_drafts::{AcceptDraft, DraftTag};
 use stitching::{Origin, Piece, Span};
 
 use replacements::{Matcher, Transcript};
@@ -317,6 +317,10 @@ pub(crate) struct PartialTranscriptEvent {
     pub changed_words: Option<Vec<std::ops::Range<usize>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<PartialTranscriptStatus>,
+    /// Present while a hosted model may correct the drafts of this recording. `text` is then all of
+    /// the text, and nothing else of that recording is a delta.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draft: Option<DraftTag>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -613,6 +617,7 @@ impl SegmentedDictation {
                 state.withdraw_draft(segment.ordinal);
             }
         }
+        state.speak(None);
         state.audio = Some(audio.clone());
         state.seen = audio.segments.len();
         if audio.is_complete {
@@ -802,7 +807,12 @@ impl SegmentedDictation {
                         && Self::accepts_chunk(&state)
                         && !self.jobs.is_cancelled(&job).unwrap_or(true)
                     {
-                        self.publish_status(&job, ordinal, PartialTranscriptStatus::Retrying);
+                        self.publish_status(
+                            &job,
+                            &state,
+                            ordinal,
+                            PartialTranscriptStatus::Retrying,
+                        );
                     }
                 }
                 _ => break,
@@ -819,7 +829,12 @@ impl SegmentedDictation {
                 match result {
                     Some(Ok(result)) => {
                         if retried && !state.interrupted {
-                            self.publish_status(&job, ordinal, PartialTranscriptStatus::Recovered);
+                            self.publish_status(
+                                &job,
+                                &state,
+                                ordinal,
+                                PartialTranscriptStatus::Recovered,
+                            );
                         }
                         state.results.insert(ordinal, Arc::new(result));
                         state.withdraw_draft(ordinal);
@@ -842,7 +857,12 @@ impl SegmentedDictation {
                             state.failures.insert(ordinal);
                             state.withdraw_draft(ordinal);
                             if !state.interrupted {
-                                self.publish_status(&job, ordinal, PartialTranscriptStatus::Gap);
+                                self.publish_status(
+                                    &job,
+                                    &state,
+                                    ordinal,
+                                    PartialTranscriptStatus::Gap,
+                                );
                             }
                             self.publish_contiguous_results(&job, &mut state)
                         }
@@ -864,20 +884,29 @@ impl SegmentedDictation {
             && !self.provider.has_sent()
     }
 
-    fn publish_status(&self, job: &ActiveJob, ordinal: u32, status: PartialTranscriptStatus) {
-        self.jobs.publish_if_live(job, || {
-            (self.publish_segment)(PartialTranscriptEvent {
-                session_id: self.request.session_id.clone(),
-                job_sequence: job.job_sequence,
-                dictation_id: self.request.intent_id.clone(),
-                ordinal,
-                text: String::new(),
-                status: Some(status),
-                changed_words: None,
-                corrections: None,
-                can_correct: None,
-            })
-        });
+    fn publish_status(
+        &self,
+        job: &ActiveJob,
+        state: &SegmentState,
+        ordinal: u32,
+        status: PartialTranscriptStatus,
+    ) {
+        let event = PartialTranscriptEvent {
+            session_id: self.request.session_id.clone(),
+            job_sequence: job.job_sequence,
+            dictation_id: self.request.intent_id.clone(),
+            ordinal,
+            text: String::new(),
+            status: Some(status),
+            changed_words: None,
+            corrections: None,
+            can_correct: None,
+            draft: None,
+        };
+        match &state.drafts.preview {
+            Some(preview) => preview.note(event),
+            None => (self.jobs).publish_if_live(job, || (self.publish_segment)(event)),
+        }
     }
 
     fn active_matcher(&self) -> Option<&Matcher> {
@@ -895,7 +924,13 @@ impl SegmentedDictation {
             self.notify_local(job, state, local);
             return;
         }
-        let matcher = self.active_matcher();
+        // With drafts every event is the whole text, also when there are no Replacements.
+        let preview = state.drafts.preview.clone();
+        let matcher = match &preview {
+            Some(_) => self.replacements.get().map(Arc::as_ref),
+            None => self.active_matcher(),
+        };
+        let mut speech = None;
         loop {
             let ordinal = state.next_published_ordinal;
             let chunk = if state.failures.contains(&ordinal) {
@@ -909,6 +944,15 @@ impl SegmentedDictation {
                 break;
             };
             state.next_published_ordinal += 1;
+            let ordinal = preview
+                .as_ref()
+                .map_or(ordinal, |preview| preview.next_ordinal());
+            // A piece without words adds none, however long it is. Beyond a limit it would take the
+            // text before it away.
+            let is_empty = chunk.is_some_and(|chunk| strip_edge_ellipses(chunk).is_empty());
+            if preview.is_some() && is_empty {
+                continue;
+            }
             let mut corrections = None;
             let (text, changed_words) = if let Some(matcher) = matcher {
                 let Some((text, ranges)) = state.preview.publish(
@@ -918,6 +962,8 @@ impl SegmentedDictation {
                     &mut state.published,
                     &mut corrections,
                 ) else {
+                    // With drafts, a piece that ends up here was too long to show.
+                    state.drafts.lacks_piece = true;
                     continue;
                 };
                 (text, Some(ranges))
@@ -941,21 +987,27 @@ impl SegmentedDictation {
                 if matcher.is_none() && job.settings.correction.is_some() {
                     state.published.append(ordinal, &text);
                 }
-                self.jobs.publish_if_live(job, || {
-                    (self.publish_segment)(PartialTranscriptEvent {
-                        session_id: self.request.session_id.clone(),
-                        job_sequence: job.job_sequence,
-                        dictation_id: self.request.intent_id.clone(),
-                        ordinal,
-                        text,
-                        changed_words,
-                        corrections,
-                        can_correct: Some(matcher.is_some() || job.settings.correction.is_some()),
-                        status: None,
-                    })
-                });
+                let event = PartialTranscriptEvent {
+                    session_id: self.request.session_id.clone(),
+                    job_sequence: job.job_sequence,
+                    dictation_id: self.request.intent_id.clone(),
+                    ordinal,
+                    text,
+                    changed_words,
+                    corrections,
+                    can_correct: Some(matcher.is_some() || job.settings.correction.is_some()),
+                    status: None,
+                    draft: None,
+                };
+                if preview.is_some() {
+                    speech = Some(event);
+                } else {
+                    self.jobs
+                        .publish_if_live(job, || (self.publish_segment)(event));
+                }
             }
         }
+        state.speak(speech);
     }
 
     async fn wait_for_capacity<F: Future>(&self, acquire: impl Fn() -> F) -> Option<F::Output> {
@@ -1150,7 +1202,12 @@ impl SegmentedDictation {
                     completion.credential = self.provider.accepted_key();
                     completion.has_speech = true;
                     for ordinal in &state.failures {
-                        self.publish_status(&job, *ordinal, PartialTranscriptStatus::Recovered);
+                        self.publish_status(
+                            &job,
+                            &state,
+                            *ordinal,
+                            PartialTranscriptStatus::Recovered,
+                        );
                     }
                 }
             }

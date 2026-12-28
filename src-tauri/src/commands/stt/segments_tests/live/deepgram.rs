@@ -591,6 +591,11 @@ fn a_nova_3_live_dictation_is_shown_corrected_saved_and_delivered_once() {
     });
 }
 
+#[test]
+fn the_drafts_of_a_nova_3_dictation_are_corrected_in_the_overlay() {
+    super::super::live_confirmation::check_live_drafts(|| Nova3::new(false));
+}
+
 // Keep: turning AI Correction on while a live recording runs does not reach that recording. It ends
 // as one that never had a model.
 #[test]

@@ -7,10 +7,12 @@ use std::sync::Arc;
 use futures_util::future::select;
 use tokio::sync::{watch, Semaphore};
 
-use super::{send_drafts, Draft, DraftFeed, DraftLink, DraftRevision, DraftSource, Fence};
+use super::{send_drafts, Draft, DraftFeed, DraftLink, DraftRevision, DraftSource, Fence, Preview};
 use crate::audio::RegularDrafts;
 use crate::services::dictation::stitching::{self, strip_edge_ellipses, Origin, Piece};
-use crate::services::dictation::{ActiveJob, SegmentState, SegmentedDictation};
+use crate::services::dictation::{
+    ActiveJob, PartialTranscriptEvent, SegmentState, SegmentedDictation,
+};
 
 /// What a dictation keeps of its drafts. The default has none.
 #[derive(Default)]
@@ -18,8 +20,13 @@ pub(in crate::services::dictation) struct Regular {
     /// The recording, until its job is admitted.
     recording: Option<Arc<RegularDrafts>>,
     link: DraftLink,
+    /// What the overlay shows if any drafts were started. The pieces that come after the last of them
+    /// show there as well.
+    pub(in crate::services::dictation) preview: Option<Arc<Preview>>,
     /// The place that each request of the drafts takes, if any were started.
     turn: Option<Arc<Semaphore>>,
+    /// Whether the overlay was never shown some piece, because that was too long.
+    pub(in crate::services::dictation) lacks_piece: bool,
 }
 
 impl Regular {
@@ -33,13 +40,24 @@ impl SegmentState {
     /// Takes back the draft, because the piece `ordinal` was answered or is silent. One without words
     /// right after all others changes no text, so the draft before it stays.
     pub(in crate::services::dictation) fn withdraw_draft(&self, ordinal: u32) {
-        if !self.drafts.link.has_source() {
+        let Some(preview) = &self.drafts.preview else {
             return;
-        }
+        };
         let has_words = (self.results.get(&ordinal))
             .is_some_and(|result| !strip_edge_ellipses(&result.transcript).is_empty());
         if has_words || self.last_of_all() != Some(ordinal) {
-            self.drafts.link.withdraw();
+            preview.withdraw(self.drafts.link.withdraw());
+        }
+    }
+
+    /// Tells the overlay `speech`, which is what the pieces have changed. Without any it may have to
+    /// show the text before them again.
+    pub(in crate::services::dictation) fn speak(&self, speech: Option<PartialTranscriptEvent>) {
+        if let Some(preview) = &self.drafts.preview {
+            // While a piece is missing the text ends before it. After one that was left out it begins
+            // anew.
+            let is_whole = self.last_of_all().is_some() && !self.drafts.lacks_piece;
+            preview.speak(speech, is_whole);
         }
     }
 
@@ -97,8 +115,21 @@ impl SegmentedDictation {
         state.drafts.link = source.link();
         let turn = Arc::new(Semaphore::new(1));
         state.drafts.turn = Some(turn.clone());
-        let run = Arc::clone(self);
         let runtime = recording.runtime().clone();
+        let preview = {
+            let (newest, publish) = (recording.newest(), self.publish_segment.clone());
+            Preview::new(
+                self,
+                &job,
+                source.link(),
+                newest,
+                recording.hears(),
+                publish,
+                runtime.clone(),
+            )
+        };
+        state.drafts.preview = Some(preview.clone());
+        let run = Arc::clone(self);
         runtime.spawn(async move {
             let Some(correction) = &job.settings.correction else {
                 return;
@@ -110,6 +141,7 @@ impl SegmentedDictation {
                 correction,
                 newest: recording.newest(),
                 is_open: Box::new(move || open.is_open()),
+                preview,
                 turn,
             };
             let feed = DraftFeed {

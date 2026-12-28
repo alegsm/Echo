@@ -19,13 +19,14 @@ use crate::services::repeat_paste::{Epoch, RepeatPaste};
 use crate::services::runtime::EchoRuntime;
 use crate::services::transcription_jobs::MAX_ACTIVE_JOBS;
 use crate::storage::EchoStorage;
-use futures_util::{future::join, FutureExt};
+use futures_util::{future::join, FutureExt, StreamExt};
 use serde_json::{json, Value};
 use std::cell::Cell;
 use std::sync::atomic::AtomicBool;
 use tauri::test::{get_ipc_response, MockRuntime};
-use tauri::Manager;
+use tauri::{Listener, Manager};
 use tokio::sync::{mpsc, Notify};
+use tokio_tungstenite::tungstenite::Message;
 
 type Heard<'a> =
     Pin<Box<dyn Future<Output = Result<TranscriptionResult, SttJobError>> + Send + 'a>>;
@@ -567,8 +568,13 @@ pub(super) fn take_drafts(
     storage.select_groq(revision, slot, None).unwrap();
     assert!(app.manage(hosted.polish.clone()));
     let (taken, drafts) = mpsc::unbounded_channel();
+    let asked = Mutex::new(std::collections::HashSet::new());
     assert!(
         app.manage(super::super::DraftConsumer(Box::new(move |intent| {
+            assert!(
+                asked.lock().unwrap().insert(intent.to_owned()),
+                "asked twice"
+            );
             let (taken, intent) = (taken.clone(), intent.to_owned());
             Arc::new(move |_, edit| {
                 let edit = edit.map(|edit| edit.text().to_owned());
@@ -577,6 +583,135 @@ pub(super) fn take_drafts(
         })))
     );
     drafts
+}
+
+const HEARD: &str = "la muestra de hoy va a quedar lista antes de las ocho";
+/// The same with the Replacement of the fixture.
+const TEXT: &str = "la sustituto de hoy va a quedar lista antes de las ocho";
+
+/// What a window hears of the jobs and of the words of a recording.
+fn hears(window: &Window, name: &str) -> Arc<Mutex<Vec<Value>>> {
+    let heard = Arc::<Mutex<Vec<_>>>::default();
+    let log = heard.clone();
+    window.listen(name, move |event| {
+        let event = serde_json::from_str(event.payload()).unwrap();
+        log.lock().unwrap().push(event);
+    });
+    heard
+}
+
+/// The overlay was told of all the speech at `ordinal`, and of its edit if there is an `activation`.
+fn check_told(told: &Value, ordinal: u32, revision: u64, activation: Option<u64>, names: &Value) {
+    let (text, changed) = match activation {
+        Some(_) => (format!("Entonces {TEXT}"), json!([{"start": 0, "end": 8}])),
+        None => (TEXT.to_owned(), json!([{"start": 3, "end": 12}])),
+    };
+    let mut draft = json!({ "revision": revision });
+    if let Some(activation) = activation {
+        draft["activation"] = activation.into();
+    }
+    let mut expected = names.clone();
+    expected["ordinal"] = ordinal.into();
+    expected["text"] = text.into();
+    expected["changedWords"] = changed;
+    expected["draft"] = draft;
+    let mut told = told.clone();
+    // Where the Replacements were made is for the speech alone. Other tests check it.
+    let corrections = told.as_object_mut().unwrap().remove("corrections");
+    assert!(activation.is_none() || corrections.is_none());
+    assert_eq!(told, expected);
+}
+
+/// A live recording that is released after an edit of its draft, from its key press to its paste.
+/// The overlay alone hears the speech, its edit and then the speech again, and the final text is
+/// made of the speech.
+pub(super) fn check_live_drafts<F: std::ops::Deref<Target = Fixture>>(start: impl FnOnce() -> F) {
+    let mut left = None;
+    run(async {
+        let f = start();
+        let logs = release_drafted(&f).await;
+        left = Some((f, logs));
+    });
+    // The runtime of the recording has ended, and that waits until nobody tells the overlay any more.
+    let (f, (told, elsewhere)) = left.unwrap();
+    assert_eq!(*f.told.borrow(), told);
+    assert!(
+        elsewhere.lock().unwrap().is_empty(),
+        "another window heard it"
+    );
+}
+
+/// Answers what the overlay heard before the stop, and the log of the dashboard.
+async fn release_drafted(f: &Fixture) -> (Vec<Value>, Arc<Mutex<Vec<Value>>>) {
+    let hosted = HostedFixture::live(HostedModel::Gpt);
+    let mut drafts = take_drafts(&f.app, &hosted);
+    let sent = Arc::<Mutex<Vec<String>>>::default();
+    let log = sent.clone();
+    hosted.answer_with(move |text| {
+        log.lock().unwrap().push(text.clone());
+        async move { HostedReply::Edit(format!("Entonces {text}")) }
+    });
+    let dashboard = window(f, "dashboard");
+    let elsewhere = hears(&dashboard, "echo-partial-transcript");
+    let jobs = hears(&f.overlay, "echo-stt-job");
+    let session = f.press("one").await;
+    let own = json!({ "request": { "intentId": "one", "sessionId": session } });
+    let refused = confirm_from(&dashboard, own).await;
+    assert_eq!(refused.unwrap_err()["code"], "invalid_owner");
+    f.confirm("one", "another").await.unwrap_err();
+    // On this thread, whose clock stands still.
+    super::super::confirm_live(f.app.handle(), "one", &session).unwrap();
+    let mut peer = f.connect().await;
+    f.speak(SECOND);
+    f.capture.advance_time(Duration::from_secs(1));
+    for _ in 0..9 {
+        // Nova-3 hears what was recorded already at no more than this pace.
+        tick(Duration::from_millis(80)).await;
+        peer.audio(1).await;
+    }
+    peer.interim(0, HEARD).await;
+    f.shows(TEXT).await;
+    assert!(sent.lock().unwrap().is_empty());
+    tick(Duration::from_secs(5)).await;
+    let edit = format!("Entonces {TEXT}");
+    let draft = drafts.recv().await.unwrap();
+    assert_eq!(draft, ("one".into(), Some(edit.clone())));
+    f.hears(2).await;
+    peer.committed(0, HEARD).await;
+    let told = f.hears(3).await;
+
+    let job = &jobs.lock().unwrap()[0]["jobSequence"].clone();
+    let names = json!({
+        "live": true, "sessionId": session, "jobSequence": job, "dictationId": "one",
+    });
+    let revision = |at: usize| told[at]["draft"]["revision"].as_u64().unwrap();
+    let activation = hosted.polish.ready().unwrap().activation();
+    assert!(activation.is_some());
+    check_told(&told[0], 1, revision(0), None, &names);
+    check_told(&told[1], 2, revision(0), activation, &names);
+    assert!(revision(2) > revision(0));
+    assert_eq!(
+        (&told[2]["ordinal"], &told[2]["text"]),
+        (&json!(4), &json!(TEXT))
+    );
+
+    // What the provider was asked meanwhile, up to here.
+    peer.send(Message::Ping("read".into())).await;
+    while peer.socket.next().await.unwrap().unwrap() != Message::Pong("read".into()) {}
+    let request = f.stop("one", &session);
+    let release = f.release(&request);
+    peer.audio(1).await;
+    finish(&mut peer, 1, "").await;
+    let result = release.await.unwrap().unwrap();
+    assert_eq!(result.transcript.text, edit);
+    assert_eq!(*sent.lock().unwrap(), [TEXT; 2]);
+    assert!(drafts.try_recv().is_err(), "a late draft");
+    f.check_drafted(&result.transcript.id);
+    let proof = Fixture::proof(&request, &result);
+    let claim = || (f.jobs()).claim_delivery("overlay", &proof, &edit, (true, true));
+    assert_eq!((claim().is_some(), claim().is_some()), (true, false));
+    f.check_ended();
+    (told, elsewhere)
 }
 
 /// Speech recognition that hears the same words in every piece, and tells when it is asked.
@@ -620,9 +755,8 @@ impl SegmentProvider for Hears {
 // changes nothing for the older one, and History has one row for each request.
 #[test]
 fn a_recording_in_pieces_has_drafts_once_the_overlay_confirms_it() {
+    let mut left = None;
     run(async {
-        const HEARD: &str = "la muestra de hoy va a quedar lista antes de las ocho";
-        const TEXT: &str = "la sustituto de hoy va a quedar lista antes de las ocho";
         let asked = Arc::<Notify>::default();
         let f = Fixture::with(Protocol::Json, false, |app| {
             app.manage(RepeatPaste::default());
@@ -645,7 +779,9 @@ fn a_recording_in_pieces_has_drafts_once_the_overlay_confirms_it() {
         assert_eq!(f.states("one"), ["transcribing"]);
         tick(Duration::from_secs(20)).await;
         let own = json!({ "request": { "intentId": "one", "sessionId": session } });
-        let refused = confirm_from(&window(&f, "dashboard"), own).await;
+        let dashboard = window(&f, "dashboard");
+        let elsewhere = hears(&dashboard, "echo-partial-transcript");
+        let refused = confirm_from(&dashboard, own).await;
         assert_eq!(refused.unwrap_err()["code"], "invalid_owner");
         f.confirm("one", "another").await.unwrap_err();
         f.confirm("another", &session).await.unwrap_err();
@@ -665,6 +801,17 @@ fn a_recording_in_pieces_has_drafts_once_the_overlay_confirms_it() {
         let draft = drafts.recv().await.unwrap();
         assert_eq!(draft, ("one".into(), Some(edit.clone())));
         assert_eq!(*sent.lock().unwrap(), [TEXT]);
+        // The speech showed before the gesture was known. Its edit shows before the user stops.
+        let told = f.hears(2).await;
+        let names = json!({
+            "sessionId": session, "jobSequence": told[0]["jobSequence"], "dictationId": "one",
+            "canCorrect": true,
+        });
+        let revision = told[0]["draft"]["revision"].as_u64().unwrap();
+        let activation = hosted.polish.ready().unwrap().activation();
+        assert!(activation.is_some());
+        check_told(&told[0], 1, revision, None, &names);
+        check_told(&told[1], 2, revision, activation, &names);
 
         let request = f.stop("one", &session);
         f.confirm("one", &session).await.unwrap_err();
@@ -687,7 +834,12 @@ fn a_recording_in_pieces_has_drafts_once_the_overlay_confirms_it() {
         tick(Duration::from_secs(20)).await;
         assert_eq!(sent.lock().unwrap().len(), 2);
         assert!(drafts.try_recv().is_err());
+        left = Some((f, told, elsewhere));
     });
+    // Nobody tells the overlay any more, because the runtime has ended.
+    let (f, told, elsewhere) = left.unwrap();
+    assert_eq!(*f.told.borrow(), told);
+    assert!(elsewhere.lock().unwrap().is_empty());
 }
 
 // Keep: a repeat gesture ends the drafts of what its first press recorded, although its speech was

@@ -192,6 +192,7 @@ class DesktopRuntime implements EchoRuntime {
     this.hotkeys.revokeRepeat();
     this.retireLevels();
     if (this.hotkeys.hasIntent()) this.hotkeys.reset(true);
+    this.partialTranscript.stop();
     await this.ready;
     return this.settle(() => this.dictation.stop());
   }
@@ -509,6 +510,8 @@ class DesktopRuntime implements EchoRuntime {
 
   private async listenForCorrectionEnds() {
     const pending = await this.options.boundary.listen<number>('echo-correction-ended', ({ payload: activation }) => {
+      // The preview goes back to the speech before the overlay hears why.
+      this.partialTranscript.correctionEnded(activation);
       this.emit({ type: 'correction_ended', activation });
     });
     if (this.isDisposed) pending();

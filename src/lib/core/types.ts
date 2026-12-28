@@ -86,6 +86,9 @@ export type PartialTranscriptProjection = {
   canCorrect?: boolean;
   /** Present on full snapshots, even with no emphasis. Half-open UTF-16 offsets. */
   changedWords?: { start: number; end: number }[];
+  /** `text` is a correction of the speech, from a hosted model. This activation of the model made it, and the text goes when
+   * that one ends. */
+  activation?: number;
   status?: PartialTranscriptStatus;
   /** Piece the status describes; text ordering still follows `ordinal`. */
   statusOrdinal?: number;

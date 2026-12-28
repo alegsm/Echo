@@ -14,17 +14,16 @@ use tokio::time::{timeout_at, Instant};
 
 use super::preview::Snapshot;
 use super::shown::Shown;
-use super::{
-    Confirmation, LiveControl, LiveFailure, LivePreview, LiveQueue, LiveSession, LiveStep,
-};
+use super::{Confirmation, LiveControl, LiveFailure, LiveQueue, LiveSession, LiveStep};
 use crate::providers::live::LiveAdapter;
 use crate::services::credentials::polish::KeyRef;
 use crate::services::dictation::hosted_drafts::{
-    AcceptDraft, Draft, DraftFeed, DraftSource, Recording,
+    AcceptDraft, Draft, DraftFeed, DraftSource, DraftTag, Preview, Recording,
 };
 use crate::services::dictation::replacements::Matcher;
 use crate::services::dictation::{
-    ActiveJob, FrozenJobSettings, SegmentedDictation, SttJobError, SttJobErrorCode,
+    ActiveJob, FrozenJobSettings, SegmentPublisher, SegmentedDictation, SttJobError,
+    SttJobErrorCode,
 };
 use crate::services::transcription_jobs::{job_canceled, Newest};
 
@@ -42,8 +41,11 @@ pub(crate) struct LivePreviewEvent {
     pub dictation_id: String,
     pub ordinal: u32,
     pub text: String,
-    /// Half-open UTF-16 ranges of the words Replacements changed.
+    /// Half-open UTF-16 ranges of the words Replacements changed, or a hosted model.
     pub changed_words: Vec<Range<usize>>,
+    /// Present while a hosted model may correct the drafts of this recording.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draft: Option<DraftTag>,
 }
 
 pub(crate) type LivePublisher = Arc<dyn Fn(LivePreviewEvent) + Send + Sync>;
@@ -100,6 +102,28 @@ impl Stream {
         let heard = self.result.as_ref()?;
         Some((heard.text.clone(), heard.key))
     }
+}
+
+/// How the words reach the overlay. With drafts they go through `preview`.
+struct Overlay {
+    publish: LivePublisher,
+    preview: Option<Arc<Preview>>,
+}
+
+/// Tells the overlay of a recording with drafts what it reads of any other live one.
+fn in_drafts(publish: LivePublisher) -> SegmentPublisher {
+    Arc::new(move |event| {
+        publish(LivePreviewEvent {
+            live: true,
+            session_id: event.session_id,
+            job_sequence: event.job_sequence,
+            dictation_id: event.dictation_id,
+            ordinal: event.ordinal,
+            text: event.text,
+            changed_words: event.changed_words.unwrap_or_default(),
+            draft: event.draft,
+        });
+    })
 }
 
 /// Lets `drafts` run while `speech` does and drops them with it. Their end changes nothing for it.
@@ -161,31 +185,43 @@ impl SegmentedDictation {
         let confirmed_at = Instant::now();
         confirmed();
         let job = self.admit_live(newest.clone())?;
+        let mut preview = None;
         let drafts = drafts.and_then(|accept| {
             // Without the rules of this recording nobody knows what its release would write. Rules
             // that change nothing are known.
             if !Arc::ptr_eq(self.replacements.get()?, &replacements) {
                 return None;
             }
-            let (control, ending) = (queue.control(), queue.control());
+            let (control, ending, hearing) = (queue.control(), queue.control(), queue.control());
+            let (source, latest) = DraftSource::new();
+            let shown = Preview::new(
+                self,
+                &job,
+                source.link(),
+                newest.clone(),
+                move || hearing.records(),
+                in_drafts(publish.clone()),
+                Handle::current(),
+            );
             let recording = Recording {
                 confirmed: confirmed_at,
                 newest,
                 is_open: Box::new(move || control.records()),
                 ended: Box::pin(async move { ending.ended().await }),
             };
-            let (source, latest) = DraftSource::new();
             #[cfg(test)]
             let latest = queue.fed.take().unwrap_or(latest);
             let feed = DraftFeed { latest, accept };
-            let drafts = self.correct_drafts(&job, recording, feed)?;
+            let drafts = self.correct_drafts(&job, recording, feed, shown.clone())?;
             queue.drafts = source.link();
+            preview = Some(shown);
             Some(async move {
                 drafts.await;
                 drop(source);
             })
         });
-        let speech = self.hear(&job, adapter, queue, saved_key, publish);
+        let overlay = Overlay { publish, preview };
+        let speech = self.hear(&job, adapter, queue, saved_key, overlay);
         match drafts {
             Some(drafts) => beside(speech, drafts).await,
             None => speech.await,
@@ -199,7 +235,7 @@ impl SegmentedDictation {
         adapter: Box<dyn LiveAdapter>,
         queue: LiveQueue,
         saved_key: Option<KeyRef>,
-        publish: LivePublisher,
+        overlay: Overlay,
     ) -> Result<Heard, SttJobError> {
         let failed = |failure: LiveFailure| self.provider.live_error(failure.code());
         let capacity = self.wait_for_capacity(|| self.jobs.provider_permit());
@@ -217,7 +253,7 @@ impl SegmentedDictation {
             provider.refuse_key(key);
         });
         Handle::current().spawn(task);
-        self.preview_until_finished(job, session, &control, publish)
+        self.preview_until_finished(job, session, &control, overlay)
             .await
             .or_else(|failure| match failure {
                 // A recording without words ends like one sent in pieces.
@@ -245,7 +281,7 @@ impl SegmentedDictation {
         job: &ActiveJob,
         mut session: LiveSession,
         control: &LiveControl,
-        publish: LivePublisher,
+        overlay: Overlay,
     ) -> Result<Heard, LiveFailure> {
         let mut shown = Shown::default();
         let mut next = 0;
@@ -255,16 +291,16 @@ impl SegmentedDictation {
             if let Ok(finished) = timeout_at(due, session.finished()).await {
                 break finished;
             }
-            let Snapshot { preview, revision } = match session.next().await {
+            let snapshot = match session.next().await {
                 LiveStep::Finished(finished) => break finished,
                 LiveStep::Preview(snapshot) => snapshot,
             };
-            if self.show(job, control, &mut shown, &preview, next, &publish) {
+            if self.show(job, control, &mut shown, &snapshot, next, &overlay) {
                 next += 1;
                 due = Instant::now() + PREVIEW_EVERY;
             }
-            if let Some(revision) = revision {
-                let draft = || self.draft(job, &preview.text);
+            if let Some(revision) = snapshot.revision {
+                let draft = || self.draft(job, &snapshot.preview.text);
                 session.previews.drafts.offer(revision, draft);
             }
         }?;
@@ -286,11 +322,11 @@ impl SegmentedDictation {
         job: &ActiveJob,
         control: &LiveControl,
         shown: &mut Shown,
-        preview: &LivePreview,
+        snapshot: &Snapshot,
         ordinal: u32,
-        publish: &LivePublisher,
+        overlay: &Overlay,
     ) -> bool {
-        let (text, changed_words) = shown.snapshot(self.active_matcher(), preview);
+        let (text, changed_words) = shown.snapshot(self.active_matcher(), &snapshot.preview);
         if ordinal == 0 && text.trim().is_empty() {
             return false;
         }
@@ -298,8 +334,15 @@ impl SegmentedDictation {
         if !Self::accepts_dispatch(&state) || control.stopped().is_some() {
             return false;
         }
+        if let Some(preview) = &overlay.preview {
+            drop(state);
+            preview.withdraw(snapshot.revision);
+            let speech = preview.event(preview.next_ordinal(), text, changed_words);
+            preview.speak(Some(speech), true);
+            return true;
+        }
         self.jobs.publish_if_live(job, || {
-            publish(LivePreviewEvent {
+            (overlay.publish)(LivePreviewEvent {
                 live: true,
                 session_id: self.request.session_id.clone(),
                 job_sequence: job.job_sequence,
@@ -307,6 +350,7 @@ impl SegmentedDictation {
                 ordinal,
                 text,
                 changed_words,
+                draft: None,
             });
         });
         true

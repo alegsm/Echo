@@ -92,6 +92,12 @@ type OverlayPreview = {
   phase: 'hidden' | 'visible' | 'fading';
   cleared: boolean;
   canCorrect?: boolean;
+  /** The activation of the hosted model that made this text, unless it is speech. */
+  activation?: number;
+  /** The preview as it was before the edit in `words` or `pending`, until a frame has shown that edit. */
+  beforeEdit?: OverlayPreview;
+  /** The user let go of a recording whose drafts have edits. No more of its text shows. */
+  released?: boolean;
   pending?: { words: PreviewWord[]; swapAt: number; strikes: { sources: string[]; targets: string[] }[] };
   releaseUntil?: number;
   completed?: boolean;
@@ -102,7 +108,9 @@ export const emptyPreview: OverlayPreview = {
   generation: 0, text: '', words: [], ordinal: -1, phase: 'hidden', cleared: false
 };
 
-type PreviewEvent = EchoRuntimeEvent | { type: 'preview_measured' | 'preview_tick' | 'preview_suppressed' } | {
+type PreviewEvent = EchoRuntimeEvent | { type: 'preview_measured' | 'preview_tick' | 'preview_released' }
+  /** `shown` if only the motion is suppressed, so the text itself is on screen at once. */
+  | { type: 'preview_suppressed'; shown?: boolean } | {
   type: 'fade_finished';
   dictationId: string;
   generation: number;
@@ -245,6 +253,19 @@ function fade(state: OverlayPreview, now: number): OverlayPreview {
     fadeUntil: now + PREVIEW_FADE_MS, releaseUntil: undefined };
 }
 
+/** What an edit still announces goes with it. Every other word keeps its own time. */
+function endEdit(state: OverlayPreview): OverlayPreview {
+  const words = (state.pending?.words ?? state.words).map(word => word.chunkOrdinal === state.ordinal ? settle(word) : word);
+  return { ...state, words, activation: undefined, beforeEdit: undefined, pending: undefined };
+}
+
+/** Takes back an edit that no frame has shown. What was on screen goes on as if that edit had never come. */
+function dropUnseenEdit(state: OverlayPreview, now: number, visible?: ReadonlySet<string>): OverlayPreview {
+  const { beforeEdit } = state;
+  if (!beforeEdit || state.words.some(word => word.chunkOrdinal === state.ordinal && visible?.has(word.id))) return state;
+  return advance(beforeEdit, now);
+}
+
 function active(state: OverlayPreview) {
   return state.pending || state.words.some(word => word.awaitingGlow || word.emphasisUntil);
 }
@@ -288,6 +309,7 @@ function advance(state: OverlayPreview, now: number, measured?: ReadonlySet<stri
 
 function release(state: OverlayPreview, now: number, visible?: ReadonlySet<string>): OverlayPreview {
   if (state.releaseUntil !== undefined || state.phase === 'fading' || state.cleared) return state;
+  state = dropUnseenEdit(state, now, visible);
   if (!state.words.some(w => visible?.has(w.id)) || (state.canCorrect === false && !active(state))) return clear(state);
   // Keep source indices intact for the final offsets without revealing queued speech.
   const last = state.words.findLastIndex(w => visible?.has(w.id));
@@ -298,7 +320,7 @@ function release(state: OverlayPreview, now: number, visible?: ReadonlySet<strin
   const pending = state.pending && { ...state.pending, words: state.pending.words.map(word =>
     !visible?.has(word.id) && revealStart(word) >= edge
       ? { ...settle(word), concealed: true } : word) };
-  return { ...state, words, pending, releaseUntil: now + RELEASE_MS };
+  return { ...state, words, pending, beforeEdit: undefined, releaseUntil: now + RELEASE_MS };
 }
 
 function reconcile(state: OverlayPreview, projection: PartialTranscriptProjection, now: number,
@@ -340,17 +362,24 @@ export function reduceOverlayPreview(state: OverlayPreview, event: PreviewEvent,
   visible?: ReadonlySet<string>): OverlayPreview {
   if (event.type === 'preview_suppressed') {
     if (state.releaseUntil !== undefined || state.phase === 'fading') return clear(state);
-    if (!active(state)) return state;
-    return { ...state, words: (state.pending?.words ?? state.words).map(settle), pending: undefined };
+    const beforeEdit = event.shown || !state.beforeEdit ? undefined : reduceOverlayPreview(state.beforeEdit, event, now);
+    if (!active(state) && beforeEdit === state.beforeEdit) return state;
+    return { ...state, beforeEdit, words: (state.pending?.words ?? state.words).map(settle), pending: undefined };
   }
   // Geometry describes the nodes from the preceding paint. A measurement
   // must never settle a target whose swap timer hasn't rendered it yet.
   if (event.type === 'preview_measured') {
     if (state.phase !== 'visible' || state.pending) return state;
-    return advance(state, now, visible);
+    return advance(state.beforeEdit ? { ...state, beforeEdit: undefined } : state, now, visible);
+  }
+  // Native has yet to hear that the user let go, and may still take a while.
+  if (event.type === 'preview_released') {
+    return state.activation === undefined ? state : { ...dropUnseenEdit(state, now, visible), released: true };
   }
   if (event.type === 'preview_tick') return advance(state, now);
   if (event.type === 'error') return clear(state);
+  // During a recording the runtime has already put the speech back.
+  if (event.type === 'correction_ended') return (state.activation ?? Infinity) <= event.activation ? clear(state) : state;
   if (event.type === 'state_changed') {
     const phase = event.snapshot.state;
     if (phase === 'idle' || phase === 'error') return clear(state);
@@ -370,15 +399,20 @@ export function reduceOverlayPreview(state: OverlayPreview, event: PreviewEvent,
     // The local model starts over, so nothing of the Hosted draft may survive beside its text.
     if (projection.fallback) return isNew ? state : clear(state);
     if (isNew && state.dictationId && projection.ordinal !== -1) return state;
-    if (!isNew && (state.cleared || state.phase === 'fading' || state.releaseUntil !== undefined ||
+    // Another job or capture of the same dictation took over, and its ordinals count from the start.
+    const restarts = !isNew && projection.ordinal === -1 && !projection.text && state.ordinal !== -1
+      && state.phase !== 'fading' && state.releaseUntil === undefined;
+    if (!isNew && !restarts && (state.released || state.cleared || state.phase === 'fading' || state.releaseUntil !== undefined ||
       projection.ordinal < state.ordinal || (projection.ordinal === state.ordinal && state.text))) return state;
-    if (isNew) state = { ...emptyPreview, dictationId: projection.dictationId, generation: state.generation + 1 };
+    if (isNew || restarts) state = { ...emptyPreview, dictationId: projection.dictationId, generation: state.generation + 1 };
+    else if (state.activation !== undefined && projection.activation === undefined) state = endEdit(state);
+    const beforeEdit = projection.activation === undefined ? undefined : state.beforeEdit ?? state;
     const snapshot = projection.changedWords !== undefined || projection.corrections !== undefined;
     const text = projection.eligible ? (snapshot ? projection.text : projection.text.trim()) : '';
     const canCorrect = projection.canCorrect ?? state.canCorrect;
     if (text === state.text) {
       return projection.ordinal === state.ordinal && canCorrect === state.canCorrect
-        ? state : { ...state, ordinal: projection.ordinal, canCorrect };
+        ? state : { ...state, ordinal: projection.ordinal, canCorrect, activation: projection.activation };
     }
     if (!text) state = { ...state, words: [], pending: undefined };
     else if (snapshot) {
@@ -397,10 +431,11 @@ export function reduceOverlayPreview(state: OverlayPreview, event: PreviewEvent,
       }
       state = { ...state, words: [...state.words, ...appended] };
     }
-    return { ...state, text, canCorrect, ordinal: projection.ordinal, phase: text ? 'visible' : 'hidden' };
+    return { ...state, text, canCorrect, activation: projection.activation, beforeEdit, ordinal: projection.ordinal, phase: text ? 'visible' : 'hidden' };
   }
   if (event.type === 'transcript_completed') {
     if (!event.dictationId || event.dictationId !== state.dictationId || !state.text || state.completed || state.phase === 'fading') return state;
+    state = dropUnseenEdit(state, now, visible);
     // A legacy completion during capture already owns a mounted pill. Its
     // ordinary fade is safe even before the first paint (opacity stays zero).
     if (state.releaseUntil === undefined && !event.corrections && !active(state)) return fade(state, now);
@@ -410,8 +445,10 @@ export function reduceOverlayPreview(state: OverlayPreview, event: PreviewEvent,
     if (event.corrections && visible) {
       const text = correctionTail(event.transcript.text, event.corrections);
       if (text && text !== state.text) {
-        state = reconcile(state, { dictationId: event.dictationId, text, ordinal: state.ordinal + 1,
+        const final = reconcile(state, { dictationId: event.dictationId, text, ordinal: state.ordinal + 1,
           corrections: event.corrections, phase: 'active', eligible: true }, now, visible, true);
+        // The finished text no longer depends on the model of the drafts.
+        state = final === state ? state : { ...final, activation: undefined };
       }
     }
     return advance({ ...state, completed: true }, now);

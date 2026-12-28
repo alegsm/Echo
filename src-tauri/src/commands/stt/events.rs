@@ -12,7 +12,7 @@ const STT_JOB_EVENT: &str = "echo-stt-job";
 const HISTORY_COMMITTED_EVENT: &str = "echo-history-committed";
 const PARTIAL_TRANSCRIPT_EVENT: &str = "echo-partial-transcript";
 
-pub(crate) fn overlay_partial_publisher(app: AppHandle) -> SegmentPublisher {
+pub(crate) fn overlay_partial_publisher(app: AppHandle<impl tauri::Runtime>) -> SegmentPublisher {
     Arc::new(move |event: PartialTranscriptEvent| {
         emit_partial_to_overlay(
             |target, name, payload| app.emit_to(target, name, payload),
@@ -106,6 +106,7 @@ fn emit_history_mutation(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::dictation::DraftTag;
 
     #[test]
     fn partial_transcript_events_target_only_the_overlay_and_tolerate_emit_failure() {
@@ -125,6 +126,7 @@ mod tests {
                 corrections: None,
                 can_correct: Some(false),
                 status: None,
+                draft: None,
                 dictation_id: "intent".into(),
                 ordinal: 2,
                 text: "segment text".into(),
@@ -142,6 +144,7 @@ mod tests {
                     corrections: None,
                     can_correct: Some(false),
                     status: None,
+                    draft: None,
                     dictation_id: "intent".into(),
                     ordinal: 2,
                     text: "segment text".into(),
@@ -175,21 +178,34 @@ mod tests {
             ordinal: 2,
             text: "una muestra".into(),
             changed_words: std::iter::once(4..11).collect(),
+            draft: None,
         };
         publish(event.clone());
         event.ordinal = 3;
         event.changed_words.clear();
-        publish(event);
-        let payload = |ordinal: u32, changed: &str| {
+        publish(event.clone());
+        // The whole text of a recording with drafts, and then an edit of it.
+        for (ordinal, activation) in [(4, None), (5, Some(9))] {
+            event.ordinal = ordinal;
+            event.draft = Some(DraftTag {
+                revision: 7,
+                activation,
+            });
+            publish(event.clone());
+        }
+        let payload = |ordinal: u32, changed: &str, draft: &str| {
             format!(
-                r#"{{"live":true,"sessionId":"session","jobSequence":4,"dictationId":"intent","ordinal":{ordinal},"text":"una muestra","changedWords":[{changed}]}}"#
+                r#"{{"live":true,"sessionId":"session","jobSequence":4,"dictationId":"intent","ordinal":{ordinal},"text":"una muestra","changedWords":[{changed}]{draft}}}"#
             )
         };
+        let edit = r#","draft":{"revision":7,"activation":9}"#;
         assert_eq!(
             *heard.lock().unwrap(),
             [
-                ("overlay", payload(2, r#"{"start":4,"end":11}"#)),
-                ("overlay", payload(3, ""))
+                ("overlay", payload(2, r#"{"start":4,"end":11}"#, "")),
+                ("overlay", payload(3, "", "")),
+                ("overlay", payload(4, "", r#","draft":{"revision":7}"#)),
+                ("overlay", payload(5, "", edit)),
             ]
         );
     }
@@ -207,6 +223,7 @@ mod tests {
             corrections: None,
             changed_words: None,
             status: None,
+            draft: None,
         };
         let written = |event: &PartialTranscriptEvent| serde_json::to_string(event).unwrap();
         assert_eq!(
@@ -215,6 +232,15 @@ mod tests {
         );
         event.can_correct = Some(true);
         event.changed_words = Some(std::iter::once(4..11).collect());
+        event.draft = Some(DraftTag {
+            revision: 7,
+            activation: Some(9),
+        });
+        assert_eq!(
+            written(&event),
+            r#"{"sessionId":"session","jobSequence":4,"dictationId":"intent","ordinal":2,"text":"una muestra","canCorrect":true,"changedWords":[{"start":4,"end":11}],"draft":{"revision":7,"activation":9}}"#
+        );
+        event.draft = None;
         event.status = Some(crate::services::dictation::PartialTranscriptStatus::Gap);
         assert_eq!(
             written(&event),

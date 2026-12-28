@@ -16,10 +16,12 @@ use crate::services::dictation::live::tests::harness::{
     self, settle, tick, Listener, Peer, Protocol,
 };
 use crate::services::dictation::live::{self, LiveControl, LiveInput, LivePreviewEvent, LiveRun};
+use crate::services::dictation::replacements::window_start;
 use crate::services::dictation::usage::RecordingUsage;
 use crate::services::dictation::{
     DictationCompletion, DispatchGate, FrozenJobSettings, JobRequest, KeyFuture, LanguageContext,
-    ProviderFuture, SegmentProvider, SttJobError, SttJobErrorCode, SttJobStage,
+    PartialTranscriptEvent, PartialTranscriptStatus, ProviderFuture, SegmentProvider, SttJobError,
+    SttJobErrorCode, SttJobStage,
 };
 use crate::services::polish::{HostedFixture, HostedModel, HostedReply, Notice, Ready};
 use crate::services::transcription_jobs::TranscriptionJobs;
@@ -39,6 +41,91 @@ use tokio_tungstenite::tungstenite::protocol::Message;
 const MODEL: HostedModel = HostedModel::Gpt;
 /// No test may wait longer than this for another thread.
 const REAL_LIMIT: Duration = Duration::from_secs(10);
+
+type Act = Box<dyn FnOnce() + Send>;
+
+/// Holds whoever is told the next text of one kind, or lets that text do something. It also wakes the
+/// test that waits for what a log says.
+#[derive(Default)]
+struct Told {
+    next: Mutex<Option<(&'static str, Act)>>,
+    news: watch::Sender<()>,
+}
+
+impl Told {
+    /// Holds the overlay while it is told of the next "speech", "edit" or "status".
+    fn hold(&self, kind: &'static str) -> Held {
+        let (here, arrived) = oneshot::channel();
+        let (go_on, waits) = mpsc::channel();
+        let act = move || {
+            let _ = here.send(());
+            let _ = waits.recv_timeout(REAL_LIMIT);
+        };
+        *self.next.lock().unwrap() = Some((kind, Box::new(act)));
+        Held { arrived, go_on }
+    }
+
+    /// Like `hold`, and once the overlay goes on it runs `end` itself. Then it is held again.
+    fn hold_to(&self, kind: &'static str, end: impl FnOnce() + Send + 'static) -> (Held, Held) {
+        let (here, arrived) = oneshot::channel();
+        let (begin, waits) = mpsc::channel();
+        let (did, ended) = oneshot::channel();
+        let (go_on, waits_again) = mpsc::channel();
+        let act = move || {
+            let _ = here.send(());
+            if waits.recv_timeout(REAL_LIMIT).is_ok() {
+                end();
+                let _ = did.send(());
+                let _ = waits_again.recv_timeout(REAL_LIMIT);
+            }
+        };
+        *self.next.lock().unwrap() = Some((kind, Box::new(act)));
+        let before = Held {
+            arrived,
+            go_on: begin,
+        };
+        let after = Held {
+            arrived: ended,
+            go_on,
+        };
+        (before, after)
+    }
+
+    fn tell(&self, status: Option<PartialTranscriptStatus>, tag: Option<DraftTag>) {
+        self.news.send_replace(());
+        let kind = match (status, tag) {
+            (Some(_), _) => "status",
+            (_, Some(tag)) if tag.activation.is_some() => "edit",
+            _ => "speech",
+        };
+        let act = (self.next.lock().unwrap()).take_if(|(next, _)| *next == kind);
+        act.into_iter().for_each(|(_, act)| act());
+    }
+
+    /// Waits for `done`, which only news can change, while the clock stands still.
+    async fn when(&self, done: impl Fn() -> bool) {
+        let mut news = self.news.subscribe();
+        let is_done = async { news.wait_for(|()| done()).await.map(drop) };
+        told(is_done).await.unwrap();
+    }
+}
+
+/// An overlay that does not return before the test lets it.
+struct Held {
+    arrived: oneshot::Receiver<()>,
+    go_on: mpsc::Sender<()>,
+}
+
+impl Held {
+    async fn arrives(&mut self) {
+        told(&mut self.arrived).await.unwrap();
+    }
+
+    fn let_go(self) {
+        let was_held = self.go_on.send(());
+        was_held.expect("the overlay did not wait for the test");
+    }
+}
 
 /// Speech that waits for its key until the recording ends, or gets this one at once.
 struct Speech(Option<Arc<ResolvedKey>>);
@@ -81,7 +168,6 @@ impl SegmentProvider for Speech {
     }
 }
 
-type Act = Box<dyn FnOnce() + Send>;
 type Accept = dyn Fn(&DraftRevision, Option<Edit>) + Send + Sync;
 type Log<T> = Arc<Mutex<Vec<T>>>;
 
@@ -117,6 +203,7 @@ struct Rig {
     writes: Log<Vec<Range<usize>>>,
     /// What the overlay was told.
     shown: Log<LivePreviewEvent>,
+    told: Told,
     /// Runs once, when the next answer is there and nothing has looked at it yet.
     on_answer: Mutex<Option<Act>>,
     /// Runs once, when an answer has passed every check of the correction and the scheduler asks a
@@ -256,6 +343,7 @@ impl Rig {
             accepted: Default::default(),
             writes: Default::default(),
             shown: Default::default(),
+            told: Default::default(),
             on_answer: Default::default(),
             on_last_check: Default::default(),
             on_accept: Default::default(),
@@ -266,6 +354,7 @@ impl Rig {
             let at = rig.confirmed.lock().unwrap().elapsed().as_millis() as u64;
             let (delay, reply) = (rig.model.lock().unwrap())(&text);
             rig.sent.lock().unwrap().push((at, text));
+            rig.told.news.send_replace(());
             async move {
                 if !delay.is_zero() {
                     sleep(delay).await;
@@ -278,10 +367,16 @@ impl Rig {
         let taker = Arc::downgrade(&rig);
         let accept: AcceptDraft = Arc::new(move |now, edit| {
             let rig = taker.upgrade().unwrap();
-            // Whoever is called may use the dictation, so nobody holds it now.
-            assert!(rig.run.state.try_lock().is_ok());
+            // Whoever is called may use the dictation. Only the overlay's own thread may hold it for
+            // a moment.
+            let limit = std::time::Instant::now() + REAL_LIMIT;
+            while rig.run.state.try_lock().is_err() {
+                assert!(std::time::Instant::now() < limit, "the dictation is held");
+                std::thread::yield_now();
+            }
             let text = edit.map(|edit| edit.text().to_owned());
             rig.accepted.lock().unwrap().push((now.revision, text));
+            rig.told.news.send_replace(());
             let draft = now.draft.as_ref().unwrap();
             rig.writes.lock().unwrap().push(draft.writes.clone());
             let act = rig.on_accept.lock().unwrap().take();
@@ -309,8 +404,11 @@ impl Rig {
                 newest.load(SeqCst)
             }),
             publish: Arc::new(move |event| {
-                let rig = shows.upgrade().unwrap();
-                rig.shown.lock().unwrap().push(event);
+                if let Some(rig) = shows.upgrade() {
+                    let tag = event.draft;
+                    rig.shown.lock().unwrap().push(event);
+                    rig.told.tell(None, tag);
+                }
             }),
             drafts: setup.has_feed.then_some(accept),
             runtime: Handle::current(),
@@ -369,6 +467,30 @@ impl Rig {
         self.sent.lock().unwrap().clone()
     }
 
+    /// The ordinal, the revision and the text of everything that the overlay was told, and whether it
+    /// is an edit.
+    fn shown(&self) -> Vec<(u32, u64, String, bool)> {
+        let shown = self.shown.lock().unwrap();
+        let rows = shown.iter().map(|event| {
+            let tag = event
+                .draft
+                .expect("a recording with drafts names each text");
+            (
+                event.ordinal,
+                tag.revision,
+                event.text.clone(),
+                tag.activation.is_some(),
+            )
+        });
+        rows.collect()
+    }
+
+    /// The last speech that the overlay was told.
+    fn speech(&self) -> String {
+        let shown = self.shown();
+        shown.into_iter().rfind(|row| !row.3).unwrap().2
+    }
+
     fn accepted(&self) -> Vec<(u64, Option<String>)> {
         self.accepted.lock().unwrap().clone()
     }
@@ -411,6 +533,21 @@ impl Rig {
     /// Whether the speech is still under way, also while it drains.
     fn speaks(&self) -> bool {
         self.run.state.lock().unwrap().pending == 1
+    }
+
+    /// Cancels the job alone. The dictation finds that by itself.
+    fn cancel_job(&self) {
+        let job = request();
+        let canceled = (self.jobs).cancel(&job.owner, &job.session_id, &job.intent_id);
+        canceled.unwrap();
+    }
+
+    /// Waits for the end of the speech, which the dictation tells its release.
+    async fn ends(&self) {
+        let mut changes = self.run.changes.lock().await;
+        while self.speaks() {
+            told(changes.recv()).await.unwrap();
+        }
     }
 
     /// The purpose and the outcome of each request, as History would count them.
@@ -491,8 +628,8 @@ async fn stall(hosted: &HostedFixture) -> mpsc::Sender<()> {
 }
 
 /// Runs a test on a paused clock that goes on by itself whenever every task waits, but not while a
-/// blocking task runs.
-fn paused(test: impl Future<Output = ()>) {
+/// blocking task runs. Like `finished`, it answers once nothing tells the overlay any more.
+fn paused<T>(test: impl Future<Output = T>) -> T {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .start_paused(true)
@@ -500,10 +637,19 @@ fn paused(test: impl Future<Output = ()>) {
         .unwrap();
     let limit = Duration::from_secs(3_600);
     let done = runtime.block_on(async { tokio::time::timeout(limit, test).await });
-    assert!(
-        done.is_ok(),
-        "the test waits for something that never comes"
-    );
+    // This waits for each blocking function that has begun, and no task runs meanwhile.
+    drop(runtime);
+    done.expect("the test waits for something that never comes")
+}
+
+/// Runs one case with `harness::run` and answers what it leaves behind. The runtime of the case is gone
+/// by then, and its end waits until whoever tells the overlay has returned. So nothing can be told after
+/// this, also when to let the overlay go was the last thing that the case did. A live recording that
+/// still ran ends with the runtime, so a case that needs it first waits for all that it expects.
+fn finished<T>(case: impl Future<Output = T>) -> T {
+    let mut left = None;
+    harness::run(async { left = Some(case.await) });
+    left.unwrap()
 }
 
 /// Lets everything run until `done`, without moving the clock.
@@ -1114,7 +1260,18 @@ fn the_last_draft_leaves_a_place_for_the_final_text() {
                 count.fetch_add(1, SeqCst);
             }),
         };
-        let drafts = rig.run.correct_drafts(&job, recording, feed_of_drafts);
+        let preview = Preview::new(
+            &rig.run,
+            &job,
+            DraftLink::default(),
+            Arc::new(|| true),
+            || true,
+            Arc::new(|_| {}),
+            Handle::current(),
+        );
+        let drafts = rig
+            .run
+            .correct_drafts(&job, recording, feed_of_drafts, preview);
         let speech = async {
             for revision in 1..=130 {
                 let draft = Draft {
@@ -1309,7 +1466,8 @@ impl Heard {
 
     /// Waits for this many requests without moving the clock.
     async fn sends(&self, requests: usize) {
-        until(|| self.rig.sent().len() == requests).await;
+        let rig = &self.rig;
+        rig.told.when(|| rig.sent().len() == requests).await;
         settle().await;
     }
 
@@ -1430,9 +1588,9 @@ fn the_whole_speech_goes_out_with_the_replacements_of_a_release() {
                 let preview = (CorrectionPurpose::Preview, "succeeded");
                 assert_eq!(rig.requests(), [preview; 3], "{case}");
                 // The overlay settles the final words alone, and is not what the model gets.
-                let shown = rig.shown.lock().unwrap();
                 let begins = format!("{first} lumen");
-                assert!(shown.last().unwrap().text.starts_with(&begins), "{case}");
+                let settles = || rig.speech().starts_with(&begins);
+                rig.told.when(settles).await;
             }
         }
     });
@@ -1591,16 +1749,13 @@ fn changed_text_takes_a_draft_back_before_the_overlay_shows_it() {
                 heard.interim(0, &said("evening")).await;
                 heard.at(4_990).await;
                 heard.interim(0, &next).await;
-                let overlay = || heard.rig.shown.lock().unwrap().last().unwrap().text.clone();
-                assert_eq!(overlay(), said("evening"), "{case}");
+                let rig = heard.rig.clone();
+                rig.told.when(|| rig.speech() == said("evening")).await;
                 heard.at(5_049).await;
+                assert_eq!(rig.speech(), said("evening"), "{case}");
                 assert_eq!(heard.rig.lookups(), 0, "{case}");
                 heard.at(5_050).await;
-                assert_eq!(
-                    heard.rig.shown.lock().unwrap().last().unwrap().text,
-                    next,
-                    "{case}"
-                );
+                rig.told.when(|| rig.speech() == next).await;
                 if words(&next) < MIN_DRAFT_WORDS {
                     heard.at(9_000).await;
                     assert_eq!(heard.rig.lookups(), 0, "{case}");
@@ -1847,6 +2002,8 @@ fn speech_without_every_condition_makes_no_drafts_and_stays_the_same() {
                 let rig = heard.rig.clone();
                 assert_eq!(rig.takes(), case == "drafts", "{name}");
                 heard.interim(0, "we will visit").await;
+                let count = || rig.shown.lock().unwrap().len();
+                rig.told.when(|| count() == 1).await;
                 heard.at(1_000).await;
                 heard.interim(0, &said("morning")).await;
                 heard.at(5_000).await;
@@ -1865,9 +2022,23 @@ fn speech_without_every_condition_makes_no_drafts_and_stays_the_same() {
                     "no rules" => text,
                     _ => text.replace("river", "River"),
                 };
+                let mut expected =
+                    vec![(0, "we will visit".into()), (1, replaced(said("morning")))];
+                if case == "drafts" {
+                    // Each speech leaves room for its edit and for itself once more.
+                    let edit = corrected(&replaced(said("morning")));
+                    expected = vec![
+                        (1, expected.remove(0).1),
+                        (4, expected.remove(0).1),
+                        (5, edit),
+                    ];
+                }
+                rig.told.when(|| count() == expected.len()).await;
                 let shown = rig.shown.lock().unwrap().clone();
+                assert!(shown
+                    .iter()
+                    .all(|e| e.draft.is_some() == (case == "drafts")));
                 let shown: Vec<_> = shown.into_iter().map(|e| (e.ordinal, e.text)).collect();
-                let expected = [(0, "we will visit".into()), (1, replaced(said("morning")))];
                 assert_eq!(shown, expected, "{name}");
                 if case == "local" {
                     // Its final text needs a real engine, which has tests of its own.
@@ -1886,10 +2057,18 @@ fn speech_without_every_condition_makes_no_drafts_and_stays_the_same() {
     });
 }
 
-/// Speech recognition that answers a piece once the test has said what it holds. A failed piece has
-/// no words. A repair waits for a permit and never has the words of the pieces it covers.
+#[derive(Clone)]
+enum Answer {
+    Words(String),
+    Fails,
+    /// Fails once. The next request for the piece waits for another answer.
+    Stumbles,
+}
+
+/// Speech recognition that answers a piece once the test has said what it holds. A repair waits for a
+/// permit and never has the words of the pieces it covers.
 struct Answers {
-    pieces: watch::Sender<BTreeMap<u8, Option<String>>>,
+    pieces: watch::Sender<BTreeMap<u8, Answer>>,
     repairs: Semaphore,
 }
 
@@ -1906,7 +2085,19 @@ impl SegmentProvider for Answers {
                 .wait_for(|known| known.contains_key(&audio[44]))
                 .await;
             let answer = known.unwrap()[&audio[44]].clone();
-            answer.map(|text| heard(&settings, text)).ok_or_else(broken)
+            match answer {
+                Answer::Words(text) => Ok(heard(&settings, text)),
+                Answer::Fails => Err(broken()),
+                Answer::Stumbles => {
+                    self.pieces.send_modify(|known| {
+                        known.remove(&audio[44]);
+                    });
+                    Err(SttJobError {
+                        retryable: true,
+                        ..broken()
+                    })
+                }
+            }
         })
     }
 
@@ -1963,6 +2154,9 @@ struct Pieces {
     sent: Log<(u64, String)>,
     accepted: Log<Option<String>>,
     writes: Log<Vec<Range<usize>>>,
+    /// What the overlay was told.
+    shown: Log<PartialTranscriptEvent>,
+    told: Arc<Told>,
     /// Told when the first piece asks for the job.
     admitted: Arc<Notify>,
     /// Told after each handover.
@@ -2049,13 +2243,21 @@ impl Pieces {
         let (admits, frozen) = (jobs.clone(), (*route).clone());
         let admitted = Arc::<Notify>::default();
         let tells = admitted.clone();
-        let run = SegmentedDictation::new(
+        let shown = Log::default();
+        let told = Arc::<Told>::default();
+        let (shows, tells_overlay) = (Arc::clone(&shown), told.clone());
+        let run = SegmentedDictation::new_with_publisher(
             request.clone(),
             jobs.clone(),
             answers.clone(),
             Arc::new(move |request| {
                 tells.notify_one();
                 admits.admit_initial(request.clone(), frozen.clone())
+            }),
+            Arc::new(move |event: PartialTranscriptEvent| {
+                let (status, tag) = (event.status, event.draft);
+                shows.lock().unwrap().push(event);
+                tells_overlay.tell(status, tag);
             }),
         );
         let _ = run.polish_markers.set(hosted.markers());
@@ -2092,6 +2294,8 @@ impl Pieces {
             sent,
             accepted,
             writes,
+            shown,
+            told,
             admitted,
             handed,
             on_accept,
@@ -2155,10 +2359,25 @@ impl Pieces {
     async fn says(&self, ordinal: u8, text: Option<&str>) {
         self.lands(|| {
             self.answers.pieces.send_modify(|known| {
-                known.insert(ordinal, text.map(str::to_owned));
+                let words = text.map(|text| Answer::Words(text.into()));
+                known.insert(ordinal, words.unwrap_or(Answer::Fails));
             });
         })
         .await;
+    }
+
+    /// The first request for this piece fails and there is a second one. It gets the next answer.
+    async fn stumbles(&self, ordinal: u8) {
+        let pieces = &self.answers.pieces;
+        pieces.send_modify(|known| {
+            known.insert(ordinal, Answer::Stumbles);
+        });
+        let mut answers = pieces.subscribe();
+        let is_taken = async {
+            let taken = answers.wait_for(|known| !known.contains_key(&ordinal));
+            taken.await.map(drop)
+        };
+        told(is_taken).await.unwrap();
     }
 
     /// Lets one request for speech recognition get its answer, and waits until the dictation has used
@@ -2193,13 +2412,16 @@ impl Pieces {
     }
 
     fn cancel(&self) {
-        let cancel = CancelCapture {
+        self.capture.cancel(self.cancel_request()).unwrap();
+    }
+
+    fn cancel_request(&self) -> CancelCapture {
+        CancelCapture {
             owner: owner("overlay"),
             intent_id: "intent".into(),
             session_id: None,
             reason: "test",
-        };
-        self.capture.cancel(cancel).unwrap();
+        }
     }
 
     /// The text without its correction, and the correction.
@@ -2821,4 +3043,1129 @@ fn pieces_without_every_condition_send_only_their_final_text() {
             assert!(p.accepted().is_empty(), "{case}");
         }
     });
+}
+
+/// A model that replaces some words and keeps the rest.
+fn replacing(rules: &'static [(&str, &str)]) -> impl Fn(&str) -> HostedReply + Send + Sync {
+    move |text| {
+        let text = rules
+            .iter()
+            .fold(text.to_owned(), |text, (from, to)| text.replace(from, to));
+        HostedReply::Edit(text)
+    }
+}
+
+/// The marked parts of a text, which are counted in UTF-16 units.
+fn marked(text: &str, ranges: &[Range<usize>]) -> Vec<String> {
+    let units: Vec<_> = text.encode_utf16().collect();
+    let part = |range: &Range<usize>| String::from_utf16(&units[range.clone()]).unwrap();
+    ranges.iter().map(part).collect()
+}
+
+// Keep: speech shows at once and its edit follows while the user still records, also in a pause. The
+// next speech takes the place of the edit although its words are the same, and all that follows is
+// made of what was said and never of what was shown.
+#[test]
+fn an_edit_shows_in_place_of_its_speech() {
+    const RULES: &[(&str, &str)] = &[("caza", "casa"), ("shed ule", "schedule")];
+    const SECOND: Duration = Duration::from_secs(1);
+    for protocol in PROVIDERS {
+        for (language, text, edit, words) in [
+            (
+                "en",
+                "we will look at the shed ule for the studio on monday morning",
+                "we will look at the schedule for the studio on monday morning",
+                "schedule",
+            ),
+            (
+                "es",
+                "🎧 mañana volvemos a la caza de Nova con los niños por la tarde",
+                "🎧 mañana volvemos a la casa de Ñova 🎧 con los niños por la tarde",
+                "casa",
+            ),
+        ] {
+            let case = format!("{protocol:?}, {language}");
+            let (rig, expected) = finished(async {
+                let rules = Arc::new(Matcher::compile([("Nova", "Ñova 🎧")]));
+                let hosted = HostedFixture::live(MODEL);
+                let mut heard = Heard::new(protocol, hosted, |setup| {
+                    setup.settings.language_context = LanguageContext::Fixed(language.into());
+                    setup.bound = Some(rules.clone());
+                    setup.replacements = rules;
+                })
+                .await;
+                let rig = heard.rig.clone();
+                // Nobody moves the clock while a release waits for its own correction.
+                let waits = Arc::new(Mutex::new(vec![Duration::ZERO, SECOND, SECOND]));
+                rig.answer(move |text| {
+                    (waits.lock().unwrap().pop().unwrap(), replacing(RULES)(text))
+                });
+                let speech = text.replace("Nova", "Ñova 🎧");
+                heard.interim(0, text).await;
+                rig.told.when(|| rig.shown().len() == 1).await;
+                heard.at(5_000).await;
+                heard.sends(1).await;
+                assert_eq!(rig.shown(), [(1, 1, speech.clone(), false)], "{case}");
+                heard.at(6_000).await;
+                rig.told.when(|| rig.shown().len() == 2).await;
+                {
+                    let shown = rig.shown.lock().unwrap();
+                    let ready = rig.ready.as_ref().unwrap();
+                    let tag = shown[1].draft.unwrap();
+                    assert_eq!((tag.revision, tag.activation), (1, ready.activation()));
+                    assert_eq!(
+                        (shown[1].ordinal, shown[1].text.as_str()),
+                        (2, edit),
+                        "{case}"
+                    );
+                    assert_eq!(marked(edit, &shown[1].changed_words), [words], "{case}");
+                    let names = |event: &LivePreviewEvent| {
+                        let ids = (event.session_id.clone(), event.dictation_id.clone());
+                        (event.live, ids, event.job_sequence)
+                    };
+                    assert_eq!(names(&shown[0]), names(&shown[1]), "{case}");
+                }
+
+                // The same words, now final, and later some more.
+                heard.committed(0, text).await;
+                rig.told.when(|| rig.shown().len() == 3).await;
+                assert_eq!(rig.shown()[2], (4, 2, speech.clone(), false), "{case}");
+                heard.at(12_000).await;
+                assert_eq!((rig.shown().len(), rig.sent().len()), (3, 1), "{case}");
+                heard.interim(1, "caza").await;
+                heard.sends(2).await;
+                rig.told.when(|| rig.shown().len() == 4).await;
+                let released = heard.release(1, "caza").await.unwrap();
+                let whole = format!("{speech} caza");
+                assert_eq!(released.provider.transcript, whole, "{case}");
+                assert_eq!(
+                    released.edit.unwrap().text(),
+                    format!("{edit} casa"),
+                    "{case}"
+                );
+                let sent = [speech.clone(), whole.clone(), whole.clone()];
+                assert_eq!(rig.texts(), sent, "{case}");
+                assert_eq!(rig.accepted().len(), 1, "{case}");
+                let rows = [
+                    (CorrectionPurpose::Preview, "succeeded"),
+                    (CorrectionPurpose::Preview, "canceled"),
+                    (CorrectionPurpose::Final, "succeeded"),
+                ];
+                assert_eq!(rig.requests(), rows, "{case}");
+                let expected = [
+                    (1, 1, speech.clone(), false),
+                    (2, 1, edit.to_owned(), true),
+                    (4, 2, speech, false),
+                    (7, 3, whole, false),
+                ];
+                (rig, expected)
+            });
+            assert_eq!(rig.shown(), expected, "{case}");
+        }
+    }
+}
+
+// Keep: a slow overlay holds up neither the speech nor the release. Whatever happens while it is told
+// of a speech or of its edit, it is told of newer speech next, and never of a text whose recording,
+// dictation or permission is over.
+#[test]
+fn a_held_overlay_hears_nothing_that_is_over() {
+    for protocol in PROVIDERS {
+        for kind in ["speech", "edit"] {
+            for how in [
+                "nothing",
+                "newer speech",
+                "the same speech",
+                "off",
+                "stopped",
+                "canceled",
+                "dictation canceled",
+                "job canceled",
+                "broken",
+                "superseded",
+            ] {
+                let case = format!("{protocol:?}, {kind}, {how}");
+                let (rig, expected) = finished(async {
+                    let hosted = HostedFixture::live(MODEL);
+                    let mut heard = Heard::new(protocol, hosted, |setup| {
+                        setup.settings.fallback = (how == "broken").then_some(HostedFallback {
+                            model: LocalModel::ParakeetQ8,
+                            locale: None,
+                        });
+                    })
+                    .await;
+                    let rig = heard.rig.clone();
+                    let mut held = rig.told.hold(kind);
+                    let first = said("morning");
+                    heard.interim(0, &first).await;
+                    heard.at(5_000).await;
+                    rig.told.when(|| rig.accepted().len() == 1).await;
+                    held.arrives().await;
+                    let mut expected = vec![(1, 1, first.clone(), false)];
+                    if kind == "edit" {
+                        expected.push((2, 1, corrected(&first), true));
+                    }
+                    assert_eq!(rig.shown(), expected, "{case}");
+                    // The edit waits behind its speech. Behind an edit there would be nothing to stop.
+                    let is_over = !matches!(how, "nothing" | "newer speech" | "the same speech");
+                    if kind == "edit" && is_over {
+                        heard.interim(0, &said("evening")).await;
+                        tick(Duration::from_millis(300)).await;
+                        if how == "off" {
+                            // The permission is for the edits alone.
+                            expected.push((4, 2, said("evening"), false));
+                        }
+                    }
+                    match how {
+                        "newer speech" => {
+                            heard.interim(0, &said("at noon")).await;
+                            heard.at(5_200).await;
+                            heard.interim(0, &said("at night")).await;
+                            expected.push((7, 3, said("at night"), false));
+                        }
+                        "the same speech" => {
+                            heard.committed(0, &first).await;
+                            expected.push((4, 2, first.clone(), false));
+                        }
+                        "off" => rig.hosted.off(),
+                        "stopped" => {
+                            let released = heard.release(0, &first).await.unwrap();
+                            assert_eq!(released.provider.transcript, first, "{case}");
+                            assert!(!rig.takes(), "{case}");
+                        }
+                        "canceled" => rig.input.cancel(),
+                        "dictation canceled" => rig.run.cancel(),
+                        "job canceled" => rig.cancel_job(),
+                        "superseded" => rig.is_newest.store(false, SeqCst),
+                        "nothing" if kind == "speech" => {
+                            expected.push((2, 1, corrected(&first), true));
+                        }
+                        _ => {}
+                    }
+                    if how == "broken" {
+                        drop(heard);
+                        rig.ends().await;
+                        assert!(rig.run.fell_back(), "{case}");
+                    } else {
+                        // What the overlay is told next was staged, and that needs its cadence.
+                        settle().await;
+                        tick(Duration::from_millis(300)).await;
+                    }
+                    held.let_go();
+                    rig.told.when(|| rig.shown().len() >= expected.len()).await;
+                    (rig, expected)
+                });
+                assert_eq!(rig.shown(), expected, "{case}");
+            }
+        }
+    }
+}
+
+// Keep: whoever is told of a live speech or of its edit may itself stop or cancel the recording. It
+// returns at once, and nothing that already waits behind it shows. The release after such a stop has the
+// whole text and its correction although the overlay still has not returned.
+#[test]
+fn an_overlay_may_end_the_live_recording_it_is_told_of() {
+    for protocol in PROVIDERS {
+        for kind in ["speech", "edit"] {
+            for how in ["stopped", "canceled", "dictation canceled"] {
+                let case = format!("{protocol:?}, {kind}, {how}");
+                let (rig, expected) = finished(async {
+                    let mut heard = Heard::permitted(protocol, &[]).await;
+                    let rig = heard.rig.clone();
+                    let ends = Arc::downgrade(&rig);
+                    let (mut held, mut ended) = rig.told.hold_to(kind, move || {
+                        let rig = ends.upgrade().unwrap();
+                        match how {
+                            "stopped" => rig.input.stop(),
+                            "canceled" => rig.input.cancel(),
+                            _ => rig.run.cancel(),
+                        }
+                    });
+                    let first = said("morning");
+                    heard.interim(0, &first).await;
+                    heard.at(5_000).await;
+                    rig.told.when(|| rig.accepted().len() == 1).await;
+                    held.arrives().await;
+                    let mut expected = vec![(1, 1, first.clone(), false)];
+                    if kind == "edit" {
+                        expected.push((2, 1, corrected(&first), true));
+                        // Newer speech waits behind the edit, as the edit does behind its speech.
+                        heard.interim(0, &said("evening")).await;
+                        tick(Duration::from_millis(300)).await;
+                    }
+                    held.let_go();
+                    ended.arrives().await;
+                    let mut requests = vec![(CorrectionPurpose::Preview, "succeeded")];
+                    if how == "stopped" {
+                        let last = said("in the end");
+                        let released = heard.release(0, &last).await.unwrap();
+                        assert_eq!(released.provider.transcript, last, "{case}");
+                        assert_eq!(released.edit.unwrap().text(), corrected(&last), "{case}");
+                        requests.push((CorrectionPurpose::Final, "succeeded"));
+                    }
+                    rig.ends().await;
+                    assert!(!rig.takes(), "{case}");
+                    assert_eq!(rig.requests(), requests, "{case}");
+                    ended.let_go();
+                    (rig, expected)
+                });
+                assert_eq!(rig.shown(), expected, "{case}");
+            }
+        }
+    }
+}
+
+impl Pieces {
+    /// Goes on by hand, also while something else stands still.
+    async fn pass_to(&self, ms: u64) {
+        let until = *self.confirmed.lock().unwrap() + Duration::from_millis(ms);
+        while Instant::now() < until {
+            advance(Duration::from_millis(100).min(until - Instant::now())).await;
+            settle().await;
+        }
+    }
+
+    /// What the overlay was told of the text: ordinal, revision, text and whether it is an edit.
+    fn texts(&self) -> Vec<(u32, u64, String, bool)> {
+        let shown = self.shown.lock().unwrap();
+        let rows = shown.iter().filter(|event| event.status.is_none());
+        let rows = rows.map(|event| {
+            let tag = event
+                .draft
+                .expect("a recording with drafts names each text");
+            assert!(event.changed_words.is_some() && event.can_correct == Some(true));
+            (
+                event.ordinal,
+                tag.revision,
+                event.text.clone(),
+                tag.activation.is_some(),
+            )
+        });
+        rows.collect()
+    }
+
+    /// Everything that the overlay was told: a text or what happened to a piece, with its ordinal.
+    fn events(&self) -> Vec<(u32, Result<String, PartialTranscriptStatus>)> {
+        let shown = self.shown.lock().unwrap();
+        let rows = shown.iter().map(|event| match event.status {
+            Some(status) => {
+                assert!(event.text.is_empty() && event.draft.is_none());
+                (event.ordinal, Err(status))
+            }
+            None => (event.ordinal, Ok(event.text.clone())),
+        });
+        rows.collect()
+    }
+
+    /// Waits until the overlay was told all of these texts. Whatever else comes, the next look finds
+    /// it, and the last one is after the runtime of the recording has ended.
+    async fn tells(&self, expected: &[(u32, u64, String, bool)], case: &str) {
+        self.told
+            .when(|| self.texts().len() >= expected.len())
+            .await;
+        assert_eq!(self.texts(), expected, "{case}");
+    }
+
+    /// Whether an edit of this whole text would show now.
+    fn shows_edits(&self, revision: u64, whole: &str) -> bool {
+        let preview = self.run.state.lock().unwrap().drafts.preview.clone();
+        let draft = DraftRevision {
+            revision,
+            draft: Some(Arc::new(Draft {
+                text: whole.into(),
+                writes: vec![],
+            })),
+        };
+        let edit = preview.unwrap().edited(&draft, &corrected(whole));
+        edit.is_some()
+    }
+}
+
+// Keep: speech in pieces shows as one whole text with its seams, gaps and Replacements, with or without
+// rules. An edit takes its place until a piece with words comes. When a piece is missing the text
+// before it shows again as it was said. Silence at the end changes nothing.
+#[test]
+fn an_edit_shows_in_place_of_its_pieces() {
+    for rules in [&[][..], &[("nova lumen", "Ñova Lumen")][..]] {
+        let case = format!("{} rules", rules.len());
+        let (p, expected) = paused(async {
+            let p = Pieces::new(rules);
+            let nova = if rules.is_empty() {
+                "nova lumen"
+            } else {
+                "Ñova Lumen"
+            };
+            let first = "we will visit the old studio near the river with nova";
+            p.records(1, &[]);
+            p.says(0, Some(first)).await;
+            let mut expected = vec![(1, 1, first.to_owned(), false)];
+            p.tells(&expected, &case).await;
+            p.confirm().await;
+            p.records(2, &[]);
+            p.says(1, Some("lumen on monday")).await;
+            let second =
+                format!("we will visit the old studio near the river with {nova} on monday");
+            expected.push((4, 2, second.clone(), false));
+            p.tells(&expected, &case).await;
+            p.at(5_000).await;
+            p.handed.notified().await;
+            expected.push((5, 2, corrected(&second), true));
+            p.tells(&expected, &case).await;
+
+            p.records(3, &[2]);
+            p.records(6, &[2]);
+            p.says(3, Some("… ...")).await;
+            p.tells(&expected, &case).await;
+            p.says(5, Some("after lunch")).await;
+            // The silent piece took an ordinal, and never a revision.
+            expected.push((10, 3, second.clone(), false));
+            p.tells(&expected, &case).await;
+            p.says(4, Some("lunch")).await;
+            let third = format!("{second} lunch after lunch");
+            // Both pieces came at once, and only the last of them shows.
+            expected.push((16, 4, third.clone(), false));
+            p.tells(&expected, &case).await;
+            p.at(12_000).await;
+            expected.push((17, 4, corrected(&third), true));
+            p.tells(&expected, &case).await;
+            p.stop();
+            let released = p.release(6, &[2]).await;
+            assert_eq!(released, (third.clone(), Some(corrected(&third))), "{case}");
+            assert_eq!(p.requests(), [PREVIEW, PREVIEW, FINAL], "{case}");
+            (p, expected)
+        });
+        assert_eq!(p.texts(), expected, "{case}");
+    }
+}
+
+// Keep: a failed piece shows its gap in the text and tells of it, in this order, and neither brings an
+// edit back.
+#[test]
+fn a_gap_shows_in_the_text_and_beside_it() {
+    let (p, expected) = paused(async {
+        let first = said("morning");
+        let p = Pieces::new(&[]);
+        p.confirm().await;
+        p.records(1, &[]);
+        p.says(0, Some(&first)).await;
+        p.at(5_000).await;
+        p.handed.notified().await;
+        let mut expected = vec![
+            (1, 1, first.clone(), false),
+            (2, 1, corrected(&first), true),
+        ];
+        p.tells(&expected, "edited").await;
+        p.records(3, &[]);
+        p.says(1, None).await;
+        let text = format!("{first} [Transcription gap]");
+        expected.push((4, 2, text.clone(), false));
+        p.tells(&expected, "failed").await;
+        {
+            let shown = p.shown.lock().unwrap();
+            let kinds: Vec<_> = shown[2..].iter().map(|event| event.status).collect();
+            assert_eq!(kinds, [Some(PartialTranscriptStatus::Gap), None]);
+            assert_eq!((shown[2].ordinal, shown[2].draft), (1, None));
+        }
+        p.at(30_000).await;
+        // It has no whole text any more, but its speech goes on.
+        p.says(2, Some("after lunch")).await;
+        expected.push((7, 3, format!("{text} after lunch"), false));
+        p.tells(&expected, "goes on").await;
+        (p, expected)
+    });
+    assert_eq!(p.texts(), expected);
+    assert_eq!(p.events().len(), expected.len() + 1);
+}
+
+// Keep: a piece that is too long to show leaves the text before it, without its edit. That text is not
+// what the next draft says, so no edit of that draft or of a later one shows. Whoever takes the results
+// still gets each of them, and the release has every word.
+#[test]
+fn no_edit_shows_in_place_of_a_text_without_a_piece() {
+    let first = said("morning");
+    let long = "uno ".repeat(800);
+    for case in ["too long", "too long and late"] {
+        let (p, expected) = paused(async {
+            let p = Pieces::new(&[]);
+            p.confirm().await;
+            p.records(1, &[]);
+            p.says(0, Some(&first)).await;
+            p.at(5_000).await;
+            p.handed.notified().await;
+            assert!(p.shows_edits(1, &first));
+            let mut expected = vec![
+                (1, 1, first.clone(), false),
+                (2, 1, corrected(&first), true),
+            ];
+            p.tells(&expected, case).await;
+            let (count, mut whole) = if case == "too long" {
+                p.records(3, &[]);
+                p.says(1, Some(&long)).await;
+                // The skipped piece took an ordinal.
+                expected.push((7, 2, first.clone(), false));
+                (2, format!("{first} {}", long.trim()))
+            } else {
+                p.records(4, &[]);
+                // It waits for the piece before it, and then both are used at once.
+                p.says(2, Some(&long)).await;
+                expected.push((4, 2, first.clone(), false));
+                p.tells(&expected, case).await;
+                p.says(1, Some("in the rain")).await;
+                let text = format!("{first} in the rain");
+                expected.push((7, 3, text.clone(), false));
+                (3, format!("{text} {}", long.trim()))
+            };
+            p.tells(&expected, case).await;
+            let (ordinal, revision, ..) = *expected.last().unwrap();
+            p.at(12_000).await;
+            p.handed.notified().await;
+            assert_eq!(p.accepted().last(), Some(&Some(corrected(&whole))));
+            assert!(!p.shows_edits(revision, &whole), "{case}");
+
+            p.says(count, Some("after lunch")).await;
+            let next = ordinal + if count == 2 { 3 } else { 6 };
+            expected.push((next, revision + 1, "after lunch".into(), false));
+            whole.push_str(" after lunch");
+            p.tells(&expected, case).await;
+            p.at(20_000).await;
+            p.handed.notified().await;
+            assert_eq!(p.accepted().last(), Some(&Some(corrected(&whole))));
+            assert!(!p.shows_edits(revision + 1, &whole), "{case}");
+            p.stop();
+            let released = p.release(count + 1, &[]).await;
+            assert_eq!(released, (whole.clone(), Some(corrected(&whole))), "{case}");
+            (p, expected)
+        });
+        assert_eq!(p.texts(), expected, "{case}");
+    }
+
+    // The text before a missing piece is all of the text once that piece turns out to be empty.
+    let (p, expected) = paused(async {
+        let p = Pieces::new(&[]);
+        p.confirm().await;
+        p.records(1, &[]);
+        p.says(0, Some(&first)).await;
+        let mut expected = vec![(1, 1, first.clone(), false)];
+        p.tells(&expected, "first").await;
+        p.records(3, &[2]);
+        expected.push((4, 2, first.clone(), false));
+        p.tells(&expected, "missing").await;
+        assert!(!p.shows_edits(2, &first));
+        p.says(1, Some("…")).await;
+        expected.push((10, 3, first.clone(), false));
+        p.tells(&expected, "empty").await;
+        p.at(5_000).await;
+        p.handed.notified().await;
+        expected.push((11, 3, corrected(&first), true));
+        p.tells(&expected, "edited").await;
+        (p, expected)
+    });
+    assert_eq!(p.texts(), expected);
+}
+
+// Keep: a piece without words changes no text, also when it is longer than the overlay may show. The
+// text before it stays, and with the piece after it that is exactly what the next draft and the release
+// say.
+#[test]
+fn a_piece_without_words_leaves_the_text_whole_however_long_it_is() {
+    let first = said("morning");
+    let whole = format!("{first} after lunch");
+    for (limit, empty) in [("words", "… ".repeat(769)), ("bytes", "…".repeat(6_000))] {
+        for is_late in [false, true] {
+            let case = format!("{limit}, late {is_late}");
+            let (p, expected) = paused(async {
+                let p = Pieces::new(&[]);
+                p.confirm().await;
+                p.records(1, &[]);
+                p.says(0, Some(&first)).await;
+                p.at(5_000).await;
+                p.handed.notified().await;
+                let mut expected = vec![
+                    (1, 1, first.clone(), false),
+                    (2, 1, corrected(&first), true),
+                ];
+                p.tells(&expected, &case).await;
+                p.records(3, &[]);
+                let (ordinal, revision) = if is_late {
+                    p.says(2, Some("after lunch")).await;
+                    expected.push((4, 2, first.clone(), false));
+                    p.tells(&expected, &case).await;
+                    p.says(1, Some(&empty)).await;
+                    (10, 3)
+                } else {
+                    p.says(1, Some(&empty)).await;
+                    p.tells(&expected, &case).await;
+                    assert!(p.shows_edits(1, &first), "{case}");
+                    p.says(2, Some("after lunch")).await;
+                    (7, 2)
+                };
+                // The piece without words took an ordinal.
+                expected.push((ordinal, revision, whole.clone(), false));
+                p.tells(&expected, &case).await;
+                p.at(10_000).await;
+                p.handed.notified().await;
+                let edits = [Some(corrected(&first)), Some(corrected(&whole))];
+                assert_eq!(p.accepted(), edits, "{case}");
+                expected.push((ordinal + 1, revision, corrected(&whole), true));
+                p.tells(&expected, &case).await;
+                p.stop();
+                let released = p.release(3, &[]).await;
+                assert_eq!(released, (whole.clone(), Some(corrected(&whole))), "{case}");
+                let sent = [(5_000, first.clone()), (10_000, whole.clone())];
+                assert_eq!(p.sent()[..2], sent, "{case}");
+                assert_eq!(p.requests(), [PREVIEW, PREVIEW, FINAL], "{case}");
+                (p, expected)
+            });
+            assert_eq!(p.texts(), expected, "{case}");
+        }
+    }
+}
+
+// Keep: a slow overlay never holds up recognition or the release of a recording in pieces. After it
+// lets go it hears newer speech and nothing that is over.
+#[test]
+fn a_held_overlay_hears_nothing_of_pieces_that_is_over() {
+    let first = said("morning");
+    for kind in ["speech", "edit"] {
+        for how in [
+            "nothing",
+            "newer speech",
+            "missing piece",
+            "off",
+            "stopped",
+            "canceled",
+            "dictation canceled",
+            "interrupted",
+            "fell back",
+            "superseded",
+        ] {
+            let case = format!("{kind}, {how}");
+            let (p, expected) = finished(async {
+                let p = Pieces::with(&[], true, |route| {
+                    route.fallback = (how == "fell back").then_some(HostedFallback {
+                        model: LocalModel::ParakeetQ8,
+                        locale: None,
+                    });
+                });
+                let mut held = p.told.hold(kind);
+                p.confirm().await;
+                p.records(3, &[]);
+                p.says(0, Some(&first)).await;
+                p.pass_to(5_000).await;
+                told(p.handed.notified()).await;
+                held.arrives().await;
+                let mut expected = vec![(1, 1, first.clone(), false)];
+                if kind == "edit" {
+                    expected.push((2, 1, corrected(&first), true));
+                }
+                assert_eq!(p.texts(), expected, "{case}");
+                // The edit waits behind its speech. Behind an edit there would be nothing to stop.
+                let is_over = !matches!(how, "nothing" | "newer speech" | "missing piece");
+                if kind == "edit" && is_over {
+                    p.says(1, Some("in the")).await;
+                    if how == "off" {
+                        // The permission is for the edits alone.
+                        expected.push((4, 2, format!("{first} in the"), false));
+                    }
+                }
+                match how {
+                    "newer speech" => {
+                        p.says(1, Some("in the rain")).await;
+                        expected.push((4, 2, format!("{first} in the rain"), false));
+                    }
+                    "missing piece" => {
+                        p.says(2, Some("in the rain")).await;
+                        expected.push((4, 2, first.clone(), false));
+                    }
+                    "off" => p.hosted.off(),
+                    "stopped" => {
+                        p.stop();
+                        if kind == "speech" {
+                            p.says(1, Some("in the")).await;
+                        }
+                        p.says(2, Some("rain")).await;
+                        let text = format!("{first} in the rain");
+                        let edit = Some(corrected(&text));
+                        assert_eq!(p.release(3, &[]).await, (text, edit), "{case}");
+                    }
+                    "canceled" => p.cancel(),
+                    "dictation canceled" => p.run.cancel(),
+                    "interrupted" => p.run.interrupt(),
+                    "fell back" => p.says(2, None).await,
+                    "superseded" => {
+                        p.stop();
+                        let next = CaptureIntent {
+                            intent_id: "next".into(),
+                            purpose: CapturePurpose::PushToTalk,
+                        };
+                        p.capture.reserve(owner("overlay"), next).unwrap();
+                    }
+                    _ if kind == "speech" => expected.push((2, 1, corrected(&first), true)),
+                    _ => {}
+                }
+                settle().await;
+                held.let_go();
+                p.tells(&expected, &case).await;
+                (p, expected)
+            });
+            assert_eq!(p.texts(), expected, "{case}");
+        }
+    }
+}
+
+// Keep: what happened to the pieces is told completely and in order, however slow the overlay is. It
+// goes before the text that waits with it, of which only the newest shows. It changes no text itself,
+// so an edit whose speech still shows comes after it.
+#[test]
+fn a_held_overlay_hears_every_status_in_order_and_then_the_newest_text() {
+    use PartialTranscriptStatus::{Gap, Recovered, Retrying};
+    let first = said("morning");
+    let edit = corrected(&first);
+    let rain = format!("{first} in the rain");
+    for (case, kind, words, expected) in [
+        (
+            "newer words behind a retry",
+            "status",
+            "in the rain",
+            vec![
+                (1, Ok(first.clone())),
+                (1, Err(Retrying)),
+                (1, Err(Recovered)),
+                (2, Err(Gap)),
+                (7, Ok(format!("{rain} [Transcription gap]"))),
+            ],
+        ),
+        (
+            "a retry and newer words behind a text",
+            "speech",
+            "in the rain",
+            vec![
+                (1, Ok(first.clone())),
+                (1, Err(Retrying)),
+                (1, Err(Recovered)),
+                (2, Err(Gap)),
+                (7, Ok(format!("{rain} [Transcription gap]"))),
+            ],
+        ),
+        (
+            "an edit behind a retry without words",
+            "status",
+            "",
+            vec![
+                (1, Ok(first.clone())),
+                (1, Err(Retrying)),
+                (1, Err(Recovered)),
+                (2, Ok(edit.clone())),
+            ],
+        ),
+    ] {
+        let p = finished(async {
+            let p = Pieces::new(&[]);
+            let mut held = p.told.hold(kind);
+            p.confirm().await;
+            p.records(3, &[]);
+            p.says(0, Some(&first)).await;
+            p.told.when(|| !p.events().is_empty()).await;
+            p.stumbles(1).await;
+            held.arrives().await;
+            if words.is_empty() {
+                p.pass_to(5_000).await;
+                told(p.handed.notified()).await;
+            }
+            p.says(1, Some(words)).await;
+            if !words.is_empty() {
+                p.says(2, None).await;
+            }
+            held.let_go();
+            p.told.when(|| p.events().len() >= expected.len()).await;
+            p
+        });
+        assert_eq!(p.events(), expected, "{case}");
+    }
+}
+
+// Keep: whoever is told of pieces may itself stop or cancel the recording, also when it is told of a
+// retry. No text that waits behind that shows. After a stop the release goes on, and what happened to a
+// piece is still told, but after a cancellation nothing is.
+#[test]
+fn an_overlay_may_end_the_recording_in_pieces_it_is_told_of() {
+    use PartialTranscriptStatus::{Recovered, Retrying};
+    let first = said("morning");
+    for kind in ["speech", "edit", "status"] {
+        for how in ["stopped", "canceled", "dictation canceled"] {
+            let case = format!("{kind}, {how}");
+            let (p, expected) = finished(async {
+                let p = Pieces::new(&[]);
+                let (run, capture) = (Arc::downgrade(&p.run), p.capture.clone());
+                let stop = p.stop_request();
+                let cancel = p.cancel_request();
+                let (mut held, mut ended) = p.told.hold_to(kind, move || match how {
+                    "stopped" => drop(capture.stop(stop).unwrap()),
+                    "canceled" => capture.cancel(cancel).unwrap(),
+                    _ => run.upgrade().unwrap().cancel(),
+                });
+                p.confirm().await;
+                p.records(2, &[]);
+                p.says(0, Some(&first)).await;
+                let mut expected = vec![(1, Ok(first.clone()))];
+                p.told.when(|| !p.events().is_empty()).await;
+                match kind {
+                    "status" => {
+                        p.stumbles(1).await;
+                        expected.push((1, Err(Retrying)));
+                    }
+                    _ => {
+                        p.pass_to(5_000).await;
+                        told(p.handed.notified()).await;
+                    }
+                }
+                held.arrives().await;
+                // The edit waits behind its speech, and more words do behind the others.
+                if kind != "speech" {
+                    p.says(1, Some("in the rain")).await;
+                }
+                match kind {
+                    "edit" => expected.push((2, Ok(corrected(&first)))),
+                    "status" if how != "dictation canceled" => expected.push((1, Err(Recovered))),
+                    _ => {}
+                }
+                held.let_go();
+                ended.arrives().await;
+                if how == "stopped" {
+                    if kind == "speech" {
+                        p.says(1, Some("in the rain")).await;
+                    }
+                    let text = format!("{first} in the rain");
+                    let edit = Some(corrected(&text));
+                    assert_eq!(p.release(2, &[]).await, (text, edit), "{case}");
+                }
+                ended.let_go();
+                (p, expected)
+            });
+            assert_eq!(p.events(), expected, "{case}");
+        }
+    }
+}
+
+// Keep: the speech outlives the drafts. Once the permission has ended, more words still show as one
+// whole text under newer revisions, and no edit comes with them.
+#[test]
+fn speech_goes_on_as_whole_texts_after_the_drafts_are_over() {
+    for protocol in PROVIDERS {
+        let (rig, expected) = finished(async {
+            let mut heard = Heard::permitted(protocol, &[]).await;
+            let rig = heard.rig.clone();
+            let mut expected = Vec::new();
+            for (ordinal, revision, last) in
+                [(1, 1, "morning"), (4, 2, "evening"), (7, 3, "at noon")]
+            {
+                heard.at((revision - 1) * 1_000).await;
+                heard.interim(0, &said(last)).await;
+                expected.push((ordinal, revision, said(last), false));
+                rig.told.when(|| rig.shown().len() >= expected.len()).await;
+                assert_eq!(rig.shown(), expected, "{protocol:?}");
+                // Only the first of them comes before the end of the permission.
+                rig.hosted.off();
+                settle().await;
+            }
+            (rig, expected)
+        });
+        assert_eq!(rig.shown(), expected, "{protocol:?}");
+    }
+    let (p, expected) = paused(async {
+        let p = Pieces::new(&[]);
+        p.confirm().await;
+        p.records(2, &[]);
+        p.says(0, Some(&said("morning"))).await;
+        let mut expected = vec![(1, 1, said("morning"), false)];
+        p.tells(&expected, "permitted").await;
+        p.hosted.off();
+        settle().await;
+        p.says(1, Some("after lunch")).await;
+        let whole = format!("{} after lunch", said("morning"));
+        expected.push((4, 2, whole, false));
+        p.tells(&expected, "off").await;
+        (p, expected)
+    });
+    assert_eq!(p.texts(), expected);
+}
+
+// Keep: speech that waits for a slow overlay does not show once the user no longer records, whatever
+// ended that. The dictation itself has not heard of it yet: once the overlay goes on no task runs.
+#[test]
+fn waiting_speech_ends_with_the_recording() {
+    let (first, last) = (said("morning"), said("evening"));
+    for protocol in PROVIDERS {
+        for how in ["nothing", "stopped", "canceled", "lost audio", "overflow"] {
+            let (rig, expected) = finished(async {
+                let mut heard = Heard::permitted(protocol, &[]).await;
+                let rig = heard.rig.clone();
+                let mut held = rig.told.hold("speech");
+                heard.interim(0, &first).await;
+                held.arrives().await;
+                heard.interim(0, &last).await;
+                heard.at(1_000).await;
+                match how {
+                    "stopped" => rig.input.stop(),
+                    "canceled" => rig.input.cancel(),
+                    "lost audio" => rig.input.lose(),
+                    // More than the twelve seconds that may wait.
+                    "overflow" => rig.input.push(&harness::speech(0, 130 * harness::CHUNK)),
+                    _ => {}
+                }
+                held.let_go();
+                let mut expected = vec![(1, 1, first.clone(), false)];
+                if how == "nothing" {
+                    expected.push((4, 2, last.clone(), false));
+                    rig.told.when(|| rig.shown().len() == 2).await;
+                }
+                (rig, expected)
+            });
+            assert_eq!(rig.shown(), expected, "{protocol:?}, {how}");
+        }
+    }
+
+    // The end of the permission has ended the drafts already, and nothing has sealed the dictation.
+    for how in ["nothing", "stopped", "canceled"] {
+        let (p, expected) = finished(async {
+            let p = Pieces::new(&[]);
+            let mut held = p.told.hold("speech");
+            p.confirm().await;
+            p.records(2, &[]);
+            p.says(0, Some(&first)).await;
+            held.arrives().await;
+            p.hosted.off();
+            settle().await;
+            p.says(1, Some("after lunch")).await;
+            match how {
+                "stopped" => p.stop(),
+                "canceled" => p.cancel(),
+                _ => {}
+            }
+            held.let_go();
+            let mut expected = vec![(1, 1, first.clone(), false)];
+            if how == "nothing" {
+                expected.push((4, 2, format!("{first} after lunch"), false));
+                p.tells(&expected, how).await;
+            }
+            (p, expected)
+        });
+        assert_eq!(p.texts(), expected, "in pieces, {how}");
+    }
+}
+
+// Keep: an edit that waits for a slow overlay does not show once the permission of its model has ended,
+// a newer recording has begun or the job is canceled, although nothing has told its drafts yet. Here
+// nobody sends them and no recording ends with the runtime, so only that can keep the edit back.
+#[test]
+fn a_waiting_edit_shows_only_while_it_still_may() {
+    for how in ["nothing", "off", "superseded", "job canceled"] {
+        let (shown, ..) = finished(async {
+            let rig = Rig::new(HostedFixture::live(MODEL), |_| {});
+            let correction = rig.ready.clone().map(Correction::fixture);
+            let job = rig.jobs.admit_initial(request(), settings(correction));
+            let job = job.unwrap();
+            let (source, _) = DraftSource::new();
+            let overlay = Arc::<Told>::default();
+            let is_newest = rig.is_newest.clone();
+            let shown = Log::default();
+            let (told, log) = (overlay.clone(), Arc::clone(&shown));
+            let preview = Preview::new(
+                &rig.run,
+                &job,
+                source.link(),
+                Arc::new(move || is_newest.load(SeqCst)),
+                || true,
+                Arc::new(move |event| {
+                    log.lock().unwrap().push(event.text);
+                    told.tell(None, event.draft);
+                }),
+                Handle::current(),
+            );
+            let mut held = overlay.hold("speech");
+            preview.withdraw(source.link().withdraw());
+            let speech = preview.event(preview.next_ordinal(), "la caza".into(), vec![]);
+            preview.speak(Some(speech), true);
+            held.arrives().await;
+            let draft = Draft {
+                text: "la caza".into(),
+                writes: vec![],
+            };
+            let draft = DraftRevision {
+                revision: 1,
+                draft: Some(Arc::new(draft)),
+            };
+            preview.correct(preview.edited(&draft, "la casa").unwrap());
+            match how {
+                "off" => rig.hosted.off(),
+                "superseded" => rig.is_newest.store(false, SeqCst),
+                "job canceled" => rig.cancel_job(),
+                _ => {}
+            }
+            held.let_go();
+            (shown, rig, source)
+        });
+        let expected = ["la caza", "la casa"];
+        let expected = &expected[..1 + usize::from(how == "nothing")];
+        assert_eq!(*shown.lock().unwrap(), expected, "{how}");
+    }
+}
+
+// Keep: speech that waited for the dictation does not show once newer speech is there, also after the
+// drafts are over and when both have the same words. The check that asks for the newest recording
+// stands for that wait: it runs after the speech was taken from its place.
+#[test]
+fn speech_that_was_replaced_on_its_way_never_shows() {
+    paused(async {
+        let rig = Rig::new(HostedFixture::live(MODEL), |_| {});
+        let correction = rig.ready.clone().map(Correction::fixture);
+        let job = rig.jobs.admit_initial(request(), settings(correction));
+        let job = job.unwrap();
+        for case in ["newer words", "the same words", "the text before"] {
+            let preview = Arc::<OnceLock<Weak<Preview>>>::default();
+            let (told, texts) = mpsc::channel();
+            let (known, is_first) = (preview.clone(), AtomicBool::new(true));
+            let newest = Arc::new(move || {
+                if is_first.swap(false, SeqCst) {
+                    let preview = known.get().unwrap().upgrade().unwrap();
+                    preview.withdraw(None);
+                    let next = match case {
+                        "newer words" => Some("la casa azul"),
+                        "the same words" => Some("la casa"),
+                        _ => None,
+                    };
+                    let next = next.map(|text| {
+                        let ordinal = preview.next_ordinal();
+                        preview.event(ordinal, text.into(), vec![])
+                    });
+                    preview.speak(next, true);
+                }
+                true
+            });
+            let shows = Arc::new(move |event: PartialTranscriptEvent| {
+                let revision = event.draft.unwrap().revision;
+                told.send((event.ordinal, revision, event.text)).unwrap();
+            });
+            // Nothing sends the drafts of this one.
+            let link = DraftLink::default();
+            let runtime = Handle::current();
+            let run = &rig.run;
+            let own = Preview::new(run, &job, link, newest, || true, shows, runtime);
+            preview.set(Arc::downgrade(&own)).unwrap();
+            own.withdraw(None);
+            let speech = own.event(own.next_ordinal(), "la casa".into(), vec![]);
+            own.speak(Some(speech), true);
+            let text = match case {
+                "newer words" => "la casa azul",
+                _ => "la casa",
+            };
+            let shown = texts.recv_timeout(REAL_LIMIT).unwrap();
+            assert_eq!(shown, (4, 2, text.into()), "{case}");
+            // The last job that knows this preview lets go of `told`, and then nothing can come.
+            drop(own);
+            let end = texts.recv_timeout(REAL_LIMIT);
+            assert_eq!(end, Err(mpsc::RecvTimeoutError::Disconnected), "{case}");
+        }
+    });
+}
+
+// Keep: only words that are surely new are marked. A word that repeats, a word next to a cut and what
+// looks the same as before are not, and a long edit shows its newest words within the limits.
+#[test]
+fn only_words_that_are_surely_new_are_marked() {
+    paused(async {
+        let rig = Rig::new(HostedFixture::live(MODEL), |_| {});
+        let correction = rig.ready.clone().map(Correction::fixture);
+        let job = rig.jobs.admit_initial(request(), settings(correction));
+        let job = job.unwrap();
+        let long = |last: &str| format!("{}{last}", "uno dos ".repeat(400));
+        let wide = "ñ".repeat(9_000);
+        let many = |word: &str| format!("{word} uno ").repeat(300);
+        for (case, before, after, expected) in [
+            ("a word", "la caza azul", "la casa azul", Some(vec!["casa"])),
+            ("two words", "a b c", "a x y c", Some(vec!["x y"])),
+            (
+                "a mark",
+                "🎧 hola que tal",
+                "🎧 Hola, ¿qué tal?",
+                Some(vec!["Hola, ¿qué tal?"]),
+            ),
+            ("a repeat", "sí hola", "sí sí hola", Some(vec![])),
+            ("more repeats", "sí hola", "sí sí sí hola", Some(vec![])),
+            ("a repeated phrase", "a b", "a b a b a b", Some(vec![])),
+            (
+                "a new word among repeats",
+                "🎧 sí sí hola",
+                "🎧 sí ¡ya! 🎉 sí sí sí hola fin",
+                Some(vec!["¡ya! 🎉", "fin"]),
+            ),
+            ("a removal", "eh pues hola", "pues hola", Some(vec![])),
+            ("a loose accent", "a b", "a \u{301}x b", Some(vec![])),
+            ("the same", "hola que tal", "hola\nque tal ", None),
+            ("nothing", "hola", "  ", None),
+            ("too wide", "hola", &wide, None),
+        ] {
+            assert_eq!(
+                shown_edit(&rig, &job, before, after),
+                expected.map(|words| {
+                    let start = after.trim();
+                    (
+                        start.to_owned(),
+                        words.into_iter().map(str::to_owned).collect(),
+                    )
+                }),
+                "{case}"
+            );
+        }
+        let (text, words) = shown_edit(&rig, &job, &long("fin"), &long("tres final")).unwrap();
+        assert_eq!(
+            (text.split_whitespace().count(), words),
+            (768, vec!["tres final".into()])
+        );
+        let after = long("ahora dos dos dos fin");
+        let (text, words) = shown_edit(&rig, &job, &long("fin"), &after).unwrap();
+        assert_eq!(text.split_whitespace().count(), 768);
+        assert_eq!(words, ["ahora"]);
+        // Without its first words the text begins with ones that nobody can compare.
+        let shorter = format!("tres {}", "uno dos ".repeat(380));
+        let (text, words) = shown_edit(&rig, &job, &long("fin"), &shorter).unwrap();
+        assert!(text.starts_with("tres") && words.is_empty());
+        let (_, words) = shown_edit(&rig, &job, &many("a"), &many("b")).unwrap();
+        assert_eq!(words, vec!["b"; 256]);
+    });
+}
+
+/// What an edit of `before` shows and marks, right after that was shown whole.
+fn shown_edit(
+    rig: &Rig,
+    job: &ActiveJob,
+    before: &str,
+    after: &str,
+) -> Option<(String, Vec<String>)> {
+    let preview = Preview::new(
+        &rig.run,
+        job,
+        DraftLink::default(),
+        Arc::new(|| true),
+        || true,
+        Arc::new(|_| {}),
+        Handle::current(),
+    );
+    preview.withdraw(Some(3));
+    let cut = window_start(before, &[], 0);
+    let speech = preview.event(preview.next_ordinal(), before[cut..].to_owned(), vec![]);
+    preview.speak(Some(speech), true);
+    let draft = |revision| DraftRevision {
+        revision,
+        draft: Some(Arc::new(Draft {
+            text: before.to_owned(),
+            writes: vec![],
+        })),
+    };
+    assert!(preview.edited(&draft(2), after).is_none(), "an older draft");
+    let edit = preview.edited(&draft(3), after)?;
+    assert!(edit.text.len() <= 16_384 && edit.corrections.is_none());
+    let words = marked(&edit.text, &edit.changed_words.unwrap());
+    Some((edit.text, words))
 }

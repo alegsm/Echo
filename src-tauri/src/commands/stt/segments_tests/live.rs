@@ -8,6 +8,7 @@ use crate::audio::{
     DesktopAudioCapture, StopCapture,
 };
 use crate::commands::audio_capture::start_fixture_capture;
+use crate::commands::stt::events::{overlay_live_publisher, overlay_partial_publisher};
 use crate::commands::stt::{pipeline, TranscribeArtifactResult};
 use crate::providers::live::fixtures::{BinaryFixture, JsonFixture};
 use crate::providers::live::LiveAdapter;
@@ -34,7 +35,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tauri::test::{get_ipc_response, mock_builder, mock_context, noop_assets, MockRuntime};
 use tauri::{Listener, Manager};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
 pub(super) const HOSTED: ProviderId = ProviderId::DeepgramNova3;
 pub(super) const KEY: &str = "invented-key-93ab";
@@ -67,6 +68,8 @@ pub(super) struct Fixture {
     pub protocol: Protocol,
     pub store: CountingStore,
     pub previews: Arc<Mutex<Vec<LivePreviewEvent>>>,
+    /// Every text that the overlay window heard, as it came through the app.
+    pub told: watch::Sender<Vec<Value>>,
     /// The answer the next recording waits for before anything is sent. Without one it dictates.
     pub gesture: Arc<Mutex<Option<oneshot::Receiver<bool>>>>,
     /// How often the factory was asked for a live session.
@@ -139,10 +142,6 @@ impl Fixture {
             .manage(Arc::new(LocalModels::new(folder)))
             .manage(CredentialService::new(store.clone()))
             .manage(TranscriptionJobs::default())
-            .manage(
-                CaptureDictations::default()
-                    .with_live_previews(Arc::new(move |event| shown.lock().unwrap().push(event))),
-            )
             .manage(EchoRuntime::default())
             .manage(reqwest::Client::builder().proxy(nowhere).build().unwrap())
             .invoke_handler(tauri::generate_handler![
@@ -161,6 +160,16 @@ impl Fixture {
             ])
             .build(mock_context(noop_assets()))
             .unwrap();
+        let to_overlay = overlay_live_publisher(app.handle().clone());
+        app.manage(
+            CaptureDictations::with_partial_publisher(overlay_partial_publisher(
+                app.handle().clone(),
+            ))
+            .with_live_previews(Arc::new(move |event| {
+                shown.lock().unwrap().push(event.clone());
+                to_overlay(event);
+            })),
+        );
         if live {
             app.manage(LiveFactory::new(move |settings, _| {
                 count.fetch_add(1, Ordering::Relaxed);
@@ -191,6 +200,12 @@ impl Fixture {
         let overlay = tauri::WebviewWindowBuilder::new(&app, "overlay", Default::default())
             .build()
             .unwrap();
+        let told = watch::Sender::<Vec<_>>::default();
+        let hears = told.clone();
+        overlay.listen("echo-partial-transcript", move |event| {
+            let event = serde_json::from_str(event.payload()).unwrap();
+            hears.send_modify(|told| told.push(event));
+        });
         let events = Arc::<Mutex<Vec<_>>>::default();
         let seen = events.clone();
         app.listen_any("echo-stt-job", move |event| {
@@ -247,6 +262,7 @@ impl Fixture {
             protocol,
             store,
             previews,
+            told,
             gesture,
             asked,
             dropped,
@@ -377,6 +393,16 @@ impl Fixture {
             next(Duration::from_millis(50)).await;
         }
         tick(Duration::from_millis(100)).await;
+    }
+
+    /// All texts that the overlay window has heard, once there are at least this many.
+    pub async fn hears(&self, count: usize) -> Vec<Value> {
+        let mut told = self.told.subscribe();
+        let is_enough = |told: &Vec<Value>| told.len() >= count;
+        told.wait_for(is_enough)
+            .await
+            .map(|told| told.clone())
+            .unwrap()
     }
 
     pub fn key_status(&self) -> Option<String> {

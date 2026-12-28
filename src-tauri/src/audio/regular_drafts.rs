@@ -2,6 +2,7 @@
 //! still speaks, and since when. The capture gate opens and closes it. It holds no audio and no text.
 
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
 use tokio::runtime::Handle;
@@ -38,6 +39,9 @@ pub(crate) struct RegularDrafts {
     replacements: Weak<Matcher>,
     artifact: OnceLock<Artifact>,
     stage: watch::Sender<Stage>,
+    /// Whether the recording itself has ended. Only the gate says so: the end of the permission ends
+    /// the stage above alone.
+    pub(super) is_over: Arc<AtomicBool>,
     accept: AcceptDraft,
     runtime: Handle,
 }
@@ -84,6 +88,7 @@ impl RegularDrafts {
             replacements: Arc::downgrade(&reservation.replacements),
             artifact: OnceLock::new(),
             stage: watch::Sender::new(Stage::Starting),
+            is_over: Arc::default(),
             accept,
             runtime: Handle::current(),
         });
@@ -150,6 +155,13 @@ impl RegularDrafts {
 
     pub(crate) fn is_open(&self) -> bool {
         !matches!(*self.stage.borrow(), Stage::Ended)
+    }
+
+    /// Whether the user still records, with or without drafts. The answer outlives these drafts and
+    /// keeps nothing of them.
+    pub(crate) fn hears(&self) -> impl Fn() -> bool + Send + Sync + 'static {
+        let is_over = self.is_over.clone();
+        move || !is_over.load(Ordering::Acquire)
     }
 
     /// Resolves once `is_open` answers false.

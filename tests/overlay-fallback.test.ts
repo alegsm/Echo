@@ -331,6 +331,12 @@ async function fallbackOverlay(reducedMotion = false, { mounted = true } = {}) {
       listeners.get('echo-partial-transcript')!({ dictationId: intentId, ordinal, text: words });
       await settle();
     },
+    /** All of the text of a recording whose drafts a hosted model corrects. */
+    async snapshot(ordinal: number, text: string, draft: { revision: number; activation?: number }) {
+      listeners.get('echo-partial-transcript')!({ dictationId: intentId, sessionId: 'session-' + captures, jobSequence: 7, ordinal,
+        text, changedWords: [], canCorrect: true, draft });
+      await settle();
+    },
     async elapsed(elapsedMs: number) {
       listeners.get('echo-audio-capture')!({ sequence: ++captureEvents, phase: 'recording', intentId, sessionId: 'session-' + captures,
         outcome: 'recording', elapsedMs, limitMs: 600_000 });
@@ -2196,6 +2202,33 @@ test('a correction notice ends with the activation of its model', async () => {
       expect([moment, h.pill()]).toEqual([moment, shown]);
     } finally { await h.cleanup(); }
   }
+}, 60_000);
+
+test('the end of the activation of a frozen edit takes that edit and leaves the notice of a newer activation', async () => {
+  const h = await fallbackOverlay();
+  const edited = 'Rejected provider drafts';
+  // The stop keeps only words that have been on screen.
+  const node = h.window.HTMLElement.prototype;
+  Object.defineProperties(node, { clientHeight: { get: () => 36 }, clientWidth: { get: () => 296 }, offsetHeight: { get: () => 18 } });
+  node.getBoundingClientRect = () => ({ left: 0, top: 0, width: 40, height: 18, bottom: 18, right: 40, x: 0, y: 0, toJSON() {} }) as any;
+  try {
+    await h.hold();
+    await h.job('transcribing', 7);
+    await h.speak();
+    await h.snapshot(1, hosted, { revision: 1 });
+    await h.snapshot(2, edited, { revision: 1, activation: 4 });
+    await h.advance(1_000);
+    h.frame(1_000);
+    await h.release();
+    expect(h.pill()).toBe(edited);
+    await h.finish(0, 7, hosted, { record: ordinaryRecord, correctionNotice: 'timeout', correctionActivation: 5 });
+    expect(h.pill()).toBe(edited);
+    await h.endCorrection(4);
+    expect(h.pill()).toBe(correctionTexts.timeout);
+    expect(h.target.textContent).not.toContain(edited);
+    await h.endCorrection(5);
+    expect(h.pill()).toBeUndefined();
+  } finally { await h.cleanup(); }
 }, 60_000);
 
 // Keep: the user has the text although History could not note how it arrived. They hear of that error first and then why the

@@ -830,6 +830,7 @@ impl SegmentedDictation {
             changed_words: Some(corrections.targets()),
             corrections: Some(corrections),
             status: None,
+            draft: None,
         };
         let Ok(state) = self.state.lock() else {
             return;
