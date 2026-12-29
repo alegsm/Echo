@@ -1,5 +1,6 @@
 import { expect, test } from 'bun:test';
 import { clientHarness } from './helpers/mount-svelte';
+import { nativeKeys } from './helpers/native-keys';
 import { sourcePath } from './helpers/render-svelte';
 import { ORB_BINS, addHighlights, buildProfile, evalCyclePhase, fillLightTexture, pair } from '../src/lib/ui/overlay/border-light';
 
@@ -320,16 +321,12 @@ for (const outcome of ['found', 'not_found'] as const) for (const tab of ['provi
           if (command === 'get_persisted_settings') return { revision, settings };
           if (command === 'get_desktop_permissions') return { platform: 'windows', microphone: item('authorized'), accessibility: item('not_required'), input_monitoring: item('not_required') };
           if (command === 'provider_api_key_presence') return { [id]: settings.providerKeySaved[id] === true };
+          if (command === 'get_provider_credentials') return nativeKeys({ settings: () => settings, commit() {}, emit() {} }).snapshot();
           if (command === 'list_persisted_history') return { records: [], totalCount: 0, revision: 1, cleanupStatus: 'complete' };
           if (command === 'find_provider_api_key') {
             await new Promise<void>((resolve) => { release = resolve; });
-            if (outcome === 'found') { settings = { ...settings, providerKeySaved: { [id]: true } }; revision++; }
+            if (outcome === 'found') { settings = { ...settings, providerKeySaved: { [id]: true }, providerKeyStatuses: { [id]: 'unchecked' } }; revision++; }
             return { outcome };
-          }
-          if (command === 'update_persisted_settings') {
-            const previous = { revision, settings };
-            settings = { ...settings, providerKeyStatuses: { ...settings.providerKeyStatuses, ...args.patch.providerKeyStatuses } };
-            return { previous, current: { revision: ++revision, settings }, changedFields: Object.keys(args.patch), cleanupStatus: 'complete' };
           }
           return undefined;
         }
@@ -344,8 +341,23 @@ for (const outcome of ['found', 'not_found'] as const) for (const tab of ['provi
         await settle();
         button('Add key')!.click();
         await settle();
-        expect(dashboard.target.textContent).toContain('Windows Credential Manager on this device');
       }
+      // The save question names the store before anything is written.
+      const field = dashboard.target.querySelector<import('happy-dom').HTMLInputElement>('#provider-key')!;
+      const type = async (value: string) => {
+        field.value = value;
+        field.dispatchEvent(new dashboard.window.Event('input', { bubbles: true }));
+        await settle();
+      };
+      await type('synthetic-input');
+      button('Save key')!.click();
+      await settle();
+      expect(dashboard.target.querySelector('dialog[open]')!.textContent).toContain('Windows Credential Manager on this device');
+      dashboard.target.querySelector<import('happy-dom').HTMLButtonElement>('dialog[open] button')!.click();
+      await settle();
+      expect(dashboard.target.querySelector('dialog[open]')).toBeNull();
+      expect(field.value).toBe('synthetic-input');
+      await type('');
       const names = () => commands.map(([name]) => name);
       expect(names()).not.toContain('find_provider_api_key');
       const find = button('Find saved key')!;
@@ -364,12 +376,10 @@ for (const outcome of ['found', 'not_found'] as const) for (const tab of ['provi
       const after = names().slice(searched);
       const status = dashboard.target.querySelector('.check-result')!;
       if (outcome === 'found') {
-        // The runtime reloads committed settings before the status reset; presence refreshes after it.
+        // The runtime reloads the committed marker and status; presence refreshes after it.
         expect(after[0]).toBe('get_persisted_settings');
-        const update = after.indexOf('update_persisted_settings');
-        expect(update).toBeGreaterThan(0);
-        expect(after.lastIndexOf('provider_api_key_presence')).toBeGreaterThan(update);
-        expect(commands[searched + update][1].patch).toEqual({ providerKeyStatuses: { [id]: 'unchecked' } });
+        expect(after.lastIndexOf('provider_api_key_presence')).toBeGreaterThan(0);
+        expect(after).not.toContain('update_persisted_settings');
         expect(button('Find saved key')).toBeUndefined();
         expect(button('Remove key')).toBeDefined();
         expect(dashboard.window.document.activeElement).toBe(button('Check key')!);
@@ -383,10 +393,10 @@ for (const outcome of ['found', 'not_found'] as const) for (const tab of ['provi
         expect(find.getAttribute('aria-busy')).toBe('false');
         expect(find.querySelector('.check-light')).toBeNull();
         expect(dashboard.window.document.activeElement).toBe(find);
-        expect(status.textContent).toBe('No saved Groq key in Credential Manager. Paste your key and select Check key.');
+        expect(status.textContent).toBe('No saved Groq key in Credential Manager. Paste your key and select Save key.');
         expect(status.querySelector('.result-dot')).toBeNull();
       }
-      expect(names()).not.toContain('set_provider_api_key');
+      expect(names().filter(name => /_provider_credential$/.test(name))).toEqual([]);
       expect(names()).not.toContain('probe_provider');
     } finally { await dashboard.cleanup(); }
   });

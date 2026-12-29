@@ -21,10 +21,14 @@ pub(crate) fn encode_wav(samples: &[f32], sample_rate: u32, channel_count: u16) 
     bytes.extend_from_slice(b"data");
     bytes.extend_from_slice(&data_length.to_le_bytes());
     for sample in samples {
-        let value = (sample * f32::from(i16::MAX)) as i16;
-        bytes.extend_from_slice(&value.to_le_bytes());
+        bytes.extend_from_slice(&pcm16(sample).to_le_bytes());
     }
     bytes
+}
+
+/// The one quantization of every sample that leaves the app or is kept as a WAV.
+pub(super) fn pcm16(sample: f32) -> i16 {
+    (sample * f32::from(i16::MAX)) as i16
 }
 
 const HEADER_BYTES: usize = 44;

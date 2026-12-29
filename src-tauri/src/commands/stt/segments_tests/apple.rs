@@ -36,6 +36,7 @@ impl Fixture {
         let storage = app.state::<EchoStorage>();
         assert!(app.state::<AppleSpeech>().installed("en-US"));
         let mut baseline = Vec::new();
+        let mut counted = 0;
         for (intent, audio, automatic) in [
             ("short", samples.to_vec(), false),
             ("long", samples.repeat(5), false),
@@ -52,6 +53,26 @@ impl Fixture {
                 crate::storage::APPLE_MODEL,
                 Some("en-US"),
             );
+            let (coverage, runs) = saved_usage(&self.db, &result.transcript.id);
+            assert_eq!(coverage, "complete unknown");
+            if synthetic {
+                // One attempt for each RUN the helper read, and none for OPEN or FINISH.
+                let trace = fs::read_to_string(self.db.with_file_name("trace")).unwrap();
+                let read = trace.lines().filter(|line| line.starts_with("2 ")).count();
+                assert_eq!(runs.len(), read - counted);
+                counted = read;
+                if intent == "short" {
+                    let run = |run| format!("{} {run}", crate::storage::APPLE_MODEL);
+                    assert_eq!(
+                        runs,
+                        [
+                            run("segment succeeded 177600"),
+                            run("segment succeeded 46400"),
+                            run("repair succeeded 224000"),
+                        ]
+                    );
+                }
+            }
             let long = intent != "short";
             assert_eq!(result.transcript.duration_ms > 60_000, long);
             let words: Vec<_> = result
@@ -186,6 +207,12 @@ fn apple_retry_keeps_locale_replacements_and_audio_until_expiry() {
                     Some("en-US"),
                 );
                 assert!(result.transcript.text.contains("replaced"));
+                // The first helper answered its RUN and then failed to finish. Both RUNs count.
+                let run = format!("{} segment succeeded 16000", crate::storage::APPLE_MODEL);
+                assert_eq!(
+                    saved_usage(&fixture.db, &result.transcript.id),
+                    ("complete unknown".into(), vec![run; 2])
+                );
             } else {
                 fixture.capture.advance_time(Duration::from_secs(61));
                 assert_eq!(fixture.capture.snapshot().unwrap().artifact_count, 0);
@@ -245,6 +272,42 @@ fn apple_cancel_reaps_delayed_open_run_and_finish() {
     });
 }
 
+// Keep: usage says how each RUN ended for the helper, whatever its recording does with the answer.
+#[test]
+fn apple_runs_are_noted_with_the_outcome_their_worker_saw() {
+    use crate::services::local_engine::Engine;
+    tauri::async_runtime::block_on(async {
+        for (mode, outcome) in [
+            ("ok", "succeeded"),
+            ("silent", "succeeded"),
+            ("malformed", "failed"),
+            ("hang-2", "canceled"),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let fixture = Fixture::synthetic_apple(root.path(), mode);
+            let speech = fixture.app.state::<AppleSpeech>();
+            assert!(speech.installed("en-US"));
+            let engine = Arc::new(Engine::apple(speech.recognition("en-US")));
+            let usage = RecordingUsage::default();
+            let (client, sent) = (engine.clone(), usage.clone());
+            let running = tauri::async_runtime::spawn(async move {
+                let audio = crate::audio::encode_wav(&[0.2; 320], 16000, 1);
+                let live = Arc::new(|| true);
+                let run = client.transcribe(audio.into(), live, sent, UsagePurpose::Segment);
+                run.await
+            });
+            if mode == "hang-2" {
+                let trace = || fs::read_to_string(root.path().join("trace")).unwrap_or_default();
+                wait_until(|| trace().lines().any(|line| line.starts_with("2 "))).await;
+                engine.stop();
+            }
+            let answered = running.await.unwrap().is_ok();
+            assert_eq!(answered, outcome == "succeeded", "{mode}");
+            wait_until(|| runs(&usage) == [format!("{outcome} 320")]).await;
+        }
+    });
+}
+
 #[test]
 fn apple_changes_require_exact_consent_and_revoke_retries_only_on_commit() {
     use crate::commands::storage::settings::update_settings_with;
@@ -292,7 +355,7 @@ fn apple_changes_require_exact_consent_and_revoke_retries_only_on_commit() {
             })
         };
         change(
-            json!({"appleSpeechLocale":"en-US","providerId":"xai-stt"}),
+            json!({"appleSpeechLocale":"en-US","providerId":"deepgram-nova-3"}),
             json!(null),
             false,
         )
@@ -360,7 +423,7 @@ fn apple_changes_require_exact_consent_and_revoke_retries_only_on_commit() {
         .await
         .unwrap();
         assert_eq!(engine.epoch(), 3);
-        let hosted = || json!({"from":"local","fromLocalModel":"apple-speech","to":"hosted","revision":revision(),"providerId":"xai-stt","keySaved":false,"discardRetries":true});
+        let hosted = || json!({"from":"local","fromLocalModel":"apple-speech","to":"hosted","revision":revision(),"providerId":"deepgram-nova-3","keySaved":false,"discardRetries":true});
         let mut approval = hosted();
         assert!(change(
             json!({"transcriptionSource":"hosted"}),
@@ -534,4 +597,214 @@ fn voice_isolation_local_retries_reuse_the_original_filtered_audio_and_route() {
                 .is_err());
         }
     });
+}
+
+// Keep: where speech goes and whether text may be corrected are separate choices. A user who
+// allowed Hosted correction keeps it when only the speech destination changes.
+#[test]
+fn changing_where_speech_goes_leaves_a_valid_hosted_correction_usable() {
+    use crate::commands::stt::segments::AppKeyMetadata;
+    use crate::providers::keys::KeyAddress;
+    use crate::services::credentials::polish::fixture_saved;
+    use crate::services::polish::{Action, Dispatch, HostedModel, Polish};
+    const TEXT: &str = "we heard the the sample";
+    const EDIT: &str = "we heard the sample";
+    let root = tempfile::tempdir().unwrap();
+    let fixture = Fixture::synthetic_apple(root.path(), "ok");
+    let app = fixture.app.handle();
+    let storage = app.state::<EchoStorage>();
+    let service = app.state::<crate::services::credentials::CredentialService>();
+    let polish = Polish::new(root.path().into(), fixture.models.engine.clone(), |_| {});
+    service.polish.bind(&polish);
+    let engine = &fixture.models.engine;
+    let generation = fixture_saved(&service, &storage, engine, KeyAddress::GroqSpeech);
+    let status = polish.request(Action::Read, "").unwrap();
+    polish
+        .use_hosted(
+            &service,
+            &storage,
+            HostedModel::Gpt,
+            &status.generation,
+            generation,
+        )
+        .unwrap();
+    let sent = Arc::new(AtomicUsize::new(0));
+    let count = sent.clone();
+    polish.mock_transport(Arc::new(move |_| {
+        count.fetch_add(1, Ordering::SeqCst);
+        let content = json!({"dictation": EDIT}).to_string();
+        let reply = json!({"choices": [{"finish_reason": "stop", "message": {
+            "role": "assistant", "content": content}}]});
+        Box::pin(async move { Ok((reqwest::StatusCode::OK, vec![reply.to_string().into()])) })
+    }));
+    let mut corrections = 0;
+    let mut correct = |change: &str| {
+        let ready = polish
+            .ready()
+            .unwrap_or_else(|| panic!("{change} ended correction"));
+        let job = Dispatch {
+            markers: Some(Arc::new(AppKeyMetadata(app.clone()))),
+            ..Dispatch::fixture()
+        };
+        let edit = ready.correct_for(TEXT, vec![], Some("en"), job);
+        assert!(tauri::async_runtime::block_on(edit).is_some(), "{change}");
+        corrections += 1;
+        assert_eq!(sent.load(Ordering::SeqCst), corrections, "{change}");
+    };
+    correct("nothing");
+    let consent = |to: &str, model: Option<&str>, locales: [Option<&str>; 2]| {
+        let current = storage.read_settings().unwrap();
+        json!({
+            "revision": current.revision, "from": "local", "to": to, "discardRetries": true,
+            "fromLocalModel": current.settings.local_model, "toLocalModel": model,
+            "fromAppleSpeechLocale": locales[0], "toAppleSpeechLocale": locales[1],
+        })
+    };
+    let mut to_hosted = consent("hosted", None, [Some("en-GB"), None]);
+    to_hosted["providerId"] = json!("groq-whisper-turbo");
+    to_hosted["keySaved"] = json!(true);
+    // Each change goes through the command the dashboard uses, with a new destination epoch.
+    let steps: [(&str, serde_json::Value, serde_json::Value); 6] = [
+        (
+            "Apple Speech language",
+            json!({"appleSpeechLocale": "en-GB"}),
+            consent(
+                "local",
+                Some("apple-speech"),
+                [Some("en-US"), Some("en-GB")],
+            ),
+        ),
+        (
+            "speech source",
+            json!({"transcriptionSource": "hosted"}),
+            to_hosted,
+        ),
+        (
+            "Hosted model",
+            json!({"providerId": "deepgram-nova-3"}),
+            json!(null),
+        ),
+        (
+            "source again",
+            json!({"transcriptionSource": "local"}),
+            json!(null),
+        ),
+        (
+            "Local model",
+            json!({"localModel": LOCAL_MODEL}),
+            consent("local", Some(LOCAL_MODEL), [Some("en-GB"), None]),
+        ),
+        (
+            "Parakeet size",
+            json!({"localModel": LOCAL_MODEL_Q8}),
+            consent("local", Some(LOCAL_MODEL_Q8), [None, None]),
+        ),
+    ];
+    for (epoch, (change, patch, mut consent)) in (1..).zip(steps) {
+        let current = storage.read_settings().unwrap();
+        if let Some(consent) = consent.as_object_mut() {
+            consent.insert("revision".into(), json!(current.revision));
+            let model = json!(current.settings.local_model);
+            consent.insert("fromLocalModel".into(), model);
+        }
+        let update = update_settings_with(
+            current.revision,
+            serde_json::from_value(patch).unwrap(),
+            serde_json::from_value(consent).unwrap(),
+            fixture.dashboard(),
+            || true,
+            |_, _| Ok(()),
+        );
+        tauri::async_runtime::block_on(update).unwrap();
+        assert_eq!(engine.epoch(), epoch, "{change}");
+        correct(change);
+    }
+    // The fixture expects Local recordings never to read a key. Only corrections did here.
+    let store = app.state::<crate::services::credentials::tests::CountingStore>();
+    store.reset_calls();
+}
+
+// Keep: when AI Correction is the first to meet a key another program replaced, the dashboard is
+// told its status changed. The correction runs outside a command, so it publishes through the app.
+#[test]
+fn a_replaced_key_met_by_a_correction_tells_the_dashboard_it_is_unchecked() {
+    use crate::commands::stt::segments::AppKeyMetadata;
+    use crate::providers::keys::KeyAddress;
+    use crate::services::credentials::polish::fixture_saved;
+    use crate::services::credentials::AccountStore;
+    use crate::services::polish::{Action, Dispatch, HostedModel, Polish};
+    use crate::storage::KeyStatus;
+    use tauri::Listener;
+    let root = tempfile::tempdir().unwrap();
+    let fixture = Fixture::synthetic_apple(root.path(), "ok");
+    let app = fixture.app.handle();
+    let storage = app.state::<EchoStorage>();
+    let service = app.state::<crate::services::credentials::CredentialService>();
+    let polish = Polish::new(root.path().into(), fixture.models.engine.clone(), |_| {});
+    service.polish.bind(&polish);
+    let engine = &fixture.models.engine;
+    let generation = fixture_saved(&service, &storage, engine, KeyAddress::GroqSpeech);
+    let status = polish.request(Action::Read, "").unwrap();
+    polish
+        .use_hosted(
+            &service,
+            &storage,
+            HostedModel::Gpt,
+            &status.generation,
+            generation,
+        )
+        .unwrap();
+    let sent = Arc::new(AtomicUsize::new(0));
+    let count = sent.clone();
+    polish.mock_transport(Arc::new(move |_| {
+        count.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok((reqwest::StatusCode::FORBIDDEN, vec![])) })
+    }));
+    let id = ProviderId::GroqWhisperTurbo;
+    let key = service.resolve(&storage, id, |_| {}).unwrap();
+    service
+        .record_status(&storage, key.reference(), KeyStatus::Valid, |_| {})
+        .unwrap();
+    let speech_status = || {
+        let settings = storage.read_settings().unwrap().settings;
+        settings.provider_key_statuses[id.account()].clone()
+    };
+    assert_eq!(speech_status(), "valid");
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let seen = events.clone();
+    app.listen("echo-settings-committed", move |event| {
+        seen.lock().unwrap().push(event.payload().to_owned());
+    });
+    let store = app.state::<crate::services::credentials::tests::CountingStore>();
+    store
+        .write_item("app.echostt.desktop", id.account(), "outside")
+        .unwrap();
+    // Held here as well. A pass that runs out of time drops its job, and a read that finishes
+    // after that saves nothing. A pass that ran out of time before the read is tried again.
+    let markers: crate::services::credentials::polish::Markers =
+        Arc::new(AppKeyMetadata(app.clone()));
+    for _ in 0..20 {
+        let Some(ready) = polish.ready() else { break };
+        let job = Dispatch {
+            markers: Some(markers.clone()),
+            ..Dispatch::fixture()
+        };
+        let edit = ready.correct_for("we heard the the sample", vec![], Some("en"), job);
+        assert!(tauri::async_runtime::block_on(edit).is_none());
+    }
+    assert!(polish.ready().is_none());
+    assert_eq!(sent.load(Ordering::SeqCst), 0);
+    // The reader saves and publishes after the pass has stopped waiting for it.
+    let until = Instant::now() + Duration::from_secs(3);
+    while events.lock().unwrap().is_empty() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(speech_status(), "unchecked");
+    let events = events.lock().unwrap();
+    assert_eq!(events.len(), 1, "{events:?}");
+    let revision = storage.read_settings().unwrap().revision;
+    let event: serde_json::Value = serde_json::from_str(&events[0]).unwrap();
+    assert_eq!(event["revision"], json!(revision));
+    assert_eq!(event["changedFields"], json!(["providerKeyStatuses"]));
+    store.reset_calls();
 }

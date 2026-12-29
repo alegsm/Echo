@@ -1,12 +1,15 @@
 //! Editable wording is separate from the language and response contract.
 //! Only the selected instructions travel with a capture.
-use super::{selection::Route, wire, HostedModel, Language, MAX_BYTES};
+use super::{
+    selection::{Route, LOCAL},
+    wire, HostedModel, Language,
+};
 use crate::storage::{PolishPreferences, Strength};
 use serde_json::json;
 use std::sync::{Arc, LazyLock};
 
-const LOW: &str = "Keep wording, openings, voice, repeats, doubts, options, fragments, facts, order, names, IDs, numbers, quotes. Fix case, spacing, punctuation. Join false breaks. Drop clear fillers/restarts. Never smooth, extend, finish or invent signoffs. If unsure, copy.";
-const MEDIUM: &str = "Keep voice, meaning, doubts, options, fragments, facts, names, IDs, numbers and quotes. Fix grammar, case, spacing and punctuation. Join false breaks. Remove fillers, false starts and accidental repeats. Honor explicit repairs. Never finish thoughts or invent signoffs.";
+const LOW: &str = "Keep wording, openings, voice, repeats, doubts, options, fragments, facts, order, names, IDs, numbers, quotes. Fix case, spacing, punctuation. Replace — or – between words with one space. Join false breaks. Drop clear fillers/restarts. Never smooth, extend, finish or invent signoffs. If unsure, copy.";
+const MEDIUM: &str = "Keep voice, meaning, doubts, options, fragments, facts, names, IDs, numbers and quotes. Fix grammar, case, spacing and punctuation. Replace — or – between words with one space. Join false breaks. Remove fillers, false starts and accidental repeats. Honor explicit repairs. Never finish thoughts or invent signoffs.";
 
 #[derive(Clone, Default)]
 pub(crate) enum Instructions {
@@ -79,22 +82,16 @@ pub(crate) fn custom_size(text: &str) -> usize {
     json!(text).to_string().len() - 2
 }
 
+/// One limit for every model, so that a change of the model never invalidates the saved text. It is
+/// what the local request leaves free beside a text of the full local length.
 pub(crate) fn custom_capacity() -> usize {
     static CAPACITY: LazyLock<usize> = LazyLock::new(|| {
         use HostedModel::*;
         use Route::*;
-        let mut limit = wire::BUDGET;
-        let transcript = "x".repeat(MAX_BYTES);
+        let mut limit = LOCAL.request;
+        let transcript = "x".repeat(LOCAL.text);
         let empty = Instructions::Custom("".into());
-        for route in [
-            Onivo,
-            S1,
-            Hosted(Qwen),
-            Hosted(Gpt),
-            Hosted(Ministral),
-            Hosted(Haiku),
-            Hosted(Sonnet),
-        ] {
+        for route in [Onivo, S1, Hosted(Gpt), Hosted(Haiku), Hosted(Luna)] {
             for lang in [
                 Language::English,
                 Language::Spanish,
@@ -103,7 +100,7 @@ pub(crate) fn custom_capacity() -> usize {
             ] {
                 if supports(route, lang) {
                     let used = wire::serialize(route, &transcript, lang, &empty).len();
-                    limit = limit.min(wire::BUDGET.saturating_sub(used));
+                    limit = limit.min(LOCAL.request.saturating_sub(used));
                 }
             }
         }

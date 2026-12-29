@@ -13,7 +13,8 @@ use crate::services::{
     transcription_jobs::AttemptProof,
 };
 use crate::storage::{
-    EchoStorage, SettingsPatch, TranscriptionSource, LOCAL_MODEL, LOCAL_MODEL_Q8,
+    EchoStorage, SettingsPatch, TranscriptionSource, UsagePurpose, APPLE_MODEL, LOCAL_MODEL,
+    LOCAL_MODEL_Q8,
 };
 use serde_json::json;
 use std::{
@@ -36,18 +37,20 @@ fn q4_stop(idle_generation: u64) -> FileArgs<StopProof> {
     })
 }
 
-struct Fixture {
-    app: tauri::App<MockRuntime>,
-    overlay: tauri::WebviewWindow<MockRuntime>,
-    capture: DesktopAudioCapture,
-    input: FakeInput,
-    models: Arc<LocalModels>,
-    partials: Arc<Mutex<Vec<PartialTranscriptEvent>>>,
-    db: PathBuf,
+pub(super) struct Fixture {
+    pub(super) app: tauri::App<MockRuntime>,
+    pub(super) overlay: tauri::WebviewWindow<MockRuntime>,
+    pub(super) capture: DesktopAudioCapture,
+    pub(super) input: FakeInput,
+    pub(super) models: Arc<LocalModels>,
+    pub(super) partials: Arc<Mutex<Vec<PartialTranscriptEvent>>>,
+    /// Told after each of them.
+    published: Arc<tokio::sync::Notify>,
+    pub(super) db: PathBuf,
 }
 
 impl Fixture {
-    fn new(root: &Path, helper: PathBuf, model: Option<&Path>) -> Self {
+    pub(super) fn new(root: &Path, helper: PathBuf, model: Option<&Path>) -> Self {
         let models = LocalModels::fixture(root.to_owned(), model, helper);
         let db = root.join("history.sqlite3");
         let storage = crate::storage::test_support::initialized(&db);
@@ -59,13 +62,18 @@ impl Fixture {
             .unwrap();
         let partials = Arc::new(Mutex::new(vec![]));
         let sink = partials.clone();
+        let published = Arc::<tokio::sync::Notify>::default();
+        let tells = published.clone();
         // No credential service is installed. Only the explicit fake can serve Hosted.
         let app = mock_builder()
             .manage(storage)
             .manage(models.clone())
             .manage(TranscriptionJobs::default())
             .manage(CaptureDictations::with_partial_publisher(Arc::new(
-                move |e| sink.lock().unwrap().push(e),
+                move |e| {
+                    sink.lock().unwrap().push(e);
+                    tells.notify_one();
+                },
             )))
             .manage(EchoRuntime::default())
             .manage(reqwest::Client::new())
@@ -100,11 +108,12 @@ impl Fixture {
             input,
             models,
             partials,
+            published,
             db,
         }
     }
 
-    fn select(&self, source: TranscriptionSource) {
+    pub(super) fn select(&self, source: TranscriptionSource) {
         let storage = self.app.state::<EchoStorage>();
         storage
             .update_settings(
@@ -117,7 +126,7 @@ impl Fixture {
             .unwrap();
     }
 
-    async fn record(
+    pub(super) async fn record(
         &self,
         id: &str,
         samples: &[f32],
@@ -145,7 +154,7 @@ impl Fixture {
         self.feed(session, samples, automatic).await
     }
 
-    fn guard_hosted(&self) {
+    pub(super) fn guard_hosted(&self) {
         use crate::services::credentials::{tests::CountingStore, CredentialService};
         let credentials = CountingStore::default();
         self.app.manage(CredentialService::new(credentials.clone()));
@@ -247,7 +256,7 @@ impl Fixture {
         }
     }
 
-    fn check(
+    pub(super) fn check(
         &self,
         req: &TranscribeArtifactRequest,
         result: &crate::commands::stt::TranscribeArtifactResult,
@@ -499,14 +508,14 @@ fn interrupted_parakeet_yields_to_a_new_recording_then_resumes_the_same_run() {
     tauri::async_runtime::block_on(async {
         let root = tempfile::tempdir().unwrap();
         let helper = root.path().join("fixture");
-        script(&helper, SUCCESS);
+        script(&helper, &words_by_length());
         let fixture = Fixture::new(root.path(), helper, None);
         fixture.select(TranscriptionSource::Local);
         let app = fixture.app.handle();
         let overlay = owner("overlay");
         let speech = [vec![0.2; 32000], vec![0.; 8000], vec![0.2; 16000]].concat();
         let (req, token) = fixture.interrupt("lost", &speech).await;
-        let next = fixture.record_selected("next", &[0.2; 16000], false).await;
+        let next = fixture.record_selected("next", &[0.2; 24000], false).await;
         let ordinary = execute(app, &overlay, next.clone()).await.unwrap();
         let result = interrupted_action(
             app,
@@ -519,7 +528,9 @@ fn interrupted_parakeet_yields_to_a_new_recording_then_resumes_the_same_run() {
         .unwrap()
         .unwrap();
         assert!(result.persistence.saved);
-        assert!(result.transcript.text.contains("replaced"));
+        // The pieces run in any order, but their words follow the speech.
+        assert_eq!(ordinary.transcript.text, "replaced new");
+        assert_eq!(result.transcript.text, "replaced one replaced two");
         assert!(app
             .state::<TranscriptionJobs>()
             .delivery_revision(
@@ -532,6 +543,25 @@ fn interrupted_parakeet_yields_to_a_new_recording_then_resumes_the_same_run() {
         assert_eq!(
             result.snapshot.snapshot.last_transcript.unwrap().id,
             ordinary.transcript.id
+        );
+        let reopened = crate::storage::test_support::initialized(&fixture.db);
+        for saved in [&ordinary.transcript, &result.transcript] {
+            assert!(reopened.get_transcript(&saved.id).unwrap().unwrap().record == *saved);
+            assert_eq!(saved_usage(&fixture.db, &saved.id).0, "complete unknown");
+        }
+        // The interrupted recording counts each of its pieces once, and the recording made meanwhile
+        // on the same helper has only its own.
+        let run = |saved: &crate::storage::TranscriptRecord, samples| {
+            let id = &saved.id;
+            format!("{id} speech local {LOCAL_MODEL} local segment succeeded free submitted_samples_16khz {samples} measured")
+        };
+        assert_eq!(
+            all_saved_attempts(&fixture.db),
+            sorted([
+                run(&ordinary.transcript, 24_000),
+                run(&result.transcript, 40_000),
+                run(&result.transcript, 16_000),
+            ])
         );
         assert_eq!(
             app.state::<EchoStorage>()
@@ -554,7 +584,12 @@ fn interrupted_local_retry_and_apple_persist_without_delivery() {
             let fixture = if apple {
                 Fixture::synthetic_apple(root.path(), "ok")
             } else {
-                script(&helper, "printf 'broken-frame'");
+                script(
+                    &helper,
+                    r"printf 'EIPC\002\000\001\200\000\000\000\000'
+read_frame
+printf 'broken-frame'",
+                );
                 let fixture = Fixture::new(root.path(), helper.clone(), None);
                 fixture.select(TranscriptionSource::Local);
                 fixture
@@ -583,6 +618,19 @@ fn interrupted_local_retry_and_apple_persist_without_delivery() {
                     .unwrap()
             };
             fixture.check_history_only(&req, &result);
+            // The RUN that failed before the retry stays with the recording.
+            let run = |outcome| {
+                let model = if apple { APPLE_MODEL } else { LOCAL_MODEL };
+                format!("{model} segment {outcome} 16000")
+            };
+            let mut runs = vec![run("succeeded")];
+            if !apple {
+                runs.insert(0, run("failed"));
+            }
+            assert_eq!(
+                saved_usage(&fixture.db, &result.transcript.id),
+                ("complete unknown".into(), runs)
+            );
         }
     });
 }
@@ -612,7 +660,16 @@ impl Drop for Fixture {
     }
 }
 
-fn script(path: &Path, body: &str) {
+/// The outcome and samples of every RUN noted so far.
+fn runs(usage: &RecordingUsage) -> Vec<String> {
+    let record = crate::storage::test_support::transcript("any", "2026-01-01T00:00:00Z");
+    let attempts = usage.snapshot(&record, false, None).attempts;
+    (attempts.iter())
+        .map(|run| format!("{} {}", run.outcome, run.samples.unwrap()))
+        .collect()
+}
+
+pub(super) fn script(path: &Path, body: &str) {
     let source = format!(
         r#"#!/bin/sh
 read_frame() {{
@@ -631,7 +688,7 @@ read_frame
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
-const SUCCESS: &str = r#"
+pub(super) const SUCCESS: &str = r#"
 printf 'EIPC\002\000\001\200\000\000\000\000'
 while read_frame; do
     if [ "$frame_op" = 196610 ]; then
@@ -640,6 +697,37 @@ while read_frame; do
     fi
     printf 'EIPC\002\000\002\200\006\000\000\000sample'
 done"#;
+
+/// [`SUCCESS`] with words that tell which piece they answer: the 40,000 samples that open the
+/// interrupted recording, the 16,000 that end it, or the 24,000 of the recording made meanwhile.
+fn words_by_length() -> String {
+    SUCCESS.replace(
+        r"printf 'EIPC\002\000\002\200\006\000\000\000sample'",
+        r#"case "$frame_size" in
+        80000) words='sample one' ;;
+        32000) words='sample two' ;;
+        48000) words='sample new' ;;
+        *) exit 1 ;;
+    esac
+    printf 'EIPC\002\000\002\200\012\000\000\000%s' "$words""#,
+    )
+}
+
+/// Every attempt in the whole History with its entry and each of its quantities. Pieces of a
+/// recording reach the engine in any order, so the rows come `sorted`, with every duplicate.
+fn all_saved_attempts(db: &Path) -> Vec<String> {
+    let db = rusqlite::Connection::open(db).unwrap();
+    let mut query = db
+        .prepare(
+            "SELECT transcript_id||' '||stage||' '||provider||' '||model||' '||mode||' '||purpose
+                    ||' '||outcome||' '||charge_state||' '||kind||' '||value||' '||source
+             FROM transcript_usage_attempts
+             LEFT JOIN transcript_usage_units USING(transcript_id,attempt_id)",
+        )
+        .unwrap();
+    let rows = query.query_map([], |row| row.get(0)).unwrap();
+    sorted(rows.map(Result::unwrap))
+}
 
 #[test]
 fn q8_retry_and_warm_captures_keep_frozen_provenance_through_delivery() {
@@ -652,7 +740,9 @@ fn q8_retry_and_warm_captures_keep_frozen_provenance_through_delivery() {
         let app = fixture.app.handle();
         let overlay = owner("overlay");
         let short = vec![0.2; 16000];
-        let long = [vec![0.2; 32000], vec![0.; 8000]].concat().repeat(25);
+        // Every piece is longer than the one before it.
+        let piece = |n: usize| [vec![0.2; 32000 + 320 * n], vec![0.; 8000]].concat();
+        let long: Vec<f32> = (0..25).flat_map(piece).collect();
         fixture.guard_hosted();
         fixture.switch_parakeet(LOCAL_MODEL_Q8).await.unwrap();
         let req = fixture.record_selected("short", &short, false).await;
@@ -664,7 +754,13 @@ fn q8_retry_and_warm_captures_keep_frozen_provenance_through_delivery() {
         assert_eq!(fixture.models.engine.status().state, "failed");
         assert!(fixture.models.engine.status().model_id.is_none());
         assert!(fixture.partials.lock().unwrap().is_empty());
-        script(&helper, SUCCESS);
+        // The helper writes down the operation and size of every frame it reads after OPEN.
+        let trace = root.path().join("trace");
+        let note = format!(
+            "while read_frame; do\n    echo \"$frame_op $frame_size\" >> '{}'",
+            trace.display()
+        );
+        script(&helper, &SUCCESS.replace("while read_frame; do", &note));
 
         // Stopping a different resident must not release the pending Q8 retry pin.
         use crate::services::local_models::{Action, Error};
@@ -694,13 +790,39 @@ fn q8_retry_and_warm_captures_keep_frozen_provenance_through_delivery() {
             .unwrap()
             .unwrap();
         fixture.check_local(&req, &result, true, LOCAL_MODEL_Q8, None);
+        // The first helper ended before it opened the model, so only the retry sent audio.
+        assert_eq!(
+            saved_usage(&fixture.db, &result.transcript.id),
+            (
+                "complete unknown".into(),
+                vec![format!("{LOCAL_MODEL_Q8} segment succeeded 16000")]
+            )
+        );
         assert!(result.transcript.text.contains("replaced"));
         assert!(recover(app, &overlay, req, &token, false).await.is_err());
-        for (id, automatic) in [("long", false), ("automatic", true)] {
+        for (id, audio, automatic) in [
+            ("long", &long[..], false),
+            ("automatic", &long[40_000..], true),
+        ] {
             fixture.partials.lock().unwrap().clear();
-            let req = fixture.record_selected(id, &long, automatic).await;
+            fs::remove_file(&trace).unwrap();
+            let req = fixture.record_selected(id, audio, automatic).await;
             let result = execute(app, &overlay, req.clone()).await.unwrap();
             fixture.check_local(&req, &result, false, LOCAL_MODEL_Q8, None);
+            // The entry has one attempt for each RUN of its own recording, in the order the helper
+            // read them. A RUN holds only 16-bit samples, and RESET ends the recording.
+            let trace = fs::read_to_string(&trace).unwrap();
+            assert_ne!(trace.lines().next(), trace.lines().nth(1));
+            let (sent, reset) = trace.trim_end().rsplit_once('\n').unwrap();
+            assert_eq!(reset, "196610 0");
+            let sent = sent.lines().map(|frame| {
+                let bytes: usize = frame.strip_prefix("131074 ").unwrap().parse().unwrap();
+                format!("{LOCAL_MODEL_Q8} segment succeeded {}", bytes / 2)
+            });
+            assert_eq!(
+                saved_usage(&fixture.db, &result.transcript.id),
+                ("complete unknown".into(), sent.collect())
+            );
             assert!(result.transcript.duration_ms > 60000);
             assert!(result.transcript.text.contains("replaced"));
             let events = fixture.partials.lock().unwrap();
@@ -855,6 +977,10 @@ printf 'EIPC\002\000\002\200\001\000\001\000'"#,
         ).unwrap();
         let completed = execute(app, &overlay, req.clone()).await.unwrap();
         assert!(!completed.persistence.saved && !completed.transcript.text.is_empty());
+        assert_eq!(
+            saved_usage(&fixture.db, &completed.transcript.id),
+            Default::default()
+        );
         let proof = AttemptProof {
             intent_id: req.intent_id,
             session_id: req.session_id,
@@ -1273,9 +1399,13 @@ fn cancelled_run_discards_its_reply_and_reuses_the_reset_helper() {
         let engine = &fixture.models.engine;
         let attempt = Engine::start(fixture.models.reserve(ModelId::Q4));
         let client = attempt.clone();
+        let usage = RecordingUsage::default();
+        let sent = usage.clone();
         let pending = tauri::async_runtime::spawn(async move {
             let audio = crate::audio::encode_wav(&[0.2; 320], 16000, 1);
-            client.run(audio.into(), Arc::new(|| true)).await
+            let live = Arc::new(|| true);
+            let run = client.transcribe(audio.into(), live, sent, UsagePurpose::Segment);
+            run.await
         });
         wait_until(|| ready.exists()).await;
         attempt.stop();
@@ -1294,6 +1424,8 @@ fn cancelled_run_discards_its_reply_and_reuses_the_reset_helper() {
         );
         next.finish().await.unwrap();
         assert_eq!(fs::read_to_string(opens).unwrap().lines().count(), 1);
+        // The helper answered the whole RUN. That nobody wanted the answer does not change it.
+        assert_eq!(runs(&usage), ["succeeded 320"]);
     });
 }
 
@@ -1320,9 +1452,13 @@ read_frame"
             let engine = &fixture.models.engine;
             let attempt = Engine::start(fixture.models.reserve(ModelId::Q4));
             let client = attempt.clone();
+            let usage = RecordingUsage::default();
+            let sent = usage.clone();
             let pending = tauri::async_runtime::spawn(async move {
                 let audio = crate::audio::encode_wav(&[0.2; 320], 16000, 1);
-                client.run(audio.into(), Arc::new(|| true)).await
+                let live = Arc::new(|| true);
+                let run = client.transcribe(audio.into(), live, sent, UsagePurpose::Segment);
+                run.await
             });
             wait_until(|| fs::read_to_string(&pid).is_ok_and(|s| !s.is_empty())).await;
             let child = fs::read_to_string(pid).unwrap().trim().parse().unwrap();
@@ -1333,6 +1469,8 @@ read_frame"
                 pending.await.unwrap().unwrap_err().code,
                 crate::services::transcription_jobs::job_canceled().code
             );
+            let expected: &[&str] = if block_run { &["canceled 320"] } else { &[] };
+            assert_eq!(runs(&usage), expected);
             assert_eq!(
                 // SAFETY: inspect only this test's blocked helper after collection.
                 unsafe { libc::waitpid(child, std::ptr::null_mut(), libc::WNOHANG) },
@@ -1416,6 +1554,10 @@ fn warm_recordings_share_one_open_and_keep_independent_stages() {
             previous = Some(generation);
             assert_eq!(fs::read_to_string(&opens).unwrap().lines().count(), 1);
             let db = rusqlite::Connection::open(&fixture.db).unwrap();
+            assert_eq!(
+                saved_usage(&fixture.db, &result.transcript.id).1,
+                [format!("{LOCAL_MODEL} segment succeeded 16000")]
+            );
             let stages: i64 = db
                 .query_row(
                     "SELECT count(*) FROM transcript_stages WHERE transcript_id=?1 AND ms>0",
@@ -1654,6 +1796,92 @@ fn warm_q8_rechecks_the_helper_and_descriptor_before_run() {
     });
 }
 
+// Keep: from the last look at the permission until the whole RUN is written, nobody can tell whether
+// it will count. An entry that is saved meanwhile must not call its speech complete, whichever engine
+// is at work. A RUN that was refused or only partly written leaves nothing behind.
+#[test]
+fn speech_is_incomplete_while_a_worker_may_be_writing_a_run() {
+    use crate::services::local_engine::{Call, Engine};
+    use crate::storage::UsageCoverage::{self, *};
+    /// The number of RUNs and what an entry could say that is saved now.
+    fn known(usage: &RecordingUsage, model: &str) -> (usize, UsageCoverage) {
+        let mut record = crate::storage::test_support::transcript("any", "2026-01-01T00:00:00Z");
+        record.provider_id = "local".into();
+        record.provider_model = Some(model.into());
+        let noted = usage.snapshot(&record, false, None);
+        (noted.attempts.len(), noted.speech)
+    }
+    let _exclusive = HELPER.lock().unwrap();
+    tauri::async_runtime::block_on(async {
+        for (kind, case) in ["fake", "parakeet", "apple"]
+            .into_iter()
+            .flat_map(|kind| [(kind, "whole"), (kind, "refused")])
+            .chain([("parakeet", "partial")])
+        {
+            let root = tempfile::tempdir().unwrap();
+            let fixture = if kind == "apple" {
+                Fixture::synthetic_apple(root.path(), "ok")
+            } else {
+                let helper = root.path().join("fixture");
+                let stuck = r"printf 'EIPC\002\000\001\200\000\000\000\000'
+exec /bin/sleep 30";
+                script(&helper, if case == "partial" { stuck } else { SUCCESS });
+                Fixture::new(root.path(), helper, None)
+            };
+            let engine = match kind {
+                "apple" => {
+                    let speech = fixture.app.state::<AppleSpeech>();
+                    assert!(speech.installed("en-US"));
+                    Engine::apple(speech.recognition("en-US"))
+                }
+                "parakeet" => Engine::start(fixture.models.reserve(ModelId::Q4)),
+                _ => Engine::fake(
+                    LOCAL_MODEL,
+                    Arc::new(|call| match call {
+                        Call::Run(_) => Some("sample".into()),
+                        Call::Finish => Some(String::new()),
+                    }),
+                ),
+            };
+            let model = engine.model();
+            let usage = RecordingUsage::default();
+            // An earlier RUN explains the text, so only the next one is in question.
+            drop((usage.sending()).sent(model, UsagePurpose::Segment, &[0; 640]));
+            let seen = Arc::<Mutex<Vec<_>>>::default();
+            let live = {
+                let (seen, usage) = (seen.clone(), usage.clone());
+                Arc::new(move || {
+                    let mut seen = seen.lock().unwrap();
+                    seen.push(known(&usage, model));
+                    // The first look is the caller's, before the worker has the RUN.
+                    seen.len() == 1 || case != "refused"
+                })
+            };
+            let samples = if case == "partial" { 900_000 } else { 320 };
+            let audio = crate::audio::encode_wav(&vec![0.2; samples], 16000, 1);
+            let (client, sent) = (engine.clone(), usage.clone());
+            let running = tauri::async_runtime::spawn(async move {
+                let run = client.transcribe(audio.into(), live, sent, UsagePurpose::Segment);
+                run.await.is_ok()
+            });
+            if case == "partial" {
+                wait_until(|| seen.lock().unwrap().len() == 2).await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                assert_eq!(known(&usage, model), (1, Incomplete));
+                engine.stop();
+            }
+            let answered = running.await.unwrap();
+            assert_eq!(answered, case == "whole", "{kind} {case}");
+            wait_until(|| known(&usage, model).1 == Complete).await;
+            let runs = if answered { 2 } else { 1 };
+            assert_eq!(known(&usage, model).0, runs, "{kind} {case}");
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen[..2], [(1, Complete), (1, Incomplete)], "{kind} {case}");
+            assert!(seen[2..].iter().all(|known| *known == (2, Complete)));
+        }
+    });
+}
+
 #[test]
 fn failed_run_releases_the_q4_slot_before_notifying_the_caller() {
     use crate::services::local_engine::Engine;
@@ -1665,19 +1893,23 @@ fn failed_run_releases_the_q4_slot_before_notifying_the_caller() {
         let fixture = Fixture::new(root.path(), helper.clone(), None);
         let attempt = Engine::start(fixture.models.reserve(ModelId::Q4));
         let wav = crate::audio::encode_wav(&[0.2; 320], 16000, 1);
-        let error = attempt
-            .run(wav.clone().into(), Arc::new(|| true))
-            .await
-            .unwrap_err();
+        let usage = RecordingUsage::default();
+        let run = |engine: Arc<Engine>| {
+            let (audio, usage) = (wav.clone().into(), usage.clone());
+            async move {
+                let live = Arc::new(|| true);
+                let run = engine.transcribe(audio, live, usage, UsagePurpose::Segment);
+                run.await
+            }
+        };
+        let error = run(attempt.clone()).await.unwrap_err();
         assert_eq!(error.code, SttJobErrorCode::LocalFailed);
         assert_eq!(fixture.models.engine.status().state, "failed");
 
         script(&helper, SUCCESS);
         let retry = attempt.restart();
-        assert_eq!(
-            retry.run(wav.into(), Arc::new(|| true)).await.unwrap(),
-            "sample"
-        );
+        assert_eq!(run(retry.clone()).await.unwrap(), "sample");
+        assert_eq!(runs(&usage), ["failed 320", "succeeded 320"]);
         retry.finish().await.unwrap();
         assert_eq!(fixture.models.engine.status().state, "idle");
     });
@@ -1745,6 +1977,14 @@ fn failed_reset_and_stalled_close_never_authorize_stale_results() {
         fs::write(release, b"").unwrap();
         let result = retry.await.unwrap().unwrap().unwrap();
         assert!(result.transcript.text.contains("replaced"));
+        // The first helper answered its RUN and then failed to finish. Both RUNs count.
+        assert_eq!(
+            saved_usage(&fixture.db, &result.transcript.id),
+            (
+                "complete unknown".into(),
+                vec![format!("{LOCAL_MODEL} segment succeeded 16000"); 2]
+            )
+        );
         let jobs = app.state::<TranscriptionJobs>();
         assert!(engine.transition().is_err());
         jobs.complete_delivery("overlay", "reset").unwrap();
@@ -1829,7 +2069,8 @@ fn q8_switch_preserves_retries_until_commit_even_on_failed_close() {
         fs::write(&q8, b"bad!").unwrap();
         update_settings_with(
             1,
-            serde_json::from_value(json!({"providerId":"xai-stt","language":"fr"})).unwrap(),
+            serde_json::from_value(json!({"providerId":"deepgram-nova-3","language":"fr"}))
+                .unwrap(),
             None,
             fixture.dashboard(),
             || false,
@@ -1858,7 +2099,7 @@ fn q8_switch_preserves_retries_until_commit_even_on_failed_close() {
             ("toLocalModel", json!(null)),
             ("from", json!("hosted")),
             ("to", json!("hosted")),
-            ("providerId", json!("xai-stt")),
+            ("providerId", json!("deepgram-nova-3")),
             ("keySaved", json!(false)),
             ("fromAppleSpeechLocale", json!("en-US")),
             ("toAppleSpeechLocale", json!("en-US")),
@@ -2097,12 +2338,21 @@ mod apple;
 
 #[test]
 fn polish_recovery_retains_the_original_handle_through_history_and_delivery() {
-    use crate::services::polish::{HostedFixture, Ready};
-    const OUTPUT: &str = " \t🎧 Mañana\nSur_42\u{2028}¡Ana!\u{2029} \r\n";
+    use crate::services::polish::{HostedFixture, HostedModel::Gpt, Ready};
+    // On Low a hosted reply must keep the text that the Replacement wrote.
+    const OUTPUT: &str = " \t🎧 we heard the sample, Mañana\nSur_42\u{2028}¡Ana!\u{2029} \r\n";
     let _exclusive = HELPER.lock().unwrap();
     tauri::async_runtime::block_on(async {
         for mode in [
-            "local", "framing", "hosted", "revoked", "inactive", "invalid",
+            "local",
+            "framing",
+            "short",
+            "hosted",
+            "live",
+            "revoked",
+            "used again",
+            "inactive",
+            "invalid",
         ] {
             let root = tempfile::tempdir().unwrap();
             let helper = root.path().join("fixture");
@@ -2127,16 +2377,32 @@ fn polish_recovery_retains_the_original_handle_through_history_and_delivery() {
             app.state::<EchoRuntime>()
                 .replace_persisted_settings(saved.revision, &saved.settings)
                 .unwrap();
+            // Two words are too few for a correction.
+            let heard = match mode {
+                "short" => "the sample",
+                _ => "we heard the sample",
+            };
             app.state::<EchoStorage>()
                 .save_replacement_rules(
                     1,
-                    &json!([{"heardAs":"sample","write":"we heard the sample","enabled":true}]),
+                    &json!([{"heardAs":"sample","write":heard,"enabled":true}]),
                 )
                 .unwrap();
-            let hosted = matches!(mode, "hosted" | "revoked" | "invalid").then(HostedFixture::qwen);
+            let hosted = match mode {
+                "hosted" | "revoked" | "invalid" => Some(HostedFixture::gpt()),
+                "live" | "used again" => Some(HostedFixture::live(Gpt)),
+                _ => None,
+            };
             let calls = Arc::new(AtomicUsize::new(0));
             if let Some(f) = &hosted {
                 f.reply("we heard the sample", OUTPUT, calls.clone());
+                // The app keeps its own settings, so they name the item the fixture uses.
+                let groq = "groq-whisper-turbo";
+                storage.set_provider_key_saved(groq, true).unwrap();
+                let revision = storage.read_settings().unwrap().revision;
+                storage
+                    .select_groq(revision, crate::providers::keys::GroqSlot::Speech, None)
+                    .unwrap();
                 app.manage(f.polish.clone());
             }
             if mode == "local" {
@@ -2159,10 +2425,7 @@ fn polish_recovery_retains_the_original_handle_through_history_and_delivery() {
                     .unwrap();
             }
             let overlay = owner("overlay");
-            let req = fixture
-                .record("polish-recovery", &vec![0.2; 16000], false)
-                .await;
-            if matches!(mode, "local" | "framing") {
+            if matches!(mode, "local" | "framing" | "short") {
                 let count = calls.clone();
                 let ready = Ready::new(move |body| {
                     count.fetch_add(1, Ordering::SeqCst);
@@ -2191,15 +2454,11 @@ fn polish_recovery_retains_the_original_handle_through_history_and_delivery() {
                         Ok(json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":json!({"dictation":edit}).to_string()}}]}).to_string().into_bytes())
                     })
                 });
-                assert!(app
-                    .state::<CaptureDictations>()
-                    .lookup(&overlay, &req, None)
-                    .unwrap()
-                    .run
-                    .polish
-                    .set(ready)
-                    .is_ok());
+                turn_on(app, ready);
             }
+            let req = fixture
+                .record("polish-recovery", &vec![0.2; 16000], false)
+                .await;
             let error = execute(app, &overlay, req.clone()).await.unwrap_err();
             let token = error.recovery.unwrap().token;
             if mode == "local" {
@@ -2212,8 +2471,11 @@ fn polish_recovery_retains_the_original_handle_through_history_and_delivery() {
                     .unwrap();
             }
             assert_eq!(calls.load(Ordering::SeqCst), 0);
-            if mode == "revoked" {
-                hosted.as_ref().unwrap().switch();
+            match (mode, &hosted) {
+                ("revoked", Some(hosted)) => hosted.switch(),
+                // The same model and key. The recording must not borrow the new permission.
+                ("used again", Some(hosted)) => drop(hosted.activate(Gpt)),
+                _ => {}
             }
             let saved = storage.read_settings().unwrap();
             update_settings_with(
@@ -2233,21 +2495,28 @@ fn polish_recovery_retains_the_original_handle_through_history_and_delivery() {
                 .unwrap();
             assert_eq!(
                 result.transcript.text,
-                if matches!(mode, "revoked" | "inactive" | "framing" | "invalid") {
-                    "we heard the sample"
+                if matches!(
+                    mode,
+                    "revoked" | "used again" | "inactive" | "framing" | "invalid" | "short"
+                ) {
+                    heard
                 } else {
                     OUTPUT
                 }
             );
             assert_eq!(
                 calls.load(Ordering::SeqCst),
-                usize::from(matches!(mode, "local" | "hosted" | "framing"))
+                usize::from(matches!(mode, "local" | "hosted" | "live" | "framing"))
             );
             match mode {
                 "inactive" | "invalid" => {
                     records.expect("none", "not_started", "skipped", "inactive")
                 }
-                "revoked" => records.expect("hosted", "not_started", "revoked", "none"),
+                "short" => records.expect("onivo", "not_started", "skipped", "too_short"),
+                "revoked" | "used again" => {
+                    records.expect("hosted", "not_started", "revoked", "none");
+                    assert!(hosted.unwrap().polish.ready().is_some());
+                }
                 "framing" => {
                     records.expect("onivo", "transport_invoked", "failed", "response_framing")
                 }
@@ -2257,6 +2526,30 @@ fn polish_recovery_retains_the_original_handle_through_history_and_delivery() {
             assert!(!json!(result.transcript)
                 .to_string()
                 .contains("private-sentinel"));
+            // The recovery saves what the recording knew at its start and the one request it made.
+            let expected = match mode {
+                "hosted" => vec![
+                    "attempted complete",
+                    "groq openai/gpt-oss-20b final final succeeded possible",
+                ],
+                // No draft was sent. What the user allowed says how the final text is noted.
+                "live" => vec![
+                    "attempted complete",
+                    "groq openai/gpt-oss-20b live final succeeded possible",
+                ],
+                "invalid" | "short" => vec!["skipped complete"],
+                "local" => vec![
+                    "attempted complete",
+                    "local cleanup.fast final final succeeded free",
+                ],
+                "framing" => vec![
+                    "attempted complete",
+                    "local cleanup.fast final final failed free",
+                ],
+                _ => vec!["unknown unmeasured"],
+            };
+            let saved = saved_corrections(&fixture.db, &result.transcript.id);
+            assert_eq!(saved, expected, "{mode}");
             fixture.check(&req, &result, true);
             assert_eq!(
                 app.state::<EchoStorage>()
@@ -2505,5 +2798,67 @@ fn voice_isolation_fails_closed_before_preview_during_dispatch_and_at_drain() {
             assert!(fixture.partials.lock().unwrap().is_empty());
         }
         assert_eq!(provider.calls.lock().unwrap().len(), 1);
+    });
+}
+
+// Keep: a local speech model makes drafts for a hosted correction as a hosted one does. It still
+// hears every piece once. The final text is that of the draft, so the entry has no other request.
+#[test]
+fn a_local_recording_in_pieces_gives_its_drafts_to_the_hosted_correction() {
+    use super::live_confirmation::take_drafts;
+    use crate::services::dictation::live::tests::harness::{run, tick};
+    use crate::services::polish::{HostedFixture, HostedModel, HostedReply};
+    let _exclusive = HELPER.lock().unwrap();
+    run(async {
+        const TEXT: &str = "we will visit the old replaced near the river on monday morning";
+        let root = tempfile::tempdir().unwrap();
+        let helper = root.path().join("fixture");
+        let says = TEXT.replace("replaced", "sample");
+        let frame = format!("\\{:03o}\\000\\000\\000{says}", says.len());
+        script(
+            &helper,
+            &SUCCESS.replace("\\006\\000\\000\\000sample", &frame),
+        );
+        let fixture = Fixture::new(root.path(), helper, None);
+        let hosted = HostedFixture::live(HostedModel::Gpt);
+        let mut drafts = take_drafts(&fixture.app, &hosted);
+        let sent = Arc::<Mutex<Vec<String>>>::default();
+        let log = sent.clone();
+        hosted.answer_with(move |text| {
+            log.lock().unwrap().push(text.clone());
+            async move { HostedReply::Edit(format!("Well, {text}")) }
+        });
+        fixture.select(TranscriptionSource::Local);
+        // The key press is confirmed on this thread, whose clock stands still.
+        let session =
+            crate::commands::audio_capture::start_fixture_capture(&fixture.overlay, "one")
+                .await
+                .unwrap();
+        assert!(session.live_confirmation_required);
+        let piece = [vec![0.2; 32_000], vec![0.; 8_000]].concat();
+        for chunk in piece.chunks(320) {
+            fixture.input.feed_samples(&fixture.capture, chunk);
+        }
+        fixture.published.notified().await;
+        assert_eq!(fixture.partials.lock().unwrap().len(), 1);
+        tick(Duration::from_millis(4_999)).await;
+        assert!(hosted.store.read_accounts().is_empty());
+        tick(Duration::from_millis(1)).await;
+        let edit = format!("Well, {TEXT}");
+        let draft = drafts.recv().await.unwrap();
+        assert_eq!(draft, ("one".into(), Some(edit.clone())));
+
+        let request = fixture.feed(session, &[], false).await;
+        let result = execute(fixture.app.handle(), &owner("overlay"), request.clone())
+            .await
+            .unwrap();
+        assert_eq!(result.transcript.text, edit);
+        assert_eq!(*sent.lock().unwrap(), [TEXT]);
+        assert!(drafts.try_recv().is_err(), "a late draft");
+        let id = &result.transcript.id;
+        let (_, runs) = saved_usage(&fixture.db, id);
+        assert_eq!(runs.len(), 1, "a piece was heard twice");
+        check_drafted(&fixture.db, id, &["preview"], Some(TEXT));
+        fixture.check(&request, &result, true);
     });
 }

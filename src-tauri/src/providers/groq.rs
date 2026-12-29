@@ -1,8 +1,14 @@
 //! Groq Whisper Large V3 Turbo transcription.
 
 use super::{
-    multipart_file, non_empty, ProviderError, ProviderErrorCode, ProviderId, TranscriptionRequest,
+    leading_text, multipart_file, newest_that_fit, non_empty, pcm_samples, two_letter_code,
+    ProviderError, ProviderErrorCode, ProviderId, ProviderRequest, TranscriptionRequest,
 };
+use crate::audio::wav::pcm16_mono_data;
+use crate::storage::HostedUsage;
+
+/// Groq's published prices count at least this much audio for every request.
+pub(crate) const MINIMUM_MS: u64 = 10_000;
 
 const MIN_AVG_LOGPROB: f64 = -0.75;
 const MAX_NO_SPEECH_PROB: f64 = 0.60;
@@ -21,12 +27,83 @@ impl super::SegmentConfidence {
 
 pub(super) const TRANSCRIPTIONS_URL: &str = "https://api.groq.com/openai/v1/audio/transcriptions";
 
+/// Groq reads at most 224 prompt tokens and does not document how it counts them. Costs are
+/// an estimate in half tokens, not a proven bound: see `half_tokens`.
+const PROMPT_BUDGET: usize = 2 * 224;
+/// The part of the budget Phrasebook terms may take before the custom prompt is cut.
+const TERM_SHARE: usize = PROMPT_BUDGET / 2;
+const PARAGRAPH: &str = "\n\n";
+const SEPARATOR: &str = ", ";
+
+/// Lowercase ASCII letters and spaces cost half a token, every other byte a whole one.
+fn half_tokens(text: &str) -> usize {
+    text.bytes()
+        .map(|byte| match byte {
+            b'a'..=b'z' | b' ' => 1,
+            _ => 2,
+        })
+        .sum()
+}
+
+/// The one text field Groq has for both the custom prompt and the Phrasebook.
+pub(crate) struct Prompt {
+    pub text: Option<String>,
+    /// Phrasebook terms in `text`.
+    pub terms: usize,
+    /// The custom prompt lost its end.
+    pub cut: bool,
+}
+
+/// Fits the custom prompt and the Phrasebook into Groq's prompt. Terms get their share
+/// first, the custom prompt keeps its beginning in what is left, and terms then fill the
+/// rest. The English sentence joins only when everything else fits whole.
+pub(crate) fn prompt(custom: Option<&str>, terms: &[String], english: bool) -> Prompt {
+    let custom = non_empty(custom).unwrap_or_default();
+    let all: Vec<_> = terms.iter().map(String::as_str).collect();
+    // The last term ends in a full stop, which costs less than the separator counted here.
+    let term_cost = |term: &str| half_tokens(term) + half_tokens(SEPARATOR);
+    let paragraph = if custom.is_empty() || all.is_empty() {
+        0
+    } else {
+        half_tokens(PARAGRAPH)
+    };
+    let first: usize = newest_that_fit(&all, TERM_SHARE, term_cost)
+        .into_iter()
+        .map(term_cost)
+        .sum();
+    let kept = leading_text(custom, PROMPT_BUDGET - paragraph - first, half_tokens);
+    let left = PROMPT_BUDGET - paragraph - half_tokens(kept);
+    let sent = newest_that_fit(&all, left, term_cost);
+
+    let cut = kept.len() < custom.len();
+    let list = format!("{}.", sent.join(SEPARATOR));
+    // Groq expects the prompt in the audio's language, so the sentence is for English only.
+    let sentence = format!(
+        "This is English dictation for software and product work. Use these exact spellings when heard: {list}"
+    );
+    let whole = !cut && sent.len() == all.len() && half_tokens(&sentence) <= left;
+    let phrasebook = match (sent.is_empty(), english && whole) {
+        (true, _) => None,
+        (false, true) => Some(sentence),
+        (false, false) => Some(list),
+    };
+    let parts: Vec<_> = non_empty(Some(kept))
+        .into_iter()
+        .chain(phrasebook.as_deref())
+        .collect();
+    Prompt {
+        text: (!parts.is_empty()).then(|| parts.join(PARAGRAPH)),
+        terms: sent.len(),
+        cut,
+    }
+}
+
 pub(super) fn build_request(
     client: &reqwest::Client,
     request: &TranscriptionRequest,
     api_key: &str,
     url: &str,
-) -> Result<reqwest::RequestBuilder, ProviderError> {
+) -> Result<ProviderRequest, ProviderError> {
     let mut form = reqwest::multipart::Form::new()
         .part("file", multipart_file(request)?)
         .text("model", ProviderId::GroqWhisperTurbo.model())
@@ -34,14 +111,19 @@ pub(super) fn build_request(
         .text("response_format", "verbose_json");
 
     // Without a `language` part Groq detects the spoken language.
-    if let Some(language) = non_empty(request.language.as_deref()) {
-        form = form.text("language", language.to_owned());
+    if let Some(language) = request.language.as_deref().and_then(two_letter_code) {
+        form = form.text("language", language);
     }
     if let Some(prompt) = non_empty(request.prompt.as_deref()) {
         form = form.text("prompt", prompt.to_owned());
     }
 
-    Ok(client.post(url).bearer_auth(api_key).multipart(form))
+    Ok(ProviderRequest {
+        request: client.post(url).bearer_auth(api_key).multipart(form),
+        samples: pcm16_mono_data(&request.audio).map(pcm_samples),
+        // The terms were counted when they were fitted into the prompt.
+        usage: HostedUsage::new(ProviderId::GroqWhisperTurbo),
+    })
 }
 
 /// Why the trailing scan kept or dropped one segment.

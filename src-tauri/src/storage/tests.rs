@@ -1,4 +1,5 @@
 use super::test_support::{cleanup, initialized, test_database, transcript};
+use super::usage_tests::{insert_usage, usage, usage_tables, DROP_USAGE, NO_USAGE, USAGE_TABLES};
 use super::*;
 
 // Keep: opening current storage must not follow redirected live artifacts.
@@ -508,8 +509,7 @@ fn settings_patch_distinguishes_missing_null_and_empty_optional_values() {
         fallback_shortcut: Some("shortcut".into()),
         ..Default::default()
     };
-    let (mut settings, changed) = initial.apply_patch(patch);
-    settings.validate().unwrap();
+    let (settings, changed) = initial.patched(patch).unwrap();
     assert_eq!(settings.language, None);
     assert_eq!(settings.custom_prompt, None);
     assert_eq!(settings.fallback_shortcut, None);
@@ -553,12 +553,14 @@ fn initialization_rejects_unknown_schema_versions() {
             [],
         )
         .unwrap();
-    drop(connection);
+    connection.execute_batch(DROP_USAGE).unwrap();
     let reopened = EchoStorage::open(&path).unwrap();
     assert_eq!(
         reopened.initialize().unwrap_err(),
         StorageError::Validation("schemaVersion")
     );
+    assert!(usage_tables(&connection).is_empty());
+    drop(connection);
     cleanup(&path);
 }
 
@@ -575,7 +577,7 @@ fn retired_settings_rows_load_save_and_reopen_without_resetting_live_values() {
         let path = test_database("retired-settings");
         let storage = initialized(&path);
         let expected = PersistedSettings {
-            provider_id: "xai-stt".into(),
+            provider_id: "deepgram-nova-3".into(),
             push_to_talk_shortcut: "Alt+Space".into(),
             phrasebook_terms: vec!["Echo".into()],
             language_mode: LanguageMode::Fixed,
@@ -706,8 +708,10 @@ fn retired_settings_filter_keeps_live_validation_and_patch_rejection_strict() {
         serde_json::json!({"providerId": "unknown"}),
         serde_json::json!({"pushToTalkShortcut": ""}),
         serde_json::json!({"providerKeySaved": {"unknown": true}}),
+        serde_json::json!({"providerKeySaved": {"elevenlabs-scribe-v3": true}}),
         serde_json::json!({"providerKeySaved": {"xai-stt": "true"}}),
         serde_json::json!({"providerKeyStatuses": {"unknown": "valid"}}),
+        serde_json::json!({"providerKeyStatuses": {"elevenlabs-scribe-v3": "valid"}}),
         serde_json::json!({"providerKeyStatuses": {"xai-stt": "unknown"}}),
         serde_json::json!({"runInBackground": "true"}),
         serde_json::json!({"runInBackground": null}),
@@ -889,7 +893,8 @@ fn history_pages_without_purges_preserve_wal() {
 // Keep: real legacy rows infer presence once; explicit metadata survives status changes and restart.
 #[test]
 fn credentials_saved_marker_upgrades_legacy_rows_and_preserves_explicit_false() {
-    use crate::providers::ProviderId;
+    use crate::providers::{retired, ProviderId};
+    let accounts = || ProviderId::accounts().chain(retired::ACCOUNTS);
     for mode in ["literal", "env"] {
         for status in [None, Some("valid"), Some("unchecked"), Some("invalid")] {
             let path = test_database("saved-marker");
@@ -899,10 +904,10 @@ fn credentials_saved_marker_upgrades_legacy_rows_and_preserves_explicit_false() 
                 crate::storage::test_support::legacy_settings(&PersistedSettings::default());
             row.as_object_mut().unwrap().remove("providerKeySaved");
             row["providerCredentialModes"] = serde_json::json!({});
-            for provider in ProviderId::ALL {
-                row["providerCredentialModes"][provider.as_str()] = serde_json::json!(mode);
+            for account in accounts() {
+                row["providerCredentialModes"][account] = serde_json::json!(mode);
                 if let Some(status) = status {
-                    row["providerKeyStatuses"][provider.as_str()] = serde_json::json!(status);
+                    row["providerKeyStatuses"][account] = serde_json::json!(status);
                 }
             }
             let original = row.to_string();
@@ -911,11 +916,15 @@ fn credentials_saved_marker_upgrades_legacy_rows_and_preserves_explicit_false() 
                 .unwrap();
             let loaded = storage.read_settings().unwrap();
             let json = serde_json::to_value(&loaded.settings).unwrap();
-            for provider in ProviderId::ALL {
-                assert_eq!(
-                    json["providerKeySaved"][provider.as_str()],
-                    mode == "literal" && status.is_some()
-                );
+            let saved = mode == "literal" && status.is_some();
+            for account in ProviderId::accounts() {
+                assert_eq!(json["providerKeySaved"][account], saved);
+            }
+            // A removed model keeps its marker only while a key may need deleting.
+            for account in retired::ACCOUNTS {
+                let marker = json["providerKeySaved"].get(account);
+                assert_eq!(marker, saved.then_some(&serde_json::json!(true)));
+                assert!(json["providerKeyStatuses"].get(account).is_none());
             }
             assert_eq!(loaded.revision, 7);
             let raw: String = connection
@@ -933,8 +942,11 @@ fn credentials_saved_marker_upgrades_legacy_rows_and_preserves_explicit_false() 
                 .unwrap();
             let mut explicit =
                 crate::storage::test_support::legacy_settings(&saved.current.settings);
-            for provider in ProviderId::ALL {
-                explicit["providerKeySaved"][provider.as_str()] = false.into();
+            // Explicit false wins over the literal mode, for removed models too.
+            explicit["providerCredentialModes"] = row["providerCredentialModes"].clone();
+            explicit["providerKeyStatuses"] = row["providerKeyStatuses"].clone();
+            for account in accounts() {
+                explicit["providerKeySaved"][account] = false.into();
             }
             connection
                 .execute("UPDATE settings SET value_json=?1", [explicit.to_string()])
@@ -942,7 +954,10 @@ fn credentials_saved_marker_upgrades_legacy_rows_and_preserves_explicit_false() 
             drop(storage);
             let reopened = initialized(&path);
             let json = serde_json::to_value(reopened.read_settings().unwrap().settings).unwrap();
-            assert_eq!(json["providerKeySaved"], explicit["providerKeySaved"]);
+            let expected: serde_json::Map<_, _> = ProviderId::accounts()
+                .map(|account| (account.into(), false.into()))
+                .collect();
+            assert_eq!(json["providerKeySaved"], serde_json::json!(expected));
             drop(reopened);
             drop(connection);
             cleanup(&path);
@@ -1125,7 +1140,8 @@ fn competing_credential_commit_waits_for_login_item_registration() {
                     let sender = sender.clone();
                     let storage = &storage;
                     scope.spawn(move || {
-                        let _ = sender.send(storage.set_provider_key_saved(provider, true));
+                        let _ =
+                            sender.send(storage.set_provider_key_saved(provider.account(), true));
                     });
                     assert!(
                         receiver
@@ -1196,7 +1212,7 @@ fn failed_commit_undoes_the_login_item_change() {
     }
 }
 
-// Existing v1 databases gain the sort index and stage table without losing old rows,
+// Existing v1 databases gain the sort index, stage and usage tables without losing old rows,
 // stage samples, schema version 1, the original index or full CRUD.
 #[test]
 fn initialize_upgrades_v1_history_idempotently_and_keeps_crud_working() {
@@ -1250,6 +1266,7 @@ fn initialize_upgrades_v1_history_idempotently_and_keeps_crud_working() {
             )
             .unwrap();
         assert!(!has_instant);
+        assert!(usage_tables(&connection).is_empty());
     }
 
     let storage = EchoStorage::open(&path).unwrap();
@@ -1266,6 +1283,8 @@ fn initialize_upgrades_v1_history_idempotently_and_keeps_crud_working() {
                 .unwrap();
             assert!(exists, "expected index {index_name} to exist");
         }
+        assert_eq!(usage_tables(&connection), USAGE_TABLES);
+        assert_eq!(usage(&connection, "pre-upgrade"), NO_USAGE);
         let version: String = connection
             .query_row(
                 "SELECT value FROM schema_meta WHERE key='schema_version'",
@@ -1537,6 +1556,28 @@ fn local_history_requires_exact_provenance_and_reopens_both_parakeets_apple_and_
     let storage = initialized(&path);
     let hosted = transcript("hosted", "9998-01-01T00:00:00Z");
     storage.append_transcript(hosted.clone()).unwrap();
+    // History keeps every model Echo ever offered.
+    let other_models = [
+        ("scribe_v2", "elevenlabs-scribe-v2"),
+        ("scribe_v3", "elevenlabs-scribe-v3"),
+        ("grok-voice-transcribe-2.0", "xai-stt"),
+        ("voxtral-mini-transcribe-3-0", "mistral-voxtral-3"),
+    ]
+    .map(|(model, provider)| {
+        let mut row = hosted.clone();
+        row.id = model.into();
+        row.provider_id = provider.into();
+        row.provider_model = Some(model.into());
+        storage.append_transcript(row.clone()).unwrap();
+        row
+    });
+    let mut unknown = hosted.clone();
+    unknown.id = "unknown".into();
+    unknown.provider_id = "elevenlabs-scribe-v1".into();
+    assert_eq!(
+        storage.append_transcript(unknown).unwrap_err(),
+        StorageError::Validation("providerId")
+    );
     let mut row = hosted.clone();
     row.provider_id = "local".into();
     row.id = "apple".into();
@@ -1592,8 +1633,8 @@ fn local_history_requires_exact_provenance_and_reopens_both_parakeets_apple_and_
     storage.append_with_stages(q8.clone(), stages).unwrap();
     drop(storage);
     let page = initialized(&path).list_history(10, None).unwrap();
-    assert_eq!(page.total_count, 4);
-    for expected in [hosted, row, q4, q8] {
+    assert_eq!(page.total_count, 8);
+    for expected in [hosted, row, q4, q8].into_iter().chain(other_models) {
         assert!(page.records.iter().any(|item| item.record == expected));
     }
 }
@@ -1638,7 +1679,7 @@ fn q8_evidence_survives_restarts_metadata_and_first_apple_choice() {
     save(json!({"transcriptionSource":"local","localModel":LOCAL_MODEL_Q8}));
     assert_saved("local", LOCAL_MODEL_Q8, None);
     storage
-        .set_provider_key_saved(crate::providers::ProviderId::GroqWhisperTurbo, true)
+        .set_provider_key_saved("groq-whisper-turbo", true)
         .unwrap();
     assert_saved("local", LOCAL_MODEL_Q8, None);
     save(json!({"transcriptionSource":"hosted"}));
@@ -1814,4 +1855,1502 @@ fn language_preferences_reopen_and_reject_inconsistent_updates_atomically() {
         assert_eq!(settings(&db)["languageMode"], "automatic");
         assert_eq!(settings(&db)["unlistedLanguage"], tag);
     }
+}
+
+// Keep: an older build rejects a settings key it does not know, so a row with both model
+// switches off must keep the bytes that build wrote. The literal is value_json as stored by
+// commit 9326d10, the last build without the switches.
+#[test]
+fn rows_with_both_model_switches_off_match_the_build_before_them() {
+    const EARLIER: &str = r#"{"customPrompt":"Invented note","debugLoggingEnabled":true,"fallbackShortcut":"CommandOrControl+Shift+Space","favoriteLanguages":["es","en","pt"],"historyRetentionDays":30,"language":null,"languageMode":"dynamic","launchAtLogin":false,"pasteAfterTranscription":true,"phrasebookTerms":["Zorvex"],"providerId":"deepgram-nova-3","providerKeySaved":{"deepgram-nova-3":false,"elevenlabs-scribe-v2":false,"groq-whisper-turbo":false,"mistral-voxtral-3":false,"openai-gpt-4o-mini-transcribe":false,"xai-stt":false},"providerKeyStatuses":{},"pushToTalkShortcut":"Fn","recopyOnDoubleTap":true,"restoreClipboard":true,"runInBackground":false,"voiceIsolation":true}"#;
+    let path = test_database("model-switches");
+    let storage = initialized(&path);
+    let connection = Connection::open(&path).unwrap();
+    let stored = || {
+        connection
+            .query_row("SELECT value_json FROM settings WHERE id=1", [], |row| {
+                row.get::<_, String>(0)
+            })
+            .unwrap()
+    };
+    // The same choices, saved by this build.
+    storage
+        .update_settings(
+            0,
+            serde_json::from_value(serde_json::json!({
+                "pushToTalkShortcut": "Fn",
+                "providerId": "deepgram-nova-3",
+                "voiceIsolation": true,
+                "languageMode": "dynamic",
+                "favoriteLanguages": ["es", "en", "pt"],
+                "phrasebookTerms": ["Zorvex"],
+                "customPrompt": "Invented note",
+                "debugLoggingEnabled": true
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    // This build no longer writes `false` for the two models it removed. That build reads a
+    // missing marker as false.
+    let expected = EARLIER
+        .replace(r#""mistral-voxtral-3":false,"#, "")
+        .replace(r#","xai-stt":false"#, "");
+    assert_eq!(stored(), expected);
+
+    // The earlier build's row loads with both switches off and survives unrelated saves.
+    connection
+        .execute("UPDATE settings SET value_json=?1", [EARLIER])
+        .unwrap();
+    let loaded = storage.read_settings().unwrap();
+    assert!(!loaded.settings.scribe_keep_fillers);
+    assert!(!loaded.settings.deepgram_share_audio);
+    for debug in [false, true] {
+        let revision = storage.read_settings().unwrap().revision;
+        let patch = SettingsPatch {
+            debug_logging_enabled: Some(debug),
+            ..Default::default()
+        };
+        storage.update_settings(revision, patch).unwrap();
+    }
+    assert_eq!(stored(), expected);
+    drop(storage);
+    cleanup(&path);
+}
+
+/// A settings row as 0.5.2 wrote it. The shape and the values come from
+/// `git show v0.5.2:src-tauri/src/storage/models.rs`, lines 53 to 110.
+fn row_0_5_2(id: &str, statuses: serde_json::Value, saved: &[&str]) -> String {
+    const ROW: &str = r#"{"pushToTalkShortcut":"Fn","fallbackShortcut":"CommandOrControl+Shift+Space","providerId":"<ID>","providerKeyStatuses":<STATUSES>,"providerKeySaved":{"deepgram-nova-3":false,"elevenlabs-scribe-v2":false,"groq-whisper-turbo":true,"mistral-voxtral-3":false,"openai-gpt-4o-mini-transcribe":false,"xai-stt":false},"phrasebookTerms":[],"language":"pt-BR","customPrompt":null,"pasteAfterTranscription":true,"restoreClipboard":false,"recopyOnDoubleTap":true,"debugLoggingEnabled":false,"historyRetentionDays":90,"runInBackground":true,"launchAtLogin":true}"#;
+    let mut row = ROW
+        .replace("<ID>", id)
+        .replace("<STATUSES>", &statuses.to_string());
+    for account in saved {
+        let marker = format!(r#""{account}":false"#);
+        assert!(row.contains(&marker));
+        row = row.replace(&marker, &format!(r#""{account}":true"#));
+    }
+    row
+}
+
+/// What 0.5.2 reads from `row`, or why it refuses it: the rules of `read` and `validate` in
+/// `git show v0.5.2:src-tauri/src/storage/{settings,validation}.rs`. Returns the model and
+/// the accounts it treats as saved.
+fn read_by_0_5_2(row: &str) -> Result<(String, Vec<String>), String> {
+    const IDS: [&str; 6] = [
+        "groq-whisper-turbo",
+        "openai-gpt-4o-mini-transcribe",
+        "xai-stt",
+        "elevenlabs-scribe-v2",
+        "deepgram-nova-3",
+        "mistral-voxtral-3",
+    ];
+    const FIELDS: [&str; 15] = [
+        "pushToTalkShortcut",
+        "fallbackShortcut",
+        "providerId",
+        "providerKeyStatuses",
+        "providerKeySaved",
+        "phrasebookTerms",
+        "language",
+        "customPrompt",
+        "pasteAfterTranscription",
+        "restoreClipboard",
+        "recopyOnDoubleTap",
+        "debugLoggingEnabled",
+        "historyRetentionDays",
+        "runInBackground",
+        "launchAtLogin",
+    ];
+    let row: serde_json::Value = serde_json::from_str(row).unwrap();
+    let fields = row.as_object().unwrap();
+    if let Some(field) = fields.keys().find(|key| !FIELDS.contains(&key.as_str())) {
+        return Err(format!("unknown field {field}"));
+    }
+    assert_eq!(fields.len(), FIELDS.len(), "0.5.2 requires every field");
+    let id = row["providerId"].as_str().unwrap();
+    let saved = row["providerKeySaved"].as_object().unwrap();
+    let statuses = row["providerKeyStatuses"].as_object().unwrap();
+    let mut named = saved.keys().chain(statuses.keys()).map(String::as_str);
+    if let Some(unknown) = named.by_ref().chain([id]).find(|id| !IDS.contains(id)) {
+        return Err(format!("unknown model {unknown}"));
+    }
+    assert!(statuses
+        .values()
+        .all(|status| ["unchecked", "valid", "invalid"].contains(&status.as_str().unwrap())));
+    // A missing marker reads as false there.
+    let saved = saved.iter().filter(|(_, saved)| **saved == true);
+    Ok((id.into(), saved.map(|(id, _)| id.clone()).collect()))
+}
+
+/// A saved Hosted model, the key statuses and the accounts with a saved key.
+type RetiredCase = (
+    &'static str,
+    &'static [(&'static str, &'static str)],
+    &'static [&'static str],
+);
+
+const RETIRED_CASES: [RetiredCase; 7] = [
+    (
+        "elevenlabs-scribe-v2",
+        &[("elevenlabs-scribe-v2", "valid")],
+        &["elevenlabs-scribe-v2"],
+    ),
+    ("elevenlabs-scribe-v2", &[], &[]),
+    ("xai-stt", &[("xai-stt", "valid")], &["xai-stt"]),
+    ("xai-stt", &[], &[]),
+    (
+        "mistral-voxtral-3",
+        &[("mistral-voxtral-3", "invalid")],
+        &["mistral-voxtral-3"],
+    ),
+    ("mistral-voxtral-3", &[], &[]),
+    // Another model is in use, and two keys are left over.
+    (
+        "groq-whisper-turbo",
+        &[("xai-stt", "valid"), ("mistral-voxtral-3", "unchecked")],
+        &["mistral-voxtral-3", "xai-stt"],
+    ),
+];
+
+// Keep: every 0.5.2 destination opens without a write, and unrelated saves leave a row that
+// 0.5.2 still opens on the same model with the same saved keys.
+#[test]
+fn rows_from_0_5_2_keep_their_destination_through_unrelated_saves() {
+    for (id, statuses, saved) in RETIRED_CASES {
+        for local in [false, true] {
+            let path = test_database("from-0.5.2");
+            drop(initialized(&path));
+            let connection = Connection::open(&path).unwrap();
+            let written: std::collections::BTreeMap<_, _> = statuses.iter().copied().collect();
+            let mut original = row_0_5_2(id, serde_json::json!(written), saved);
+            if local {
+                original = original.replacen('{', r#"{"transcriptionSource":"local","#, 1);
+                connection
+                    .execute(
+                        "INSERT INTO schema_meta(key,value) VALUES('transcription_source','1')",
+                        [],
+                    )
+                    .unwrap();
+            }
+            connection
+                .execute("UPDATE settings SET revision=7,value_json=?1", [&original])
+                .unwrap();
+            let stored = || -> (u64, String) {
+                connection
+                    .query_row("SELECT revision,value_json FROM settings", [], |row| {
+                        Ok((row.get(0)?, row.get(1)?))
+                    })
+                    .unwrap()
+            };
+            let case = format!("{id} saved={saved:?} local={local}");
+            let moved = id == "elevenlabs-scribe-v2";
+            let opened_as = if moved { "elevenlabs-scribe-v3" } else { id };
+            let check = |storage: &EchoStorage| {
+                let settings = storage.read_settings().unwrap().settings;
+                assert_eq!(settings.provider_id, opened_as, "{case}");
+                assert_eq!(settings.moved_from_scribe_v2, moved, "{case}");
+                let retired = ["xai-stt", "mistral-voxtral-3"].contains(&id);
+                assert_eq!(settings.needs_hosted_model(), retired && !local, "{case}");
+                let wire = serde_json::to_value(&settings).unwrap();
+                assert_eq!(
+                    wire.get("movedFromScribeV2"),
+                    moved.then_some(&serde_json::json!(true)),
+                    "{case}"
+                );
+                for account in ["elevenlabs-scribe-v2", "xai-stt", "mistral-voxtral-3"] {
+                    assert_eq!(
+                        settings.provider_key_saved.get(account) == Some(&true),
+                        saved.contains(&account),
+                        "{case}: {account}"
+                    );
+                }
+                let key = moved && !saved.is_empty();
+                let scribe = settings.provider_key_statuses.get("elevenlabs-scribe-v2");
+                assert_eq!(scribe.is_some(), key, "{case}");
+                // A removed model's key status says nothing any more. Its marker stays.
+                for account in ["xai-stt", "mistral-voxtral-3"] {
+                    assert_eq!(settings.provider_key_statuses.get(account), None, "{case}");
+                }
+                settings
+            };
+            for _ in 0..2 {
+                check(&initialized(&path));
+                assert_eq!(stored(), (7, original.clone()), "{case}: read wrote");
+            }
+
+            let storage = initialized(&path);
+            let save = |patch: serde_json::Value| {
+                let revision = storage.read_settings().unwrap().revision;
+                let patch = serde_json::from_value(patch).unwrap();
+                storage.update_settings(revision, patch).unwrap()
+            };
+            let update = save(serde_json::json!({"debugLoggingEnabled": true}));
+            assert_eq!(update.changed_fields, [SettingsField::DebugLoggingEnabled]);
+            let revision = storage.read_settings().unwrap().revision;
+            storage
+                .update_settings(
+                    revision,
+                    test_support::status_patch("groq-whisper-turbo", "valid"),
+                )
+                .unwrap();
+            storage
+                .set_provider_key_saved("deepgram-nova-3", true)
+                .unwrap();
+            check(&storage);
+            let mut keys: Vec<_> = ["deepgram-nova-3", "groq-whisper-turbo"]
+                .into_iter()
+                .chain(saved.iter().copied())
+                .map(str::to_owned)
+                .collect();
+            keys.sort();
+            let after = stored().1;
+            assert!(!after.contains("movedFromScribeV2"), "{case}");
+            let row: serde_json::Value = serde_json::from_str(&after).unwrap();
+            for account in ["xai-stt", "mistral-voxtral-3"] {
+                assert_eq!(row["providerKeyStatuses"].get(account), None, "{case}");
+            }
+            if local {
+                let refused = read_by_0_5_2(&after).unwrap_err();
+                assert_eq!(refused, "unknown field transcriptionSource", "{case}");
+            } else {
+                // `languageMode` is the only newer rule a 0.5.2 row meets, and it stays out.
+                assert_eq!(read_by_0_5_2(&after), Ok((id.into(), keys)), "{case}");
+            }
+            drop(storage);
+            drop(connection);
+            cleanup(&path);
+        }
+    }
+}
+
+// Keep: the move to Scribe v3 ends with a model choice and with nothing else. A stored v3
+// row cannot open in 0.5.2 until another model is chosen.
+#[test]
+fn the_scribe_move_ends_only_with_a_saved_model_choice() {
+    use serde_json::json;
+    for (patch, provider) in [
+        (
+            json!({"providerId": "elevenlabs-scribe-v3"}),
+            "elevenlabs-scribe-v3",
+        ),
+        (
+            json!({"providerId": "openai-gpt-4o-mini-transcribe"}),
+            "openai-gpt-4o-mini-transcribe",
+        ),
+        (
+            json!({"transcriptionSource": "local"}),
+            "elevenlabs-scribe-v3",
+        ),
+        (
+            json!({"localModel": LOCAL_MODEL_Q8}),
+            "elevenlabs-scribe-v3",
+        ),
+    ] {
+        let path = test_database("scribe-move");
+        let storage = initialized(&path);
+        let stored = || -> String {
+            Connection::open(&path)
+                .unwrap()
+                .query_row("SELECT value_json FROM settings", [], |row| row.get(0))
+                .unwrap()
+        };
+        let row = row_0_5_2("elevenlabs-scribe-v2", json!({}), &["elevenlabs-scribe-v2"]);
+        Connection::open(&path)
+            .unwrap()
+            .execute("UPDATE settings SET value_json=?1", [&row])
+            .unwrap();
+        // Naming the current source and model again is not a choice.
+        let same = json!({"transcriptionSource": "hosted", "localModel": LOCAL_MODEL});
+        let unchanged = storage
+            .update_settings(0, serde_json::from_value(same).unwrap())
+            .unwrap();
+        assert!(unchanged.changed_fields.is_empty());
+        assert!(unchanged.current.settings.moved_from_scribe_v2);
+        assert!(stored().contains(r#""providerId":"elevenlabs-scribe-v2""#));
+        // A stale choice changes nothing.
+        let patch: SettingsPatch = serde_json::from_value(patch).unwrap();
+        assert!(storage.update_settings(0, patch.clone()).is_err());
+        assert!(
+            storage
+                .read_settings()
+                .unwrap()
+                .settings
+                .moved_from_scribe_v2
+        );
+
+        let chosen = storage.update_settings(1, patch).unwrap();
+        assert!(chosen.changed_fields.contains(&SettingsField::ProviderId));
+        assert!(!chosen.current.settings.moved_from_scribe_v2);
+        assert_eq!(chosen.current.settings.provider_id, provider);
+        assert!(chosen.current.settings.provider_key_saved["elevenlabs-scribe-v2"]);
+        drop(storage);
+        let storage = initialized(&path);
+        assert_eq!(storage.read_settings().unwrap(), chosen.current);
+        if provider == "elevenlabs-scribe-v3" {
+            assert!(read_by_0_5_2(&stored()).is_err());
+        }
+        // The documented way back, for a row without newer Local evidence.
+        if chosen.current.settings.transcription_source == TranscriptionSource::Hosted
+            && chosen.current.settings.local_model == LocalModel::Parakeet
+        {
+            let back = json!({"providerId": "groq-whisper-turbo"});
+            storage
+                .update_settings(2, serde_json::from_value(back).unwrap())
+                .unwrap();
+            let keys = vec!["elevenlabs-scribe-v2".into(), "groq-whisper-turbo".into()];
+            assert_eq!(
+                read_by_0_5_2(&stored()),
+                Ok(("groq-whisper-turbo".into(), keys))
+            );
+        }
+        drop(storage);
+        cleanup(&path);
+    }
+}
+
+// Keep: with Apple Speech active its language is part of the destination, so a new one is a
+// choice. While another destination is active, the saved language is not.
+#[test]
+fn an_active_apple_language_change_ends_the_scribe_move() {
+    use serde_json::json;
+    for (source, model, ends) in [
+        ("local", "apple-speech", true),
+        ("hosted", "apple-speech", false),
+        ("local", LOCAL_MODEL_Q8, false),
+    ] {
+        let path = test_database("scribe-move-apple");
+        let storage = initialized(&path);
+        let save = |patch: serde_json::Value| {
+            let revision = storage.read_settings().unwrap().revision;
+            let patch = serde_json::from_value(patch).unwrap();
+            storage.update_settings(revision, patch).unwrap().current
+        };
+        save(
+            json!({"transcriptionSource": source, "localModel": model, "appleSpeechLocale": "en-US"}),
+        );
+        Connection::open(&path)
+            .unwrap()
+            .execute(
+                "UPDATE settings SET value_json=json_set(value_json,'$.providerId','elevenlabs-scribe-v2')",
+                [],
+            )
+            .unwrap();
+        for patch in [
+            json!({"debugLoggingEnabled": true}),
+            json!({"appleSpeechLocale": "en-US"}),
+        ] {
+            assert!(save(patch).settings.moved_from_scribe_v2);
+        }
+        let saved = save(json!({"appleSpeechLocale": "fr-CA"}));
+        assert_eq!(saved.settings.apple_speech_locale.as_deref(), Some("fr-CA"));
+        assert_eq!(
+            saved.settings.moved_from_scribe_v2, !ends,
+            "{source} {model}"
+        );
+        drop(storage);
+        let storage = initialized(&path);
+        assert_eq!(storage.read_settings().unwrap(), saved);
+        drop(storage);
+        cleanup(&path);
+    }
+}
+
+// Keep: a removed model can only be left, never chosen, and no input can claim the move.
+#[test]
+fn removed_models_cannot_be_chosen_and_the_move_cannot_be_forged() {
+    use serde_json::json;
+    assert!(serde_json::from_value::<SettingsPatch>(json!({"movedFromScribeV2": false})).is_err());
+    let path = test_database("removed-choice");
+    let storage = initialized(&path);
+    let write = |row: &str| {
+        Connection::open(&path)
+            .unwrap()
+            .execute("UPDATE settings SET value_json=?1", [row])
+            .unwrap()
+    };
+    let xai = row_0_5_2("xai-stt", json!({}), &["xai-stt"]);
+    write(&xai.replacen('{', r#"{"movedFromScribeV2":true,"#, 1));
+    assert!(storage.read_settings().is_err());
+    write(&xai);
+    let refused_patch = |patch: SettingsPatch, field| {
+        let before = storage.read_settings().unwrap();
+        let result = storage.update_settings(before.revision, patch);
+        assert_eq!(result.unwrap_err(), StorageError::Validation(field));
+        assert_eq!(storage.read_settings().unwrap(), before);
+    };
+    let refused = |patch: serde_json::Value, field| {
+        refused_patch(serde_json::from_value(patch).unwrap(), field)
+    };
+    for id in [
+        "xai-stt",
+        "elevenlabs-scribe-v2",
+        "mistral-voxtral-3",
+        "unknown",
+    ] {
+        refused(json!({"providerId": id}), "providerId");
+    }
+    for id in ["xai-stt", "mistral-voxtral-3", "elevenlabs-scribe-v3"] {
+        refused_patch(
+            test_support::status_patch(id, "valid"),
+            "providerKeyStatuses",
+        );
+    }
+    // Local keeps the old choice, and only a current model leads back to Hosted.
+    let local = json!({"transcriptionSource": "local"});
+    storage
+        .update_settings(0, serde_json::from_value(local).unwrap())
+        .unwrap();
+    assert_eq!(
+        storage.read_settings().unwrap().settings.provider_id,
+        "xai-stt"
+    );
+    refused(json!({"transcriptionSource": "hosted"}), "providerId");
+    let back = json!({"transcriptionSource": "hosted", "providerId": "deepgram-nova-3"});
+    let update = storage
+        .update_settings(1, serde_json::from_value(back).unwrap())
+        .unwrap();
+    assert_eq!(update.current.settings.provider_id, "deepgram-nova-3");
+    assert!(update.current.settings.provider_key_saved["xai-stt"]);
+    drop(storage);
+    cleanup(&path);
+}
+
+// Keep: only native code knows what a provider answered. A window can neither claim that a key
+// is valid nor hide a rejection, alone or beside another change.
+#[test]
+fn a_settings_patch_cannot_name_a_key_status_or_marker() {
+    for patch in [
+        serde_json::json!({"providerKeyStatuses": {"groq-whisper-turbo": "valid"}}),
+        serde_json::json!({"language": "fr", "providerKeyStatuses": {"groq-whisper-turbo": "unchecked"}}),
+        serde_json::json!({"providerKeySaved": {"groq-whisper-turbo": true}}),
+    ] {
+        let read =
+            |patch: &serde_json::Value| serde_json::from_value::<SettingsPatch>(patch.clone());
+        assert!(read(&patch).is_err(), "{patch}");
+        // Nothing else about the patch is refused.
+        let mut allowed = patch;
+        allowed
+            .as_object_mut()
+            .unwrap()
+            .retain(|field, _| !field.starts_with("providerKey"));
+        assert!(read(&allowed).is_ok(), "{allowed}");
+    }
+}
+
+// Keep: 0.5.2 knows neither the table nor the second Groq item. Whatever Echo records for the
+// selected item, that build must find the four speech keys as it left them, and what it writes
+// must not disturb the selection.
+#[test]
+fn a_groq_selection_leaves_the_row_and_the_accounts_0_5_2_uses() {
+    let path = test_database("groq-selection-downgrade");
+    let storage = initialized(&path);
+    let statuses = serde_json::json!({
+        "groq-whisper-turbo": "valid", "openai-gpt-4o-mini-transcribe": "invalid",
+        "elevenlabs-scribe-v2": "unchecked", "deepgram-nova-3": "valid",
+    });
+    let others = [
+        "openai-gpt-4o-mini-transcribe",
+        "elevenlabs-scribe-v2",
+        "deepgram-nova-3",
+    ];
+    let original = row_0_5_2("groq-whisper-turbo", statuses, &others);
+    let connection = rusqlite::Connection::open(&path).unwrap();
+    let write = |row: &str| {
+        connection
+            .execute(
+                "UPDATE settings SET revision=revision+1,value_json=?1",
+                [row],
+            )
+            .unwrap();
+    };
+    write(&original);
+    let stored = || -> serde_json::Value {
+        let row: String = connection
+            .query_row("SELECT value_json FROM settings", [], |row| row.get(0))
+            .unwrap();
+        serde_json::from_str(&row).unwrap()
+    };
+    let groq = |storage: &EchoStorage| {
+        let settings = storage.read_settings().unwrap().settings;
+        let status = settings.provider_key_statuses["groq-whisper-turbo"].clone();
+        (settings.provider_key_saved["groq-whisper-turbo"], status)
+    };
+    let before = read_by_0_5_2(&original).unwrap();
+    assert_eq!(before.1.len(), 4);
+    // Any save drops the markers of removed models without a key. That is not part of this test.
+    let accounts = ["groq-whisper-turbo"].into_iter().chain(others);
+    let maps = |row: &serde_json::Value| {
+        ["providerKeySaved", "providerKeyStatuses"].map(|map| {
+            let entry = |account| (account, row[map][account].clone());
+            accounts.clone().map(entry).collect::<Vec<_>>()
+        })
+    };
+    let kept = maps(&stored());
+
+    test_support::select_groq_row(&path, "legacy", Some((false, "unchecked")));
+    assert_eq!(groq(&storage), (false, "unchecked".into()));
+    let revision = storage.read_settings().unwrap().revision;
+    let patch = serde_json::json!({"debugLoggingEnabled": true});
+    let update = storage
+        .update_settings(revision, serde_json::from_value(patch).unwrap())
+        .unwrap();
+    // The commit reports the selected item, and the row still describes the speech item.
+    assert!(!update.current.settings.provider_key_saved["groq-whisper-turbo"]);
+    assert_eq!(update.changed_fields, [SettingsField::DebugLoggingEnabled]);
+    assert_eq!(maps(&stored()), kept);
+    assert_eq!(read_by_0_5_2(&stored().to_string()), Ok(before));
+    drop(storage);
+
+    // 0.5.2 records what its own speech key answered.
+    let mut downgraded = stored();
+    downgraded["providerKeyStatuses"]["groq-whisper-turbo"] = "invalid".into();
+    write(&downgraded.to_string());
+    let reopened = initialized(&path);
+    assert_eq!(groq(&reopened), (false, "unchecked".into()));
+    assert_eq!(maps(&stored()), maps(&downgraded));
+    drop(reopened);
+    drop(connection);
+    cleanup(&path);
+}
+
+// Keep: a slot decides which key Echo sends to a provider. Echo stops on a row it does not
+// understand rather than guess an account.
+#[test]
+fn an_unknown_credential_row_stops_settings_instead_of_choosing_an_account() {
+    let path = test_database("groq-selection-invalid");
+    let storage = initialized(&path);
+    let connection = rusqlite::Connection::open(&path).unwrap();
+    test_support::select_groq_row(&path, "speech", None);
+    let before = storage.read_settings().unwrap();
+    for (accepted, row) in [
+        (true, "'groq','legacy',0,'unchecked'"),
+        (true, "'groq','legacy',1,'invalid'"),
+        (true, "'anthropic','legacy',1,'valid'"),
+        (false, "'groq','speech',1,'valid'"),
+        (false, "'groq','speech',NULL,'valid'"),
+        (false, "'groq','legacy',NULL,NULL"),
+        (false, "'groq','legacy',1,NULL"),
+        (false, "'groq','legacy',2,'valid'"),
+        (false, "'groq','legacy',1,'Valid'"),
+        (false, "'groq','polish',1,'valid'"),
+        (false, "'anthropic','speech',NULL,NULL"),
+        (false, "'openai','legacy',1,'valid'"),
+        (false, "'mistral','legacy',1,'valid'"),
+        (false, "'groq','legacy','yes','valid'"),
+        (false, "'groq','legacy',1,7.5"),
+        (false, "'groq',x'00','1','valid'"),
+    ] {
+        connection
+            .execute_batch(&format!(
+                "DELETE FROM provider_credentials; INSERT INTO provider_credentials VALUES({row});"
+            ))
+            .unwrap();
+        // The message names what is unreadable, like any other setting Echo cannot read.
+        let unreadable = || Err(StorageError::Validation("providerCredentials"));
+        let expected = if accepted { Ok(()) } else { unreadable() };
+        assert_eq!(storage.read_settings().map(|_| ()), expected, "{row}");
+        let patch = SettingsPatch {
+            debug_logging_enabled: Some(true),
+            ..Default::default()
+        };
+        if !accepted {
+            assert!(storage.update_settings(before.revision, patch).is_err());
+            let reopened = EchoStorage::open(&path).unwrap().initialize();
+            assert_eq!(reopened.map(|_| ()), unreadable(), "{row}");
+        }
+    }
+    drop(storage);
+    drop(connection);
+    cleanup(&path);
+}
+
+// Keep: one optional fallback is a choice of its own. It survives a restart and every other
+// model choice, changes none of them, and leaves no trace in the row while it is unset.
+#[test]
+fn hosted_fallback_survives_other_choices_and_leaves_no_key_when_unset() {
+    use serde_json::json;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("settings.sqlite3");
+    initialized(&path);
+    let db = Connection::open(&path).unwrap();
+    let stored = || -> String {
+        db.query_row("SELECT value_json FROM settings", [], |row| row.get(0))
+            .unwrap()
+    };
+    // Each step opens the database again, as a restart does.
+    let save = |patch: serde_json::Value| {
+        let storage = initialized(&path);
+        let revision = storage.read_settings().unwrap().revision;
+        let update = storage
+            .update_settings(revision, serde_json::from_value(patch).unwrap())
+            .unwrap();
+        assert_eq!(initialized(&path).read_settings().unwrap(), update.current);
+        serde_json::to_value(update).unwrap()
+    };
+    let untouched = stored();
+    assert!(!untouched.contains("hostedFallback"));
+    for patch in [
+        json!({}),
+        json!({"hostedFallback": null}),
+        json!({"debugLoggingEnabled": true}),
+        json!({"debugLoggingEnabled": false}),
+    ] {
+        let mut expected: serde_json::Value = serde_json::from_str(&untouched).unwrap();
+        if let Some(debug) = patch.get("debugLoggingEnabled") {
+            expected["debugLoggingEnabled"] = debug.clone();
+        }
+        let saved = save(patch);
+        assert_eq!(stored(), expected.to_string());
+        // The row omits the key, but a window always receives it. Indexing would hide its absence.
+        assert_eq!(
+            saved["current"]["settings"].get("hostedFallback"),
+            Some(&json!(null))
+        );
+    }
+
+    let choices = [
+        json!({"model": LOCAL_MODEL}),
+        json!({"model": LOCAL_MODEL_Q8}),
+        json!({"model": APPLE_MODEL, "locale": "en-GB"}),
+    ];
+    for choice in &choices {
+        let saved = save(json!({"hostedFallback": choice}));
+        assert_eq!(saved["changedFields"], json!(["hostedFallback"]));
+        assert_eq!(saved["current"]["settings"]["hostedFallback"], *choice);
+        let mut expected: serde_json::Value = serde_json::from_str(&untouched).unwrap();
+        expected["hostedFallback"] = choice.clone();
+        assert_eq!(stored(), expected.to_string());
+        let again = save(json!({"hostedFallback": choice}));
+        assert_eq!(again["changedFields"], json!([]));
+        let cleared = save(json!({"hostedFallback": null}));
+        assert_eq!(cleared["changedFields"], json!(["hostedFallback"]));
+        assert_eq!(stored(), untouched);
+    }
+    let marker: Option<String> = db
+        .query_row(
+            "SELECT max(value) FROM schema_meta WHERE key='transcription_source'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(marker, None, "a fallback is no evidence of a destination");
+
+    // The Local mode choice (Q8, then Apple in French) and the fallback never touch each other.
+    let fallback = &choices[2];
+    save(json!({"hostedFallback": fallback}));
+    for patch in [
+        json!({"providerId": "deepgram-nova-3"}),
+        json!({"transcriptionSource": "local", "localModel": LOCAL_MODEL_Q8}),
+        json!({"localModel": APPLE_MODEL, "appleSpeechLocale": "fr-CA"}),
+        json!({"transcriptionSource": "hosted"}),
+        json!({"providerId": "groq-whisper-turbo", "language": "es"}),
+    ] {
+        let saved = save(patch);
+        assert_eq!(saved["current"]["settings"]["hostedFallback"], *fallback);
+    }
+    let changed = save(json!({"hostedFallback": choices[0]}));
+    let mut before = changed["previous"]["settings"].clone();
+    assert_eq!(before["localModel"], APPLE_MODEL);
+    assert_eq!(before["appleSpeechLocale"], "fr-CA");
+    before["hostedFallback"] = choices[0].clone();
+    assert_eq!(changed["current"]["settings"], before);
+    save(json!({"hostedFallback": null}));
+    assert!(!stored().contains("hostedFallback"));
+}
+
+// Keep: the stored shape stands on its own, whatever is installed. A choice Echo cannot read is
+// never guessed, and a refused change leaves the committed one alone.
+#[test]
+fn hosted_fallback_refuses_malformed_choices_and_damaged_rows() {
+    use serde_json::json;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("settings.sqlite3");
+    let storage = initialized(&path);
+    let patch = |value: serde_json::Value| {
+        serde_json::from_value::<SettingsPatch>(json!({"hostedFallback": value}))
+    };
+    let valid = json!({"model": APPLE_MODEL, "locale": "en-US"});
+    storage
+        .update_settings(0, patch(valid.clone()).unwrap())
+        .unwrap();
+    let before = storage.read_settings().unwrap();
+    let db = Connection::open(&path).unwrap();
+    let original: String = db
+        .query_row("SELECT value_json FROM settings", [], |row| row.get(0))
+        .unwrap();
+    let store = |raw: &str| {
+        db.execute("UPDATE settings SET value_json=?1", [raw])
+            .unwrap();
+    };
+    for invalid in [
+        json!({}),
+        json!(LOCAL_MODEL),
+        json!([LOCAL_MODEL]),
+        json!({"locale": "en-US"}),
+        json!({"model": null}),
+        json!({"model": "parakeet-v3"}),
+        json!({"model": {LOCAL_MODEL: null}}),
+        json!({"model": "groq-whisper-turbo"}),
+        json!({"model": LOCAL_MODEL, "locale": "en-US"}),
+        json!({"model": LOCAL_MODEL_Q8, "locale": null}),
+        json!({"model": LOCAL_MODEL, "source": "local"}),
+        json!({"model": APPLE_MODEL}),
+        json!({"model": APPLE_MODEL, "locale": null}),
+        json!({"model": APPLE_MODEL, "locale": ""}),
+        json!({"model": APPLE_MODEL, "locale": " en-US"}),
+        json!({"model": APPLE_MODEL, "locale": "en_US"}),
+        json!({"model": APPLE_MODEL, "locale": "en".repeat(70)}),
+    ] {
+        if let Ok(patch) = patch(invalid.clone()) {
+            assert_eq!(
+                storage.update_settings(1, patch).unwrap_err(),
+                StorageError::Validation("hostedFallback"),
+                "{invalid}"
+            );
+        }
+        assert_eq!(storage.read_settings().unwrap(), before, "{invalid}");
+        let mut row: serde_json::Value = serde_json::from_str(&original).unwrap();
+        row["hostedFallback"] = invalid.clone();
+        store(&row.to_string());
+        assert!(storage.read_settings().is_err(), "{invalid}");
+        assert!(storage
+            .update_settings(1, SettingsPatch::default())
+            .is_err());
+        assert!(EchoStorage::open(&path).unwrap().initialize().is_err());
+        store(&original);
+    }
+    let member = |text: &str| original.replace(&format!(r#""hostedFallback":{valid}"#), text);
+    for damaged in [
+        member(r#""hostedFallback":null"#),
+        member(&format!(
+            r#""hostedFallback":{valid},"hostedFallback":{valid}"#
+        )),
+        member(r#""hostedFallback":{"model":"apple-speech","locale":"en-GB","locale":"en-US"}"#),
+        member(
+            r#""hostedFallback":{"model":"parakeet-v3-q4-k-m","model":"apple-speech","locale":"en-US"}"#,
+        ),
+    ] {
+        assert_ne!(damaged, original);
+        store(&damaged);
+        assert!(storage.read_settings().is_err(), "{damaged}");
+    }
+    store(&original);
+    assert!(storage
+        .update_settings(0, patch(json!(null)).unwrap())
+        .is_err());
+    assert_eq!(storage.read_settings().unwrap(), before);
+}
+
+/// A recording a local model finished after `hosted` failed, as native code stores it.
+fn fallback_record(id: &str, model: &str, locale: Option<&str>, hosted: &str) -> TranscriptRecord {
+    let row = transcript(id, "9998-01-01T00:00:00Z");
+    let mut row = serde_json::to_value(row).unwrap();
+    row["providerId"] = "local".into();
+    row["providerModel"] = model.into();
+    row["language"] = locale.into();
+    row["prompt"] = serde_json::Value::Null;
+    row["fallbackFrom"] = hosted.into();
+    serde_json::from_value(row).unwrap()
+}
+
+const FALLBACK_STAGES: Option<LocalStages> = Some(LocalStages {
+    load_ms: Some(3.),
+    run_ms: 7.,
+});
+
+// Keep: a fallback row and its provenance exist together or not at all, through every way a
+// transcript is written, read or deleted.
+#[test]
+fn fallback_provenance_commits_reads_and_leaves_with_its_transcript() {
+    use serde_json::json;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("history.sqlite3");
+    let storage = initialized(&path);
+    let db = Connection::open(&path).unwrap();
+    let counts = || {
+        ["transcripts", "transcript_stages", "transcript_fallbacks"].map(|table| {
+            db.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get::<_, u64>(0)
+            })
+            .unwrap()
+        })
+    };
+    let source = |stored: &StoredTranscript| {
+        let stored = serde_json::to_value(stored).unwrap();
+        stored["record"].get("fallbackFrom").cloned()
+    };
+    let row = fallback_record("kept", LOCAL_MODEL, None, "groq-whisper-turbo");
+
+    // Neither half survives when the other one cannot be written.
+    let bad_stage = Some(LocalStages {
+        load_ms: None,
+        run_ms: -1.,
+    });
+    assert!(storage.append_with_stages(row.clone(), bad_stage).is_err());
+    db.execute_batch("CREATE TRIGGER refuse BEFORE INSERT ON transcript_fallbacks BEGIN SELECT RAISE(ABORT,'fixture'); END;").unwrap();
+    assert_eq!(
+        storage
+            .append_with_stages(row.clone(), FALLBACK_STAGES)
+            .unwrap_err(),
+        StorageError::Database
+    );
+    db.execute_batch("DROP TRIGGER refuse").unwrap();
+    assert_eq!(counts(), [0, 0, 0]);
+    assert_eq!(storage.list_history(1, None).unwrap().revision, 0);
+
+    // Only a model Echo offers for Hosted can have failed, and only a local row can say so.
+    for hosted in [
+        "",
+        "local",
+        "groq",
+        "xai-stt",
+        "elevenlabs-scribe-v2",
+        "groq-whisper-turbo ",
+    ] {
+        let invalid = fallback_record("invalid", LOCAL_MODEL, None, hosted);
+        assert_eq!(
+            storage
+                .append_with_stages(invalid, FALLBACK_STAGES)
+                .unwrap_err(),
+            StorageError::Validation("transcript.fallbackFrom"),
+            "{hosted}"
+        );
+    }
+    let mut hosted = serde_json::to_value(transcript("invalid", "9998-01-01T00:00:00Z")).unwrap();
+    hosted["fallbackFrom"] = json!("deepgram-nova-3");
+    assert_eq!(
+        storage
+            .append_transcript(serde_json::from_value(hosted).unwrap())
+            .unwrap_err(),
+        StorageError::Validation("transcript.fallbackFrom")
+    );
+    assert_eq!(counts(), [0, 0, 0]);
+
+    let saved = storage
+        .append_with_stages(row.clone(), FALLBACK_STAGES)
+        .unwrap();
+    assert_eq!(counts(), [1, 2, 1]);
+    let again = storage
+        .append_with_stages(row.clone(), FALLBACK_STAGES)
+        .unwrap();
+    assert_eq!(
+        (again.affected_count, &again.transcript),
+        (0, &saved.transcript)
+    );
+    let other = fallback_record("kept", LOCAL_MODEL, None, "deepgram-nova-3");
+    assert_eq!(
+        storage
+            .append_with_stages(other, FALLBACK_STAGES)
+            .unwrap_err(),
+        StorageError::TranscriptConflict
+    );
+    let delivered = storage
+        .update_transcript_delivery("kept", 1, "copied", None)
+        .unwrap()
+        .transcript
+        .unwrap();
+    assert_eq!(source(&delivered), Some(json!("groq-whisper-turbo")));
+    drop(storage);
+
+    let storage = initialized(&path);
+    assert_eq!(
+        storage.get_transcript("kept").unwrap(),
+        Some(delivered.clone())
+    );
+    assert_eq!(storage.list_history(1, None).unwrap().records, [delivered]);
+
+    // A plain Local row next to it carries no source, not even a null one.
+    let mut local = serde_json::to_value(&row).unwrap();
+    local.as_object_mut().unwrap().remove("fallbackFrom");
+    local["id"] = json!("local");
+    let local = storage
+        .append_with_stages(serde_json::from_value(local).unwrap(), FALLBACK_STAGES)
+        .unwrap();
+    assert_eq!(source(&local.transcript.unwrap()), None);
+    assert_eq!(counts(), [2, 4, 1]);
+
+    storage.delete_transcript("kept", 2).unwrap();
+    assert_eq!(counts(), [1, 2, 0]);
+    storage
+        .append_with_stages(row.clone(), FALLBACK_STAGES)
+        .unwrap();
+    let revision = storage.list_history(1, None).unwrap().revision;
+    storage.clear_history(revision).unwrap();
+    assert_eq!(counts(), [0, 0, 0]);
+    storage.append_with_stages(row, FALLBACK_STAGES).unwrap();
+    storage
+        .purge_history(Some(1), "9999-01-01T00:00:00Z")
+        .unwrap();
+    assert_eq!(counts(), [0, 0, 0]);
+}
+
+// Keep: a window never receives provenance Echo could not have written. Every read that would
+// return the damaged row fails, as it does for damaged timings, and other rows stay readable.
+// Deleting the row returns none of it, so the user can still remove it.
+#[test]
+fn history_reads_refuse_damaged_fallback_provenance() {
+    let mut returned = vec![];
+    for (id, hosted) in [
+        ("parakeet", "unknown-model"),
+        ("parakeet", "xai-stt"),
+        ("hosted", "deepgram-nova-3"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("history.sqlite3");
+        let storage = initialized(&path);
+        storage
+            .append_transcript(transcript("hosted", "9998-01-01T00:00:00Z"))
+            .unwrap();
+        for row in [
+            fallback_record("apple", APPLE_MODEL, Some("en-GB"), "elevenlabs-scribe-v3"),
+            fallback_record("parakeet", LOCAL_MODEL_Q8, None, "deepgram-nova-3"),
+        ] {
+            storage.append_with_stages(row, FALLBACK_STAGES).unwrap();
+        }
+        let first_page = || storage.list_history(10, None);
+        let later_page = || {
+            let cursor = HistoryCursor {
+                created_at: "9999-01-01T00:00:00Z".into(),
+                id: "cursor".into(),
+            };
+            storage.list_history(10, Some(cursor))
+        };
+        let valid = first_page().unwrap().records;
+        let sources: Vec<_> = valid
+            .iter()
+            .map(|row| (row.record.id.as_str(), row.record.fallback_from.as_deref()))
+            .collect();
+        assert_eq!(
+            sources,
+            [
+                ("parakeet", Some("deepgram-nova-3")),
+                ("hosted", None),
+                ("apple", Some("elevenlabs-scribe-v3")),
+            ]
+        );
+        assert_eq!(later_page().unwrap().records, valid);
+
+        let db = Connection::open(&path).unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO transcript_fallbacks VALUES(?1,?2)",
+            [id, hosted],
+        )
+        .unwrap();
+        for (read, refused) in [
+            ("get", storage.get_transcript(id).is_err()),
+            ("first page", first_page().is_err()),
+            ("later page", later_page().is_err()),
+            (
+                "delivery update",
+                storage
+                    .update_transcript_delivery(id, 1, "copied", None)
+                    .is_err(),
+            ),
+        ] {
+            if !refused {
+                returned.push((id, hosted, read));
+            }
+        }
+        assert_eq!(
+            storage.get_transcript("apple").unwrap().as_ref(),
+            Some(&valid[2])
+        );
+
+        let deletions = [("absent", 1), (id, 2), (id, 1)].map(|(id, revision)| {
+            storage
+                .delete_transcript(id, revision)
+                .map(|deletion| (deletion.record_id, deletion.affected_count))
+        });
+        assert_eq!(
+            deletions,
+            [
+                Err(StorageError::NotFound("transcript")),
+                Err(StorageError::RevisionConflict {
+                    resource: "transcript",
+                    expected: 2,
+                    actual: 1,
+                }),
+                Ok((Some(id.into()), 1)),
+            ]
+        );
+        let left: [u64; 2] = db
+            .query_row(
+                "SELECT (SELECT count(*) FROM transcripts WHERE id=?1),
+                        (SELECT count(*) FROM transcript_fallbacks WHERE transcript_id=?1)",
+                [id],
+                |row| Ok([row.get(0)?, row.get(1)?]),
+            )
+            .unwrap();
+        assert_eq!(left, [0, 0], "{id}");
+        let mut others = valid;
+        others.retain(|row| row.record.id != id);
+        assert_eq!(first_page().unwrap().records, others);
+    }
+    assert!(returned.is_empty(), "damaged rows returned: {returned:?}");
+}
+
+/// Whether the last build without the key `mode` opens `row`: commit 87c1798 for `scribeMode`, and
+/// commit 911c434, which knows that one, for `deepgramMode`. Their `PersistedSettings` refuse a
+/// key that neither 0.5.2 nor the list below names.
+fn read_by_the_build_before(mode: &str, row: &str) -> Result<(), String> {
+    const NEWER: [&str; 13] = [
+        "microphoneInput",
+        "voiceIsolation",
+        "recordingSounds",
+        "recordingSoundVolume",
+        "transcriptionSource",
+        "localModel",
+        "appleSpeechLocale",
+        "hostedFallback",
+        "scribeKeepFillers",
+        "deepgramShareAudio",
+        "languageMode",
+        "favoriteLanguages",
+        "unlistedLanguage",
+    ];
+    let row: serde_json::Value = serde_json::from_str(row).unwrap();
+    let old: serde_json::Value =
+        serde_json::from_str(&row_0_5_2("groq-whisper-turbo", serde_json::json!({}), &[])).unwrap();
+    let known = |key: &str| {
+        old.get(key).is_some()
+            || NEWER.contains(&key)
+            || (key == "scribeMode" && mode == "deepgramMode")
+    };
+    match row.as_object().unwrap().keys().find(|key| !known(key)) {
+        Some(key) => Err(format!("unknown field {key}")),
+        None => Ok(()),
+    }
+}
+
+// Keep: Regular leaves no trace, so a row nobody made Live opens in the build before it. Live
+// survives a restart and every other choice, and changes none of them.
+#[test]
+fn scribe_mode_survives_other_choices_and_leaves_no_key_when_regular() {
+    a_mode_survives_other_choices_and_leaves_no_key_when_regular("scribeMode", "deepgramMode");
+}
+
+#[test]
+fn deepgram_mode_survives_other_choices_and_leaves_no_key_when_regular() {
+    a_mode_survives_other_choices_and_leaves_no_key_when_regular("deepgramMode", "scribeMode");
+}
+
+/// `mode` and `other` are the keys of the two modes.
+fn a_mode_survives_other_choices_and_leaves_no_key_when_regular(mode: &str, other: &str) {
+    use serde_json::json;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("settings.sqlite3");
+    initialized(&path);
+    let db = Connection::open(&path).unwrap();
+    let stored = || -> String {
+        db.query_row("SELECT value_json FROM settings", [], |row| row.get(0))
+            .unwrap()
+    };
+    // Each step opens the database again, as a restart does.
+    let save = |patch: serde_json::Value| {
+        let storage = initialized(&path);
+        let revision = storage.read_settings().unwrap().revision;
+        let update = storage
+            .update_settings(revision, serde_json::from_value(patch).unwrap())
+            .unwrap();
+        assert_eq!(initialized(&path).read_settings().unwrap(), update.current);
+        serde_json::to_value(update).unwrap()
+    };
+    let untouched = stored();
+    assert!(!untouched.contains(mode));
+    for debug in [true, false] {
+        let saved = save(json!({"debugLoggingEnabled": debug, mode: "regular"}));
+        assert_eq!(saved["changedFields"], json!(["debugLoggingEnabled"]));
+        // The row omits the key, but a window always receives it.
+        assert_eq!(saved["current"]["settings"][mode], "regular");
+    }
+    assert_eq!(stored(), untouched);
+    assert_eq!(read_by_the_build_before(mode, &stored()), Ok(()));
+
+    let live = save(json!({ mode: "live" }));
+    assert_eq!(live["changedFields"], json!([mode]));
+    let mut expected = live["previous"]["settings"].clone();
+    expected[mode] = json!("live");
+    assert_eq!(live["current"]["settings"], expected);
+    let mut row: serde_json::Value = serde_json::from_str(&untouched).unwrap();
+    row[mode] = json!("live");
+    assert_eq!(stored(), row.to_string());
+    let refused = Err(format!("unknown field {mode}"));
+    assert_eq!(read_by_the_build_before(mode, &stored()), refused);
+    let marker: Option<String> = db
+        .query_row(
+            "SELECT max(value) FROM schema_meta WHERE key='transcription_source'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(marker, None, "a mode is no evidence of a destination");
+
+    for patch in [
+        json!({ mode: "live" }),
+        json!({"providerId": "elevenlabs-scribe-v3"}),
+        json!({"providerId": "deepgram-nova-3"}),
+        json!({"hostedFallback": {"model": LOCAL_MODEL}}),
+        json!({"transcriptionSource": "local", "localModel": LOCAL_MODEL_Q8}),
+        json!({"localModel": APPLE_MODEL, "appleSpeechLocale": "fr-CA"}),
+        json!({"transcriptionSource": "hosted", "scribeKeepFillers": true}),
+        json!({"providerId": "groq-whisper-turbo", "language": "es"}),
+        json!({ other: "live" }),
+        json!({ other: "regular" }),
+    ] {
+        let saved = save(patch.clone());
+        assert_eq!(saved["current"]["settings"][mode], "live", "{patch}");
+        let changed = saved["changedFields"].as_array().unwrap();
+        assert!(!changed.contains(&json!(mode)), "{patch}");
+    }
+    let regular = save(json!({ mode: "regular" }));
+    let mut before = regular["previous"]["settings"].clone();
+    before[mode] = json!("regular");
+    assert_eq!(regular["current"]["settings"], before);
+    assert_eq!(read_by_the_build_before(mode, &stored()), Ok(()));
+}
+
+// Keep: the mode is no model choice. A row that still names Scribe v2 keeps that name.
+#[test]
+fn a_mode_does_not_accept_the_move_from_scribe_v2() {
+    use serde_json::json;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("settings.sqlite3");
+    let storage = initialized(&path);
+    let db = Connection::open(&path).unwrap();
+    let row = row_0_5_2("elevenlabs-scribe-v2", json!({}), &["elevenlabs-scribe-v2"]);
+    db.execute("UPDATE settings SET value_json=?1", [&row])
+        .unwrap();
+    for (key, mode, revision) in [
+        ("scribeMode", "live", 0),
+        ("scribeMode", "regular", 1),
+        ("deepgramMode", "live", 2),
+        ("deepgramMode", "regular", 3),
+    ] {
+        let patch = serde_json::from_value(json!({ key: mode })).unwrap();
+        let update = storage.update_settings(revision, patch).unwrap();
+        let settings = serde_json::to_value(&update.current.settings).unwrap();
+        assert_eq!(settings[key], mode);
+        assert_eq!(settings["movedFromScribeV2"], true);
+        assert!(update.current.settings.provider_key_saved["elevenlabs-scribe-v2"]);
+        assert_eq!(
+            serde_json::to_value(&update.changed_fields).unwrap(),
+            json!([key])
+        );
+        let stored: String = db
+            .query_row("SELECT value_json FROM settings", [], |row| row.get(0))
+            .unwrap();
+        let stored: serde_json::Value = serde_json::from_str(&stored).unwrap();
+        assert_eq!(stored["providerId"], "elevenlabs-scribe-v2", "{key} {mode}");
+        assert_eq!(stored.get(key).is_some(), mode == "live");
+    }
+}
+
+// Keep: a mode Echo cannot read is never guessed, because one of the two opens a connection.
+#[test]
+fn scribe_mode_refuses_unknown_empty_and_repeated_values() {
+    a_mode_refuses_unknown_empty_and_repeated_values("scribeMode");
+}
+
+#[test]
+fn deepgram_mode_refuses_unknown_empty_and_repeated_values() {
+    a_mode_refuses_unknown_empty_and_repeated_values("deepgramMode");
+}
+
+fn a_mode_refuses_unknown_empty_and_repeated_values(key: &str) {
+    use serde_json::json;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("settings.sqlite3");
+    let storage = initialized(&path);
+    let live = serde_json::from_value(json!({ key: "live" })).unwrap();
+    storage.update_settings(0, live).unwrap();
+    let before = storage.read_settings().unwrap();
+    let db = Connection::open(&path).unwrap();
+    let original: String = db
+        .query_row("SELECT value_json FROM settings", [], |row| row.get(0))
+        .unwrap();
+    let store = |raw: &str| {
+        db.execute("UPDATE settings SET value_json=?1", [raw])
+            .unwrap();
+    };
+    let live = format!(r#""{key}":"live""#);
+    for invalid in [
+        r#""mode":null"#,
+        r#""mode":"""#,
+        r#""mode":"Live""#,
+        r#""mode":" live""#,
+        r#""mode":"streaming""#,
+        r#""mode":true"#,
+        r#""mode":["live"]"#,
+        r#""mode":{"live":null}"#,
+        r#""mode":"regular","mode":"live""#,
+        r#""mode":"live","mode":"regular""#,
+        r#""mode":"live","mode":"live""#,
+    ] {
+        let invalid = invalid.replace("mode", key);
+        let patch = serde_json::from_str::<SettingsPatch>(&format!("{{{invalid}}}"));
+        assert!(patch.is_err(), "{invalid}");
+        let damaged = original.replace(&live, &invalid);
+        assert_ne!(damaged, original);
+        store(&damaged);
+        assert!(storage.read_settings().is_err(), "{invalid}");
+        assert!(storage
+            .update_settings(1, SettingsPatch::default())
+            .is_err());
+        assert!(EchoStorage::open(&path).unwrap().initialize().is_err());
+        store(&original);
+    }
+    let regular: SettingsPatch = serde_json::from_value(json!({ key: "regular" })).unwrap();
+    assert!(storage.update_settings(0, regular).is_err(), "stale");
+    assert_eq!(storage.read_settings().unwrap(), before);
+}
+
+/// Saves `record` as a dictation whose text was `original` before AI Correction.
+fn append_corrected(
+    storage: &EchoStorage,
+    record: TranscriptRecord,
+    original: &str,
+) -> StorageResult<HistoryMutation> {
+    storage.corrected_transcript_writer(original.into(), None, None)(record)
+}
+
+/// The transcripts and the earlier texts in the database, orphans included.
+fn saved_ids(db: &Connection) -> [Vec<String>; 2] {
+    [
+        "SELECT id FROM transcripts ORDER BY id",
+        "SELECT transcript_id FROM transcript_originals ORDER BY transcript_id",
+    ]
+    .map(|sql| {
+        let mut statement = db.prepare(sql).unwrap();
+        let ids = statement.query_map([], |row| row.get(0)).unwrap();
+        ids.map(Result::unwrap).collect()
+    })
+}
+
+// Keep: the text before AI Correction and its entry are written together or not at all, under
+// the same limits, and only the History page returns it.
+#[test]
+fn an_earlier_text_is_written_with_its_entry_or_not_at_all() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("history.sqlite3");
+    let storage = initialized(&path);
+    let db = Connection::open(&path).unwrap();
+    let row = |id: &str, hour: u32| transcript(id, &format!("9998-01-01T{hour:02}:00:00Z"));
+    let none: [Vec<String>; 2] = Default::default();
+
+    for refuse in [
+        "BEFORE INSERT ON transcript_originals",
+        "BEFORE INSERT ON transcripts",
+        "BEFORE UPDATE ON history_meta",
+    ] {
+        db.execute_batch(&format!(
+            "CREATE TRIGGER refuse {refuse} BEGIN SELECT RAISE(ABORT,'fixture'); END;"
+        ))
+        .unwrap();
+        let refused = append_corrected(&storage, row("a", 1), "um hello");
+        assert_eq!(refused.unwrap_err(), StorageError::Database, "{refuse}");
+        db.execute_batch("DROP TRIGGER refuse").unwrap();
+        assert_eq!(saved_ids(&db), none, "{refuse}");
+    }
+    let limit = "x".repeat(MAX_TRANSCRIPT_BYTES);
+    let refused = append_corrected(&storage, row("a", 1), &format!("{limit}x"));
+    assert_eq!(
+        refused.unwrap_err(),
+        StorageError::Validation("transcript.text")
+    );
+    assert_eq!(saved_ids(&db), none);
+    let empty = storage.list_history(10, None).unwrap();
+    assert_eq!((empty.revision, empty.total_count), (0, 0));
+
+    append_corrected(&storage, row("largest", 1), &limit).unwrap();
+    append_corrected(&storage, row("same", 2), "hello").unwrap();
+    let saved = append_corrected(&storage, row("changed", 3), "um  hello\n").unwrap();
+    append_corrected(&storage, row("spaces", 4), "hello ").unwrap();
+    storage.append_transcript(row("plain", 5)).unwrap();
+    assert_eq!(saved_ids(&db)[1], ["changed", "largest", "spaces"]);
+
+    // Each page names the earlier texts of its own entries and of no others.
+    let originals = |page: &HistoryPage| serde_json::to_value(page).unwrap()["originals"].clone();
+    let first = storage.list_history(3, None).unwrap();
+    assert_eq!(
+        originals(&first),
+        serde_json::json!({"changed": "um  hello\n", "spaces": "hello "})
+    );
+    let last = storage.list_history(3, first.next_cursor.clone()).unwrap();
+    assert_eq!(originals(&last), serde_json::json!({ "largest": limit }));
+    let newest = storage.list_history(1, None).unwrap();
+    assert_eq!(newest.records[0].record.id, "plain");
+    assert!(serde_json::to_value(newest)
+        .unwrap()
+        .get("originals")
+        .is_none());
+
+    // A delivery report changes the entry, not the earlier text, and returns none of it.
+    let delivered = storage
+        .update_transcript_delivery("changed", 1, "copied", None)
+        .unwrap();
+    let read = storage.get_transcript("changed").unwrap();
+    assert_eq!(read, delivered.transcript);
+    for reply in [
+        serde_json::to_string(&saved).unwrap(),
+        serde_json::to_string(&delivered).unwrap(),
+        serde_json::to_string(&read).unwrap(),
+        serde_json::to_string(&first.records).unwrap(),
+    ] {
+        assert!(reply.contains("hello") && !reply.contains("um "), "{reply}");
+    }
+    assert_eq!(
+        originals(&storage.list_history(3, None).unwrap()),
+        originals(&first)
+    );
+}
+
+// Keep: no way to remove an entry leaves its usage or the user's earlier words behind, in a row
+// or in the freed pages of the file. A damaged entry counts too, and so does an older build,
+// which knows nothing of the tables and deletes with foreign keys on, as 0.3.2, 0.4.0 and 0.5.2
+// do.
+#[test]
+fn an_earlier_text_leaves_the_database_with_its_entry() {
+    const EARLIER: &str = "quibble before the correction";
+    for removal in [
+        "delete",
+        "damaged delete",
+        "clear",
+        "retention purge",
+        "retention at launch",
+        "retention on list",
+        "shorter retention",
+        "older build",
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("history.sqlite3");
+        let storage = initialized(&path);
+        let db = Connection::open(&path).unwrap();
+        for id in ["gone", "kept"] {
+            let row = transcript(id, "9998-01-01T00:00:00Z");
+            append_corrected(&storage, row, &format!("{EARLIER} {id}")).unwrap();
+            insert_usage(&db, id);
+        }
+        assert_eq!(saved_ids(&db), [["gone", "kept"], ["gone", "kept"]]);
+        let kept_usage = usage(&db, "kept");
+        assert!(usage(&db, "gone").iter().all(|rows| !rows.is_empty()));
+        let expire = |date: &str| {
+            db.execute(
+                "UPDATE transcripts SET created_at=?1 WHERE id='gone'",
+                [date],
+            )
+            .unwrap();
+        };
+        let mut left = vec!["kept"];
+        match removal {
+            "delete" => drop(storage.delete_transcript("gone", 1).unwrap()),
+            "damaged delete" => {
+                db.execute_batch("UPDATE transcripts SET timings_json='{' WHERE id='gone'")
+                    .unwrap();
+                assert!(storage.list_history(10, None).is_err());
+                storage.delete_transcript("gone", 1).unwrap();
+            }
+            "clear" => {
+                storage.clear_history(2).unwrap();
+                left.clear();
+            }
+            "retention purge" => {
+                expire("9997-01-01T00:00:00Z");
+                storage
+                    .purge_history(Some(1), "9998-01-01T00:00:00Z")
+                    .unwrap();
+            }
+            "retention at launch" => {
+                expire("2000-01-01T00:00:00Z");
+                initialized(&path);
+            }
+            "retention on list" => {
+                expire("2000-01-01T00:00:00Z");
+                assert!(storage.list_history(10, None).unwrap().purged);
+            }
+            "shorter retention" => {
+                expire("2000-01-01T00:00:00Z");
+                let days = PatchValue::Value(Some(7));
+                let patch = SettingsPatch {
+                    history_retention_days: days,
+                    ..Default::default()
+                };
+                storage.update_settings(0, patch).unwrap();
+            }
+            "older build" => {
+                let old = Connection::open(&path).unwrap();
+                super::database::enable_secure_delete(&old).unwrap();
+                old.pragma_update(None, "foreign_keys", true).unwrap();
+                old.execute("DELETE FROM transcripts WHERE id='gone'", [])
+                    .unwrap();
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(saved_ids(&db), [left.clone(), left.clone()], "{removal}");
+        let page = storage.list_history(10, None).unwrap();
+        assert_eq!(Vec::from_iter(page.originals.keys()), left, "{removal}");
+        let kept_usage = if left.is_empty() {
+            NO_USAGE
+        } else {
+            kept_usage
+        };
+        let assert_usage_left = |db: &Connection| {
+            assert_eq!(usage(db, "gone"), NO_USAGE, "{removal}");
+            assert_eq!(usage(db, "kept"), kept_usage, "{removal}");
+            let mut orphans = db.prepare("PRAGMA foreign_key_check").unwrap();
+            assert!(!orphans.exists([]).unwrap(), "{removal}");
+        };
+        assert_usage_left(&db);
+
+        // The last connection folds the write-ahead log into the file.
+        drop((db, storage));
+        let bytes = std::fs::read(&path).unwrap();
+        let holds = |id: &str| {
+            let text = format!("{EARLIER} {id}");
+            bytes
+                .windows(text.len())
+                .any(|part| part == text.as_bytes())
+        };
+        assert!(!holds("gone"), "{removal}");
+        assert_eq!(holds("kept"), !left.is_empty(), "{removal}");
+
+        // A new entry under the deleted ID starts without the old one's usage.
+        let storage = initialized(&path);
+        let db = Connection::open(&path).unwrap();
+        assert_usage_left(&db);
+        let reused = transcript("gone", "9998-01-01T00:00:00Z");
+        storage.append_transcript(reused).unwrap();
+        assert_usage_left(&db);
+    }
+}
+
+// Keep: a database from before the table opens with every entry, gains the table and stays at
+// schema version 1, which is the only version an older build opens.
+#[test]
+fn a_database_without_earlier_texts_opens_and_keeps_its_entries() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("history.sqlite3");
+    let storage = initialized(&path);
+    let old = transcript("old", "9998-01-01T00:00:00Z");
+    storage.append_transcript(old.clone()).unwrap();
+    drop(storage);
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch("DROP TABLE transcript_originals").unwrap();
+
+    let storage = initialized(&path);
+    let page = storage.list_history(10, None).unwrap();
+    assert_eq!(page.records[0].record, old);
+    assert!(page.originals.is_empty());
+    append_corrected(&storage, transcript("new", "9998-01-02T00:00:00Z"), "um").unwrap();
+    assert_eq!(saved_ids(&db), [vec!["new", "old"], vec!["new"]]);
+    drop(storage);
+    let page = initialized(&path).list_history(10, None).unwrap();
+    assert_eq!(page.originals, [("new".into(), "um".into())].into());
+    let version: String = db
+        .query_row(
+            "SELECT value FROM schema_meta WHERE key='schema_version'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(version, "1");
 }

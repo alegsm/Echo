@@ -1,24 +1,32 @@
 <script lang="ts">
-  import type { HostedModelId, PolishPreferences, PromptPreview } from '#lib/runtime/desktop/polish-client.ts';
-  import type { KeySource } from '#lib/runtime/desktop/polish-credentials-client.ts';
-  import { models, hostedProviders, providers } from './polish-catalog';
+  import type { HostedModelId, HostedTiming, PolishPreferences, PromptPreview } from '#lib/runtime/desktop/polish-client.ts';
+  import { companyName } from '#lib/core/settings.ts';
+  import { models, hostedNotices, hostedProviders } from './polish-catalog';
   import { languages, strengths } from './correction-controller';
+  import { timings } from './hosted-polish-controller';
 
-  let { id, model, source, instructions, language }: {
+  let { id, model, timing, instructions, language }: {
     id: string;
     model: HostedModelId;
-    source: KeySource;
+    timing: HostedTiming;
     instructions: Pick<PolishPreferences, 'strength' | 'custom'>;
     language: PromptPreview['language'];
   } = $props();
+  const provider = $derived(companyName(hostedProviders[model]));
 </script>
 
 <div {id}>
-  <p>{providers[hostedProviders[model]]} · {models[model].name} · {source === 'dedicated' ? 'AI Correction' : 'Transcription'} key</p>
-  <p>For this session, {providers[hostedProviders[model]]} receives final text after Replacements, even after local transcription,
-    with {strengths[instructions.strength]} instructions and the recording language ({languages[language]}).
+  <p>{provider} · {models[model].name}</p>
+  <p>Correction timing: {timings[timing].name}</p>
+  <p>For this session, {provider} receives {timing === 'live' ? 'full drafts and the final text' : 'final text'} after Replacements for {models[model].name}, even when transcription is local.
+    Echo sends the recording language ({languages[language]}) and {strengths[instructions.strength]} instructions.
     {#if language === 'bilingual'}Dynamic instructions identify your English and Spanish favorites.{/if}
-    AI Correction sends no audio or previews. The provider may charge for tokens.</p>
+    {#if timing === 'live'}AI Correction sends no audio.{:else}AI Correction sends no audio or previews. The provider may charge for tokens.{/if}</p>
+  {#if timing === 'live'}
+    <p>Drafts go out at most once every 5 seconds. Each request may cost money, even if you cancel.</p>
+    <p>Without words before Stop, Echo checks only the final text. Live correction is separate from Live speech and also works with Regular speech.</p>
+  {/if}
+  <p>{hostedNotices[model].storage}</p>
   {#if language === 'unsupported'}<p>Echo skips correction until you choose supported languages.</p>{/if}
   {#if instructions.strength === 'custom'}
     <p>Custom instructions sent with each request</p>

@@ -13,6 +13,7 @@ macro_rules! for_each_echo_command {
             get_fn_key_preference => crate::commands::permissions::get_fn_key_preference,
             list_microphone_inputs => crate::commands::audio_capture::list_microphone_inputs,
             start_audio_capture => crate::commands::audio_capture::start_audio_capture,
+            confirm_live_dictation => crate::commands::audio_capture::confirm_live_dictation,
             stop_audio_capture => crate::commands::audio_capture::stop_audio_capture,
             cancel_audio_capture => crate::commands::audio_capture::cancel_audio_capture,
             get_desktop_runtime_snapshot => crate::commands::stt::get_desktop_runtime_snapshot,
@@ -23,16 +24,20 @@ macro_rules! for_each_echo_command {
             probe_provider => crate::commands::stt::probe_provider,
             cancel_transcription_job => crate::commands::stt::cancel_transcription_job,
             report_transcript_delivery => crate::commands::stt::report_transcript_delivery,
+            get_phrasebook_fit => crate::commands::stt::get_phrasebook_fit,
             get_persisted_settings => crate::commands::storage::settings::get_persisted_settings,
             update_persisted_settings => crate::commands::storage::settings::update_persisted_settings,
             get_replacement_rules => crate::commands::storage::replacements::get_replacement_rules,
             save_replacement_rules => crate::commands::storage::replacements::save_replacement_rules,
             get_launch_at_login_status => crate::commands::login_item::get_launch_at_login_status,
-            get_polish_credentials => crate::commands::polish_credentials::get_polish_credentials,
-            inspect_polish_credential => crate::commands::polish_credentials::inspect_polish_credential,
-            save_polish_key => crate::commands::polish_credentials::save_polish_key,
-            delete_polish_key => crate::commands::polish_credentials::delete_polish_key,
-            cancel_polish_credential => crate::commands::polish_credentials::cancel_polish_credential,
+            get_provider_credentials => crate::commands::provider_credentials::get_provider_credentials,
+            inspect_provider_credential => crate::commands::provider_credentials::inspect_provider_credential,
+            save_provider_credential => crate::commands::provider_credentials::save_provider_credential,
+            remove_provider_credential => crate::commands::provider_credentials::remove_provider_credential,
+            cancel_provider_credential => crate::commands::provider_credentials::cancel_provider_credential,
+            compare_groq_keys => crate::commands::provider_credentials::compare_groq_keys,
+            choose_groq_key => crate::commands::provider_credentials::choose_groq_key,
+            probe_correction_model => crate::commands::provider_credentials::probe_correction_model,
             use_hosted_polish => crate::commands::polish::use_hosted_polish,
             revoke_hosted_polish => crate::commands::polish::revoke_hosted_polish,
             get_polish_preferences => crate::commands::polish::get_polish_preferences,
@@ -67,7 +72,6 @@ macro_rules! for_each_echo_command {
             delete_persisted_transcript => crate::commands::storage::history::delete_persisted_transcript,
             clear_persisted_history => crate::commands::storage::history::clear_persisted_history,
             preview_history_retention => crate::commands::storage::history::preview_history_retention,
-            set_provider_api_key => crate::commands::credentials::set_provider_api_key,
             delete_provider_api_key => crate::commands::credentials::delete_provider_api_key,
             find_provider_api_key => crate::commands::credentials::find_provider_api_key,
             provider_api_key_presence => crate::commands::credentials::provider_api_key_presence,
@@ -173,6 +177,31 @@ mod tests {
         ($( $name:ident => $handler:path, )*) => {
             vec![$(stringify!($name)),*]
         };
+    }
+
+    // Keep: whoever may call this command decides that a recording leaves this device.
+    #[test]
+    fn confirm_live_dictation_is_overlay_only() {
+        let names = for_each_echo_command!(collect_command_names);
+        assert!(names.contains(&"confirm_live_dictation"));
+        let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("capabilities");
+        let sources = std::fs::read_dir(directory).unwrap().map(|entry| {
+            let source = std::fs::read(entry.unwrap().path()).unwrap();
+            serde_json::from_slice::<serde_json::Value>(&source).unwrap()
+        });
+        let compiled: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(include_str!("../gen/schemas/capabilities.json")).unwrap();
+        let mut overlays = 0;
+        for capability in sources.chain(compiled.into_values()) {
+            let surface = capability["identifier"].as_str().unwrap();
+            let grants = capability["permissions"].as_array().unwrap();
+            let grant = "allow-confirm-live-dictation";
+            let count = grants.iter().filter(|p| **p == grant).count();
+            let is_overlay = surface == "overlay";
+            assert_eq!(count, usize::from(is_overlay), "{surface} grant");
+            overlays += usize::from(is_overlay);
+        }
+        assert_eq!(overlays, 2, "the source and the compiled grants");
     }
 
     // Keep: only the dashboard may search the OS store, and only after native authorization.
@@ -356,6 +385,7 @@ mod tests {
                 "allow-position-overlay",
                 "allow-set-fn-hotkey-capture-enabled",
                 "allow-start-audio-capture",
+                "allow-confirm-live-dictation",
                 "allow-stop-audio-capture",
                 "allow-cancel-audio-capture",
                 "allow-get-desktop-runtime-snapshot",
@@ -614,11 +644,15 @@ mod tests {
             serde_json::from_str(include_str!("../gen/schemas/capabilities.json")).unwrap();
         for command in [
             "list_microphone_inputs",
-            "get_polish_credentials",
-            "inspect_polish_credential",
-            "save_polish_key",
-            "delete_polish_key",
-            "cancel_polish_credential",
+            "get_phrasebook_fit",
+            "get_provider_credentials",
+            "inspect_provider_credential",
+            "save_provider_credential",
+            "remove_provider_credential",
+            "cancel_provider_credential",
+            "compare_groq_keys",
+            "choose_groq_key",
+            "probe_correction_model",
             "use_hosted_polish",
             "revoke_hosted_polish",
             "get_polish_preferences",
@@ -655,6 +689,28 @@ mod tests {
         }
     }
 
+    // Keep: a key changes only through the editor that inspects it first. An older command that
+    // skipped the inspection must not stay reachable.
+    #[test]
+    fn older_key_commands_are_gone_from_the_registry_and_the_compiled_acl() {
+        let names = for_each_echo_command!(collect_command_names);
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let acl = include_str!("../gen/schemas/acl-manifests.json");
+        for command in [
+            "set_provider_api_key",
+            "save_polish_key",
+            "delete_polish_key",
+            "inspect_polish_credential",
+            "cancel_polish_credential",
+            "get_polish_credentials",
+        ] {
+            assert!(!names.contains(&command));
+            let file = format!("permissions/autogenerated/{command}.toml");
+            assert!(!root.join(file).exists(), "{command}");
+            assert!(!acl.contains(command), "{command}");
+        }
+    }
+
     #[test]
     fn command_names_are_unique() {
         let names = for_each_echo_command!(collect_command_names);
@@ -681,6 +737,7 @@ mod tests {
             "allow-compare-audio-artifact",
             "allow-get-audio-capture-snapshot",
             "allow-start-audio-capture",
+            "allow-confirm-live-dictation",
             "allow-stop-audio-capture",
             "allow-cancel-audio-capture",
             "allow-discard-audio-artifact",

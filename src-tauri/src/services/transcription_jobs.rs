@@ -15,6 +15,9 @@ pub(crate) use delivery::{AttemptProof, DeliveryClaim};
 
 mod delivery;
 
+/// Answers whether nobody has started a newer recording since. It takes no lock.
+pub(crate) type Newest = Arc<dyn Fn() -> bool + Send + Sync>;
+
 #[derive(Clone)]
 pub struct TranscriptionJobs {
     inner: Arc<Mutex<JobRegistry>>,
@@ -61,9 +64,38 @@ impl Drop for ProviderPermit {
     }
 }
 
+/// How often in a row the session that moved a counter last has moved it. Echo names every session
+/// itself and only once, while the overlay may use an intent again.
+#[derive(Default)]
+pub(crate) struct LastSteps {
+    session_id: String,
+    steps: u64,
+}
+
+impl LastSteps {
+    pub(crate) fn note(&mut self, session_id: &str) {
+        if self.session_id != session_id {
+            *self = Self {
+                session_id: session_id.to_owned(),
+                steps: 0,
+            };
+        }
+        self.steps += 1;
+    }
+
+    /// `total` without the last steps if those are of the session `own`. So its own steps never
+    /// change the answer, and a step of any other session raises it for good. A capture that has no
+    /// session yet has done nothing.
+    pub(crate) fn others(&self, own: Option<&str>, total: u64) -> u64 {
+        let is_own = own == Some(self.session_id.as_str());
+        total - if is_own { self.steps } else { 0 }
+    }
+}
+
 #[derive(Default)]
 struct JobRegistry {
     next_sequence: u64,
+    last: LastSteps,
     active: HashMap<JobKey, JobEntry>,
     tombstones: HashMap<JobKey, Instant>,
     deliveries: DeliveryRegistry,
@@ -78,21 +110,36 @@ struct JobKey {
 struct JobEntry {
     active: ActiveJob,
     canceled: bool,
+    /// Set while a newer recording ends this one.
+    newest: Option<Newest>,
     polish: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl JobEntry {
+    fn is_canceled(&self) -> bool {
+        self.canceled || self.newest.as_ref().is_some_and(|newest| !newest())
+    }
 }
 
 impl TranscriptionJobs {
     pub(crate) fn idle_sequence(&self, dormant: &[(&str, &str)]) -> Option<u64> {
         let registry = self.inner.try_lock().ok()?;
-        if registry.deliveries.pending()
-            || registry.active.values().any(|entry| {
-                let request = &entry.active.request;
-                !dormant.contains(&(request.intent_id.as_str(), request.session_id.as_str()))
-            })
-        {
-            return None;
-        }
-        Some(registry.next_sequence)
+        registry
+            .is_idle(dormant, None)
+            .then_some(registry.next_sequence)
+    }
+
+    /// Like `idle_sequence`, as if the session `own` never had a job. That job may still use the registry while
+    /// it ends, so this waits for the lock.
+    pub(crate) fn idle_sequence_beside(
+        &self,
+        dormant: &[(&str, &str)],
+        own: Option<&str>,
+    ) -> Option<u64> {
+        let registry = self.lock().ok()?;
+        registry
+            .is_idle(dormant, own)
+            .then(|| registry.last.others(own, registry.next_sequence))
     }
 
     /// Acquire before a provider permit so queued repairs consume no request capacity.
@@ -174,7 +221,36 @@ impl TranscriptionJobs {
         Ok(registry
             .active
             .get(&JobKey::from_request(&job.request))
-            .is_none_or(|entry| entry.canceled || entry.active.job_sequence != job.job_sequence))
+            .is_none_or(|entry| {
+                entry.is_canceled() || entry.active.job_sequence != job.job_sequence
+            }))
+    }
+
+    /// Ends this job and its delivery once `newest` answers false.
+    pub(crate) fn only_while_newest(&self, job: &ActiveJob, newest: Newest) {
+        self.set_newest(job, Some(newest));
+    }
+
+    /// The local model finishes this job, so a newer recording leaves it alone.
+    pub(crate) fn outlive_newer(&self, job: &ActiveJob) {
+        self.set_newest(job, None);
+    }
+
+    fn set_newest(&self, job: &ActiveJob, newest: Option<Newest>) {
+        let Ok(mut registry) = self.lock() else {
+            return;
+        };
+        let entry = registry.active.get_mut(&JobKey::from_request(&job.request));
+        if let Some(entry) = entry.filter(|e| e.active.job_sequence == job.job_sequence) {
+            entry.newest = newest;
+        }
+    }
+
+    /// Withdraws every delivery, a claimed one too, that a newer recording has ended.
+    pub(crate) fn revoke_superseded(&self) {
+        if let Ok(mut registry) = self.lock() {
+            registry.reap();
+        }
     }
 
     // Owner cancellation can arrive without a segment notification. Dropping
@@ -187,7 +263,7 @@ impl TranscriptionJobs {
         let entry = registry
             .active
             .get_mut(&JobKey::from_request(&job.request))
-            .filter(|entry| !entry.canceled && entry.active.job_sequence == job.job_sequence)
+            .filter(|entry| !entry.is_canceled() && entry.active.job_sequence == job.job_sequence)
             .ok_or_else(job_canceled)?;
         let (tx, rx) = tokio::sync::oneshot::channel();
         entry.polish = Some(tx);
@@ -204,7 +280,7 @@ impl TranscriptionJobs {
             .active
             .get(&JobKey::from_request(&job.request))
             .is_some_and(|entry| {
-                !entry.canceled && entry.active.job_sequence == job.job_sequence && check()
+                !entry.is_canceled() && entry.active.job_sequence == job.job_sequence && check()
             })
     }
 
@@ -223,7 +299,7 @@ impl TranscriptionJobs {
         if removed.is_some() {
             registry.add_tombstone(key);
         }
-        Ok(removed.is_some_and(|entry| !entry.canceled))
+        Ok(removed.is_some_and(|entry| !entry.is_canceled()))
     }
 
     pub fn complete_failure(&self, job: &ActiveJob) -> Result<bool, SttJobError> {
@@ -233,7 +309,7 @@ impl TranscriptionJobs {
             return Ok(false);
         };
         registry.add_tombstone(key);
-        if entry.canceled {
+        if entry.is_canceled() {
             return Ok(false);
         }
         Ok(true)
@@ -279,7 +355,7 @@ impl TranscriptionJobs {
     ) -> Result<
         (
             crate::storage::StorageResult<crate::storage::HistoryMutation>,
-            Option<super::dictation::corrections::Corrections>,
+            super::dictation::corrections::Chosen,
         ),
         SttJobError,
     > {
@@ -290,16 +366,26 @@ impl TranscriptionJobs {
             .get(&key)
             .filter(|e| e.active.job_sequence == job.job_sequence)
             .ok_or_else(job_canceled)?;
-        if entry.canceled {
+        if entry.is_canceled() {
             registry.active.remove(&key);
             registry.add_tombstone(key);
             return Err(job_canceled());
         }
-        let corrections = if let Some(text) = edit.and_then(super::polish::Edit::into_live_text) {
+        // An answer counts only under the permission that this recording froze, whether or not it
+        // changes the text.
+        let hosted = choices.hosted.filter(|answer| {
+            let correction = job.settings.correction.as_ref();
+            correction.is_some_and(|correction| {
+                correction.ready.activation() == Some(answer.activation)
+                    && !correction.ready.revoked()
+            })
+        });
+        let edit = edit.filter(|_| choices.hosted.is_none() || hosted.is_some());
+        let chosen = if let Some(text) = edit.and_then(super::polish::Edit::into_live_text) {
             record.text = text;
-            choices.polished
+            (choices.polished, hosted)
         } else {
-            choices.original
+            (choices.original, hosted.filter(|answer| !answer.is_changed))
         };
         // Storage has already been acquired. The write is now committed to
         // run, but cancellation during I/O can still prevent delivery.
@@ -310,7 +396,8 @@ impl TranscriptionJobs {
             .remove_matching(&key, job)
             .ok_or_else(job_canceled)?;
         registry.add_tombstone(key);
-        if allow_delivery && !entry.canceled {
+        let (marks, hosted) = chosen;
+        if allow_delivery && !entry.is_canceled() {
             let revision = result
                 .as_ref()
                 .ok()
@@ -318,9 +405,12 @@ impl TranscriptionJobs {
                 .map(|t| t.revision);
             registry
                 .deliveries
-                .authorize(job, &record.id, &record.text, revision);
+                .authorize(job, &record.id, &record.text, revision, entry.newest);
+            return Ok((result, (marks, hosted)));
         }
-        Ok((result, corrections))
+        // Without a delivery there is no answer to show, and nothing marks what it changed.
+        let is_changed = hosted.is_some_and(|answer| answer.is_changed);
+        Ok((result, (marks.filter(|_| !is_changed), None)))
     }
 
     #[cfg(test)]
@@ -335,7 +425,7 @@ impl TranscriptionJobs {
         registry.reap();
         registry
             .deliveries
-            .authorize(job, transcript_id, "", Some(record_revision));
+            .authorize(job, transcript_id, "", Some(record_revision), None);
         Ok(())
     }
 
@@ -378,6 +468,15 @@ impl TranscriptionJobs {
 }
 
 impl JobRegistry {
+    fn is_idle(&self, dormant: &[(&str, &str)], own: Option<&str>) -> bool {
+        let is_exempt = |request: &JobRequest| {
+            dormant.contains(&(request.intent_id.as_str(), request.session_id.as_str()))
+                || own == Some(request.session_id.as_str())
+        };
+        !self.deliveries.pending()
+            && (self.active.values()).all(|entry| is_exempt(&entry.active.request))
+    }
+
     fn admit(
         &mut self,
         request: JobRequest,
@@ -394,6 +493,7 @@ impl JobRegistry {
             return Err(SttJobError::invalid());
         }
         self.next_sequence = self.next_sequence.saturating_add(1);
+        self.last.note(&request.session_id);
         let active = ActiveJob {
             job_sequence: self.next_sequence,
             request,
@@ -404,6 +504,7 @@ impl JobRegistry {
             JobEntry {
                 active: active.clone(),
                 canceled: false,
+                newest: None,
                 polish: None,
             },
         );

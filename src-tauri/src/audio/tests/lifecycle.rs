@@ -1,5 +1,10 @@
 use super::fixtures::*;
+use super::live::route;
 use crate::audio::*;
+use crate::services::dictation::live::{queue, LiveInput};
+use crate::services::dictation::AcceptDraft;
+use crate::services::polish::{Correction, HostedFixture, HostedModel, Ready};
+use futures_util::FutureExt;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -1868,4 +1873,342 @@ fn recording_sound_cancellation_wins_before_and_after_release() {
         gate.sounds.submit(reservation.generation, 50, None);
         assert!(!gate.sounds.started());
     }
+}
+
+/// Runs `test` on a stopped clock, as an app does that prepares the drafts of a recording.
+fn with_clock<T>(test: impl FnOnce() -> T) -> T {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    runtime.block_on(async { test() })
+}
+
+/// The settings of a recording in pieces, corrected by `ready`.
+fn corrected_by(ready: Option<Arc<Ready>>) -> FrozenJobSettings {
+    FrozenJobSettings {
+        correction: ready.map(Correction::fixture),
+        ..route(false, false)
+    }
+}
+
+/// A recording whose drafts were prepared with it.
+struct Drafted {
+    route: Arc<FrozenJobSettings>,
+    replacements: Arc<Matcher>,
+    drafts: Arc<RegularDrafts>,
+}
+
+impl Drafted {
+    fn reserve(
+        capture: &DesktopAudioCapture,
+        hosted: &HostedFixture,
+        id: &str,
+    ) -> (Self, CaptureReservation) {
+        let mut reservation = capture
+            .reserve(owner("overlay"), intent(id, CapturePurpose::PushToTalk))
+            .unwrap();
+        let route = Arc::new(corrected_by(hosted.polish.ready()));
+        reservation.route = Some(route.clone());
+        let drafts = capture
+            .prepare_drafts(&reservation, AcceptDraft::Preview)
+            .expect("this recording may have drafts");
+        reservation.drafts = Some(drafts.clone());
+        let replacements = reservation.replacements.clone();
+        let drafted = Self {
+            route,
+            replacements,
+            drafts,
+        };
+        (drafted, reservation)
+    }
+
+    /// The moment of the gesture. `None` while it is still to come.
+    fn confirmed(&self) -> Option<Option<tokio::time::Instant>> {
+        self.drafts.confirmed().now_or_never()
+    }
+}
+
+// Keep: only a key press that the overlay records in pieces, under a permission for drafts that still
+// holds, asks for a confirmation. Every other recording runs as if there were no drafts.
+#[test]
+fn only_an_overlay_recording_in_pieces_with_a_permission_for_drafts_gets_them() {
+    for case in [
+        "eligible",
+        "revoked before the start",
+        "revoked before the reply",
+        "orb",
+        "live route",
+        "live input",
+        "off",
+        "final only",
+        "local",
+        "no route",
+        "canceled",
+    ] {
+        with_clock(|| {
+            let hosted = match case {
+                "final only" => HostedFixture::gpt(),
+                _ => HostedFixture::live(HostedModel::Gpt),
+            };
+            let (backend, _) = FakeBackend::continuous();
+            let capture = spawn_coordinator(backend, test_policy());
+            let window = if case == "orb" { "orb" } else { "overlay" };
+            let mut reservation = capture
+                .reserve(owner(window), intent("one", CapturePurpose::PushToTalk))
+                .unwrap();
+            let ready = match case {
+                "off" => None,
+                "local" => Some(Ready::s1_fixture(|_| panic!("nothing is corrected"))),
+                _ => hosted.polish.ready(),
+            };
+            let mut route = corrected_by(ready);
+            route.live = case == "live route";
+            reservation.route = (case != "no route").then(|| Arc::new(route));
+            match case {
+                "live input" => {
+                    let (queue, ingress) = queue(crate::providers::live::Tail::Padded);
+                    let runtime = tokio::runtime::Handle::current();
+                    let input = LiveInput::new(queue.control(), ingress, runtime);
+                    reservation.live = Some(input);
+                }
+                "revoked before the start" => hosted.off(),
+                "canceled" => capture.cancel_start(&reservation, "test"),
+                _ => {}
+            }
+            let drafts = capture.prepare_drafts(&reservation, AcceptDraft::Preview);
+            let is_prepared = matches!(case, "eligible" | "revoked before the reply");
+            assert_eq!(drafts.is_some(), is_prepared, "{case}");
+            if matches!(case, "live input" | "canceled") {
+                return;
+            }
+            if case == "revoked before the reply" {
+                hosted.off();
+            }
+            reservation.drafts = drafts.clone();
+            let begun = capture.begin(reservation).unwrap();
+            let is_asked = case == "eligible";
+            if let Some(drafts) = drafts {
+                // Nobody is asked for a gesture then, so nobody may wait for one.
+                let expected = (!is_asked).then_some(None);
+                assert_eq!(drafts.confirmed().now_or_never(), expected, "{case}");
+                assert_eq!(drafts.is_open(), is_asked, "{case}");
+                // Otherwise every piece would lock the gate to ask for them.
+                let is_offered = capture.inner.gate.unbound_drafts().is_some();
+                assert_eq!(is_offered, is_asked, "{case}");
+            }
+            assert_eq!(begun.live_confirmation_required, is_asked, "{case}");
+            let confirmed = capture.confirm_drafts("one", &begun.session_id);
+            assert_eq!(confirmed.is_ok(), is_asked, "{case}");
+        });
+    }
+}
+
+// Keep: the five seconds run from the one gesture of the recording that runs. No other name, no
+// repeated call and no later recording can set or move them.
+#[test]
+fn one_gesture_confirms_the_drafts_of_the_recording_that_runs() {
+    let hosted = HostedFixture::live(HostedModel::Gpt);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (backend, input) = FakeBackend::continuous();
+        let capture = spawn_coordinator(backend, test_policy());
+        let (first, reservation) = Drafted::reserve(&capture, &hosted, "one");
+        assert!(
+            capture.confirm_drafts("one", "").is_err(),
+            "nothing runs yet"
+        );
+        let one = capture.begin(reservation).unwrap().session_id;
+        for (intent, session) in [("one", "another"), ("another", &one), ("one", "")] {
+            assert!(capture.confirm_drafts(intent, session).is_err());
+        }
+        assert_eq!(first.confirmed(), None);
+        tokio::time::advance(Duration::from_millis(700)).await;
+        let at = tokio::time::Instant::now();
+        let waiting = first.drafts.confirmed();
+        tokio::pin!(waiting);
+        assert_eq!(waiting.as_mut().now_or_never(), None);
+        let wake = capture.confirm_drafts("one", &one).unwrap();
+        tokio::time::advance(Duration::from_millis(700)).await;
+        drop(wake);
+        assert_eq!(waiting.await, Some(at));
+        assert!(
+            capture.confirm_drafts("one", &one).is_err(),
+            "confirmed twice"
+        );
+        assert_eq!(first.confirmed(), Some(Some(at)));
+
+        input.feed(&capture, 0.3, 400);
+        let stop = StopCapture {
+            owner: owner("overlay"),
+            intent_id: "one".into(),
+            session_id: one.clone(),
+        };
+        capture.stop(stop).unwrap();
+        let (second, reservation) = Drafted::reserve(&capture, &hosted, "one");
+        let two = capture.begin(reservation).unwrap().session_id;
+        assert!(capture.confirm_drafts("one", &one).is_err(), "a stale call");
+        assert_eq!((first.confirmed(), second.confirmed()), (Some(None), None));
+        assert!(!(first.drafts.newest())() && (second.drafts.newest())());
+        assert!(!(first.drafts.hears())() && (second.drafts.hears())());
+        // Without its permission the gesture still counts, but there are no drafts.
+        hosted.off();
+        drop(capture.confirm_drafts("one", &two).unwrap());
+        assert_eq!(second.confirmed(), Some(None));
+        assert!(!second.drafts.is_open());
+        assert!(capture.inner.gate.unbound_drafts().is_none());
+        assert_eq!(capture.snapshot().unwrap().phase, CapturePhase::Recording);
+    });
+}
+
+// Keep: only the dictation that leased this very artifact with the settings and Replacements of its
+// start gets the drafts, and a second one never does.
+#[test]
+fn only_the_dictation_of_the_recording_gets_its_drafts() {
+    with_clock(|| {
+        let hosted = HostedFixture::live(HostedModel::Gpt);
+        let (backend, input) = FakeBackend::continuous();
+        let (capture, events) = spawn_with_events(backend, test_policy());
+        let (own, reservation) = Drafted::reserve(&capture, &hosted, "one");
+        let session_id = capture.begin(reservation).unwrap().session_id;
+        input.feed(&capture, 0.2, 2_000);
+        input.feed(&capture, 0.0, 500);
+        let artifact_id = event_with_outcome(&events, "segment_closed").artifact_id;
+        let request = JobRequest {
+            owner: "overlay".into(),
+            artifact_id: artifact_id.expect("the recording has an artifact"),
+            session_id,
+            intent_id: "one".into(),
+            artifact_intent_id: "one".into(),
+            created_at: "2026-11-01T00:00:00Z".into(),
+        };
+        let foreign: [fn(&mut JobRequest); 5] = [
+            |request| request.owner = "orb".into(),
+            |request| request.artifact_id = "another".into(),
+            |request| request.session_id = "another".into(),
+            |request| request.intent_id = "another".into(),
+            |request| request.artifact_intent_id = "another".into(),
+        ];
+        let binds = |request: &JobRequest, route: &_, rules: &_| {
+            capture.bind_drafts(request, route, rules).is_some()
+        };
+        for (index, change) in foreign.into_iter().enumerate() {
+            let mut request = request.clone();
+            change(&mut request);
+            assert!(!binds(&request, &own.route, &own.replacements), "{index}");
+        }
+        let same_route = Arc::new((*own.route).clone());
+        assert!(!binds(&request, &same_route, &own.replacements));
+        assert!(!binds(&request, &own.route, &Arc::default()));
+        assert!(binds(&request, &own.route, &own.replacements));
+        assert!(
+            !binds(&request, &own.route, &own.replacements),
+            "bound twice"
+        );
+    });
+}
+
+// Keep: whatever ends the recording ends its drafts first, while the stream may still take its time
+// to close. Whoever waits for the gesture then stops waiting, and no gesture opens them again. When
+// the permission has ended the drafts before that and nobody has them any more, only the end of the
+// recording ends what is heard.
+#[test]
+fn every_end_of_a_recording_ends_its_drafts_before_the_stream_closes() {
+    for case in [
+        "stop",
+        "automatic stop",
+        "cancellation",
+        "repeat gesture",
+        "interruption",
+        "overlay closed",
+        "quit",
+    ] {
+        for stage in ["starting", "confirmed", "without drafts"] {
+            with_clock(|| {
+                let hosted = HostedFixture::live(HostedModel::Gpt);
+                let (mut backend, input) = FakeBackend::continuous();
+                let (closing, close) = backend.block_drop();
+                let capture = spawn_coordinator(backend, test_policy());
+                capture.freeze_time();
+                let (own, reservation) = Drafted::reserve(&capture, &hosted, "one");
+                let session = capture.begin(reservation).unwrap().session_id;
+                let hears = own.drafts.hears();
+                if stage == "without drafts" {
+                    hosted.off();
+                }
+                if stage != "starting" {
+                    drop(capture.confirm_drafts("one", &session).unwrap());
+                }
+                input.feed(&capture, 0.3, 400);
+                assert!(hears(), "{case}, {stage}");
+                let own = (stage != "without drafts").then_some(own);
+                if let Some(own) = &own {
+                    assert!(own.drafts.is_open());
+                    assert_eq!(own.drafts.ended().now_or_never(), None);
+                }
+                let cancel = |reason| CancelCapture {
+                    owner: owner("overlay"),
+                    intent_id: "one".into(),
+                    session_id: Some(session.clone()),
+                    reason,
+                };
+                let end = || match case {
+                    "stop" => {
+                        let stop = StopCapture {
+                            owner: owner("overlay"),
+                            intent_id: "one".into(),
+                            session_id: session.clone(),
+                        };
+                        capture.stop(stop).map(drop)
+                    }
+                    "automatic stop" => {
+                        capture.advance_time(Duration::from_secs(600));
+                        Ok(())
+                    }
+                    "cancellation" => capture.cancel(cancel("user_cancelled")),
+                    "repeat gesture" => capture.cancel_recopy(cancel("recopy_gesture"), || {}),
+                    "interruption" => {
+                        input.report([cpal::ErrorKind::DeviceNotAvailable]);
+                        capture.snapshot().map(drop)
+                    }
+                    "overlay closed" => capture.cleanup_owner(owner("overlay")),
+                    _ => {
+                        capture.shutdown();
+                        Ok(())
+                    }
+                };
+                std::thread::scope(|scope| {
+                    let ending = scope.spawn(end);
+                    closing.recv().unwrap();
+                    let is_heard = hears();
+                    let drafts = own.as_ref().map(|own| {
+                        let ended = own.drafts.ended().now_or_never();
+                        (own.drafts.is_open(), ended, own.confirmed())
+                    });
+                    let again = capture.confirm_drafts("one", &session).is_ok();
+                    close.send(()).unwrap();
+                    assert!(!is_heard && !again, "{case}, {stage}: it goes on");
+                    if let Some(drafts) = drafts {
+                        assert_eq!(drafts, (false, Some(()), Some(None)), "{case}, {stage}");
+                    }
+                    ending.join().unwrap().unwrap();
+                });
+            });
+        }
+    }
+
+    with_clock(|| {
+        let hosted = HostedFixture::live(HostedModel::Gpt);
+        let backend = FakeBackend::failing(CaptureErrorCode::DeviceUnavailable);
+        let capture = spawn_coordinator(backend, test_policy());
+        let (own, reservation) = Drafted::reserve(&capture, &hosted, "one");
+        capture.begin(reservation).unwrap_err();
+        let hears = own.drafts.hears();
+        assert!(!own.drafts.is_open() && !hears(), "it never recorded");
+    });
 }

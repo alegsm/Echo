@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
 
+use serde::de::{value::MapAccessDeserializer, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::providers::ProviderId;
+use crate::providers::{keys::GroqSlot, ProviderId};
 
 pub const APPLE_MODEL: &str = "apple-speech";
 
@@ -33,6 +34,42 @@ impl TryFrom<String> for LocalModel {
             APPLE_MODEL => Ok(Self::AppleSpeech),
             _ => Err("invalid local model"),
         }
+    }
+}
+
+/// The installed model that may finish a Hosted dictation the provider failed. It is chosen apart
+/// from Local mode. Only Apple Speech has a locale, and it needs one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HostedFallback {
+    pub model: LocalModel,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub locale: Option<String>,
+}
+
+// A derived struct also accepts an array. The choice is a closed object.
+impl<'de> Deserialize<'de> for HostedFallback {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            model: LocalModel,
+            #[serde(default, deserialize_with = "explicit_value")]
+            locale: Option<String>,
+        }
+        struct Object;
+        impl<'de> Visitor<'de> for Object {
+            type Value = Fields;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a fallback model object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Fields, A::Error> {
+                Fields::deserialize(MapAccessDeserializer::new(map))
+            }
+        }
+        let Fields { model, locale } = deserializer.deserialize_map(Object)?;
+        Ok(Self { model, locale })
     }
 }
 
@@ -100,6 +137,44 @@ impl TryFrom<String> for TranscriptionSource {
     }
 }
 
+/// How a Hosted model that can do both receives a recording.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase", try_from = "String")]
+pub enum HostedMode {
+    /// In finished pieces.
+    #[default]
+    Regular,
+    /// While the user speaks, over one connection.
+    Live,
+}
+
+impl TryFrom<String> for HostedMode {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        match value.as_str() {
+            "regular" => Ok(Self::Regular),
+            "live" => Ok(Self::Live),
+            _ => Err("invalid hosted mode"),
+        }
+    }
+}
+
+impl HostedMode {
+    /// Whether Echo offers Live on the platform `os`, as `std::env::consts::OS` names it.
+    pub(crate) fn live_runs_on(os: &str) -> bool {
+        os == "macos"
+    }
+}
+
+/// The platform this build runs on. A test build is a Mac everywhere, so that every platform
+/// tests Live, and names another one where that matters.
+pub(crate) const PLATFORM: &str = if cfg!(test) {
+    "macos"
+} else {
+    std::env::consts::OS
+};
+
 pub(super) fn explicit_value<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
     d: D,
 ) -> Result<Option<T>, D::Error> {
@@ -151,11 +226,38 @@ pub struct PersistedSettings {
     #[serde(default)]
     pub local_model: LocalModel,
     pub apple_speech_locale: Option<String>,
+    pub hosted_fallback: Option<HostedFallback>,
+    /// Off asks Scribe v3 to leave out filler words and false starts.
+    #[serde(default)]
+    pub scribe_keep_fillers: bool,
+    /// Off a Mac a stored Live is kept and has no effect.
+    #[serde(default)]
+    pub scribe_mode: HostedMode,
+    /// The same for Nova-3, so that each provider keeps its own choice.
+    #[serde(default)]
+    pub deepgram_mode: HostedMode,
+    /// Off opts every Deepgram request out of model training.
+    #[serde(default)]
+    pub deepgram_share_audio: bool,
     pub push_to_talk_shortcut: String,
     pub fallback_shortcut: Option<String>,
+    /// The model the user chose. It names a removed model with no replacement until the user
+    /// chooses another one.
     pub provider_id: String,
+    /// The stored row still names Scribe v2, so `provider_id` is an unacknowledged move to
+    /// Scribe v3. Output only: input that names this field is refused, and it is never stored.
+    #[serde(skip_deserializing, skip_serializing_if = "std::ops::Not::not")]
+    pub moved_from_scribe_v2: bool,
     pub provider_key_statuses: BTreeMap<String, String>,
     pub provider_key_saved: BTreeMap<String, bool>,
+    /// The saved Groq choice, from its own table. With `Legacy` the Groq entries of the two maps
+    /// above describe that item. The stored row always describes the speech item.
+    #[serde(skip)]
+    pub(crate) groq_slot: Option<GroqSlot>,
+    /// Whether Echo knows a saved Anthropic key, from the same table. No speech model uses it, so
+    /// the maps above never name it.
+    #[serde(skip)]
+    pub(crate) anthropic_key_saved: bool,
     pub phrasebook_terms: Vec<String>,
     #[serde(default)]
     pub language_mode: LanguageMode,
@@ -196,6 +298,11 @@ impl Default for PersistedSettings {
             transcription_source: TranscriptionSource::Hosted,
             local_model: LocalModel::default(),
             apple_speech_locale: None,
+            hosted_fallback: None,
+            scribe_keep_fillers: false,
+            scribe_mode: HostedMode::Regular,
+            deepgram_mode: HostedMode::Regular,
+            deepgram_share_audio: false,
             push_to_talk_shortcut: if cfg!(any(target_os = "windows", target_os = "linux")) {
                 "Control+Windows"
             } else {
@@ -204,10 +311,12 @@ impl Default for PersistedSettings {
             .into(),
             fallback_shortcut: Some("CommandOrControl+Shift+Space".into()),
             provider_id: "groq-whisper-turbo".into(),
+            moved_from_scribe_v2: false,
             provider_key_statuses: BTreeMap::new(),
-            provider_key_saved: ProviderId::ALL
-                .iter()
-                .map(|provider| (provider.as_str().into(), false))
+            groq_slot: None,
+            anthropic_key_saved: false,
+            provider_key_saved: ProviderId::accounts()
+                .map(|account| (account.into(), false))
                 .collect(),
             phrasebook_terms: Vec::new(),
             language_mode: LanguageMode::Automatic,
@@ -267,10 +376,38 @@ pub struct SettingsPatch {
         skip_serializing_if = "Option::is_none"
     )]
     pub apple_speech_locale: Option<String>,
+    #[serde(default, skip_serializing_if = "PatchValue::is_missing")]
+    pub hosted_fallback: PatchValue<HostedFallback>,
+    #[serde(
+        default,
+        deserialize_with = "explicit_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub scribe_keep_fillers: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "explicit_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub scribe_mode: Option<HostedMode>,
+    #[serde(
+        default,
+        deserialize_with = "explicit_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub deepgram_mode: Option<HostedMode>,
+    #[serde(
+        default,
+        deserialize_with = "explicit_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub deepgram_share_audio: Option<bool>,
     pub push_to_talk_shortcut: Option<String>,
     #[serde(default, skip_serializing_if = "PatchValue::is_missing")]
     pub fallback_shortcut: PatchValue<String>,
     pub provider_id: Option<String>,
+    /// Only native code knows what a provider answered, so a window can name neither map.
+    #[serde(skip)]
     pub provider_key_statuses: Option<BTreeMap<String, String>>,
     #[serde(skip)]
     pub provider_key_saved: Option<BTreeMap<String, bool>>,
@@ -356,6 +493,11 @@ pub enum SettingsField {
     TranscriptionSource,
     LocalModel,
     AppleSpeechLocale,
+    HostedFallback,
+    ScribeKeepFillers,
+    ScribeMode,
+    DeepgramMode,
+    DeepgramShareAudio,
     ProviderId,
     ProviderKeyStatuses,
     ProviderKeySaved,
@@ -411,6 +553,9 @@ pub struct TranscriptRecord {
     pub duration_ms: u64,
     pub provider_id: String,
     pub provider_model: Option<String>,
+    /// The Hosted model that failed before a local one wrote this text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback_from: Option<String>,
     pub language: Option<String>,
     pub prompt: Option<String>,
     pub timings: TranscriptTiming,
@@ -442,6 +587,10 @@ pub struct HistoryPage {
     pub purged: bool,
     pub revision: u64,
     pub records: Vec<StoredTranscript>,
+    /// By transcript ID, the text before the AI Correction that changed it. It stays out of
+    /// `TranscriptRecord`, which job results, the runtime state and the overlay also receive.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub originals: BTreeMap<String, String>,
     pub next_cursor: Option<HistoryCursor>,
     pub total_count: u64,
 }

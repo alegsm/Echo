@@ -27,12 +27,9 @@ const boundary = {
     }
     if (command === 'get_persisted_settings' && initializationFailure) throw new Error('Native settings unavailable');
     if (command === 'provider_api_key_presence') return { 'groq-whisper-turbo': credentialPresent };
-    if (command === 'set_provider_api_key' || command === 'delete_provider_api_key') {
+    if (command === 'delete_provider_api_key') {
       if (credentialFailure) throw new Error('Keychain operation failed.');
-      credentialPresent = command === 'set_provider_api_key';
-      eventListeners.get('echo-credentials-updated')?.({ payload: {
-        action: credentialPresent ? 'set' : 'delete', providerId: argumentsValue.providerId
-      } });
+      eventListeners.get('echo-credentials-updated')?.({ payload: { action: 'delete', providerId: argumentsValue.providerId } });
     }
     if (command === 'find_provider_api_key') {
       if (searchOutcome === 'found') settingsRevision += 1;
@@ -243,15 +240,17 @@ test('backend credential events refresh dashboard presence once per successful s
   });
   try {
     await dashboard.getSnapshot();
-    await dashboard.setProviderApiKey('groq-whisper-turbo', '<redacted>');
+    // The key editor speaks to Rust itself. The runtime learns about a saved key from the event.
+    credentialPresent = true;
+    eventListeners.get('echo-credentials-updated')({ payload: { action: 'set', providerId: 'groq-whisper-turbo' } });
     expect(notifications).toHaveLength(1);
     expect(await presenceRefreshes[0]).toEqual({ 'groq-whisper-turbo': true });
-    await dashboard.deleteProviderApiKey('groq-whisper-turbo');
+    credentialPresent = false;
+    await dashboard.deleteProviderApiKey('xai-stt');
     expect(notifications).toHaveLength(2);
     expect(await presenceRefreshes[1]).toEqual({ 'groq-whisper-turbo': false });
     credentialFailure = true;
-    await expect(dashboard.setProviderApiKey('groq-whisper-turbo', '<redacted>')).rejects.toThrow('Keychain');
-    await expect(dashboard.deleteProviderApiKey('groq-whisper-turbo')).rejects.toThrow('Keychain');
+    await expect(dashboard.deleteProviderApiKey('xai-stt')).rejects.toThrow('Keychain');
     expect(notifications).toHaveLength(2);
   } finally {
     credentialFailure = false;
@@ -369,6 +368,7 @@ async function waitFor(predicate) {
 
 // Keep: the public runtime distinguishes rejected credentials from transient failures.
 test.each([
+  ['hosted_model_required', 'hosted_model_required'],
   ['provider_credential_rejected', 'missing_provider_key'],
   ['missing_provider_key', 'missing_provider_key'],
   ['provider_timeout', 'provider_timeout'],
@@ -422,8 +422,8 @@ test.each(['missing-fallback', 'unregister'])('shortcut %s failure has distinct 
   }
 });
 
-// Keep: only the overlay (hotkeyOwner) listens for host recycle requests and unlistens on dispose.
-test('overlay runtime listens for echo-overlay-recycle, dashboard does not, and dispose unlistens', async () => {
+// Keep: only the overlay (hotkeyOwner) listens for host recycle requests and ended corrections, and unlistens on dispose.
+test('overlay runtime listens for echo-overlay-recycle and echo-correction-ended, dashboard does not, and dispose unlistens', async () => {
   const dashboard = createRuntime({ hotkeyOwner: false });
   const overlay = createRuntime({ hotkeyOwner: true });
   const dashboardEvents = [];
@@ -434,13 +434,15 @@ test('overlay runtime listens for echo-overlay-recycle, dashboard does not, and 
     await dashboard.getSnapshot();
     await overlay.getSnapshot();
     expect(listenerSets.get('echo-overlay-recycle')?.size).toBe(1);
+    expect(listenerSets.get('echo-correction-ended')?.size).toBe(1);
 
     eventListeners.get('echo-overlay-recycle')?.({ payload: undefined });
-    expect(overlayEvents).toEqual([{ type: 'recycle_requested' }]);
+    expect(overlayEvents).toEqual([{ type: 'recycle_requested', carried: { sequence: expect.any(Number), namings: [] } }]);
     expect(dashboardEvents).toEqual([]);
 
     await overlay.dispose();
     expect(listenerSets.has('echo-overlay-recycle')).toBe(false);
+    expect(listenerSets.has('echo-correction-ended')).toBe(false);
     eventListeners.get('echo-overlay-recycle')?.({ payload: undefined });
     expect(overlayEvents).toHaveLength(1);
   } finally {

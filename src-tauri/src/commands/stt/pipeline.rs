@@ -1,4 +1,5 @@
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use tauri::{AppHandle, Manager};
@@ -7,60 +8,245 @@ use crate::audio::{
     ArtifactReleaseDisposition, ArtifactReleaseRequest, DesktopAudioCapture, TrustedCaptureOwner,
 };
 use crate::providers::{self, TranscriptionRequest, TranscriptionResult};
+use crate::services::credentials::polish::{KeyRef, ResolvedKey};
 use crate::services::dictation::{
     replacements::Matcher, ActiveJob, DictationCompletion, DispatchGate, FrozenJobSettings,
-    JobRequest, SttJobError,
+    JobRequest, SttJobError, SttJobErrorCode,
 };
 use crate::services::runtime::{EchoErrorCode, EchoRuntime};
 use crate::services::transcription_jobs::TranscriptionJobs;
+use crate::storage::UsagePurpose;
 
 use super::errors::*;
 use super::events::{emit_job, emit_state, JobEvent};
 use super::persistence::{persist_success, SuccessfulTranscription};
-use super::settings::resolve_credential;
+use super::settings::resolve_key_at_start;
 use super::TranscribeArtifactResult;
 
+pub(super) type ProviderResult = Result<TranscriptionResult, providers::ProviderError>;
+
+type RecordRefusal = Box<dyn Fn(KeyRef) + Send + Sync>;
+
 /// Per-dictation API key cell. Holds no `Debug`, `Display` or `Serialize` impls so the key
-/// cannot reach logs, errors or events, and drops when the dictation ends.
+/// cannot reach logs, errors or events, and drops when the dictation ends. It holds one key at most:
+/// a dictation never goes on with another one.
 #[derive(Default)]
 pub(super) struct DictationCredential {
-    slot: tauri::async_runtime::Mutex<Option<Arc<CachedApiKey>>>,
+    kept: std::sync::Mutex<Option<Arc<ResolvedKey>>>,
+    /// Held while the store is read, so requests that need the key together share one read.
+    reading: tauri::async_runtime::Mutex<()>,
+    accepted: std::sync::Mutex<Option<KeyRef>>,
+    record_refusal: Option<RecordRefusal>,
+    lifetime: std::sync::Mutex<Lifetime>,
+    /// A local model transcribes the whole dictation if this key fails.
+    yields_to_local: AtomicBool,
+    /// Whether any request has started.
+    sent: AtomicBool,
+    /// Runs after a request was allowed and before it starts, so a test can hold it there.
+    #[cfg(test)]
+    pub(super) before_request: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
+    /// Runs after a request found this cell open and before it uses the kept key or reads one.
+    #[cfg(test)]
+    pub(super) found_open: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
-pub(super) struct CachedApiKey(String);
-
-impl CachedApiKey {
-    pub(super) fn as_str(&self) -> &str {
-        &self.0
-    }
+/// Whether a dictation may still read the store or start a request.
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+enum Lifetime {
+    /// It may read one key, once, and use it for as long as that is the saved one.
+    #[default]
+    OneKey,
+    /// The one read could not reach the store. Every request fails like that one.
+    Unreadable,
+    /// No more. Every request fails like one without a key.
+    Closed,
 }
 
 impl DictationCredential {
+    pub(super) fn recording(refusal: impl Fn(KeyRef) + Send + Sync + 'static) -> Self {
+        Self {
+            record_refusal: Some(Box::new(refusal)),
+            ..Self::default()
+        }
+    }
+
+    /// Drops every answer that is still open when the key fails, because the local model then
+    /// transcribes the whole dictation. Without one, speech that was already sent counts.
+    pub(super) fn yield_to_local(&self) {
+        self.yields_to_local.store(true, Ordering::Release);
+    }
+
+    fn yields_to_local(&self) -> bool {
+        self.yields_to_local.load(Ordering::Acquire)
+    }
+
+    /// Whether any request has started. After a request failed for want of a key, the answer
+    /// never changes, because no request starts from then on.
+    pub(super) fn has_sent(&self) -> bool {
+        self.sent.load(Ordering::Acquire)
+    }
+
+    /// Records that the provider refused `key` during a live dictation.
+    pub(super) fn refused(&self, key: KeyRef) {
+        if let Some(record) = &self.record_refusal {
+            record(key);
+        }
+    }
+
+    /// Drops the key and reads no other.
+    pub(super) fn retire(&self) {
+        *self.lifetime.lock().expect("key lifetime lock") = Lifetime::Closed;
+        self.kept.lock().expect("kept key lock").take();
+    }
+
+    /// Whether the kept key is still the saved one. Without a kept key nothing was answered.
+    pub(super) fn is_current(&self) -> bool {
+        let kept = self.kept.lock().expect("kept key lock").clone();
+        kept.is_none_or(|key| key.is_current())
+    }
+
+    fn lifetime(&self) -> Lifetime {
+        *self.lifetime.lock().expect("key lifetime lock")
+    }
+
+    pub(super) fn accepted(&self) -> Option<KeyRef> {
+        *self.accepted.lock().expect("accepted key lock")
+    }
+
+    /// Runs one request with `key`, unless the key is no longer the saved one. When the provider
+    /// refuses the key, permission to correct with it ends before this returns, so no recovery
+    /// can run first. No later request starts then.
+    pub(super) async fn send<F: Future<Output = ProviderResult>>(
+        &self,
+        key: Arc<ResolvedKey>,
+        request: impl FnOnce(Arc<ResolvedKey>) -> F,
+        failed: impl FnOnce(providers::ProviderError) -> SttJobError,
+    ) -> Result<TranscriptionResult, SttJobError> {
+        if !key.is_current() {
+            self.drop_key(&key);
+            return Err(missing_key());
+        }
+        #[cfg(test)]
+        if let Some(hold) = self.before_request.get() {
+            hold();
+        }
+        let answer = self.until_closed(&key, request(Arc::clone(&key))).await;
+        let result = answer.ok_or_else(|| {
+            self.drop_key(&key);
+            missing_key()
+        })?;
+        match &result {
+            Ok(_) if self.yields_to_local() && !key.is_current() => {
+                self.drop_key(&key);
+                return Err(missing_key());
+            }
+            Ok(_) => *self.accepted.lock().expect("accepted key lock") = Some(key.reference()),
+            Err(error) if error.code == providers::ProviderErrorCode::CredentialRejected => {
+                key.refuse(|refused| {
+                    // Recording waits for the settings database. No request may take the key then.
+                    self.drop_key(&key);
+                    if let Some(record) = &self.record_refusal {
+                        record(refused);
+                    }
+                });
+                self.drop_key(&key);
+            }
+            Err(_) => {}
+        }
+        result.map_err(failed)
+    }
+
+    /// Starts `request` only while this cell is open. `retire` waits for the same lock, so once it
+    /// has returned no request starts, and none goes further if a local model takes over. The
+    /// request starts only if `key` is still the saved one. `is_current` reads that under the lock
+    /// every refusal and change of the key takes, so one that came first sends nothing, and a later
+    /// one meets a started request.
+    async fn until_closed<T>(
+        &self,
+        key: &ResolvedKey,
+        request: impl Future<Output = T>,
+    ) -> Option<T> {
+        let mut request = std::pin::pin!(request);
+        let mut started = false;
+        std::future::poll_fn(|context| {
+            let lifetime = self.lifetime.lock().expect("key lifetime lock");
+            let closed = *lifetime == Lifetime::Closed;
+            let ends = if started {
+                closed && self.yields_to_local()
+            } else {
+                closed || !key.is_current()
+            };
+            if ends {
+                return std::task::Poll::Ready(None);
+            }
+            started = true;
+            self.sent.store(true, Ordering::Release);
+            request.as_mut().poll(context).map(Some)
+        })
+        .await
+    }
+
+    /// The key this dictation uses, read from the store once. A kept key that is no longer the
+    /// saved one fails this request and every later one like a missing key.
     pub(super) async fn resolve_with<F, Fut>(
         &self,
         fetch: F,
-    ) -> Result<Arc<CachedApiKey>, SttJobError>
+    ) -> Result<Arc<ResolvedKey>, SttJobError>
     where
         F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<String, SttJobError>>,
+        Fut: Future<Output = Result<ResolvedKey, SttJobError>>,
     {
-        let mut slot = self.slot.lock().await;
-        if let Some(key) = slot.as_ref() {
-            return Ok(Arc::clone(key));
+        let _reading = self.reading.lock().await;
+        let kept = {
+            // The cell closes before it drops its key. Seen under this lock, it is open without a
+            // key only until its first read.
+            let lifetime = self.lifetime.lock().expect("key lifetime lock");
+            match *lifetime {
+                Lifetime::OneKey => {}
+                Lifetime::Unreadable => return Err(credential_unavailable()),
+                Lifetime::Closed => return Err(missing_key()),
+            }
+            self.kept.lock().expect("kept key lock").clone()
+        };
+        #[cfg(test)]
+        if let Some(hold) = self.found_open.get() {
+            hold();
         }
-        let key = Arc::new(CachedApiKey(fetch().await?));
-        *slot = Some(Arc::clone(&key));
+        if let Some(key) = kept {
+            if key.is_current() {
+                return Ok(key);
+            }
+            self.drop_key(&key);
+            return Err(missing_key());
+        }
+        let key = Arc::new(fetch().await.inspect_err(|error| {
+            self.end(match error.code {
+                SttJobErrorCode::CredentialUnavailable => Lifetime::Unreadable,
+                _ => Lifetime::Closed,
+            });
+        })?);
+        *self.kept.lock().expect("kept key lock") = Some(Arc::clone(&key));
+        if self.lifetime() == Lifetime::Closed {
+            // The fallback took over during the read.
+            self.drop_key(&key);
+            return Err(missing_key());
+        }
         Ok(key)
     }
 
-    pub(super) async fn clear(&self, rejected: &Arc<CachedApiKey>) {
-        let mut slot = self.slot.lock().await;
-        if slot
-            .as_ref()
-            .is_some_and(|cached| Arc::ptr_eq(cached, rejected))
-        {
-            *slot = None;
+    fn end(&self, end: Lifetime) {
+        let mut lifetime = self.lifetime.lock().expect("key lifetime lock");
+        if *lifetime == Lifetime::OneKey {
+            *lifetime = end;
         }
+    }
+
+    fn drop_key(&self, stale: &Arc<ResolvedKey>) {
+        self.end(Lifetime::Closed);
+        self.kept
+            .lock()
+            .expect("kept key lock")
+            .take_if(|kept| Arc::ptr_eq(kept, stale));
     }
 }
 
@@ -69,15 +255,19 @@ pub(super) async fn transcribe_strict_wav(
     client: &reqwest::Client,
     credential: &DictationCredential,
     settings: FrozenJobSettings,
-    request: TranscriptionRequest,
+    request: (TranscriptionRequest, UsagePurpose),
     can_dispatch: DispatchGate,
 ) -> Result<TranscriptionResult, SttJobError> {
+    let (request, purpose) = request;
+    let usage = &settings.usage;
+    let provider = settings.hosted_provider()?;
     transcribe_strict_wav_with(
         credential,
         can_dispatch,
-        || resolve_credential(app, settings.clone()),
+        || resolve_key_at_start(app, settings.clone()),
         |api_key| async move {
-            providers::transcribe(client, settings.provider_id, &request, api_key.as_str()).await
+            let (key, measured) = (api_key.as_str(), (usage, purpose));
+            providers::transcribe_strict(client, provider, &request, key, measured).await
         },
     )
     .await
@@ -91,9 +281,9 @@ pub(super) async fn transcribe_strict_wav_with<R, RFut, T, TFut>(
 ) -> Result<TranscriptionResult, SttJobError>
 where
     R: FnOnce() -> RFut,
-    RFut: Future<Output = Result<String, SttJobError>>,
-    T: FnOnce(Arc<CachedApiKey>) -> TFut,
-    TFut: Future<Output = Result<TranscriptionResult, providers::ProviderError>>,
+    RFut: Future<Output = Result<ResolvedKey, SttJobError>>,
+    T: FnOnce(Arc<ResolvedKey>) -> TFut,
+    TFut: Future<Output = ProviderResult>,
 {
     if !can_dispatch() {
         return Err(job_canceled());
@@ -102,14 +292,7 @@ where
     if !can_dispatch() {
         return Err(job_canceled());
     }
-    let result = send(Arc::clone(&api_key)).await;
-    if matches!(
-        &result,
-        Err(error) if error.code == providers::ProviderErrorCode::CredentialRejected
-    ) {
-        credential.clear(&api_key).await;
-    }
-    result.map_err(provider_error)
+    credential.send(api_key, send, provider_error).await
 }
 
 pub(super) fn build_transcription_request(
@@ -134,6 +317,7 @@ pub(super) fn build_wav_request(
         },
         prompt: settings.prompt.clone(),
         keyterms: settings.keyterms.clone(),
+        options: settings.options,
         diagnostics: settings.diagnostics,
     }
 }
@@ -346,13 +530,6 @@ pub(super) fn finish_failure<T>(
 ) -> Result<T, SttJobError> {
     if !jobs.complete_failure(job)? {
         return finish_canceled(app, job);
-    }
-    if matches!(
-        error.code,
-        crate::services::dictation::SttJobErrorCode::MissingProviderKey
-            | crate::services::dictation::SttJobErrorCode::ProviderCredentialRejected
-    ) {
-        super::settings::persist_provider_status(app, &job.settings, "invalid");
     }
     let snapshot = app
         .state::<EchoRuntime>()

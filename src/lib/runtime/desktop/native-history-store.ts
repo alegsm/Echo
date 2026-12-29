@@ -1,4 +1,4 @@
-import type { TranscriptRecord } from '#lib/core/transcript.ts';
+import type { HistoryEntry } from '#lib/core/transcript.ts';
 import type {
   HistoryCursor,
   HistoryCommittedEvent,
@@ -38,12 +38,15 @@ class NativeHistoryStore {
     else this.unlisten = pendingUnlisten;
   }
 
-  async list(limit: number) {
+  async list(limit: number): Promise<HistoryEntry[]> {
     const requestedLimit = Math.max(0, Math.floor(limit));
     if (requestedLimit === 0) return [];
-    const records = await this.loadPages(requestedLimit);
+    const { records, originals } = await this.loadPages(requestedLimit);
     this.remember(records);
-    return records.map((entry) => entry.record);
+    return records.map(({ record }) => {
+      const originalText = originals.get(record.id);
+      return originalText === undefined ? record : { ...record, originalText };
+    });
   }
 
   async findRecord(id: string) {
@@ -108,8 +111,9 @@ class NativeHistoryStore {
     for (const record of records) this.records.set(record.record.id, record);
   }
 
-  private async loadPages(limit: number, retry = 0): Promise<RevisedTranscript[]> {
+  private async loadPages(limit: number, retry = 0): Promise<{ records: RevisedTranscript[]; originals: Map<string, string> }> {
     const records: RevisedTranscript[] = [];
+    const originals = new Map<string, string>();
     let cursor: HistoryCursor | undefined;
     let revision: number | undefined;
     while (records.length < limit) {
@@ -123,10 +127,11 @@ class NativeHistoryStore {
       this.historyRevision = page.revision;
       this.totalCount = page.totalCount;
       records.push(...page.records);
+      for (const [id, text] of Object.entries(page.originals ?? {})) originals.set(id, text);
       cursor = page.nextCursor;
       if (!cursor || page.records.length === 0) break;
     }
-    return records;
+    return { records, originals };
   }
 
   private async reloadSummary() {

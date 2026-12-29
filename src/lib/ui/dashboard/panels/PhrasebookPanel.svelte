@@ -5,6 +5,7 @@
 <script lang="ts">
   import { tick, untrack } from 'svelte';
   import { createPhrasebookController, type PhrasebookState } from './phrasebook-controller';
+  import { phrasebookLine, watchPhrasebookFit, type PhrasebookFitState } from './phrasebook-fit';
   import { initialReplacementsState, type ReplacementsState } from './replacements-controller';
   import ReplacementsPanel from './ReplacementsPanel.svelte';
   import { getDashboardContext } from '../context.js';
@@ -22,6 +23,8 @@
     tick, focusInput: () => document.querySelector<HTMLInputElement>('[name="phrasebook-term"]')?.focus(),
     removeButtons: () => [...document.querySelectorAll<HTMLButtonElement>('.phrasebook-panel .term-list button')]
   });
+  const fitState = $state<PhrasebookFitState>({});
+  $effect(watchPhrasebookFit(ctx, fitState));
   let count = $derived(terms().length);
   let countLabel = $derived(`${count} ${count === 1 ? 'term' : 'terms'}`);
 </script>
@@ -35,7 +38,10 @@
       </div>
     {/snippet}
   </PageHeader>
-  <p class="explanation">Terms suggest spellings for Hosted transcription. Replacements work with both Hosted and Local.</p>
+  <div class="explanation">
+    <p>Terms suggest spellings for Hosted transcription. Replacements work with both Hosted and Local.</p>
+    <p role="status">{editor.selected ? '' : phrasebookLine(fitState.fit)}</p>
+  </div>
   {#if editor.selected}
     <ReplacementsPanel {editor} />
   {:else}
@@ -83,6 +89,7 @@
   .views button:hover { color: var(--echo-fg); }
   .views button[aria-pressed='true'] { background: var(--echo-fill-3); color: var(--echo-fg); }
   .explanation { margin: -6px 4px 0; color: var(--echo-fg-2); font: var(--t-meta); text-shadow: var(--echo-field-halo); }
+  .explanation p { margin: 0; }
   .add-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 10px; align-items: center; }
   .icon-field { position: relative; min-width: 0; }
   .icon-field input { padding-left: 38px; }

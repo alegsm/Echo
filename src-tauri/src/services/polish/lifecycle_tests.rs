@@ -613,6 +613,18 @@ impl Fixture {
         let event = self.dispatch(action, id, previous);
         self.settled(event.sequence)
     }
+    /// Installs `id` from a synthetic download, with nothing imported beside it.
+    fn download(&mut self, id: ModelId) -> Envelope {
+        fs::remove_dir_all(self.path("polish")).unwrap();
+        let store = self.service.fixture();
+        let archive = store.mock_archive();
+        let mock = store.transport.clone();
+        mock.push(200, vec![Some("model".into())], &[]);
+        mock.push(200, vec![Some(archive)], &[]);
+        let installed = self.apply(Action::Download, id, &self.status());
+        assert!(installed.models[id].installed, "{installed:?}");
+        installed
+    }
     fn activate(&self, id: ModelId, previous: &Envelope, valid: bool) -> Envelope {
         let start = self.dispatch(Action::Use, id, previous);
         let listener = self.mock_socket();
@@ -891,54 +903,90 @@ fn interrupted_transfer_relaunch_inspects_without_truncating_then_resumes_or_rem
 
 #[test]
 fn hosted_use_requires_a_reaped_runner_and_never_resumes_after_local_use() {
-    use crate::services::credentials::{
-        polish::{fixture_saved, Provider},
-        tests::CountingStore,
-    };
-    for valid in [false, true] {
-        let f = Fixture::synthetic(|_| {});
-        let db = crate::storage::test_support::initialized(&f.path("db"));
-        let store = CountingStore::default();
-        let credentials = CredentialService::new(store.clone());
-        credentials.polish.bind(&f.service);
-        let proof = fixture_saved(
-            &credentials,
-            &db,
-            &f.engine,
-            Provider::Groq,
-            Source::Dedicated,
-        );
-        store.reset_calls();
-        let hosted = |status: &Envelope| {
-            f.service.use_hosted(
-                &credentials,
-                HostedModel::Qwen,
-                Source::Dedicated,
-                &status.generation,
-                proof.clone(),
-            )
-        };
-        let installed = f.setup();
-        let active = f.activate(ModelId::Onivo, &installed, true);
-        assert_eq!(hosted(&active).unwrap_err(), "busy");
-        let stopped = f.action(Action::Stop, &active);
-        assert!(stopped.selected);
-        let selected = hosted(&stopped).unwrap();
-        assert!(selected.active_model_id.is_none() && selected.selected_model_id.is_none());
-        let frozen = f.service.ready().unwrap();
-        fs::remove_file(f.path("started")).unwrap();
-        let local = f.activate(ModelId::Onivo, &selected, valid);
-        assert!(frozen.cancel.cancelled());
-        assert_eq!(local.selected, valid);
-        let old = local.hosted.unwrap();
-        assert!(!old.active);
-        let revoked = f
-            .service
-            .revoke_hosted(&local.generation, &old.grant_id)
-            .unwrap();
-        assert!(revoked.hosted.is_none());
-        assert_eq!(revoked.selected, valid);
-        assert_eq!(f.service.ready().is_some(), valid);
-        assert!(store.calls().is_empty());
+    use super::super::Dispatch;
+    use crate::providers::keys::KeyAddress::{Anthropic, GroqLegacy, OpenAi};
+    use crate::services::credentials::{polish::fixture_saved, tests::CountingStore};
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let mut rows = 0;
+    for (id, valid) in [
+        (ModelId::Onivo, false),
+        (ModelId::Onivo, true),
+        (ModelId::S1, false),
+        (ModelId::S1, true),
+    ] {
+        for (model, address) in [
+            (HostedModel::Gpt, GroqLegacy),
+            (HostedModel::Haiku, Anthropic),
+            (HostedModel::Luna, OpenAi),
+        ] {
+            let case = format!("{id:?}, valid {valid}, {model:?}");
+            let mut f = Fixture::synthetic(|_| {});
+            let installed = if id == ModelId::Onivo {
+                f.setup()
+            } else {
+                f.download(id)
+            };
+            let db = Arc::new(crate::storage::test_support::initialized(&f.path("db")));
+            let store = CountingStore::default();
+            let credentials = CredentialService::new(store.clone());
+            credentials.polish.bind(&f.service);
+            let proof = fixture_saved(&credentials, &db, &f.engine, address);
+            store.reset_calls();
+            let sent = Arc::new(AtomicUsize::new(0));
+            let count = sent.clone();
+            f.service.mock_transport(Arc::new(move |_| {
+                count.fetch_add(1, SeqCst);
+                Box::pin(async { Err(()) })
+            }));
+            // Both runs of the frozen handle use this job, so only the permission differs.
+            let dictate = |ready: &Arc<Ready>| {
+                let job = Dispatch {
+                    markers: Some(db.clone()),
+                    ..Dispatch::fixture()
+                };
+                let next = ready.correct_for("we open the green door", vec![], Some("en"), job);
+                assert!(tauri::async_runtime::block_on(next).is_none(), "{case}");
+            };
+            let hosted = |status: &Envelope| {
+                f.service
+                    .use_hosted(&credentials, &db, model, &status.generation, proof.clone())
+            };
+            let active = f.activate(id, &installed, true);
+            assert_eq!(active.active_model_id, Some(id), "{case}");
+            let pid = f.service.pid().unwrap();
+            assert_eq!(hosted(&active).unwrap_err(), "busy", "{case}");
+            let stopped = f.apply(Action::Stop, id, &active);
+            assert_eq!(stopped.selected_model_id, Some(id), "{case}");
+            let selected = hosted(&stopped).unwrap();
+            f.assert_reaped(pid);
+            assert!(selected.active_model_id.is_none() && selected.selected_model_id.is_none());
+            assert_eq!(selected.hosted.as_ref().unwrap().model_id, model, "{case}");
+            let frozen = f.service.ready().unwrap();
+            dictate(&frozen);
+            assert_eq!(store.read_accounts(), [address.account()], "{case}");
+            assert_eq!(sent.load(SeqCst), 1, "{case}");
+            store.reset_calls();
+            fs::remove_file(f.path("started")).unwrap();
+            let local = f.activate(id, &selected, valid);
+            assert!(frozen.cancel.cancelled(), "{case}");
+            let kept = valid.then_some(id);
+            assert_eq!(local.selected_model_id, kept, "{case}");
+            assert_eq!(local.selected, kept == Some(ModelId::Onivo), "{case}");
+            let old = local.hosted.unwrap();
+            assert!(!old.active, "{case}");
+            let revoked = f
+                .service
+                .revoke_hosted(&local.generation, &old.grant_id)
+                .unwrap();
+            assert!(revoked.hosted.is_none(), "{case}");
+            assert_eq!(revoked.selected_model_id, kept, "{case}");
+            assert_eq!(f.service.ready().is_some(), valid, "{case}");
+            dictate(&frozen);
+            assert!(store.calls().is_empty(), "{case}");
+            assert_eq!(sent.load(SeqCst), 1, "{case}");
+            rows += 1;
+        }
     }
+    // Two local models that start or fail to start, against three hosted models.
+    assert_eq!(rows, 12);
 }

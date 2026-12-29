@@ -1,3 +1,4 @@
+use super::setup::drop_stream;
 use super::telemetry::*;
 use super::*;
 
@@ -7,7 +8,7 @@ const BACKEND_EVENT_BATCH: usize = 32;
 
 impl<Backend: CaptureBackend> AudioActor<Backend> {
     pub(super) fn drain_capture(&mut self) {
-        let Some(mut active) = self.active.take() else {
+        let Some(mut active) = self.active.take_if(|active| active.staged.is_none()) else {
             return;
         };
         let before = active.stored_segment_count;
@@ -24,7 +25,9 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
             }
         }
         let artifact_id = active.artifact_id.clone();
-        let closed = active.stored_segment_count > before
+        // The pieces of a live recording wait for its end.
+        let closed = active.live().is_none()
+            && active.stored_segment_count > before
             && self.gate.is_current(active.reservation.generation);
         self.active = Some(active);
         match result {
@@ -192,7 +195,14 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
         let Some(active) = self.active.as_ref() else {
             return;
         };
-        let elapsed = self.now().duration_since(active.capture_started_at);
+        if let Some(staged) = &active.staged {
+            // Its audio is finished only when the overlay asks for that, never by a limit.
+            if self.now() >= staged.expires_at {
+                self.cancel_active(CaptureErrorCode::CaptureCancelled, "stage_expired");
+            }
+            return;
+        }
+        let elapsed = active.elapsed(self.now());
         if active.phase == CapturePhase::WaitingForFirstCallback
             && elapsed >= self.policy.first_callback_timeout
         {
@@ -217,7 +227,13 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
         let Some(active) = self.active.as_ref() else {
             return;
         };
-        if elapsed >= self.policy.maximum_capture_duration {
+        // A live dictation that failed for good ends its capture, once that can be sealed. The
+        // error then shows where a finished recording would show its text.
+        let is_over = active.live().is_some_and(|live| live.capture_over())
+            && active.phase == CapturePhase::Recording
+            && elapsed >= self.policy.minimum_capture_duration
+            && active.buffer.stats().1 >= self.policy.minimum_sample_count;
+        if is_over || elapsed >= self.policy.maximum_capture_duration {
             let request = StopCapture {
                 owner: active.reservation.owner.clone(),
                 intent_id: active.reservation.intent_id.clone(),
@@ -285,7 +301,7 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
         self.artifacts.discard_owner(&owner);
     }
 
-    pub(super) fn cancel_active(&mut self, code: CaptureErrorCode, outcome: &'static str) {
+    pub(super) fn cancel_active(&mut self, mut code: CaptureErrorCode, outcome: &'static str) {
         let Some(mut active) = self.active.take() else {
             return;
         };
@@ -293,23 +309,27 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
             .artifacts
             .discard(&active.reservation.owner, &active.artifact_id)
             .is_ok();
+        if let Some(live) = active.live() {
+            live.cancel();
+        }
+        if code == CaptureErrorCode::CaptureCancelled
+            && self.gate.is_recopy(active.reservation.generation)
+        {
+            // The second press hides its own discard but never a fault of the device.
+            drop_stream(&mut active, outcome);
+            if let Some(fault) = active.fault() {
+                active.interrupted = true;
+                code = fault;
+            }
+        }
         self.gate.release(active.reservation.generation);
         self.last_error = Some(code);
         self.emit_terminal(&active, outcome, Some(code), CapturePhase::Idle);
         if let Some(observer) = active.diagnostics.as_ref() {
             emit_device_snapshot(observer, "before_cancel");
         }
-        emit_stream_drop(active.diagnostics.as_ref(), outcome);
-        drop(active.stream.take());
-        emit_stream_dropped(active.diagnostics.as_ref());
-        if code == CaptureErrorCode::CaptureCancelled
-            && discarded
-            && !active.interrupted
-            && !matches!(
-                active.buffer.latched_event(),
-                Some(BackendEvent::StreamError(..))
-            )
-        {
+        drop_stream(&mut active, outcome);
+        if code == CaptureErrorCode::CaptureCancelled && discarded && active.fault().is_none() {
             self.cancelled_generation = Some(active.reservation.generation);
         }
         if let Some(observer) = active.diagnostics {

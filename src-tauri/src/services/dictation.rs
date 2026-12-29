@@ -1,12 +1,18 @@
 pub(crate) mod corrections;
+pub(crate) mod fallback;
+mod hosted_drafts;
+pub(crate) mod hosted_wait;
 mod incremental;
+pub(crate) mod live;
 pub(crate) mod replacements;
 mod stitching;
-use corrections::{Choices, Corrections, Published};
+pub(crate) mod usage;
+use corrections::{Choices, Corrections, HostedAnswer, Published};
+pub(crate) use hosted_drafts::{AcceptDraft, DraftTag};
 use stitching::{Origin, Piece, Span};
 
 use replacements::{Matcher, Transcript};
-use stitching::{clean_seam, clean_seam_details, stitch, strip_edge_ellipses};
+use stitching::{clean_seam, stitch, strip_edge_ellipses};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -19,7 +25,8 @@ use serde::Serialize;
 
 use super::transcription_jobs::{job_canceled, TranscriptionJobs};
 use crate::audio::{NativeAudioArtifact, SegmentCutKind};
-use crate::providers::{ProviderId, TranscriptionResult};
+use crate::providers::{live as live_providers, ProviderId, TranscriptionResult};
+use crate::storage::UsagePurpose;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -39,6 +46,8 @@ pub enum SttJobErrorCode {
     JobCanceled,
     TooManyJobs,
     UnsupportedProvider,
+    /// Hosted is active with a removed model, so the user must choose another one.
+    HostedModelRequired,
     MissingProviderKey,
     CredentialUnavailable,
     ProviderCredentialRejected,
@@ -65,6 +74,9 @@ pub struct SttJobError {
     pub message: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recovery: Option<LocalRecovery>,
+    /// Why the local fallback of a Hosted recording produced no text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<fallback::Failure>,
 }
 
 #[derive(Clone, Eq, PartialEq, Serialize)]
@@ -73,6 +85,9 @@ pub struct LocalRecovery {
     pub destination_epoch: u64,
     pub token: String,
     pub expires_in_ms: u64,
+    /// The retry repeats the local fallback of a Hosted recording.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub fallback: bool,
 }
 
 impl std::fmt::Debug for LocalRecovery {
@@ -94,6 +109,7 @@ impl SttJobError {
             retryable,
             message,
             recovery: None,
+            fallback: None,
         }
     }
 
@@ -103,6 +119,15 @@ impl SttJobError {
             SttJobStage::Settings,
             false,
             "Transcription job identifiers are invalid.",
+        )
+    }
+
+    pub const fn hosted_model_required() -> Self {
+        Self::new(
+            SttJobErrorCode::HostedModelRequired,
+            SttJobStage::Settings,
+            false,
+            "Choose a transcription model in Transcription > Hosted models.",
         )
     }
 }
@@ -125,22 +150,63 @@ pub enum LanguageContext {
 #[derive(Clone, Debug)]
 pub struct FrozenJobSettings {
     pub(crate) voice_isolation: bool,
-    pub(crate) correction: Option<super::polish::Instructions>,
+    /// The permitted model and its instructions when the recording started, or `None` while AI
+    /// Correction was off. A later choice changes nothing for this recording.
+    pub(crate) correction: Option<super::polish::Correction>,
     pub(crate) activity: super::local_engine::Activity,
     pub(crate) local: Option<Arc<super::local_engine::Engine>>,
-    pub provider_id: ProviderId,
+    /// The saved local fallback when the recording started. Only a Hosted recording has one.
+    pub(crate) fallback: Option<crate::storage::HostedFallback>,
+    /// The Hosted model, or `None` when a Local engine transcribes.
+    pub provider_id: Option<ProviderId>,
+    /// Whether the live version of that model receives the recording while the user speaks.
+    pub live: bool,
+    /// The key that was saved when a recording sent in pieces started. No other key may carry it,
+    /// and without one nothing of it is uploaded.
+    pub(crate) saved_key: Option<super::credentials::polish::KeyRef>,
     pub language_context: LanguageContext,
     /// Recognition and History evidence, independent of Polish preferences.
     pub language: Option<String>,
     pub prompt: Option<String>,
     pub keyterms: Vec<String>,
+    pub options: crate::providers::RequestOptions,
     pub paste_after_transcription: bool,
     pub restore_clipboard: bool,
     /// Frozen from the Debug log setting; lets the provider layer write level records.
     pub diagnostics: bool,
+    /// Shared by everything that still belongs to this recording, whichever engine runs it.
+    pub(crate) usage: usage::RecordingUsage,
 }
 
 impl FrozenJobSettings {
+    /// The provider this job may upload to. A Local job has none.
+    pub(crate) fn hosted_provider(&self) -> Result<ProviderId, SttJobError> {
+        self.provider_id
+            .filter(|_| self.local.is_none())
+            .ok_or_else(SttJobError::invalid)
+    }
+
+    /// A Hosted job with a saved local fallback sends each piece once and repeats nothing.
+    pub(crate) fn has_fallback(&self) -> bool {
+        self.fallback.is_some() && self.local.is_none()
+    }
+
+    fn model(&self) -> &'static str {
+        match (&self.local, self.provider_id) {
+            (Some(engine), _) => engine.model(),
+            (None, Some(provider)) => match provider {
+                ProviderId::ElevenLabsScribeV3 if self.live => live_providers::scribe::MODEL,
+                ProviderId::DeepgramNova3 if self.live => live_providers::deepgram::MODEL,
+                provider => provider.model(),
+            },
+            (None, None) => "",
+        }
+    }
+
+    fn local_correction(&self) -> Option<super::polish::Local> {
+        self.correction.as_ref()?.local()
+    }
+
     fn for_recognition(&self) -> Self {
         Self {
             correction: None,
@@ -170,15 +236,17 @@ async fn local_run(
     engine: &super::local_engine::Engine,
     audio: Arc<[u8]>,
     gate: DispatchGate,
+    usage: &usage::RecordingUsage,
+    purpose: UsagePurpose,
 ) -> Result<TranscriptionResult, SttJobError> {
-    // Engine::run checks admission before enqueue, the worker checks again
+    // Engine::transcribe checks admission before enqueue, the worker checks again
     // before writing PCM and then checks liveness when returning its reply.
     // Once dispatched, preserve the reply across a pause. Cancellation still
     // stops the engine and fences result acceptance in SegmentState.
     let queued = std::sync::atomic::AtomicBool::new(false);
     let sent = std::sync::atomic::AtomicBool::new(false);
     let transcript = engine
-        .run(
+        .transcribe(
             audio,
             Arc::new(move || {
                 use std::sync::atomic::Ordering;
@@ -193,6 +261,8 @@ async fn local_run(
                 }
                 true
             }),
+            usage.clone(),
+            purpose,
         )
         .await?;
     Ok(TranscriptionResult {
@@ -204,6 +274,15 @@ async fn local_run(
     })
 }
 
+const fn no_speech() -> SttJobError {
+    SttJobError::new(
+        SttJobErrorCode::InvalidAudio,
+        SttJobStage::Provider,
+        true,
+        "The recording contained no confident speech.",
+    )
+}
+
 pub(crate) const TRANSCRIPTION_GAP: &str = "[Transcription gap]";
 const MAX_SEGMENTS: usize = crate::audio::MAXIMUM_SEGMENTS;
 const MAX_SEAM_REPAIRS: usize = 3;
@@ -211,6 +290,14 @@ const REPAIR_DURATION_LIMIT_MS: u64 = 60_000;
 
 type ProviderFuture<'a> =
     Pin<Box<dyn Future<Output = Result<TranscriptionResult, SttJobError>> + Send + 'a>>;
+/// The key of a live dictation. It is read once.
+pub(crate) type KeyFuture<'a> = Pin<
+    Box<
+        dyn Future<Output = Result<Arc<super::credentials::polish::ResolvedKey>, SttJobError>>
+            + Send
+            + 'a,
+    >,
+>;
 pub(crate) type DispatchGate = Arc<dyn Fn() -> bool + Send + Sync>;
 pub(crate) type SegmentPublisher = Arc<dyn Fn(PartialTranscriptEvent) + Send + Sync>;
 
@@ -231,6 +318,10 @@ pub(crate) struct PartialTranscriptEvent {
     pub changed_words: Option<Vec<std::ops::Range<usize>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<PartialTranscriptStatus>,
+    /// Present while a hosted model may correct the drafts of this recording. `text` is then all of
+    /// the text, and nothing else of that recording is a delta.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draft: Option<DraftTag>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -244,11 +335,14 @@ pub(crate) enum PartialTranscriptStatus {
 #[derive(Clone, Debug)]
 pub(crate) struct DictationCompletion {
     pub edit: Option<super::polish::Edit>,
+    pub correction_notice: Option<super::polish::Notice>,
     pub corrections: Choices,
     pub gap_ranges: Vec<std::ops::Range<usize>>,
     pub provider: TranscriptionResult,
     pub partial: bool,
     pub credential_rejected: bool,
+    /// The key the provider last accepted for this recording. Local models have none.
+    pub credential: Option<super::credentials::polish::KeyRef>,
     pub has_speech: bool,
     pub stop_to_transcript_ms: u128,
 }
@@ -274,6 +368,50 @@ pub(crate) trait SegmentProvider: Send + Sync {
         audio: NativeAudioArtifact,
         can_dispatch: DispatchGate,
     ) -> ProviderFuture<'_>;
+
+    /// The key behind the last accepted request.
+    fn accepted_key(&self) -> Option<super::credentials::polish::KeyRef> {
+        None
+    }
+
+    /// Whether the key behind the replies so far is still the saved one.
+    fn key_is_current(&self) -> bool {
+        true
+    }
+
+    /// Whether any request of this recording has started. A provider that does not say counts as one
+    /// that has.
+    fn has_sent(&self) -> bool {
+        true
+    }
+
+    /// The local fallback took over. The key is dropped, and no request may read another.
+    fn retire(&self) {}
+
+    /// Reads the key of a live dictation, which has no other request. `saved` is the key that Echo
+    /// knew as the saved one when the recording started. If Echo has seen it change since, nothing
+    /// is read. If the read itself shows a change, the key it found is not returned. Echo cannot
+    /// see that another program replaced a key it had not read since its own start.
+    fn live_key(
+        &self,
+        _settings: FrozenJobSettings,
+        _saved: Option<super::credentials::polish::KeyRef>,
+    ) -> KeyFuture<'_> {
+        Box::pin(async { Err(SttJobError::invalid()) })
+    }
+
+    /// The provider refused the key during a live dictation.
+    fn refuse_key(&self, _key: super::credentials::polish::KeyRef) {}
+
+    /// What the user is told about a live dictation that ended with `code`.
+    fn live_error(&self, code: SttJobErrorCode) -> SttJobError {
+        SttJobError::new(
+            code,
+            SttJobStage::Provider,
+            false,
+            "The transcription provider failed.",
+        )
+    }
 }
 
 pub(crate) type StartJob = Arc<dyn Fn(&JobRequest) -> Result<ActiveJob, SttJobError> + Send + Sync>;
@@ -284,7 +422,12 @@ struct PairRepair {
 }
 
 struct SegmentState {
+    /// Present when this dictation is sent while the user speaks.
+    stream: Option<live::Stream>,
     live: incremental::Live,
+    drafts: hosted_drafts::Regular,
+    /// What the release may use in place of a request of its own.
+    accepted: Option<hosted_drafts::Accepted>,
     preview: Transcript,
     published: Published,
     release_base: Option<Published>,
@@ -312,13 +455,16 @@ struct SegmentState {
     next_published_ordinal: u32,
     silent_ordinals: BTreeSet<u32>,
     dispatchers: Vec<std::task::Waker>,
+    /// Set once, when the local model replaces the provider. No provider request starts or
+    /// counts after it.
+    fallback: Option<fallback::Start>,
 }
 
 /// One capture's provider work. Only release may consume its final result.
 pub(crate) struct SegmentedDictation {
     pub(crate) polish_diagnostics: std::sync::OnceLock<super::polish::Diagnostics>,
     pub(crate) polish_markers: std::sync::OnceLock<super::credentials::polish::Markers>,
-    pub(crate) polish: std::sync::OnceLock<Arc<super::polish::Ready>>,
+    pub(crate) fallback: std::sync::OnceLock<fallback::Fallback>,
     replacements: std::sync::OnceLock<Arc<Matcher>>,
     resumed_engine: std::sync::OnceLock<Arc<super::local_engine::Engine>>,
     request: JobRequest,
@@ -329,7 +475,14 @@ pub(crate) struct SegmentedDictation {
     state: Mutex<SegmentState>,
     changed: tauri::async_runtime::Sender<()>,
     changes: tauri::async_runtime::Mutex<tauri::async_runtime::Receiver<()>>,
+    #[cfg(test)]
+    pub(crate) preview_hold: Mutex<Option<PreviewHold>>,
 }
+
+/// Keeps the next preview task from running until a test lets it go. The task drops the sender
+/// it is given when it ends.
+#[cfg(test)]
+pub(crate) type PreviewHold = tokio::sync::oneshot::Receiver<tokio::sync::oneshot::Sender<()>>;
 
 impl SegmentedDictation {
     #[cfg(test)]
@@ -353,7 +506,7 @@ impl SegmentedDictation {
         Arc::new(Self {
             polish_diagnostics: Default::default(),
             polish_markers: Default::default(),
-            polish: Default::default(),
+            fallback: Default::default(),
             replacements: Default::default(),
             resumed_engine: Default::default(),
             request,
@@ -362,7 +515,10 @@ impl SegmentedDictation {
             start_job,
             publish_segment,
             state: Mutex::new(SegmentState {
+                stream: None,
                 live: Default::default(),
+                drafts: Default::default(),
+                accepted: None,
                 preview: Transcript::default(),
                 published: Default::default(),
                 release_base: None,
@@ -387,9 +543,12 @@ impl SegmentedDictation {
                 next_published_ordinal: 0,
                 silent_ordinals: BTreeSet::new(),
                 dispatchers: Vec::new(),
+                fallback: None,
             }),
             changed,
             changes: tauri::async_runtime::Mutex::new(changes),
+            #[cfg(test)]
+            preview_hold: Default::default(),
         })
     }
 
@@ -414,11 +573,28 @@ impl SegmentedDictation {
             state.sealed = audio.is_complete;
             return Ok(());
         }
+        if let Some(stream) = &state.stream {
+            // The provider hears it another way. What is kept here is for the local model, which
+            // gets the whole recording or nothing.
+            if state.fallback.is_some() && stream.lost_audio() {
+                stream.end_capture();
+                state.error = Some(self.provider.live_error(SttJobErrorCode::InvalidAudio));
+                state.accepted = None;
+                state.sealed = audio.is_complete;
+                return Ok(());
+            }
+            state.seen = audio.segments.len();
+            state.audio = Some(audio.clone());
+            state.sealed = audio.is_complete;
+            let _ = self.changed.try_send(());
+            return Ok(());
+        }
         if audio.is_complete && state.job.is_none() {
             match (self.start_job)(&self.request) {
                 Ok(job) => state.job = Some(job),
                 Err(error) => {
                     state.error = Some(error);
+                    state.accepted = None;
                     Self::wake_dispatchers(&mut state);
                     state.sealed = true;
                     return Ok(());
@@ -430,6 +606,10 @@ impl SegmentedDictation {
             return Ok(());
         }
         for segment in &audio.segments[state.seen..] {
+            if state.fallback.is_some() {
+                // The local run reads the kept pieces when the recording is complete.
+                break;
+            }
             if let Some(bytes) = &segment.bytes {
                 state.pending += 1;
                 let run = Arc::clone(self);
@@ -440,8 +620,10 @@ impl SegmentedDictation {
                 });
             } else {
                 state.silent_ordinals.insert(segment.ordinal);
+                state.withdraw_draft(segment.ordinal);
             }
         }
+        state.speak(None);
         state.audio = Some(audio.clone());
         state.seen = audio.segments.len();
         if audio.is_complete {
@@ -474,6 +656,7 @@ impl SegmentedDictation {
         let mut state = self.state.lock().expect("dictation state lock");
         state.suspended = true;
         state.interrupted = true;
+        state.accepted = None;
         state.live.seal();
         Self::wake_dispatchers(&mut state);
     }
@@ -501,7 +684,7 @@ impl SegmentedDictation {
         let blocked = deferred.clone();
         let gate = Arc::new(move || {
             let state = run.state.lock().expect("dictation state lock");
-            if !Self::accepts_chunk(&state)
+            if !Self::accepts_dispatch(&state)
                 || repair.is_some_and(|i| !Self::accepts_repair(&state, i))
                 || run.jobs.is_cancelled(&job).unwrap_or(true)
             {
@@ -526,7 +709,7 @@ impl SegmentedDictation {
         };
         let (job, settings) = {
             let mut state = self.state.lock().expect("dictation state lock");
-            if !Self::accepts_chunk(&state) {
+            if !Self::accepts_dispatch(&state) {
                 state.pending -= 1;
                 self.cleanup_canceled(&state);
                 let _ = self.changed.try_send(());
@@ -534,9 +717,10 @@ impl SegmentedDictation {
             }
             if state.job.is_none() {
                 match (self.start_job)(&self.request) {
-                    Ok(job) => state.job = Some(job),
+                    Ok(job) => self.start_drafts(&mut state, job),
                     Err(error) => {
                         state.error = Some(error);
+                        state.accepted = None;
                         Self::wake_dispatchers(&mut state);
                         state.pending -= 1;
                         let _ = self.changed.try_send(());
@@ -576,11 +760,18 @@ impl SegmentedDictation {
                 break;
             }
             let outcome = match self.resumed_engine.get().or(settings.local.as_ref()) {
-                Some(engine) => local_run(engine, bytes.clone(), gate).await,
+                Some(engine) => {
+                    let (usage, purpose) = (&settings.usage, UsagePurpose::Segment);
+                    local_run(engine, bytes.clone(), gate, usage, purpose).await
+                }
                 None => {
-                    self.provider
-                        .transcribe(settings.clone(), bytes.clone(), gate)
-                        .await
+                    let request = self
+                        .provider
+                        .transcribe(settings.clone(), bytes.clone(), gate);
+                    let Some(outcome) = self.until_fallback(request).await else {
+                        break;
+                    };
+                    outcome
                 }
             };
             // A denied preflight did not send audio or consume a retry.
@@ -591,6 +782,9 @@ impl SegmentedDictation {
             result = Some(outcome);
             {
                 let mut state = self.state.lock().expect("dictation state lock");
+                if settings.has_fallback() && self.replace_provider(&job, &mut state, &result) {
+                    break;
+                }
                 // Failed and quiet attempts report no provider timer; count the call's wall time.
                 state.provider_ms += match &result {
                     Some(Ok(result)) => result.provider_ms,
@@ -606,22 +800,27 @@ impl SegmentedDictation {
                 {
                     result = Some(Ok(TranscriptionResult {
                         transcript: String::new(),
-                        provider_id: Some(settings.provider_id),
-                        provider_model: settings.provider_id.model(),
+                        provider_id: settings.hosted_provider().ok(),
+                        provider_model: settings.model(),
                         provider_ms: 0,
                         edges: None,
                     }));
                     break;
                 }
                 Some(Err(error)) if error.code == SttJobErrorCode::JobCanceled => break,
-                Some(Err(error)) if attempt == 0 && error.retryable => {
+                Some(Err(error)) if attempt == 0 && error.retryable && !settings.has_fallback() => {
                     let state = self.state.lock().expect("dictation state lock");
                     attempt += 1;
                     if !state.interrupted
                         && Self::accepts_chunk(&state)
                         && !self.jobs.is_cancelled(&job).unwrap_or(true)
                     {
-                        self.publish_status(&job, ordinal, PartialTranscriptStatus::Retrying);
+                        self.publish_status(
+                            &job,
+                            &state,
+                            ordinal,
+                            PartialTranscriptStatus::Retrying,
+                        );
                     }
                 }
                 _ => break,
@@ -632,22 +831,31 @@ impl SegmentedDictation {
             state.pending -= 1;
             if state.canceled || self.jobs.is_cancelled(&job).unwrap_or(true) {
                 state.canceled = true;
+                state.accepted = None;
                 state.results.clear();
                 Self::wake_dispatchers(&mut state);
-            } else if Self::accepts_chunk(&state) {
+            } else if Self::accepts_dispatch(&state) {
                 match result {
                     Some(Ok(result)) => {
                         if retried && !state.interrupted {
-                            self.publish_status(&job, ordinal, PartialTranscriptStatus::Recovered);
+                            self.publish_status(
+                                &job,
+                                &state,
+                                ordinal,
+                                PartialTranscriptStatus::Recovered,
+                            );
                         }
                         state.results.insert(ordinal, Arc::new(result));
+                        state.withdraw_draft(ordinal);
                         self.publish_contiguous_results(&job, &mut state)
                     }
                     Some(Err(error)) => {
+                        // Whatever follows, no draft was the whole text.
+                        state.accepted = None;
                         if error.code == SttJobErrorCode::JobCanceled {
                             state.canceled = true;
                             Self::wake_dispatchers(&mut state);
-                        } else if settings.local.is_some() {
+                        } else if settings.local.is_some() || self.never_had_a_key(&error) {
                             state.error = Some(error);
                             state.results.clear();
                             Self::wake_dispatchers(&mut state);
@@ -658,8 +866,14 @@ impl SegmentedDictation {
                                     | SttJobErrorCode::ProviderCredentialRejected
                             );
                             state.failures.insert(ordinal);
+                            state.withdraw_draft(ordinal);
                             if !state.interrupted {
-                                self.publish_status(&job, ordinal, PartialTranscriptStatus::Gap);
+                                self.publish_status(
+                                    &job,
+                                    &state,
+                                    ordinal,
+                                    PartialTranscriptStatus::Gap,
+                                );
                             }
                             self.publish_contiguous_results(&job, &mut state)
                         }
@@ -673,20 +887,37 @@ impl SegmentedDictation {
         }
     }
 
-    fn publish_status(&self, job: &ActiveJob, ordinal: u32, status: PartialTranscriptStatus) {
-        self.jobs.publish_if_live(job, || {
-            (self.publish_segment)(PartialTranscriptEvent {
-                session_id: self.request.session_id.clone(),
-                job_sequence: job.job_sequence,
-                dictation_id: self.request.intent_id.clone(),
-                ordinal,
-                text: String::new(),
-                status: Some(status),
-                changed_words: None,
-                corrections: None,
-                can_correct: None,
-            })
-        });
+    /// Whether `error` says that this recording has no key and nothing of it was sent. No request
+    /// can follow then, so it ends with that error and not with a gap.
+    fn never_had_a_key(&self, error: &SttJobError) -> bool {
+        error.code == SttJobErrorCode::MissingProviderKey
+            && error.stage == SttJobStage::Credential
+            && !self.provider.has_sent()
+    }
+
+    fn publish_status(
+        &self,
+        job: &ActiveJob,
+        state: &SegmentState,
+        ordinal: u32,
+        status: PartialTranscriptStatus,
+    ) {
+        let event = PartialTranscriptEvent {
+            session_id: self.request.session_id.clone(),
+            job_sequence: job.job_sequence,
+            dictation_id: self.request.intent_id.clone(),
+            ordinal,
+            text: String::new(),
+            status: Some(status),
+            changed_words: None,
+            corrections: None,
+            can_correct: None,
+            draft: None,
+        };
+        match &state.drafts.preview {
+            Some(preview) => preview.note(event),
+            None => (self.jobs).publish_if_live(job, || (self.publish_segment)(event)),
+        }
     }
 
     fn active_matcher(&self) -> Option<&Matcher> {
@@ -696,30 +927,21 @@ impl SegmentedDictation {
             .filter(|matcher| matcher.enabled())
     }
 
-    fn correction<'a>(
-        &'a self,
-        job: &'a ActiveJob,
-    ) -> Option<(
-        &'a Arc<super::polish::Ready>,
-        &'a super::polish::Instructions,
-    )> {
-        self.polish.get().zip(job.settings.correction.as_ref())
-    }
-
-    fn local_correction(&self, job: &ActiveJob) -> Option<super::polish::Local> {
-        let (ready, instructions) = self.correction(job)?;
-        ready.local(instructions)
-    }
-
     fn publish_contiguous_results(self: &Arc<Self>, job: &ActiveJob, state: &mut SegmentState) {
         if state.interrupted {
             return;
         }
-        if let Some(local) = self.local_correction(job) {
+        if let Some(local) = job.settings.local_correction() {
             self.notify_local(job, state, local);
             return;
         }
-        let matcher = self.active_matcher();
+        // With drafts every event is the whole text, also when there are no Replacements.
+        let preview = state.drafts.preview.clone();
+        let matcher = match &preview {
+            Some(_) => self.replacements.get().map(Arc::as_ref),
+            None => self.active_matcher(),
+        };
+        let mut speech = None;
         loop {
             let ordinal = state.next_published_ordinal;
             let chunk = if state.failures.contains(&ordinal) {
@@ -733,6 +955,15 @@ impl SegmentedDictation {
                 break;
             };
             state.next_published_ordinal += 1;
+            let ordinal = preview
+                .as_ref()
+                .map_or(ordinal, |preview| preview.next_ordinal());
+            // A piece without words adds none, however long it is. Beyond a limit it would take the
+            // text before it away.
+            let is_empty = chunk.is_some_and(|chunk| strip_edge_ellipses(chunk).is_empty());
+            if preview.is_some() && is_empty {
+                continue;
+            }
             let mut corrections = None;
             let (text, changed_words) = if let Some(matcher) = matcher {
                 let Some((text, ranges)) = state.preview.publish(
@@ -742,6 +973,8 @@ impl SegmentedDictation {
                     &mut state.published,
                     &mut corrections,
                 ) else {
+                    // With drafts, a piece that ends up here was too long to show.
+                    state.drafts.lacks_piece = true;
                     continue;
                 };
                 (text, Some(ranges))
@@ -762,31 +995,37 @@ impl SegmentedDictation {
                 (TRANSCRIPTION_GAP.to_string(), None)
             };
             if !text.is_empty() {
-                if matcher.is_none() && self.correction(job).is_some() {
+                if matcher.is_none() && job.settings.correction.is_some() {
                     state.published.append(ordinal, &text);
                 }
-                self.jobs.publish_if_live(job, || {
-                    (self.publish_segment)(PartialTranscriptEvent {
-                        session_id: self.request.session_id.clone(),
-                        job_sequence: job.job_sequence,
-                        dictation_id: self.request.intent_id.clone(),
-                        ordinal,
-                        text,
-                        changed_words,
-                        corrections,
-                        can_correct: Some(matcher.is_some() || self.correction(job).is_some()),
-                        status: None,
-                    })
-                });
+                let event = PartialTranscriptEvent {
+                    session_id: self.request.session_id.clone(),
+                    job_sequence: job.job_sequence,
+                    dictation_id: self.request.intent_id.clone(),
+                    ordinal,
+                    text,
+                    changed_words,
+                    corrections,
+                    can_correct: Some(matcher.is_some() || job.settings.correction.is_some()),
+                    status: None,
+                    draft: None,
+                };
+                if preview.is_some() {
+                    speech = Some(event);
+                } else {
+                    self.jobs
+                        .publish_if_live(job, || (self.publish_segment)(event));
+                }
             }
         }
+        state.speak(speech);
     }
 
     async fn wait_for_capacity<F: Future>(&self, acquire: impl Fn() -> F) -> Option<F::Output> {
         let mut capacity = None;
         std::future::poll_fn(|context| {
             let mut state = self.state.lock().expect("dictation state lock");
-            if !Self::accepts_chunk(&state) {
+            if !Self::accepts_dispatch(&state) {
                 return std::task::Poll::Ready(None);
             }
             if state.suspended {
@@ -815,6 +1054,10 @@ impl SegmentedDictation {
         !state.canceled && state.error.is_none()
     }
 
+    fn accepts_dispatch(state: &SegmentState) -> bool {
+        Self::accepts_chunk(state) && state.fallback.is_none()
+    }
+
     fn register_dispatcher(state: &mut SegmentState, waker: &std::task::Waker) {
         if !state.dispatchers.iter().any(|saved| saved.will_wake(waker)) {
             state.dispatchers.push(waker.clone());
@@ -840,8 +1083,12 @@ impl SegmentedDictation {
         let mut state = self.state.lock().expect("dictation state lock");
         if state.error.is_none() && !state.canceled {
             state.error = Some(error);
+            state.accepted = None;
             state.audio = None;
             state.results.clear();
+            if let Some(stream) = &state.stream {
+                stream.cancel();
+            }
             Self::wake_dispatchers(&mut state);
         }
         let _ = self.changed.try_send(());
@@ -850,6 +1097,10 @@ impl SegmentedDictation {
     pub(crate) fn cancel(&self) {
         let mut state = self.state.lock().expect("dictation state lock");
         state.canceled = true;
+        state.accepted = None;
+        if let Some(stream) = &state.stream {
+            stream.cancel();
+        }
         if let Some(engine) = self.resumed_engine.get() {
             engine.stop();
         }
@@ -892,6 +1143,7 @@ impl SegmentedDictation {
                     .get()
                     .cloned()
                     .or_else(|| self.job().and_then(|job| job.settings.local))
+                    .filter(|_| !self.fell_back())
                 {
                     engine.finish().await?;
                 }
@@ -902,7 +1154,10 @@ impl SegmentedDictation {
         if let Some(engine) = self.resumed_engine.get() {
             job.settings.local = Some(engine.clone());
         }
-        if completion.partial && audio.metadata.duration_ms < REPAIR_DURATION_LIMIT_MS {
+        if completion.partial
+            && !job.settings.has_fallback()
+            && audio.metadata.duration_ms < REPAIR_DURATION_LIMIT_MS
+        {
             let (whole, provider_elapsed) = self
                 .until_canceled(async {
                     let _permit = self.jobs.provider_permit().await;
@@ -918,7 +1173,11 @@ impl SegmentedDictation {
                     }
                     let started = Instant::now();
                     let result = match &job.settings.local {
-                        Some(engine) => local_run(engine, audio.whole_wav(), can_dispatch).await,
+                        Some(engine) => {
+                            let usage = &job.settings.usage;
+                            let audio = audio.whole_wav();
+                            local_run(engine, audio, can_dispatch, usage, UsagePurpose::Whole).await
+                        }
                         None => {
                             self.provider
                                 .transcribe_whole(
@@ -953,18 +1212,25 @@ impl SegmentedDictation {
                     completion.gap_ranges.clear();
                     completion.partial = false;
                     completion.credential_rejected = false;
+                    completion.credential = self.provider.accepted_key();
                     completion.has_speech = true;
                     for ordinal in &state.failures {
-                        self.publish_status(&job, *ordinal, PartialTranscriptStatus::Recovered);
+                        self.publish_status(
+                            &job,
+                            &state,
+                            *ordinal,
+                            PartialTranscriptStatus::Recovered,
+                        );
                     }
                 }
             }
             completion.provider.provider_ms = state.provider_ms;
         }
-        if let Some(engine) = &job.settings.local {
+        // The fallback has finished its own engine already.
+        if let Some(engine) = job.settings.local.as_ref().filter(|_| !self.fell_back()) {
             engine.finish().await?;
         }
-        if let Some(local) = self.local_correction(&job) {
+        if let Some(local) = job.settings.local_correction() {
             self.finish_local(&job, local, spans, &mut completion)
                 .await?;
             completion.stop_to_transcript_ms = audio
@@ -972,13 +1238,17 @@ impl SegmentedDictation {
                 .map_or(0, |stop| stop.elapsed().as_millis());
             return Ok((job, completion));
         }
-        let published = self
-            .state
-            .lock()
-            .map_err(|_| SttJobError::invalid())?
-            .release_base
-            .take()
-            .unwrap_or_default();
+        let (published, drafts, accepted) = {
+            let mut state = self.state.lock().map_err(|_| SttJobError::invalid())?;
+            let published = state.release_base.take().unwrap_or_default();
+            (published, state.drafts.leave(), state.accepted.take())
+        };
+        if let Some(turn) = drafts {
+            // The stop ended them. A request of theirs still holds the model until it is dropped,
+            // and the final text would find it taken. Whoever takes their results is not awaited.
+            let _taken = self.until_canceled(turn.acquire()).await?;
+            turn.close();
+        }
         let protected = match self.active_matcher() {
             Some(matcher) => matcher.final_with_offsets(
                 &mut completion.provider.transcript,
@@ -990,9 +1260,9 @@ impl SegmentedDictation {
         };
         {
             use super::polish::{Evaluation, Skip};
-            let ready = self.correction(&job);
+            let correction = job.settings.correction.as_ref();
             let mut evaluation = Evaluation::new(
-                ready.map(|(ready, _)| ready.as_ref()),
+                correction.map(|correction| correction.ready.as_ref()),
                 self.polish_diagnostics
                     .get()
                     .filter(|_| job.settings.diagnostics),
@@ -1003,9 +1273,9 @@ impl SegmentedDictation {
                 evaluation.skip(Skip::Partial);
             } else if !completion.gap_ranges.is_empty() {
                 evaluation.skip(Skip::Gaps);
-            } else if ready.is_none() {
+            } else if correction.is_none() {
                 evaluation.skip(Skip::Inactive);
-            } else if let (Some((ready, instructions)), Some(writes)) = (ready, protected) {
+            } else if let (Some(correction), Some(writes)) = (correction, protected) {
                 let fence = |check: &dyn Fn() -> bool| {
                     let Ok(state) = self.state.lock() else {
                         return false;
@@ -1017,28 +1287,47 @@ impl SegmentedDictation {
                         evaluation.watch_failed();
                     }
                 })?;
-                let mut pass = std::pin::pin!(ready.evaluate_for(
-                    &completion.provider.transcript,
-                    writes,
-                    super::polish::Language::for_job(&job.settings),
-                    instructions,
-                    super::polish::Dispatch {
-                        markers: self.polish_markers.get().cloned(),
-                        fence: &fence,
-                    },
-                    &mut evaluation,
-                ));
-                completion.edit = self
-                    .until_canceled(std::future::poll_fn(|cx| {
-                        if std::pin::Pin::new(&mut canceled).poll(cx).is_ready() {
-                            return std::task::Poll::Ready(Err(job_canceled()));
-                        }
-                        pass.as_mut().poll(cx).map(Ok)
-                    }))
-                    .await??;
+                self.still_finishes(&job, &mut canceled)?;
+                let text = &completion.provider.transcript;
+                if let Some(accepted) = accepted.filter(|last| last.answers(&job, text, &writes)) {
+                    completion.edit = accepted.edit;
+                    evaluation.reuse(completion.edit.is_some());
+                } else {
+                    evaluation.measure(&job.settings.usage);
+                    let mut pass = std::pin::pin!(correction.ready.evaluate_for(
+                        text,
+                        writes,
+                        super::polish::Language::for_job(&job.settings),
+                        &correction.instructions,
+                        super::polish::Dispatch {
+                            markers: self.polish_markers.get().cloned(),
+                            fence: &fence,
+                        },
+                        &mut evaluation,
+                    ));
+                    completion.edit = self
+                        .until_canceled(std::future::poll_fn(|cx| {
+                            if std::pin::Pin::new(&mut canceled).poll(cx).is_ready() {
+                                return std::task::Poll::Ready(Err(job_canceled()));
+                            }
+                            pass.as_mut().poll(cx).map(Ok)
+                        }))
+                        .await??;
+                }
+                // The last poll may have ended the job itself.
+                self.still_finishes(&job, &mut canceled)?;
+                let is_changed = completion.edit.is_some();
+                let activation = correction.ready.activation();
+                completion.corrections.hosted = activation
+                    .filter(|_| is_changed || evaluation.unchanged())
+                    .map(|activation| HostedAnswer {
+                        activation,
+                        is_changed,
+                    });
             } else {
                 evaluation.skip(Skip::ProtectionUnavailable);
             }
+            completion.correction_notice = evaluation.notice();
         }
         if let Some(edit) = &completion.edit {
             completion.corrections.polished = published.compose(
@@ -1058,7 +1347,8 @@ impl SegmentedDictation {
             || state.repairs_closed
             || state.duration_ms >= REPAIR_DURATION_LIMIT_MS
             || state.repairs.len() >= MAX_SEAM_REPAIRS
-            || !Self::accepts_chunk(state)
+            || !Self::accepts_dispatch(state)
+            || (state.job.as_ref()).is_some_and(|job| job.settings.has_fallback())
         {
             return;
         }
@@ -1083,13 +1373,6 @@ impl SegmentedDictation {
             {
                 continue;
             }
-            let prefix = stitch(
-                state
-                    .results
-                    .range(..=left)
-                    .map(|(_, result)| result.as_ref()),
-            );
-            let overlap = clean_seam_details(&prefix, &second.transcript).1;
             let missing_or_uncertain_edges = first
                 .provider_id
                 .is_some_and(|id| id.reports_edge_confidence())
@@ -1101,8 +1384,7 @@ impl SegmentedDictation {
                         .edges
                         .and_then(|edges| edges.first)
                         .is_some_and(|edge| edge.confident()));
-            if !overlap && pair[0].cut_kind != SegmentCutKind::Valley && !missing_or_uncertain_edges
-            {
+            if pair[0].cut_kind != SegmentCutKind::Valley && !missing_or_uncertain_edges {
                 continue;
             }
             let Some(bytes) = audio.pair_wav(left) else {
@@ -1176,7 +1458,10 @@ impl SegmentedDictation {
                         return (Err(job_canceled()), 0);
                     }
                     let outcome = match self.resumed_engine.get().or(job.settings.local.as_ref()) {
-                        Some(engine) => local_run(engine, bytes.clone(), gate).await,
+                        Some(engine) => {
+                            let (usage, purpose) = (&job.settings.usage, UsagePurpose::Repair);
+                            local_run(engine, bytes.clone(), gate, usage, purpose).await
+                        }
                         None => {
                             self.provider
                                 .transcribe_pair(
@@ -1203,6 +1488,7 @@ impl SegmentedDictation {
             if let Some((Err(error), _)) = &result {
                 if job.settings.local.is_some() {
                     state.error = Some(error.clone());
+                    state.accepted = None;
                     Self::wake_dispatchers(&mut state);
                 }
             }
@@ -1288,6 +1574,29 @@ impl SegmentedDictation {
         (ordinal == final_left).then_some(final_left)
     }
 
+    /// Whether the release of `job` may go on, asked anew. `canceled` is the watch of its correction.
+    fn still_finishes(
+        &self,
+        job: &ActiveJob,
+        canceled: &mut tokio::sync::oneshot::Receiver<()>,
+    ) -> Result<(), SttJobError> {
+        use tokio::sync::oneshot::error::TryRecvError;
+        {
+            let state = self.state.lock().map_err(|_| SttJobError::invalid())?;
+            if state.canceled {
+                return Err(job_canceled());
+            }
+            if let Some(error) = &state.error {
+                return Err(error.clone());
+            }
+        }
+        let is_watched = canceled.try_recv() == Err(TryRecvError::Empty);
+        if !is_watched || self.jobs.is_cancelled(job)? {
+            return Err(job_canceled());
+        }
+        Ok(())
+    }
+
     async fn until_canceled<T>(&self, future: impl Future<Output = T>) -> Result<T, SttJobError> {
         let mut future = Box::pin(future);
         std::future::poll_fn(|context| {
@@ -1324,12 +1633,15 @@ impl SegmentedDictation {
             }
             state.finishing = true;
         }
-        self.await_stitch().await
+        self.settle().await?;
+        if self.fell_back() {
+            return self.finish_with_fallback().await;
+        }
+        self.assemble()
     }
 
-    async fn await_stitch(
-        self: &Arc<Self>,
-    ) -> Result<(ActiveJob, DictationCompletion, Vec<Span>), SttJobError> {
+    /// Waits for the provider work that still counts, then for the last word on its key.
+    async fn settle(self: &Arc<Self>) -> Result<(), SttJobError> {
         let mut changes = self.changes.lock().await;
         loop {
             {
@@ -1350,59 +1662,74 @@ impl SegmentedDictation {
                     Self::retire_repairs(&mut state, keep);
                 }
                 if state.pending == 0 && state.repair_tasks == 0 {
-                    let job = state.job.clone().ok_or_else(SttJobError::invalid)?;
-                    let mut result = TranscriptionResult {
-                        transcript: String::new(),
-                        provider_id: job
-                            .settings
-                            .local
-                            .is_none()
-                            .then_some(job.settings.provider_id),
-                        provider_model: if let Some(engine) = &job.settings.local {
-                            engine.model()
-                        } else {
-                            job.settings.provider_id.model()
-                        },
-                        provider_ms: state.provider_ms,
-                        edges: None,
-                    };
-                    let pieces = Self::final_pieces(&state);
-                    let partial = !state.failures.is_empty();
-                    let credential_rejected = state.credential_rejected;
-                    let stopped = state.audio.as_ref().and_then(|audio| audio.stopped_at);
-                    drop(state);
-                    let (mut text, spans) = stitching::assemble(pieces);
-                    let has_speech = !spans.is_empty();
-                    if self.active_matcher().is_none() && self.local_correction(&job).is_none() {
-                        text.gaps.clear();
-                    }
-                    result.transcript = text.text;
-                    if result.transcript.is_empty() {
-                        return Err(SttJobError::new(
-                            SttJobErrorCode::InvalidAudio,
-                            SttJobStage::Provider,
-                            true,
-                            "The recording contained no confident speech.",
-                        ));
-                    }
-                    return Ok((
-                        job,
-                        DictationCompletion {
-                            edit: None,
-                            corrections: Default::default(),
-                            gap_ranges: text.gaps,
-                            provider: result,
-                            partial,
-                            credential_rejected,
-                            has_speech,
-                            stop_to_transcript_ms: stopped
-                                .map_or(0, |stop| stop.elapsed().as_millis()),
-                        },
-                        spans,
-                    ));
+                    self.check_final_key(&mut state);
+                    return Ok(());
                 }
             }
             changes.recv().await;
         }
+    }
+
+    fn assemble(&self) -> Result<(ActiveJob, DictationCompletion, Vec<Span>), SttJobError> {
+        let state = self.state.lock().map_err(|_| SttJobError::invalid())?;
+        if state.canceled {
+            return Err(job_canceled());
+        }
+        if let Some(error) = &state.error {
+            return Err(error.clone());
+        }
+        let job = state.job.clone().ok_or_else(SttJobError::invalid)?;
+        let mut result = TranscriptionResult {
+            transcript: String::new(),
+            provider_id: job.settings.hosted_provider().ok(),
+            provider_model: job.settings.model(),
+            provider_ms: state.provider_ms,
+            edges: None,
+        };
+        let fell_back = state.fallback.is_some();
+        let stream = state.stream.as_ref().filter(|_| !fell_back);
+        let heard = stream.map(|stream| stream.text().ok_or_else(SttJobError::invalid));
+        let heard = heard.transpose()?;
+        let pieces = Self::final_pieces(&state);
+        let partial = !state.failures.is_empty();
+        let credential_rejected = state.credential_rejected;
+        let stopped = state.audio.as_ref().and_then(|audio| audio.stopped_at);
+        drop(state);
+        // Local text proves nothing about a key the provider accepted before it failed.
+        let mut accepted = self.provider.accepted_key().filter(|_| !fell_back);
+        let (mut text, spans) = match heard {
+            Some((words, key)) => {
+                accepted = key;
+                let mut text = Transcript::default();
+                text.append(&words, false);
+                let spans = (!words.is_empty()).then(|| Span::whole(words.len()));
+                (text, Vec::from_iter(spans))
+            }
+            None => stitching::assemble(pieces),
+        };
+        let has_speech = !spans.is_empty();
+        if self.active_matcher().is_none() && job.settings.local_correction().is_none() {
+            text.gaps.clear();
+        }
+        result.transcript = text.text;
+        if result.transcript.is_empty() {
+            return Err(no_speech());
+        }
+        Ok((
+            job,
+            DictationCompletion {
+                edit: None,
+                correction_notice: None,
+                corrections: Default::default(),
+                gap_ranges: text.gaps,
+                provider: result,
+                partial,
+                credential_rejected,
+                credential: accepted,
+                has_speech,
+                stop_to_transcript_ms: stopped.map_or(0, |stop| stop.elapsed().as_millis()),
+            },
+            spans,
+        ))
     }
 }

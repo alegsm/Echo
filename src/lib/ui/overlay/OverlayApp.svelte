@@ -6,11 +6,11 @@
   import { TONE_SPEED, TONE_COLOR, resolveTonePose } from './state-tone';
   import { createOverlayWindowController } from './overlay-window.svelte';
   import { reduceShell, retainsPreviewWindow } from './overlay-shell-phase';
-  import { createOverlayController, initialOverlayState, overlayAtRest, overlayPresentation, errorLabels } from './overlay-controller';
+  import { createOverlayController, initialOverlayState, overlayAtRest, overlayPresentation, errorLabels, fallbackStatus } from './overlay-controller';
   import { cancelStyleCacheFlush, flushStyleCache } from './style-cache-flush';
-  import { localLabel, providerOptions } from '#lib/core/settings.ts';
+  import { chooseModel, liveModel, localLabel, selectedProvider } from '#lib/core/settings.ts';
   import { createEchoRuntime } from '#lib/runtime/runtime.ts';
-  import type { EchoRuntime } from '#lib/core/types.ts';
+  import type { CarriedState, EchoRuntime } from '#lib/core/types.ts';
 
   let { createRuntime = createEchoRuntime }: { createRuntime?: typeof createEchoRuntime } = $props();
 
@@ -40,21 +40,23 @@
     onError: (message) => {
       viewState.actionError = message;
       showTerminalStateTemporarily();
+      controller.placementFailed();
     }
   });
   const expanded = $derived(overlayWindow.expanded);
 
   const presentation = $derived(overlayPresentation(viewState));
-  const retainedPreview = $derived(Boolean(presentation.recoveryNotice) || Boolean(presentation.warningText) || Boolean(viewState.transcriptionNotice) || Boolean(viewState.copyNotice) || retainsPreviewWindow(viewState.shell, Boolean(viewState.preview.text)));
+  const retainedPreview = $derived(Boolean(presentation.recoveryNotice) || Boolean(presentation.warningText || viewState.slowCompany || viewState.awaitsSlowText) || Boolean(viewState.transcriptionNotice) || Boolean(viewState.copyNotice) || Boolean(viewState.fallbackNotice || viewState.fallbackText) || retainsPreviewWindow(viewState.shell, Boolean(viewState.preview.text)));
   const isBusy = $derived(presentation.isBusy);
   const isLoading = $derived(presentation.isLoading);
   const hasVisibleError = $derived(presentation.hasVisibleError);
   const hasVisibleSuccess = $derived(presentation.hasVisibleSuccess);
   const statusTone = $derived(presentation.statusTone);
-  const activeProvider = $derived(providerOptions.find((provider) => provider.id === viewState.snapshot.activeProviderId));
+  const activeProvider = $derived((viewState.snapshot.live && liveModel(viewState.snapshot.activeProviderId))
+    || selectedProvider({ providerId: viewState.snapshot.activeProviderId }));
   const currentModelText = $derived(
     viewState.snapshot.transcriptionSource === 'local' ? localLabel(viewState.snapshot.localModel, viewState.snapshot.appleSpeechLocale) :
-    activeProvider ? `${activeProvider.label} / ${activeProvider.model}` : viewState.snapshot.activeProviderId
+    activeProvider ? `${activeProvider.label} / ${activeProvider.model}` : chooseModel
   );
   const activityText = $derived(presentation.activityText);
   const windowRadius = $derived(expanded ? '28px' : retainedPreview ? '0px' : '999px');
@@ -65,6 +67,8 @@
   const haloProps = $derived(resolveTonePose(statusTone));
 
   const ariaStatusText = $derived.by(() => {
+    const fallback = fallbackStatus(viewState);
+    if (fallback !== undefined) return fallback;
     if (viewState.actions.recovery?.interrupted && !isBusy) return '';
     if (viewState.snapshot.state === 'recording') return 'Recording';
     if (viewState.snapshot.state === 'transcribing') return 'Transcribing';
@@ -81,6 +85,7 @@
   const styleCacheAtRest = $derived(overlayAtRest(viewState) && !expanded);
 
   let navigating = $state(false);
+  let surface = $state<ReturnType<typeof OverlaySurface>>();
   // The live preview and its morphs keep the voice pulse; notices, warnings and errors do not.
   const levelVisible = $derived(documentVisible && !navigating && !expanded
     && viewState.snapshot.state === 'recording' && !hasVisibleError && !presentation.recoveryNotice
@@ -89,7 +94,8 @@
 
   const controller = createOverlayController(viewState, {
     levelVisible: () => levelVisible,
-    previewSuppressed: () => expanded || !documentVisible,
+    previewSuppressed: () => expanded || !documentVisible || navigating,
+    isPainted: (words) => surface?.isPainted(words) ?? false,
     reducedMotion: () => reducedMotion, refreshPreviewWindow, clearTerminalStateTimer, showTerminalStateTemporarily
   });
   const { handleRuntimeEvent } = controller;
@@ -97,13 +103,13 @@
   // Own the expiry timer only while this document can display the voice pulse.
   $effect.pre(() => controller.syncLevelVisibility());
 
-  async function recycleOverlay() {
+  async function recycleOverlay(carried?: CarriedState) {
     if (!mounted || !overlayAtRest(viewState) || !overlayWindow.atRest) return;
     unsubscribeRuntime?.();
     unsubscribeRuntime = undefined;
     flushAfterDictation = false;
     if (typeof document !== 'undefined') cancelStyleCacheFlush(document);
-    overlayWindow.markResumed();
+    overlayWindow.markResumed(carried);
     clearTerminalStateTimer();
     controller.dispose();
     const currentRuntime = runtime;
@@ -126,19 +132,19 @@
       controller.syncLevelVisibility();
       controller.motionChanged();
     };
-    const hidePage = () => { navigating = true; controller.syncLevelVisibility(); };
+    const hidePage = () => { navigating = true; controller.syncLevelVisibility(); controller.motionChanged(); };
     const showPage = () => { navigating = false; syncVisibility(); };
     window.addEventListener('pagehide', hidePage);
     window.addEventListener('pageshow', showPage);
     syncMotion(); syncVisibility();
     preference.addEventListener('change', syncMotion);
     document.addEventListener('visibilitychange', syncVisibility);
-    runtime = createRuntime({ hotkeyOwner: true });
+    runtime = createRuntime({ hotkeyOwner: true, carried: overlayWindow.takeCarried() });
     let receivedState = false;
     unsubscribeRuntime = runtime.subscribe((event) => {
       if (event.type === 'state_changed') receivedState = true;
       if (event.type === 'recycle_requested') {
-        void recycleOverlay();
+        void recycleOverlay(event.carried);
         return;
       }
       const focused = event.type === 'dictation_actions_changed' && expanded ? document.activeElement : null;
@@ -232,7 +238,8 @@
 
   function syncShell() {
     viewState.shell = reduceShell(viewState.shell, {
-      type: 'sync', hasText: Boolean(presentation.recoveryNotice || viewState.preview.text || viewState.transcriptionNotice || viewState.copyNotice), ready: overlayWindow.previewReady, reducedMotion
+      type: 'sync', hasText: Boolean(presentation.recoveryNotice || viewState.preview.text || viewState.transcriptionNotice || viewState.copyNotice
+        || viewState.fallbackNotice || viewState.fallbackText), ready: overlayWindow.previewReady, reducedMotion
     });
   }
 
@@ -240,11 +247,15 @@
     if (mounted) syncShell();
   }
 
+  // The answer that ends a wait often brings the finished text. The window keeps its size until that text or the end of the
+  // dictation, and under a preview, because a resize would hold up the frame that has to show the text before its delivery.
+  let keepsRoom = false;
   function refreshPreviewWindow() {
     syncShell();
+    keepsRoom = Boolean(viewState.slowCompany) || (keepsRoom && retainedPreview);
     void Promise.all([
       overlayWindow.setPreview(retainedPreview),
-      overlayWindow.setWarning(Boolean(presentation.warningText))
+      overlayWindow.setWarning(Boolean(presentation.warningText) || keepsRoom)
     ]).then(placementFinished);
   }
 
@@ -263,8 +274,10 @@
       if (!mounted || generation !== terminalGeneration) return;
       terminalStateTimer = undefined;
       viewState.terminalStateVisible = false;
-      if (viewState.interruptionError) {
-        viewState.interruptionError = false;
+      viewState.doneHidden = false;
+      if (viewState.compactError || viewState.fallbackText) {
+        viewState.compactError = false;
+        viewState.fallbackText = '';
         refreshPreviewWindow();
       }
       viewState.copyStatus = null;
@@ -272,6 +285,7 @@
       if (viewState.snapshot.state === 'done' || viewState.snapshot.state === 'error') {
         viewState.snapshot = { ...viewState.snapshot, state: 'idle', lastError: undefined };
       }
+      controller.terminalStateEnded();
     }, TERMINAL_STATE_MS);
   }
 
@@ -290,8 +304,7 @@
       await runtime.copyTranscript(transcript.id);
       viewState.copyStatus = 'Copied';
     } catch (error: unknown) {
-      // A failed manual Copy replaces any repeat notice with its own error.
-      controller.hideCopyNotice();
+      controller.yieldToError();
       viewState.actionError = error instanceof Error ? error.message : errorLabels.clipboard_failed;
       viewState.terminalStateVisible = true;
       viewState.copyStatus = null;
@@ -332,6 +345,7 @@
 </svelte:head>
 
 <OverlaySurface
+  bind:this={surface}
   light={levelVisible ? viewState.light : undefined}
   model={{
     actions: viewState.actions,
@@ -355,7 +369,9 @@
     isLoading,
     previewText: overlayWindow.previewReady ? viewState.preview.text : '',
     previewWords: viewState.preview.words,
-    previewFrozen: viewState.preview.releaseUntil !== undefined,
+    previewFrozen: viewState.preview.releaseUntil !== undefined || Boolean(viewState.preview.final),
+    awaitingPaint: viewState.awaitingPaint,
+    placement: overlayWindow.placement,
     shell: viewState.shell,
     previewFading: viewState.preview.phase === 'fading',
     reducedMotion,
@@ -363,10 +379,14 @@
     snapshot: viewState.snapshot,
     statusTone,
     warningText: expanded || overlayWindow.warningReady ? presentation.warningText : '',
+    waitText: expanded || overlayWindow.warningReady ? presentation.waitText : '',
     transcriptionNotice: expanded || overlayWindow.previewReady ? viewState.transcriptionNotice : '',
+    // The finished text takes the place of the progress, whose tone and status stay until the delivery.
+    fallbackNotice: expanded || (overlayWindow.previewReady && !viewState.preview.final) ? viewState.fallbackNotice : '',
+    fallbackText: expanded || overlayWindow.previewReady ? viewState.fallbackText : '',
     copyNotice: expanded || overlayWindow.previewReady ? viewState.copyNotice : '',
     copyAnnouncement: expanded || overlayWindow.previewReady ? viewState.copyAnnouncement : '',
-    warningAnnouncement: viewState.warningAnnouncement
+    warningAnnouncement: viewState.warningAnnouncement || presentation.waitText
   }}
   onCollapse={(event) => void toggleDetails(event, true)}
   onInterruption={(id, action) => void runtime?.resolveInterruption(id, action)}
@@ -380,6 +400,7 @@
   onCancel={(id) => void runtime?.cancelRecording(id)}
   onCopy={copyLastTranscript}
   onPreviewMeasured={controller.previewMeasured}
+  onFinalPainted={controller.finalPainted}
   onMorphFinished={finishShell}
   onDragEnd={() => overlayWindow.handleDragEnd()}
   onDragMove={(event) => void overlayWindow.handleDragMove(event)}

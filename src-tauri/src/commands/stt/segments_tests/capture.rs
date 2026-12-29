@@ -241,8 +241,8 @@ fn capture_accepts_callbacks_while_a_closed_native_segment_waits_for_its_provide
                 Ok(TranscriptionResult {
                     edges: Some(confident_edges()),
                     transcript: "speech".into(),
-                    provider_id: Some(settings.provider_id),
-                    provider_model: settings.provider_id.model(),
+                    provider_id: settings.provider_id,
+                    provider_model: hosted(&settings).model(),
                     provider_ms: 1,
                 })
             })

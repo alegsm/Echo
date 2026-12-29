@@ -1,7 +1,9 @@
-import type { LocalModelId, PolishClient, PolishEnvelope, PolishError, PolishRow } from '#lib/runtime/desktop/polish-client.ts';
+import {
+  MalformedStatus, type LocalModelId, type PolishClient, type PolishEnvelope, type PolishError, type PolishRow
+} from '#lib/runtime/desktop/polish-client.ts';
 import type { DashboardContext } from '../context';
 import { models, type ModelId } from './polish-catalog';
-import type { PolishCredentialsClient } from '#lib/runtime/desktop/polish-credentials-client.ts';
+import type { KeyController } from './key-controller';
 import { createHostedController, initialHostedState } from './hosted-polish-controller';
 import { createCorrectionController, initialEditor } from './correction-controller';
 import { recording } from './provider-selection';
@@ -71,16 +73,23 @@ function storage(status: PolishEnvelope, id: LocalModelId) {
 type Rendered = { inspected?: string; proof?: string; sequence?: string };
 
 export function createPolishController(ctx: DashboardContext, state: PolishState,
-  visible: () => boolean, local: PolishClient, credentials: PolishCredentialsClient) {
+  visible: () => boolean, local: PolishClient, keys: KeyController) {
   let disposed = false;
   let unlisten: (() => void) | undefined;
   let mutation = 0;
+  /** The highest sequence of any status that came, malformed ones included. An older status is never used. */
+  let floor = 0;
+  /** A malformed status had no sequence. Only a read that began after it and reaches the floor can say what is newer. */
+  let unordered = false;
+  /** Counts what a read that is already under way cannot settle. */
+  let doubts = 0;
   const locked = () => disposed || !visible() || recording(ctx);
   const inspectedLocal = () => state.inspected === 'onivo' || state.inspected === 's1' ? state.inspected : null;
 
-  const strength = createCorrectionController(ctx, state, local, visible, locked, accept, refreshStatus,
-    () => { if (state.hosted.step === 'use') hosted.reset(); });
-  const hosted = createHostedController(ctx, state, credentials, local, locked, visible, accept, refresh, strength.canActivate);
+  const strength = createCorrectionController(ctx, state, local, visible, locked, accept, distrust, refreshStatus,
+    () => hosted.busy());
+  const hosted = createHostedController(ctx, state, keys, local, locked, visible, accept, distrust, refresh,
+    strength.canActivate);
 
   function error() {
     if (state.localError === 'unreachable') return state.localError;
@@ -90,8 +99,8 @@ export function createPolishController(ctx: DashboardContext, state: PolishState
   }
 
   function selection() {
-    if (state.status?.hosted?.active) return state.status.hosted.modelId;
     if (state.localError === 'unreachable' || !state.status) return null;
+    if (state.status.hosted?.active) return state.status.hosted.modelId;
     return state.status.selectedModelId ?? 'off';
   }
 
@@ -110,7 +119,14 @@ export function createPolishController(ctx: DashboardContext, state: PolishState
   }
 
   function accept(next: PolishEnvelope) {
-    if (disposed || (state.status && next.sequence <= state.status.sequence)) return;
+    if (disposed || next.sequence < floor || (state.status && next.sequence <= state.status.sequence)) return;
+    floor = next.sequence;
+    if (unordered) {
+      // It may be older than the malformed status, so a new read has to reach it.
+      doubts++;
+      if (!state.reading) void refreshStatus();
+      return;
+    }
     // A start event unlocks Cancel before the command reply. Progress must not unlock a second Cancel.
     if (state.localPending !== 'cancel' || next.operationId !== state.status?.operationId
       || next.operationModelId !== state.status?.operationModelId
@@ -123,10 +139,36 @@ export function createPolishController(ctx: DashboardContext, state: PolishState
     if (changed && !state.reading) void strength.read();
   }
 
-  function refresh() {
+  /**
+   * Something changed and this status cannot say what. Until a valid one reaches it, nothing may be allowed.
+   * Answers whether it is news. Reading again is up to the caller, so a malformed read cannot repeat itself.
+   */
+  function distrust({ sequence }: Pick<MalformedStatus, 'sequence'>) {
+    if (disposed || (sequence !== null && state.status && sequence <= state.status.sequence)) return false;
+    if (sequence === null) unordered = true;
+    else floor = Math.max(floor, sequence);
+    doubts++;
+    state.localError = 'unreachable';
+    withdraw();
+    return true;
+  }
+
+  function doubt(status: MalformedStatus) {
+    if (distrust(status)) void refreshStatus();
+  }
+
+  /** Discards every step that waits for the user's next press. */
+  function withdraw() {
+    state.confirming = null;
+    state.editor.confirmation = null;
+    hosted.reset();
+  }
+
+  async function refresh() {
     if (disposed || !visible()) return;
-    void refreshStatus();
-    void hosted.read();
+    const status = refreshStatus();
+    void keys.refresh();
+    await status;
   }
 
   async function refreshStatus() {
@@ -135,22 +177,28 @@ export function createPolishController(ctx: DashboardContext, state: PolishState
     state.confirming = null;
     const sequence = state.status?.sequence;
     const request = mutation;
-    const current = () => !disposed && request === mutation && sequence === state.status?.sequence;
+    let doubted = doubts;
+    const current = () => !disposed && request === mutation && doubted === doubts && sequence === state.status?.sequence;
     try {
       if (!unlisten) {
-        const release = await local.listen(accept);
+        const release = await local.listen(accept, doubt);
         if (disposed) return release();
         unlisten = release;
       }
       const next = await local.read();
-      if (current() && sequence === next.sequence) state.localError = null;
+      const isKnown = next.sequence >= floor;
+      if (doubted === doubts && isKnown) unordered = false;
+      if (current() && next.sequence === sequence && isKnown) state.localError = null;
       accept(next);
-    } catch {
+    } catch (error) {
       if (current()) state.localError = 'unreachable';
+      // Its own answer asks for no other read. Whatever else came meanwhile does.
+      if (error instanceof MalformedStatus && distrust(error)) doubted++;
     } finally {
       if (!disposed) {
         state.reading = false;
         if (state.localError !== 'unreachable') void strength.read();
+        else if (doubted !== doubts) void refreshStatus();
       }
     }
   }
@@ -208,7 +256,9 @@ export function createPolishController(ctx: DashboardContext, state: PolishState
     try {
       accept(await (action === 'off' || action === 'cancel' ? local[action](token) : local[action](id!, token)));
     } catch (reason) {
-      if (!disposed && request === mutation && state.status?.sequence === status.sequence) {
+      if (reason instanceof MalformedStatus) doubt(reason);
+      // What went wrong here cannot settle a status that came into doubt meanwhile.
+      if (!disposed && request === mutation && state.status?.sequence === status.sequence && error() !== 'unreachable') {
         state.localError = typeof reason === 'string' && Object.hasOwn(messages, reason)
           ? { target, code: reason as PolishError } : 'unreachable';
       }
@@ -238,22 +288,21 @@ export function createPolishController(ctx: DashboardContext, state: PolishState
     inspect(id: ModelId) {
       if (!visible() || id === state.inspected) return;
       hosted.reset();
+      keys.leave();
       state.confirming = null;
       state.inspected = id;
       return strength.preview();
     },
     credentialsChanged() {
-      hosted.speechChanged('unknown');
-      if (visible()) refresh();
+      hosted.reset();
+      if (visible()) void refresh();
     },
-    reconcileKey: hosted.speechChanged,
+    reconcileKey: hosted.reconcileKey,
     snapshotChanged() {
-      if (recording(ctx)) {
-        state.confirming = null;
-        state.editor.confirmation = null;
-        hosted.reset();
-      }
+      if (recording(ctx)) withdraw();
     },
+    /** The dashboard is hidden. A key draft stays in its input, and nothing the user allowed does. */
+    hide: withdraw,
     dispose() {
       disposed = true;
       strength.dispose();

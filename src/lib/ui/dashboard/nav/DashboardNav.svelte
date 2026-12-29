@@ -5,7 +5,7 @@
   import { createUpdateClient } from '#lib/runtime/desktop/update-client.ts';
   import { dashboardGlow, observeDashboardFrame, observeDashboardIntersection } from '../dashboard-motion';
   import EchoMark, { MARK_SHINE_PERIOD_MS } from '#lib/ui/brand/EchoMark.svelte';
-  import { localLabel, providerOptions } from '#lib/core/settings.ts';
+  import { chooseModel, localLabel, selectedProvider } from '#lib/core/settings.ts';
   import { getDashboardContext, type SettingsTab } from '../context.js';
   import { applicablePermissionKinds, desktopPlatform, shortcutLabel } from '../panels/permissions-controller';
   import { createUpdateController, updateAnnouncement, updateBusy, updateDescription, updateLabel, type UpdateView } from './update-controller';
@@ -29,7 +29,7 @@
   let page = $derived(activeTab === 'setup' ? undefined : activeTab === 'permissions' ? 'settings' : activeTab);
   let sourceLabel = $derived(ctx.settings().transcriptionSource === 'local'
     ? localLabel(ctx.settings().localModel, ctx.settings().appleSpeechLocale)
-    : providerOptions.find((item) => item.id === ctx.settings().providerId)?.label);
+    : selectedProvider(ctx.settings())?.label ?? chooseModel);
   let platform = $derived(desktopPlatform(ctx.permissions()));
   let shortcut = $derived(shortcutLabel(ctx.settings().pushToTalkShortcut, platform));
   let missing = $derived(ctx.permissions() ? applicablePermissionKinds(ctx.permissions()).some((kind) => !ctx.permissions()![kind]?.granted) : undefined);

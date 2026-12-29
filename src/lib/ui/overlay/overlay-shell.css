@@ -68,6 +68,7 @@ main {
   --glass-tint-warm: radial-gradient(120% 150% at 100% 100%, rgba(238, 229, 210, 0.07), transparent 58%);
   --glass-white: linear-gradient(rgba(255, 255, 255, 0.05), rgba(255, 255, 255, 0.05));
   --glass-grain: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+  --overlay-system-message: #9fd8ff;
   --orb-size: 44px;
   --orb-rise-ms: 180ms;
   --orb-gather-ms: 240ms;
@@ -525,7 +526,6 @@ main[data-visual-paused='true'] .preview-trail::after {
   border-radius: 999px;
   backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
-  color: #f7f4ef;
   font-size: 13px;
   font-weight: 500;
   font-variant-numeric: tabular-nums;
@@ -541,6 +541,28 @@ main.expanded:has(.recording-limit) .overlay {
 
 main.expanded .recording-limit {
   top: 10px;
+}
+
+/* A longer text than the countdown. A second line grows away from the preview, and moves the details down. */
+.hosted-wait {
+  top: auto;
+  bottom: 80px;
+  border-radius: 14px;
+  text-wrap: balance;
+}
+
+main.expanded:has(.hosted-wait) .overlay {
+  grid-template-rows: auto minmax(0, 1fr) 16px;
+  padding-top: 10px;
+}
+
+main.expanded .hosted-wait {
+  position: relative;
+  top: auto;
+  bottom: auto;
+  left: auto;
+  translate: none;
+  justify-self: center;
 }
 
 /* Keep landed pill geometry fixed and centred inside .orb-shell so words wrap once while clipped during expansion. */
@@ -858,10 +880,14 @@ main[data-morph-phase='outward'] .preview-pill:not(.fading) {
   outline-offset: 2px;
 }
 
+/* Text Echo writes itself. Dictated words stay white. */
+.system-message {
+  color: var(--overlay-system-message);
+}
+
 /* The notice occupies the existing preview lines below the countdown capsule. */
 .transcription-notice {
   margin: 0;
-  color: #f7f4ef;
   font-size: 13px;
   font-weight: 500;
   line-height: 18px;
@@ -870,4 +896,28 @@ main[data-morph-phase='outward'] .preview-pill:not(.fading) {
 .preview-pill:has(.transcription-notice) {
   display: grid;
   align-items: center;
+}
+
+/* The final text of a local fallback uses the preview's own box: a fixed tag, then the last two lines. */
+.fallback-result {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.35;
+}
+
+.fallback-result .preview-clip {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  margin: 0;
+  text-align: start;
+}
+
+/* Short text centres. Longer text takes no margin and keeps its end in view. */
+.fallback-result .preview-clip span {
+  margin-block: auto;
 }

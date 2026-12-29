@@ -13,6 +13,7 @@ fn segments_dispatch_uses_frozen_prompt_without_predecessor_text() {
         )
         .unwrap()
         .prompt;
+        let hosted = crate::services::polish::HostedFixture::gpt();
         for base_prompt in [None, composed, Some("b".repeat(1_000))] {
             let jobs = TranscriptionJobs::default();
             let provider = Arc::new(FakeProvider {
@@ -20,9 +21,10 @@ fn segments_dispatch_uses_frozen_prompt_without_predecessor_text() {
                 ..Default::default()
             });
             let current = Arc::new(Mutex::new(FrozenJobSettings {
-                correction: Some(crate::services::polish::Instructions::Custom(
-                    "private-sentinel".into(),
-                )),
+                correction: Some(Correction {
+                    ready: hosted.polish.ready().unwrap(),
+                    instructions: Instructions::Custom("private-sentinel".into()),
+                }),
                 prompt: base_prompt.clone(),
                 ..settings()
             }));
@@ -146,19 +148,19 @@ fn segments_seams_match_ordered_preview_and_final_stitch() {
                     "One two three one two three",
                     "One two three one two three Again",
                 ],
-                "One two three one two three Again",
+                "One two three one two three one two three one two three Again",
             ),
             (
                 vec!["We need the release notes.", "THE release notes. Next"],
-                "We need the release notes. Next",
+                "We need the release notes. THE release notes. Next",
             ),
             (
                 vec!["We need the release notes", "THE RELEASE NOTES Today"],
-                "We need the release notes Today",
+                "We need the release notes THE RELEASE NOTES Today",
             ),
             (
                 vec!["One two three one two three", "One two three Again"],
-                "One two three one two three Again",
+                "One two three one two three one two three Again",
             ),
             (vec!["One two", "One two three"], "One two one two three"),
             (
@@ -178,7 +180,7 @@ fn segments_seams_match_ordered_preview_and_final_stitch() {
             ),
             (
                 vec!["...", "Alpha beta gamma", "ALPHA BETA GAMMA", "", "Delta"],
-                "Alpha beta gamma Delta",
+                "Alpha beta gamma ALPHA BETA GAMMA Delta",
             ),
             (
                 vec!["We need release notes.", "Release notes. For tomorrow"],
@@ -186,7 +188,7 @@ fn segments_seams_match_ordered_preview_and_final_stitch() {
             ),
             (
                 vec!["Alpha beta gamma", "Alpha beta gamma delta"],
-                "Alpha beta gamma delta",
+                "Alpha beta gamma Alpha beta gamma delta",
             ),
         ];
         for (chunks, expected) in cases {

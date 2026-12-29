@@ -34,7 +34,11 @@ pub(super) fn executable() -> Result<PathBuf> {
     if !host.is_absolute() || !host.parent().is_some_and(|p| p.ends_with("Contents/MacOS")) {
         return Err(());
     }
-    let path = host.with_file_name("echo-local-engine");
+    usable(host.with_file_name("echo-local-engine"))
+}
+
+/// `path`, if a helper can be started from it.
+pub(super) fn usable(path: PathBuf) -> Result<PathBuf> {
     let m = path.symlink_metadata().map_err(|_| ())?;
     if !m.is_file()
         || m.permissions().mode() & 0o111 == 0
@@ -276,7 +280,14 @@ fn serve<'a>(
     }
     let child = Child::spawn(&path, model)?;
     let start = Instant::now();
-    child.exchange(1, child.descriptor.as_bytes(), start + DEADLINE, live, live)?;
+    child.exchange(
+        1,
+        child.descriptor.as_bytes(),
+        start + DEADLINE,
+        live,
+        live,
+        || {},
+    )?;
     attempt.stages.lock().unwrap().load_ms = Some(start.elapsed().as_secs_f64() * 1000.);
     loop {
         child.check()?;
@@ -397,6 +408,7 @@ impl Child {
                 Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => break None,
             };
+            let sending = req.usage.sending();
             if !(req.live)() || req.reply.is_closed() || !live() {
                 continue;
             }
@@ -412,9 +424,20 @@ impl Child {
                         && cancelled_at.get_or_init(Instant::now).elapsed()
                             < Duration::from_secs(1))
             };
-            let text = self.exchange(2, pcm, start + DEADLINE, live, receive)?;
+            let mut sent = None;
+            let note = || sent = Some(sending.sent(req.model, req.purpose, pcm));
+            let reply = self.exchange(2, pcm, start + DEADLINE, live, receive, note);
+            if matches!(reply, Err(WorkerError::Cancelled)) {
+                if let Some(sent) = sent.take() {
+                    sent.canceled();
+                }
+            }
+            let text = reply?;
             attempt.stages.lock().unwrap().run_ms += start.elapsed().as_secs_f64() * 1000.;
             self.check()?;
+            if let Some(sent) = sent {
+                sent.succeeded();
+            }
             if let Some(reply) = pending.run.take().filter(|_| live() && (req.live)()) {
                 let _ = reply.send(text);
             }
@@ -422,7 +445,7 @@ impl Child {
         // Between RUNs we still own a synchronized stream. Even an abandoned
         // recording must destroy its session and acknowledge RESET before reuse.
         if pending.finish.is_some() && live() {
-            self.exchange(3, &[], Instant::now() + DEADLINE, live, live)?;
+            self.exchange(3, &[], Instant::now() + DEADLINE, live, live, || {})?;
         } else {
             self.exchange(
                 3,
@@ -430,6 +453,7 @@ impl Child {
                 Instant::now() + Duration::from_secs(1),
                 &open,
                 &open,
+                || {},
             )?;
         }
         self.check()?;
@@ -510,6 +534,7 @@ impl Child {
         })
     }
 
+    /// `sent` runs once the whole request is on the pipe, before anything of the reply is read.
     fn exchange(
         &self,
         op: u16,
@@ -517,6 +542,7 @@ impl Child {
         deadline: Instant,
         send: impl Fn() -> bool,
         receive: impl Fn() -> bool,
+        sent: impl FnOnce(),
     ) -> WorkerResult<String> {
         self.check()?;
         let step = |live: &dyn Fn() -> bool, action: &mut dyn FnMut() -> io::Result<usize>| loop {
@@ -547,6 +573,7 @@ impl Child {
                 chunk = &chunk[n..];
             }
         }
+        sent();
         let read = |mut bytes: &mut [u8]| -> WorkerResult<()> {
             while !bytes.is_empty() {
                 let n = step(&receive, &mut || (&self.output).read(bytes))?;
@@ -615,15 +642,19 @@ mod tests {
             let pid = child.pid;
             let start = Instant::now();
             let payload = vec![0; if writing { 1_952_000 } else { 2 }];
+            let mut sent = false;
             assert!(child
                 .exchange(
                     2,
                     &payload,
                     start + Duration::from_millis(100),
                     || true,
-                    || true
+                    || true,
+                    || sent = true,
                 )
                 .is_err());
+            // A request that was only partly written was never sent.
+            assert_eq!(sent, !writing);
             drop(child);
             assert!(start.elapsed() >= Duration::from_millis(100));
             assert_eq!(

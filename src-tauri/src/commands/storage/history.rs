@@ -129,3 +129,27 @@ fn emit_optional_state(
         let _ = window.app_handle().emit("echo-desktop-state", envelope);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    // Keep: the page is the one reply that carries the text before AI Correction. The overlay has
+    // no permission for the command, and the command refuses it before it reads the database.
+    #[test]
+    fn only_the_dashboard_may_list_history() {
+        let grants = |source: &str| {
+            let capability: serde_json::Value = serde_json::from_str(source).unwrap();
+            let permissions = capability["permissions"].as_array().unwrap();
+            permissions
+                .iter()
+                .any(|grant| grant == "allow-list-persisted-history")
+        };
+        assert!(grants(include_str!("../../../capabilities/dashboard.json")));
+        assert!(!grants(include_str!("../../../capabilities/overlay.json")));
+        let command = include_str!("history.rs")
+            .split("pub fn list_persisted_history(")
+            .nth(1)
+            .unwrap();
+        let read = command.find(".list_history(").unwrap();
+        assert!(command.find("require_dashboard(&window)?").unwrap() < read);
+    }
+}

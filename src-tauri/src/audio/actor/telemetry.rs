@@ -139,11 +139,10 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
     }
 
     pub(super) fn emit_current(&mut self, occurrence: EventOccurrence) {
-        let elapsed = self.active.as_ref().map_or(0, |active| {
-            self.now()
-                .duration_since(active.capture_started_at)
-                .as_millis() as u64
-        });
+        let elapsed = self
+            .active
+            .as_ref()
+            .map_or(0, |active| active.elapsed(self.now()).as_millis() as u64);
         self.emit_snapshot(self.snapshot(), occurrence, elapsed, false, None);
     }
 
@@ -170,9 +169,7 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
                 error,
                 artifact_id: Some(active.artifact_id.clone()),
             },
-            self.now()
-                .duration_since(active.capture_started_at)
-                .as_millis() as u64,
+            active.elapsed(self.now()).as_millis() as u64,
             active.interrupted,
             active.sealed_at,
         );
@@ -305,6 +302,7 @@ pub(super) fn capture_error_name(code: CaptureErrorCode) -> &'static str {
         CaptureErrorCode::RecordingTooShort => "recording_too_short",
         CaptureErrorCode::VoiceIsolationUnavailable => "voice_isolation_unavailable",
         CaptureErrorCode::LowSignal => "low_signal",
+        CaptureErrorCode::HostedModelRequired => "hosted_model_required",
         _ => "capture_failed",
     }
 }

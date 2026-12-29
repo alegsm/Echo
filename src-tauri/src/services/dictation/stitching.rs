@@ -1,4 +1,5 @@
 use crate::providers::TranscriptionResult;
+use crate::storage::MAX_TRANSCRIPT_BYTES;
 
 pub(super) fn stitch<'a>(results: impl Iterator<Item = &'a TranscriptionResult>) -> String {
     let mut text = String::new();
@@ -33,37 +34,9 @@ pub(super) fn strip_edge_ellipses(mut text: &str) -> &str {
     text
 }
 
-/// Only seam edits are allowed: edge ellipses, 3+ boundary words and joining case.
+/// Only seam edits are allowed: edge ellipses and joining case. Repeated phrases stay.
 pub(super) fn clean_seam(previous: &str, chunk: &str) -> String {
-    clean_seam_details(previous, chunk).0
-}
-
-pub(super) fn clean_seam_details(previous: &str, chunk: &str) -> (String, bool) {
-    let mut collapsed_overlap = false;
-    let mut chunk = strip_edge_ellipses(chunk);
-    let previous_words = word_spans(previous);
-    let next_words = word_spans(chunk);
-    for count in (3..=previous_words.len().min(next_words.len())).rev() {
-        let overlap = &next_words[..count];
-        let first_word = overlap[0].1.to_lowercase();
-        if overlap
-            .iter()
-            .any(|(_, word)| word.to_lowercase() != first_word)
-            && previous_words[previous_words.len() - count..]
-                .iter()
-                .zip(&next_words[..count])
-                .all(|((_, left), (_, right))| left.to_lowercase() == right.to_lowercase())
-        {
-            let end = if count == next_words.len() {
-                chunk.len()
-            } else {
-                next_words[count].0
-            };
-            chunk = &chunk[end..];
-            collapsed_overlap = true;
-            break;
-        }
-    }
+    let chunk = strip_edge_ellipses(chunk);
     if !previous.is_empty() && !previous.ends_with(['.', '!', '?']) {
         if let Some(token) = chunk.split_whitespace().next() {
             let word =
@@ -74,11 +47,11 @@ pub(super) fn clean_seam_details(previous: &str, chunk: &str) -> (String, bool) 
                 && word.as_bytes()[1..].iter().all(u8::is_ascii_lowercase)
                 && CLIP_START_FUNCTION_WORDS.contains(&lower.as_str())
             {
-                return (format!("{}{}", &lower[..1], &chunk[1..]), collapsed_overlap);
+                return format!("{}{}", &lower[..1], &chunk[1..]);
             }
         }
     }
-    (chunk.to_string(), collapsed_overlap)
+    chunk.to_string()
 }
 
 const CLIP_START_FUNCTION_WORDS: &[&str] = &[
@@ -89,16 +62,6 @@ const CLIP_START_FUNCTION_WORDS: &[&str] = &[
     "not", "just", "also", "very", "really", "now", "like", "about", "into", "out", "up", "over",
     "after", "before", "than", "more", "some", "any", "all", "one", "two",
 ];
-
-fn word_spans(text: &str) -> Vec<(usize, &str)> {
-    text.split_whitespace()
-        .filter_map(|word| {
-            let comparison = word.trim_matches(|c: char| !c.is_alphanumeric());
-            (!comparison.is_empty())
-                .then_some((word.as_ptr() as usize - text.as_ptr() as usize, comparison))
-        })
-        .collect()
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Origin {
@@ -131,32 +94,133 @@ impl Span {
     }
 }
 
-/// Seam cleanup removes a prefix/suffix and can lowercase one ASCII
-/// character. Surviving bytes retain their offsets in the original piece.
-pub(super) fn assemble(pieces: Vec<Option<Piece>>) -> (super::Transcript, Vec<Span>) {
-    let mut text = super::Transcript::default();
-    let mut spans = Vec::new();
-    for piece in pieces {
+/// The pieces so far, joined in order.
+#[derive(Default)]
+struct Joined {
+    text: super::Transcript,
+    spans: Vec<Span>,
+}
+
+impl Joined {
+    /// How many bytes `add` will add, with the space before them. Seam cleanup can change the case of
+    /// a letter, but never the length of what `strip_edge_ellipses` leaves.
+    fn growth(&self, piece: Option<&Piece>) -> usize {
+        let added = piece.map_or(super::TRANSCRIPTION_GAP.len(), |piece| {
+            strip_edge_ellipses(&piece.result.transcript).len()
+        });
+        let has_space = added > 0 && !self.text.text.is_empty();
+        added + usize::from(has_space)
+    }
+
+    /// Seam cleanup strips edge ellipses and can lowercase one ASCII
+    /// character. Surviving bytes retain their offsets in the original piece.
+    fn add(&mut self, piece: Option<Piece>) {
+        let text = &mut self.text;
         let Some(piece) = piece else {
             text.append(super::TRANSCRIPTION_GAP, true);
-            continue;
+            return;
         };
         let input = &piece.result.transcript;
         let start = text.gaps.last().map_or(0, |gap| gap.end);
         let delta = clean_seam(text.text[start..].trim_start(), input);
         if delta.is_empty() {
-            continue;
+            return;
         }
-        let stripped = strip_edge_ellipses(input);
-        let offset =
-            stripped.as_ptr() as usize - input.as_ptr() as usize + stripped.len() - delta.len();
+        let offset = strip_edge_ellipses(input).as_ptr() as usize - input.as_ptr() as usize;
         text.append(&delta, false);
-        spans.push(Span {
+        self.spans.push(Span {
             origin: piece.origin,
             raw: text.text.len() - delta.len()..text.text.len(),
             offset,
             quiet: piece.quiet,
         });
     }
-    (text, spans)
+}
+
+/// The same text as `assemble`, if a transcript may be that long. A piece that is too much is not
+/// even joined, and nothing is when the pieces alone are too long.
+pub(super) fn assemble_within_limit(
+    pieces: Vec<Option<Piece>>,
+) -> Option<(super::Transcript, Vec<Span>)> {
+    let spoken = pieces.iter().flatten();
+    let length: usize = spoken.map(|piece| piece.result.transcript.len()).sum();
+    if length > MAX_TRANSCRIPT_BYTES {
+        return None;
+    }
+    let mut joined = Joined::default();
+    for piece in pieces {
+        if joined.growth(piece.as_ref()) > MAX_TRANSCRIPT_BYTES - joined.text.text.len() {
+            return None;
+        }
+        joined.add(piece);
+    }
+    Some((joined.text, joined.spans))
+}
+
+/// All pieces with their seams cleaned up, however long that is.
+pub(super) fn assemble(pieces: Vec<Option<Piece>>) -> (super::Transcript, Vec<Span>) {
+    let mut joined = Joined::default();
+    for piece in pieces {
+        joined.add(piece);
+    }
+    (joined.text, joined.spans)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::dictation::TRANSCRIPTION_GAP as GAP;
+
+    fn piece(transcript: &str) -> Option<Piece> {
+        Some(Piece {
+            origin: Origin::Original(0),
+            result: std::sync::Arc::new(TranscriptionResult {
+                transcript: transcript.into(),
+                provider_id: None,
+                provider_model: "",
+                provider_ms: 0,
+                edges: None,
+            }),
+            quiet: true,
+        })
+    }
+
+    // Keep: the spaces and the gap markers count before a piece is joined, so no text ever grows
+    // beyond the limit. The final text has none.
+    #[test]
+    fn a_text_is_joined_up_to_its_last_byte_and_never_beyond() {
+        let left = "ñandú";
+        let fill = |used: usize, bytes: usize| format!("The {}", "a".repeat(bytes - used - 4));
+        for bytes in [
+            MAX_TRANSCRIPT_BYTES - 1,
+            MAX_TRANSCRIPT_BYTES,
+            MAX_TRANSCRIPT_BYTES + 1,
+        ] {
+            let two = fill(left.len() + 1, bytes);
+            let gap = fill(left.len() + GAP.len() + 2, bytes);
+            let around = fill(2 * GAP.len() + 2, bytes);
+            for (case, make) in [
+                (
+                    "two pieces",
+                    &(|| vec![piece(left), piece(&two)]) as &dyn Fn() -> Vec<_>,
+                ),
+                ("a gap between", &|| {
+                    vec![piece(left), None, piece(""), piece(&gap)]
+                }),
+                ("a gap at both ends", &|| vec![None, piece(&around), None]),
+            ] {
+                let mut joined = Joined::default();
+                for piece in make() {
+                    let expected = joined.text.text.len() + joined.growth(piece.as_ref());
+                    joined.add(piece);
+                    assert_eq!(joined.text.text.len(), expected, "{case}");
+                }
+                let whole = assemble(make()).0.text;
+                assert_eq!(whole.len(), bytes, "{case}");
+                let bounded = assemble_within_limit(make()).map(|(text, _)| text.text);
+                let expected = (bytes <= MAX_TRANSCRIPT_BYTES).then_some(whole);
+                assert!(bounded == expected, "{case}, {bytes} bytes");
+            }
+        }
+    }
 }

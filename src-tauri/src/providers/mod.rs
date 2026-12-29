@@ -6,14 +6,18 @@ use std::time::{Duration, Instant};
 
 use reqwest::{RequestBuilder, Response, StatusCode};
 
+use crate::services::dictation::hosted_wait::{Waiting, HOSTED_TIMEOUT};
+use crate::services::dictation::usage::RecordingUsage;
+use crate::storage::{HostedUsage, UsagePurpose, UsageReport};
+
 pub mod deepgram;
 pub mod elevenlabs;
 pub mod groq;
-pub mod mistral;
+pub(crate) mod keys;
+pub(crate) mod live;
 pub mod openai;
-pub mod xai;
+pub(crate) mod retired;
 
-const PROVIDER_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_PROVIDER_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) fn http_client() -> Result<reqwest::Client, reqwest::Error> {
     http_client_builder().build()
@@ -29,6 +33,13 @@ fn http_client_builder() -> reqwest::ClientBuilder {
         .timeout(settings.timeout)
 }
 
+/// For a recording with a local fallback. A request that fails goes to the local model, so the
+/// client may not send it again by itself. Connections may still be reused: a kept one that the
+/// provider had already closed is replaced only when no byte of the request was written to it.
+pub(crate) fn single_attempt_builder() -> reqwest::ClientBuilder {
+    http_client_builder().retry(reqwest::retry::never())
+}
+
 struct HttpClientSettings {
     connect_timeout: Duration,
     timeout: Duration,
@@ -37,7 +48,7 @@ struct HttpClientSettings {
 fn http_client_settings() -> HttpClientSettings {
     HttpClientSettings {
         connect_timeout: Duration::from_secs(10),
-        timeout: PROVIDER_TIMEOUT,
+        timeout: HOSTED_TIMEOUT,
     }
 }
 
@@ -45,39 +56,34 @@ fn http_client_settings() -> HttpClientSettings {
 pub enum ProviderId {
     GroqWhisperTurbo,
     OpenAiTranscribe,
-    XaiStt,
-    ElevenLabsScribeV2,
+    ElevenLabsScribeV3,
     DeepgramNova3,
-    MistralVoxtral3,
 }
 
 impl ProviderId {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 4] = [
         Self::GroqWhisperTurbo,
         Self::OpenAiTranscribe,
-        Self::XaiStt,
-        Self::ElevenLabsScribeV2,
+        Self::ElevenLabsScribeV3,
         Self::DeepgramNova3,
-        Self::MistralVoxtral3,
     ];
 
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::GroqWhisperTurbo => "groq-whisper-turbo",
             Self::OpenAiTranscribe => "openai-gpt-4o-mini-transcribe",
-            Self::XaiStt => "xai-stt",
-            Self::ElevenLabsScribeV2 => "elevenlabs-scribe-v2",
+            Self::ElevenLabsScribeV3 => "elevenlabs-scribe-v3",
             Self::DeepgramNova3 => "deepgram-nova-3",
-            Self::MistralVoxtral3 => "mistral-voxtral-3",
         }
+    }
+
+    /// The account of every current model.
+    pub fn accounts() -> impl Iterator<Item = &'static str> {
+        Self::ALL.into_iter().map(Self::account)
     }
 
     pub(crate) const fn reports_edge_confidence(self) -> bool {
         matches!(self, Self::GroqWhisperTurbo)
-    }
-
-    pub const fn accepts_prompt(self) -> bool {
-        matches!(self, Self::GroqWhisperTurbo | Self::OpenAiTranscribe)
     }
 
     const fn transcript_pointer(self) -> &'static str {
@@ -91,10 +97,8 @@ impl ProviderId {
         match self {
             Self::GroqWhisperTurbo => groq::TRANSCRIPTIONS_URL,
             Self::OpenAiTranscribe => openai::ORIGIN,
-            Self::XaiStt => xai::ORIGIN,
-            Self::ElevenLabsScribeV2 => elevenlabs::ORIGIN,
+            Self::ElevenLabsScribeV3 => elevenlabs::ORIGIN,
             Self::DeepgramNova3 => deepgram::ORIGIN,
-            Self::MistralVoxtral3 => mistral::ORIGIN,
         }
     }
 
@@ -102,10 +106,8 @@ impl ProviderId {
         match self {
             Self::GroqWhisperTurbo => "whisper-large-v3-turbo",
             Self::OpenAiTranscribe => "gpt-transcribe",
-            Self::XaiStt => "grok-voice-transcribe-2.0",
-            Self::ElevenLabsScribeV2 => "scribe_v2",
+            Self::ElevenLabsScribeV3 => "scribe_v3",
             Self::DeepgramNova3 => "nova-3",
-            Self::MistralVoxtral3 => "voxtral-mini-transcribe-3-0",
         }
     }
 }
@@ -117,11 +119,28 @@ impl TryFrom<&str> for ProviderId {
         match value {
             "groq-whisper-turbo" => Ok(Self::GroqWhisperTurbo),
             "openai-gpt-4o-mini-transcribe" => Ok(Self::OpenAiTranscribe),
-            "xai-stt" => Ok(Self::XaiStt),
-            "elevenlabs-scribe-v2" => Ok(Self::ElevenLabsScribeV2),
+            "elevenlabs-scribe-v3" => Ok(Self::ElevenLabsScribeV3),
             "deepgram-nova-3" => Ok(Self::DeepgramNova3),
-            "mistral-voxtral-3" => Ok(Self::MistralVoxtral3),
             _ => Err(ProviderError::unsupported_provider()),
+        }
+    }
+}
+
+/// What the user chose about how a provider treats the audio. Each field reaches only the
+/// models that document it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RequestOptions {
+    /// Scribe v3 leaves out filler words and false starts.
+    pub remove_fillers: bool,
+    /// Deepgram keeps the audio out of model training.
+    pub training_opt_out: bool,
+}
+
+impl Default for RequestOptions {
+    fn default() -> Self {
+        Self {
+            remove_fillers: true,
+            training_opt_out: true,
         }
     }
 }
@@ -135,6 +154,7 @@ pub struct TranscriptionRequest {
     pub dynamic_languages: Vec<String>,
     pub prompt: Option<String>,
     pub keyterms: Vec<String>,
+    pub options: RequestOptions,
     /// Debug log is on: providers may write numeric diagnostics, never transcript text.
     pub diagnostics: bool,
 }
@@ -161,20 +181,112 @@ pub(super) fn vocabulary<'a>(
         .take(rules.max_terms)
 }
 
+/// Chooses terms for a model that cannot take the whole Phrasebook. The newest term is
+/// offered first, so a term just added takes effect; one that does not fit is skipped. The
+/// result keeps the saved order.
+fn newest_that_fit<'a>(
+    terms: &[&'a str],
+    budget: usize,
+    cost: impl Fn(&str) -> usize,
+) -> Vec<&'a str> {
+    let mut left = budget;
+    let mut kept: Vec<_> = terms
+        .iter()
+        .rev()
+        .copied()
+        .filter(|term| {
+            let rest = left.checked_sub(cost(term));
+            left = rest.unwrap_or(left);
+            rest.is_some()
+        })
+        .collect();
+    kept.reverse();
+    kept
+}
+
+/// The beginning of `text` that costs at most `budget`, cut at the last space that fits. The
+/// cut falls at a character boundary instead when there is no space, or when the last space
+/// would drop more than half of what fits, as in text written without spaces.
+fn leading_text(text: &str, budget: usize, cost: impl Fn(&str) -> usize) -> &str {
+    let mut left = budget;
+    for (at, character) in text.char_indices() {
+        let end = at + character.len_utf8();
+        let Some(rest) = left.checked_sub(cost(&text[at..end])) else {
+            // `end` includes the first character that does not fit: if that is the space
+            // after a word, the whole word stays.
+            return match text[..end].rfind(char::is_whitespace) {
+                Some(space) if space >= at / 2 => text[..space].trim_end(),
+                _ => &text[..at],
+            };
+        };
+        left = rest;
+    }
+    text
+}
+
+/// What a model receives of the saved vocabulary and custom prompt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct VocabularyFit {
+    pub sent: usize,
+    pub prompt_cut: bool,
+}
+
+pub(crate) fn vocabulary_fit(
+    provider_id: ProviderId,
+    custom_prompt: Option<&str>,
+    terms: &[String],
+) -> VocabularyFit {
+    let (sent, prompt_cut) = match provider_id {
+        ProviderId::GroqWhisperTurbo => {
+            // Groq's English sentence never takes room from terms or prompt, so the
+            // language does not change either answer.
+            let prompt = groq::prompt(custom_prompt, terms, false);
+            (prompt.terms, prompt.cut)
+        }
+        ProviderId::OpenAiTranscribe => (
+            openai::keywords(terms).len(),
+            openai::prompt(custom_prompt) != non_empty(custom_prompt),
+        ),
+        ProviderId::DeepgramNova3 => (deepgram::keyterms(terms).len(), false),
+        ProviderId::ElevenLabsScribeV3 => (
+            vocabulary(terms, &elevenlabs::VOCABULARY_RULES).count(),
+            false,
+        ),
+    };
+    VocabularyFit { sent, prompt_cut }
+}
+
 /// Trims a saved text value and treats blank as absent.
 pub(super) fn non_empty(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|value| !value.is_empty())
 }
 
-/// The two-letter primary subtag of the saved language ("pt-BR" -> "pt"). `None` for
-/// Auto-detect and for tags without one: no adapter may substitute English, because
-/// providers detect the spoken language when none is sent.
-pub(super) fn primary_language(request: &TranscriptionRequest) -> Option<&str> {
-    let language = request.language.as_deref()?;
-    let primary = language
-        .split_once('-')
-        .map_or(language, |(primary, _)| primary);
+/// The two-letter primary subtag of a saved language ("pt-BR" -> "pt"). `None` for tags
+/// without one: no adapter may substitute English, because providers detect the spoken
+/// language when none is sent.
+fn primary_subtag(tag: &str) -> Option<&str> {
+    let primary = tag.split_once('-').map_or(tag, |(primary, _)| primary);
     (primary.len() == 2 && primary.bytes().all(|ch| ch.is_ascii_alphabetic())).then_some(primary)
+}
+
+/// The language code Groq, OpenAI and Scribe v3 receive for a saved tag. They publish no
+/// list of supported codes, so a tag outside Echo's ten languages is sent as well; a filter
+/// here would leave those tags to detection instead.
+fn two_letter_code(tag: &str) -> Option<String> {
+    primary_subtag(tag).map(str::to_ascii_lowercase)
+}
+
+/// The entry of a provider's documented code list that serves `tag`, ignoring case.
+/// Trailing subtags are dropped until one matches ("es-MX" -> "es"). An unsupported code
+/// makes a provider reject the whole request, so `None` must be left out.
+fn documented_code(tag: &str, codes: &[&'static str]) -> Option<&'static str> {
+    let mut tag = tag;
+    loop {
+        if let Some(code) = codes.iter().find(|code| code.eq_ignore_ascii_case(tag)) {
+            return Some(code);
+        }
+        tag = tag.rsplit_once('-')?.0;
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -259,13 +371,47 @@ impl fmt::Display for ProviderError {
 
 impl std::error::Error for ProviderError {}
 
+/// The recording that a request belongs to, and which part of it the request carries.
+pub(crate) type Measured<'a> = (&'a RecordingUsage, UsagePurpose);
+
+/// A request ready to be sent, and what it carries as counts and choices. The request can hold
+/// Phrasebook terms, so this has no `Debug`.
+pub(super) struct ProviderRequest {
+    pub request: RequestBuilder,
+    /// The audio in it, or `None` when its layout is unknown.
+    pub samples: Option<u64>,
+    pub usage: HostedUsage,
+}
+
+/// Checks a key. It belongs to no recording, so it is not measured.
 pub async fn transcribe(
     client: &reqwest::Client,
     provider_id: ProviderId,
     request: &TranscriptionRequest,
     api_key: &str,
 ) -> Result<TranscriptionResult, ProviderError> {
-    transcribe_with_verdict(client, provider_id, request, api_key, VerdictMode::Strict).await
+    let verdict = VerdictMode::Strict;
+    transcribe_with_verdict(client, provider_id, request, api_key, verdict, None).await
+}
+
+/// Sends a repair or a whole recording.
+pub(crate) async fn transcribe_strict(
+    client: &reqwest::Client,
+    provider_id: ProviderId,
+    request: &TranscriptionRequest,
+    api_key: &str,
+    measured: Measured<'_>,
+) -> Result<TranscriptionResult, ProviderError> {
+    let verdict = VerdictMode::Strict;
+    transcribe_with_verdict(
+        client,
+        provider_id,
+        request,
+        api_key,
+        verdict,
+        Some(measured),
+    )
+    .await
 }
 
 pub(crate) async fn transcribe_segment(
@@ -273,15 +419,78 @@ pub(crate) async fn transcribe_segment(
     provider_id: ProviderId,
     request: &TranscriptionRequest,
     api_key: &str,
+    measured: Measured<'_>,
 ) -> Result<TranscriptionResult, ProviderError> {
-    transcribe_with_verdict(
+    let origin = provider_id.origin();
+    send_segment(client, provider_id, request, api_key, origin, measured).await
+}
+
+/// `origin` is apart from [`transcribe_segment`] so tests can answer on loopback.
+pub(crate) async fn send_segment(
+    client: &reqwest::Client,
+    provider_id: ProviderId,
+    request: &TranscriptionRequest,
+    api_key: &str,
+    origin: &str,
+    measured: Measured<'_>,
+) -> Result<TranscriptionResult, ProviderError> {
+    let verdict = VerdictMode::CaptureSegment;
+    let measured = Some(measured);
+    send_with_verdict(
         client,
         provider_id,
         request,
         api_key,
-        VerdictMode::CaptureSegment,
+        origin,
+        verdict,
+        measured,
     )
     .await
+}
+
+/// Sends one piece of a recording with a local fallback.
+pub(crate) async fn transcribe_once(
+    provider_id: ProviderId,
+    request: &TranscriptionRequest,
+    api_key: &str,
+    measured: Measured<'_>,
+) -> Result<TranscriptionResult, ProviderError> {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    let client = match CLIENT.get() {
+        Some(client) => client,
+        None => {
+            let built = single_attempt_builder()
+                .build()
+                .map_err(|_| request_failed())?;
+            CLIENT.get_or_init(|| built)
+        }
+    };
+    let origin = provider_id.origin();
+    send_once(client, provider_id, request, api_key, origin, measured).await
+}
+
+/// `client` and `origin` are apart from [`transcribe_once`] so tests can answer on loopback.
+pub(crate) async fn send_once(
+    client: &reqwest::Client,
+    provider_id: ProviderId,
+    request: &TranscriptionRequest,
+    api_key: &str,
+    origin: &str,
+    measured: Measured<'_>,
+) -> Result<TranscriptionResult, ProviderError> {
+    if api_key.trim().is_empty() {
+        return Err(ProviderError::missing_credential());
+    }
+    let started_at = Instant::now();
+    let provider_request = build_request(provider_id, client, request, api_key, origin)?;
+    let payload = exchange(provider_id, provider_request, Some(measured)).await?;
+    // A reply without a transcript field is unreadable, not silent: the local model could still
+    // hear the piece.
+    if transcript_field(provider_id, &payload).is_none() {
+        return Err(invalid_response());
+    }
+    let verdict = VerdictMode::CaptureSegment;
+    transcription(provider_id, &payload, request, started_at, verdict)
 }
 
 #[derive(Clone, Copy)]
@@ -296,15 +505,45 @@ async fn transcribe_with_verdict(
     request: &TranscriptionRequest,
     api_key: &str,
     verdict: VerdictMode,
+    measured: Option<Measured<'_>>,
+) -> Result<TranscriptionResult, ProviderError> {
+    let origin = provider_id.origin();
+    send_with_verdict(
+        client,
+        provider_id,
+        request,
+        api_key,
+        origin,
+        verdict,
+        measured,
+    )
+    .await
+}
+
+async fn send_with_verdict(
+    client: &reqwest::Client,
+    provider_id: ProviderId,
+    request: &TranscriptionRequest,
+    api_key: &str,
+    origin: &str,
+    verdict: VerdictMode,
+    measured: Option<Measured<'_>>,
 ) -> Result<TranscriptionResult, ProviderError> {
     if api_key.trim().is_empty() {
         return Err(ProviderError::missing_credential());
     }
 
     let started_at = Instant::now();
-    let provider_request =
-        build_request(provider_id, client, request, api_key, provider_id.origin())?;
-    execute_with_verdict(provider_id, provider_request, request, started_at, verdict).await
+    let provider_request = build_request(provider_id, client, request, api_key, origin)?;
+    execute_with_verdict(
+        provider_id,
+        provider_request,
+        request,
+        started_at,
+        verdict,
+        measured,
+    )
+    .await
 }
 
 fn build_request(
@@ -313,16 +552,14 @@ fn build_request(
     request: &TranscriptionRequest,
     api_key: &str,
     origin: &str,
-) -> Result<RequestBuilder, ProviderError> {
+) -> Result<ProviderRequest, ProviderError> {
     match provider_id {
         ProviderId::GroqWhisperTurbo => groq::build_request(client, request, api_key, origin),
         ProviderId::OpenAiTranscribe => openai::build_request(client, request, api_key, origin),
-        ProviderId::XaiStt => xai::build_request(client, request, api_key, origin),
-        ProviderId::ElevenLabsScribeV2 => {
+        ProviderId::ElevenLabsScribeV3 => {
             elevenlabs::build_request(client, request, api_key, origin)
         }
         ProviderId::DeepgramNova3 => deepgram::build_request(client, request, api_key, origin),
-        ProviderId::MistralVoxtral3 => mistral::build_request(client, request, api_key, origin),
     }
 }
 
@@ -338,28 +575,120 @@ pub(super) fn sensitive_header(value: &str) -> Result<reqwest::header::HeaderVal
 pub(super) fn multipart_file(
     request: &TranscriptionRequest,
 ) -> Result<reqwest::multipart::Part, ProviderError> {
-    reqwest::multipart::Part::stream_with_length(
+    audio_part(
         bytes::Bytes::from_owner(Arc::clone(&request.audio)),
-        request.audio.len() as u64,
+        request.file_name.clone(),
+        &request.mime_type,
     )
-    .file_name(request.file_name.clone())
-    .mime_str(&request.mime_type)
-    .map_err(|_| {
-        ProviderError::new(
-            ProviderErrorCode::InvalidAudio,
-            "Recorded audio has an invalid MIME type.",
-        )
-    })
+}
+
+fn audio_part(
+    audio: bytes::Bytes,
+    file_name: String,
+    mime_type: &str,
+) -> Result<reqwest::multipart::Part, ProviderError> {
+    let length = audio.len() as u64;
+    reqwest::multipart::Part::stream_with_length(audio, length)
+        .file_name(file_name)
+        .mime_str(mime_type)
+        .map_err(|_| {
+            ProviderError::new(
+                ProviderErrorCode::InvalidAudio,
+                "Recorded audio has an invalid MIME type.",
+            )
+        })
 }
 
 pub(super) async fn execute_with_verdict(
     provider_id: ProviderId,
-    provider_request: RequestBuilder,
+    provider_request: ProviderRequest,
     input: &TranscriptionRequest,
     started_at: Instant,
     verdict: VerdictMode,
+    measured: Option<Measured<'_>>,
 ) -> Result<TranscriptionResult, ProviderError> {
-    let response = provider_request.send().await.map_err(|error| {
+    let payload = exchange(provider_id, provider_request, measured).await?;
+    transcription(provider_id, &payload, input, started_at, verdict)
+}
+
+/// Sends one request and reads its reply. A measured request is noted once it is built and right
+/// before it starts, so one that never starts leaves no trace. Its outcome is noted before the
+/// caller hears anything and does not depend on what the caller makes of the transcript.
+async fn exchange(
+    provider_id: ProviderId,
+    provider_request: ProviderRequest,
+    measured: Option<Measured<'_>>,
+) -> Result<serde_json::Value, ProviderError> {
+    let ProviderRequest {
+        request,
+        samples,
+        usage: carried,
+    } = provider_request;
+    let (client, request) = request.build_split();
+    let request = request.map_err(|_| request_failed())?;
+    let submitted = measured.map(|(usage, purpose)| usage.submitted(purpose, samples, carried));
+    let answered = async {
+        match send(&client, request).await {
+            Ok(response) => read_payload(response).await,
+            Err(error) => Err(error),
+        }
+    };
+    let reply = match measured {
+        Some((usage, _)) => {
+            let waiting = Waiting::Speech(provider_id.key_provider());
+            usage.waits.watch(waiting, None, answered).await
+        }
+        None => answered.await,
+    };
+    if let Some(submitted) = submitted {
+        let outcome = match &reply {
+            Ok(payload) if transcript_field(provider_id, payload).is_some() => "succeeded",
+            Err(error) if error.code == ProviderErrorCode::Timeout => "timeout",
+            _ => "failed",
+        };
+        let reported = reply.as_ref().map(|payload| reported(provider_id, payload));
+        submitted.settle(outcome, reported.unwrap_or_default());
+    }
+    reply
+}
+
+/// The numbers a reply gives about its own usage. Echo reads none from Groq and Scribe v3, so
+/// theirs stay unknown.
+fn reported(provider_id: ProviderId, payload: &serde_json::Value) -> UsageReport {
+    match provider_id {
+        ProviderId::OpenAiTranscribe => openai::reported(payload),
+        ProviderId::DeepgramNova3 => deepgram::reported(payload),
+        ProviderId::GroqWhisperTurbo | ProviderId::ElevenLabsScribeV3 => UsageReport::default(),
+    }
+}
+
+/// Seconds as the nearest whole millisecond. A length that would round to nothing is unknown, not
+/// zero, and so is one that the database cannot hold.
+fn whole_ms(seconds: &serde_json::Value) -> Option<u64> {
+    // A float cannot hold every whole number of this size.
+    if let Some(seconds) = seconds.as_u64() {
+        let ms = seconds.checked_mul(1_000)?;
+        return i64::try_from(ms).is_ok().then_some(ms);
+    }
+    let seconds = seconds.as_f64().filter(|seconds| *seconds >= 0.0)?;
+    let ms = (seconds * 1_000.0).round();
+    // `i64::MAX as f64` is 2^63, the first value past the range.
+    if ms >= i64::MAX as f64 || (ms == 0.0 && seconds > 0.0) {
+        return None;
+    }
+    Some(ms as u64)
+}
+
+/// The samples in audio that Echo wrote itself.
+fn pcm_samples(pcm: &[u8]) -> u64 {
+    pcm.len() as u64 / 2
+}
+
+async fn send(
+    client: &reqwest::Client,
+    request: reqwest::Request,
+) -> Result<Response, ProviderError> {
+    client.execute(request).await.map_err(|error| {
         if error.is_timeout() {
             ProviderError::new(
                 ProviderErrorCode::Timeout,
@@ -368,26 +697,32 @@ pub(super) async fn execute_with_verdict(
         } else {
             request_failed()
         }
-    })?;
-
-    read_response(provider_id, response, input, started_at, verdict).await
+    })
 }
 
-async fn read_response(
-    provider_id: ProviderId,
-    mut response: Response,
-    input: &TranscriptionRequest,
-    started_at: Instant,
-    verdict: VerdictMode,
-) -> Result<TranscriptionResult, ProviderError> {
+async fn read_payload(mut response: Response) -> Result<serde_json::Value, ProviderError> {
     if !response.status().is_success() {
         return Err(status_error(response.status()));
     }
 
     let body = read_response_body(&mut response).await?;
-    let payload =
-        serde_json::from_slice::<serde_json::Value>(&body).map_err(|_| invalid_response())?;
-    let transcript = parse_transcript(provider_id, &payload, input, verdict)?;
+    serde_json::from_slice(&body).map_err(|_| invalid_response())
+}
+
+fn transcript_field(provider_id: ProviderId, payload: &serde_json::Value) -> Option<&str> {
+    payload
+        .pointer(provider_id.transcript_pointer())
+        .and_then(serde_json::Value::as_str)
+}
+
+fn transcription(
+    provider_id: ProviderId,
+    payload: &serde_json::Value,
+    input: &TranscriptionRequest,
+    started_at: Instant,
+    verdict: VerdictMode,
+) -> Result<TranscriptionResult, ProviderError> {
+    let transcript = parse_transcript(provider_id, payload, input, verdict)?;
 
     Ok(TranscriptionResult {
         transcript,
@@ -395,7 +730,7 @@ async fn read_response(
         provider_model: provider_id.model(),
         provider_ms: started_at.elapsed().as_millis(),
         edges: if provider_id == ProviderId::GroqWhisperTurbo {
-            groq::edge_confidence(&payload)
+            groq::edge_confidence(payload)
         } else {
             None
         },
@@ -467,11 +802,7 @@ fn parse_transcript(
     trailing
         .as_ref()
         .and_then(|trailing| trailing.text.as_deref())
-        .or_else(|| {
-            payload
-                .pointer(provider_id.transcript_pointer())
-                .and_then(serde_json::Value::as_str)
-        })
+        .or_else(|| transcript_field(provider_id, payload))
         .map(str::trim)
         .filter(|transcript| !transcript.is_empty())
         .map(ToOwned::to_owned)

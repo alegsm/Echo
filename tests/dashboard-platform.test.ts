@@ -48,12 +48,10 @@ for (const platform of ['macos', 'windows'] as const) {
     for (const tab of ['providers', 'setup'] as const) {
       const html = render({ component: tab === 'providers' ? 'editor' : 'app', initialState: { tab, permissions: permissions(platform), permissionCheckState: 'ready',
         setup: { step: 2 } } });
-      const store = platform === 'windows' ? 'Credential Manager' : 'Keychain';
       expect(html).not.toContain('Where the key lives');
       expect(html).toContain(`Paste your Groq key`);
-      expect(html).toContain(`${platform === 'windows' ? 'Windows Credential Manager' : 'macOS Keychain'} on this device`);
       expect(html.includes('macOS may ask you to allow Echo access')).toBe(platform === 'macos');
-      expect(html).toContain(`key from ${store}?`);
+      // The questions name the store too: dashboard-provider-confirmation.test.ts opens them on every platform.
       expect(html).not.toContain(platform === 'windows' ? 'Keychain' : 'Credential Manager');
     }
   });
@@ -148,8 +146,6 @@ test('linux renders without permission rows, with keyring copy and a Super short
   expect(setup).not.toContain('Control+Windows');
   const provider = render({ initialState: { tab: 'setup', permissions: linux, permissionCheckState: 'ready',
     settings, setup: { step: 2 } } });
-  expect(provider).toContain('your system keyring (GNOME Keyring or KWallet) on this device');
-  expect(provider).toContain('key from system keyring?');
   expect(provider).not.toMatch(/Keychain|Credential Manager/);
 });
 

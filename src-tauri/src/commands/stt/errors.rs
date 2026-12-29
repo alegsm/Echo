@@ -1,5 +1,6 @@
 use crate::audio::{CaptureError, CaptureErrorCode};
 use crate::providers::{ProviderError, ProviderErrorCode};
+use crate::services::credentials::NoKey;
 use crate::services::dictation::{SttJobError, SttJobErrorCode, SttJobStage};
 use crate::services::runtime::EchoErrorCode;
 use crate::storage::StorageError;
@@ -40,14 +41,31 @@ pub(super) fn artifact_error(error: CaptureError) -> SttJobError {
 
 pub(super) fn credential_error(message: String) -> SttJobError {
     if message.starts_with("Add and verify") {
-        return SttJobError::new(
-            SttJobErrorCode::MissingProviderKey,
-            SttJobStage::Credential,
-            false,
-            "Add and verify an API key for the selected provider before recording.",
-        );
+        return missing_key();
     }
     credential_unavailable()
+}
+
+/// Also the outcome for a request whose key is no longer the saved one.
+pub(super) const fn missing_key() -> SttJobError {
+    SttJobError::new(
+        SttJobErrorCode::MissingProviderKey,
+        SttJobStage::Credential,
+        false,
+        "Add and verify an API key for the selected provider before recording.",
+    )
+}
+
+/// Nothing was sent for a live recording, or for one with a local fallback.
+pub(super) fn no_key(reason: NoKey) -> SttJobError {
+    let code = SttJobErrorCode::ProviderCredentialRejected;
+    match reason {
+        NoKey::Missing => missing_key(),
+        NoKey::Invalid => {
+            SttJobError::new(code, SttJobStage::Credential, false, provider_message(code))
+        }
+        NoKey::Unavailable => credential_unavailable(),
+    }
 }
 
 pub(super) fn history_error(_: StorageError) -> SttJobError {
@@ -160,13 +178,40 @@ mod tests {
             let error = provider_error(ProviderError::new(provider_code, "sanitized"));
             assert_eq!(public_error(error.code), EchoErrorCode::MissingProviderKey);
         }
-        assert_eq!(
-            public_error(SttJobErrorCode::ProviderFailed),
-            EchoErrorCode::ProviderFailed
-        );
+        // A refused request, such as a retired model, stays a retryable service failure.
+        let failed = provider_error(ProviderError::new(
+            ProviderErrorCode::RequestFailed,
+            "sanitized",
+        ));
+        assert_eq!(failed.code, SttJobErrorCode::ProviderFailed);
+        assert_eq!(failed.message, "The transcription provider failed.");
+        assert!(failed.retryable);
+        assert_eq!(public_error(failed.code), EchoErrorCode::ProviderFailed);
         assert_eq!(
             public_error(SttJobErrorCode::ProviderTimeout),
             EchoErrorCode::ProviderTimeout
         );
+    }
+    // Keep: what a provider answered decides whether the local model takes over. Silence, low
+    // confidence and an empty answer are answers.
+    #[test]
+    fn five_provider_failures_reach_the_local_fallback_and_five_do_not() {
+        use crate::services::dictation::fallback::{trigger, Trigger};
+        use ProviderErrorCode::*;
+        for (code, expected) in [
+            (MissingCredential, Some(Trigger::MissingKey)),
+            (CredentialRejected, Some(Trigger::KeyRejected)),
+            (RequestFailed, Some(Trigger::RequestFailed)),
+            (Timeout, Some(Trigger::Timeout)),
+            (InvalidResponse, Some(Trigger::InvalidResponse)),
+            (UnsupportedProvider, None),
+            (InvalidAudio, None),
+            (EmptyTranscript, None),
+            (LowConfidence, None),
+            (Silence, None),
+        ] {
+            let error = provider_error(ProviderError::new(code, "sanitized"));
+            assert_eq!(trigger(error.code), expected, "{code:?}");
+        }
     }
 }

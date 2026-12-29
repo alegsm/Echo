@@ -1,13 +1,13 @@
-import { languageNames, providerOptions, type EchoSettings, type LanguageId, type LanguageMode, type ProviderId } from '#lib/core/settings.ts';
+import { chooseModel, languageNames, selectedProvider, type EchoSettings, type LanguageId, type LanguageMode, type ProviderId } from '#lib/core/settings.ts';
 import type { DashboardContext } from '../context';
 
 type Preferences = Pick<EchoSettings, 'languageMode' | 'language' | 'favoriteLanguages' | 'unlistedLanguage'>;
 export type LanguagesState = { saving: boolean; stagedRevision?: number; error?: string; saved?: boolean };
 export const languages = Object.keys(languageNames) as LanguageId[];
-export const hostedLanguageNotice = 'In Dynamic mode, OpenAI and Deepgram also receive your favorite languages as hints.';
+export const hostedLanguageNotice = 'In Dynamic mode, OpenAI, Deepgram and ElevenLabs Scribe v3 also receive your favorite languages as hints.';
 
 export function acceptsFavorites(provider: ProviderId) {
-  return provider === 'openai-gpt-4o-mini-transcribe' || provider === 'deepgram-nova-3';
+  return provider === 'openai-gpt-4o-mini-transcribe' || provider === 'deepgram-nova-3' || provider === 'elevenlabs-scribe-v3';
 }
 
 export function unlisted(settings: Preferences) {
@@ -22,10 +22,14 @@ export function recognitionGuide(settings: EchoSettings) {
     }
     return 'Parakeet always detects speech. Language settings still guide AI Correction.';
   }
-  const provider = providerOptions.find(p => p.id === settings.providerId)!;
-  return acceptsFavorites(provider.id)
-    ? `${provider.label} receives all your favorites as hints in Dynamic mode.`
-    : `${provider.label} detects speech in Dynamic mode. For multiple hints, choose OpenAI or Deepgram.`;
+  const provider = selectedProvider(settings);
+  if (!provider) return `${chooseModel} in Transcription > Hosted models to see how it uses your languages.`;
+  if (!acceptsFavorites(provider.id)) {
+    return `${provider.label} detects speech in Dynamic mode. For multiple hints, choose OpenAI, Deepgram or ElevenLabs Scribe v3.`;
+  }
+  const main = provider.id === 'elevenlabs-scribe-v3'
+    ? 'Your main language goes first; the others are secondary.' : 'Only ElevenLabs Scribe v3 uses your main language.';
+  return `${provider.label} receives all your favorites as hints in Dynamic mode. ${main}`;
 }
 
 export function polishGuide(settings: EchoSettings) {
@@ -116,6 +120,12 @@ export function createLanguagesController(
       const selected = ctx.settings().favoriteLanguages;
       const language = languages.find(code => code === id);
       if (language && !selected.includes(language)) return favorites([...selected, language]);
+    },
+    /** The first favorite is the main language. */
+    makeMain: (id: string) => {
+      const selected = ctx.settings().favoriteLanguages;
+      const main = selected.find(code => code === id);
+      if (main && main !== selected[0]) return favorites([main, ...selected.filter(code => code !== main)]);
     },
     remove: (id: LanguageId) => favorites(ctx.settings().favoriteLanguages.filter(code => code !== id)),
     dispose: () => { disposed = true; }

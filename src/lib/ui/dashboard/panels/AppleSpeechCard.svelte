@@ -36,7 +36,7 @@
     </div>
     {#if active}
       <p class="saved" role="status">Selected · {saved}{#if view.readFailed || (status && (!available || !saved || status.locales[saved] !== 'installed'))} · Unavailable{/if}</p>
-      {#if !setup && noHostedKeys}<p id="apple-hosted-help">Hosted needs an API key to transcribe.</p>{/if}
+      {#if !setup && noHostedKeys}<p id="apple-hosted-help">{ctx.settings().hostedFallback ? 'Add a key to use Hosted.' : 'Hosted needs an API key to transcribe.'}</p>{/if}
     {/if}
     {#if available && languages.length}
       <label for="apple-language">Apple Speech language</label>

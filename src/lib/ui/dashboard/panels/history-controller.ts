@@ -1,9 +1,12 @@
 import type { DashboardContext } from '../context';
-import type { TranscriptRecord } from '#lib/core/transcript.ts';
+import type { HistoryEntry, TranscriptRecord } from '#lib/core/transcript.ts';
+import type { EchoRuntime } from '#lib/core/types.ts';
 
 export type RetentionPreview = { days: number | undefined; deleteCount: number; label: string; retainCount: number };
 export function initialHistoryState(initial: { historyLoading?: boolean; historyError?: string | null; historyLoadError?: string | null; totalCount?: number } = {}) {
-  return { copiedId: null as string | null, historyLoading: initial.historyLoading ?? false,
+  return { copiedId: null as string | null, copiedOriginalId: null as string | null,
+    /** By transcript ID, whether the text before AI Correction is open. An entry keeps its state when a reload moves it. */
+    openOriginals: {} as Record<string, boolean>, historyLoading: initial.historyLoading ?? false,
     historyError: initial.historyError ?? null, historyLoadError: initial.historyLoadError ?? null,
     totalCount: initial.totalCount ?? 0, outcome: '', pendingDelete: null as TranscriptRecord | null,
     clearOpen: false, retentionPreview: null as RetentionPreview | null };
@@ -70,26 +73,40 @@ export function createHistoryController(ctx: HistoryContext, state: HistoryState
     }
   }
 
-  function markCopied(id: string) {
-    state.copiedId = id;
+  /** Only the button pressed last says Copied. */
+  function markCopied(copied: 'copiedId' | 'copiedOriginalId', id: string) {
+    clearCopied();
+    state[copied] = id;
     if (copyTimer) clearTimeout(copyTimer);
-    copyTimer = setTimeout(() => {
-      state.copiedId = null;
-    }, 1800);
+    copyTimer = setTimeout(clearCopied, 1800);
   }
 
-  async function copyTranscript(record: TranscriptRecord | undefined) {
+  function clearCopied() {
+    state.copiedId = null;
+    state.copiedOriginalId = null;
+  }
+
+  async function copy(id: string, copied: 'copiedId' | 'copiedOriginalId', write: (runtime: EchoRuntime) => Promise<void>) {
     const runtime = ctx.runtime();
-    if (!record || !runtime) return;
+    if (!runtime) return;
     ctx.setActionError(null);
     state.historyError = null;
 
     try {
-      await runtime.copyTranscript(record.id);
-      markCopied(record.id);
+      await write(runtime);
+      markCopied(copied, id);
     } catch {
       state.historyError = "Couldn't copy";
     }
+  }
+
+  async function copyTranscript(record: TranscriptRecord | undefined) {
+    if (record) await copy(record.id, 'copiedId', runtime => runtime.copyTranscript(record.id));
+  }
+
+  /** Copies the text the open control shows. */
+  async function copyOriginal(entry: HistoryEntry) {
+    await copy(entry.id, 'copiedOriginalId', runtime => runtime.copyOriginalText(entry));
   }
 
   async function deleteTranscript() {
@@ -181,6 +198,6 @@ export function createHistoryController(ctx: HistoryContext, state: HistoryState
     const days = ctx.settings().historyRetentionDays;
     return days === undefined ? 'Forever' : `${days} days`;
   }
-  return { mount, dispose, loadHistory, refreshTotalCount, loadMore, copyTranscript, deleteTranscript, clearHistory,
+  return { mount, dispose, loadHistory, refreshTotalCount, loadMore, copyTranscript, copyOriginal, deleteTranscript, clearHistory,
     applyRetention, selectRetention, retentionLabel };
 }

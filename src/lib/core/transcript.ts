@@ -24,6 +24,8 @@ export type TranscriptRecord = {
   durationMs: number;
   providerId: string;
   providerModel?: string;
+  /** The Hosted model that failed before a local one wrote this text. */
+  fallbackFrom?: string;
   language?: string;
   prompt?: string;
   timings: TranscriptTiming;
@@ -32,4 +34,10 @@ export type TranscriptRecord = {
   /** History retains browser records created before the desktop-only runtime. */
   source: 'web' | 'desktop';
   errorCode?: EchoErrorCode;
+};
+
+/** A transcript as the dashboard's History list shows it. */
+export type HistoryEntry = TranscriptRecord & {
+  /** The text before the AI Correction that changed it. Only the list carries it, never a result, state or event. */
+  originalText?: string;
 };

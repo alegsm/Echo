@@ -6,7 +6,7 @@ use super::{
     stitching, *,
 };
 use crate::services::polish::{
-    words, Evaluation, Language, Local, Report, Skip, MAX_BYTES, MIN_WORDS,
+    words, Evaluation, Language, Local, Measured, Report, Skip, MAX_BYTES, MIN_WORDS,
 };
 use crate::storage::MAX_TRANSCRIPT_BYTES;
 use std::{collections::VecDeque, ops::Range, sync::Weak, task::Poll, time::Duration};
@@ -304,6 +304,15 @@ struct Attempt {
     report: Report,
 }
 
+/// What a planned correction is for.
+#[derive(Clone, Copy)]
+enum Turn {
+    /// The draft of this generation. It starts only while that is still the newest one.
+    Preview(usize),
+    /// The final text, which waits until this moment.
+    Release(time::Instant),
+}
+
 struct Pending {
     anchor: Arc<Anchor>,
     work: Pin<Box<dyn Future<Output = (Option<String>, Report)> + Send>>,
@@ -315,8 +324,12 @@ impl Pending {
         job: &ActiveJob,
         local: Local,
         anchor: Anchor,
-        generation: Option<usize>,
+        turn: Turn,
     ) -> Self {
+        let (generation, release) = match turn {
+            Turn::Preview(generation) => (Some(generation), None),
+            Turn::Release(deadline) => (None, Some(deadline)),
+        };
         let owner = Arc::downgrade(owner);
         let job = job.clone();
         let anchor = Arc::new(anchor);
@@ -338,7 +351,9 @@ impl Pending {
                 {
                     return false;
                 }
-                let live = owner.jobs.polish_if_live(&job, check);
+                // The first check notes the request, which needs no job registry. A preview that is
+                // abandoned takes this same state, so it is noted before that or never.
+                let live = owner.jobs.polish_if_live(&job, &|| true) && check();
                 started.store(live, std::sync::atomic::Ordering::Relaxed);
                 live
             };
@@ -349,6 +364,10 @@ impl Pending {
                     writes,
                     Language::for_job(&job.settings),
                     &fence,
+                    Measured {
+                        usage: &job.settings.usage,
+                        release,
+                    },
                 )
                 .await
         });
@@ -662,6 +681,13 @@ impl Live {
         }
     }
 
+    /// Drops the worker with its text and corrections. The new generation keeps it from
+    /// publishing or sending anything it had already prepared.
+    pub(super) fn abandon(&mut self) {
+        self.worker = None;
+        self.generation += 1;
+    }
+
     pub(super) fn seal(&mut self) {
         self.sealed = true;
         self.wake();
@@ -723,8 +749,20 @@ impl SegmentedDictation {
             });
             let owner = Arc::downgrade(self);
             let job = job.clone();
+            // Watch now, not when the task first runs. By then the final correction may be
+            // watching, and a later watch would end it.
+            let watch = self.jobs.watch_polish(&job);
+            #[cfg(test)]
+            let held = self.preview_hold.lock().unwrap().take();
             tauri::async_runtime::spawn(async move {
-                if let Some(session) = preview(owner, job, local, changes, handoff).await {
+                #[cfg(test)]
+                let _ended = match held {
+                    Some(held) => held.await.ok(),
+                    None => None,
+                };
+                let Ok(canceled) = watch else { return };
+                if let Some(session) = preview(owner, job, local, canceled, changes, handoff).await
+                {
                     let _ = send.send(session);
                 }
             });
@@ -792,6 +830,7 @@ impl SegmentedDictation {
             changed_words: Some(corrections.targets()),
             corrections: Some(corrections),
             status: None,
+            draft: None,
         };
         let Ok(state) = self.state.lock() else {
             return;
@@ -814,10 +853,10 @@ async fn preview(
     owner: Weak<SegmentedDictation>,
     job: ActiveJob,
     local: Local,
+    mut canceled: oneshot::Receiver<()>,
     mut changes: mpsc::Receiver<()>,
     mut handoff: oneshot::Receiver<()>,
 ) -> Option<Session> {
-    let mut canceled = owner.upgrade()?.jobs.watch_polish(&job).ok()?;
     let mut revoked = local.subscription();
     let mut session = Session::default();
     let mut source: Option<Arc<Source>> = None;
@@ -874,26 +913,12 @@ async fn preview(
                     continue;
                 }
                 generation = snapshot.generation;
-                if snapshot
-                    .pieces
-                    .iter()
-                    .flatten()
-                    .map(|piece| piece.result.transcript.len())
-                    .sum::<usize>()
-                    > MAX_TRANSCRIPT_BYTES
-                {
+                let Some((text, spans)) = stitching::assemble_within_limit(snapshot.pieces) else {
                     session.pending = None;
                     source = None;
                     queue = None;
                     continue;
-                }
-                let (text, spans) = stitching::assemble(snapshot.pieces);
-                if text.text.len() > MAX_TRANSCRIPT_BYTES {
-                    session.pending = None;
-                    source = None;
-                    queue = None;
-                    continue;
-                }
+                };
                 let current = Arc::new(Source::new(
                     text.text,
                     spans,
@@ -947,7 +972,7 @@ async fn preview(
                 &job,
                 local.clone(),
                 anchor,
-                Some(generation),
+                Turn::Preview(generation),
             ));
         }
     }
@@ -963,7 +988,10 @@ impl SegmentedDictation {
     ) -> Result<(), SttJobError> {
         let deadline = time::Instant::now() + Duration::from_secs(1);
         let mut evaluation = Evaluation::new(
-            self.polish.get().map(Arc::as_ref),
+            job.settings
+                .correction
+                .as_ref()
+                .map(|correction| correction.ready.as_ref()),
             self.polish_diagnostics
                 .get()
                 .filter(|_| job.settings.diagnostics),
@@ -1046,7 +1074,7 @@ impl SegmentedDictation {
                         job,
                         local.clone(),
                         anchor,
-                        None,
+                        Turn::Release(deadline),
                     ));
                     let outcome = active.work.as_mut().await;
                     if session.record(&source, outcome) {
@@ -1063,6 +1091,10 @@ impl SegmentedDictation {
             }))
             .await??
         };
+        // A cancellation inside a poll of the pass ends the pass, so nothing looks for it again.
+        if canceled.try_recv() != Err(oneshot::error::TryRecvError::Empty) {
+            return Err(job_canceled());
+        }
         evaluation.skip(if source.text.len() > MAX_BYTES {
             Skip::TooLong
         } else {
@@ -1093,7 +1125,9 @@ impl SegmentedDictation {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::polish::Ready;
+    use crate::services::dictation::usage::RecordingUsage;
+    use crate::services::polish::{Correction, Ready};
+    use crate::storage::{CorrectionPurpose, CorrectionRequest, UsageCorrection};
 
     fn source(text: &str, quiet: bool) -> Source {
         let mut span = Span::whole(text.len());
@@ -1102,9 +1136,8 @@ mod tests {
     }
 
     fn groups(source: &Source, final_pass: bool) -> Vec<&str> {
-        let local = Ready::new(|_| panic!("planner dispatched"))
-            .local(&Default::default())
-            .unwrap();
+        let ready = Ready::new(|_| panic!("planner dispatched"));
+        let local = Correction::fixture(ready).local().unwrap();
         source
             .plan(&local, Language::English, &[], final_pass)
             .into_iter()
@@ -1156,7 +1189,7 @@ mod tests {
                 Language::English,
             ),
         ] {
-            let local = ready.local(&Default::default()).unwrap();
+            let local = Correction::fixture(ready).local().unwrap();
             for (kind, sample) in [
                 ("bilingual", "mañana salimos before the rain starts "),
                 ("escaped", r#"ella dijo "yes" en la ruta C:\work\test "#),
@@ -1191,9 +1224,8 @@ mod tests {
         assert_eq!(planned.join(" "), text);
         let text = "go ".repeat((MAX_SEGMENTS + 2) * GROUP_WORDS);
         let s = source(&text, true);
-        let local = Ready::new(|_| panic!("dispatch"))
-            .local(&Default::default())
-            .unwrap();
+        let ready = Ready::new(|_| panic!("dispatch"));
+        let local = Correction::fixture(ready).local().unwrap();
         for final_pass in [false, true] {
             let queue = s.plan(&local, Language::English, &[], final_pass);
             assert_eq!(queue.len(), MAX_SEGMENTS);
@@ -1226,9 +1258,8 @@ mod tests {
             ];
             Source::new(text, spans, vec![], matcher)
         };
-        let local = Ready::s1_fixture(|_| Box::pin(async { Err(()) }))
-            .local(&Default::default())
-            .unwrap();
+        let ready = Ready::s1_fixture(|_| Box::pin(async { Err(()) }));
+        let local = Correction::fixture(ready).local().unwrap();
         let original = make(left, Origin::Original(1), " ", None);
         let range = left.len() + 1..original.text.len();
         let request = Arc::new(original.anchor(range).unwrap());
@@ -1241,6 +1272,10 @@ mod tests {
             vec![],
             Language::English,
             &|check| check(),
+            Measured {
+                usage: &Default::default(),
+                release: None,
+            },
         ));
         let identity = Matcher::compile([("said", "said")]);
         for changed in [
@@ -1263,6 +1298,470 @@ mod tests {
             different.spans[1].origin = Origin::Repair(2);
             session.rebase(&different);
             assert!(session.pending.is_none() && session.book.is_empty());
+        }
+    }
+
+    /// A dictation whose speech is already there.
+    struct Transcribed;
+
+    impl SegmentProvider for Transcribed {
+        fn transcribe(
+            &self,
+            _: FrozenJobSettings,
+            _: Arc<[u8]>,
+            _: DispatchGate,
+        ) -> ProviderFuture<'_> {
+            unreachable!()
+        }
+
+        fn transcribe_pair(
+            &self,
+            _: FrozenJobSettings,
+            _: Arc<[u8]>,
+            _: DispatchGate,
+        ) -> ProviderFuture<'_> {
+            unreachable!()
+        }
+
+        fn transcribe_whole(
+            &self,
+            _: FrozenJobSettings,
+            _: NativeAudioArtifact,
+            _: DispatchGate,
+        ) -> ProviderFuture<'_> {
+            unreachable!()
+        }
+    }
+
+    /// The first group of the text below, which is what the draft holds.
+    const DRAFT: &str =
+        "these twelve words can already start a preview before the recording ends today.";
+
+    /// A recording that ends while its draft is being corrected.
+    struct Stopping {
+        jobs: TranscriptionJobs,
+        run: Arc<SegmentedDictation>,
+        job: ActiveJob,
+        local: Local,
+        /// When each request started, in milliseconds.
+        sent: Arc<Mutex<Vec<u64>>>,
+        start: time::Instant,
+        text: String,
+    }
+
+    impl Stopping {
+        /// The model answers a request after `answer`.
+        fn new(answer: Duration) -> Self {
+            Self::asking(answer, || {})
+        }
+
+        /// The same, with `asked` called whenever the model is asked.
+        fn asking(answer: Duration, asked: impl Fn() + Send + Sync + 'static) -> Self {
+            let start = time::Instant::now();
+            let sent = Arc::<Mutex<Vec<u64>>>::default();
+            let log = sent.clone();
+            let ready = Ready::s1_fixture(move |_| {
+                (log.lock().unwrap()).push(start.elapsed().as_millis() as u64);
+                asked();
+                Box::pin(async move {
+                    time::sleep(answer).await;
+                    let reply = serde_json::json!({"choices": [{"finish_reason": "stop",
+                        "message": {"role": "assistant", "content": "Corrected."}}]});
+                    Ok(reply.to_string().into_bytes())
+                })
+            });
+            let correction = Correction::fixture(ready);
+            let local = correction.local().unwrap();
+            let settings = FrozenJobSettings {
+                voice_isolation: false,
+                correction: Some(correction),
+                activity: Default::default(),
+                local: None,
+                fallback: None,
+                provider_id: Some(ProviderId::GroqWhisperTurbo),
+                live: false,
+                saved_key: None,
+                language_context: LanguageContext::Fixed("en".into()),
+                language: Some("en".into()),
+                prompt: None,
+                keyterms: Vec::new(),
+                options: Default::default(),
+                paste_after_transcription: true,
+                restore_clipboard: true,
+                diagnostics: false,
+                usage: Default::default(),
+            };
+            let request = JobRequest {
+                owner: "overlay".into(),
+                artifact_id: "artifact".into(),
+                session_id: "session".into(),
+                intent_id: "intent".into(),
+                artifact_intent_id: "intent".into(),
+                created_at: "2026-11-01T00:00:00Z".into(),
+            };
+            let jobs = TranscriptionJobs::default();
+            let job = jobs.admit_initial(request.clone(), settings).unwrap();
+            let admitted = job.clone();
+            let run = SegmentedDictation::new(
+                request,
+                jobs.clone(),
+                Arc::new(Transcribed),
+                Arc::new(move |_| Ok(admitted.clone())),
+            );
+            Self {
+                jobs,
+                run,
+                job,
+                local,
+                sent,
+                start,
+                text: format!("{DRAFT} {}", "we make plans together ".repeat(9).trim_end()),
+            }
+        }
+
+        /// The correction of the draft, planned and not started.
+        fn draft(&self) -> Pending {
+            let anchor = source(&self.text, true).anchor(0..DRAFT.len()).unwrap();
+            let turn = Turn::Preview(0);
+            Pending::new(&self.run, &self.job, self.local.clone(), anchor, turn)
+        }
+
+        async fn starts(&self, draft: &mut Pending) {
+            std::future::poll_fn(|cx| {
+                assert!(draft.work.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+        }
+
+        /// Ends the recording and hands `draft` over to the release, as its worker does.
+        async fn stop(&self, draft: Pending) -> Result<DictationCompletion, SttJobError> {
+            self.run.seal_preview();
+            let (changed, _changes) = mpsc::channel(1);
+            let (take, _handoff) = oneshot::channel();
+            let (send, session) = oneshot::channel();
+            let handed = Session {
+                pending: Some(draft),
+                ..Session::default()
+            };
+            assert!(send.send(handed).is_ok());
+            self.run.state.lock().unwrap().live.worker = Some(Worker {
+                changed,
+                take,
+                session,
+            });
+            let mut completion = DictationCompletion {
+                edit: None,
+                correction_notice: None,
+                corrections: Default::default(),
+                gap_ranges: vec![],
+                provider: TranscriptionResult {
+                    transcript: self.text.clone(),
+                    provider_id: Some(ProviderId::GroqWhisperTurbo),
+                    provider_model: ProviderId::GroqWhisperTurbo.model(),
+                    provider_ms: 0,
+                    edges: None,
+                },
+                partial: false,
+                credential_rejected: false,
+                credential: None,
+                has_speech: true,
+                stop_to_transcript_ms: 0,
+            };
+            let mut span = Span::whole(self.text.len());
+            span.quiet = true;
+            let (job, local) = (&self.job, self.local.clone());
+            let finished = self
+                .run
+                .finish_local(job, local, vec![span], &mut completion);
+            finished.await.map(|()| completion)
+        }
+
+        fn elapsed(&self) -> u64 {
+            self.start.elapsed().as_millis() as u64
+        }
+
+        fn usage(&self) -> &RecordingUsage {
+            &self.job.settings.usage
+        }
+
+        /// The purpose and the outcome of every request that is noted.
+        fn noted(&self) -> Vec<(CorrectionPurpose, &'static str)> {
+            let record = crate::storage::test_support::transcript("id", "2026-01-01T00:00:00Z");
+            let noted = self.usage().snapshot(&record, false, None);
+            assert!(noted.is_valid(&record, false));
+            let sent = self.sent.lock().unwrap().len();
+            assert_eq!(noted.corrections.len(), sent);
+            let known = UsageCorrection::Attempted { lost: false };
+            assert_eq!(noted.correction == known, sent > 0);
+            let request = |request| match request {
+                CorrectionRequest::Local(crate::services::polish::ModelId::S1, purpose) => purpose,
+                _ => panic!("another model"),
+            };
+            (noted.corrections.iter())
+                .map(|attempt| (request(attempt.request), attempt.outcome))
+                .collect()
+        }
+    }
+
+    fn paused(work: impl Future<Output = ()>) {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap()
+            .block_on(work)
+    }
+
+    const fn ms(ms: u64) -> Duration {
+        Duration::from_millis(ms)
+    }
+
+    const NEVER: Duration = ms(3_600_000);
+
+    // Keep: a draft that is dropped or fenced off before its limit was canceled, and at its limit or
+    // later it timed out, also when nobody looked at it for a while. One that was planned and never
+    // started leaves no trace, whether the recording ends or is gone.
+    #[test]
+    fn an_unfinished_draft_times_out_at_its_limit_and_is_canceled_before_it() {
+        use CorrectionPurpose::Preview;
+        paused(async {
+            for (end, after, polled, outcome) in [
+                ("drop", 999, false, "canceled"),
+                ("drop", 1_000, false, "timeout"),
+                ("drop", 5_000, false, "timeout"),
+                ("wait", 999, true, "timeout"),
+                ("late poll", 5_000, true, "timeout"),
+                ("cancel", 999, true, "canceled"),
+                ("cancel", 1_000, true, "timeout"),
+                ("revoke", 999, true, "canceled"),
+                ("revoke", 5_000, true, "timeout"),
+            ] {
+                let f = Stopping::new(NEVER);
+                let mut draft = f.draft();
+                assert_eq!(f.noted(), []);
+                f.starts(&mut draft).await;
+                assert_eq!(f.noted(), [(Preview, "pending")]);
+                time::advance(ms(after)).await;
+                match end {
+                    "cancel" => assert_eq!(f.jobs.cancel_owner("overlay").unwrap(), 1),
+                    "revoke" => (f.job.settings.correction.as_ref().unwrap()).ready.revoke(),
+                    _ => {}
+                }
+                if polled {
+                    assert_eq!(draft.work.as_mut().await.0, None);
+                }
+                drop(draft);
+                assert_eq!(f.noted(), [(Preview, outcome)], "{end} after {after} ms");
+                assert_eq!(*f.sent.lock().unwrap(), [0]);
+            }
+            for end in ["drop", "stop", "newer text", "abandoned", "gone"] {
+                let mut f = Stopping::new(NEVER);
+                let mut draft = f.draft();
+                match end {
+                    "stop" => f.run.seal_preview(),
+                    "newer text" => f.run.state.lock().unwrap().live.generation += 1,
+                    "abandoned" => f.run.state.lock().unwrap().live.abandon(),
+                    "gone" => {
+                        let other = Stopping::new(NEVER);
+                        f.run = other.run;
+                    }
+                    _ => {}
+                }
+                if end != "drop" {
+                    let (output, report) = draft.work.as_mut().await;
+                    assert!(output.is_none() && report.aborted(), "{end}");
+                }
+                drop(draft);
+                assert_eq!(f.noted(), [], "{end}");
+            }
+        });
+    }
+
+    // Keep: a draft that is under way when the recording ends stays a draft and keeps its own limit.
+    // The release waits for it, sends only what is left, and ends all of it one second after the
+    // recording did. A draft that never started is not sent for the release either.
+    #[test]
+    fn a_draft_that_crosses_the_stop_stays_a_draft_with_its_own_limit() {
+        use CorrectionPurpose::{Final, Preview};
+        paused(async {
+            for (case, answer, sent, during, noted, end) in [
+                (
+                    "no answer",
+                    NEVER,
+                    vec![0, 1_000],
+                    vec![(Preview, "timeout"), (Final, "pending")],
+                    vec![(Preview, "timeout"), (Final, "timeout")],
+                    1_400,
+                ),
+                (
+                    "answers",
+                    ms(600),
+                    vec![0, 600],
+                    vec![(Preview, "succeeded"), (Final, "succeeded")],
+                    vec![(Preview, "succeeded"), (Final, "succeeded")],
+                    1_200,
+                ),
+                (
+                    "canceled",
+                    NEVER,
+                    vec![0, 1_000],
+                    vec![(Preview, "timeout"), (Final, "pending")],
+                    vec![(Preview, "timeout"), (Final, "canceled")],
+                    1_300,
+                ),
+            ] {
+                let f = Stopping::new(answer);
+                let mut draft = f.draft();
+                f.starts(&mut draft).await;
+                time::sleep(ms(400)).await;
+                assert_eq!(f.noted(), [(Preview, "pending")]);
+                let stop = f.stop(draft);
+                let (result, ()) = futures_util::future::join(stop, async {
+                    time::sleep(ms(850)).await;
+                    assert_eq!(f.noted(), during, "{case}");
+                    if case == "canceled" {
+                        time::sleep(ms(50)).await;
+                        assert_eq!(f.jobs.cancel_owner("overlay").unwrap(), 1);
+                    }
+                })
+                .await;
+                assert_eq!(result.is_err(), case == "canceled");
+                if let Ok(done) = result {
+                    assert_eq!(done.edit.is_some(), case == "answers");
+                }
+                assert_eq!(*f.sent.lock().unwrap(), sent, "{case}");
+                assert_eq!(f.noted(), noted, "{case}");
+                assert_eq!(f.elapsed(), end.max(1_250), "{case}");
+            }
+
+            let f = Stopping::new(ms(100));
+            let done = f.stop(f.draft()).await.unwrap();
+            // The whole text fits into one request now.
+            assert_eq!(done.edit.unwrap().text(), "Corrected.");
+            assert_eq!(f.noted(), [(Final, "succeeded")]);
+            assert_eq!(*f.sent.lock().unwrap(), [0]);
+        });
+    }
+
+    /// The longest a test waits for its other thread, so a failure ends it instead of hanging it.
+    const LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+    /// Asks once whether `draft` may start, right after `before`.
+    fn poll_draft(f: &Stopping, mut draft: Pending, before: impl FnOnce()) -> Pending {
+        paused(async {
+            before();
+            let polled = futures_util::poll!(draft.work.as_mut());
+            assert_eq!(polled.is_pending(), !f.sent.lock().unwrap().is_empty());
+        });
+        draft
+    }
+
+    /// Gives every draft up, as the local model does when it takes over, and answers how many of
+    /// them the entry that is saved then knows.
+    fn give_up(f: &Stopping, mut state: std::sync::MutexGuard<'_, SegmentState>) -> usize {
+        state.live.abandon();
+        drop(state);
+        let record = crate::storage::test_support::transcript("id", "2026-01-01T00:00:00Z");
+        let (known, unsettled) = f.usage().evidence(&record, false, None);
+        assert_eq!(unsettled.is_some(), known.corrections.len() == 1);
+        known.corrections.len()
+    }
+
+    /// The model was asked for as many drafts as the entry knows, and those end as canceled.
+    fn assert_only_known(f: &Stopping, draft: Pending, known: usize) {
+        assert_eq!(f.sent.lock().unwrap().len(), known);
+        drop(draft);
+        let ended: &[_] = &[(CorrectionPurpose::Preview, "canceled")];
+        assert_eq!(f.noted(), ended[..known]);
+    }
+
+    // Keep: when the local model takes over, a draft was either noted before it was given up, or it is
+    // never sent. So the entry that is saved after that knows every draft, also one that ends later.
+    #[test]
+    fn a_draft_is_noted_before_it_is_given_up_or_never() {
+        // The draft is first. It is given up while the model is being asked.
+        let (asked, at) = std::sync::mpsc::channel();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
+        let f = Stopping::asking(NEVER, move || {
+            let _ = asked.send(());
+            let _ = wait.lock().unwrap().recv_timeout(LIMIT);
+        });
+        let draft = f.draft();
+        let (known, draft) = std::thread::scope(|scope| {
+            // It goes with this scope, so a failure here lets the other thread end.
+            let go = go;
+            let starting = scope.spawn(|| poll_draft(&f, draft, || {}));
+            at.recv_timeout(LIMIT).expect("a request");
+            let state = f.run.state.try_lock();
+            let known = give_up(&f, state.expect("nothing is held while the model is asked"));
+            go.send(()).unwrap();
+            (known, starting.join().unwrap())
+        });
+        assert_eq!(known, 1);
+        assert_only_known(&f, draft, known);
+
+        // The draft is first by as little as possible. It is given up once it is permitted to start.
+        let f = Stopping::new(NEVER);
+        let anchor = f.draft().anchor.clone();
+        let known = Mutex::new(None);
+        let fence = |check: &dyn Fn() -> bool| {
+            let live = check();
+            let mut known = known.lock().unwrap();
+            known.get_or_insert_with(|| give_up(&f, f.run.state.lock().unwrap()));
+            live
+        };
+        paused(async {
+            let work = f.local.evaluate(
+                &anchor.input,
+                vec![],
+                Language::for_job(&f.job.settings),
+                &fence,
+                Measured {
+                    usage: f.usage(),
+                    release: None,
+                },
+            );
+            assert!(futures_util::poll!(std::pin::pin!(work)).is_pending());
+        });
+        assert_eq!(*known.lock().unwrap(), Some(1));
+
+        // The draft is second. It asks while it is being given up.
+        let f = Stopping::new(NEVER);
+        let draft = f.draft();
+        let (asking, at) = std::sync::mpsc::channel();
+        let (known, draft) = std::thread::scope(|scope| {
+            let state = f.run.state.lock().unwrap();
+            let starting = scope.spawn(|| poll_draft(&f, draft, move || asking.send(()).unwrap()));
+            at.recv_timeout(LIMIT).expect("a draft that asks");
+            let known = give_up(&f, state);
+            (known, starting.join().unwrap())
+        });
+        assert_eq!(known, 0);
+        assert_only_known(&f, draft, known);
+    }
+
+    // Keep: the same holds when nothing decides which of the two is first.
+    #[test]
+    fn a_draft_that_races_with_being_given_up_is_noted_or_never_sent() {
+        for turn in 0..400 {
+            let f = Stopping::new(NEVER);
+            let draft = f.draft();
+            let both = std::sync::Barrier::new(2);
+            let (known, draft) = std::thread::scope(|scope| {
+                let starting = scope.spawn(|| {
+                    poll_draft(&f, draft, || {
+                        both.wait();
+                        // Lets either side be the first one now and then.
+                        (0..turn % 20 * 50).for_each(|_| std::hint::spin_loop());
+                    })
+                });
+                both.wait();
+                let known = give_up(&f, f.run.state.lock().unwrap());
+                (known, starting.join().unwrap())
+            });
+            assert_only_known(&f, draft, known);
         }
     }
 }

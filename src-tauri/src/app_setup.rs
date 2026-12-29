@@ -108,6 +108,9 @@ pub fn shutdown_application<R: tauri::Runtime>(app: &AppHandle<R>) {
     if let Some(repeat) = app.try_state::<RepeatPaste>() {
         repeat.revoke(None);
     }
+    if let Some(storage) = app.try_state::<crate::storage::EchoStorage>() {
+        storage.close_usage();
+    }
     if let Some(levels) = app.try_state::<Arc<LevelDispatch>>() {
         levels.clear();
     }
@@ -159,6 +162,14 @@ fn initialize_polish<R: tauri::Runtime>(
     let polish = Polish::new(directory, models.engine.clone(), move |event| {
         let _ = dashboard.emit_to("dashboard", "echo-polish-status", event);
     });
+    // The overlay may still hold a notice about the activation that ends. It learns only the number.
+    let (overlay, mut ended) = (app.app_handle().clone(), polish.ended());
+    tauri::async_runtime::spawn(async move {
+        while ended.changed().await.is_ok() {
+            let activation = *ended.borrow_and_update();
+            let _ = overlay.emit_to("overlay", "echo-correction-ended", activation);
+        }
+    });
     app.state::<crate::services::credentials::CredentialService>()
         .polish
         .bind(&polish);
@@ -198,7 +209,8 @@ fn initialize_runtime(
     let levels = Arc::new(LevelDispatch::default());
     app.manage(levels.clone());
     let partial = commands::stt::events::overlay_partial_publisher(app.handle().clone());
-    app.manage(CaptureDictations::with_partial_publisher(partial));
+    let live = commands::stt::events::overlay_live_publisher(app.handle().clone());
+    app.manage(CaptureDictations::with_partial_publisher(partial).with_live_previews(live));
     let level_handle = app.handle().clone();
     let event_handle = app.handle().clone();
     let runtime = app.state::<EchoRuntime>().inner().clone();
@@ -256,7 +268,8 @@ fn bootstrap<R: tauri::Runtime>(
     app.state::<crate::services::credentials::CredentialService>()
         .polish
         .observe(move |event| {
-            let _ = dashboard.emit_to("dashboard", "echo-polish-credentials", event);
+            let event = commands::provider_credentials::describe(&dashboard, event);
+            let _ = dashboard.emit_to("dashboard", "echo-provider-credentials", event);
         });
     let persisted = commands::storage::setup::initialize(app, directory)?;
     app.state::<EchoRuntime>()

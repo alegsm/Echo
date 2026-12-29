@@ -19,6 +19,7 @@
   const help = $derived('mode-help favorite-help route-help polish-help' + (view.error ? ' language-error' : ''));
   let modeField: HTMLSelectElement;
   let fixedField = $state<HTMLSelectElement>();
+  let mainField = $state<HTMLSelectElement>();
   let picker: HTMLSelectElement;
 
   async function restore(trigger: HTMLElement, pending?: Promise<void>) {
@@ -28,10 +29,12 @@
     // Reset native selection even if a rejected write left the projection unchanged.
     modeField.value = mode;
     if (fixedField) fixedField.value = settings.language ?? '';
+    if (mainField) mainField.value = favorites[0];
     picker.value = '';
     if (document.activeElement !== document.body && document.activeElement !== trigger) return;
     if (staging) fixedField?.focus();
     else if (trigger.id === 'transcription-language') (fixedField ?? modeField).focus();
+    else if (trigger.id === 'main-language') (mainField ?? modeField).focus();
     else if (trigger === modeField || trigger.id === 'cancel-fixed' || picker.disabled) modeField.focus();
     else picker.focus();
   }
@@ -68,6 +71,15 @@
         {#if staging}
           <button id="cancel-fixed" type="button" disabled={view.saving} onclick={e => { actions.cancel(); void restore(e.currentTarget); }}>Cancel</button>
         {/if}
+      {:else if mode === 'dynamic'}
+        <div>
+          <label for="main-language">Main language</label>
+          <select class="language-picker" id="main-language" bind:this={mainField} value={favorites[0]}
+            disabled={view.saving} aria-describedby={help} aria-invalid={!!view.error}
+            onchange={e => restore(e.currentTarget, actions.makeMain(e.currentTarget.value))}>
+            {#each favorites as id (id)}<option value={id}>{languageNames[id]}</option>{/each}
+          </select>
+        </div>
       {/if}
     </div>
     <p id="mode-help">Automatic detects speech. Fixed gives one hint. Dynamic lets you switch mid-sentence. Changes start with the next recording.</p>

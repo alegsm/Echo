@@ -1,7 +1,8 @@
 //! Initialized native settings reads and dashboard-only revision-checked updates.
 
+use crate::providers::ProviderId;
 use crate::services::local_models::{LocalModels, ModelId};
-use crate::storage::{LocalModel, PersistedSettings, TranscriptionSource};
+use crate::storage::{HostedMode, LocalModel, PersistedSettings, TranscriptionSource, PLATFORM};
 use std::sync::Arc;
 use tauri::{Emitter, Manager, WebviewWindow};
 
@@ -59,6 +60,23 @@ fn destination(settings: &PersistedSettings) -> Destination<'_> {
     }
 }
 
+/// The local model behind the saved fallback, whichever source is active.
+fn fallback(settings: &PersistedSettings) -> Option<Destination<'_>> {
+    let choice = settings.hosted_fallback.as_ref()?;
+    Some(match choice.model.parakeet() {
+        Some(id) => Destination::Parakeet(id),
+        None => Destination::Apple(choice.locale.as_deref().expect("validated Apple locale")),
+    })
+}
+
+/// The Parakeet model the next recording may need.
+fn usable_parakeet(settings: &PersistedSettings) -> Option<ModelId> {
+    match settings.transcription_source {
+        TranscriptionSource::Local => settings.selected_parakeet(),
+        TranscriptionSource::Hosted => settings.hosted_fallback.as_ref()?.model.parakeet(),
+    }
+}
+
 fn validate_consent(
     current: &SettingsEnvelope,
     next: &PersistedSettings,
@@ -72,13 +90,8 @@ fn validate_consent(
             Destination::Hosted(id) => Some(id),
             _ => None,
         };
-        let key_saved = provider.map(|id| {
-            settings
-                .provider_key_saved
-                .get(id)
-                .copied()
-                .unwrap_or(false)
-        });
+        let key_saved = provider
+            .map(|id| ProviderId::try_from(id).is_ok_and(|target| settings.key_saved(target)));
         if consent.is_some_and(|c| {
             c.revision == current.revision
                 && c.from == settings.transcription_source
@@ -165,17 +178,48 @@ pub(crate) async fn update_settings_with<R: tauri::Runtime>(
     helper_available: fn() -> bool,
     publish: impl FnOnce(&WebviewWindow<R>, &SettingsUpdate) -> Result<(), String> + Send + 'static,
 ) -> Result<SettingsUpdate, String> {
+    update_settings_on(
+        PLATFORM,
+        expected_revision,
+        patch,
+        consent,
+        window,
+        helper_available,
+        publish,
+    )
+    .await
+}
+
+/// `os` is the platform whose limits apply.
+async fn update_settings_on<R: tauri::Runtime>(
+    os: &str,
+    expected_revision: u64,
+    patch: SettingsPatch,
+    consent: Option<DestinationConsent>,
+    window: WebviewWindow<R>,
+    helper_available: fn() -> bool,
+    publish: impl FnOnce(&WebviewWindow<R>, &SettingsUpdate) -> Result<(), String> + Send + 'static,
+) -> Result<SettingsUpdate, String> {
     require_dashboard(&window)?;
+    if patch.scribe_mode == Some(HostedMode::Live) && !HostedMode::live_runs_on(os) {
+        return Err("scribe_live_unavailable".into());
+    }
+    if patch.deepgram_mode == Some(HostedMode::Live) && !HostedMode::live_runs_on(os) {
+        return Err("deepgram_live_unavailable".into());
+    }
     tauri::async_runtime::spawn_blocking(move || {
         let app = window.app_handle();
         let models = app.state::<std::sync::Arc<crate::services::local_models::LocalModels>>();
         let transition = (patch.transcription_source.is_some()
             || patch.provider_id.is_some()
             || patch.local_model.is_some()
-            || patch.apple_speech_locale.is_some())
+            || patch.apple_speech_locale.is_some()
+            || patch.scribe_mode.is_some()
+            || patch.deepgram_mode.is_some()
+            || !patch.hosted_fallback.is_missing())
         .then(|| models.engine.transition())
         .transpose()?;
-        let mut verified = None;
+        let mut verified = Vec::new();
         if transition.is_some() || consent.is_some() {
             let current = app
                 .state::<EchoStorage>()
@@ -189,17 +233,22 @@ pub(crate) async fn update_settings_with<R: tauri::Runtime>(
                 }
                 .to_string());
             }
-            let (mut next, _) = current.settings.apply_patch(patch.clone());
-            next.validate().map_err(|e| e.to_string())?;
+            let patched = current.settings.patched(patch.clone());
+            let (next, _) = patched.map_err(|e| e.to_string())?;
             validate_consent(&current, &next, consent.as_ref())?;
-            if destination(&current.settings) != destination(&next) {
-                match destination(&next) {
+            // Only a new choice must be installed. A saved one stays when its files are gone.
+            let selected =
+                Some(destination(&next)).filter(|to| *to != destination(&current.settings));
+            let replaced = fallback(&next)
+                .filter(|_| next.hosted_fallback != current.settings.hosted_fallback);
+            for choice in selected.into_iter().chain(replaced) {
+                match choice {
                     Destination::Hosted(_) => (),
                     Destination::Parakeet(id) => {
                         if !helper_available() {
                             return Err("local_unavailable".into());
                         }
-                        verified = Some(
+                        verified.push(
                             models
                                 .reserve(id)
                                 .verify(|| true)
@@ -217,20 +266,9 @@ pub(crate) async fn update_settings_with<R: tauri::Runtime>(
                 }
             }
         }
-        if let Some(model) = verified.as_ref() {
+        for model in &verified {
             model.check().map_err(|_| "local_unavailable")?;
         }
-        let credentials = app.try_state::<crate::services::credentials::CredentialService>();
-        let _changes: Vec<_> = patch
-            .provider_key_statuses
-            .iter()
-            .flatten()
-            .filter(|(_, status)| *status == "invalid")
-            .filter_map(|(id, _)| {
-                let provider = crate::providers::ProviderId::try_from(id.as_str()).ok()?;
-                credentials.as_ref()?.polish.speech_change(provider)
-            })
-            .collect();
         commit_settings(
             &window.state::<EchoStorage>(),
             expected_revision,
@@ -240,7 +278,13 @@ pub(crate) async fn update_settings_with<R: tauri::Runtime>(
             |on| login_item::set_registered(app, on),
             |update| {
                 let mut unloaded = Ok(());
-                if destination(&update.previous.settings) != destination(&update.current.settings) {
+                let (previous, current) = (&update.previous.settings, &update.current.settings);
+                let moved = destination(previous) != destination(current);
+                if moved
+                    || previous.scribe_mode != current.scribe_mode
+                    || previous.deepgram_mode != current.deepgram_mode
+                    || previous.hosted_fallback != current.hosted_fallback
+                {
                     let epoch = transition
                         .as_ref()
                         .expect("destination transition")
@@ -251,7 +295,11 @@ pub(crate) async fn update_settings_with<R: tauri::Runtime>(
                         entries.revoke_recoveries();
                     }
                     let _ = app.emit_to("overlay", "echo-destination-epoch", epoch);
-                    if update.previous.settings.selected_parakeet().is_some() {
+                    // A worker holds one model, so one that no recording can use must go first.
+                    let resident = models.engine.status().model_id;
+                    if (moved && previous.selected_parakeet().is_some())
+                        || (resident.is_some() && resident != usable_parakeet(current))
+                    {
                         unloaded = models.engine.unload(None).map_err(str::to_owned);
                     }
                 }
@@ -293,8 +341,8 @@ fn commit_settings(
             .to_string());
         }
         if current.settings.microphone_input.as_ref() != Some(id) {
-            let (mut next, _) = current.settings.apply_patch(patch.clone());
-            next.validate().map_err(|error| error.to_string())?;
+            let patched = current.settings.patched(patch.clone());
+            patched.map_err(|error| error.to_string())?;
             if !input_available(id) {
                 return Err("microphone_input_unavailable".into());
             }
@@ -430,6 +478,20 @@ mod tests {
 
     #[test]
     fn recording_sounds_persist_only_nondefaults_and_reject_invalid_changes() {
+        const MODEL_SWITCHES: [&str; 2] = ["scribeKeepFillers", "deepgramShareAudio"];
+        for key in MODEL_SWITCHES {
+            for invalid in [
+                format!(r#"{{"{key}":null}}"#),
+                format!(r#"{{"{key}":1}}"#),
+                format!(r#"{{"{key}":"true"}}"#),
+                format!(r#"{{"{key}":true,"{key}":false}}"#),
+            ] {
+                assert!(
+                    serde_json::from_str::<SettingsPatch>(&invalid).is_err(),
+                    "{invalid}"
+                );
+            }
+        }
         for invalid in [
             r#"{"recordingSounds":null}"#,
             r#"{"recordingSounds":1}"#,
@@ -497,6 +559,29 @@ mod tests {
         let reset = save(&storage, 2, serde_json::json!({"recordingSoundVolume":50})).unwrap();
         assert_eq!(reset.current.settings, original.settings);
         assert_eq!(row(), legacy);
+
+        // Each model switch stores its own key alone while it is on, and nothing while off.
+        let mut storage = storage;
+        let mut revision = reset.current.revision;
+        for key in MODEL_SWITCHES {
+            let on = save(&storage, revision, serde_json::json!({key:true})).unwrap();
+            assert_eq!(
+                serde_json::to_value(&on).unwrap()["changedFields"],
+                serde_json::json!([key])
+            );
+            let mut expected: serde_json::Value = serde_json::from_str(&legacy).unwrap();
+            expected[key] = true.into();
+            assert_eq!(row(), expected.to_string());
+            drop(storage);
+            storage = crate::storage::test_support::initialized(&path);
+            assert_eq!(storage.read_settings().unwrap(), on.current);
+            assert!(save(&storage, revision, serde_json::json!({key:false})).is_err());
+            assert_eq!(storage.read_settings().unwrap(), on.current);
+            let off = save(&storage, revision + 1, serde_json::json!({key:false})).unwrap();
+            assert_eq!(off.current.settings, original.settings);
+            assert_eq!(row(), legacy);
+            revision = off.current.revision;
+        }
     }
 
     #[test]
@@ -619,6 +704,7 @@ mod tests {
                 SettingsPatch {
                     recording_sounds: Some(true),
                     recording_sound_volume: Some(0),
+                    deepgram_share_audio: Some(true),
                     ..Default::default()
                 },
                 None,
@@ -697,6 +783,373 @@ mod tests {
                 assert_eq!(result.unwrap_err(), "local_unavailable");
                 assert_eq!(models.engine.epoch(), 1);
                 assert_eq!(storage.read_settings().unwrap(), saved);
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    mod hosted_fallback {
+        use super::*;
+        use crate::services::apple_speech::AppleSpeech;
+        use crate::storage::{APPLE_MODEL, LOCAL_MODEL, LOCAL_MODEL_Q8};
+        use serde_json::{json, Value};
+        use std::{fs, os::unix::fs::PermissionsExt, path::Path, sync::Mutex};
+        use tauri::test::{mock_builder, mock_context, noop_assets, MockRuntime};
+
+        type App = tauri::App<MockRuntime>;
+
+        fn executable(path: &Path, source: &[u8]) {
+            fs::write(path, source).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        /// Both Parakeet files and Apple Speech in en-US and en-GB, all synthetic.
+        fn app(root: &Path) -> App {
+            let apple = root.canonicalize().unwrap().join("echo-apple-speech");
+            executable(
+                &apple,
+                include_bytes!("../stt/segments_tests/apple_fixture.py"),
+            );
+            fs::write(root.join("mode"), "ok").unwrap();
+            mock_builder()
+                .manage(crate::storage::test_support::initialized(
+                    &root.join("settings.sqlite3"),
+                ))
+                .manage(LocalModels::fixture(
+                    root.into(),
+                    None,
+                    root.join("local-engine"),
+                ))
+                .manage(AppleSpeech::fixture(apple, true))
+                .build(mock_context(noop_assets()))
+                .unwrap()
+        }
+
+        fn window(app: &App, label: &str) -> WebviewWindow<MockRuntime> {
+            app.get_webview_window(label).unwrap_or_else(|| {
+                tauri::WebviewWindowBuilder::new(app, label, Default::default())
+                    .build()
+                    .unwrap()
+            })
+        }
+
+        fn save(
+            app: &App,
+            patch: Value,
+            consent: Value,
+            available: fn() -> bool,
+        ) -> Result<SettingsUpdate, String> {
+            let revision = app.state::<EchoStorage>().read_settings().unwrap().revision;
+            tauri::async_runtime::block_on(update_settings_with(
+                revision,
+                serde_json::from_value(patch).unwrap(),
+                serde_json::from_value(consent).unwrap(),
+                window(app, "dashboard"),
+                available,
+                |_, _| Ok(()),
+            ))
+        }
+
+        fn chosen(app: &App) -> Value {
+            let settings = app.state::<EchoStorage>().read_settings().unwrap().settings;
+            serde_json::to_value(settings).unwrap()["hostedFallback"].clone()
+        }
+
+        // Keep: a new choice must be installed, and a refusal for any reason changes nothing. Once
+        // saved the choice outlives its files, and neither keeping nor clearing it checks them.
+        #[test]
+        fn a_new_choice_is_checked_and_a_saved_one_outlives_its_files() {
+            use crate::commands::local_models::{
+                get_local_model_status, remove_local_model, Confirmation, FileArgs, Target,
+            };
+            let root = tempfile::tempdir().unwrap();
+            let app = app(root.path());
+            let storage = app.state::<EchoStorage>();
+            let models = app.state::<Arc<LocalModels>>();
+            let engine = &models.engine;
+            let probed: fn() -> bool = || panic!("probed the engine");
+            let q8 = json!({"hostedFallback": {"model": LOCAL_MODEL_Q8}});
+            let apple =
+                |tag: &str| json!({"hostedFallback": {"model": APPLE_MODEL, "locale": tag}});
+            save(&app, apple("en-GB"), json!(null), probed).unwrap();
+            assert_eq!(engine.epoch(), 1);
+            let before = storage.read_settings().unwrap();
+
+            let published = Arc::new(Mutex::new(0));
+            let refused = |label: &str,
+                           revision: u64,
+                           patch: &Value,
+                           consent: Value,
+                           available: fn() -> bool,
+                           expected: &str| {
+                let count = published.clone();
+                let result = tauri::async_runtime::block_on(update_settings_with(
+                    revision,
+                    serde_json::from_value(patch.clone()).unwrap(),
+                    serde_json::from_value(consent).unwrap(),
+                    window(&app, label),
+                    available,
+                    move |_, _| {
+                        *count.lock().unwrap() += 1;
+                        Ok(())
+                    },
+                ));
+                assert_eq!(result.unwrap_err(), expected, "{patch}");
+                assert_eq!(storage.read_settings().unwrap(), before, "{patch}");
+                assert_eq!(engine.epoch(), 1, "{patch}");
+                assert_eq!(*published.lock().unwrap(), 0, "{patch}");
+            };
+            let none = || json!(null);
+            let clear = json!({"hostedFallback": null});
+            for patch in [&q8, &clear] {
+                refused("overlay", 1, patch, none(), probed, "window_not_authorized");
+                let stale = "settings revision conflict: expected 0, actual 1";
+                refused("dashboard", 0, patch, none(), probed, stale);
+                let held = engine.admit(None).unwrap();
+                refused("dashboard", 1, patch, none(), probed, "dictation_busy");
+                drop(held);
+            }
+            let unusable = json!({"hostedFallback": {"model": APPLE_MODEL}});
+            let invalid = "invalid storage field: hostedFallback";
+            refused("dashboard", 1, &unusable, none(), probed, invalid);
+            let uninstalled = "apple_speech_unavailable";
+            refused("dashboard", 1, &apple("fr-CA"), none(), probed, uninstalled);
+            refused("dashboard", 1, &q8, none(), || false, "local_unavailable");
+            let file = root.path().join("models/small-q8.gguf");
+            fs::write(&file, b"bad!").unwrap();
+            refused("dashboard", 1, &q8, none(), || true, "local_unavailable");
+            fs::remove_file(&file).unwrap();
+            refused("dashboard", 1, &q8, none(), || true, "local_unavailable");
+            fs::write(&file, b"wxyz").unwrap();
+            // The Hosted destination stays the same, so there is nothing to consent to.
+            let consent = json!({"revision": 1, "from": "hosted", "to": "hosted",
+                "providerId": "groq-whisper-turbo", "discardRetries": true,
+                "fromLocalModel": LOCAL_MODEL});
+            refused("dashboard", 1, &q8, consent, probed, "destination_changed");
+            let db = rusqlite::Connection::open(root.path().join("settings.sqlite3")).unwrap();
+            db.execute_batch("CREATE TRIGGER refuse BEFORE UPDATE ON settings BEGIN SELECT RAISE(ABORT,'fixture'); END;").unwrap();
+            let failed = "storage database operation failed";
+            refused("dashboard", 1, &q8, none(), || true, failed);
+            db.execute_batch("DROP TRIGGER refuse").unwrap();
+
+            // A saved choice fences what the last destination left behind.
+            let update = save(&app, q8.clone(), json!(null), || true).unwrap();
+            assert_eq!(
+                serde_json::to_value(&update.changed_fields).unwrap(),
+                json!(["hostedFallback"])
+            );
+            assert_eq!(chosen(&app), q8["hostedFallback"]);
+            assert_eq!(engine.epoch(), 2);
+            assert!(engine.admit(Some(1)).is_err());
+
+            let target = || {
+                FileArgs(Target {
+                    model_id: ModelId::Q8,
+                })
+            };
+            let dashboard = || window(&app, "dashboard");
+            tauri::async_runtime::block_on(async {
+                let status = get_local_model_status(dashboard(), target()).await.unwrap();
+                let status = serde_json::to_value(status).unwrap();
+                let confirmed = Confirmation {
+                    model_id: ModelId::Q8,
+                    generation: status["status"]["generation"].as_str().unwrap().into(),
+                };
+                remove_local_model(dashboard(), FileArgs(confirmed))
+                    .await
+                    .unwrap();
+            });
+            assert!(!file.exists());
+            for (patch, epoch) in [
+                (json!({"debugLoggingEnabled": true}), 2),
+                (q8.clone(), 2),
+                (json!({"providerId": "deepgram-nova-3"}), 3),
+            ] {
+                save(&app, patch.clone(), json!(null), probed).unwrap();
+                assert_eq!(chosen(&app), q8["hostedFallback"], "{patch}");
+                assert_eq!(engine.epoch(), epoch, "{patch}");
+            }
+            save(&app, clear, json!(null), probed).unwrap();
+            assert_eq!(chosen(&app), json!(null));
+            assert_eq!(engine.epoch(), 4);
+        }
+
+        // Keep: a warm model that no recording can use any more must be gone before the next one
+        // needs the engine, and a change to the fallback never unloads the active Local model.
+        #[test]
+        fn a_change_unloads_only_a_warm_model_that_no_choice_uses() {
+            use crate::services::local_engine::Engine;
+            const Q4: ModelId = ModelId::Q4;
+            let fallback = |model: &str| json!({"hostedFallback": {"model": model}});
+            for (setup, change, kept) in [
+                (json!({}), json!({"hostedFallback": null}), false),
+                (json!({}), fallback(LOCAL_MODEL_Q8), false),
+                (
+                    json!({}),
+                    json!({"transcriptionSource": "local", "localModel": LOCAL_MODEL_Q8}),
+                    false,
+                ),
+                (json!({}), json!({"providerId": "deepgram-nova-3"}), true),
+                (
+                    json!({"transcriptionSource": "local"}),
+                    fallback(LOCAL_MODEL_Q8),
+                    true,
+                ),
+            ] {
+                let root = tempfile::tempdir().unwrap();
+                let app = app(root.path());
+                // Answers OPEN once, then every RESET, in the engine's framing.
+                executable(
+                    &root.path().join("local-engine"),
+                    br#"#!/bin/sh
+frame() {
+    set -- $(/bin/dd bs=1 count=12 2>/dev/null | /usr/bin/od -An -tu4)
+    [ "$#" -eq 3 ] || exit 0
+    [ "$3" = 0 ] || /usr/bin/head -c "$3" >/dev/null
+}
+frame
+printf 'EIPC\002\000\001\200\000\000\000\000'
+while frame; do printf 'EIPC\002\000\004\200\000\000\000\000'; done
+"#,
+                );
+                save(&app, fallback(LOCAL_MODEL), json!(null), || true).unwrap();
+                save(&app, setup, json!(null), || true).unwrap();
+                let models = app.state::<Arc<LocalModels>>().inner().clone();
+                let warm = Engine::start(models.reserve(Q4));
+                tauri::async_runtime::block_on(warm.finish()).unwrap();
+                assert_eq!(models.engine.status().model_id, Some(Q4));
+                save(&app, change.clone(), json!(null), || true).unwrap();
+                let status = models.engine.status();
+                assert_eq!(status.model_id, kept.then_some(Q4), "{change}");
+                assert_eq!(
+                    status.state,
+                    if kept { "idle" } else { "stopped" },
+                    "{change}"
+                );
+                models.shutdown();
+            }
+        }
+    }
+
+    // Keep: Local can still name a removed Hosted model. Switching to it must fail before Echo
+    // unloads the Local model or drops a pending retry, whatever the renderer consents to.
+    #[test]
+    fn local_cannot_switch_to_a_removed_hosted_model() {
+        use crate::services::local_models::LocalModels;
+        use std::sync::Arc;
+        for id in crate::providers::retired::ACCOUNTS {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("settings.sqlite3");
+            let app = tauri::test::mock_builder()
+                .manage(crate::storage::test_support::initialized(&path))
+                .manage(Arc::new(LocalModels::new(root.path().into())))
+                .build(tauri::test::mock_context(tauri::test::noop_assets()))
+                .unwrap();
+            rusqlite::Connection::open(&path)
+                .unwrap()
+                .execute_batch(&format!(
+                    "UPDATE settings SET value_json=json_set(value_json,'$.providerId','{id}','$.transcriptionSource','local');
+                     INSERT INTO schema_meta VALUES('transcription_source','1');"
+                ))
+                .unwrap();
+            let dashboard = tauri::WebviewWindowBuilder::new(&app, "dashboard", Default::default())
+                .build()
+                .unwrap();
+            let storage = app.state::<EchoStorage>();
+            let before = storage.read_settings().unwrap();
+            assert_eq!(before.settings.provider_id, id);
+            for provider_id in [None, Some(id.to_owned())] {
+                let consent = serde_json::json!({
+                    "revision": before.revision, "from": "local", "to": "hosted",
+                    "providerId": id, "keySaved": false, "discardRetries": true,
+                    "fromLocalModel": ModelId::Q4,
+                });
+                let refused = tauri::async_runtime::block_on(update_settings_with(
+                    before.revision,
+                    SettingsPatch {
+                        transcription_source: Some(TranscriptionSource::Hosted),
+                        provider_id,
+                        ..Default::default()
+                    },
+                    Some(serde_json::from_value(consent).unwrap()),
+                    dashboard.clone(),
+                    || panic!("helper probe"),
+                    |_, _| panic!("published a removed model"),
+                ));
+                assert_eq!(refused.unwrap_err(), "invalid storage field: providerId");
+                assert_eq!(app.state::<Arc<LocalModels>>().engine.epoch(), 0);
+                assert_eq!(storage.read_settings().unwrap(), before);
+            }
+        }
+    }
+
+    // Keep: leaving Local sends audio to a paid provider. Consent names the exact model, and
+    // Scribe v3 reports the key saved under the Scribe v2 account.
+    #[test]
+    fn leaving_local_requires_consent_for_the_exact_model_and_its_shared_key() {
+        const TARGETS: [(&str, &str); 2] = [
+            ("elevenlabs-scribe-v3", "elevenlabs-scribe-v2"),
+            (
+                "openai-gpt-4o-mini-transcribe",
+                "openai-gpt-4o-mini-transcribe",
+            ),
+        ];
+        let envelope = |account: &str, saved: Option<bool>| {
+            let mut settings = PersistedSettings {
+                transcription_source: TranscriptionSource::Local,
+                ..Default::default()
+            };
+            settings.provider_key_saved.remove(account);
+            if let Some(saved) = saved {
+                settings.provider_key_saved.insert(account.into(), saved);
+            }
+            SettingsEnvelope {
+                revision: 4,
+                settings,
+            }
+        };
+        for (target, account) in TARGETS {
+            for saved in [None, Some(false), Some(true)] {
+                let current = envelope(account, saved);
+                let next = PersistedSettings {
+                    transcription_source: TranscriptionSource::Hosted,
+                    provider_id: target.into(),
+                    ..current.settings.clone()
+                };
+                let key = saved == Some(true);
+                let check = |changes: serde_json::Value| {
+                    let mut consent = serde_json::json!({
+                        "revision": 4, "from": "local", "to": "hosted", "providerId": target,
+                        "keySaved": key, "discardRetries": true, "fromLocalModel": ModelId::Q4,
+                    });
+                    consent
+                        .as_object_mut()
+                        .unwrap()
+                        .extend(changes.as_object().unwrap().clone());
+                    let consent = serde_json::from_value(consent).unwrap();
+                    validate_consent(&current, &next, Some(&consent))
+                };
+                assert_eq!(check(serde_json::json!({})), Ok(()));
+                let other = TARGETS
+                    .map(|(id, _)| id)
+                    .into_iter()
+                    .find(|id| *id != target);
+                for mismatch in [
+                    serde_json::json!({"providerId": other}),
+                    serde_json::json!({"providerId": "elevenlabs-scribe-v2"}),
+                    serde_json::json!({"providerId": "deepgram-nova-3"}),
+                    serde_json::json!({"keySaved": !key}),
+                    serde_json::json!({"keySaved": null}),
+                    serde_json::json!({"revision": 3}),
+                    serde_json::json!({"discardRetries": false}),
+                ] {
+                    assert_eq!(
+                        check(mismatch.clone()),
+                        Err("destination_confirmation_required".into()),
+                        "{target} saved={saved:?} accepted {mismatch}"
+                    );
+                }
+                assert!(validate_consent(&current, &next, None).is_err());
             }
         }
     }
@@ -877,6 +1330,183 @@ mod tests {
             );
             drop(reopened);
             std::fs::remove_dir_all(directory).unwrap();
+        }
+    }
+
+    /// The app a dashboard saves the mode in, with a key store that counts every use.
+    struct ModeApp {
+        app: tauri::App<tauri::test::MockRuntime>,
+        store: crate::services::credentials::tests::CountingStore,
+        published: Arc<std::sync::Mutex<Vec<Vec<SettingsField>>>>,
+        root: tempfile::TempDir,
+    }
+
+    impl ModeApp {
+        fn new() -> Self {
+            use crate::services::credentials::{tests::CountingStore, CredentialService};
+            let root = tempfile::tempdir().unwrap();
+            let store = CountingStore::default();
+            let path = root.path().join("settings.sqlite3");
+            let app = tauri::test::mock_builder()
+                .manage(crate::storage::test_support::initialized(&path))
+                .manage(CredentialService::new(store.clone()))
+                .manage(Arc::new(LocalModels::new(root.path().into())))
+                .build(tauri::test::mock_context(tauri::test::noop_assets()))
+                .unwrap();
+            for label in ["dashboard", "overlay"] {
+                tauri::WebviewWindowBuilder::new(&app, label, Default::default())
+                    .build()
+                    .unwrap();
+            }
+            Self {
+                app,
+                store,
+                published: Default::default(),
+                root,
+            }
+        }
+
+        fn saved(&self) -> SettingsEnvelope {
+            self.app.state::<EchoStorage>().read_settings().unwrap()
+        }
+
+        fn mode(&self, key: &str) -> serde_json::Value {
+            serde_json::to_value(self.saved()).unwrap()["settings"][key].clone()
+        }
+
+        fn epoch(&self) -> u64 {
+            self.app.state::<Arc<LocalModels>>().engine.epoch()
+        }
+
+        /// Saves as the window `label` does on the platform `os`.
+        fn save(
+            &self,
+            os: &str,
+            label: &str,
+            revision: u64,
+            patch: serde_json::Value,
+        ) -> Result<SettingsUpdate, String> {
+            let published = self.published.clone();
+            tauri::async_runtime::block_on(update_settings_on(
+                os,
+                revision,
+                serde_json::from_value(patch).unwrap(),
+                None,
+                self.app.get_webview_window(label).unwrap(),
+                || panic!("helper probe"),
+                move |_, update| {
+                    let fields = update.changed_fields.clone();
+                    published.lock().unwrap().push(fields);
+                    Ok(())
+                },
+            ))
+        }
+    }
+
+    // Keep: a changed mode is a changed destination of the next recording. It fences what waits
+    // for the old one, and it neither chooses a model nor asks for a key.
+    #[test]
+    fn a_changed_scribe_mode_advances_the_destination_and_touches_no_key() {
+        a_changed_mode_advances_the_destination("scribeMode");
+    }
+
+    #[test]
+    fn a_changed_deepgram_mode_advances_the_destination_and_touches_no_key() {
+        a_changed_mode_advances_the_destination("deepgramMode");
+    }
+
+    fn a_changed_mode_advances_the_destination(key: &str) {
+        use serde_json::json;
+        let field: SettingsField = serde_json::from_value(json!(key)).unwrap();
+        let f = ModeApp::new();
+        let epochs = Arc::<std::sync::Mutex<Vec<String>>>::default();
+        let told = epochs.clone();
+        let overlay = f.app.get_webview_window("overlay").unwrap();
+        tauri::Listener::listen(&overlay, "echo-destination-epoch", move |event| {
+            told.lock().unwrap().push(event.payload().to_owned());
+        });
+        let before = f.saved();
+        let live = json!({ key: "live" });
+        let stale = "settings revision conflict: expected 1, actual 0";
+        for (label, revision, expected) in [
+            ("overlay", 0, "window_not_authorized"),
+            ("dashboard", 1, stale),
+        ] {
+            let refused = f.save("macos", label, revision, live.clone());
+            assert_eq!(refused.unwrap_err(), expected);
+        }
+        let models = f.app.state::<Arc<LocalModels>>();
+        let dictation = models.engine.admit(None).unwrap();
+        let busy = f.save("macos", "dashboard", 0, live.clone());
+        assert_eq!(busy.unwrap_err(), "dictation_busy");
+        drop(dictation);
+        assert_eq!((f.saved(), f.epoch()), (before.clone(), 0));
+
+        for (patch, epoch, changed) in [
+            (live.clone(), 1, vec![field.clone()]),
+            (live, 1, vec![]),
+            (
+                json!({"debugLoggingEnabled": true}),
+                1,
+                vec![SettingsField::DebugLoggingEnabled],
+            ),
+            (json!({ key: "regular" }), 2, vec![field]),
+        ] {
+            let revision = f.saved().revision;
+            let update = f.save("macos", "dashboard", revision, patch.clone());
+            let update = update.unwrap();
+            assert_eq!(update.changed_fields, changed, "{patch}");
+            assert_eq!(update.current.settings.provider_id, "groq-whisper-turbo");
+            assert_eq!(f.epoch(), epoch, "{patch}");
+            assert_eq!(f.published.lock().unwrap().pop(), Some(changed));
+        }
+        assert_eq!(*epochs.lock().unwrap(), ["1", "2"]);
+        assert!(f.store.calls().is_empty(), "a key was read");
+    }
+
+    // Keep: only a Mac can choose Live. Elsewhere a row that came from a Mac keeps its choice
+    // through every other save, and can go back to Regular.
+    #[test]
+    fn live_can_be_chosen_only_on_a_mac_and_is_kept_elsewhere() {
+        use serde_json::json;
+        for (os, key, refusal) in [
+            ("windows", "scribeMode", "scribe_live_unavailable"),
+            ("linux", "scribeMode", "scribe_live_unavailable"),
+            ("windows", "deepgramMode", "deepgram_live_unavailable"),
+            ("linux", "deepgramMode", "deepgram_live_unavailable"),
+        ] {
+            let f = ModeApp::new();
+            let before = f.saved();
+            let live = json!({ key: "live", "debugLoggingEnabled": true });
+            let refused = f.save(os, "dashboard", 0, live.clone());
+            assert_eq!(refused.unwrap_err(), refusal, "{os}");
+            assert_eq!((f.saved(), f.epoch()), (before, 0), "{os}");
+            assert!(f.published.lock().unwrap().is_empty());
+
+            // The row of a Mac, as a restored backup brings it.
+            rusqlite::Connection::open(f.root.path().join("settings.sqlite3"))
+                .unwrap()
+                .execute(
+                    "UPDATE settings SET value_json=json_set(value_json,'$.'||?1,'live')",
+                    [key],
+                )
+                .unwrap();
+            for patch in [
+                json!({"debugLoggingEnabled": true}),
+                json!({"providerId": "elevenlabs-scribe-v3"}),
+                json!({"providerId": "deepgram-nova-3"}),
+                json!({"providerId": "groq-whisper-turbo", "scribeKeepFillers": true}),
+            ] {
+                let revision = f.saved().revision;
+                f.save(os, "dashboard", revision, patch.clone()).unwrap();
+                assert_eq!(f.mode(key), "live", "{os} {key} {patch}");
+            }
+            let revision = f.saved().revision;
+            assert!(f.save(os, "dashboard", revision, live).is_err());
+            let regular = json!({ key: "regular" });
+            f.save(os, "dashboard", revision, regular).unwrap();
+            assert_eq!(f.mode(key), "regular", "{os}");
+            assert!(f.store.calls().is_empty(), "a key was read");
         }
     }
 }

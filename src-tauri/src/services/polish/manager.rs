@@ -1,10 +1,10 @@
 use super::{
     hosted,
     manifest::{ModelId, MODEL, RUNTIME, S1},
-    Grant, HostedModel, Ready,
+    Activation, Grant, HostedModel, Ready,
 };
 use crate::services::{
-    credentials::{polish::Source, CredentialService},
+    credentials::{polish::ResolvedKey, CredentialService},
     local_engine::Supervisor,
 };
 use std::{path::PathBuf, sync::Arc};
@@ -129,12 +129,15 @@ impl Default for Envelope {
     }
 }
 
-pub(crate) use shared::{Polish, WeakPolish};
+pub(crate) use shared::{LiveConsent, Polish, WeakPolish};
 
 mod shared {
     use super::super::Cancellation;
     use crate::storage::{EchoStorage, PolishPreferences, StorageError, Strength};
-    use std::sync::{Mutex, Weak};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex, Weak,
+    };
     type Result<T> = std::result::Result<T, &'static str>;
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     use super::super::{
@@ -165,6 +168,13 @@ mod shared {
     type Emitter = Arc<dyn Fn(Envelope) + Send + Sync>;
     pub(crate) struct WeakPolish(Weak<Manager>);
 
+    /// What the user agreed to send, each on its own. One does not stand for the other.
+    #[derive(Clone, Copy)]
+    pub(crate) struct LiveConsent {
+        pub final_text: bool,
+        pub drafts: bool,
+    }
+
     impl WeakPolish {
         pub fn upgrade(&self) -> Option<Polish> {
             self.0.upgrade().map(Polish)
@@ -176,10 +186,14 @@ mod shared {
         store: Store,
         admission: Arc<Supervisor>,
         state: Mutex<State>,
+        /// Whether `State::ready` holds a permitted model. A recording that starts while AI
+        /// Correction is off reads only this, because another task can hold the lock for as long as
+        /// a database write takes.
+        active: Arc<AtomicBool>,
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         idle: Condvar,
         emit: Mutex<Option<Emitter>>,
-        slot: Arc<tokio::sync::Semaphore>,
+        slot: hosted::Slot,
         #[cfg(test)]
         transport: hosted::Mock,
     }
@@ -225,7 +239,13 @@ mod shared {
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         sealed: bool,
         runner: Option<Arc<Cancellation>>,
+        /// Changes only through `set_ready`.
         ready: Option<Arc<Ready>>,
+        active: Arc<AtomicBool>,
+        /// How many hosted models were activated.
+        activations: u64,
+        /// The last of them that ended. Every earlier one ended before it.
+        ended: tokio::sync::watch::Sender<u64>,
         closed: bool,
         inspecting: bool,
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -265,9 +285,17 @@ mod shared {
             self.status.models.s1.generation = uuid();
             self.changed()
         }
+        /// Answers what it replaced.
+        fn set_ready(&mut self, ready: Option<Arc<Ready>>) -> Option<Arc<Ready>> {
+            self.active.store(ready.is_some(), Ordering::Release);
+            std::mem::replace(&mut self.ready, ready)
+        }
         fn revoke(&mut self) {
-            if let Some(ready) = self.ready.take() {
+            if let Some(ready) = self.set_ready(None) {
                 ready.revoke();
+                if let Some(activation) = ready.activation() {
+                    self.ended.send_replace(activation);
+                }
             }
             if let Some(grant) = &mut self.status.hosted {
                 grant.active = false;
@@ -418,15 +446,20 @@ mod shared {
         ) -> Self {
             #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
             let _ = root;
+            let active = Arc::new(AtomicBool::default());
             Self(Arc::new(Manager {
                 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
                 store: Store::new(root),
                 admission,
-                state: Mutex::default(),
+                state: Mutex::new(State {
+                    active: active.clone(),
+                    ..Default::default()
+                }),
+                active,
                 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
                 idle: Condvar::new(),
                 emit: Mutex::new(Some(Arc::new(emit))),
-                slot: Arc::new(tokio::sync::Semaphore::new(1)),
+                slot: Default::default(),
                 #[cfg(test)]
                 transport: Default::default(),
             }))
@@ -436,6 +469,12 @@ mod shared {
             if let Some(emit) = emit {
                 emit(event);
             }
+        }
+
+        /// Follows the last hosted activation that ended, whatever ended it, until `close`. A reader
+        /// waits outside the locks of whoever ends one.
+        pub fn ended(&self) -> tokio::sync::watch::Receiver<u64> {
+            self.lock().ended.subscribe()
         }
 
         pub fn downgrade(&self) -> WeakPolish {
@@ -478,29 +517,60 @@ mod shared {
             Ok(saved)
         }
 
+        /// Permits `model` for the final text of a recording only.
         pub fn use_hosted(
             &self,
             credentials: &CredentialService,
+            storage: &EchoStorage,
             model: HostedModel,
-            source: Source,
             generation: &str,
             credential_generation: String,
+        ) -> Result<Envelope> {
+            let row = credential_generation;
+            self.activate_hosted(credentials, storage, model, generation, row, false)
+        }
+
+        /// Permits `model` for drafts as well, which needs both parts of `consent`.
+        pub fn use_hosted_live(
+            &self,
+            credentials: &CredentialService,
+            storage: &EchoStorage,
+            model: HostedModel,
+            (generation, credential_generation): (&str, String),
+            consent: LiveConsent,
+        ) -> Result<Envelope> {
+            if !(consent.final_text && consent.drafts) {
+                return Err("invalid_request");
+            }
+            let row = credential_generation;
+            self.activate_hosted(credentials, storage, model, generation, row, true)
+        }
+
+        /// The only way to a hosted permission. `drafts` is part of it from here on.
+        fn activate_hosted(
+            &self,
+            credentials: &CredentialService,
+            storage: &EchoStorage,
+            model: HostedModel,
+            generation: &str,
+            credential_generation: String,
+            drafts: bool,
         ) -> Result<Envelope> {
             let setup = self.0.admission.reserve_polish_setup()?;
             let transition = self.0.admission.transition().map_err(|_| "busy")?;
             let grant = Grant {
                 model_id: model,
                 provider: model.provider(),
-                source,
                 credential_generation,
                 grant_id: uuid(),
                 active: true,
+                drafts,
             };
             let transport = hosted::Transport::new(
                 #[cfg(test)]
                 self.0.transport.clone(),
             )?;
-            let event = credentials.polish.with_saved(&grant, |manager, identity| {
+            let event = credentials.permit(storage, &grant, |manager, reader| {
                 let mut s = self.lock();
                 if !Arc::ptr_eq(&manager.0, &self.0)
                     || s.closed
@@ -513,22 +583,34 @@ mod shared {
                 if s.status.generation != generation {
                     return Err("stale_generation");
                 }
-                let sender = hosted::Sender::new(
-                    grant.clone(),
-                    credentials.reader(identity),
-                    self.0.slot.clone(),
-                    transport,
-                );
+                let sender =
+                    hosted::Sender::new(grant.clone(), reader, self.0.slot.clone(), transport);
                 s.revoke();
                 s.status.selected_model_id = None;
                 s.status.hosted = Some(grant.clone());
-                s.ready = Some(Ready::hosted(sender));
+                s.activations += 1;
+                let serial = s.activations;
+                let ready = Ready::hosted(sender, Activation { serial, drafts });
+                s.set_ready(Some(ready));
                 Ok(s.rotate())
             })?;
             drop(transition);
             drop(setup);
             self.emit(event.clone());
             Ok(event)
+        }
+
+        /// Asks the provider once whether `key` may use `model`. It turns nothing on.
+        pub async fn check_key(
+            &self,
+            model: HostedModel,
+            key: &ResolvedKey,
+        ) -> Result<Option<bool>> {
+            let transport = hosted::Transport::new(
+                #[cfg(test)]
+                self.0.transport.clone(),
+            )?;
+            hosted::check_key(transport, model, key).await
         }
 
         pub fn allows(&self, grant: &Grant, ready: &Ready, deadline: tokio::time::Instant) -> bool {
@@ -604,8 +686,30 @@ mod shared {
         fn lock(&self) -> std::sync::MutexGuard<'_, State> {
             self.0.state.lock().unwrap()
         }
+        /// The permitted model. While AI Correction is off this waits for nothing.
         pub fn ready(&self) -> Option<Arc<Ready>> {
+            if !self.0.active.load(Ordering::Acquire) {
+                return None;
+            }
             self.lock().ready.clone()
+        }
+        /// Runs `act` while another task holds the lock.
+        #[cfg(test)]
+        pub fn while_locked(&self, act: impl FnOnce()) {
+            let _held = self.lock();
+            act();
+        }
+        /// Sends no status from here, as after `close`, so a test can follow another event alone.
+        #[cfg(test)]
+        pub fn silence_status(&self) {
+            self.0.emit.lock().unwrap().take();
+        }
+        /// Permits `ready` as a started local model does, and ends the model before it.
+        #[cfg(test)]
+        pub fn permit_fixture(&self, ready: Arc<Ready>) {
+            let mut s = self.lock();
+            s.revoke();
+            s.set_ready(Some(ready));
         }
         pub fn close(&self) {
             let mut s = self.lock();
@@ -615,6 +719,8 @@ mod shared {
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             self.0.idle.notify_all();
             s.revoke();
+            // Nothing is activated from here. Who follows `ended` reads the last end and stops.
+            drop(std::mem::take(&mut s.ended));
             if let Some((_, worker)) = &s.worker {
                 worker.cancel();
             }
@@ -993,7 +1099,7 @@ mod shared {
                     store.check(expected)?;
                     let mut event = None;
                     self.fence(job, |s| {
-                        s.ready = Some(ready.clone());
+                        s.set_ready(Some(ready.clone()));
                         s.runner = Some(job.cancel.clone());
                         s.status.active_model_id = Some(job.id);
                         s.status.selected_model_id = Some(job.id);
@@ -1027,7 +1133,7 @@ mod shared {
                 return;
             }
             s.runner = None;
-            s.ready = None;
+            s.set_ready(None);
             s.status.active_model_id = None;
             #[cfg(test)]
             {

@@ -1,6 +1,6 @@
 //! Only offsets cross IPC. The previous display is represented by per-capture
 //! fingerprints, with raw positions so repeated words cannot trade places.
-use super::replacements::{PREVIEW_BYTES, PREVIEW_RANGES, PREVIEW_WORDS};
+use super::replacements::{window_start, PREVIEW_BYTES, PREVIEW_RANGES, PREVIEW_WORDS};
 use serde::Serialize;
 use std::{
     collections::VecDeque,
@@ -29,7 +29,7 @@ struct Edit {
 }
 
 impl Corrections {
-    pub(super) fn silent(base_ordinal: Option<u32>, tail_start: usize) -> Self {
+    pub(crate) fn silent(base_ordinal: Option<u32>, tail_start: usize) -> Self {
         Self {
             base_ordinal,
             tail_start,
@@ -70,10 +70,43 @@ impl Edit {
     }
 }
 
+/// The marks for the original text and for the edit, before the commit chooses between them.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Choices {
     pub(crate) original: Option<Corrections>,
     pub(crate) polished: Option<Corrections>,
+    /// Set when a hosted model gave a valid answer to exactly this text.
+    pub(crate) hosted: Option<HostedAnswer>,
+}
+
+/// What a hosted model made of the final text, and the activation that allowed it. It stays in native
+/// memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HostedAnswer {
+    pub(crate) activation: u64,
+    pub(crate) is_changed: bool,
+}
+
+/// What the commit chose: the marks of the saved text, and the answer behind it if that still counts.
+pub(crate) type Chosen = (Option<Corrections>, Option<HostedAnswer>);
+
+/// Tells the overlay that it may show the saved text before its delivery. `tail_start` is where the
+/// part it can show starts, in UTF-16 units.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HostedFinal {
+    activation: u64,
+    tail_start: usize,
+}
+
+impl HostedFinal {
+    pub(crate) fn new(answer: HostedAnswer, text: &str) -> Self {
+        let tail = window_start(text, &[], 0);
+        Self {
+            activation: answer.activation,
+            tail_start: text[..tail].encode_utf16().count(),
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]

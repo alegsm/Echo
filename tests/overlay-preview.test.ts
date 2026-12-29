@@ -574,3 +574,288 @@ test('a missing base refreshes silently and a bounded final tail can replace tex
   expect(done.words.some(w => w.awaitingGlow || w.outgoing)).toBeFalse();
   expect(done.phase).toBe('fading');
 });
+
+/** Speech and its edit, with every word on screen. */
+function correctedPreview(at = 1_000) {
+  const speech = reduceOverlayPreview(emptyPreview, partial({ ordinal: 1, text: 'amber caza here', changedWords: [] }), 0);
+  const seen = new Set(speech.words.map(word => word.id));
+  const edit = reduceOverlayPreview(speech, partial({ ordinal: 2, text: 'amber casa here', activation: 10,
+    changedWords: [{ start: 6, end: 10 }] }), at, seen);
+  edit.words.forEach(word => seen.add(word.id));
+  return { speech, seen, edit };
+}
+const ended = (activation: number): EchoRuntimeEvent => ({ type: 'correction_ended', activation });
+const stopped = { type: 'state_changed', snapshot: { state: 'stopping' } } as EchoRuntimeEvent;
+
+test('speech takes the place of an edit without its glow and keeps every other word and its time', () => {
+  const { speech, seen, edit } = correctedPreview();
+  expect(edit.words.map(word => [word.text, word.awaitingGlow])).toEqual([['amber', false], ['casa', true], ['here', false]]);
+  const glowing = reduceOverlayPreview(edit, { type: 'preview_measured' }, 1_010, seen);
+  expect(glowing.words[1].emphasisUntil).toBe(1_330);
+  for (const state of [edit, glowing]) {
+    // Another word that the overlay counts as the same one takes no glow of the edit with it.
+    for (const text of ['amber caza here', 'casa amber here', 'amber casa here']) {
+      const restored = reduceOverlayPreview(state, partial({ ordinal: 3, text, changedWords: [] }), 1_050, seen);
+      expect(restored.text).toBe(text);
+      expect(restored.words.some(word => word.emphasisUntil || word.awaitingGlow || word.outgoing)).toBeFalse();
+      expect(restored.pending).toBeUndefined();
+      expect(restored.words[2]).toBe(speech.words[2]);
+      // What ends now belongs to no text on screen.
+      expect(reduceOverlayPreview(restored, ended(10), 1_060, seen)).toBe(restored);
+    }
+    // Another job of the same dictation counts from the start.
+    const empty = reduceOverlayPreview(state, partial({ ordinal: -1, text: '' }), 1_050, seen);
+    expect([empty.phase, empty.words, empty.activation]).toEqual(['hidden', [], undefined]);
+    expect(reduceOverlayPreview(empty, partial({ ordinal: 1, text: 'next', changedWords: [] }), 1_060, seen).text).toBe('next');
+    const frozen = reduceOverlayPreview(state, stopped, 1_050, seen);
+    expect(reduceOverlayPreview(frozen, partial({ ordinal: -1, text: '' }), 1_060, seen)).toBe(frozen);
+  }
+});
+
+test('an edit during a strike ends with that strike, and a local change in the next speech still glows', () => {
+  const first = reduceOverlayPreview(emptyPreview, partial({ ordinal: 1, text: 'open git hub caza', changedWords: [] }), 0);
+  const seen = new Set(first.words.map(word => word.id));
+  const local = reduceOverlayPreview(first, partial({ ordinal: 4, text: 'open GitHub caza', changedWords: [{ start: 5, end: 11 }],
+    corrections: { tailStart: 0, baseOrdinal: 1, edits: [{ start: 5, end: 11, fromStart: 5, fromEnd: 12 }] } }), 1_000, seen);
+  expect(local.words.filter(word => word.outgoing).map(word => word.text)).toEqual(['git', 'hub']);
+  const edit = reduceOverlayPreview(local, partial({ ordinal: 5, text: 'open GitHub casa', activation: 10,
+    changedWords: [{ start: 12, end: 16 }] }), 1_020, seen);
+  expect(edit.pending!.swapAt).toBe(1_100);
+  const restored = reduceOverlayPreview(edit, partial({ ordinal: 6, text: 'open GitHub caza', changedWords: [] }), 1_050, seen);
+  expect([restored.pending, restored.words.map(word => word.text)]).toEqual([undefined, ['open', 'GitHub', 'caza']]);
+  expect(restored.words.some(word => word.outgoing)).toBeFalse();
+  restored.words.forEach(word => seen.add(word.id));
+  const next = reduceOverlayPreview(restored, partial({ ordinal: 7, text: 'Open GitHub caza', changedWords: [{ start: 0, end: 4 }] }), 1_060, seen);
+  expect(next.words.map(word => Boolean(word.awaitingGlow))).toEqual([true, true, false]);
+});
+
+test('the end of an activation takes its frozen or fading edit away at once, and no other text', () => {
+  const { speech, seen, edit } = correctedPreview();
+  const frozen = reduceOverlayPreview(edit, stopped, 1_500, seen);
+  expect([frozen.phase, frozen.text]).toEqual(['visible', 'amber casa here']);
+  const complete = (corrections?: object, text = 'Amber plaza here') => ({ type: 'transcript_completed', dictationId: 'a',
+    transcript: { text } as never, ...(corrections && { corrections }) }) as EchoRuntimeEvent;
+  const settled = reduceOverlayPreview(frozen, { type: 'preview_suppressed' }, 1_500, seen);
+  expect(settled.phase).toBe('hidden');
+  const fading = reduceOverlayPreview(frozen, { type: 'preview_tick' }, 3_500, seen);
+  expect(fading.phase).toBe('fading');
+  for (const state of [frozen, fading]) {
+    expect(reduceOverlayPreview(state, ended(9), 3_550, seen)).toBe(state);
+    const cleared = reduceOverlayPreview(state, ended(10), 3_550, seen);
+    expect([cleared.phase, cleared.text, cleared.words]).toEqual(['hidden', '', []]);
+    for (const late of [partial({ ordinal: 5, text: 'late', activation: 11, changedWords: [] }), complete({ tailStart: 0, baseOrdinal: 1, edits: [] })]) {
+      expect(reduceOverlayPreview(cleared, late, 3_560, seen)).toBe(cleared);
+    }
+  }
+  const raw = reduceOverlayPreview(speech, stopped, 1_500, seen);
+  expect(reduceOverlayPreview(raw, ended(10), 1_550, seen)).toBe(raw);
+
+  // The final text was compared with the speech and not with its edit, so it comes without a strike or a glow.
+  const final = reduceOverlayPreview(frozen, complete({ tailStart: 0, baseOrdinal: 1,
+    edits: [{ start: 6, end: 11, fromStart: 6, fromEnd: 10 }] }), 1_600, seen);
+  expect([final.phase, final.text]).toEqual(['fading', 'Amber plaza here']);
+  expect(final.words.some(word => word.emphasisUntil || word.awaitingGlow || word.outgoing)).toBeFalse();
+  // It is the finished text now, whatever happens to the model of the preview.
+  expect(reduceOverlayPreview(final, ended(10), 1_650, seen)).toBe(final);
+});
+
+/** Speech with a local change that is still struck out, and the edit of that speech behind it. */
+function editBehindStrike() {
+  const first = reduceOverlayPreview(emptyPreview, partial({ ordinal: 1, text: 'open git hub caza', changedWords: [] }), 0);
+  const seen = new Set(first.words.map(word => word.id));
+  const local = reduceOverlayPreview(first, partial({ ordinal: 4, text: 'open GitHub caza', changedWords: [{ start: 5, end: 11 }],
+    corrections: { tailStart: 0, baseOrdinal: 1, edits: [{ start: 5, end: 11, fromStart: 5, fromEnd: 12 }] } }), 1_000, seen);
+  const edit = reduceOverlayPreview(local, partial({ ordinal: 5, text: 'open GitHub casa', activation: 10,
+    changedWords: [{ start: 12, end: 16 }] }), 1_020, seen);
+  return { seen, local, edit };
+}
+const tick = { type: 'preview_tick' } as const, measured = { type: 'preview_measured' } as const;
+const done: EchoRuntimeEvent = { type: 'transcript_completed', dictationId: 'a', transcript: { text: 'open GitHub caza' } as never };
+
+test('a stop during a strike ends it exactly as if the edit behind it had never come', () => {
+  const { seen, local, edit } = editBehindStrike();
+  const texts = (state: typeof edit) => state.words.filter(word => !word.concealed).map(word => word.text);
+  // Before the swap, right after it but before a frame has shown it, and with the swap still due.
+  for (const [swapped, at] of [[false, 1_050], [true, 1_101], [false, 1_101]] as const) {
+    let [plain, state] = [local, edit].map(start => swapped ? reduceOverlayPreview(start, tick, 1_100, seen) : start);
+    [plain, state] = [plain, state].map(start => reduceOverlayPreview(start, stopped, at, seen));
+    expect(state).toEqual(plain);
+    expect(state.releaseUntil).toBe(at + 2_000);
+    for (const now of [1_100, 1_110, 1_500, 3_200, 3_300, 3_450]) {
+      for (const event of [tick, measured]) {
+        if (event === measured) state.words.forEach(word => { if (!word.concealed) seen.add(word.id); });
+        [plain, state] = [plain, state].map(start => reduceOverlayPreview(start, event, Math.max(now, at), seen));
+        expect(state).toEqual(plain);
+        expect(texts(state)).not.toContain('casa');
+      }
+    }
+    expect(state.phase).toBe('hidden');
+    const again = editBehindStrike();
+    seen.clear();
+    again.seen.forEach(id => seen.add(id));
+  }
+  // The frozen text is speech, so the end of the model leaves it.
+  const frozen = reduceOverlayPreview(edit, stopped, 1_050, seen);
+  expect(reduceOverlayPreview(frozen, ended(10), 1_060, seen)).toBe(frozen);
+  expect(texts(reduceOverlayPreview(frozen, tick, 1_100, seen))).toEqual(['open', 'GitHub', 'caza']);
+});
+
+test('an edit freezes only after a frame has shown it, also one that only takes a word out', () => {
+  const speech = reduceOverlayPreview(emptyPreview, partial({ ordinal: 1, text: 'amber um caza', changedWords: [] }), 0);
+  const seen = new Set(speech.words.map(word => word.id));
+  for (const [text, changedWords] of [['amber um casa', [{ start: 9, end: 13 }]], ['amber caza', []]] as const) {
+    const edit = reduceOverlayPreview(speech, partial({ ordinal: 2, text, activation: 10, changedWords: [...changedWords] }), 1_000, seen);
+    expect(edit.text).toBe(text);
+    // The user lets go, native stops, or the finished text ends the preview, each before that frame.
+    for (const event of [{ type: 'preview_released' } as const, stopped, partial({ phase: 'completed', text: '' }), done]) {
+      const state = reduceOverlayPreview(edit, event, 1_001, seen);
+      expect([state.text, state.activation, state.words.map(word => word.id)]).toEqual([speech.text, undefined, speech.words.map(word => word.id)]);
+      for (const now of [1_100, 2_500]) expect(reduceOverlayPreview(state, tick, now, seen).text).not.toBe(text);
+    }
+    const onScreen = new Set(edit.words.map(word => word.id));
+    const shown = reduceOverlayPreview(edit, measured, 1_016, onScreen);
+    const { released, ...kept } = reduceOverlayPreview(shown, { type: 'preview_released' }, 1_017, onScreen);
+    expect([released, kept]).toEqual([true, shown]);
+    const frozen = reduceOverlayPreview(shown, stopped, 1_020, onScreen);
+    expect([frozen.phase, frozen.text]).toEqual(['visible', text]);
+    expect(reduceOverlayPreview(frozen, ended(10), 1_030, onScreen).phase).toBe('hidden');
+  }
+  // The part of an edit whose turn had not come stays out, whatever time passes.
+  const early = reduceOverlayPreview(speech, partial({ ordinal: 2, text: 'Amber um casa', activation: 10,
+    changedWords: [{ start: 0, end: 5 }, { start: 9, end: 13 }] }), 30, new Set([speech.words[0].id]));
+  const first = new Set([early.words[0].id]);
+  const frozen = reduceOverlayPreview(reduceOverlayPreview(early, measured, 40, first), stopped, 50, first);
+  for (const now of [50, 1_000]) {
+    expect(reduceOverlayPreview(frozen, tick, now, first).words.filter(word => !word.concealed).map(word => word.text)).toEqual(['Amber']);
+  }
+});
+
+test('between the release of the key and the stop no edit comes back, and the end of its model takes only an edit off the screen', () => {
+  const { speech, seen, edit } = correctedPreview();
+  const unseen = new Set(speech.words.map(word => word.id));
+  const letGo = (state: typeof edit, visible: Set<string>) => reduceOverlayPreview(state, { type: 'preview_released' }, 1_005, visible);
+  // Local text and speech without edits go on after the key.
+  expect(letGo(speech, unseen)).toBe(speech);
+  const again = partial({ ordinal: 2, text: edit.text, activation: 10, changedWords: [{ start: 6, end: 10 }], status: 'gap' });
+  const restored = partial({ ordinal: 3, text: '', changedWords: [] });
+  const kept = letGo(edit, unseen), shown = letGo(edit, seen);
+  expect([kept.text, shown.text]).toEqual([speech.text, edit.text]);
+  for (const [state, visible, left] of [[kept, unseen, speech.text], [shown, seen, '']] as const) {
+    for (const event of [again, restored]) expect(reduceOverlayPreview(state, event, 1_010, visible)).toBe(state);
+    expect(reduceOverlayPreview(state, ended(10), 1_020, visible).text).toBe(left);
+  }
+  // A draft that waits for its first finished piece shows no edit either.
+  const waiting = reduceOverlayPreview(emptyPreview, partial({ ordinal: 2, text: 'amber casa', activation: 10, changedWords: [], eligible: false }), 0, new Set());
+  const closed = partial({ ordinal: 2, text: 'amber casa', activation: 10, changedWords: [] });
+  expect(reduceOverlayPreview(letGo(waiting, new Set()), closed, 1_010, new Set()).text).toBe('');
+  expect(reduceOverlayPreview(waiting, closed, 1_010, new Set()).text).toBe('amber casa');
+});
+
+test('an edit that arrived under a notice is not on screen, and what was there before it keeps no motion', () => {
+  const { local, edit } = editBehindStrike();
+  const covered = reduceOverlayPreview(edit, { type: 'preview_suppressed' }, 1_030);
+  const back = reduceOverlayPreview(covered, { type: 'preview_released' }, 1_040, new Set());
+  expect(back.words).toEqual(reduceOverlayPreview(local, { type: 'preview_suppressed' }, 1_030).words);
+  expect([back.text, back.pending, back.words.some(word => word.outgoing || word.awaitingGlow)]).toEqual([local.text, undefined, false]);
+  // Without motion there is no frame to wait for.
+  const still = reduceOverlayPreview(edit, { type: 'preview_suppressed', shown: true }, 1_030);
+  expect(reduceOverlayPreview(still, { type: 'preview_released' }, 1_040, new Set()).text).toBe(edit.text);
+});
+
+test('a dictation starts over also from text that never showed, and its ordinals count from the start', () => {
+  const unseen = reduceOverlayPreview(emptyPreview, partial({ ordinal: 7, text: 'amber', eligible: false, changedWords: [] }), 0, new Set());
+  const empty = reduceOverlayPreview(unseen, partial({ ordinal: -1, text: '', eligible: false }), 10, new Set());
+  expect(reduceOverlayPreview(empty, partial({ ordinal: 1, text: 'cobalt', changedWords: [] }), 20, new Set()).text).toBe('cobalt');
+});
+
+// Keep: a cleared preview stays shut for whatever still comes of its dictation. Only the start of the capture that replaced an
+// interrupted one opens it, once, and shares no word with the first even where the ordinals are the same.
+test('a cleared preview opens again only for a marked start of another capture', () => {
+  const start = { ordinal: -1, text: '', eligible: false };
+  const reduce = (state: typeof emptyPreview, event: EchoRuntimeEvent, now: number) => reduceOverlayPreview(state, event, now, new Set());
+  const marked = (overrides: Partial<PartialTranscriptProjection> = {}) =>
+    ({ ...partial({ ...start, ...overrides }), captureReplaced: true }) as EchoRuntimeEvent;
+  for (const text of ['amber kettle', '']) {
+    const first = reduce(reduce(emptyPreview, partial(start), 0), partial({ ordinal: text ? 1 : -1, text }), 0);
+    const cleared = reduce(first, partial({ ...start, phase: 'cleared' }), 100);
+    expect(cleared.cleared).toBeTrue();
+    for (const refused of [partial(start), partial({ ordinal: 1 }), marked({ eligible: true }), marked({ ordinal: 1, text: 'words', eligible: true }),
+      marked({ text: 'words' }), marked({ fallback: 'running' }), marked({ phase: 'completed' }), marked({ phase: 'cleared' })]) {
+      expect(reduce(cleared, refused, 200)).toBe(cleared);
+    }
+    const opened = reduce(cleared, marked(), 1_000);
+    expect(opened).toMatchObject({ cleared: false, words: [], text: '', ordinal: -1, phase: 'hidden', generation: cleared.generation + 1 });
+    expect(reduce(opened, partial(start), 1_000)).toBe(opened);
+    // Neither a delta nor a whole text takes an ID of the first capture.
+    for (const changedWords of [undefined, []]) {
+      const shown = reduce(opened, partial({ ordinal: 1, text: 'cobalt kettle', changedWords }), 1_000);
+      expect(shown.words.map(({ text, arrivedAt, revealDelayMs }) => [text, arrivedAt, revealDelayMs])).toEqual([['cobalt', 1_000, 0], ['kettle', 1_000, 84]]);
+      const ids = shown.words.map(word => word.id);
+      expect(first.words.filter(word => ids.includes(word.id))).toEqual([]);
+      expect(reduce(shown, partial({ ordinal: 2, text: 'cobalt kettle whistles', changedWords }), 3_000).words.slice(0, 2)).toEqual(shown.words);
+    }
+    // What clears the second one shuts it again.
+    expect(reduce(reduce(opened, partial({ ...start, phase: 'cleared' }), 1_100), partial({ ordinal: 1 }), 1_200).text).toBe('');
+  }
+});
+
+const hosted = (text: string, more: object = {}) => ({ type: 'transcript_completed', dictationId: 'a', transcript: { text } as never,
+  hostedFinal: { activation: 10, tailStart: 0 }, ...more }) as never as EchoRuntimeEvent;
+const settledFinal = { type: 'final_settled' } as const, withdrawn = { type: 'final_withdrawn' } as const;
+
+test('a hosted final is legible at once whatever the preview was doing, and holds until its delivery is over', () => {
+  const strike = editBehindStrike(), { speech, seen, edit } = correctedPreview();
+  const empty = reduceOverlayPreview(emptyPreview, partial({ ordinal: -1, text: '' }), 0);
+  const frozen = reduceOverlayPreview(speech, stopped, 1_500, seen);
+  const states = { empty, speech, edit, frozen, fading: reduceOverlayPreview(frozen, tick, 3_500, seen),
+    gone: reduceOverlayPreview(frozen, tick, 9_000, seen), strike: strike.local, 'edit behind a strike': strike.edit };
+  for (const [name, state] of Object.entries(states)) {
+    const final = reduceOverlayPreview(state, hosted('Open  GitHub\ncasa'), 1_600, name.includes('strike') ? strike.seen : seen);
+    expect([name, final.text, final.phase, final.final]).toEqual([name, 'Open  GitHub\ncasa', 'visible', 'held']);
+    expect(final.words.map(word => (word.separator ?? '') + word.text).join('')).toBe('Open  GitHub\ncasa');
+    expect(final.words.every(word => previewTiming.revealEnd(word) <= 1_600)).toBeTrue();
+    expect(final.words.some(word => word.concealed || word.outgoing || word.awaitingGlow || word.emphasisUntil)).toBeFalse();
+    expect(final.generation).toBeGreaterThan(state.generation);
+
+    // Neither time nor late speech, nor the same answer again, moves it.
+    expect(previewTiming.nextPreviewDeadline(final)).toBe(Infinity);
+    expect(reduceOverlayPreview(final, { type: 'preview_released' }, 60_000, seen)).toMatchObject({ words: final.words, final: 'held' });
+    for (const event of [tick, stopped, partial({ ordinal: 99, text: 'late', changedWords: [] }),
+      hosted('again'), ended(9)] as const) expect(reduceOverlayPreview(final, event, 60_000, seen)).toBe(final);
+    // Whoever takes it away takes all of it.
+    for (const event of [withdrawn, ended(10), { type: 'preview_suppressed' }, partial({ ordinal: -1, text: '' }),
+      partial({ dictationId: 'b', ordinal: -1, text: '' })] as const) {
+      expect(reduceOverlayPreview(final, event, 1_700, seen)).toMatchObject({ phase: 'hidden', text: '', words: [] });
+    }
+
+    // Nothing glows here, so the end of the delivery starts the fade.
+    const over = reduceOverlayPreview(final, settledFinal, 60_000, seen);
+    expect([over.final, over.phase, over.text]).toEqual(['settled', 'fading', final.text]);
+    expect(reduceOverlayPreview(over, tick, previewTiming.nextPreviewDeadline(over), seen).phase).toBe('hidden');
+  }
+});
+
+test('a hosted final marks its changes only against the text on screen, and shows only a tail that fits', () => {
+  const { speech, seen } = correctedPreview();
+  const edits = [{ start: 6, end: 10, fromStart: 6, fromEnd: 10 }];
+  const glows = (more: object) => {
+    const final = reduceOverlayPreview(speech, hosted('amber casa here', more), 1_500, seen);
+    expect([final.text, final.words[0].id, final.words[2].id]).toEqual(['amber casa here', speech.words[0].id, speech.words[2].id]);
+    return final.words.filter(word => word.awaitingGlow || word.emphasisUntil).map(word => word.text);
+  };
+  expect(glows({ corrections: { tailStart: 0, baseOrdinal: 1, edits } })).toEqual(['casa']);
+  expect(glows({ corrections: { tailStart: 0, baseOrdinal: 2, edits } })).toEqual([]);
+  expect(glows({ corrections: { tailStart: 0, baseOrdinal: 1, edits: [{ start: 7, end: 300 }] } })).toEqual([]);
+  expect(glows({})).toEqual([]);
+
+  const text = '🎧 dictado amber casa here';
+  const tail = reduceOverlayPreview(speech, hosted(text, { hostedFinal: { activation: 10, tailStart: 11 } }), 1_500, seen);
+  expect([tail.text, tail.final]).toEqual(['amber casa here', 'held']);
+  // Without a tail to show, the completion is one of plain speech.
+  for (const tailStart of [-1, 1, 4, 99, NaN]) {
+    const plain = reduceOverlayPreview(speech, hosted(text, { hostedFinal: { activation: 10, tailStart },
+      corrections: { tailStart: 11, baseOrdinal: 1, edits } }), 1_500, seen);
+    expect([tailStart, plain.final, plain.text]).toEqual([tailStart, undefined, 'amber caza here']);
+  }
+  expect(reduceOverlayPreview(speech, hosted('amber', { dictationId: 'b' }), 1_500, seen)).toBe(speech);
+});

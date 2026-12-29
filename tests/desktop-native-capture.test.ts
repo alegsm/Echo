@@ -15,11 +15,13 @@ test('native client sends metadata-only capture commands', async () => {
   boundary.responses.set('stop_audio_capture', artifact('session-a'));
 
   await client.start('push_to_talk', 'intent-a');
+  await client.confirmLive('intent-a', 'session-a');
   await client.stop('session-a', 'intent-a');
   await client.cancel('intent-a', 'session-a', 'test');
 
   expect(boundary.calls).toEqual([
     ['start_audio_capture', { request: { purpose: 'push_to_talk', intentId: 'intent-a' } }],
+    ['confirm_live_dictation', { request: { intentId: 'intent-a', sessionId: 'session-a' } }],
     ['stop_audio_capture', { request: { sessionId: 'session-a', intentId: 'intent-a' } }],
     ['cancel_audio_capture', { request: { intentId: 'intent-a', sessionId: 'session-a', reason: 'test' } }]
   ]);
@@ -198,6 +200,112 @@ test('a queued tap cannot claim a previous stop, issue a late start or bypass th
   expect((await queued).status).toBe('cancelled');
   expect((await next).status).toBe('recording');
   expect(calls).toEqual(['previous', 'next']);
+  await controller.dispose();
+});
+
+// Keep: native can answer a start just before the tap that discards it arrives there. That reply must neither start the recording
+// nor answer the press before the gesture is decided, and the decision ends whatever still runs before the next start. The reply
+// also names the session, and everything after it is about exactly that one.
+test.each([['pasted', []], ['cancelled', ['repeat_blocked']], ['stop', ['released_before_start']]])(
+  'a start reply that crosses the tap discarding it leaves nothing running after %s', async (how, reasons) => {
+    const started = deferred();
+    const calls = [];
+    const proofs = [];
+    const controller = createCaptureIntentController({
+      purpose: 'push_to_talk',
+      client: createClient({
+        start: (_, id) => { calls.push('start ' + id); return id === 'tap' ? started.promise : Promise.resolve(session(id, 'session-' + id)); },
+        stop: async (sessionId) => { calls.push('stop'); return artifact(sessionId); },
+        cancel: async (id, sessionId, reason) => { calls.push(reason); proofs.push([id, sessionId]); },
+        armGesture: async () => 'armed',
+        stageGesture: async ({ intentId, sessionId }) => { proofs.push([intentId, sessionId]); return 'cancelled'; },
+        claimGesture: async ({ intentId, sessionId }) => { proofs.push([intentId, sessionId]); return how; }
+      })
+    });
+    let answered = false;
+    const pressing = controller.press('tap').then(outcome => { answered = true; return outcome; });
+    await flush();
+    expect(controller.armGesture('gesture')).toBe('tap');
+    controller.stageGesture('gesture');
+    started.resolve(session('tap', 'session-tap'));
+    await flush();
+    expect(answered).toBe(false);
+    if (how === 'stop') expect((await controller.release()).status).toBe('cancelled');
+    else {
+      // Only the gesture that is bound now can take the recording.
+      expect(controller.claimRepeat('tap', true, 'other')).toBeUndefined();
+      expect(await controller.claimRepeat('tap', true, 'gesture').cancellation).toBe(how);
+    }
+    expect((await pressing).status).toBe('cancelled');
+    expect((await controller.press('next')).status).toBe('recording');
+    expect(calls).toEqual(['start tap', ...reasons, 'start next']);
+    // Only the stage came before the reply.
+    const named = Array(how === 'cancelled' ? 2 : 1).fill(['tap', 'session-tap']);
+    expect(proofs).toEqual([['tap', undefined], ...named]);
+    await controller.dispose().catch(() => undefined);
+  }
+);
+
+// Keep: the reply can also come after the second press. If native refuses that press, the recording that did start is named.
+test('a start that replies while its second press is refused is canceled by its session', async () => {
+  const started = deferred(), claimed = deferred();
+  const cancels = [];
+  const controller = createCaptureIntentController({
+    purpose: 'push_to_talk',
+    client: createClient({
+      start: (_, id) => id === 'tap' ? started.promise : Promise.resolve(session(id, 'session-' + id)),
+      cancel: async (...args) => { cancels.push(args); },
+      armGesture: async () => 'armed', stageGesture: async () => 'cancelled', claimGesture: () => claimed.promise
+    })
+  });
+  const pressing = controller.press('tap');
+  await flush();
+  controller.armGesture('gesture');
+  controller.stageGesture('gesture');
+  const { cancellation } = controller.claimRepeat('tap', true, 'gesture');
+  started.resolve(session('tap', 'session-tap'));
+  expect((await pressing).status).toBe('cancelled');
+  claimed.resolve('cancelled');
+  expect(await cancellation).toBe('cancelled');
+  expect(cancels).toEqual([['tap', 'session-tap', 'repeat_blocked']]);
+  expect((await controller.press('next')).status).toBe('recording');
+  await controller.dispose();
+});
+
+// Keep: an event can name the session before that reply. Whatever ends the capture then names it, and that alone sends nothing.
+test.each(['release', 'cancel', 'dispose', 'repeat', 'blocked repeat'].flatMap(how => ['opening', 'idle'].map(phase => [how, phase])))('a capture that an event named before its start replied is ended by its session after %s, named at %s', async (how, phase) => {
+  const started = deferred();
+  const calls = [];
+  const controller = createCaptureIntentController({
+    purpose: 'push_to_talk',
+    client: createClient({
+      start: () => started.promise,
+      stop: async () => { calls.push(['stop']); return artifact('session-tap'); },
+      confirmLive: async () => { calls.push(['confirm']); },
+      cancel: async (...args) => { calls.push(args); },
+      repeat: async (...args) => { calls.push(args); return 'pasted'; }
+    })
+  });
+  const pressing = controller.press('tap', true);
+  await flush();
+  const says = (intentId, sessionId) => controller.noteSession({ intentId, sessionId, phase });
+  says('tap', null);
+  says('older', 'session-older');
+  says('tap', 'session-tap');
+  says('tap', 'session-other');
+  let ending;
+  if (how === 'release') ending = controller.release();
+  if (how === 'cancel') ending = controller.cancel();
+  if (how === 'dispose') ending = controller.dispose();
+  if (how.endsWith('repeat')) ending = controller.claimRepeat('tap', how === 'repeat').cancellation;
+  await flush();
+  const reason = { release: ['released_before_start'], cancel: ['renderer_cancelled'], dispose: ['renderer_disposed'], repeat: [] }[how] ?? ['repeat_blocked'];
+  expect(calls).toEqual([['tap', 'session-tap', ...reason]]);
+  started.resolve({ ...session('tap', 'session-tap'), liveConfirmationRequired: true });
+  expect((await pressing).status).toBe('cancelled');
+  await ending;
+  expect(calls.map(([name]) => name)).not.toContain('stop');
+  expect(calls.map(([name]) => name)).not.toContain('confirm');
   await controller.dispose();
 });
 

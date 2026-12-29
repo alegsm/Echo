@@ -252,12 +252,13 @@ async function surface(light?: { level: number | null }) {
   const url = sourcePath('src/lib/ui/overlay/OverlaySurface.svelte');
   const h = await clientHarness(`<script>
     import Surface from '${url}';
-    let { initial, finished, light } = $props();
-    let model = $state(initial);
+    let { initial, finished, painted, light } = $props();
+    let model = $state(initial), view;
+    export const isPainted = words => view.isPainted(words);
     export function update(patch) { Object.assign(model, patch); }
-  </script><Surface {model} {light} onMorphFinished={finished} onCollapse={()=>{}} onCopy={()=>{}} onDragEnd={()=>{}} onDragMove={()=>{}} onDragStart={()=>{}} onStop={()=>{}} onToggle={()=>{}} />`);
+  </script><Surface bind:this={view} {model} {light} onMorphFinished={finished} onFinalPainted={painted} onCollapse={()=>{}} onCopy={()=>{}} onDragEnd={()=>{}} onDragMove={()=>{}} onDragStart={()=>{}} onStop={()=>{}} onToggle={()=>{}} />`);
   const canvas2d = installCanvas2D(h.window);
-  const completions: number[] = [];
+  const completions: number[] = [], painted: number[] = [];
   const initial = {
     ...initialOverlayState(), snapshot: initialOverlayState().snapshot,
     actionError: null, activityText: 'Listening', animationSpeed: 3, ariaAlertText: '', ariaStatusText: '', copyStatus: null,
@@ -265,9 +266,10 @@ async function surface(light?: { level: number | null }) {
     hasVisibleSuccess: false, isBusy: true, isLoading: false, particleCount: 60,
     previewWords: [], ringColors: Array(6).fill('#bdeeff'), statusTone: 'active', documentVisible: true
   };
-  const component = h.mount({ initial, light, finished: (generation: number) => completions.push(generation) }) as { update(patch: object): void };
+  const component = h.mount({ initial, light, finished: (generation: number) => completions.push(generation),
+    painted: (generation: number) => painted.push(generation) }) as { update(patch: object): void; isPainted(words: object[]): boolean };
   function update(patch: object) { component.update(patch); h.flush(); }
-  return { ...h, canvas2d, update, completions, async cleanup() { canvas2d.restore(); await h.cleanup(); } };
+  return { ...h, canvas2d, update, completions, painted, isPainted: component.isPainted, async cleanup() { canvas2d.restore(); await h.cleanup(); } };
 }
 
 test('one light loop tracks outward->landed->returning->resting, clears orb, releases shell at rest, delays idle gather, rejects stale completions and writes no DOM per frame', async () => {
@@ -669,6 +671,194 @@ test('preview batches geometry reads, moves the caret by transform, then sleeps 
   } finally { contentStyleObserver.disconnect(); prototype.getBoundingClientRect = original; await h.cleanup(); }
 });
 
+/** A landed preview of two words in boxes and styles that the test changes. */
+async function paintedSurface(reducedMotion: boolean) {
+  const h = await surface();
+  const view = { pill: 1, word: 1, reveal: 'block', face: 'block', glyph: 1, transform: 'none', content: undefined as string | undefined, visibility: 'visible', left: 0, top: 0, height: 18, clip: 0, looks: 0 };
+  const proto = h.window.HTMLElement.prototype;
+  proto.getBoundingClientRect = function() {
+    const words = [...h.target.querySelectorAll('[data-preview-word]')], i = words.indexOf(this);
+    const box = i < 0 ? { left: 0, top: view.clip, width: 296, height: 36 }
+      : { left: view.left + i * 50, top: view.clip + view.top, width: 40, height: view.height };
+    return { ...box, right: box.left + box.width, bottom: box.top + box.height, x: 0, y: 0, toJSON() {} } as any;
+  };
+  Object.defineProperties(proto, { clientWidth: { configurable: true, get: () => 296 }, clientHeight: { configurable: true, get: () => 36 },
+    offsetTop: { configurable: true, get(this: Element) { return this.matches('[data-preview-word]') ? view.top : 0; } } });
+  h.install('getComputedStyle', (node: Element, pseudo?: string) => {
+    const isGlyph = node.matches('.preview-reveal');
+    if (pseudo) view.looks++;
+    return { display: pseudo ? view.face : isGlyph ? view.reveal : 'block', lineHeight: '18px', overflow: node.matches('[data-preview-clip]') ? 'hidden' : 'visible',
+      visibility: pseudo ? view.visibility : 'visible', transform: isGlyph ? view.transform : 'none',
+      opacity: String(pseudo ? view.glyph : node.matches('[data-preview-pill]') ? view.pill
+        : node.matches('[data-word-id="casa"]') ? view.word : 1),
+      content: pseudo ? view.content ?? JSON.stringify(node.getAttribute('data-text')) : 'normal' };
+  });
+  const fonts = new h.window.EventTarget();
+  Object.defineProperty(h.window.document, 'fonts', { value: fonts });
+  // The browser reports a mutation before the next frame.
+  const mutations = new Set<() => void>();
+  h.install('MutationObserver', class { constructor(private fn: () => void) {} observe() { mutations.add(this.fn); } disconnect() { mutations.delete(this.fn); } });
+  const resizes = new Set<() => void>();
+  h.install('ResizeObserver', class { constructor(private fn: () => void) {} observe() { resizes.add(this.fn); } disconnect() { resizes.delete(this.fn); } });
+  const words = ['amber', 'casa'].map(text => ({ id: text, text, arrivedAt: 0, revealDelayMs: 0, revealDurationMs: 0, chunkOrdinal: 0 }));
+  h.update({ reducedMotion, documentVisible: true, shell: { phase: 'landed', generation: 1 }, placement: 1,
+    previewText: 'amber casa', previewWords: words });
+  return { ...h, view, fonts, words, mutated() { mutations.forEach(fn => fn()); }, resized() { resizes.forEach(fn => fn()); } };
+}
+
+// Keep: the text goes out on this report, so it needs two frames in a row in which every visible word is there in full. One
+// good frame, or two that differ, prove nothing.
+test('a finished text is reported once, after two matching frames of legible words', async () => {
+  for (const reducedMotion of [false, true]) {
+    const h = await paintedSurface(reducedMotion);
+    try {
+      h.frame(16); h.frame(32);
+      expect(h.painted).toEqual([]);
+      if (reducedMotion) expect(h.frames.size).toBe(0);
+      let now = 32, generation = 0;
+      const frame = () => h.frame(now += 16);
+      h.update({ awaitingPaint: ++generation });
+      frame();
+      expect(h.painted).toEqual([]);
+      frame(); frame();
+      expect(h.painted).toEqual([1]);
+      if (reducedMotion) expect(h.frames.size).toBe(0);
+
+      const good = { ...h.view };
+      for (const bad of [{ pill: 0.9 }, { glyph: 0.5 }, { word: 0 }, { pill: 0.97, word: 0.97 }, { reveal: 'none' }, { face: 'none' }, { transform: 'matrix(1, 0, 0, 1, -12, 0)' }, { content: 'none' },
+        { content: '"caza"' }, { visibility: 'hidden' }, { left: 280 }, { top: 30 }, { top: 40 },
+        // The last row is above the clip, or its edge cuts through it, also when it ends a word of three rows.
+        { top: -30 }, { top: -9 }, { top: -45, height: 54 }, { height: 0 }]) {
+        h.painted.length = 0;
+        h.update({ awaitingPaint: ++generation });
+        frame();
+        Object.assign(h.view, bad);
+        frame(); frame(); frame();
+        expect([bad, h.painted]).toEqual([bad, []]);
+        Object.assign(h.view, good);
+        frame();
+        expect([bad, h.painted]).toEqual([bad, []]);
+        frame();
+        expect([bad, h.painted]).toEqual([bad, [generation]]);
+      }
+
+      // The first rows of a long word have scrolled out, and its end is there to read.
+      h.painted.length = 0;
+      Object.assign(h.view, { top: -18, height: 54 });
+      h.update({ awaitingPaint: ++generation });
+      frame(); frame();
+      expect(h.painted).toEqual([generation]);
+      Object.assign(h.view, good);
+
+      // Another place, another window and other words each start the count again. A window that still moves counts for nothing.
+      h.painted.length = 0;
+      h.update({ awaitingPaint: ++generation });
+      frame();
+      h.view.left = 8;
+      frame();
+      expect(h.painted).toEqual([]);
+      h.update({ placement: undefined });
+      frame(); frame(); frame();
+      expect(h.painted).toEqual([]);
+      h.update({ placement: 2 });
+      frame();
+      h.update({ previewText: 'amber', previewWords: h.words.slice(0, 1) });
+      frame();
+      expect(h.painted).toEqual([]);
+      frame();
+      expect(h.painted).toEqual([generation]);
+
+      h.update({ awaitingPaint: ++generation });
+      frame();
+      h.update({ awaitingPaint: undefined });
+      frame(); frame();
+      expect(h.painted).toHaveLength(1);
+    } finally { await h.cleanup(); }
+  }
+});
+
+// Keep: a text that the user reads already costs no frame, so this answer must be no for everything that is not on screen as it is.
+test('words count as painted only where and as the last frame showed them', async () => {
+  const h = await paintedSurface(false);
+  let now = 0;
+  const frame = () => h.frame(now += 16);
+  try {
+    expect(h.isPainted(h.words)).toBeFalse();
+    frame();
+    expect(h.isPainted(h.words)).toBeTrue();
+    expect(h.isPainted(h.words.slice(0, 1))).toBeFalse();
+    for (const other of [{ id: 'caza' }, { text: 'caza' }, { separator: '\n' }, { trailing: ' ' }]) {
+      expect(h.isPainted([h.words[0], { ...h.words[1], ...other }])).toBeFalse();
+    }
+    for (const hidden of [{ pill: 0 }, { word: 0 }, { reveal: 'none' }, { face: 'none' }]) {
+      Object.assign(h.view, hidden);
+      expect([hidden, h.isPainted(h.words)]).toEqual([hidden, false]);
+      Object.assign(h.view, { pill: 1, word: 1, reveal: 'block', face: 'block' });
+      expect(h.isPainted(h.words)).toBeTrue();
+    }
+    h.update({ placement: 2 });
+    expect(h.isPainted(h.words)).toBeFalse();
+    h.update({ placement: 1 });
+    expect(h.isPainted(h.words)).toBeTrue();
+
+    // A font that arrives can move every word, and a notice hides them all.
+    for (const change of [() => h.fonts.dispatchEvent(new h.window.Event('loadingdone')),
+      () => { h.update({ copyNotice: 'Copied' }); h.update({ copyNotice: '' }); },
+      () => { h.update({ documentVisible: false }); h.update({ documentVisible: true }); }]) {
+      change();
+      expect(h.isPainted(h.words)).toBeFalse();
+      frame();
+      expect(h.isPainted(h.words)).toBeTrue();
+    }
+
+    // Whatever stands elsewhere now was not seen there, and nothing counts that a frame showed in part, in motion or struck out.
+    for (const moved of [{ left: 8 }, { top: 9 }, { clip: 4 }, { height: 17 }]) {
+      const { looks: _, ...before } = h.view;
+      Object.assign(h.view, moved);
+      expect([moved, h.isPainted(h.words)]).toEqual([moved, false]);
+      Object.assign(h.view, before);
+      expect(h.isPainted(h.words)).toBeTrue();
+    }
+    for (const bad of [{ transform: 'matrix(1, 0, 0, 1, -12, 0)' }, { glyph: 0.5 }, { visibility: 'hidden' }, { top: -30 }, { top: -9 }]) {
+      const { looks: _, ...before } = h.view;
+      Object.assign(h.view, bad);
+      h.mutated();
+      frame();
+      Object.assign(h.view, before);
+      expect([bad, h.isPainted(h.words)]).toEqual([bad, false]);
+      h.mutated();
+      frame();
+      expect([bad, h.isPainted(h.words)]).toEqual([bad, true]);
+    }
+    h.update({ previewWords: h.words.map(word => ({ ...word, outgoing: true })) });
+    expect(h.isPainted(h.words)).toBeFalse();
+    h.update({ previewWords: h.words });
+
+    // A clip that moves and comes back between two frames was seen in the other place.
+    h.view.clip = 4;
+    h.resized();
+    h.view.clip = 0;
+    expect(h.isPainted(h.words)).toBeFalse();
+    frame();
+    expect(h.isPainted(h.words)).toBeTrue();
+
+    const late = [h.words[0], { ...h.words[1], id: 'late', arrivedAt: now, revealDurationMs: 60 }];
+    h.update({ previewWords: late });
+    h.mutated();
+    frame();
+    expect(h.isPainted(late)).toBeFalse();
+    for (let i = 0; i < 6; i++) frame();
+    expect(h.isPainted(late)).toBeTrue();
+
+    // The caret still fades for some frames. None of them looks at every word again.
+    const { looks } = h.view;
+    for (let i = 0; i < 5; i++) frame();
+    expect(h.view.looks).toBe(looks);
+    expect(h.isPainted(late)).toBeTrue();
+    expect(h.view.looks).toBeGreaterThan(looks);
+  } finally { await h.cleanup(); }
+});
+
 test('the mounted overlay waits for the corrected word’s original wipe before reporting it visible', async () => {
   const h = await overlay();
   const proto = h.window.HTMLElement.prototype;
@@ -760,6 +950,76 @@ test('replacement motion keeps stable nodes and caret, and stops on notices or r
     expect(animated()).toEqual([]);
     update(5, 'one two three four five', []);
     expect(animated()).toEqual([]);
+  } finally { await h.cleanup(); }
+});
+
+// Keep: the real stylesheets on the intact surface show every message Echo writes in one colour and dictated
+// words in white, with and without increased contrast. A signed build proves the painted pixels.
+test.each([['normal', false], ['increased', true]] as const)('%s contrast colours every overlay message and no transcript, correction, setting or control', async (_label, moreContrast) => {
+  const h = await surface();
+  for (const name of ['overlay-shell', 'overlay-details']) {
+    const css = readFileSync(new URL(`../src/lib/ui/overlay/${name}.css`, import.meta.url), 'utf8');
+    const style = h.window.document.createElement('style');
+    // happy-dom never matches prefers-contrast, so apply that block directly.
+    style.textContent = moreContrast ? css.replaceAll('@media (prefers-contrast: more)', '@media all') : css;
+    h.window.document.head.append(style);
+  }
+  const color = (node: Element) => h.window.getComputedStyle(node).color.toLowerCase();
+  const dictated = ['alpha', 'bravo', 'charlie delta', 'echo foxtrot'];
+  const [first, second, transcript, unsaved] = dictated;
+  const preview = reduceOverlayPreview(emptyPreview, { type: 'partial_transcript_changed', projection: {
+    dictationId: 'live', ordinal: 0, text: `${first} ${second}`, changedWords: [], phase: 'active', eligible: true
+  } });
+  const previewWords = preview.words.map((word, index) => ({ ...word, outgoing: index === 1 }));
+  const idle = { ...initialOverlayState().snapshot, activeShortcut: 'Synthetic key' };
+  const rest = {
+    expanded: true, shell: { phase: 'resting', generation: 1 }, isBusy: false, isLoading: false, hasVisibleError: false,
+    hasVisibleSuccess: false, actionError: null, errorLabel: '', activityText: '', actions: {}, unsaved: [], recoveryNotice: '',
+    copyNotice: '', transcriptionNotice: '', warningText: '', copyStatus: null, previewText: '', previewWords: [],
+    currentModelText: 'Synthetic model', snapshot: idle, statusTone: 'idle'
+  };
+  const compact = { expanded: false, shell: { phase: 'landed', generation: 1 }, previewText: preview.text, previewWords };
+  const recovery = { id: 1, count: 2, secondsRemaining: 30 };
+  const done = { ...idle, state: 'done' };
+  // Each state lists how many message elements it shows.
+  const states: [string, object, number][] = [
+    ['countdown over preview', { ...compact, warningText: 'Synthetic countdown' }, 1],
+    ['compact notice', { ...compact, recoveryNotice: 'Synthetic notice' }, 1],
+    ['countdown over repeat notice', { warningText: 'Synthetic countdown', copyNotice: 'Synthetic repeat' }, 2],
+    ['interrupted', { actions: { recovery: { ...recovery, interrupted: true } } }, 3],
+    ['unsaved', { unsaved: [{ id: 'u', text: unsaved }] }, 1],
+    ['local failure', { actions: { recovery }, snapshot: { ...idle, transcriptionSource: 'local' } }, 3],
+    ['transcription notice', { transcriptionNotice: 'Synthetic piece notice' }, 1],
+    ['error', { hasVisibleError: true, actionError: 'Synthetic failure' }, 2],
+    ['transcript', { hasVisibleSuccess: true, copyStatus: 'Synthetic result', snapshot: { ...done, lastTranscript: { id: 't', text: transcript } } }, 1],
+    ['success without text', { hasVisibleSuccess: true, snapshot: done }, 2],
+    ['activity', { isBusy: true, activityText: 'Synthetic activity', snapshot: { ...idle, state: 'recording' } }, 2],
+    ['finishing', { actions: { pendingJob: 1 } }, 1],
+    ['idle', {}, 1]
+  ];
+  try {
+    const seen = new Set<string>();
+    for (const [state, patch, count] of states) {
+      h.update({ ...rest, ...patch });
+      const shown = [...h.target.querySelectorAll('.overlay *')].filter(node =>
+        !node.closest('expanded' in patch ? '.sr-only, .detail' : '.sr-only')
+        && [...node.childNodes].some(child => child.nodeType === 3 && child.textContent?.trim()));
+      const messages = shown.filter(node => !node.closest('button, dl') && !dictated.includes(node.textContent.trim()));
+      expect([state, messages.length]).toEqual([state, count]);
+      seen.add(messages.map(node => node.textContent).join('|'));
+      for (const node of shown) {
+        const words = dictated.includes(node.textContent.trim());
+        const expected = messages.includes(node) ? '#9fd8ff' : node.matches('.preview-outgoing') ? '#ffaaa8' : words ? '#fff' : 'neutral';
+        const actual = color(node);
+        expect([state, node.textContent, Boolean(node.closest('.system-message')), expected === 'neutral' && actual !== '#9fd8ff' ? 'neutral' : actual])
+          .toEqual([state, node.textContent, messages.includes(node), expected]);
+      }
+      const text = h.target.querySelector('textarea');
+      expect([state, text && [text.value, color(text), text.closest('.system-message')]])
+        .toEqual([state, state === 'unsaved' ? [unsaved, '#fff', null] : null]);
+    }
+    // Every state rendered its own messages.
+    expect(seen.size).toBe(states.length);
   } finally { await h.cleanup(); }
 });
 
@@ -1334,6 +1594,8 @@ test('unrecoverable speech stays visible through refresh and unsaved recovery st
     await h.send({ type: 'error', interrupted: true, code: 'empty_audio', message });
     await h.state('idle');
     expect(h.target.querySelector('[data-preview-pill]')?.textContent).toContain(message);
+    expect(h.target.querySelector('[data-preview-pill] .system-message')?.textContent).toBe(message);
+    expect(h.target.querySelector('main')?.getAttribute('data-tone')).toBe('error');
     expect(h.target.querySelector('[role="alert"]')?.textContent).toBe(message);
     expect([...h.target.querySelectorAll('[role="status"]')].some(node => node.textContent.includes(message))).toBeFalse();
     await h.send({ type: 'transcript_completed', recovered: { saved: false },
@@ -1457,6 +1719,56 @@ test('Apple Speech recovery identifies the failed locale and cancels only the cu
     await h.send({ type: 'dictation_actions_changed' });
     expect(button('.cancel-job')).toBeNull();
     expect(actions).toEqual([['retry', 13], ['cancel', 14]]);
+  } finally { await h.cleanup(); }
+});
+
+// Keep: the overlay names neither the removed model nor its ID, and offers no Local fallback.
+test('a removed Hosted model shows Choose a model and the refusal names where to choose', async () => {
+  const h = await overlay();
+  try {
+    h.reduced(true);
+    const snapshot = { ...initialOverlayState().snapshot, activeProviderId: 'xai-stt' };
+    await h.send({ type: 'state_changed', snapshot });
+    h.target.querySelector<import('happy-dom').HTMLButtonElement>('.matrix-shell')!.click();
+    h.settleEvents();
+    await h.settle();
+    expect(h.target.querySelector('.idle-grid')?.textContent).toContain('Choose a model');
+    await h.send({ type: 'state_changed', snapshot: { ...snapshot, activeProviderId: 'deepgram-nova-3' } });
+    expect(h.target.querySelector('.idle-grid')?.textContent).toContain('Deepgram / nova-3');
+    await h.send({ type: 'state_changed', snapshot: { ...snapshot, state: 'error', lastError: 'hosted_model_required' } });
+    await h.send({ type: 'error', code: 'hosted_model_required', message: '' });
+    expect(h.target.querySelector('.detail-content')?.textContent).toContain('Choose a transcription model in Transcription > Hosted models.');
+    expect(h.target.textContent).not.toContain('xai');
+    expect(h.target.querySelector('.retry-local')).toBeNull();
+  } finally { await h.cleanup(); }
+});
+
+// Keep: the compact overlay is the only window a user sees while dictating.
+test('a refused recording says where to choose a model without expanding, then clears', async () => {
+  const h = await overlay();
+  const refuse = async () => {
+    await h.send({ type: 'state_changed', snapshot: { ...initialOverlayState().snapshot, activeProviderId: 'xai-stt',
+      state: 'error', lastError: 'hosted_model_required' } });
+    await h.send({ type: 'error', code: 'hosted_model_required', message: '' });
+  };
+  const pill = () => h.target.querySelector('[data-preview-pill] [data-transcription-notice]')?.textContent;
+  const message = 'Choose a transcription model in Transcription > Hosted models.';
+  try {
+    h.reduced(true);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await refuse();
+      expect(h.target.querySelector('main')?.classList.contains('expanded')).toBeFalse();
+      expect(pill()).toBe(message);
+      // One announcement, from the alert.
+      expect(h.target.querySelector('[role="alert"]')?.textContent).toBe(message);
+      expect([...h.target.querySelectorAll('[role="status"]')].some(node => node.textContent.includes(message))).toBeFalse();
+      for (const timer of [...h.timers.values()]) if (timer.delay === 4000) timer.fn();
+      await h.settle();
+      expect(pill()).toBeUndefined();
+    }
+    // Other errors keep their detail for the expanded view.
+    await h.send({ type: 'error', code: 'provider_failed', message: '' });
+    expect(pill()).toBeUndefined();
   } finally { await h.cleanup(); }
 });
 

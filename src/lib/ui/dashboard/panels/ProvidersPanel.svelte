@@ -1,11 +1,10 @@
 <script lang="ts">
-  import { tick } from 'svelte';
-  import { localLabel, providerOptions, type TranscriptionSource } from '#lib/core/settings.ts';
+  import { localLabel, localName, providerOptions, selectedProvider, type TranscriptionSource } from '#lib/core/settings.ts';
   import { getDashboardContext } from '../context';
   import PageHeader from '../layout/PageHeader.svelte';
   import { keySaved } from './provider-controller';
   import { localSummary } from './local-model-controller';
-  import { recording } from './provider-selection';
+  import { hostedModel, modelLabel, recording } from './provider-selection';
   import ProviderEntry from './ProviderEntry.svelte';
   import LocalModelSession from './LocalModelSession.svelte';
   import AppleSpeechCard from './AppleSpeechCard.svelte';
@@ -16,27 +15,27 @@
   const ctx = getDashboardContext();
   const saved = $derived(providerOptions.filter(({ id }) => keySaved(ctx, id)).length);
   const local = $derived(ctx.settings().transcriptionSource === 'local');
-  const needsKey = $derived(!local && !keySaved(ctx, ctx.settings().providerId));
+  const selected = $derived(selectedProvider(ctx.settings()));
+  const needsKey = $derived(!local && !!selected && !keySaved(ctx, selected.id));
+  const fallback = $derived(ctx.settings().hostedFallback);
+  const fallbackName = $derived(fallback ? localName(fallback.model, fallback.model === 'apple-speech' ? fallback.locale : undefined) : 'None');
   const destination = $derived(local
     ? localLabel(ctx.settings().localModel, ctx.settings().appleSpeechLocale)
-    : providerOptions.find(({ id }) => id === ctx.settings().providerId)?.label);
-  let current = $state<TranscriptionSource>();
-  let page: HTMLDivElement;
-  let catalog = $state<HTMLDivElement>();
-
-  async function open(section?: TranscriptionSource) {
-    current = section;
-    await tick();
-    if (!page?.isConnected || current !== section) return;
-    if (catalog) catalog.scrollTop = 0;
-    page.querySelector<HTMLElement>(section ? 'h2' : 'h1')?.focus({ preventScroll: true });
-  }
+    : modelLabel(hostedModel(ctx, ctx.settings().providerId)));
+  const current = $derived(ctx.modelSection?.());
+  const open = (section?: TranscriptionSource) => ctx.openModels?.(section);
 </script>
 
-<div class="providers-page" bind:this={page}>
+<div class="providers-page">
   <PageHeader title="Transcription">
     {#snippet actions()}
-      <span class="destination" role="status">Next recording · <strong>{destination}</strong>{#if needsKey} · Key required{/if}</span>
+      <span class="destination" role="status">Next recording ·
+        {#if !local && selected}
+          <strong><span class="sr-only">Hosted model</span> {destination}</strong>
+          <span aria-hidden="true">→</span>
+          <strong><span class="sr-only">Local fallback</span> {fallbackName}</strong>
+          {#if needsKey}· {fallback ? 'Add a key to use Hosted.' : 'Key required'}{/if}
+        {:else}<strong>{destination}</strong>{/if}</span>
     {/snippet}
   </PageHeader>
   <LocalModelSession>
@@ -50,12 +49,13 @@
           <h2 tabindex="-1">{current === 'local' ? 'Local models' : 'Hosted models'}</h2>
           <button type="button" class="overview" onclick={() => open()}><span aria-hidden="true">‹</span> Overview</button>
         </div>
-        <div class="model-catalog" bind:this={catalog}>
+        <div class="model-catalog">
           {#if recording(ctx)}<p role="status" class="catalog-note">Finish dictation to change models or manage keys.</p>{/if}
           {#if current === 'local'}
             <p class="catalog-note">
               {#if local}New recordings stay on this device.
-              {:else}Choose a model for offline dictation. Installing a model keeps {destination} selected.{/if}
+              {:else if selected}Choose a model for offline dictation. Installing a model keeps {destination} selected.
+              {:else}Choose a model for offline dictation. Installing a model doesn’t select it.{/if}
             </p>
             {#each models as controller (controller.modelId)}
               <LocalSettings {controller} noHostedKeys={saved === 0} />
@@ -64,7 +64,7 @@
               <AppleSpeechCard {apple} noHostedKeys={saved === 0} />
             {/if}
           {:else}
-            <HostedModels />
+            <HostedModels {models} {apple} />
           {/if}
         </div>
       {/if}
@@ -76,7 +76,10 @@
   .providers-page { display: flex; flex-direction: column; flex: 1; min-height: 0; }
   .destination { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 0 0 3px; font: var(--t-meta); color: var(--echo-fg-2); text-shadow: var(--echo-field-halo); }
   .destination::before { content: ''; background: var(--tone-record); width: 6px; height: 6px; border-radius: 50%; margin-right: 2px; }
-  strong { color: var(--echo-fg); font-weight: 550; }
+  /* Keeps the page title clear of a long pair until the header wraps. */
+  @media (min-width: 768px) { .destination { max-width: min(460px, 100vw - 468px); } }
+  .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  strong { min-width: 0; overflow-wrap: anywhere; color: var(--echo-fg); font-weight: 550; }
   .sections { display: grid; flex: none; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--card-gap); margin: 10px 4px 0; }
   .compact { gap: 10px; }
   .section-heading { display: flex; flex: none; align-items: center; justify-content: space-between; gap: 8px; margin: 12px 4px 6px; text-shadow: var(--echo-field-halo); }

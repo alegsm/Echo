@@ -1,5 +1,5 @@
 import type { TranscriptRecord } from '#lib/core/transcript.ts';
-import type { EchoSnapshot, PreviewCorrections } from '#lib/core/types.ts';
+import type { CorrectionNotice, EchoSnapshot, HostedFinal, PreviewCorrections } from '#lib/core/types.ts';
 import type { NativeCaptureBoundary } from '#lib/runtime/desktop/native-capture-client.ts';
 
 export type ArtifactProof = {
@@ -10,7 +10,7 @@ export type ArtifactProof = {
 
 type SttJobErrorCode =
   | 'local_failed' | 'invalid_job' | 'job_canceled' | 'too_many_jobs' | 'unsupported_provider'
-  | 'missing_provider_key' | 'credential_unavailable' | 'provider_credential_rejected'
+  | 'hosted_model_required' | 'missing_provider_key' | 'credential_unavailable' | 'provider_credential_rejected'
   | 'artifact_not_found' | 'artifact_expired' | 'artifact_busy' | 'invalid_audio'
   | 'provider_timeout' | 'provider_failed' | 'provider_invalid_response'
   | 'provider_empty_transcript' | 'provider_silence' | 'provider_low_confidence' | 'history_write_failed';
@@ -19,12 +19,19 @@ type SttJobError = {
   code: SttJobErrorCode;
   message: string;
   retryable: boolean;
-  recovery?: { token: string; expiresInMs: number; destinationEpoch: number };
+  /** Why the local fallback of a Hosted recording produced no text. */
+  fallback?: 'unavailable' | 'failed';
+  recovery?: { token: string; expiresInMs: number; destinationEpoch: number; fallback?: boolean };
   stage: 'local' | 'settings' | 'credential' | 'artifact' | 'provider' | 'history';
 };
 
 export type NativeTranscriptionResult = {
   corrections?: PreviewCorrections;
+  correctionNotice?: CorrectionNotice;
+  /** Comes with the notice, which is void once native reports the end of this activation. */
+  correctionActivation?: number;
+  /** Only for the overlay, and only while that answer still counts. */
+  hostedFinal?: HostedFinal;
   delivery: { pasteAfterTranscription: boolean; restoreClipboard: boolean };
   jobSequence: number;
   persistence: { errorCode?: 'history_write_failed'; saved: boolean };

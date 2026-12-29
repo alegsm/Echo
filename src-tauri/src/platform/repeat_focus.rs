@@ -7,12 +7,16 @@ pub(crate) use macos::RepeatFocus;
 #[cfg(target_os = "macos")]
 pub(super) use macos::{Observation, State};
 
+/// How long the observer of a new gesture waits for the one before it.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+const HANDOFF: std::time::Duration = std::time::Duration::from_millis(300);
+
 #[cfg(not(target_os = "macos"))]
 use crate::services::repeat_paste::{Outcome, Verification};
 #[cfg(not(target_os = "macos"))]
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    mpsc, Arc,
+    mpsc, Arc, OnceLock,
 };
 #[cfg(not(target_os = "macos"))]
 use std::time::{Duration, Instant};
@@ -22,7 +26,8 @@ type Reply = mpsc::Receiver<bool>;
 #[cfg(not(target_os = "macos"))]
 pub(crate) struct RepeatFocus {
     paste: bool,
-    ready: Arc<AtomicBool>,
+    /// When the field of the first press was bound.
+    ready: Arc<OnceLock<Instant>>,
     changed: Arc<AtomicBool>,
     check: mpsc::Sender<mpsc::SyncSender<bool>>,
     second: Option<Reply>,
@@ -32,7 +37,7 @@ pub(crate) struct RepeatFocus {
 impl RepeatFocus {
     pub(crate) fn start(deadline: Instant, live: Arc<AtomicBool>) -> Self {
         let (check, requests) = mpsc::channel::<mpsc::SyncSender<bool>>();
-        let ready = Arc::new(AtomicBool::new(false));
+        let ready = Arc::<OnceLock<Instant>>::default();
         let changed = Arc::new(AtomicBool::new(false));
         let focus = Self {
             paste: !cfg!(target_os = "linux"),
@@ -50,20 +55,25 @@ impl RepeatFocus {
                     IN_USE.store(false, Ordering::Release);
                 }
             }
-            if IN_USE.swap(true, Ordering::AcqRel) {
-                return focus;
-            }
-            let permit = Permit;
             let _ = std::thread::Builder::new()
                 .name("repeat-focus".into())
                 .spawn(move || {
-                    let _permit = permit;
+                    // The older observer lets go once its gesture is over. The gesture that waits
+                    // is over as well when a newer one replaces it, so only one ever waits.
+                    let until = Instant::now() + HANDOFF;
+                    while IN_USE.swap(true, Ordering::AcqRel) {
+                        if !live.load(Ordering::Acquire) || Instant::now() >= until {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    let _permit = Permit;
                     let Some(observer) =
                         super::selected_platform::focus::Observer::start(changed.clone())
                     else {
                         return;
                     };
-                    ready.store(true, Ordering::Release);
+                    let _ = ready.set(Instant::now());
                     while live.load(Ordering::Acquire)
                         && !changed.load(Ordering::Acquire)
                         && Instant::now() < deadline
@@ -102,9 +112,13 @@ impl RepeatFocus {
                 let _ = reply.send(verify());
             }
         });
+        let bound = Arc::<OnceLock<Instant>>::default();
+        if ready {
+            let _ = bound.set(Instant::now());
+        }
         Self {
             paste,
-            ready: Arc::new(AtomicBool::new(ready)),
+            ready: bound,
             changed: Arc::default(),
             check,
             second: None,
@@ -120,7 +134,7 @@ impl RepeatFocus {
     }
 
     fn request(&self) -> Result<Reply, Outcome> {
-        if !self.ready.load(Ordering::Acquire) || !self.unchanged() {
+        if !self.unchanged() {
             return Err(Outcome::TargetUnavailable);
         }
         let (send, reply) = mpsc::sync_channel(1);
@@ -137,8 +151,13 @@ impl RepeatFocus {
         }
     }
 
-    pub(crate) fn second_press(&mut self) -> Result<(), Outcome> {
+    /// The second press went down at `edge`, which may be a while ago. A field that was bound only
+    /// after that does not count.
+    pub(crate) fn second_press(&mut self, edge: Instant) -> Result<(), Outcome> {
         if self.paste {
+            if self.ready.get().is_none_or(|at| *at > edge) {
+                return Err(Outcome::TargetUnavailable);
+            }
             self.second = Some(self.request()?);
         }
         Ok(())

@@ -6,34 +6,71 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Manager};
+use tokio::sync::oneshot;
 
 use crate::audio::{
-    ArtifactReleaseDisposition, ArtifactReleaseRequest, CaptureEvent, CapturePhase,
-    DesktopAudioCapture, TrustedCaptureOwner,
+    ArtifactReleaseDisposition, ArtifactReleaseRequest, CaptureError, CaptureEvent, CapturePhase,
+    CaptureReservation, DesktopAudioCapture, RegularDrafts, TrustedCaptureOwner,
 };
-use crate::providers::{self, TranscriptionResult};
+use crate::providers::live::deepgram::Nova3Live;
+use crate::providers::live::scribe::ScribeLive;
+use crate::providers::live::LiveAdapter;
+use crate::providers::{self, ProviderId, TranscriptionResult};
+use crate::services::credentials::polish::{KeyMetadata, KeyRef, ResolvedKey};
+use crate::services::credentials::CredentialService;
+use crate::services::dictation::fallback::{Failure, Fallback, Open};
+use crate::services::dictation::live::{self, LiveControl, LiveInput, LivePublisher, LiveRun};
 use crate::services::dictation::{
-    ActiveJob, DispatchGate, FrozenJobSettings, JobRequest, LocalRecovery, SegmentProvider,
-    SegmentPublisher, SegmentedDictation, StartJob, SttJobError, SttJobErrorCode, SttJobStage,
+    AcceptDraft, ActiveJob, DispatchGate, FrozenJobSettings, JobRequest, KeyFuture, LocalRecovery,
+    SegmentProvider, SegmentPublisher, SegmentedDictation, StartJob, SttJobError, SttJobErrorCode,
+    SttJobStage,
 };
-use crate::services::transcription_jobs::{too_many_jobs, TranscriptionJobs, MAX_ACTIVE_JOBS};
-use crate::storage::EchoStorage;
+use crate::services::repeat_paste::RepeatPaste;
+use crate::services::transcription_jobs::{
+    too_many_jobs, LastSteps, TranscriptionJobs, MAX_ACTIVE_JOBS,
+};
+use crate::storage::{
+    EchoStorage, KeyStatus, PersistedSettings, SettingsUpdate, TranscriptionSource, UsagePurpose,
+};
 
 use super::errors::{
-    artifact_error, artifact_unavailable, history_error, job_canceled, provider_error,
+    artifact_error, artifact_message, artifact_unavailable, history_error, job_canceled,
+    missing_key, provider_error, provider_message,
 };
+use super::events::overlay_waits;
 use super::pipeline::{self, TranscriptionContext};
-use super::settings::resolve_credential;
+use super::settings::{
+    nova_3_options, open_fallback, record_key_status, resolve_credential, resolve_key_at_start,
+    scribe_options,
+};
 use super::{TranscribeArtifactRequest, TranscribeArtifactResult};
 
 #[derive(Clone)]
 pub(crate) struct CaptureDictations {
-    work_epoch: Arc<std::sync::atomic::AtomicU64>,
+    work: Arc<Work>,
     entries: Arc<Mutex<HashMap<String, Arc<CaptureDictation>>>>,
     capturing: Arc<Mutex<Option<String>>>,
     partial_publisher: SegmentPublisher,
+    live_publisher: LivePublisher,
+    live_start: Arc<Mutex<Option<PendingLive>>>,
     #[cfg(test)]
     test_deadlines: Arc<Mutex<Option<TestDeadlines>>>,
+}
+
+/// Counts what ends a waiting repeat, also after it is over.
+#[derive(Default)]
+struct Work(Mutex<(u64, LastSteps)>);
+
+impl Work {
+    fn lock(&self) -> std::sync::MutexGuard<'_, (u64, LastSteps)> {
+        self.0.lock().expect("work counter")
+    }
+
+    fn note(&self, session_id: &str) {
+        let mut work = self.lock();
+        work.0 += 1;
+        work.1.note(session_id);
+    }
 }
 
 #[cfg(test)]
@@ -43,13 +80,31 @@ impl Default for CaptureDictations {
     }
 }
 
+/// The last recording that starts live. It waits here for its first callback, and then for the
+/// overlay to confirm that its key press dictates.
+struct PendingLive {
+    /// Names the capture. Its route and replacements are cleared and it holds no audio; the
+    /// microphone choice and sound volume stay.
+    reservation: CaptureReservation,
+    control: LiveControl,
+    /// Empty until the recording has begun.
+    session_id: Arc<OnceLock<String>>,
+    /// Lets the audio go. The one confirmation takes it.
+    release: Option<oneshot::Sender<()>>,
+    /// `None` once the recording has begun.
+    run: Option<LiveRun>,
+    /// There was no room for it, so its finished audio must not become a recorded dictation.
+    refused: bool,
+}
+
 struct Recovery {
-    polish: Option<Arc<crate::services::polish::Ready>>,
     epoch: u64,
     claim: OnceLock<crate::services::local_engine::Activity>,
     token: String,
     expires: Instant,
     original: Weak<FrozenJobSettings>,
+    /// The first run was the local fallback of a Hosted recording. It gets no second retry.
+    fallback: bool,
 }
 
 struct Interruption {
@@ -100,7 +155,21 @@ struct NativeProvider<R: tauri::Runtime> {
     app: AppHandle<R>,
     client: reqwest::Client,
     credential: pipeline::DictationCredential,
+    #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+    loopback: Option<Loopback>,
 }
+
+/// Answers the pieces of a recording on this machine.
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+#[derive(Clone)]
+struct Loopback {
+    client: reqwest::Client,
+    origin: String,
+}
+
+/// Lets a test watch the key cell of every recording.
+#[cfg(test)]
+struct OnCredential(Box<dyn Fn(&pipeline::DictationCredential) + Send + Sync>);
 
 async fn transcribe_segment_with<R, RFut, T, TFut>(
     credential: &pipeline::DictationCredential,
@@ -110,22 +179,15 @@ async fn transcribe_segment_with<R, RFut, T, TFut>(
 ) -> Result<TranscriptionResult, SttJobError>
 where
     R: FnOnce() -> RFut,
-    RFut: Future<Output = Result<String, SttJobError>>,
-    T: FnOnce(Arc<pipeline::CachedApiKey>) -> TFut,
-    TFut: Future<Output = Result<TranscriptionResult, providers::ProviderError>>,
+    RFut: Future<Output = Result<ResolvedKey, SttJobError>>,
+    T: FnOnce(Arc<ResolvedKey>) -> TFut,
+    TFut: Future<Output = pipeline::ProviderResult>,
 {
     let key = credential.resolve_with(resolve).await?;
     if !can_dispatch() {
         return Err(job_canceled());
     }
-    let result = send(Arc::clone(&key)).await;
-    if matches!(
-        &result,
-        Err(error) if error.code == providers::ProviderErrorCode::CredentialRejected
-    ) {
-        credential.clear(&key).await;
-    }
-    result.map_err(|error| {
+    let failed = |error: providers::ProviderError| {
         if error.code == providers::ProviderErrorCode::Silence {
             SttJobError::new(
                 SttJobErrorCode::ProviderSilence,
@@ -136,7 +198,20 @@ where
         } else {
             provider_error(error)
         }
-    })
+    };
+    credential.send(key, send, failed).await
+}
+
+/// Reaches the saved-key metadata from a correction that runs outside a command.
+struct AppKeyMetadata<R: tauri::Runtime>(AppHandle<R>);
+
+impl<R: tauri::Runtime> KeyMetadata for AppKeyMetadata<R> {
+    fn storage(&self) -> &EchoStorage {
+        self.0.state::<EchoStorage>().inner()
+    }
+    fn publish(&self, update: &SettingsUpdate) {
+        crate::commands::storage::events::emit_settings(&self.0, update);
+    }
 }
 
 impl<R: tauri::Runtime> SegmentProvider for NativeProvider<R> {
@@ -147,20 +222,46 @@ impl<R: tauri::Runtime> SegmentProvider for NativeProvider<R> {
         can_dispatch: DispatchGate,
     ) -> Pin<Box<dyn Future<Output = Result<TranscriptionResult, SttJobError>> + Send + '_>> {
         Box::pin(async move {
+            let provider = settings.hosted_provider()?;
+            if settings.has_fallback() {
+                self.credential.yield_to_local();
+            }
             let resolve_settings = settings.clone();
             transcribe_segment_with(
                 &self.credential,
                 can_dispatch,
-                move || resolve_credential(&self.app, resolve_settings),
+                move || resolve_key_at_start(&self.app, resolve_settings),
                 move |key| async move {
                     let request = pipeline::build_wav_request(audio, &settings);
-                    providers::transcribe_segment(
-                        &self.client,
-                        settings.provider_id,
-                        &request,
-                        key.as_str(),
-                    )
-                    .await
+                    let key = key.as_str();
+                    let measured = (&settings.usage, UsagePurpose::Segment);
+                    if !settings.has_fallback() {
+                        #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+                        if let Some(server) = &self.loopback {
+                            let (client, origin) = (&server.client, &server.origin);
+                            return providers::send_segment(
+                                client, provider, &request, key, origin, measured,
+                            )
+                            .await;
+                        }
+                        return providers::transcribe_segment(
+                            &self.client,
+                            provider,
+                            &request,
+                            key,
+                            measured,
+                        )
+                        .await;
+                    }
+                    #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+                    if let Some(server) = &self.loopback {
+                        let (client, origin) = (&server.client, &server.origin);
+                        return providers::send_once(
+                            client, provider, &request, key, origin, measured,
+                        )
+                        .await;
+                    }
+                    providers::transcribe_once(provider, &request, key, measured).await
                 },
             )
             .await
@@ -179,7 +280,7 @@ impl<R: tauri::Runtime> SegmentProvider for NativeProvider<R> {
                 &self.client,
                 &self.credential,
                 settings,
-                request,
+                (request, UsagePurpose::Repair),
                 can_dispatch,
             )
             .await
@@ -199,11 +300,101 @@ impl<R: tauri::Runtime> SegmentProvider for NativeProvider<R> {
                 &self.client,
                 &self.credential,
                 settings,
-                request,
+                (request, UsagePurpose::Whole),
                 can_dispatch,
             )
             .await
         })
+    }
+
+    fn accepted_key(&self) -> Option<KeyRef> {
+        self.credential.accepted()
+    }
+
+    fn key_is_current(&self) -> bool {
+        self.credential.is_current()
+    }
+
+    fn has_sent(&self) -> bool {
+        self.credential.has_sent()
+    }
+
+    fn retire(&self) {
+        self.credential.retire();
+    }
+
+    fn live_key(&self, settings: FrozenJobSettings, saved: Option<KeyRef>) -> KeyFuture<'_> {
+        Box::pin(async move {
+            let service = self.app.state::<CredentialService>();
+            let saved = saved
+                .filter(|key| service.polish.is_current(*key))
+                .ok_or_else(missing_key)?;
+            let key = self
+                .credential
+                .resolve_with(|| resolve_credential(&self.app, settings))
+                .await?;
+            // The key may have changed before the read or shown itself changed in it. From here
+            // on the session looks at this key itself, until the upgrade is sent and after it.
+            if key.reference() != saved {
+                return Err(missing_key());
+            }
+            Ok(key)
+        })
+    }
+
+    fn refuse_key(&self, key: KeyRef) {
+        self.credential.refused(key);
+    }
+
+    fn live_error(&self, code: SttJobErrorCode) -> SttJobError {
+        let (stage, message) = match code {
+            SttJobErrorCode::JobCanceled => return job_canceled(),
+            SttJobErrorCode::MissingProviderKey => return missing_key(),
+            SttJobErrorCode::InvalidAudio => (SttJobStage::Artifact, artifact_message(code)),
+            _ => (SttJobStage::Provider, provider_message(code)),
+        };
+        SttJobError::new(code, stage, false, message)
+    }
+}
+
+fn app_fallback(app: &AppHandle<impl tauri::Runtime>) -> Fallback {
+    let (events, models) = (app.clone(), app.clone());
+    let open: Open = Arc::new(move |choice, live| {
+        let app = models.clone();
+        Box::pin(async move {
+            // Checking a model file or Apple Speech waits for the disk or another process.
+            tauri::async_runtime::spawn_blocking(move || {
+                open_fallback(
+                    &choice,
+                    &app.state::<Arc<crate::services::local_models::LocalModels>>(),
+                    app.try_state::<crate::services::apple_speech::AppleSpeech>()
+                        .as_deref(),
+                    &live,
+                )
+            })
+            .await
+            .ok()
+            .flatten()
+        })
+    });
+    #[cfg(test)]
+    let open = app
+        .try_state::<Open>()
+        .map_or(open, |fake| fake.inner().clone());
+    Fallback {
+        open,
+        notify: Arc::new(move |job, stage| {
+            super::events::emit_job(
+                &events,
+                super::events::JobEvent {
+                    job_sequence: Some(job.job_sequence),
+                    session_id: &job.request.session_id,
+                    intent_id: &job.request.intent_id,
+                    state: stage.as_str(),
+                    error: None,
+                },
+            );
+        }),
     }
 }
 
@@ -211,11 +402,20 @@ impl CaptureDictations {
     pub(crate) fn with_partial_publisher(partial_publisher: SegmentPublisher) -> Self {
         Self {
             entries: Arc::default(),
-            work_epoch: Arc::default(),
+            work: Arc::default(),
             capturing: Arc::default(),
             partial_publisher,
+            live_publisher: Arc::new(|_| {}),
+            live_start: Arc::default(),
             #[cfg(test)]
             test_deadlines: Arc::default(),
+        }
+    }
+
+    pub(crate) fn with_live_previews(self, live_publisher: LivePublisher) -> Self {
+        Self {
+            live_publisher,
+            ..self
         }
     }
 
@@ -238,6 +438,38 @@ impl CaptureDictations {
         }
     }
 
+    fn live_start(&self) -> std::sync::MutexGuard<'_, Option<PendingLive>> {
+        self.live_start.lock().expect("live start lock")
+    }
+
+    /// Whether the finished recording of `intent_id` was live and found no room.
+    fn refused_live(&self, intent_id: &str) -> bool {
+        let start = self.live_start();
+        start
+            .as_ref()
+            .is_some_and(|start| start.refused && start.reservation.intent_id == intent_id)
+    }
+
+    /// Ends every live dictation that the provider still has. One the local model finishes stays.
+    fn supersede_live(&self, jobs: &TranscriptionJobs) -> Vec<ActiveJob> {
+        let entries: Vec<_> = self
+            .entries
+            .lock()
+            .expect("dictation registry")
+            .values()
+            .cloned()
+            .collect();
+        let live = entries.iter().filter(|entry| entry.run.is_streaming());
+        live.filter_map(|entry| {
+            let request = &entry.request;
+            let job = self.cancel_session(&request.intent_id, Some(&request.session_id));
+            // Its capture may still announce the finished recording. No job may follow then.
+            let _ = jobs.cancel(&request.owner, &request.session_id, &request.intent_id);
+            job
+        })
+        .collect()
+    }
+
     fn native_entry(
         &self,
         app: &AppHandle<impl tauri::Runtime>,
@@ -256,7 +488,8 @@ impl CaptureDictations {
                 .state::<EchoStorage>()
                 .current_timestamp()
                 .map_err(history_error)?;
-            let job = registry.admit_initial(request, settings)?;
+            let mut job = registry.admit_initial(request, settings)?;
+            job.settings.usage.waits = overlay_waits(handle.clone(), &job);
             if let Err(e) = pipeline::emit_started(&handle, &job) {
                 registry.complete_failure(&job)?;
                 return Err(e);
@@ -266,8 +499,19 @@ impl CaptureDictations {
         let provider = Arc::new(NativeProvider {
             app: app.clone(),
             client: app.state::<reqwest::Client>().inner().clone(),
-            credential: pipeline::DictationCredential::default(),
+            credential: pipeline::DictationCredential::recording({
+                let app = app.clone();
+                move |key| {
+                    record_key_status(&app, key, KeyStatus::Invalid);
+                }
+            }),
+            #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+            loopback: app.try_state::<Loopback>().map(|l| l.inner().clone()),
         });
+        #[cfg(test)]
+        if let Some(watch) = app.try_state::<OnCredential>() {
+            (watch.0)(&provider.credential);
+        }
         #[cfg(test)]
         let provider = app
             .try_state::<Arc<dyn SegmentProvider>>()
@@ -286,21 +530,11 @@ impl CaptureDictations {
                         .map(|r| r.inner().clone()),
                 ));
         }
-        let ready = match &entry.recovery {
-            Some(saved) => saved.polish.clone(),
-            None => app
-                .try_state::<crate::services::polish::Polish>()
-                .and_then(|p| p.ready()),
-        };
-        if let Some(ready) = ready {
-            let handle = app.clone();
-            let _ = entry.run.polish_markers.set(Arc::new(move |id| {
-                crate::services::credentials::polish::check_markers(
-                    &handle.state::<EchoStorage>(),
-                    id,
-                )
-            }));
-            let _ = entry.run.polish.set(ready);
+        let markers = Arc::new(AppKeyMetadata(app.clone()));
+        let _ = entry.run.polish_markers.set(markers);
+        let _ = entry.run.fallback.set(app_fallback(app));
+        if entry.recovery.as_ref().is_some_and(|saved| saved.fallback) {
+            entry.run.retry_fallback();
         }
         entry.capture = Some(app.state::<DesktopAudioCapture>().inner().clone());
         Arc::new(entry)
@@ -355,6 +589,16 @@ impl CaptureDictations {
         request: JobRequest,
         create: impl FnOnce(JobRequest) -> Arc<CaptureDictation>,
     ) -> Result<Arc<CaptureDictation>, SttJobError> {
+        self.register_as(request, true, create)
+    }
+
+    /// `works` says whether the recording already counts as work, which ends a waiting repeat.
+    fn register_as(
+        &self,
+        request: JobRequest,
+        works: bool,
+        create: impl FnOnce(JobRequest) -> Arc<CaptureDictation>,
+    ) -> Result<Arc<CaptureDictation>, SttJobError> {
         if request.owner != "overlay" {
             return Err(SttJobError::invalid());
         }
@@ -382,7 +626,9 @@ impl CaptureDictations {
         if entries.len() >= MAX_ACTIVE_JOBS {
             return Err(too_many_jobs());
         }
-        self.work_epoch.fetch_add(1, Ordering::Release);
+        if works {
+            self.work.note(&entry.request.session_id);
+        }
         entries.insert(entry.request.intent_id.clone(), entry.clone());
         Ok(entry)
     }
@@ -604,9 +850,15 @@ impl CaptureDictations {
                 return;
             }
             if let Some(intent_id) = &event.intent_id {
+                // The job of a live recording runs before its capture is known to succeed, so
+                // every error of that capture retires it.
+                let entry = self.entries.lock().ok();
+                let entry = entry.and_then(|entries| entries.get(intent_id).cloned());
+                let began_live = entry.is_some_and(|entry| entry.run.began_live());
                 let job = self.cancel_session(intent_id, event.session_id.as_deref());
                 if let Some(job) = job.filter(|_| {
-                    event.interrupted
+                    began_live
+                        || event.interrupted
                         || matches!(
                             event.error,
                             Some(
@@ -642,6 +894,35 @@ impl CaptureDictations {
     // Suspended interruptions can still own a job, but no longer dispatch work.
     pub(crate) fn idle_epoch(&self, jobs: &TranscriptionJobs) -> Option<(u64, u64)> {
         let entries = self.entries.try_lock().ok()?;
+        let dormant = Self::dormant(&entries, None)?;
+        Some((self.work.lock().0, jobs.idle_sequence(&dormant)?))
+    }
+
+    /// Like `idle_epoch`, as if the recording whose session `own` answers had done nothing yet. Once
+    /// its audio is finished it counts like any other. It may still use the registry while it ends,
+    /// so this waits for the lock.
+    pub(crate) fn idle_epoch_beside(
+        &self,
+        jobs: &TranscriptionJobs,
+        own: impl FnOnce() -> Option<String>,
+    ) -> Option<(u64, u64)> {
+        let entries = self.entries.lock().ok()?;
+        // A capture gets its session before its entry. Asked only now, none means no entry either.
+        let own = own();
+        let own = own.as_deref();
+        let dormant = Self::dormant(&entries, own)?;
+        let work = {
+            let work = self.work.lock();
+            work.1.others(own, work.0)
+        };
+        Some((work, jobs.idle_sequence_beside(&dormant, own)?))
+    }
+
+    /// The suspended interruptions, or `None` while anything but them and the session `own` may work.
+    fn dormant<'a>(
+        entries: &'a HashMap<String, Arc<CaptureDictation>>,
+        own: Option<&str>,
+    ) -> Option<Vec<(&'a str, &'a str)>> {
         let mut dormant = Vec::new();
         for entry in entries.values() {
             if entry.released.load(Ordering::Acquire)
@@ -657,14 +938,14 @@ impl CaptureDictations {
                     entry.request.intent_id.as_str(),
                     entry.request.session_id.as_str(),
                 ));
-            } else if entry.recovery.is_none() {
+            } else if entry.recovery.is_none()
+                && (entry.sealed.load(Ordering::Acquire)
+                    || own != Some(entry.request.session_id.as_str()))
+            {
                 return None;
             }
         }
-        Some((
-            self.work_epoch.load(Ordering::Acquire),
-            jobs.idle_sequence(&dormant)?,
-        ))
+        Some(dormant)
     }
 
     pub(crate) fn validate_session(
@@ -750,6 +1031,285 @@ impl CaptureDictations {
     }
 }
 
+/// A newer recording ends every older live one, its delivery included. Recorded dictations and
+/// those the local model finishes go on.
+pub(crate) fn revoke_superseded(app: &AppHandle<impl tauri::Runtime>) {
+    let Some(jobs) = app.try_state::<TranscriptionJobs>() else {
+        return;
+    };
+    if let Some(dictations) = app.try_state::<CaptureDictations>() {
+        emit_retired(app, dictations.supersede_live(&jobs));
+    }
+    jobs.revoke_superseded();
+}
+
+/// The adapter of a recording that is live by its frozen settings. Every provider is named, so a
+/// new one must say what it does here.
+fn live_adapter(route: &FrozenJobSettings) -> Option<Box<dyn LiveAdapter>> {
+    if !route.live {
+        return None;
+    }
+    match route.hosted_provider().ok()? {
+        ProviderId::ElevenLabsScribeV3 => Some(Box::new(scribe_live(route)?)),
+        ProviderId::DeepgramNova3 => Some(Box::new(Nova3Live::new(&nova_3_options(route)))),
+        ProviderId::GroqWhisperTurbo | ProviderId::OpenAiTranscribe => None,
+    }
+}
+
+/// The adapter for Scribe v3 Live.
+fn scribe_live(route: &FrozenJobSettings) -> Option<ScribeLive> {
+    route.live.then(|| ScribeLive::new(&scribe_options(route)))
+}
+
+/// The saved key of the Hosted model in `settings`, which is the only one that may carry the
+/// recording frozen from them. Call it inside the read of those settings, before another write can
+/// land. It looks only into Echo's memory.
+pub(crate) fn key_at_start(
+    app: &AppHandle<impl tauri::Runtime>,
+    settings: &PersistedSettings,
+) -> Option<KeyRef> {
+    if settings.transcription_source != TranscriptionSource::Hosted {
+        return None;
+    }
+    let provider = ProviderId::try_from(settings.provider_id.as_str()).ok()?;
+    app.try_state::<CredentialService>()?
+        .saved_key(settings, provider)
+}
+
+/// Makes a recording live if its frozen settings say so. The audio waits in memory until
+/// `capture_event` sees the first callback and `confirm_live` lets it go. `saved_key` is what
+/// `key_at_start` answered for those settings. It is not looked up again here.
+pub(crate) fn prepare_live(
+    app: &AppHandle<impl tauri::Runtime>,
+    reservation: &CaptureReservation,
+    saved_key: Option<KeyRef>,
+) -> Option<LiveInput> {
+    if reservation.purpose != crate::audio::CapturePurpose::PushToTalk {
+        return None;
+    }
+    let route = reservation.route.as_ref()?;
+    route.hosted_provider().ok()?;
+    #[cfg(not(test))]
+    let adapter = live_adapter(route)?;
+    #[cfg(test)]
+    let live::LiveStart {
+        adapter,
+        confirmation,
+    } = match app.try_state::<live::LiveFactory>() {
+        Some(factory) => factory.start(route, &reservation.intent_id)?,
+        None => {
+            assert!(
+                !route.live,
+                "a test must give its live recording an address"
+            );
+            return None;
+        }
+    };
+    let dictations = app.state::<CaptureDictations>();
+    let runtime = tokio::runtime::Handle::current();
+    let (queue, ingress) = live::queue(adapter.tail());
+    let control = queue.control();
+    let input = LiveInput::new(control.clone(), ingress, runtime.clone());
+    let named = CaptureReservation {
+        route: None,
+        replacements: Default::default(),
+        ..reservation.clone()
+    };
+    let (release, released) = oneshot::channel();
+    let confirmed = {
+        let (app, reservation, control) = (app.clone(), named.clone(), control.clone());
+        async move {
+            // The capture may have been canceled since. A stop ends it as well, but marks the
+            // control first.
+            released.await.is_ok()
+                && (app.state::<DesktopAudioCapture>().is_current(&reservation)
+                    || control.stopped().is_some())
+        }
+    };
+    #[cfg(test)]
+    let confirmed = async { confirmed.await && confirmation.await };
+    let drafts = draft_target(reservation);
+    #[cfg(test)]
+    let drafts = observed(app, reservation, drafts);
+    let session = Arc::<OnceLock<String>>::default();
+    let (work, own) = (dictations.work.clone(), session.clone());
+    *dictations.live_start() = Some(PendingLive {
+        reservation: named,
+        control,
+        session_id: session,
+        release: Some(release),
+        run: Some(LiveRun {
+            adapter,
+            confirmation: Box::pin(confirmed),
+            queue,
+            route: route.clone(),
+            saved_key,
+            replacements: reservation.replacements.clone(),
+            confirmed: Box::new(move || {
+                work.note(own.get().expect("a recording that runs has a session"))
+            }),
+            newest: Arc::new(app.state::<DesktopAudioCapture>().newest(reservation)),
+            publish: dictations.live_publisher.clone(),
+            drafts,
+            runtime,
+        }),
+        refused: false,
+    });
+    Some(input)
+}
+
+/// Lets the text of a recording that is sent in pieces be corrected while the user speaks, if its
+/// frozen settings allow it.
+pub(crate) fn prepare_drafts(
+    app: &AppHandle<impl tauri::Runtime>,
+    reservation: &CaptureReservation,
+) -> Option<Arc<RegularDrafts>> {
+    if reservation.live.is_some() {
+        // `prepare_live` has set up its drafts already.
+        return None;
+    }
+    let accept = draft_target(reservation);
+    #[cfg(test)]
+    let accept = observed(app, reservation, accept);
+    let accept = accept?;
+    app.state::<DesktopAudioCapture>()
+        .prepare_drafts(reservation, accept)
+}
+
+/// Where the answers to the drafts of this recording go. `None` unless the overlay dictates it and
+/// its frozen settings hold a permission for drafts that has not ended.
+fn draft_target(reservation: &CaptureReservation) -> Option<AcceptDraft> {
+    let ready = &reservation.route.as_ref()?.correction.as_ref()?.ready;
+    let is_dictated = reservation.owner.as_str() == "overlay"
+        && reservation.purpose == crate::audio::CapturePurpose::PushToTalk;
+    (is_dictated && ready.gets_drafts() && !ready.revoked()).then_some(AcceptDraft::Preview)
+}
+
+/// Observes the answers for each recording of the app of one test.
+#[cfg(test)]
+pub(crate) struct DraftConsumer(pub Box<dyn Fn(&str) -> AcceptDraft + Send + Sync>);
+
+/// The observer of this recording in place of its `target`, if the test has one. It is asked once for
+/// each recording with drafts, and it cannot give drafts to any other.
+#[cfg(test)]
+fn observed(
+    app: &AppHandle<impl tauri::Runtime>,
+    reservation: &CaptureReservation,
+    target: Option<AcceptDraft>,
+) -> Option<AcceptDraft> {
+    let target = target?;
+    Some(match app.try_state::<DraftConsumer>() {
+        Some(consumer) => (consumer.0)(&reservation.intent_id),
+        None => target,
+    })
+}
+
+/// Forgets a live start whose capture did not begin.
+pub(crate) fn abandon_live(app: &AppHandle<impl tauri::Runtime>, intent_id: &str) {
+    if let Some(dictations) = app.try_state::<CaptureDictations>() {
+        dictations
+            .live_start()
+            .take_if(|start| start.reservation.intent_id == intent_id);
+    }
+}
+
+/// Lets the audio of the running live recording go, or the drafts of one that is sent in pieces,
+/// once, because the overlay decided that its key press dictates.
+pub(crate) fn confirm_live(
+    app: &AppHandle<impl tauri::Runtime>,
+    intent_id: &str,
+    session_id: &str,
+) -> Result<(), CaptureError> {
+    let dictations = app.state::<CaptureDictations>();
+    // The overlay confirms only after the start reply, and `begin_live` has always run by then: the
+    // capture thread calls it inside its first-callback event and sends the reply afterwards.
+    let is_registered = || {
+        let entries = dictations.entries.lock().expect("dictation registry");
+        let entry = entries.get(intent_id);
+        entry.is_some_and(|entry| entry.request.session_id == session_id)
+    };
+    let release = dictations
+        .live_start()
+        .as_mut()
+        .filter(|start| {
+            start.reservation.intent_id == intent_id
+                && start.session_id.get().is_some_and(|id| id == session_id)
+        })
+        .filter(|start| {
+            let capture = app.state::<DesktopAudioCapture>();
+            let is_running =
+                capture.is_current(&start.reservation) && start.control.stopped().is_none();
+            // One that found no room ends by itself, and its release reports that.
+            start.refused || is_running && is_registered()
+        })
+        .and_then(|start| start.release.take());
+    let drafts = match &release {
+        Some(_) => None,
+        None => Some(
+            app.state::<DesktopAudioCapture>()
+                .confirm_drafts(intent_id, session_id)?,
+        ),
+    };
+    if let Some(repeat) = app.try_state::<RepeatPaste>() {
+        repeat.revoke_first(intent_id);
+    }
+    drop(drafts);
+    if let Some(release) = release {
+        // Nobody receives it when the recording has already failed. Its release reports why.
+        let _ = release.send(());
+    }
+    Ok(())
+}
+
+/// Registers a live recording before anything of it is sent.
+fn begin_live(
+    app: &AppHandle<impl tauri::Runtime>,
+    dictations: &CaptureDictations,
+    request: JobRequest,
+) {
+    let run = dictations
+        .live_start()
+        .as_mut()
+        .filter(|start| start.reservation.intent_id == request.intent_id)
+        .and_then(|start| {
+            let _ = start.session_id.set(request.session_id.clone());
+            start.run.take()
+        });
+    let Some(run) = run else { return };
+    let entry = dictations.register_as(request, false, |request| {
+        dictations.native_entry(app, request, None)
+    });
+    match entry {
+        Ok(entry) => {
+            let _ = entry.route.set((*run.route).clone());
+            entry.run.bind_replacements(run.replacements.clone());
+            let _ = app
+                .state::<crate::services::runtime::EchoRuntime>()
+                .live_capture_began(&entry.request.intent_id);
+            entry.run.stream(run);
+        }
+        Err(_) => {
+            // Nobody waits for more of this recording. Its release reports the reason.
+            run.queue.control().end_capture();
+            if let Some(start) = &mut *dictations.live_start() {
+                start.refused = true;
+            }
+        }
+    }
+}
+
+fn captured(event: &CaptureEvent) -> Option<JobRequest> {
+    let intent_id = event.intent_id.clone()?;
+    Some(JobRequest {
+        owner: "overlay".into(),
+        artifact_id: event.artifact_id.clone()?,
+        session_id: event.session_id.clone()?,
+        intent_id: intent_id.clone(),
+        artifact_intent_id: intent_id,
+        created_at: String::new(),
+    })
+}
+
 pub(crate) fn capture_event(app: &AppHandle<impl tauri::Runtime>, event: &CaptureEvent) {
     let dictations = app.state::<CaptureDictations>();
     if event.purpose != Some(crate::audio::CapturePurpose::PushToTalk) {
@@ -767,34 +1327,33 @@ pub(crate) fn capture_event(app: &AppHandle<impl tauri::Runtime>, event: &Captur
             entry.run.interrupt();
         }
     }
-    let entry = if matches!(event.outcome, "segment_closed" | "artifact_created") {
-        match (&event.artifact_id, &event.session_id, &event.intent_id) {
-            (Some(artifact_id), Some(session_id), Some(intent_id)) => dictations
-                .register(
-                    JobRequest {
-                        owner: "overlay".into(),
-                        artifact_id: artifact_id.clone(),
-                        session_id: session_id.clone(),
-                        intent_id: intent_id.clone(),
-                        artifact_intent_id: intent_id.clone(),
-                        created_at: String::new(),
-                    },
-                    |request| dictations.native_entry(app, request, None),
-                )
+    let entry = match (event.outcome, captured(event)) {
+        ("first_callback", Some(request)) => {
+            begin_live(app, &dictations, request);
+            None
+        }
+        ("segment_closed" | "artifact_created", Some(request)) => {
+            let artifact_id = request.artifact_id.clone();
+            let entry = if dictations.refused_live(&request.intent_id) {
+                Err(too_many_jobs())
+            } else {
+                dictations.register(request, |request| {
+                    dictations.native_entry(app, request, None)
+                })
+            };
+            entry
                 .inspect_err(|error| {
                     if event.outcome == "artifact_created" {
                         app.state::<DesktopAudioCapture>().reject_sealed(
                             TrustedCaptureOwner::from_window_label("overlay"),
-                            artifact_id.clone(),
+                            artifact_id,
                             error.code == SttJobErrorCode::TooManyJobs,
                         );
                     }
                 })
-                .ok(),
-            _ => None,
+                .ok()
         }
-    } else {
-        None
+        _ => None,
     };
     if event.outcome == "artifact_created" {
         if let Some(e) = &entry {
@@ -950,6 +1509,12 @@ impl CaptureDictation {
                     && !self.released.load(Ordering::Acquire)
                 {
                     self.bind(&bundle);
+                    let drafts = bundle.route.as_ref().and_then(|route| {
+                        capture.bind_drafts(&self.request, route, &bundle.replacements)
+                    });
+                    if let Some(drafts) = drafts {
+                        self.run.expect_drafts(drafts);
+                    }
                     if let Err(error) = self.run.submit(&bundle.audio) {
                         self.run.fail(error);
                     }
@@ -1044,7 +1609,7 @@ pub(super) async fn interrupted_action(
         if matches!(action, super::InterruptionAction::Discard) {
             entries.remove(&request.intent_id);
         } else {
-            dictations.work_epoch.fetch_add(1, Ordering::Release);
+            dictations.work.note(&request.session_id);
         }
         entry
     };
@@ -1092,7 +1657,7 @@ pub(super) async fn recover(
         Ok(None)
     } else {
         let models = app.state::<Arc<crate::services::local_models::LocalModels>>();
-        dictations.work_epoch.fetch_add(1, Ordering::Release);
+        dictations.work.note(&entry.request.session_id);
         let claim = models.engine.admit(Some(recovery.epoch))?;
         recovery
             .claim
@@ -1164,6 +1729,7 @@ async fn finish_entry(
                         .expires
                         .saturating_duration_since(Instant::now())
                         .as_millis() as u64,
+                    fallback: recovery.fallback,
                 });
                 let next = dictations.native_entry(app, entry.request.clone(), Some(recovery));
                 entries.insert(entry.request.intent_id.clone(), next);
@@ -1236,13 +1802,16 @@ async fn execute_released(
         }
         Err(error)
             if error.code == SttJobErrorCode::LocalFailed
-                && bundle.route.as_ref().is_some_and(|r| r.local.is_some()) =>
+                && match error.fallback {
+                    Some(reason) => reason == Failure::Failed && entry.recovery.is_none(),
+                    None => bundle.route.as_ref().is_some_and(|r| r.local.is_some()),
+                } =>
         {
             let job = entry.run.job().ok_or_else(SttJobError::invalid)?;
             if let Some(engine) = &job.settings.local {
                 engine.stop();
             }
-            let original = Arc::downgrade(bundle.route.as_ref().unwrap());
+            let original = Arc::downgrade(bundle.route.as_ref().ok_or_else(SttJobError::invalid)?);
             if release_snapshot(
                 capture.clone(),
                 owner.clone(),
@@ -1253,12 +1822,12 @@ async fn execute_released(
             .is_ok()
             {
                 *pending = Some(Recovery {
-                    polish: entry.run.polish.get().cloned(),
                     epoch: job.settings.activity.epoch,
                     claim: OnceLock::new(),
                     original,
                     token: uuid::Uuid::new_v4().to_string(),
                     expires: Instant::now() + Duration::from_secs(60),
+                    fallback: error.fallback.is_some(),
                 });
             }
             pipeline::finish_failure(app, &jobs, &job, error)

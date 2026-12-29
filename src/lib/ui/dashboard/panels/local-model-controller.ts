@@ -1,6 +1,6 @@
 import { operationLabels, type AppleController } from './apple-speech-controller';
 import { parakeetQ8, type TranscriptionSource } from '#lib/core/settings.ts';
-import { selectionLocked, saveDestination, type ProviderOperation } from './provider-selection';
+import { selectionLocked, saveDestination, type ProviderOperation, type Readiness } from './provider-selection';
 import type { DashboardContext } from '../context';
 import type { EngineStatus, LocalModelClient, ModelCatalog, ModelEnvelope, ModelId, ModelStatus } from '#lib/runtime/desktop/local-model-client.ts';
 
@@ -218,6 +218,13 @@ function createLocalModelController(
     return view.catalog?.modelId === modelId && view.engineAvailable === true && view.status?.state === 'installed';
   }
 
+  function readiness(): Readiness {
+    if (view.engineAvailable === false) return 'unsupported';
+    if (canSelectLocal()) return 'ready';
+    if (!view.catalog || !view.status) return view.failure ? 'not_ready' : 'checking';
+    return ['missing', 'partial', 'discard_required', 'downloading', 'cancelling'].includes(view.status.state) ? 'missing' : 'not_ready';
+  }
+
   function locked() {
     return selectionLocked(ctx, operation);
   }
@@ -353,5 +360,5 @@ function createLocalModelController(
   }
 
   return { modelId, variant, view, engine, selected, apply, refresh: () => run('read'), preserveStopFocus,
-    stopEngine, attachActions, attachDialog, locked, canRemove, choose, closeDialog, dialogKey, select, canSelectLocal };
+    stopEngine, attachActions, attachDialog, locked, canRemove, choose, closeDialog, dialogKey, select, canSelectLocal, readiness };
 }

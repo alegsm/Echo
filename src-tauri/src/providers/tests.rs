@@ -7,11 +7,15 @@ use std::time::{Duration, Instant};
 use reqwest::StatusCode;
 use serde_json::json;
 
+use crate::services::dictation::usage::RecordingUsage;
+use crate::storage::{
+    test_support::transcript, HostedUsage, UsageAttempt, UsagePurpose, UsageReport,
+};
 use crate::test_support::clear_child_environment;
 
 use super::{
     execute_with_verdict, multipart_file, parse_transcript, status_error, ProviderErrorCode,
-    ProviderId, TranscriptionRequest, MAX_PROVIDER_RESPONSE_BYTES,
+    ProviderId, RequestOptions, TranscriptionRequest, MAX_PROVIDER_RESPONSE_BYTES,
 };
 
 fn test_client() -> reqwest::Client {
@@ -140,11 +144,12 @@ fn provider_redirects_never_send_credentials_to_a_second_host() {
         let target = TestServer::start(200, br#"{"text":"redirect followed"}"#, Duration::ZERO);
         let redirect =
             TestServer::start_redirect(status, target.url.replace("127.0.0.1", "localhost"));
-        let provider = ProviderId::ElevenLabsScribeV2;
+        let provider = ProviderId::ElevenLabsScribeV3;
+        let input = adapter_request(provider, None);
         let request = super::build_request(
             provider,
             &test_client(),
-            &vocabulary_request(None),
+            &input,
             "test-only-key",
             &redirect.url,
         )
@@ -152,9 +157,10 @@ fn provider_redirects_never_send_credentials_to_a_second_host() {
         let result = tauri::async_runtime::block_on(super::execute_with_verdict(
             provider,
             request,
-            &vocabulary_request(None),
+            &input,
             Instant::now(),
             super::VerdictMode::Strict,
+            None,
         ));
         let original = redirect.received();
         assert!(String::from_utf8_lossy(&original).contains("xi-api-key:"));
@@ -176,19 +182,37 @@ fn provider_ids_are_strict() {
     let expected = [
         "groq-whisper-turbo",
         "openai-gpt-4o-mini-transcribe",
-        "xai-stt",
-        "elevenlabs-scribe-v2",
+        "elevenlabs-scribe-v3",
         "deepgram-nova-3",
-        "mistral-voxtral-3",
     ];
 
+    assert_eq!(ProviderId::ALL.map(ProviderId::as_str), expected);
     for provider_id in expected {
         let parsed = ProviderId::try_from(provider_id).expect("provider should be supported");
         assert_eq!(parsed.as_str(), provider_id);
     }
 
-    let error = ProviderId::try_from("groq-secret-alias").expect_err("alias must be rejected");
-    assert_eq!(error.code, ProviderErrorCode::UnsupportedProvider);
+    // The accounts keep the name each key was saved under, and each appears once.
+    let accounts: Vec<_> = ProviderId::accounts().collect();
+    assert_eq!(
+        accounts,
+        [
+            "groq-whisper-turbo",
+            "openai-gpt-4o-mini-transcribe",
+            "elevenlabs-scribe-v2",
+            "deepgram-nova-3",
+        ]
+    );
+
+    for refused in [
+        "groq-secret-alias",
+        "xai-stt",
+        "elevenlabs-scribe-v2",
+        "mistral-voxtral-3",
+    ] {
+        let error = ProviderId::try_from(refused).expect_err("ID must be rejected");
+        assert_eq!(error.code, ProviderErrorCode::UnsupportedProvider);
+    }
 }
 
 #[test]
@@ -515,6 +539,7 @@ fn groq_reply_over_loopback_loses_its_quiet_trailing_segment() {
         &request,
         Instant::now(),
         super::VerdictMode::CaptureSegment,
+        None,
     ))
     .unwrap();
     assert_eq!(result.transcript, "Ship it now.");
@@ -651,7 +676,7 @@ fn provider_response_requires_non_empty_text() {
     assert_eq!(empty.code, ProviderErrorCode::EmptyTranscript);
 
     let transcript = parse_transcript(
-        ProviderId::XaiStt,
+        ProviderId::ElevenLabsScribeV3,
         &json!({ "text": "  hello  " }),
         &vocabulary_request(None),
         super::VerdictMode::Strict,
@@ -670,11 +695,38 @@ fn invalid_audio_mime_is_rejected_before_network_use() {
         language: None,
         prompt: None,
         keyterms: Vec::new(),
+        options: Default::default(),
         diagnostics: false,
     };
 
     let error = multipart_file(&request).expect_err("invalid MIME type must fail");
     assert_eq!(error.code, ProviderErrorCode::InvalidAudio);
+
+    // Scribe v3 is told the upload is 16 kHz mono PCM, so any other audio stops here.
+    let wav = level_wav(&[(0.1, 0.1)]);
+    let patched = |offset: usize, value: u8| {
+        let mut bytes = wav.to_vec();
+        bytes[offset] = value;
+        Arc::<[u8]>::from(bytes)
+    };
+    for (name, audio) in [
+        ("not a WAV", Arc::from(*b"ECHO_AUDIO")),
+        ("two channels", patched(22, 2)),
+        ("another sample rate", patched(24, 0)),
+        ("8-bit samples", patched(34, 8)),
+        ("a missing last sample", Arc::from(&wav[..wav.len() - 2])),
+    ] {
+        let error = super::build_request(
+            ProviderId::ElevenLabsScribeV3,
+            &test_client(),
+            &request_with_audio(audio, false),
+            "test-only-key",
+            "http://127.0.0.1:9",
+        )
+        .err()
+        .expect(name);
+        assert_eq!(error.code, ProviderErrorCode::InvalidAudio, "{name}");
+    }
 }
 
 #[test]
@@ -749,6 +801,7 @@ fn segments_pair_wav_multipart_preserves_selected_pcm_and_frozen_fields() {
             language: Some("en".into()),
             prompt: Some(prompt.into()),
             keyterms: Vec::new(),
+            options: Default::default(),
             diagnostics: false,
         };
         let provider_request =
@@ -760,6 +813,7 @@ fn segments_pair_wav_multipart_preserves_selected_pcm_and_frozen_fields() {
             &request,
             Instant::now(),
             super::VerdictMode::Strict,
+            None,
         ))
         .unwrap();
         assert_eq!(result.transcript, "whole transcript");
@@ -801,10 +855,11 @@ fn response_body_timeout_keeps_timeout_classification() {
 
     let error = tauri::async_runtime::block_on(execute_with_verdict(
         ProviderId::OpenAiTranscribe,
-        client.get(&server.url).timeout(Duration::from_millis(75)),
+        bare(client.get(&server.url).timeout(Duration::from_millis(75))),
         &vocabulary_request(None),
         Instant::now(),
         super::VerdictMode::Strict,
+        None,
     ))
     .expect_err("delayed body must time out");
 
@@ -817,11 +872,12 @@ fn declared_oversized_response_is_rejected_without_buffering() {
         TestServer::start_with_length(200, b"", MAX_PROVIDER_RESPONSE_BYTES + 1, Duration::ZERO);
 
     let error = tauri::async_runtime::block_on(execute_with_verdict(
-        ProviderId::XaiStt,
-        test_client().get(&server.url),
+        ProviderId::DeepgramNova3,
+        bare(test_client().get(&server.url)),
         &vocabulary_request(None),
         Instant::now(),
         super::VerdictMode::Strict,
+        None,
     ))
     .expect_err("oversized response must fail");
 
@@ -833,10 +889,11 @@ fn loopback_status_errors_do_not_expose_response_body() {
     let server = TestServer::start(500, b"private provider body", Duration::ZERO);
     let error = tauri::async_runtime::block_on(execute_with_verdict(
         ProviderId::GroqWhisperTurbo,
-        test_client().get(&server.url),
+        bare(test_client().get(&server.url)),
         &vocabulary_request(None),
         Instant::now(),
         super::VerdictMode::Strict,
+        None,
     ))
     .expect_err("provider status must fail");
 
@@ -853,7 +910,20 @@ fn vocabulary_request(language: Option<&str>) -> TranscriptionRequest {
         language: language.map(str::to_owned),
         prompt: Some("Custom instruction".into()),
         keyterms: vec!["Sample".into(), "a<b".into(), "x\ny".into()],
+        options: Default::default(),
         diagnostics: false,
+    }
+}
+
+/// A request whose audio `provider` accepts: Scribe v3 takes nothing but Echo's own WAV.
+fn adapter_request(provider: ProviderId, language: Option<&str>) -> TranscriptionRequest {
+    let request = vocabulary_request(language);
+    if provider != ProviderId::ElevenLabsScribeV3 {
+        return request;
+    }
+    TranscriptionRequest {
+        audio: level_wav(&[(0.1, 0.1)]),
+        ..request
     }
 }
 
@@ -874,12 +944,12 @@ fn vocabulary_rules_drop_only_invalid_terms_and_preserve_order() {
             vec!["Sample".into(), "Echo".into()],
         ),
         (
-            &super::xai::VOCABULARY_RULES,
+            &super::elevenlabs::VOCABULARY_RULES,
             vec!["a".repeat(51), "é".repeat(50), "a".repeat(50), "z".into()],
             vec!["é".repeat(50), "a".repeat(50), "z".into()],
         ),
         (
-            &super::xai::VOCABULARY_RULES,
+            &super::elevenlabs::VOCABULARY_RULES,
             std::iter::once("a".repeat(51))
                 .chain((0..101).map(|i| format!("term{i}")))
                 .collect(),
@@ -912,7 +982,6 @@ fn vocabulary_rules_drop_only_invalid_terms_and_preserve_order() {
     for rules in [
         &super::elevenlabs::VOCABULARY_RULES,
         &super::deepgram::VOCABULARY_RULES,
-        &super::mistral::VOCABULARY_RULES,
     ] {
         assert_eq!(
             super::vocabulary(&terms, rules).collect::<Vec<_>>(),
@@ -921,8 +990,93 @@ fn vocabulary_rules_drop_only_invalid_terms_and_preserve_order() {
     }
 }
 
-/// Sends `request` to a loopback server as `provider` and returns the raw bytes received.
+/// A request that no adapter built.
+fn bare(request: reqwest::RequestBuilder) -> super::ProviderRequest {
+    super::ProviderRequest {
+        request,
+        samples: None,
+        usage: HostedUsage::new(ProviderId::OpenAiTranscribe),
+    }
+}
+
+/// What a recording noted so far.
+fn attempts(usage: &RecordingUsage) -> Vec<UsageAttempt> {
+    let record = transcript("any", "2026-01-01T00:00:00Z");
+    usage.snapshot(&record, false, None).attempts
+}
+
+/// The request and the usage of a recording, frozen as the app does it: Groq's Phrasebook terms are
+/// fitted into the prompt and counted there.
+fn frozen(
+    provider: ProviderId,
+    request: &TranscriptionRequest,
+) -> (TranscriptionRequest, RecordingUsage) {
+    let mut request = request.clone();
+    let mut counted = None;
+    if provider == ProviderId::GroqWhisperTurbo {
+        let prompt = super::groq::prompt(request.prompt.as_deref(), &request.keyterms, false);
+        (request.prompt, counted) = (prompt.text, Some(prompt.terms));
+    }
+    (request, RecordingUsage::frozen(counted))
+}
+
+/// The `offered` terms that Groq received, read from the list that ends its prompt.
+fn prompt_terms(received: &[u8], offered: &[String]) -> Vec<String> {
+    let prompt = form_values(received, "prompt").concat();
+    let list = prompt.rsplit("\n\n").next().unwrap();
+    let list = list.strip_suffix('.').unwrap_or(list).split(", ");
+    let sent = list.filter(|term| offered.iter().any(|offered| offered == term));
+    sent.map(str::to_owned).collect()
+}
+
+/// Checks that `usage` holds one request, and that it says what the provider received.
+fn check_evidence(
+    usage: &RecordingUsage,
+    provider: ProviderId,
+    request: &TranscriptionRequest,
+    received: &[u8],
+) {
+    let noted = attempts(usage);
+    let [attempt] = &noted[..] else {
+        panic!("{} requests were noted", noted.len());
+    };
+    assert_eq!(attempt.model, provider.model());
+    // Audio in another layout is sent as before, and its length is unknown.
+    let pcm = crate::audio::wav::pcm16_mono_data(&request.audio);
+    let samples = pcm.map(|pcm| pcm.chunks_exact(2).len() as u64);
+    assert_eq!(attempt.samples, samples);
+    let hosted = attempt.hosted.expect("a hosted request");
+    assert_eq!(hosted.provider, provider);
+    let nova = provider == ProviderId::DeepgramNova3;
+    let query = |name| query_values(received, name);
+    assert_eq!(
+        (
+            hosted.terms,
+            hosted.multilingual,
+            hosted.training_opt_out,
+            hosted.remove_fillers
+        ),
+        (
+            Some(match provider {
+                ProviderId::GroqWhisperTurbo => prompt_terms(received, &request.keyterms).len(),
+                ProviderId::OpenAiTranscribe => form_values(received, "keywords[]").len(),
+                ProviderId::ElevenLabsScribeV3 => form_values(received, "keyterms").len(),
+                ProviderId::DeepgramNova3 => query("keyterm").len(),
+            }),
+            nova.then(|| query("language") == ["multi"]),
+            nova.then(|| query("mip_opt_out") == ["true"]),
+            (provider == ProviderId::ElevenLabsScribeV3)
+                .then(|| form_values(received, "no_verbatim") == ["true"]),
+        ),
+        "{}",
+        provider.as_str()
+    );
+}
+
+/// Sends `request` to a loopback server as `provider` and returns the raw bytes received. What was
+/// measured has to match them.
 fn sent_request(provider: ProviderId, request: &TranscriptionRequest) -> Vec<u8> {
+    let (request, usage) = &frozen(provider, request);
     let server = TestServer::start(200, b"{\"text\":\"ok\"}", Duration::ZERO);
     // The reply only has to be accepted; Deepgram's transcript sits at another path, so
     // its verdict is ignored here.
@@ -939,98 +1093,100 @@ fn sent_request(provider: ProviderId, request: &TranscriptionRequest) -> Vec<u8>
         request,
         Instant::now(),
         super::VerdictMode::Strict,
+        Some((usage, UsagePurpose::Segment)),
     ));
-    server.received()
+    let received = server.received();
+    check_evidence(usage, provider, request, &received);
+    received
 }
 
 /// The values a request carries in its language fields: the multipart parts `language`,
 /// `languages[]` and `language_code`, or Deepgram's `language` query parameter.
 fn language_values(provider: ProviderId, received: &[u8]) -> Vec<String> {
-    let text = String::from_utf8_lossy(received);
     if provider == ProviderId::DeepgramNova3 {
-        let target = text
-            .lines()
-            .next()
-            .unwrap()
-            .split_whitespace()
-            .nth(1)
-            .unwrap();
-        let url = reqwest::Url::parse(&format!("http://localhost{target}")).unwrap();
-        return url
-            .query_pairs()
-            .filter(|(key, _)| key == "language")
-            .map(|(_, value)| value.into_owned())
-            .collect();
+        return query_values(received, "language");
     }
     ["language", "languages[]", "language_code"]
         .into_iter()
-        .flat_map(|field| {
-            let marker = format!("name=\"{field}\"\r\n\r\n");
-            text.match_indices(&marker)
-                .map(|(at, _)| {
-                    let rest = &text[at + marker.len()..];
-                    rest[..rest.find("\r\n").unwrap()].to_owned()
-                })
-                .collect::<Vec<_>>()
+        .flat_map(|field| form_values(received, field))
+        .collect()
+}
+
+/// Every value of one multipart text field, in order.
+fn form_values(received: &[u8], field: &str) -> Vec<String> {
+    let text = String::from_utf8_lossy(received);
+    let marker = format!("name=\"{field}\"\r\n\r\n");
+    text.match_indices(&marker)
+        .map(|(at, _)| {
+            let rest = &text[at + marker.len()..];
+            rest[..rest.find("\r\n").unwrap()].to_owned()
         })
         .collect()
 }
 
-// Keep: Auto-detect (no saved language) sends no language to any provider, never English,
-// and every saved tag reaches each provider as it did before. Deepgram alone, which
-// assumes English when the language is omitted, gets its multilingual mode instead.
+/// Every value of one parameter in the request's query string, in order.
+fn query_values(received: &[u8], name: &str) -> Vec<String> {
+    let text = String::from_utf8_lossy(received);
+    let target = text.split_whitespace().nth(1).unwrap();
+    let url = reqwest::Url::parse(&format!("http://localhost{target}")).unwrap();
+    url.query_pairs()
+        .filter(|(key, _)| key == name)
+        .map(|(_, value)| value.into_owned())
+        .collect()
+}
+
+// Keep: Auto-detect (no saved language) sends no language to any provider, never English.
+// Deepgram alone, which assumes English when the language is omitted, gets its multilingual
+// mode instead. Each model receives only codes its provider documents, because an
+// unsupported one rejects the whole request.
 #[test]
 fn adapter_language_parts_follow_saved_tags_and_auto_detect() {
-    const NONE: [&[&str]; 5] = [&[], &[], &[], &[], &[]];
-    // Saved language, then what Groq, OpenAI, xAI, ElevenLabs and Mistral send, then
-    // Deepgram, then whether xAI also sends `format` (it requires a language).
+    const NONE: [&[&str]; 3] = [&[], &[], &[]];
+    // Saved language, then what Groq, OpenAI and ElevenLabs send, then Deepgram.
     #[allow(clippy::type_complexity)]
-    let rows: [(Option<&str>, [&[&str]; 5], &[&str], bool); 10] = [
-        (None, NONE, &["multi"], false),
-        (Some(""), NONE, &["multi"], false),
-        (Some("  "), NONE, &["multi"], false),
-        (
-            Some("en"),
-            [&["en"], &["en"], &["en"], &["en"], &["en"]],
-            &["en"],
-            true,
-        ),
-        (
-            Some("en-US"),
-            [&["en-US"], &["en"], &["en"], &["en"], &["en"]],
-            &["en-US"],
-            true,
-        ),
-        (
-            Some("pt-BR"),
-            [&["pt-BR"], &["pt"], &["pt"], &["pt"], &["pt"]],
-            &["pt-BR"],
-            true,
-        ),
-        (
-            Some("es"),
-            [&["es"], &["es"], &["es"], &["es"], &["es"]],
-            &["es"],
-            true,
-        ),
+    let mut rows: Vec<(Option<&str>, [&[&str]; 3], &[&str])> = vec![
+        (None, NONE, &["multi"]),
+        (Some(""), NONE, &["multi"]),
+        (Some("  "), NONE, &["multi"]),
+        (Some("en"), [&["en"]; 3], &["en"]),
+        (Some("en-US"), [&["en"]; 3], &["en-US"]),
+        (Some("pt-BR"), [&["pt"]; 3], &["pt-BR"]),
+        (Some("es"), [&["es"]; 3], &["es"]),
+        (Some("pl"), [&["pl"]; 3], &["pl"]),
+        // Deepgram lists `es` but not `es-MX`.
+        (Some("es-MX"), [&["es"]; 3], &["es"]),
+        // OpenAI lists `zh-tw` beside the two-letter codes.
+        (Some("zh-TW"), [&["zh"], &["zh-tw"], &["zh"]], &["zh-TW"]),
         // No two-letter primary subtag: the primary-subtag providers send nothing.
-        (Some("fil"), [&["fil"], &[], &[], &[], &[]], &["fil"], false),
-        (Some("12"), [&["12"], &[], &[], &[], &[]], &["12"], false),
+        (Some("fil"), NONE, &["multi"]),
+        (Some("12"), NONE, &["multi"]),
         // Two bytes long but not ASCII letters: not a usable primary subtag either.
-        (Some("é"), [&["é"], &[], &[], &[], &[]], &["é"], false),
+        (Some("é"), NONE, &["multi"]),
     ];
-    assert_eq!(super::primary_language(&vocabulary_request(None)), None);
-    for (language, [groq, openai, xai, elevenlabs, mistral], deepgram, xai_format) in rows {
-        let request = vocabulary_request(language);
+    // Echo's ten languages; `en` and `es` are above.
+    const OTHERS: [[&str; 1]; 8] = [
+        ["pt"],
+        ["fr"],
+        ["de"],
+        ["it"],
+        ["nl"],
+        ["ja"],
+        ["ko"],
+        ["zh"],
+    ];
+    rows.extend(
+        OTHERS
+            .iter()
+            .map(|code| (Some(code[0]), [&code[..]; 3], &code[..])),
+    );
+    for (language, [groq, openai, elevenlabs], deepgram) in rows {
         for (provider, expected) in [
             (ProviderId::GroqWhisperTurbo, groq),
             (ProviderId::OpenAiTranscribe, openai),
-            (ProviderId::XaiStt, xai),
-            (ProviderId::ElevenLabsScribeV2, elevenlabs),
+            (ProviderId::ElevenLabsScribeV3, elevenlabs),
             (ProviderId::DeepgramNova3, deepgram),
-            (ProviderId::MistralVoxtral3, mistral),
         ] {
-            let received = sent_request(provider, &request);
+            let received = sent_request(provider, &adapter_request(provider, language));
             let values = language_values(provider, &received);
             assert_eq!(values, expected, "{language:?} to {}", provider.as_str());
             if language.is_none_or(|tag| tag.trim().is_empty()) {
@@ -1042,23 +1198,17 @@ fn adapter_language_parts_follow_saved_tags_and_auto_detect() {
                     provider.as_str()
                 );
             }
-            if provider == ProviderId::XaiStt {
-                let text = String::from_utf8_lossy(&received);
-                if xai_format {
-                    assert!(
-                        text.contains("name=\"format\"\r\n\r\ntrue\r\n"),
-                        "{language:?} xAI must send format=true"
-                    );
-                } else {
-                    assert!(
-                        !text.contains("name=\"format\""),
-                        "{language:?} xAI must not send format"
-                    );
-                }
-                // The rest of the request still goes out.
-                assert!(text.contains("name=\"keyterm\"\r\n\r\nSample"));
-            }
         }
+    }
+    // A tag is saved as typed; each model gets the documented spelling.
+    for (provider, expected) in [
+        (ProviderId::GroqWhisperTurbo, "en"),
+        (ProviderId::OpenAiTranscribe, "en"),
+        (ProviderId::ElevenLabsScribeV3, "en"),
+        (ProviderId::DeepgramNova3, "en-US"),
+    ] {
+        let received = sent_request(provider, &adapter_request(provider, Some("EN-us")));
+        assert_eq!(language_values(provider, &received), [expected]);
     }
 }
 
@@ -1075,6 +1225,21 @@ fn upgraded_adapters_preserve_empty_and_credential_errors_without_body_text() {
                 ProviderErrorCode::CredentialRejected,
             ),
             (
+                403,
+                b"private provider body".as_slice(),
+                ProviderErrorCode::CredentialRejected,
+            ),
+            (
+                404,
+                b"private provider body".as_slice(),
+                ProviderErrorCode::RequestFailed,
+            ),
+            (
+                503,
+                b"private provider body".as_slice(),
+                ProviderErrorCode::RequestFailed,
+            ),
+            (
                 200,
                 b"{\"text\":\" \"}".as_slice(),
                 ProviderErrorCode::EmptyTranscript,
@@ -1086,7 +1251,7 @@ fn upgraded_adapters_preserve_empty_and_credential_errors_without_body_text() {
                 super::build_request(
                     provider,
                     &test_client(),
-                    &vocabulary_request(None),
+                    &adapter_request(provider, None),
                     "test-only-key",
                     &server.url,
                 )
@@ -1094,6 +1259,7 @@ fn upgraded_adapters_preserve_empty_and_credential_errors_without_body_text() {
                 &vocabulary_request(None),
                 Instant::now(),
                 super::VerdictMode::Strict,
+                None,
             ))
             .unwrap_err();
             assert_eq!(error.code, code);
@@ -1351,28 +1517,6 @@ fn adapters_send_each_provider_request_contract() {
             }
         },
         {
-            let language = None;
-            let mut request = vocabulary_request(language);
-            request.keyterms = vec!["Sample".into(), "a".repeat(51)];
-            AdapterCase {
-                provider: ProviderId::XaiStt,
-                request,
-                model: "grok-voice-transcribe-2.0",
-                verify: xai_adapter_sends_model_vocabulary_and_file_last_without_prompt_or_language,
-            }
-        },
-        {
-            let language = Some("pt-BR");
-            let mut request = vocabulary_request(language);
-            request.keyterms = vec!["Sample".into(), "a".repeat(51)];
-            AdapterCase {
-                provider: ProviderId::XaiStt,
-                request,
-                model: "grok-voice-transcribe-2.0",
-                verify: xai_adapter_sends_format_language_vocabulary_and_file_last_without_prompt,
-            }
-        },
-        {
             let request = TranscriptionRequest {
                 audio: Arc::from(*b"ECHO_AUDIO"),
                 mime_type: "audio/wav".to_string(),
@@ -1381,6 +1525,7 @@ fn adapters_send_each_provider_request_contract() {
                 language: None,
                 prompt: Some("Sample Echo".to_string()),
                 keyterms: Vec::new(),
+                options: Default::default(),
                 diagnostics: false,
             };
             AdapterCase {
@@ -1391,18 +1536,28 @@ fn adapters_send_each_provider_request_contract() {
             }
         },
         {
-            let language = Some("pt-BR");
-            let mut request = vocabulary_request(language);
+            let mut request = vocabulary_request(None);
+            request.prompt = Some("say it ".repeat(200));
+            request.keyterms = oversized_phrasebook();
+            AdapterCase {
+                provider: ProviderId::GroqWhisperTurbo,
+                request,
+                model: "whisper-large-v3-turbo",
+                verify: groq_adapter_sends_only_the_terms_that_fit,
+            }
+        },
+        {
+            let mut request = adapter_request(ProviderId::ElevenLabsScribeV3, Some("pt-BR"));
             request.keyterms = vec![
                 "Sample".into(),
                 "a{b}".into(),
                 "one two three four five six".into(),
             ];
             AdapterCase {
-                provider: ProviderId::ElevenLabsScribeV2,
+                provider: ProviderId::ElevenLabsScribeV3,
                 request,
-                model: "scribe_v2",
-                verify: elevenlabs_adapter_sends_filtered_keyterms_and_primary_language,
+                model: "scribe_v3",
+                verify: scribe_v3_adapter_sends_raw_pcm_and_explicit_options,
             }
         },
         {
@@ -1427,28 +1582,6 @@ fn adapters_send_each_provider_request_contract() {
                 verify: deepgram_adapter_sends_encoded_query_and_exact_raw_audio,
             }
         },
-        {
-            let language = Some("pt-BR");
-            let mut request = vocabulary_request(language);
-            request.keyterms = vec!["Sample".into(), "Echo".into()];
-            AdapterCase {
-                provider: ProviderId::MistralVoxtral3,
-                request,
-                model: "voxtral-mini-transcribe-3-0",
-                verify: mistral_adapter_sends_context_bias_and_omits_non_two_letter_language,
-            }
-        },
-        {
-            let language = Some("fil");
-            let mut request = vocabulary_request(language);
-            request.keyterms = vec!["Sample".into(), "Echo".into()];
-            AdapterCase {
-                provider: ProviderId::MistralVoxtral3,
-                request,
-                model: "voxtral-mini-transcribe-3-0",
-                verify: mistral_adapter_sends_context_bias_and_omits_non_two_letter_language,
-            }
-        },
     ];
     for case in cases {
         let (body, transcript): (&'static [u8], _) = match case.provider {
@@ -1456,30 +1589,39 @@ fn adapters_send_each_provider_request_contract() {
                 br#"{"results":{"channels":[{"alternatives":[{"transcript":"hi"}]}]}}"#,
                 "hi",
             ),
-            ProviderId::ElevenLabsScribeV2 | ProviderId::MistralVoxtral3 => {
-                (br#"{"text":"hi"}"#, "hi")
-            }
+            ProviderId::ElevenLabsScribeV3 => (br#"{"text":"hi"}"#, "hi"),
             _ => (br#"{"text":"ok"}"#, "ok"),
         };
         let server = TestServer::start(200, body, Duration::ZERO);
+        let (request, usage) = frozen(case.provider, &case.request);
         let result = tauri::async_runtime::block_on(execute_with_verdict(
             case.provider,
             super::build_request(
                 case.provider,
                 &test_client(),
-                &case.request,
+                &request,
                 "test-only-key",
                 &server.url,
             )
             .unwrap(),
-            &case.request,
+            &request,
             Instant::now(),
             super::VerdictMode::Strict,
+            Some((&usage, UsagePurpose::Whole)),
         ))
         .unwrap();
         assert_eq!(result.transcript, transcript);
         assert_eq!(result.provider_model, case.model);
-        (case.verify)(&server.received(), &case.request);
+        let received = server.received();
+        check_evidence(&usage, case.provider, &request, &received);
+        let [attempt] = &attempts(&usage)[..] else {
+            unreachable!()
+        };
+        assert_eq!(
+            (attempt.purpose, attempt.outcome),
+            (UsagePurpose::Whole, "succeeded")
+        );
+        (case.verify)(&received, &request);
     }
 }
 
@@ -1513,60 +1655,6 @@ fn openai_adapter_sends_transcribe_language_and_keywords(
     assert!(!received.contains("x\ny"));
 }
 
-/// Checks what every xAI request carries: endpoint, credential, the given parts in this
-/// order with the file last, no prompt, and only the valid keyterm.
-fn assert_xai_parts_in_order(bytes: &[u8], fields: &[&str]) -> String {
-    let received = String::from_utf8_lossy(bytes).into_owned();
-    assert!(received.starts_with("POST /v1/stt HTTP/1.1"));
-    assert!(received.contains("authorization: Bearer test-only-key\r\n"));
-    let mut previous = 0;
-    for field in fields {
-        let position = received
-            .find(field)
-            .unwrap_or_else(|| panic!("missing field {field}"));
-        assert!(position > previous);
-        previous = position;
-    }
-    assert!(!received[previous..].contains("\r\nContent-Disposition:"));
-    assert!(!received.contains("name=\"prompt\""));
-    assert!(!received.contains(&"a".repeat(51)));
-    assert_eq!(received.matches("name=\"keyterm\"").count(), 1);
-    received
-}
-
-fn xai_adapter_sends_model_vocabulary_and_file_last_without_prompt_or_language(
-    bytes: &[u8],
-    _request: &TranscriptionRequest,
-) {
-    let received = assert_xai_parts_in_order(
-        bytes,
-        &[
-            "name=\"model\"\r\n\r\ngrok-voice-transcribe-2.0",
-            "name=\"keyterm\"\r\n\r\nSample",
-            "name=\"file\"; filename=\"capture.wav\"",
-        ],
-    );
-    // Auto-detect: xAI rejects `format` without `language`, so neither is sent.
-    assert!(!received.contains("name=\"format\""));
-    assert!(!received.contains("name=\"language\""));
-}
-
-fn xai_adapter_sends_format_language_vocabulary_and_file_last_without_prompt(
-    bytes: &[u8],
-    _request: &TranscriptionRequest,
-) {
-    assert_xai_parts_in_order(
-        bytes,
-        &[
-            "name=\"model\"\r\n\r\ngrok-voice-transcribe-2.0",
-            "name=\"format\"\r\n\r\ntrue",
-            "name=\"language\"\r\n\r\npt",
-            "name=\"keyterm\"\r\n\r\nSample",
-            "name=\"file\"; filename=\"capture.wav\"",
-        ],
-    );
-}
-
 fn groq_adapter_serializes_prompt_without_language(bytes: &[u8], _request: &TranscriptionRequest) {
     let received = String::from_utf8_lossy(bytes);
     assert!(!received.contains("name=\"language\""));
@@ -1574,26 +1662,43 @@ fn groq_adapter_serializes_prompt_without_language(bytes: &[u8], _request: &Tran
     assert!(received.contains("name=\"response_format\"\r\n\r\nverbose_json"));
 }
 
-fn elevenlabs_adapter_sends_filtered_keyterms_and_primary_language(
+fn groq_adapter_sends_only_the_terms_that_fit(bytes: &[u8], request: &TranscriptionRequest) {
+    let sent = prompt_terms(bytes, &request.keyterms);
+    assert!((17..100).contains(&sent.len()), "{}", sent.len());
+    assert!(sent.ends_with(&request.keyterms[83..]));
+}
+
+fn scribe_v3_adapter_sends_raw_pcm_and_explicit_options(
     bytes: &[u8],
-    _request: &TranscriptionRequest,
+    request: &TranscriptionRequest,
 ) {
     let received = String::from_utf8_lossy(bytes);
     assert!(received.starts_with("POST /v1/speech-to-text HTTP/1.1"));
     assert!(received.contains("xi-api-key: test-only-key\r\n"));
     assert!(!received.contains("authorization:"));
-    for field in [
-        "name=\"model_id\"\r\n\r\nscribe_v2",
-        "name=\"language_code\"\r\n\r\npt",
-        "name=\"keyterms\"\r\n\r\nSample",
-        "ECHO_AUDIO",
-    ] {
-        assert!(received.contains(field), "missing {field}");
-    }
-    assert_eq!(received.matches("name=\"keyterms\"").count(), 1);
+    // Only the valid term is sent, and the prompt is not.
+    assert_eq!(form_values(bytes, "keyterms"), ["Sample"]);
     assert!(!received.contains("a{b}"));
     assert!(!received.contains("one two three four five six"));
     assert!(!received.contains("name=\"prompt\""));
+    for (field, expected) in [
+        ("model_id", "scribe_v3"),
+        ("language_code", "pt"),
+        ("file_format", "pcm_s16le_16"),
+        ("no_verbatim", "true"),
+        ("tag_audio_events", "false"),
+        ("diarize", "false"),
+        ("timestamps_granularity", "word"),
+    ] {
+        assert_eq!(form_values(bytes, field), [expected], "{field}");
+    }
+    let head = b"name=\"file\"; filename=\"echo-dictation.pcm\"\r\nContent-Type: application/octet-stream\r\n\r\n";
+    let start = find_bytes(bytes, head).expect("the PCM part") + head.len();
+    // The samples follow the WAV header and nothing else does.
+    let pcm = &request.audio[44..];
+    assert_eq!(&bytes[start..start + pcm.len()], pcm);
+    assert!(bytes[start + pcm.len()..].starts_with(b"\r\n--"));
+    assert!(find_bytes(bytes, b"RIFF").is_none());
 }
 
 fn deepgram_adapter_sends_encoded_query_and_exact_raw_audio(
@@ -1623,6 +1728,7 @@ fn deepgram_adapter_sends_encoded_query_and_exact_raw_audio(
             ("model", "nova-3"),
             ("smart_format", "true"),
             ("language", language.unwrap_or("multi")),
+            ("mip_opt_out", "true"),
             ("keyterm", "Sample Echo"),
             ("keyterm", "a&b+#?")
         ]
@@ -1631,30 +1737,6 @@ fn deepgram_adapter_sends_encoded_query_and_exact_raw_audio(
     assert!(headers.contains("authorization: Token test-only-key"));
     assert!(headers.contains("content-type: audio/wav"));
     assert!(!headers.contains("multipart"));
-}
-
-fn mistral_adapter_sends_context_bias_and_omits_non_two_letter_language(
-    bytes: &[u8],
-    request: &TranscriptionRequest,
-) {
-    let received = String::from_utf8_lossy(bytes);
-    assert!(received.starts_with("POST /v1/audio/transcriptions HTTP/1.1"));
-    assert!(received.contains("authorization: Bearer test-only-key\r\n"));
-    for field in [
-        "name=\"model\"\r\n\r\nvoxtral-mini-transcribe-3-0",
-        "name=\"context_bias\"\r\n\r\nSample",
-        "name=\"context_bias\"\r\n\r\nEcho",
-        "ECHO_AUDIO",
-    ] {
-        assert!(received.contains(field), "missing {field}");
-    }
-    assert_eq!(received.matches("name=\"context_bias\"").count(), 2);
-    if request.language.as_deref() == Some("pt-BR") {
-        assert!(received.contains("name=\"language\"\r\n\r\npt"));
-    } else {
-        assert!(!received.contains("name=\"language\""));
-    }
-    assert!(!received.contains("name=\"prompt\""));
 }
 
 #[test]
@@ -1672,9 +1754,9 @@ fn test_http_server_fails_on_a_read_error() {
 #[test]
 fn dynamic_languages_keep_all_ordered_hints_only_on_supported_routes() {
     let ids = ["es", "en", "zh", "pt", "fr", "nl", "de", "it", "ko", "ja"];
-    let mut request = vocabulary_request(None);
-    request.dynamic_languages = ids.map(str::to_owned).to_vec();
     for provider in ProviderId::ALL {
+        let mut request = adapter_request(provider, None);
+        request.dynamic_languages = ids.map(str::to_owned).to_vec();
         let received = sent_request(provider, &request);
         let fields = language_values(provider, &received);
         let text = String::from_utf8_lossy(&received);
@@ -1685,20 +1767,646 @@ fn dynamic_languages_keep_all_ordered_hints_only_on_supported_routes() {
             }
             ProviderId::DeepgramNova3 => {
                 assert_eq!(fields, ["multi"]);
-                let target = text.split_whitespace().nth(1).unwrap();
-                let url = reqwest::Url::parse(&format!("http://localhost{target}")).unwrap();
-                let hints: Vec<_> = url
-                    .query_pairs()
-                    .filter(|(key, _)| key == "language_hint")
-                    .map(|(_, v)| v)
-                    .collect();
-                assert_eq!(hints, ids);
+                assert_eq!(query_values(&received, "language_hint"), ids);
+            }
+            // The first favorite is the main language, the rest are secondary, in order.
+            ProviderId::ElevenLabsScribeV3 => {
+                assert_eq!(fields, ids[..1]);
+                assert_eq!(form_values(&received, "secondary_language_codes"), ids[1..]);
             }
             _ => {
                 assert!(fields.is_empty());
                 assert!(!text.contains("name=\"format\""));
                 assert!(!text.contains("language_hint"));
+                assert!(!text.contains("secondary_language_codes"));
             }
+        }
+    }
+}
+
+// Keep: each option reaches the one field it controls, on its own.
+#[test]
+fn request_options_turn_off_filler_removal_and_training_opt_out() {
+    for (remove_fillers, training_opt_out) in
+        [(false, false), (true, false), (false, true), (true, true)]
+    {
+        let sent = |provider| {
+            let request = TranscriptionRequest {
+                options: RequestOptions {
+                    remove_fillers,
+                    training_opt_out,
+                },
+                ..adapter_request(provider, None)
+            };
+            sent_request(provider, &request)
+        };
+        assert_eq!(
+            form_values(&sent(ProviderId::ElevenLabsScribeV3), "no_verbatim"),
+            [remove_fillers.to_string()]
+        );
+        assert_eq!(
+            query_values(&sent(ProviderId::DeepgramNova3), "mip_opt_out"),
+            vec!["true"; usize::from(training_opt_out)]
+        );
+    }
+}
+
+/// 100 terms of ten letters, except the oldest, which is short enough for the room that
+/// longer terms leave over.
+fn oversized_phrasebook() -> Vec<String> {
+    (0..100_u8)
+        .map(|index| {
+            if index == 0 {
+                return "zed".into();
+            }
+            let letter = |value: u8| char::from(b'a' + value);
+            format!("fixture{}{}s", letter(index / 26), letter(index % 26))
+        })
+        .collect()
+}
+
+// Keep: an oversized Phrasebook sends the newest terms that fit, in saved order. A term that
+// does not fit is skipped, not the end of the list.
+#[test]
+fn oversized_phrasebooks_send_the_newest_terms_that_fit() {
+    let terms = oversized_phrasebook();
+    let sent = |provider, field: fn(&[u8]) -> Vec<String>| {
+        let request = TranscriptionRequest {
+            keyterms: terms.clone(),
+            ..adapter_request(provider, None)
+        };
+        field(&sent_request(provider, &request))
+    };
+
+    // 45 terms cost 11 each; the 5 left over hold the oldest term.
+    let deepgram = sent(ProviderId::DeepgramNova3, |bytes| {
+        query_values(bytes, "keyterm")
+    });
+    assert_eq!(deepgram, [&terms[..1], &terms[55..]].concat());
+    assert_eq!(
+        deepgram.iter().map(|term| term.len() + 1).sum::<usize>(),
+        499
+    );
+
+    let openai = sent(ProviderId::OpenAiTranscribe, |bytes| {
+        form_values(bytes, "keywords[]")
+    });
+    assert_eq!(openai, terms[50..]);
+
+    let scribe = sent(ProviderId::ElevenLabsScribeV3, |bytes| {
+        form_values(bytes, "keyterms")
+    });
+    assert_eq!(scribe, terms);
+}
+
+// Keep: Groq has one 224-token field for the custom prompt and the terms. Neither may push
+// the other out, and the estimate must hold for text that costs a full token per byte.
+#[test]
+fn groq_prompt_fits_the_custom_prompt_and_the_newest_terms() {
+    fn estimate(text: &str) -> f64 {
+        let cheap = text
+            .bytes()
+            .filter(|byte| byte.is_ascii_lowercase() || *byte == b' ')
+            .count();
+        text.len() as f64 - cheap as f64 / 2.0
+    }
+    let terms = oversized_phrasebook();
+    for (name, custom, kept) in [
+        ("words", "say it ".repeat(200), "say it say"),
+        ("one long word", "x".repeat(1_000), "xxxxxxxxxx"),
+        ("two-byte letters", "é".repeat(500), "éééééééééé"),
+        // One early space must not cost the text after it: Japanese and Chinese have none.
+        (
+            "early space",
+            format!("Notas: {}", "語".repeat(600)),
+            "Notas: 語語語語語語語語語語",
+        ),
+    ] {
+        let prompt = super::groq::prompt(Some(&custom), &terms, true);
+        let text = prompt.text.unwrap();
+        assert!(prompt.cut, "{name}");
+        assert!(estimate(&text) <= 224.0, "{name}: {}", estimate(&text));
+        let (custom_part, list) = text.split_once("\n\n").unwrap();
+        assert!(custom_part.starts_with(kept) && custom.starts_with(custom_part));
+        assert!(
+            name != "words" || custom[custom_part.len()..].starts_with(' '),
+            "{name}: cut inside a word"
+        );
+        let list: Vec<_> = list.strip_suffix('.').unwrap().split(", ").collect();
+        assert_eq!(list.len(), prompt.terms, "{name}");
+        // Their 112 tokens hold 17 terms of 6.5 each, the newest ones.
+        assert_eq!(list[list.len() - 17..], terms[83..], "{name}");
+    }
+
+    // Alone, the terms fill the whole budget.
+    let alone = super::groq::prompt(None, &terms, true);
+    assert!(!alone.cut);
+    assert!(estimate(alone.text.as_deref().unwrap()) <= 224.0);
+    assert!(alone.terms > 30);
+
+    // A short custom prompt stays whole, and terms take the room it leaves.
+    let short = super::groq::prompt(Some("Team notes"), &terms, false);
+    assert!(!short.cut && short.terms > 17);
+    assert!(short.text.unwrap().starts_with("Team notes\n\n"));
+
+    // The English sentence gives way before a term does.
+    let some = &terms[70..];
+    let english = super::groq::prompt(None, some, true);
+    assert_eq!(english.terms, 30);
+    assert_eq!(english.text, Some(format!("{}.", some.join(", "))));
+}
+
+/// The ways a request of a recording is sent.
+#[derive(Clone, Copy, Debug)]
+enum Path {
+    /// A piece of a recording with a local fallback.
+    Once,
+    /// A piece of a recording without one.
+    Segment,
+    Strict,
+}
+
+const PATHS: [Path; 3] = [Path::Once, Path::Segment, Path::Strict];
+
+async fn send_measured(
+    path: Path,
+    client: &reqwest::Client,
+    (provider, request, key): (ProviderId, &TranscriptionRequest, &str),
+    url: &str,
+    usage: &RecordingUsage,
+) -> Result<super::TranscriptionResult, super::ProviderError> {
+    let measured = (usage, UsagePurpose::Segment);
+    match path {
+        Path::Once => super::send_once(client, provider, request, key, url, measured).await,
+        Path::Segment => super::send_segment(client, provider, request, key, url, measured).await,
+        Path::Strict => {
+            let built = super::build_request(provider, client, request, key, url)?;
+            let (now, verdict) = (Instant::now(), super::VerdictMode::Strict);
+            execute_with_verdict(provider, built, request, now, verdict, Some(measured)).await
+        }
+    }
+}
+
+// Keep: the outcome says whether the provider gave a readable answer, whatever Echo makes of it, and
+// what a reply reports about its own usage is kept even when the reply is useless. The caller's
+// verdict stays as it was.
+#[test]
+fn an_outcome_tells_a_readable_answer_from_an_unreadable_one() {
+    use ProviderErrorCode::*;
+    use ProviderId::*;
+    let silent = json!({"text": "Thank you.", "segments": [{"no_speech_prob": 0.9}]});
+    let unsure = json!({"text": "hi", "segments": [{"no_speech_prob": 0.1, "avg_logprob": -1.0}]});
+    let nova = |transcript: serde_json::Value| {
+        json!({"metadata": {"duration": 25.933313},
+            "results": {"channels": [{"alternatives": [{"transcript": transcript}]}]}})
+    };
+    let tokens = json!({"type": "tokens", "input_tokens": 14, "output_tokens": 0});
+    let usage_only = json!({"usage": tokens});
+    let nothing = UsageReport::default();
+    let seconds = UsageReport {
+        ms: Some(25_933),
+        ..nothing
+    };
+    let counted = UsageReport {
+        input_tokens: Some(14),
+        output_tokens: Some(0),
+        ..nothing
+    };
+    for (case, provider, status, body, outcome, reported, verdicts) in [
+        (
+            "text",
+            DeepgramNova3,
+            200,
+            nova(json!("hi")).to_string(),
+            "succeeded",
+            seconds,
+            [None; 3],
+        ),
+        (
+            "empty",
+            DeepgramNova3,
+            200,
+            nova(json!("")).to_string(),
+            "succeeded",
+            seconds,
+            [Some(EmptyTranscript); 3],
+        ),
+        (
+            "silent",
+            GroqWhisperTurbo,
+            200,
+            silent.to_string(),
+            "succeeded",
+            nothing,
+            [Some(Silence), Some(Silence), Some(LowConfidence)],
+        ),
+        (
+            "unsure",
+            GroqWhisperTurbo,
+            200,
+            unsure.to_string(),
+            "succeeded",
+            nothing,
+            [None, None, Some(LowConfidence)],
+        ),
+        (
+            "no segments",
+            GroqWhisperTurbo,
+            200,
+            json!({"segments": []}).to_string(),
+            "failed",
+            nothing,
+            [Some(InvalidResponse), Some(Silence), Some(LowConfidence)],
+        ),
+        (
+            "missing",
+            OpenAiTranscribe,
+            200,
+            usage_only.to_string(),
+            "failed",
+            counted,
+            [
+                Some(InvalidResponse),
+                Some(EmptyTranscript),
+                Some(EmptyTranscript),
+            ],
+        ),
+        (
+            "no string",
+            DeepgramNova3,
+            200,
+            nova(json!(5)).to_string(),
+            "failed",
+            seconds,
+            [
+                Some(InvalidResponse),
+                Some(EmptyTranscript),
+                Some(EmptyTranscript),
+            ],
+        ),
+        (
+            "malformed",
+            ElevenLabsScribeV3,
+            200,
+            "private body".into(),
+            "failed",
+            nothing,
+            [Some(InvalidResponse); 3],
+        ),
+        (
+            "oversized",
+            OpenAiTranscribe,
+            200,
+            String::new(),
+            "failed",
+            nothing,
+            [Some(InvalidResponse); 3],
+        ),
+        (
+            "refused",
+            ElevenLabsScribeV3,
+            401,
+            usage_only.to_string(),
+            "failed",
+            nothing,
+            [Some(CredentialRejected); 3],
+        ),
+        (
+            "failed",
+            OpenAiTranscribe,
+            500,
+            usage_only.to_string(),
+            "failed",
+            nothing,
+            [Some(RequestFailed); 3],
+        ),
+        (
+            "redirect",
+            OpenAiTranscribe,
+            302,
+            String::new(),
+            "failed",
+            nothing,
+            [Some(RequestFailed); 3],
+        ),
+    ] {
+        for (path, verdict) in PATHS.into_iter().zip(verdicts) {
+            let body: &'static [u8] = body.clone().leak().as_bytes();
+            let length = if case == "oversized" {
+                MAX_PROVIDER_RESPONSE_BYTES + 1
+            } else {
+                body.len()
+            };
+            let server = TestServer::start_with_length(status, body, length, Duration::ZERO);
+            let usage = RecordingUsage::default();
+            let request = request_with_audio(level_wav(&[(0.1, 0.1)]), false);
+            let sent = (provider, &request, "test-only-key");
+            let result = tauri::async_runtime::block_on(send_measured(
+                path,
+                &test_client(),
+                sent,
+                &server.url,
+                &usage,
+            ));
+            let case = format!("{case} {path:?}");
+            assert_eq!(result.err().map(|error| error.code), verdict, "{case}");
+            let noted = attempts(&usage);
+            assert_eq!(noted.len(), 1, "{case}");
+            assert_eq!(
+                (noted[0].outcome, noted[0].samples),
+                (outcome, Some(1_600)),
+                "{case}"
+            );
+            assert_eq!(noted[0].hosted.unwrap().reported, reported, "{case}");
+        }
+    }
+}
+
+// Keep: a request that never starts leaves no trace, and one that did is noted before its answer,
+// whether the answer comes too late or nobody waits for it any more.
+#[test]
+fn a_request_is_noted_when_it_starts_and_never_before() {
+    let input = request_with_audio(level_wav(&[(0.1, 0.1)]), false);
+    let no_mime = TranscriptionRequest {
+        mime_type: "not a mime".into(),
+        ..input.clone()
+    };
+    let unknown = vocabulary_request(None);
+    let quick = |millis| {
+        let client = super::http_client_builder().https_only(false);
+        client
+            .timeout(Duration::from_millis(millis))
+            .build()
+            .unwrap()
+    };
+    for path in PATHS {
+        // Nothing listens here, so a request that starts by mistake fails and is noted.
+        let nowhere = "http://127.0.0.1:9";
+        for provider in ProviderId::ALL {
+            let usage = RecordingUsage::default();
+            // The key fails in the builder of two adapters and in the request of the others.
+            let sent = (provider, &input, "test\nonly");
+            let result = tauri::async_runtime::block_on(send_measured(
+                path,
+                &test_client(),
+                sent,
+                nowhere,
+                &usage,
+            ));
+            assert_eq!(result.unwrap_err().code, ProviderErrorCode::RequestFailed);
+            assert!(attempts(&usage).is_empty(), "{provider:?} {path:?}");
+        }
+        let usage = RecordingUsage::default();
+        for (provider, request) in [
+            (ProviderId::OpenAiTranscribe, &no_mime),
+            (ProviderId::ElevenLabsScribeV3, &unknown),
+        ] {
+            let sent = (provider, request, "test-only-key");
+            let client = test_client();
+            let sending = send_measured(path, &client, sent, nowhere, &usage);
+            let error = tauri::async_runtime::block_on(sending).unwrap_err();
+            assert_eq!(error.code, ProviderErrorCode::InvalidAudio);
+        }
+        let sent = (ProviderId::OpenAiTranscribe, &input, "test-only-key");
+        let client = test_client();
+        drop(send_measured(path, &client, sent, nowhere, &usage));
+        assert!(attempts(&usage).is_empty(), "{path:?}");
+
+        // The connection is accepted by the system, and nobody ever answers.
+        let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", silent.local_addr().unwrap());
+        let late = TestServer::start(200, b"{\"text\":\"late\"}", Duration::from_millis(250));
+        for (url, client) in [(&url, quick(75)), (&late.url, quick(75))] {
+            let sending = send_measured(path, &client, sent, url, &usage);
+            let error = tauri::async_runtime::block_on(sending).unwrap_err();
+            assert_eq!(error.code, ProviderErrorCode::Timeout);
+        }
+        tauri::async_runtime::block_on(async {
+            let mut sending = Box::pin(send_measured(path, &client, sent, &url, &usage));
+            assert!(poll_once(sending.as_mut()).await.is_pending());
+            assert_eq!(attempts(&usage).last().unwrap().outcome, "pending");
+        });
+        let outcomes: Vec<_> = attempts(&usage).iter().map(|sent| sent.outcome).collect();
+        assert_eq!(outcomes, ["timeout", "timeout", "canceled"], "{path:?}");
+    }
+}
+
+/// Polls `future` once.
+async fn poll_once<F: std::future::Future>(
+    mut future: std::pin::Pin<&mut F>,
+) -> std::task::Poll<F::Output> {
+    std::future::poll_fn(|context| std::task::Poll::Ready(future.as_mut().poll(context))).await
+}
+
+// Keep: a number the provider gives is stored as given, in whole milliseconds or whole tokens. One
+// that is missing or cannot be right stays unknown and is never turned into zero.
+#[test]
+fn reported_usage_is_taken_only_when_it_can_be_right() {
+    for (seconds, ms) in [
+        (json!(25.933313), Some(25_933)),
+        (json!(1.001), Some(1_001)),
+        (json!(7), Some(7_000)),
+        (json!(0), Some(0)),
+        (json!(0.0), Some(0)),
+        (json!(0.0006), Some(1)),
+        // A float skips the odd numbers from 2^53 on.
+        (
+            json!(9_007_199_254_740_991_u64),
+            Some(9_007_199_254_740_991_000),
+        ),
+        (
+            json!(9_007_199_254_740_992_u64),
+            Some(9_007_199_254_740_992_000),
+        ),
+        (
+            json!(9_007_199_254_740_993_u64),
+            Some(9_007_199_254_740_993_000),
+        ),
+        // The last whole second that the database can hold, and the next.
+        (
+            json!(9_223_372_036_854_775_u64),
+            Some(9_223_372_036_854_775_000),
+        ),
+        (json!(9_223_372_036_854_776_u64), None),
+        (json!(u64::MAX), None),
+        (json!(-1), None),
+        (json!(0.0004), None),
+        (json!(-0.5), None),
+        (json!(9.3e15), None),
+        (json!(1e308), None),
+        (json!("7"), None),
+        (json!(null), None),
+    ] {
+        for (provider, payload) in [
+            (
+                ProviderId::DeepgramNova3,
+                json!({"metadata": {"duration": seconds}}),
+            ),
+            (
+                ProviderId::OpenAiTranscribe,
+                json!({"usage": {"type": "duration", "seconds": seconds}}),
+            ),
+        ] {
+            let expected = UsageReport {
+                ms,
+                ..Default::default()
+            };
+            assert_eq!(super::reported(provider, &payload), expected, "{payload}");
+            assert!(expected.can_come_from(provider), "{payload}");
+        }
+    }
+    // The input, the output, then the audio and the text in the input.
+    let too_many = i64::MAX as u64 + 1;
+    for (usage, expected) in [
+        (
+            json!({"input_tokens": 14, "output_tokens": 45, "input_token_details": {"audio_tokens": 10, "text_tokens": 4}}),
+            [Some(14), Some(45), Some(10), Some(4)],
+        ),
+        (
+            json!({"input_tokens": 0, "output_tokens": 0, "input_token_details": {"audio_tokens": 0, "text_tokens": 0}}),
+            [Some(0); 4],
+        ),
+        (
+            json!({"input_tokens": 14, "input_token_details": {"audio_tokens": 10}}),
+            [Some(14), None, Some(10), None],
+        ),
+        (
+            json!({"output_tokens": 45, "input_token_details": {"text_tokens": 4}}),
+            [None, Some(45), None, Some(4)],
+        ),
+        (
+            json!({"input_tokens": 1.5, "output_tokens": -1, "input_token_details": {"audio_tokens": "10", "text_tokens": null}}),
+            [None; 4],
+        ),
+        (
+            json!({"input_tokens": too_many, "output_tokens": i64::MAX}),
+            [None, Some(i64::MAX as u64), None, None],
+        ),
+        (
+            json!({"input_tokens": 14, "output_tokens": 45, "input_token_details": {"audio_tokens": 10, "text_tokens": 5}}),
+            [Some(14), Some(45), None, None],
+        ),
+        (
+            json!({"input_tokens": 14, "input_token_details": {"audio_tokens": 15}}),
+            [Some(14), None, None, None],
+        ),
+        (json!({}), [None; 4]),
+    ] {
+        let [input_tokens, output_tokens, audio_input_tokens, text_input_tokens] = expected;
+        let report = |kind: serde_json::Value| {
+            let mut usage = usage.clone();
+            usage["type"] = kind;
+            super::reported(ProviderId::OpenAiTranscribe, &json!({"usage": usage}))
+        };
+        let expected = UsageReport {
+            ms: None,
+            input_tokens,
+            output_tokens,
+            audio_input_tokens,
+            text_input_tokens,
+        };
+        assert_eq!(report(json!("tokens")), expected, "{usage}");
+        assert!(expected.can_come_from(ProviderId::OpenAiTranscribe));
+        for other in [json!("duration"), json!("credits"), json!(null)] {
+            assert_eq!(report(other), UsageReport::default(), "{usage}");
+        }
+    }
+}
+
+// Keep: every upload has thirty seconds of its own until the last byte of its reply, and the overlay
+// names its company after ten. A check of a key belongs to no recording and tells nobody.
+#[test]
+fn an_upload_is_slow_after_ten_seconds_and_over_after_thirty() {
+    use super::keys::KeyProvider;
+    use crate::services::dictation::hosted_wait::{fixture::Told, Waiting};
+    use crate::services::dictation::hosted_wait::{HOSTED_TIMEOUT, HOSTED_WARNING};
+    use crate::services::dictation::live::tests::harness::{run, tick};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    const MOMENT: Duration = Duration::from_millis(1);
+    let input = request_with_audio(level_wav(&[(0.1, 0.1)]), false);
+    let nova = json!({"results": {"channels": [{"alternatives": [{"transcript": "hi"}]}]}});
+    for (provider, company) in [
+        (ProviderId::GroqWhisperTurbo, KeyProvider::Groq),
+        (ProviderId::OpenAiTranscribe, KeyProvider::OpenAi),
+        (ProviderId::ElevenLabsScribeV3, KeyProvider::ElevenLabs),
+        (ProviderId::DeepgramNova3, KeyProvider::Deepgram),
+    ] {
+        let reply = match provider {
+            ProviderId::DeepgramNova3 => nova.to_string(),
+            _ => json!({"text": "hi"}).to_string(),
+        };
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+            reply.len()
+        );
+        for path in PATHS.map(Some).into_iter().chain([None]) {
+            run(async {
+                let case = format!("{provider:?} {path:?}");
+                let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url = format!("http://{}", server.local_addr().unwrap());
+                let told = Told::default();
+                let mut usage = RecordingUsage::default();
+                usage.waits = told.waits.clone();
+                let send = || {
+                    let (input, url, usage) = (input.clone(), url.clone(), usage.clone());
+                    tokio::spawn(async move {
+                        let (client, key) = (test_client(), "test-only-key");
+                        let Some(path) = path else {
+                            let verdict = super::VerdictMode::Strict;
+                            let sent = (&client, provider, &input, key, &*url);
+                            let (client, provider, input, key, url) = sent;
+                            return super::send_with_verdict(
+                                client, provider, input, key, url, verdict, None,
+                            )
+                            .await;
+                        };
+                        send_measured(path, &client, (provider, &input, key), &url, &usage).await
+                    })
+                };
+                let accept = async || {
+                    let (mut stream, _) = server.accept().await.unwrap();
+                    assert!(stream.read(&mut [0; 1024]).await.unwrap() > 0);
+                    stream
+                };
+                let slow = path.map(|_| Waiting::Speech(company));
+                let warned: Vec<Vec<_>> = slow.map(|slow| vec![slow]).into_iter().collect();
+                // The first one gets no answer and the second one only half of it. The one after
+                // them is a retry, and has all of its time again.
+                for (answered, before) in [("never", 0), ("half", 2), ("late", 4)] {
+                    let before = if path.is_some() { before } else { 0 };
+                    let sending = send();
+                    let mut stream = accept().await;
+                    if answered == "half" {
+                        stream.write_all(head.as_bytes()).await.unwrap();
+                        stream.write_all(&reply.as_bytes()[..3]).await.unwrap();
+                    }
+                    tick(HOSTED_WARNING - MOMENT).await;
+                    assert_eq!(told.all().len(), before, "{case} {answered}");
+                    tick(MOMENT).await;
+                    assert_eq!(told.all()[before..], warned, "{case} {answered}");
+                    tick(HOSTED_TIMEOUT - HOSTED_WARNING - MOMENT).await;
+                    assert!(!sending.is_finished(), "{case} {answered}");
+                    if answered == "late" {
+                        let all = format!("{head}{reply}");
+                        stream.write_all(all.as_bytes()).await.unwrap();
+                        assert_eq!(sending.await.unwrap().unwrap().transcript, "hi", "{case}");
+                    } else {
+                        tick(MOMENT).await;
+                        let error = sending.await.unwrap().unwrap_err();
+                        assert_eq!(error.code, ProviderErrorCode::Timeout, "{case} {answered}");
+                    }
+                    let after = before + 2 * warned.len();
+                    assert_eq!(told.all().len(), after, "{case} {answered}");
+                    assert!(told.all().last().is_none_or(Vec::is_empty), "{case}");
+                }
+                let noted = attempts(&usage);
+                let outcomes: Vec<_> = noted.iter().map(|sent| sent.outcome).collect();
+                let expected: &[_] = match path {
+                    Some(_) => &["timeout", "timeout", "succeeded"],
+                    None => &[],
+                };
+                assert_eq!(outcomes, expected, "{case}");
+            });
         }
     }
 }

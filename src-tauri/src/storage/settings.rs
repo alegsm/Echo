@@ -4,7 +4,8 @@ use super::models::{
     PersistedSettings, SettingsEnvelope, SettingsField, SettingsPatch, SettingsUpdate,
     StorageError, StorageResult, SETTINGS_SCHEMA_VERSION,
 };
-use super::{EchoStorage, LanguageMode, LocalModel, TranscriptionSource};
+use super::{EchoStorage, HostedMode, LanguageMode, LocalModel, TranscriptionSource};
+use crate::providers::{retired, ProviderId};
 use rusqlite::OptionalExtension;
 
 fn marker(connection: &Connection) -> StorageResult<Option<String>> {
@@ -30,6 +31,11 @@ fn evidence(source: TranscriptionSource, model: LocalModel, locale: Option<&str>
 fn encode(settings: &PersistedSettings, marker: Option<&str>) -> StorageResult<String> {
     let mut value = serde_json::to_value(settings).map_err(|_| StorageError::Database)?;
     let fields = value.as_object_mut().ok_or(StorageError::Database)?;
+    // Until the user accepts Scribe v3, the row keeps the ID a 0.5.2 build can open.
+    if settings.moved_from_scribe_v2 {
+        fields.insert("providerId".into(), retired::SCRIBE_V2.into());
+        fields.remove("movedFromScribeV2");
+    }
     if settings.microphone_input.is_none() {
         fields.remove("microphoneInput");
     }
@@ -41,6 +47,18 @@ fn encode(settings: &PersistedSettings, marker: Option<&str>) -> StorageResult<S
     }
     if !settings.voice_isolation {
         fields.remove("voiceIsolation");
+    }
+    if !settings.scribe_keep_fillers {
+        fields.remove("scribeKeepFillers");
+    }
+    if settings.scribe_mode == HostedMode::Regular {
+        fields.remove("scribeMode");
+    }
+    if settings.deepgram_mode == HostedMode::Regular {
+        fields.remove("deepgramMode");
+    }
+    if !settings.deepgram_share_audio {
+        fields.remove("deepgramShareAudio");
     }
     if settings.language_mode != LanguageMode::Dynamic {
         fields.remove("languageMode");
@@ -59,6 +77,9 @@ fn encode(settings: &PersistedSettings, marker: Option<&str>) -> StorageResult<S
     }
     if settings.apple_speech_locale.is_none() {
         fields.remove("appleSpeechLocale");
+    }
+    if settings.hosted_fallback.is_none() {
+        fields.remove("hostedFallback");
     }
     Ok(value.to_string())
 }
@@ -81,31 +102,31 @@ pub fn ensure_default(connection: &Connection) -> StorageResult<()> {
 impl EchoStorage {
     pub(crate) fn set_provider_key_saved(
         &self,
-        provider: crate::providers::ProviderId,
+        account: &str,
         saved: bool,
     ) -> StorageResult<Option<SettingsUpdate>> {
-        self.set_provider_key_saved_with(provider, saved, |revision, patch| {
+        self.set_provider_key_saved_with(account, saved, |revision, patch| {
             self.update_settings(revision, patch)
         })
     }
 
     fn set_provider_key_saved_with(
         &self,
-        provider: crate::providers::ProviderId,
+        account: &str,
         saved: bool,
         mut commit: impl FnMut(u64, SettingsPatch) -> StorageResult<SettingsUpdate>,
     ) -> StorageResult<Option<SettingsUpdate>> {
         loop {
             let current = self.read_settings()?;
-            if current.settings.provider_key_saved.get(provider.as_str()) == Some(&saved) {
+            let markers = &current.settings.provider_key_saved;
+            // An account without a marker has no saved key.
+            if markers.get(account).copied().unwrap_or(false) == saved {
                 return Ok(None);
             }
             match commit(
                 current.revision,
                 SettingsPatch {
-                    provider_key_saved: Some(
-                        [(provider.as_str().into(), saved)].into_iter().collect(),
-                    ),
+                    provider_key_saved: Some([(account.into(), saved)].into_iter().collect()),
                     ..Default::default()
                 },
             ) {
@@ -115,9 +136,22 @@ impl EchoStorage {
         }
     }
 
+    /// The settings the app uses. Groq's key metadata describes the selected item.
     pub fn read_settings(&self) -> StorageResult<SettingsEnvelope> {
+        let (settings, ()) = self.read_settings_with(|_| ())?;
+        Ok(settings)
+    }
+
+    /// The same settings, and what `note` answers about them before any other write can land.
+    /// `note` must be short and must not re-enter storage.
+    pub(crate) fn read_settings_with<T>(
+        &self,
+        note: impl FnOnce(&PersistedSettings) -> T,
+    ) -> StorageResult<(SettingsEnvelope, T)> {
         let connection = self.lock()?;
-        read(&connection)
+        let current = super::credentials::project(&connection, read(&connection)?)?;
+        let noted = note(&current.settings);
+        Ok((current, noted))
     }
 
     /// Keep the validated revision stable through one short, nonblocking action.
@@ -202,7 +236,7 @@ impl EchoStorage {
         Ok(self.finish(&connection, staged))
     }
 
-    fn finish(&self, connection: &Connection, staged: StagedUpdate) -> SettingsUpdate {
+    pub(super) fn finish(&self, connection: &Connection, staged: StagedUpdate) -> SettingsUpdate {
         use std::sync::atomic::Ordering;
         if staged.changed_fields.iter().any(|field| {
             matches!(
@@ -232,22 +266,21 @@ impl EchoStorage {
 }
 
 /// A settings write made inside an open transaction, not yet committed.
-struct StagedUpdate {
-    history_revision: u64,
-    previous: SettingsEnvelope,
-    current: SettingsEnvelope,
-    changed_fields: Vec<SettingsField>,
+pub(super) struct StagedUpdate {
+    pub history_revision: u64,
+    pub previous: SettingsEnvelope,
+    pub current: SettingsEnvelope,
+    pub changed_fields: Vec<SettingsField>,
 }
 
-fn stage(
+pub(super) fn stage(
     transaction: &Transaction<'_>,
     expected_revision: u64,
     patch: SettingsPatch,
 ) -> StorageResult<StagedUpdate> {
     let previous = read(transaction)?;
     ensure_revision(expected_revision, previous.revision)?;
-    let (mut next, changed_fields) = previous.settings.apply_patch(patch);
-    next.validate()?;
+    let (next, changed_fields) = previous.settings.patched(patch)?;
     let current = write(transaction, previous.revision + 1, next)?;
     if changed_fields.contains(&SettingsField::HistoryRetentionDays) {
         super::retention::purge_with_current_time(
@@ -257,12 +290,13 @@ fn stage(
     }
     Ok(StagedUpdate {
         history_revision: super::history::history_revision(transaction)?,
-        previous,
-        current,
+        previous: super::credentials::project(transaction, previous)?,
+        current: super::credentials::project(transaction, current)?,
         changed_fields,
     })
 }
 
+/// The stored row as it is. Key metadata here is that of the speech accounts.
 pub(super) fn read(connection: &Connection) -> StorageResult<SettingsEnvelope> {
     let (revision, value): (u64, String) = connection.query_row(
         "SELECT revision,value_json FROM settings WHERE id=1",
@@ -281,6 +315,22 @@ pub(super) fn read(connection: &Connection) -> StorageResult<SettingsEnvelope> {
         _microphone_input: Option<String>,
         #[serde(default, rename = "voiceIsolation")]
         _voice_isolation: bool,
+        #[serde(default, rename = "scribeKeepFillers")]
+        _scribe_keep_fillers: bool,
+        #[serde(
+            default,
+            rename = "scribeMode",
+            deserialize_with = "super::models::explicit_value"
+        )]
+        _scribe_mode: Option<HostedMode>,
+        #[serde(
+            default,
+            rename = "deepgramMode",
+            deserialize_with = "super::models::explicit_value"
+        )]
+        _deepgram_mode: Option<HostedMode>,
+        #[serde(default, rename = "deepgramShareAudio")]
+        _deepgram_share_audio: bool,
         #[serde(default, rename = "recordingSounds")]
         _recording_sounds: bool,
         #[serde(default, rename = "recordingSoundVolume")]
@@ -303,6 +353,12 @@ pub(super) fn read(connection: &Connection) -> StorageResult<SettingsEnvelope> {
             deserialize_with = "super::models::explicit_value"
         )]
         locale: Option<String>,
+        #[serde(
+            default,
+            rename = "hostedFallback",
+            deserialize_with = "super::models::explicit_value"
+        )]
+        _hosted_fallback: Option<super::HostedFallback>,
         #[serde(
             default,
             rename = "languageMode",
@@ -335,10 +391,9 @@ pub(super) fn read(connection: &Connection) -> StorageResult<SettingsEnvelope> {
         fields.remove("turboModeEnabled");
         fields.remove("providerEnvVarNames");
         if !fields.contains_key("providerKeySaved") {
-            let saved: std::collections::BTreeMap<_, _> = crate::providers::ProviderId::ALL
-                .into_iter()
-                .map(|provider| {
-                    let id = provider.as_str();
+            let saved: std::collections::BTreeMap<_, _> = ProviderId::accounts()
+                .chain(retired::ACCOUNTS)
+                .map(|id| {
                     let literal = fields
                         .get("providerCredentialModes")
                         .and_then(|modes| modes.get(id))
@@ -358,6 +413,10 @@ pub(super) fn read(connection: &Connection) -> StorageResult<SettingsEnvelope> {
     }
     let mut settings: PersistedSettings =
         serde_json::from_value(value).map_err(|_| StorageError::Database)?;
+    if settings.provider_id == retired::SCRIBE_V2 {
+        settings.provider_id = ProviderId::ElevenLabsScribeV3.as_str().into();
+        settings.moved_from_scribe_v2 = true;
+    }
     if raw.mode.is_none() {
         settings.language = super::record_validation::validate_language(settings.language.take())?;
         if settings.language.is_some() {
@@ -407,7 +466,7 @@ pub(super) fn write(
     Ok(SettingsEnvelope { revision, settings })
 }
 
-fn ensure_revision(expected: u64, actual: u64) -> StorageResult<()> {
+pub(super) fn ensure_revision(expected: u64, actual: u64) -> StorageResult<()> {
     if expected == actual {
         return Ok(());
     }
@@ -427,10 +486,10 @@ mod credential_tests {
     fn credentials_marker_retries_revision_conflicts_and_preserves_other_settings() {
         let path = super::super::test_support::test_database("marker-conflict");
         let storage = super::super::test_support::initialized(&path);
-        let provider = crate::providers::ProviderId::GroqWhisperTurbo;
+        let account = ProviderId::GroqWhisperTurbo.account();
         let mut attempts = 0;
         let update = storage
-            .set_provider_key_saved_with(provider, true, |revision, patch| {
+            .set_provider_key_saved_with(account, true, |revision, patch| {
                 attempts += 1;
                 if attempts == 1 {
                     storage.update_settings(
@@ -448,7 +507,7 @@ mod credential_tests {
         assert_eq!(attempts, 2);
         assert_eq!(update.current.revision, 2);
         assert!(update.current.settings.debug_logging_enabled);
-        assert!(update.current.settings.provider_key_saved[provider.as_str()]);
+        assert!(update.current.settings.provider_key_saved[account]);
         assert_eq!(update.changed_fields, [SettingsField::ProviderKeySaved]);
         drop(storage);
         let reopened = super::super::test_support::initialized(&path);
@@ -465,46 +524,46 @@ fn voice_isolation_old_rows_default_off_and_ambiguous_rows_fail_closed() {
     let path = directory.path().join("synthetic.sqlite3");
     let storage = super::test_support::initialized(&path);
     let settings = storage.read_settings().unwrap().settings;
-    assert_eq!(
-        serde_json::to_value(&settings).unwrap()["voiceIsolation"],
-        false
-    );
+    const SWITCHES: [&str; 3] = ["voiceIsolation", "scribeKeepFillers", "deepgramShareAudio"];
     let connection = storage.lock().unwrap();
     let original = encode(&settings, None).unwrap();
-    assert!(!original.contains("voiceIsolation"));
-    for (extra, valid) in [
-        (r#""microphoneInput":null"#, false),
-        (r#""microphoneInput":"device""#, false),
-        (r#""microphoneInput":"a","microphoneInput":"b""#, false),
-        (r#""recordingSounds":false,"recordingSounds":true"#, false),
-        (
-            r#""recordingSoundVolume":20,"recordingSoundVolume":30"#,
-            false,
-        ),
-        (r#""recordingSounds":null"#, false),
-        (r#""recordingSoundVolume":null"#, false),
-        (r#""recordingSoundVolume":101"#, false),
-        (r#""voiceIsolation":true"#, true),
-        (r#""voiceIsolation":null"#, false),
-        (r#""voiceIsolation":1"#, false),
-        (r#""voiceIsolation":true,"voiceIsolation":false"#, false),
-    ] {
-        let row = format!("{{{},{}", extra, &original[1..]);
+    for key in SWITCHES {
+        assert_eq!(serde_json::to_value(&settings).unwrap()[key], false);
+        assert!(!original.contains(key));
+    }
+    let load = |extra: &str| {
+        let row = format!("{{{extra},{}", &original[1..]);
         connection
             .execute("UPDATE settings SET value_json=?1", [row])
             .unwrap();
-        let result = read(&connection);
-        if valid {
-            let enabled = result.unwrap().settings;
-            assert_eq!(
-                serde_json::to_value(&enabled).unwrap()["voiceIsolation"],
-                true
-            );
-            assert!(encode(&enabled, None)
-                .unwrap()
-                .contains(r#""voiceIsolation":true"#));
-        } else {
-            assert!(result.is_err());
+        read(&connection)
+    };
+    for extra in [
+        r#""microphoneInput":null"#,
+        r#""microphoneInput":"device""#,
+        r#""microphoneInput":"a","microphoneInput":"b""#,
+        r#""recordingSounds":false,"recordingSounds":true"#,
+        r#""recordingSoundVolume":20,"recordingSoundVolume":30"#,
+        r#""recordingSounds":null"#,
+        r#""recordingSoundVolume":null"#,
+        r#""recordingSoundVolume":101"#,
+    ] {
+        assert!(load(extra).is_err(), "{extra}");
+    }
+    for key in SWITCHES {
+        let on = format!(r#""{key}":true"#);
+        let enabled = load(&on).unwrap().settings;
+        let wire = serde_json::to_value(&enabled).unwrap();
+        for other in SWITCHES {
+            assert_eq!(wire[other], other == key, "{key} {other}");
+        }
+        assert!(encode(&enabled, None).unwrap().contains(&on));
+        for extra in [
+            format!(r#""{key}":null"#),
+            format!(r#""{key}":1"#),
+            format!(r#"{on},"{key}":false"#),
+        ] {
+            assert!(load(&extra).is_err(), "{extra}");
         }
     }
 }

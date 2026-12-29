@@ -20,6 +20,7 @@
     "allow-position-overlay",
     "allow-set-fn-hotkey-capture-enabled",
     "allow-start-audio-capture",
+    "allow-confirm-live-dictation",
     "allow-stop-audio-capture",
     "allow-cancel-audio-capture",
     "allow-get-desktop-runtime-snapshot",

@@ -35,18 +35,20 @@ test('revision conflict reloads committed settings before returning the error', 
   expect(store.get()?.language).toBe('fr');
 });
 
-test('missing voice isolation defaults off, and malformed IPC values cannot enable it', async () => {
-  const read = voiceIsolation => createNativeStorageClient({
-    async invoke() { return { revision: 7, settings: { ...defaultSettings, voiceIsolation } }; }
+test.each([['voiceIsolation', 'Invalid voice isolation setting.'], ['scribeKeepFillers', 'Invalid model setting.'],
+  ['deepgramShareAudio', 'Invalid model setting.']])('missing %s defaults off, and malformed IPC values cannot enable it', async (key, message) => {
+  const read = value => createNativeStorageClient({
+    async invoke() { return { revision: 7, settings: { ...defaultSettings, [key]: value } }; }
   }).getSettings();
-  expect((await read(undefined)).settings.voiceIsolation).toBe(false);
+  expect((await read(undefined)).settings[key]).toBe(false);
   for (const malformed of [null, 'false', 1]) {
-    await expect(read(malformed)).rejects.toThrow('Invalid voice isolation setting');
+    await expect(read(malformed)).rejects.toMatchObject({ message });
   }
 });
 
 // Keep: switches reach native storage as plain booleans and read back from the committed row.
-test.each([['recopyOnDoubleTap', true], ['voiceIsolation', false], ['recordingSounds', false]])('%s round-trips through the native settings client', async (key, initial) => {
+test.each([['recopyOnDoubleTap', true], ['voiceIsolation', false], ['recordingSounds', false],
+  ['scribeKeepFillers', false], ['deepgramShareAudio', false]])('%s round-trips through the native settings client', async (key, initial) => {
   let revision = 1;
   let settings = { ...defaultSettings };
   const patches = [];
@@ -68,6 +70,28 @@ test.each([['recopyOnDoubleTap', true], ['voiceIsolation', false], ['recordingSo
   expect(patches).toEqual([{ [key]: !initial }]);
   expect(store.get()[key]).toBe(!initial);
   expect(await store.reload()).toMatchObject({ [key]: !initial });
+});
+
+// Keep: a screen may only say Live when native stored Live, so an unknown mode is refused, not guessed.
+test.each(['scribeMode', 'deepgramMode'] as const)('%s is regular unless native says live, and round-trips as its name', async (mode) => {
+  let revision = 1, settings = { ...defaultSettings, [mode]: undefined };
+  const patches = [];
+  const client = createNativeStorageClient({ async invoke(command, args) {
+    if (command === 'get_persisted_settings') return { revision, settings };
+    patches.push(args.patch);
+    const previous = { revision, settings };
+    settings = { ...settings, ...args.patch };
+    return { cleanupStatus: 'complete', previous, current: { revision: ++revision, settings }, changedFields: [mode] };
+  } });
+  expect(defaultSettings[mode]).toBe('regular');
+  expect((await client.getSettings()).settings[mode]).toBe('regular');
+  expect((await client.updateSettings(1, { [mode]: 'live' })).current.settings[mode]).toBe('live');
+  expect((await client.getSettings()).settings[mode]).toBe('live');
+  expect(patches).toEqual([{ [mode]: 'live' }]);
+  for (const malformed of [null, 'Live', '', true]) {
+    settings[mode] = malformed;
+    await expect(client.getSettings()).rejects.toMatchObject({ message: 'Invalid model setting.' });
+  }
 });
 
 function createHarness(options) {
@@ -228,4 +252,49 @@ test('legacy recording sound defaults and strict volume and switch values', asyn
   expect((await read()).settings).toMatchObject({ recordingSounds: false, recordingSoundVolume: 50 });
   for (const invalid of [null, 'false', 0]) await expect(read(invalid, 0)).rejects.toThrow();
   for (const invalid of [null, '50', -1, 101, 0.1, NaN]) await expect(read(true, invalid)).rejects.toThrow();
+});
+
+// Keep: the renderer clears a fallback with an explicit null, and native null reads back as unset.
+test('hosted fallback round-trips each choice and sends null when it is cleared', async () => {
+  let current = { revision: 1, settings: { ...defaultSettings, hostedFallback: null } };
+  const patches = [];
+  const store = createNativeSettingsStore(createNativeStorageClient({
+    listen: async () => () => {},
+    async invoke(command, args) {
+      if (command === 'get_persisted_settings') return current;
+      patches.push(args.patch);
+      const previous = current;
+      current = { revision: previous.revision + 1, settings: { ...previous.settings, ...args.patch } };
+      return { previous, current, changedFields: ['hostedFallback'] };
+    }
+  }));
+  await store.start();
+  expect(store.get().hostedFallback).toBeUndefined();
+  const choices = [{ model: 'parakeet-v3-q4-k-m' }, { model: 'parakeet-v3-q8-0' },
+    { model: 'apple-speech', locale: 'en-GB' }];
+  for (const hostedFallback of choices) {
+    await store.update({ hostedFallback });
+    expect((await store.reload()).hostedFallback).toEqual(hostedFallback);
+  }
+  await store.update({ providerId: 'deepgram-nova-3' });
+  await store.update({ hostedFallback: undefined });
+  expect(store.get().hostedFallback).toBeUndefined();
+  expect(patches).toEqual([...choices.map(hostedFallback => ({ hostedFallback })),
+    { providerId: 'deepgram-nova-3' }, { hostedFallback: null }]);
+});
+
+test('a hosted fallback native storage cannot have written is refused', async () => {
+  const read = hostedFallback => createNativeStorageClient({
+    async invoke() { return { revision: 3, settings: { ...defaultSettings, hostedFallback } }; }
+  }).getSettings();
+  for (const valid of [{ model: 'parakeet-v3-q4-k-m' }, { model: 'parakeet-v3-q8-0' }, { model: 'apple-speech', locale: 'en-US' }]) {
+    expect((await read(valid)).settings.hostedFallback).toEqual(valid);
+  }
+  for (const hostedFallback of [false, 'parakeet-v3-q4-k-m', [], ['parakeet-v3-q4-k-m'], {}, { model: 'parakeet-v3' },
+    { model: null }, { locale: 'en-US' }, { model: 'parakeet-v3-q4-k-m', locale: 'en-US' },
+    { model: 'parakeet-v3-q8-0', locale: null }, { model: 'parakeet-v3-q4-k-m', source: 'local' },
+    { model: 'apple-speech' }, { model: 'apple-speech', locale: null }, { model: 'apple-speech', locale: ' en-US' },
+    { model: 'apple-speech', locale: 'en_US' }, { model: 'apple-speech', locale: `en${'-abcdefgh'.repeat(15)}` }]) {
+    await expect(read(hostedFallback)).rejects.toThrow();
+  }
 });

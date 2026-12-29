@@ -42,6 +42,8 @@ struct RuntimeInner {
     capture_overlaps_older_job: bool,
     recopy_cancel_intent_id: Option<String>,
     newest_capture_intent_id: Option<String>,
+    /// The live capture that has not claimed the outcome yet, and its job once that runs.
+    live_capture: Option<(String, Option<u64>)>,
     superseded_jobs: BTreeSet<u64>,
     interrupted: usize,
     active_jobs: BTreeSet<u64>,
@@ -74,6 +76,7 @@ impl Default for EchoRuntime {
                 capture_overlaps_older_job: false,
                 recopy_cancel_intent_id: None,
                 newest_capture_intent_id: None,
+                live_capture: None,
                 superseded_jobs: BTreeSet::new(),
                 interrupted: 0,
                 active_jobs: BTreeSet::new(),
@@ -187,6 +190,26 @@ impl EchoRuntime {
         Ok(inner.envelope())
     }
 
+    /// Whether Hosted has no usable model, or `None` until the committed settings are loaded.
+    pub(crate) fn needs_hosted_model(&self) -> Option<bool> {
+        let inner = self.lock().ok()?;
+        inner.settings_revision?;
+        Some(inner.settings.needs_hosted_model())
+    }
+
+    /// Refuses a capture while Hosted has no usable model. Reads the committed settings held in
+    /// memory, so a key released right after this still finds the capture it must cancel.
+    pub(crate) fn refuse_unchosen_model(&self) -> Option<DesktopStateEnvelope> {
+        let mut inner = self.lock().ok()?;
+        if !inner.settings.needs_hosted_model() {
+            return None;
+        }
+        inner.last_error = Some(EchoErrorCode::HostedModelRequired);
+        inner.settled_state = EchoState::Error;
+        inner.advance();
+        Some(inner.envelope())
+    }
+
     /// Marks the capture a re-copy double tap is about to cancel, so that cancel settles with
     /// no error. One mark exists at a time; the capture reaching idle spends it.
     pub fn mark_recopy_cancel(&self, intent_id: &str) -> Result<(), RuntimeError> {
@@ -203,12 +226,26 @@ impl EchoRuntime {
             .is_some())
     }
 
+    /// Announces a capture whose job starts with it. Like a recorded one it claims the outcome
+    /// only once there is something to transcribe, so an accidental tap leaves an older job's.
+    pub(crate) fn live_capture_began(&self, intent_id: &str) -> Result<(), RuntimeError> {
+        self.lock()?.live_capture = Some((intent_id.to_owned(), None));
+        Ok(())
+    }
+
     pub fn job_started_for_capture(
         &self,
         job_sequence: u64,
         intent_id: &str,
     ) -> Result<DesktopStateEnvelope, RuntimeError> {
         let mut inner = self.lock()?;
+        let live = inner.live_capture.as_mut();
+        if let Some((_, job)) = live.filter(|(live, _)| live == intent_id) {
+            *job = Some(job_sequence);
+            inner.active_jobs.insert(job_sequence);
+            inner.advance();
+            return Ok(inner.envelope());
+        }
         if inner.capture_intent_id.as_deref() == Some(intent_id) {
             inner.claim_capture(intent_id);
         } else if inner.capture_intent_id.is_some() {
@@ -338,6 +375,13 @@ impl EchoRuntime {
         }
         inner.settings_revision = Some(revision);
         inner.settings = settings.clone();
+        // Choosing a model answers the refusal.
+        if inner.last_error == Some(EchoErrorCode::HostedModelRequired)
+            && !settings.needs_hosted_model()
+        {
+            inner.last_error = None;
+            inner.settled_state = EchoState::Idle;
+        }
         inner.advance();
         Ok(inner.envelope())
     }
@@ -390,6 +434,11 @@ impl EchoRuntime {
         Ok(self.lock()?.settings.run_in_background)
     }
 
+    /// Whether the user has yet to accept the move from Scribe v2 to Scribe v3.
+    pub fn moved_from_scribe_v2(&self) -> Result<bool, RuntimeError> {
+        Ok(self.lock()?.settings.moved_from_scribe_v2)
+    }
+
     /// The committed "Start Echo at login" setting.
     pub fn launch_at_login(&self) -> Result<bool, RuntimeError> {
         Ok(self.lock()?.settings.launch_at_login)
@@ -438,6 +487,17 @@ impl RuntimeInner {
             self.newest_capture_intent_id = Some(intent_id.to_owned());
             self.superseded_jobs
                 .extend(self.active_jobs.iter().copied());
+            let live = self.live_capture.take_if(|(live, _)| live == intent_id);
+            if let Some((_, Some(job))) = live {
+                // It has run since the capture began. Every other job is of an older capture,
+                // also one that started, and maybe ended, after it.
+                self.superseded_jobs.remove(&job);
+                self.newest_started_job_sequence = job;
+                self.capture_job_floor = job;
+                self.last_transcript_job_sequence = self.last_transcript_job_sequence.min(job);
+                // As where the job of a recorded one starts: an older job may just have failed.
+                self.last_error = None;
+            }
         }
     }
 
@@ -468,6 +528,7 @@ impl RuntimeInner {
             local_model: self.settings.local_model,
             apple_speech_locale: self.settings.apple_speech_locale.clone(),
             active_provider_id: self.settings.provider_id.clone(),
+            live: self.settings.runs_live(crate::storage::PLATFORM),
             active_shortcut: self.settings.push_to_talk_shortcut.clone(),
             last_error: self.last_error,
             last_transcript: self.last_transcript.clone(),
@@ -494,6 +555,7 @@ fn capture_error(error: CaptureErrorCode) -> EchoErrorCode {
         CaptureErrorCode::MicrophoneUnavailable | CaptureErrorCode::DeviceUnavailable => {
             EchoErrorCode::MicrophoneUnavailable
         }
+        CaptureErrorCode::HostedModelRequired => EchoErrorCode::HostedModelRequired,
         _ => EchoErrorCode::CaptureFailed,
     }
 }

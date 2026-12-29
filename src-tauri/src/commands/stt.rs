@@ -16,6 +16,7 @@ use crate::services::transcription_jobs::TranscriptionJobs;
 use crate::storage::{EchoStorage, StoredTranscript, TranscriptRecord};
 
 pub use probe::{ProbeProviderRequest, ProbeProviderResponse};
+pub use settings::PhrasebookFit;
 
 use errors::runtime_unavailable;
 use events::{emit_job, emit_state, JobEvent};
@@ -35,6 +36,14 @@ pub struct TranscribeArtifactResult {
     pub(super) transcript: TranscriptRecord,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) corrections: Option<crate::services::dictation::corrections::Corrections>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) correction_notice: Option<crate::services::polish::Notice>,
+    /// Comes with the notice, which is void once this activation has ended.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) correction_activation: Option<u64>,
+    /// Set while a hosted model's answer to this text still counts and the overlay owns its delivery.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) hosted_final: Option<crate::services::dictation::corrections::HostedFinal>,
     pub(super) snapshot: DesktopStateEnvelope,
     pub(super) delivery: DeliveryPlan,
     pub(super) persistence: PersistenceStatus,
@@ -185,6 +194,23 @@ pub async fn probe_provider(
     let jobs = app.state::<TranscriptionJobs>();
     let _permit = jobs.provider_permit().await;
     probe::probe_provider(request, app.clone()).await
+}
+
+/// Counts for the dashboard's Phrasebook and custom prompt lines. Reads saved settings only.
+#[tauri::command]
+pub async fn get_phrasebook_fit<R: tauri::Runtime>(
+    window: WebviewWindow<R>,
+) -> Result<PhrasebookFit, String> {
+    super::window_authorization::require_dashboard(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let current = window
+            .state::<EchoStorage>()
+            .read_settings()
+            .map_err(|_| "settings_unavailable")?;
+        settings::phrasebook_fit(&current.settings).map_err(|_| "settings_unavailable".to_string())
+    })
+    .await
+    .map_err(|_| "settings_unavailable")?
 }
 
 #[tauri::command]

@@ -125,6 +125,22 @@ test.each([
   expect(overlayAtRest(state)).toBe(expected);
 });
 
+// Keep: one token and one rule own the message colour, and it leaves the error tone and correction effects alone.
+// The mounted cascade test in overlay-animation.test.ts proves which elements receive it.
+test('one token and one rule colour overlay messages beside unchanged error and correction colours', () => {
+  const css = ['overlay-shell', 'overlay-details'].map((name) =>
+    readFileSync(new URL(`../src/lib/ui/overlay/${name}.css`, import.meta.url), 'utf8')).join('\n').replace(/\/\*[\s\S]*?\*\//g, '');
+  const mainRule = css.match(/(?:^|\})\s*main\s*\{([^}]*)\}/)?.[1] ?? '';
+  expect(mainRule).toContain('--overlay-system-message: #9fd8ff;');
+  expect(css.match(/--overlay-system-message\s*:/g)).toHaveLength(1);
+  expect(css.match(/var\(--overlay-system-message\)/g)).toHaveLength(1);
+  expect(css.match(/[^{}]*\.system-message[^{}]*\{[^}]*\}/g)?.map((rule) => rule.trim().replace(/\s+/g, ' ')))
+    .toEqual(['.system-message { color: var(--overlay-system-message); }']);
+  expect(css).toMatch(/main\[data-tone='error'\]\s*\{\s*--outline-core: #ff5a2d;/);
+  expect(css).toMatch(/\.preview-outgoing\s*\{\s*color: #ffaaa8;/);
+  expect(css).toMatch(/@keyframes preview-substitution\s*\{\s*from \{ color: #bdeeff;/);
+});
+
 // Keep: happy-dom paints nothing; pin the black glass surface for orb/pill, media overrides and preserved popup/capsule glass.
 test('overlay stylesheet sets black glass on orb and pill while preserving expanded popup and countdown capsule glass', () => {
   const css = readFileSync(new URL('../src/lib/ui/overlay/overlay-shell.css', import.meta.url), 'utf8')

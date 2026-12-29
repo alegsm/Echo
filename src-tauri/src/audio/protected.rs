@@ -1,20 +1,32 @@
-use super::isolation::{Isolation, Window};
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+use super::isolation::Isolation;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use super::processing::unavailable;
 use super::resample::SAMPLE_RATE;
 use super::types::MINIMUM_SEGMENT_SECONDS;
-use super::{
-    encode_wav, AudioCapturePolicy, AudioSegment, CaptureError, CaptureErrorCode, SegmentCutKind,
-};
+#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+use super::AudioCapturePolicy;
+use super::{encode_wav, AudioSegment, CaptureError, CaptureErrorCode, SegmentCutKind};
 use std::ops::Range;
 
 const SECOND: usize = SAMPLE_RATE as usize;
 const LIMIT: usize = 12 * SECOND;
 
+/// Every sample advances the protected timeline. Use active for quiet cuts
+/// and keep only the first 'keep' samples, masking the remainder with zeros.
+pub(super) struct Window<'a> {
+    pub samples: &'a [f32],
+    pub active: bool,
+    pub keep: usize,
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(super) struct Protected {
     processor: Option<Isolation>,
     pieces: Pieces,
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 impl Protected {
     pub(super) fn new(
         rate: u32,
@@ -53,8 +65,7 @@ impl Protected {
             })
             .map_err(|_| unavailable())?;
         result?;
-        self.pieces
-            .close(self.pieces.samples.len(), SegmentCutKind::ReleaseTail)
+        self.pieces.finish()
     }
 
     pub(super) fn segments(&self) -> &[AudioSegment] {
@@ -69,17 +80,17 @@ impl Protected {
 
 /// Only the open piece holds floats. Positions refer to the continuous, delay-compensated
 /// timeline, including samples omitted from the ends of encoded pieces.
-struct Pieces {
+pub(super) struct Pieces {
     start: usize,
     samples: Vec<f32>,
     retained: Vec<Range<usize>>,
     last_active_end: usize,
-    segments: Vec<AudioSegment>,
+    pub(super) segments: Vec<AudioSegment>,
     remaining: usize,
 }
 
 impl Pieces {
-    fn new(remaining: usize) -> Self {
+    pub(super) fn new(remaining: usize) -> Self {
         Self {
             start: 0,
             samples: Vec::new(),
@@ -90,7 +101,7 @@ impl Pieces {
         }
     }
 
-    fn push(&mut self, window: Window<'_>) -> Result<(), CaptureError> {
+    pub(super) fn push(&mut self, window: Window<'_>) -> Result<(), CaptureError> {
         let before = self.start + self.samples.len();
         let end = before + window.samples.len();
         // Isolation has already waited for preroll. Never expose the rejected suffix,
@@ -137,6 +148,10 @@ impl Pieces {
             )?;
         }
         Ok(())
+    }
+
+    pub(super) fn finish(&mut self) -> Result<(), CaptureError> {
+        self.close(self.samples.len(), SegmentCutKind::ReleaseTail)
     }
 
     fn close(&mut self, len: usize, cut_kind: SegmentCutKind) -> Result<(), CaptureError> {

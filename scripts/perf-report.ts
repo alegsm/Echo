@@ -2,10 +2,10 @@ import { Database } from 'bun:sqlite';
 import { existsSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { providerOptions } from '../src/lib/core/settings';
+import { providerOptions, retiredModels } from '../src/lib/core/settings';
 
 // Only catalog IDs and known timing names can reach stdout, even for malformed rows.
-const providers = new Set<string>(['local', ...providerOptions.map(({ id }) => id)]);
+const providers = new Set<string>(['local', ...providerOptions.map(({ id }) => id), ...Object.keys(retiredModels)]);
 const legacy = ['recordingMs', 'blobReadyMs', 'uploadMs', 'stopToTranscriptMs',
   'historyWriteMs', 'providerMs', 'backendMs'];
 const stages = new Set(['pressToRecordingMs', 'stopToPasteMs', 'correctionMs', 'engineLoadMs', 'localTranscribeMs']);

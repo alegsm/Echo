@@ -1,13 +1,23 @@
 use super::telemetry::{emit_device_snapshot, emit_stream_drop, emit_stream_dropped};
 use super::*;
 
+/// Closes the stream, unless a stage already did.
 pub(super) fn finish_stream<Stream>(active: &mut ActiveCapture<Stream>) {
+    if active.stream.is_none() {
+        return;
+    }
     if let Some(observer) = active.diagnostics.as_ref() {
         emit_device_snapshot(observer, "before_stop");
     }
-    emit_stream_drop(active.diagnostics.as_ref(), "stop");
-    drop(active.stream.take());
-    emit_stream_dropped(active.diagnostics.as_ref());
+    drop_stream(active, "stop");
+}
+
+pub(super) fn drop_stream<Stream>(active: &mut ActiveCapture<Stream>, reason: &'static str) {
+    if let Some(stream) = active.stream.take() {
+        emit_stream_drop(active.diagnostics.as_ref(), reason);
+        drop(stream);
+        emit_stream_dropped(active.diagnostics.as_ref());
+    }
 }
 
 pub(super) fn start_diagnostics(

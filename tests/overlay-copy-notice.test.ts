@@ -12,16 +12,19 @@ const stateEvent = (state: EchoSnapshot['state']): EchoRuntimeEvent => ({
   snapshot: { mode: 'desktop', state, activeProviderId: 'groq-whisper-turbo', activeShortcut: 'Fn' }
 });
 
-// The controller's notice timer uses the global timer API; this replaces it with a manual clock.
-function noticeTrace() {
+// The controller's notice timer uses the global timer API; this replaces it with a manual clock. With `preview` the draft
+// words show and move as they do on screen.
+function noticeTrace({ preview = false } = {}) {
   let now = 0, id = 0, refreshes = 0;
   const timers = new Map<number, { due: number; run: () => void }>();
   const schedule = globalThis.setTimeout, cancel = globalThis.clearTimeout;
   (globalThis as any).setTimeout = (run: () => void, delay = 0) => { timers.set(++id, { due: now + delay, run }); return id; };
   (globalThis as any).clearTimeout = (key: number) => timers.delete(key);
+  const { now: realNow } = performance;
+  performance.now = () => now;
   const state = initialOverlayState();
   const controller = createOverlayController(state, {
-    reducedMotion: true, refreshPreviewWindow() { refreshes++; },
+    reducedMotion: !preview, ...(preview && { previewSuppressed: () => false }), refreshPreviewWindow() { refreshes++; },
     clearTerminalStateTimer() {}, showTerminalStateTemporarily() { state.terminalStateVisible = true; }
   });
   return {
@@ -29,12 +32,14 @@ function noticeTrace() {
     send: (event: EchoRuntimeEvent) => controller.handleRuntimeEvent(event),
     tone: () => overlayPresentation(state).statusTone,
     refreshes: () => refreshes,
+    measured: () => controller.previewMeasured(state.preview.words.map(word => word.id)),
     advance(time: number) {
       now = time;
       for (const [key, timer] of [...timers]) if (timer.due <= now) { timers.delete(key); timer.run(); }
     },
     dispose() {
       controller.dispose();
+      performance.now = realNow;
       globalThis.setTimeout = schedule; globalThis.clearTimeout = cancel;
     }
   };
@@ -177,6 +182,7 @@ test('repeat shows in the pill and expanded details, independent of manual Copy'
       expect(region?.textContent?.trim()).toBe('Copied');
       expect(h.target.querySelector('[data-preview-pill] [data-transcription-notice]')).toBe(pillNotice);
       expect(pill()).toBe('Copied');
+      expect(pillNotice?.classList.contains('system-message')).toBe(true);
       expect(requests.filter(({ command }) => command === 'position_overlay').at(-1)?.args)
         .toMatchObject({ width: 380, height: 80 });
       h.target.querySelector<HTMLButtonElement>('.matrix-shell')!.click();
@@ -194,6 +200,10 @@ test('repeat shows in the pill and expanded details, independent of manual Copy'
         await settle();
       }
       expect([ending.name, detailButtons()]).toEqual([ending.name, ending.label]);
+      // The notice is a message; a button that reads the same is not.
+      if (ending.copy !== 'fails') {
+        expect([...h.target.querySelectorAll('.system-message')].map((node) => [node.tagName, node.textContent])).toEqual([['P', 'Copied']]);
+      }
       // Runs only the notice's 2-second timer; the harness holds every other timer.
       for (const [id, timer] of [...h.timers]) if (timer.delay === 2_000) { h.timers.delete(id); timer.fn(); }
       await settle();
@@ -383,5 +393,83 @@ test.each([
     h.advance(2_000);
     expect(h.state.copyAnnouncement).toBe('');
     expect(h.tone()).toBe('idle');
+  } finally { h.dispose(); }
+});
+
+const heldCorrection = 'AI Correction timed out';
+const completed = (id: string): EchoRuntimeEvent => ({ type: 'transcript_completed', dictationId: 'one', transcript: {
+  id, text: 'Words', createdAt: '', durationMs: 1, source: 'desktop', providerId: 'groq-whisper-turbo',
+  timings: { recordingMs: 1, blobReadyMs: 0, stopToTranscriptMs: 1, uploadMs: 0 },
+  audio: { byteSize: 1, mimeType: 'audio/wav' }, insertionMode: 'pasted'
+} });
+const correction = (transcriptId = 'a', dictationId = 'one'): EchoRuntimeEvent =>
+  ({ type: 'correction_notice', notice: 'timeout', transcriptId, dictationId });
+const projection = (ordinal: number, text: string): EchoRuntimeEvent =>
+  ({ type: 'partial_transcript_changed', projection: { dictationId: 'one', ordinal, phase: 'active', eligible: true, text } });
+
+// Keep: a copy, an offer to recover speech and a newer result all matter more than a correction that did not happen. The
+// notice waits for the first two and ends with the third. It is only for the dictation and the text on screen.
+test('a correction notice yields to copy and recovery messages and to newer results', () => {
+  const text = heldCorrection;
+  const offer: EchoRuntimeEvent = { type: 'dictation_actions_changed', recovery: { id: 1, secondsRemaining: 30, count: 1 } };
+  const started = () => {
+    const h = noticeTrace();
+    h.send(projection(-1, ''));
+    h.send(completed('a'));
+    return h;
+  };
+  const cases: [string, (h: ReturnType<typeof noticeTrace>) => void, string][] = [
+    ['alone', h => h.send(correction()), text],
+    ['another dictation', h => h.send(correction('a', 'two')), ''],
+    ['an older text', h => h.send(correction('b')), ''],
+    ['a copy', h => { h.send(recopied); h.send(correction()); }, ''],
+    ['after the copy', h => { h.send(recopied); h.send(correction()); h.advance(2_000); }, text],
+    ['an offer', h => { h.send(offer); h.send(correction()); }, ''],
+    ['after the offer', h => { h.send(offer); h.send(correction()); h.send({ type: 'dictation_actions_changed' }); }, text],
+    ['a newer text', h => { h.send(correction()); h.send(completed('b')); }, ''],
+    ['a newer name', h => { h.send(correction()); h.send({ type: 'result_named', result: { id: 'b', sequence: 2, fallback: false } }); }, ''],
+    ['its own name', h => { h.send(correction()); h.send({ type: 'result_named', result: { id: 'a', sequence: 1, fallback: false } }); }, text],
+    ['a newer text while it waits', h => {
+      h.send(recopied); h.send(correction()); h.send(completed('b')); h.advance(2_000);
+    }, '']
+  ];
+  for (const [name, act, expected] of cases) {
+    const h = started();
+    try {
+      act(h);
+      expect([name, h.state.transcriptionNotice]).toEqual([name, expected]);
+    } finally { h.dispose(); }
+  }
+});
+
+// Keep: the user reads their text first and then why it was not corrected. The preview keeps its own time, and the notice
+// has four full seconds after it.
+test('a correction notice waits until the preview is gone', () => {
+  const h = noticeTrace({ preview: true });
+  try {
+    h.send(stateEvent('recording'));
+    h.send(projection(-1, ''));
+    h.send(projection(0, 'Words'));
+    h.measured();
+    h.advance(1_000);
+    h.measured();
+    h.send(stateEvent('stopping'));
+    h.send(stateEvent('done'));
+    h.send(completed('a'));
+    h.send(correction());
+    expect([h.state.preview.text, h.state.transcriptionNotice]).toEqual(['Words', '']);
+    let time = 1_000;
+    while (h.state.preview.phase !== 'hidden') {
+      expect(h.state.transcriptionNotice).toBe('');
+      h.advance(time += 10);
+      expect(time).toBeLessThan(5_000);
+    }
+    expect(h.state.transcriptionNotice).toBe(heldCorrection);
+    // The native state settles without ending it.
+    h.send(stateEvent('idle'));
+    h.advance(time + 3_990);
+    expect(h.state.transcriptionNotice).toBe(heldCorrection);
+    h.advance(time + 4_000);
+    expect(h.state.transcriptionNotice).toBe('');
   } finally { h.dispose(); }
 });

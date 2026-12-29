@@ -5,11 +5,18 @@
   import PolishStartupOrb from './PolishStartupOrb.svelte';
   import DashboardCard from '../layout/DashboardCard.svelte';
   import PageHeader from '../layout/PageHeader.svelte';
-  import { models, choice, estimate, groups, sampleFields, hostedId, hostedProviders, providers, type ModelId } from './polish-catalog';
+  import { companyName } from '#lib/core/settings.ts';
+  import { models, choice, estimate, groups, sampleFields, hostedId, hostedProviders, type ModelId } from './polish-catalog';
+  import { grantTiming, timings } from './hosted-polish-controller';
   import { megabytes, type LocalAction, type PolishController } from './polish-controller';
 
   let { polish }: { polish: PolishController } = $props();
   onMount(() => polish.refresh());
+  /** What native has may change while nobody sees this page. */
+  function visibilityChanged() {
+    if (document.visibilityState === 'hidden') polish.hide();
+    else polish.refresh();
+  }
   const view = $derived(polish.state);
   const model = $derived(choice(view.inspected));
   const locked = $derived(polish.locked());
@@ -119,6 +126,8 @@
   onpointerdowncapture={cancelReveal} onclickcapture={cancelReveal}
   onkeydowncapture={cancelReveal} onwheelcapture={cancelReveal} />
 
+<svelte:document onvisibilitychange={visibilityChanged} />
+
 <div class="polish-page" bind:this={page}>
   <PageHeader title="AI Correction">
     {#snippet actions()}
@@ -127,7 +136,7 @@
       </span>
     {/snippet}
   </PageHeader>
-  <p class="intro"><span class="alpha">Alpha</span> After Replacements, local models correct live previews. Hosted models correct final text.</p>
+  <p class="intro"><span class="alpha">Alpha</span> After Replacements, local models correct live previews. Hosted models correct final text, and drafts while you speak if you allow Live.</p>
   {#if locked}<p class="notice" role="status">Finish dictation before setup. You can still browse models{grant ? ' and revoke consent' : ''}.</p>{/if}
 
   <CorrectionStrength {polish} />
@@ -164,7 +173,8 @@
           <button class="link stacked" type="button" onclick={() => focusSection(false)}>↑ Back to model list</button>
           {#if grant}
             <div class="grant">
-              <p>{models[grant.modelId].name} · {grant.source === 'dedicated' ? 'AI Correction' : 'Transcription'} key · {grant.active ? 'Active' : 'Inactive'}</p>
+              <p>{models[grant.modelId].name} · {companyName(grant.provider)} · {view.localError === 'unreachable' ? 'Status unconfirmed'
+                : timings[grantTiming(grant)].name + ' · ' + (grant.active ? 'Active' : 'Inactive')}</p>
               {#key status?.generation}
                 <div class="actions">
                   {#if grant.active}
@@ -196,7 +206,7 @@
           {:else if localId}
             {@render localSetup()}
           {:else if hosted}
-            <HostedPolish {polish} id={hosted} />
+            {#key hosted}<HostedPolish {polish} id={hosted} />{/key}
           {/if}
 
           <div class="cost">
@@ -207,7 +217,7 @@
                 <h3>30-day sample</h3>
                 {#if amount}<output aria-label="Estimated API fees">{amount}</output>{/if}
               </div>
-              <p>Sample only, independent of History. Per dictation, include the selected instructions in input and all billable output.</p>
+              <p>Sample only, independent of History. Per dictation, count the input and billable output of all its requests. Each one includes the selected instructions, and Live can send several.</p>
               <div class="fields">
                 {#each sampleFields as [field, label]}
                   {@const invalid = invalidFields.includes(field)}
@@ -220,7 +230,7 @@
               {#if amount === null}
                 <p id="sample-error" class="error" role="alert">Enter whole numbers of zero or more. Reduce large counts.</p>
               {/if}
-              <p>{providers[hostedProviders[hosted]]} pricing · Dec 19, 2026{view.inspected === 'haiku' ? ' · Short prompts' : ''}<br />
+              <p>{companyName(hostedProviders[hosted])} pricing · {rates.asOf}{view.inspected === 'haiku' ? ' · Short prompts' : ''}<br />
                 USD per 1M tokens · ${(rates.input / 100).toFixed(2)} in / ${(rates.output / 100).toFixed(2)} out</p>
             {:else}
               <div class="total"><h3>30-day API fees</h3><output>$0</output></div>

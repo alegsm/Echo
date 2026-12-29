@@ -1,207 +1,184 @@
 <script lang="ts">
   import CorrectionDisclosure from './CorrectionDisclosure.svelte';
   import { tick } from 'svelte';
-  import type { HostedModelId } from '#lib/runtime/desktop/polish-client.ts';
-  import { getDashboardContext } from '../context';
-  import { hostedProviders, models, providers } from './polish-catalog';
-  import { validDraft } from './hosted-polish-controller';
+  import { companyName } from '#lib/core/settings.ts';
+  import type { HostedModelId, HostedTiming } from '#lib/runtime/desktop/polish-client.ts';
+  import { getDashboardContext, getKeys } from '../context';
+  import { keyStates, type KeyUse } from './key-controller';
+  import KeyEditor from './KeyEditor.svelte';
+  import { grantTiming, timings } from './hosted-polish-controller';
+  import { hostedProviders, models } from './polish-catalog';
   import type { PolishController } from './polish-controller';
 
   let { polish, id }: { polish: PolishController; id: HostedModelId } = $props();
   const ctx = getDashboardContext();
+  const keys = getKeys();
   const controller = $derived(polish.hosted);
   const view = $derived(controller.state);
-  const step = $derived(view.step);
   const token = $derived(controller.proof());
-  // An unrelated provider update changes the action token. Keep the masked
-  // input until the controller ends this edit or invalidates its inspection.
-  const editing = $derived(step === 'create' || step === 'replace');
   const blocked = $derived(controller.blocked());
-  const provider = $derived(hostedProviders[id]);
-  const name = $derived(providers[provider]);
-  const hint = $derived(controller.speechHint(provider));
-  const dedicated = $derived(controller.entry('dedicated'));
-  const row = $derived(controller.entry());
-  const operation = $derived(view.snapshot?.operation);
+  const allowed = $derived(controller.allowed());
+  const usable = $derived(controller.usable(id));
+  const name = $derived(companyName(hostedProviders[id]));
+  const use = $derived<KeyUse>({ kind: 'correction', id });
+  const keyState = $derived(keys.keyState(use));
+  const locked = $derived(keys.locked() || polish.locked());
+  const operation = $derived(keys.state.snapshot?.operation);
   const activeLocal = $derived(polish.state.status?.activeModelId);
-  const source = $derived(view.source === 'transcription' ? 'Transcription' : 'AI Correction');
-  const phases = { checking: 'Checking', committing: 'Updating', verifying: 'Verifying', cancelling: 'Cancelling' };
+  const active = $derived(controller.active());
+  const timing = $derived(controller.timing());
+  const reviewed = $derived(polish.strength.canActivate());
+  const useLabel = $derived(`Use ${models[id].name}${timing === 'live' ? ' · Live' : ''}`);
+  // For Live the charge is part of what describes the buttons, right above them.
+  const describedBy = $derived(timing === 'live' ? 'disclosure timing-live-help' : 'disclosure');
+  const action = $derived(keys.removable(use) ? 'Manage key' : 'Add key');
+  let editing = $state(false);
   let panel: HTMLDivElement;
   let feedback: HTMLParagraphElement;
-  let field = $state<HTMLInputElement>();
-  let valid = $state(false);
-  let typed = $state(false);
+  let waiting = false;
 
-  function draft(node: HTMLInputElement) {
-    return controller.registerDraft(() => {
-      node.value = '';
-      valid = typed = false;
-    });
-  }
-
-  // Keep focus in the details when a control disappears, without stealing it from the list.
+  // A control of the permission step can disappear or lose its action while it has the focus.
+  // Focus waits on the status line and returns to the step once the user can act again.
   $effect.pre(() => {
-    const proof = token;
-    const disabled = blocked;
-    const next = step;
+    void [token, allowed, usable, blocked, active, view.changing, operation?.phase];
     const focused = document.activeElement;
-    if (!panel?.isConnected || !focused || focused === feedback || !panel.contains(focused)) return;
-    const previous = panel.dataset.step;
-    const previousSource = panel.dataset.source;
-    if (editing && focused === field && previous === next) return;
-    if (!disabled && proof === panel.dataset.proof && previous === next) return;
-    feedback.focus();
+    if (!panel?.isConnected || !(focused instanceof window.HTMLElement) || !panel.contains(focused)
+      || focused.closest('.key-editor') || (focused === feedback && !waiting)) return;
     void tick().then(() => {
-      if (!panel?.isConnected || document.activeElement !== feedback || token !== proof || blocked) return;
-      const target = next === 'replace' || next === 'delete' || next === 'warn' ? '[data-cancel]'
-        : next === 'manage' && (previous === 'delete' || previous === 'replace') ? '[data-edit="' + previous + '"]'
-        : next === 'choose' && previousSource === 'transcription' ? '[data-reuse]'
-        : next === 'create' ? 'input' : '.primary';
-      panel.querySelector<HTMLElement>(target)?.focus();
+      const now = document.activeElement;
+      if (!panel?.isConnected || (now && now !== document.body && now !== focused)) return;
+      const lost = !focused.isConnected || focused.matches(':disabled');
+      if (!lost && focused !== feedback) return;
+      waiting = blocked;
+      (blocked ? feedback : panel.querySelector<HTMLElement>('.primary, #change-timing') ?? feedback).focus();
     });
   });
+
+  /** A choice that came too late is refused, and then its radio must not stay selected. */
+  function choose(option: HostedTiming) {
+    controller.choose(id, option);
+    for (const radio of panel.querySelectorAll<HTMLInputElement>('input[name=correction-timing]')) {
+      radio.checked = radio.value === timing;
+    }
+  }
+
+  async function changeTiming() {
+    controller.change();
+    await tick();
+    if (panel?.isConnected && view.changing) {
+      panel.querySelector<HTMLInputElement>('input[name=correction-timing]:checked')?.focus();
+    }
+  }
+
+  async function edit(trigger: HTMLButtonElement) {
+    if (locked) return;
+    controller.retract();
+    editing = !editing;
+    await tick();
+    if (editing && panel?.isConnected && [trigger, document.body].includes(document.activeElement as HTMLElement)) {
+      panel.querySelector<HTMLElement>('#provider-key:enabled')?.focus();
+    }
+  }
 </script>
 
-<div class="setup" bind:this={panel} data-step={step} data-source={view.source} data-proof={token}>
+<div class="setup" bind:this={panel}>
   <p role="status" tabindex="-1" bind:this={feedback}>
-    {#if operation}
-      {phases[operation.phase]} {providers[operation.provider]} {operation.source === 'dedicated' ? 'AI Correction' : 'Transcription'} key…
-    {:else if view.pending}
-      {view.pending === 'use' ? 'Activating AI Correction…' : 'Waiting for the OS key store…'}
-    {:else if view.reading || polish.state.reading}
-      Checking status…
-    {:else if view.message}
-      {view.message}
-    {:else if step === 'choose'}
-      {provider === 'anthropic' ? 'Haiku and Sonnet share one Anthropic AI Correction key.' :
-        provider === 'groq' ? 'Qwen and GPT-OSS share one Groq AI Correction key.' : 'Choose a Mistral key for AI Correction.'}
-    {:else}
-      {name} · {source} key{row?.presence === 'saved' ? ' saved' : ''}
-    {/if}
+    {#if view.pending}Activating AI Correction…
+    {:else if allowed && usable}Ready. Select {useLabel} to start AI Correction.
+    {:else if editing}{name} key for AI Correction
+    {:else if keys.progress()}{keys.progress()}
+    {:else if keys.state.reading || polish.state.reading}Checking status…
+    {:else}Key: {keyStates[keyState]}{/if}
   </p>
-  {#if view.error}
-    <p role="alert">{view.error}</p>
-  {:else if !view.pending && !operation && view.uncertain === provider}
-    <p role="alert">The {name} key may have changed. Inspect again before using or changing it.</p>
-  {/if}
-  {#key editing ? view.revision : token}
-    {#if operation}
-      {#if operation.phase === 'checking'}
-        <button type="button" data-operation={operation.operationId} data-token={token} disabled={!!view.cancelling || polish.locked()}
-          onclick={e => controller.cancel(e.currentTarget.dataset.operation, e.currentTarget.dataset.token)}>Cancel</button>
-      {:else}
-        <p>Wait for the key operation to finish.</p>
+  {#if view.error}<p role="alert">{view.error}</p>{/if}
+  {#if keys.state.unavailable || polish.state.localError === 'unreachable'}
+    <p role="alert">AI Correction status unavailable. Retry to check the current model and keys.</p>
+    <button type="button" disabled={keys.state.reading || polish.state.reading} onclick={polish.refresh}>Retry connection</button>
+  {:else}
+    {#if active && !view.changing}
+      <!-- The model already has its permission, shown above with Turn off and Revoke. -->
+      {#if usable}
+        <div class="actions"><button type="button" id="change-timing" disabled={blocked} onclick={changeTiming}>Change timing</button></div>
       {/if}
-    {:else if view.unavailable || polish.state.localError === 'unreachable'}
-      <p role="alert">AI Correction status unavailable. Retry to check the current model and keys.</p>
-      <button type="button" disabled={view.reading || polish.state.reading} onclick={polish.refresh}>Retry connection</button>
-    {:else if !view.pending && dedicated}
-      {#if step === 'choose'}
-        {#if dedicated.presence === 'invalid'}
-          <p role="alert">The {name} AI Correction key is invalid. Inspect it to replace or delete it.</p>
-        {:else if dedicated.presence === 'unavailable' && !view.error}
-          <p role="alert">Check OS key store access, then inspect the {name} key again.</p>
-        {/if}
-        <p>Echo checks the OS key store offline. This can’t verify API access.</p>
-        <button class="primary" type="button" disabled={blocked} data-token={token}
-          onclick={e => controller.inspect('dedicated', e.currentTarget.dataset.token)}>
-          {dedicated.presence === 'saved' || dedicated.presence === 'invalid' ? 'Manage' : 'Add'} AI Correction key
-        </button>
-        {#if provider !== 'anthropic'}
-          <div class="actions">
-            {#if hint === 'saved'}
-              <p>{name} key saved in Transcription · Read only</p>
-              <button type="button" data-reuse disabled={blocked} data-token={token}
-                onclick={e => controller.inspect('transcription', e.currentTarget.dataset.token)}>Reuse Transcription key</button>
-            {:else if hint === 'unknown'}
-              <p>Checking {name} Transcription key…</p>
-            {:else}
-              <p>{hint === 'missing' ? 'No ' + name + ' key saved in Transcription.' : name + ' Transcription key needs attention.'}</p>
-            {/if}
-            <button class="link" type="button" onclick={() => ctx.setActiveTab('providers')}>Open Transcription →</button>
-          </div>
-        {/if}
-      {:else if step === 'warn'}
-        <p role="alert">Inspecting this {name} key revokes consent for {polish.state.status?.hosted && models[polish.state.status.hosted.modelId].name}
-          {polish.state.status?.hosted?.active ? ' and stops hosted correction' : ''}. Continue?</p>
-        <div class="actions">
-          {@render cancel()}
-          <button type="button" data-token={token} disabled={blocked}
-            onclick={e => view.source && controller.inspect(view.source, e.currentTarget.dataset.token)}>Inspect key</button>
-        </div>
-      {:else if editing}
-        {#if step === 'replace'}
-          <p role="alert" id="replace-key">Replace the {name} AI Correction key for all its models? Echo can’t restore the old key.</p>
-        {/if}
-        <label>New {name} AI Correction key
-          <input type="password" autocomplete="off" autocapitalize="off" spellcheck="false" bind:this={field}
-            {@attach draft} aria-invalid={typed && !valid} aria-describedby="key-limit"
-            oninput={e => { typed = true; valid = validDraft(e.currentTarget.value); }} />
-        </label>
-        <p id="key-limit" class:error={typed && !valid}>Enter a nonempty key up to 4,096 UTF-8 bytes. Your OS may allow less. Echo saves it in your OS key store.</p>
-        <div class="actions">
-          {@render cancel()}
-          <button class="primary" type="button" data-token={token} disabled={!valid || blocked}
-            aria-describedby={step === 'replace' ? 'replace-key' : undefined}
-            onclick={e => controller.submit(e.currentTarget.dataset.token, field?.value)}>
-            {step === 'create' ? 'Save AI Correction key' : 'Confirm replacement'}
-          </button>
-        </div>
-      {:else if step === 'delete'}
-        <p role="alert" id="delete-key">Delete the {name} AI Correction key from your OS key store? This affects every {name} AI Correction model. You can’t undo it.</p>
-        <div class="actions">
-          {@render cancel()}
-          <button class="error" type="button" data-token={token} disabled={blocked} aria-describedby="delete-key"
-            onclick={e => controller.submit(e.currentTarget.dataset.token)}>Confirm deletion</button>
-        </div>
+    {:else if usable}
+      {#if reviewed && polish.state.editor.saved && polish.state.editor.preview}
+        <CorrectionDisclosure id="disclosure" model={id} {timing}
+          instructions={polish.state.editor.saved} language={polish.state.editor.preview.language} />
+      {/if}
+      {#if activeLocal}
+        <p>Stop {models[activeLocal].name} before using a hosted model.</p>
+      {:else if !reviewed}
+        <p>{polish.strength.dirty() ? 'Save or cancel your Strength changes before allowing access.' : 'Review saved instructions before allowing access.'}</p>
       {:else}
-        {#if row?.presence === 'saved'}
-          {#if polish.strength.canActivate() && polish.state.editor.saved && polish.state.editor.preview}
-            <CorrectionDisclosure id="disclosure" model={id} source={row.source}
-              instructions={polish.state.editor.saved} language={polish.state.editor.preview.language} />
-          {/if}
-          {#if activeLocal}
-            <p>Stop {models[activeLocal].name} before using a hosted model.</p>
-          {:else if !polish.strength.canActivate()}
-            <p>{polish.strength.dirty() ? 'Save or cancel your Strength changes before allowing access.' : 'Review saved instructions before allowing access.'}</p>
+        <fieldset aria-describedby={active ? 'timing-now' : undefined}>
+          <legend>Correction timing</legend>
+          {#each (['final', 'live'] as const) as option}
+            <label>
+              <input type="radio" name="correction-timing" id="timing-{option}" value={option} disabled={blocked}
+                checked={timing === option} aria-describedby="timing-{option}-help" onchange={() => choose(option)} />
+              {timings[option].name}
+            </label>
+            <p id="timing-{option}-help">{timings[option].help}</p>
+          {/each}
+        </fieldset>
+        {#if active}
+          <p id="timing-now">{models[id].name} stays on {timings[grantTiming(active)].name} until you allow and use another timing.</p>
+        {/if}
+      {/if}
+      <div class="actions">
+        {#if controller.cancellable()}
+          <button type="button" disabled={blocked} onclick={controller.reset}>Cancel</button>
+        {/if}
+        {#if !activeLocal && reviewed && controller.proposes()}
+          {#if allowed}
+            <button class="primary" type="button" data-token={token} disabled={blocked} aria-describedby={describedBy}
+              onclick={e => controller.activate(e.currentTarget.dataset.token)}>{useLabel}</button>
           {:else}
-            <button class="primary" type="button" data-token={token} disabled={blocked} aria-describedby="disclosure"
-              onclick={e => controller.activate(e.currentTarget.dataset.token)}>
-              {step === 'use' ? 'Use ' + models[id].name : 'Allow ' + models[id].name + ' with the ' + name + ' ' + source + ' key'}
-            </button>
+            <button class="primary" type="button" data-token={token} disabled={blocked} aria-describedby={describedBy}
+              onclick={e => controller.allow(e.currentTarget.dataset.token)}>{timing === 'live' ? 'Allow drafts and final text' : `Allow ${models[id].name}`}</button>
           {/if}
-        {:else}
-          <p role="alert">Invalid {name} AI Correction key. Replace or delete it to continue.</p>
         {/if}
-        <div class="actions">
-          {#if step === 'manage'}
-            <button type="button" data-edit="replace" data-token={token} disabled={blocked}
-              onclick={e => controller.edit('replace', e.currentTarget.dataset.token)}>Replace</button>
-            <button type="button" data-edit="delete" data-token={token} disabled={blocked}
-              onclick={e => controller.edit('delete', e.currentTarget.dataset.token)}>Delete</button>
-          {:else if step === 'consent' && view.source === 'dedicated'}
-            <button type="button" data-token={token} disabled={blocked}
-              onclick={e => controller.inspect('dedicated', e.currentTarget.dataset.token)}>Manage AI Correction key</button>
-          {/if}
-          {@render cancel()}
-        </div>
-      {/if}
+      </div>
+    {:else if !keys.chosen(use)}
+      <p>Select {action}, then compare your Groq keys to choose one for AI Correction.</p>
+    {:else if keyState === 'invalid' && keys.refusedForSpeech(use)}
+      <p>{name} refused this key for Transcription. Select Check key in Transcription or replace the key before you allow access.</p>
+    {:else if keyState === 'invalid' || keys.access(use) === 'denied'}
+      <p>Check or replace the {name} key before you allow access.</p>
     {/if}
-  {/key}
+    <div class="actions">
+      <button type="button" aria-label="{action} for {name}" aria-expanded={editing} disabled={locked}
+        onclick={e => edit(e.currentTarget)}>{action}</button>
+      {#if !editing && operation?.phase === 'checking'}
+        <button type="button" data-operation={operation.operationId} disabled={!!keys.state.cancelling || polish.locked()}
+          onclick={e => {
+            controller.cancelInspection();
+            void keys.cancel(e.currentTarget.dataset.operation);
+          }}>Cancel</button>
+      {/if}
+      {#if keys.shared(use)}
+        <button class="link" type="button" onclick={() => ctx.setActiveTab('providers')}>Open Transcription →</button>
+      {/if}
+    </div>
+    {#if editing}<div oninput={controller.retract}><KeyEditor {use} oncancel={controller.cancelInspection} /></div>{/if}
+  {/if}
   {#if polish.state.status?.operationId}<p>Wait for local setup to finish before changing keys or activating AI Correction.</p>{/if}
 </div>
-
-{#snippet cancel()}
-  <button type="button" data-cancel data-token={token} disabled={blocked}
-    onclick={e => controller.cancelEdit(e.currentTarget.dataset.token)}>Cancel</button>
-{/snippet}
 
 <style>
   .setup { display: grid; grid-template-columns: minmax(0, 1fr); gap: 9px; }
   .actions { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; }
-  p, label { margin: 0; color: var(--echo-fg-2); font: var(--t-meta); }
+  .actions:empty { display: none; }
+  /* Room for the focus outline when scrolling stops at a button. */
+  .actions button { scroll-margin: 6px; }
+  fieldset { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; min-width: 0; margin: 0; padding: 0; border: 0; }
+  legend { padding: 0; color: var(--echo-fg); font: var(--t-label); }
+  label { display: flex; align-items: center; gap: 7px; min-height: 32px; color: var(--echo-fg); font: var(--t-label); cursor: pointer; }
+  label:has(:disabled) { opacity: .55; cursor: not-allowed; }
+  input { flex: none; margin: 0; accent-color: var(--tone-record); }
+  input:focus-visible { outline: 2px solid var(--tone-record); outline-offset: 2px; }
+  p { margin: 0; color: var(--echo-fg-2); font: var(--t-meta); overflow-wrap: anywhere; }
   [role=status] { color: var(--echo-fg); }
-  [role=alert], .error { color: var(--tone-error-text); }
+  [role=alert] { color: var(--tone-error-text); }
   [role=status]:focus-visible { outline: 2px solid var(--tone-record); outline-offset: 2px; }
-  input { display: block; width: 100%; margin-top: 4px; padding: 8px 10px; border: 0; border-radius: var(--r-control); background: var(--echo-well); box-shadow: inset 0 0 0 1px var(--echo-hairline); font: var(--t-label); color: var(--echo-fg); }
 </style>

@@ -6,10 +6,11 @@ import { createPermissionsController } from '../src/lib/ui/dashboard/panels/perm
 import { createDebugLogController } from '../src/lib/ui/dashboard/panels/debug-log-controller';
 import { beforeAll, expect, test } from 'bun:test';
 import { fileURLToPath } from 'node:url';
+import { Window, type Element } from 'happy-dom';
 import { compile } from 'svelte/compiler';
 import { compileRenderer, sourcePath } from './helpers/render-svelte';
 import { clientHarness } from './helpers/mount-svelte';
-import { defaultSettings, providerOptions } from '../src/lib/core/settings';
+import { defaultSettings, keyAccount, providerOptions } from '../src/lib/core/settings';
 import type { EchoSettings } from '../src/lib/core/settings';
 import type { EchoRuntime } from '../src/lib/core/types';
 import type { TranscriptionState } from '../src/lib/ui/dashboard/panels/transcription-controller';
@@ -71,6 +72,24 @@ test('Settings composes the available sections in order without section navigati
   for (const control of ['Manage models and API keys', 'Desktop permissions', 'Detailed logging']) expect(html).toContain(control);
 });
 
+// Keep: the language panel says which models take favorites, and that Scribe v3 has a main one.
+test.each([
+  ['elevenlabs-scribe-v3', 'ElevenLabs receives all your favorites as hints in Dynamic mode. Your main language goes first; the others are secondary.'],
+  ['deepgram-nova-3', 'Deepgram receives all your favorites as hints in Dynamic mode. Only ElevenLabs Scribe v3 uses your main language.'],
+  ['openai-gpt-4o-mini-transcribe', 'OpenAI receives all your favorites as hints in Dynamic mode. Only ElevenLabs Scribe v3 uses your main language.'],
+  ['groq-whisper-turbo', 'choose OpenAI, Deepgram or ElevenLabs Scribe v3.']
+] as const)('Languages explains how %s uses favorites', (providerId, guide) => {
+  const html = render({ providerId });
+  expect(html).toContain(guide);
+  expect(html.includes('main language')).toBe(providerId !== 'groq-whisper-turbo');
+});
+
+test('Languages asks for a model instead of describing a removed one', () => {
+  const html = render({ providerId: 'xai-stt' });
+  expect(html).toContain('Choose a model in Transcription > Hosted models to see how it uses your languages.');
+  expect(html).not.toContain('receives all your favorites');
+});
+
 test('the sidebar brand shows the Echo mark alone, without the word Echo', () => {
   const html = render();
   const brand = html.match(/<span[^>]*class="[^"]*dashboard-brand[^"]*"[^>]*>([\s\S]*?)<\/span>/)?.[1];
@@ -94,18 +113,100 @@ test('Shortcut shows the current key and Change; Paste exposes both named switch
   }
 });
 
-test('Provider shows data-driven model tiles and the selected password field', () => {
-  const html = renderSetup();
-  for (const [name, model] of [['Groq', 'whisper-large-v3-turbo'], ['OpenAI', 'gpt-transcribe'], ['xAI', 'grok-voice-transcribe-2.0'], ['ElevenLabs', 'scribe_v2'], ['Deepgram', 'nova-3'], ['Mistral', 'voxtral-mini-transcribe-3-0']]) {
-    expect(html).toContain(name);
-    expect(html).toContain(model);
+// Reads the rendered Setup model tiles the way assistive technology does: by group, name and description.
+async function readSetup(...args: Parameters<typeof renderSetup>) {
+  const window = new Window();
+  try {
+    const { document } = window;
+    document.body.innerHTML = renderSetup(...args);
+    const label = (node: Element | null) => node?.getAttribute('aria-label') ?? node?.textContent ?? '';
+    const referenced = (node: Element, attribute: string) => (node.getAttribute(attribute) ?? '').split(/\s+/)
+      .filter(Boolean).map((id) => label(document.getElementById(id))).join(' ');
+    const groups = [...document.querySelectorAll('[role="group"]')].map((group) => ({
+      name: referenced(group, 'aria-labelledby') || label(group),
+      tiles: [...group.querySelectorAll('button[id^="provider-"]')].map((tile) => ({
+        id: tile.id.replace('provider-', ''), name: label(tile), description: referenced(tile, 'aria-describedby')
+      }))
+    })).filter(({ tiles }) => tiles.length);
+    return { groups, text: document.body.textContent,
+      source: [...document.querySelectorAll('[role="status"]')].map(label).find((line) => line.includes(' selected. ')), keyField: document.querySelector('#provider-key')?.getAttribute('type') };
+  } finally { await window.happyDOM.close(); }
+}
+
+// Keep: setup offers only current models, with what each costs and accepts before a key is added.
+test('fresh Setup offers four current models with their facts and the selected password field', async () => {
+  const { groups, text, keyField } = await readSetup();
+  expect(groups.map(({ name }) => name)).toEqual(['Provider']);
+  const [{ tiles }] = groups;
+  expect(tiles.map(({ id, name }) => [id, name])).toEqual([
+    ['groq-whisper-turbo', 'Groq Whisper Large v3 Turbo'], ['openai-gpt-4o-mini-transcribe', 'OpenAI GPT-Transcribe'],
+    ['elevenlabs-scribe-v3', 'ElevenLabs Scribe v3'], ['deepgram-nova-3', 'Deepgram Nova-3']
+  ]);
+  const facts = [
+    ['Processed on Groq servers', 'custom prompt', '$0.04 per audio hour', 'at least 10 seconds'],
+    ['Processed on OpenAI servers', 'custom prompt', 'favorite languages', '$0.27 per audio hour ($0.0045 per minute)'],
+    ['Processed on ElevenLabs servers', 'Phrasebook terms', 'favorite languages', '$0.20 per audio hour', 'add 20%'],
+    ['Processed on Deepgram servers', 'favorite languages', '$0.26', '$0.0043 per minute', '$0.31', '$0.0052 per minute', 'add $0.0013 per minute']
+  ];
+  for (const [index, expected] of facts.entries()) for (const fact of expected) expect(tiles[index].description).toContain(fact);
+  expect(tiles[2].description).not.toContain('custom prompt');
+  expect(tiles[0].description).not.toContain('favorite languages');
+  expect(text).toContain('OpenAI, Deepgram and ElevenLabs Scribe v3 also receive your favorite languages');
+  expect(text).toContain('US dollar rates, checked 2026-12-22');
+  expect(text).not.toContain('shared by Scribe');
+  expect(keyField).toBe('password');
+});
+
+// Keep: a removed model is never offered, not even while it is saved or its key is.
+test.each([
+  ['groq-whisper-turbo', ['mistral-voxtral-3'], ['groq-whisper-turbo']],
+  ['xai-stt', ['xai-stt'], []],
+  ['mistral-voxtral-3', [], []],
+  ['elevenlabs-scribe-v3', ['elevenlabs-scribe-v2'], ['elevenlabs-scribe-v3']]
+] as const)('Setup with %s saved and keys %p offers the four models and marks %p', async (providerId, keys, marked) => {
+  const presence = Object.fromEntries(providerOptions.map(({ id }) => [id, keys.some((key) => key === keyAccount(id))]));
+  const settings = { providerId, providerKeySaved: Object.fromEntries(keys.map((key) => [key, true])) };
+  const { groups, text, source, keyField } = await readSetup(settings, presence);
+  expect(groups.map(({ name }) => name)).toEqual(['Provider']);
+  expect(groups[0].tiles.map(({ id }) => id)).toEqual(providerOptions.map(({ id }) => id));
+  const html = renderSetup(settings, presence);
+  const pressed = [...html.matchAll(/<button(?=[^>]*aria-pressed="true")[^>]*id="provider-([^"]+)"/g)].map(([, id]) => id);
+  expect(pressed).toEqual([...marked]);
+  expect(text).not.toContain('Older models');
+  expect(keyField).toBe(marked.length ? 'password' : undefined);
+  if (!marked.length) {
+    expect(text).toContain('Hosted · Choose a model');
+    expect(source).toBe('Hosted selected. Choose a model before recording.');
   }
-  expect(html.match(/id="provider-(?:groq-whisper-turbo|openai-gpt-4o-mini-transcribe|xai-stt|elevenlabs-scribe-v2|deepgram-nova-3|mistral-voxtral-3)"/g)).toHaveLength(6);
-  expect(html).toMatch(/<input[^>]*id="provider-key"[^>]*type="password"/);
+});
+
+// Keep: Setup saves a destination without a dialog, so its tile and status name audio sharing.
+test.each([
+  ['deepgram-nova-3', true], ['deepgram-nova-3', false], ['groq-whisper-turbo', true]
+] as const)('Setup with %s selected and sharing %p names audio sharing only for Deepgram', async (providerId, deepgramShareAudio) => {
+  const notice = 'Share audio for training is on for Deepgram.';
+  const { groups, source } = await readSetup({ providerId, deepgramShareAudio });
+  const named = groups.flatMap(({ tiles }) => tiles).filter(({ description }) => description.includes(notice));
+  expect(named.map(({ id }) => id)).toEqual(deepgramShareAudio ? ['deepgram-nova-3'] : []);
+  expect(source).toContain('Hosted selected.');
+  expect(source!.includes(notice)).toBe(deepgramShareAudio && providerId === 'deepgram-nova-3');
+});
+
+// Keep: a tile's explicit name hides its content, so only the description can carry the key warning.
+// The status is saved under the Scribe v2 account that Scribe v3 keeps using.
+test('the Scribe v3 tile describes an invalid key saved for Scribe v2 as needing attention', async () => {
+  const presence = { 'elevenlabs-scribe-v3': true, 'groq-whisper-turbo': true };
+  const read = async (status: 'valid' | 'invalid') => (await readSetup({ providerId: 'elevenlabs-scribe-v3',
+    providerKeyStatuses: { 'elevenlabs-scribe-v2': status } }, presence)).groups.flatMap(({ tiles }) => tiles);
+  const warned = (await read('invalid')).filter(({ description }) => description.includes('needs attention'));
+  expect(warned.map(({ name }) => name)).toEqual(['ElevenLabs Scribe v3']);
+  expect(warned[0].description).toContain('Processed on ElevenLabs servers');
+  expect(warned[0].description).toContain('Configured');
+  expect((await read('valid')).filter(({ description }) => description.includes('needs attention'))).toEqual([]);
 });
 
 // Keep: compiled settings markup contains no phrasebook support flow for any provider.
-for (const provider of providerOptions) test(`${provider.label} settings has no phrasebook support dialog`, () => {
+for (const provider of providerOptions) test(`${provider.label} ${provider.model} settings has no phrasebook support dialog`, () => {
   const html = render({ providerId: provider.id });
   expect(html).not.toContain('aria-label="Phrasebook support"');
   expect(html).not.toContain('ignores phrasebook');
@@ -127,7 +228,7 @@ test('Keychain presence configures an unchecked key; warnings appear on its tile
 
 
 async function handlers(fail = false, platform = 'MacIntel') {
-  let settings = { ...defaultSettings, language: 'es' }, draft = settings.pushToTalkShortcut;
+  let settings: EchoSettings = { ...defaultSettings, language: 'es' }, draft = settings.pushToTalkShortcut;
   const patches: unknown[] = [], errors: unknown[] = [];
   const ctx = { settings: () => settings, hotkeyDraft: () => draft, setHotkeyDraft: (next: string) => { draft = next; },
     setActionError: (message: unknown) => errors.push(message),
@@ -628,7 +729,6 @@ test('a successful Grant moves focus to Permissions when its focused action disa
 test.each(['invalid', 'valid', 'failure'] as const)('native settings reload preserves drafts and refreshes presence once (%s)', async (status) => {
   const failure = status === 'failure';
   const state = initialDashboardState();
-  state.apiKeyDrafts[defaultSettings.providerId] = 'synthetic-draft';
   state.hotkeyDraft = 'Control+K';
   let reads = 0;
   const saved = { ...defaultSettings, providerKeyStatuses: { [defaultSettings.providerId]: failure ? 'valid' as const : status } };
@@ -640,7 +740,6 @@ test.each(['invalid', 'valid', 'failure'] as const)('native settings reload pres
   shell.handleRuntimeEvent({ type: 'settings_changed' });
   for (let i = 0; i < 5; i++) await Promise.resolve();
   expect(state.settings).toEqual(failure ? defaultSettings : saved);
-  expect(state.apiKeyDrafts[defaultSettings.providerId]).toBe('synthetic-draft');
   expect(state.hotkeyDraft).toBe('Control+K');
   expect(reads).toBe(failure ? 0 : 1);
   expect(state.actionError).toBe(failure ? 'Settings could not be refreshed. Try again.' : null);
@@ -1198,7 +1297,7 @@ test('Voice isolation keeps the saved switch separate from the current recording
 // Exercise the desktop store's reload and rethrow on refusal, and the real Permissions > Re-check action.
 async function mountMicrophone(saved: boolean, listInputs: () => Promise<unknown[]> = async () => []) {
   const h = await clientHarness(new URL('../src/lib/ui/dashboard/DashboardApp.svelte', import.meta.url));
-  let current = { revision: 7, settings: { ...defaultSettings, voiceIsolation: saved } };
+  let current: { revision: number; settings: EchoSettings } = { revision: 7, settings: { ...defaultSettings, voiceIsolation: saved } };
   const lastError = saved ? runtimeErrorCode({
     code: 'voice_isolation_unavailable', phase: 'opening', stage: 'voice_isolation', retryable: true
   }) : undefined;

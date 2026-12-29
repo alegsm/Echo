@@ -26,11 +26,25 @@ Background mode adds two behaviors that reach outside a checkout. Read both befo
 - **Single instance.** Echo allows one running copy per app identifier. After a packaged Echo of this version has started, `bun run tauri:dev` with the same identifier (`app.echostt.desktop`) hands its launch to the packaged Echo through the single-instance plugin and exits, so no development window opens. Quit the packaged Echo first, from the tray's **Quit Echo** or, on macOS, with Cmd+Q while its dashboard is open. With the dashboard hidden, Echo is out of the Dock and Cmd+Tab, so use **Quit Echo**. A running development build does the same to a packaged launch. A development build also writes a real login item for its own executable if you turn on **Start Echo at login**. Turn it off before you quit.
 - **Settings downgrade.** Quit Echo and back up [`echo.sqlite3`](../README.md#locations) before using a new build. Restore a backup from the target version before downgrading. Echo 0.3.2 rejects newer keys such as `runInBackground` and `launchAtLogin`. Removing those keys alone cannot undo later Local settings.
 
+Echo keeps a saved Scribe v2, xAI or Mistral choice as it was until you choose a model, so an older build such as 0.5.2 can still open it. Choosing **Got it** in the Scribe v3 notice, or choosing Scribe v3 yourself, saves Scribe v3.
+
+Before downgrading to a build without Scribe v3, choose Groq, OpenAI or Deepgram, with its key saved, in Transcription > Hosted models in the newer build. Confirm the switch if Local is active, and wait for the save. You can then select Local again if the older build supports your saved Local choice. Otherwise restore a backup from the target version. Quit Echo before opening the older build. An xAI or Mistral key that Echo deleted does not come back with a backup, so add it again in the older build. An older build rejects a saved Scribe v3 destination and stops before it opens a window, even with Local active. If it already did, reopen the newer build and follow these steps, or restore a backup from the target version. History rows from Scribe v3 stay readable. Other downgrade restrictions still apply.
+
+Echo 0.5.2 ignores the `provider_credentials` table, so a downgrade needs no key steps. That build uses the original Transcription accounts and its own AI Correction keys. If you chose the AI Correction key for Groq, Transcription in 0.5.2 uses the Transcription key again. The choice returns when a newer build opens the same database. A key that you replaced or removed doesn’t come back. See [provider key records](architecture.md#provider-key-records).
+
 Before downgrading to a build without Recording sounds, enable sounds in Settings > Microphone, set Volume to 50%, then switch sounds off. Wait for each save before quitting. Verify that the settings row omits both `recordingSounds` and `recordingSoundVolume` and retains unrelated settings. See the [tone replacement guide](../src-tauri/assets/sounds/README.md) for file requirements and the offline check.
 
 Before downgrading to a build without input selection, choose **System default** in Settings > Microphone in the newer build. Verify that the settings row omits `microphoneInput`, then quit Echo. Older builds reject that key. Keep the backup and follow the other downgrade steps.
 
 Before downgrading to a build without Voice isolation, turn it off in Settings > Microphone in the newer build. This removes `voiceIsolation` from the saved row. Older builds reject that key. Other downgrade restrictions still apply.
+
+Before downgrading to a build without these model settings, turn off Keep filler words and Share audio for training in Transcription > Hosted models in the newer build. Wait for each save, quit Echo, and verify the settings row omits `scribeKeepFillers` and `deepgramShareAudio`. Older builds reject those keys.
+
+Before downgrading to a build without the [Hosted fallback](architecture.md#hosted-fallback), set **Local fallback** to **None** in Transcription > Hosted models in the newer build. Only the active Hosted model shows it, so while Local is active choose **Switch to Hosted** in Transcription > Local models first. That needs no saved key. Wait for the save, quit Echo, and verify the settings row omits `hostedFallback`. An older build rejects that key and stops before it opens a window. If it already did, reopen the newer build and clear the fallback, or restore a backup from the target version. The `transcript_fallbacks` table can stay: older builds ignore it and still read, delete and clear those History rows. Other downgrade restrictions still apply.
+
+Before downgrading to a build without [live dictation](architecture.md#live-dictation), the saved Scribe mode must be Regular. In the newer build on a Mac, open **Transcription > Hosted models** and set **Scribe mode** to **Regular**. Wait until Regular shows as selected, then quit Echo and check that the settings row holds no `scribeMode`. If the key is still there, restore a backup from the target version, or remove `scribeMode` from the `value_json` of that row. An older build rejects the key and stops before it opens a window. It leaves the row as it was. History rows with the model `scribe_v3_live` stay readable. Other downgrade restrictions still apply.
+
+Before downgrading to a build without Nova-3 Live, the saved Nova-3 mode must be Regular as well. In the newer build on a Mac, open **Transcription > Hosted models** and set **Nova-3 mode** to **Regular**. Wait until Regular shows as selected, then quit Echo and check that the settings row holds no `deepgramMode`. Do the same before you go back to a build that runs Nova-3 Live but has no **Nova-3 mode**: it would keep streaming with a stored `live`, without a way to turn it off. If the key is still there, restore a backup from the target version, or remove `deepgramMode` from the `value_json` of that row. An older build rejects the key and stops before it opens a window. It leaves the row as it was. History rows with the model `nova-3-live` stay readable. Other downgrade restrictions still apply.
 
 For a downgrade to the immediate predecessor of Languages, first open Settings → Languages in the newer build. Leave Dynamic by choosing Automatic or Fixed. If the Fixed menu includes a saved tag outside the ten standard choices, restore it as Fixed. Remove every favorite. Quit Echo and verify the settings JSON in `echo.sqlite3` has no `languageMode`, `favoriteLanguages` or `unlistedLanguage` keys. This preserves History. Older destination restrictions still apply. Downgrading cannot recall information already sent.
 
@@ -345,25 +359,27 @@ Marks are buffered in arrival order and written only after two quiet seconds onc
 
 ## Performance acceptance
 
-[perf-budgets.json](../scripts/perf-budgets.json) holds the inclusive size limits checked by [perf-sizes.ts](../scripts/perf-sizes.ts) and the inclusive macOS runtime limits checked by [perf-runtime.ts](../scripts/perf-runtime.ts). The size limits are alarms, not targets: each sits well above the current size, so a feature has room and only accidental growth fails the check, such as a lost release profile setting or a heavy dependency. The runtime limits are the performance budgets themselves, so a figure can be over its limit on a normal day; treat that as a finding to look into.
+[perf-sizes.ts](../scripts/perf-sizes.ts) reports artifact sizes in bytes and sets no size limit. [perf-budgets.json](../scripts/perf-budgets.json) holds the inclusive macOS runtime limits checked by [perf-runtime.ts](../scripts/perf-runtime.ts). The runtime limits are the performance budgets, so a figure can be over its limit on a normal day; treat that as a finding to look into.
 
-| Metric | Scope | Limit (bytes) |
-| --- | --- | --- |
-| `frontendBytes` | `.js` and `.css` files under `build/` | 500,000 |
-| `macMainBytes` | `Contents/MacOS/echo` in `Echo.app` | 16,000,000 |
-| `macBundleBytes` | Regular files in `Echo.app` | 20,000,000 |
+| Metric | Scope |
+| --- | --- |
+| `frontendBytes` | `.js` and `.css` files under `build/` |
+| `macMainBytes` | `Contents/MacOS/echo` in `Echo.app` |
+| `macBundleBytes` | Regular files in `Echo.app`, helpers included |
 
-Run the frontend check after `bun run build` (the `web` job in [ci.yml](../.github/workflows/ci.yml) runs the same command):
+Run the frontend report after `bun run build` (the `web` job in [ci.yml](../.github/workflows/ci.yml) runs the same command):
 
 ```sh
 bun scripts/perf-sizes.ts --frontend build
 ```
 
-Run the macOS check by hand after `bun run tauri:build --bundles app`, because CI builds no macOS app bundle:
+Run the macOS report by hand after `bun run tauri:build --bundles app`, because CI builds no macOS app bundle:
 
 ```sh
 bun scripts/perf-sizes.ts --macos-app src-tauri/target/release/bundle/macos/Echo.app
 ```
+
+Each metric prints as `<name> bytes=<count>` on its own line, and the script exits 0 at any size. It skips symbolic links inside the directory. It prints an error and exits 2 when the arguments are wrong, or when the given path is missing, unreadable, a symbolic link or not a directory. A build without `.js` or `.css` files and an app without a regular `Contents/MacOS/echo` file fail the same way.
 
 | Metric | Scope | Limit |
 | --- | --- | --- |
@@ -383,7 +399,7 @@ bun scripts/perf-runtime.ts ~/Library/Logs/app.echostt.desktop/Echo*.log
 
 Stop to delivery includes the provider's response time, so a slow network can put it over. On macOS, [overlay_recycle.rs](../src-tauri/src/services/overlay_recycle.rs) arms an idle overlay reload when the overlay web process reaches 200 MiB. The script does not cover idle CPU, wakeups or launch time.
 
-Change a limit only by editing [perf-budgets.json](../scripts/perf-budgets.json) in a reviewed change. A feature that needs more room raises its limit in the same change.
+Change a runtime limit only by editing [perf-budgets.json](../scripts/perf-budgets.json) in a reviewed change. A feature that needs more room raises its limit in the same change.
 
 ## Local AI Correction request capacity
 
@@ -396,6 +412,16 @@ cargo test --offline --manifest-path src-tauri/Cargo.toml --locked --lib local_c
 The test serializes bilingual and escape-heavy targets of 384, 512, 640 and 768 UTF-8 bytes using Low and only the current target. ONIVO uses Dynamic instructions. S1-mini uses its required English hint. Each row reports serialized bytes, remaining space in the 1,392-byte request budget, wire fit and fit under the production target cap. Group counts and word coverage come from the production release planner.
 
 The [prompt tests](../src-tauri/src/services/polish/tests.rs) also check that both presets fit Custom and that the longest allowed instructions leave room for 384 ordinary transcript bytes on every eligible route. Escaping can push a shorter target over budget. These measurements cover request size and grouping only. They cannot establish model quality, response length or inference time.
+
+## Hosted AI Correction limits
+
+The [limit tests](../src-tauri/src/services/polish/tests/hosted/limits.rs) cover the [hosted limits](architecture.md#final-ai-correction-pass) for all three models with a mock transport and virtual time. They need no key, network or account.
+
+```sh
+cargo test --offline --manifest-path src-tauri/Cargo.toml --locked --lib hosted::limits
+```
+
+They check English, Spanish, mixed, accented and emoji texts at 4,096, 4,097, 8,176 and 8,177 bytes, quote-heavy and backslash-heavy texts around the room for their escaped answer, the output caps, the request limit, the reply limit, and a lookup, request or reply that stalls until 30 seconds have passed. The [dictation tests](../src-tauri/src/commands/stt/segments_tests/fallback_delivery/correction.rs) check History, the one delivery and the notice, those of a stalled correction on a paused clock and the others on a real one. These tests use synthetic replies. They cannot show how long a provider takes, what it charges, or that it accepts these output caps.
 
 ## Required checks
 
@@ -420,7 +446,7 @@ Extract every `(selector, property)` pair from `build/**/*.css` in both builds a
 
 ## CI
 
-The checked-in [CI workflow](../.github/workflows/ci.yml) runs on manual dispatch only; nothing runs on pushes or pull requests. Start it from the Actions tab and run the [required checks](#required-checks) locally before submitting a change. Its frontend job installs, checks, tests, builds, checks the [frontend size budget](#performance-acceptance) and audits dependencies. Separate macOS, Windows and Linux jobs run native formatting, Clippy and tests, in parallel with the frontend job. The Linux job also runs the X11 integration test under Xvfb. A separate Windows job runs `bun run tauri build --ci --no-bundle`, and a cargo-deny job checks Rust advisories, licenses, duplicate versions and sources against `src-tauri/deny.toml`.
+The checked-in [CI workflow](../.github/workflows/ci.yml) runs on manual dispatch only; nothing runs on pushes or pull requests. Start it from the Actions tab and run the [required checks](#required-checks) locally before submitting a change. Its frontend job installs, checks, tests, builds, reports the [frontend size](#performance-acceptance) and audits dependencies. Separate macOS, Windows and Linux jobs run native formatting, Clippy and tests, in parallel with the frontend job. The Linux job also runs the X11 integration test under Xvfb. A separate Windows job runs `bun run tauri build --ci --no-bundle`, and a cargo-deny job checks Rust advisories, licenses, duplicate versions and sources against `src-tauri/deny.toml`.
 
 CI uploads no package artifact and publishes no release. Its Windows build check does not create an installer. Passing CI proves neither signing and notarization nor physical microphone, shortcut or paste behavior. Branch protection determines required checks.
 
@@ -450,6 +476,8 @@ Manual workflow runs perform the full age audit; compare a change against its ba
 
 CI uses `bun audit --audit-level=moderate`: moderate, high and critical npm advisories block it. From `src-tauri`, run `cargo deny --locked --config deny.toml check` for advisories, licenses, duplicate versions and dependency sources. [SECURITY](../SECURITY.md#accepted-dependency-exceptions) records accepted exceptions and their rationale. The Cargo policy lives in [deny.toml](../src-tauri/deny.toml).
 
+The live transcription socket uses `tokio-tungstenite` 0.30.0 with default features off and only `handshake` on, so the crate opens no connection and brings no TLS of its own. [transport.rs](../src-tauri/src/providers/live/transport.rs) opens the connection with Tokio and `tokio-rustls`, using the rustls version, `ring` provider and `webpki-roots` certificates that `reqwest` already locks for the HTTP client. `tokio-rustls` and `webpki-roots` are direct dependencies only so that Echo can name them. Update them together with `reqwest`; a test fails when a second version of `rustls`, `tokio-rustls`, `ring` or `webpki-roots` is locked, when the live socket trusts other roots than `webpki-roots`, or when the two clients offer different cipher suites, key exchange groups, signature algorithms or TLS versions. The test does not compare the rest of the TLS handshake. The `log` dependency sets `max_level_info` and `release_max_level_info`, so in every build the `log` macros compile to nothing below Info. The WebSocket library writes the upgrade request, API key included, at trace level and the provider's close reason at debug level, both through these macros. The levels do not cover a crate that calls a logger directly; of the locked crates the socket uses, only `tungstenite` and `tokio-tungstenite` write to `log`, and neither calls a logger directly. An assertion in [lib.rs](../src-tauri/src/lib.rs) stops every build that would allow those levels again. After changing any of these, run `bun scripts/verify-dependency-age.ts --base <reviewed-base-commit>` and, from `src-tauri`, `cargo deny --locked --config deny.toml check`. Every build compiles the socket, and only a [live dictation](architecture.md#live-dictation) opens it. The adapter writes its messages with `base64`, which other dependencies had already locked.
+
 Keep bundled font license and source records with their assets.
 
 ## Physical acceptance
@@ -470,6 +498,82 @@ On Linux, use two same-model USB microphones with distinct serial numbers. Conne
 Use a packaged build on each target OS. Follow [the product quick start](../README.md#quick-start), then test ordinary speech, tap and hold, immediate re-press, repeated short and long recordings, recording after idle, cancellation during capture and transcription, provider failure and device disconnect. Confirm that each attempt releases the microphone and that the next attempt can acquire it.
 
 Review History, Copy, cancelled and confirmed deletion, clearing and retention. Check Phrasebook add, search and removal, permission recovery and Check key. A valid transcript must remain available if persistence or insertion fails. Test the actual foreground paste targets, held modifiers, concurrent clipboard copies and clipboard managers used for acceptance.
+
+On Apple silicon with both [local helpers](#optional-apple-speech-test-bundle), choose each kind of [local fallback](../README.md#local-fallback) in Transcription > Hosted models. Check the pair in **Next recording**, long language names, keyboard selection and VoiceOver in 760 by 560 and 980 by 760 windows. With a disposable provider account, reject the key and confirm that the dictation finishes locally, the key notice stays and three fallbacks in a row show “Hosted needs attention”. Check that None survives a restart. On an Intel Mac, Windows and Linux, confirm that the card says fallback isn’t available.
+
+[Scribe v3 Live](../README.md#scribe-v3-live) needs the owner's signed Mac build and a real ElevenLabs account, because automated tests reach no provider. Every step below that dictates sends audio and costs money.
+
+1. Inspect the Scribe v3 card, Setup, the switch from Local to Hosted and the notice about the move from Scribe v2, in both themes and in 760 by 560 and 980 by 760 windows. Inspect the overlay at 80 by 80, 380 by 80 and 380 by 210. Check keyboard use of **Scribe mode** with Tab, the arrow keys and Space, visible focus, VoiceOver, contrast and reduced motion.
+2. Check that Regular is selected at first, with its rate and without the notice. Choose **Live** and check the Live rate, the notice and the name in **Next recording**. Restart Echo and check that Live stayed.
+3. Turn on **Debug log**. Dictate one short word, then for one second, then for more than 25 seconds in two languages, with a pause and a repeated word. The overlay must show listening while it connects, then words that settle and are revised.
+4. Confirm the TLS connection and that ElevenLabs accepts the documented fields: model, filler choice, key terms and secondary languages. Repeat with **Keep filler words** on and with another language mode.
+5. For each dictation, record the time from stop to paste and the count of unrequested commits in the `live_session` line. No signed build has measured that count yet.
+6. Check that History holds one entry named ElevenLabs Scribe v3 Live and that Echo pasted once. Check the double tap, which must send nothing for its two presses, and a local fallback after a lost network.
+7. Return to **Regular** and check the rate, the name and one recorded dictation. Compare the billed seconds with the account.
+
+[Nova-3 Live](../README.md#nova-3-live) needs the owner's signed Mac build, because automated tests reach no provider. The first part of this walk sends nothing. The second part is an optional trial that costs money on a real Deepgram account. Record names, counts and times, never keys or what was said. [Live session diagnostics](architecture.md#live-session-diagnostics) explains each field of the `live_session` line.
+
+Before you start, check that the overlay offers no **Retry locally**. A change of mode, model, source or fallback discards every pending Local retry. Finish or dismiss it, or wait until its countdown ends.
+
+Look first. Don't dictate in this part, and don't press **Check key**, which sends a short silent recording to Deepgram. This part leaves the active model as it is.
+
+1. On the Nova-3 card, turn **Share audio for training** off. If you never chose a mode, check that Regular is selected. Echo keeps an earlier choice, so if Live is selected, choose **Regular**. Check the Regular rate and that no notice shows. Then choose **Live** and check the Live rate with its date and the notice. The mode alone doesn't activate Nova-3: **Next recording** names Deepgram Nova-3 Live only if Nova-3 is already the active Hosted model. Restart Echo and check that Live stayed.
+2. Change **Scribe mode** and check that each card keeps its own choice, price and notice. Then set **Scribe mode** back.
+3. Check **Nova-3 mode** with Tab, the arrow keys, Space, the mouse and VoiceOver, at 760 by 560 and 980 by 760. After a keyboard choice, the selected mode keeps the focus and a visible ring. The ring goes when the focus leaves. A mouse choice must not scroll the page. Repeat with macOS in light and in dark appearance. Echo's dashboard uses Chalk in both. **Choose Live again when you finish**, and check that the card shows the Live rate and notice. Steps 4 to 6 need it.
+4. Only if a Hosted model is active: open **Settings > Run setup again** and go on to **Transcription**. Without a saved key, that button asks you to finish setup or add a key. Expand **Set up Hosted with a provider key** and check the name, the price and the Live notice on the Deepgram tile. No training notice may show. Don't select a tile, because that changes the active model.
+5. Only if a Local model is active and a Deepgram key is saved: choose **Use model** on the Nova-3 card. Check the name and the Live notice in the dialog, without a training notice. Then choose **Cancel**. While a Hosted model is active, **Use model** switches at once and shows no dialog.
+6. Optional: with Live still selected, turn on **Share audio for training** and repeat step 4 or 5, whichever applies. It must show the Live and the training notice together. The switch alone sends nothing. Turn it off again before you go on.
+7. To stop here, set **Nova-3 mode** to **Regular** and check that **Share audio for training** is off. The walk is then complete without a dictation. If you leave Live selected, your next dictation with Nova-3 is live and paid.
+
+The paid trial is optional. **Every dictation in it sends audio to Deepgram and can cost money**, also when you cancel it. Speak short, invented text and stop whenever you have seen enough, then go to the finish below.
+
+Some steps below ask for the **Parakeet check**, because after a restart Echo can treat a complete file as unverified. Open **Transcription > Local models** and find the card of the version you need. If it offers **Verify**, choose it and wait. The check passes when the card reads “Installed and verified” and doesn't say “Engine unavailable”. The engine doesn't need to be running. If the check fails, don't download, remove or record anything to make it pass.
+
+Prepare in this order. To skip the trial in one of these three steps, choose your starting model again if you changed it, then do step 7 above.
+
+1. Skip the trial if **Next recording** reads **Choose a model**. Echo no longer offers your saved Hosted model, and choosing another one can delete its saved key. Also skip it unless every Phrasebook term is invented or approved for Deepgram. Echo can send the terms with any dictation, whatever you say.
+2. Note your starting model, and its language for Apple Speech. If it isn't Nova-3, check that you can choose it again. A Hosted model must show **Manage key**, a Parakeet version must pass the Parakeet check, and your Apple Speech language must read “Installed”. If yours doesn't, or if no Deepgram key is saved, skip the trial. If you start on a Local model, the trial also makes Nova-3 your saved Hosted model, and this walk can't bring back an earlier one. If the Nova-3 card already says **Active**, go on to the next step. Otherwise choose **Use model** on it and confirm the switch if Echo asks.
+3. Note **Local fallback** on the active Nova-3 card before you change it. Only the active Hosted card shows it. If it says “Checking local models…”, wait. If your saved choice is a Parakeet version, do the Parakeet check for it and come back. If the choice is still greyed out in the list, leave it as it is and skip the trial, because you can't choose it again once it is cleared.
+
+Then note your current choices for **Languages**, **Paste after transcription**, **Double tap to paste** and **Debug log**, so that you can put them back, and set this state:
+
+- A working Deepgram key is saved, and the Nova-3 card says **Active**.
+- **Nova-3 mode** is **Live**, **Share audio for training** is off and **Local fallback** is **None**.
+- **Paste after transcription** is on in Settings. With it off, Echo only copies the text and logs `copy_us` in place of `paste_us`.
+- **Double tap to paste** is off in **Settings > Paste**. With it on, two quick presses paste the latest successful transcript in History, which can be private text from before the trial.
+- **Debug log** is on in Settings, and the network works.
+- An empty scratch document is open that may receive the text.
+- **Next recording** reads Deepgram Nova-3 Live → None. If it names anything else, don't dictate.
+
+Check that line again after every restart and every change of model, key, mode or fallback. Click into the scratch document before each dictation and each double tap, and keep it focused until the text arrives. Then go through these checks in order:
+
+1. Dictate one short word, then for one second, then for about 30 seconds. Check the first and the last words, one paste each and one History entry each, named Deepgram Nova-3 Live. During the longest dictation, check the live words in the compact preview. Expand the overlay and check that the recording status and `Deepgram / nova-3-live` replace the preview. The line reads `provider=nova-3-live` and `outcome=completed`, and the Nova-3 card then reads **Key: Valid**. `failed=before_audio` with `http_status=4xx` means that Deepgram refused the connection, for example for a parameter, the key, credit or a rate limit.
+2. End one dictation with a phone number and one with a date, and stop at once. Both must be complete and formatted.
+3. With English and Spanish as favorites in **Dynamic** mode, switch between them, with pauses inside sentences. No word may be lost or doubled. Record the counts `stale_results`, `unknown_messages` and `schema_errors`. `reason=overlap` means that a final reached back into words that were final already.
+4. Speak right up to the stop. `last_final_ms` far below `audio_ms` can mean missing last words. Record `drain_ms`, `ended_by` and [`paste_us - stop_us`](#macos-performance-log-lines). `reason=unfinished` or `reason=drain_timeout` means that the stop needs work.
+5. Cancel a dictation while you speak. Nothing is pasted, and the line reads `outcome=canceled`. To test **Double tap to paste**, first check that the latest successful transcript in History is invented text from the trial. If you aren't sure, skip this test. Turn the setting on and double tap once. Echo must paste that transcript again and write no line for the two presses. Turn the setting off before you go on.
+6. Turn the network off while you speak. Expect one error, no paste and `failed=after_audio`. Turn the network on again. If **Local fallback** offers a local model, choose it, check that **Next recording** names both models and repeat. Expect one local text and the same field. Turn the network on again. If the overlay offers **Retry locally**, finish or dismiss that retry. Then set **Local fallback** back to **None**.
+
+These extra checks are optional too. They need the same state, so do them before you return to Regular:
+
+- Pause for more than 30 seconds in one dictation, then go on. It must complete. Echo sends the pause as well.
+- Speak at once after the key press and stop soon after. Record `queue_peak`. After a stop Echo sends waiting audio without a gap, and how Deepgram's hosted service treats that is unknown. `reason=closed_by_provider` or `reason=disconnected` with `failed=after_audio` and `close_code` would be a sign of trouble.
+- Say one of the Phrasebook terms. The dictation must complete. Repeat with **Share audio for training** on only if Deepgram may keep that recording, because Echo cannot recall it. Turn sharing off again afterwards.
+- Compare the billed seconds and key terms in Deepgram's console with `audio_ms`, for the dictation with the long pause too. This needs no further dictation.
+
+Testing a refused key is optional and separate. **Never replace a key you need**, because Echo can't restore it. Another Deepgram account doesn't protect the saved key. Use a separate macOS user that has no saved Echo keys, or skip this check. Each macOS user has its own Echo settings and Keychain. Do this test after the checks above:
+
+1. Quit Echo in your usual macOS user and sign in to the separate one. Open the same signed build there and grant the permissions it asks for.
+2. Save an invented key on the Nova-3 card and choose **Use model**. Don't press **Check key**, because Echo opens no live connection with a key it knows is refused.
+3. Set **Nova-3 mode** to **Live**, turn on **Debug log** and turn off **Double tap to paste**. Check that **Share audio for training** is off, **Local fallback** is **None**, the Phrasebook is empty, the network works and **Next recording** reads Deepgram Nova-3 Live → None.
+4. Dictate one invented word, once. Expect no text, `reason=key_refused`, `failed=before_audio` and the key notice on the card. Then choose **Manage key > Remove key** and quit Echo.
+5. Go back to your usual macOS user and open Echo. Check that the Nova-3 card says **Active** and **Key: Valid**, as after check 1, and that no key notice shows. If you skipped check 1, the key line can read **Saved · unchecked**, and the key is then unproven. **Active** and **Next recording** don't show that a key works. Then check the rest of the state above again. Don't dictate or press **Check key** only to test the key.
+
+Finish in your usual macOS user:
+
+1. Set **Nova-3 mode** to **Regular** and check that **Share audio for training** is off. Restart Echo and check that **Next recording** names Deepgram Nova-3 without Live.
+2. Optional and paid: with **Debug log** still on, **Double tap to paste** still off and the scratch document focused, dictate once more. Check the Regular name in History and that no new `live_session` line appears.
+3. After that restart, do the Parakeet check for each version you noted as your fallback or starting model. They can be different versions. Put **Local fallback** back first, while Nova-3 is still active. Then choose your starting model again if it was another one, and check **Next recording**. If you can't choose one of them, stop there and note that it isn't restored. Nova-3 then stays active, and dictating with it costs money. In both cases, put back the other settings you noted. Leave **Nova-3 mode** on **Regular**.
 
 Enable Debug log in Settings before reproducing capture failures. Use the [canonical locations and deletion guidance](../README.md#privacy-and-local-data). Logs must contain lifecycle evidence without audio, transcripts, prompts, keys, clipboard contents or device names and IDs. Enabling diagnostics during an existing capture starts full observation on the next recording.
 
@@ -510,9 +614,11 @@ Use synthetic transcripts, a disposable clipboard and scratch text fields in a p
 
 1. Wait more than ten seconds and restart Echo. Turn off automatic paste. Double-tap within 500 ms. Verify a single paste at the current cursor on macOS and Windows, or protected copy only on Linux. Check the compact and expanded two-second notices and polite announcements.
 2. Confirm microphone teardown, no new transcription, History entry or Return, and no repeats from holding the second press. Check ordinary hold, hands-free, recording limits and the saved off switch. Measure the first audio against the 150/300 ms p50/p95 budgets.
-3. Check delivery failures, failed transcriptions with partial speech, deletion, expiry, empty History and pending work. A fresh gesture uses the latest remaining eligible text. A change during a gesture must cancel repeat.
-4. On macOS and Windows try a password field, denied access, switching fields in the same window, switching away and back, and changing focus during the paste wait. Check for refusal without fallback copy or injection into the new field.
-5. Check clipboard markers, restoration on and off and a competing identical copy during each wait. Verify that the newer copy survives. Linux must leave the deliberate copy available. Confirm the manual Copy button still works separately.
+3. Tap once and speak for more than two seconds, then double-tap. Try a Regular, a Live and a Local model. The preview must go with the second press, and Echo must paste the earlier transcript once, without a new recording, transcription or History entry. Then dictate once more and check that its preview and its text are its own.
+4. Finish a hands-free recording with one quick tap. The system microphone indicator must go off at once and the text must arrive once. Compare the time from the tap to the paste with the setting on and off. With it on, about half a second may be added. **Stop** in the overlay and a hold must add nothing. On the fallback shortcut, check that one tap never stops and starts again.
+5. Check delivery failures, failed transcriptions with partial speech, deletion, expiry, empty History and pending work. A fresh gesture uses the latest remaining eligible text. A change during a gesture must cancel repeat.
+6. On macOS and Windows try a password field, denied access, switching fields in the same window, switching away and back, and changing focus during the paste wait. Check for refusal without fallback copy or injection into the new field.
+7. Check clipboard markers, restoration on and off and a competing identical copy during each wait. Verify that the newer copy survives. Linux must leave the deliberate copy available. Confirm the manual Copy button still works separately.
 
 ### Updates
 

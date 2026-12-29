@@ -1,15 +1,25 @@
-use crate::services::repeat_paste::{Epoch, Outcome, RepeatPaste};
+use crate::services::repeat_paste::{
+    Claim, FirstPress, Gesture, Outcome, RepeatPaste, RepeatPlatform, Staging,
+};
 use serde::Deserialize;
+use std::sync::{atomic::AtomicBool, Arc};
+use std::time::{Duration, Instant};
 use tauri::{State, WebviewWindow};
 
-use super::stt::segments::CaptureDictations;
+use super::stt::segments::{
+    abandon_live, confirm_live, key_at_start, prepare_drafts, prepare_live, revoke_superseded,
+    CaptureDictations,
+};
 use crate::audio::{
     AudioArtifactMetadata, CancelCapture, CaptureError, CaptureErrorCode, CaptureIntent,
     CapturePhase, CapturePurpose, CaptureReservation, CaptureSessionMetadata, DesktopAudioCapture,
     StopCapture, TrustedCaptureOwner,
 };
+use crate::services::dictation::SttJobErrorCode;
+use crate::services::polish::{Correction, Instructions, Polish};
 use crate::services::runtime::EchoRuntime;
 use crate::services::transcription_jobs::TranscriptionJobs;
+use crate::storage::UsageCorrection;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -35,10 +45,17 @@ pub struct CancelAudioCaptureRequest {
     reason: String,
 }
 
-struct PendingCapture {
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ConfirmLiveDictationRequest {
+    intent_id: String,
+    session_id: String,
+}
+
+pub(super) struct PendingCapture {
     intent_id: String,
     purpose: CapturePurpose,
-    reservation: CaptureReservation,
+    pub(super) reservation: CaptureReservation,
 }
 
 #[tauri::command]
@@ -66,11 +83,13 @@ pub async fn start_audio_capture(
     capture: State<'_, DesktopAudioCapture>,
     app: tauri::AppHandle,
 ) -> Result<CaptureSessionMetadata, CaptureError> {
+    let first = request.arm_repeat.then(|| FirstPress::now(&app));
     start_capture_with(
         &request,
         &window,
         &capture,
         app,
+        first,
         async |pending, capture| {
             #[cfg(target_os = "macos")]
             {
@@ -85,11 +104,47 @@ pub async fn start_audio_capture(
     .await
 }
 
+/// Refuses a capture while Hosted has no usable model, before Echo asks for the microphone.
+fn require_chosen_model<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Result<(), CaptureError> {
+    use tauri::{Emitter, Manager};
+    let runtime = app.try_state::<EchoRuntime>();
+    let loaded = runtime
+        .as_ref()
+        .and_then(|runtime| runtime.needs_hosted_model());
+    let unchosen = match loaded {
+        Some(unchosen) => unchosen,
+        // The runtime holds no settings yet, so the committed row decides.
+        None => {
+            let saved = app
+                .state::<crate::storage::EchoStorage>()
+                .read_settings()
+                .map_err(|_| {
+                    CaptureError::new(CaptureErrorCode::CoordinatorUnavailable, "settings")
+                })?;
+            if let Some(runtime) = &runtime {
+                let _ = runtime.replace_persisted_settings(saved.revision, &saved.settings);
+            }
+            saved.settings.needs_hosted_model()
+        }
+    };
+    if !unchosen {
+        return Ok(());
+    }
+    if let Some(refusal) = runtime.and_then(|runtime| runtime.refuse_unchosen_model()) {
+        let _ = app.emit("echo-desktop-state", refusal);
+    }
+    Err(CaptureError::new(
+        CaptureErrorCode::HostedModelRequired,
+        "settings",
+    ))
+}
+
 async fn start_capture_with<R: tauri::Runtime>(
     request: &StartAudioCaptureRequest,
     window: &WebviewWindow<R>,
     capture: &DesktopAudioCapture,
     app: tauri::AppHandle<R>,
+    first: Option<FirstPress<'_>>,
     authorize: impl AsyncFnOnce(&PendingCapture, &DesktopAudioCapture) -> Result<(), CaptureError>,
 ) -> Result<CaptureSessionMetadata, CaptureError> {
     use tauri::Manager;
@@ -102,33 +157,33 @@ async fn start_capture_with<R: tauri::Runtime>(
         .engine
         .admit(None)
         .map_err(|_| unavailable("destination"))?;
-    let epoch = request.arm_repeat.then(|| Epoch::read(&app)).flatten();
-    let mut pending = prepare_capture(request, window, capture)?;
-    if request.arm_repeat {
-        RepeatPaste::arm(
-            &app,
-            capture,
-            &pending.reservation,
-            epoch,
-            crate::platform::RepeatFocus::start,
-        );
-    }
-    capture.hold_permission(&pending.reservation, activity.clone())?;
+    require_chosen_model(&app)?;
+    let mut pending = prepare_capture(request, window, capture, first)?;
+    revoke_superseded(&app);
+    let cancelled = || CaptureError::new(CaptureErrorCode::CaptureCancelled, "permission");
+    // Only a cancellation can have taken the reservation away already.
+    capture
+        .hold_permission(&pending.reservation, activity.clone())
+        .map_err(|_| cancelled())?;
     authorize(&pending, capture).await?;
     if !capture.is_current(&pending.reservation) {
-        return Err(CaptureError::new(
-            CaptureErrorCode::CaptureCancelled,
-            "permission",
-        ));
+        return Err(cancelled());
     }
     if models.engine.status().model_id.is_some() {
         if let Some(dictations) = app.try_state::<CaptureDictations>() {
             dictations.yield_parakeet(capture).await;
         }
     }
+    let handle = app.clone();
     let frozen = tauri::async_runtime::spawn_blocking(move || {
+        let app = handle;
         let storage = app.state::<crate::storage::EchoStorage>();
-        let mut settings = storage.read_settings().ok()?.settings;
+        // Noted under the storage lock, so a key that is removed and found again in between cannot
+        // pass for the one these settings name.
+        let (current, saved_key) = storage
+            .read_settings_with(|settings| key_at_start(&app, settings))
+            .map_err(|_| CaptureErrorCode::CoordinatorUnavailable)?;
+        let mut settings = current.settings;
         let microphone_input = settings.microphone_input.take();
         let sound_volume = if settings.recording_sounds {
             settings.recording_sound_volume
@@ -141,47 +196,116 @@ async fn start_capture_with<R: tauri::Runtime>(
             app.try_state::<crate::services::apple_speech::AppleSpeech>()
                 .as_deref(),
         )
-        .ok()?;
-        route.correction = storage
-            .polish_preferences()
-            .ok()
-            .and_then(crate::services::polish::Instructions::selected);
+        .map_err(|error| match error.code {
+            SttJobErrorCode::HostedModelRequired => CaptureErrorCode::HostedModelRequired,
+            _ => CaptureErrorCode::CoordinatorUnavailable,
+        })?;
+        let polish = app.try_state::<Polish>();
+        let mut active = false;
+        route.correction = polish.as_ref().and_then(|polish| {
+            Correction::at_start(polish, || {
+                active = true;
+                Instructions::selected(storage.polish_preferences().ok()?)
+            })
+        });
+        route.usage.correction = match (&polish, &route.correction) {
+            (Some(_), None) if active => UsageCorrection::Skipped,
+            (Some(_), None) => UsageCorrection::Disabled,
+            // Until it is asked, a local model has cost nothing.
+            (Some(_), Some(correction)) if correction.is_local() => UsageCorrection::Skipped,
+            _ => UsageCorrection::Unknown,
+        };
         route.activity = activity;
-        Some((
+        // A live recording carries its key in `prepare_live` and never sends pieces.
+        route.saved_key = saved_key.filter(|_| !route.live);
+        Ok((
             std::sync::Arc::new(route),
+            saved_key,
             storage.replacement_matcher(),
             microphone_input,
             sound_volume,
         ))
     })
-    .await;
-    let Ok(Some((route, matcher, microphone_input, sound_volume))) = frozen else {
-        capture.cancel_start(&pending.reservation, "settings_unavailable");
-        return Err(unavailable("settings"));
+    .await
+    .unwrap_or(Err(CaptureErrorCode::CoordinatorUnavailable));
+    let (route, saved_key, matcher, microphone_input, sound_volume) = match frozen {
+        Ok(frozen) => frozen,
+        Err(code) => {
+            capture.cancel_start(&pending.reservation, "settings_unavailable");
+            return Err(CaptureError::new(code, "settings"));
+        }
     };
     pending.reservation.sound_volume = sound_volume;
     pending.reservation.microphone_input = microphone_input;
     pending.reservation.route = Some(route);
     pending.reservation.replacements = matcher;
-    begin_capture(pending, capture).await
+    #[cfg(test)]
+    if let Some(once) = app.try_state::<OnceFrozen>() {
+        let act = once.0.lock().unwrap().take();
+        if let Some(act) = act {
+            act();
+        }
+    }
+    pending.reservation.live = prepare_live(&app, &pending.reservation, saved_key);
+    pending.reservation.drafts = prepare_drafts(&app, &pending.reservation);
+    let begun = begin_capture(pending, capture).await;
+    if begun.is_err() {
+        abandon_live(&app, &request.intent_id);
+    }
+    begun
 }
 
-#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+/// What the app of one test does once, after the settings and the key of a recording were frozen
+/// and before `prepare_live` is called.
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct OnceFrozen(pub std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+/// Starts a capture for an overlay that knows at once that its key press dictates.
+#[cfg(test)]
 pub(super) async fn start_fixture_capture(
     window: &WebviewWindow<tauri::test::MockRuntime>,
     intent_id: &str,
 ) -> Result<CaptureSessionMetadata, CaptureError> {
     use tauri::Manager;
+    let session = start_undecided_capture(window, intent_id, async |_, _| Ok(())).await?;
+    if session.live_confirmation_required {
+        confirm_live(window.app_handle(), intent_id, &session.session_id)?;
+    }
+    Ok(session)
+}
+
+/// Starts a capture and leaves the key press undecided. `authorize` stands for the microphone
+/// permission.
+#[cfg(test)]
+pub(super) async fn start_undecided_capture(
+    window: &WebviewWindow<tauri::test::MockRuntime>,
+    intent_id: &str,
+    authorize: impl AsyncFnOnce(&PendingCapture, &DesktopAudioCapture) -> Result<(), CaptureError>,
+) -> Result<CaptureSessionMetadata, CaptureError> {
+    start_pressed_capture(window, intent_id, None, authorize).await
+}
+
+/// The same for a `first` press that a second one can follow.
+#[cfg(test)]
+pub(super) async fn start_pressed_capture(
+    window: &WebviewWindow<tauri::test::MockRuntime>,
+    intent_id: &str,
+    first: Option<FirstPress<'_>>,
+    authorize: impl AsyncFnOnce(&PendingCapture, &DesktopAudioCapture) -> Result<(), CaptureError>,
+) -> Result<CaptureSessionMetadata, CaptureError> {
+    use tauri::Manager;
     start_capture_with(
         &StartAudioCaptureRequest {
-            arm_repeat: false,
+            arm_repeat: first.is_some(),
             purpose: CapturePurpose::PushToTalk,
             intent_id: intent_id.into(),
         },
         window,
         &window.state::<DesktopAudioCapture>(),
         window.app_handle().clone(),
-        async |_, _| Ok(()),
+        first,
+        authorize,
     )
     .await
 }
@@ -190,17 +314,21 @@ fn prepare_capture(
     request: &StartAudioCaptureRequest,
     window: &WebviewWindow<impl tauri::Runtime>,
     capture: &DesktopAudioCapture,
+    first: Option<FirstPress<'_>>,
 ) -> Result<PendingCapture, CaptureError> {
+    use tauri::Manager;
     validate_identifier(&request.intent_id, "intent_id")?;
     let owner = trusted_owner(window);
     validate_purpose_owner(&owner, request.purpose)?;
-    let reservation = capture.reserve(
-        owner,
-        CaptureIntent {
-            intent_id: request.intent_id.clone(),
-            purpose: request.purpose,
-        },
-    )?;
+    let intent = CaptureIntent {
+        intent_id: request.intent_id.clone(),
+        purpose: request.purpose,
+    };
+    let reserve = || capture.reserve(owner, intent);
+    let reservation = match first {
+        Some(first) => RepeatPaste::reserve(window.app_handle(), first, reserve)?,
+        None => reserve()?,
+    };
     Ok(PendingCapture {
         intent_id: request.intent_id.clone(),
         purpose: request.purpose,
@@ -278,6 +406,22 @@ async fn begin_capture(
             Err(unavailable("begin_task"))
         }
     }
+}
+
+/// The overlay decided that the key press of this recording dictates. Until then the audio of a live
+/// one waits on this device, and one that is sent in pieces has no drafts.
+#[tauri::command]
+pub(crate) async fn confirm_live_dictation<R: tauri::Runtime>(
+    request: ConfirmLiveDictationRequest,
+    window: WebviewWindow<R>,
+) -> Result<(), CaptureError> {
+    use tauri::Manager;
+    if trusted_owner(&window).as_str() != "overlay" {
+        return Err(CaptureError::new(CaptureErrorCode::InvalidOwner, "confirm"));
+    }
+    validate_identifier(&request.intent_id, "intent_id")?;
+    validate_identifier(&request.session_id, "session_id")?;
+    confirm_live(window.app_handle(), &request.intent_id, &request.session_id)
 }
 
 #[derive(serde::Serialize)]
@@ -365,10 +509,12 @@ pub async fn cancel_audio_capture(
             cancel_marking_recopy(
                 &runtime,
                 &capture,
+                None,
                 CancelCapture {
                     reason: "recopy_gesture",
                     ..cancel
                 },
+                || true,
             )
         })
         .await
@@ -397,61 +543,223 @@ pub struct RepeatRequest {
     session_id: Option<String>,
 }
 
+/// A gesture in a recording that runs already, or that still starts while no session is known.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GestureRequest {
+    action: GestureAction,
+    intent_id: String,
+    session_id: Option<String>,
+    gesture_id: String,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum GestureAction {
+    /// The first press went down.
+    Arm,
+    /// It was a short tap, so it can still become a stop or a repeat.
+    Stage,
+    /// The second press went down.
+    Claim,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub enum RepeatCall {
+    Gesture(GestureRequest),
+    /// The second press of the gesture whose first press started the recording.
+    First(RepeatRequest),
+}
+
+#[derive(Debug, PartialEq, serde::Serialize)]
+#[serde(untagged)]
+pub(crate) enum RepeatReply {
+    Gesture(Gesture),
+    Outcome(Outcome),
+}
+
+/// A call that can take a while, because it waits for the microphone to close. It is about one
+/// recording already, whatever has the same names later.
+pub(super) struct QueuedRepeat {
+    intent: String,
+    session: Option<String>,
+    step: QueuedStep,
+}
+
+enum QueuedStep {
+    Stage(Staging),
+    Claim(Box<Claim>),
+}
+
 #[tauri::command]
 pub(crate) async fn repeat_paste(
     window: WebviewWindow,
-    request: RepeatRequest,
-) -> Result<Outcome, String> {
+    request: RepeatCall,
+) -> Result<RepeatReply, String> {
     use tauri::Manager;
     super::window_authorization::require_overlay(&window)?;
-    if validate_identifier(&request.intent_id, "intent_id").is_err()
-        || request
-            .session_id
-            .as_deref()
-            .is_some_and(|id| validate_identifier(id, "session_id").is_err())
-    {
-        return Ok(Outcome::Cancelled);
-    }
-    let grant = window.state::<RepeatPaste>().claim(&request.intent_id);
-    let cancel = CancelCapture {
-        owner: trusted_owner(&window),
-        intent_id: request.intent_id,
-        session_id: request.session_id,
-        reason: "recopy_gesture",
+    Ok(repeat_now(window.app_handle().clone(), request).await)
+}
+
+pub(super) async fn repeat_now<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    request: RepeatCall,
+) -> RepeatReply {
+    // The press went down before this call waits for a thread.
+    let call = (request, Instant::now());
+    let queued = match admit_repeat(&app, call, crate::platform::RepeatFocus::start) {
+        Ok(reply) => return reply,
+        Err(queued) => queued,
     };
-    Ok(tauri::async_runtime::spawn_blocking(move || {
-        // A refusal still retires its own tap. Never cancel jobs by intent here.
-        let confirmed = cancel_marking_recopy(
-            &window.state::<EchoRuntime>(),
-            &window.state::<DesktopAudioCapture>(),
-            cancel,
-        )
-        .is_ok();
-        RepeatPaste::after_cancel(
-            grant,
-            confirmed,
-            window.app_handle(),
+    tauri::async_runtime::spawn_blocking(move || {
+        answer_repeat(
+            &app,
+            queued,
             &crate::platform::TranscriptDeliveryPlatform,
             std::thread::sleep,
             #[cfg(target_os = "macos")]
             |message| log::warn!("{message}"),
         )
-        .unwrap_or_else(|outcome| outcome)
     })
     .await
-    .unwrap_or(Outcome::Cancelled))
+    .unwrap_or(RepeatReply::Outcome(Outcome::Cancelled))
 }
 
-fn cancel_marking_recopy(
+/// Takes one call of the overlay that came in at `edge`. It names a recording and never a text or a
+/// target. A first press is answered at once, before other work can end or History can change. The
+/// other calls get their recording at once and come back for a thread that may block.
+pub(super) fn admit_repeat<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    (request, edge): (RepeatCall, Instant),
+    observe: impl FnOnce(Instant, Arc<AtomicBool>) -> crate::platform::RepeatFocus,
+) -> Result<RepeatReply, QueuedRepeat> {
+    use tauri::Manager;
+    let (intent, session, gesture) = match request {
+        RepeatCall::First(first) => (first.intent_id, first.session_id, None),
+        RepeatCall::Gesture(fresh) => (
+            fresh.intent_id,
+            fresh.session_id,
+            Some((fresh.action, fresh.gesture_id)),
+        ),
+    };
+    let names = [
+        Some(&intent),
+        session.as_ref(),
+        gesture.as_ref().map(|(_, id)| id),
+    ];
+    if (names.into_iter().flatten()).any(|name| validate_identifier(name, "repeat").is_err()) {
+        return Ok(RepeatReply::Outcome(Outcome::Cancelled));
+    }
+    let service = app.state::<RepeatPaste>();
+    let capture = app.state::<DesktopAudioCapture>();
+    let recording = (intent.as_str(), session.as_deref());
+    let (step, refusal) = match &gesture {
+        Some((GestureAction::Arm, id)) => {
+            let armed = RepeatPaste::arm_fresh(app, recording, id, edge, observe);
+            return Ok(RepeatReply::Gesture(armed));
+        }
+        Some((GestureAction::Stage, id)) => {
+            let staging = service.staging(&capture, recording, id, edge);
+            let refusal = RepeatReply::Gesture(Gesture::Cancelled);
+            (staging.map(QueuedStep::Stage), refusal)
+        }
+        claiming => {
+            let id = claiming.as_ref().map(|(_, id)| id.as_str());
+            let refusal = RepeatReply::Outcome(Outcome::Cancelled);
+            let claim = service.claim(&capture, recording, id, edge);
+            (
+                claim.map(|claim| QueuedStep::Claim(Box::new(claim))),
+                refusal,
+            )
+        }
+    };
+    let Some(step) = step else {
+        return Ok(refusal);
+    };
+    Err(QueuedRepeat {
+        intent,
+        session,
+        step,
+    })
+}
+
+/// Blocking. Answers a call that `admit_repeat` gave back.
+pub(super) fn answer_repeat<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    queued: QueuedRepeat,
+    platform: &impl RepeatPlatform,
+    sleep: impl Fn(Duration),
+    #[cfg(target_os = "macos")] warn: impl FnOnce(std::fmt::Arguments<'_>),
+) -> RepeatReply {
+    use tauri::Manager;
+    let QueuedRepeat {
+        intent,
+        session,
+        step,
+    } = queued;
+    let capture = app.state::<DesktopAudioCapture>();
+    let owner = TrustedCaptureOwner::from_window_label("overlay");
+    // A refusal still retires its own tap. Never cancel jobs by intent here.
+    let discard = |generation, may_act: &dyn Fn() -> bool| {
+        let cancel = CancelCapture {
+            owner: owner.clone(),
+            intent_id: intent.clone(),
+            session_id: session.clone(),
+            reason: "recopy_gesture",
+        };
+        let runtime = app.state::<EchoRuntime>();
+        cancel_marking_recopy(&runtime, &capture, Some(generation), cancel, may_act).is_ok()
+    };
+    let claim = match step {
+        QueuedStep::Claim(claim) => *claim,
+        QueuedStep::Stage(staging) => {
+            let (is_done, done) = if let Some(session_id) = session.clone() {
+                let stage = StopCapture {
+                    owner: owner.clone(),
+                    intent_id: intent.clone(),
+                    session_id,
+                };
+                let staged = capture.stage(stage, move || staging.waiting.is_open(Instant::now()));
+                (staged.is_ok(), Gesture::Staged)
+            } else {
+                // There is nothing to commit yet, so a tap that stops only cancels the start.
+                (staging.discard(discard), Gesture::Discarded)
+            };
+            return RepeatReply::Gesture(if is_done { done } else { Gesture::Cancelled });
+        }
+    };
+    let confirmed = (claim.discard).confirm(|generation| discard(generation, &|| true));
+    let outcome = RepeatPaste::after_cancel(
+        claim.grant,
+        confirmed,
+        app,
+        platform,
+        sleep,
+        #[cfg(target_os = "macos")]
+        warn,
+    );
+    RepeatReply::Outcome(outcome.unwrap_or_else(|refusal| refusal))
+}
+
+/// Blocking. `may_act` is asked under the lock of the capture, right before that is taken away. It must
+/// not take a lock.
+pub(super) fn cancel_marking_recopy(
     runtime: &EchoRuntime,
     capture: &DesktopAudioCapture,
+    expected: Option<u64>,
     request: CancelCapture,
+    may_act: impl FnOnce() -> bool,
 ) -> Result<(), CaptureError> {
     let intent_id = request.intent_id.clone();
     let mut marked = false;
-    let result = capture.cancel_recopy(request, || {
+    let result = capture.cancel_recopy_of(expected, request, || {
+        if !may_act() {
+            return false;
+        }
         // Only the winner of the gate claim may set or withdraw this mark.
         marked = runtime.mark_recopy_cancel(&intent_id).is_ok();
+        true
     });
     if !marked {
         return result.and(Err(unavailable("recopy_cancel")));
@@ -592,6 +900,7 @@ mod tests {
                 &dashboard,
                 &capture,
                 app.handle().clone(),
+                None,
                 async |_, _| panic!("unauthorized permission request"),
             )
             .await
@@ -604,6 +913,7 @@ mod tests {
                 &overlay,
                 &capture,
                 app.handle().clone(),
+                None,
                 async |pending, capture| check_permission(pending, capture, "denied"),
             )
             .await
@@ -618,6 +928,7 @@ mod tests {
                 &overlay,
                 &capture,
                 app.handle().clone(),
+                None,
                 async |pending, capture| {
                     assert!(models.engine.transition().is_err());
                     let cancel = CancelCapture {
@@ -644,6 +955,7 @@ mod tests {
                 &overlay,
                 &capture,
                 app.handle().clone(),
+                None,
                 async |_, _| panic!("transition must win before microphone permission"),
             )
             .await
@@ -656,6 +968,7 @@ mod tests {
                 &overlay,
                 &capture,
                 app.handle().clone(),
+                None,
                 async |_, capture| {
                     assert!(capture.has_reservation());
                     assert!(app
@@ -711,6 +1024,7 @@ mod tests {
                 &overlay,
                 &capture,
                 app.handle().clone(),
+                None,
                 async |_, capture| {
                     assert!(capture.has_reservation());
                     select(1, TranscriptionSource::Hosted);
@@ -753,6 +1067,124 @@ mod tests {
         });
     }
 
+    // Keep: with a removed Hosted model Echo must refuse before it asks for the microphone, and
+    // never fall back to another destination. The same row on Local still records.
+    #[test]
+    fn a_removed_hosted_model_refuses_before_permission_and_local_still_records() {
+        use crate::audio::tests::fixtures::{spawn_coordinator, FakeBackend};
+        use crate::services::credentials::{tests::CountingStore, CredentialService};
+        use crate::services::local_models::LocalModels;
+        use crate::storage::EchoStorage;
+        use std::sync::{Arc, Mutex};
+        use tauri::{Listener, Manager};
+
+        for id in crate::providers::retired::ACCOUNTS {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("settings.sqlite3");
+            let store = CountingStore::default();
+            let runtime = EchoRuntime::default();
+            let app = tauri::test::mock_builder()
+                .manage(crate::storage::test_support::initialized(&path))
+                .manage(Arc::new(LocalModels::new(root.path().into())))
+                .manage(CredentialService::new(store.clone()))
+                .manage(runtime.clone())
+                .build(tauri::test::mock_context(tauri::test::noop_assets()))
+                .unwrap();
+            let states = Arc::new(Mutex::new(Vec::new()));
+            let seen = states.clone();
+            app.listen("echo-desktop-state", move |event| {
+                let state: serde_json::Value = serde_json::from_str(event.payload()).unwrap();
+                seen.lock()
+                    .unwrap()
+                    .push(state["snapshot"]["lastError"].clone());
+            });
+            let overlay = tauri::WebviewWindowBuilder::new(&app, "overlay", Default::default())
+                .build()
+                .unwrap();
+            let (backend, _input) = FakeBackend::continuous();
+            let opened = backend.opened.clone();
+            let capture = spawn_coordinator(backend, Default::default());
+            let db = rusqlite::Connection::open(&path).unwrap();
+            db.execute(
+                "UPDATE settings SET value_json=json_set(value_json,'$.providerId',?1)",
+                [id],
+            )
+            .unwrap();
+            let start = |intent: &str, asked: &std::cell::Cell<usize>| {
+                tauri::async_runtime::block_on(start_capture_with(
+                    &StartAudioCaptureRequest {
+                        arm_repeat: false,
+                        intent_id: intent.into(),
+                        purpose: CapturePurpose::PushToTalk,
+                    },
+                    &overlay,
+                    &capture,
+                    app.handle().clone(),
+                    None,
+                    async |_, _| {
+                        asked.set(asked.get() + 1);
+                        Ok(())
+                    },
+                ))
+            };
+            let asked = std::cell::Cell::new(0);
+
+            // The committed row decides if the runtime has not read it yet, and a row nobody can
+            // read allows no recording.
+            db.execute_batch("ALTER TABLE settings RENAME TO unreadable")
+                .unwrap();
+            let unreadable = start("unreadable", &asked).unwrap_err();
+            assert_eq!(unreadable.code, CaptureErrorCode::CoordinatorUnavailable);
+            assert_eq!(asked.get(), 0);
+            db.execute_batch("ALTER TABLE unreadable RENAME TO settings")
+                .unwrap();
+            let late = start("late", &asked).unwrap_err();
+            assert_eq!(late.code, CaptureErrorCode::HostedModelRequired);
+            assert!(!late.retryable);
+            assert_eq!(asked.get(), 0);
+            assert_eq!(*states.lock().unwrap(), ["hosted_model_required"]);
+            states.lock().unwrap().clear();
+
+            let storage = app.state::<EchoStorage>();
+            let settings = storage.read_settings().unwrap().settings;
+            runtime.replace_persisted_settings(1, &settings).unwrap();
+            let refused = start("refused", &asked).unwrap_err();
+            assert_eq!(
+                serde_json::to_value(refused.code).unwrap(),
+                "hosted_model_required"
+            );
+            assert_eq!(asked.get(), 0);
+            assert_eq!(*states.lock().unwrap(), ["hosted_model_required"]);
+            assert!(!capture.has_reservation());
+            assert_eq!(capture.snapshot().unwrap().artifact_count, 0);
+            assert!(opened.lock().unwrap().is_empty());
+            // The refusal gives the destination back, so the user can choose a model.
+            let models = app.state::<Arc<LocalModels>>();
+            drop(models.engine.transition().unwrap());
+
+            db.execute_batch(
+                "UPDATE settings SET value_json=json_set(value_json,'$.transcriptionSource','local');
+                 INSERT INTO schema_meta VALUES('transcription_source','1');",
+            )
+            .unwrap();
+            let settings = storage.read_settings().unwrap().settings;
+            assert_eq!(settings.provider_id, id);
+            runtime.replace_persisted_settings(2, &settings).unwrap();
+            let session = start("local", &asked).unwrap();
+            assert_eq!(asked.get(), 1);
+            assert_eq!(opened.lock().unwrap().len(), 1);
+            capture
+                .cancel(CancelCapture {
+                    owner: trusted_owner(&overlay),
+                    intent_id: session.intent_id,
+                    session_id: Some(session.session_id),
+                    reason: "user_cancelled",
+                })
+                .unwrap();
+            assert!(store.calls().is_empty());
+        }
+    }
+
     #[test]
     fn only_overlay_may_start_dictation_capture() {
         for label in ["overlay", "dashboard", "unknown"] {
@@ -788,6 +1220,36 @@ mod tests {
         assert!(
             serde_json::from_value::<RepeatRequest>(serde_json::json!({"intentId":"tap"})).is_ok()
         );
+    }
+
+    // Keep: the renderer names a recording, a gesture and one of three steps, and nothing else. The
+    // call without a step stays the one of the press that starts a recording.
+    #[test]
+    fn a_fresh_gesture_names_only_itself_and_its_step() {
+        let read = |value| serde_json::from_value::<RepeatCall>(value);
+        for action in ["arm", "stage", "claim"] {
+            let full = serde_json::json!({
+                "action": action, "intentId": "tap", "sessionId": "session", "gestureId": "g1",
+            });
+            assert!(matches!(read(full.clone()), Ok(RepeatCall::Gesture(_))));
+            let mut starting = full.clone();
+            starting.as_object_mut().unwrap().remove("sessionId");
+            assert!(matches!(read(starting), Ok(RepeatCall::Gesture(_))));
+            for field in ["text", "target", "owner", "generation", "gesture_id"] {
+                let mut forged = full.clone();
+                forged[field] = "forged".into();
+                assert!(read(forged).is_err(), "{action} {field}");
+            }
+            for field in ["action", "intentId", "gestureId"] {
+                let mut partial = full.clone();
+                partial.as_object_mut().unwrap().remove(field);
+                assert!(read(partial).is_err(), "{action} without {field}");
+            }
+        }
+        let unknown = serde_json::json!({"action":"commit","intentId":"tap","gestureId":"g1"});
+        assert!(read(unknown).is_err());
+        let first = serde_json::json!({"intentId": "tap", "sessionId": "session"});
+        assert!(matches!(read(first), Ok(RepeatCall::First(_))));
     }
 
     #[test]
@@ -831,7 +1293,7 @@ mod tests {
                 }),
                 reason,
             };
-            let result = cancel_marking_recopy(&runtime, &capture, request);
+            let result = cancel_marking_recopy(&runtime, &capture, None, request, || true);
             let confirmed = label == "overlay" && reason == "recopy_gesture" && correct_session;
             assert_eq!(result.is_ok(), confirmed);
             if !confirmed {

@@ -39,6 +39,9 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
             self.fail_start(&reservation, None, error.clone());
             return Err(error);
         }
+        if let Some(drafts) = &reservation.drafts {
+            drafts.name(&session_id, &artifact_id);
+        }
         let preparation = self.prepare_capture(&reservation, &session_id);
         let played = match self.open_and_play(&reservation, preparation) {
             Ok(played) => played,
@@ -207,12 +210,13 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
         if !self.gate.is_current(reservation.generation) {
             return self.drop_late_stream(reservation, preparation, Some(opened.stream), "open");
         }
-        let enabled = reservation
-            .route
-            .as_ref()
-            .is_some_and(|route| route.voice_isolation);
+        let route = reservation.route.as_ref();
         let processing = crate::audio::processing::Processing::new(
-            enabled,
+            crate::audio::processing::Wanted {
+                isolated: route.is_some_and(|route| route.voice_isolation),
+                live: reservation.live.as_ref(),
+                keep: route.is_some_and(|route| route.has_fallback()),
+            },
             opened.sample_rate,
             opened.channel_count,
             &self.policy,
@@ -227,6 +231,10 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
             self.backend_event_sender.clone(),
         );
         let started_at = self.now();
+        if let Some(live) = &reservation.live {
+            // The time after the limit runs from the same moment as the limit itself.
+            live.start(self.policy.maximum_capture_duration);
+        }
         if let Some(observer) = preparation.diagnostics.as_ref() {
             observer.mark_play_started();
         }
@@ -294,6 +302,7 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
             channel_count: played.opened.channel_count,
             sample_format: played.opened.sample_format,
             capture_started_at: played.started_at,
+            staged: None,
             last_progress_second: 0,
             diagnostics: played.preparation.diagnostics,
             device_observer: played.preparation.device_observer,
@@ -390,6 +399,12 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
                 .set_phase(active.reservation.generation, CapturePhase::Recording);
             CaptureSessionMetadata {
                 microphone_fallback: active.microphone_fallback,
+                live_confirmation_required: active.live().is_some()
+                    || active
+                        .reservation
+                        .drafts
+                        .as_ref()
+                        .is_some_and(|drafts| drafts.begin()),
                 session_id: active.session_id.clone(),
                 intent_id: active.reservation.intent_id.clone(),
                 purpose: active.reservation.purpose,
@@ -399,7 +414,13 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
                 sample_format: active.sample_format,
             }
         };
-        self.emit_active("first_callback", None, None);
+        // A live dictation starts here. A recorded one starts with its first finished piece.
+        let live = self
+            .active
+            .as_ref()
+            .filter(|active| active.live().is_some());
+        let artifact_id = live.map(|active| active.artifact_id.clone());
+        self.emit_active("first_callback", None, artifact_id.as_deref());
         if let Some(observer) = self
             .active
             .as_ref()
@@ -408,6 +429,45 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
             emit_device_snapshot(observer, "first_callback");
         }
         metadata
+    }
+
+    pub(super) fn stage(
+        &mut self,
+        request: StopCapture,
+        may_act: impl FnOnce() -> bool,
+    ) -> Result<(), CaptureError> {
+        // A fault or a limit that is already due ends the recording the ordinary way.
+        self.process_backend_events();
+        self.enforce_deadlines();
+        let mut active = self.take_matching_capture(&request)?;
+        if !self.gate.stage(active.reservation.generation, may_act) {
+            self.active = Some(active);
+            return Err(CaptureError::new(
+                CaptureErrorCode::InvalidReservation,
+                "stage",
+            ));
+        }
+        if active.staged.is_some() {
+            self.active = Some(active);
+            return Ok(());
+        }
+        active.meter = None;
+        let now = self.now();
+        active.staged = Some(Staged {
+            duration: active.elapsed(now),
+            expires_at: now + STAGE_LIMIT,
+        });
+        finish_stream(&mut active);
+        self.active = Some(active);
+        // Closing the stream can bring up a fault that ends the recording.
+        self.process_backend_events();
+        if self.active.is_none() {
+            return Err(CaptureError::new(
+                CaptureErrorCode::SessionNotFound,
+                "stage",
+            ));
+        }
+        Ok(())
     }
 
     pub(super) fn stop(
@@ -421,6 +481,10 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
         {
             return Ok(metadata);
         }
+        if (self.active.as_ref()).is_some_and(|active| active.staged.is_some()) {
+            // A commit can come after its stage expired and before the next look at that.
+            self.enforce_deadlines();
+        }
         let mut active = self.take_matching_capture(&request)?;
         self.gate
             .set_phase(active.reservation.generation, CapturePhase::Stopping);
@@ -429,8 +493,12 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
             active.buffer.latched_event(),
             Some(BackendEvent::StreamError(..))
         );
+        if let Some(live) = active.live() {
+            // The drain time runs from here, whatever closing the stream still takes.
+            live.stop();
+        }
         self.emit_terminal(&active, "stop_requested", None, CapturePhase::Stopping);
-        let duration = self.now().duration_since(active.capture_started_at);
+        let duration = active.elapsed(self.now());
         finish_stream(&mut active);
         if !active.interrupted
             && matches!(
@@ -479,8 +547,12 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
             }
             result
         } else {
+            // A second press that took this recording away does not hide a fault of the device.
+            let fault = active
+                .fault()
+                .filter(|_| self.gate.is_recopy(active.reservation.generation));
             Err(CaptureError::new(
-                CaptureErrorCode::CaptureCancelled,
+                fault.unwrap_or(CaptureErrorCode::CaptureCancelled),
                 "stop",
             ))
         };
@@ -492,6 +564,9 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
                 Ok(metadata)
             }
             Err(mut error) => {
+                if let Some(live) = active.live() {
+                    live.cancel();
+                }
                 if active.interrupted && error.code != CaptureErrorCode::CaptureCancelled {
                     error.stage = "interruption";
                 }
@@ -511,6 +586,10 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
         duration: Duration,
         stopped_at: std::time::Instant,
     ) -> Result<AudioArtifactMetadata, CaptureError> {
+        if let Some(fault) = active.fault().filter(|_| active.live().is_some()) {
+            // The provider heard only a part, so there is nothing to offer for a recovery.
+            return Err(CaptureError::new(fault, "interruption"));
+        }
         let samples = active.buffer.stats().1;
         if duration < self.policy.minimum_capture_duration
             || samples < self.policy.minimum_sample_count
@@ -531,11 +610,13 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
         self.check_generation(active)?;
         self.store_segments(active)?;
         self.check_generation(active)?;
-        if active
-            .segmenter
-            .segments()
-            .iter()
-            .all(|segment| segment.bytes.is_none())
+        // Only the provider can say whether a live recording held speech.
+        if active.live().is_none()
+            && active
+                .segmenter
+                .segments()
+                .iter()
+                .all(|segment| segment.bytes.is_none())
         {
             return Err(CaptureError::new(CaptureErrorCode::LowSignal, "stop"));
         }
@@ -559,6 +640,9 @@ impl<Backend: CaptureBackend> AudioActor<Backend> {
             Some(pending) => pending,
             None => {
                 let blocks = active.buffer.take()?;
+                if let Some(live) = active.live().filter(|_| active.buffer.stats().2 > 0) {
+                    live.lose();
+                }
                 if let Some(meter) = &mut active.meter {
                     meter.measure(&blocks, self.now());
                 }

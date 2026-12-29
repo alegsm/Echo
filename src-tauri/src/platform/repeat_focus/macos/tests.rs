@@ -50,7 +50,9 @@ impl RepeatFocus {
     ) -> Self {
         let (mut focus, requests) = Self::channel();
         focus.paste = paste;
-        focus.state.bound.store(ready, Ordering::Release);
+        if ready {
+            let _ = focus.state.bound.set(Instant::now());
+        }
         let worker = focus.state.clone();
         std::thread::spawn(move || {
             for request in requests {
@@ -83,17 +85,55 @@ fn repeat_focus_queues_second_press_while_bound_metadata_is_pending() {
     let (mut focus, finish) = RepeatFocus::pending_metadata(deadline(), live(), &IN_USE);
     let mut busy =
         RepeatFocus::start_with::<Gated>(deadline(), live(), &IN_USE, |_| unreachable!());
-    busy.second_press();
+    busy.state.failure.wait();
+    busy.second_press(Instant::now());
     assert_eq!(busy.confirm_second(), Err(Outcome::TargetUnavailable));
     assert_eq!(
         busy.state.failure.get(),
         Some(&(Stage::Bind, Reason::WorkerBusy))
     );
-    focus.second_press();
+    focus.second_press(Instant::now());
     finish.send("").unwrap();
     assert_eq!(focus.confirm_second(), Ok(()));
     assert_eq!(focus.verify(Verification::Publication), Ok(()));
     assert_eq!(focus.verify(Verification::Dispatch), Ok(()));
+}
+
+// Keep: a fresh gesture binds the field of its own first press, also when the observer of the last
+// gesture has not let go yet. A second press that went down before that has no field, however late
+// it is looked at.
+#[test]
+fn repeat_focus_hands_the_observer_over_to_the_next_gesture() {
+    static PERMITS: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+    for (permit, is_early) in PERMITS.iter().zip([false, true]) {
+        let older = live();
+        let (_older, finish) = RepeatFocus::pending_metadata(deadline(), older.clone(), permit);
+        let (send, bound) = mpsc::channel();
+        let (go_on, validation) = mpsc::channel();
+        let mut fresh = RepeatFocus::start_with(deadline(), live(), permit, move |_| {
+            Ok(Gated {
+                target: BoundEditor::bind(),
+                started: send,
+                validation,
+                notification: None,
+            })
+        });
+        assert!(bound.try_recv().is_err(), "two observers at once");
+        let early = Instant::now();
+        older.store(false, Ordering::Release);
+        finish.send("").unwrap();
+        bound.recv().unwrap();
+        fresh.second_press(if is_early { early } else { Instant::now() });
+        go_on.send("").unwrap();
+        let expected = if is_early {
+            Err(Outcome::TargetUnavailable)
+        } else {
+            Ok(())
+        };
+        assert_eq!(fresh.confirm_second(), expected);
+        let failure = is_early.then_some((Stage::Second, Reason::Unbound));
+        assert_eq!(fresh.state.failure.get().copied(), failure);
+    }
 }
 
 #[test]
@@ -111,7 +151,7 @@ fn repeat_focus_never_resamples_after_unbound_second_press() {
             notification: None,
         })
     });
-    focus.second_press();
+    focus.second_press(Instant::now());
     finish.send(()).unwrap();
     assert!(
         validated.recv().is_err(),
@@ -137,7 +177,7 @@ fn repeat_focus_preserves_observer_setup_failure_at_second_press() {
         let mut focus =
             RepeatFocus::start_with::<Gated>(deadline(), live(), permit, move |_| Err(reason));
         focus.state.failure.wait();
-        focus.second_press();
+        focus.second_press(Instant::now());
         assert_eq!(focus.confirm_second(), Err(Outcome::TargetUnavailable));
         assert_eq!(focus.state.failure.get(), Some(&(Stage::Bind, reason)));
     }
@@ -147,7 +187,7 @@ fn repeat_focus_preserves_observer_setup_failure_at_second_press() {
 fn repeat_focus_initial_failure_invalidates_queued_request() {
     static IN_USE: AtomicBool = AtomicBool::new(false);
     let (mut focus, finish) = RepeatFocus::pending_metadata(deadline(), live(), &IN_USE);
-    focus.second_press();
+    focus.second_press(Instant::now());
     finish.send("readonly").unwrap();
     assert_eq!(focus.confirm_second(), Err(Outcome::TargetUnavailable));
     assert_eq!(
@@ -182,7 +222,7 @@ fn repeat_focus_switch_back_during_initial_validation_stays_invalid() {
             );
         });
         bound.recv().unwrap();
-        focus.second_press();
+        focus.second_press(Instant::now());
         if reason == Reason::Activated {
             focus.state.changed(reason);
         }
@@ -201,8 +241,8 @@ fn repeat_focus_uses_request_budget_even_if_receipt_is_delayed() {
         (None, Some(Reason::Disconnected)),
     ] {
         let (mut focus, requests) = RepeatFocus::channel();
-        focus.state.bound.store(true, Ordering::Release);
-        focus.second_press();
+        let _ = focus.state.bound.set(Instant::now());
+        focus.second_press(Instant::now());
         let request = requests.recv().unwrap();
         let deadline = Instant::now() - Duration::from_secs(1);
         focus.second.as_mut().unwrap().deadline = deadline;

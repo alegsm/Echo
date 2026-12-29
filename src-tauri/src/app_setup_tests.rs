@@ -1,7 +1,9 @@
 use super::*;
 use crate::providers::ProviderId;
 use crate::services::credentials::{tests::CountingStore, CredentialService, CredentialStore};
-use crate::storage::test_support::{cleanup, initialized, test_database, transcript};
+use crate::storage::test_support::{
+    cleanup, initialized, select_groq_row, test_database, transcript,
+};
 use crate::storage::{EchoStorage, PersistedSettings};
 use crate::test_support::clear_child_environment;
 
@@ -56,7 +58,14 @@ fn credentials_bootstrap_and_authorized_presence_never_access_the_store() {
     }
     for mode in ["literal", "env"] {
         for marker in [None, Some(false), Some(true)] {
-            for item in ["missing", "present", "denied"] {
+            for (item, selection) in [
+                ("missing", None),
+                ("present", None),
+                ("denied", None),
+                ("missing", Some(("legacy", Some((true, "invalid"))))),
+                ("present", Some(("legacy", Some((false, "unchecked"))))),
+                ("denied", Some(("speech", None))),
+            ] {
                 let path = test_database("bootstrap");
                 let directory = path.parent().unwrap();
                 let storage = initialized(&path);
@@ -67,11 +76,11 @@ fn credentials_bootstrap_and_authorized_presence_never_access_the_store() {
                     crate::storage::test_support::legacy_settings(&PersistedSettings::default());
                 row["providerCredentialModes"] = serde_json::json!({});
                 row["providerId"] = ProviderId::OpenAiTranscribe.as_str().into();
-                for provider in ProviderId::ALL {
-                    row["providerCredentialModes"][provider.as_str()] = mode.into();
-                    row["providerKeyStatuses"][provider.as_str()] = "valid".into();
+                for account in ProviderId::accounts() {
+                    row["providerCredentialModes"][account] = mode.into();
+                    row["providerKeyStatuses"][account] = "valid".into();
                     if let Some(saved) = marker {
-                        row["providerKeySaved"][provider.as_str()] = saved.into();
+                        row["providerKeySaved"][account] = saved.into();
                     }
                 }
                 if marker.is_none() {
@@ -84,6 +93,19 @@ fn credentials_bootstrap_and_authorized_presence_never_access_the_store() {
                     .unwrap();
                 drop(connection);
                 drop(storage);
+                if let Some((slot, metadata)) = selection {
+                    select_groq_row(&path, slot, metadata);
+                }
+                let anthropic = item == "missing" && marker == Some(true);
+                if anthropic {
+                    let connection = rusqlite::Connection::open(&path).unwrap();
+                    let row = "INSERT INTO provider_credentials(provider,slot,saved,status)
+                               VALUES('anthropic','legacy',1,'unchecked')";
+                    connection.execute(row, []).unwrap();
+                }
+                // The selected item describes Groq. Every other key keeps the row's metadata.
+                let speech = (marker.unwrap_or(mode == "literal"), "valid");
+                let groq = selection.and_then(|(_, legacy)| legacy).unwrap_or(speech);
                 stale_receipts(directory);
                 let store = CountingStore::default();
                 for provider in ProviderId::ALL {
@@ -130,24 +152,34 @@ fn credentials_bootstrap_and_authorized_presence_never_access_the_store() {
                     Err("window_not_authorized".into())
                 );
                 for _ in 0..2 {
-                    let cached = serde_json::to_value(
-                        app.state::<CredentialService>().polish.snapshot().unwrap(),
-                    )
-                    .unwrap();
-                    assert_eq!(cached["entries"].as_array().unwrap().len(), 5);
-                    assert!(cached["entries"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .all(|row| row["presence"] == "unknown"));
+                    // Opening Transcription or AI Correction reads this and the presence below.
+                    let cached = app.state::<CredentialService>().polish.snapshot().unwrap();
+                    let cached = commands::provider_credentials::describe(app.handle(), cached);
+                    let cached = serde_json::to_value(cached).unwrap();
+                    let saved =
+                        serde_json::json!([groq.0, speech.0, speech.0, speech.0, anthropic]);
+                    let rows = cached["entries"].as_array().unwrap();
+                    assert_eq!(rows.len(), 5);
+                    for (row, saved) in rows.iter().zip(saved.as_array().unwrap()) {
+                        assert_eq!(row["presence"], "unknown");
+                        assert_eq!(row["access"], "unchecked");
+                        assert_eq!(row["saved"], *saved, "{row}");
+                    }
+                    let slot = selection.map(|(slot, _)| slot);
+                    assert_eq!(cached["groqItem"], serde_json::json!(slot));
+                    assert!(cached["comparison"].is_null());
                     assert!(cached["operation"].is_null());
                     let presence = tauri::async_runtime::block_on(
                         commands::credentials::provider_api_key_presence(dashboard.clone()),
                     )
                     .unwrap();
+                    let settings = app.state::<EchoStorage>().read_settings().unwrap().settings;
                     for provider in ProviderId::ALL {
-                        let expected = marker.unwrap_or(mode == "literal");
-                        assert_eq!(presence[provider.as_str()], expected);
+                        let selected = provider == ProviderId::GroqWhisperTurbo;
+                        let (saved, status) = if selected { groq } else { speech };
+                        assert_eq!(presence[provider.as_str()], saved);
+                        assert_eq!(settings.provider_key_saved[provider.account()], saved);
+                        assert_eq!(settings.provider_key_statuses[provider.account()], status);
                     }
                 }
                 assert!(
@@ -177,6 +209,259 @@ fn credentials_bootstrap_and_authorized_presence_never_access_the_store() {
     }
 }
 
+const SCRIBE_V3: &str = "elevenlabs-scribe-v3";
+/// Every provider ID the build before Scribe v3 accepts in a settings row.
+const PRE_V3_IDS: [&str; 6] = [
+    "groq-whisper-turbo",
+    "openai-gpt-4o-mini-transcribe",
+    "xai-stt",
+    "elevenlabs-scribe-v2",
+    "deepgram-nova-3",
+    "mistral-voxtral-3",
+];
+
+fn saved_row(path: &std::path::Path) -> (u64, String) {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .query_row("SELECT revision,value_json FROM settings", [], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .unwrap()
+}
+
+/// A disposable database with one History row whose saved destination names `id`.
+fn hosted_speech_database(id: &str, local: bool) -> std::path::PathBuf {
+    let path = test_database("hosted-speech");
+    let storage = initialized(&path);
+    storage
+        .append_transcript(transcript("retained", "9998-01-01T00:00:00Z"))
+        .unwrap();
+    if local {
+        storage
+            .update_settings(
+                0,
+                crate::storage::SettingsPatch {
+                    transcription_source: Some(crate::storage::TranscriptionSource::Local),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+    drop(storage);
+    let mut row: serde_json::Value = serde_json::from_str(&saved_row(&path).1).unwrap();
+    row["providerId"] = id.into();
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute("UPDATE settings SET value_json=?1", [row.to_string()])
+        .unwrap();
+    path
+}
+
+// Keep: bootstrap runs before either window opens, so an ID it refuses blocks startup even
+// while Local is active. Neither outcome may rewrite the row or touch the credential store.
+#[test]
+fn hosted_speech_bootstrap_accepts_every_known_id_and_refuses_unknown_without_rewriting() {
+    let mut refused = Vec::new();
+    for id in PRE_V3_IDS
+        .into_iter()
+        .chain([SCRIBE_V3, "elevenlabs-scribe-unknown"])
+    {
+        for local in [false, true] {
+            let path = hosted_speech_database(id, local);
+            for key_saved in [false, true] {
+                // Scribe v3 reads the key saved for Scribe v2.
+                let account = if id == SCRIBE_V3 {
+                    "elevenlabs-scribe-v2"
+                } else {
+                    id
+                };
+                let known = PRE_V3_IDS.contains(&account);
+                if known {
+                    let mut row: serde_json::Value =
+                        serde_json::from_str(&saved_row(&path).1).unwrap();
+                    row["providerKeySaved"][account] = key_saved.into();
+                    rusqlite::Connection::open(&path)
+                        .unwrap()
+                        .execute("UPDATE settings SET value_json=?1", [row.to_string()])
+                        .unwrap();
+                }
+                let original = saved_row(&path);
+                let store = CountingStore::default();
+                // The second start proves that the first one acknowledged nothing.
+                for _ in 0..2 {
+                    let app = app(store.clone());
+                    match bootstrap(&app, path.parent().unwrap()) {
+                        Ok(saved) => {
+                            assert!(known, "{id} started");
+                            let marker = saved.settings.provider_key_saved.get(account);
+                            assert_eq!(marker == Some(&true), key_saved, "{id}");
+                            // Scribe v2 opens as Scribe v3; the other removed models stay.
+                            let moved = id == "elevenlabs-scribe-v2";
+                            let opened_as = if moved { SCRIBE_V3 } else { id };
+                            assert_eq!(saved.settings.provider_id, opened_as);
+                            assert_eq!(saved.settings.moved_from_scribe_v2, moved);
+                            let snapshot = app.state::<EchoRuntime>().desktop_snapshot().unwrap();
+                            assert_eq!(snapshot.snapshot.active_provider_id, opened_as);
+                        }
+                        Err(error) => {
+                            assert!(
+                                !known,
+                                "{id} local={local} key_saved={key_saved} did not start: {error}"
+                            );
+                            refused.push(format!("{id} local={local}: {error}"))
+                        }
+                    }
+                    assert!(app.webview_windows().is_empty());
+                    assert!(store.calls().is_empty());
+                    assert_eq!(saved_row(&path), original, "startup rewrote the row");
+                }
+            }
+            cleanup(&path);
+        }
+    }
+    refused.dedup();
+    assert_eq!(
+        refused,
+        [false, true].map(|local| format!(
+            "elevenlabs-scribe-unknown local={local}: invalid storage field: providerId"
+        ))
+    );
+}
+
+// Keep: Echo writes key records from now on, so one it cannot read must stop startup with the
+// same message as any other unreadable setting, and without touching the row or a key.
+#[test]
+fn an_unreadable_key_record_stops_startup_and_names_what_it_could_not_read() {
+    let path = hosted_speech_database("groq-whisper-turbo", false);
+    let database = rusqlite::Connection::open(&path).unwrap();
+    let store = CountingStore::default();
+    for row in [
+        "'groq','polish',1,'valid'",
+        "'groq','legacy',1,'expired'",
+        "'groq','legacy','yes','valid'",
+        "'mistral','legacy',1,'valid'",
+    ] {
+        database
+            .execute_batch(&format!(
+                "DELETE FROM provider_credentials; INSERT INTO provider_credentials VALUES({row});"
+            ))
+            .unwrap();
+        let original = saved_row(&path);
+        let app = app(store.clone());
+        let error = bootstrap(&app, path.parent().unwrap()).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "invalid storage field: providerCredentials",
+            "{row}"
+        );
+        assert!(app.webview_windows().is_empty());
+        assert!(store.calls().is_empty());
+        assert_eq!(saved_row(&path), original);
+        let kept: i64 = database
+            .query_row("SELECT count(*) FROM provider_credentials", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(kept, 1);
+    }
+    drop(database);
+    cleanup(&path);
+}
+
+// Keep: a build without Scribe v3 rejects any row that names it, in the destination or in
+// either key map. Key work on v3 and unrelated saves must leave only IDs that build accepts.
+#[test]
+fn hosted_speech_bootstrap_switching_back_leaves_a_row_the_previous_build_accepts() {
+    for local in [false, true] {
+        let path = hosted_speech_database(SCRIBE_V3, local);
+        let store = CountingStore::default();
+        let app = app(store.clone());
+        bootstrap(&app, path.parent().unwrap()).unwrap();
+        let storage = app.state::<EchoStorage>();
+        app.state::<CredentialService>()
+            .save(
+                &storage,
+                ProviderId::try_from(SCRIBE_V3).unwrap(),
+                "synthetic-fixture",
+                |_| {},
+            )
+            .unwrap();
+        let save = |patch: serde_json::Value| {
+            let revision = storage.read_settings().unwrap().revision;
+            storage
+                .update_settings(revision, serde_json::from_value(patch).unwrap())
+                .unwrap()
+        };
+        let revision = storage.read_settings().unwrap().revision;
+        storage
+            .update_settings(
+                revision,
+                crate::storage::test_support::status_patch("elevenlabs-scribe-v2", "valid"),
+            )
+            .unwrap();
+        save(serde_json::json!({"debugLoggingEnabled": true}));
+        let row = || serde_json::from_str::<serde_json::Value>(&saved_row(&path).1).unwrap();
+        assert_eq!(row()["providerId"], SCRIBE_V3);
+        for map in ["providerKeySaved", "providerKeyStatuses"] {
+            for id in row()[map].as_object().unwrap().keys() {
+                assert!(PRE_V3_IDS.contains(&id.as_str()), "{map} names {id}");
+            }
+        }
+        assert_eq!(row()["providerKeySaved"]["elevenlabs-scribe-v2"], true);
+        save(serde_json::json!({"providerId": "deepgram-nova-3"}));
+        assert!(!row().to_string().contains(SCRIBE_V3));
+        // The previous build reads these two maps and ignores the selection beside them.
+        let maps = || {
+            [
+                row()["providerKeySaved"].clone(),
+                row()["providerKeyStatuses"].clone(),
+            ]
+        };
+        let original = maps();
+        assert_eq!(original[0]["groq-whisper-turbo"], false);
+        select_groq_row(&path, "legacy", Some((true, "valid")));
+        save(serde_json::json!({"debugLoggingEnabled": false}));
+        assert_eq!(maps(), original);
+        drop(app);
+
+        let store = CountingStore::default();
+        let app = self::app(store.clone());
+        let reopened = bootstrap(&app, path.parent().unwrap()).unwrap();
+        assert_eq!(reopened.settings.provider_id, "deepgram-nova-3");
+        // Echo restores the selection from its own table and reads neither Groq key for it.
+        assert!(reopened.settings.provider_key_saved["groq-whisper-turbo"]);
+        assert_eq!(
+            reopened.settings.provider_key_statuses["groq-whisper-turbo"],
+            "valid"
+        );
+        assert!(store.calls().is_empty());
+        // The selected item is gone. The speech key beside it is never used in its place.
+        let groq = ProviderId::GroqWhisperTurbo;
+        store
+            .write("app.echostt.desktop", groq, "synthetic-speech")
+            .unwrap();
+        store.reset_calls();
+        let service = app.state::<CredentialService>();
+        assert!(service
+            .resolve(&app.state::<EchoStorage>(), groq, |_| {})
+            .is_err());
+        assert_eq!(store.calls(), ["construct", "read"]);
+        let lost = app.state::<EchoStorage>().read_settings().unwrap().settings;
+        assert!(!lost.provider_key_saved["groq-whisper-turbo"]);
+        assert_eq!(maps(), original);
+        assert_eq!(
+            app.state::<EchoStorage>()
+                .list_history(10, None)
+                .unwrap()
+                .records[0]
+                .record,
+            transcript("retained", "9998-01-01T00:00:00Z")
+        );
+        drop(app);
+        cleanup(&path);
+    }
+}
+
 #[test]
 fn polish_credential_events_target_dashboard_and_shutdown_closes_observation() {
     use tauri::Listener;
@@ -191,7 +476,7 @@ fn polish_credential_events_target_dashboard_and_shutdown_closes_observation() {
             .build()
             .unwrap();
         let sender = sender.clone();
-        window.listen("echo-polish-credentials", move |_| {
+        window.listen("echo-provider-credentials", move |_| {
             sender.send(label).unwrap();
         });
         window
@@ -200,7 +485,7 @@ fn polish_credential_events_target_dashboard_and_shutdown_closes_observation() {
     drop(
         credentials
             .polish
-            .speech_change(ProviderId::GroqWhisperTurbo),
+            .change(crate::providers::keys::KeyAddress::GroqSpeech),
     );
     assert_eq!(events.try_iter().collect::<Vec<_>>(), ["dashboard"]);
     shutdown_application(app.handle());
@@ -212,9 +497,10 @@ fn polish_credential_events_target_dashboard_and_shutdown_closes_observation() {
 #[test]
 fn hosted_polish_status_is_dashboard_only_and_shutdown_revokes_frozen_authority() {
     use crate::services::{
-        credentials::polish::{fixture_saved, Provider, Source},
-        polish::{Action, HostedModel},
+        credentials::polish::fixture_saved,
+        polish::{Action, Dispatch, HostedModel},
     };
+    use crate::storage::Strength;
     use tauri::Listener;
     let dir = tempfile::tempdir().unwrap();
     let store = CountingStore::default();
@@ -236,25 +522,45 @@ fn hosted_polish_status_is_dashboard_only_and_shutdown_revokes_frozen_authority(
         });
         window
     });
+    let (tx, ends) = std::sync::mpsc::channel();
+    for window in &windows {
+        let (tx, label) = (tx.clone(), window.label().to_owned());
+        window.listen("echo-correction-ended", move |event| {
+            // An event that comes late finds no reader once this test has ended.
+            let _ = tx.send((label.clone(), event.payload().to_owned()));
+        });
+    }
+    let mut ended = polish.ended();
+    // One event per end. An event for the dashboard too would be read as the next end.
+    let mut told_overlay = |activation: u64| {
+        let end = ends.recv_timeout(std::time::Duration::from_secs(10));
+        assert_eq!(end.unwrap(), ("overlay".into(), activation.to_string()));
+        assert_eq!(*ended.borrow_and_update(), activation);
+    };
     let credentials = app.state::<CredentialService>();
-    let generation = fixture_saved(
-        &credentials,
-        &app.state::<EchoStorage>(),
-        &models.engine,
-        Provider::Groq,
-        Source::Dedicated,
-    );
+    let saved_key = || {
+        fixture_saved(
+            &credentials,
+            &app.state::<EchoStorage>(),
+            &models.engine,
+            crate::providers::keys::KeyAddress::GroqLegacy,
+        )
+    };
+    let generation = saved_key();
     assert!(polish.ready().is_none());
     store.reset_calls();
-    let active = polish
-        .use_hosted(
-            &credentials,
-            HostedModel::Qwen,
-            Source::Dedicated,
-            &initial.generation,
-            generation,
-        )
-        .unwrap();
+    let activate = |status: &str, key: &str| {
+        polish
+            .use_hosted(
+                &credentials,
+                &app.state::<EchoStorage>(),
+                HostedModel::Gpt,
+                status,
+                key.into(),
+            )
+            .unwrap()
+    };
+    let active = activate(&initial.generation, &generation);
     let (label, payload) = events.try_recv().unwrap();
     assert_eq!(label, "dashboard");
     assert!(!payload.contains("fixture"));
@@ -263,13 +569,59 @@ fn hosted_polish_status_is_dashboard_only_and_shutdown_revokes_frozen_authority(
         serde_json::json!(active)
     );
     assert!(events.try_recv().is_err());
+    // The overlay learns the number of each activation that ended and nothing else. Saved
+    // instructions end nothing. A key that is about to change ends the activation before the
+    // change itself, and Off and a switch end one each. Those two also send the dashboard a status
+    // from this thread, and Tauri forgets the target of an event for a Rust listener when another
+    // thread emits meanwhile. The status was checked above and stays silent from here.
+    polish.silence_status();
+    let storage = app.state::<EchoStorage>();
+    let ready = polish.ready().unwrap();
+    let mut next = storage.polish_preferences().unwrap();
+    assert_ne!(next.strength, Strength::Medium);
+    next.strength = Strength::Medium;
+    polish
+        .save_preferences(&storage, next, &active.generation, None)
+        .unwrap();
+    assert!(std::sync::Arc::ptr_eq(&ready, &polish.ready().unwrap()));
+    assert!(!ready.revoked());
+    assert_eq!(*polish.ended().borrow(), 0);
+    let change = credentials
+        .polish
+        .change(crate::providers::keys::KeyAddress::GroqLegacy);
+    told_overlay(1);
+    drop(change);
+    let generation = saved_key();
+    let status = || polish.request(Action::Read, "").unwrap().generation;
+    activate(&status(), &generation);
+    polish.request(Action::Off, &status()).unwrap();
+    told_overlay(2);
+    activate(&status(), &generation);
+    activate(&status(), &generation);
+    told_overlay(3);
+    store.reset_calls();
     let frozen = polish.ready().unwrap();
+    let markers = std::sync::Arc::new(initialized(&dir.path().join("echo.sqlite3")));
+    let dictate = || {
+        let job = Dispatch {
+            markers: Some(markers.clone()),
+            ..Dispatch::fixture()
+        };
+        let next = frozen.correct_for("we visit a friend", vec![], None, job);
+        assert!(tauri::async_runtime::block_on(next).is_none());
+    };
+    // Before shutdown the same dictation reads the key. No fake provider is set, so it ends there.
+    dictate();
+    assert_eq!(store.calls(), ["construct", "read"]);
+    store.reset_calls();
     shutdown_application(app.handle());
     assert!(polish.ready().is_none());
-    assert!(
-        tauri::async_runtime::block_on(frozen.correct("we visit a friend", vec![], None)).is_none()
-    );
+    dictate();
     assert!(store.calls().is_empty());
+    // The overlay still learns of the activation that shutdown ended. Nothing can end after it, so
+    // the task that tells the overlay stops and lets go of the application.
+    told_overlay(4);
+    assert!(ended.has_changed().is_err(), "the task still waits");
     drop(windows);
 }
 
@@ -433,8 +785,15 @@ fn hidden_login_app(
     name: &str,
     windows: Vec<tauri::utils::config::WindowConfig>,
 ) -> (tauri::App<tauri::test::MockRuntime>, std::path::PathBuf) {
+    let path = login_database(name);
+    let app = login_app(&path, windows, CountingStore::default());
+    assert!(app.get_webview_window("dashboard").is_none());
+    (app, path)
+}
+
+/// A database whose login launch starts hidden, with one History row.
+fn login_database(name: &str) -> std::path::PathBuf {
     let path = test_database(name);
-    let directory = path.parent().unwrap();
     let storage = initialized(&path);
     storage
         .append_transcript(transcript("pre-open dictation", "9998-01-01T00:00:00Z"))
@@ -450,24 +809,96 @@ fn hidden_login_app(
         )
         .unwrap();
     drop(storage);
+    path
+}
 
+/// Echo as a login launch leaves it, before anything opens the dashboard.
+fn login_app(
+    path: &std::path::Path,
+    windows: Vec<tauri::utils::config::WindowConfig>,
+    store: CountingStore,
+) -> tauri::App<tauri::test::MockRuntime> {
     let mut context = tauri::test::mock_context(tauri::test::noop_assets());
     context.config_mut().app.windows = windows;
     let app = tauri::test::mock_builder()
         .manage(EchoRuntime::default())
-        .manage(CredentialService::new(CountingStore::default()))
+        .manage(CredentialService::new(store))
         .manage(background_mode::DeferredDashboard::default())
         .manage(updater::UpdaterService::<updater::ProductionPending>::new(
             |_| {},
         ))
         .build(context)
         .unwrap();
-    bootstrap(&app, directory).unwrap();
+    bootstrap(&app, path.parent().unwrap()).unwrap();
     let dashboard_visible =
         background_mode::dashboard_visible_at_start(true, &app.state::<EchoRuntime>());
-    assert!(!dashboard_visible);
     create_startup_windows(&app, dashboard_visible).unwrap();
-    (app, path)
+    app
+}
+
+// Keep: of the removed models only Scribe v2 opens the dashboard on a login launch, and it
+// does so on every launch until a model is saved. Opening it again reuses the one window,
+// closing keeps its normal behaviour, and no key is touched.
+#[test]
+fn an_unaccepted_scribe_move_opens_one_dashboard_on_every_login_launch() {
+    use std::sync::atomic::Ordering;
+
+    for id in PRE_V3_IDS.into_iter().chain([SCRIBE_V3]) {
+        for local in [false, true] {
+            let path = login_database("scribe-move-login");
+            let storage = initialized(&path);
+            if local {
+                let patch = crate::storage::SettingsPatch {
+                    transcription_source: Some(crate::storage::TranscriptionSource::Local),
+                    ..Default::default()
+                };
+                storage.update_settings(1, patch).unwrap();
+            }
+            drop(storage);
+            let mut row: serde_json::Value = serde_json::from_str(&saved_row(&path).1).unwrap();
+            row["providerId"] = id.into();
+            rusqlite::Connection::open(&path)
+                .unwrap()
+                .execute("UPDATE settings SET value_json=?1", [row.to_string()])
+                .unwrap();
+            let original = saved_row(&path);
+            let store = CountingStore::default();
+            let moved = id == "elevenlabs-scribe-v2";
+            for launch in 0..2 {
+                let app = login_app(&path, config_windows(), store.clone());
+                let shown = app.get_webview_window("dashboard").is_some();
+                assert_eq!(shown, moved, "{id} local={local} launch {launch}");
+                if moved {
+                    let created = count_dashboard_window_created(&app);
+                    for _ in 0..2 {
+                        assert!(background_mode::open_dashboard(app.handle()).is_none());
+                    }
+                    assert_eq!(created.load(Ordering::SeqCst), 0);
+                    assert_eq!(app.webview_windows().len(), 2);
+                    assert_eq!(
+                        background_mode::close_action(&app.state::<EchoRuntime>()),
+                        CloseAction::Hide
+                    );
+                }
+                assert!(store.calls().is_empty());
+                assert_eq!(saved_row(&path), original, "startup rewrote the row");
+            }
+            if moved {
+                let app = login_app(&path, config_windows(), store.clone());
+                let patch = crate::storage::SettingsPatch {
+                    provider_id: Some(SCRIBE_V3.into()),
+                    ..Default::default()
+                };
+                app.state::<EchoStorage>()
+                    .update_settings(original.0, patch)
+                    .unwrap();
+                drop(app);
+                let app = login_app(&path, config_windows(), store.clone());
+                assert!(app.get_webview_window("dashboard").is_none());
+            }
+            cleanup(&path);
+        }
+    }
 }
 
 // Keep: hidden login startup builds only the overlay; first open through either

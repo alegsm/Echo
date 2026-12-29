@@ -1,25 +1,38 @@
 import type { HostedModelId } from '#lib/runtime/desktop/polish-client.ts';
-import type { PolishProvider } from '#lib/runtime/desktop/polish-credentials-client.ts';
+import type { KeyProvider } from '#lib/core/settings.ts';
 
-export const providers = { groq: 'Groq', mistral: 'Mistral', anthropic: 'Anthropic' } as const;
-export const speechKeys = { groq: 'groq-whisper-turbo', mistral: 'mistral-voxtral-3' } as const;
 export const hostedProviders = {
-  qwen: 'groq', gpt: 'groq', ministral: 'mistral', haiku: 'anthropic', sonnet: 'anthropic'
-} as const satisfies Record<HostedModelId, PolishProvider>;
+  gpt: 'groq', haiku: 'anthropic', luna: 'openai'
+} as const satisfies Record<HostedModelId, KeyProvider>;
 
-// USD cents per million input and billable output tokens, Dec 19, 2026.
-type Pricing = { input: number; output: number };
-type Choice = { name: string; detail: string; pricing?: Pricing };
+/** What Settings says about each model's provider: what it may keep, and what a `check_limited` key check can mean. */
+export const hostedNotices = {
+  gpt: {
+    storage: 'Groq says it does not keep this text by default, but may log it for up to 30 days to fix errors or investigate abuse.',
+    limited: 'Groq refused the check. The account may have reached its rate limit.'
+  },
+  haiku: {
+    storage: 'Anthropic says it deletes this text within 30 days, but may keep it for up to 2 years to enforce its usage policy.',
+    limited: 'Anthropic refused the check. The account may have a billing problem, have reached the spending cap of its usage tier, or be sending too many requests.'
+  },
+  luna: {
+    storage: 'Echo asks OpenAI not to store the request. OpenAI may still keep it in abuse-monitoring logs for up to 30 days.',
+    limited: 'OpenAI refused the check. The account may be out of credit, over a spending limit, or sending too many requests.'
+  }
+} as const satisfies Record<HostedModelId, { storage: string; limited: string }>;
+
+/** USD cents per million input and billable output tokens. */
+type Rates = { input: number; output: number };
+/** `asOf` is the day the provider's price page was read. */
+type Choice = { name: string; detail: string; pricing?: Rates & { asOf: string } };
 
 export const models = {
   off: { name: 'Off', detail: 'Skip correction' },
   onivo: { name: 'ONIVO v2', detail: '0.8B · Q4_K_M' },
   s1: { name: 'S1-mini by Superwhisper', detail: 'English only' },
-  qwen: { name: 'Qwen 3.8 27B', detail: 'Groq · Preview', pricing: { input: 80, output: 400 } },
-  gpt: { name: 'GPT-OSS 20B', detail: 'Groq', pricing: { input: 17, output: 36 } },
-  haiku: { name: 'Haiku 5.5', detail: 'Anthropic', pricing: { input: 10, output: 50 } },
-  sonnet: { name: 'Sonnet 5.5', detail: 'Anthropic', pricing: { input: 200, output: 1000 } },
-  ministral: { name: 'Ministral 3 3B', detail: 'Mistral', pricing: { input: 10, output: 10 } }
+  gpt: { name: 'GPT-OSS 20B', detail: 'Groq', pricing: { input: 17, output: 36, asOf: 'Dec 19, 2026' } },
+  haiku: { name: 'Haiku 5.5', detail: 'Anthropic', pricing: { input: 10, output: 50, asOf: 'Dec 19, 2026' } },
+  luna: { name: 'GPT-6 Luna', detail: 'OpenAI', pricing: { input: 10, output: 50, asOf: 'Dec 22, 2026' } }
 } satisfies Record<string, Choice>;
 
 export type ModelId = keyof typeof models;
@@ -30,7 +43,7 @@ export function hostedId(id: ModelId): HostedModelId | null {
 export const groups = [
   { label: '', ids: ['off'] },
   { label: 'Local', ids: ['onivo', 's1'] },
-  { label: 'Hosted', ids: ['qwen', 'gpt', 'haiku', 'sonnet', 'ministral'] }
+  { label: 'Hosted', ids: ['gpt', 'haiku', 'luna'] }
 ] as const satisfies { label: string; ids: ModelId[] }[];
 
 export function choice(id: ModelId): Choice {
@@ -42,7 +55,7 @@ export const sampleFields = [
 ] as const;
 type Sample = Record<typeof sampleFields[number][0], string>;
 
-export function estimate(sample: Sample, rates: Pricing) {
+export function estimate(sample: Sample, rates: Rates) {
   const values = sampleFields.map(([field]) => /^\d+$/.test(sample[field]) ? Number(sample[field]) : NaN);
   const invalidFields = sampleFields.flatMap(([field], index) => Number.isSafeInteger(values[index]) ? [] : [field]);
   if (invalidFields.length) return { amount: null, invalidFields };

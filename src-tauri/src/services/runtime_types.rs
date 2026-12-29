@@ -22,6 +22,7 @@ pub enum EchoErrorCode {
     VoiceIsolationUnavailable,
     CaptureFailed,
     EmptyAudio,
+    HostedModelRequired,
     MissingProviderKey,
     ProviderTimeout,
     ProviderFailed,
@@ -40,6 +41,9 @@ pub struct EchoSnapshot {
     pub local_model: crate::storage::LocalModel,
     pub apple_speech_locale: Option<String>,
     pub active_provider_id: String,
+    /// The next recording goes to the live version of that model.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub live: bool,
     pub active_shortcut: String,
     pub last_error: Option<EchoErrorCode>,
     pub last_transcript: Option<TranscriptRecord>,

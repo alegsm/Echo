@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import { defaultSettings } from '../src/lib/core/settings';
-import type { EchoRuntimeEvent, EchoSnapshot, RepeatOutcome } from '../src/lib/core/types';
+import type { EchoErrorCode, EchoRuntimeEvent, EchoSnapshot, PreviewCorrections, RepeatOutcome } from '../src/lib/core/types';
 import type { TranscriptRecord } from '../src/lib/core/transcript';
 import { createDesktopRuntime } from '../src/lib/runtime/desktop/desktop-runtime';
 import type { FnEvent, HotkeyClock } from '../src/lib/runtime/desktop/hotkey-controller';
@@ -18,7 +18,7 @@ test.each([false, true])('desktop wiring smoke (overlay owner: %s)', async (hotk
   let snapshot: EchoSnapshot = { mode: 'desktop', state: 'idle', activeProviderId: settings.providerId, activeShortcut: 'Fn' };
   let intentId = '';
   const publish = (state: EchoSnapshot['state']) => {
-    snapshot = { ...snapshot, state };
+    snapshot = { ...snapshot, state, ...(state === 'done' && { lastTranscript: transcript }) };
     const envelope = { sequence: ++sequence, snapshot };
     listeners.get('echo-desktop-state')?.({ payload: envelope });
     return envelope;
@@ -52,7 +52,7 @@ test.each([false, true])('desktop wiring smoke (overlay owner: %s)', async (hotk
           break;
         case 'transcribe_audio_artifact':
           expect(request).toEqual({ intentId, sessionId: 'native-session', artifactId: 'native-artifact' });
-          result = { transcript, corrections, delivery: { pasteAfterTranscription: true, restoreClipboard: false }, persistence: { saved: true }, jobSequence: 1, snapshot: publish('done') };
+          result = { transcript, corrections, hostedFinal: { activation: 3, tailStart: 0 }, delivery: { pasteAfterTranscription: true, restoreClipboard: false }, persistence: { saved: true }, jobSequence: 1, snapshot: publish('done') };
           break;
         case 'deliver_transcript': result = 'pasted'; break;
         case 'report_transcript_delivery': result = { historyRevision: 1, transcript: { record: transcript, revision: 1 } }; break;
@@ -76,7 +76,11 @@ test.each([false, true])('desktop wiring smoke (overlay owner: %s)', async (hotk
     hotkeyClock: { now: () => 0, schedule() { throw new Error('Unexpected hotkey timer'); } },
     syncDiagnostics: async enabled => { diagnostics.push(enabled); }
   });
-  const unsubscribe = runtime.subscribe(event => events.push(event));
+  let deliveriesBefore = -1;
+  const unsubscribe = runtime.subscribe(event => {
+    events.push(event);
+    if (event.type === 'transcript_completed') deliveriesBefore = calls.filter(([name]) => name === 'deliver_transcript').length;
+  });
   try {
     expect((await runtime.getSnapshot()).state).toBe('idle');
     expect(runtime.kind).toBe('tauri');
@@ -88,12 +92,27 @@ test.each([false, true])('desktop wiring smoke (overlay owner: %s)', async (hotk
     expect((await runtime.startRecording()).state).toBe('recording');
     listeners.get('echo-partial-transcript')?.({ payload: { dictationId: intentId, ordinal: 0, text: 'partial' } });
     expect(events.some(event => event.type === 'partial_transcript_changed' && event.projection.text === 'partial')).toBe(hotkeyOwner);
+    // Whoever subscribes later hears which company is slow right now, and nothing that is over.
+    expect(listeners.has('echo-hosted-wait')).toBe(hotkeyOwner);
+    const names = { intentId, sessionId: 'native-session', jobSequence: 1 };
+    listeners.get('echo-stt-job')?.({ payload: { ...names, state: 'transcribing' } });
+    for (const [revision, company] of [[1, 'openai'], [2, undefined], [3, 'groq'], [4, undefined]] as const) {
+      listeners.get('echo-hosted-wait')?.({ payload: { ...names, revision, ...(company && { draft: { company, activation: 3 } }) } });
+      const late: EchoRuntimeEvent[] = [];
+      runtime.subscribe(event => late.push(event))();
+      const named = [events, late].map(heard => heard.filter(event => event.type === 'hosted_wait_changed'));
+      expect(named[0].at(-1)).toEqual(hotkeyOwner ? { type: 'hosted_wait_changed', company } : undefined);
+      expect(named[1]).toEqual(hotkeyOwner && company ? [{ type: 'hosted_wait_changed', company }] : []);
+    }
     expect(calls.some(([name]) => name === 'deliver_transcript')).toBe(false);
     await runtime.stopRecording();
     expect(events.findLast(event => event.type === 'transcript_completed')).toMatchObject({ transcript, dictationId: intentId });
     const completion = events.findLast(event => event.type === 'transcript_completed');
     expect(completion?.transcript.text).toBe(finalText);
     expect(completion?.corrections).toEqual(hotkeyOwner ? corrections : undefined);
+    // Only the overlay shows a hosted answer, and it hears of it before the text goes out.
+    expect(completion?.hostedFinal).toEqual(hotkeyOwner ? { activation: 3, tailStart: 0, awaitPaint: expect.any(Function), settled: expect.any(Promise) } : undefined);
+    expect(deliveriesBefore).toBe(0);
     expect(calls.filter(([name]) => name === 'deliver_transcript')).toEqual([
       ['deliver_transcript', { request: { text: finalText, pasteAfterTranscription: true, restoreClipboard: false,
         proof: { intentId, sessionId: 'native-session', artifactId: 'native-artifact', transcriptId: transcript.id } } }]
@@ -127,6 +146,10 @@ type RepeatOptions = {
   cancelReturnsBeforeIdle?: boolean;
   /** Moves the hotkey clock forward on every read after the first at one instant, so a second read shows. */
   readStepMs?: number;
+  /** What a hosted model makes of each result. Its state then comes with the answer only, and not as an event before it. */
+  hosted?: { hostedFinal: { activation: number; tailStart: number }; corrections?: PreviewCorrections };
+  /** Hears of every event before the overlay does. */
+  first?: (event: EchoRuntimeEvent) => void;
 };
 
 async function repeatHarness(options: RepeatOptions = {}) {
@@ -134,17 +157,17 @@ async function repeatHarness(options: RepeatOptions = {}) {
   const calls: Array<[string, Record<string, unknown> | undefined]> = [];
   const listeners = new Map<string, (event: { payload: unknown }) => void>();
   const settings = { ...defaultSettings, pushToTalkShortcut: 'Fn', recopyOnDoubleTap: options.recopyOnDoubleTap ?? true };
-  let sequence = 1, settingsRevision = 1, dictations = 0, captureSequence = 0, fnListener: ((event: FnEvent) => void) | undefined;
+  let sequence = 1, overtaken = 0, settingsRevision = 1, dictations = 0, captureSequence = 0, fnListener: ((event: FnEvent) => void) | undefined;
   let snapshot: EchoSnapshot = { mode: 'desktop', state: 'idle', activeProviderId: settings.providerId, activeShortcut: 'Fn' };
   const pendingTranscriptions: Array<() => void> = [];
   let holdTranscriptions = false;
   // Held native calls wait here until the test releases them, so a test can act between them.
   const heldStarts: Array<() => void> = [], heldCancels: Array<() => void> = [], heldOperations: Array<() => void> = [];
   let holdStarts = false, holdCancels = false, heldCommand = '';
-  const publish = (next: Partial<EchoSnapshot>) => {
+  const publish = (next: Partial<EchoSnapshot>, announced = true) => {
     snapshot = { ...snapshot, ...next };
     const envelope = { sequence: ++sequence, snapshot };
-    listeners.get('echo-desktop-state')?.({ payload: envelope });
+    if (announced) listeners.get('echo-desktop-state')?.({ payload: envelope });
     return envelope;
   };
   const record = (id: string, text: string): TranscriptRecord => ({
@@ -179,7 +202,8 @@ async function repeatHarness(options: RepeatOptions = {}) {
           const transcript = record(`transcript-${++dictations}`, `Dictation ${dictations}`);
           const complete = () => ({ transcript, delivery: { pasteAfterTranscription: true, restoreClipboard: true },
             persistence: { saved: !options.unsaved }, jobSequence: dictations,
-            snapshot: publish({ state: 'done', lastTranscript: transcript }) });
+            ...options.hosted, snapshot: { ...publish({ state: 'done', lastTranscript: transcript }, !options.hosted),
+              ...(overtaken && { sequence: overtaken }) } });
           if (holdTranscriptions) {
             result = await new Promise((resolve) => pendingTranscriptions.push(() => resolve(complete())));
           } else result = complete();
@@ -226,6 +250,7 @@ async function repeatHarness(options: RepeatOptions = {}) {
     }
   });
   const events: EchoRuntimeEvent[] = [];
+  if (options.first) runtime.subscribe(options.first);
   runtime.subscribe((event) => {
     events.push(event);
     log.push(`event:${event.type}${event.type === 'state_changed' ? `:${event.snapshot.state}` : ''}`);
@@ -255,6 +280,14 @@ async function repeatHarness(options: RepeatOptions = {}) {
     nativeEvent(name: string, payload: unknown) {
       listeners.get(name)?.({ payload: JSON.parse(JSON.stringify(payload)) });
     },
+    /** Native names a later result, and the event of that overtakes the next answer. */
+    supersede() {
+      overtaken = ++sequence;
+      publish({ state: 'done', lastTranscript: record('newer', 'Newer') });
+    },
+    /** How each delivery was reported to History. */
+    reports: () => calls.filter(([name]) => name === 'report_transcript_delivery')
+      .map(([, args]) => { const { insertionMode, errorCode } = args!.request as Record<string, unknown>; return [insertionMode, errorCode]; }),
     count: (command: string) => calls.filter(([name]) => name === command).length,
     cancelReasons: () => calls.filter(([name]) => name === 'cancel_audio_capture')
       .map(([, args]) => (args?.request as { reason: string }).reason),
@@ -316,6 +349,49 @@ test.each(['restart', 'old delivery', 'unsaved snapshot', 'delivery error'])('re
     expect(h.count('copy_transcript')).toBe(0);
     expect(h.count('transcribe_audio_artifact')).toBe(state === 'restart' ? 0 : 1);
   } finally { await h.dispose(); }
+});
+
+// Keep: one listener that fails, at everything from the answer on, keeps no other one from the finished text, its state or its
+// error, and the text from nobody. That holds for a text that the overlay shows as for one that it may not show.
+test.each(['accepted', 'refused', 'superseded'])('a listener that always fails costs a hosted text nothing when it is %s', async (display) => {
+  const corrections = { tailStart: 0, edits: [{ start: 0, end: 9 }] };
+  for (const outcome of ['pasted', 'unsaved', 'insertion_failed'] as const) {
+    let isBroken = false;
+    const heard: string[] = [];
+    const h = await repeatHarness({
+      hosted: { hostedFinal: { activation: 11, tailStart: 0 }, corrections },
+      unsaved: outcome === 'unsaved', deliverFails: outcome === 'insertion_failed' ? outcome : undefined,
+      first(event) {
+        if (!isBroken) return;
+        heard.push(event.type);
+        throw new Error('synthetic');
+      }
+    });
+    try {
+      h.holdTranscriptions();
+      await h.dictate();
+      if (display === 'refused') h.nativeEvent('echo-correction-ended', 11);
+      if (display === 'superseded') h.supersede();
+      const before = h.events.length;
+      isBroken = true;
+      await h.finishTranscriptions();
+      isBroken = false;
+      const events = h.events.slice(before), types = events.map(event => event.type);
+      const completed = events.filter(event => event.type === 'transcript_completed');
+      expect([outcome, completed.length, heard.filter(type => type === 'transcript_completed').length]).toEqual([outcome, 1, 1]);
+      expect([Boolean(completed[0].hostedFinal), completed[0].corrections]).toEqual(display === 'accepted' ? [true, corrections] : [false, undefined]);
+      expect(types.indexOf('partial_transcript_changed')).toBeLessThan(types.indexOf('transcript_completed'));
+      if (display !== 'superseded') expect(events.some(event => event.type === 'state_changed' && event.snapshot.state === 'done')).toBeTrue();
+      expect(events.flatMap(event => event.type === 'error' ? [event.code] : [])).toEqual(
+        { pasted: [], unsaved: ['history_write_failed'], insertion_failed: ['insertion_failed'] }[outcome] as EchoErrorCode[]);
+      expect(h.count('deliver_transcript')).toBe(1);
+      expect(h.reports()).toEqual({ pasted: [['pasted', undefined]], unsaved: [], insertion_failed: [['failed', 'insertion_failed']] }[outcome]);
+      // Nothing of it is left in the way of the next text.
+      await h.dictate();
+      await h.finishTranscriptions();
+      expect(h.count('deliver_transcript')).toBe(2);
+    } finally { await h.dispose(); }
+  }
 });
 
 // Keep the notice for its full 2 000 ms even if idle reaches the overlay late.
@@ -402,8 +478,11 @@ test.each(['transcribe_audio_artifact', 'deliver_transcript', 'report_transcript
       expect(h.count('transcribe_audio_artifact')).toBe(2);
       expect(h.count('report_transcript_delivery')).toBe(2);
       await h.edge('released');
+      // A press sooner than this is a bounce of the blocked gesture.
+      await h.advance(30);
       await h.doubleTap();
       expect(h.results()).toEqual(['busy', 'pasted']);
+      expect(h.count('repeat_paste')).toBe(1);
     } finally { await h.releaseHeldCalls(); await h.dispose(); }
   }
 );
@@ -499,6 +578,24 @@ test('confirmed cancellation releases a pending start and a late success cannot 
     expect(h.count('stop_audio_capture')).toBe(1);
     expect(h.count('transcribe_audio_artifact')).toBe(1);
     expect(h.count('repeat_paste')).toBe(1);
+    // The next hold is an ordinary dictation: its own recording is transcribed, delivered and reported once.
+    const { intentId } = h.calls.findLast(([name]) => name === 'start_audio_capture')![1]!.request as { intentId: string };
+    const before = h.calls.length;
+    await h.advance(400);
+    await h.edge('released');
+    await h.advance(80);
+    const next = (command: string) => h.calls.slice(before).filter(([name]) => name === command).map(([, args]) => args!.request);
+    expect(next('stop_audio_capture')).toEqual([expect.objectContaining({ sessionId: `session-${intentId}` })]);
+    expect(next('transcribe_audio_artifact')).toEqual([expect.objectContaining({ artifactId: `artifact-session-${intentId}` })]);
+    expect(next('deliver_transcript')).toEqual([expect.objectContaining({ text: 'Dictation 2' })]);
+    expect(next('report_transcript_delivery')).toEqual([expect.objectContaining({ insertionMode: 'pasted' })]);
+    await h.advance(1_000);
+    expect(h.count('start_audio_capture')).toBe(3);
+    expect(h.count('report_transcript_delivery')).toBe(2);
+    expect(h.count('repeat_paste')).toBe(1);
+    expect(h.cancelReasons()).toEqual([]);
+    expect(h.results()).toEqual(['pasted']);
+    expect(h.events.filter((event) => event.type === 'error')).toEqual([]);
   } finally { await h.releaseHeldCalls(); await h.dispose(); }
 });
 

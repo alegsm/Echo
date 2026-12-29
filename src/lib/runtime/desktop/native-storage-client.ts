@@ -1,19 +1,15 @@
 import type { DestinationConsent } from '#lib/core/types.ts';
-import { parakeet, parakeetQ8, type EchoSettings } from '#lib/core/settings.ts';
+import { parakeet, parakeetQ8, type EchoSettings, type HostedFallback } from '#lib/core/settings.ts';
 import type { TranscriptRecord } from '#lib/core/transcript.ts';
 import type { NativeCaptureBoundary } from '#lib/runtime/desktop/native-capture-client.ts';
 
 export type PersistedSettings = { revision: number; settings: EchoSettings; destinationEpoch?: number };
-type NativeSettingsPatch = Omit<Partial<EchoSettings>,
-  'microphoneInput' | 'customPrompt' | 'fallbackShortcut' | 'historyRetentionDays' | 'language' | 'unlistedLanguage'
-> & {
-  microphoneInput?: string | null;
-  customPrompt?: string | null;
-  fallbackShortcut?: string | null;
-  historyRetentionDays?: number | null;
-  language?: string | null;
-  unlistedLanguage?: string | null;
-};
+/** Settings that native storage sends and expects as null when they are unset. */
+const nullableFields = ['microphoneInput', 'fallbackShortcut', 'language', 'unlistedLanguage', 'customPrompt',
+  'historyRetentionDays', 'hostedFallback'] as const;
+type NullableField = typeof nullableFields[number];
+type NativeSettingsPatch = Omit<Partial<EchoSettings>, NullableField>
+  & { [Field in NullableField]?: EchoSettings[Field] | null };
 export type CleanupStatus = 'complete' | 'pending';
 
 type SettingsCommit = {
@@ -28,6 +24,8 @@ type HistoryPage = {
   cleanupStatus: CleanupStatus;
   nextCursor?: HistoryCursor;
   records: RevisedTranscript[];
+  /** By transcript ID, the text before the AI Correction that changed it. Absent when no record on the page has one. */
+  originals?: Record<string, string>;
   revision: number;
   totalCount: number;
 };
@@ -94,7 +92,7 @@ export type NativeStorageClient = ReturnType<typeof createNativeStorageClient>;
 
 function encodeSettingsPatch(patch: Partial<EchoSettings>): NativeSettingsPatch {
   const result: NativeSettingsPatch = { ...patch };
-  for (const field of ['microphoneInput', 'fallbackShortcut', 'language', 'unlistedLanguage', 'customPrompt', 'historyRetentionDays'] as const) {
+  for (const field of nullableFields) {
     if (field in patch && patch[field] === undefined) result[field] = null;
   }
   return result;
@@ -106,7 +104,7 @@ function normalizeSettingsEnvelope(envelope: PersistedSettings): PersistedSettin
     throw new Error('Transcription source unavailable.');
   }
   const settings = { ...envelope.settings } as EchoSettings & Record<string, unknown>;
-  for (const field of ['microphoneInput', 'fallbackShortcut', 'language', 'unlistedLanguage', 'customPrompt', 'historyRetentionDays'] as const) {
+  for (const field of nullableFields) {
     if (settings[field] === null) settings[field] = undefined;
   }
   if (settings.microphoneInput !== undefined &&
@@ -121,6 +119,14 @@ function normalizeSettingsEnvelope(envelope: PersistedSettings): PersistedSettin
   }
   if (settings.voiceIsolation === undefined) settings.voiceIsolation = false;
   if (typeof settings.voiceIsolation !== 'boolean') throw new Error('Invalid voice isolation setting.');
+  for (const field of ['scribeKeepFillers', 'deepgramShareAudio'] as const) {
+    if (settings[field] === undefined) settings[field] = false;
+    if (typeof settings[field] !== 'boolean') throw new Error('Invalid model setting.');
+  }
+  for (const field of ['scribeMode', 'deepgramMode'] as const) {
+    if (settings[field] === undefined) settings[field] = 'regular';
+    if (settings[field] !== 'regular' && settings[field] !== 'live') throw new Error('Invalid model setting.');
+  }
   if (settings.languageMode === undefined) settings.languageMode = settings.language ? 'fixed' : 'automatic';
   if (settings.favoriteLanguages === undefined) settings.favoriteLanguages = [];
   const { localModel, appleSpeechLocale } = settings;
@@ -129,10 +135,23 @@ function normalizeSettingsEnvelope(envelope: PersistedSettings): PersistedSettin
     settings.localModel = parakeet;
   } else if ((localModel !== parakeet && localModel !== parakeetQ8 && localModel !== 'apple-speech')
     || (localModel === 'apple-speech' && appleSpeechLocale == null)
-    || (appleSpeechLocale != null && (typeof appleSpeechLocale !== 'string' || appleSpeechLocale.length > 128
-      || !/^[a-zA-Z]{2,8}(?:-[a-zA-Z0-9]{1,8})*$/.test(appleSpeechLocale)))) {
+    || (appleSpeechLocale != null && !isAppleLocale(appleSpeechLocale))) {
     throw new Error('Local model unavailable.');
   }
   if (settings.appleSpeechLocale === null) settings.appleSpeechLocale = undefined;
+  if (settings.hostedFallback !== undefined && !isHostedFallback(settings.hostedFallback)) {
+    throw new Error('Hosted fallback unavailable.');
+  }
   return { ...envelope, settings };
+}
+
+function isAppleLocale(value: unknown): value is string {
+  return typeof value === 'string' && value.length <= 128 && /^[a-zA-Z]{2,8}(?:-[a-zA-Z0-9]{1,8})*$/.test(value);
+}
+
+function isHostedFallback(value: unknown): value is HostedFallback {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const { model, locale, ...unknown } = value as Record<string, unknown>;
+  if (Object.keys(unknown).length > 0) return false;
+  return model === 'apple-speech' ? isAppleLocale(locale) : (model === parakeet || model === parakeetQ8) && !('locale' in value);
 }

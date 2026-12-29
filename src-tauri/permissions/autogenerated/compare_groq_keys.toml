@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-compare-groq-keys"
+description = "Enables the compare_groq_keys command without any pre-configured scope."
+commands.allow = ["compare_groq_keys"]
+
+[[permission]]
+identifier = "deny-compare-groq-keys"
+description = "Denies the compare_groq_keys command without any pre-configured scope."
+commands.deny = ["compare_groq_keys"]

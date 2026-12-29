@@ -288,6 +288,7 @@ fn partial_completion_keeps_provider_error_and_reports_capture_cleanup_warning()
         DictationCompletion {
             corrections: Default::default(),
             edit: None,
+            correction_notice: None,
             gap_ranges: Vec::new(),
             provider: TranscriptionResult {
                 transcript: "speech [Transcription gap]".into(),
@@ -299,6 +300,7 @@ fn partial_completion_keeps_provider_error_and_reports_capture_cleanup_warning()
             partial: true,
             has_speech: true,
             credential_rejected: false,
+            credential: None,
             stop_to_transcript_ms: 1,
         },
     );
@@ -329,7 +331,7 @@ fn partial_completion_keeps_provider_error_and_reports_capture_cleanup_warning()
 #[test]
 fn frozen_requests_separate_recognition_history_and_polish_preferences() {
     use crate::{
-        providers::ProviderId,
+        providers::{ProviderId, RequestOptions},
         services::polish::Language,
         storage::{LanguageMode, PersistedSettings},
     };
@@ -346,11 +348,14 @@ fn frozen_requests_separate_recognition_history_and_polish_preferences() {
     ] {
         prefs.language_mode = mode;
         prefs.language = (mode == LanguageMode::Fixed).then(|| "en-US".to_owned());
-        let frozen =
+        let mut frozen =
             super::super::settings::freeze_provider_settings(&prefs, ProviderId::OpenAiTranscribe)
                 .unwrap();
+        assert_eq!(frozen.options, RequestOptions::default());
+        frozen.options.training_opt_out = false;
         let request = super::build_wav_request(Arc::from([0u8; 4]), &frozen);
         assert_eq!(request.language, prefs.language);
+        assert_eq!(request.options, frozen.options);
         if mode == LanguageMode::Dynamic {
             assert_eq!(request.dynamic_languages, ["es", "en"]);
             assert_eq!(Language::for_job(&frozen), Language::Bilingual);
@@ -358,7 +363,7 @@ fn frozen_requests_separate_recognition_history_and_polish_preferences() {
             assert!(request.dynamic_languages.is_empty());
         }
         if mode != LanguageMode::Fixed {
-            assert_eq!(request.prompt.as_deref(), Some("My context\n\nEcho."));
+            assert_eq!(request.prompt.as_deref(), Some("My context"));
         }
     }
 }

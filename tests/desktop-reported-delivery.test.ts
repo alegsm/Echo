@@ -8,7 +8,7 @@ test('saved transcript reports the ordered clipboard outcome with ownership proo
     client: { async reportDelivery(report) { reports.push(report); } },
     delivery: { async deliver() { return 'copied'; } }
   });
-  await queue.enqueue(Promise.resolve(task(true)));
+  expect(await queue.enqueue(Promise.resolve(task(true)))).toBe('copied');
   expect(reports).toEqual([{
     insertionMode: 'copied',
     intentId: 'intent-a',
@@ -24,7 +24,7 @@ test('unsaved transcript is still delivered but skips the history acknowledgemen
     client: { async reportDelivery(report) { reports.push(report); } },
     delivery: { async deliver() { delivered += 1; return 'pasted'; } }
   });
-  await queue.enqueue(Promise.resolve(task(false)));
+  expect(await queue.enqueue(Promise.resolve(task(false)))).toBe('pasted');
   expect(delivered).toBe(1);
   expect(reports).toEqual([]);
 });
@@ -55,9 +55,9 @@ test('successful delivery acknowledgement failure is not reported a second time 
     delivery: { async deliver() { return 'pasted'; } }
   });
 
-  await expect(queue.enqueue(Promise.resolve(task(true)))).rejects.toThrow(
-    'history acknowledgement failed'
-  );
+  // The text arrived all the same, and the failure says how.
+  const failure = await queue.enqueue(Promise.resolve(task(true))).catch(error => error);
+  expect(failure).toMatchObject({ deliveredAs: 'pasted', cause: { message: 'history acknowledgement failed' } });
   expect(reports).toHaveLength(1);
   expect(reports[0].insertionMode).toBe('pasted');
 });
@@ -80,7 +80,7 @@ test('marker-only failures skip delivery and reporting; disposal suppresses queu
   });
   const marker = task(true);
   marker.transcript = { ...marker.transcript, text: '[Transcription gap]', errorCode: 'provider_failed', insertionMode: 'failed' };
-  await queue.enqueue(Promise.resolve(marker));
+  expect(await queue.enqueue(Promise.resolve(marker))).toBeUndefined();
   expect(delivered).toEqual([]);
   expect(reports).toEqual([]);
   await queue.enqueue(Promise.resolve(task(true)));
@@ -88,6 +88,6 @@ test('marker-only failures skip delivery and reporting; disposal suppresses queu
   expect(reports).toHaveLength(1);
   const pending = queue.enqueue(Promise.resolve(task(true)));
   queue.dispose();
-  await pending;
+  expect(await pending).toBeUndefined();
   expect(delivered).toEqual(['hello']);
 });

@@ -201,10 +201,10 @@
           "markdownDescription": "Enables the cancel_polish command without any pre-configured scope."
         },
         {
-          "description": "Enables the cancel_polish_credential command without any pre-configured scope.",
+          "description": "Enables the cancel_provider_credential command without any pre-configured scope.",
           "type": "string",
-          "const": "allow-cancel-polish-credential",
-          "markdownDescription": "Enables the cancel_polish_credential command without any pre-configured scope."
+          "const": "allow-cancel-provider-credential",
+          "markdownDescription": "Enables the cancel_provider_credential command without any pre-configured scope."
         },
         {
           "description": "Enables the cancel_transcription_job command without any pre-configured scope.",
@@ -219,10 +219,28 @@
           "markdownDescription": "Enables the change_fn_key_preference command without any pre-configured scope."
         },
         {
+          "description": "Enables the choose_groq_key command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-choose-groq-key",
+          "markdownDescription": "Enables the choose_groq_key command without any pre-configured scope."
+        },
+        {
           "description": "Enables the clear_persisted_history command without any pre-configured scope.",
           "type": "string",
           "const": "allow-clear-persisted-history",
           "markdownDescription": "Enables the clear_persisted_history command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the compare_groq_keys command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-compare-groq-keys",
+          "markdownDescription": "Enables the compare_groq_keys command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the confirm_live_dictation command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-confirm-live-dictation",
+          "markdownDescription": "Enables the confirm_live_dictation command without any pre-configured scope."
         },
         {
           "description": "Enables the copy_transcript command without any pre-configured scope.",
@@ -235,12 +253,6 @@
           "type": "string",
           "const": "allow-delete-persisted-transcript",
           "markdownDescription": "Enables the delete_persisted_transcript command without any pre-configured scope."
-        },
-        {
-          "description": "Enables the delete_polish_key command without any pre-configured scope.",
-          "type": "string",
-          "const": "allow-delete-polish-key",
-          "markdownDescription": "Enables the delete_polish_key command without any pre-configured scope."
         },
         {
           "description": "Enables the delete_provider_api_key command without any pre-configured scope.",
@@ -345,10 +357,10 @@
           "markdownDescription": "Enables the get_persisted_transcript command without any pre-configured scope."
         },
         {
-          "description": "Enables the get_polish_credentials command without any pre-configured scope.",
+          "description": "Enables the get_phrasebook_fit command without any pre-configured scope.",
           "type": "string",
-          "const": "allow-get-polish-credentials",
-          "markdownDescription": "Enables the get_polish_credentials command without any pre-configured scope."
+          "const": "allow-get-phrasebook-fit",
+          "markdownDescription": "Enables the get_phrasebook_fit command without any pre-configured scope."
         },
         {
           "description": "Enables the get_polish_preferences command without any pre-configured scope.",
@@ -363,6 +375,12 @@
           "markdownDescription": "Enables the get_polish_status command without any pre-configured scope."
         },
         {
+          "description": "Enables the get_provider_credentials command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-get-provider-credentials",
+          "markdownDescription": "Enables the get_provider_credentials command without any pre-configured scope."
+        },
+        {
           "description": "Enables the get_replacement_rules command without any pre-configured scope.",
           "type": "string",
           "const": "allow-get-replacement-rules",
@@ -375,10 +393,10 @@
           "markdownDescription": "Enables the get_update_status command without any pre-configured scope."
         },
         {
-          "description": "Enables the inspect_polish_credential command without any pre-configured scope.",
+          "description": "Enables the inspect_provider_credential command without any pre-configured scope.",
           "type": "string",
-          "const": "allow-inspect-polish-credential",
-          "markdownDescription": "Enables the inspect_polish_credential command without any pre-configured scope."
+          "const": "allow-inspect-provider-credential",
+          "markdownDescription": "Enables the inspect_provider_credential command without any pre-configured scope."
         },
         {
           "description": "Enables the install_apple_speech command without any pre-configured scope.",
@@ -429,6 +447,12 @@
           "markdownDescription": "Enables the preview_polish_prompt command without any pre-configured scope."
         },
         {
+          "description": "Enables the probe_correction_model command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-probe-correction-model",
+          "markdownDescription": "Enables the probe_correction_model command without any pre-configured scope."
+        },
+        {
           "description": "Enables the probe_diagnostic_log command without any pre-configured scope.",
           "type": "string",
           "const": "allow-probe-diagnostic-log",
@@ -477,6 +501,12 @@
           "markdownDescription": "Enables the remove_polish_model command without any pre-configured scope."
         },
         {
+          "description": "Enables the remove_provider_credential command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-remove-provider-credential",
+          "markdownDescription": "Enables the remove_provider_credential command without any pre-configured scope."
+        },
+        {
           "description": "Enables the repeat_paste command without any pre-configured scope.",
           "type": "string",
           "const": "allow-repeat-paste",
@@ -507,16 +537,16 @@
           "markdownDescription": "Enables the revoke_hosted_polish command without any pre-configured scope."
         },
         {
-          "description": "Enables the save_polish_key command without any pre-configured scope.",
-          "type": "string",
-          "const": "allow-save-polish-key",
-          "markdownDescription": "Enables the save_polish_key command without any pre-configured scope."
-        },
-        {
           "description": "Enables the save_polish_preferences command without any pre-configured scope.",
           "type": "string",
           "const": "allow-save-polish-preferences",
           "markdownDescription": "Enables the save_polish_preferences command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the save_provider_credential command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-save-provider-credential",
+          "markdownDescription": "Enables the save_provider_credential command without any pre-configured scope."
         },
         {
           "description": "Enables the save_replacement_rules command without any pre-configured scope.",
@@ -529,12 +559,6 @@
           "type": "string",
           "const": "allow-set-fn-hotkey-capture-enabled",
           "markdownDescription": "Enables the set_fn_hotkey_capture_enabled command without any pre-configured scope."
-        },
-        {
-          "description": "Enables the set_provider_api_key command without any pre-configured scope.",
-          "type": "string",
-          "const": "allow-set-provider-api-key",
-          "markdownDescription": "Enables the set_provider_api_key command without any pre-configured scope."
         },
         {
           "description": "Enables the setup_onivo command without any pre-configured scope.",
@@ -639,10 +663,10 @@
           "markdownDescription": "Denies the cancel_polish command without any pre-configured scope."
         },
         {
-          "description": "Denies the cancel_polish_credential command without any pre-configured scope.",
+          "description": "Denies the cancel_provider_credential command without any pre-configured scope.",
           "type": "string",
-          "const": "deny-cancel-polish-credential",
-          "markdownDescription": "Denies the cancel_polish_credential command without any pre-configured scope."
+          "const": "deny-cancel-provider-credential",
+          "markdownDescription": "Denies the cancel_provider_credential command without any pre-configured scope."
         },
         {
           "description": "Denies the cancel_transcription_job command without any pre-configured scope.",
@@ -657,10 +681,28 @@
           "markdownDescription": "Denies the change_fn_key_preference command without any pre-configured scope."
         },
         {
+          "description": "Denies the choose_groq_key command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-choose-groq-key",
+          "markdownDescription": "Denies the choose_groq_key command without any pre-configured scope."
+        },
+        {
           "description": "Denies the clear_persisted_history command without any pre-configured scope.",
           "type": "string",
           "const": "deny-clear-persisted-history",
           "markdownDescription": "Denies the clear_persisted_history command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the compare_groq_keys command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-compare-groq-keys",
+          "markdownDescription": "Denies the compare_groq_keys command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the confirm_live_dictation command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-confirm-live-dictation",
+          "markdownDescription": "Denies the confirm_live_dictation command without any pre-configured scope."
         },
         {
           "description": "Denies the copy_transcript command without any pre-configured scope.",
@@ -673,12 +715,6 @@
           "type": "string",
           "const": "deny-delete-persisted-transcript",
           "markdownDescription": "Denies the delete_persisted_transcript command without any pre-configured scope."
-        },
-        {
-          "description": "Denies the delete_polish_key command without any pre-configured scope.",
-          "type": "string",
-          "const": "deny-delete-polish-key",
-          "markdownDescription": "Denies the delete_polish_key command without any pre-configured scope."
         },
         {
           "description": "Denies the delete_provider_api_key command without any pre-configured scope.",
@@ -783,10 +819,10 @@
           "markdownDescription": "Denies the get_persisted_transcript command without any pre-configured scope."
         },
         {
-          "description": "Denies the get_polish_credentials command without any pre-configured scope.",
+          "description": "Denies the get_phrasebook_fit command without any pre-configured scope.",
           "type": "string",
-          "const": "deny-get-polish-credentials",
-          "markdownDescription": "Denies the get_polish_credentials command without any pre-configured scope."
+          "const": "deny-get-phrasebook-fit",
+          "markdownDescription": "Denies the get_phrasebook_fit command without any pre-configured scope."
         },
         {
           "description": "Denies the get_polish_preferences command without any pre-configured scope.",
@@ -801,6 +837,12 @@
           "markdownDescription": "Denies the get_polish_status command without any pre-configured scope."
         },
         {
+          "description": "Denies the get_provider_credentials command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-get-provider-credentials",
+          "markdownDescription": "Denies the get_provider_credentials command without any pre-configured scope."
+        },
+        {
           "description": "Denies the get_replacement_rules command without any pre-configured scope.",
           "type": "string",
           "const": "deny-get-replacement-rules",
@@ -813,10 +855,10 @@
           "markdownDescription": "Denies the get_update_status command without any pre-configured scope."
         },
         {
-          "description": "Denies the inspect_polish_credential command without any pre-configured scope.",
+          "description": "Denies the inspect_provider_credential command without any pre-configured scope.",
           "type": "string",
-          "const": "deny-inspect-polish-credential",
-          "markdownDescription": "Denies the inspect_polish_credential command without any pre-configured scope."
+          "const": "deny-inspect-provider-credential",
+          "markdownDescription": "Denies the inspect_provider_credential command without any pre-configured scope."
         },
         {
           "description": "Denies the install_apple_speech command without any pre-configured scope.",
@@ -867,6 +909,12 @@
           "markdownDescription": "Denies the preview_polish_prompt command without any pre-configured scope."
         },
         {
+          "description": "Denies the probe_correction_model command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-probe-correction-model",
+          "markdownDescription": "Denies the probe_correction_model command without any pre-configured scope."
+        },
+        {
           "description": "Denies the probe_diagnostic_log command without any pre-configured scope.",
           "type": "string",
           "const": "deny-probe-diagnostic-log",
@@ -915,6 +963,12 @@
           "markdownDescription": "Denies the remove_polish_model command without any pre-configured scope."
         },
         {
+          "description": "Denies the remove_provider_credential command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-remove-provider-credential",
+          "markdownDescription": "Denies the remove_provider_credential command without any pre-configured scope."
+        },
+        {
           "description": "Denies the repeat_paste command without any pre-configured scope.",
           "type": "string",
           "const": "deny-repeat-paste",
@@ -945,16 +999,16 @@
           "markdownDescription": "Denies the revoke_hosted_polish command without any pre-configured scope."
         },
         {
-          "description": "Denies the save_polish_key command without any pre-configured scope.",
-          "type": "string",
-          "const": "deny-save-polish-key",
-          "markdownDescription": "Denies the save_polish_key command without any pre-configured scope."
-        },
-        {
           "description": "Denies the save_polish_preferences command without any pre-configured scope.",
           "type": "string",
           "const": "deny-save-polish-preferences",
           "markdownDescription": "Denies the save_polish_preferences command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the save_provider_credential command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-save-provider-credential",
+          "markdownDescription": "Denies the save_provider_credential command without any pre-configured scope."
         },
         {
           "description": "Denies the save_replacement_rules command without any pre-configured scope.",
@@ -967,12 +1021,6 @@
           "type": "string",
           "const": "deny-set-fn-hotkey-capture-enabled",
           "markdownDescription": "Denies the set_fn_hotkey_capture_enabled command without any pre-configured scope."
-        },
-        {
-          "description": "Denies the set_provider_api_key command without any pre-configured scope.",
-          "type": "string",
-          "const": "deny-set-provider-api-key",
-          "markdownDescription": "Denies the set_provider_api_key command without any pre-configured scope."
         },
         {
           "description": "Denies the setup_onivo command without any pre-configured scope.",

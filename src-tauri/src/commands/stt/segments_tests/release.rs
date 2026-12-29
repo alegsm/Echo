@@ -1,4 +1,5 @@
 use super::*;
+use crate::storage::UsageCorrection;
 
 #[test]
 fn segments_cancel_during_whole_request_delivers_no_fallback() {
@@ -493,7 +494,9 @@ fn local_polish_runs_once_after_writes_and_cancel_drops_the_request() {
                 )],
                 ..Default::default()
             });
-            let run = dictation_with_publisher(&jobs, provider, published.clone());
+            let current = Arc::new(Mutex::new(settings()));
+            let usage = current.lock().unwrap().usage.clone();
+            let run = dictation_from(&jobs, provider, published.clone(), current.clone());
             run.bind_replacements(Arc::new(Matcher::compile([("studio", "North  Studio")])));
             let calls = Arc::new(AtomicUsize::new(0));
             let count = calls.clone();
@@ -510,7 +513,7 @@ fn local_polish_runs_once_after_writes_and_cancel_drops_the_request() {
                     Ok(json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":r#"{"dictation":"We visit North  Studio every week on our way to the local market."}"#}}]}).to_string().into_bytes())
                 })
             });
-            assert!(run.polish.set(ready.clone()).is_ok());
+            permit(&current, ready.clone());
             let mut audio = release_audio(3000, 1);
             audio.is_complete = false;
             run.submit(&audio).unwrap();
@@ -544,8 +547,144 @@ fn local_polish_runs_once_after_writes_and_cancel_drops_the_request() {
                     result.edit.unwrap().into_live_text().unwrap(),
                     "We visit North  Studio every week on our way to the local market."
                 );
+                // The release took the answer of the draft and asked for nothing.
+                assert_eq!(
+                    stored_corrections(&usage, 1),
+                    local_corrections("cleanup.fast", &["live preview succeeded"])
+                );
             }
             assert_eq!(calls.load(Ordering::SeqCst), 1);
+        }
+    })
+}
+
+// Keep: a cancellation while the model answers the final text ends the release, although the answer
+// comes in the same poll and nothing polls for the cancellation again.
+#[test]
+fn cancel_inside_the_final_model_call_drops_its_answer() {
+    use crate::services::{dictation::replacements::Matcher, polish::Ready};
+    use serde_json::{json, Value};
+    tauri::async_runtime::block_on(async {
+        let jobs = TranscriptionJobs::default();
+        let provider = Arc::new(FakeProvider {
+            wav_ordinals: true,
+            delay_ms: Some(0),
+            outcomes: vec![(0, Ok("we visit studio every week".into()))],
+            ..Default::default()
+        });
+        let current = Arc::new(Mutex::new(settings()));
+        let usage = current.lock().unwrap().usage.clone();
+        let run = dictation(&jobs, provider, current.clone());
+        run.bind_replacements(Arc::new(Matcher::compile([("studio", "North  Studio")])));
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let (log, own) = (asked.clone(), Arc::downgrade(&run));
+        let ready = Ready::new(move |body| {
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            let text = body["messages"][1]["content"].clone();
+            log.lock().unwrap().push(text);
+            let own = own.clone();
+            Box::pin(async move {
+                own.upgrade().unwrap().cancel();
+                Ok(json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":r#"{"dictation":"We visit North  Studio every week."}"#}}]}).to_string().into_bytes())
+            })
+        });
+        permit(&current, ready);
+        // The recording is complete from its first piece, so the model is asked only by the release.
+        let released = run.release(&release_audio(3000, 1)).await;
+        assert_eq!(released.unwrap_err().code, SttJobErrorCode::JobCanceled);
+        assert!(jobs.is_cancelled(&run.job().unwrap()).unwrap());
+        assert_eq!(
+            *asked.lock().unwrap(),
+            [r#"{"dictation":"we visit North  Studio every week"}"#]
+        );
+        assert_eq!(
+            stored_corrections(&usage, 1),
+            local_corrections("cleanup.fast", &["final final succeeded"])
+        );
+    })
+}
+
+// Keep: a cancellation while a hosted model answers the final text ends the release as well, although
+// the answer comes in the same poll. The same answer without it is saved and delivered once.
+#[test]
+fn cancel_inside_the_hosted_final_poll_drops_its_answer() {
+    use crate::services::{
+        polish::{HostedFixture, HostedReply},
+        transcription_jobs::AttemptProof,
+    };
+    const SAID: &str = "we visit the station every week";
+    const EDIT: &str = "We visit the station every week.";
+    tauri::async_runtime::block_on(async {
+        for cancels in [false, true] {
+            let jobs = TranscriptionJobs::default();
+            let provider = Arc::new(FakeProvider {
+                wav_ordinals: true,
+                delay_ms: Some(0),
+                outcomes: vec![(0, Ok(SAID.into()))],
+                ..Default::default()
+            });
+            let current = Arc::new(Mutex::new(settings()));
+            let usage = current.lock().unwrap().usage.clone();
+            let run = dictation(&jobs, provider, current.clone());
+            let hosted = HostedFixture::gpt();
+            let asked = Arc::new(Mutex::new(Vec::new()));
+            let (log, own) = (asked.clone(), Arc::downgrade(&run));
+            hosted.answer_with(move |text| {
+                log.lock().unwrap().push(text);
+                let own = own.clone();
+                async move {
+                    if cancels {
+                        own.upgrade().unwrap().cancel();
+                    }
+                    HostedReply::Edit(EDIT.into())
+                }
+            });
+            permit(&current, hosted.polish.ready().unwrap());
+            assert!(run.polish_markers.set(hosted.markers()).is_ok());
+            let released = run.release(&release_audio(3000, 1)).await;
+            assert_eq!(*asked.lock().unwrap(), [SAID]);
+            // The provider has answered either way.
+            assert_eq!(
+                stored_corrections(&usage, 1),
+                [
+                    "attempted complete",
+                    "groq openai/gpt-oss-20b final final succeeded possible"
+                ]
+            );
+            if cancels {
+                let released = released.map(|(_, done)| done.provider.transcript);
+                assert_eq!(released.unwrap_err().code, SttJobErrorCode::JobCanceled);
+                assert!(jobs.is_cancelled(&run.job().unwrap()).unwrap());
+                continue;
+            }
+            let (job, done) = released.unwrap();
+            assert_eq!(done.provider.transcript, SAID);
+            let mut row = crate::storage::test_support::transcript("id", "2026-01-01T00:00:00Z");
+            row.text = done.provider.transcript;
+            let mut stored = Vec::new();
+            let _ = jobs
+                .commit_transcript(
+                    &job,
+                    &mut row,
+                    done.edit,
+                    done.corrections,
+                    true,
+                    |record| {
+                        stored.push(record.text);
+                        Err(crate::storage::StorageError::Database)
+                    },
+                )
+                .unwrap();
+            assert_eq!(stored, [EDIT]);
+            let proof = AttemptProof {
+                intent_id: job.request.intent_id.clone(),
+                session_id: job.request.session_id.clone(),
+                artifact_id: job.request.artifact_id.clone(),
+                transcript_id: row.id.clone(),
+            };
+            let claim = |text| jobs.claim_delivery("overlay", &proof, text, (true, true));
+            assert!(claim(SAID).is_none());
+            assert_eq!((0..3).filter_map(|_| claim(EDIT)).count(), 1);
         }
     })
 }
@@ -572,14 +711,16 @@ fn final_offsets_follow_the_committed_text_even_after_a_release_tail_or_revocati
                 ],
                 ..Default::default()
             });
-            let run = dictation_with_publisher(&jobs, provider, published.clone());
+            let current = Arc::new(Mutex::new(settings()));
+            let usage = current.lock().unwrap().usage.clone();
+            let run = dictation_from(&jobs, provider, published.clone(), current.clone());
             run.bind_replacements(Arc::new(Matcher::compile([
                 ("git hub", "GitHub"),
                 ("visit", "visit"),
             ])));
             let calls = Arc::new(AtomicUsize::new(0));
             let count = calls.clone();
-            let hosted = matches!(mode, "hosted" | "switched").then(HostedFixture::qwen);
+            let hosted = matches!(mode, "hosted" | "switched").then(HostedFixture::gpt);
             let ready = if let Some(f) = &hosted {
                 f.reply(
                     "we visit GitHub every week",
@@ -600,7 +741,10 @@ fn final_offsets_follow_the_committed_text_even_after_a_release_tail_or_revocati
                     })
                 })
             };
-            assert!(run.polish.set(ready.clone()).is_ok());
+            permit(&current, ready.clone());
+            if let Some(f) = &hosted {
+                assert!(run.polish_markers.set(f.markers()).is_ok());
+            }
             let bundle = release_audio(60000, 2);
             let mut first = bundle.clone();
             first.is_complete = false;
@@ -620,7 +764,7 @@ fn final_offsets_follow_the_committed_text_even_after_a_release_tail_or_revocati
                 hosted.as_ref().unwrap().switch();
             }
             let mut stored = None;
-            let (_, offsets) = jobs
+            let (_, (offsets, answer)) = jobs
                 .commit_transcript(
                     &job,
                     &mut row,
@@ -633,9 +777,20 @@ fn final_offsets_follow_the_committed_text_even_after_a_release_tail_or_revocati
                     },
                 )
                 .unwrap();
+            // Only a hosted answer that made the saved text comes along with it.
+            let answer = answer.map(|answer| answer.is_changed);
+            assert_eq!(answer, (mode == "hosted").then_some(true), "{mode}");
             let record = stored.unwrap();
             assert!(record.get("corrections").is_none());
             assert_eq!(record["text"], row.text);
+            // The model answered, whatever came of its text and of the entry afterwards.
+            let expected = if hosted.is_some() {
+                let sent = "groq openai/gpt-oss-20b final final succeeded possible";
+                vec!["attempted complete".into(), sent.into()]
+            } else {
+                local_corrections("cleanup.fast", &["final final succeeded"])
+            };
+            assert_eq!(stored_corrections(&usage, 1), expected, "{mode}");
             let replacement = json!({"start":9,"end":15,"fromStart":9,"fromEnd":12});
             if mode == "large" {
                 assert_eq!(row.text, "x ".repeat(8_100));
@@ -702,7 +857,8 @@ fn hesitation_offsets_keep_the_retained_middle_occurrence_and_rebase_the_release
                 outcomes: vec![(0, Ok(partial.into())), (1, Ok("hub now".into()))],
                 ..Default::default()
             });
-            let run = dictation_with_publisher(&jobs, provider, published.clone());
+            let current = Arc::new(Mutex::new(settings()));
+            let run = dictation_from(&jobs, provider, published.clone(), current.clone());
             run.bind_replacements(Arc::new(Matcher::compile([
                 ("studio", "Studio"),
                 ("github", "GitHub"),
@@ -736,7 +892,7 @@ fn hesitation_offsets_keep_the_retained_middle_occurrence_and_rebase_the_release
                     Ok(json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":json!({"dictation":text}).to_string()}}]}).to_string().into_bytes())
                 })
             });
-            assert!(run.polish.set(ready.clone()).is_ok());
+            permit(&current, ready.clone());
             let bundle = release_audio(60000, 2);
             let mut first = bundle.clone();
             first.is_complete = false;
@@ -765,7 +921,7 @@ fn hesitation_offsets_keep_the_retained_middle_occurrence_and_rebase_the_release
                 ready.revoke();
             }
             let mut stored = None;
-            let (_, offsets) = jobs
+            let (_, (offsets, _)) = jobs
                 .commit_transcript(
                     &job,
                     &mut row,
@@ -836,11 +992,52 @@ fn hesitation_offsets_keep_the_retained_middle_occurrence_and_rebase_the_release
     })
 }
 
+/// What `usage` says about the final correction, and how its request ended if there was one.
+/// `told` is what the user was told about it.
+fn correction(
+    usage: &RecordingUsage,
+    told: Option<crate::services::polish::Notice>,
+) -> (UsageCorrection, Option<&'static str>) {
+    let record = crate::storage::test_support::transcript("id", "2026-01-01T00:00:00Z");
+    let noted = usage.snapshot(&record, false, told);
+    assert!(noted.corrections.len() <= 1);
+    let sent = noted.corrections.first();
+    (noted.correction, sent.map(|attempt| attempt.outcome))
+}
+
 #[test]
 fn hosted_polish_cancellation_during_lookup_or_response_never_replays_work() {
     use crate::services::polish::HostedFixture;
     tauri::async_runtime::block_on(async {
-        for mode in ["lookup", "owner", "response", "switch", "partial"] {
+        let hosts = Arc::new(Mutex::new(Vec::new()));
+        // OpenAI documents 404 as "model not found", and Anthropic says a 404 can mean that the
+        // key has no access to the model, so the permission ends. Groq says 403 for that.
+        let fixtures = [
+            (
+                HostedFixture::gpt as fn() -> _,
+                ("hosted model=gpt", "failed", "http_404"),
+            ),
+            (
+                HostedFixture::haiku,
+                ("hosted model=haiku", "revoked", "http_404"),
+            ),
+            (
+                HostedFixture::luna,
+                ("hosted model=luna", "revoked", "http_404"),
+            ),
+        ];
+        let modes = [
+            "lookup",
+            "owner",
+            "response",
+            "switch",
+            "partial",
+            "not found",
+        ];
+        for ((fixture, (route, outcome, reason)), mode) in fixtures
+            .into_iter()
+            .flat_map(|fixture| modes.map(|mode| (fixture, mode)))
+        {
             let jobs = TranscriptionJobs::default();
             let provider = Arc::new(FakeProvider {
                 wav_ordinals: true,
@@ -849,17 +1046,16 @@ fn hosted_polish_cancellation_during_lookup_or_response_never_replays_work() {
                 fail: (mode == "partial").then_some(1),
                 ..Default::default()
             });
-            let run = dictation(
-                &jobs,
-                provider,
-                Arc::new(Mutex::new(FrozenJobSettings {
-                    diagnostics: true,
-                    ..settings()
-                })),
-            );
+            let current = Arc::new(Mutex::new(FrozenJobSettings {
+                diagnostics: true,
+                ..settings()
+            }));
+            let usage = current.lock().unwrap().usage.clone();
+            let run = dictation(&jobs, provider, current.clone());
             let (_, records) = observe_polish(&run, true);
-            let f = HostedFixture::qwen();
-            assert!(run.polish.set(f.polish.ready().unwrap()).is_ok());
+            let f = fixture();
+            permit(&current, f.polish.ready().unwrap());
+            assert!(run.polish_markers.set(f.markers()).is_ok());
             let calls = Arc::new(AtomicUsize::new(0));
             let count = calls.clone();
             let (started, wait) = std::sync::mpsc::channel();
@@ -872,12 +1068,19 @@ fn hosted_polish_cancellation_during_lookup_or_response_never_replays_work() {
             }
             let (answer, pending) = tokio::sync::oneshot::channel::<()>();
             let pending = Mutex::new(Some(pending));
-            f.polish.mock_transport(Arc::new(move |_| {
+            let called = hosts.clone();
+            f.polish.mock_transport(Arc::new(move |request| {
+                let host = request.url().host_str().unwrap().to_owned();
+                called.lock().unwrap().push(host);
                 let pending = pending.lock().unwrap().take().unwrap();
                 count.fetch_add(1, Ordering::SeqCst);
                 Box::pin(async move {
                     let _ = pending.await;
-                    Ok((reqwest::StatusCode::UNAUTHORIZED, vec![]))
+                    let status = match mode {
+                        "not found" => reqwest::StatusCode::NOT_FOUND,
+                        _ => reqwest::StatusCode::UNAUTHORIZED,
+                    };
+                    Ok((status, vec![]))
                 })
             }));
             let worker = run.clone();
@@ -894,13 +1097,29 @@ fn hosted_polish_cancellation_during_lookup_or_response_never_replays_work() {
                 assert!(result.partial && result.edit.is_none());
                 assert!(f.store.calls().is_empty());
                 assert_eq!(calls.load(Ordering::SeqCst), 0);
-                records.expect("hosted", "not_started", "skipped", "partial");
+                let told = result.correction_notice;
+                assert_eq!(correction(&usage, told), (UsageCorrection::Skipped, None));
+                records.expect(route, "not_started", "skipped", "partial");
                 continue;
             }
             if mode == "lookup" {
                 wait.recv_timeout(Duration::from_secs(3)).unwrap();
             } else {
                 wait_until(|| calls.load(Ordering::SeqCst) > 0).await;
+            }
+            if mode == "not found" {
+                // A refused request leaves the exact text, once, whichever model was asked.
+                answer.send(()).unwrap();
+                let (_, result) = task.await.unwrap().unwrap();
+                let kept = result.provider.transcript;
+                assert_eq!(kept, "we  visit privateSentinel station");
+                assert!(result.edit.is_none());
+                records.expect(route, "transport_invoked", outcome, reason);
+                let known = UsageCorrection::Attempted { lost: false };
+                assert_eq!(correction(&usage, None), (known, Some("failed")));
+                assert_eq!(f.polish.ready().is_none(), outcome == "revoked");
+                assert_eq!(calls.load(Ordering::SeqCst), 1);
+                continue;
             }
             if mode == "switch" {
                 f.switch();
@@ -923,7 +1142,7 @@ fn hosted_polish_cancellation_during_lookup_or_response_never_replays_work() {
                 );
             }
             records.expect(
-                "hosted",
+                route,
                 if mode == "lookup" {
                     "backend_attempted"
                 } else {
@@ -936,14 +1155,159 @@ fn hosted_polish_cancellation_during_lookup_or_response_never_replays_work() {
                 },
                 "none",
             );
+            let sent = correction(&usage, None);
             if mode == "lookup" {
+                // Nothing left, and nothing proves that this was meant.
+                assert_eq!(sent, (UsageCorrection::Unknown, None));
                 release.send(()).unwrap();
             } else {
+                let known = UsageCorrection::Attempted { lost: false };
+                assert_eq!(sent, (known, Some("canceled")), "{mode}");
                 assert!(answer.send(()).is_err());
             }
             assert_eq!(calls.load(Ordering::SeqCst), usize::from(mode != "lookup"));
         }
+        // Owner, response, switch and not found each sent one request to the model's own company.
+        let hosts_of = ["api.groq.com", "api.anthropic.com", "api.openai.com"];
+        let expected = hosts_of.map(|host| [host; 4]).concat();
+        assert_eq!(*hosts.lock().unwrap(), expected);
     })
+}
+
+// Keep: a provider that limits the account keeps the user's permission, and the user gets the exact
+// text Echo had after Replacements, also when the refusal carries text of its own.
+#[test]
+fn a_rate_limited_luna_correction_delivers_the_replaced_text_once_and_keeps_the_permission() {
+    use crate::services::{dictation::replacements::Matcher, polish::HostedFixture};
+    use serde_json::json;
+    tauri::async_runtime::block_on(async {
+        let jobs = TranscriptionJobs::default();
+        let provider = Arc::new(FakeProvider {
+            wav_ordinals: true,
+            delay_ms: Some(1),
+            outcomes: vec![(0, Ok("we visit studio every week".into()))],
+            ..Default::default()
+        });
+        let current = Arc::new(Mutex::new(FrozenJobSettings {
+            diagnostics: true,
+            ..settings()
+        }));
+        let run = dictation(&jobs, provider, current.clone());
+        run.bind_replacements(Arc::new(Matcher::compile([("studio", "North  Studio")])));
+        let (_, records) = observe_polish(&run, true);
+        let f = HostedFixture::luna();
+        let permitted = f.polish.ready().unwrap();
+        permit(&current, permitted.clone());
+        assert!(run.polish_markers.set(f.markers()).is_ok());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        f.polish.mock_transport(Arc::new(move |_| {
+            count.fetch_add(1, Ordering::SeqCst);
+            // A reply Echo would accept if it came with 200.
+            let reply = json!({
+                "object":"response", "status":"completed", "output":[{
+                    "type":"message", "role":"assistant", "status":"completed", "content":[{
+                        "type":"output_text",
+                        "text":json!({"dictation":"We visit North  Studio every week."}).to_string()
+                    }]
+                }]
+            });
+            let body = vec![reply.to_string().into_bytes().into()];
+            Box::pin(async move { Ok((reqwest::StatusCode::TOO_MANY_REQUESTS, body)) })
+        }));
+        let (_, result) = run.release(&release_audio(3000, 1)).await.unwrap();
+        assert_eq!(
+            result.provider.transcript,
+            "we visit North  Studio every week"
+        );
+        assert!(result.edit.is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        records.expect(
+            "hosted model=luna",
+            "transport_invoked",
+            "failed",
+            "http_429",
+        );
+        assert!(Arc::ptr_eq(&f.polish.ready().unwrap(), &permitted));
+    })
+}
+
+// Keep: a reply that stopped at the output cap may miss the end of what the user said, even when it
+// parses. History and the paste get the exact text Echo had after Replacements, once.
+#[test]
+fn a_cut_polish_reply_delivers_the_replaced_text_once_and_keeps_the_permission() {
+    use crate::services::{
+        dictation::replacements::Matcher, polish::HostedFixture, transcription_jobs::AttemptProof,
+    };
+    const REPLACED: &str = "we visit North  Studio every week";
+    const CUT: &str = "We visit North  Studio every";
+    let mut rows = 0;
+    tauri::async_runtime::block_on(async {
+        for (fixture, route) in [
+            (HostedFixture::gpt as fn() -> _, "hosted model=gpt"),
+            (HostedFixture::haiku, "hosted model=haiku"),
+            (HostedFixture::luna, "hosted model=luna"),
+        ] {
+            let jobs = TranscriptionJobs::default();
+            let provider = Arc::new(FakeProvider {
+                wav_ordinals: true,
+                delay_ms: Some(1),
+                outcomes: vec![(0, Ok("we visit studio every week".into()))],
+                ..Default::default()
+            });
+            let current = Arc::new(Mutex::new(FrozenJobSettings {
+                diagnostics: true,
+                ..settings()
+            }));
+            let run = dictation(&jobs, provider, current.clone());
+            run.bind_replacements(Arc::new(Matcher::compile([("studio", "North  Studio")])));
+            let (_, records) = observe_polish(&run, true);
+            let f = fixture();
+            let permitted = f.polish.ready().unwrap();
+            permit(&current, permitted.clone());
+            assert!(run.polish_markers.set(f.markers()).is_ok());
+            let calls = Arc::new(AtomicUsize::new(0));
+            f.cut_reply(CUT, calls.clone());
+            let (job, result) = run.release(&release_audio(3000, 1)).await.unwrap();
+            assert_eq!(result.provider.transcript, REPLACED);
+            assert!(result.edit.is_none(), "{route}");
+            records.expect(route, "transport_invoked", "failed", "reply_cut");
+
+            let mut row = crate::storage::test_support::transcript("id", "2026-01-01T00:00:00Z");
+            row.text = result.provider.transcript;
+            let mut stored = Vec::new();
+            let _ = jobs
+                .commit_transcript(
+                    &job,
+                    &mut row,
+                    result.edit,
+                    result.corrections,
+                    true,
+                    |record| {
+                        stored.push(record.text);
+                        Err(crate::storage::StorageError::Database)
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                (row.text.as_str(), stored),
+                (REPLACED, vec![REPLACED.to_owned()])
+            );
+            let proof = AttemptProof {
+                intent_id: job.request.intent_id.clone(),
+                session_id: job.request.session_id.clone(),
+                artifact_id: job.request.artifact_id.clone(),
+                transcript_id: row.id.clone(),
+            };
+            let claim = |text| jobs.claim_delivery("overlay", &proof, text, (true, true));
+            assert!(claim(CUT).is_none(), "{route}");
+            assert_eq!((0..3).filter_map(|_| claim(REPLACED)).count(), 1);
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "{route}");
+            assert!(Arc::ptr_eq(&f.polish.ready().unwrap(), &permitted));
+            rows += 1;
+        }
+    });
+    assert_eq!(rows, 3);
 }
 
 fn observe_polish(
@@ -1013,14 +1377,11 @@ fn polish_final_records_explain_fallback_and_require_both_settings() {
                 outcomes: vec![(0, Ok(text.into()))],
                 ..Default::default()
             });
-            let run = dictation(
-                &jobs,
-                provider,
-                Arc::new(Mutex::new(FrozenJobSettings {
-                    diagnostics: !mode.ends_with("off_at_start"),
-                    ..settings()
-                })),
-            );
+            let current = Arc::new(Mutex::new(FrozenJobSettings {
+                diagnostics: !mode.ends_with("off_at_start"),
+                ..settings()
+            }));
+            let run = dictation(&jobs, provider, current.clone());
             let (runtime, records) = observe_polish(&run, !mode.ends_with("uninitialized"));
             if mode == "unprotected" {
                 run.bind_replacements(Arc::new(
@@ -1048,7 +1409,7 @@ fn polish_final_records_explain_fallback_and_require_both_settings() {
                     Ok(json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":json!({"dictation":edit}).to_string()}}]}).to_string().into_bytes())
                 })
             });
-            assert!(run.polish.set(ready).is_ok());
+            permit(&current, ready);
             let (_, result) = run.release(&release_audio(3000, 1)).await.unwrap();
             assert_eq!(result.provider.transcript, text);
             assert_eq!(result.edit.is_some(), outcome == "accepted");
@@ -1088,7 +1449,8 @@ fn quiet_window_revises_before_more_speech_and_keeps_the_tail() {
             ],
             ..Default::default()
         });
-        let run = dictation_with_publisher(&jobs, provider, events.clone());
+        let current = Arc::new(Mutex::new(settings()));
+        let run = dictation_from(&jobs, provider, events.clone(), current.clone());
         let calls = Arc::new(AtomicUsize::new(0));
         let count = calls.clone();
         let signal = Arc::new(tokio::sync::Notify::new());
@@ -1103,7 +1465,7 @@ fn quiet_window_revises_before_more_speech_and_keeps_the_tail() {
                 ))
             })
         });
-        assert!(run.polish.set(ready).is_ok());
+        permit(&current, ready);
         let mut first = release_audio(60000, 1);
         first.is_complete = false;
         run.submit(&first).unwrap();
@@ -1175,9 +1537,6 @@ fn valley_requests_fit_escaped_bilingual_wire_and_preserve_unprocessable_runs() 
             ..Default::default()
         });
         let current = Arc::new(Mutex::new(FrozenJobSettings {
-            correction: Some(crate::services::polish::Instructions::Custom(
-                "private-sentinel".into(),
-            )),
             language_context: LanguageContext::Dynamic(vec!["es".into(), "en".into()]),
             language: None,
             diagnostics: true,
@@ -1207,7 +1566,7 @@ fn valley_requests_fit_escaped_bilingual_wire_and_preserve_unprocessable_runs() 
                 ))
             })
         });
-        assert!(run.polish.set(ready).is_ok());
+        permit(&current, ready);
         let bundle = |count, complete| {
             let mut audio = release_audio(60000, count);
             audio.is_complete = complete;
@@ -1216,6 +1575,13 @@ fn valley_requests_fit_escaped_bilingual_wire_and_preserve_unprocessable_runs() 
             }
             audio
         };
+        current
+            .lock()
+            .unwrap()
+            .correction
+            .as_mut()
+            .unwrap()
+            .instructions = Instructions::Custom("private-sentinel".into());
         run.submit(&bundle(1, false)).unwrap();
         wait_until(|| calls.lock().unwrap().len() >= 2).await;
         current.lock().unwrap().language_context = LanguageContext::Automatic;
@@ -1268,7 +1634,9 @@ fn late_preview_cannot_replace_new_speech_or_a_longer_winner() {
                 ],
                 ..Default::default()
             });
-            let run = dictation_with_publisher(&jobs, provider, events.clone());
+            let current = Arc::new(Mutex::new(settings()));
+            let usage = current.lock().unwrap().usage.clone();
+            let run = dictation_from(&jobs, provider, events.clone(), current.clone());
             if longer {
                 run.bind_replacements(Arc::new(Matcher::compile([
                     ("git", "git"),
@@ -1290,7 +1658,7 @@ fn late_preview_cannot_replace_new_speech_or_a_longer_winner() {
                     Ok(local_answer(&format!("  {text}!\n")))
                 })
             });
-            assert!(run.polish.set(ready.clone()).is_ok());
+            permit(&current, ready.clone());
             let mut audio = release_audio(60000, 1);
             audio.is_complete = false;
             run.submit(&audio).unwrap();
@@ -1340,6 +1708,17 @@ fn late_preview_cannot_replace_new_speech_or_a_longer_winner() {
                 (!longer).then_some(corrected)
             );
             assert_eq!(calls.lock().unwrap().len(), 2);
+            // The draft that new speech replaced was sent too. That the user switched the model off
+            // after the last answer takes nothing back.
+            let first = if longer {
+                "live preview canceled"
+            } else {
+                "live preview succeeded"
+            };
+            assert_eq!(
+                stored_corrections(&usage, 2),
+                local_corrections("cleanup.fast", &[first, "live preview succeeded"])
+            );
         }
     });
 }
@@ -1364,14 +1743,16 @@ fn seal_transfers_one_inflight_request_and_release_uses_one_deadline() {
             ],
             ..Default::default()
         });
-        let run = dictation_with_publisher(&jobs, provider, events.clone());
+        let current = Arc::new(Mutex::new(settings()));
+        let usage = current.lock().unwrap().usage.clone();
+        let run = dictation_from(&jobs, provider, events.clone(), current.clone());
         let calls = Arc::new(AtomicUsize::new(0));
         let count = calls.clone();
         let ready = crate::services::polish::Ready::new(move |_| {
             count.fetch_add(1, Ordering::SeqCst);
             Box::pin(std::future::pending())
         });
-        assert!(run.polish.set(ready).is_ok());
+        permit(&current, ready);
         let mut first = release_audio(60000, 1);
         first.is_complete = false;
         run.submit(&first).unwrap();
@@ -1383,7 +1764,13 @@ fn seal_transfers_one_inflight_request_and_release_uses_one_deadline() {
         assert!(done.edit.is_none());
         assert!(done.provider.transcript.ends_with("words follow"));
         assert_eq!(events.lock().unwrap().len(), 1);
-        assert!(calls.load(Ordering::SeqCst) <= 2);
+        let calls = calls.load(Ordering::SeqCst);
+        assert!(calls <= 2);
+        let sent = ["live preview timeout", "live final timeout"];
+        assert_eq!(
+            stored_corrections(&usage, calls),
+            local_corrections("cleanup.fast", &sent[..calls])
+        );
     });
 }
 
@@ -1414,18 +1801,18 @@ fn failed_and_unchanged_phrases_do_not_spin_or_repeat_at_release() {
                 outcomes: vec![(0, Ok(raw))],
                 ..Default::default()
             });
+            let current = Arc::new(Mutex::new(FrozenJobSettings {
+                diagnostics: true,
+                ..settings()
+            }));
+            let usage = current.lock().unwrap().usage.clone();
+            let frozen = current.clone();
             let run = SegmentedDictation::new_with_publisher(
                 request(),
                 jobs.clone(),
                 provider,
                 Arc::new(move |r| {
-                    registry.admit_initial(
-                        r.clone(),
-                        FrozenJobSettings {
-                            diagnostics: true,
-                            ..settings()
-                        },
-                    )
+                    registry.admit_initial(r.clone(), frozen.lock().unwrap().clone())
                 }),
                 Arc::new(move |event| published.lock().unwrap().push(event)),
             );
@@ -1451,7 +1838,7 @@ fn failed_and_unchanged_phrases_do_not_spin_or_repeat_at_release() {
                 };
                 Box::pin(async move { result })
             });
-            assert!(run.polish.set(ready).is_ok());
+            permit(&current, ready);
             let mut audio = release_audio(60000, 1);
             audio.is_complete = false;
             run.submit(&audio).unwrap();
@@ -1468,6 +1855,17 @@ fn failed_and_unchanged_phrases_do_not_spin_or_repeat_at_release() {
             assert_eq!(done.edit.unwrap().text(), expected);
             assert_eq!(calls.load(Ordering::SeqCst), 5);
             records.expect("onivo", "transport_invoked", "accepted", "response_framing");
+            // No connection, no answer, the same text, and the frame before or after an edit.
+            let (failed, read) = ("live preview failed", "live preview succeeded");
+            let [fourth, fifth] = if framing_first {
+                [failed, read]
+            } else {
+                [read, failed]
+            };
+            assert_eq!(
+                stored_corrections(&usage, 5),
+                local_corrections("cleanup.fast", &[failed, failed, read, fourth, fifth])
+            );
         }
     });
 }
@@ -1489,7 +1887,9 @@ fn repaired_and_recovered_occurrences_do_not_inherit_preview_edits() {
                 whole_outcome: Some(Ok(phrase.into())),
                 ..Default::default()
             });
-            let run = dictation_with_publisher(&jobs, provider, events.clone());
+            let current = Arc::new(Mutex::new(settings()));
+            let usage = current.lock().unwrap().usage.clone();
+            let run = dictation_from(&jobs, provider, events.clone(), current.clone());
             let calls = Arc::new(AtomicUsize::new(0));
             let count = calls.clone();
             let ready = crate::services::polish::Ready::new(move |body| {
@@ -1501,7 +1901,7 @@ fn repaired_and_recovered_occurrences_do_not_inherit_preview_edits() {
                 };
                 Box::pin(async move { Ok(local_answer(output)) })
             });
-            assert!(run.polish.set(ready).is_ok());
+            permit(&current, ready);
             let mut first = release_audio(10000, 1);
             first.is_complete = false;
             Arc::make_mut(&mut first.segments)[0].cut_kind = crate::audio::SegmentCutKind::Valley;
@@ -1531,6 +1931,13 @@ fn repaired_and_recovered_occurrences_do_not_inherit_preview_edits() {
                     2
                 }
             );
+            let calls = calls.load(Ordering::SeqCst);
+            let sent = ["live preview succeeded", "live final succeeded"];
+            assert_eq!(
+                stored_corrections(&usage, calls),
+                local_corrections("cleanup.fast", &sent[..calls]),
+                "{mode}"
+            );
         }
     });
 }
@@ -1553,16 +1960,18 @@ fn hosted_receives_only_final_replacements_even_when_preview_is_eligible() {
             ],
             ..Default::default()
         });
-        let run = dictation_with_publisher(&jobs, provider, events.clone());
+        let current = Arc::new(Mutex::new(settings()));
+        let run = dictation_from(&jobs, provider, events.clone(), current.clone());
         run.bind_replacements(Arc::new(Matcher::compile([("git hub", "GitHub")])));
-        let hosted = HostedFixture::qwen();
+        let hosted = HostedFixture::gpt();
         let calls = Arc::new(AtomicUsize::new(0));
         hosted.reply(
             "when we finish our work for the day we go to GitHub every day",
             "When we finish our work for the day we go to GitHub every day.",
             calls.clone(),
         );
-        assert!(run.polish.set(hosted.polish.ready().unwrap()).is_ok());
+        permit(&current, hosted.polish.ready().unwrap());
+        assert!(run.polish_markers.set(hosted.markers()).is_ok());
         let mut first = release_audio(60000, 1);
         first.is_complete = false;
         run.submit(&first).unwrap();
@@ -1580,6 +1989,89 @@ fn hosted_receives_only_final_replacements_even_when_preview_is_eligible() {
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     });
+}
+
+// Keep: Echo itself removes no restart and no repeat. The provider gets both as they were said, also
+// where two pieces meet, and its reply is delivered once and unchanged. The replies are invented, so
+// this cannot show what a real model does with a restart or a repeat.
+#[test]
+fn every_hosted_model_gets_restarts_and_repeats_intact_and_its_reply_is_delivered_once() {
+    use crate::services::{
+        polish::{Action, HostedFixture},
+        transcription_jobs::AttemptProof,
+    };
+    let mut models = Vec::new();
+    tauri::async_runtime::block_on(async {
+        for fixture in [
+            HostedFixture::gpt,
+            HostedFixture::haiku,
+            HostedFixture::luna,
+        ] {
+            for (pieces, sent, reply) in [
+                (
+                    ["we can leave now but I want to", "I want to start tomorrow"],
+                    "we can leave now but I want to I want to start tomorrow",
+                    "We can leave now, but I want to start tomorrow.",
+                ),
+                (
+                    ["pero no no no that is really", "really not what I said"],
+                    "pero no no no that is really really not what I said",
+                    "Pero no, no, no, that is really, really not what I said.",
+                ),
+            ] {
+                let jobs = TranscriptionJobs::default();
+                let provider = Arc::new(FakeProvider {
+                    wav_ordinals: true,
+                    delay_ms: Some(1),
+                    outcomes: vec![(0, Ok(pieces[0].into())), (1, Ok(pieces[1].into()))],
+                    ..Default::default()
+                });
+                let current = Arc::new(Mutex::new(settings()));
+                let run = dictation(&jobs, provider, current.clone());
+                let hosted = fixture();
+                let calls = Arc::new(AtomicUsize::new(0));
+                hosted.reply(sent, reply, calls.clone());
+                permit(&current, hosted.polish.ready().unwrap());
+                assert!(run.polish_markers.set(hosted.markers()).is_ok());
+                let (job, result) = run.release(&release_audio(60_000, 2)).await.unwrap();
+                assert_eq!(result.provider.transcript, sent);
+                assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+                let mut row =
+                    crate::storage::test_support::transcript("id", "2026-01-01T00:00:00Z");
+                row.text = result.provider.transcript;
+                let mut stored = Vec::new();
+                let _ = jobs
+                    .commit_transcript(
+                        &job,
+                        &mut row,
+                        result.edit,
+                        result.corrections,
+                        true,
+                        |record| {
+                            stored.push(record.text);
+                            Err(crate::storage::StorageError::Database)
+                        },
+                    )
+                    .unwrap();
+                assert_eq!((row.text.as_str(), stored), (reply, vec![reply.to_owned()]));
+                let proof = AttemptProof {
+                    intent_id: job.request.intent_id.clone(),
+                    session_id: job.request.session_id.clone(),
+                    artifact_id: job.request.artifact_id.clone(),
+                    transcript_id: row.id.clone(),
+                };
+                let claim = || jobs.claim_delivery("overlay", &proof, reply, (true, true));
+                assert_eq!((0..3).filter_map(|_| claim()).count(), 1);
+                assert_eq!(calls.load(Ordering::SeqCst), 1);
+                let status = hosted.polish.request(Action::Read, "").unwrap();
+                let status = serde_json::to_value(status).unwrap();
+                models.push(status["hosted"]["modelId"].as_str().unwrap().to_owned());
+            }
+        }
+    });
+    // Both dictations reached each of the three models.
+    assert_eq!(models, ["gpt", "gpt", "haiku", "haiku", "luna", "luna"]);
 }
 
 #[test]
@@ -1600,21 +2092,18 @@ fn repeated_words_outside_the_rolling_preview_survive_one_aggregate_commit() {
             outcomes: vec![(0, Ok(text.clone()))],
             ..Default::default()
         });
+        let current = Arc::new(Mutex::new(FrozenJobSettings {
+            language_context: LanguageContext::Automatic,
+            language: None,
+            diagnostics: true,
+            ..settings()
+        }));
+        let frozen = current.clone();
         let run = SegmentedDictation::new_with_publisher(
             request(),
             jobs.clone(),
             provider,
-            Arc::new(move |r| {
-                registry.admit_initial(
-                    r.clone(),
-                    FrozenJobSettings {
-                        language_context: LanguageContext::Automatic,
-                        language: None,
-                        diagnostics: true,
-                        ..settings()
-                    },
-                )
-            }),
+            Arc::new(move |r| registry.admit_initial(r.clone(), frozen.lock().unwrap().clone())),
             Arc::new(move |event| published.lock().unwrap().push(event)),
         );
         let (_, records) = observe_polish(&run, true);
@@ -1636,7 +2125,7 @@ fn repeated_words_outside_the_rolling_preview_survive_one_aggregate_commit() {
                 ))
             })
         });
-        assert!(run.polish.set(ready).is_ok());
+        permit(&current, ready);
         let mut audio = release_audio(60000, 1);
         audio.is_complete = false;
         run.submit(&audio).unwrap();
@@ -1660,7 +2149,7 @@ fn repeated_words_outside_the_rolling_preview_survive_one_aggregate_commit() {
         let mut record = crate::storage::test_support::transcript("id", "2026-01-01T00:00:00Z");
         record.text = done.provider.transcript;
         let expected = text.replace("start", "Start").replace("finish", "Finish");
-        let (_, offsets) = jobs
+        let (_, (offsets, _)) = jobs
             .commit_transcript(
                 &job,
                 &mut record,
@@ -1707,7 +2196,8 @@ fn local_winners_after_polish_use_the_previous_and_current_utf16_windows() {
                 ],
                 ..Default::default()
             });
-            let run = dictation_with_publisher(&jobs, provider, events.clone());
+            let current = Arc::new(Mutex::new(settings()));
+            let run = dictation_from(&jobs, provider, events.clone(), current.clone());
             run.bind_replacements(Arc::new(Matcher::compile([
                 ("echo studio", "Echo Studio"),
                 ("git", "Git"),
@@ -1727,7 +2217,7 @@ fn local_winners_after_polish_use_the_previous_and_current_utf16_windows() {
                     }))
                 })
             });
-            assert!(run.polish.set(ready).is_ok());
+            permit(&current, ready);
             for pieces in 1..=2 {
                 let mut audio = release_audio(60000, pieces);
                 audio.is_complete = false;
@@ -1816,14 +2306,13 @@ fn local_winners_past_the_request_limit_keep_only_the_newest_changes() {
             outcomes: vec![(0, Ok("🎧 ".repeat(100))), (1, Ok("echo ".repeat(300)))],
             ..Default::default()
         });
-        let run = dictation_with_publisher(&jobs, provider, events.clone());
+        let current = Arc::new(Mutex::new(settings()));
+        let run = dictation_from(&jobs, provider, events.clone(), current.clone());
         run.bind_replacements(Arc::new(Matcher::compile([("echo", "Echo")])));
-        assert!(run
-            .polish
-            .set(Ready::new(|body| {
-                Box::pin(async move { Ok(local_answer(&local_input(&body))) })
-            }))
-            .is_ok());
+        permit(
+            &current,
+            Ready::new(|body| Box::pin(async move { Ok(local_answer(&local_input(&body))) })),
+        );
         for pieces in 1..=2 {
             let mut audio = release_audio(60000, pieces);
             audio.is_complete = false;
@@ -1838,7 +2327,7 @@ fn local_winners_past_the_request_limit_keep_only_the_newest_changes() {
 }
 
 #[test]
-fn dynamic_overlap_keeps_only_new_speech_and_skips_s1() {
+fn dynamic_correction_keeps_trailing_speech_and_skips_s1() {
     use crate::services::{dictation::LanguageContext, polish::Ready};
     tauri::async_runtime::block_on(async {
         for s1 in [false, true] {
@@ -1851,28 +2340,25 @@ fn dynamic_overlap_keeps_only_new_speech_and_skips_s1() {
                 delay_ms: Some(1),
                 outcomes: vec![
                     (0, Ok("when we visit the library with our friends we speak two languages.".into())),
-                    (1, Ok("speak two languages. seguimos con otra frase mientras nos preparamos para volver a casa mañana".into())),
+                    (1, Ok("seguimos con otra frase mientras nos preparamos para volver a casa mañana".into())),
                     (2, Ok("y más".into())),
                 ],
                 ..Default::default()
             });
+            let current = Arc::new(Mutex::new(FrozenJobSettings {
+                language_context: LanguageContext::Dynamic(vec!["en".into(), "es".into()]),
+                language: None,
+                diagnostics: true,
+                ..settings()
+            }));
+            let usage = current.lock().unwrap().usage.clone();
+            let frozen = current.clone();
             let run = SegmentedDictation::new_with_publisher(
                 request(),
                 jobs.clone(),
                 provider,
                 Arc::new(move |r| {
-                    registry.admit_initial(
-                        r.clone(),
-                        FrozenJobSettings {
-                            language_context: LanguageContext::Dynamic(vec![
-                                "en".into(),
-                                "es".into(),
-                            ]),
-                            language: None,
-                            diagnostics: true,
-                            ..settings()
-                        },
-                    )
+                    registry.admit_initial(r.clone(), frozen.lock().unwrap().clone())
                 }),
                 Arc::new(move |event| published.lock().unwrap().push(event)),
             );
@@ -1897,7 +2383,7 @@ fn dynamic_overlap_keeps_only_new_speech_and_skips_s1() {
                     })
                 })
             };
-            assert!(run.polish.set(ready).is_ok());
+            permit(&current, ready);
             let raw = "when we visit the library with our friends we speak two languages. seguimos con otra frase mientras nos preparamos para volver a casa mañana";
             let corrected = "when we visit the library with our friends we speak two languages. Seguimos con otra frase mientras nos preparamos para volver a casa mañana.";
             let middle = if s1 { raw } else { corrected };
@@ -1928,6 +2414,7 @@ fn dynamic_overlap_keeps_only_new_speech_and_skips_s1() {
                 assert!(calls.lock().unwrap().is_empty());
                 assert!(done.edit.is_none());
                 records.expect("s1", "not_started", "skipped", "unsupported_language");
+                assert_eq!(stored_corrections(&usage, 0), ["unknown unmeasured"]);
             } else {
                 assert_eq!(done.edit.unwrap().text(), last);
                 assert_eq!(
@@ -1938,6 +2425,10 @@ fn dynamic_overlap_keeps_only_new_speech_and_skips_s1() {
                     ]
                 );
                 records.expect("onivo", "transport_invoked", "accepted", "none");
+                assert_eq!(
+                    stored_corrections(&usage, 2),
+                    local_corrections("cleanup.fast", &["live preview succeeded"; 2])
+                );
             }
         }
     });
@@ -1967,7 +2458,9 @@ fn consecutive_local_groups_send_only_the_current_target_and_never_reopen_a_tail
                 ],
                 ..Default::default()
             });
-            let run = dictation_with_publisher(&jobs, provider, events.clone());
+            let current = Arc::new(Mutex::new(settings()));
+            let usage = current.lock().unwrap().usage.clone();
+            let run = dictation_from(&jobs, provider, events.clone(), current.clone());
             run.bind_replacements(Arc::new(Matcher::compile([("studio", "North  Studio")])));
             let calls = Arc::new(AtomicUsize::new(0));
             let count = calls.clone();
@@ -2007,7 +2500,7 @@ fn consecutive_local_groups_send_only_the_current_target_and_never_reopen_a_tail
             } else {
                 Ready::new(send)
             };
-            assert!(run.polish.set(ready).is_ok());
+            permit(&current, ready);
             for (pieces, expected) in [
                 (1, FIRST.trim_end_matches(" music").to_string()),
                 (2, format!("{FIRST}!")),
@@ -2032,6 +2525,11 @@ fn consecutive_local_groups_send_only_the_current_target_and_never_reopen_a_tail
                 format!("{FIRST}! {SECOND}! one last thought")
             );
             assert_eq!(calls.load(Ordering::SeqCst), 2);
+            let model = if s1 { "s1-mini" } else { "cleanup.fast" };
+            assert_eq!(
+                stored_corrections(&usage, 2),
+                local_corrections(model, &["live preview succeeded"; 2])
+            );
         }
     });
 }

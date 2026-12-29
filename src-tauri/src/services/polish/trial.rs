@@ -22,9 +22,12 @@ pub(super) fn grade(case: &Case, original: &str, result: &Outcome<'_>) -> Grade 
         },
         Status::Skipped(_) | Status::Revoked | Status::Cancelled => Grade::Skipped,
         Status::Timeout => Grade::Timeout,
-        Status::WatchFailed | Status::Failed | Status::Malformed | Status::ResponseFraming => {
-            Grade::Failed
-        }
+        Status::WatchFailed
+        | Status::Failed
+        | Status::Malformed
+        | Status::Cut
+        | Status::ReplacementChanged
+        | Status::ResponseFraming => Grade::Failed,
     }
 }
 

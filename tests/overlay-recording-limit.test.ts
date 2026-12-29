@@ -120,11 +120,16 @@ test('preview text and expanded details coexist with a silent countdown', async 
     expect(h.target.querySelector('[data-preview-pill]')?.textContent).toContain('The live preview remains readable');
     expect(h.target.querySelector('[data-recording-limit]')?.closest('[aria-live]')).toBeNull();
     expect(Boolean(h.target.querySelector('[data-recording-limit]')?.closest('[aria-hidden="true"]'))).toBe(false);
+    const messages = (root: string) => [...h.target.querySelectorAll(`${root} .system-message`)].map((node) => node.textContent);
+    expect(messages('.overlay >')).toEqual([h.warning()!]);
+    expect(messages('[data-preview-pill]')).toEqual([]);
     h.target.querySelector<HTMLButtonElement>('.matrix-shell')!.click();
     await h.progress(541_000);
     expect(h.target.querySelector('main')?.classList.contains('expanded')).toBe(true);
     expect(h.warning()).toBe('Recording stops in 0:58');
     expect(h.target.querySelector('.detail')?.textContent).toContain('Listening');
+    expect(messages('.overlay >')).toEqual([h.warning()!]);
+    expect(messages('.detail')).toContain('Listening');
     h.target.querySelector<HTMLButtonElement>('.collapse-button')!.click();
     await h.progress(542_000);
     expect(h.target.querySelector('[data-preview-pill]')?.textContent).toContain('The live preview remains readable');
@@ -342,5 +347,66 @@ test('a matching fallback announces once, clears and leaves the final minute war
     await h.send({ ...fallback, intentId: 'b', sessionId: 'session-b', limitMs: 60_000 });
     expect(h.warning()).toBe('Recording stops in 0:59');
     expect(tone()).toBe('warning');
+  } finally { await h.cleanup(); }
+});
+
+// Keep: the end of the recording and an error matter more than a slow company. It shows again after them, if it still is slow,
+// and its window waits for no other event.
+test('a slow company gives way to the countdown and to errors and has a window of its own', async () => {
+  const h = await recordingOverlay(true);
+  const slow = () => h.target.querySelector('[data-hosted-wait]')?.textContent?.trim();
+  const says = 'ElevenLabs servers are taking too long to respond';
+  const main = () => h.target.querySelector('main')!;
+  const shape = () => h.requests.filter(({ command }) => command === 'position_overlay').at(-1)!.args;
+  try {
+    await h.begin();
+    // The compact orb without a preview gets the room above it, and the capsule waits for that.
+    const grow = h.pause('position_overlay');
+    const waiting = h.send({ type: 'hosted_wait_changed', company: 'elevenlabs' });
+    await grow.entered;
+    h.flush();
+    expect(slow()).toBeUndefined();
+    grow();
+    await waiting;
+    expect([slow(), h.announcement(), h.warning()]).toEqual([says, says, undefined]);
+    expect([main().classList.contains('has-preview'), main().getAttribute('data-tone')]).toEqual([true, 'active']);
+    expect(shape()).toMatchObject({ width: 380, height: 144 });
+
+    const fallback = { type: 'recording_progress', intentId: 'a', sessionId: 'session-a', elapsedMs: 0, limitMs: 600_000,
+      microphoneFallback: true } as const;
+    await h.send(fallback);
+    expect([slow(), h.warning()]).toEqual([undefined, 'Using the system default microphone']);
+    await h.send({ ...fallback, elapsedMs: 5_000 });
+    expect([slow(), h.warning(), h.announcement()]).toEqual([says, undefined, says]);
+    await h.progress(540_000);
+    expect([slow(), h.warning(), h.announcement()]).toEqual([undefined, 'Recording stops in 0:59', 'Recording stops in one minute.']);
+    await h.state('stopping');
+    expect([slow(), h.warning(), h.announcement()]).toEqual([says, undefined, says]);
+
+    await h.send({ type: 'error', code: 'clipboard_failed', message: 'Clipboard failed' });
+    expect([slow(), h.announcement(), main().getAttribute('data-tone')]).toEqual([undefined, '', 'error']);
+    await h.state('transcribing');
+    expect([slow(), h.announcement()]).toEqual([says, says]);
+
+    // Nobody hears it again for a hidden document or for another size of the overlay.
+    for (const hidden of [true, false]) {
+      Object.defineProperty(h.window.document, 'hidden', { configurable: true, value: hidden });
+      h.window.document.dispatchEvent(new h.window.Event('visibilitychange'));
+      await h.settle();
+      expect([slow(), h.announcement()]).toEqual([says, says]);
+    }
+    h.target.querySelector<HTMLButtonElement>('.matrix-shell')!.click();
+    await h.settle();
+    expect([slow(), shape().height, main().classList.contains('expanded')]).toEqual([says, 210, true]);
+    h.target.querySelector<HTMLButtonElement>('.collapse-button')!.click();
+    await h.settle();
+    expect([slow(), shape().height]).toEqual([says, 144]);
+    // The text that the company was asked for may come next, so the window waits for the end of the dictation.
+    await h.send({ type: 'hosted_wait_changed' });
+    expect([slow(), h.announcement(), shape().height]).toEqual([undefined, '', 144]);
+    await h.send({ type: 'partial_transcript_changed', projection: {
+      dictationId: 'a', ordinal: -1, text: '', eligible: false, phase: 'cleared'
+    } });
+    expect(shape()).toMatchObject({ width: 80, height: 80 });
   } finally { await h.cleanup(); }
 });

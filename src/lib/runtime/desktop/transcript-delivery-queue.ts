@@ -8,13 +8,26 @@ export type TranscriptDeliveryTask = {
   transcript: TranscriptRecord;
 };
 
+/** How the text reached the user, or nothing when it did not or when its dictation ended meanwhile. */
+export type DeliveredAs = 'pasted' | 'copied' | undefined;
+
+/** The text reached the user, but History could not note how. `cause` is that failure. */
+export class DeliveryReportError extends Error {
+  readonly deliveredAs: DeliveredAs;
+
+  constructor(deliveredAs: DeliveredAs, cause: unknown) {
+    super('The delivery could not be reported.', { cause });
+    this.deliveredAs = deliveredAs;
+  }
+}
+
 type TranscriptDeliveryQueueOptions = {
-  deliver(task: TranscriptDeliveryTask, live: () => boolean): Promise<void>;
+  deliver(task: TranscriptDeliveryTask, live: () => boolean): Promise<DeliveredAs>;
 };
 
 /** Orders clipboard/paste delivery while allowing native transcription jobs to overlap. */
 export function createTranscriptDeliveryQueue(options: TranscriptDeliveryQueueOptions) {
-  let deliveryTail = Promise.resolve();
+  let deliveryTail: Promise<unknown> = Promise.resolve();
   let isDisposed = false;
 
   return {
@@ -27,7 +40,7 @@ export function createTranscriptDeliveryQueue(options: TranscriptDeliveryQueueOp
       const delivery = deliveryTail.then(async () => {
         const result = await settled;
         if (!result.ok) throw result.error;
-        if (live()) await options.deliver(result.task, live);
+        return live() ? options.deliver(result.task, live) : undefined;
       });
       deliveryTail = delivery.catch(() => undefined);
       return delivery;

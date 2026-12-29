@@ -103,6 +103,18 @@ test('History isolates Latest and groups remaining transcripts by day, escaping 
   expect(html).not.toContain('Refresh');
 }, 30_000);
 
+// Keep: rows made with a removed model still name it, and nothing else reaches the label.
+test.each([
+  ['elevenlabs-scribe-v2', 'Hosted · ElevenLabs Scribe v2'],
+  ['xai-stt', 'Hosted · xAI Grok Voice 2.0'],
+  ['mistral-voxtral-3', 'Hosted · Mistral Voxtral Mini 3'],
+  ['elevenlabs-scribe-v3', 'Hosted · ElevenLabs'],
+  ['constructor', 'constructor']
+])('History names %s as %s', async (providerId, label) => {
+  const html = await renderDashboard([{ id: 'row', providerId, text: 'Invented row', createdAt: '2026-11-06T15:00:00Z' }]);
+  expect(html).toMatch(new RegExp(` · ${label}</h2>`));
+}, 30_000);
+
 test('the floating left rail keeps named destinations before status and content', async () => {
   const html = await renderDashboard();
   for (const label of ['History', 'Phrasebook', 'Transcription', 'AI Correction', 'Settings']) {
@@ -655,6 +667,28 @@ test.each([
     expect(shell.alert()).toBeNull();
   }
 );
+
+// Keep: the refusal shows only while Hosted still has no model, so a choice clears it at once.
+test('a refused recording asks for a model until one is chosen or Local is active', () => {
+  const state = initialDashboardState({ settings: { providerId: 'xai-stt' } });
+  state.snapshot.lastError = 'hosted_model_required';
+  const shell = createDashboardController(state, { tick: async () => {}, focusPermissions() {} });
+  expect(shell.alert()).toEqual({ label: 'Provider setup', message: 'Choose a transcription model in Transcription > Hosted models.' });
+  state.settings = { ...state.settings, transcriptionSource: 'local' };
+  expect(shell.alert()).toBeNull();
+  state.settings = { ...state.settings, transcriptionSource: 'hosted', providerId: 'deepgram-nova-3' };
+  expect(shell.alert()).toBeNull();
+});
+
+test('a failed provider alert names the route to another model and leaves the destination alone', () => {
+  const state = initialDashboardState();
+  state.snapshot.lastError = 'provider_failed';
+  const before = structuredClone(state.settings);
+  const shell = createDashboardController(state, { tick: async () => {}, focusPermissions() {} });
+  expect(shell.alert()?.message).toBe('Provider transcription failed. Choose another model in Transcription > Hosted models.');
+  expect(errorLabels.missing_provider_key).not.toContain('another model');
+  expect(state.settings).toEqual(before);
+});
 
 // Cut: shortcut instruction copy is proved by dashboard-settings.test.ts.
 // Keep: a native transcript replaces its prior ID projection without duplicating other rows.

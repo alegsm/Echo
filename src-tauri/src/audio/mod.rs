@@ -7,6 +7,7 @@
 mod actor;
 mod artifacts;
 mod backend;
+mod converter;
 mod device_observation;
 mod gate;
 pub(crate) mod inputs;
@@ -15,8 +16,8 @@ mod isolation;
 #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
 pub(crate) use isolation::tests::vowel;
 mod processing;
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod protected;
+mod regular_drafts;
 mod resample;
 mod segmenter;
 mod sounds;
@@ -30,12 +31,16 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::services::dictation::replacements::Matcher;
+use crate::services::dictation::{AcceptDraft, FrozenJobSettings, JobRequest};
 use actor::{ActorCommand, ActorDependencies, AudioActor};
 use backend::{CaptureBackend, CpalCaptureBackend};
 use gate::CaptureGate;
+pub(crate) use regular_drafts::{RegularDrafts, Wake};
 pub(crate) use tail_level::{tail_level, TailLevel};
 pub(crate) use types::{
-    level_clock_ms, AudioLevel, LevelSink, LEVEL_INTERVAL, LEVEL_LIFETIME, MAXIMUM_SEGMENTS,
+    level_clock_ms, AudioLevel, LevelSink, LEVEL_INTERVAL, LEVEL_LIFETIME,
+    MAXIMUM_CAPTURE_DURATION, MAXIMUM_SEGMENTS,
 };
 pub(crate) use wav::encode_wav;
 
@@ -63,16 +68,21 @@ struct CoordinatorInner {
     diagnostics: crate::microphone_diagnostic_event::DiagnosticControl,
     #[cfg(test)]
     backend_events: Arc<Mutex<SyncSender<backend::BackendEvent>>>,
+    /// How many commands that want a reply the actor was sent.
+    #[cfg(test)]
+    requests: std::sync::atomic::AtomicUsize,
+    /// What one test does once, right before a second press or its stage asks for the gate.
+    #[cfg(test)]
+    before_recopy: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl DesktopAudioCapture {
     pub(crate) fn recording_level_current(&self, level: &AudioLevel) -> bool {
         let gate = &self.inner.gate;
-        gate.pending().is_some_and(|(phase, _, intent, session)| {
-            phase == CapturePhase::Recording
-                && intent == level.intent_id
+        gate.pending().is_some_and(|(_, _, intent, session)| {
+            intent == level.intent_id
                 && session.as_ref() == Some(&level.session_id)
-                && gate.is_current(level.generation)
+                && gate.is_recording(level.generation)
         })
     }
 
@@ -142,6 +152,10 @@ impl DesktopAudioCapture {
                 diagnostics,
                 #[cfg(test)]
                 backend_events: test_backend_events,
+                #[cfg(test)]
+                requests: Default::default(),
+                #[cfg(test)]
+                before_recopy: Default::default(),
             }),
         })
     }
@@ -201,15 +215,106 @@ impl DesktopAudioCapture {
         self.inner.gate.last_generation()
     }
 
+    /// A question that can be asked later: whether nobody has reserved a capture since.
+    pub(crate) fn newest(
+        &self,
+        reservation: &CaptureReservation,
+    ) -> impl Fn() -> bool + Send + Sync + 'static {
+        let (gate, generation) = (Arc::clone(&self.inner.gate), reservation.generation);
+        move || gate.last_generation() == generation
+    }
+
+    /// Lets text of a recording that is sent in pieces be corrected while it runs, if its frozen
+    /// settings allow that. `accept` gets the answers.
+    pub(crate) fn prepare_drafts(
+        &self,
+        reservation: &CaptureReservation,
+        accept: AcceptDraft,
+    ) -> Option<Arc<RegularDrafts>> {
+        RegularDrafts::prepare(&self.inner.gate, reservation, accept)
+    }
+
+    /// Accepts, once, that the key press of the running recording dictates. Its drafts hear of it
+    /// when the answer is dropped.
+    pub(crate) fn confirm_drafts(
+        &self,
+        intent_id: &str,
+        session_id: &str,
+    ) -> Result<Wake, CaptureError> {
+        self.inner
+            .gate
+            .confirm_drafts(intent_id, session_id)
+            .ok_or_else(|| CaptureError::new(CaptureErrorCode::InvalidReservation, "confirm"))
+    }
+
+    /// The drafts of the running recording for the dictation that leased its first pieces, once.
+    pub(crate) fn bind_drafts(
+        &self,
+        request: &JobRequest,
+        route: &Arc<FrozenJobSettings>,
+        replacements: &Arc<Matcher>,
+    ) -> Option<Arc<RegularDrafts>> {
+        let drafts = self.inner.gate.unbound_drafts()?;
+        drafts.bind(request, route, replacements).then_some(drafts)
+    }
+
     pub(crate) fn is_current(&self, reservation: &CaptureReservation) -> bool {
         self.inner.gate.is_current(reservation.generation)
     }
 
-    /// Blocking. A revoked reservation alone does not prove its stream has closed.
+    /// The generation of the dictation of the overlay that a fresh gesture is about, if that still
+    /// runs or starts.
+    pub(crate) fn gesture_target(&self, intent_id: &str, session_id: Option<&str>) -> Option<u64> {
+        self.inner.gate.gesture_target(intent_id, session_id)
+    }
+
+    /// The second press of a recording came before its start. That start is refused once it comes.
+    pub(crate) fn refuse_start(&self, intent_id: &str) {
+        self.inner.gate.refuse_start(&CancelCapture {
+            owner: TrustedCaptureOwner::from_window_label("overlay"),
+            intent_id: intent_id.to_owned(),
+            session_id: None,
+            reason: "recopy_gesture",
+        });
+    }
+
+    /// The session that this capture got, also after it is over, until a newer capture gets one.
+    pub(crate) fn session_of(&self, generation: u64) -> Option<String> {
+        self.inner.gate.session_of(generation)
+    }
+
+    /// Blocking. Closes the microphone of a running recording and keeps its audio unfinished. `stop`
+    /// then finishes it and a cancellation discards it. Without either it is discarded in the end.
+    /// It can wait behind other work, so `may_act` is asked only when its turn comes, on the thread of
+    /// the capture. That must not take a lock.
+    pub(crate) fn stage(
+        &self,
+        request: StopCapture,
+        may_act: impl FnOnce() -> bool + Send + 'static,
+    ) -> Result<(), CaptureError> {
+        self.request(|reply| ActorCommand::Stage(request, Box::new(may_act), reply))?
+    }
+
+    #[cfg(test)]
     pub(crate) fn cancel_recopy(
         &self,
         request: CancelCapture,
         mark: impl FnOnce(),
+    ) -> Result<(), CaptureError> {
+        self.cancel_recopy_of(None, request, || {
+            mark();
+            true
+        })
+    }
+
+    /// Blocking. A revoked reservation alone does not prove its stream has closed. Refuses any capture
+    /// but the generation `expected` when that is known. `mark` is asked last, right before the capture
+    /// is taken away. With `false` nothing is.
+    pub(crate) fn cancel_recopy_of(
+        &self,
+        expected: Option<u64>,
+        request: CancelCapture,
+        mark: impl FnOnce() -> bool,
     ) -> Result<(), CaptureError> {
         if request.owner.as_str() != "overlay" || request.reason != "recopy_gesture" {
             return Err(CaptureError::new(
@@ -217,11 +322,18 @@ impl DesktopAudioCapture {
                 "recopy_cancel",
             ));
         }
+        #[cfg(test)]
+        {
+            let act = self.inner.before_recopy.lock().unwrap().take();
+            if let Some(act) = act {
+                act();
+            }
+        }
         let (reply, response) = mpsc::sync_channel(1);
         let generation =
             self.inner
                 .gate
-                .cancel_recopy(&request, mark, |generation, session_id| {
+                .cancel_recopy(&request, expected, mark, |generation, session_id| {
                     self.inner
                         .commands
                         .send(ActorCommand::CancelRecopy {
@@ -373,6 +485,8 @@ impl DesktopAudioCapture {
             .commands
             .send(command(reply))
             .map_err(|_| unavailable("actor_request"))?;
+        #[cfg(test)]
+        self.inner.requests.fetch_add(1, Ordering::Release);
         self.await_reply(response)
     }
 
@@ -390,6 +504,17 @@ impl DesktopAudioCapture {
         self.request(ActorCommand::LoseProcessor).unwrap();
     }
 
+    /// Grows once another command waits for the actor, also while that is busy.
+    #[cfg(test)]
+    pub(crate) fn requests(&self) -> usize {
+        self.inner.requests.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn before_recopy(&self, act: impl FnOnce() + Send + 'static) {
+        *self.inner.before_recopy.lock().unwrap() = Some(Box::new(act));
+    }
+
     #[cfg(test)]
     pub(crate) fn freeze_time(&self) {
         self.request(ActorCommand::FreezeTime).unwrap();
@@ -399,6 +524,15 @@ impl DesktopAudioCapture {
     pub(crate) fn advance_time(&self, duration: Duration) {
         self.request(|reply| ActorCommand::AdvanceTime(duration, reply))
             .unwrap();
+    }
+
+    #[cfg(test)]
+    fn stop_after(
+        &self,
+        duration: Duration,
+        request: StopCapture,
+    ) -> Result<AudioArtifactMetadata, CaptureError> {
+        self.request(|reply| ActorCommand::StopAfter(duration, request, reply))?
     }
 
     #[cfg(test)]
