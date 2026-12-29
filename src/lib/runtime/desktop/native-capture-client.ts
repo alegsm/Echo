@@ -119,6 +119,9 @@ export type NativeCaptureBoundary = {
   listen<T>(event: string, listener: (event: { payload: T }) => void): Promise<() => void>;
 };
 
+/** One gesture in a recording that runs or still starts. The session is named once it is known. */
+type RepeatGestureProof = { intentId: string; sessionId?: string; gestureId: string };
+
 /** Typed renderer adapter for the metadata-only native audio coordinator. */
 export function createNativeCaptureClient(boundary: NativeCaptureBoundary) {
   return {
@@ -126,6 +129,15 @@ export function createNativeCaptureClient(boundary: NativeCaptureBoundary) {
       boundary.invoke<CaptureSession>('start_audio_capture', { request: { purpose, intentId, ...(armRepeat && { armRepeat }) } }),
     repeat: (intentId: string, sessionId?: string) =>
       boundary.invoke<RepeatOutcome>('repeat_paste', { request: { intentId, sessionId } }),
+    /** The first press went down. */
+    armGesture: (gesture: RepeatGestureProof) =>
+      boundary.invoke<'armed' | 'busy' | 'cancelled'>('repeat_paste', { request: { action: 'arm', ...gesture } }),
+    /** The first press was a tap. Closes the microphone, and without a session discards the start of the recording. */
+    stageGesture: (gesture: RepeatGestureProof) =>
+      boundary.invoke<'staged' | 'discarded' | 'cancelled'>('repeat_paste', { request: { action: 'stage', ...gesture } }),
+    /** The second press went down. Discards the recording and then repeats. */
+    claimGesture: (gesture: RepeatGestureProof) =>
+      boundary.invoke<RepeatOutcome>('repeat_paste', { request: { action: 'claim', ...gesture } }),
     /** Lets a live recording go. Native accepts it once, and only for the recording that runs. */
     confirmLive: (intentId: string, sessionId: string) =>
       boundary.invoke<void>('confirm_live_dictation', { request: { intentId, sessionId } }),

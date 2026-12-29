@@ -448,7 +448,9 @@ for (const [secondPressAt, repeats] of [[300, true], [500, true], [501, false]])
     } else {
       expect(h.actions).toEqual(['press']);
       edge(false);
-      h.clock.advance(80);
+      h.clock.advance(500);
+      expect(h.actions).toEqual(['press']);
+      h.clock.advance(1);
       expect(h.actions).toEqual(['press', 'release']);
     }
     await controller.dispose();
@@ -466,13 +468,11 @@ for (const source of ['Fn', 'Control+Windows', 'Global', 'Fallback']) {
       await controller.start();
       await controller.configure(source === 'Fallback' ? 'Control+Windows' : source, 'Fallback');
       const edge = await doubleTap({ ...h, clock: late ? { advance: h.clock.elapse } : h.clock }, { secondPressAt: at, source });
-      // The toggle has stopped by now, and a stop decides by itself.
-      const told = decided && !(late && source === 'Fallback');
-      expect(h.decided).toEqual(told ? [h.bindings[0]] : []);
+      expect(h.decided).toEqual(decided ? [h.bindings[0]] : []);
       expect(h.actions.includes('repeat')).toBe(!decided);
       edge(false);
       h.clock.advance(5_000);
-      expect(h.decided).toHaveLength(told ? 1 : 0);
+      expect(h.decided).toHaveLength(decided ? 1 : 0);
       await controller.dispose();
     }
   });
@@ -622,20 +622,95 @@ for (const source of ['Fn', 'Fallback']) {
   });
 }
 
-// Keep: only a press from idle can begin the gesture. A press that finishes hands-free is not a first
-// tap, so a quick press after it starts a new recording.
-test('a press soon after a finishing press starts a recording instead of repeating', async () => {
-  const h = createHarness({ repeatArmed: true });
+// Keep: a press that ends hands-free recording is a first tap too, with a binding of its own and the limits of the press that
+// starts one. `continues` is one press that bounced, and `stops` a second press that came too late and records.
+test.each([
+  [100, 129, 'continues'], [100, 130, 'repeats'], [100, 131, 'repeats'], [100, 140, 'repeats'], [100, 179, 'repeats'],
+  [100, 180, 'repeats'], [100, 181, 'repeats'], [299, 329, 'repeats'], [300, 329, 'continues'], [300, 330, 'repeats'],
+  [301, 331, 'continues'], [301, 380, 'continues'], [301, 381, 'stops'], [100, 499, 'repeats'], [100, 500, 'repeats'], [100, 501, 'stops']
+])('a finishing press released at %d ms and pressed again at %d ms %s', async (releaseAt, secondPressAt, outcome) => {
+  for (const source of ['Fn', 'Control+Windows', 'Global', 'Fallback']) {
+    // The toggle ignores how long a press is held.
+    if (source === 'Fallback' && releaseAt > 300) continue;
+    for (const late of [false, true]) {
+      const h = createHarness({ nativeAvailable: source === 'Fallback' ? false : undefined, repeatArmed: true, readStepMs: 0.1 });
+      const controller = createHotkeyController(h.options);
+      await controller.start();
+      await controller.configure(source === 'Fallback' ? 'Control+Windows' : source, 'Fallback');
+      const edge = await doubleTap(h, { secondPressAt: 1_000, source });
+      const wait = late ? h.clock.elapse : h.clock.advance;
+      edge(true);
+      wait(releaseAt);
+      edge(false);
+      wait(secondPressAt - releaseAt);
+      edge(true);
+      for (let i = 0; i < 5; i += 1) await Promise.resolve();
+      const expected = { continues: ['press'], repeats: ['press', 'cancel', 'repeat'], stops: ['press', 'release', 'press'] }[outcome];
+      expect(h.actions).toEqual(expected);
+      expect(h.repeated).toEqual(outcome === 'repeats' ? [h.bindings[1]] : []);
+      if (outcome === 'repeats') {
+        // No timer of the first tap may act on what follows, not even one that was already due.
+        const staged = h.staged.length;
+        edge(true);
+        edge(false);
+        h.clock.advance(1_000);
+        for (const stale of h.clock.callbacks) stale();
+        expect(h.actions).toEqual(expected);
+        expect(h.staged).toHaveLength(staged);
+        expect(h.modes.at(-1)).toBe(false);
+      }
+      await controller.dispose();
+    }
+  }
+});
+
+// Keep: a tap that stops says so 30 ms after its last release and is over strictly after 500 ms, also on a clock that lags
+// behind its timers. Both count from the first contact, and a press that turns out longer than a tap keeps the 80 ms.
+test.each([[200, 230, 501], [300, 330, 501], [301, undefined, 381]])('a bounced finishing press that ends at %d ms closes at %p ms and stops at %d ms', async (endsAt, closesAt, stopsAt) => {
+  const h = createHarness({ repeatArmed: true, timerSkewMs: 0.9 });
   const controller = createHotkeyController(h.options);
   await controller.start();
   await controller.configure('Fn');
-  const edge = await doubleTap(h, { secondPressAt: 600 });
-  h.clock.advance(50);
-  edge(false);
+  const edge = await doubleTap(h, { secondPressAt: 1_000 });
   h.clock.advance(150);
+  edge(false);
+  h.clock.advance(20);
+  edge(true);
+  h.clock.advance(endsAt - 170);
+  edge(false);
+  h.clock.advance(5_000);
+  expect(h.actions).toEqual(['press', 'release']);
+  const [closedAt] = h.staged;
+  expect(h.staged).toHaveLength(closesAt ? 1 : 0);
+  // The clock itself has to read the 30 ms, whatever the timer does.
+  if (closesAt) expect(closedAt - 1_000).toBeGreaterThanOrEqual(closesAt);
+  if (closesAt) expect(closedAt - 1_000).toBeLessThan(closesAt + 1);
+  if (closesAt) expect(h.actionTimes.at(-1)).toBeGreaterThan(1_500);
+  expect(Math.abs(h.actionTimes.at(-1) - 1_000 - stopsAt)).toBeLessThan(1);
+  await controller.dispose();
+});
+
+// Keep: a timer that comes before its time closes nothing, so a contact that bounces after it finds the microphone open.
+test.each([[29.5, 'continues'], [30, 'repeats']])('a finishing tap whose timer is early and that is pressed again after %d ms %s', async (gap, outcome) => {
+  const h = createHarness({ repeatArmed: true, timerSkewMs: 0.9 });
+  const controller = createHotkeyController(h.options);
+  await controller.start();
+  await controller.configure('Fn');
+  const edge = await doubleTap(h, { secondPressAt: 1_000 });
+  h.clock.advance(100);
+  edge(false);
+  h.clock.advance(gap);
+  if (outcome === 'continues') expect(h.staged).toEqual([]);
   edge(true);
   for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  expect(h.actions).toEqual(['press', 'release', 'press']);
+  expect(h.actions).toEqual(outcome === 'repeats' ? ['press', 'cancel', 'repeat'] : ['press']);
+  if (outcome === 'continues') {
+    h.clock.advance(1_000);
+    edge(false);
+    h.clock.advance(81);
+    expect(h.staged).toEqual([]);
+    expect(h.actions).toEqual(['press', 'release']);
+  }
   await controller.dispose();
 });
 
@@ -660,13 +735,14 @@ test('a second press after a failed start begins a new recording', async () => {
   await controller.dispose();
 });
 
-test('fallback toggle repeats on two presses within 500 ms and stops as today when farther apart', async () => {
+test('fallback toggle repeats on two presses within 500 ms and stops when farther apart', async () => {
   for (const [secondPressAt, expected] of [[300, ['press', 'cancel', 'repeat']], [600, ['press', 'release']]]) {
     const h = createHarness({ nativeAvailable: false, repeatArmed: true });
     const controller = createHotkeyController(h.options);
     await controller.start();
     expect(await controller.configure('Control+Windows', 'Fallback')).toBe('Fallback');
     await doubleTap(h, { secondPressAt, releaseAt: 50, source: 'Fallback' });
+    h.clock.advance(501);
     expect(h.actions).toEqual(expected);
     expect(controller.hasIntent()).toBe(false);
     await controller.dispose();
@@ -706,6 +782,8 @@ function createHarness(config = {}) {
     bindings: [],
     repeated: [],
     decided: [],
+    /** When the microphone closes for a tap that may still become a repeat. */
+    staged: [],
     fnEnabled: [],
     fnListener: undefined,
     shortcutListener: undefined,
@@ -746,6 +824,7 @@ function createHarness(config = {}) {
       return binding;
     },
     onDecided: (binding) => { harness.decided.push(binding); },
+    onStage: () => { harness.staged.push(harness.clock.now()); },
     onRepeatSettled: (binding) => { harness.actions.push('repeat'); harness.repeated.push(binding); },
     onCancel: () => { harness.actions.push('cancel'); harness.actionTimes.push(harness.clock.now()); },
     onHandsFreeChanged: (active) => harness.modes.push(active),
@@ -899,13 +978,15 @@ test.each([[29, false], [30, true]])('Fallback: an armed press %d ms after the r
     edge(false);
     h.clock.advance(400);
     edge(true);
+    h.clock.advance(501);
     expect(h.actions).toEqual(['press', 'release']);
   }
   await controller.dispose();
 });
 
 // Keep: a bounce stays a bounce once the repeat window has closed, so it cannot stop and send the recording.
-// The first press at least 30 ms after the last release still stops it. With repeat off, every press stops.
+// The first press at least 30 ms after the last release still stops it, once no second one can follow. With repeat off,
+// every press stops at once.
 // The bounce itself decides an overdue first press, because its timer may be late.
 test.each([
   [490, 500, true, false], [490, 501, true, false], [490, 519, true, false], [490, 520, true, true], [5000, 5029, true, false], [490, 501, false, true]
@@ -917,9 +998,10 @@ test.each([
     await controller.configure('Control+Windows', 'Fallback');
     const clock = late ? { advance: h.clock.elapse } : h.clock;
     const edge = await doubleTap({ ...h, clock }, { releaseAt, secondPressAt, source: 'Fallback' });
-    expect(h.actions).toEqual(stops ? ['press', 'release'] : ['press']);
-    expect(controller.isHandsFree()).toBe(!stops);
+    expect(h.actions).toEqual(stops && !repeatArmed ? ['press', 'release'] : ['press']);
+    expect(h.bindings).toHaveLength(repeatArmed ? stops ? 2 : 1 : 0);
     if (!stops) {
+      expect(controller.isHandsFree()).toBe(true);
       expect(h.decided).toEqual(secondPressAt > 500 ? h.bindings : []);
       edge(false);
       h.clock.advance(29);
@@ -928,8 +1010,11 @@ test.each([
       edge(false);
       h.clock.advance(30);
       edge(true);
+      h.clock.advance(500);
+      expect(h.actions).toEqual(['press']);
+      h.clock.advance(1);
       expect(h.actions).toEqual(['press', 'release']);
-      expect(h.decided).toEqual(h.bindings);
+      expect(h.decided).toEqual([h.bindings[0]]);
     }
     edge(false);
     h.clock.advance(1000);

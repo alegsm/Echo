@@ -296,6 +296,8 @@ function createHarness(overrides = {}) {
       async cancel() {},
       async dispose() {},
       isHeld() { return false; },
+      claimedDictation() { return undefined; },
+      async cancelRefused() {},
       ...overrides.capture
     },
     delivery: overrides.delivery ?? {

@@ -16,7 +16,7 @@ import type {
   ProviderKeyDeletion,
   ProviderKeySearchOutcome
 } from '#lib/core/types.ts';
-import { createCaptureIntentController } from '#lib/runtime/desktop/capture-intent-controller.ts';
+import { createCaptureIntentController, type CaptureEnd } from '#lib/runtime/desktop/capture-intent-controller.ts';
 import { interruptionMessage, runtimeErrorCode, runtimeErrorMessage } from '#lib/runtime/desktop/desktop-error.ts';
 import { createDictationController } from '#lib/runtime/desktop/dictation-controller.ts';
 import {
@@ -43,7 +43,8 @@ import { createDesktopTranscriptDelivery } from '#lib/runtime/desktop/transcript
 import { createReportedTranscriptDelivery } from '#lib/runtime/desktop/reported-transcript-delivery.ts';
 import { setNativeDebugLoggingEnabled } from '#lib/runtime/debug-logging.ts';
 
-type RepeatGesture = { intentId: string; ordinal?: number; claimed: boolean; decided: boolean; outcome: RepeatOutcome };
+/** `gestureId` names a gesture in a recording that ran already. The press that starts one needs none. */
+type RepeatGesture = { intentId: string; gestureId?: string; ordinal?: number; claimed: boolean; decided: boolean; outcome: RepeatOutcome };
 
 type DesktopRuntimeOptions = {
   boundary: NativeCaptureBoundary;
@@ -122,9 +123,11 @@ class DesktopRuntime implements EchoRuntime {
       onIntent: (id) => this.partialTranscript.begin(id),
       onConfirmationFailed: (error) => void this.failConfirmation(error),
       clock: this.clock,
-      isRecording: async () => {
-        await this.state.refresh();
-        return this.state.getSnapshot()?.state === 'recording';
+      isRecording: () => this.isNativeState('recording'),
+      isStopping: () => this.isNativeState('stopping'),
+      onOutcomeLost: (end) => {
+        if (this.capture.getCapture()?.intentId === end.intentId) void this.settle(() => this.dictation.stop(end));
+        else void this.finishOlder(end);
       }
     });
     this.dictation = createDictationController({
@@ -167,10 +170,16 @@ class DesktopRuntime implements EchoRuntime {
     });
     this.hotkeys = createHotkeyController<RepeatGesture>({
       boundary: options.hotkeyBoundary,
-      bindRepeat: () => this.recopyOnDoubleTap ? {
-        intentId: crypto.randomUUID(), ordinal: this.dictation.repeatOrdinal(), claimed: false, decided: false,
-        outcome: 'cancelled'
-      } : undefined,
+      bindRepeat: (_, isRecording) => this.bindRepeat(isRecording),
+      onStage: ({ intentId, gestureId }) => {
+        this.retireLevels(intentId);
+        this.partialTranscript.freeze(intentId);
+        if (gestureId) this.capture.stageGesture(gestureId);
+      },
+      onHold: ({ gestureId }) => {
+        if (gestureId) this.capture.holdGesture(gestureId);
+      },
+      isEnding: () => this.capture.isEnding(),
       onDecided: (gesture) => {
         gesture.decided = true;
         this.capture.decide(gesture.intentId);
@@ -448,10 +457,22 @@ class DesktopRuntime implements EchoRuntime {
       sessionId: session.sessionId, measuredAtMs: Date.now(), level: null });
   }
 
+  private async isNativeState(state: EchoSnapshot['state']) {
+    await this.state.refresh();
+    return this.state.getSnapshot()?.state === state;
+  }
+
   private onCapture(event: CaptureEvent) {
-    this.capture.noteEnd(event);
+    this.capture.noteSession(event);
+    if (this.capture.noteEnd(event)) {
+      if (!event.error) void this.finishOlder(event);
+      else if (this.dictation.isIdle()) this.tellFault(event);
+      return;
+    }
     if (!this.dictation.matchesCapture(event)) return;
     if (event.phase === 'stopping' || event.phase === 'idle') this.retireLevels();
+    // From here on the recording belongs to native, and its outcome follows. No key may take it away before that.
+    if (event.phase === 'stopping' && this.capture.noteEnding()) this.hotkeys.reset(true);
     if (event.phase === 'recording') {
       this.emit({ type: 'recording_progress', intentId: event.intentId!, sessionId: event.sessionId!,
         ...(event.microphoneFallback === true && { microphoneFallback: true }),
@@ -464,15 +485,32 @@ class DesktopRuntime implements EchoRuntime {
     } else if (event.error) {
       this.hotkeys.reset(true);
       this.partialTranscript.clear(event.intentId!, 'cleared', event.sessionId!);
-      // A failure after start has no pending command to reject.
-      if (event.interrupted && event.error !== 'capture_cancelled') {
-        const code = event.error === 'voice_isolation_unavailable' ? event.error
-          : ['recording_too_short', 'low_signal'].includes(event.error) ? 'empty_audio' : 'capture_failed';
-        this.emitError(code, interruptionMessage(event.error), true);
-      } else if (event.error === 'voice_isolation_unavailable') {
-        this.emitError(event.error, voiceIsolationError);
-      }
+      this.tellFault(event);
       void this.settle(() => this.dictation.cancel());
+    }
+  }
+
+  /** A failure after start has no pending command to reject. */
+  private tellFault({ error, interrupted }: CaptureEvent) {
+    if (interrupted && error && error !== 'capture_cancelled') {
+      const code = error === 'voice_isolation_unavailable' ? error
+        : ['recording_too_short', 'low_signal'].includes(error) ? 'empty_audio' : 'capture_failed';
+      this.emitError(code, interruptionMessage(error), true);
+    } else if (error === 'voice_isolation_unavailable') {
+      this.emitError(error, voiceIsolationError);
+    }
+  }
+
+  /** Sends or offers a recording that native ended while a newer press had its place already. The shortcut, the preview and the
+   * level belong to the newer one and stay. A failure is told only if nothing newer goes on. */
+  private async finishOlder(end: CaptureEnd) {
+    try {
+      await this.dictation.stop(end);
+    } catch (error) {
+      await this.state.refresh().catch(() => undefined);
+      if (!this.dictation.isIdle()) return;
+      const code = runtimeErrorCode(error);
+      this.emitError(code, runtimeErrorMessage(error, code), isNativeCaptureError(error) && error.stage === 'interruption');
     }
   }
 
@@ -495,9 +533,21 @@ class DesktopRuntime implements EchoRuntime {
       .catch((error: unknown) => this.emitShortcutError(error));
   }
 
+  private bindRepeat(isRecording: boolean): RepeatGesture | undefined {
+    if (!this.recopyOnDoubleTap) return;
+    const unclaimed = { claimed: false, outcome: 'cancelled' } as const;
+    if (!isRecording) {
+      return { ...unclaimed, intentId: crypto.randomUUID(), ordinal: this.dictation.repeatOrdinal(), decided: false };
+    }
+    const gestureId = crypto.randomUUID(), ordinal = this.dictation.heldOrdinal();
+    const intentId = this.capture.armGesture(gestureId);
+    return intentId ? { ...unclaimed, intentId, gestureId, ordinal, decided: true } : undefined;
+  }
+
   private async repeat(gesture: RepeatGesture) {
     gesture.claimed = true;
-    const claim = this.dictation.claimRepeat(gesture.intentId, this.recopyOnDoubleTap ? gesture.ordinal : undefined);
+    const claim = this.dictation.claimRepeat(gesture.intentId, this.recopyOnDoubleTap ? gesture.ordinal : undefined,
+      gesture.gestureId);
     if (!claim) return;
     this.clearLevels(claim.session);
     this.partialTranscript.clear(gesture.intentId);

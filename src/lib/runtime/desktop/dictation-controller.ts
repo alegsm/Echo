@@ -1,6 +1,6 @@
 import type { CorrectionNotice, DictationActions, EchoSnapshot, HostedFinalDisplay, PreviewCorrections } from '#lib/core/types.ts';
 import type { TranscriptRecord } from '#lib/core/transcript.ts';
-import type { createCaptureIntentController } from '#lib/runtime/desktop/capture-intent-controller.ts';
+import type { CaptureEnd, createCaptureIntentController } from '#lib/runtime/desktop/capture-intent-controller.ts';
 import type { HotkeyClock } from './hotkey-controller';
 import type { AudioArtifact, CaptureEvent } from '#lib/runtime/desktop/native-capture-client.ts';
 import type { createNativeRuntimeState } from '#lib/runtime/desktop/native-runtime-state.ts';
@@ -70,8 +70,22 @@ class DictationController {
   constructor(private readonly options: DictationControllerOptions) {}
 
   repeatOrdinal() {
-    if (this.capture || this.stopping || this.jobs.size || this.deliveries) return;
-    return this.nextOrdinal + 1;
+    return this.isIdle() ? this.nextOrdinal + 1 : undefined;
+  }
+
+  isIdle() {
+    return !this.capture && !this.hasOtherWork();
+  }
+
+  /** The ordinal of the recording that is held, unless other work of the user goes on beside it. */
+  heldOrdinal() {
+    if (this.hasOtherWork()) return;
+    return this.capture?.ordinal;
+  }
+
+  /** An earlier dictation still goes on, and no repeat may come between it and its text. */
+  private hasOtherWork() {
+    return this.stopping > 0 || this.jobs.size > 0 || this.deliveries > 0;
   }
 
   async start(intentId?: string, repeatOrdinal?: number, undecided = false) {
@@ -98,9 +112,16 @@ class DictationController {
     return this.options.capture.matches(event);
   }
 
-  async stop(event?: CaptureEvent) {
-    const capture = this.capture;
-    const releasing = this.options.capture.release(event);
+  /** `end` names a recording that native has ended. It can be older than the one that is held, and then changes nothing about that. */
+  async stop(end?: CaptureEnd) {
+    let capture = this.capture;
+    // A recording that native refused to a second press is still the dictation that it was.
+    const claimed = this.options.capture.claimedDictation(end);
+    if (claimed) {
+      capture = { ordinal: claimed.ordinal, cancelled: false };
+      if (claimed.isHeld) this.capture = capture;
+    }
+    const releasing = this.options.capture.release(end);
     if (capture && !capture.stopping) {
       capture.stopping = true;
       this.publishActions();
@@ -140,9 +161,9 @@ class DictationController {
     return this.runTranscription(proof, ordinal);
   }
 
-  claimRepeat(intentId: string, ordinal?: number) {
-    const allowed = ordinal === this.nextOrdinal && !this.stopping && !this.jobs.size && !this.deliveries;
-    const claim = this.options.capture.claimRepeat(intentId, allowed);
+  claimRepeat(intentId: string, ordinal?: number, gestureId?: string) {
+    const allowed = ordinal === this.nextOrdinal && !this.hasOtherWork();
+    const claim = this.options.capture.claimRepeat(intentId, allowed, gestureId, this.capture?.ordinal);
     if (!claim) return;
     if (this.capture) this.capture.cancelled = true;
     this.capture = undefined;
@@ -153,6 +174,7 @@ class DictationController {
   async cancel(reason = 'dictation_cancelled') {
     if (!this.capture && !this.options.capture.isHeld()) {
       if (this.jobs.has(this.latest)) return this.cancelJob(this.latest);
+      await this.options.capture.cancelRefused(reason);
       return this.options.state.getSnapshot();
     }
     if (this.capture) this.capture.cancelled = true;

@@ -614,9 +614,11 @@ Use synthetic transcripts, a disposable clipboard and scratch text fields in a p
 
 1. Wait more than ten seconds and restart Echo. Turn off automatic paste. Double-tap within 500 ms. Verify a single paste at the current cursor on macOS and Windows, or protected copy only on Linux. Check the compact and expanded two-second notices and polite announcements.
 2. Confirm microphone teardown, no new transcription, History entry or Return, and no repeats from holding the second press. Check ordinary hold, hands-free, recording limits and the saved off switch. Measure the first audio against the 150/300 ms p50/p95 budgets.
-3. Check delivery failures, failed transcriptions with partial speech, deletion, expiry, empty History and pending work. A fresh gesture uses the latest remaining eligible text. A change during a gesture must cancel repeat.
-4. On macOS and Windows try a password field, denied access, switching fields in the same window, switching away and back, and changing focus during the paste wait. Check for refusal without fallback copy or injection into the new field.
-5. Check clipboard markers, restoration on and off and a competing identical copy during each wait. Verify that the newer copy survives. Linux must leave the deliberate copy available. Confirm the manual Copy button still works separately.
+3. Tap once and speak for more than two seconds, then double-tap. Try a Regular, a Live and a Local model. The preview must go with the second press, and Echo must paste the earlier transcript once, without a new recording, transcription or History entry. Then dictate once more and check that its preview and its text are its own.
+4. Finish a hands-free recording with one quick tap. The system microphone indicator must go off at once and the text must arrive once. Compare the time from the tap to the paste with the setting on and off. With it on, about half a second may be added. **Stop** in the overlay and a hold must add nothing. On the fallback shortcut, check that one tap never stops and starts again.
+5. Check delivery failures, failed transcriptions with partial speech, deletion, expiry, empty History and pending work. A fresh gesture uses the latest remaining eligible text. A change during a gesture must cancel repeat.
+6. On macOS and Windows try a password field, denied access, switching fields in the same window, switching away and back, and changing focus during the paste wait. Check for refusal without fallback copy or injection into the new field.
+7. Check clipboard markers, restoration on and off and a competing identical copy during each wait. Verify that the newer copy survives. Linux must leave the deliberate copy available. Confirm the manual Copy button still works separately.
 
 ### Updates
 

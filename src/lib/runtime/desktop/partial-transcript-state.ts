@@ -39,6 +39,8 @@ export function createPartialTranscriptState(
   let hasStopped = false;
   // The user let go, which native has yet to hear. No draft may follow.
   let hasReleased = false;
+  // What arrived while the first press of a gesture is undecided and its microphone closed. It shows only if the recording is sent.
+  let withheld: (() => void)[] | undefined;
   // The speech of the last draft, also while the projection shows its edit. A job keeps to the route of its first draft.
   let base: { revision: number; isLive: boolean; speech: PartialTranscript } | undefined;
   // The running capture has finished a piece of speech. Only this lets a Regular draft show, whatever a status says.
@@ -95,6 +97,7 @@ export function createPartialTranscriptState(
   function clear(dictationId: string | undefined = projection?.dictationId, end: 'completed' | 'cleared' | 'interrupted' = 'cleared',
     sessionId?: string) {
     if (isDisposed || !projection || projection.dictationId !== dictationId || isReplaced({ intentId: dictationId, sessionId })) return;
+    withheld = undefined;
     if (!job.ended || (job.ended === 'completed' && end === 'cleared')) job.ended = end;
     updateWait();
     const phase = end === 'completed' ? end : 'cleared';
@@ -128,6 +131,7 @@ export function createPartialTranscriptState(
     if (job.showsFinal || (isOver && owesEnd)) publish({ ...projection!, phase: 'cleared' });
     setJob({ sessionId });
     hasStopped = hasReleased = hasClosedSegment = owesEnd = false;
+    withheld = undefined;
     if (!isOver) restart(projection!.dictationId, true);
   }
 
@@ -151,10 +155,13 @@ export function createPartialTranscriptState(
       if (!sessionId || sequence === undefined || sequence !== job.sequence) return;
       job.hasFallback = true;
       updateWait();
-      if (job.ended) return;
-      current = base = undefined;
-      publish({ dictationId: intentId, ordinal: projection.ordinal, text: '', eligible: projection.eligible, phase: 'active',
-        fallback: state === 'fallback_pending' ? 'pending' : 'running' });
+      const own = job;
+      change(() => {
+        if (!projection || job !== own || job.ended) return;
+        current = base = undefined;
+        publish({ dictationId: intentId, ordinal: projection.ordinal, text: '', eligible: projection.eligible, phase: 'active',
+          fallback: state === 'fallback_pending' ? 'pending' : 'running' });
+      });
     }
   }
 
@@ -163,6 +170,24 @@ export function createPartialTranscriptState(
     if (endsWait) owesEnd = false;
     projection = next;
     onChanged(next, endsWait, captureReplaced);
+  }
+
+  /** Changes what the preview shows, once that may move. */
+  function change(run: () => void) {
+    if (withheld) withheld.push(run);
+    else run();
+  }
+
+  function release() {
+    const runs = withheld;
+    withheld = undefined;
+    for (const run of runs ?? []) run();
+  }
+
+  function closeSegment() {
+    hasClosedSegment = true;
+    // A status beside the hidden draft has shown its notice already.
+    if (current && projection && !projection.eligible) publish({ ...projection, status: undefined, statusOrdinal: undefined, eligible: true });
   }
 
   function apply(event: PieceEvent) {
@@ -225,7 +250,7 @@ export function createPartialTranscriptState(
   return {
     async start(boundary: NativeCaptureBoundary, onCapture?: (event: CaptureEvent) => void) {
       await listen<PieceEvent | LivePreview | DraftPreview>(boundary, 'echo-partial-transcript',
-        (event) => 'draft' in event ? applyDraft(event) : 'live' in event ? applyLive(event) : apply(event));
+        (event) => change(() => 'draft' in event ? applyDraft(event) : 'live' in event ? applyLive(event) : apply(event)));
       if (isDisposed) return;
       await listen<CaptureEvent>(boundary, 'echo-audio-capture', (event) => {
         if (event.sequence <= captureSequence) return;
@@ -245,15 +270,13 @@ export function createPartialTranscriptState(
         if (isOver && nativeCaptureId === projection?.dictationId) {
           hasStopped = true;
           updateWait();
+          // A recording that ends with an error takes its preview away, and what was withheld with it.
+          if (!event.error) release();
         }
         if (event.phase === 'idle' && nativeCaptureId && (event.error || event.interrupted)) {
           clear(nativeCaptureId, event.error ? 'cleared' : 'interrupted', nativeSessionId);
         }
-        if (event.outcome === 'segment_closed' && event.intentId === current?.dictationId && projection) {
-          hasClosedSegment = true;
-          // A status beside the hidden draft has shown its notice already.
-          if (!projection.eligible) publish({ ...projection, status: undefined, statusOrdinal: undefined, eligible: true });
-        }
+        if (event.outcome === 'segment_closed' && event.intentId === current?.dictationId) change(closeSegment);
         if (event.phase === 'idle') nativeCaptureId = undefined;
       });
       if (isDisposed) return;
@@ -265,6 +288,7 @@ export function createPartialTranscriptState(
       if (isDisposed) return;
       setJob({});
       hasStopped = hasReleased = hasClosedSegment = owesEnd = false;
+      withheld = undefined;
       replacedSessions.clear();
       restart(dictationId);
     },
@@ -288,6 +312,15 @@ export function createPartialTranscriptState(
     stop() {
       hasReleased = true;
       updateWait();
+      release();
+    },
+    /** The microphone of this dictation is closed, but a second press can still discard it. Until `stop` or its end the preview
+     * stands still. */
+    freeze(dictationId: string) {
+      if (isDisposed || projection?.dictationId !== dictationId) return;
+      hasReleased = true;
+      withheld ??= [];
+      updateWait();
     },
     /** This activation of a hosted model and every earlier one ended, and what they made must not show any more. While the user
      * still speaks, the speech takes its place at once. Native leaves an ordinal free for that. */
@@ -308,7 +341,7 @@ export function createPartialTranscriptState(
     getSlowCompany: () => slowCompany,
     dispose() {
       isDisposed = true;
-      current = base = undefined;
+      current = base = withheld = undefined;
       projection = wait = slowCompany = undefined;
       for (const unlisten of unlisteners.splice(0)) unlisten();
     }

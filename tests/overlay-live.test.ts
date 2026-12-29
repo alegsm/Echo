@@ -1849,7 +1849,8 @@ test('a refused cancel or stop takes away the wait of its own recording only', a
 
 // Keep: native names a recording before it answers its start, so an action that native refuses in between has no session of its own
 // to go by. It still ends only the wait of the recording that was started, also when that name or the next recording comes after
-// the action. The name is for the screen alone, and no command carries it before the start is answered.
+// the action. A cancel carries the first name that native gave this recording before the action, and never the name of the one that
+// replaced it. The name alone sends nothing.
 test('an action that native refuses before it has answered the start takes away the wait of its own recording only', async () => {
   const other = { sessionId: 'session-other', jobSequence: JOB + 1 };
   const refused = { code: 'provider_failed', message: 'Action failed', stage: 'provider', retryable: false };
@@ -1898,7 +1899,7 @@ test('an action that native refuses before it has answered the start takes away 
       await h.advance(100);
       expect([...at, h.height(), h.spoken.alert.length]).toEqual([...at, 80, 1]);
       expect([...at, h.cancels.map(({ reason, sessionId }) => [reason, sessionId])]).toEqual([...at,
-        reasons.map(reason => [reason, reason === 'released_during_start' ? 'session-1' : undefined])]);
+        reasons.map(reason => [reason, reason === 'released_during_start' || named === 'before' ? 'session-1' : undefined])]);
       expect([count(h, 'start_audio_capture'), count(h, 'stop_audio_capture')]).toEqual([1, 0]);
     } finally { await h.cleanup(); }
     expect(h.timers.size).toBe(0);
